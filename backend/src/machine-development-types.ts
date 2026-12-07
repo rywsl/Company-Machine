@@ -1,4 +1,5 @@
 import { FactoryError } from "./legacy/errors";
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
 
 export type MachineScope = {
   path?: string;
@@ -17,11 +18,34 @@ export function machineBasePath(scope: MachineScope): string {
 export type MachineRuntimeManifest = {
   internalPort: number;
   healthPath: string;
+  runtime?: "bun" | "container" | "node" | "python";
   command?: string[];
   containerfile?: string;
   entrypoint?: string;
   image?: string;
   databaseSchema?: { version: string; reads: string[] };
+  tools?: MachineToolManifest[];
+  ownership?: MachineOwnership;
+};
+
+export type MachineToolManifest = {
+  name: string;
+  entrypoint: string;
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+  effects?: string[];
+  productKinds?: string[];
+};
+
+export type MachineOwnershipRule = {
+  path: string;
+  owner: "foreman" | "operator";
+  operators?: string[];
+};
+
+export type MachineOwnership = {
+  default: "foreman";
+  rules: MachineOwnershipRule[];
 };
 
 export type MachineActor = {
@@ -58,6 +82,19 @@ export type MachineRelease = Omit<MachinePublishCandidate, "expectedImageDigest"
 };
 
 export type MachineRequest = { id: string; scope: MachineScope; requestedBy: string; requestedAt: string; reason: string };
+export type MachineCodeChangeRequest = {
+  id: string;
+  requestedBy: string;
+  requestedAt: string;
+  baseCommit: string | null;
+  targetCommit: string;
+  changedPaths: string[];
+  ownershipDigest: string;
+  reason: string;
+  status: "pending" | "approved" | "rejected";
+  decidedBy?: string;
+  decidedAt?: string;
+};
 export type MachineDecision = {
   id: string;
   scope: MachineScope;
@@ -72,6 +109,15 @@ export type MachineDecision = {
 
 export type MachineDevelopmentState = {
   editors: string[];
+  privateRevisions?: Array<{
+    id: string;
+    commit: string;
+    sourceRef?: string;
+    owner: string;
+    ownershipDigest: string;
+    createdAt: string;
+  }>;
+  codeChangeRequests?: MachineCodeChangeRequest[];
   pending?: MachineRequest;
   approval?: MachineDecision;
   decision?: MachineDecision;
@@ -135,10 +181,32 @@ export function parseMachineScope(value: unknown): MachineScope {
 export function parseMachineManifest(value: unknown): MachineRuntimeManifest {
   const raw = machineObject(value);
   const databaseSchema = machineObject(raw?.databaseSchema);
+  const ownershipRaw = machineObject(raw?.ownership);
   const version = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value);
   const portable = (path: unknown): path is string => typeof path === "string" && path.length <= 300
     && path.split("/").every(part => /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(part));
+  const toolName = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$/.test(value);
+  const toolEntries = Array.isArray(raw?.tools) ? raw.tools : undefined;
+  const ownershipRules = Array.isArray(ownershipRaw?.rules) ? ownershipRaw.rules : [];
+  const validOwnership = ownershipRaw === undefined || ownershipRaw.default === "foreman"
+    && ownershipRules.length <= 128 && ownershipRules.every((entry) => {
+      const rule = machineObject(entry);
+      const operators = rule?.operators;
+      return Boolean(rule) && typeof rule!.path === "string" && rule!.path.length > 0 && rule!.path.length <= 300
+        && (rule!.path.endsWith("/**") || portable(rule!.path))
+        && (rule!.owner === "foreman" || rule!.owner === "operator")
+        && (operators === undefined || Array.isArray(operators) && operators.length <= 64 && operators.every(machineIdentifier))
+        && Object.keys(rule!).every(key => ["path", "owner", "operators"].includes(key));
+    });
+  const validTools = toolEntries === undefined || toolEntries.length <= 128 && toolEntries.every((entry) => {
+    const tool = machineObject(entry);
+    return Boolean(tool) && toolName(tool!.name) && portable(tool!.entrypoint)
+      && (tool!.effects === undefined || Array.isArray(tool!.effects) && tool!.effects.length <= 32 && tool!.effects.every((item) => typeof item === "string" && item.length <= 160))
+      && (tool!.productKinds === undefined || Array.isArray(tool!.productKinds) && tool!.productKinds.length <= 64 && tool!.productKinds.every((item) => typeof item === "string" && item.length <= 160))
+      && Object.keys(tool!).every(key => ["name", "entrypoint", "inputSchema", "outputSchema", "effects", "productKinds"].includes(key));
+  }) && new Set((toolEntries ?? []).map((entry) => machineObject(entry)?.name)).size === (toolEntries ?? []).length;
   if (!raw || !machinePort(raw.internalPort)
+    || raw.runtime !== undefined && raw.runtime !== "bun" && raw.runtime !== "container" && raw.runtime !== "node" && raw.runtime !== "python"
     || raw.healthPath !== undefined && (typeof raw.healthPath !== "string" || raw.healthPath.length > 300
       || !/^\/(?:[A-Za-z0-9_~-][A-Za-z0-9_.~-]*\/)*[A-Za-z0-9_~.-]*$/.test(raw.healthPath)
       || raw.healthPath.split("/").some(part => part === "." || part === ".."))
@@ -147,15 +215,51 @@ export function parseMachineManifest(value: unknown): MachineRuntimeManifest {
     || raw.containerfile !== undefined && !portable(raw.containerfile)
     || raw.entrypoint !== undefined && !portable(raw.entrypoint)
     || raw.image !== undefined && (typeof raw.image !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}@sha256:[0-9a-f]{64}$/.test(raw.image) || raw.containerfile !== undefined || raw.entrypoint !== undefined)
+    || !validTools || !validOwnership
     || raw.databaseSchema !== undefined && (!databaseSchema || !version(databaseSchema.version) || !Array.isArray(databaseSchema.reads)
       || databaseSchema.reads.length > 32 || !databaseSchema.reads.every(version) || Object.keys(databaseSchema).some(key => key !== "version" && key !== "reads"))
-    || Object.keys(raw).some(key => !["internalPort", "healthPath", "command", "containerfile", "entrypoint", "image", "databaseSchema"].includes(key))) {
+    || Object.keys(raw).some(key => !["internalPort", "healthPath", "runtime", "command", "containerfile", "entrypoint", "image", "databaseSchema", "tools", "ownership"].includes(key))) {
     machineFailure("MACHINE_MANIFEST_INVALID", "machine.web.json 的启动配置无效");
   }
+  const tools = (toolEntries ?? []).map((entry) => {
+    const tool = machineObject(entry)!;
+    return { name: tool.name as string, entrypoint: tool.entrypoint as string,
+      ...(Object.hasOwn(tool, "inputSchema") && { inputSchema: tool.inputSchema }),
+      ...(Object.hasOwn(tool, "outputSchema") && { outputSchema: tool.outputSchema }),
+      ...(Array.isArray(tool.effects) && { effects: [...new Set(tool.effects as string[])] }),
+      ...(Array.isArray(tool.productKinds) && { productKinds: [...new Set(tool.productKinds as string[])] }) };
+  });
+  const ownership: MachineOwnership = { default: "foreman", rules: ownershipRules.map((entry) => {
+    const rule = machineObject(entry)!;
+    return { path: rule.path as string, owner: rule.owner as "foreman" | "operator",
+      ...(Array.isArray(rule.operators) && { operators: [...new Set(rule.operators as string[])] }) };
+  }) };
   return { internalPort: raw.internalPort, healthPath: raw.healthPath as string | undefined ?? "/",
+    ...(raw.runtime && { runtime: raw.runtime as MachineRuntimeManifest["runtime"] }),
     ...(raw.command && { command: raw.command as string[] }),
     ...(raw.containerfile && { containerfile: raw.containerfile }),
     ...(raw.entrypoint && { entrypoint: raw.entrypoint }),
     ...(typeof raw.image === "string" && { image: raw.image }),
+    ...(tools.length && { tools }),
+    ...(ownershipRules.length || ownershipRaw !== undefined ? { ownership } : {}),
     ...(databaseSchema && { databaseSchema: { version: databaseSchema.version as string, reads: [...new Set(databaseSchema.reads as string[])] } }) };
+}
+
+export function machineOwnership(manifest: MachineRuntimeManifest): MachineOwnership {
+  return manifest.ownership ?? { default: "foreman", rules: [] };
+}
+
+export function machineOwnershipDigest(manifest: MachineRuntimeManifest): string {
+  return digestBytes(canonicalBytes(machineOwnership(manifest)));
+}
+
+export function machinePathOwner(manifest: MachineRuntimeManifest, path: string, operatorId?: string): "foreman" | "operator" {
+  const normalized = path.replaceAll("\\", "/").replace(/^\.\//, "");
+  const rule = machineOwnership(manifest).rules.find((candidate) => {
+    const prefix = candidate.path.endsWith("/**") ? candidate.path.slice(0, -3).replace(/\/$/, "") : undefined;
+    return prefix ? (normalized === prefix || normalized.startsWith(prefix + "/")) : normalized === candidate.path;
+  });
+  if (!rule) return "foreman";
+  if (rule.owner === "foreman") return "foreman";
+  return !rule.operators?.length || (operatorId !== undefined && rule.operators.includes(operatorId)) ? "operator" : "foreman";
 }

@@ -6,8 +6,8 @@ import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid } from "./legacy/foundation";
 import {
-  machineFailure, machineIdentifier, parseMachineManifest, parseMachineScope,
-  type MachineActor, type MachineDecision, type MachineDevelopmentState, type MachinePublishCandidate,
+  machineFailure, machineIdentifier, machineOwnershipDigest, machinePathOwner, parseMachineManifest, parseMachineScope,
+  type MachineActor, type MachineCodeChangeRequest, type MachineDecision, type MachineDevelopmentState, type MachinePublishCandidate,
   type MachinePublishPrepared, type MachineRelease, type MachineRequest, type MachineWorkspace,
 } from "./machine-development-types";
 import { MachineGit } from "./machine-git";
@@ -184,12 +184,54 @@ export class MachineDevelopment {
     if (!workspace) machineFailure("MACHINE_GIT_WORKSPACE", "该操作需要当前 Agent 的工作区");
     if (op === "machine.dev.checkout") return git.checkout(args.ref ?? branch, workspace, args.workspaceDir);
     try {
-      return await git.commit(workspace, detail(args.workspaceDir, 4096, "需要工作区目录"), branch, args.expectedHead,
-        detail(args.message, 1000, "需要提交说明", true), actor.id, async () => {
+      const workspaceDir = detail(args.workspaceDir, 4096, "需要工作区目录");
+      const message = detail(args.message, 1000, "需要提交说明", true);
+      const expectedHead = args.expectedHead === null || args.expectedHead === undefined ? null : await git.resolve(args.expectedHead);
+      let commitBranch = typeof branch === "string" ? branch : "main";
+      let commitExpected = expectedHead;
+      if (actor.role === "operator" && commitBranch === "main") {
+        commitBranch = `operator-${actor.id.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 48)}`;
+        const existingDraft = await git.head(commitBranch);
+        if (!existingDraft) {
+          await git.branch(commitBranch, expectedHead ?? "main");
+          commitExpected = await git.head(commitBranch);
+        } else {
+          commitExpected = existingDraft;
+        }
+      }
+      const committed = await git.commit(workspace, workspaceDir, commitBranch, commitExpected,
+        message, actor.id, async () => {
           const current = await this.get(machineId);
           if (!current || !canDevelop(actor, current.state)) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "开发授权已失效");
           await this.checkActor(actor, systemId, unit.projectId);
         });
+      if (committed.status !== "committed") return committed;
+      const changedPaths = await git.changedPaths(commitExpected, committed.commit);
+      const { files } = await git.snapshot(committed.commit);
+      const runtime = manifestFor(files);
+      const ownershipDigest = machineOwnershipDigest(runtime);
+      const restricted = actor.role === "operator"
+        ? changedPaths.filter(path => machinePathOwner(runtime, path, actor.id) !== "operator")
+        : [];
+      if (actor.role !== "operator") return { ...committed, private: false, changedPaths, ownershipDigest };
+      const createdAt = this.store.timestamp();
+      const privateRevision = { id: `mrev-${randomUuid()}`, commit: committed.commit, owner: actor.id, ownershipDigest, createdAt };
+      state.privateRevisions = [...(state.privateRevisions ?? []), privateRevision].slice(-128);
+      if (restricted.length) {
+        const request: MachineCodeChangeRequest = {
+          id: `mcr-${randomUuid()}`, requestedBy: actor.id, requestedAt: createdAt, baseCommit: commitExpected,
+          targetCommit: committed.commit, changedPaths, ownershipDigest, reason: message, status: "pending",
+        };
+        state.codeChangeRequests = [...(state.codeChangeRequests ?? []), request].slice(-128);
+        await this.update(machineId, row, state, actor, unit.projectId);
+        await this.options.notifyForeman?.(record, {
+          id: request.id, scope: state.approval?.scope ?? { onManagementPort: false, access: "machine", publishers: [] },
+          requestedBy: actor.id, requestedAt: createdAt, reason: `Machine 代码变更申请: ${message}`,
+        }, actor);
+        return { ...committed, private: true, revisionId: privateRevision.id, changedPaths, ownershipDigest, changeRequest: request };
+      }
+      await this.update(machineId, row, state, actor, unit.projectId);
+      return { ...committed, private: true, revisionId: privateRevision.id, changedPaths, ownershipDigest };
     } catch (error) {
       if (error instanceof AuthoredProjectSourceError) machineFailure("MACHINE_GIT_WORKSPACE", error.message);
       throw error;
@@ -249,7 +291,7 @@ export class MachineDevelopment {
   private async release(git: MachineGit, record: MachineDevelopmentRecord, row: Row, op: string, args: Record<string, unknown>, actor: MachineActor) {
     const { machineId, businessSystemId, projectId, state } = record;
     const approval = state.approval;
-    if (!approval || actor.role === "operator" && !approval.scope.publishers.includes(actor.id)) {
+    if (actor.role !== "foreman" || !approval) {
       machineFailure("MACHINE_PUBLISH_APPROVAL", "需要厂长批准对外入口、资源访问和发布者");
     }
     if (!this.options.publish) machineFailure("MACHINE_RUNTIME_UNAVAILABLE", "Machine Web 运行时不可用");

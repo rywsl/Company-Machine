@@ -221,6 +221,15 @@ export class MachineGit {
     return { from: before, to: after, diff: output!.toString() };
   }
 
+  async changedPaths(from: unknown, to: unknown) {
+    const before = from === null || from === undefined ? undefined : await this.resolve(from);
+    const after = await this.resolve(to);
+    const output = before
+      ? await this.call(["diff", "--name-only", "--no-renames", before, after], { max: 2 * 1024 * 1024 })
+      : await this.call(["ls-tree", "-r", "--name-only", after], { max: 2 * 1024 * 1024 });
+    return [...new Set(output!.toString().split(/\r?\n/u).map(value => value.trim()).filter(Boolean))].sort();
+  }
+
   async snapshot(commit: string) {
     const files = await this.files(await this.resolve(commit));
     const bytes = await createZip(files);
