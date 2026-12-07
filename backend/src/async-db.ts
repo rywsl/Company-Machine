@@ -3307,6 +3307,43 @@ export class AsyncBusinessStore {
     return this.atomic(db => this.cancelForemanMessageWith(db, id));
   }
 
+  /** Pause a queued or claimed Foreman turn while retaining its resumable Harness cursor. */
+  async pauseForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
+    return this.atomic(async (db) => {
+      const row = await db.query<{ status: string; started_at: string | null; queued_at: string; created_at: string }>(
+        "SELECT status,started_at,queued_at,created_at FROM foreman_outbox WHERE id=?",
+      ).get(id);
+      if (!row || (row.status !== "queued" && row.status !== "claimed")) return row ? this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id)) : undefined;
+      const at = this.timestamp();
+      const execution = row.status === "claimed" ? await this.getForemanExecution(id, db) : undefined;
+      const elapsedMs = Math.max(0, Date.parse(at) - Date.parse(row.started_at ?? row.queued_at ?? row.created_at));
+      const changed = await db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='in_progress',business_reason='paused',elapsed_ms=? WHERE id=? AND status=?")
+        .run(at, elapsedMs, id, row.status);
+      if (!changed.changes) return this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      if (execution) await this.releaseForemanExecution(db, id, execution.resumeId);
+      const value = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      const { text: _text, ...state } = value;
+      await this.appendEventWith(db, "foreman.message.paused", { ...state, inboxId: id, cancellable: false });
+      return value;
+    });
+  }
+
+  /** Requeue a paused Foreman turn so the coordinator restores its saved session. */
+  async resumeForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
+    return this.atomic(async (db) => {
+      const at = this.timestamp();
+      const changed = await db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='not_started',business_reason='resumed' WHERE id=? AND status='paused'").run(at, id);
+      const row = await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id);
+      if (!row) return undefined;
+      const value = this.envelopeFromRow(row);
+      if (changed.changes) {
+        const { text: _text, ...state } = value;
+        await this.appendEventWith(db, "foreman.message.resumed", { ...state, inboxId: id, cancellable: true });
+      }
+      return value;
+    });
+  }
+
   private async cancelForemanMessageWith(db: AsyncStateDatabase, id: string, queuedOnly = false): Promise<ForemanEnvelope | undefined> {
     const at = this.timestamp();
     const changed = await db.query("UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,completed_at=?,last_event_at=?,business_status='failed',business_reason='cancelled' WHERE id=? AND status IN ('queued',?)")

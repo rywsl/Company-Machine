@@ -2743,6 +2743,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const error = foremanTurn.status === "claimed" && !foremanTurn.cancellable ? "厂长轮次由另一个进程领取" : "厂长轮次状态已改变";
       return response({ error, foremanTurn }, 409);
     }
+    const foremanPause = url.pathname.match(/^\/api\/v1\/foreman\/inbox\/([^/]+)\/(pause|resume)$/);
+    if (foremanPause && request.method === "POST") {
+      const current = store.getForemanMessage(foremanPause[1]);
+      if (!current) return response({ error: "厂长轮次不存在" }, 404);
+      if (principal?.scoped && !talkEnvelopeVisible(principal, store, current)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该厂长轮次权限" }, 403);
+      if (foremanPause[2] === "pause") {
+        const result = foreman.pause(foremanPause[1]);
+        if (!result.foremanTurn) return response({ error: "厂长轮次不存在" }, 404);
+        return result.paused ? response({ foremanTurn: result.foremanTurn }) : response({ error: "厂长轮次状态已改变", foremanTurn: result.foremanTurn }, 409);
+      }
+      const resumed = foreman.resume(foremanPause[1]);
+      return resumed ? response({ foremanTurn: resumed }) : response({ error: "厂长轮次不存在或不可继续" }, 409);
+    }
     const foremanDispatch = url.pathname.match(/^\/api\/v1\/foreman\/inbox\/([^/]+)\/dispatch$/);
     if (foremanDispatch && request.method === "POST") {
       const current = store.getForemanMessage(foremanDispatch[1]);

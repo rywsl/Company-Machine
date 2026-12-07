@@ -64,6 +64,7 @@ type ActiveForemanTurn = {
   turn: HarnessTurn;
   claimToken: string;
   cancelled?: boolean;
+  paused?: boolean;
   stopMailbox?: () => Promise<void>;
   resume?: { profileId: string; sessionId: string };
 };
@@ -134,6 +135,33 @@ export class ForemanCoordinator {
     }
     const actual = this.options.store.getForemanMessage(id);
     return { cancelled: actual?.status === "cancelled", foremanTurn: actual && this.turnState(actual) };
+  }
+
+  pause(id: string): { paused: boolean; foremanTurn?: ForemanTurnState } {
+    const current = this.options.store.getForemanMessage(id);
+    const owner = this.turns.get(id);
+    if (current?.status === "queued" || (current?.status === "claimed" && owner)) {
+      const committed = this.options.store.pauseForemanTurn(id, current.status, owner?.claimToken);
+      if (committed) {
+        if (owner) {
+          owner.paused = true;
+          void owner.stopMailbox?.().catch(() => {});
+          void owner.turn.close();
+        }
+        this.replies.delete(id);
+        this.options.events.notifyCommitted(committed.event);
+        return { paused: true, foremanTurn: this.turnState(committed.foremanTurn) };
+      }
+    }
+    const actual = this.options.store.getForemanMessage(id);
+    return { paused: actual?.status === "paused", foremanTurn: actual && this.turnState(actual) };
+  }
+
+  resume(id: string): ForemanTurnState | undefined {
+    const resumed = this.options.store.resumeForemanTurn(id);
+    if (!resumed) return undefined;
+    void this.dispatch(id);
+    return this.turnState(resumed);
   }
 
   stop(): void {
@@ -239,7 +267,7 @@ export class ForemanCoordinator {
     let finishing = false;
     let persistentProfile = false;
     let officialId: string | undefined;
-    const stopped = () => this.closed || owner.cancelled;
+    const stopped = () => this.closed || owner.cancelled || owner.paused;
     const planning = message.foreman_mode === "plan";
     const executingPlan = typeof message.foreman_plan_source === "string";
     const notify = (event: Parameters<EventBus["notifyCommitted"]>[0]) => this.options.events.notifyCommitted(event);

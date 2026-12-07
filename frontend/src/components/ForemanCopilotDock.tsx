@@ -17,7 +17,7 @@ import { PassiveActionCard, PassiveSecretRequestCard } from "./PassiveActionCard
 import { ReferenceChipBar } from "./ReferenceChipBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { MentionPicker } from "./MentionPicker";
-import { ApiError, getForemanTimeline } from "../api";
+import { ApiError, getForemanTimeline, pauseForemanTurn, resumeForemanTurn } from "../api";
 import type { WebScope } from "../api";
 import { CancelledForemanSessions } from "./CancelledForemanSessions";
 import { t } from "../i18n";
@@ -29,6 +29,7 @@ const foremanTurnStatus: Record<ForemanTurn["status"], { rank: number; label: st
   queued: { rank: 0, label: "排队中" },
   claimed: { rank: 1, label: "处理中" },
   processing: { rank: 1, label: "处理中" },
+  paused: { rank: 2, label: "已暂停" },
   done: { rank: 2, label: "已完成" },
   completed: { rank: 2, label: "已完成" },
   failed: { rank: 2, label: "会话失败" },
@@ -273,6 +274,7 @@ export function ForemanCopilotDock({
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState<string>();
+  const [pausing, setPausing] = useState<string>();
   const [clock, setClock] = useState(() => Date.now());
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<File[]>([]);
@@ -440,6 +442,18 @@ export function ForemanCopilotDock({
     }
   };
 
+  const pause = async (id: string) => {
+    setPausing(id);
+    try { await pauseForemanTurn(id); await onRefresh(); }
+    finally { setPausing(undefined); }
+  };
+
+  const resume = async (id: string) => {
+    setPausing(id);
+    try { await resumeForemanTurn(id); await onRefresh(); }
+    finally { setPausing(undefined); }
+  };
+
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!chatReady || (!text.trim() && attachments.length === 0) || sending || planAction) return;
@@ -603,6 +617,16 @@ export function ForemanCopilotDock({
       {cancelling === turn.id ? "取消中…" : "取消本轮"}
     </button>
   );
+  const pauseButton = (turn: ForemanTurn) => (turn.status === "queued" || turn.status === "claimed" || turn.status === "processing") && (
+    <button type="button" className="text-button" disabled={Boolean(pausing || cancelling)} onClick={() => void pause(turn.id)}>
+      {pausing === turn.id ? "暂停中…" : "暂停会话"}
+    </button>
+  );
+  const resumeButton = (turn: ForemanTurn) => turn.status === "paused" && (
+    <button type="button" className="text-button" disabled={Boolean(pausing || cancelling)} onClick={() => void resume(turn.id)}>
+      {pausing === turn.id ? "继续中…" : "继续会话"}
+    </button>
+  );
   const focusRunningGroup = (inboxId: string) => {
     const history = historyViewport.current;
     const group = history?.querySelector<HTMLElement>(`[data-inbox-id="${CSS.escape(inboxId)}"]`);
@@ -763,7 +787,7 @@ export function ForemanCopilotDock({
                     运行 {runTarget.runId.slice(0, 8)}
                   </button>}
                 </div>
-                {turn && cancelButton(turn)}
+                {turn && <>{pauseButton(turn)}{resumeButton(turn)}{cancelButton(turn)}</>}
               </li>;
             })}
           </ul>
@@ -925,6 +949,8 @@ export function ForemanCopilotDock({
                 <footer className="talk-turn-footer">
                   {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : turn ? turnStatusLine(turn, lastMessage) : lastMessage.state}
                   {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
+                  {active && pauseButton(turn)}
+                  {turn && resumeButton(turn)}
                   {active && cancelButton(turn)}
                 </footer>
               )}

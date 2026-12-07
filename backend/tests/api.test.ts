@@ -94,6 +94,17 @@ describe("Bun business backend", () => {
     } finally { app.stop(); }
   });
 
+  test("pauses and resumes a Foreman turn without cancelling its queue entry", async () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    try {
+      const queued = app.store.enqueueForemanTalk({ role: "user", body: "pause me", metadata: {} });
+      const paused = await app.fetch(new Request(`http://localhost/api/v1/foreman/inbox/${queued.envelope.id}/pause`, { method: "POST" }));
+      expect(await jsonResponse(paused)).toMatchObject({ foremanTurn: { status: "paused" } });
+      const resumed = await app.fetch(new Request(`http://localhost/api/v1/foreman/inbox/${queued.envelope.id}/resume`, { method: "POST" }));
+      expect(await jsonResponse(resumed)).toMatchObject({ foremanTurn: { status: "queued" } });
+    } finally { app.stop(); }
+  });
+
   test("rolls back project intake when it cannot record the Foreman request", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:" });
     const notifications: string[] = [];
