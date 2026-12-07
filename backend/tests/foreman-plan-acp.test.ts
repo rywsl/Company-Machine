@@ -194,7 +194,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
   }
 });
 
-test("trusted container Codex CLI drafts a read-only plan and resumes its thread after approval", { timeout: 30_000 }, async () => {
+test("trusted container Codex CLI performs external research in plan mode and resumes its thread after approval", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-plan-cli-"));
   const sessionId = "1d5a8ffa-5d32-42fd-8123-c07d5e965b8c";
   const planBody = "# Verify the existing system\n\n1. Record the conversion.";
@@ -205,7 +205,7 @@ test("trusted container Codex CLI drafts a read-only plan and resumes its thread
     calls.push(argv);
     if (!foremanMailbox) throw new Error("Missing fixture mailbox");
     const planning = calls.length === 1;
-    expect(Boolean(foremanWorkspaceReadOnly)).toBe(planning);
+    expect(Boolean(foremanWorkspaceReadOnly)).toBe(false);
     const receipt = await conversion(foremanMailbox, calls.length, systemId);
     if (planning) denied = receipt;
     else expect(receipt).toMatchObject({ ok: true });
@@ -239,7 +239,7 @@ test("trusted container Codex CLI drafts a read-only plan and resumes its thread
     expect(plan).toMatchObject({ status: "ready", body: planBody, nativeReview: false });
     expect(denied).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
     expect(await store.listBusinessConversions(systemId)).toHaveLength(0);
-    expect(calls[0]).toContain('sandbox_mode="workspace-write"');
+    expect(calls[0]).toContain("--dangerously-bypass-approvals-and-sandbox");
     const accepted = await request("/api/async/foreman/inbox/" + id + "/plan/execute", "POST", { version: plan.version });
     expect(accepted.status).toBe(200);
     await until(async () => (await store.listBusinessConversions(systemId)).length === 1 ? true : undefined);

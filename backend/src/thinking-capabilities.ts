@@ -108,8 +108,9 @@ export function thinkingCapabilities(target: Target) {
   const endpoint = connection(target);
   let host = "";
   try { host = endpoint ? new URL(endpoint).host : ""; } catch { return { options: [] }; }
-  const provider = providers.find(p => host ? p.hosts.includes(host) : p.runtime === target.runtime)
-    ?? providers.find(p => p.runtime === target.runtime);
+  const providerByHost = providers.find(p => host && p.hosts.includes(host));
+  if (endpoint && target.runtime === "claude-code" && providerByHost?.runtime !== target.runtime) return { options: [] };
+  const provider = providerByHost ?? providers.find(p => p.runtime === target.runtime);
   const group = provider?.groups.find(([models]) => models.split(" ").includes(String(target.model)));
   const native = group?.[1].split(" ");
   const live = advertisedOptions(target);

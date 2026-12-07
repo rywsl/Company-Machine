@@ -20,6 +20,7 @@ import { FactoryError } from "./legacy/errors";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
 import { ForemanExperienceError, type ForemanExperience } from "./foreman-experience";
 import { operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
+import { ForemanResearchError } from "./foreman-research";
 
 export const foremanMailboxTarget = "/mao/foreman";
 
@@ -71,6 +72,10 @@ export type ForemanPermissionSignal = {
   signal_id: string;
   run_id: string;
   unit_run_id: string;
+};
+
+export type ForemanResearchGateway = {
+  execute: (op: "research.fetch" | "research.search", args: Record<string, unknown>, context: { inboxId: string; projectId?: string }) => Promise<unknown>;
 };
 
 export const foremanPermissionSignalQuery = `
@@ -188,6 +193,7 @@ type Scope = {
   onConfigurationChecked?: (unitId: string, readiness: Record<string, unknown>) => void | Promise<void>;
   machineDevelopment?: { service: MachineDevelopment; subjectId: string; active: () => boolean | Promise<boolean>; workspace?: MachineWorkspace };
   machineGateway?: { service: Pick<MachineWebPlatform, "settings" | "configure">; canConfigureSharedPort: boolean };
+  research?: ForemanResearchGateway;
 };
 type Operation = { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown>; preview?: boolean };
 
@@ -303,6 +309,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
         ...(typeof args.executionMode === "string" ? { execution_mode: args.executionMode } : typeof args.execution_mode === "string" ? { execution_mode: args.execution_mode } : {}),
         ...(typeof args.image === "string" ? { image: args.image } : {}),
         ...(typeof args.network === "string" ? { network: args.network } : {}),
+        ...(args.harnessAccess === "standard" || args.harnessAccess === "full_container" ? { harness_access: args.harnessAccess } : args.harness_access === "standard" || args.harness_access === "full_container" ? { harness_access: args.harness_access } : {}),
       },
     };
   }
@@ -787,6 +794,18 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (!scope.diagnostics || Object.keys(args).length) return denied(id, "FOREMAN_OPERATION_INVALID", "仅允许查询当前轮次的诊断结果，args 必须为空");
           const result = await scope.diagnostics();
           return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
+        }
+        if (op === "research.fetch" || op === "research.search") {
+          if (scope.readOnly) return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知不允许启动外部研究");
+          if (!scope.research) return denied(id, "FOREMAN_RESEARCH_UNAVAILABLE", "当前 Foreman 没有外部研究能力");
+          try {
+            const result = await scope.research.execute(op, args, { inboxId: scope.inboxId, projectId: scope.projectId });
+            recordEffect("external");
+            return { id, ok: true, result, error: null };
+          } catch (error) {
+            const message = scope.redactText?.(error instanceof Error ? error.message : String(error)) ?? String(error);
+            return denied(id, error instanceof ForemanResearchError ? error.code : "FOREMAN_RESEARCH_FAILED", message.slice(0, 400));
+          }
         }
         if (scope.readOnly && op !== "business.run.show") return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知仅允许读取当前运行状态");
         if (op === "foreman.experience.list" || op === "foreman.experience.save") {

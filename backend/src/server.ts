@@ -42,6 +42,7 @@ import { resolveStorageProviderConfig } from "./providers";
 import { ForemanCoordinator } from "./foreman";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { createForemanResearchGateway } from "./foreman-research";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
@@ -656,6 +657,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), cloneRepositories: false, strict, ...sourceOptions });
   };
   const foremanMailboxRequests = new WeakSet<Request>();
+  const foremanResearch = createForemanResearchGateway();
   const foreman = new ForemanCoordinator({
     machineDevelopment:machineWeb.development,
     machineGateway: machineWeb,
@@ -672,6 +674,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       foremanMailboxRequests.add(request);
       return fetch(request);
     },
+    research: foremanResearch,
     prepareSources: options.foreman?.prepareSources ?? prepareSources,
     foremanWorkspaceRoot: join(storageRoot, "foreman", "workspaces"),
     registerRepository,
@@ -3268,6 +3271,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (currentProfile && (currentProfile.role !== body.role || currentProfile.runtime !== definition.id)) return response({ error: "profile_id belongs to a different role or runtime" }, 409);
       const deploymentImage = body.role === "foreman" ? defaultTrustedForemanImage() : undefined;
       const image = executionMode === "native_host" ? undefined : requestedImage || deploymentImage;
+      const requestedHarnessAccess = body.harness_access === undefined ? undefined : body.harness_access;
+      if (requestedHarnessAccess !== undefined && requestedHarnessAccess !== "standard" && requestedHarnessAccess !== "full_container") {
+        return response({ error: "harness_access must be standard or full_container" }, 400);
+      }
+      const harnessAccess = body.role === "operator" && executionMode === "trusted_container"
+        ? requestedHarnessAccess ?? currentProfile?.harnessAccess ?? (image ? "full_container" : "standard")
+        : "standard";
+      if (harnessAccess === "full_container" && (!image || executionMode !== "trusted_container")) {
+        return response({ error: "full_container requires a trusted container image" }, 400);
+      }
       const imageOrigin = executionMode === "native_host" ? undefined : !image ? "managed"
         : requestedImage && currentProfile?.image === image && isManagedHarnessImageProfile(currentProfile) ? "managed" : "pinned";
 
@@ -3304,6 +3317,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         thinkingEffort, contextTokens, maxTurns,
         secretRef,
         image, imageOrigin,
+        harnessAccess,
         network: executionMode === "trusted_container"
           ? body.role === "foreman" ? "bridge" : operatorContainerNetwork(body.network ?? (currentProfile?.executionMode === "trusted_container" ? currentProfile.network : undefined))
           : undefined,
@@ -3678,6 +3692,7 @@ async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: s
     ...(foremanRuntime ? { foreman_runtime: foremanRuntime, runtime_state: foremanRuntime.state, runtime_reason: foremanRuntime.reason } : {}),
     updated_at: profile.updatedAt,
     verification: profile.verification ? { ...profile.verification, checked_at: profile.verification.checkedAt } : undefined,
+    harness_access: profile.harnessAccess ?? "standard",
   };
 }
 

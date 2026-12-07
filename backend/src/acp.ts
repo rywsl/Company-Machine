@@ -22,7 +22,7 @@ export type AcpInput = {
   end?(): Promise<void> | void;
 };
 
-export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "delegatedModelPort" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
+export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "delegatedModelPort" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorHarnessAccess" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
   & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string; runtimeId?: string; zcodeModel?: string }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
@@ -132,8 +132,10 @@ function reportedCodexPermissionMode(state: Record<string, unknown>): string | u
 }
 
 function unattendedCodexForeman(request: HarnessSessionRequest): boolean {
-  return request.foremanManagement === true && request.trustedForeman === true && Boolean(request.foremanMailbox) && request.foremanMode !== "plan"
-    && /^[^\s@]+@sha256:[a-f0-9]{64}$/i.test(request.containerImage ?? "");
+  const pinnedContainer = /^[^\s@]+@sha256:[a-f0-9]{64}$/i.test(request.containerImage ?? "");
+  const fullOperatorContainer = request.operatorHarnessAccess === "full_container" && Boolean(request.containerImage) && !request.trustedForeman;
+  const researchForeman = request.foremanResearch === true && request.trustedForeman === true && Boolean(request.foremanMailbox);
+  return pinnedContainer && (fullOperatorContainer || researchForeman || request.foremanManagement === true && request.trustedForeman === true && Boolean(request.foremanMailbox) && request.foremanMode !== "plan");
 }
 
 export function discoverForemanAcpMode(state: Record<string, unknown>) {
@@ -863,7 +865,7 @@ export class AcpTransport implements HarnessTransport {
       egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope, delegatedModelPort: request.delegatedModelPort,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
-      trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,
+      trustedForeman: request.trustedForeman, operatorHarnessAccess: request.operatorHarnessAccess, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,
       ...(request.objectiveWorkerMcp && { objectiveWorkerMailbox: request.objectiveWorkerMcp.root }),
     });
     const session = new AcpSession(process, this.definition, request.objectiveWorkerMcp);

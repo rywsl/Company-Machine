@@ -278,7 +278,7 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS validator_runs_request ON validator_runs(request_id, created_at, id);
       CREATE TABLE IF NOT EXISTS harness_profiles (
         id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL,
-        model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin TEXT, network TEXT, secret_ref TEXT,
+        model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin TEXT, network TEXT, harness_access TEXT NOT NULL DEFAULT 'standard', secret_ref TEXT,
         verification TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL,
         thinking_effort TEXT NOT NULL DEFAULT '', context_tokens INTEGER NOT NULL DEFAULT 256000,
         session_budget_usd REAL NOT NULL DEFAULT 1, daily_budget_usd REAL NOT NULL DEFAULT 10,
@@ -483,20 +483,21 @@ export class SqliteStore {
     this.addColumnIfMissing("harness_profiles", "execution_mode", "TEXT");
     this.addColumnIfMissing("harness_profiles", "image_origin", "TEXT");
     this.addColumnIfMissing("harness_profiles", "interface_type", "TEXT NOT NULL DEFAULT 'openai'");
+    this.addColumnIfMissing("harness_profiles", "harness_access", "TEXT NOT NULL DEFAULT 'standard'");
     const harnessColumns = tableColumns(this.db, "harness_profiles");
     if (["session_timeout_s", "max_attempts", "backoff_s"].some((column) => harnessColumns.has(column))) {
       this.db.transaction(() => {
         this.db.exec("ALTER TABLE harness_profiles RENAME TO harness_profiles_legacy");
         this.db.exec(`CREATE TABLE harness_profiles (
           id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL,
-          model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin TEXT, network TEXT, secret_ref TEXT,
+          model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin TEXT, network TEXT, harness_access TEXT NOT NULL DEFAULT 'standard', secret_ref TEXT,
           verification TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL,
           thinking_effort TEXT NOT NULL DEFAULT '', context_tokens INTEGER NOT NULL DEFAULT 256000,
           session_budget_usd REAL NOT NULL DEFAULT 1, daily_budget_usd REAL NOT NULL DEFAULT 10,
           max_turns INTEGER NOT NULL DEFAULT 20
         )`);
-        this.db.exec(`INSERT INTO harness_profiles (id,runtime,role,interface_type,base_url,model,mode,execution_mode,image,image_origin,network,secret_ref,verification,updated_at,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns)
-          SELECT id,runtime,role,interface_type,base_url,model,mode,execution_mode,image,image_origin,network,secret_ref,verification,updated_at,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns
+        this.db.exec(`INSERT INTO harness_profiles (id,runtime,role,interface_type,base_url,model,mode,execution_mode,image,image_origin,network,harness_access,secret_ref,verification,updated_at,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns)
+          SELECT id,runtime,role,interface_type,base_url,model,mode,execution_mode,image,image_origin,network,'standard',secret_ref,verification,updated_at,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns
           FROM harness_profiles_legacy`);
         this.db.exec("DROP TABLE harness_profiles_legacy");
       }).immediate();
@@ -1083,6 +1084,7 @@ export class SqliteStore {
       image: row.image ?? undefined,
       imageOrigin: row.image_origin === "managed" || row.image_origin === "pinned" ? row.image_origin : undefined,
       network: row.network ?? undefined,
+      harnessAccess: row.harness_access === "full_container" ? "full_container" : "standard",
       secretRef: row.secret_ref ?? undefined,
       verification: parseJson(row.verification) as HarnessProfile["verification"],
       updatedAt: row.updated_at,
@@ -1101,15 +1103,16 @@ export class SqliteStore {
     const interfaceType = value.interfaceType === "anthropic" || value.interfaceType === "gemini"
       ? value.interfaceType
       : existing?.interface_type === "anthropic" || existing?.interface_type === "gemini" ? existing.interface_type : "openai";
+    const harnessAccess = value.harnessAccess === "full_container" ? "full_container" : "standard";
     const params = [value.runtime, value.role, interfaceType, value.baseUrl, value.model, value.mode, value.executionMode ?? "native_host", value.image ?? null, value.imageOrigin ?? null,
-      value.network ?? null, value.secretRef ?? null, json(value.verification ?? {}), updatedAt,
+      value.network ?? null, harnessAccess, value.secretRef ?? null, json(value.verification ?? {}), updatedAt,
       effective.thinkingEffort ?? "", effective.contextTokens, effective.maxTurns, value.id];
     if (existing) {
-      this.db.query(`UPDATE harness_profiles SET runtime=?,role=?,interface_type=?,base_url=?,model=?,mode=?,execution_mode=?,image=?,image_origin=?,network=?,secret_ref=?,verification=?,updated_at=?,thinking_effort=?,context_tokens=?,max_turns=? WHERE id=?`).run(...params);
+      this.db.query(`UPDATE harness_profiles SET runtime=?,role=?,interface_type=?,base_url=?,model=?,mode=?,execution_mode=?,image=?,image_origin=?,network=?,harness_access=?,secret_ref=?,verification=?,updated_at=?,thinking_effort=?,context_tokens=?,max_turns=? WHERE id=?`).run(...params);
     } else {
-      this.db.query(`INSERT INTO harness_profiles (runtime,role,interface_type,base_url,model,mode,execution_mode,image,image_origin,network,secret_ref,verification,updated_at,thinking_effort,context_tokens,max_turns,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...params);
+      this.db.query(`INSERT INTO harness_profiles (runtime,role,interface_type,base_url,model,mode,execution_mode,image,image_origin,network,harness_access,secret_ref,verification,updated_at,thinking_effort,context_tokens,max_turns,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...params);
     }
-    return { ...value, ...effective };
+    return { ...value, harnessAccess, ...effective };
   }
 
   replaceManagedHarnessImage(profile: HarnessProfile, image: string): HarnessProfile | undefined {

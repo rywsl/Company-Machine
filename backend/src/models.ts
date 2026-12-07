@@ -280,6 +280,8 @@ export interface HarnessProfile {
   model: string;
   mode: string;
   executionMode?: "trusted_container" | "native_host";
+  /** Explicit Harness capability mode for Operator containers. */
+  harnessAccess?: "standard" | "full_container";
   thinkingEffort?: string;
   contextTokens?: number;
   maxTurns?: number;

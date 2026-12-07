@@ -1,0 +1,474 @@
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
+import { digestBytes } from "./legacy/foundation";
+
+export type ResearchAddress = { address: string; family: 4 | 6 };
+export type ResearchLookup = (hostname: string) => Promise<readonly ResearchAddress[]>;
+
+export type ForemanResearchOptions = {
+  fetcher?: typeof fetch;
+  lookup?: ResearchLookup;
+  maxBytes?: number;
+  maxBodyBytes?: number;
+  maxRedirects?: number;
+  maxUrls?: number;
+  timeoutMs?: number;
+  userAgent?: string;
+  searchProvider?: ResearchSearchProvider;
+};
+
+export type ResearchRequest = {
+  url: string;
+  method?: string;
+  headers?: HeadersInit;
+  body?: string | Uint8Array;
+};
+
+export type ResearchSearchHit = { url: string; title?: string; snippet?: string };
+export type ResearchSearchRequest = { query: string; limit: number; signal?: AbortSignal };
+export type ResearchSearchProvider = (request: ResearchSearchRequest) => Promise<readonly ResearchSearchHit[]>;
+
+export type ResearchDocument = {
+  requestedUrl: string;
+  finalUrl: string;
+  status: number;
+  contentType: string;
+  bytes: Uint8Array;
+  digest: string;
+};
+
+export type ResearchEvidence = {
+  requestedUrl: string;
+  finalUrl: string;
+  status: number;
+  contentType: string;
+  size: number;
+  digest: string;
+  title?: string;
+  summary: string;
+};
+
+export type ResearchErrorCode =
+  | "RESEARCH_URL_INVALID"
+  | "RESEARCH_PRIVATE_ADDRESS"
+  | "RESEARCH_REDIRECT_INVALID"
+  | "RESEARCH_REDIRECT_LIMIT"
+  | "RESEARCH_RESPONSE_TOO_LARGE"
+  | "RESEARCH_REQUEST_TOO_LARGE"
+  | "RESEARCH_TIMEOUT"
+  | "RESEARCH_HTTP_ERROR"
+  | "RESEARCH_URL_LIMIT"
+  | "RESEARCH_REQUEST_INVALID"
+  | "RESEARCH_SEARCH_UNAVAILABLE"
+  | "RESEARCH_QUERY_INVALID"
+  | "RESEARCH_WORKSPACE_PATH_INVALID";
+
+export class ForemanResearchError extends Error {
+  constructor(readonly code: ResearchErrorCode, message: string, readonly url?: string) {
+    super(message);
+    this.name = "ForemanResearchError";
+  }
+}
+
+const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024;
+const DEFAULT_MAX_REDIRECTS = 4;
+const DEFAULT_MAX_URLS = 16;
+const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_USER_AGENT = "machine-agent-org-foreman-research/1";
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+const localHostnames = new Set(["localhost", "ip6-localhost", "ip6-loopback"]);
+const forbiddenRequestHeaders = new Set(["connection", "content-length", "forwarded", "host", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]);
+
+function hostnameOf(url: URL): string {
+  return url.hostname.toLowerCase().replace(/^\[/, "").replace(/\]$/, "").replace(/\.$/, "");
+}
+
+function error(code: ResearchErrorCode, message: string, url?: string): ForemanResearchError {
+  return new ForemanResearchError(code, message, url);
+}
+
+function ipv4Number(address: string): number | undefined {
+  const parts = address.split(".");
+  if (parts.length !== 4 || parts.some(part => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return undefined;
+  return parts.reduce((value, part) => value * 256 + Number(part), 0);
+}
+
+function ipv6Number(address: string): bigint | undefined {
+  const normalized = address.toLowerCase().split("%", 1)[0];
+  if (!normalized.includes(":")) return undefined;
+  const halves = normalized.split("::");
+  if (halves.length > 2) return undefined;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const expand = (parts: string[]) => {
+    const output: number[] = [];
+    for (const part of parts) {
+      if (part.includes(".")) {
+        const value = ipv4Number(part);
+        if (value === undefined) return undefined;
+        output.push(value >>> 16, value & 0xffff);
+      } else if (/^[0-9a-f]{1,4}$/.test(part)) output.push(Number.parseInt(part, 16));
+      else return undefined;
+    }
+    return output;
+  };
+  const leftValues = expand(left);
+  const rightValues = expand(right);
+  if (!leftValues || !rightValues) return undefined;
+  const missing = 8 - leftValues.length - rightValues.length;
+  if ((halves.length === 1 && missing !== 0) || (halves.length === 2 && missing < 1)) return undefined;
+  const words = [...leftValues, ...Array.from({ length: missing }, () => 0), ...rightValues];
+  return words.reduce((value, word) => (value << 16n) | BigInt(word), 0n);
+}
+
+function isPublicAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) {
+    const value = ipv4Number(address);
+    if (value === undefined) return false;
+    return ![
+      [0x00000000, 0x00ffffff],
+      [0x0a000000, 0x0affffff],
+      [0x64400000, 0x647fffff],
+      [0x7f000000, 0x7fffffff],
+      [0xa9fe0000, 0xa9feffff],
+      [0xac100000, 0xac1fffff],
+      [0xc0000000, 0xc00000ff],
+      [0xc0000200, 0xc00002ff],
+      [0xc0a80000, 0xc0a8ffff],
+      [0xc6120000, 0xc613ffff],
+      [0xc6336400, 0xc63364ff],
+      [0xcb007100, 0xcb0071ff],
+      [0xe0000000, 0xffffffff],
+    ].some(([start, end]) => value >= start && value <= end);
+  }
+  if (family !== 6) return false;
+  const value = ipv6Number(address);
+  if (value === undefined) return false;
+  const first = value >> 120n;
+  const mappedPrefix = value >> 32n;
+  if (mappedPrefix === 0xffffn) {
+    const mapped = Number(value & 0xffffffffn);
+    const mappedAddress = [mapped >>> 24, (mapped >>> 16) & 0xff, (mapped >>> 8) & 0xff, mapped & 0xff].join(".");
+    return isPublicAddress(mappedAddress);
+  }
+  if (first === 0n || first === 0xffffn || value === 1n) return false;
+  if ((value >> 96n) === 0x20010db8n) return false;
+  if (first >= 0xfc && first <= 0xfd) return false;
+  if (first === 0xfen) return false;
+  if (first >= 0xff) return false;
+  return true;
+}
+
+function validateUrl(value: string): URL {
+  let url: URL;
+  try { url = new URL(value); } catch { throw error("RESEARCH_URL_INVALID", "研究地址必须是合法 HTTPS URL", value); }
+  if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443") || !url.hostname) {
+    throw error("RESEARCH_URL_INVALID", "研究地址必须使用公开 HTTPS 且不能包含凭据或非标准端口", value);
+  }
+  const hostname = hostnameOf(url);
+  if (localHostnames.has(hostname) || hostname.endsWith(".localhost") || hostname.endsWith(".local")
+    || hostname.endsWith(".internal") || hostname.endsWith(".home.arpa") || hostname.endsWith(".test")
+    || hostname.endsWith(".invalid")) {
+    throw error("RESEARCH_PRIVATE_ADDRESS", "研究地址指向本地或内部主机", value);
+  }
+  if (isIP(hostname) && !isPublicAddress(hostname)) throw error("RESEARCH_PRIVATE_ADDRESS", "研究地址指向非公开 IP", value);
+  return url;
+}
+
+async function publicUrl(value: string, lookup: ResearchLookup): Promise<URL> {
+  const url = validateUrl(value);
+  const hostname = hostnameOf(url);
+  if (!isIP(hostname)) {
+    let addresses: readonly ResearchAddress[];
+    try { addresses = await lookup(hostname); } catch { throw error("RESEARCH_PRIVATE_ADDRESS", "研究地址无法完成公开地址解析", value); }
+    if (!addresses.length || addresses.some(address => !isPublicAddress(address.address))) {
+      throw error("RESEARCH_PRIVATE_ADDRESS", "研究地址解析到了非公开 IP", value);
+    }
+  }
+  return url;
+}
+
+function timeoutSignal(timeoutMs: number, signal?: AbortSignal): { signal: AbortSignal; close: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  return { signal: controller.signal, close: () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); } };
+}
+
+function requestMethod(value: string | undefined): string {
+  const method = (value ?? "GET").trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9!#$%&'*+.^_`|~-]{0,19}$/.test(method) || method === "CONNECT" || method === "TRACE") {
+    throw error("RESEARCH_REQUEST_INVALID", "研究请求方法无效");
+  }
+  return method;
+}
+
+function requestHeaders(input: HeadersInit | undefined, userAgent: string): Headers {
+  const headers = new Headers(input);
+  for (const name of forbiddenRequestHeaders) headers.delete(name);
+  if (!headers.has("accept")) headers.set("accept", "text/html,application/json,text/plain;q=0.9,*/*;q=0.1");
+  if (!headers.has("user-agent")) headers.set("user-agent", userAgent);
+  return headers;
+}
+
+function redirectHeaders(headers: Headers, sameOrigin: boolean): Headers {
+  const next = new Headers(headers);
+  if (!sameOrigin) {
+    next.delete("authorization");
+    next.delete("cookie");
+  }
+  return next;
+}
+
+async function readBody(response: Response, maxBytes: number, url: string, signal: AbortSignal): Promise<Uint8Array> {
+  const advertised = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(advertised) && advertised > maxBytes) throw error("RESEARCH_RESPONSE_TOO_LARGE", "研究响应超过大小上限", url);
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const next = await readChunk(reader, signal, url);
+    if (next.done) break;
+    size += next.value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw error("RESEARCH_RESPONSE_TOO_LARGE", "研究响应超过大小上限", url);
+    }
+    chunks.push(next.value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
+
+function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal, url: string): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal.aborted) return Promise.reject(error("RESEARCH_TIMEOUT", "研究请求超时", url));
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      void reader.cancel().catch(() => undefined);
+      reject(error("RESEARCH_TIMEOUT", "研究请求超时", url));
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    reader.read().then(value => {
+      signal.removeEventListener("abort", abort);
+      resolve(value);
+    }, cause => {
+      signal.removeEventListener("abort", abort);
+      reject(cause);
+    });
+  });
+}
+
+function cleanText(value: string): string {
+  return value.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+    .replace(/\s+/g, " ").trim();
+}
+
+export function summarizeResearch(document: ResearchDocument, maxChars = 2_000): ResearchEvidence {
+  const textual = !document.contentType || /^(?:text\/|application\/(?:json|javascript|xml|xhtml\+xml))/i.test(document.contentType);
+  const text = textual ? new TextDecoder().decode(document.bytes) : "";
+  const title = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(text)?.[1];
+  const summary = cleanText(text).slice(0, Math.max(0, maxChars));
+  return {
+    requestedUrl: document.requestedUrl, finalUrl: document.finalUrl, status: document.status,
+    contentType: document.contentType, size: document.bytes.byteLength, digest: document.digest,
+    ...(title && cleanText(title) ? { title: cleanText(title).slice(0, 300) } : {}), summary,
+  };
+}
+
+export async function fetchResearchUrl(input: string | ResearchRequest, options: ForemanResearchOptions = {}, signal?: AbortSignal): Promise<ResearchDocument> {
+  const request = typeof input === "string" ? { url: input } : input;
+  const fetcher = options.fetcher ?? fetch;
+  const lookup = options.lookup ?? (async hostname => (await dnsLookup(hostname, { all: true, verbatim: true })).map(item => ({ address: item.address, family: item.family as 4 | 6 })));
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const maxBodyBytes = options.maxBodyBytes ?? Math.min(DEFAULT_MAX_BODY_BYTES, maxBytes);
+  const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || !Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0
+    || !Number.isSafeInteger(maxRedirects) || maxRedirects < 0 || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+    throw error("RESEARCH_REQUEST_INVALID", "研究请求参数无效", request.url);
+  }
+  const method = requestMethod(request.method);
+  const body = request.body === undefined ? undefined : typeof request.body === "string" ? new TextEncoder().encode(request.body) : request.body;
+  if (body && body.byteLength > maxBodyBytes) throw error("RESEARCH_REQUEST_TOO_LARGE", "研究请求体超过大小上限", request.url);
+  if (body && (method === "GET" || method === "HEAD")) throw error("RESEARCH_REQUEST_INVALID", "GET 和 HEAD 研究请求不能携带请求体", request.url);
+  let url = await publicUrl(request.url, lookup);
+  const requestedUrl = url.href;
+  let currentMethod = method;
+  let currentBody = body;
+  let headers = requestHeaders(request.headers, options.userAgent ?? DEFAULT_USER_AGENT);
+  let redirects = 0;
+  while (true) {
+    const timeout = timeoutSignal(timeoutMs, signal);
+    let response: Response;
+    try {
+      response = await fetcher(url, { method: currentMethod, redirect: "manual", signal: timeout.signal, headers, ...(currentBody ? { body: currentBody } : {}) });
+    } catch (cause) {
+      const timedOut = timeout.signal.aborted;
+      timeout.close();
+      if (timedOut) throw error("RESEARCH_TIMEOUT", "研究请求超时", url.href);
+      throw cause;
+    }
+    if (redirectStatuses.has(response.status)) {
+      timeout.close();
+      if (redirects >= maxRedirects) throw error("RESEARCH_REDIRECT_LIMIT", "研究请求重定向次数超过上限", url.href);
+      const location = response.headers.get("location");
+      if (!location) throw error("RESEARCH_REDIRECT_INVALID", "研究响应缺少有效重定向地址", url.href);
+      const previousUrl = url;
+      try { url = await publicUrl(new URL(location, url).href, lookup); }
+      catch (cause) { if (cause instanceof ForemanResearchError) throw error("RESEARCH_REDIRECT_INVALID", cause.message, url.href); throw cause; }
+      if (response.status === 303 && currentMethod !== "HEAD" || (response.status === 301 || response.status === 302) && currentMethod === "POST") {
+        currentMethod = "GET";
+        currentBody = undefined;
+      }
+      headers = redirectHeaders(headers, previousUrl.origin === url.origin);
+      redirects++;
+      continue;
+    }
+    if (response.status < 200 || response.status >= 300) {
+      timeout.close();
+      throw error("RESEARCH_HTTP_ERROR", `研究请求返回 HTTP ${response.status}`, url.href);
+    }
+    try {
+      const bytes = await readBody(response, maxBytes, url.href, timeout.signal);
+      return { requestedUrl, finalUrl: url.href, status: response.status, contentType: response.headers.get("content-type")?.split(";", 1)[0].trim() ?? "", bytes, digest: digestBytes(bytes) };
+    } catch (cause) {
+      if (timeout.signal.aborted && !(cause instanceof ForemanResearchError && cause.code === "RESEARCH_RESPONSE_TOO_LARGE")) {
+        throw error("RESEARCH_TIMEOUT", "研究请求超时", url.href);
+      }
+      throw cause;
+    } finally {
+      timeout.close();
+    }
+  }
+}
+
+export async function retrieveResearchUrls(urls: readonly string[], options: ForemanResearchOptions = {}, signal?: AbortSignal): Promise<ResearchDocument[]> {
+  const maxUrls = options.maxUrls ?? DEFAULT_MAX_URLS;
+  if (!Number.isSafeInteger(maxUrls) || maxUrls <= 0 || urls.length > maxUrls) throw error("RESEARCH_URL_LIMIT", "研究地址数量超过上限");
+  return Promise.all(urls.map(url => fetchResearchUrl(url, options, signal)));
+}
+
+export async function searchResearch(query: string, options: ForemanResearchOptions = {}, signal?: AbortSignal): Promise<ResearchSearchHit[]> {
+  const normalized = query.trim();
+  const limit = options.maxUrls ?? DEFAULT_MAX_URLS;
+  if (!normalized || normalized.length > 1_000) throw error("RESEARCH_QUERY_INVALID", "研究查询不能为空且长度不能超过 1000 个字符");
+  if (!options.searchProvider) throw error("RESEARCH_SEARCH_UNAVAILABLE", "当前未配置外部研究搜索提供方");
+  if (!Number.isSafeInteger(limit) || limit <= 0) throw error("RESEARCH_URL_LIMIT", "研究结果数量上限无效");
+  const timeout = timeoutSignal(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, signal);
+  let hits: readonly ResearchSearchHit[];
+  try {
+    hits = await Promise.race([
+      options.searchProvider({ query: normalized, limit, signal: timeout.signal }),
+      new Promise<never>((_, reject) => {
+        const abort = () => reject(error("RESEARCH_TIMEOUT", "研究搜索超时"));
+        if (timeout.signal.aborted) abort();
+        else timeout.signal.addEventListener("abort", abort, { once: true });
+      }),
+    ]);
+  } finally {
+    timeout.close();
+  }
+  const lookup = options.lookup ?? (async hostname => (await dnsLookup(hostname, { all: true, verbatim: true })).map(item => ({ address: item.address, family: item.family as 4 | 6 })));
+  const checked: ResearchSearchHit[] = [];
+  for (const hit of hits.slice(0, limit)) {
+    if (!hit || typeof hit.url !== "string") throw error("RESEARCH_QUERY_INVALID", "搜索提供方返回了无效结果");
+    let url: URL;
+    try { url = await publicUrl(hit.url, lookup); }
+    catch (cause) { throw error("RESEARCH_QUERY_INVALID", cause instanceof ForemanResearchError ? cause.message : "搜索结果地址无效", hit.url); }
+    checked.push({ url: url.href, ...(typeof hit.title === "string" ? { title: hit.title.slice(0, 300) } : {}), ...(typeof hit.snippet === "string" ? { snippet: hit.snippet.slice(0, 2_000) } : {}) });
+  }
+  return checked;
+}
+
+function decodeHtml(value: string): string {
+  return value.replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">");
+}
+
+export function duckDuckGoSearchProvider(fetcher: typeof fetch = fetch): ResearchSearchProvider {
+  return async ({ query, limit, signal }) => {
+    const encoded = encodeURIComponent(query);
+    const document = await fetchResearchUrl(`https://html.duckduckgo.com/html/?q=${encoded}`, { fetcher, maxUrls: limit }, signal);
+    const html = new TextDecoder().decode(document.bytes);
+    const hits: ResearchSearchHit[] = [];
+    const pattern = /<a[^>]+class=["'][^"']*result__a[^"']*["'][^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let match: RegExpExecArray | null;
+    while (hits.length < limit && (match = pattern.exec(html))) {
+      const url = decodeHtml(match[1]);
+      const title = cleanText(decodeHtml(match[2]));
+      if (title) hits.push({ url, title });
+    }
+    return hits;
+  };
+}
+
+export type ForemanResearchGateway = {
+  execute: (op: "research.fetch" | "research.search", args: Record<string, unknown>, context: { inboxId: string; projectId?: string }) => Promise<unknown>;
+};
+
+export function createForemanResearchGateway(options: ForemanResearchOptions = {}): ForemanResearchGateway {
+  const searchProvider = options.searchProvider ?? duckDuckGoSearchProvider(options.fetcher ?? fetch);
+  return {
+    execute: async (op, args) => {
+      if (op === "research.search") {
+        const query = typeof args.query === "string" ? args.query : "";
+        const maxResults = args.maxResults === undefined ? undefined : Number(args.maxResults);
+        return { items: await searchResearch(query, { ...options, ...(maxResults === undefined ? {} : { maxUrls: maxResults }), searchProvider }) };
+      }
+      const url = typeof args.url === "string" ? args.url : "";
+      const method = args.method === undefined ? undefined : typeof args.method === "string" ? args.method : "";
+      const headers = args.headers === undefined ? undefined : args.headers as HeadersInit;
+      const body = args.body === undefined ? undefined : typeof args.body === "string" ? args.body : undefined;
+      if (args.body !== undefined && body === undefined) throw error("RESEARCH_REQUEST_INVALID", "研究请求体必须是字符串", url);
+      const document = await fetchResearchUrl({ url, method, headers, body }, options);
+      const evidence = summarizeResearch(document);
+      return { evidence, text: new TextDecoder().decode(document.bytes).slice(0, 20_000) };
+    },
+  };
+}
+
+export type ResearchWorkspace = { root: string; write: (relativePath: string, bytes: Uint8Array | string) => string; close: () => void };
+
+export function createResearchWorkspace(parent = tmpdir(), prefix = "mao-foreman-research-"): ResearchWorkspace {
+  const root = mkdtempSync(join(resolve(parent), prefix));
+  const safePath = (relativePath: string): string => {
+    if (!relativePath || relativePath.includes("\0") || relativePath.split(/[\\/]/).some(part => part === "..") || relativePath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(relativePath)) {
+      throw error("RESEARCH_WORKSPACE_PATH_INVALID", "研究工作区路径无效");
+    }
+    const target = resolve(root, relativePath);
+    const entry = relative(root, target);
+    if (!entry || entry === ".." || entry.startsWith(".." + sep) || !basename(target)) throw error("RESEARCH_WORKSPACE_PATH_INVALID", "研究工作区路径越界");
+    return target;
+  };
+  return {
+    root,
+    write: (relativePath, bytes) => {
+      const target = safePath(relativePath);
+      const parentDirectory = dirname(target);
+      mkdirSync(parentDirectory, { recursive: true });
+      const parent = realpathSync(parentDirectory);
+      const parentEntry = relative(root, parent);
+      if (parentEntry === ".." || parentEntry.startsWith(".." + sep) || !insideWorkspace(root, parent)) throw error("RESEARCH_WORKSPACE_PATH_INVALID", "研究工作区路径越界");
+      if (lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) throw error("RESEARCH_WORKSPACE_PATH_INVALID", "研究工作区不允许符号链接");
+      writeFileSync(target, bytes);
+      return target;
+    },
+    close: () => rmSync(root, { recursive: true, force: true, maxRetries: 3 }),
+  };
+}
+
+function insideWorkspace(root: string, path: string): boolean {
+  const entry = relative(root, path);
+  return entry === "" || (entry !== ".." && !entry.startsWith(".." + sep) && !entry.startsWith(sep));
+}

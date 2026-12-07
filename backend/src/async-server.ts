@@ -49,6 +49,7 @@ import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusi
 import { exportBusinessBundleResponse, importBusinessBundleResponse, installBusinessBundleResponse } from "./business-bundle-http";
 import { archiveDownloadResponse, handleArchiveUpload } from "./archive-transfer";
 import { createAsyncDispatchers, executeAsyncMachine, offlineObjectiveProfileDigest, runOfflineObjectiveHarness, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
+import { createForemanResearchGateway } from "./foreman-research";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { runAcceptanceFailure, type FactoryRunContinuation } from "./factory-run";
 import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
@@ -480,6 +481,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const latest = await currentProfile();
     return latest?.image === image && latest.image_origin === "managed" ? latest : undefined;
   };
+  const foremanResearch = createForemanResearchGateway();
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise, machineWeb]).then(([store, kernel, web]) => options.dispatchers ?? createAsyncDispatchers({
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
@@ -496,6 +498,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       mailboxRequests.add(request);
       return fetch(request);
     },
+    research: foremanResearch,
     registerRepository: (input) => registerRepository(store, input),
     captureProjectSource: (workspace, directory, container, repoUrl) => captureAuthoredProjectSource(storage.blob, workspace, directory, container, repoUrl),
     checkoutAuthoredProject: async (workspace, container, id, input) => {
@@ -1569,6 +1572,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (existing && (existing.role !== input.role || existing.runtime !== definition.id)) return response({ error: "profile_id belongs to a different role or runtime" }, 409);
         const platformImage = input.role === "foreman" ? defaultTrustedForemanImage(env) : undefined;
         const image = executionMode === "native_host" ? undefined : requestedImage || platformImage;
+        const requestedHarnessAccess = input.harness_access === undefined ? undefined : input.harness_access;
+        if (requestedHarnessAccess !== undefined && requestedHarnessAccess !== "standard" && requestedHarnessAccess !== "full_container") {
+          return response({ error: "harness_access must be standard or full_container" }, 400);
+        }
+        const harnessAccess = input.role === "operator" && executionMode === "trusted_container"
+          ? requestedHarnessAccess ?? (existing?.harness_access ?? (image ? "full_container" : "standard"))
+          : "standard";
+        if (harnessAccess === "full_container" && (!image || executionMode !== "trusted_container")) {
+          return response({ error: "full_container requires a trusted container image" }, 400);
+        }
         const imageOrigin = executionMode === "native_host" ? undefined
           : requestedImage && requestedImage === existing?.image
             ? existing.image_origin ?? (isManagedHarnessImageProfile({ runtime: definition.id, image, verification: existing.verification }) ? "managed" : "pinned")
@@ -1613,6 +1626,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           max_turns: input.max_turns,
           mode: typeof input.mode === "string" ? input.mode : existing?.mode ?? (input.role === "foreman" ? "resident" : "session"),
           network,
+          harness_access: harnessAccess,
           secret_ref: secretRef,
           api_key_configured: Boolean(secretRef),
         };
