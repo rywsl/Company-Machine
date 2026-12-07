@@ -1011,6 +1011,12 @@ describe("official Harness boundary", () => {
     expect(decodeOfficialLine('{"type":"assistant","message":{"content":[{"type":"text","text":"已完成"}]}}')).toMatchObject({ type: "text.delta", text: "已完成" });
     expect(decodeOfficialLine('{"type":"item.started","item":{"type":"command_execution","command":"bun -e \\\"console.log(1)\\\""}}')).toMatchObject({ type: "tool.started", metadata: { item: { type: "command_execution" } } });
     expect(decodeOfficialLine('{"type":"item.completed","item":{"type":"command_execution","command":"bun -e \\\"console.log(1)\\\"","exit_code":0}}')).toMatchObject({ type: "tool.finished", metadata: { item: { type: "command_execution" } } });
+    expect(decodeOfficialLine('{"type":"item.started","item":{"type":"collab_tool_call","id":"sub-1","name":"spawn_agent","input":{"task":"inspect"}}}')).toMatchObject({
+      type: "tool.started", metadata: { item: { type: "collab_tool_call", name: "spawn_agent" } },
+    });
+    expect(decodeOfficialLine('{"type":"item.completed","item":{"type":"collab_tool_call","id":"sub-1","name":"spawn_agent","output":"done"}}')).toMatchObject({
+      type: "tool.finished", metadata: { item: { type: "collab_tool_call", name: "spawn_agent" } },
+    });
     expect(decodeOfficialLine('{"type":"item.completed","item":{"type":"reasoning","text":"Planning repository inspection"}}')).toMatchObject({ type: "record", text: "Planning repository inspection" });
     expect(decodeOfficialLine('{"type":"result","text":"done"}')).toMatchObject({ type: "session.finished", text: "done" });
     expect(decodeOfficialLine('{"type":"mao.secret_request","name":"VIDEO_API_KEY"}')).toMatchObject({ type: "secret.request" });

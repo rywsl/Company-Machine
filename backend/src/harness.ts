@@ -481,7 +481,12 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
   const assistantEventType = typeof assistantMessageEvent?.type === "string" ? assistantMessageEvent.type : "";
   if ((type === "item.started" || type === "item.completed") && item?.type !== "agent_message") {
     const itemType = typeof item?.type === "string" ? item.type : "";
-    const toolItem = itemType.includes("tool") || itemType.includes("command") || itemType === "file_change" || itemType === "web_search";
+    // Codex's high-effort/ultra mode reports delegated workers as
+    // `collab_tool_call` items. They are executable calls with their own
+    // inputs and outputs, so keep them in the tool stream instead of
+    // downgrading them to an opaque reasoning record.
+    const toolItem = itemType.includes("tool") || itemType.includes("command") || itemType.includes("collab")
+      || itemType.includes("subagent") || itemType === "file_change" || itemType === "web_search";
     return {
       type: toolItem ? type === "item.started" ? "tool.started" : "tool.finished" : "record",
       sessionId,
@@ -1240,7 +1245,10 @@ function kimiProviderBaseUrl(argv: readonly string[], options: Pick<SpawnOptions
   if (!/^kimi(?:\.exe)?$/i.test(basename(argv[0] ?? ""))) return undefined;
   const env = options.env;
   if (env.KIMI_CODE_HOME || !(env.KIMI_API_KEY ?? env.KIMI_MODEL_API_KEY)) return undefined;
-  return env.KIMI_CODE_BASE_URL || env.KIMI_BASE_URL || (options.containerImage ? kimiDefaultBaseUrl : undefined);
+  // Kimi Coding keys use the official Coding API by default. A custom base
+  // URL still takes precedence, while native-host and container launches use
+  // the same provider default.
+  return env.KIMI_CODE_BASE_URL || env.KIMI_BASE_URL || kimiDefaultBaseUrl;
 }
 
 function prepareKimiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network">): TemporaryHarnessConfig | undefined {

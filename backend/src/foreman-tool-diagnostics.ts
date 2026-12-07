@@ -8,6 +8,10 @@ const toolLabels = new Map([
   ["bash", "exec_command"], ["Bash", "exec_command"], ["Read", "read"], ["Edit", "edit"], ["Write", "write"],
   ["write", "write"], ["delete", "delete"], ["move", "move"], ["file_change", "file_change"], ["apply_patch", "file_change"],
   ["web_search", "search"], ["mcp_tool_call", "mcp_tool_call"],
+  ["collab_tool_call", "subagent"], ["collab_agent_spawn", "subagent"], ["collab_agent_wait", "subagent"],
+  ["collab_agent_send", "subagent"], ["collab_agent_message", "subagent"], ["collab_agent_close", "subagent"],
+  ["spawn_agent", "subagent"], ["wait_agent", "subagent"], ["send_message", "subagent"],
+  ["subagent", "subagent"], ["agent_spawn", "subagent"], ["agent_wait", "subagent"],
 ]);
 
 const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -37,8 +41,10 @@ export function harnessForemanToolReceipt(event: HarnessEvent) {
   const meta = object(event.metadata ?? event.raw);
   const update = object(meta.update);
   const item = object(meta.item);
+  const collab = object(update.collab ?? update.collaboration ?? meta.collab ?? meta.collaboration ?? item.collab);
   return foremanToolReceipt({
-    toolName: [update.kind, update.toolName, update.name, update.title, meta.toolName, meta.tool, meta.name, item.name, item.type]
+    toolName: [update.kind, update.toolName, update.name, update.title, meta.toolName, meta.tool, meta.name, item.name, item.type,
+      collab.kind, collab.toolName, collab.name, collab.type]
       .find(value => typeof value === "string" && toolLabels.has(value)),
     toolCallId: update.toolCallId ?? update.id ?? meta.toolCallId ?? meta.callId ?? item.id,
     toolStatus: update.status ?? meta.status ?? item.status
