@@ -3317,8 +3317,8 @@ export class AsyncBusinessStore {
       const at = this.timestamp();
       const execution = row.status === "claimed" ? await this.getForemanExecution(id, db) : undefined;
       const elapsedMs = Math.max(0, Date.parse(at) - Date.parse(row.started_at ?? row.queued_at ?? row.created_at));
-      const changed = await db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='in_progress',business_reason='paused',elapsed_ms=? WHERE id=? AND status=?")
-        .run(at, elapsedMs, id, row.status);
+      const changed = await db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status=?,business_reason='paused',elapsed_ms=? WHERE id=? AND status=?")
+        .run(at, row.status === "claimed" ? "in_progress" : "not_started", elapsedMs, id, row.status);
       if (!changed.changes) return this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       if (execution) await this.releaseForemanExecution(db, id, execution.resumeId);
       const value = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
