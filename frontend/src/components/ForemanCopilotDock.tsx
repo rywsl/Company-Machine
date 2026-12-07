@@ -269,7 +269,7 @@ export function ForemanCopilotDock({
   onAddReference: (ref: ContextReference) => void;
   onCancel: (id: string) => Promise<void>;
   onRetried: (turn: ForemanTurn, message: TalkMessage) => void;
-  onUpdateForeman: (patch: { model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => Promise<void>;
+  onUpdateForeman: (patch: { runtime?: string; model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => Promise<void>;
 }): ReactElement | null {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
@@ -279,7 +279,7 @@ export function ForemanCopilotDock({
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<File[]>([]);
   const [dragActive, setDragActive] = useState(false);
-  const [composerMenu, setComposerMenu] = useState<"permission" | "model" | "thinking" | null>(null);
+  const [composerMenu, setComposerMenu] = useState<"permission" | "harness" | "model" | "thinking" | null>(null);
   const [inlineSaving, setInlineSaving] = useState(false);
   const [inlineMessage, setInlineMessage] = useState("");
   const [planAction, setPlanAction] = useState<{ inboxId?: string }>();
@@ -417,6 +417,7 @@ export function ForemanCopilotDock({
   const permissionLabel = executionMode === "trusted_container" ? "可信容器" : "本机 Harness";
   const thinkingOptions = useThinkingOptions(profile);
   const thinkingEffort = profile?.thinking_effort ?? "";
+  const harnessOptions = useMemo(() => bootstrap.harnesses.filter((item) => item.enabled && item.roles?.includes("foreman")), [bootstrap.harnesses]);
   const modelOptions = useMemo(() => {
     if (composerMenu !== "model") return [];
     let storedModels: { id: string; displayName?: string; releasedAt?: string }[] = [];
@@ -425,10 +426,16 @@ export function ForemanCopilotDock({
       const parsed = value && JSON.parse(value);
       if (Array.isArray(parsed)) storedModels = parsed.filter(item => typeof item?.id === "string");
     } catch { /* Configured models remain selectable without a cached catalog. */ }
-    const configured: typeof storedModels = (bootstrap.harness_profiles ?? []).map(item => ({ id: item.model }));
+    const runtime = profile?.runtime;
+    const configured: typeof storedModels = (bootstrap.harness_profiles ?? [])
+      .filter(item => item.role === "foreman" && (!runtime || item.runtime === runtime))
+      .map(item => ({ id: item.model }));
     if (foreman.model) configured.push({ id: foreman.model });
-    return orderCatalogModels(storedModels, configured);
-  }, [composerMenu, bootstrap.harness_profiles, foreman.model]);
+    return orderCatalogModels(storedModels, configured).filter((item) => {
+      const candidates = (item as { candidates?: Array<{ runtime?: string }> }).candidates;
+      return !runtime || !candidates?.length || candidates.some(candidate => candidate.runtime === runtime);
+    });
+  }, [composerMenu, bootstrap.harness_profiles, foreman.model, profile?.runtime]);
   const openCards = (bootstrap.human_action_cards ?? []).filter((c) =>
     (c.status === "open" || c.status === "claimed") && !hiddenCardIds.has(c.id),
   );
@@ -503,7 +510,7 @@ export function ForemanCopilotDock({
     if (accepted.length) setAttachments((current) => [...current, ...accepted]);
   };
 
-  const updateInline = async (patch: { model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
+  const updateInline = async (patch: { runtime?: string; model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
     setInlineSaving(true);
     setInlineMessage("");
     try {
@@ -612,7 +619,7 @@ export function ForemanCopilotDock({
   const runningGroups = groups.filter(({ inboxId }) => inboxId && runningIds.has(inboxId));
   const queuedGroups = groups.filter(({ turn }) => turn?.status === "queued");
   const historyGroups = groups.filter(({ turn }) => turn?.status !== "queued");
-  const cancelButton = (turn: ForemanTurn) => turn.cancellable && (
+  const cancelButton = (turn: ForemanTurn) => (turn.cancellable || turn.status === "paused") && (
     <button type="button" className="text-button" disabled={Boolean(cancelling)} onClick={() => void cancel(turn.id)}>
       {cancelling === turn.id ? "取消中…" : "取消本轮"}
     </button>
@@ -1041,6 +1048,26 @@ export function ForemanCopilotDock({
               {planMode ? <ForemanPlanIcon /> : <span aria-hidden="true">▷</span>}
               {t(locale, planMode ? "foremanPlanMode" : "foremanExecutionMode")}
             </button>
+            <div className="composer-setting composer-harness">
+              <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "harness" ? null : "harness")} disabled={inlineSaving}>
+                {harnessOptions.find((item) => item.id === profile?.runtime)?.name ?? profile?.runtime ?? "Harness"}
+              </button>
+              {composerMenu === "harness" && (
+                <div className="composer-settings-menu harness-menu">
+                  <div className="composer-settings-heading">已启用 Harness</div>
+                  {harnessOptions.length ? harnessOptions.map((item) => (
+                    <button type="button" className={profile?.runtime === item.id ? "is-selected" : ""} key={item.id}
+                      onClick={() => {
+                        const selected = bootstrap.harness_profiles?.find((candidate) => candidate.role === "foreman" && candidate.runtime === item.id);
+                        void updateInline({ runtime: item.id, model: selected?.model ?? profile?.model ?? "" });
+                      }}>
+                      <strong>{item.name}</strong>
+                      <small>{item.id}</small>
+                    </button>
+                  )) : <span className="composer-settings-empty">没有启用的 Foreman Harness</span>}
+                </div>
+              )}
+            </div>
             <div className="composer-setting composer-model">
               <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "model" ? null : "model")} disabled={inlineSaving}>
                 <strong>{foreman.model ?? profile?.model ?? "默认模型"}</strong>

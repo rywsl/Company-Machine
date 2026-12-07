@@ -3346,7 +3346,7 @@ export class AsyncBusinessStore {
 
   private async cancelForemanMessageWith(db: AsyncStateDatabase, id: string, queuedOnly = false): Promise<ForemanEnvelope | undefined> {
     const at = this.timestamp();
-    const changed = await db.query("UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,completed_at=?,last_event_at=?,business_status='failed',business_reason='cancelled' WHERE id=? AND status IN ('queued',?)")
+    const changed = await db.query("UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,completed_at=?,last_event_at=?,business_status='failed',business_reason='cancelled' WHERE id=? AND status IN ('queued','paused',?)")
       .run(at, at, id, queuedOnly ? "queued" : "claimed");
     const row = await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id);
     if (!row) return undefined;
