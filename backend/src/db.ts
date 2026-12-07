@@ -3471,7 +3471,7 @@ export class SqliteStore {
     }).immediate();
   }
 
-  pauseForemanTurn(id: string, expected: "queued" | "claimed", claimToken?: string) {
+  pauseForemanTurn(id: string, expected: "queued" | "claimed", claimToken?: string, resume?: { profileId: string; sessionId: string }) {
     return this.db.transaction(() => {
       const at = this.timestamp();
       const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string; status: string; claim_token: string | null }>(
@@ -3481,6 +3481,7 @@ export class SqliteStore {
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
       const changed = this.db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='in_progress',business_reason='paused',elapsed_ms=? WHERE id=? AND status=?").run(at, elapsedMs, id, expected);
       if (!changed.changes) return undefined;
+      if (resume) this.saveForemanSession(resume.profileId, resume.sessionId);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       const { text: _text, ...state } = envelope;
       const event = this.appendEvent("foreman.message.paused", { ...state, inboxId: id, cancellable: false });

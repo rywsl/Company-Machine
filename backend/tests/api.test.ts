@@ -105,6 +105,17 @@ describe("Bun business backend", () => {
     } finally { app.stop(); }
   });
 
+  test("stores a sync Foreman cursor when pausing a claimed turn", () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    try {
+      const queued = app.store.enqueueForemanTalk({ role: "user", body: "pause cursor", metadata: {} });
+      expect(app.store.claimForemanMessage(queued.envelope.id, "claim-token")).toBeTruthy();
+      const paused = app.store.pauseForemanTurn(queued.envelope.id, "claimed", "claim-token", { profileId: "foreman-profile", sessionId: "official-session" });
+      expect(paused?.foremanTurn.status).toBe("paused");
+      expect(app.store.foremanSession("foreman-profile")).toBe("official-session");
+    } finally { app.stop(); }
+  });
+
   test("rolls back project intake when it cannot record the Foreman request", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:" });
     const notifications: string[] = [];
