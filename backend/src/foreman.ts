@@ -493,6 +493,7 @@ export class ForemanCoordinator {
           return { reply: "", failure: error instanceof Error ? redactForemanText(error.message, credential?.value) : "official-harness-failed", officialId: undefined, sideEffect: false };
         }
         let attemptOfficialId = attemptUsesAcp ? safeSessionId(session.id) : safeSessionId(attemptResumeId);
+        if (attemptOfficialId && persistentProfile) owner.resume = { profileId: profile.id, sessionId: attemptOfficialId };
         let reply = "";
         let failure: string | undefined;
         let receivedDelta = false;
@@ -508,7 +509,10 @@ export class ForemanCoordinator {
           if (stopped()) return { reply, failure, officialId: attemptOfficialId, sideEffect };
           this.options.store.touchForemanMessage(id);
           const eventSession = safeSessionId(event.sessionId);
-          if (eventSession) attemptOfficialId = eventSession;
+          if (eventSession) {
+            attemptOfficialId = eventSession;
+            if (persistentProfile) owner.resume = { profileId: profile.id, sessionId: eventSession };
+          }
           if (event.type === "plan.update" && event.plan) {
             await plan.observeUpdate(event.plan);
             continue;
