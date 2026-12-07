@@ -401,12 +401,7 @@ function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOp
   }, []);
   return <header className={scrolled ? "top-bar scrolled" : "top-bar"}>
     {scrolled && (
-      <div className="top-bar-wordmark">
-        <span className="top-bar-initials" role="img" aria-label="MAO">
-          <span>M</span><span>A</span><span className="top-bar-cat-letter">O</span>
-        </span>
-        <span className="top-bar-signature">machine agents org</span>
-      </div>
+      <div className="top-bar-wordmark"><span className="top-bar-initials">MAO</span></div>
     )}
     <div className="top-actions" role="group" aria-label="全局操作">
       {openBrowser && (
@@ -4547,7 +4542,7 @@ export function App(): ReactElement {
   const [layout, setLayout] = useState<LayoutState>(initialLayout.current);
   const [theme, setTheme] = useState<ThemeMode>(initialLayout.current.theme ?? "light");
   const [locale, setLocale] = useState<Locale>((initialLayout.current.uiLocale ?? "zh-CN") as Locale);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(initialLayout.current.sidebarCollapsed === false);
   const [sidebarDocking, setSidebarDocking] = useState(false);
   const [sidebarDock, setSidebarDock] = useState<"left" | "right">(initialLayout.current.sidebarDock ?? "left");
   const [maoTop, setMaoTop] = useState(
@@ -4576,10 +4571,6 @@ export function App(): ReactElement {
   const [constitutionOpen, setConstitutionOpen] = useState(false);
   const [intake, setIntake] = useState<{ system?: { id: string; title: string } } | null>(null);
   const [packagePanel, setPackagePanel] = useState<{ action: "import" | "accept"; systemId?: string } | null>(null);
-  const persistLayout = useCallback((next: LayoutState) => {
-    setLayout(next);
-    localStorage.setItem(LAYOUT_KEY, JSON.stringify(next));
-  }, []);
   const [liveReplies, setLiveReplies] = useState<Record<string, TalkMessage>>({});
   const [foremanTurns, setForemanTurns] = useState<Record<string, ForemanTurn>>({});
   const cancelledTurns = useRef(new Set<string>());
@@ -5147,8 +5138,8 @@ export function App(): ReactElement {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(LAYOUT_KEY, JSON.stringify({ ...layout, sidebarDock, maoTop, theme }));
-  }, [layout, sidebarDock, maoTop, theme]);
+    localStorage.setItem(LAYOUT_KEY, JSON.stringify({ ...layout, sidebarCollapsed: !sidebarOpen, sidebarDock, maoTop, theme }));
+  }, [layout, sidebarOpen, sidebarDock, maoTop, theme]);
 
   const scopeReady = eventStart?.scopeKey === scopeKey;
   // A workarea bootstrap contains only that unit's slice of the factory.
@@ -5348,9 +5339,9 @@ export function App(): ReactElement {
         nodes: Object.fromEntries(nodes.map((node) => [node.id, { x: node.position.x, y: node.position.y }])),
         viewport: { x: viewport.x, y: viewport.y, zoom: viewport.zoom },
       };
-      persistLayout(current);
+      setLayout(current);
     },
-    [layout, persistLayout],
+    [layout],
   );
 
   const sendToForeman = async (text: string, attachedRefs?: ContextReference[]) => {
@@ -5537,7 +5528,7 @@ export function App(): ReactElement {
             onGraphPublished={() => {
               const key = graphKey(activeGraph);
               const saved = layout.graphs?.[key];
-              if (saved) persistLayout({ ...layout, graphs: { ...layout.graphs, [key]: { ...saved, nodes: {} } } });
+              if (saved) setLayout({ ...layout, graphs: { ...layout.graphs, [key]: { ...saved, nodes: {} } } });
               setWorkareaRevision((revision) => revision + 1);
             }}
             materialConversions={
@@ -5555,9 +5546,9 @@ export function App(): ReactElement {
             <SettingsPage
               bootstrap={bootstrap}
               locale={locale}
-              onLocaleChange={(next) => { setLocale(next); persistLayout({ ...layout, uiLocale: next }); }}
+              onLocaleChange={(next) => { setLocale(next); setLayout({ ...layout, uiLocale: next }); }}
               showCatBackground={layout.showCatBackground !== false}
-              onShowCatBackgroundChange={(show) => persistLayout({ ...layout, showCatBackground: show })}
+              onShowCatBackgroundChange={(show) => setLayout({ ...layout, showCatBackground: show })}
               initialSection={settingsSection}
               scheduledTaskRevision={scheduledTaskRevision}
               onOpenRun={setForemanRun}
