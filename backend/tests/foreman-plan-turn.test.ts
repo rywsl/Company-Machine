@@ -305,9 +305,10 @@ test("audit details keep reported diffs and Markdown while excluding private too
   capture(start("read", { path: "notes.md" }, "read"));
   expect(capture(complete("read", undefined, [{ type: "content", content: { type: "text", text: "# Recorded Markdown", mimeType: "text/markdown" } }]))?.markdown)
     .toBe("# Recorded Markdown");
-  const subagentStart = start("subagent", { task: "inspect the repository" }, "collab_tool_call");
+  const subagentStart = acp({ sessionUpdate: "tool_call", toolCallId: "subagent", kind: "collab_tool_call", tool: "spawn_agent", prompt: "inspect the repository" });
   expect(harnessForemanToolReceipt(subagentStart)).toMatchObject({ toolName: "subagent", toolCallId: "subagent", toolStatus: "in_progress" });
-  expect(capture(complete("subagent", { output: "delegated result" }))).toMatchObject({ output: { output: "delegated result" } });
+  expect(capture(subagentStart)).toMatchObject({ input: { prompt: "inspect the repository" } });
+  expect(capture(complete("subagent", { new_thread_id: "thread-2", status: "completed" }))).toMatchObject({ output: { new_thread_id: "thread-2", status: "completed" } });
   capture(start("private-file", { path: "./.env" }, "read"));
   expect(capture(complete("private-file", "not-a-pattern-secret"))?.output).toBe("[REDACTED]");
   const patch = "*** Begin Patch\n*** Add File: public.txt\n+" + "public\n".repeat(70)
@@ -324,4 +325,18 @@ test("audit details keep reported diffs and Markdown while excluding private too
   const bounded = capture(complete("command-large", "x".repeat(16_000)));
   expect(bounded).toMatchObject({ truncated: true, output: "x".repeat(5_000) });
   expect(projectedForemanTraceDetail({ ...bounded, arbitrary: "provider-private" })).toEqual(bounded);
+});
+
+test("audit details retain nested ACP tool input and output", () => {
+  const capture = foremanTraceCapture();
+  const acp = (update: Record<string, unknown>) => decodeAcpLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+    params: { sessionId: "nested-fixture", update } }))!;
+  const started = capture(acp({ sessionUpdate: "tool_call", toolCall: {
+    toolCallId: "read-nested", kind: "read", title: "Read", rawInput: { path: "docs/README.md", lineStart: 1, lineEnd: 4 },
+  } }));
+  expect(started).toMatchObject({ input: { path: "docs/README.md", lineStart: 1, lineEnd: 4 } });
+  const finished = capture(acp({ sessionUpdate: "tool_call_update", toolCallUpdate: {
+    toolCallId: "read-nested", status: "completed", rawOutput: "# Read content",
+  } }));
+  expect(finished).toMatchObject({ output: "# Read content" });
 });

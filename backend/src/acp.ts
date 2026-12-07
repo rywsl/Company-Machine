@@ -262,8 +262,10 @@ function decodeAcpEvent(message: Record<string, unknown>): HarnessEvent | null {
         removed: discriminator === "plan_removed",
       } };
     } else if (discriminator === "tool_call" || discriminator === "tool_call_update") {
-      if (update?.status === "completed" || update?.status === "failed") eventType = "tool.finished";
-      else if (discriminator === "tool_call" || update?.status === "in_progress") eventType = "tool.started";
+      const nestedToolUpdate = object(update?.toolCallUpdate ?? update?.tool_call_update ?? params.toolCallUpdate ?? params.tool_call_update) ?? {};
+      const toolStatus = update?.status ?? nestedToolUpdate?.status;
+      if (toolStatus === "completed" || toolStatus === "failed") eventType = "tool.finished";
+      else if (discriminator === "tool_call" || toolStatus === "in_progress") eventType = "tool.started";
       else return null;
     } else {
       if ((discriminator !== undefined && discriminator !== "agent_message_chunk") || text === undefined) return null;
