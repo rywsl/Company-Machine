@@ -165,12 +165,31 @@ export function harnessForemanTraceDetail(event: HarnessEvent, redact?: Redact, 
   const meta = event.metadata ?? event.raw ?? {};
   const update = object(meta.update);
   const item = object(meta.item);
-  const action = meta.update ? update : meta.item ? item : meta;
-  const input = action.rawInput ?? action.input ?? action.arguments ?? action.args ?? action.query;
+  // ACP providers have emitted both flattened tool updates and the original
+  // nested `toolCall`/`toolCallUpdate` envelope.  Keep the envelope as a
+  // fallback so the input for read/execute calls is retained alongside the
+  // later output event.  The flattened fields remain authoritative.
+  const nestedToolCall = object(update.toolCall ?? update.tool_call ?? meta.toolCall ?? meta.tool_call);
+  const nestedToolUpdate = object(update.toolCallUpdate ?? update.tool_call_update ?? meta.toolCallUpdate ?? meta.tool_call_update);
+  const action = meta.update ? { ...nestedToolCall, ...nestedToolUpdate, ...update }
+    : meta.item ? item : { ...nestedToolCall, ...nestedToolUpdate, ...meta };
+  const input = action.rawInput ?? action.input ?? action.arguments ?? action.args ?? action.query
+    ?? (action.prompt !== undefined || action.task !== undefined || action.receiver_thread_id !== undefined
+      ? {
+        ...(action.prompt !== undefined ? { prompt: action.prompt } : {}),
+        ...(action.task !== undefined ? { task: action.task } : {}),
+        ...(action.receiver_thread_id !== undefined ? { receiver_thread_id: action.receiver_thread_id } : {}),
+      } : undefined);
   const inputFields = object(input);
   const extension = object(action._meta);
   const terminal = object(extension.terminal_exit);
-  const result = action.rawOutput ?? action.aggregated_output ?? action.output ?? action.result;
+  const result = action.rawOutput ?? action.aggregated_output ?? action.output ?? action.result
+    ?? (action.new_thread_id !== undefined || action.receiver_thread_id !== undefined && action.status !== undefined
+      ? {
+        ...(action.status !== undefined ? { status: action.status } : {}),
+        ...(action.new_thread_id !== undefined ? { new_thread_id: action.new_thread_id } : {}),
+        ...(action.receiver_thread_id !== undefined ? { receiver_thread_id: action.receiver_thread_id } : {}),
+      } : undefined);
   const resultFields = object(result);
   const content = contentEvidence([...asArray(action.content), ...asArray(resultFields.content), resultFields].slice(0, 24));
   const argv = inputFields.command ?? inputFields.cmd ?? action.command ?? action.cmd;
@@ -179,7 +198,8 @@ export function harnessForemanTraceDetail(event: HarnessEvent, redact?: Redact, 
     ?? (typeof input === "string" && /^\*\*\* Begin Patch|^diff --git /m.test(input) ? input : undefined);
   const reported = [...reportedFiles(asArray(action.changes).slice(0, 13)), ...content.files];
   const files = reported.length ? reported : patch ? [{ diff: patch }] : undefined;
-  const callId = text(action.toolCallId, action.id, meta.toolCallId, meta.callId);
+  const callId = text(action.toolCallId, action.tool_call_id, action.callId, action.call_id, action.id,
+    meta.toolCallId, meta.tool_call_id, meta.callId, meta.call_id);
   const context = callId ? contexts?.get(callId) : undefined;
   const reportedPath = text(inputFields.path, inputFields.filePath, inputFields.file_path, action.path, context?.path);
   const restricted = context?.private || reportedPath !== undefined && privateFile.test(reportedPath)

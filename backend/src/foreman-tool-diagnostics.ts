@@ -42,12 +42,17 @@ export function harnessForemanToolReceipt(event: HarnessEvent) {
   const update = object(meta.update);
   const item = object(meta.item);
   const collab = object(update.collab ?? update.collaboration ?? meta.collab ?? meta.collaboration ?? item.collab);
+  const nestedToolCall = object(update.toolCall ?? update.tool_call ?? meta.toolCall ?? meta.tool_call);
+  const nestedToolUpdate = object(update.toolCallUpdate ?? update.tool_call_update ?? meta.toolCallUpdate ?? meta.tool_call_update);
+  const values = { ...nestedToolCall, ...nestedToolUpdate, ...update };
   return foremanToolReceipt({
-    toolName: [update.kind, update.toolName, update.name, update.title, meta.toolName, meta.tool, meta.name, item.name, item.type,
-      collab.kind, collab.toolName, collab.name, collab.type]
+    toolName: [values.kind, values.toolName, values.tool_name, values.name, values.title, meta.toolName, meta.tool_name, meta.tool, meta.name,
+      item.name, item.toolName, item.tool_name, item.tool, item.type,
+      collab.kind, collab.toolName, collab.tool_name, collab.name, collab.type]
       .find(value => typeof value === "string" && toolLabels.has(value)),
-    toolCallId: update.toolCallId ?? update.id ?? meta.toolCallId ?? meta.callId ?? item.id,
-    toolStatus: update.status ?? meta.status ?? item.status
+    toolCallId: values.toolCallId ?? values.tool_call_id ?? values.callId ?? values.call_id ?? values.id
+      ?? meta.toolCallId ?? meta.tool_call_id ?? meta.callId ?? meta.call_id ?? item.id,
+    toolStatus: values.status ?? meta.status ?? item.status
       ?? (meta.isError === true || typeof item.exit_code === "number" && item.exit_code !== 0 ? "failed" : undefined),
   }, event.type === "tool.started" ? "started" : "finished");
 }
