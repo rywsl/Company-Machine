@@ -3479,7 +3479,7 @@ export class SqliteStore {
       ).get(id);
       if (!current || current.status !== expected || (expected === "claimed" && (!claimToken || current.claim_token !== claimToken))) return undefined;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
-      const changed = this.db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='in_progress',business_reason='paused',elapsed_ms=? WHERE id=? AND status=?").run(at, elapsedMs, id, expected);
+      const changed = this.db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status=?,business_reason='paused',elapsed_ms=? WHERE id=? AND status=?").run(at, expected === "claimed" ? "in_progress" : "not_started", elapsedMs, id, expected);
       if (!changed.changes) return undefined;
       if (resume) this.saveForemanSession(resume.profileId, resume.sessionId);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
