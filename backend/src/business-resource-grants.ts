@@ -26,6 +26,14 @@ export const businessResourceGrantSchema = `
 `;
 
 export type BusinessResourceKind = "secret" | "machine" | "browser_account";
+export type BusinessResourceDescriptor = {
+  id: string;
+  kind: BusinessResourceKind;
+  provider: string;
+  authKind: string;
+  capabilities: string[];
+  binding?: { projectId?: string; systemId?: string; unitId?: string };
+};
 type Database = StateDatabase | AsyncStateDatabase;
 type Store = SqliteStore | AsyncBusinessStore;
 type Grant = { name: string; kind: BusinessResourceKind; resourceId: string };
@@ -39,6 +47,34 @@ const waitSelect = `SELECT signal.id,signal.run_id,signal.unit_run_id,signal.uni
   WHERE signal.source='resource_dispatch' AND signal.status IN ('queued','acknowledged')
     AND unit.waiting_foreman_id=signal.foreman_inbox_id AND unit.status='waiting_resources'
     AND run.status IN ('queued','running','failed')`;
+
+const safeText = (value: unknown, fallback: string) => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/.test(value) ? value : fallback;
+const safeCapabilities = (value: unknown): string[] => Array.isArray(value)
+  ? [...new Set(value.filter((item): item is string => typeof item === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/.test(item)))].sort()
+  : [];
+
+export function describeBusinessResource(input: {
+  id: string;
+  kind: BusinessResourceKind;
+  metadata?: Record<string, unknown>;
+  binding?: BusinessResourceDescriptor["binding"];
+  provider?: string;
+  authKind?: string;
+  capabilities?: unknown;
+}): BusinessResourceDescriptor {
+  const metadata = input.metadata ?? {};
+  const resource = metadata.resource && typeof metadata.resource === "object" && !Array.isArray(metadata.resource)
+    ? metadata.resource as Record<string, unknown> : {};
+  return {
+    id: input.id,
+    kind: input.kind,
+    provider: safeText(input.provider ?? resource.provider ?? metadata.provider, input.kind === "browser_account" ? "browser" : input.kind),
+    authKind: safeText(input.authKind ?? resource.authKind ?? resource.auth_kind ?? metadata.authKind ?? metadata.auth_kind,
+      input.kind === "browser_account" ? "browser" : input.kind),
+    capabilities: safeCapabilities(input.capabilities ?? resource.capabilities ?? metadata.capabilities),
+    ...(input.binding && { binding: input.binding }),
+  };
+}
 
 export async function getPendingBusinessResourceSignal(db: Database, signalId: string) {
   const row = await db.query<WaitRow>(waitSelect + " AND signal.id=?").get(signalId);
@@ -152,7 +188,7 @@ export const resourceWaitReady = (count: number) => `SELECT COUNT(*) AS count FR
 export type BusinessResourceWait = WaitRow;
 export type BusinessResourceBinding = Grant;
 
-type BrowserAccount = { id: string; name: string; status?: string };
+type BrowserAccount = { id: string; name: string; status?: string; provider?: string; authKind?: string; capabilities?: string[] };
 type BusinessResourceRoutesOptions = {
   grantsChanged?:()=>void;
   store: Store;
@@ -190,9 +226,12 @@ export async function businessResourceRoutes(request: Request, options: Business
     const after = url.searchParams.get("after") ?? "";
     const query = url.searchParams.get("q")?.trim().toLowerCase();
     const matches = [
-      ...secrets.map((item) => ({ id: item.id, kind: "secret", name: item.name, projectId: item.projectId, project: projectNames.get(item.projectId), purpose: item.metadata.purpose })),
-      ...machines.map((item) => ({ id: item.id, kind: "machine", name: item.name, systemId: item.businessSystemId, projectId: item.projectId, ...machineResource(item.metadata) })),
-      ...accounts.map((item) => ({ id: item.id, kind: "browser_account", name: item.name })),
+      ...secrets.map((item) => ({ id: item.id, kind: "secret", name: item.name, projectId: item.projectId, project: projectNames.get(item.projectId), purpose: item.metadata.purpose,
+        ...describeBusinessResource({ id: item.id, kind: "secret", metadata: item.metadata, binding: { projectId: item.projectId } }) })),
+      ...machines.map((item) => ({ id: item.id, kind: "machine", name: item.name, systemId: item.businessSystemId, projectId: item.projectId, ...machineResource(item.metadata),
+        ...describeBusinessResource({ id: item.id, kind: "machine", metadata: item.metadata, binding: { systemId: item.businessSystemId, ...(item.projectId && { projectId: item.projectId }), unitId: item.id } }) })),
+      ...accounts.map((item) => ({ id: item.id, kind: "browser_account", name: item.name,
+        ...describeBusinessResource({ id: item.id, kind: "browser_account", provider: item.provider, authKind: item.authKind, capabilities: item.capabilities }) })),
     ].filter((item) => cursor(item) > after && (!query || Object.values(item).some((value) => typeof value === "string" && value.toLowerCase().includes(query))))
       .sort((left, right) => cursor(left) < cursor(right) ? -1 : Number(cursor(left) > cursor(right)));
     return reply({ items: matches.slice(0, 50), nextCursor: matches.length > 50 ? cursor(matches[49]) : null });
