@@ -24,7 +24,7 @@ import { classifyResearchError, ForemanResearchError } from "./foreman-research"
 
 export const foremanMailboxTarget = "/mao/foreman";
 
-export const foremanMachineDevelopmentContract = "使用 machine.dev.list 和 machine.dev.status 读取当前业务的 Machine、工具清单、ownership 和待审范围。使用 machine.dev.create 把新 Machine 创建在指定 systemId 和可选 projectId 下。所有其他操作使用 systemId 和 machineId。用 machine.dev.checkout 指定 ref 和工作区子目录 workspaceDir，写入后以 machine.dev.commit 提交 workspaceDir、branch、expectedHead 与 message。空分支的 expectedHead 为 null。用 machine.dev.branch、machine.dev.history、machine.dev.diff 维护分支与历史。用 machine.dev.request 提交运行范围和 reason。对运行范围申请用 machine.dev.decide 传 requestId、decision（approve、reject、revoke）和 reason。Operator 修改 Foreman-owned 路径后，用 codeRequestId、decision（approve 或 reject）和 reason 审核代码变更申请。批准代码申请会把目标提交合并到共享 main。批准后用 machine.dev.publish 发布 commit，或用 machine.dev.rollback 传 releaseId。";
+export const foremanMachineDevelopmentContract = "按需使用 machine.dev.list、status、create、checkout、commit、request、decide、publish 和 rollback 管理当前 Machine。写入使用真实 systemId、machineId、workspaceDir 和回执。";
 
 const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
 const runVerifications = new WeakMap<Request, OperatorFaultVerification>();
@@ -104,53 +104,15 @@ export function permissionGrantTargetMatches(
 }
 
 export const foremanMailboxContract = [
-  "通过当前轮的 MAO 文件邮箱执行获准的业务操作。邮箱根目录使用环境变量 MAO_FOREMAN_MAILBOX，容器内通常是 /mao/foreman。",
-  "请求目录是邮箱根目录下的 requests，响应目录是邮箱根目录下的 responses。",
-  "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再原子重命名为 <id>.json。Unix 环境可将文件设为 0644；Windows 原生 Harness 不要执行 chmod，平台会校验普通文件。",
-  "请求 JSON 包含 id、op 和 args。等待并读取 responses/<id>.json 的 ok、result 和 error 后再继续。",
-  "用 management.capabilities 查看当前轮的管理能力，可以按 prefix 过滤。用 management.help 查询指定 op 的身份、作用域、参数与回读方式。计划模式可以查阅目录与各项说明。",
-  "用 machine.gateway.settings.get 查看共享端口及当前可见 Web Machine 的访问映射。工厂级执行轮可用 machine.gateway.settings.configure 设置 sharedPort，传 null 关闭共享监听。用 machine.dev.request 和 machine.dev.decide 配置单个应用的外部端口或路径，再回读实际访问地址。",
-  "business.units 使用 systemId。Operator 的 operatorBinding 提供 requestedRuntime（明确绑定）、harnessRuntime（实际选用的 Harness 或待配置的目标）、profileId、profileRole、effectiveModel、configuredRuntimes 和未匹配原因。business.graph 使用 systemId 和 graph。",
-  "工厂级跨生产单元编排用 factory.links 读取可选生产单元与已有有向连线。factory.link.connect 与 factory.link.disconnect 使用 sourceSystemId 和 targetSystemId。连线提交成功后工厂画布自动显示箭头。单元内工位仍使用 business.graph。",
-  "business.system.update 使用 systemId，并可设置 status 为 active、disabled 或 archived，或设置 hidden 为 true/false。disabled 生产单元不再启动新的业务运行，hidden 生产单元从工厂产线中隐藏。",
-  "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
-  "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，用户只提供需求时，传 requirements 保存原始需求并省略 repoUrl。仓库地址必须来自用户或已登记的项目来源。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
-  "business.bind 使用 systemId、unitId、harness 和可选 profileId、model，只修改指定工位并返回前后绑定。profileId 为 null 时清除精确绑定。platform.harness.profiles 读取非机密的已配置 profile。对单一工位的调整，优先通过 platform.harness.configure 创建具名 Operator profile，再绑定该工位并用 business.units 复查。",
-  "business.credential.delegate 使用 systemId、unitId、profileId 将当前厂长在同端点的同模型调用权委派给已绑定该 profile 的工位。配置目标 profile 时，使用 platform.harness.profiles 返回的完整 endpoint、interfaceType 和 model。business.credential.revoke 使用相同参数撤销调用。两者均只作用于目标工位。",
-  "在业务系统级对话中用 business.operator.create 创建独立开发 Operator，传 systemId、name、可选 requirements、harness 和 model。响应返回 unitId。已有显式编排时，用 business.graph 将该工位加入运行。独立开发 Operator 可调用有权限的 Machine，并在运行日志中交付结果。",
-  "business.script.get 使用 systemId 和 unitId 读取 Bun JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。巡检中可根据运行记录选择值得改进的工位。确认工位完整职责均可由程序承担时，用代表性输入验证业务结果，验证通过后切换为脚本 Operator。需要创作、编写新代码或临场判断的工位继续使用 Harness，复用已验证的工具。",
-  "business.operator.skill.list 使用 systemId 查看该业务的技能版本，可传 unitId 查看工位的验收记录。business.operator.skill.read 使用 systemId、unitId、versionId、path 查看文件。business.operator.skill.publish 使用 systemId、unitId、versionId、targetSystemId 将已验证版本放入目标业务的可选目录。",
-  "用 business.machine.publish 发布可调用的 Bun Machine，传 systemId、projectId、sourceId、name、entrypoint，可用 usage 简述输入参数和用法。先发布目录来源，再用返回的 sourceId 登记该快照中的 TS/JS 入口。入口默认导出接收 {input,state,caller} 的函数，返回 {output,state}，省略 state 时沿用现有值。只在需要跨生产单元时传 access=factory。重新发布时传 unitId 保留 Machine 的共享数据。共享状态初始为 null，每次成功调用后保存为 JSON。",
-  "Machine 入口可以声明 tools、ownership 和 products。Operator-owned 代码只能在 private revision 中运行，修改 Foreman-owned 路径会产生代码变更申请。业务 Artifact、Material 和 Conversion 由 Machine products 收货，Foreman 不直接登记业务产物。",
-  "使用 business.machine.browser.publish 发布网页 Machine，传 systemId、projectId、accountId、entryUrl、name，可选 usage 与 recipe。recipe 包含 steps 和 verify。可省略 recipe，由 Operator 在网页操作后提交验证通过的步骤。将 browser_account 资源绑定给新 Machine。跨生产单元时将 machine 资源绑定给调用方。business.machine.browser.rollback 使用 systemId、projectId、unitId 回退至上一个流程版本。recipe 只放可复用的业务选择器步骤；不要写验证码点击。平台遇到可见验证码或验证提示会暂停，Operator 用 machine.browser.captcha 解题后从原检查点恢复。",
-  "脚本 Operator 可从 MAO_SCRIPT_INPUT_FILE 的 machines 读取本次运行同一项目的 Machine。执行真实调用时，用 stdout 输出 mao.machine_call JSONL，两条记录使用同一个 callId 与 machineId，phase 分别为 started 和 finished。可带 name、input、output 和 exitCode，失败时填 status=failed。不要把密钥写入调用记录。",
-  "业务产物由 Machine 工具生成。Foreman 使用 business.units、business.run 和 Machine 调用结果读取产物，不直接登记 Artifact 或 Material。",
-  "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。",
-  "business.run.parameters 使用 systemId 读取业务运行表单的字段名、类型、必填项和选项。business.run 使用 systemId 和可选 parameters（表单键值对象）、inputs（物料引用字符串数组）、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。处理当前 Operator 故障时，对 debug 运行传入 verificationFor（runId、unitRunId、attempt），由业务产出验证修复结果。",
-  "business.run.show 使用 systemId、runId 和可选 unitRunId，读取工位等待原因、动作请求与回执。business.run.retry 使用 systemId、runId、unitRunId、attempt，在当前故障作用域重试原运行。business.action.retry 使用 systemId、runId、unitRunId、actionId，把符合条件的原厂长处理轮重新排队。",
-  "当前故障确需等待外部依赖时，用 business.run.wait_external 提交 systemId、runId、unitRunId、attempt、dependency、wakeAt 和 wakeOnEvidenceChange。说明所缺的具体外部条件，wakeAt 使用 UTC 时间。回执的 responsible 固定为厂长，dispatch=none 表示只安排厂长复查。需要真人提供资源、登录或签批时，用对应工具登记具体申请并以该工具回执为依据。",
-  "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
-  "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
-  "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。收到 permission_request 时，从 business.run.show 读取工位、signalId、permissionRequest 和原因，由厂长按工厂策略审查。批准时调用 business.permission.grant，传 systemId、targetId（该工位的 unitId）、unitRunId、signalId、grant 和 reason，再读原运行的状态与回执。",
-  "退回补充或拒绝时调用 business.permission.respond，传 systemId、runId、unitRunId、signalId、decision、reason 和 nextStep。用 revise 要求 Operator 补充具体条件或缩小申请范围，用 denied 告知该项权限未获得以及如何继续。写入工位回执后再回复对话。",
-  "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
-  "用 browser.authorization.step 在自己的待处理授权中操作当前页面，传 projectId、authorizationId 和 operation（snapshot、click、press、fill、fill_code）。click/fill 传 selector，press 仅用于 Enter。普通文本由 text 传入，一次性登录码用已授权的资源 resourceId（kind=one-time-code、accountId 和 origin 匹配），凭据值不写入邮箱。",
-  "用 browser.authorization.present 编排当前授权卡的操作。先观察真实页面，再提交 projectId、authorizationId 和 actions 数组。每项传 id、真实控件名称 name、可选 role（button、tab、link、checkbox、radio）和可选 CSS selector，仅显示唯一匹配的可见控件。复选框和单选框会返回 checked 状态。管理员点击后向当前网页发送一次点击；页面或选中状态变更时重新观察并发布。",
-  "需要网页登录时可用 browser.authorization.start，传 projectId、signalId、name、accountId。首次登记账号时同时提供 accountName。mode=web 时传 entry。业务站点与登录入口不同时，登记 businessOrigin。可选 match 包含业务验证页面的 origin、pathPrefix 和仅登录后可见的 selector。未登记可靠验证条件时，管理员可在授权页确认登录。同一次性登录码配合使用时可传 codeSelector。mode=pkce 或 device 时传服务商正式的 authorizeUrl（设备码模式为设备授权端点）、tokenUrl、clientId、scope。",
-  "用 browser.authorization.verification 更新自己收件箱中待处理网页登录申请的自动验证条件，传 projectId、authorizationId、origin、pathPrefix 和 selector。验证页面须使用登记的业务站点 origin。",
-  "缺少必要密钥时使用 project.secret.request，提供 projectId、name 和可选 purpose、scope。每次申请一个所需密钥。响应只包含请求 id 和状态，请勿传入密钥值。",
-  "收到 Operator 的 secret_request 时，先用 factory.resources 查全厂可调度的密钥、Machine 和浏览器账号。对 refs 中的每个申请名称，用 business.resource.resolve 提供 signalId、name、kind 和 resourceId。kind 为 secret、machine 或 browser_account 时绑定对应资源，默认供该工位之后的任务复用。需要人工提供密钥时用 kind=request_human 和可选 purpose。使用 business.resource.bind 或 business.resource.revoke 管理指定工位授权，提供 systemId、unitId、kind、resourceId 和可选 name。密钥值由平台注入。",
-  "platform.settings.get 读取平台非机密配置。platform.settings.patch 修改非机密平台配置（runtime、sandbox、acp、autonomy）。",
-  "platform.harness.configure 配置非机密的官方 Harness profile（role、runtime、model、base_url、thinking_effort、context 等）。需要用户填写 Harness API Key 时使用 platform.credential.prompt 弹出被动密钥输入与验证卡片。",
-  "用户要求修改宪法规则时使用 platform.constitution.propose 提交 mrlSource 与 summary，平台执行 MRL 静态检查通过后向用户弹出被动签批卡片。",
-  "platform.constitution.draft.save 保存自然语言宪法草案。Foreman 负责补充 compiledMrl 后再次调用同一操作，平台只接受内核校验通过的编译结果。",
-  "文件和物料使用引用。",
+  "通过 MAO_FOREMAN_MAILBOX 文件邮箱执行获准操作。原子写入 requests/<r-id>.json，读取 responses/<id>.json 的回执后继续。",
+  "用 management.capabilities 和 management.help 查询当前能力、参数与回读方式。业务操作按当前范围传入真实 systemId、runId 和 unitId。",
+  "project.register、business.units、business.graph 使用 systemId、business.run、business.run.show、business.action.retry、project.secret.request 和 permission 操作按需使用。research.* 用于 MAO 额外研究。",
+  "每次写入使用本轮唯一请求 ID，凭据不进入对话。",
 ].join(" ");
 
 export const foremanAuthoredProjectContract = [
-  "MAO_FOREMAN_WORKSPACE 是本轮可编写和发布源码的工作区。可用 project.register 传 workspaceDir，把该工作区中的目录登记为项目来源。可附 name、requirements、systemId，扩展仓库可附来源 repoUrl。响应提供 projectId、systemId、sourceId、sourceDigest。",
-  "对已登记项目用 project.source.publish 传 projectId 和 workspaceDir。可用 sourceId 指定要替换的仓库或已归档来源，用 expectedDigest 检查正在修改的版本。发布会保留源码历史。将源码保存到工作区，再提交邮箱请求。",
-  "用 project.source.checkout 传 projectId 和尚未创建的 workspaceDir，把当前归档签出到厂长工作区。可指定 sourceId 和 sourceDigest 查出旧版本。签出后可编辑，再用 project.source.publish 发布。",
+  "MAO_FOREMAN_WORKSPACE 是本轮源码工作区。用 project.register、project.source.checkout 和 project.source.publish 管理来源，沿用返回的 projectId、sourceId 和 digest。",
+  "写入前读取当前回执，按平台授权使用 workspaceDir、sourceId 和 expectedDigest。",
 ].join(" ");
 
 type FetchBusiness = (request: Request) => Promise<Response>;

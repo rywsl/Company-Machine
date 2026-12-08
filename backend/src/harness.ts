@@ -297,6 +297,14 @@ export function officialHarness(id: string): HarnessDefinition | undefined {
   return Object.hasOwn(DEFINITIONS, id) ? DEFINITIONS[id as OfficialHarnessName] : undefined;
 }
 
+/**
+ * The official CLI and ACP process supplies its own system prompt. MAO context
+ * supplements that prompt and must not replace the Harness's native guidance.
+ */
+export function harnessPrompt(contract: string, task: string): string {
+  return `Keep the official Harness default system prompt, native tool instructions, and session capabilities active. The MAO context below supplements them.\n\n${contract}\n\n${task}`;
+}
+
 export function harnessCatalog(profiles: readonly { runtime?: unknown; image?: unknown; executionMode?: unknown; execution_mode?: unknown }[] = [], settings = getActivePlatformSettings()) {
   return officialHarnesses().map(definition => {
     const matching = profiles.filter(profile => profile.runtime === definition.id);
@@ -400,7 +408,7 @@ function codexCliForemanContainer(request: HarnessSessionRequest): boolean {
 }
 
 export function officialCliInvocation(definition: HarnessDefinition, request: HarnessSessionRequest): string[] {
-  const prompt = `${request.contract}\n\n${request.task}`;
+  const prompt = harnessPrompt(request.contract, request.task);
   const executable = resolveHarnessExecutable(definition, request.containerImage);
   if (definition.id === "codex") {
     const reasoning = request.thinkingEffort ? ["-c", `model_reasoning_effort=${JSON.stringify(request.thinkingEffort)}`] : [];

@@ -4,7 +4,7 @@ import { printOperatorHtml, type OperatorPrintReceipt } from "./operator-print";
 import { mountedProjectTools, type PreparedProjectSources } from "./project-source-mounts";
 
 export const operatorOutputDirectoryEnv = "MAO_OPERATOR_OUTPUT_DIR";
-export const operatorToolsContract = "Use Bun and the existing project tools first. Read contract/tools.md under MAO_PLATFORM_CONTRACT_ROOT to discover basic tools and the Machine catalog for this attempt. Use Machine tools for business operations and let the Machine own output generation, validation and collection. Do not emit mao.record or write business output files from the Operator.";
+export const operatorToolsContract = "Read contract/tools.md when needed. Use Bun, existing project tools and declared Machines according to the task. Follow platform receipts and current grants.";
 
 interface ToolOptions {
   clock: Clock;
