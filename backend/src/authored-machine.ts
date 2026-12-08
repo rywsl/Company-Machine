@@ -58,6 +58,20 @@ export type AuthoredMachineResult = {
   ownershipDigest?: string;
   sourceRef: string;
 };
+export type AuthoredMachineTerminalRequest = {
+  machine: BusinessUnit;
+  project: Project;
+  caller: AuthoredMachineCaller;
+  requestId: string;
+  argv: string[];
+  cwd?: string;
+  stdin?: Uint8Array;
+  env?: Record<string, string>;
+  timeoutMs?: number;
+  sourceRef?: string;
+  active?: () => boolean | Promise<boolean>;
+  accessGranted?: boolean;
+};
 export type AuthoredMachine = { sourceRef: string; entrypoint: string; access: "system" | "factory"; usage?: string; usesPostgres?: boolean; tools?: AuthoredMachineTool[] };
 export type AuthoredMachinePublication = {
   projectId: string; sourceId: string; entrypoint: string; name: string; access?: AuthoredMachine["access"]; unitId?: string; usage?: string; usesPostgres?: boolean; tools?: AuthoredMachineTool[];
@@ -213,6 +227,54 @@ export class AuthoredMachineRuntime {
     });
     this.tails.set(id, result);
     return result;
+  }
+
+  async execTerminal(request: AuthoredMachineTerminalRequest): Promise<{
+    exitCode: number | null; timedOut: boolean; durationMs: number; stdout: string; stderr: string;
+  }> {
+    const definition = authoredMachineForCaller(request.machine, request.caller.businessSystemId, request.accessGranted);
+    if (!definition || request.machine.projectId !== request.project.id || request.machine.businessSystemId !== request.project.businessSystemId) {
+      throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
+    }
+    const selectedSourceRef = request.sourceRef ?? definition.sourceRef;
+    const source = request.project.sources.find((value) => authoredSource(value, selectedSourceRef));
+    if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
+    const provider = this.options.provider();
+    if (!provider || provider.name === "local" || typeof provider.open !== "function") {
+      throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 需要可用的容器运行时");
+    }
+    const timeoutMs = request.timeoutMs ?? 120_000;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30 * 60_000) {
+      throw new FactoryError("AUTHORED_MACHINE_INPUT", "Machine 终端超时时间无效");
+    }
+    const prepared = await prepareEntrypoint(this.options.prepareSources, request.project, source, selectedSourceRef, definition.entrypoint);
+    const root = mkdtempSync(join(tmpdir(), "mao-machine-terminal-"));
+    let sandbox: Sandbox | undefined;
+    try {
+      if (request.active && !await request.active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Machine 调用已结束或重新启动");
+      await provider.ensureImage?.(image);
+      sandbox = await provider.open({
+        name: "mao-terminal-" + randomUuid(), image, network: "none", workdir: codePath,
+        cpus: 1, memoryMb: 512, pids: 128, tmpMb: 64, command: ["sleep", "180"],
+        mounts: [{ source: prepared.directory, target: codePath, readonly: true }],
+      });
+      const stdoutPath = join(root, "stdout");
+      const stderrPath = join(root, "stderr");
+      const execution = await sandbox.exec(request.argv, {
+        timeoutMs, stdout: stdoutPath, stderr: stderrPath,
+        ...(request.cwd ? { workdir: codePath + "/" + request.cwd } : {}),
+        ...(request.stdin ? { stdin: request.stdin } : {}), ...(request.env ? { env: request.env } : {}),
+      });
+      const stdout = await Bun.file(stdoutPath).text();
+      const stderr = await Bun.file(stderrPath).text();
+      if (stdout.length > maxResultBytes || stderr.length > maxResultBytes) {
+        throw new FactoryError("AUTHORED_MACHINE_RESULT", "Machine 终端输出过大");
+      }
+      return { exitCode: execution.timedOut ? null : execution.exitCode, timedOut: execution.timedOut, durationMs: execution.durationMs, stdout, stderr };
+    } finally {
+      try { await sandbox?.close(); }
+      finally { prepared.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+    }
   }
 
   private async run({ machine, project, caller, requestId, input, tool, revisionId, sourceRef, ownershipDigest, active, accessGranted }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
