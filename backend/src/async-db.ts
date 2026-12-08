@@ -1627,7 +1627,12 @@ export class AsyncBusinessStore {
           inputs: productInputs,
           outputs: Array.isArray(product.outputs) ? product.outputs.filter((value): value is string => typeof value === "string") : [],
           lineage: productLineage,
-          metadata: { schema: "mao.business-record/1", machine_output: true, ...(product.metadata && typeof product.metadata === "object" ? product.metadata as Record<string, unknown> : {}) },
+          metadata: {
+            schema: "mao.business-record/1",
+            machine_output: true,
+            ...(product.evidence && typeof product.evidence === "object" && !Array.isArray(product.evidence) ? { evidence: product.evidence } : {}),
+            ...(product.metadata && typeof product.metadata === "object" ? product.metadata as Record<string, unknown> : {}),
+          },
         }, { run });
         if (!isMachineProducerProof(artifact.producer)) throw new Error("MACHINE_PRODUCER_REQUIRED");
         const fileGrants = (artifact.files ?? []).flatMap((file, position) => typeof file.digest === "string" && typeof file.size === "number"

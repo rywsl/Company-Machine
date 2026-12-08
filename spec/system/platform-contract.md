@@ -4,7 +4,7 @@
 
 业务 Artifact、Material 和 Conversion 只能由 Machine 调用或 Machine UnitRun 生成。Operator 通过 `machine.call` 选择 Machine 工具并传递输入，Machine 自己负责业务处理、文件生成、校验和收货。Operator 的 `mao.record`、`MAO_OPERATOR_OUTPUT_DIR` 和直接 Artifact API 都会被拒绝。
 
-Machine 工具可以返回 `{output, products, state}`。`products` 只由控制面接收，平台自动写入 `producer.machine`、`runId`、`unitRunId`、`attempt`、`callId`、`revisionId` 和 ownership digest。Operator 收到通用调用结果，不需要判断工具是否产生业务产物。
+Machine 工具可以返回 `{output, products, state}`。`products` 只由控制面接收，平台自动写入 `producer.machine`、`runId`、`unitRunId`、`attempt`、`callId`、`revisionId` 和 ownership digest。产品可以在顶层携带通用 `evidence` 对象，保存来源 URL、采集时间、访问状态、置信度和原始命令等证据字段，控制面原样保留并统一脱敏。Operator 收到通用调用结果，不需要判断工具是否产生业务产物。
 
 新 Machine manifest 可以声明 `tools` 和 `ownership`。未匹配的源码路径归 Foreman。Operator-owned 代码可以创建 private revision 并绑定当前 UnitRun，修改 Foreman-owned 路径会生成代码变更申请。共享发布、ownership、运行配置、资源权限和产物契约由 Foreman 管理。
 
