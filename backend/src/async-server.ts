@@ -1413,6 +1413,24 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (!project || project.businessSystemId !== businessSystemId) return response({ code: "PROJECT_SYSTEM_MISMATCH", message: "project_id must belong to business_system_id" }, 400);
           if (!(await visibleAsyncProject(projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
         }
+        const appendToInboxId = typeof input.append_to_inbox_id === "string" && input.append_to_inbox_id.trim() ? input.append_to_inbox_id.trim() : undefined;
+        if (appendToInboxId) {
+          const target = await business.getForemanMessage(appendToInboxId);
+          if (!target) return response({ code: "FOREMAN_SESSION_NOT_FOUND", message: "目标厂长会话不存在" }, 404);
+          if (!["queued", "claimed", "processing", "paused"].includes(target.status)) {
+            return response({ code: "FOREMAN_SESSION_NOT_ACTIVE", message: "只能向仍在处理中的会话附加对话" }, 409);
+          }
+          const targetMessage = await business.getTalkMessage(target.messageId);
+          const targetMetadata = targetMessage?.metadata ?? {};
+          const targetSystemId = typeof targetMetadata.business_system_id === "string" ? targetMetadata.business_system_id : undefined;
+          const targetProjectId = typeof targetMetadata.project_id === "string" ? targetMetadata.project_id : undefined;
+          if ((businessSystemId && targetSystemId !== businessSystemId) || (projectId && targetProjectId !== projectId)) {
+            return response({ code: "SCOPE_INVALID", message: "附加会话不属于当前范围" }, 400);
+          }
+          if (targetProjectId ? !(await visibleAsyncProject(targetProjectId)) : !targetSystemId || !hasWholeSystemScope(targetSystemId)) {
+            return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该会话权限" }, 403);
+          }
+        }
         if (principal?.scoped && principal.role !== "admin" && !explicitSystemScope(principal, businessSystemId ?? "")) {
           if (!businessSystemId || !projectId) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据必须指定自己的项目" }, 403);
         }
@@ -1425,6 +1443,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           ...(businessSystemId ? { business_system_id: businessSystemId } : {}),
           ...(projectId ? { project_id: projectId } : {}),
           ...(feedback ? { feedback, artifact_refs: Array.isArray(input.artifact_refs) ? input.artifact_refs : [] } : {}),
+          ...(appendToInboxId ? { append_to_inbox_id: appendToInboxId } : {}),
           ...(references?.length ? { references } : {}),
         };
         const queued = await business.enqueueForemanTalk({ body: input.text.trim(), role: "user", metadata }, feedback && businessSystemId ? {

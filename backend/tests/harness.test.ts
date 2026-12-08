@@ -580,16 +580,16 @@ describe("official Harness boundary", () => {
     expect(officialCliInvocation(codex, request)).not.toContain("--dangerously-bypass-approvals-and-sandbox");
     const planning = officialCliInvocation(codex, { ...request, foremanMode: "plan", foremanManagement: true, resumeId: "session" });
     expect(planning.slice(0, 3)).toEqual(["codex", "exec", "resume"]);
-    expect(planning).toContain('sandbox_mode="workspace-write"');
-    expect(planning).toContain('approval_policy="never"');
-    expect(planning).toContain('sandbox_workspace_write.writable_roots=["/mao/foreman/requests"]');
-    expect(planning).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+    expect(planning).toContain("--dangerously-bypass-approvals-and-sandbox");
+    const researching = officialCliInvocation(codex, { ...request, foremanMode: "plan", foremanResearch: true });
+    expect(researching).toContain("--dangerously-bypass-approvals-and-sandbox");
+    expect(officialCliInvocation(codex, { ...request, containerImage: "local/foreman:latest", foremanMode: "plan" })).not.toContain("--dangerously-bypass-approvals-and-sandbox");
     expect(officialCliInvocation(officialHarness("claude-code")!, { task: "build", contract: "contract", model: "claude", cwd: "/workspace" })).not.toContain("--dangerously-skip-permissions");
   });
 
   test("rejects a different Codex Foreman CLI thread before forwarding resumed output", async () => {
     const transport = new OfficialCliTransport(officialHarness("codex")!, (_argv, options) => {
-      expect(options.foremanWorkspaceReadOnly).toBe(true);
+      expect(Boolean(options.foremanWorkspaceReadOnly)).toBe(false);
       return {
         stdout: new ReadableStream({ start(controller) {
           controller.enqueue(frame({ type: "thread.started", thread_id: "different-thread" }));

@@ -16,12 +16,45 @@ const toolLabels = new Map([
 
 const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const token = (value: unknown, pattern: RegExp) => typeof value === "string" && pattern.test(value) ? value : undefined;
+const sourceValue = (value: unknown) => typeof value === "string" && value.length <= 2_000 ? value : undefined;
 
 export function foremanMailboxReceipt(data: Record<string, unknown>) {
   const op = token(data.op, /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,6}$/);
   const code = token(data.code, /^[A-Z][A-Z0-9_]{0,70}$/);
   const effect = typeof data.effect === "string" && ["read", "written", "pending", "blocked"].includes(data.effect) ? data.effect : undefined;
   return { ...(op && { op }), ok: data.ok === true, ...(code && { code }), ...(effect && { effect }) };
+}
+
+function researchFallback(op: string): string[] {
+  if (op === "research.search") return ["search-provider"];
+  if (op === "research.fetch") return ["direct-url"];
+  return ["research-browser"];
+}
+
+export function foremanResearchTrace(op: string, value: unknown) {
+  if (!op.startsWith("research.")) return;
+  const detail = object(value);
+  const input = object(detail.input);
+  const output = object(detail.output);
+  const outputDetail = object(output.detail);
+  const bounded = object(outputDetail.research);
+  const evidence = object(output.evidence);
+  const source = sourceValue(bounded.source) ?? sourceValue(evidence.requestedUrl) ?? sourceValue(evidence.finalUrl)
+    ?? sourceValue(input.url) ?? (op === "research.search" ? "search-provider" : op.startsWith("research.browser") ? "research-browser" : undefined);
+  const status = typeof bounded.status === "number" ? bounded.status : typeof evidence.status === "number" ? evidence.status : undefined;
+  const errorCode = token(bounded.errorCode, /^[A-Z][A-Z0-9_]{0,70}$/) ?? token(output.code, /^[A-Z][A-Z0-9_]{0,70}$/);
+  const retryCount = typeof bounded.retryCount === "number" && Number.isSafeInteger(bounded.retryCount) && bounded.retryCount >= 0
+    ? bounded.retryCount : 0;
+  const fallbackPath = Array.isArray(bounded.fallbackPath)
+    ? bounded.fallbackPath.filter((item): item is string => typeof item === "string" && item.length <= 80).slice(0, 8)
+    : researchFallback(op);
+  return {
+    ...(source ? { source } : {}), ...(status !== undefined ? { status } : {}), ...(errorCode ? { errorCode } : {}),
+    retryCount, fallbackPath,
+    ...(typeof bounded.failureClass === "string" ? { failureClass: bounded.failureClass } : {}),
+    ...(typeof bounded.sourceUnavailable === "boolean" ? { sourceUnavailable: bounded.sourceUnavailable } : {}),
+    ...(typeof bounded.limited === "boolean" ? { limited: bounded.limited } : {}),
+  };
 }
 
 export function foremanToolReceipt(data: Record<string, unknown>, phase: "started" | "finished") {
@@ -66,7 +99,12 @@ export function publicForemanEventData(type: string, value: unknown) {
   if (type === "foreman.session.tool.started" || type === "foreman.session.tool.finished") {
     return { inboxId, ...foremanToolReceipt(data, type.endsWith(".started") ? "started" : "finished") };
   }
-  if (type === "foreman.mailbox.op") return { inboxId, ...foremanMailboxReceipt(data), diagnosticSource: "mao_mailbox" };
+  if (type === "foreman.mailbox.op") {
+    const receipt = foremanMailboxReceipt(data);
+    const op = typeof receipt.op === "string" ? receipt.op : undefined;
+    const research = op ? foremanResearchTrace(op, data.detail) : undefined;
+    return { inboxId, ...receipt, ...(research && { research }), diagnosticSource: "mao_mailbox" };
+  }
   if (type === "foreman.session.permission.mode") return { inboxId, permissionMode: foremanPermissionMode(data.permissionMode) };
   return value;
 }

@@ -507,7 +507,12 @@ export class AsyncForemanCoordinator {
       const context = systemId || projectId || references.length ? promptText(locale, "foreman.referenceContext", {
         context: redactForemanText(JSON.stringify({ businessSystemId: systemId, projectId, references, runId: metadata.run_id, unitRunId: metadata.unit_run_id, waits }), credential?.value),
       }) : "";
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}${context}`;
+      const appendToInboxId = typeof metadata.append_to_inbox_id === "string" ? metadata.append_to_inbox_id : undefined;
+      const appendedSession = appendToInboxId ? await store.getForemanMessage(appendToInboxId) : undefined;
+      const appendedContext = appendedSession
+        ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
+        : "";
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}${context}`;
       if (!await store.ownsForemanClaim(id, claimToken)) return;
       const recordOfficialSession = async (sessionId: string) => {
         if (recovering && resumeId && sessionId !== resumeId) throw new Error("foreman-session-resume-mismatch");

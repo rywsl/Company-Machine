@@ -421,7 +421,12 @@ export class ForemanCoordinator {
         ? promptText(locale, "foreman.sourceTask", { sources: JSON.stringify(sources), container: profile.image && !planning ? "true" : "false" })
         : "";
       const summary = systems.map((system) => `- ${system.id} ${system.name} (${system.status}${businessSystemHidden(system) ? ", hidden" : ""})`).join("\n") || (locale === "en-US" ? "- No business systems" : "- 尚未建立业务系统");
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}`;
+      const appendToInboxId = typeof message.append_to_inbox_id === "string" ? message.append_to_inbox_id : undefined;
+      const appendedSession = appendToInboxId ? this.options.store.getForemanMessage(appendToInboxId) : undefined;
+      const appendedContext = appendedSession
+        ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
+        : "";
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}`;
       const contract = resultNotification ? promptText(locale, "foreman.readOnlyContract") : planning
         ? promptText(locale, "foreman.planContract") + (mailbox ? " " + promptText(locale, "foreman.mailboxContract") : "")
         : promptText(locale, "foreman.contract")

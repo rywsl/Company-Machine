@@ -1,10 +1,26 @@
 import { expect, test } from "bun:test";
 import { foremanMailboxTraceDetail, foremanTraceCapture, projectedForemanTraceDetail } from "../src/foreman-trace-detail";
+import { foremanResearchTrace, publicForemanEventData } from "../src/foreman-tool-diagnostics";
 import { existsSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { foremanTurnPresentation, isForemanReply } from "../../frontend/src/foreman-turn-presentation";
 import { groupForemanTalk } from "../../frontend/src/foreman-talk-history";
 import type { ForemanTurn } from "../../frontend/src/types";
+
+test("projects research source and recovery fields into the public Foreman trace", () => {
+  const source = "https://newsnow.busiyi.world/";
+  const detail = { input: { url: source }, output: { code: "RESEARCH_HTTP_ERROR", detail: { research: {
+    source, status: 403, errorCode: "RESEARCH_HTTP_ERROR", retryCount: 0,
+    fallbackPath: ["alternate-source"], sourceUnavailable: true,
+  } } } };
+  expect(foremanResearchTrace("research.fetch", detail)).toMatchObject({ source, status: 403, errorCode: "RESEARCH_HTTP_ERROR", retryCount: 0, fallbackPath: ["alternate-source"] });
+  expect(publicForemanEventData("foreman.mailbox.op", {
+    inboxId: "fixture", op: "research.fetch", ok: false, code: "RESEARCH_HTTP_ERROR", detail,
+  })).toMatchObject({ research: { source, status: 403, errorCode: "RESEARCH_HTTP_ERROR", fallbackPath: ["alternate-source"] } });
+  expect(publicForemanEventData("foreman.mailbox.op", {
+    inboxId: "fixture", op: "research.fetch", ok: true, detail: { input: { url: source }, output: { evidence: { requestedUrl: source, status: 200 } } },
+  })).toMatchObject({ research: { source, status: 200, retryCount: 0, fallbackPath: ["direct-url"] } });
+});
 
 test("orders Foreman turns by when they began while their replies and status change", () => {
   const turns: Record<string, ForemanTurn> = {
@@ -127,12 +143,13 @@ test("diagnoses Guardian and mailbox denials separately from ordinary tool failu
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 
-test("publishes complete plans, leaving clarification and fenced examples as chat", async () => {
+test("keeps ordinary planning prose as a reviewable draft while fenced examples stay in the reply", async () => {
   const { plan, current } = fixture();
   const clarification = "Which project?\n\n```md\n<proposed_plan>\nExample\n</proposed_plan>\n```";
   await plan.observeText(clarification);
   await plan.complete(clarification);
-  expect(current()).toBeUndefined();
+  expect(current()).toMatchObject({ body: clarification, status: "draft", nativeReview: false });
+  expect(plan.reply(clarification)).toBe(clarification);
   await plan.observeText("Here is the proposal.\n\n<proposed_plan>\n# Work");
   expect(current()).toMatchObject({ body: "# Work", status: "draft" });
   const reply = "Here is the proposal.\n\n<proposed_plan>\n# Work\n\n1. Verify tools\n</proposed_plan>";
@@ -186,8 +203,8 @@ test("withdrawing a proposal clears an outstanding review and only a subsequent 
   await plan.observeUpdate({ planId: "first", entries: [], removed: true });
   expect(await decision).toBe("revise");
   await plan.complete(old + "Which source?");
-  expect(plan.reply(old + "Which source?")).toBe("Which source?");
-  expect(current()).toMatchObject({ body: "", entries: [], status: "withdrawn", nativeReview: false });
+  expect(plan.reply(old + "Which source?")).toContain("Which source?");
+  expect(current()).toMatchObject({ body: old + "Which source?", entries: [], status: "draft", nativeReview: false });
   expect(current()!.version).toBeGreaterThan(version);
   await plan.observeUpdate({ planId: "second", entries: [], body: "New approach" });
   await plan.observeUpdate({ planId: "first", entries: [], removed: true });

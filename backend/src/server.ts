@@ -305,6 +305,7 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
   }
   const systemId = requestedSystem ?? project?.businessSystemId;
   const runId = typeof body.run_id === "string" && body.run_id.length > 0 ? body.run_id : undefined;
+  const appendToInboxId = typeof body.append_to_inbox_id === "string" && body.append_to_inbox_id.length > 0 ? body.append_to_inbox_id : undefined;
   const feedback = typeof body.feedback === "string" && body.feedback.trim().length > 0 ? redactText(body.feedback.trim()) : undefined;
   const artifactRefs = Array.isArray(body.artifact_refs) ? body.artifact_refs.filter((item): item is string => typeof item === "string" && item.length > 0) : undefined;
   const materialRefs = Array.isArray(body.material_refs) ? body.material_refs.filter((item): item is string => typeof item === "string" && item.length > 0) : undefined;
@@ -314,6 +315,18 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
     const run = store.getBusinessRun(runId);
     if (!run) return { error: { error: "run was not found" }, status: 404 };
     if (systemId && run.businessSystemId !== systemId) return { error: { code: "SCOPE_INVALID", message: "运行不属于指定业务系统" }, status: 400 };
+  }
+  if (appendToInboxId) {
+    const target = store.getForemanMessage(appendToInboxId);
+    if (!target) return { error: { error: "target Foreman session was not found" }, status: 404 };
+    if (!["queued", "claimed", "processing", "paused"].includes(target.status)) {
+      return { error: { code: "FOREMAN_SESSION_NOT_ACTIVE", message: "只能向仍在处理中的会话附加对话" }, status: 409 };
+    }
+    if (principal && !talkEnvelopeVisible(principal, store, target)) return { error: { code: "FORBIDDEN_SCOPE", message: "当前凭据没有该会话权限" }, status: 403 };
+    const targetMetadata = store.talkMessageMetadata(target.messageId);
+    if ((systemId && targetMetadata.business_system_id !== systemId) || (requestedProject && targetMetadata.project_id !== requestedProject)) {
+      return { error: { code: "SCOPE_INVALID", message: "附加会话不属于当前范围" }, status: 400 };
+    }
   }
   if (systemId && [...(artifactRefs ?? []), ...(materialRefs ?? [])].length) {
     const invalid = store.invalidBusinessInputRefs(systemId, [...(artifactRefs ?? []), ...(materialRefs ?? [])]);
@@ -339,7 +352,7 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
     ...(systemId ? { business_system_id: systemId } : {}), ...(requestedProject ? { project_id: requestedProject } : {}),
     ...(runId ? { run_id: runId } : {}), ...(artifactRefs?.length ? { artifact_refs: artifactRefs } : {}),
     ...(materialRefs?.length ? { material_refs: materialRefs } : {}), ...(feedback ? { feedback } : {}),
-    ...(references?.length ? { references } : {}),
+    ...(references?.length ? { references } : {}), ...(appendToInboxId ? { append_to_inbox_id: appendToInboxId } : {}),
   } };
 }
 

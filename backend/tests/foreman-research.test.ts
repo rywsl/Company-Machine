@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
-import { ForemanResearchError, createResearchWorkspace, fetchResearchUrl, retrieveResearchUrls, searchResearch, summarizeResearch } from "../src/foreman-research";
+import { ForemanResearchError, bingSearchProvider, chinaSearchProvider, createResearchWorkspace, fetchResearchUrl, retrieveResearchUrls, searchResearch, summarizeResearch } from "../src/foreman-research";
 
 const publicLookup = async () => [{ address: "93.184.216.34", family: 4 as const }];
 
@@ -91,7 +91,44 @@ test("research search uses an injected provider and validates public result URLs
   expect(hits).toEqual([{ url: "https://example.com/story", title: "故事", snippet: "摘要" }]);
   await expect(searchResearch("x", { lookup: publicLookup })).rejects.toMatchObject({ code: "RESEARCH_SEARCH_UNAVAILABLE" });
   await expect(searchResearch("x", { lookup: publicLookup, searchProvider: async () => [{ url: "http://127.0.0.1" }] })).rejects.toMatchObject({ code: "RESEARCH_QUERY_INVALID" });
+  await expect(searchResearch("x", { lookup: async () => [{ address: "10.0.0.1", family: 4 }], searchProvider: async () => [{ url: "https://private.example/story" }], })).rejects.toMatchObject({ code: "RESEARCH_PRIVATE_ADDRESS" });
   await expect(searchResearch("slow", { timeoutMs: 5, searchProvider: async () => await new Promise(() => undefined) })).rejects.toMatchObject({ code: "RESEARCH_TIMEOUT" });
+});
+
+test("Bing search provider uses the injected resolver and unwraps result links", async () => {
+  const provider = bingSearchProvider(async () => new Response(`
+    <li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9zdG9yeQ==">Example <strong>story</strong></a></h2></li>
+  `, { status: 200, headers: { "content-type": "text/html" } }), publicLookup);
+  await expect(provider({ query: "story", limit: 1 })).resolves.toEqual([
+    { url: "https://example.com/story", title: "Example story" },
+  ]);
+});
+
+test("China search provider falls back to Baidu when Bing has no result", async () => {
+  const provider = chinaSearchProvider(async input => {
+    const url = String(input);
+    return new Response(url.includes("bing.com")
+      ? `<html><body>没有 Bing 结果</body></html>`
+      : `<a href="https://example.com/story">Example story</a>`, { status: 200 });
+  }, publicLookup);
+  await expect(provider({ query: "story", limit: 1 })).resolves.toEqual([
+    { url: "https://example.com/story", title: "Example story" },
+  ]);
+});
+
+test("China search provider falls back to Baidu when Bing times out", async () => {
+  const provider = chinaSearchProvider(async (input, init) => {
+    const url = String(input);
+    if (url.includes("bing.com")) {
+      await new Promise<void>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }
+    return new Response(`<a href="https://example.com/story">Example story</a>`, { status: 200 });
+  }, publicLookup, 10);
+  await expect(provider({ query: "story", limit: 1 })).resolves.toEqual([
+    { url: "https://example.com/story", title: "Example story" },
+  ]);
 });
 
 test("research workspace writes contained evidence files and cleans up", () => {

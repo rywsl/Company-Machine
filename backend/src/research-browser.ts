@@ -1,10 +1,11 @@
-import { lookup as dnsLookup } from "node:dns/promises";
 import { join } from "node:path";
 import { rmSync } from "node:fs";
 import { ManagedBrowser, type BrowserAction, type BrowserActionResult, type BrowserStatus } from "./managed-browser";
-import { resolvePublicResearchUrl, type ResearchLookup } from "./foreman-research";
+import { defaultResearchLookup, resolvePublicResearchUrl, type ResearchLookup } from "./foreman-research";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, type Clock } from "./legacy/foundation";
+
+export const FOREMAN_RESEARCH_BROWSER_START_TIMEOUT_MS = 120_000;
 
 export type ResearchBrowserSession = {
   id: string;
@@ -63,8 +64,7 @@ export class ResearchBrowserRuntime {
   private readonly lookup: ResearchLookup;
 
   constructor(private readonly options: ResearchBrowserOptions) {
-    this.lookup = options.lookup ?? (async hostname => (await dnsLookup(hostname, { all: true, verbatim: true }))
-      .map(item => ({ address: item.address, family: item.family as 4 | 6 })));
+    this.lookup = options.lookup ?? defaultResearchLookup;
   }
 
   private async ready(browser: ManagedBrowser): Promise<void> {
@@ -90,7 +90,7 @@ export class ResearchBrowserRuntime {
       timer = setTimeout(() => {
         unsubscribe();
         reject(unavailable("研究浏览器启动超时"));
-      }, 30_000);
+      }, FOREMAN_RESEARCH_BROWSER_START_TIMEOUT_MS);
     });
   }
 

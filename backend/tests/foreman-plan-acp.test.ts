@@ -18,13 +18,13 @@ async function until<T>(check: () => Promise<T | undefined>): Promise<T> {
   throw new Error("Foreman state did not reach the expected condition");
 }
 
-async function conversion(mailbox: string, index: number, systemId: string) {
+async function updateSystem(mailbox: string, index: number, systemId: string) {
   const id = "r-" + index.toString().padStart(32, "0");
   const file = join(mailbox, "requests", id + ".json");
   await Bun.write(file + ".part", JSON.stringify({
     id,
-    op: "business.conversion",
-    args: { systemId, kind: "fixture", summary: "Plan approved", inputs: [], outputs: [] },
+    op: "business.system.update",
+    args: { systemId, hidden: true },
   }));
   renameSync(file + ".part", file);
   const result = join(mailbox, "responses", id + ".json");
@@ -35,7 +35,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
   ? "async Foreman withdraws an ACP review while pending and approves its replacement in the same turn"
   : "async Foreman approves the ACP review in place and applies mailbox writes exactly once", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-plan-acp-"));
-  const planBody = "# Verify the existing system\n\n1. Record the conversion.";
+  const planBody = "# Verify the existing system\n\n1. Update system visibility.";
   const withdrawnBody = "# Obsolete proposal";
   const fencedExample = "~~~md\n<proposed_plan>\nLiteral example\n</proposed_plan>\n~~~";
   let systemId = "";
@@ -75,7 +75,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
     withdraw = () => update({ sessionUpdate: "plan_removed", planId: "obsolete" });
     proposeReplacement = () => {
       requestReview(992, "replacement", planBody);
-      update({ sessionUpdate: "plan", entries: [{ content: "Record the conversion.", priority: "medium", status: "pending" }] });
+      update({ sessionUpdate: "plan", entries: [{ content: "Update system visibility.", priority: "medium", status: "pending" }] });
     };
     let promptId: unknown;
     return {
@@ -94,7 +94,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
             promptId = rpc.id;
             prompts++;
             prompt = rpc.params.prompt[0].text;
-            rejected = await conversion(foremanMailbox!, 1, systemId);
+            rejected = await updateSystem(foremanMailbox!, 1, systemId);
             if (withdrawFirst) {
               update({ sessionUpdate: "agent_message_chunk", content: { type: "text",
                 text: fencedExample + "\n\n<proposed_plan>\n" + withdrawnBody + "\n" } });
@@ -107,10 +107,10 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
           if ((rpc.id === 991 || rpc.id === 992) && optionId) choices.push(optionId);
           if (rpc.id === (withdrawFirst ? 992 : 991) && optionId === "implement_plan") {
             writes++;
-            applied = await conversion(foremanMailbox!, 2, systemId);
-            update({ sessionUpdate: "plan", entries: [{ content: "Record the conversion.", priority: "medium", status: "completed" }] });
+            applied = await updateSystem(foremanMailbox!, 2, systemId);
+            update({ sessionUpdate: "plan", entries: [{ content: "Update system visibility.", priority: "medium", status: "completed" }] });
             update({ sessionUpdate: "agent_message_chunk", content: { type: "text",
-              text: (withdrawFirst ? "</proposed_plan>\n\n" : "") + "Conversion recorded." } });
+              text: (withdrawFirst ? "</proposed_plan>\n\n" : "") + "System visibility updated." } });
             send({ id: promptId, result: { stopReason: "end_turn" } });
           }
         },
@@ -126,7 +126,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
     systemId = (await store.createBusinessSystem({ name: "Native approval test" })).id;
     await store.saveHarnessProfile({ runtime: "codex", role: "foreman", model: "fixture", execution_mode: "native_host" });
     expect((await request("/api/async/foreman/plan-mode", "PATCH", { enabled: true })).status).toBe(200);
-    const started = await request("/api/web/talk", "POST", { text: "Plan one conversion", business_system_id: systemId });
+    const started = await request("/api/web/talk", "POST", { text: "Plan one system update", business_system_id: systemId });
     expect(started.status).toBe(202);
     const { foremanTurn: { id } } = await started.json() as { foremanTurn: { id: string } };
     const path = "/api/async/foreman/inbox/" + id + "/plan";
@@ -148,7 +148,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
       await until(async () => choices[0]);
       expect(choices).toEqual(["revise_plan"]);
       expect((await request(path + "/execute", "POST", { version: oldVersion })).status).toBe(409);
-      expect(await store.listBusinessConversions(systemId)).toHaveLength(0);
+      expect((await store.getBusinessSystem(systemId))?.metadata.hidden).toBeUndefined();
       proposeReplacement();
       plan = await nativeReview();
       expect(plan.version).toBeGreaterThan(withdrawn.version);
@@ -163,7 +163,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
     expect(prompt).toContain("计划模式使用当前项目及工厂的只读查询");
     expect(prompt).toContain("使用业务邮箱执行已批准的计划并验证业务结果");
     expect(rejected).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
-    expect((await store.listBusinessConversions(systemId)).length).toBe(0);
+    expect((await store.getBusinessSystem(systemId))?.metadata.hidden).toBeUndefined();
     const executions = await Promise.all([
       request(path + "/execute", "POST", { version: plan.version }),
       request(path + "/execute", "POST", { version: plan.version }),
@@ -175,7 +175,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
     expect(writes).toBe(1);
     expect(choices).toEqual(withdrawFirst ? ["revise_plan", "implement_plan"] : ["implement_plan"]);
     expect(applied).toMatchObject({ ok: true });
-    expect(await store.listBusinessConversions(systemId)).toHaveLength(1);
+    expect((await store.getBusinessSystem(systemId))?.metadata.hidden).toBe(true);
     expect(await store.getForemanPlanMode()).toBe(false);
     expect(await store.getForemanPlan(id)).toMatchObject({
       body: planBody, status: "executing", nativeReview: false, entries: [{ status: "completed" }],
@@ -184,7 +184,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
       const replies = (await store.listTalkMessages()).filter(item => item.role === "foreman").map(item => item.body);
       expect(replies).toHaveLength(1);
       const reply = foremanPlanMarkdown(replies[0]);
-      expect(reply.prose.trim()).toMatch(/^~~~md\n<proposed_plan>\nLiteral example\n<\/proposed_plan>\n~~~\n+Conversion recorded\.$/);
+      expect(reply.prose.trim()).toMatch(/^~~~md\n<proposed_plan>\nLiteral example\n<\/proposed_plan>\n~~~\n+System visibility updated\.$/);
       expect(reply.proposals.map(({ body, complete }) => ({ body, complete }))).toEqual([{ body: planBody, complete: true }]);
       expect(replies[0]).not.toContain(withdrawnBody);
     }
@@ -197,7 +197,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
 test("trusted container Codex CLI performs external research in plan mode and resumes its thread after approval", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-plan-cli-"));
   const sessionId = "1d5a8ffa-5d32-42fd-8123-c07d5e965b8c";
-  const planBody = "# Verify the existing system\n\n1. Record the conversion.";
+  const planBody = "# Verify the existing system\n\n1. Update system visibility.";
   const calls: string[][] = [];
   let systemId = "";
   let denied: unknown;
@@ -206,10 +206,10 @@ test("trusted container Codex CLI performs external research in plan mode and re
     if (!foremanMailbox) throw new Error("Missing fixture mailbox");
     const planning = calls.length === 1;
     expect(Boolean(foremanWorkspaceReadOnly)).toBe(false);
-    const receipt = await conversion(foremanMailbox, calls.length, systemId);
+    const receipt = await updateSystem(foremanMailbox, calls.length, systemId);
     if (planning) denied = receipt;
     else expect(receipt).toMatchObject({ ok: true });
-    const body = planning ? "<proposed_plan>\n" + planBody + "\n</proposed_plan>" : "Conversion recorded.";
+    const body = planning ? "<proposed_plan>\n" + planBody + "\n</proposed_plan>" : "System visibility updated.";
     const output = [
       { type: "thread.started", thread_id: sessionId },
       { type: "item.completed", item: { type: "agent_message", text: body } },
@@ -232,17 +232,17 @@ test("trusted container Codex CLI performs external research in plan mode and re
     await store.saveHarnessProfile({ runtime: "codex", role: "foreman", model: "fixture", execution_mode: "trusted_container",
       image: "fixture/foreman@sha256:" + "e".repeat(64) });
     expect((await request("/api/async/foreman/plan-mode", "PATCH", { enabled: true })).status).toBe(200);
-    const started = await request("/api/web/talk", "POST", { text: "Plan one conversion", business_system_id: systemId });
+    const started = await request("/api/web/talk", "POST", { text: "Plan one system update", business_system_id: systemId });
     expect(started.status).toBe(202);
     const { foremanTurn: { id } } = await started.json() as { foremanTurn: { id: string } };
     const plan = await until(async () => (await store.getForemanMessage(id))?.status === "done" ? store.getForemanPlan(id) : undefined);
     expect(plan).toMatchObject({ status: "ready", body: planBody, nativeReview: false });
     expect(denied).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
-    expect(await store.listBusinessConversions(systemId)).toHaveLength(0);
+    expect((await store.getBusinessSystem(systemId))?.metadata.hidden).toBeUndefined();
     expect(calls[0]).toContain("--dangerously-bypass-approvals-and-sandbox");
     const accepted = await request("/api/async/foreman/inbox/" + id + "/plan/execute", "POST", { version: plan.version });
     expect(accepted.status).toBe(200);
-    await until(async () => (await store.listBusinessConversions(systemId)).length === 1 ? true : undefined);
+    await until(async () => (await store.getBusinessSystem(systemId))?.metadata.hidden === true ? true : undefined);
     expect(calls).toHaveLength(2);
     expect(calls[1].slice(0, 3)).toEqual(["codex", "exec", "resume"]);
     expect(calls[1]).toContain("--dangerously-bypass-approvals-and-sandbox");
