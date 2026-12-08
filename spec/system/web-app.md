@@ -445,7 +445,7 @@ Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现�
 
 密钥值只在保险箱写入请求中出现。数据库、事件、Harness、Foreman 和普通 UI 只接触保险箱引用与状态。UI 展示语义化字段、图表、时间线和文件引用，底层 JSON 不作为用户详情内容渲染。
 
-业务记录的 JSON 契约版本固定为 `mao.business-record/1`，保留 `record_type`（`artifact` 或 `material`）、`kind`、`ref`、`title`、`description`、`summary`、`purpose`、`status`、`producer`、`files`、`inputs`、`outputs` 和 `lineage`。`title`、`description` 或 `summary` 至少有一个面向人的说明。`files` 只保存引用、路径、媒体类型和摘要，不内嵌文件字节。`inputs` 和 `lineage` 引用必须属于当前业务系统，未知或跨业务引用拒绝写入。记录由官方 Harness 产生或转换后写入，控制面只保存和分发这些描述，不执行记录中的指令。
+业务记录的 JSON 契约版本固定为 `mao.business-record/1`，保留 `record_type`（`artifact` 或 `material`）、`kind`、`ref`、`title`、`description`、`summary`、`purpose`、`status`、`producer`、`files`、`inputs`、`outputs` 和 `lineage`。Machine 产物可以在 `metadata.evidence` 中保存来源 URL、采集时间、访问状态、置信度、原始命令和输入摘要等通用证据。`title`、`description` 或 `summary` 至少有一个面向人的说明。`files` 只保存引用、路径、媒体类型和摘要，不内嵌文件字节。`inputs` 和 `lineage` 引用必须属于当前业务系统，未知或跨业务引用拒绝写入。记录由官方 Harness、Machine 或转换后写入，控制面只保存和分发这些描述，不执行记录中的指令。
 
 下游 Operator 获得输入引用及当前业务系统内匹配的记录说明和文件引用。数据库先按记录 ID 解析，再按引用查询该业务系统内最新匹配。未登记的输入仍按原引用传递。
 

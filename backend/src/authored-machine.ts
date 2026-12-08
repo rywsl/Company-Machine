@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContainerProvider, Sandbox } from "../runtime/podman";
@@ -252,17 +252,24 @@ export class AuthoredMachineRuntime {
     let sandbox: Sandbox | undefined;
     try {
       if (request.active && !await request.active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Machine 调用已结束或重新启动");
-      await provider.ensureImage?.(image);
+      const containerfile = ["Containerfile", "Dockerfile"].find((candidate) => existsSync(join(prepared.directory, candidate)));
+      let terminalImage = image;
+      let sourceMount: { source: string; target: string; readonly: boolean }[] = [{ source: prepared.directory, target: codePath, readonly: true }];
+      if (containerfile && provider.buildImage) {
+        const tag = "localhost/mao-managed/machine-terminal-" + selectedSourceRef.slice(13, 45);
+        terminalImage = await provider.buildImage(prepared.directory, tag, { SOURCE_DATE_EPOCH: "0" }, join(prepared.directory, containerfile));
+        sourceMount = [];
+      } else await provider.ensureImage?.(terminalImage);
       sandbox = await provider.open({
-        name: "mao-terminal-" + randomUuid(), image, network: "none", workdir: codePath,
+        name: "mao-terminal-" + randomUuid(), image: terminalImage, network: "none", workdir: sourceMount.length ? codePath : "/workspace",
         cpus: 1, memoryMb: 512, pids: 128, tmpMb: 64, command: ["sleep", "180"],
-        mounts: [{ source: prepared.directory, target: codePath, readonly: true }],
+        mounts: sourceMount,
       });
       const stdoutPath = join(root, "stdout");
       const stderrPath = join(root, "stderr");
       const execution = await sandbox.exec(request.argv, {
         timeoutMs, stdout: stdoutPath, stderr: stderrPath,
-        ...(request.cwd ? { workdir: codePath + "/" + request.cwd } : {}),
+        ...(request.cwd ? { workdir: sourceMount.length ? codePath + "/" + request.cwd : request.cwd } : {}),
         ...(request.stdin ? { stdin: request.stdin } : {}), ...(request.env ? { env: request.env } : {}),
       });
       const stdout = await Bun.file(stdoutPath).text();
