@@ -1208,9 +1208,10 @@ export class AsyncBusinessStore {
       }
       const at = this.timestamp();
       const error = run.status === "failed" ? "business-run-has-no-executable-units" : undefined;
+      const status = run.status === "paused" ? "running" : run.status;
       await transaction.query("UPDATE ingress_requests SET status=?,run_id=?,error=?,updated_at=? WHERE id=?")
-        .run(run.status, run.id, error ?? null, at, id);
-      return { request: { ...request, status: run.status, runId: run.id, error, updatedAt: at }, created: true };
+        .run(status, run.id, error ?? null, at, id);
+      return { request: { ...request, status, runId: run.id, error, updatedAt: at }, created: true };
     });
   }
 

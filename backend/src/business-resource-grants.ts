@@ -226,11 +226,11 @@ export async function businessResourceRoutes(request: Request, options: Business
     const after = url.searchParams.get("after") ?? "";
     const query = url.searchParams.get("q")?.trim().toLowerCase();
     const matches = [
-      ...secrets.map((item) => ({ id: item.id, kind: "secret", name: item.name, projectId: item.projectId, project: projectNames.get(item.projectId), purpose: item.metadata.purpose,
+      ...secrets.map((item) => ({ name: item.name, projectId: item.projectId, project: projectNames.get(item.projectId), purpose: item.metadata.purpose,
         ...describeBusinessResource({ id: item.id, kind: "secret", metadata: item.metadata, binding: { projectId: item.projectId } }) })),
-      ...machines.map((item) => ({ id: item.id, kind: "machine", name: item.name, systemId: item.businessSystemId, projectId: item.projectId, ...machineResource(item.metadata),
+      ...machines.map((item) => ({ name: item.name, systemId: item.businessSystemId, projectId: item.projectId, ...machineResource(item.metadata),
         ...describeBusinessResource({ id: item.id, kind: "machine", metadata: item.metadata, binding: { systemId: item.businessSystemId, ...(item.projectId && { projectId: item.projectId }), unitId: item.id } }) })),
-      ...accounts.map((item) => ({ id: item.id, kind: "browser_account", name: item.name,
+      ...accounts.map((item) => ({ name: item.name,
         ...describeBusinessResource({ id: item.id, kind: "browser_account", provider: item.provider, authKind: item.authKind, capabilities: item.capabilities }) })),
     ].filter((item) => cursor(item) > after && (!query || Object.values(item).some((value) => typeof value === "string" && value.toLowerCase().includes(query))))
       .sort((left, right) => cursor(left) < cursor(right) ? -1 : Number(cursor(left) > cursor(right)));

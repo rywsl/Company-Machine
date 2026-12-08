@@ -534,7 +534,6 @@ export class OperatorCoordinator {
     const skillScope = { runId, unitRunId, attempt: unitRun.attempt, unitId: unit.id, businessSystemId: unit.businessSystemId };
     const skills = this.options.platformContractRoot || this.options.operatorMailbox ? undefined : this.options.skills;
     let foremanActionRequested = false;
-    const pendingFiles: PendingFiles[] = [];
     let finishing = false;
     let claimed: UnitRun | undefined;
     let delegation: Awaited<ReturnType<typeof prepareOperatorCredentialDelegation>>;

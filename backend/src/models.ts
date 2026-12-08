@@ -147,7 +147,7 @@ export interface Artifact {
   purpose?: string;
   status?: string;
   producer?: { operator?: string; machine?: string; harness?: string; runId?: string; unitRunId?: string; attempt?: number; callId?: string; revisionId?: string; ownershipDigest?: string };
-  files?: Array<{ ref: string; path?: string; mediaType?: string; digest?: string }>;
+  files?: Array<{ ref: string; path?: string; mediaType?: string; digest?: string; size?: number }>;
   inputs?: string[];
   outputs?: string[];
   lineage?: string[];
