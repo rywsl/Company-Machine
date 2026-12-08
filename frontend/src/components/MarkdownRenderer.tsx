@@ -3,6 +3,47 @@ import type { ReactElement } from "react";
 const headingPattern = /^(#{1,6})\s+(.*)$/;
 const listPattern = /^(?:([-*+])|(\d{1,9})[.)])\s+(.+)$/;
 const fencePattern = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+const tableSeparatorCellPattern = /^:?-{1,}:?$/;
+
+type TableAlignment = "left" | "center" | "right" | undefined;
+
+function splitTableRow(line: string): string[] {
+  let text = line.trim();
+  if (text.startsWith("|")) text = text.slice(1);
+  if (text.endsWith("|") && !text.endsWith("\\|")) text = text.slice(0, -1);
+  const cells: string[] = [];
+  let cell = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (character === "\\" && index + 1 < text.length && (text[index + 1] === "|" || text[index + 1] === "\\")) {
+      cell += text[index + 1];
+      index += 1;
+    } else if (character === "|") {
+      cells.push(cell.trim());
+      cell = "";
+    } else {
+      cell += character;
+    }
+  }
+  cells.push(cell.trim());
+  return cells;
+}
+
+function tableAlignments(line: string): TableAlignment[] | undefined {
+  if (!line.includes("|")) return undefined;
+  const cells = splitTableRow(line);
+  if (!cells.length || cells.some((cell) => !tableSeparatorCellPattern.test(cell))) return undefined;
+  return cells.map((cell) => {
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    return left && right ? "center" : left ? "left" : right ? "right" : undefined;
+  });
+}
+
+function tableRowCells(line: string, columnCount: number): string[] {
+  const cells = splitTableRow(line);
+  return Array.from({ length: columnCount }, (_, index) => cells[index] ?? "");
+}
 
 function inline(text: string): ReactElement[] {
   const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g);
@@ -54,6 +95,36 @@ export function MarkdownRenderer({ source, className = "" }: { source: string; c
         index += 1;
       }
       blocks.push(ordered ? <ol key={blocks.length} start={Number(listMarker[2])}>{items}</ol> : <ul key={blocks.length}>{items}</ul>);
+      continue;
+    }
+    const alignments = index + 1 < lines.length ? tableAlignments(lines[index + 1]) : undefined;
+    if (alignments && line.includes("|")) {
+      const columnCount = alignments.length;
+      const header = tableRowCells(line, columnCount);
+      const rows: string[][] = [];
+      index += 2;
+      while (index < lines.length && lines[index].trim() && lines[index].includes("|")) {
+        rows.push(tableRowCells(lines[index], columnCount));
+        index += 1;
+      }
+      blocks.push(
+        <table key={blocks.length}>
+          <thead>
+            <tr>
+              {header.map((cell, cellIndex) => <th key={cellIndex} style={{ textAlign: alignments[cellIndex] }}>{inline(cell)}</th>)}
+            </tr>
+          </thead>
+          {rows.length > 0 && (
+            <tbody>
+              {rows.map((row, rowIndex) => (
+                <tr key={rowIndex}>
+                  {row.map((cell, cellIndex) => <td key={cellIndex} style={{ textAlign: alignments[cellIndex] }}>{inline(cell)}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          )}
+        </table>,
+      );
       continue;
     }
     const paragraph: string[] = [line];

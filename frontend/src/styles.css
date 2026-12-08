@@ -1745,6 +1745,9 @@ button:disabled {
 .markdown-renderer ul { margin: 5px 0 9px; padding-left: 18px; }
 .markdown-renderer a { color: var(--blue); text-decoration: underline; }
 .markdown-renderer code { padding: 2px 4px; border-radius: 4px; background: var(--bg-code); font: 10px var(--mono); }
+.markdown-renderer table { width: 100%; margin: 8px 0 12px; border-collapse: collapse; font-size: 10px; line-height: 1.5; }
+.markdown-renderer th, .markdown-renderer td { padding: 6px 8px; border: 1px solid var(--line-soft); text-align: left; vertical-align: top; }
+.markdown-renderer th { color: var(--ink); background: var(--bg-hover); font-weight: 700; }
 .markdown-code { max-width: 100%; margin: 8px 0; padding: 10px; overflow-x: hidden; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--bg-code); font: 10px/1.5 var(--mono); }
 .foreman-context-bar {
   display: flex;
@@ -2573,6 +2576,37 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   flex-wrap: wrap;
   gap: 6px;
   margin: 0 0 7px;
+}
+.composer-append-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 7px;
+  padding: 6px 9px;
+  border: 1px solid color-mix(in srgb, var(--blue) 40%, var(--border-default));
+  border-radius: 9px;
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--blue) 8%, transparent);
+  font-size: 10px;
+}
+.composer-append-state strong {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+.composer-append-state button {
+  flex: 0 0 auto;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--blue);
+  background: transparent;
+  font-size: 10px;
+}
+.composer-append-state button:hover,
+.composer-append-state button:focus-visible {
+  background: var(--bg-hover);
+  text-decoration: underline;
 }
 .composer-file-chip {
   display: inline-flex;
