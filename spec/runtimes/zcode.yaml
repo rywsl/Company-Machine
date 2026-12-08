@@ -1,5 +1,6 @@
 # 参考 OperatorRuntime：ZCode 官方 CLI 的无头调用。
 # 参考镜像需由部署方提供官方 CLI 和模型配置。普通业务 Web 配置使用原生 Harness。
+# Native tools, MCP, extensions and unknown events remain owned by the official Harness.
 apiVersion: mao/v1
 kind: OperatorRuntime
 metadata: {name: zcode, version: 1}

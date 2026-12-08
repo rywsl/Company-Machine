@@ -1,5 +1,6 @@
 # 参考 OperatorRuntime：Qwen Code 官方 CLI 无头 stream-json 模式。
 # Qwen CLI 负责模型、工具和认证，控制面只分发提示并解析 stdout JSONL。
+# Native tools, MCP and unknown events remain owned by the official Harness.
 apiVersion: mao/v1
 kind: OperatorRuntime
 metadata: {name: qwen-code, version: 1}

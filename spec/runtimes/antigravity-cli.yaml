@@ -3,6 +3,7 @@
 # and retries the same executable through its stream-json CLI when ACP startup
 # is unavailable. The profile launcher creates the provider settings file for
 # both transports before the child process starts.
+# Native tools, MCP and unknown events remain owned by the official Harness.
 apiVersion: mao/v1
 kind: OperatorRuntime
 metadata: {name: antigravity-cli, version: 1}
