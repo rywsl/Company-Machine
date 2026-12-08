@@ -62,6 +62,7 @@ export type CommandOptions = {
   env?: Record<string, string>;
   inheritEnv?: boolean;
   logs?: LogPaths;
+  stdin?: Uint8Array;
 };
 
 export type CommandRunner = (
@@ -81,6 +82,7 @@ export type Sandbox = {
       stderr: string;
       env?: Record<string, string>;
       workdir?: string;
+      stdin?: Uint8Array;
     },
   ): Promise<ExecResult>;
   close(): Promise<void>;
@@ -175,7 +177,7 @@ export async function runCommand(argv: string[], options: CommandOptions = {}): 
   };
   const timeoutMs = options.timeoutMs ?? 60_000;
   if (options.logs) {
-    const child = spawnLoggedProcess(argv, options.logs, env === undefined ? {} : { env });
+    const child = spawnLoggedProcess(argv, options.logs, { ...(env === undefined ? {} : { env }), ...(options.stdin ? { stdin: options.stdin } : {}) });
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -189,7 +191,11 @@ export async function runCommand(argv: string[], options: CommandOptions = {}): 
       clearTimeout(timer);
     }
   }
-  const process = bun.spawn(argv, { stdout: "pipe", stderr: "pipe", ...(env === undefined ? {} : { env }) });
+  const process = bun.spawn(argv, { stdout: "pipe", stderr: "pipe", ...(options.stdin ? { stdin: "pipe" } : {}), ...(env === undefined ? {} : { env }) });
+  if (options.stdin && process.stdin) {
+    await process.stdin.write(options.stdin);
+    await process.stdin.end();
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
@@ -688,7 +694,7 @@ export class PodmanProvider implements ContainerProvider {
     const started = this.clock.monotonic();
     const elapsedMilliseconds = () => Math.round((this.clock.monotonic() - started) * 1000);
     try {
-      const result = await this.run(command, { timeoutMs: options.timeoutMs, logs: { stdout: options.stdout, stderr: options.stderr }, ...(managed ? { env: processEnv } : {}) });
+      const result = await this.run(command, { timeoutMs: options.timeoutMs, stdin: options.stdin, logs: { stdout: options.stdout, stderr: options.stderr }, ...(managed ? { env: processEnv } : {}) });
       if (!result.logsWritten) {
         await writeBytes(options.stdout, result.stdout);
         await writeBytes(options.stderr, result.stderr);

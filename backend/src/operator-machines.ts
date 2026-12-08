@@ -91,7 +91,7 @@ export function operatorMachines(
       throw new FactoryError("CTL_REQUEST_INVALID", "Machine 工具或 revision 标识无效");
     }
     const requestId = args.requestId ?? envelopeId;
-    if (!["machine.call", "machine.browser.observe","machine.browser.watch", "machine.browser.step", "machine.browser.repair", "machine.browser.captcha"].includes(op)
+    if (!["machine.call", "machine.exec", "machine.browser.observe","machine.browser.watch", "machine.browser.step", "machine.browser.repair", "machine.browser.captcha"].includes(op)
       || typeof machineId !== "string" || machineId.length > 192 || typeof requestId !== "string" || !/^[\w.:-]{1,128}$/.test(requestId)) {
       throw new FactoryError("CTL_REQUEST_INVALID", "Machine 调用需要 machineId 和有效的请求标识");
     }
@@ -135,12 +135,41 @@ export function operatorMachines(
     }
     const normallyAllowed = machine && authoredMachineForCaller(machine, caller.businessSystemId);
     const accessGranted = Boolean(machine && !normallyAllowed && await grant());
-    const allowed = normallyAllowed || machine && op === "machine.call" && authoredMachineForCaller(machine, caller.businessSystemId, accessGranted);
+    const allowed = normallyAllowed || machine && (op === "machine.call" || op === "machine.exec") && authoredMachineForCaller(machine, caller.businessSystemId, accessGranted);
     const system = allowed && machine ? await store.getBusinessSystem(machine.businessSystemId) : undefined;
     const project = system?.status === "active" && machine?.projectId ? await store.getProject(machine.projectId) : undefined;
-    if (op !== "machine.call" || !machine || !project) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
+    if ((op !== "machine.call" && op !== "machine.exec") || !machine || !project) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
     if (!project.sources.length && "listProjectSources" in store) project.sources = await store.listProjectSources(project.id);
     const detail = { ...caller, machineId, callId: envelopeId, name: machine.name, ...(tool && { tool }), ...(revisionId && { revisionId }) };
+    if (op === "machine.exec") {
+      if (!runtime) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 没有 Machine 运行时");
+      if (!Array.isArray(args.argv) || args.argv.length < 1 || args.argv.length > 64
+        || args.argv.some((value: unknown) => typeof value !== "string" || value.length > 4096 || /[\u0000-\u001f]/.test(value))) {
+        throw new FactoryError("CTL_REQUEST_INVALID", "Machine 终端 argv 无效");
+      }
+      const cwd = args.cwd === undefined ? undefined : typeof args.cwd === "string" && args.cwd.length <= 512
+        && !args.cwd.startsWith("/") && !args.cwd.split(/[\\/]/).some((part: string) => part === ".." || part === "") ? args.cwd : undefined;
+      if (args.cwd !== undefined && cwd === undefined) throw new FactoryError("CTL_REQUEST_INVALID", "Machine 终端 cwd 无效");
+      const stdin = args.stdin === undefined ? undefined : typeof args.stdin === "string" && args.stdin.length <= 1024 * 1024
+        ? new TextEncoder().encode(args.stdin) : undefined;
+      if (args.stdin !== undefined && !stdin) throw new FactoryError("CTL_REQUEST_INVALID", "Machine 终端 stdin 无效");
+      const env = args.env === undefined ? undefined : args.env && typeof args.env === "object" && !Array.isArray(args.env)
+        && Object.entries(args.env).every(([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === "string" && value.length <= 8192)
+        ? args.env as Record<string, string> : undefined;
+      if (args.env !== undefined && !env) throw new FactoryError("CTL_REQUEST_INVALID", "Machine 终端环境变量无效");
+      const timeoutMs = args.timeoutMs === undefined ? undefined : typeof args.timeoutMs === "number" && Number.isSafeInteger(args.timeoutMs) ? args.timeoutMs : undefined;
+      if (args.timeoutMs !== undefined && timeoutMs === undefined) throw new FactoryError("CTL_REQUEST_INVALID", "Machine 终端超时时间无效");
+      await log("operator.machine.exec.started", detail);
+      try {
+        const result = await runtime.execTerminal({ machine, project, caller: { ...caller, ownerToken, revisionId }, requestId,
+          argv: args.argv as string[], cwd, stdin, env, timeoutMs, revisionId, accessGranted, active: accessGranted ? async () => await active() && await grant() : active });
+        await log("operator.machine.exec.finished", { ...detail, status: result.timedOut ? "timeout" : "completed", exitCode: result.exitCode, durationMs: result.durationMs });
+        return result;
+      } catch (error) {
+        await log("operator.machine.exec.finished", { ...detail, status: "failed", error: error instanceof FactoryError ? error.code : "AUTHORED_MACHINE_FAILED" });
+        throw error;
+      }
+    }
     await log("operator.machine.call.started", detail);
     try {
       let sourceRef: string | undefined;

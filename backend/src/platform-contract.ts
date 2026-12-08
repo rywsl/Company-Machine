@@ -37,7 +37,7 @@ const CONTRACTS: Record<string, string> = {
   "machines.md": [
     "# Calling a published Machine",
     "Run bun \"$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs\" machine.list. Use {\"after\":\"<nextCursor>\"} as the JSON argument for another page.",
-    "Use the returned id, usage and tools. Run the same client with machine.call and a JSON argument containing machineId, tool when the catalog declares one, input and requestId. Choose a distinct requestId per logical call and reuse it on retry within this unit run. A Machine may create business products internally. The platform records those products and the Operator never emits mao.record.",
+    "Use the returned id and usage. Run machine.call for legacy declared tools or machine.exec for direct native commands. machine.exec accepts argv, optional cwd, stdin, env and timeoutMs and returns raw exitCode, stdout and stderr. Run the same client with machine.call and a JSON argument containing machineId, tool when the catalog declares one, input and requestId. Choose a distinct requestId per logical call and reuse it on retry within this unit run. A Machine may create business products internally. The platform records those products and the Operator never emits mao.record.",
     "In a Bun script, import { request } from the file URL for MAO_PLATFORM_CONTRACT_ROOT/machine.mjs. await request('machine.list') returns {items,nextCursor}. await request('machine.call',{machineId,input,requestId}) returns {output}.",
     "A Machine receives the platform-verified caller and can maintain shared JSON state across calls.",
     "A Developer with MAO_MACHINE_WORKSPACE may use machine.dev.create, list, status, checkout, commit, branch, history, diff and request. Use a relative workspaceDir for checkout and commit. Commit requires expectedHead from checkout or history, or null for a new branch. Unmatched source paths belong to Foreman. Operator-owned changes return a private revisionId. Changes to Foreman-owned paths remain a draft and create a code change request. Foreman decides it with machine.dev.decide using codeRequestId and approve or reject. Private revisions can be passed to machine.call with revisionId, while shared publication, ownership and runtime changes are controlled by the Foreman.",
@@ -199,7 +199,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
           return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
         }
       }
-      if (active && machines && (machineDevelopmentOperations.has(op) || ["machine.list", "machine.call", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
+      if (active && machines && (machineDevelopmentOperations.has(op) || ["machine.list", "machine.call", "machine.exec", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
         "machine.browser.watch", "machine.browser.captcha", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
         "browser.research.open", "browser.research.observe", "browser.research.step", "browser.research.screenshot", "browser.research.close",
         "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op))) {
