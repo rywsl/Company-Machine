@@ -50,7 +50,7 @@ const entries = [
   capability("foreman.experience.save", "write", "experience", "key appliesWhen guidance", "", "foreman.experience.list"),
   capability("research.fetch", "read", "turn", "url", "method headers body maxBytes outputPath"),
   capability("research.search", "read", "turn", "query", "maxResults"),
-  capability("research.browser.open", "read", "turn", "url"),
+  capability("research.browser.open", "read", "turn", "url", "accountId"),
   capability("research.browser.observe", "read", "turn", "sessionId"),
   capability("research.browser.step", "read", "turn", "sessionId action"),
   capability("research.browser.close", "read", "turn", "", "sessionId"),

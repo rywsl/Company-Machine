@@ -35,7 +35,8 @@ export function operatorMachines(
       const owner = "operator:" + attempt.id;
       if (op === "browser.research.open") {
         if (typeof args.url !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器需要 url");
-        return researchBrowser.open(owner, args.url);
+        if (args.accountId !== undefined && typeof args.accountId !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器账号标识无效");
+        return researchBrowser.open(owner, args.url, args.accountId as string | undefined);
       }
       if (typeof args.sessionId !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器需要 sessionId");
       if (op === "browser.research.observe") return researchBrowser.observe(owner, args.sessionId);

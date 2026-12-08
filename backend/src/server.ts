@@ -473,7 +473,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   }
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
-  const researchBrowser = new ResearchBrowserRuntime({ root: join(storageRoot, "research-browser"), executable: options.browser?.executable });
+  const researchBrowser = new ResearchBrowserRuntime({ root: join(storageRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });
   const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
   const events = new EventBus(store);
   const unsubscribeAuthorization = events.subscribe(event => browserWorkbench.onBusinessEvent(event));

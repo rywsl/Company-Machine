@@ -589,7 +589,7 @@ export type ForemanResearchGateway = {
 };
 
 export type ResearchBrowserGateway = {
-  open: (owner: string, url: string) => Promise<unknown>;
+  open: (owner: string, url: string, accountId?: string) => Promise<unknown>;
   observe: (owner: string, sessionId: string) => Promise<unknown>;
   step: (owner: string, sessionId: string, action: unknown) => Promise<unknown>;
   close: (owner: string, sessionId?: string) => Promise<unknown>;
@@ -601,7 +601,8 @@ export function createForemanResearchGateway(options: ForemanResearchOptions & {
     execute: async (op, args, context) => {
       if (op === "research.browser.open") {
         if (!options.browser || typeof args.url !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器需要公开 HTTPS URL");
-        return options.browser.open("foreman:" + context.inboxId, args.url);
+        if (args.accountId !== undefined && typeof args.accountId !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器账号标识无效");
+        return options.browser.open("foreman:" + context.inboxId, args.url, args.accountId as string | undefined);
       }
       if (op === "research.browser.observe") {
         if (!options.browser || typeof args.sessionId !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器会话标识无效");

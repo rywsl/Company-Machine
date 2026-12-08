@@ -366,7 +366,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });
-  const researchBrowser = options.browserOwner?.researchBrowser ?? new ResearchBrowserRuntime({ root: join(asyncRoot, "research-browser"), executable: options.browser?.executable });
+  const researchBrowser = options.browserOwner?.researchBrowser ?? new ResearchBrowserRuntime({ root: join(asyncRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });
   const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
   const harnessDirectory = options.archiveHarnessProfiles && options.archiveHarnessSecretRef
     ? { profiles: options.archiveHarnessProfiles, secretRef: options.archiveHarnessSecretRef }

@@ -4,7 +4,7 @@
 
 浏览器 Machine 是可调用的业务单元。它记录命名账号、入口页面和可选流程，复用该账号在内置 Chrome 中的登录态。Foreman 通过 `business.machine.browser.publish` 登记 Machine，使用 `business.resource.bind` 绑定 `browser_account`。跨生产单元调用时，还需要给调用方绑定该 `machine` 资源。Operator 通过 `machine.list` 发现可调用的网页 Machine。
 
-Foreman 和 Operator 还可以使用独立的研究浏览器处理公开的 JavaScript 页面。Foreman 通过 `research.browser.open`、`research.browser.observe`、`research.browser.step` 和 `research.browser.close` 控制当前轮次的研究会话。Operator 使用同名空间下的 `browser.research.*` 操作控制当前 UnitRun 的研究会话，并可用 `browser.research.screenshot` 获取当前页面的私有截图。每个会话使用独立 Chrome profile、标签页和租约，调用 `close` 或服务关闭时清理。研究浏览器不读取或修改 Browser Machine 的账号、标签页、登录态、recipe 和调用记录。
+Foreman 和 Operator 还可以使用研究浏览器处理公开的 JavaScript 页面。Foreman 通过 `research.browser.open`、`research.browser.observe`、`research.browser.step` 和 `research.browser.close` 控制当前轮次的研究会话。Operator 使用同名空间下的 `browser.research.*` 操作控制当前 UnitRun 的研究会话，并可用 `browser.research.screenshot` 获取当前页面的私有截图。研究运行时复用浏览器工作台的 `ManagedBrowser`、Chrome 可执行文件、代理配置、账号 profile 和登录态。`research.browser.open` 可以携带 `accountId`，其值来自 `factory.resources` 返回的已登录浏览器账号。每个会话只新增一个受租约保护的标签页，调用 `close` 或服务关闭时清理该标签页，不关闭共享浏览器。研究浏览器仍通过公开 HTTPS 地址校验和站点租约限制导航范围。
 
 本文件同时规定 Operator 对已登录业务标签页的会话操作，以及脚本闭环与 Operator 开环的分工：
 

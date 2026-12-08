@@ -10,6 +10,7 @@ const RESEARCH_BROWSER_PAGE_TIMEOUT_MS = 30_000;
 
 export type ResearchBrowserSession = {
   id: string;
+  accountId: string;
   url: string;
   title: string;
   text: string;
@@ -22,6 +23,8 @@ export type ResearchBrowserOptions = {
   executable?: string;
   clock?: Clock;
   lookup?: ResearchLookup;
+  /** Reuse the browser workbench instance, including its accounts and profiles. */
+  browser?: ManagedBrowser;
   browserFactory?: (root: string) => ManagedBrowser;
 };
 
@@ -29,6 +32,7 @@ type Session = {
   id: string;
   owner: string;
   root: string;
+  ownsBrowser: boolean;
   accountId: string;
   tabId: string;
   browser: ManagedBrowser;
@@ -41,6 +45,7 @@ const unavailable = (message: string) => new FactoryError("BROWSER_NOT_READY", m
 function pageResult(snapshot: BrowserActionResult, text: BrowserActionResult): ResearchBrowserSession {
   return {
     id: "",
+    accountId: "",
     url: snapshot.url,
     title: snapshot.title,
     text: text.text ?? "",
@@ -104,6 +109,18 @@ export class ResearchBrowserRuntime {
     return resolvePublicResearchUrl(value, this.lookup);
   }
 
+  private sharedAccount(browser: ManagedBrowser, requested?: string): string {
+    if (requested !== undefined) {
+      if (typeof requested !== "string" || !requested || !browser.hasAccount(requested)) {
+        throw new FactoryError("BROWSER_ACCOUNT_MISSING", "研究浏览器账号不存在");
+      }
+      return requested;
+    }
+    const existing = browser.accounts()[0];
+    if (existing) return existing.id;
+    return browser.createAccount({ id: "research", name: "研究浏览器" }).id;
+  }
+
   private async snapshot(session: Session): Promise<ResearchBrowserSession> {
     await session.browser.perform(session.accountId, session.tabId, session.lease, {
       type: "waitFor", selector: "body", timeoutMs: RESEARCH_BROWSER_PAGE_TIMEOUT_MS,
@@ -111,7 +128,7 @@ export class ResearchBrowserRuntime {
     const snapshot = await session.browser.perform(session.accountId, session.tabId, session.lease, { type: "snapshot" });
     const text = await session.browser.perform(session.accountId, session.tabId, session.lease, { type: "read", selector: "body" });
     const result = pageResult(snapshot, text);
-    return { ...result, id: session.id };
+    return { ...result, id: session.id, accountId: session.accountId };
   }
 
   private async perform(session: Session, action: BrowserAction): Promise<BrowserActionResult> {
@@ -121,26 +138,39 @@ export class ResearchBrowserRuntime {
     return session.browser.perform(session.accountId, session.tabId, session.lease, action);
   }
 
-  async open(owner: string, url: string): Promise<ResearchBrowserSession> {
+  async open(owner: string, url: string, requestedAccountId?: string): Promise<ResearchBrowserSession> {
     const target = await this.publicUrl(url);
     const previous = this.owners.get(owner);
     if (previous) await this.close(owner, previous);
     const id = randomUuid();
-    const root = join(this.options.root, id);
-    const browser = this.options.browserFactory?.(root) ?? new ManagedBrowser({ root, executable: this.options.executable, clock: this.options.clock });
+    const shared = this.options.browser;
+    const root = shared ? "" : join(this.options.root, id);
+    const browser = shared ?? this.options.browserFactory?.(root) ?? new ManagedBrowser({ root, executable: this.options.executable, clock: this.options.clock });
+    const accountId = shared ? this.sharedAccount(browser, requestedAccountId) : "research";
+    if (!shared) browser.createAccount({ id: accountId, name: "研究浏览器" });
+    let tabId: string | undefined;
+    let leaseToken: string | undefined;
     try {
       await this.ready(browser);
-      const accountId = "research";
-      browser.createAccount({ id: accountId, name: "研究浏览器" });
       const tab = await browser.openTab(accountId, target.href);
+      tabId = tab.id;
       const lease = await browser.claim(accountId, tab.id, { kind: "agent", id: owner + ":" + id, origins: ["*"] });
-      const session: Session = { id, owner, root, accountId, tabId: tab.id, browser, lease: lease.token };
+      leaseToken = lease.token;
+      const session: Session = { id, owner, root, ownsBrowser: !shared, accountId, tabId: tab.id, browser, lease: lease.token };
       this.sessions.set(id, session);
       this.owners.set(owner, id);
       return await this.snapshot(session);
     } catch (error) {
-      await browser.close().catch(() => undefined);
-      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      this.sessions.delete(id);
+      if (this.owners.get(owner) === id) this.owners.delete(owner);
+      if (tabId) {
+        if (leaseToken) browser.release(accountId, tabId, leaseToken);
+        await browser.closeTab(accountId, tabId).catch(() => undefined);
+      }
+      if (!shared) {
+        await browser.close().catch(() => undefined);
+        rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      }
       throw error;
     }
   }
@@ -170,8 +200,10 @@ export class ResearchBrowserRuntime {
     if (this.owners.get(owner) === targetId) this.owners.delete(owner);
     session.browser.release(session.accountId, session.tabId, session.lease);
     await session.browser.closeTab(session.accountId, session.tabId).catch(() => undefined);
-    await session.browser.close().catch(() => undefined);
-    rmSync(session.root, { recursive: true, force: true, maxRetries: 3 });
+    if (session.ownsBrowser) {
+      await session.browser.close().catch(() => undefined);
+      rmSync(session.root, { recursive: true, force: true, maxRetries: 3 });
+    }
     return { closed: true };
   }
 
