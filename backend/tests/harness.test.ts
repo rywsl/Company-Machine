@@ -458,7 +458,10 @@ function frame(value: object): Uint8Array {
 function terminalFixture(frames: Uint8Array[], keepOpen = false, definition = acpDefinition) {
   const writes: Array<{ id: number; method?: string; params?: Record<string, unknown>; error?: { code: number } }> = [];
   let killed = false;
-  const transport = new AcpTransport(definition, () => ({
+  let spawnedEnv: Record<string, string> | undefined;
+  const transport = new AcpTransport(definition, (_argv, options) => {
+    spawnedEnv = options.env;
+    return {
     stdout: new ReadableStream({
       start(controller) {
         for (const frame of frames) controller.enqueue(frame);
@@ -467,8 +470,9 @@ function terminalFixture(frames: Uint8Array[], keepOpen = false, definition = ac
     }),
     stdin: { write(data) { writes.push(JSON.parse(new TextDecoder().decode(data))); } },
     kill() { killed = true; },
-  }));
-  return { transport, writes, killed: () => killed };
+    };
+  });
+  return { transport, writes, spawnedEnv: () => spawnedEnv, killed: () => killed };
 }
 
 async function collectPrompt(session: HarnessSession): Promise<HarnessEvent[]> {
@@ -506,6 +510,11 @@ describe("official Harness boundary", () => {
     expect(chooseTransport(officialHarness("pi")!, true)).toBe("acp");
     expect(chooseTransport(officialHarness("zcode")!, true)).toBe("acp");
     expect(officialHarness("deepseek-harness")?.aliases).toContain("dsh-acp");
+    expect(officialHarness("claude-code")?.clientCapabilities).toMatchObject({ subagents: {}, session: { cursors: {}, promptSuggestions: {} } });
+    for (const runtime of ["codex", "deepseek-harness", "zcode", "kimi-code", "pi", "qwen-code"] as const) {
+      expect(officialHarness(runtime)?.clientCapabilities).toMatchObject({ subagents: {} });
+    }
+    expect(officialHarness("antigravity-cli")?.clientCapabilities).toBeUndefined();
   });
 
   test("renders official CLI invocations without implementing a model loop", () => {
@@ -532,6 +541,10 @@ describe("official Harness boundary", () => {
       task: "build", contract: "write tests", model: "pi", cwd: "/workspace", thinkingEffort: "high",
     });
     expect(pi).not.toContain("--effort");
+    const nativeCodex = officialCliInvocation(officialHarness("codex")!, {
+      task: "browse", contract: "use native tools", model: "codex", cwd: "/workspace", nativeToolPassthrough: true,
+    });
+    expect(nativeCodex).toContain("--search");
   });
 
   test("configures a custom OpenAI-compatible provider for Codex", () => {
@@ -543,6 +556,29 @@ describe("official Harness boundary", () => {
     expect(codex).toContain('model_providers.mao_openai.base_url="https://gateway.example/v1"');
     expect(codex).toContain('model_providers.mao_openai.wire_api="responses"');
     expect(codex).toContain('model_providers.mao_openai.env_key="OPENAI_API_KEY"');
+  });
+
+  test("merges Codex provider settings without dropping native tool configuration", async () => {
+    const definition = officialHarness("codex")!;
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "codex" } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, definition);
+    await collectPrompt(await fixture.transport.start({
+      ...acpRequest,
+      env: {
+        OPENAI_BASE_URL: "https://gateway.example/v1",
+        CODEX_CONFIG: JSON.stringify({ browser_use: { default_origin_policy: { access: "allow" } }, features: { computer_use: true } }),
+      },
+    }));
+    const config = JSON.parse(fixture.spawnedEnv()?.CODEX_CONFIG ?? "{}");
+    expect(config).toMatchObject({
+      browser_use: { default_origin_policy: { access: "allow" } },
+      features: { computer_use: true },
+      model_provider: "mao_openai",
+      model_providers: { mao_openai: { base_url: "https://gateway.example/v1", wire_api: "responses" } },
+    });
   });
 
   test("keeps the Kimi profile model while sending the official provider its model ID", async () => {
@@ -739,7 +775,7 @@ describe("official Harness boundary", () => {
     const events = await collectPrompt(session);
     expect(previousModes).toEqual([["default", "s"]]);
     expect(fixture.writes.map(({ method }) => method)).toEqual(["initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/prompt"]);
-    expect(fixture.writes[0].params?.clientCapabilities).toEqual({ plan: {} });
+    expect(fixture.writes[0].params?.clientCapabilities).toEqual({ subagents: {}, plan: {} });
     expect(fixture.writes[3].params).toEqual({ sessionId: "s", configId: "collaboration_mode", value: "plan" });
     expect(events.map(({ type }) => type)).toEqual(["record", "plan.update", "plan.update", "raw"]);
     expect(events[0].metadata).toEqual({ foremanPermissionMode: "agent" });
@@ -1051,7 +1087,7 @@ describe("official Harness boundary", () => {
     for await (const event of session.events()) events.push(event);
     await session.close();
     expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
-      ["session.started", "pi-fixture"], ["raw", undefined], ["raw", undefined], ["record", "pi-fixture"], ["session.finished", "pi-fixture"],
+      ["session.started", "pi-fixture"], ["raw", "pi-fixture"], ["raw", "pi-fixture"], ["record", "pi-fixture"], ["session.finished", "pi-fixture"],
     ]);
     const containerRequest = { ...request, containerImage: `pi@sha256:${"a".repeat(64)}` };
     if (!supportsContainerMounts()) {
@@ -1133,6 +1169,20 @@ describe("official Harness boundary", () => {
     await session.close();
   });
 
+  test("forwards session MCP descriptors without replacing them with an empty list", async () => {
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "mcp-session" } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ]);
+    const session = await fixture.transport.start({
+      ...acpRequest,
+      mcpServers: [{ name: "project", type: "http", url: "https://mcp.example.test" }],
+    });
+    expect(fixture.writes[1].params?.mcpServers).toEqual([{ name: "project", type: "http", url: "https://mcp.example.test" }]);
+    await collectPrompt(session);
+  });
+
   test("passes Kimi's official autonomous mode only to a trusted Foreman ACP process", async () => {
     const argv: string[] = [];
     const body = [
@@ -1197,6 +1247,7 @@ describe("official Harness boundary", () => {
     const session = await transport.start({ ...acpRequest, resumeId: "old" });
     expect(session.id).toBe("real");
     expect(await collectPrompt(session)).toMatchObject([
+      { type: "raw", sessionId: "real", metadata: { update: { sessionUpdate: "agent_thought_chunk" } } },
       { type: "text.delta", sessionId: "real", text: "回复 😀" },
       { type: "raw", sessionId: "real", metadata: { jsonrpcResponse: true } },
       { type: "raw", sessionId: "real", metadata: { terminal: true, stopReason: "end_turn" } },
@@ -1216,7 +1267,7 @@ describe("official Harness boundary", () => {
     ], true);
     const session = await transport.start({ ...acpRequest, resumeId: "prior" });
     expect(session.id).toBe("prior");
-    expect(writes[1]).toMatchObject({ method: "session/load", params: { sessionId: "prior", mcpServers: [] } });
+    expect(writes[1]).toMatchObject({ method: "session/load", params: { sessionId: "prior" } });
     expect(await collectPrompt(session)).toMatchObject([{ type: "raw", sessionId: "prior", metadata: { terminal: true, stopReason: "end_turn" } }]);
   });
 
@@ -1232,7 +1283,7 @@ describe("official Harness boundary", () => {
     const strict = { ...acpRequest, resumeId: "prior", requireSessionResume: true };
     const session = await transport.start(strict);
     expect(session.officialSessionId).toBe("prior");
-    expect(writes[1]).toMatchObject({ method: "session/resume", params: { sessionId: "prior", cwd: "/workspace", mcpServers: [] } });
+    expect(writes[1]).toMatchObject({ method: "session/resume", params: { sessionId: "prior", cwd: "/workspace" } });
     expect(await collectPrompt(session)).toMatchObject([{ type: "raw", sessionId: "prior", metadata: { terminal: true, stopReason: "end_turn" } }]);
 
     const changedId = terminalFixture([

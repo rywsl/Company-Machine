@@ -89,6 +89,16 @@ export const harnessControlPlaneRoot = resolve(import.meta.dir, "../..");
 export type OfficialHarnessName = "claude-code" | "codex" | "deepseek-harness" | "zcode" | "kimi-code" | "pi" | "qwen-code" | "antigravity-cli";
 export type HarnessTransportKind = "acp" | "official-cli";
 
+export type HarnessClientCapabilities = {
+  subagents?: Record<string, unknown>;
+  session?: {
+    cursors?: Record<string, unknown>;
+    promptSuggestions?: Record<string, unknown>;
+  };
+};
+
+export type HarnessMcpServer = Record<string, unknown>;
+
 export interface HarnessDefinition {
   id: OfficialHarnessName;
   displayName: string;
@@ -104,6 +114,7 @@ export interface HarnessDefinition {
   transportPreference: HarnessTransportKind;
   transcriptFormat: "json" | "stream-json" | "codex-jsonl" | "acp-events";
   supportsResume: boolean;
+  clientCapabilities?: HarnessClientCapabilities;
 }
 
 export interface HarnessSessionRequest {
@@ -125,6 +136,8 @@ export interface HarnessSessionRequest {
   resumeId?: string;
   requireSessionResume?: boolean;
   onOfficialSession?: (sessionId: string) => Promise<void>;
+  /** Forward the official Harness tool surface for this Foreman turn. */
+  nativeToolPassthrough?: boolean;
   foremanMode?: "plan" | "default";
   /** Enables full external research actions during a trusted Foreman plan turn. */
   foremanResearch?: boolean;
@@ -146,6 +159,8 @@ export interface HarnessSessionRequest {
   platformContractRoot?: string;
   operatorMailbox?: string;
   objectiveWorkerMcp?: ObjectiveWorkerMcp;
+  /** Additional MCP servers declared for this session. */
+  mcpServers?: readonly HarnessMcpServer[];
   /** Foreman-approved Operator container changes. */
   operatorSandboxGrant?: OperatorSandboxGrant;
   /** Canonical host paths resolved from grant writableMounts by the execution context. */
@@ -261,14 +276,16 @@ const piContainerConfigRoot = "/tmp";
 const kimiContainerConfigRoot = "/tmp";
 const kimiDefaultBaseUrl = "https://api.kimi.com/coding/v1";
 
+const acpSubagents: HarnessClientCapabilities = { subagents: {} };
+const claudeCapabilities: HarnessClientCapabilities = { subagents: {}, session: { cursors: {}, promptSuggestions: {} } };
 const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
-  "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", acpExecutable: "claude-agent-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true },
-  codex: { id: "codex", displayName: "Codex", executable: "codex", acpExecutable: "codex-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "codex-jsonl", supportsResume: true },
-  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], acpExecutable: "dsh-acp", acpAliases: ["dsh"], acpArgs: ["--profile", "acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
-  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", acpExecutable: "zcode-acp-server", acpExternal: true, transportPreference: "acp", transcriptFormat: "json", supportsResume: true },
-  "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
-  pi: { id: "pi", displayName: "Pi", executable: "pi", acpExecutable: "openma-pi-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true },
-  "qwen-code": { id: "qwen-code", displayName: "Qwen Code", executable: "qwen", acpArgs: ["--acp"], transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: false },
+  "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", acpExecutable: "claude-agent-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, clientCapabilities: claudeCapabilities },
+  codex: { id: "codex", displayName: "Codex", executable: "codex", acpExecutable: "codex-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "codex-jsonl", supportsResume: true, clientCapabilities: acpSubagents },
+  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], acpExecutable: "dsh-acp", acpAliases: ["dsh"], acpArgs: ["--profile", "acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, clientCapabilities: acpSubagents },
+  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", acpExecutable: "zcode-acp-server", acpExternal: true, transportPreference: "acp", transcriptFormat: "json", supportsResume: true, clientCapabilities: acpSubagents },
+  "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, clientCapabilities: acpSubagents },
+  pi: { id: "pi", displayName: "Pi", executable: "pi", acpExecutable: "openma-pi-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, clientCapabilities: acpSubagents },
+  "qwen-code": { id: "qwen-code", displayName: "Qwen Code", executable: "qwen", acpArgs: ["--acp"], transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: false, clientCapabilities: acpSubagents },
   "antigravity-cli": { id: "antigravity-cli", displayName: "Antigravity CLI", executable: "agy", acpArgs: ["acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
 };
 
@@ -415,7 +432,7 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
     const access = request.foremanMode === "plan" && foremanContainer ? ["--dangerously-bypass-approvals-and-sandbox"]
       : request.foremanMode === "plan" ? planAccess : unattended
       ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
-    return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...access, ...provider, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
+    return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...(request.nativeToolPassthrough ? ["--search"] : []), ...access, ...provider, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
   }
   if (definition.id === "claude-code") {
     const effort = request.thinkingEffort && ["low", "medium", "high", "xhigh", "max"].includes(request.thinkingEffort)
@@ -474,7 +491,7 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
     const event = record.event as { type?: string; delta?: { type?: string; text?: string } } | undefined;
     return event?.type === "content_block_delta" && event.delta?.type === "text_delta" && typeof event.delta.text === "string"
       ? { type: "text.delta", sessionId, text: event.delta.text, metadata: { partial: true }, raw: record }
-      : null;
+      : { type: "raw", sessionId, metadata: record, raw: record };
   }
   if (type === "user") return null;
   const content = message?.content;
@@ -517,6 +534,7 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
       : type.includes("tool") && !type.includes("complete") ? "tool.started"
         : type.includes("complete") || type.includes("finish") || type.endsWith("_end") || type === "agent_settled" || type === "result" ? "session.finished"
           : "text.delta";
+  if (eventType === "text.delta" && text === undefined) return { type: "raw", sessionId, metadata: record, raw: record };
   return { type: eventType, sessionId, text, metadata: record, raw: record };
 }
 
@@ -562,13 +580,13 @@ function decodePiLine(line: string): HarnessEvent | null {
   if (event.type === "tool_execution_start") return { type: "tool.started", raw };
   if (event.type === "tool_execution_end") return { type: "tool.finished", raw };
   if (event.type === "agent_end") return { type: "session.finished", raw };
-  if (event.type !== "message_end" || event.message?.role !== "assistant") return null;
+  if (event.type !== "message_end" || event.message?.role !== "assistant") return { type: "raw", sessionId: typeof event.id === "string" ? event.id : undefined, metadata: raw, raw };
   if (event.message.stopReason === "error" || event.message.stopReason === "aborted") {
     return { type: "raw", metadata: { terminal: true, officialFailure: true, stopReason: event.message.stopReason }, raw: event as unknown as Record<string, unknown> };
   }
   const text = Array.isArray(event.message.content)
     ? event.message.content.filter((part) => part?.type === "text" && typeof part.text === "string").map(({ text }) => text).join("") : "";
-  return text ? { type: "text.delta", text, raw } : null;
+  return text ? { type: "text.delta", text, raw } : { type: "raw", sessionId: typeof event.id === "string" ? event.id : undefined, metadata: raw, raw };
 }
 
 function zcodeResult(body: string): { sessionId: string; response: string } | undefined {

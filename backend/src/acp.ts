@@ -33,6 +33,36 @@ function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+function mergeCodexProviderConfig(raw: string | undefined, baseUrl: string): string {
+  let config: Record<string, unknown> = {};
+  if (raw !== undefined) {
+    try {
+      const parsed = JSON.parse(raw);
+      const value = object(parsed);
+      if (!value) throw new Error("invalid object");
+      config = value;
+    } catch {
+      throw new Error("CODEX_CONFIG must be a JSON object");
+    }
+  }
+  const providers = object(config.model_providers) ?? {};
+  const existing = object(providers.mao_openai) ?? {};
+  return JSON.stringify({
+    ...config,
+    model_provider: "mao_openai",
+    model_providers: {
+      ...providers,
+      mao_openai: {
+        ...existing,
+        name: "MAO",
+        base_url: baseUrl,
+        env_key: "OPENAI_API_KEY",
+        wire_api: "responses",
+      },
+    },
+  });
+}
+
 function modelOption(state: Record<string, unknown>): Record<string, unknown> | undefined {
   return configOptions(state).find((option) => {
     const category = typeof option.category === "string" ? option.category.toLowerCase() : "";
@@ -268,9 +298,12 @@ function decodeAcpEvent(message: Record<string, unknown>): HarnessEvent | null {
       const toolStatus = update?.status ?? nestedToolUpdate?.status;
       if (toolStatus === "completed" || toolStatus === "failed") eventType = "tool.finished";
       else if (discriminator === "tool_call" || toolStatus === "in_progress") eventType = "tool.started";
-      else return null;
+      else return { type: "raw", sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, metadata: params, raw: message };
     } else {
-      if ((discriminator !== undefined && discriminator !== "agent_message_chunk") || text === undefined) return null;
+      if (discriminator !== undefined && discriminator !== "agent_message_chunk") {
+        return { type: "raw", sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, metadata: params, raw: message };
+      }
+      if (text === undefined) return { type: "raw", sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, metadata: params, raw: message };
       eventType = "text.delta";
     }
   } else if (method === "mao.record" || method === "record") eventType = "record";
@@ -399,10 +432,14 @@ class AcpSession implements HarnessSession {
   get officialSessionId(): string { return this.sessionId; }
 
   async initialize(request: HarnessSessionRequest, nativeModel: boolean, definition: HarnessDefinition): Promise<void> {
+    const clientCapabilities = {
+      ...(definition.clientCapabilities ?? {}),
+      ...(request.foremanMode === "plan" ? { plan: {} } : {}),
+    };
     const initialized = await this.request(1, "initialize", {
       protocolVersion: 1,
       clientInfo: { name: "machine-agent-org", version: "1" },
-      clientCapabilities: request.foremanMode === "plan" ? { plan: {} } : {},
+      clientCapabilities,
     });
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent did not negotiate protocol version 1");
     const additionalDirectories = [
@@ -410,12 +447,16 @@ class AcpSession implements HarnessSession {
       ...(request.operatorMailbox ? [request.containerImage ? operatorMailboxTarget + "/requests" : join(request.operatorMailbox, "requests")] : []),
       ...(request.machineWorkspace ? [request.containerImage ? machineWorkspaceTarget : request.machineWorkspace] : []),
     ];
+    const mcpServers = [
+      ...(request.mcpServers ?? []),
+      ...(this.workerMcp ? [{
+        name: "factory", command: objectiveWorkerMcpNode, args: [objectiveWorkerMcpTarget + "/bridge.mjs"], env: [],
+      }] : []),
+    ];
     const workspace = {
       cwd: request.containerImage ? "/tmp" : request.cwd,
       ...(definition.id === "codex" && !request.trustedForeman && additionalDirectories.length ? { additionalDirectories } : {}),
-      mcpServers: this.workerMcp ? [{
-        name: "factory", command: objectiveWorkerMcpNode, args: [objectiveWorkerMcpTarget + "/bridge.mjs"], env: [],
-      }] : [],
+      ...(mcpServers.length ? { mcpServers } : {}),
     };
     let nextId = 2;
     const requestId = () => { if (nextId === PROMPT_ID) nextId++; return nextId++; };
@@ -852,9 +893,7 @@ export class AcpTransport implements HarnessTransport {
     if (this.definition.id === "codex" && unattendedCodexForeman(request)) launchEnv.INITIAL_AGENT_MODE = "agent-full-access";
     if (this.definition.id === "codex" && launchEnv.OPENAI_BASE_URL) {
       launchEnv.MODEL_PROVIDER = "mao_openai";
-      launchEnv.CODEX_CONFIG = JSON.stringify({ model_provider: "mao_openai", model_providers: {
-        mao_openai: { name: "MAO", base_url: launchEnv.OPENAI_BASE_URL, env_key: "OPENAI_API_KEY", wire_api: "responses" },
-      } });
+      launchEnv.CODEX_CONFIG = mergeCodexProviderConfig(launchEnv.CODEX_CONFIG, launchEnv.OPENAI_BASE_URL);
     }
     const process = await this.spawn(command, {
       runtimeId: this.definition.id,
