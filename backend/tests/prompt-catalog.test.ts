@@ -13,13 +13,23 @@ describe("locale settings and prompt catalog", () => {
   });
 
   test("renders equivalent Foreman and Operator prompts in English", () => {
-    expect(promptText("en-US", "foreman.contract")).toContain("You are the Foreman");
+    expect(promptText("en-US", "foreman.contract")).toContain("You are this factory's Foreman");
     expect(promptText("en-US", "operator.task", { runId: "run-1", operator: "Builder", projectId: "project-1" })).toBe("Execute business run run-1. Operator Builder is responsible for project project-1.");
   });
 
+  test("keeps role contracts short and leaves native Harness capabilities open", () => {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      expect(promptText(locale, "foreman.contract").length).toBeLessThan(500);
+      expect(promptText(locale, "foreman.planContract").length).toBeLessThan(600);
+      expect(promptText(locale, "operator.contract").length).toBeLessThan(600);
+      expect(promptText(locale, "foreman.contract")).not.toContain("find /");
+      expect(promptText(locale, "operator.contract")).not.toContain("mao.record");
+    }
+  });
+
   for (const [locale, role, readOnly] of [
-    ["zh-CN", "本工厂的最高运营管理员", "只读"],
-    ["en-US", "the highest operational administrator for this factory", "read-only"],
+    ["zh-CN", "你是本工厂厂长", "只读"],
+    ["en-US", "You are this factory's Foreman", "read-only"],
   ] as const) test(`${locale} Foreman retains the factory role in execution, planning, and result notifications`, () => {
     expect(promptText(locale, "foreman.contract")).toContain(role);
     expect(promptText(locale, "foreman.planContract")).toContain(role);

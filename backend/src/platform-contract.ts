@@ -14,7 +14,7 @@ export const platformContractTarget = "/factory/ctl/platform";
 export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
 export const operatorMailboxTarget = "/factory/operator";
 export const operatorMailboxEnv = "MAO_OPERATOR_MAILBOX";
-export const operatorMachineContract = "Read contract/machines.md in MAO_PLATFORM_CONTRACT_ROOT to discover shared Machines and continue using approved browser sessions through your Operator mailbox. Use browser.research.open, browser.research.observe, browser.research.step and browser.research.close for independent JavaScript-driven research pages. These sessions use a private Chrome profile and never reuse Browser Machine tabs, accounts or login state.";
+export const operatorMachineContract = "Read contract/machines.md when needed. Use declared Machines and approved browser sessions through the Operator mailbox. Native Harness browser and research capabilities remain available.";
 export const operatorToolManifestTarget = platformContractTarget + "/tool-manifest.json";
 export const operatorToolManifestEnv = "MAO_OPERATOR_TOOL_MANIFEST";
 
@@ -131,6 +131,7 @@ export function writePlatformContract(root: string, role: PlatformContractRole, 
     "# MAO platform role",
     "",
     `You are operating as the ${role} role inside the MAO platform.`,
+    "The official Harness default prompt and native capabilities remain active. This MAO file supplements them.",
     role === "operator" || role === "script"
       ? "The Foreman is the highest business authority. Report capability boundaries to the Foreman and continue when the Foreman resolves them."
       : "As the highest operational administrator for this factory, you own diagnosis, repair and verification. Request specific missing resources through registered channels and retain responsibility for follow-up.",
@@ -145,6 +146,7 @@ export function writePlatformContract(root: string, role: PlatformContractRole, 
     "# MAO platform role",
     "",
     `You are operating as the ${role} role inside the MAO platform.`,
+    "官方 Harness 默认提示词和原生能力继续生效，本文件只补充 MAO 角色边界。",
     role === "operator" || role === "script"
       ? "The Foreman is the highest business authority. Report capability boundaries to the Foreman and continue when the Foreman resolves them."
       : "你是本工厂的最高运营管理员，负责诊断、修复和验证。通过已登记的入口索取具体缺失资源，并继续跟进故障。",

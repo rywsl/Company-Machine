@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
+import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, harnessPrompt, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
 import type { HarnessEvent, HarnessSession } from "../src/harness";
@@ -38,7 +38,7 @@ test("Foreman platform contract prioritizes declared business operations over en
   try {
     writePlatformContract(root, "foreman");
     const instructions = await Bun.file(join(root, "AGENTS.md")).text();
-    expect(instructions).toContain("本工厂的最高运营管理员");
+    expect(instructions).toContain("你是本工厂的最高运营管理员");
     expect(instructions).toContain("继续跟进故障");
     expect(instructions).toContain("use the mounted platform mailbox or declared business API first");
     expect(instructions).toContain("Do not run broad environment discovery");
@@ -46,6 +46,13 @@ test("Foreman platform contract prioritizes declared business operations over en
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("preserves the official Harness prompt prefix and appends MAO context", () => {
+  const prompt = harnessPrompt("MAO contract", "user task");
+  expect(prompt).toMatch(/^Keep the official Harness default system prompt, native tool instructions, and session capabilities active\./);
+  expect(prompt).toContain("MAO contract");
+  expect(prompt.endsWith("user task")).toBe(true);
 });
 
 test("Harness endpoints reject credential-bearing query strings", () => {
@@ -643,17 +650,18 @@ describe("official Harness boundary", () => {
 
   test("uses the documented headless invocations for Pi and Qwen Code", () => {
     const request = { task: "build", contract: "write tests", model: "target/model", cwd: "/workspace" };
+    const prompt = harnessPrompt(request.contract, request.task);
     expect(officialCliInvocation(officialHarness("pi")!, request)).toEqual([
-      "pi", "--print", "--mode", "json", "--model", "target/model", "write tests\n\nbuild",
+      "pi", "--print", "--mode", "json", "--model", "target/model", prompt,
     ]);
     expect(officialCliInvocation(officialHarness("pi")!, { ...request, resumeId: "session-1" })).toEqual([
-      "pi", "--print", "--mode", "json", "--model", "target/model", "--session", "session-1", "write tests\n\nbuild",
+      "pi", "--print", "--mode", "json", "--model", "target/model", "--session", "session-1", prompt,
     ]);
     expect(officialCliInvocation(officialHarness("qwen-code")!, request)).toEqual([
-      "qwen", "-p", "write tests\n\nbuild", "--model", "target/model", "--output-format", "stream-json",
+      "qwen", "-p", prompt, "--model", "target/model", "--output-format", "stream-json",
     ]);
     expect(officialCliInvocation(officialHarness("qwen-code")!, { ...request, env: { OPENAI_API_KEY: "fixture-only" } })).toEqual([
-      "qwen", "-p", "write tests\n\nbuild", "--model", "target/model", "--output-format", "stream-json", "--auth-type", "openai",
+      "qwen", "-p", prompt, "--model", "target/model", "--output-format", "stream-json", "--auth-type", "openai",
     ]);
   });
 
@@ -662,7 +670,7 @@ describe("official Harness boundary", () => {
     expect(definition.transportPreference).toBe("acp");
     expect(officialAcpExecutable(definition)).toEqual(["agy", "acp"]);
     expect(officialCliInvocation(definition, { task: "build", contract: "write tests", model: "gemini-3-pro", cwd: "/workspace" })).toEqual([
-      "agy", "--prompt", "write tests\n\nbuild", "--model", "gemini-3-pro", "--output-format", "stream-json",
+      "agy", "--prompt", harnessPrompt("write tests", "build"), "--model", "gemini-3-pro", "--output-format", "stream-json",
     ]);
   });
 
@@ -1079,7 +1087,7 @@ describe("official Harness boundary", () => {
       { type: "agent_end" },
     ].map((event) => JSON.stringify(event)).join("\n");
     const transport = new OfficialCliTransport(definition, (argv) => {
-      expect(argv).toEqual(["pi", "--print", "--mode", "json", "--provider", "openai", "--model", "fixture", "test\n\nprobe"]);
+      expect(argv).toEqual(["pi", "--print", "--mode", "json", "--provider", "openai", "--model", "fixture", harnessPrompt("test", "probe")]);
       return { stdout: new Blob([output]).stream(), kill() {} };
     });
     const session = await transport.start(request);
@@ -1122,7 +1130,7 @@ describe("official Harness boundary", () => {
     const result = JSON.stringify({ sessionId: "sess_fixture", response: '{"type":"mao.record","kind":"test"}',
       projection: { status: "idle" } }, null, 2);
     const transport = new OfficialCliTransport(definition, (argv, options) => {
-      expect(argv.slice(-8)).toEqual(["--prompt", "contract\n\nwork", "--json", "--no-color", "--mode", "guarded", "--resume", "sess_fixture"]);
+      expect(argv.slice(-8)).toEqual(["--prompt", harnessPrompt("contract", "work"), "--json", "--no-color", "--mode", "guarded", "--resume", "sess_fixture"]);
       expect(options.zcodeModel).toBe("fixture");
       return { stdout: new Blob([result.slice(0, 17), result.slice(17)]).stream(), exited: Promise.resolve(0), kill() {} };
     });

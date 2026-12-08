@@ -4,7 +4,7 @@ import { bundledNode, ensureHarnessAdapter, releaseEntry } from "./harness-adapt
 import { officialHarness } from "./harness";
 import { getActivePlatformSettings } from "./platform-settings";
 import type { HarnessDefinition, HarnessEvent, HarnessPlanEntry, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
-import { decodeOfficialLine, officialAcpExecutable, spawnOfficialProcess } from "./harness";
+import { decodeOfficialLine, harnessPrompt, officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
 import { objectiveWorkerToolFromTitle, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { materialOutputRoot } from "./material-files";
@@ -579,7 +579,7 @@ class AcpSession implements HarnessSession {
     this.promptStarted = true;
     await this.write({ jsonrpc: "2.0", id: PROMPT_ID, method: "session/prompt", params: {
       sessionId: this.id,
-      prompt: [{ type: "text", text: request.contract + "\n\n" + request.task }],
+      prompt: [{ type: "text", text: harnessPrompt(request.contract, request.task) }],
     } });
     await request.onOfficialSession?.(this.id);
   }
