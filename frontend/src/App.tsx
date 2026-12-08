@@ -5367,12 +5367,12 @@ export function App(): ReactElement {
     [layout],
   );
 
-  const sendToForeman = async (text: string, attachedRefs?: ContextReference[]) => {
+  const sendToForeman = async (text: string, attachedRefs?: ContextReference[], appendToInboxId?: string) => {
     try {
       const referencedScopes = new Set((attachedRefs ?? []).map((reference) => reference.businessSystemId).filter(Boolean));
       const refScope = referencedScopes.size === 1 ? [...referencedScopes][0] : undefined;
       const targetScope = referencedScopes.size > 1 ? undefined : refScope ? { business_system_id: refScope } : activeWebScope();
-      const response = await sendTalk(text, targetScope, attachedRefs);
+      const response = await sendTalk(text, targetScope, attachedRefs, appendToInboxId);
       if (response.foremanTurn) rememberTurn(response.foremanTurn);
       setTalk((items) => (items.some((item) => item.id === response.message.id) ? items : [...items, response.message]));
     } catch (cause) {

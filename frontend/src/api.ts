@@ -223,10 +223,10 @@ export const ensureRuntime = () => api<{ dependency: { state: string; message?: 
   method: "POST",
   headers: { "Content-Type": "application/json" },
 });
-export const sendTalk = (text: string, scope?: WebScope, references?: ContextReference[]) => api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
+export const sendTalk = (text: string, scope?: WebScope, references?: ContextReference[], appendToInboxId?: string) => api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ text, ...scope, ...(references?.length ? { references } : {}) }),
+  body: JSON.stringify({ text, ...scope, ...(references?.length ? { references } : {}), ...(appendToInboxId ? { append_to_inbox_id: appendToInboxId } : {}) }),
 });
 export const sendArtifactFeedback = (text: string, artifactRef: string, scope?: WebScope) => api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
   method: "POST",

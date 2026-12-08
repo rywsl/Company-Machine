@@ -265,7 +265,7 @@ export function ForemanCopilotDock({
   onSetPlanMode: (enabled: boolean) => Promise<void>;
   onExecutePlan: (plan: ForemanPlan) => Promise<void>;
   onClose: () => void;
-  onSend: (text: string, refs?: ContextReference[]) => Promise<void>;
+  onSend: (text: string, refs?: ContextReference[], appendToInboxId?: string) => Promise<void>;
   onAddReference: (ref: ContextReference) => void;
   onCancel: (id: string) => Promise<void>;
   onRetried: (turn: ForemanTurn, message: TalkMessage) => void;
@@ -288,6 +288,8 @@ export function ForemanCopilotDock({
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [showCancelled, setShowCancelled] = useState(false);
   const [startingNewSession, setStartingNewSession] = useState(false);
+  const [appendToInboxId, setAppendToInboxId] = useState<string>();
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [hiddenMessageIds, setHiddenMessageIds] = useState<Set<string>>(() => {
     try {
       const stored = window.localStorage.getItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`);
@@ -469,14 +471,24 @@ export function ForemanCopilotDock({
       const attachmentNote = attachments.length
         ? `\n\n附件：${attachments.map((file) => file.name).join("、")}`
         : "";
-      await onSend(`${text.trim()}${attachmentNote}`.trim(), references);
+      await onSend(`${text.trim()}${attachmentNote}`.trim(), references, appendToInboxId);
       setText("");
       setAttachments([]);
+      setAppendToInboxId(undefined);
       onClearReferences();
     } finally {
       setSending(false);
     }
   };
+
+  const appendButton = (turn: ForemanTurn) => (runningIds.has(turn.id) || turn.status === "paused") && (
+    <button type="button" className="text-button" disabled={Boolean(pausing || cancelling)} onClick={() => {
+      setAppendToInboxId(turn.id);
+      composerInputRef.current?.focus();
+    }}>
+      附加对话
+    </button>
+  );
 
   const togglePlanMode = async () => {
     if (planAction || sending) return;
@@ -956,6 +968,7 @@ export function ForemanCopilotDock({
                 <footer className="talk-turn-footer">
                   {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : turn ? turnStatusLine(turn, lastMessage) : lastMessage.state}
                   {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
+                  {turn && appendButton(turn)}
                   {active && pauseButton(turn)}
                   {turn && resumeButton(turn)}
                   {turn && cancelButton(turn)}
@@ -995,11 +1008,12 @@ export function ForemanCopilotDock({
           )}
           <div className="talk-input-wrap">
             <textarea
+              ref={composerInputRef}
               value={text}
               disabled={!chatReady}
               onChange={(event) => handleTextChange(event.target.value)}
               onKeyDown={handleInputKeyDown}
-              placeholder={chatReady ? "和 Foreman 一起工作" : "先配置 Foreman 的接口密钥"}
+              placeholder={chatReady ? (appendToInboxId ? "补充当前会话的信息" : "和 Foreman 一起工作") : "先配置 Foreman 的接口密钥"}
               rows={3}
             />
             {mentionQuery !== null && <MentionPicker query={mentionQuery} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => setMentionQuery(null)} />}
