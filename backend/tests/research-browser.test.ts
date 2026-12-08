@@ -72,6 +72,18 @@ test("research browser factory fallback still cleans up its private profile", as
   expect(existsSync(browsers[0].roots[0])).toBe(false);
 });
 
+test("research browser requires an account when the workbench has multiple accounts", async () => {
+  const browser = new FakeBrowser();
+  browser.accountRecords.push("writer");
+  const runtime = new ResearchBrowserRuntime({
+    root: mkdtempSync(join(tmpdir(), "mao-research-browser-test-")),
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    browser: browser as never,
+  });
+  await expect(runtime.open("foreman:turn-3", "https://example.com/", undefined))
+    .rejects.toHaveProperty("code", "BROWSER_ACCOUNT_REQUIRED");
+});
+
 test("research browser rejects private DNS results", async () => {
   const runtime = new ResearchBrowserRuntime({
     root: mkdtempSync(join(tmpdir(), "mao-research-browser-test-")),

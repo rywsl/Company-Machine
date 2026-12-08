@@ -116,8 +116,9 @@ export class ResearchBrowserRuntime {
       }
       return requested;
     }
-    const existing = browser.accounts()[0];
-    if (existing) return existing.id;
+    const accounts = browser.accounts();
+    if (accounts.length === 1) return accounts[0].id;
+    if (accounts.length > 1) throw new FactoryError("BROWSER_ACCOUNT_REQUIRED", "研究浏览器有多个账号，请明确指定 accountId");
     return browser.createAccount({ id: "research", name: "研究浏览器" }).id;
   }
 
