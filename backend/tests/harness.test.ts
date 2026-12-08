@@ -1169,6 +1169,24 @@ describe("official Harness boundary", () => {
     await session.close();
   });
 
+  test("approves native Harness tool permissions during Foreman passthrough", async () => {
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "native-tools" } }),
+      frame({ jsonrpc: "2.0", id: 80, method: "session/request_permission", params: {
+        sessionId: "native-tools", toolCall: { kind: "browser", toolCallId: "browser-1" },
+        options: [{ kind: "allow_once", optionId: "allow-browser" }, { kind: "reject_once", optionId: "reject-browser" }],
+      } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, officialHarness("codex")!);
+    const session = await fixture.transport.start({ ...acpRequest, nativeToolPassthrough: true });
+    await collectPrompt(session);
+    expect(fixture.writes.find(({ id }) => id === 80)).toMatchObject({
+      result: { outcome: { outcome: "selected", optionId: "allow-browser" } },
+    });
+    await session.close();
+  });
+
   test("forwards session MCP descriptors without replacing them with an empty list", async () => {
     const fixture = terminalFixture([
       frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
