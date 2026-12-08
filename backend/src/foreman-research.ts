@@ -214,7 +214,7 @@ async function dohLookup(hostname: string, signal?: AbortSignal): Promise<Resear
 export async function defaultResearchLookup(hostname: string, signal?: AbortSignal): Promise<readonly ResearchAddress[]> {
   let addresses: ResearchAddress[] = [];
   try {
-    addresses = (await dnsLookup(hostname, { all: true, verbatim: true })).map(item => ({
+    addresses = (await dnsLookup(hostname, { all: true })).map(item => ({
       address: item.address, family: item.family as 4 | 6,
     }));
   } catch {
@@ -382,7 +382,7 @@ export async function fetchResearchUrl(input: string | ResearchRequest, options:
     const timeout = timeoutSignal(timeoutMs, signal);
     let response: Response;
     try {
-      response = await fetcher(url, { method: currentMethod, redirect: "manual", signal: timeout.signal, headers, ...(currentBody ? { body: currentBody } : {}) });
+      response = await fetcher(url, { method: currentMethod, redirect: "manual", signal: timeout.signal, headers, ...(currentBody ? { body: currentBody as unknown as BodyInit } : {}) });
     } catch (cause) {
       const timedOut = timeout.signal.aborted;
       timeout.close();

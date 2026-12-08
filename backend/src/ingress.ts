@@ -152,7 +152,7 @@ export class AsyncIngressService {
   private async linkedStatus(record: IngressRequest): Promise<IngressRequest> {
     if (!record.runId || !["queued", "running"].includes(record.status)) return record;
     const run = await this.store.getBusinessRun(record.runId);
-    return run ? { ...record, status: run.status } : record;
+    return run ? { ...record, status: run.status === "paused" ? "running" : run.status } : record;
   }
   private publicRequest(record?: IngressRequest): IngressRequest | undefined {
     if (!record) return undefined;
@@ -194,7 +194,7 @@ export class AsyncIngressService {
       run = await this.store.findBusinessRun({ businessSystemId: current.businessSystemId, ...this.runIdentity(current) });
     }
     if (!run) return this.publicRequest(current);
-    const status = run.status;
+    const status = run.status === "paused" ? "running" : run.status;
     const updated = await this.store.updateIngressRequest(id, { status, runId: run?.id, error: status === "failed" ? "business-run-has-no-executable-units" : undefined });
     if (updated) this.dispatchQueued(updated);
     return this.publicRequest(updated);

@@ -199,8 +199,8 @@ export class ForemanPlanTurn {
     const staleProposal = this.withdrawnBody !== undefined && parsed.proposals.some((proposal) => proposal.body === this.withdrawnBody);
     if (this.fallbackDraft) return staleProposal ? parsed.prose.trim() : text;
     if (!this.nativeBody && !this.executing && staleProposal && this.withdrawnPrefix !== undefined && this.published?.status === "draft") return parsed.prose.trim();
-    if (!this.nativeBody && !this.executing && parsed.proposals.some((proposal) => proposal.complete && text.slice(proposal.end).trim())) return parsed.prose.trim();
-    if (this.withdrawnPrefix !== undefined && text.trim().length > body.length) return text;
+    if (body !== undefined && !this.nativeBody && !this.executing && parsed.proposals.some((proposal) => proposal.complete && text.slice(proposal.end).trim())) return parsed.prose.trim();
+    if (this.withdrawnPrefix !== undefined && body !== undefined && text.trim().length > body.length) return text;
     const { prose, proposals } = parsed;
     if (!body) return prose.trim();
     if (proposals.length === 1 && proposals[0].complete && proposals[0].body === body && this.withdrawnPrefix === undefined) return text;
