@@ -204,7 +204,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     return { method: "GET", path: scope.projectId ? path + "?project_id=" + encodeURIComponent(scope.projectId) : path };
   }
   const { systemId, projectId, unitId, harness, model, graph, kind, ref, summary, recordType, files, inputs, outputs } = args;
-  if (op === "factory.resources") {
+  if (op === "factory.resources" || op === "external.resources") {
     const { after, q } = args;
     if ((after !== undefined && (typeof after !== "string" || after.length > 256))
       || (q !== undefined && (typeof q !== "string" || q.length > 160))) return;
@@ -213,16 +213,18 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     if (typeof q === "string") parameters.set("q", q);
     return { method: "GET", path: "/api/v1/factory/resources?" + parameters };
   }
-  if (op === "business.resource.resolve") {
+  const externalResourceOp = op.startsWith("external.resource.") ? "business.resource." + op.slice("external.resource.".length) : op;
+  if (op === "business.resource.resolve" || op === "external.resource.resolve" || externalResourceOp === "business.resource.resolve") {
     if (!identifier(args.signalId) || !identifier(args.name) || typeof kind !== "string"
       || (kind !== "request_human" && !identifier(args.resourceId))) return;
     const purpose = typeof args.purpose === "string" ? (scope.redactText?.(args.purpose) ?? args.purpose) : undefined;
     return { method: "POST", path: "/api/v1/factory/resources/resolve", body: { signalId: args.signalId, name: args.name, kind, resourceId: args.resourceId, purpose } };
   }
-  if (op === "business.resource.bind" || op === "business.resource.revoke") {
+  if (op === "business.resource.bind" || op === "business.resource.revoke" || op === "external.resource.bind" || op === "external.resource.revoke"
+    || externalResourceOp === "business.resource.bind" || externalResourceOp === "business.resource.revoke") {
     if (!identifier(systemId) || !scope.systems.has(systemId) || !identifier(unitId) || typeof kind !== "string"
       || !identifier(args.resourceId) || (args.name !== undefined && !identifier(args.name))) return;
-    return { method: "POST", path: "/api/v1/factory/resources/" + op.split(".").at(-1), body: { systemId, unitId, kind, resourceId: args.resourceId, name: args.name } };
+    return { method: "POST", path: "/api/v1/factory/resources/" + externalResourceOp.split(".").at(-1), body: { systemId, unitId, kind, resourceId: args.resourceId, name: args.name } };
   }
   if (op === "factory.links") return { method: "GET", path: "/api/v1/factory/links" };
   if (op === "factory.link.connect" || op === "factory.link.disconnect") {
@@ -540,7 +542,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
 
 function reported(op: string, value: unknown, scope: Scope): unknown {
   if (op === "business.run.parameters") return { parameters: businessRunParameters(value) };
-  if (op === "factory.resources") return value;
+  if (op === "factory.resources" || op === "external.resources") return value;
   if (op === "factory.links") {
     const result = object(value) ? value : {};
     const systems = Array.isArray(result.systems) ? result.systems.filter((item) => object(item) && typeof item.id === "string" && scope.systems.has(item.id)) : [];
@@ -604,7 +606,7 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
     }).filter(Boolean);
   }
   if (!object(value)) return null;
-  if (op.startsWith("business.resource.")) return value;
+  if (op.startsWith("business.resource.") || op.startsWith("external.resource.")) return value;
   if (op === "factory.link.connect" || op === "factory.link.disconnect") {
     return { ...parseFactoryLink(value), changed: value.changed === true };
   }
@@ -1114,7 +1116,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             configurationTargets.set(businessRequest, scope.configurationTargetIds);
           }
           if (op === "business.permission.respond") permissionResponseScopes.set(businessRequest, scope.inboxId);
-          if (op === "factory.resources" || op === "project.secret.request" || op.startsWith("business.resource.")) resourceScopes.set(businessRequest, { inboxId: scope.inboxId, projectScope: scope.projectId });
+          if (op === "factory.resources" || op === "external.resources" || op === "project.secret.request" || op.startsWith("business.resource.") || op.startsWith("external.resource.")) resourceScopes.set(businessRequest, { inboxId: scope.inboxId, projectScope: scope.projectId });
           const response = await fetchBusiness(businessRequest);
           if (op === "project.secret.request" && response.status === 400) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");
