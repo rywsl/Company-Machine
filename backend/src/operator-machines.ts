@@ -78,8 +78,9 @@ export function operatorMachines(
         if (!machine) return [];
         const browser = runtime.browser && browserMachineDefinition(machine);
         const definition = browser ?? authoredMachineForCaller(machine, caller.businessSystemId, true);
+        const tools = definition && "tools" in definition && Array.isArray(definition.tools) ? definition.tools as Array<{ name: string; inputSchema?: unknown; outputSchema?: unknown; effects?: unknown; productKinds?: unknown }> : [];
         return definition ? [{ id: machine.id, name: machine.name, systemId: machine.businessSystemId, access: definition.access, usage: definition.usage,
-          ...(definition.tools?.length ? { tools: definition.tools.map(({ name, inputSchema, outputSchema, effects, productKinds }) => ({ name, inputSchema, outputSchema, effects, productKinds })) } : {}),
+          ...(tools.length ? { tools: tools.map(({ name, inputSchema, outputSchema, effects, productKinds }) => ({ name, inputSchema, outputSchema, effects, productKinds })) } : {}),
           ...(browser && { kind: "browser" }) }] : [];
       });
       return { items, nextCursor: ids.length > 50 ? ids[49].id : null };
