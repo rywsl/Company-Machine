@@ -237,7 +237,7 @@ export class MachineGit {
     const output = before
       ? await this.call(["diff", "--name-only", "--no-renames", before, after], { max: 2 * 1024 * 1024 })
       : await this.call(["ls-tree", "-r", "--name-only", after], { max: 2 * 1024 * 1024 });
-    return [...new Set(output!.toString().split(/\r?\n/u).map(value => value.trim()).filter(Boolean))].sort();
+    return [...new Set(output!.toString().split(/\r?\n/u).map((value: string) => value.trim()).filter(Boolean))].sort();
   }
 
   async snapshot(commit: string) {

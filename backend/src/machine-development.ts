@@ -206,7 +206,7 @@ export class MachineDevelopment {
           await this.checkActor(actor, systemId, unit.projectId);
         });
       if (committed.status !== "committed") return committed;
-      const changedPaths = await git.changedPaths(commitExpected, committed.commit);
+      const changedPaths = await git.changedPaths(commitExpected, committed.commit) as string[];
       const { files, sourceRef } = await git.snapshot(committed.commit);
       const runtime = manifestFor(files);
       const ownershipDigest = machineOwnershipDigest(runtime);

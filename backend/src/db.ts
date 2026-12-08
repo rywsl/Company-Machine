@@ -2552,12 +2552,13 @@ export class SqliteStore {
       ...(input.revisionId && { revisionId: input.revisionId }), ...(input.ownershipDigest && { ownershipDigest: input.ownershipDigest }),
     };
     if (!isMachineProducerProof(proof)) throw new Error("MACHINE_PRODUCER_REQUIRED");
+    const projectId = machine.projectId;
     return this.db.transaction(() => {
       const outputs: string[] = [];
       for (const [index, product] of input.products.entries()) {
         const rawRecordType = product.record_type ?? product.recordType;
         if (rawRecordType !== undefined && rawRecordType !== "artifact" && rawRecordType !== "material") throw new Error("MACHINE_PRODUCT_INVALID");
-        const recordType = rawRecordType === "artifact" ? "artifact" : "material";
+        const recordType: "artifact" | "material" = rawRecordType === "artifact" ? "artifact" : "material";
         const kind = typeof product.kind === "string" && product.kind.trim() ? product.kind : undefined;
         const summary = typeof product.summary === "string" && product.summary.trim() ? product.summary : undefined;
         if (!kind || !summary) throw new Error("MACHINE_PRODUCT_INVALID");
@@ -2573,13 +2574,13 @@ export class SqliteStore {
           return typeof item.ref !== "string" || !/^cas:\/\/sha256:[0-9a-f]{64}$/.test(item.ref)
             || !/^sha256:[0-9a-f]{64}$/.test(String(item.digest)) || !Number.isSafeInteger(item.size) || (item.size as number) < 0;
         }))) throw new Error("MACHINE_PRODUCT_FILE_INVALID");
-        const existing = this.db.query("SELECT * FROM artifacts WHERE project_id=? AND ref=? ORDER BY created_at,id LIMIT 1").get(machine.projectId, ref) as any;
+        const existing = this.db.query("SELECT * FROM artifacts WHERE project_id=? AND ref=? ORDER BY created_at,id LIMIT 1").get(projectId, ref) as any;
         if (existing) {
           const previous = this.artifactFromRow(existing);
           if (!sameMachineProducerProof(previous.producer, proof)) throw new Error("MACHINE_OUTPUT_IDENTITY_CONFLICT");
         }
         const artifact = existing ? this.artifactFromRow(existing) : this.addArtifact({
-          projectId: machine.projectId, recordType, kind, ref, summary,
+          projectId, recordType, kind, ref, summary,
           title: typeof product.title === "string" ? product.title : undefined,
           description: typeof product.description === "string" ? product.description : undefined,
           purpose: typeof product.purpose === "string" ? product.purpose : undefined,
