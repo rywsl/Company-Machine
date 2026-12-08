@@ -445,14 +445,11 @@ test("returns a scoped async mailbox decision in the Operator's next execution",
       }
       operatorTurns++;
       if (operatorTurns === 1) return fakeProcess([JSON.stringify({
-        type: "operator.signal", kind: "permission_request", severity: "blocking",
+        type: "mao.operator_signal", kind: "permission_request", severity: "blocking",
         summary: "Please give the container a writable root", permission_request: { readOnly: false },
       })]);
       resumedPrompt = argv.join(" ");
-      return fakeProcess([
-        JSON.stringify({ type: "mao.record", kind: "permission.received", ref: "material://permission-feedback", summary: "Permission feedback received" }),
-        JSON.stringify({ type: "result", result: "Done" }),
-      ]);
+      return fakeProcess([JSON.stringify({ type: "result", result: "Done" })]);
     },
   });
   try {
@@ -841,15 +838,15 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
     });
     await app.foreman.dispatch(body.foreman_inbox_id);
     expect(replies.map(({ error }) => error?.code ?? null)).toEqual([
-      null, null, null, null, "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, null, null, null, "FOREMAN_OPERATION_INVALID", null, null, null, null, null, null, null,
+      null, null, null, null, "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", null, null, null, null, null, null, null,
     ]);
     expect(replies[0].result).toHaveLength(2);
     expect(replies[8].result).toMatchObject({ id: project.id + ":operator", harness: "codex", model: "fixture-model" });
     expect(replies[18].result).toMatchObject({ id: project.id + ":operator", language: "javascript" });
     expect(replies[19].result).toMatchObject({ id: project.id + ":operator", source: "console.log('script');" });
-    expect(app.store.listArtifacts(project.id)[0]).toMatchObject({ ref: "material://note" });
-    expect(app.store.listBusinessConversions(project.businessSystemId!)[0]).toMatchObject({ kind: "publish" });
-    expect(app.store.listBusinessRuns(project.businessSystemId!)).toHaveLength(1);
+    expect(app.store.listArtifacts(project.id)).toEqual([]);
+    expect(app.store.listBusinessConversions(project.businessSystemId!)).toEqual([]);
+    expect(app.store.listBusinessRuns(project.businessSystemId!)).toHaveLength(0);
     const persistedGraph = app.store.getBusinessSystem(project.businessSystemId!)?.metadata.graph as { nodes?: unknown; edges?: unknown } | undefined;
     expect(Array.isArray(persistedGraph?.nodes)).toBe(true);
     expect(Array.isArray(persistedGraph?.edges)).toBe(true);

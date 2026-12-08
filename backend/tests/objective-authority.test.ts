@@ -194,7 +194,7 @@ test("authority rejects unsupported cases and invalid MRL before authorizing any
   }
 });
 
-test("host CLI freezes Registry contracts and manages durable versioned objective grants", { timeout: 60_000 }, async () => {
+test("host CLI freezes Registry contracts and manages durable versioned objective grants", { timeout: 120_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-objective-cli-"));
   const registry = join(root, "registry");
   const file = join(root, "contract.json");

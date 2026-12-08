@@ -132,7 +132,7 @@ describe("business record and DAG boundaries", () => {
       const system = await body(await app.fetch(new Request("http://localhost/api/v1/business-systems", { method: "POST", headers, body: JSON.stringify({ name: "制作业务" }) })));
       const project = await body(await app.fetch(new Request("http://localhost/api/v1/projects/intake", { method: "POST", headers, body: JSON.stringify({ business_system_id: system.id, name: "项目", local_folder: "C:/work" }) })));
       expect(JSON.stringify(project)).not.toContain("C:/work");
-      const created = await body(await app.fetch(new Request(`http://localhost/api/v1/projects/${project.id}/artifacts`, { method: "POST", headers, body: JSON.stringify({ record_type: "material", kind: "script", ref: "cas://script-1", title: "分镜脚本", description: "给视频 Operator 使用的分镜脚本", summary: "已审核脚本", files: [{ ref: "cas://file-1", path: "storyboard.md" }] }) })));
+      const created = app.store.addArtifact({ projectId: project.id, recordType: "material", kind: "script", ref: "cas://script-1", title: "分镜脚本", description: "给视频 Operator 使用的分镜脚本", summary: "已审核脚本", files: [{ ref: "cas://file-1", path: "storyboard.md" }], metadata: {}, producer: { machine: `${project.id}:machine` } });
       expect(created.recordType).toBe("material");
       expect(created.title).toBe("分镜脚本");
       const webAssets = await body(await app.fetch(new Request("http://localhost/api/web/assets")));
@@ -140,9 +140,9 @@ describe("business record and DAG boundaries", () => {
       const materials = await body(await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/materials`)));
       expect(materials).toHaveLength(1);
       expect(materials[0].files[0].path).toBe("storyboard.md");
-      const conversion = await body(await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/conversions`, { method: "POST", headers, body: JSON.stringify({ kind: "review-to-material", summary: "审核脚本转换为可执行物料", inputs: [created.ref], outputs: ["cas://approved-script"] }) })));
+      const conversion = app.store.createBusinessConversion({ businessSystemId: system.id, kind: "review-to-material", summary: "审核脚本转换为可执行物料", status: "planned", inputs: [created.ref], outputs: ["cas://approved-script"], metadata: {} });
       expect(conversion.status).toBe("planned");
-      const completed = await body(await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/conversions`, { method: "POST", headers, body: JSON.stringify({ kind: "review-to-material", summary: "审核脚本转换为可执行物料", status: "completed", inputs: [created.ref], outputs: ["cas://approved-script"], producer: { operator: "operator-1" }, metadata: { resolved_by: "foreman" } }) })));
+      const completed = app.store.createBusinessConversion({ businessSystemId: system.id, kind: "review-to-material", summary: "审核脚本转换为可执行物料", status: "completed", inputs: [created.ref], outputs: ["cas://approved-script"], producer: { operator: "operator-1" }, metadata: { resolved_by: "foreman" } });
       expect(completed).toMatchObject({ id: conversion.id, status: "completed", producer: { operator: "operator-1" }, metadata: { resolved_by: "foreman" } });
       const exported = await body(await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/export`)));
       expect(exported.schema).toBe("mao.business-system/1");
