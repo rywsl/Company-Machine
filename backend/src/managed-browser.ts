@@ -487,7 +487,7 @@ export class ManagedBrowser {
       const account = this.account(accountId);
       if (!account.tabs.some(tab => tab.id === tabId)) throw tabMissing();
       if (!owner.id || owner.id.length > 192 || !["human", "agent", "script", "captcha"].includes(owner.kind)) throw tabBusy();
-      const origins = owner.origins?.map(origin => new URL(browserAddress(origin, this.options.allowLoopback)).origin);
+      const origins = owner.origins?.map(origin => origin === "*" ? "*" : new URL(browserAddress(origin, this.options.allowLoopback)).origin);
       if (owner.kind !== "human" && !origins?.length) throw new FactoryError("BROWSER_ORIGIN_REQUIRED", "网页任务缺少已授权站点");
       const key = this.key(accountId, tabId);
       this.checkProjectionAccess(accountId, tabId, projectionOwner);
@@ -771,6 +771,7 @@ export class ManagedBrowser {
 
   async visualSource(accountId:string, tabId:string, origin:string, allowed:()=>Promise<boolean>):Promise<VisualSource> {
     const denied=()=>new FactoryError("BROWSER_VISUAL_ACCESS_ENDED","此标签页的图形观察授权已结束");
+    const unrestricted = origin === "*";
     this.checkProjectionAccess(accountId,tabId);
     if (!await allowed()) throw denied();
     const incarnation=await this.incarnation(accountId,tabId);
@@ -778,7 +779,7 @@ export class ManagedBrowser {
       this.checkProjectionAccess(accountId,tabId);
       if (!await allowed()) throw denied();
       const target=await this.target(accountId,tabId);
-      if (target.info.targetId!==incarnation || new URL(target.info.url).origin!==origin) throw denied();
+      if (target.info.targetId !== incarnation || (!unrestricted && new URL(target.info.url).origin !== origin)) throw denied();
       return target;
     };
     return {
@@ -788,14 +789,14 @@ export class ManagedBrowser {
         const document=async()=>{
           const {frameTree}=await chrome.send("Page.getFrameTree",{},sessionId);
           const frame=frameTree.frame;
-          if (new URL(frame.url).origin!==origin || !frame.loaderId) throw denied();
+          if ((!unrestricted && new URL(frame.url).origin !== origin) || !frame.loaderId) throw denied();
           return frame.loaderId as string;
         };
         const before=await document();
         let navigated=false;
         const unlisten=chrome.onEvent((method,params)=>{
           if (method==="Target.targetInfoChanged" && params.targetInfo.targetId===incarnation &&
-              new URL(params.targetInfo.url || "about:blank").origin!==origin) navigated=true;
+              !unrestricted && new URL(params.targetInfo.url || "about:blank").origin !== origin) navigated=true;
         });
         try {
           const {data}=await chrome.send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false},sessionId);
@@ -809,14 +810,14 @@ export class ManagedBrowser {
         const document=async()=>{
           const {frameTree}=await chrome.send("Page.getFrameTree",{},sessionId);
           const frame=frameTree.frame;
-          if (new URL(frame.url).origin!==origin || !frame.loaderId) throw denied();
+          if ((!unrestricted && new URL(frame.url).origin !== origin) || !frame.loaderId) throw denied();
           return frame.loaderId as string;
         };
         const before=await document();
         let navigated=false;
         const unlisten=chrome.onEvent((method,params)=>{
           if (method==="Target.targetInfoChanged" && params.targetInfo.targetId===incarnation &&
-              new URL(params.targetInfo.url || "about:blank").origin!==origin) navigated=true;
+              !unrestricted && new URL(params.targetInfo.url || "about:blank").origin !== origin) navigated=true;
         });
         try {
           const scan=await browserPageAction(chrome,sessionId,{type:"captcha",settleMs:300,deep:true},[origin],1,true).catch(()=>undefined);
