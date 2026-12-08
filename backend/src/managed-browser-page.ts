@@ -65,6 +65,7 @@ export function browserAddress(raw: unknown, allowLoopback = false): string {
 
 export function checkOrigin(url: string, origins: readonly string[], allowBlank = false) {
   if (allowBlank && (!url || url === "about:blank")) return;
+  if (origins.includes("*")) return;
   let origin: string;
   try { origin = new URL(url).origin; }
   catch { throw outsideScope(); }
@@ -296,7 +297,7 @@ async function inspectPage(
   if (location.href === "about:blank" && (action.type === "probe" || action.type === "waitFor" || action.type === "captcha")) {
     return action.type === "captcha" ? { ...result, captcha: { found: false, kind: "", label: "", instruction: "", hint: "", box: null, selector: "", itemBox: null, commitBox: null, viewport: { width: innerWidth, height: innerHeight, scrollX: 0, scrollY: 0 }, canvas: false, recommended: "" } } : { ...result, matches: false };
   }
-  if (origins && !origins.includes(location.origin)) return { ...result, failure: "origin" };
+  if (origins && !origins.includes("*") && !origins.includes(location.origin)) return { ...result, failure: "origin" };
   const captcha = await scanCaptcha({ patterns, settleMs, gateTexts, deep: action.type === "captcha" && action.deep === true });
   if (action.type === "captcha") return { ...result, captcha: captcha as never };
   if (captcha.found && action.type !== "probe" && !allowChallenge) {

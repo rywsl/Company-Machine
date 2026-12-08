@@ -6,6 +6,7 @@ import { FactoryError } from "./legacy/errors";
 import { randomUuid, type Clock } from "./legacy/foundation";
 
 export const FOREMAN_RESEARCH_BROWSER_START_TIMEOUT_MS = 120_000;
+const RESEARCH_BROWSER_PAGE_TIMEOUT_MS = 30_000;
 
 export type ResearchBrowserSession = {
   id: string;
@@ -30,7 +31,6 @@ type Session = {
   root: string;
   accountId: string;
   tabId: string;
-  origin: string;
   browser: ManagedBrowser;
   lease: string;
 };
@@ -105,42 +105,20 @@ export class ResearchBrowserRuntime {
   }
 
   private async snapshot(session: Session): Promise<ResearchBrowserSession> {
+    await session.browser.perform(session.accountId, session.tabId, session.lease, {
+      type: "waitFor", selector: "body", timeoutMs: RESEARCH_BROWSER_PAGE_TIMEOUT_MS,
+    });
     const snapshot = await session.browser.perform(session.accountId, session.tabId, session.lease, { type: "snapshot" });
     const text = await session.browser.perform(session.accountId, session.tabId, session.lease, { type: "read", selector: "body" });
     const result = pageResult(snapshot, text);
     return { ...result, id: session.id };
   }
 
-  private async renewOrigin(session: Session, origin: string) {
-    if (origin === session.origin) return;
-    session.browser.release(session.accountId, session.tabId, session.lease);
-    const lease = await session.browser.claim(session.accountId, session.tabId, {
-      kind: "agent", id: session.owner + ":" + session.id, origins: [origin],
-    });
-    session.origin = origin;
-    session.lease = lease.token;
-  }
-
   private async perform(session: Session, action: BrowserAction): Promise<BrowserActionResult> {
-    let targetOrigin: string | undefined;
     if (action.type === "navigate") {
-      targetOrigin = (await this.publicUrl(action.url)).origin;
-      if (targetOrigin !== session.origin) {
-        session.browser.release(session.accountId, session.tabId, session.lease);
-        const lease = await session.browser.claim(session.accountId, session.tabId, {
-          kind: "agent", id: session.owner + ":" + session.id, origins: [session.origin, targetOrigin],
-        });
-        session.lease = lease.token;
-      }
+      await this.publicUrl(action.url);
     }
-    const result = await session.browser.perform(session.accountId, session.tabId, session.lease, action);
-    if (result.url !== "about:blank") {
-      const publicResult = await this.publicUrl(result.url);
-      await this.renewOrigin(session, publicResult.origin);
-    } else if (targetOrigin) {
-      await this.renewOrigin(session, targetOrigin);
-    }
-    return result;
+    return session.browser.perform(session.accountId, session.tabId, session.lease, action);
   }
 
   async open(owner: string, url: string): Promise<ResearchBrowserSession> {
@@ -155,8 +133,8 @@ export class ResearchBrowserRuntime {
       const accountId = "research";
       browser.createAccount({ id: accountId, name: "研究浏览器" });
       const tab = await browser.openTab(accountId, target.href);
-      const lease = await browser.claim(accountId, tab.id, { kind: "agent", id: owner + ":" + id, origins: [target.origin] });
-      const session: Session = { id, owner, root, accountId, tabId: tab.id, origin: target.origin, browser, lease: lease.token };
+      const lease = await browser.claim(accountId, tab.id, { kind: "agent", id: owner + ":" + id, origins: ["*"] });
+      const session: Session = { id, owner, root, accountId, tabId: tab.id, browser, lease: lease.token };
       this.sessions.set(id, session);
       this.owners.set(owner, id);
       return await this.snapshot(session);
@@ -180,7 +158,7 @@ export class ResearchBrowserRuntime {
 
   async screenshotSource(owner: string, id: string) {
     const session = this.session(owner, id);
-    return session.browser.visualSource(session.accountId, session.tabId, session.origin, async () => this.sessions.get(id) === session);
+    return session.browser.visualSource(session.accountId, session.tabId, "*", async () => this.sessions.get(id) === session);
   }
 
   async close(owner: string, id?: string): Promise<{ closed: boolean }> {

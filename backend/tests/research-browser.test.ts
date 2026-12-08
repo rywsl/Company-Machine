@@ -10,12 +10,13 @@ class FakeBrowser {
   closed = false;
   readonly accounts: string[] = [];
   readonly roots: string[] = [];
+  readonly claims: unknown[] = [];
   status() { return { enabled: true, state: "ready" as const }; }
   setEnabled() { return this.status(); }
   subscribe(listener: (kind: "status") => void) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   createAccount(input: { id: string }) { this.accounts.push(input.id); return input; }
   async openTab(_account: string, url: string) { this.url = url; return { id: "tab", url, title: "" }; }
-  async claim(_account: string, _tab: string, _owner: unknown) { return { token: "lease" }; }
+  async claim(_account: string, _tab: string, owner: unknown) { this.claims.push(owner); return { token: "lease" }; }
   release() { return true; }
   async perform(_account: string, _tab: string, _lease: string, action: { type: string; url?: string; selector?: string }) {
     if (action.type === "navigate" && action.url) this.url = action.url;
@@ -44,6 +45,7 @@ test("research browser keeps each owner in a separate profile and supports dynam
   const second = await runtime.open("operator:run-1", "https://example.com/video");
   expect(first.id).not.toBe(second.id);
   expect(browsers).toHaveLength(2);
+  expect(browsers.every(browser => (browser.claims[0] as { origins?: string[] }).origins?.includes("*"))).toBe(true);
   expect((await runtime.step("foreman:turn-1", first.id, { type: "navigate", url: "https://example.com/video" })).url).toBe("https://example.com/video");
   expect((await runtime.observe("operator:run-1", second.id)).text).toContain("热点原因");
   await runtime.closeAll();
