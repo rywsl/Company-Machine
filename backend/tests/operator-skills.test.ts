@@ -17,6 +17,7 @@ test("an Operator writes independent skills, verifies Bun use on real business o
   const store = await app.store;
   const skills = new OperatorSkills(store.db, app.storage.blob, () => store.clock.now().toISOString());
   let count = 0;
+  let projectId = "";
   const seen: string[][] = [];
   const command = (code: number, line: string) => JSON.stringify({ type: "item.completed", item: {
     type: "command_execution", command: line, status: code ? "failed" : "completed", exit_code: code,
@@ -50,9 +51,6 @@ test("an Operator writes independent skills, verifies Bun use on real business o
       expect(await bun.exited).toBe(0);
       evidence.push(command(0, "bun /factory/ctl/platform/" + file));
     }
-    await Bun.write(join(options.materialFiles!.outputDirectory, "card.html"), "<p>睿</p>");
-    evidence.push(JSON.stringify({ type: "mao.record", record_type: "artifact", kind: "card",
-      ref: `artifact://skill-card/${count}`, summary: "贺卡", files: [{ staged: "card.html" }] }));
     evidence.push(JSON.stringify({ type: "turn.completed" }));
     return { stdout: new Response(evidence.join("\n") + "\n").body!, exited: Promise.resolve(0), kill() {} };
   } });
@@ -61,12 +59,24 @@ test("an Operator writes independent skills, verifies Bun use on real business o
     const target = await store.createBusinessSystem({ name: "Target" });
     const unrelated = await store.createBusinessSystem({ name: "Private" });
     const project = await store.createProject({ businessSystemId: source.id, name: "Cards" });
+    projectId = project.id;
     const unit = await store.createBusinessUnit({ id: "card-operator", businessSystemId: source.id, projectId: project.id, kind: "operator", status: "ready", name: "Card Operator", metadata: {} });
     await store.saveHarnessProfile({ role: "operator", runtime: "codex", model: "test", image: "registry.invalid/operator:fixture" });
     for (let i = 0; i < 4; i++) {
       const run = await store.createBusinessRun({ businessSystemId: source.id });
       await coordinator.dispatch(run.id);
       expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+      const [unitRun] = await store.listUnitRuns(run.id);
+      const artifact = await store.createArtifact({ projectId, recordType: "artifact", kind: "card",
+        ref: `artifact://skill-card/${count}`, summary: "贺卡", files: [],
+        producer: { machine: "fixture-machine", runId: run.id, unitRunId: unitRun.id, attempt: unitRun.attempt,
+          callId: `fixture:${unitRun.id}`, revisionId: "fixture", ownershipDigest: "fixture" }, metadata: { machine_output: true } });
+      await store.db.query("UPDATE unit_runs SET outputs=?,accepted_output_contract=? WHERE id=?")
+        .run(JSON.stringify([artifact.ref]), JSON.stringify({ kind: "card" }), unitRun.id);
+      await store.db.query("UPDATE operator_skill_attempts SET outcome=NULL WHERE unit_run_id=? AND attempt=?")
+        .run(unitRun.id, unitRun.attempt);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await skills.finish({ businessSystemId: source.id, unitId: unit.id, runId: run.id, unitRunId: unitRun.id, attempt: unitRun.attempt });
     }
     expect(seen.map(item => item.length)).toEqual([0, 1, 2, 2]);
     const listing = await skills.list({ businessSystemId: source.id, unitId: unit.id });
