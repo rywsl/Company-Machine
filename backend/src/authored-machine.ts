@@ -68,6 +68,7 @@ export type AuthoredMachineTerminalRequest = {
   stdin?: Uint8Array;
   env?: Record<string, string>;
   timeoutMs?: number;
+  revisionId?: string;
   sourceRef?: string;
   active?: () => boolean | Promise<boolean>;
   accessGranted?: boolean;
@@ -324,7 +325,7 @@ export class AuthoredMachineRuntime {
       const replay = await state.replay(callId);
       if (replay) {
         if (replay.digest !== digest) throw conflict();
-        const saved = JSON.parse(replay.output) as unknown;
+        const saved = JSON.parse(replay.output) as Record<string, unknown>;
         if (object(saved) && saved.__maoMachineResult === true) return {
           output: saved.output,
           products: Array.isArray(saved.products) ? saved.products as MachineProductDraft[] : [],

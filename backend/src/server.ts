@@ -1549,9 +1549,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const producer = body.producer && typeof body.producer === "object" ? portableValue(body.producer) : undefined;
       if (!isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);
       return response({ code: "MACHINE_OUTPUT_MACHINE_ONLY", message: "业务转换只能由 Machine 工具收货" }, 403);
-      const conversion = store.createBusinessConversion({ businessSystemId: conversionMatch[1], kind: redactText(body.kind), summary: redactText(body.summary), status: body.status === "running" || body.status === "completed" || body.status === "failed" ? body.status : "planned", inputs: portableValue(body.inputs ?? []) as string[], outputs: portableValue(body.outputs ?? []) as string[], producer: producer as BusinessConversion["producer"], metadata: body.metadata && typeof body.metadata === "object" ? portableValue(body.metadata) : {} });
-      events.publish("business-conversion.created", conversion);
-      return response(conversion, 201);
     }
     const improvementMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/improvements(?:\/([^/]+))?$/);
     if (improvementMatch && request.method === "GET") {
@@ -2401,27 +2398,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const safeProducer = body.producer && typeof body.producer === "object" ? portableValue(body.producer) : undefined;
       if (!isMachineProducerProof(safeProducer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务产物必须带有 Machine 生产证明" }, 400);
       return response({ code: "MACHINE_OUTPUT_MACHINE_ONLY", message: "业务产物只能由 Machine 工具收货" }, 403);
-      const safeFiles = body.files === undefined ? undefined : portableValue(body.files);
-      const safeInputs = body.inputs === undefined ? undefined : portableValue(body.inputs);
-      const safeOutputs = body.outputs === undefined ? undefined : portableValue(body.outputs);
-      const safeLineage = body.lineage === undefined ? undefined : portableValue(body.lineage);
-      const metadata = { ...safeMetadata, record_type: body.record_type, title: safeTitle, description: safeDescription, summary: safeSummary, purpose: safePurpose, status: body.status, producer: safeProducer, files: safeFiles, inputs: safeInputs, outputs: safeOutputs, lineage: safeLineage };
-      const artifact = store.addArtifact({ projectId: project.id, sourceId: typeof body.source_id === "string" ? body.source_id : undefined, recordType: body.record_type, kind: redactText(body.kind), ref: redactText(body.ref), title: safeTitle, description: safeDescription, status: typeof body.status === "string" ? body.status : undefined, producer: safeProducer, summary: safeSummary, purpose: safePurpose, files: safeFiles as Artifact["files"], inputs: safeInputs as string[], outputs: safeOutputs as string[], lineage: safeLineage as string[], metadata });
-      events.publish("artifact.created", artifact);
-      if (project.businessSystemId && (artifact.inputs?.length || artifact.lineage?.length)) {
-        const conversion = store.createBusinessConversion({
-          businessSystemId: project.businessSystemId,
-          kind: "record-production",
-          summary: artifact.summary ?? artifact.title ?? `生成 ${artifact.kind}`,
-          status: "completed",
-          inputs: [...new Set([...(artifact.inputs ?? []), ...(artifact.lineage ?? [])])],
-          outputs: [artifact.ref],
-          producer: artifact.producer,
-          metadata: { artifact_id: artifact.id, schema: "mao.business-record/1" },
-        });
-        events.publish("business-conversion.created", conversion);
-      }
-      return response(publicArtifact(artifact), 201);
     }
     if (url.pathname === "/api/v1/talk" && request.method === "POST") {
       const body = await readJson(request);
