@@ -631,6 +631,9 @@ export function ForemanCopilotDock({
   const runningGroups = groups.filter(({ inboxId }) => inboxId && runningIds.has(inboxId));
   const queuedGroups = groups.filter(({ turn }) => turn?.status === "queued");
   const historyGroups = groups.filter(({ turn }) => turn?.status !== "queued");
+  const appendTargetLabel = appendToInboxId
+    ? groups.find(({ inboxId }) => inboxId === appendToInboxId)?.view.title ?? "当前会话"
+    : "";
   const cancelButton = (turn: ForemanTurn) => (turn.cancellable || turn.status === "paused") && (
     <button type="button" className="text-button" disabled={Boolean(cancelling)} onClick={() => void cancel(turn.id)}>
       {cancelling === turn.id ? "取消中…" : "取消本轮"}
@@ -990,6 +993,14 @@ export function ForemanCopilotDock({
       >
         <ReferenceChipBar references={references} onRemove={onRemoveReference} onClear={onClearReferences} />
         <div className="talk-composer-shell">
+          {appendToInboxId && (
+            <div className="composer-append-state" role="status" aria-live="polite">
+              <span>附加会话：<strong>{appendTargetLabel}</strong></span>
+              <button type="button" onClick={() => setAppendToInboxId(undefined)} aria-label="取消附加会话">
+                取消附加
+              </button>
+            </div>
+          )}
           {attachments.length > 0 && (
             <div className="composer-file-list" aria-label="待上传附件">
               {attachments.map((file) => (
