@@ -453,6 +453,7 @@ export class ForemanCoordinator {
         },
         cwd: this.cwd,
         resumeId: attemptResumeId,
+        nativeToolPassthrough: true,
         containerImage: profile.image,
         network: foremanContainerNetwork(profile.image, profile.network),
         egressBaseUrl: credential?.baseUrl ?? profile.baseUrl,
@@ -508,6 +509,7 @@ export class ForemanCoordinator {
         let sideEffect = false;
         const redactor = new ForemanReplyRedactor(credential?.value);
         const captureTrace = foremanTraceCapture(value => credential?.value ? value.replaceAll(credential.value, "[REDACTED]") : value);
+        const toolNames = new Map<string, string>();
         this.replies.set(id, "");
         const appendReply = (text: string) => {
           reply += text;
@@ -533,7 +535,7 @@ export class ForemanCoordinator {
             continue;
           }
           if (event.type === "tool.started" || event.type === "tool.finished") {
-            const receipt = harnessForemanToolReceipt(event);
+            const receipt = harnessForemanToolReceipt(event, toolNames);
             const detail = receipt.diagnosticSource === "harness_tool" ? captureTrace(event) : undefined;
             const recorded = this.options.store.appendEvent(`foreman.session.${event.type}`, {
               inboxId: id, ...receipt, ...(detail && { detail }),

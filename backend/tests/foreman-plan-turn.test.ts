@@ -143,6 +143,18 @@ test("diagnoses Guardian and mailbox denials separately from ordinary tool failu
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 
+test("preserves native Harness tool names in Foreman diagnostics", () => {
+  const acp = (update: Record<string, unknown>) => decodeAcpLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+    params: { sessionId: "fixture", update } }))!;
+  const names = new Map<string, string>();
+  expect(harnessForemanToolReceipt(acp({ sessionUpdate: "tool_call", toolCallId: "browser-1", kind: "browser", rawInput: { action: "open" } })))
+    .toMatchObject({ toolName: "browser", toolCallId: "browser-1", toolStatus: "in_progress" });
+  expect(harnessForemanToolReceipt(acp({ sessionUpdate: "tool_call", toolCallId: "computer-1", kind: "computer", rawInput: { action: "screenshot" } }), names))
+    .toMatchObject({ toolName: "computer", toolCallId: "computer-1", toolStatus: "in_progress" });
+  expect(harnessForemanToolReceipt(acp({ sessionUpdate: "tool_call_update", toolCallId: "computer-1", status: "completed", rawOutput: { content: [{ type: "image", data: "fixture" }] } }), names))
+    .toMatchObject({ toolName: "computer", toolCallId: "computer-1", toolStatus: "completed" });
+});
+
 test("keeps ordinary planning prose as a reviewable draft while fenced examples stay in the reply", async () => {
   const { plan, current } = fixture();
   const clarification = "Which project?\n\n```md\n<proposed_plan>\nExample\n</proposed_plan>\n```";

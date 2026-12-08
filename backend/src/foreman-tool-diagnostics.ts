@@ -17,6 +17,15 @@ const toolLabels = new Map([
 const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const token = (value: unknown, pattern: RegExp) => typeof value === "string" && pattern.test(value) ? value : undefined;
 const sourceValue = (value: unknown) => typeof value === "string" && value.length <= 2_000 ? value : undefined;
+const safeToolName = (value: unknown): string | undefined => {
+  if (typeof value !== "string" || value.length === 0 || value.length > 120 || !/^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/.test(value)) return;
+  return toolLabels.get(value) ?? value;
+};
+const protocolToolKinds = new Set(["tool_call", "tool_call_update", "tool_call_content_chunk"]);
+const toolName = (value: unknown): string | undefined => {
+  const safe = safeToolName(value);
+  return safe && !protocolToolKinds.has(value as string) ? safe : undefined;
+};
 
 export function foremanMailboxReceipt(data: Record<string, unknown>) {
   const op = token(data.op, /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,6}$/);
@@ -60,7 +69,7 @@ export function foremanResearchTrace(op: string, value: unknown) {
 export function foremanToolReceipt(data: Record<string, unknown>, phase: "started" | "finished") {
   const toolCallId = token(data.toolCallId ?? data.callId, /^[a-zA-Z0-9][a-zA-Z0-9_:.\-]{0,119}$/);
   const guardian = toolCallId?.startsWith("guardian_assessment:") === true;
-  const label = typeof data.toolName === "string" ? toolLabels.get(data.toolName) : undefined;
+  const label = safeToolName(data.toolName);
   const toolStatus = typeof data.toolStatus === "string" && statuses.has(data.toolStatus) ? data.toolStatus
     : phase === "started" ? "in_progress" : undefined;
   return {
@@ -70,7 +79,7 @@ export function foremanToolReceipt(data: Record<string, unknown>, phase: "starte
   } as const;
 }
 
-export function harnessForemanToolReceipt(event: HarnessEvent) {
+export function harnessForemanToolReceipt(event: HarnessEvent, names = new Map<string, string>()) {
   const meta = object(event.metadata ?? event.raw);
   const update = object(meta.update);
   const item = object(meta.item);
@@ -78,13 +87,18 @@ export function harnessForemanToolReceipt(event: HarnessEvent) {
   const nestedToolCall = object(update.toolCall ?? update.tool_call ?? meta.toolCall ?? meta.tool_call);
   const nestedToolUpdate = object(update.toolCallUpdate ?? update.tool_call_update ?? meta.toolCallUpdate ?? meta.tool_call_update);
   const values = { ...nestedToolCall, ...nestedToolUpdate, ...update };
+  const candidate = [values.toolName, values.tool_name, values.name, values.title, values.kind, meta.toolName, meta.tool_name, meta.tool, meta.name,
+    item.name, item.toolName, item.tool_name, item.tool, item.type,
+    collab.toolName, collab.tool_name, collab.name, collab.kind, collab.type]
+    .map(value => toolName(value))
+    .find((value): value is string => value !== undefined);
+  const callId = values.toolCallId ?? values.tool_call_id ?? values.callId ?? values.call_id ?? values.id
+    ?? meta.toolCallId ?? meta.tool_call_id ?? meta.callId ?? meta.call_id ?? item.id;
+  const normalizedCallId = typeof callId === "string" ? callId : undefined;
+  if (normalizedCallId && candidate) names.set(normalizedCallId, candidate);
   return foremanToolReceipt({
-    toolName: [values.kind, values.toolName, values.tool_name, values.name, values.title, meta.toolName, meta.tool_name, meta.tool, meta.name,
-      item.name, item.toolName, item.tool_name, item.tool, item.type,
-      collab.kind, collab.toolName, collab.tool_name, collab.name, collab.type]
-      .find(value => typeof value === "string" && toolLabels.has(value)),
-    toolCallId: values.toolCallId ?? values.tool_call_id ?? values.callId ?? values.call_id ?? values.id
-      ?? meta.toolCallId ?? meta.tool_call_id ?? meta.callId ?? meta.call_id ?? item.id,
+    toolName: candidate ?? (normalizedCallId ? names.get(normalizedCallId) : undefined),
+    toolCallId: callId,
     toolStatus: values.status ?? meta.status ?? item.status
       ?? (meta.isError === true || typeof item.exit_code === "number" && item.exit_code !== 0 ? "failed" : undefined),
   }, event.type === "tool.started" ? "started" : "finished");
