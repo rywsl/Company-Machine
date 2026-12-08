@@ -125,7 +125,7 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
 export function promptText(locale: PlatformLocale | undefined, key: PromptKey, values: PromptValues = {}): string {
   const template = catalog[locale ?? "zh-CN"][key];
   if (key === "foreman.mailboxContract" && locale === "en-US") {
-    return `${template} Use research.* for MAO research and management.capabilities/help for current operations and parameters.`;
+    return `${template} Use research.* for MAO research and management.capabilities and management.help for current operations and parameters.`;
   }
   return typeof template === "function" ? template(values) : template;
 }
