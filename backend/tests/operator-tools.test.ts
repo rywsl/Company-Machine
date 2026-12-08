@@ -35,15 +35,15 @@ test("Operator tooling is discoverable through its real Bun client and fenced to
     expect(list.status).toBe(0);
     expect(JSON.parse(list.output)).toMatchObject({
       runtime: { name: "bun", command: process.execPath, version: Bun.version },
-      outputDirectoryEnv: "MAO_OPERATOR_OUTPUT_DIR",
-      items: [], unavailable: [{ id: "tool.html.print", reason: "BROWSER_CHROME_MISSING" }],
+      projects: [],
+      items: [], unavailable: [{ id: "tool.html.print", reason: "MACHINE_ONLY_OUTPUT" }],
     });
     expect(await readFile(join(contract, "contract", "machines.md"), "utf8")).toContain('Run bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs"');
-    expect((await call("tool.html.print", { html: "../card.html", pdf: "card.pdf" })).error).toContain("暂存文件名");
-    expect((await call("tool.html.print", { html: "card.html", pdf: "other/card.pdf" })).error).toContain("暂存文件名");
+    expect((await call("tool.html.print", { html: "../card.html", pdf: "card.pdf" })).error).toContain("OPERATOR_TOOL_FORBIDDEN");
+    expect((await call("tool.html.print", { html: "card.html", pdf: "other/card.pdf" })).error).toContain("OPERATOR_TOOL_FORBIDDEN");
     await writeFile(join(directory, "private.html"), "<h1>仅用于测试</h1>");
     linkSync(join(directory, "private.html"), join(directory, "card.html"));
-    expect((await call("tool.html.print", { html: "card.html", pdf: "card.pdf" })).error).toContain("暂存文件名");
+    expect((await call("tool.html.print", { html: "card.html", pdf: "card.pdf" })).error).toContain("OPERATOR_TOOL_FORBIDDEN");
     expect(tools.printReceipts.size).toBe(0);
     ownsClaim = false;
     expect((await call("tool.list")).error).toContain("claim lost");
