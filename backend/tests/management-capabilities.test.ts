@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openForemanMailbox } from "../src/foreman-mailbox";
+import { ForemanResearchError } from "../src/foreman-research";
 import { request } from "../src/legacy/factoryctl";
 import { machineDevelopmentOperations, isMachineDevelopmentRead } from "../src/machine-development";
 import { managementCapabilities, managementCapabilityDocument } from "../src/management-capabilities";
@@ -66,6 +67,89 @@ test("the planned Foreman can use external research while MAO writes remain fenc
     expect(await query("management.help", { op: "research.fetch" })).toMatchObject({ result: { items: [{ available: true }] } });
     expect(await query("research.fetch", { url: "https://example.com" })).toMatchObject({ ok: true, result: { evidence: { digest: "sha256:test" } } });
     expect(await query("business.bind", { systemId: "fixture", unitId: "one", harness: "codex" })).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
+
+test("planned research deduplicates successful calls and returns bounded failure detail", async () => {
+  let calls = 0;
+  const mailbox = openForemanMailbox({
+    inboxId: "research-budget",
+    systems: new Set(["fixture"]),
+    projectSystem: () => undefined,
+    canWrite: () => false,
+    research: { execute: async () => { calls++; return { evidence: { digest: "sha256:cached" } }; } },
+  }, async () => { throw new Error("research test must not dispatch business HTTP"); });
+  try {
+    const query = (id: number, args: Record<string, unknown>) => request("research.fetch", args, { ctl: mailbox.root, id: `r-${id.toString(16).padStart(32, "0")}`, timeoutMs: 5000 });
+    const first = await query(1, { url: "https://example.com" });
+    const second = await query(2, { url: "https://example.com" });
+    expect(first).toMatchObject({ ok: true, result: { evidence: { digest: "sha256:cached" } } });
+    expect(second).toMatchObject({ ok: true, result: { evidence: { digest: "sha256:cached" } }, error: null });
+    expect(calls).toBe(1);
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
+
+test("planned research classifies repeated timeouts and stops after the streak budget", async () => {
+  let calls = 0;
+  const mailbox = openForemanMailbox({
+    inboxId: "research-timeouts",
+    systems: new Set(["fixture"]),
+    projectSystem: () => undefined,
+    canWrite: () => false,
+    research: { execute: async () => { calls++; throw new ForemanResearchError("RESEARCH_TIMEOUT", "研究搜索超时"); } },
+  }, async () => { throw new Error("research test must not dispatch business HTTP"); });
+  try {
+    const query = (id: number) => request("research.search", { query: "热点", maxResults: 1 }, { ctl: mailbox.root, id: `r-${id.toString(16).padStart(32, "0")}`, timeoutMs: 5000 });
+    const first = await query(1);
+    const second = await query(2);
+    const third = await query(3);
+    const fourth = await query(4);
+    expect(first).toMatchObject({ ok: false, error: { code: "RESEARCH_TIMEOUT", detail: { research: { retryable: true } } } });
+    expect(second).toMatchObject({ ok: false, error: { code: "RESEARCH_TIMEOUT", detail: { research: { retryable: true } } } });
+    expect(third).toMatchObject({ ok: false, error: { code: "RESEARCH_TIMEOUT", detail: { research: { retryable: false, limited: true } } } });
+    expect(fourth).toMatchObject({ ok: false, error: { code: "FOREMAN_RESEARCH_LIMITED", detail: { research: { limited: true } } } });
+    expect(calls).toBe(3);
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
+
+test("planned research reports source failures without exhausting the whole turn", async () => {
+  const codes = ["RESEARCH_HTTP_ERROR", "RESEARCH_PRIVATE_ADDRESS"] as const;
+  for (const [index, code] of codes.entries()) {
+    const mailbox = openForemanMailbox({
+      inboxId: `research-source-${index}`,
+      systems: new Set(["fixture"]),
+      projectSystem: () => undefined,
+      canWrite: () => false,
+      research: { execute: async () => { throw new ForemanResearchError(code, "source unavailable"); } },
+    }, async () => { throw new Error("research test must not dispatch business HTTP"); });
+    try {
+      const result = await request("research.fetch", { url: "https://example.com" }, { ctl: mailbox.root, id: `r-${(index + 10).toString(16).padStart(32, "0")}`, timeoutMs: 5000 });
+      expect(result).toMatchObject({ ok: false, error: { code, detail: { research: { sourceUnavailable: true, limited: false, retryable: false } } } });
+    } finally { await mailbox.stop(); mailbox.remove(); }
+  }
+});
+
+test("NewsNow 403 keeps source evidence while the plan can continue", async () => {
+  const source = "https://newsnow.busiyi.world/";
+  const mailbox = openForemanMailbox({
+    inboxId: "research-newsnow",
+    systems: new Set(["fixture"]),
+    projectSystem: () => undefined,
+    canWrite: () => false,
+    research: { execute: async () => { throw new ForemanResearchError("RESEARCH_HTTP_ERROR", "研究请求返回 HTTP 403", source); } },
+  }, async () => { throw new Error("research test must not dispatch business HTTP"); });
+  try {
+    const result = await request("research.fetch", { url: source }, { ctl: mailbox.root, id: "r-0000000000000000000000000000002a", timeoutMs: 5000 });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "RESEARCH_HTTP_ERROR",
+      detail: { research: {
+        source,
+        status: 403,
+        errorCode: "RESEARCH_HTTP_ERROR",
+        sourceUnavailable: true,
+        fallbackPath: ["alternate-source"],
+      } },
+    } });
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 

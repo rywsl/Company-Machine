@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { digestBytes } from "./legacy/foundation";
 
 export type ResearchAddress = { address: string; family: 4 | 6 };
-export type ResearchLookup = (hostname: string) => Promise<readonly ResearchAddress[]>;
+export type ResearchLookup = (hostname: string, signal?: AbortSignal) => Promise<readonly ResearchAddress[]>;
 
 export type ForemanResearchOptions = {
   fetcher?: typeof fetch;
@@ -66,6 +66,15 @@ export type ResearchErrorCode =
   | "RESEARCH_QUERY_INVALID"
   | "RESEARCH_WORKSPACE_PATH_INVALID";
 
+export type ResearchFailureClass = "transient" | "source_unavailable" | "policy" | "invalid";
+
+export function classifyResearchError(code: ResearchErrorCode): ResearchFailureClass {
+  if (code === "RESEARCH_TIMEOUT") return "transient";
+  if (code === "RESEARCH_HTTP_ERROR") return "source_unavailable";
+  if (code === "RESEARCH_PRIVATE_ADDRESS") return "policy";
+  return "invalid";
+}
+
 export class ForemanResearchError extends Error {
   constructor(readonly code: ResearchErrorCode, message: string, readonly url?: string) {
     super(message);
@@ -77,11 +86,13 @@ const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS = 4;
 const DEFAULT_MAX_URLS = 16;
-const DEFAULT_TIMEOUT_MS = 15_000;
+export const FOREMAN_RESEARCH_REQUEST_TIMEOUT_MS = 60_000;
+export const FOREMAN_RESEARCH_SEARCH_PROVIDER_TIMEOUT_MS = 24_000;
 const DEFAULT_USER_AGENT = "machine-agent-org-foreman-research/1";
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const localHostnames = new Set(["localhost", "ip6-localhost", "ip6-loopback"]);
 const forbiddenRequestHeaders = new Set(["connection", "content-length", "forwarded", "host", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]);
+const syntheticDnsRange = [0xc6120000, 0xc613ffff] as const;
 
 function hostnameOf(url: URL): string {
   return url.hostname.toLowerCase().replace(/^\[/, "").replace(/\]$/, "").replace(/\.$/, "");
@@ -125,6 +136,11 @@ function ipv6Number(address: string): bigint | undefined {
   return words.reduce((value, word) => (value << 16n) | BigInt(word), 0n);
 }
 
+function isSyntheticDnsAddress(address: string): boolean {
+  const value = ipv4Number(address);
+  return value !== undefined && value >= syntheticDnsRange[0] && value <= syntheticDnsRange[1];
+}
+
 function isPublicAddress(address: string): boolean {
   const family = isIP(address);
   if (family === 4) {
@@ -164,6 +180,56 @@ function isPublicAddress(address: string): boolean {
   return true;
 }
 
+type DohAnswer = { type?: unknown; data?: unknown };
+const dohEndpoints = ["https://dns.alidns.com/resolve", "https://doh.pub/dns-query", "https://cloudflare-dns.com/dns-query"] as const;
+
+async function dohLookup(hostname: string, signal?: AbortSignal): Promise<ResearchAddress[]> {
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(() => controller.abort(), 2_500);
+  try {
+    const results = await Promise.allSettled(dohEndpoints.map(async base => {
+      const answers = await Promise.all(["A", "AAAA"].map(async type => {
+        const endpoint = `${base}?name=${encodeURIComponent(hostname)}&type=${type}`;
+        const response = await fetch(endpoint, { headers: { accept: "application/dns-json" }, signal: controller.signal });
+        if (!response.ok) return [];
+        const payload = await response.json() as { Answer?: DohAnswer[] };
+        return (payload.Answer ?? []).flatMap(answer => {
+          const address = typeof answer.data === "string" ? answer.data : "";
+          const family = answer.type === 1 ? 4 : answer.type === 28 ? 6 : undefined;
+          return family && isIP(address) === family ? [{ address, family } satisfies ResearchAddress] : [];
+        });
+      }));
+      return answers.flat();
+    }));
+    const resolved = results.flatMap(result => result.status === "fulfilled" ? result.value : []);
+    return [...new Map(resolved.map(address => [`${address.family}:${address.address}`, address])).values()];
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+export async function defaultResearchLookup(hostname: string, signal?: AbortSignal): Promise<readonly ResearchAddress[]> {
+  let addresses: ResearchAddress[] = [];
+  try {
+    addresses = (await dnsLookup(hostname, { all: true, verbatim: true })).map(item => ({
+      address: item.address, family: item.family as 4 | 6,
+    }));
+  } catch {
+    // Fall through to the HTTPS resolver when the local resolver is unavailable.
+  }
+  if (addresses.length && !addresses.every(address => isSyntheticDnsAddress(address.address))) return addresses;
+  try {
+    const resolved = await dohLookup(hostname, signal);
+    if (resolved.length) return resolved;
+  } catch {
+    // Return the local result so the caller reports the same private-address error.
+  }
+  return addresses;
+}
+
 function validateUrl(value: string): URL {
   let url: URL;
   try { url = new URL(value); } catch { throw error("RESEARCH_URL_INVALID", "研究地址必须是合法 HTTPS URL", value); }
@@ -180,12 +246,15 @@ function validateUrl(value: string): URL {
   return url;
 }
 
-export async function resolvePublicResearchUrl(value: string, lookup: ResearchLookup): Promise<URL> {
+export async function resolvePublicResearchUrl(value: string, lookup: ResearchLookup, signal?: AbortSignal): Promise<URL> {
   const url = validateUrl(value);
   const hostname = hostnameOf(url);
   if (!isIP(hostname)) {
     let addresses: readonly ResearchAddress[];
-    try { addresses = await lookup(hostname); } catch { throw error("RESEARCH_PRIVATE_ADDRESS", "研究地址无法完成公开地址解析", value); }
+    try { addresses = await lookup(hostname, signal); } catch (cause) {
+      if (signal?.aborted) throw error("RESEARCH_TIMEOUT", "研究地址解析超时", value);
+      throw error("RESEARCH_PRIVATE_ADDRESS", "研究地址无法完成公开地址解析", value);
+    }
     if (!addresses.length || addresses.some(address => !isPublicAddress(address.address))) {
       throw error("RESEARCH_PRIVATE_ADDRESS", "研究地址解析到了非公开 IP", value);
     }
@@ -290,11 +359,11 @@ export function summarizeResearch(document: ResearchDocument, maxChars = 2_000):
 export async function fetchResearchUrl(input: string | ResearchRequest, options: ForemanResearchOptions = {}, signal?: AbortSignal): Promise<ResearchDocument> {
   const request = typeof input === "string" ? { url: input } : input;
   const fetcher = options.fetcher ?? fetch;
-  const lookup = options.lookup ?? (async hostname => (await dnsLookup(hostname, { all: true, verbatim: true })).map(item => ({ address: item.address, family: item.family as 4 | 6 })));
+  const lookup = options.lookup ?? defaultResearchLookup;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
   const maxBodyBytes = options.maxBodyBytes ?? Math.min(DEFAULT_MAX_BODY_BYTES, maxBytes);
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs ?? FOREMAN_RESEARCH_REQUEST_TIMEOUT_MS;
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || !Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0
     || !Number.isSafeInteger(maxRedirects) || maxRedirects < 0 || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
     throw error("RESEARCH_REQUEST_INVALID", "研究请求参数无效", request.url);
@@ -303,7 +372,7 @@ export async function fetchResearchUrl(input: string | ResearchRequest, options:
   const body = request.body === undefined ? undefined : typeof request.body === "string" ? new TextEncoder().encode(request.body) : request.body;
   if (body && body.byteLength > maxBodyBytes) throw error("RESEARCH_REQUEST_TOO_LARGE", "研究请求体超过大小上限", request.url);
   if (body && (method === "GET" || method === "HEAD")) throw error("RESEARCH_REQUEST_INVALID", "GET 和 HEAD 研究请求不能携带请求体", request.url);
-  let url = await resolvePublicResearchUrl(request.url, lookup);
+  let url = await resolvePublicResearchUrl(request.url, lookup, signal);
   const requestedUrl = url.href;
   let currentMethod = method;
   let currentBody = body;
@@ -326,7 +395,7 @@ export async function fetchResearchUrl(input: string | ResearchRequest, options:
       const location = response.headers.get("location");
       if (!location) throw error("RESEARCH_REDIRECT_INVALID", "研究响应缺少有效重定向地址", url.href);
       const previousUrl = url;
-      try { url = await resolvePublicResearchUrl(new URL(location, url).href, lookup); }
+      try { url = await resolvePublicResearchUrl(new URL(location, url).href, lookup, timeout.signal); }
       catch (cause) { if (cause instanceof ForemanResearchError) throw error("RESEARCH_REDIRECT_INVALID", cause.message, url.href); throw cause; }
       if (response.status === 303 && currentMethod !== "HEAD" || (response.status === 301 || response.status === 302) && currentMethod === "POST") {
         currentMethod = "GET";
@@ -366,7 +435,7 @@ export async function searchResearch(query: string, options: ForemanResearchOpti
   if (!normalized || normalized.length > 1_000) throw error("RESEARCH_QUERY_INVALID", "研究查询不能为空且长度不能超过 1000 个字符");
   if (!options.searchProvider) throw error("RESEARCH_SEARCH_UNAVAILABLE", "当前未配置外部研究搜索提供方");
   if (!Number.isSafeInteger(limit) || limit <= 0) throw error("RESEARCH_URL_LIMIT", "研究结果数量上限无效");
-  const timeout = timeoutSignal(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, signal);
+  const timeout = timeoutSignal(options.timeoutMs ?? FOREMAN_RESEARCH_REQUEST_TIMEOUT_MS, signal);
   let hits: readonly ResearchSearchHit[];
   try {
     hits = await Promise.race([
@@ -380,13 +449,16 @@ export async function searchResearch(query: string, options: ForemanResearchOpti
   } finally {
     timeout.close();
   }
-  const lookup = options.lookup ?? (async hostname => (await dnsLookup(hostname, { all: true, verbatim: true })).map(item => ({ address: item.address, family: item.family as 4 | 6 })));
+  const lookup = options.lookup ?? defaultResearchLookup;
   const checked: ResearchSearchHit[] = [];
   for (const hit of hits.slice(0, limit)) {
     if (!hit || typeof hit.url !== "string") throw error("RESEARCH_QUERY_INVALID", "搜索提供方返回了无效结果");
     let url: URL;
-    try { url = await resolvePublicResearchUrl(hit.url, lookup); }
-    catch (cause) { throw error("RESEARCH_QUERY_INVALID", cause instanceof ForemanResearchError ? cause.message : "搜索结果地址无效", hit.url); }
+    try { url = await resolvePublicResearchUrl(hit.url, lookup, timeout.signal); }
+    catch (cause) {
+      if (cause instanceof ForemanResearchError && cause.code === "RESEARCH_PRIVATE_ADDRESS") throw cause;
+      throw error("RESEARCH_QUERY_INVALID", cause instanceof ForemanResearchError ? cause.message : "搜索结果地址无效", hit.url);
+    }
     checked.push({ url: url.href, ...(typeof hit.title === "string" ? { title: hit.title.slice(0, 300) } : {}), ...(typeof hit.snippet === "string" ? { snippet: hit.snippet.slice(0, 2_000) } : {}) });
   }
   return checked;
@@ -396,16 +468,115 @@ function decodeHtml(value: string): string {
   return value.replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">");
 }
 
-export function duckDuckGoSearchProvider(fetcher: typeof fetch = fetch): ResearchSearchProvider {
+function searchResultUrl(value: string, base: string): string {
+  const resolved = new URL(value, base);
+  const encoded = resolved.searchParams.get("u");
+  if (resolved.hostname.endsWith(".bing.com") && encoded?.startsWith("a1")) {
+    try {
+      const target = Buffer.from(encoded.slice(2), "base64url").toString("utf8");
+      if (target) return target;
+    } catch {
+      // Keep the provider URL so the normal HTTPS validation reports it.
+    }
+  }
+  const uddg = resolved.searchParams.get("uddg");
+  return uddg ?? resolved.href;
+}
+
+export function bingSearchProvider(fetcher: typeof fetch = fetch, lookup: ResearchLookup = defaultResearchLookup): ResearchSearchProvider {
   return async ({ query, limit, signal }) => {
     const encoded = encodeURIComponent(query);
-    const document = await fetchResearchUrl(`https://html.duckduckgo.com/html/?q=${encoded}`, { fetcher, maxUrls: limit }, signal);
+    const document = await fetchResearchUrl(`https://www.bing.com/search?q=${encoded}&setlang=zh-Hans`, { fetcher, lookup, maxUrls: limit }, signal);
+    const html = new TextDecoder().decode(document.bytes);
+    const hits: ResearchSearchHit[] = [];
+    const pattern = /<li[^>]+class=["'][^"']*\bb_algo\b[^"']*["'][\s\S]*?<h2[^>]*>\s*<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let match: RegExpExecArray | null;
+    while (hits.length < limit && (match = pattern.exec(html))) {
+      const rawUrl = decodeHtml(match[1]);
+      const title = cleanText(decodeHtml(match[2]));
+      if (!title) continue;
+      try {
+        const url = searchResultUrl(rawUrl, "https://www.bing.com");
+        if (new URL(url).protocol !== "https:") continue;
+        hits.push({ url, title });
+      } catch {
+        throw error("RESEARCH_QUERY_INVALID", "搜索提供方返回了无效结果", rawUrl);
+      }
+    }
+    return hits;
+  };
+}
+
+export function baiduSearchProvider(fetcher: typeof fetch = fetch, lookup: ResearchLookup = defaultResearchLookup): ResearchSearchProvider {
+  return async ({ query, limit, signal }) => {
+    const encoded = encodeURIComponent(query);
+    const document = await fetchResearchUrl(`https://m.baidu.com/s?word=${encoded}`, {
+      fetcher, lookup, maxUrls: limit, userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+    }, signal);
+    const html = new TextDecoder().decode(document.bytes);
+    const hits: ResearchSearchHit[] = [];
+    const pattern = /<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let match: RegExpExecArray | null;
+    while (hits.length < limit && (match = pattern.exec(html))) {
+      const title = cleanText(decodeHtml(match[2]));
+      if (!title || title.length < 2) continue;
+      try {
+        const url = searchResultUrl(decodeHtml(match[1]), "https://m.baidu.com");
+        const parsed = new URL(url);
+        if (parsed.protocol !== "https:" || parsed.hostname.endsWith(".baidu.com")) continue;
+        hits.push({ url, title });
+      } catch {
+        continue;
+      }
+    }
+    return hits;
+  };
+}
+
+function providerSignal(parent: AbortSignal | undefined, timeoutMs: number): { signal: AbortSignal; close: () => void } {
+  const controller = new AbortController();
+  const abort = () => controller.abort(parent?.reason);
+  parent?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return { signal: controller.signal, close: () => { clearTimeout(timer); parent?.removeEventListener("abort", abort); } };
+}
+
+export function chinaSearchProvider(fetcher: typeof fetch = fetch, lookup: ResearchLookup = defaultResearchLookup, providerTimeoutMs = FOREMAN_RESEARCH_SEARCH_PROVIDER_TIMEOUT_MS): ResearchSearchProvider {
+  const bing = bingSearchProvider(fetcher, lookup);
+  const baidu = baiduSearchProvider(fetcher, lookup);
+  return async request => {
+    const run = async (provider: ResearchSearchProvider) => {
+      const timeout = providerSignal(request.signal, providerTimeoutMs);
+      try { return await provider({ ...request, signal: timeout.signal }); }
+      finally { timeout.close(); }
+    };
+    const results = await Promise.allSettled([run(bing), run(baidu)]);
+    const successful = results.filter((result): result is PromiseFulfilledResult<readonly ResearchSearchHit[]> => result.status === "fulfilled");
+    const hits = successful.find(result => result.value.length)?.value;
+    if (hits) return hits;
+    if (successful.length) return successful[0].value;
+    const firstError = results.find((result): result is PromiseRejectedResult => result.status === "rejected")?.reason;
+    throw firstError ?? error("RESEARCH_SEARCH_UNAVAILABLE", "当前搜索提供方不可用");
+  };
+}
+
+export function duckDuckGoSearchProvider(fetcher: typeof fetch = fetch, lookup: ResearchLookup = defaultResearchLookup): ResearchSearchProvider {
+  return async ({ query, limit, signal }) => {
+    const encoded = encodeURIComponent(query);
+    const document = await fetchResearchUrl(`https://html.duckduckgo.com/html/?q=${encoded}`, { fetcher, lookup, maxUrls: limit }, signal);
     const html = new TextDecoder().decode(document.bytes);
     const hits: ResearchSearchHit[] = [];
     const pattern = /<a[^>]+class=["'][^"']*result__a[^"']*["'][^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
     let match: RegExpExecArray | null;
     while (hits.length < limit && (match = pattern.exec(html))) {
-      const url = decodeHtml(match[1]);
+      const rawUrl = decodeHtml(match[1]);
+      let url: string;
+      try {
+        url = searchResultUrl(rawUrl, "https://duckduckgo.com");
+        if (new URL(url).protocol !== "https:") continue;
+      } catch {
+        throw error("RESEARCH_QUERY_INVALID", "搜索提供方返回了无效结果", rawUrl);
+      }
       const title = cleanText(decodeHtml(match[2]));
       if (title) hits.push({ url, title });
     }
@@ -425,7 +596,7 @@ export type ResearchBrowserGateway = {
 };
 
 export function createForemanResearchGateway(options: ForemanResearchOptions & { browser?: ResearchBrowserGateway } = {}): ForemanResearchGateway {
-  const searchProvider = options.searchProvider ?? duckDuckGoSearchProvider(options.fetcher ?? fetch);
+  const searchProvider = options.searchProvider ?? chinaSearchProvider(options.fetcher ?? fetch, options.lookup);
   return {
     execute: async (op, args, context) => {
       if (op === "research.browser.open") {

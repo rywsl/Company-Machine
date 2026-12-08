@@ -1,4 +1,4 @@
-import { foremanMailboxReceipt, foremanToolReceipt } from "./foreman-tool-diagnostics";
+import { foremanMailboxReceipt, foremanResearchTrace, foremanToolReceipt } from "./foreman-tool-diagnostics";
 import { projectedForemanTraceDetail } from "./foreman-trace-detail";
 
 export const foremanTimelinePageSize = 200;
@@ -25,8 +25,9 @@ export function projectForemanTimeline(rows: ForemanTimelineRow[], inboxIds: Set
     if (!data) return [];
     const inboxId = data.inboxId ?? data.inbox_id;
     if (typeof inboxId !== "string" || !inboxIds.has(inboxId)) return [];
+    const research = row.type === "foreman.mailbox.op" && typeof data.op === "string" ? foremanResearchTrace(data.op, data.detail) : undefined;
     const details = row.type === "foreman.reply.delta" ? typeof data.text === "string" ? { text: data.text } : {}
-      : row.type === "foreman.mailbox.op" ? { ...foremanMailboxReceipt(data), diagnosticSource: "mao_mailbox" }
+      : row.type === "foreman.mailbox.op" ? { ...foremanMailboxReceipt(data), ...(research && { research }), diagnosticSource: "mao_mailbox" }
         : foremanToolReceipt(data, row.type === "foreman.session.tool.started" ? "started" : "finished");
     const trace = row.type !== "foreman.reply.delta";
     const detail = trace && !String(data.toolCallId ?? data.callId ?? "").startsWith("guardian_assessment:")

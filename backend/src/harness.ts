@@ -377,7 +377,9 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
 }
 
 function codexCliForemanContainer(request: HarnessSessionRequest): boolean {
-  return request.trustedForeman === true && Boolean(request.containerImage && request.foremanMailbox);
+  return request.trustedForeman === true
+    && /^([^\s@]+)@sha256:[a-f0-9]{64}$/i.test(request.containerImage ?? "")
+    && Boolean(request.foremanMailbox);
 }
 
 export function officialCliInvocation(definition: HarnessDefinition, request: HarnessSessionRequest): string[] {
@@ -399,16 +401,20 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
     const fullOperatorContainer = request.operatorHarnessAccess === "full_container" && Boolean(request.containerImage) && !request.trustedForeman;
     const unattended = foremanContainer && request.foremanManagement || fullOperatorContainer || request.containerImage && request.operatorWritableWorkspace;
     const researchPlan = request.foremanMode === "plan" && request.foremanResearch === true && foremanContainer;
-    const access = request.foremanMode === "plan" && !researchPlan
+    const planAccess = request.foremanMode === "plan"
       ? [
         "-c", 'approval_policy="never"',
         "-c", 'sandbox_mode="workspace-write"',
         "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify([foremanMailboxTarget + "/requests"])}`,
         "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
         "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
-        "-c", "sandbox_workspace_write.network_access=false",
+        // The fallback plan transport keeps writes scoped to the mailbox.
+        "-c", `sandbox_workspace_write.network_access=${request.foremanResearch ? "true" : "false"}`,
       ]
       : unattended || researchPlan ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+    const access = request.foremanMode === "plan" && foremanContainer ? ["--dangerously-bypass-approvals-and-sandbox"]
+      : request.foremanMode === "plan" ? planAccess : unattended
+      ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
     return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...access, ...provider, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
   }
   if (definition.id === "claude-code") {
@@ -789,7 +795,7 @@ export class OfficialCliTransport implements HarnessTransport {
       network: request.network, allowOperatorBridge: request.allowOperatorBridge, egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
       delegatedModelPort: request.delegatedModelPort,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
-      ...(planning && !request.foremanResearch ? { foremanWorkspaceReadOnly: true } : {}),
+      ...(planning && !request.trustedForeman ? { foremanWorkspaceReadOnly: true } : {}),
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, operatorWritableWorkspace: request.operatorWritableWorkspace, operatorHarnessAccess: request.operatorHarnessAccess, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,
     });

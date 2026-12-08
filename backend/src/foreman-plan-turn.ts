@@ -32,6 +32,7 @@ export class ForemanPlanTurn {
   private observedText = "";
   private withdrawnPrefix?: string;
   private withdrawnBody?: string;
+  private fallbackDraft = false;
   private stateChanges: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -66,6 +67,7 @@ export class ForemanPlanTurn {
         this.withdrawnBody = body || this.withdrawnBody;
         this.streamedBody = undefined;
         this.nativeBody = undefined;
+        this.fallbackDraft = false;
         this.reviewOwner = undefined;
         this.entries = [];
         this.lastDraftAt = -Infinity;
@@ -86,10 +88,16 @@ export class ForemanPlanTurn {
   observeText(text: string): Promise<void> {
     return this.changeState(async () => {
       this.observedText = text;
-      if (!this.planning || this.nativeBody || this.streamedBody || this.executing) return;
-      if (this.clock.monotonic() - this.lastDraftAt < draftIntervalSeconds || !text.includes("<proposed_plan>")) return;
+      if (!this.planning || this.nativeBody || this.executing || this.streamedBody && !this.fallbackDraft) return;
+      if (!text.includes("<proposed_plan>")) return;
+      if (this.clock.monotonic() - this.lastDraftAt < draftIntervalSeconds && !this.fallbackDraft) return;
       const content = this.currentText(text);
-      if (content?.body) await this.publishDraft(content.body);
+      if (content?.body) {
+        this.fallbackDraft = false;
+        this.streamedBody = undefined;
+        this.lastDraftAt = -Infinity;
+        await this.publishDraft(content.body);
+      }
     });
   }
 
@@ -97,10 +105,18 @@ export class ForemanPlanTurn {
     return this.changeState(async () => {
       if (!this.planning || this.nativeBody || this.executing) return;
       const content = this.currentText(text);
-      const body = this.streamedBody ?? (content?.complete ? content.body : undefined);
+      const body = content?.complete ? content.body : this.withdrawnPrefix === undefined ? this.streamedBody : undefined;
       if (body) {
+        this.fallbackDraft = false;
         await this.publish(body, "ready");
+      } else if (text.trim()) {
+        // Preserve ordinary prose as a reviewable draft when the Harness does
+        // not emit the proposed-plan markers.
+        this.fallbackDraft = true;
+        this.streamedBody = this.redact(text.trim());
+        await this.publishDraft(this.streamedBody);
       } else if (!foremanPlanMarkdown(text).prose.trim() && this.entries.length) {
+        this.fallbackDraft = false;
         await this.publish(this.entries.map(({ content }, index) => String(index + 1) + ". " + content).join("\n"), "ready");
       }
     });
@@ -114,6 +130,10 @@ export class ForemanPlanTurn {
     if (!this.planning || this.nativeBody || this.executing) return;
     const content = (proposedPlan(body)?.body ?? body).trim();
     if (!content) return;
+    if (this.fallbackDraft || this.withdrawnPrefix !== undefined) this.lastDraftAt = -Infinity;
+    this.withdrawnPrefix = undefined;
+    this.withdrawnBody = undefined;
+    this.fallbackDraft = false;
     this.streamedBody = this.redact(content);
     await this.publishDraft(this.streamedBody);
   }
@@ -124,6 +144,7 @@ export class ForemanPlanTurn {
 
   private async recordEntries(entries: ForemanPlanEntry[]): Promise<void> {
     if (!this.planning && !this.executingPlan) return;
+    this.fallbackDraft = false;
     this.entries = entries.map((entry) => ({ ...entry, content: this.redact(entry.content) }));
     if (this.executingPlan || this.executing) {
       await this.access.saveExecutionEntries(this.entries);
@@ -174,7 +195,13 @@ export class ForemanPlanTurn {
   reply(text: string): string {
     const body = this.nativeBody ?? this.streamedBody ?? (this.published?.status === "ready" ? this.published.body : undefined);
     if (!this.planning || !body && this.withdrawnPrefix === undefined) return text;
-    const { prose, proposals } = foremanPlanMarkdown(text);
+    const parsed = foremanPlanMarkdown(text);
+    const staleProposal = this.withdrawnBody !== undefined && parsed.proposals.some((proposal) => proposal.body === this.withdrawnBody);
+    if (this.fallbackDraft) return staleProposal ? parsed.prose.trim() : text;
+    if (!this.nativeBody && !this.executing && staleProposal && this.withdrawnPrefix !== undefined && this.published?.status === "draft") return parsed.prose.trim();
+    if (!this.nativeBody && !this.executing && parsed.proposals.some((proposal) => proposal.complete && text.slice(proposal.end).trim())) return parsed.prose.trim();
+    if (this.withdrawnPrefix !== undefined && text.trim().length > body.length) return text;
+    const { prose, proposals } = parsed;
     if (!body) return prose.trim();
     if (proposals.length === 1 && proposals[0].complete && proposals[0].body === body && this.withdrawnPrefix === undefined) return text;
     return [prose.trim() === body ? "" : prose.trim(), "<proposed_plan>\n" + body + "\n</proposed_plan>"].filter(Boolean).join("\n\n");
