@@ -32,7 +32,7 @@ function acceptanceFiles(root: string): string[] {
 }
 
 function workerCount(): number {
-  const configured = Number.parseInt(process.env.MAO_VERIFY_WORKERS ?? "12", 10);
+  const configured = Number.parseInt(process.env.MAO_VERIFY_WORKERS ?? "4", 10);
   return Number.isFinite(configured) ? Math.max(1, Math.min(15, configured)) : 12;
 }
 
