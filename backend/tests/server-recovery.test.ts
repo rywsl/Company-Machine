@@ -10,9 +10,12 @@ import { createApp, startServer } from "../src/server";
 import { VaultStore } from "../src/vault";
 
 function fixtureProcess(text: string, outputRef?: string): OfficialProcess {
-  const ref = outputRef ?? `material://recovery-${text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "result"}`;
+  const output = outputRef
+    ? { type: "mao.operator_signal", kind: "artifact_produced", severity: "info", requires_action: false,
+      summary: "Fixture produced an existing business output", refs: [outputRef] }
+    : undefined;
   const bytes = new TextEncoder().encode([
-    JSON.stringify({ type: "mao.record", record_type: "material", kind: "recovery.result", ref, summary: text }),
+    ...(output ? [JSON.stringify(output)] : []),
     JSON.stringify({ type: "result", text }),
     "",
   ].join("\n"));
@@ -206,7 +209,11 @@ test("serving resumes queued work from SQLite without replaying unresolved work"
     resumed = startServer({
       port: 0, dbPath, legacyPath: dbPath,
       foreman: { spawn: (argv) => { foremanCalls.push(argv.join("\n")); return fixtureProcess("Recovered reply"); } },
-      operator: { spawn: (argv) => { operatorCalls.push(argv.join("\n")); return fixtureProcess("Recovered run"); } },
+      operator: { spawn: (argv) => {
+        operatorCalls.push(argv.join("\n"));
+        const outputRef = argv.includes("cas://authorized") ? "material://authorized-output" : "material://completed-upstream";
+        return fixtureProcess("Recovered run", outputRef);
+      } },
     });
     const store = resumed.store;
     expect((await fetch(new URL("/healthz", resumed.server.url))).status).toBe(200);
@@ -297,12 +304,7 @@ test("recovers only authorized resource waiters with fully available project req
     });
     const app = resumed;
     await waitFor(() => app.store.getBusinessRun(ready.runId)?.status === "completed");
-    const outputDirectory = launches[0]?.MAO_OPERATOR_OUTPUT_DIR;
-    expect(outputDirectory).toMatch(/[/\\]mao-material-[^/\\]+[/\\]outputs$/);
-    expect(launches).toEqual([{
-      PROJECT_API_KEY: "only-this-project",
-      MAO_OPERATOR_OUTPUT_DIR: outputDirectory,
-    }]);
+    expect(launches).toEqual([{ PROJECT_API_KEY: "only-this-project" }]);
     expect(app.store.getUnitRun(ready.runId, ready.unitId)).toMatchObject({ status: "completed", outputs: ["material://previous-output"] });
     expect(app.store.getUnitRun(ready.runId, ready.unitId)?.error).toBeUndefined();
     expect(app.store.getSecretRequest(requested.id)?.status).toBe("requested");
@@ -412,7 +414,6 @@ test("keeps containerized Operators queued offline and resumes their DAG once af
           stdout: new ReadableStream<Uint8Array>({ start(controller) {
             settleNative = () => {
               controller.enqueue(new TextEncoder().encode([
-                JSON.stringify({ type: "mao.record", record_type: "material", kind: "recovery.result", ref: "material://native-complete", summary: "Native turn completed" }),
                 JSON.stringify({ type: "result", text: "Native turn completed" }),
                 "",
               ].join("\n")));
