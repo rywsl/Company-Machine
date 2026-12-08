@@ -44,7 +44,7 @@ Foreman 使用 `business.machine.publish` 发布已归档项目目录里的 TS/J
 
 默认由同一生产单元内的 Operator 调用，跨生产单元共享须在发布时指定 `access: "factory"`。可调用 Machine 由 Operator 主动调用。Bundle 携带发布配置和对应的源码快照，导入后建立独立的共享状态。
 
-Operator 在助手回复中逐行输出独立 JSON 对象，通过 `"type":"mao.record"` 声明交付物。标准 ACP 的文本分段可以拆开一行，控制面按行拼合后识别记录，遇到工具调用时结束当前文本行。ACP 兼容独占一行的 `mao.record {…}` 声明，使用同一套业务记录和文件校验。`record_type` 可取 `artifact` 或 `material`，省略时按 `material` 处理。工位信号通过独立的 `mao.operator_signal` 事件发出。
+Operator 通过 `machine.call` 或 `machine.exec` 请求 Machine 完成业务处理。Machine 返回的 `products` 由控制面原子收货并绑定当前 Run 和 UnitRun。Operator 的输出只用于状态、信号和可审计过程信息，业务交付物不能通过 `mao.record`、`MAO_OPERATOR_OUTPUT_DIR` 或直接 Artifact API 写入。工位信号通过独立的 `mao.operator_signal` 事件发出。
 
 ## 反馈与运行时控制
 

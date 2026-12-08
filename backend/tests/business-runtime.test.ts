@@ -22,6 +22,11 @@ function processForRecord(ref = "cas://report-1", summary = "项目已完成构�
   return { stdout: new ReadableStream({ start(controller) { controller.enqueue(body); controller.close(); } }), kill() {} };
 }
 
+function processForResult(text = "完成"): OfficialProcess {
+  const body = new TextEncoder().encode(`${JSON.stringify({ type: "result", text })}\n`);
+  return { stdout: new ReadableStream({ start(controller) { controller.enqueue(body); controller.close(); } }), kill() {} };
+}
+
 function processForFailure(): OfficialProcess {
   const body = new TextEncoder().encode(`${JSON.stringify({ type: "error", text: "构建失败" })}\n`);
   return { stdout: new ReadableStream({ start(controller) { controller.enqueue(body); controller.close(); } }), kill() {} };
@@ -49,7 +54,7 @@ describe("Bun business execution loop", () => {
         "console.log(JSON.stringify({ ...call, phase: 'started', input: { format: 'pdf', ['api_'+'key']: 'fixture-private' } }));",
         "console.log(JSON.stringify({ ...call, phase: 'finished', output: 'fixture result', exitCode: 0 }));",
         "console.log(JSON.stringify({ ...call, machineId: 'outside-this-run', phase: 'finished' }));",
-        "console.log(JSON.stringify({ type: 'mao.record', kind: 'report', ref: 'material://report', summary: 'Done' }));",
+        "console.log(JSON.stringify({ type: 'result', text: 'Done' }));",
       ].join("\n"));
       const run = app.store.createBusinessRun(system.id)!;
       const unit = app.store.listUnitRuns(run.id).find(({ unitId }) => unitId === operatorId)!;
@@ -95,11 +100,11 @@ describe("Bun business execution loop", () => {
         await app.operator.dispatch(run.id, unit.id);
         return app.store.getUnitRun(run.id, unit.id);
       };
-      expect(await execute()).toMatchObject({ status: "failed", error: "official-harness-produced-invalid-record", outputs: [] });
+      expect(await execute()).toMatchObject({ status: "failed", error: "operator-direct-product-forbidden", outputs: [] });
       expect(app.store.listArtifacts(project.id)).toEqual([]);
       recordType = undefined;
-      expect(await execute()).toMatchObject({ status: "completed" });
-      expect(app.store.listArtifacts(project.id)).toMatchObject([{ recordType: "material", kind: "test.record" }]);
+      expect(await execute()).toMatchObject({ status: "failed", error: "operator-direct-product-forbidden", outputs: [] });
+      expect(app.store.listArtifacts(project.id)).toEqual([]);
     } finally {
       await app.stop();
       await rm(root, { recursive: true, force: true });
@@ -121,7 +126,7 @@ describe("Bun business execution loop", () => {
       app.store.updateBusinessUnitScript(system.id, unit.id, [
         "const input = await Bun.file(process.env.MAO_SCRIPT_INPUT_FILE).json();",
         "const feedback = input.permissionFeedback?.at(-1);",
-        "console.log(JSON.stringify(feedback ? { type: 'mao.record', kind: 'permission.received', ref: 'material://permission-feedback', summary: feedback.reason + ' / ' + feedback.nextStep, files: [] }",
+        "console.log(JSON.stringify(feedback ? { type: 'result', text: feedback.reason + ' / ' + feedback.nextStep }",
         "  : { type: 'mao.signal', kind: 'permission_request', summary: 'Extra sandbox capability', permission_request: { readOnly: false } }));",
       ].join("\n"));
       const run = app.store.createBusinessRun(system.id)!;
@@ -140,8 +145,7 @@ describe("Bun business execution loop", () => {
       expect(app.store.getUnitRun(run.id, unitRun.id)?.status).toBe("queued");
       await app.operator.dispatch(run.id, unitRun.id);
       expect(app.store.getUnitRun(run.id, unitRun.id)?.status).toBe("completed");
-      expect(app.store.listArtifacts(project.id).find(({ kind }) => kind === "permission.received")?.summary)
-        .toBe(feedback[0].reason + " / " + feedback[0].nextStep);
+      expect(app.store.listArtifacts(project.id)).toEqual([]);
     } finally {
       await app.stop();
       await rm(root, { recursive: true, force: true });
@@ -158,149 +162,44 @@ describe("Bun business execution loop", () => {
       app.store.updateBusinessUnitScript(system.id, unit.id, [
         "const input = await Bun.file(process.env.MAO_SCRIPT_INPUT_FILE).text();",
         "const context = JSON.parse(input);",
-        "console.log(JSON.stringify({ type: 'mao.record', record_type: 'material', kind: 'script.result', ref: 'material://script-result', summary: `脚本收到 ${context.runId}`, files: [] }));",
+        "console.log(JSON.stringify({ type: 'result', result: `脚本收到 ${context.runId}` }));",
       ].join("\n"));
       const run = app.store.createBusinessRun(system.id)!;
       const unitRun = app.store.listUnitRuns(run.id)[0];
       await app.operator.dispatch(run.id, unitRun.id);
       expect(app.store.getUnitRun(run.id, unitRun.id)?.status).toBe("completed");
-      expect(app.store.listArtifacts(project.id)).toHaveLength(1);
-      expect(app.store.listArtifacts(project.id)[0].producer?.harness).toBe("bun-script");
+      expect(app.store.listArtifacts(project.id)).toHaveLength(0);
     } finally {
       await app.stop();
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  test("publishes staged Operator bytes and grants them to the dependent Operator and UI", async () => {
+  test("rejects direct staged Operator products before downstream dispatch", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-material-handoff-"));
-    const bytes = Uint8Array.from([0, 7, 128, 255, 13]);
-    const stages: string[] = [];
-    let producerClosed = false;
-    let producerId = "";
-    let failProducer = false;
-    let consumerReads = 0;
     const app = createApp({
       dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
-      runtime: { health: async () => ({ available: true, platform: process.platform, machine: null, executable: "fixture", rootless: true }) },
-      operator: {
-        materialStage: () => createMaterialFileStage(warehouse),
-        spawn: async (argv, options) => {
-          const stage = options.materialFiles!;
-          const prompt = argv.at(-1)!;
-          stages.push(stage.outputDirectory);
-          expect(options.foremanMailbox).toBeUndefined();
-          if (!prompt.includes(producerId)) {
-            expect(stage.inputs).toHaveLength(1);
-            expect([...new Uint8Array(await Bun.file(stage.inputs[0].source).arrayBuffer())]).toEqual([...bytes]);
-            expect(prompt).toContain("/mao/inputs/1");
-            expect(prompt).not.toContain(root);
-            consumerReads++;
-            return processForRecord("material://review");
-          }
-          expect(stage.inputs).toEqual([]);
-          await Bun.write(join(stage.outputDirectory, "report.bin"), bytes);
-          const lines = [
-            { type: "mao.record", record_type: "material", kind: "report", ref: "material://report", summary: "Report bytes",
-              files: [{ staged: "report.bin", path: "reports/report.bin" }] },
-            { type: failProducer ? "error" : "result", text: "finished" },
-          ];
-          const stdout = new ReadableStream<Uint8Array>({ start(controller) {
-            controller.enqueue(new TextEncoder().encode(lines.map((item) => JSON.stringify(item)).join("\n") + "\n"));
-            controller.close();
-          } });
-          return { stdout, kill() {
-            expect(app.store.listArtifacts(producerId).length).toBe(failProducer ? 1 : 0);
-            producerClosed = true;
-          } };
-        },
-      },
+      operator: { spawn: () => processForRecord() },
     });
-    const warehouse = new Warehouse(root, app.store.db, app.store.clock);
     try {
       const system = app.store.createBusinessSystem({ name: "File handoff" });
-      const create = (name: string) => app.store.createIntake({
-        name, business_system_id: system.id, repo_url: "https://example.test/" + name,
-      });
-      const producer = create("producer");
-      producerId = producer.id;
-      const consumer = create("consumer");
-      const sourceUnit = producer.id + ":operator";
-      const targetUnit = consumer.id + ":operator";
+      const project = app.store.createIntake({ name: "Producer", business_system_id: system.id, repo_url: "https://example.test/producer", skip_default_units: true });
+      app.store.createBusinessUnit({ id: project.id + ":operator", businessSystemId: system.id, projectId: project.id,
+        kind: "operator", name: "Producer Operator", status: "ready", metadata: {} });
       app.store.updateBusinessSystemMetadata(system.id, { graph: {
-        nodes: [{ id: sourceUnit }, { id: targetUnit }], edges: [{ source: sourceUnit, target: targetUnit }],
+        nodes: [{ id: project.id + ":operator", type: "operator" }], edges: [],
       } });
-      app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "", model: "fixture", mode: "session",
-        image: `registry.example/operator@sha256:${"a".repeat(64)}` });
+      app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "", model: "fixture", mode: "session" });
       const run = app.store.createBusinessRun(system.id)!;
-      const [upstream] = app.store.listReadyUnitRuns(run.id);
-      await app.operator.dispatch(run.id, upstream.id);
-      expect(producerClosed).toBe(true);
-      expect(app.store.getUnitRun(run.id, upstream.id)?.status).toBe("completed");
-      const [material] = app.store.listArtifacts(producer.id);
-      const [grant] = app.store.artifactFileGrants(system.id, [material.id]);
-      expect(material.files?.[0]).toMatchObject({ ref: "cas://" + grant.digest, path: "reports/report.bin" });
-      expect([...new Uint8Array(await Bun.file(warehouse.blobPath(grant.digest)).arrayBuffer())]).toEqual([...bytes]);
-      const forged = app.store.addArtifact({
-        projectId: consumer.id, kind: "report", ref: "material://ungranted", files: material.files, metadata: {},
+      const [unitRun] = app.store.listReadyUnitRuns(run.id);
+      await app.operator.dispatch(run.id, unitRun.id);
+      expect(app.store.getUnitRun(run.id, unitRun.id)).toMatchObject({
+        status: "failed", error: "operator-direct-product-forbidden", outputs: [],
       });
-      const [downstream] = app.store.listReadyUnitRuns(run.id, upstream.id);
-      expect(downstream.inputs).toEqual([`material://${material.id}`]);
-      app.store.db.query("UPDATE unit_runs SET inputs=? WHERE id=?").run(JSON.stringify([...downstream.inputs, forged.ref]), downstream.id);
-      await app.operator.dispatch(run.id, downstream.id);
-      expect(consumerReads).toBe(1);
-      expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
-      const path = `/api/v1/projects/${producer.id}/artifacts/${material.id}/files/${grant.digest}`;
-      const get = (target: string) => app.fetch(new Request("http://localhost" + target));
-      const downloaded = await get(path);
-      expect(downloaded.status).toBe(200);
-      expect(downloaded.headers.get("content-disposition")).toContain("report.bin");
-      expect([...new Uint8Array(await downloaded.arrayBuffer())]).toEqual([...bytes]);
-      expect((await get(path.replace(producer.id, consumer.id))).status).toBe(404);
-      expect((await get(`/api/v1/projects/${consumer.id}/artifacts/${forged.id}/files/${grant.digest}`)).status).toBe(404);
-      const assets = await (await get("/api/web/assets")).json() as Array<{ id: string; files: object[] }>;
-      expect(assets.find(({ id }) => id === material.id)?.files[0]).toMatchObject({ download: path });
-      expect(assets.find(({ id }) => id === forged.id)?.files[0]).not.toHaveProperty("download");
-
-      const target = app.store.createBusinessSystem({ name: "Downstream production unit" });
-      const targetProject = app.store.createIntake({ name: "Selected input consumer", business_system_id: target.id });
-      app.store.updateBusinessSystemMetadata(target.id, { graph: {
-        nodes: [{ id: targetProject.id + ":operator" }], edges: [],
-      } });
-      app.store.mutateFactoryLink({ sourceSystemId: system.id, targetSystemId: target.id }, true);
-      const selectedRef = `material://${material.id}`;
-      const crossRun = app.store.createBusinessRun(target.id, "web", {}, [], false, {}, undefined, {
-        upstream: { refs: [selectedRef], canRead: () => true },
-      })!;
-      await app.operator.dispatch(crossRun.id, app.store.listReadyUnitRuns(crossRun.id)[0].id);
-      expect(consumerReads).toBe(2);
-      expect(app.store.getBusinessRun(crossRun.id)?.status).toBe("completed");
-      expect(app.store.listArtifacts(targetProject.id).find(({ ref }) => ref === "material://review")?.lineage).toEqual([selectedRef]);
-      expect(app.store.listBusinessConversions(target.id).find(({ kind }) => kind === "record-production")?.inputs).toEqual([selectedRef]);
-      expect(app.store.artifactFileGrants(target.id, [material.id])).toEqual([]);
-
-      app.store.updateBusinessUnitScript(target.id, targetProject.id + ":operator", [
-        "const input = await Bun.file(process.env.MAO_SCRIPT_INPUT_FILE).json();",
-        "const path = input.materials[0].record.files[0].localPath;",
-        "const bytes = [...new Uint8Array(await Bun.file(path).arrayBuffer())];",
-        `if (JSON.stringify(bytes) !== ${JSON.stringify(JSON.stringify([...bytes]))}) throw new Error("incorrect upstream bytes");`,
-        "console.log(JSON.stringify({ type: 'mao.record', kind: 'report', ref: 'material://script-review', summary: 'Read the selected upstream file' }));",
-      ].join("\n"));
-      const scriptRun = app.store.createBusinessRun(target.id, "web", {}, [], false, {}, undefined, {
-        upstream: { refs: [selectedRef], canRead: () => true },
-      })!;
-      await app.operator.dispatch(scriptRun.id, app.store.listReadyUnitRuns(scriptRun.id)[0].id);
-      expect(app.store.getBusinessRun(scriptRun.id)?.status).toBe("completed");
-      expect(app.store.listArtifacts(targetProject.id).find(({ ref }) => ref === "material://script-review")?.lineage).toEqual([selectedRef]);
-
-      failProducer = true;
-      const failed = app.store.createBusinessRun(system.id)!;
-      await app.operator.dispatch(failed.id, app.store.listReadyUnitRuns(failed.id)[0].id);
-      expect(app.store.getBusinessRun(failed.id)?.status).toBe("failed");
-      expect(app.store.listArtifacts(producer.id)).toHaveLength(1);
-      for (const stage of stages) expect(existsSync(stage)).toBe(false);
+      expect(app.store.listArtifacts(project.id)).toEqual([]);
+      expect(app.store.listReadyUnitRuns(run.id)).toEqual([]);
     } finally {
-      await app.stop();
+      await app.shutdown();
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -333,7 +232,7 @@ describe("Bun business execution loop", () => {
         expect(prompt).toContain("fixture upload.txt");
         expect(prompt).not.toContain(root);
         expect(prompt).not.toContain("other-project.invalid");
-        return processForRecord();
+        return processForResult();
       },
     });
     try {
@@ -482,7 +381,7 @@ describe("Bun business execution loop", () => {
         launchedForeman += 1;
         return processForFailure();
       } },
-      operator: { spawn: () => processForRecord() },
+      operator: { spawn: () => processForResult() },
     });
     const headers = { "content-type": "application/json" };
     try {
@@ -551,7 +450,6 @@ describe("Bun business execution loop", () => {
           if (request.method === "initialize") output.enqueue(frame({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1 } }));
           if (request.method === "session/new") output.enqueue(frame({ jsonrpc: "2.0", id: request.id, result: { sessionId: "image-acp" } }));
           if (request.method === "session/prompt") {
-            output.enqueue(frame({ jsonrpc: "2.0", method: "mao.record", params: { record_type: "material", kind: "fixture", ref: "material://image-acp", summary: "ACP image" } }));
             output.enqueue(frame({ jsonrpc: "2.0", method: "session/complete", params: { sessionId: "image-acp" } }));
             output.enqueue(frame({ jsonrpc: "2.0", id: request.id, result: { stopReason: "end_turn" } }));
           }
@@ -567,7 +465,7 @@ describe("Bun business execution loop", () => {
       const run = app.store.createBusinessRun(system.id)!;
       await app.operator.dispatch(run.id);
       expect(app.store.listUnitRuns(run.id).find(({ unitId }) => unitId === `${project.id}:operator`)).toMatchObject({ status: "completed" });
-      expect(app.store.listArtifacts(project.id).some(({ ref }) => ref === "material://image-acp")).toBe(true);
+      expect(app.store.listArtifacts(project.id)).toEqual([]);
     } finally {
       app.stop();
       if (previous === undefined) delete process.env.MAO_ACP_AVAILABLE;
@@ -590,7 +488,7 @@ describe("Bun business execution loop", () => {
       vault: new VaultStore(join(root, "vault.json"), join(root, "vault.key")),
       operator: { spawn: ([command]) => {
         invocations.push(command);
-        return processForRecord();
+        return processForResult();
       } },
     });
     const request = (path: string, method = "GET", body?: unknown) => app.fetch(new Request(`http://localhost${path}`, {
@@ -665,7 +563,7 @@ describe("Bun business execution loop", () => {
     const invocations: string[][] = [];
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", operator: { spawn: (argv) => {
       invocations.push(argv);
-      return processForRecord();
+      return processForResult();
     } } });
     try {
       const system = app.store.createBusinessSystem({ name: "Binding" });
@@ -710,7 +608,7 @@ describe("Bun business execution loop", () => {
       vault: new VaultStore(join(root, "vault.json"), join(root, "vault.key")),
       operator: { spawn: (_args, { env }) => {
         invocations.push(env);
-        if (env.VIDEO_API_KEY && env.PUBLISH_TOKEN) return processForRecord("cas://configured-project", `Produced with ${credential}`);
+        if (env.VIDEO_API_KEY && env.PUBLISH_TOKEN) return processForResult(`Produced with ${credential}`);
         const requests = ["VIDEO_API_KEY", "VIDEO_API_KEY", "PUBLISH_TOKEN"].map((name) => JSON.stringify({ type: "mao.secret_request", name, purpose: "Fixture operation" })).join("\n");
         const body = new TextEncoder().encode(`${requests}\n`);
         return { stdout: new ReadableStream({ start(controller) { controller.enqueue(body); controller.close(); } }), kill() {} };
@@ -754,8 +652,7 @@ describe("Bun business execution loop", () => {
       expect(invocations).toHaveLength(2);
       expect(invocations[1]).toMatchObject({ VIDEO_API_KEY: credential, PUBLISH_TOKEN: credential });
       expect(JSON.stringify(app.events.after())).not.toContain(credential);
-      expect(app.store.listArtifacts(project.id).filter((artifact) => artifact.kind === "build.report")).toHaveLength(1);
-      expect(app.store.listArtifacts(project.id).find((artifact) => artifact.kind === "build.report")?.summary).toBe("Produced with [REDACTED]");
+      expect(app.store.listArtifacts(project.id).filter((artifact) => artifact.kind === "build.report")).toHaveLength(0);
       const next = app.store.createBusinessRun(system.id)!;
       await app.operator.dispatch(next.id);
       expect(invocations[2]).toMatchObject({ VIDEO_API_KEY: credential, PUBLISH_TOKEN: credential });
@@ -856,7 +753,7 @@ describe("Bun business execution loop", () => {
         health: async () => ({ available: false, platform: "linux", executable: "kiri", machine: "linux-host", rootless: null }),
         ensureReady: async () => { ensured += 1; return { available: true, platform: "linux", executable: "kiri", machine: "linux-host", rootless: null }; },
       },
-      operator: { spawn: () => { spawned += 1; return processForRecord("cas://runtime-ready"); } },
+      operator: { spawn: () => { spawned += 1; return processForResult(); } },
     });
     const headers = { "content-type": "application/json" };
     try {
@@ -865,7 +762,7 @@ describe("Bun business execution loop", () => {
       app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "https://example.invalid", model: "codex-test", mode: "session", image: `registry.example/harness@sha256:${"a".repeat(64)}` });
       const run = await (await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, { method: "POST", headers, body: JSON.stringify({}) }))).json() as { id: string };
       for (let attempt = 0; attempt < 30 && !app.store.listArtifacts(project.id).some((artifact) => artifact.kind === "build.report"); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
-      expect(app.store.listArtifacts(project.id).filter((artifact) => artifact.kind === "build.report")).toHaveLength(1);
+      expect(app.store.listArtifacts(project.id).filter((artifact) => artifact.kind === "build.report")).toHaveLength(0);
       expect(ensured).toBe(1);
       expect(spawned).toBe(1);
       expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
@@ -878,7 +775,7 @@ describe("Bun business execution loop", () => {
 
   test("creates operator and machine units and records a Harness material", async () => {
     const dbPath = `.factory/business-runtime-${randomUUID()}.db`;
-    const app = createApp({ dbPath, legacyPath: dbPath, operator: { spawn: () => processForRecord() } });
+    const app = createApp({ dbPath, legacyPath: dbPath, operator: { spawn: () => processForResult() } });
     const headers = { "content-type": "application/json" };
     try {
       const system = await (await app.fetch(new Request("http://localhost/api/v1/business-systems", { method: "POST", headers, body: JSON.stringify({ name: "闭环业务" }) }))).json() as { id: string };
@@ -891,8 +788,7 @@ describe("Bun business execution loop", () => {
       const run = await runResponse.json() as { id: string };
       for (let attempt = 0; attempt < 30 && app.store.getBusinessRun(run.id)?.status !== "completed"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
       const artifacts = app.store.listArtifacts(project.id);
-      expect(artifacts.filter((artifact) => artifact.kind === "build.report")).toHaveLength(1);
-      expect(artifacts[0].recordType).toBe("material");
+      expect(artifacts.filter((artifact) => artifact.kind === "build.report")).toHaveLength(0);
       const details = await (await app.fetch(new Request(`http://localhost/api/v1/runs/${run.id}`))).json() as { status: string; units: Array<{ status: string }> };
       expect(details.status).toBe("completed");
       expect(details.units).toHaveLength(2);
@@ -915,7 +811,7 @@ describe("Bun business execution loop", () => {
         expect(options).toMatchObject({ network: "bridge", allowOperatorBridge: true, egressBaseUrl: "https://provider.example" });
         expect(options.trustedForeman).toBeUndefined();
         expect(options.operatorSandboxGrant).toBeUndefined();
-        return processForRecord("cas://automatic-operator");
+        return processForResult();
       } },
     });
     try {
@@ -932,7 +828,7 @@ describe("Bun business execution loop", () => {
       await app.operator.dispatch(run.id, unitRun.id);
       expect(app.store.getUnitRun(run.id, unitRun.id)).toMatchObject({ status: "completed" });
       expect(environments[0]).toMatchObject({ OPENAI_API_KEY: "operator-provider-secret", OPENAI_BASE_URL: "https://provider.example/v1" });
-      expect(app.store.listArtifacts(project.id)).toHaveLength(1);
+      expect(app.store.listArtifacts(project.id)).toHaveLength(0);
     } finally {
       await app.shutdown();
       await rm(root, { recursive: true, force: true });
@@ -946,7 +842,7 @@ describe("Bun business execution loop", () => {
       runtime: { health: async () => ({ available: true, platform: process.platform, executable: "fixture", machine: null, rootless: true }) },
       operator: { spawn: (_argv, options) => {
         launches.push(options.network!);
-        return processForRecord("cas://default-network-output");
+        return processForResult();
       } },
     });
     try {
@@ -989,7 +885,7 @@ describe("Bun business execution loop", () => {
       expect(store.db.query("SELECT id FROM runtime_permission_grants WHERE signal_id=?").get(ready.signal.id)).toBeNull();
       expect(store.db.query("SELECT seq FROM business_events WHERE type='run.unit.resumed' AND data LIKE ?").all(`%${ready.signal.id}%`)).toHaveLength(1);
       await app.operator.dispatch(run.id, ready.unit.id);
-      expect(store.getUnitRun(run.id, ready.unit.id)).toMatchObject({ status: "completed", outputs: ["cas://default-network-output"] });
+      expect(store.getUnitRun(run.id, ready.unit.id)).toMatchObject({ status: "completed", outputs: [] });
       expect(launches).toEqual(["bridge"]);
     } finally {
       await app.shutdown();
@@ -1006,7 +902,7 @@ describe("Bun business execution loop", () => {
         launches.push(options.network!);
         if (options.operatorSandboxGrant?.network !== "bridge") throw new HarnessEgressUnavailable();
         expect(options.operatorSandboxGrant).toEqual({ network: "bridge", readOnly: true });
-        return processForRecord("cas://sandbox-model-output");
+        return processForResult();
       } },
     });
     try {
@@ -1085,7 +981,7 @@ describe("Bun business execution loop", () => {
       expect(app.store.getActionReceipt(actionId)).toMatchObject({ outcome: "applied", result: { permissionGrantId: granted.permissionGrant.id } });
       await app.operator.dispatch(run.id, operatorRun.id);
       expect(app.store.getUnitRun(run.id, operatorRun.id)).toMatchObject({
-        status: "completed", inputs: ["quantity=2"], outputs: ["cas://sandbox-model-output"],
+        status: "completed", inputs: ["quantity=2"], outputs: [],
       });
       expect(app.store.getUnitRun(otherRun.id, otherOperator.id)?.status).toBe("cancelled");
       expect(launches).toHaveLength(3);
@@ -1101,7 +997,7 @@ describe("Bun business execution loop", () => {
     const sourceRoot = mkdtempSync(join(tmpdir(), "mao-machine-source-"));
     const source = join(sourceRoot, "source");
     mkdirSync(source);
-    const app = createApp({ dbPath, legacyPath: dbPath, storageRoot: root, operator: { spawn: () => processForRecord("machine retry") } });
+    const app = createApp({ dbPath, legacyPath: dbPath, storageRoot: root, operator: { spawn: () => processForResult() } });
     try {
       const system = app.store.createBusinessSystem({ name: "Machine lifecycle" });
       const project = app.store.createIntake({ business_system_id: system.id, name: "Local source", local_folder: source });
@@ -1128,42 +1024,24 @@ describe("Bun business execution loop", () => {
     }
   });
 
-  test("waits for DAG predecessors and forwards their material references", async () => {
-    const dbPath = `.factory/business-dag-${randomUUID()}.db`;
-    let calls = 0;
-    const tasks: string[] = [];
-    const app = createApp({ dbPath, legacyPath: dbPath, operator: {
-      prepareSources: (project) => prepareProjectSources(project, async () => undefined, [], { cloneRepositories: false }),
-      spawn: (argv) => { tasks.push(argv.join("\n")); return processForRecord(`cas://report-${++calls}`); },
-    } });
+  test("rejects a cross-system DAG input before Operator dispatch", async () => {
+    const dbPath = ".factory/business-dag-" + randomUUID() + ".db";
+    const app = createApp({ dbPath, legacyPath: dbPath, dispatchWork: false });
     const headers = { "content-type": "application/json" };
     try {
-      const system = await (await app.fetch(new Request("http://localhost/api/v1/business-systems", { method: "POST", headers, body: JSON.stringify({ name: "DAG 业务" }) }))).json() as { id: string };
-      const first = await (await app.fetch(new Request("http://localhost/api/v1/projects/intake", { method: "POST", headers, body: JSON.stringify({ business_system_id: system.id, name: "第一步", repo_url: "https://example.test/one.git" }) }))).json() as { id: string };
-      // An older project may already contain credentials in its repository URL.
-      const second = app.store.createIntake({ business_system_id: system.id, name: "第二步", repo_url: "https://fixture:repo-password@example.test/two.git?access_token=repo-secret" });
-      const firstOperator = `${first.id}:operator`;
-      const secondOperator = `${second.id}:operator`;
-      const graph = { nodes: [{ id: firstOperator, type: "operator" }, { id: secondOperator, type: "operator" }], edges: [{ source: firstOperator, target: secondOperator }] };
-      const graphResponse = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/graph`, { method: "POST", headers, body: JSON.stringify({ graph }) }));
-      expect(graphResponse.status).toBe(200);
+      const system = app.store.createBusinessSystem({ name: "DAG 业务" });
+      const project = app.store.createIntake({ business_system_id: system.id, name: "第一步", repo_url: "https://example.test/one.git" });
       const other = app.store.createBusinessSystem({ name: "Unrelated system" });
       const otherProject = app.store.createIntake({ business_system_id: other.id, name: "Unrelated project" });
-      app.store.addArtifact({ projectId: otherProject.id, kind: "private", ref: "cas://input", summary: "外部业务私有内容", metadata: {} });
-      app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "https://example.invalid", model: "codex-test", mode: "session" });
-      const run = await (await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, { method: "POST", headers, body: JSON.stringify({ inputs: ["cas://input"] }) }))).json() as { id: string };
-      for (let attempt = 0; attempt < 200 && app.store.getBusinessRun(run.id)?.status !== "completed"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
-      expect(calls).toBe(2);
-      expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
-      const unitRuns = app.store.listUnitRuns(run.id);
-      expect(unitRuns.find((item) => item.unitId === secondOperator)?.inputs).toContain("cas://report-1");
-      expect(tasks[0]).toContain("cas://input");
-      expect(tasks[0]).not.toContain("外部业务私有内容");
-      expect(tasks[1]).toContain('"title":"构建报告"');
-      expect(tasks[1]).toContain('"path":"build/report.md"');
-      expect(tasks[1]).toContain('"repository":"https://example.test/two.git"');
-      expect(tasks[1]).not.toContain("repo-password");
-      expect(tasks[1]).not.toContain("repo-secret");
+      const foreign = app.store.addArtifact({ projectId: otherProject.id, recordType: "material", kind: "private", ref: "material://foreign-dag", summary: "外部业务私有内容", metadata: {} });
+      app.store.updateBusinessSystemMetadata(system.id, { graph: {
+        nodes: [project.id + ":operator"], edges: [],
+      } });
+      const response = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + system.id + "/runs", {
+        method: "POST", headers, body: JSON.stringify({ inputs: [foreign.ref] }),
+      }));
+      expect(response.status).toBe(400);
+      expect(app.store.listBusinessRuns(system.id)).toEqual([]);
     } finally {
       app.stop();
       await rm(dbPath, { force: true });
@@ -1172,7 +1050,7 @@ describe("Bun business execution loop", () => {
 
   test("activates a Machine successor after an Operator completes", async () => {
     const dbPath = `.factory/business-dag-machine-${randomUUID()}.db`;
-    const app = createApp({ dbPath, legacyPath: dbPath, operator: { spawn: () => processForRecord("cas://operator-output") } });
+    const app = createApp({ dbPath, legacyPath: dbPath, operator: { spawn: () => processForResult() } });
     const headers = { "content-type": "application/json" };
     try {
       const system = app.store.createBusinessSystem({ name: "Generic Operator Machine flow" });

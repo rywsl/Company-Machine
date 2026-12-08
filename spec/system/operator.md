@@ -15,7 +15,7 @@ Operator 不得输出 `mao.record`、写 `MAO_OPERATOR_OUTPUT_DIR` 或直接登�
 
 普通异步 Operator 可以在业务工位的 `metadata.output_gate` 中声明输出 Gate。`kind` 是每个交付记录必须匹配的类型，`required_files` 可列出每个记录所需的暂存文件路径。运行使用冻结的工位配置。控制面在写入任何交付记录前验证整批产物的类型、当前业务系统可解析的输入和血缘，以及当前业务系统或本批交付物可解析的输出引用。所需文件通过现有暂存收取流程计算 CAS 摘要并登记授权。验证失败将工位标记为失败，后继自然按依赖状态阻塞。没有声明 Gate 的工位使用基本记录及暂存文件校验。验收用例见 `backend/tests/async-coordinators.test.ts`。
 
-异步脚本 Operator 使用项目运行时的固定 Bun 容器。代码、运行参数及已授权的输入文件在容器内只读，容器禁网并使用现有产物暂存区和工位邮箱。脚本通过 `MAO_SCRIPT_INPUT_FILE` 读取输入并从标准输出提交 `mao.record` 或 `mao.signal`。普通脚本 Operator 的交付物遵循同一输出 Gate。领取中断后沿用已冻结脚本，显式重试按当前工位配置生成新尝试。
+异步脚本 Operator 使用项目运行时的固定 Bun 容器。代码、运行参数及已授权的输入文件在容器内只读，容器禁网并使用工位邮箱。脚本通过 `MAO_SCRIPT_INPUT_FILE` 读取输入，通过 Machine mailbox 调用 `machine.call` 或 `machine.exec`，由 Machine 返回并收取业务产品。脚本可从标准输出提交 `mao.signal` 和过程事件，直接提交 `mao.record` 或写入 `MAO_OPERATOR_OUTPUT_DIR` 会被拒绝。领取中断后沿用已冻结脚本，显式重试按当前工位配置生成新尝试。
 
 ### 工位经验和技能
 
