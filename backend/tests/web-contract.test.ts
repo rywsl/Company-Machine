@@ -331,15 +331,13 @@ test("public artifact projection redacts metadata secrets", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {
     const project = app.store.createIntake({ name: "Secrets", skip_default_units: true });
-    const response = await app.fetch(new Request(`http://localhost/api/v1/projects/${project.id}/artifacts`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ kind: "report", ref: "material://report", summary: "Report", metadata: { api_key: "TOPSECRET" }, files: [
-        { ref: "cas://relative", path: "reports/output.md" },
-        { ref: "file:///srv/private/output.md", path: "/srv/private/output.md" },
-      ] }),
-    }));
-    expect(response.status).toBe(201);
-    const value = await response.json() as { metadata: { api_key: string }; files: Array<Record<string, unknown>> };
+    app.store.addArtifact({ projectId: project.id, kind: "report", ref: "material://report", summary: "Report", metadata: { api_key: "TOPSECRET" }, files: [
+      { ref: "cas://relative", path: "reports/output.md" },
+      { ref: "file:///srv/private/output.md", path: "/srv/private/output.md" },
+    ] });
+    const response = await app.fetch(new Request(`http://localhost/api/v1/projects/${project.id}/artifacts`));
+    expect(response.status).toBe(200);
+    const value = (await response.json() as Array<{ metadata: { api_key: string }; files: Array<Record<string, unknown>> }>)[0];
     expect(value.metadata.api_key).toBe("[REDACTED]");
     expect(value.files).toEqual([
       { ref: "cas://relative", path: "reports/output.md" },

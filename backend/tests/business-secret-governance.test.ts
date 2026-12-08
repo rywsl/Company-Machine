@@ -15,21 +15,19 @@ test("sanitizes credentials before persisting business records and conversions",
         metadata: { api_key: secret, nested: { authorization: secret }, note: `secret=${secret}` },
       }),
     }));
-    expect(artifactResponse.status).toBe(201);
-    const artifact = app.store.listArtifacts(project.id)[0];
+    expect(artifactResponse.status).toBe(400);
+    const artifact = app.store.addArtifact({
+      projectId: project.id, kind: "report", ref: "material://safe", summary: `token=${secret}`,
+      metadata: { api_key: secret, nested: { authorization: secret }, note: `secret=${secret}` },
+    });
     expect(app.store.listBusinessConversions(system.id)).toHaveLength(0);
     expect(JSON.stringify(artifact)).not.toContain(secret);
     expect(artifact.metadata).toMatchObject({ api_key: "[REDACTED]", nested: { authorization: "[REDACTED]" }, note: "secret=[REDACTED]" });
 
-    const conversionResponse = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/conversions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        kind: "record-production", summary: `authorization=${secret}`,
-        inputs: [artifact.ref], outputs: [artifact.ref], metadata: { token: secret },
-      }),
-    }));
-    expect(conversionResponse.status).toBe(201);
+    app.store.createBusinessConversion({
+      businessSystemId: system.id, kind: "record-production", summary: `authorization=${secret}`,
+      status: "completed", inputs: [artifact.ref], outputs: [artifact.ref], metadata: { token: secret },
+    });
     expect(JSON.stringify(app.store.listBusinessConversions(system.id))).not.toContain(secret);
     expect(app.store.listBusinessConversions(system.id)[0]).toMatchObject({ summary: "authorization=[REDACTED]", metadata: { token: "[REDACTED]" } });
   } finally {

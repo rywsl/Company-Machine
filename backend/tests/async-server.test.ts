@@ -375,7 +375,8 @@ test("createAsyncApp keeps production business writes on the Promise-only path",
     const graph = await json(`/api/v1/business-systems/${systemId}/graph`, { method: "POST", body: JSON.stringify({ nodes: [{ id: "operator-1", type: "operator" }], edges: [] }) });
     expect(graph.status).toBe(200);
     const artifact = await json(`/api/v1/projects/${projectId}/artifacts`, { method: "POST", body: JSON.stringify({ kind: "audio", ref: "material://audio-1", summary: "Audio source" }) });
-    expect(artifact.status).toBe(201);
+    expect(artifact.status).toBe(400);
+    expect(artifact.body).toMatchObject({ code: "MACHINE_PRODUCER_REQUIRED" });
     const run = await json(`/api/v1/business-systems/${systemId}/runs`, { method: "POST", body: JSON.stringify({ trigger: "foreman" }) });
     expect(run.status).toBe(202);
     const secret = await json("/api/v1/secrets/requests", { method: "POST", body: JSON.stringify({ project_id: projectId, name: "AUDIO_API_KEY" }) });
@@ -535,11 +536,12 @@ test("the async Foreman mailbox rolls back a scoped business graph release", asy
   }
 });
 
-test("the async Foreman replays a committed artifact receipt after another control plane takes over", async () => {
+test("the async Foreman replays a committed business update after another control plane takes over", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-mailbox-receipt-"));
   const env = { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: `sqlite://${join(root, "state.db").replaceAll("\\", "/")}` };
   const id = "r-" + "3".repeat(32);
   let projectId = "";
+  let systemId = "";
   let resolveFirst!: (reply: unknown) => void;
   let finishFirst!: () => void;
   const firstReply = new Promise<unknown>((resolve) => { resolveFirst = resolve; });
@@ -547,8 +549,8 @@ test("the async Foreman replays a committed artifact receipt after another contr
   const send = async (mailbox: string, commandId = id, summary = "Original report") => {
     const input = join(mailbox, "requests", commandId + ".json");
     const output = join(mailbox, "responses", commandId + ".json");
-    writeFileSync(input + ".tmp", JSON.stringify({ id: commandId, op: "business.artifact",
-      args: { projectId, ref: "material://mailbox-report", kind: "report", summary } }));
+    writeFileSync(input + ".tmp", JSON.stringify({ id: commandId, op: "business.system.update",
+      args: { systemId, projectId, status: "active", summary } }));
     renameSync(input + ".tmp", input);
     for (let i = 0; i < 150; i++) {
       if (existsSync(output)) return JSON.parse(readFileSync(output, "utf8"));
@@ -573,12 +575,13 @@ test("the async Foreman replays a committed artifact receipt after another contr
     const store = await first.store;
     const system = await store.createBusinessSystem({ name: "Mailbox receipt" });
     const project = await store.createProject({ businessSystemId: system.id, name: "Mailbox project" });
+    systemId = system.id;
     projectId = project.id;
     await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", image: "local/reviewer@sha256:" + "a".repeat(64) });
     const { envelope } = await store.enqueueForemanTalk({ body: "Prepare a report", metadata: { project_id: projectId, business_system_id: system.id } });
     await first.recoverQueuedWork();
     const initial = await firstReply;
-    expect(initial).toMatchObject({ ok: true, result: { ref: "material://mailbox-report" } });
+    expect(initial).toMatchObject({ ok: true, result: { id: systemId } });
     const owner = await store.db.query<{ claim_token: string }>("SELECT claim_token FROM foreman_outbox WHERE id=?").get(envelope.id);
     expect(owner?.claim_token).toBeDefined();
     const changed = await store.applyForemanMailboxWrite(envelope.id, owner!.claim_token, { id, digest: "different" },
@@ -589,7 +592,7 @@ test("the async Foreman replays a committed artifact receipt after another contr
       return { id: "rejected", ok: false, result: null, error: { code: "FIXTURE_REJECTED", message: "Fixture rejection" } };
     });
     expect(rejected.error?.code).toBe("FIXTURE_REJECTED");
-    expect((await store.listArtifacts(projectId)).map(({ ref }) => ref)).toEqual(["material://mailbox-report"]);
+    expect((await store.listArtifacts(projectId)).map(({ ref }) => ref)).toEqual([]);
     await store.db.query("UPDATE foreman_outbox SET claimed_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", envelope.id);
     let resolveSecond!: (reply: unknown) => void;
     const secondReply = new Promise<unknown>((resolve) => { resolveSecond = resolve; });
@@ -602,7 +605,7 @@ test("the async Foreman replays a committed artifact receipt after another contr
     const stale = await store.applyForemanMailboxWrite(envelope.id, owner!.claim_token, { id, digest: "different" },
       async () => { throw new Error("Stale request reached handler"); });
     expect(stale.error?.code).toBe("FOREMAN_CLAIM_INACTIVE");
-    expect(await store.listArtifacts(projectId)).toMatchObject([{ ref: "material://mailbox-report", summary: "Original report" }]);
+    expect(await store.listArtifacts(projectId)).toEqual([]);
     expect(await store.db.query("SELECT request_id FROM foreman_mailbox_receipts WHERE message_id=?").all(envelope.id)).toEqual([{ request_id: id }]);
   } finally {
     finishFirst();
