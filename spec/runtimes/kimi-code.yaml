@@ -2,6 +2,7 @@
 # Kimi Code 的首选入口是 `kimi --model MODEL acp`，模型由启动参数选择。
 # ACP 启动失败时，控制面只允许切换到同一官方程序的
 # `kimi --model MODEL --output-format stream-json --prompt PROMPT` 入口。
+# Native tools, MCP and unknown events remain owned by the official Harness.
 apiVersion: mao/v1
 kind: OperatorRuntime
 metadata: {name: kimi-code, version: 1}

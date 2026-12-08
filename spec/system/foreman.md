@@ -25,6 +25,14 @@
 
 厂长可以将工厂画布上两张获准管理的生产单元卡片串联。通过邮箱 `factory.links` 查询卡片和连线，向 `factory.link.connect` 传入上游 `sourceSystemId` 和下游 `targetSystemId`，通过 `factory.link.disconnect` 断开。重复连接同一对卡片只产生一条边。自连和形成环的连接会被拒绝。本机 CLI 提供对应的 `factory business links`、`link SOURCE_SYSTEM TARGET_SYSTEM` 和 `unlink SOURCE_SYSTEM TARGET_SYSTEM`。
 
+### 官方 Harness 原生能力透传
+
+Foreman 使用当前官方 Harness 会话实际声明的原生工具。Claude Code、Codex、DeepSeek Harness、Pi、Qwen Code、Kimi Code、ZCode 和 Antigravity CLI 的 ACP 工具调用、图片、资源、MCP、subagent、终端和扩展事件均沿用各自协议。具体能力取决于 Harness 版本、模型、端点和会话配置。
+
+ACP 初始化按 adapter 声明协商客户端能力。没有 MAO Worker MCP 时不发送空的 `mcpServers` 覆盖，Harness 自己的 MCP、插件、技能和配置继续生效。需要 MAO Worker MCP 时只追加该服务。未知工具和未来事件保留为原始事件，并经过现有敏感信息脱敏和大小限制。
+
+Codex 的 browser、computer、web search、image、MCP 和 subagent 能力直接由 Codex 提供。Qwen Code 的 Computer Use 和 Browser Use 通过其原生 MCP 能力提供。其他 Harness 以当前会话实际声明为准。`research.browser.*` 是 MAO 独立的公开研究浏览器，不复用业务 Browser Machine 的账号、标签页或登录态。
+
 邮箱 `business.run` 和本机 `factory business run` 均可指定模式。`debug` 调试当前生产单元内的工位。`start` 从当前生产单元启动并冻结本轮可达的工厂连线，要求发起者具有下游的启动权限。每个成功完成的上游运行按每条出边派发一次，新运行继续执行自己的内部工位。多条上游分支汇入同一卡片时，每个成功的上游分别触发一次。服务恢复时继续处理待派发记录。历史运行和省略模式的旧调用沿用单卡行为。
 
 厂长可用只读邮箱操作 `business.run.parameters` 按 `systemId` 查询当前生产单元声明的运行表单，结果的 `parameters` 列出字段名、类型、必填项、约束和选项。`business.run` 使用 `parameters` 对象提交表单值，使用 `inputs` 字符串数组传入物料引用。表单与 Web 启动使用相同校验，邮箱回传 `BUSINESS_RUN_PARAMETERS_INVALID` 和已知的 `error.detail.field`。把表单对象误放在 `inputs` 时返回 `BUSINESS_RUN_INPUTS_INVALID`。权限失败与无效的验证关联有各自的错误码。

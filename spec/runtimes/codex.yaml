@@ -2,6 +2,7 @@
 # 部署时复制进 Registry，并把注入卷的 digest 换成 images.md 构建出的引用。
 # CLI 参数由当前 Bun Harness 适配层和对应测试锁定。
 # Codex 没有追加系统提示的参数，工厂契约放在提示的开头。
+# Browser, computer, MCP and other native tools stay in the Codex session.
 apiVersion: mao/v1
 kind: OperatorRuntime
 metadata: {name: codex, version: 1}
