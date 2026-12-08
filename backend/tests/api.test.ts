@@ -435,10 +435,10 @@ describe("Bun business backend", () => {
         body: JSON.stringify({ kind: "video", ref: "cas://video-1", summary: "视频成片", purpose: "交付", files: [{ ref: "cas://file-1", path: "output.mp4" }] }),
         headers: { "content-type": "application/json" },
       }));
-      expect(artifactResponse.status).toBe(201);
-      expect((await jsonResponse(artifactResponse)).files[0].path).toBe("output.mp4");
+      expect(artifactResponse.status).toBe(400);
+      expect(await jsonResponse(artifactResponse)).toMatchObject({ code: "MACHINE_PRODUCER_REQUIRED" });
       const details = await jsonResponse(await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}`)));
-      expect(details.artifacts).toHaveLength(1);
+      expect(details.artifacts).toHaveLength(0);
 
       const talkResponse = await app.fetch(new Request("http://localhost/api/v1/talk", {
         method: "POST",
@@ -462,7 +462,6 @@ describe("Bun business backend", () => {
         "talk.message.created",
         "foreman.message.queued",
         "business-system.graph.updated",
-        "artifact.created",
         "talk.message.created",
         "foreman.message.queued",
         "foreman.message.claim",
