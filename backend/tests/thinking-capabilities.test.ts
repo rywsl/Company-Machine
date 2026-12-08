@@ -1,3 +1,4 @@
+import { expect, test } from "bun:test";
 import { thinkingCapabilities, rememberThinkingOptions } from "../src/thinking-capabilities";
 
 test("keeps the latest GPT effort options for gpt-6.2-astra", () => {

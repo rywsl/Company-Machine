@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, harnessPrompt, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
-import type { HarnessEvent, HarnessSession } from "../src/harness";
+import type { HarnessEvent, HarnessSession, HarnessSessionRequest } from "../src/harness";
 import { writePlatformContract } from "../src/platform-contract";
 import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { selectedContainerClient, selectedContainerProvider } from "../runtime/selected";
@@ -1368,7 +1368,7 @@ describe("official Harness boundary", () => {
 
   test("passes the requested managed network and material files to official transports", async () => {
     const materialFiles = { outputDirectory: "/stage/outputs", inputs: [{ index: 1, source: "/stage/inputs/1" }] };
-    let observed: { network?: string; image?: string; materialFiles?: typeof materialFiles } | undefined;
+    let observed: { network?: string; image?: string; materialFiles?: HarnessSessionRequest["materialFiles"] } | undefined;
     const body = [
       JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
       JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "s-egress" } }),
