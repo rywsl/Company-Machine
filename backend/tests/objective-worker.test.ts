@@ -37,7 +37,7 @@ test("async recovery drives an objective from discovery through Worker submissio
       expect(options.pullPolicy).toBe("never");
       expect(options.env).toEqual({});
       const prompt = argv.at(-1)!;
-      const data = JSON.parse(prompt.slice(prompt.indexOf("\n\n") + 2));
+      const data = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n") + 2));
       let response: unknown;
       if (options.containerImage === workerImage) {
         phases.push("worker");
