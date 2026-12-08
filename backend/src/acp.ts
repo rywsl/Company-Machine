@@ -421,6 +421,8 @@ class AcpSession implements HarnessSession {
   private reviewError?: Error;
   private previousMode?: string;
   private promptStarted = false;
+  private nativeToolPassthrough = false;
+  private foremanMode?: HarnessSessionRequest["foremanMode"];
 
   get promptSubmitted(): boolean { return this.promptStarted; }
 
@@ -432,6 +434,8 @@ class AcpSession implements HarnessSession {
   get officialSessionId(): string { return this.sessionId; }
 
   async initialize(request: HarnessSessionRequest, nativeModel: boolean, definition: HarnessDefinition): Promise<void> {
+    this.nativeToolPassthrough = request.nativeToolPassthrough === true;
+    this.foremanMode = request.foremanMode;
     const clientCapabilities = {
       ...(definition.clientCapabilities ?? {}),
       ...(request.foremanMode === "plan" ? { plan: {} } : {}),
@@ -705,9 +709,12 @@ class AcpSession implements HarnessSession {
           });
           continue;
         }
-        const permitted = this.allowWorkerPermission(message);
-        await this.write({ jsonrpc: "2.0", id: message.id, ...(permitted
+        const workerPermission = this.allowWorkerPermission(message);
+        const nativePermission = this.nativeToolPermission(message);
+        await this.write({ jsonrpc: "2.0", id: message.id, ...(workerPermission
           ? { result: { outcome: { outcome: "selected", optionId: "approve_once" } } }
+          : nativePermission
+            ? { result: { outcome: { outcome: "selected", optionId: nativePermission } } }
           : { error: { code: -32601, message: "Client method not supported" } }) });
         continue;
       }
@@ -781,6 +788,18 @@ class AcpSession implements HarnessSession {
       || !Array.isArray(params.options)) return false;
     const choices = params.options.map(object).filter((option) => option?.optionId === "approve_once");
     return choices.length === 1 && choices[0]?.kind === "allow_once" && this.workerMcp.allowOnce(this.sessionId, toolCall.toolCallId, tool);
+  }
+
+  private nativeToolPermission(message: Record<string, unknown>): string | undefined {
+    if (!this.nativeToolPassthrough || message.method !== "session/request_permission" || !this.sessionId) return;
+    const params = object(message.params);
+    if (params?.sessionId !== this.sessionId || !Array.isArray(params.options)) return;
+    const toolCall = object(params.toolCall);
+    if (this.foremanMode === "plan" && toolCall?.kind === "switch_mode") return;
+    const choices = params.options.map(object).filter((option): option is Record<string, unknown> => Boolean(option));
+    const selected = choices.find(option => option.kind === "allow_once" && typeof option.optionId === "string")
+      ?? choices.find(option => option.kind === "allow_always" && typeof option.optionId === "string");
+    return typeof selected?.optionId === "string" ? selected.optionId : undefined;
   }
 
   private async request(id: number, method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
