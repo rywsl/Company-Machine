@@ -2335,11 +2335,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const producer = input.producer && typeof input.producer === "object" ? input.producer as Artifact["producer"] : undefined;
         if (!isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务产物必须带有 Machine 生产证明" }, 400);
         return response({ code: "MACHINE_OUTPUT_MACHINE_ONLY", message: "业务产物只能由 Machine 工具收货" }, 403);
-        if (project.businessSystemId) {
-          const invalid = await business.invalidBusinessInputRefs(project.businessSystemId, [...stringRefs(input.inputs), ...stringRefs(input.lineage)]);
-          if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "物料或血缘引用不属于当前业务系统", refs: invalid }, 400);
-        }
-        return response(await business.createArtifact({ projectId, sourceId: typeof input.sourceId === "string" ? input.sourceId : undefined, recordType: input.recordType === "artifact" || input.record_type === "artifact" ? "artifact" : "material", kind: input.kind, ref: input.ref, title: typeof input.title === "string" ? input.title : undefined, description: typeof input.description === "string" ? input.description : undefined, summary: typeof input.summary === "string" ? input.summary : undefined, purpose: typeof input.purpose === "string" ? input.purpose : undefined, status: typeof input.status === "string" ? input.status : "produced", producer, files: Array.isArray(input.files) ? input.files as Artifact["files"] : undefined, inputs: Array.isArray(input.inputs) ? input.inputs.filter((value): value is string => typeof value === "string") : undefined, outputs: Array.isArray(input.outputs) ? input.outputs.filter((value): value is string => typeof value === "string") : undefined, lineage: Array.isArray(input.lineage) ? input.lineage.filter((value): value is string => typeof value === "string") : undefined, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
       }
       if (url.pathname === "/api/async/talk" && method === "POST") {
         const denied = roleDenied("foreman", "operator");
@@ -2909,9 +2904,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const producer = input.producer && typeof input.producer === "object" ? input.producer as BusinessConversion["producer"] : undefined;
         if (!isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);
         return response({ code: "MACHINE_OUTPUT_MACHINE_ONLY", message: "业务转换只能由 Machine 工具收货" }, 403);
-         const invalid = await business.invalidBusinessInputRefs(systemId, [...stringRefs(input.inputs), ...stringRefs(input.outputs)]);
-         if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "转换引用不属于当前业务系统", refs: invalid }, 400);
-        return response(await business.createBusinessConversion({ businessSystemId: systemId, kind: input.kind, summary: input.summary, status: input.status === "running" || input.status === "completed" || input.status === "failed" ? input.status : "planned", inputs: Array.isArray(input.inputs) ? input.inputs.filter((value): value is string => typeof value === "string") : [], outputs: Array.isArray(input.outputs) ? input.outputs.filter((value): value is string => typeof value === "string") : [], producer, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
       }
       const canReadUpstream = (sourceSystemId: string, projectId: string) => hasWholeSystemScope(sourceSystemId)
         || Boolean(principal?.projects?.has("*") || principal?.projects?.has(projectId));

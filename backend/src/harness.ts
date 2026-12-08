@@ -177,7 +177,7 @@ export interface HarnessSessionRequest {
   /** Persistent HOME for a trusted Foreman container's official session data. */
   foremanHome?: string;
   projectSources?: ProjectSourceMount[];
-  materialFiles?: { outputDirectory: string; inputs: MaterialInputMount[] };
+  materialFiles?: { outputDirectory?: string; inputs: MaterialInputMount[] };
 }
 
 export interface HarnessPlanEntry {
@@ -970,11 +970,11 @@ function processCommand(
     if (!canMount) throw new Error("Material file mounts require a local container runtime with host path access");
     if (options.foremanMailbox !== undefined) throw new Error("Material file mounts cannot be combined with a Foreman mailbox");
     const { outputDirectory, inputs } = options.materialFiles;
-    if (!materialMountPath(outputDirectory)?.isDirectory()) throw new Error("Invalid material output directory");
-    // Operators run with a read-only root filesystem. Mark the managed
-    // output bind explicitly writable so staged files remain writable on all
-    // supported container engines.
-    mounts.push("--mount", "type=bind,source=" + outputDirectory + ",target=" + materialOutputRoot + ",rw");
+    if (outputDirectory !== undefined) {
+      if (!materialMountPath(outputDirectory)?.isDirectory()) throw new Error("Invalid material output directory");
+      // Legacy staged output is retained only for explicitly configured callers.
+      mounts.push("--mount", "type=bind,source=" + outputDirectory + ",target=" + materialOutputRoot + ",rw");
+    }
     const indexes = new Set<number>();
     for (const { index, source } of inputs) {
       if (!Number.isSafeInteger(index) || index < 1 || indexes.has(index) || !materialMountPath(source)?.isFile()) {
