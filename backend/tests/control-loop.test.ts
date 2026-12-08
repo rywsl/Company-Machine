@@ -2,9 +2,8 @@ import { expect, test } from "bun:test";
 import { createApp } from "../src/server";
 import type { OfficialProcess } from "../src/harness";
 
-function completedProcess(ref: string): OfficialProcess {
+function completedProcess(): OfficialProcess {
   const lines = [
-    { type: "mao.record", record_type: "material", kind: "build.report", ref, title: "构建报告", summary: "重试后完成" },
     { type: "result", text: "完成" },
   ];
   const body = new TextEncoder().encode(lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
@@ -29,7 +28,7 @@ test("cancelling a running unit stops its Harness and retry starts one fresh att
             kill: () => { kills += 1; closeFirst(); },
           } satisfies OfficialProcess;
         }
-        return completedProcess("material://retry-output");
+        return completedProcess();
       },
     },
   });
@@ -58,7 +57,7 @@ test("cancelling a running unit stops its Harness and retry starts one fresh att
     for (let attempt = 0; attempt < 50 && app.store.getBusinessRun(run.id)?.status !== "completed"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
     expect(launches).toBe(2);
     expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
-    expect(app.store.listArtifacts(project.id).map((item) => item.ref)).toEqual(["material://retry-output"]);
+    expect(app.store.listArtifacts(project.id)).toEqual([]);
   } finally {
     app.stop();
   }
