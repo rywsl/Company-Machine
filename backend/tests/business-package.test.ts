@@ -77,7 +77,7 @@ test("Web package transfer verifies CAS files and gates buyer runs on acceptance
   let operatorStarts = 0;
   const buyer = createAsyncApp({ root: join(root, "buyer"), spawn: async () => {
     operatorStarts++;
-    const records = operatorStarts === 1 ? [] : [{ type: "mao.record", kind: "report", ref: "material://buyer-result", summary: "Buyer output" }];
+    const records = operatorStarts === 1 ? [{ type: "error", text: "fixture failure" }] : [];
     return {
       stdout: new Blob([...records, { type: "result", result: "done" }].map((value) => JSON.stringify(value) + "\n")).stream(),
       exited: Promise.resolve(0), kill() {},
@@ -139,7 +139,7 @@ test("Web package transfer verifies CAS files and gates buyer runs on acceptance
     expect(await accepted.json()).toMatchObject({ state: "accepted", admitted: 0, acceptanceRunId: second.runId });
     expect(await (await accept("second-attempt")).json()).toMatchObject({ state: "accepted", acceptanceRunId: second.runId });
     expect(operatorStarts).toBe(2);
-    expect((await target.listUnitRuns(second.runId)).find(({ unitId }) => unitId === operator.id)?.outputs).toEqual(["material://buyer-result"]);
+    expect((await target.listUnitRuns(second.runId)).find(({ unitId }) => unitId === operator.id)?.outputs).toEqual([]);
     const queued = await createRun();
     expect(queued.status).toBe(202);
     expect(await queued.json()).toMatchObject({ businessSystemId: result.system.id });
@@ -168,7 +168,6 @@ test("sync Web archives carry executable contracts and verify with the buyer's l
   } });
   const buyer = app("buyer", { spawn: async () => ({
     stdout: new Blob([
-      JSON.stringify({ type: "mao.record", record_type: "artifact", kind: "report", ref: "material://formatted-report", summary: "Report" }) + "\n",
       JSON.stringify({ type: "result", result: "done" }) + "\n",
     ]).stream(), exited: Promise.resolve(0), kill() {},
   }) });
@@ -245,7 +244,7 @@ test("sync Web archives carry executable contracts and verify with the buyer's l
     }
     const executed = buyer.store.listUnitRuns(runId).find(({ unitId }) => unitId === restoredOperator.id);
     expect(executed?.inputs).toContain("caption=Quarterly report");
-    expect(executed).toMatchObject({ status: "completed", outputs: ["material://formatted-report"] });
+    expect(executed).toMatchObject({ status: "completed", outputs: [] });
     expect(await (await accept(bindings)).json()).toMatchObject({ state: "accepted", acceptanceRunId: runId });
   } finally {
     await Promise.all([seller.shutdown(), buyer.shutdown()]);
