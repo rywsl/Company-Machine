@@ -210,7 +210,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/foreman-cancelled.test.ts` | 同步及异步服务按取消时间和可见范围分页读取最近 24 小时的取消轮次，验证队尾重试、重复请求和原业务状态 |
 | `backend/tests/foreman-plan-acp.test.ts` | 从人工对话、ACP 审阅到执行回执和业务写入的完整链路 |
 | `backend/tests/foreman-research.test.ts` | 外部研究请求的公开 HTTPS、SSRF、重定向、超时、请求方法、搜索结果和临时工作区边界 |
-| `backend/tests/research-browser.test.ts` | Foreman/Operator 独立研究浏览器的 profile 隔离、动态导航和公开地址解析边界 |
+| `backend/tests/research-browser.test.ts` | Foreman/Operator 共享浏览器工作台的账号 profile、动态导航和公开地址解析边界 |
 | `backend/tests/foreman-plans-api.test.ts` | 同步和异步服务的全局计划模式、持久化版本、轮次归属和幂等执行 |
 | `backend/tests/conversion-requests.test.ts` | 转换需求跨重启合并，按冻结契约结案和回滚恢复，厂长 CLI 状态筛选 |
 | `backend/tests/server-recovery.test.ts` | 重开 SQLite 后恢复可派发的队列及密钥全部就绪的已授权工位，保留外部结果未知的执行状态，检查运行时就绪等待期间停止服务 |
