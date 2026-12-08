@@ -1057,7 +1057,8 @@ test("async Operator hands staged bytes through the business-scoped grant", asyn
       nativeInputPath = JSON.parse(inputPath!) as string;
       expect(new Uint8Array(await Bun.file(nativeInputPath).arrayBuffer())).toEqual(report);
     } else if (prompt.includes("Producer")) {
-      await Bun.write(join(stage.outputDirectory, "report.bin"), report);
+      expect(stage.outputDirectory).toBeDefined();
+      await Bun.write(join(stage.outputDirectory!, "report.bin"), report);
       files = [{ staged: "report.bin", path: "report.bin" }];
     } else {
       expect(stage.inputs).toHaveLength(1);

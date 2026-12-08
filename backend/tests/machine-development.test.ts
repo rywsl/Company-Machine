@@ -62,9 +62,8 @@ test("Machine Git preserves competing commits, portable branches, history and im
     expect(competing.status).toBe("committed");
     await developments.execute("machine.dev.branch", { ...args, branch: "competing", from: competing.commit }, foreman);
     const history = await developments.execute("machine.dev.history", args, foreman) as { branches: Array<{ branch: string; commit: string }>; commits: Array<{ commit: string; parents: string[]; message: string }> };
-    expect(history.branches).toEqual(expect.arrayContaining([
-      { branch: "competing", commit: competing.commit }, { branch: "main", commit: competing.commit },
-    ]));
+    expect(history.branches).toContainEqual({ branch: "competing", commit: competing.commit });
+    expect(history.branches).toContainEqual({ branch: "main", commit: competing.commit });
     expect(history.commits[0]).toMatchObject({ commit: competing.commit, parents: [first.commit], message: "Competing version" });
     const difference = await developments.execute("machine.dev.diff", { ...args, from: first.commit, to: second.commit }, operator) as { diff: string };
     expect(difference.diff).toContain('label = "second"');

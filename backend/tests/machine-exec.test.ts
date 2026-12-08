@@ -48,7 +48,7 @@ test("authored Machine terminal executes raw argv with stdin and returns raw pro
   };
   const runtime = new AuthoredMachineRuntime({
     provider: () => provider,
-    prepareSources: async () => ({ mounts: [{ source: sourceRoot, index: 1 }], close() {} }),
+    prepareSources: async () => ({ mounts: [{ source: sourceRoot, index: 1 }], facts: [], close() {} }),
     state: syncAuthoredMachineState(store.db),
   });
   try {

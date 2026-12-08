@@ -357,7 +357,7 @@ test("audit details keep reported diffs and Markdown while excluding private too
 });
 
 test("audit details retain nested ACP tool input and output", () => {
-  const capture = foremanTraceCapture();
+  const capture = foremanTraceCapture(value => value);
   const acp = (update: Record<string, unknown>) => decodeAcpLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
     params: { sessionId: "nested-fixture", update } }))!;
   const started = capture(acp({ sessionUpdate: "tool_call", toolCall: {
