@@ -549,6 +549,7 @@ export class AsyncForemanCoordinator {
         env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase),
           ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}) },
         foremanMailbox: mailbox?.root,
+        nativeToolPassthrough: true,
         resumeId: attemptResumeId,
         requireSessionResume: requireResume || Boolean(recovering && attemptResumeId),
         ...(persistentSession ? { onOfficialSession: recordOfficialSession } : {}),
@@ -567,6 +568,7 @@ export class AsyncForemanCoordinator {
         if (session.officialSessionId && session.officialSessionId !== officialSessionId) await recordOfficialSession(session.officialSessionId);
         let currentFailure: string | undefined;
         const captureTrace = foremanTraceCapture(value => credential?.value ? value.replaceAll(credential.value, "[REDACTED]") : value);
+        const toolNames = new Map<string, string>();
         for await (const event of turn.events(session)) {
           if (!await store.ownsForemanClaim(id, claimToken)) return "foreman-claim-lost";
           if (event.sessionId && event.sessionId !== officialSessionId) await recordOfficialSession(event.sessionId);
@@ -576,7 +578,7 @@ export class AsyncForemanCoordinator {
             continue;
           }
           if (event.type === "tool.started" || event.type === "tool.finished") {
-            const receipt = harnessForemanToolReceipt(event);
+            const receipt = harnessForemanToolReceipt(event, toolNames);
             const detail = receipt.diagnosticSource === "harness_tool" ? captureTrace(event) : undefined;
             await store.appendEvent(`foreman.session.${event.type}`, { inboxId: id, ...receipt, ...(detail && { detail }) });
             continue;
