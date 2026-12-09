@@ -5,6 +5,7 @@ import { adminLoginConfirmation, relatedAuthorizationTabs, verificationPage, web
 import type { AttemptBrowserVision, BrowserScreenshot } from "./browser-vision";
 import type { BrowserAction, BrowserActionResult, BrowserCondition, ManagedBrowser } from "./managed-browser";
 import type { CaptchaScan } from "./browser-captcha";
+import { browserCapabilities, browserCapabilityOperations, performBrowserCapability } from "./browser-capabilities";
 import type { BusinessUnit } from "./models";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 
@@ -342,6 +343,7 @@ export class BrowserMachineRuntime {
       if (!await active()) throw unavailable();
       return { items, nextCursor: rows.length > 50 ? rows[49].id : null };
     }
+    if (op === "browser.capabilities" || op === "browser.session.capabilities") return browserCapabilities(this.browser as ManagedBrowser);
     const { sessionId } = args;
     if (typeof sessionId !== "string" || !identifier.test(sessionId) || sessionId.length > 96) throw invalid();
     const find = async () => this.db.query<SessionRow>(sql + " AND ticket.id=?").get(...parameters, sessionId);
@@ -378,6 +380,25 @@ export class BrowserMachineRuntime {
       const action = parseCaptchaAction(args.action);
       if (!action) throw invalid();
       return this.captchaAction({ accountId, tabId, origin, leaseId: digest([caller.unitRunId, sessionId, "captcha"]), check, vision, action });
+    }
+    const rawAction = args.action && typeof args.action === "object" && !Array.isArray(args.action)
+      ? args.action as Record<string, unknown> : undefined;
+    const capability = op === "browser.session.step" && (rawAction?.type === "cdp" || rawAction?.type === "script")
+      ? rawAction.type === "cdp" ? "browser.cdp.send" : "browser.script.evaluate"
+      : op.startsWith("browser.session.") ? op.replace(/^browser\.session\./, "browser.") : op;
+    if (op === "browser.session.step" && (rawAction?.type === "cdp" || rawAction?.type === "script")) {
+      args = rawAction.type === "cdp" ? { method: rawAction.method, params: rawAction.params } : rawAction;
+    }
+    if (browserCapabilityOperations.has(capability)) {
+      const lease = await this.browser.claim(accountId, tabId, { id: digest([caller.unitRunId, sessionId, capability]), kind: "agent", origins: [origin] });
+      try {
+        await check();
+        const result = await performBrowserCapability(this.browser as ManagedBrowser, accountId, tabId, lease.token, capability, args, { origins: [origin] });
+        await check();
+        return result;
+      } finally {
+        await this.browser.release(accountId, tabId, lease.token);
+      }
     }
     if (op === "browser.session.watch" || op === "browser.session.observe" && args.screenshot === true) {
       if (!vision || !this.browser.visualSource) throw unavailable();
@@ -513,6 +534,17 @@ export class BrowserMachineRuntime {
         ...(shot.captcha ? {captcha:shot.captcha} : {}), ...(shot.coordinateSpace ? {coordinateSpace:shot.coordinateSpace} : {})};
     }
     const lease = await this.browser.claim(accountId, state.tabId, { kind: op === "machine.call" ? "script" : "agent", id: `${caller.unitRunId}:${callId}`, origins: [origin] });
+    const capability = op.startsWith("machine.browser.") ? op.replace(/^machine\.browser\./, "browser.") : op;
+    if (browserCapabilityOperations.has(capability)) {
+      try {
+        if (!await callAllowed()) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更");
+        const result = await performBrowserCapability(this.browser as ManagedBrowser, accountId, state.tabId, lease.token, capability, args, { origins: [origin] });
+        if (!await callAllowed()) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更");
+        return { ...halted(state.reason ?? "page-change"), result };
+      } finally {
+        await this.browser.release(accountId, state.tabId, lease.token);
+      }
+    }
     const perform = async (action: BrowserAction) => {
       if (!await active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
       const result = await this.browser.perform(accountId, state.tabId, lease.token, action);

@@ -59,7 +59,7 @@ function browserAction(value: unknown): BrowserAction {
     throw unsupported();
   }
   const type = String((value as { type: string }).type);
-  if (!["navigate", "snapshot", "click", "fill", "press", "waitFor", "read"].includes(type)) throw unsupported();
+  if (!["navigate", "snapshot", "click", "fill", "press", "waitFor", "read", "cdp", "script"].includes(type)) throw unsupported();
   return value as BrowserAction;
 }
 
