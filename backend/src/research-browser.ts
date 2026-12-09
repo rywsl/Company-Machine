@@ -4,6 +4,7 @@ import { ManagedBrowser, type BrowserAction, type BrowserActionResult, type Brow
 import { defaultResearchLookup, resolvePublicResearchUrl, type ResearchLookup } from "./foreman-research";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, type Clock } from "./legacy/foundation";
+import { browserCdpMethodScope } from "./browser-capabilities";
 
 export const FOREMAN_RESEARCH_BROWSER_START_TIMEOUT_MS = 120_000;
 const RESEARCH_BROWSER_PAGE_TIMEOUT_MS = 30_000;
@@ -60,6 +61,10 @@ function browserAction(value: unknown): BrowserAction {
   }
   const type = String((value as { type: string }).type);
   if (!["navigate", "snapshot", "click", "fill", "press", "waitFor", "read", "cdp", "script"].includes(type)) throw unsupported();
+  if (type === "cdp") {
+    const method = (value as { method?: unknown }).method;
+    if (typeof method !== "string" || browserCdpMethodScope(method) !== "page") throw unsupported();
+  }
   return value as BrowserAction;
 }
 
@@ -135,6 +140,10 @@ export class ResearchBrowserRuntime {
   private async perform(session: Session, action: BrowserAction): Promise<BrowserActionResult> {
     if (action.type === "navigate") {
       await this.publicUrl(action.url);
+    } else if (action.type === "cdp" && action.method === "Page.navigate") {
+      const params = action.params && typeof action.params === "object" && !Array.isArray(action.params) ? action.params as Record<string, unknown> : {};
+      if (typeof params.url !== "string") throw unsupported();
+      await this.publicUrl(params.url);
     }
     return session.browser.perform(session.accountId, session.tabId, session.lease, action);
   }
