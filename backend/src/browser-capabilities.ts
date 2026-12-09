@@ -47,7 +47,9 @@ function checkCdpScope(method: string, params: unknown, origins: readonly string
   if (method === "Page.navigate") {
     const url = object(params) && params.url;
     if (!boundedText(url, 8192)) throw invalid("导航地址无效");
-    if (!origins?.includes("*") && (!origins || !origins.includes(new URL(url).origin))) throw forbidden("导航地址不在已授权站点内");
+    let origin: string;
+    try { origin = new URL(url).origin; } catch { throw invalid("导航地址无效"); }
+    if (!origins?.includes("*") && (!origins || !origins.includes(origin))) throw forbidden("导航地址不在已授权站点内");
   }
 }
 
