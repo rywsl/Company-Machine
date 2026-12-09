@@ -8,9 +8,12 @@ import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
 import { machineDevelopmentOperations, machineOwnershipDigest, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { ResearchBrowserRuntime } from "./research-browser";
+import { browserCapabilityOperations } from "./browser-capabilities";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
   && typeof (value as { type?: unknown }).type === "string" ? String((value as { type: string }).type).slice(0, 32) : "";
+const browserSessionCapabilityOperations = new Set([...browserCapabilityOperations].map((op) => op.replace(/^browser\./, "browser.session.")));
+const browserMachineCapabilityOperations = new Set([...browserCapabilityOperations].map((op) => op.replace(/^browser\./, "machine.browser.")));
 
 /** Capabilities of a single claimed Operator attempt. The guest supplies only the target and input. */
 export function operatorMachines(
@@ -49,7 +52,8 @@ export function operatorMachines(
     }
     if (!runtime) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 没有可用的 Machine 调用服务");
     if (["browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op) && vision) return vision.command(op,args);
-    if (["browser.session.list", "browser.session.observe", "browser.session.step", "browser.session.watch", "browser.session.captcha"].includes(op)) {
+    if (["browser.session.list", "browser.session.observe", "browser.session.step", "browser.session.watch", "browser.session.captcha"].includes(op)
+      || browserSessionCapabilityOperations.has(op)) {
       if (!runtime.browser) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器会话");
       const result = await runtime.browser.operatorSession(op, args, caller, async () => await active(),vision);
       if (op === "browser.session.captcha") {
@@ -93,6 +97,7 @@ export function operatorMachines(
     }
     const requestId = args.requestId ?? envelopeId;
     if (!["machine.call", "machine.exec", "machine.browser.observe","machine.browser.watch", "machine.browser.step", "machine.browser.repair", "machine.browser.captcha"].includes(op)
+      && !browserMachineCapabilityOperations.has(op)
       || typeof machineId !== "string" || machineId.length > 192 || typeof requestId !== "string" || !/^[\w.:-]{1,128}$/.test(requestId)) {
       throw new FactoryError("CTL_REQUEST_INVALID", "Machine 调用需要 machineId 和有效的请求标识");
     }
