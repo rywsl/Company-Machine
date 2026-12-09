@@ -1,6 +1,8 @@
 import type { BrowserAction, BrowserActionResult, ManagedBrowser } from "./managed-browser";
 import { FactoryError } from "./legacy/errors";
 
+// cspell:ignore webauthn
+
 export const browserCapabilityOperations = new Set([
   "browser.capabilities", "browser.cdp.send", "browser.cdp.subscribe", "browser.script.evaluate",
   "browser.target.create", "browser.target.close", "browser.target.activate", "browser.target.list",
