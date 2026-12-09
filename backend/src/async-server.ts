@@ -2477,7 +2477,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (systemId && !hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该厂长轮次权限" }, 403);
         const next = foremanPause[2] === "pause" ? await business.pauseForemanMessage(inboxId) : await business.resumeForemanMessage(inboxId);
         if (!next) return response({ error: "厂长轮次不存在" }, 404);
-        if (foremanPause[2] === "pause") await dispatchers.cancelForeman?.(inboxId);
+        if (foremanPause[2] === "pause") void Promise.resolve().then(() => dispatchers.cancelForeman?.(inboxId)).catch(() => undefined);
         else if (next.status === "queued") dispatch("foreman", inboxId, business, dispatchers, true);
         return response({ foremanTurn: { ...next, cancellable: next.status === "queued" } });
       }

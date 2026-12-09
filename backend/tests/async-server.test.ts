@@ -95,6 +95,27 @@ test("createAsyncApp exposes Promise-only business and Foreman routes", async ()
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("async Foreman pause responds before external session cancellation drains", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-foreman-pause-"));
+  const app = createAsyncApp({
+    root,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+    dispatchers: { cancelForeman: async () => await new Promise<void>(() => {}) },
+  });
+  try {
+    const store = await app.store;
+    const queued = await store.enqueueForemanTalk({ body: "pause without waiting", metadata: {} });
+    await store.claimForemanMessage(queued.envelope.id, "pause-claim");
+    const response = await Promise.race([
+      app.fetch(new Request(`http://localhost/api/async/foreman/inbox/${queued.envelope.id}/pause`, { method: "POST" })),
+      new Promise<Response>((_, reject) => setTimeout(() => reject(new Error("pause response timed out")), 250)),
+    ]);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ foremanTurn: { id: queued.envelope.id, status: "paused" } });
+    expect((await store.getForemanMessage(queued.envelope.id))?.status).toBe("paused");
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("human Foreman retry requeues the failed turn and dispatches it again", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-foreman-retry-"));
   let dispatches = 0;

@@ -9,6 +9,40 @@ import { restoreForemanTalkSources } from "../src/foreman-talk-source";
 import type { TalkMessage } from "../src/models";
 
 for (const mode of ["sync", "async"] as const) {
+  test(`${mode} paused Foreman turns remain visible with their timeline`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-talk-paused-turn-"));
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = sync ?? async!;
+    try {
+      const store = await app.store;
+      const queued = await store.enqueueForemanTalk({ role: "user", body: "Paused plan", metadata: {} });
+      await store.claimForemanMessage(queued.envelope.id, "pause-claim");
+      await store.appendEvent("foreman.session.tool.finished", {
+        inboxId: queued.envelope.id, toolName: "Read", toolCallId: "read-1", toolStatus: "completed",
+        detail: { input: { path: "plan.md" }, output: "plan details" },
+      });
+      if (sync) {
+        expect(sync.store.pauseForemanTurn(queued.envelope.id, "claimed", "pause-claim")?.foremanTurn.status).toBe("paused");
+      } else {
+        expect((await (await async!.store).pauseForemanMessage(queued.envelope.id))?.status).toBe("paused");
+      }
+      const bootstrap = await app.fetch(new Request("http://localhost/api/web/bootstrap"));
+      expect(bootstrap.status).toBe(200);
+      const result = await bootstrap.json() as { talk: TalkMessage[]; foremanTurns: Array<{ id: string; status: string }> };
+      expect(result.talk.find(({ id }) => id === queued.message.id)).toMatchObject({ id: queued.message.id, body: "Paused plan" });
+      expect(result.foremanTurns.find(({ id }) => id === queued.envelope.id)).toMatchObject({ id: queued.envelope.id, status: "paused" });
+      const timeline = await app.fetch(new Request(`http://localhost/api/web/foreman/timeline?inboxId=${queued.envelope.id}`));
+      const timelineItems = (await timeline.json() as { items: Array<{ data: Record<string, unknown> }> }).items;
+      expect(timelineItems.find(({ data }) => data.toolCallId === "read-1")).toMatchObject({
+        data: { toolCallId: "read-1", detail: { output: "plan details" } },
+      });
+    } finally {
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   test(`${mode} cancelled sources and replies do not consume the ordinary talk window`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-talk-cancelled-window-"));
     const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
