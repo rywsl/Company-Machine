@@ -454,6 +454,7 @@ export class BrowserMachineRuntime {
     const definition = browserMachineDefinition(machine);
     if (!definition || !this.browser.hasAccount(definition.accountId)) throw failed("BROWSER_MACHINE_ACCOUNT_REQUIRED", "网页 Machine 需要可用的浏览器账号");
     if (!await context.active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
+    if (op === "machine.browser.capabilities") return browserCapabilities(this.browser as ManagedBrowser);
     const callId = digest({ machine: machine.id, caller: caller.unitRunId, requestId });
     if (this.running.has(callId)) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 正在处理这次调用");
     this.running.add(callId);
