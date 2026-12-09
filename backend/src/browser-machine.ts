@@ -393,7 +393,9 @@ export class BrowserMachineRuntime {
       const lease = await this.browser.claim(accountId, tabId, { id: digest([caller.unitRunId, sessionId, capability]), kind: "agent", origins: [origin] });
       try {
         await check();
-        const result = await performBrowserCapability(this.browser as ManagedBrowser, accountId, tabId, lease.token, capability, args, { origins: [origin] });
+        const result = await performBrowserCapability(this.browser as ManagedBrowser, accountId, tabId, lease.token, capability, args, {
+          origins: [origin], allowBrowserScope: capability.startsWith("browser.target.") || capability.startsWith("browser.permission."),
+        });
         await check();
         return result;
       } finally {
@@ -539,7 +541,9 @@ export class BrowserMachineRuntime {
     if (browserCapabilityOperations.has(capability)) {
       try {
         if (!await callAllowed()) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更");
-        const result = await performBrowserCapability(this.browser as ManagedBrowser, accountId, state.tabId, lease.token, capability, args, { origins: [origin] });
+        const result = await performBrowserCapability(this.browser as ManagedBrowser, accountId, state.tabId, lease.token, capability, args, {
+          origins: [origin], allowBrowserScope: capability.startsWith("browser.target.") || capability.startsWith("browser.permission."),
+        });
         if (!await callAllowed()) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更");
         return { ...halted(state.reason ?? "page-change"), result };
       } finally {

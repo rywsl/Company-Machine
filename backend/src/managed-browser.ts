@@ -1,16 +1,17 @@
 import { createHash } from "node:crypto";
 import { SharedProjection, type FrameConsumer, type Viewport } from "./browser-projection";
 import type { VisualSource } from "./browser-vision";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromeFullVersion, defaultChromeMajor, locateChrome, pinnedChromeMajor } from "./chrome-locate";
 import { chromeCacheDirectory, installedChrome, installChrome } from "./chrome-install";
 import { ChromeSession, type ChromeDialogType, type ChromeTarget } from "./chrome-session";
-import { browserInput, browserPageAction, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserInput } from "./managed-browser-page";
+import { browserInput, browserPageAction, browserCdpMethodScope, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserInput } from "./managed-browser-page";
 import { type CaptchaScan } from "./browser-captcha";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { redactHumanActionText } from "./human-action-cards";
+import { performBrowserCapability } from "./browser-capabilities";
 
 export type { BrowserAction, BrowserActionResult, BrowserCondition, BrowserInput } from "./managed-browser-page";
 export type BrowserStatus = {
@@ -29,6 +30,7 @@ type TabSlot = Omit<BrowserTab, "title">;
 type Account = BrowserAccount & { tabs: TabSlot[] };
 type LiveTab = { targetId: string; sessionId?: string; viewport?: Viewport; inputScale?: number; loginWatch?: string; dialogWatch?: boolean; unopenedAuthorization?: string };
 type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
+type BrowserTransfer = { id: string; path: string; name: string; mimeType: string; size: number; received: number; complete: boolean };
 type BrowserOptions = {
   root: string;
   executable?: string;
@@ -87,6 +89,7 @@ export class ManagedBrowser {
   private readonly nativeHandoffs = new Map<string, string>();
   private readonly projections = new Map<string, SharedProjection>();
   private readonly actions = new Map<string, Promise<unknown>>();
+  private readonly transfers = new Map<string, BrowserTransfer>();
   private stopping?: Promise<void>;
   private chromeMajor = defaultChromeMajor;
   private readonly registry: string;
@@ -199,6 +202,9 @@ export class ManagedBrowser {
     this.leases.clear();
     this.privateProjections.clear();
     this.nativeHandoffs.clear();
+    for (const transfer of this.transfers.values()) rmSync(transfer.path, { force: true });
+    this.transfers.clear();
+    rmSync(join(this.options.root, "transfers"), { recursive: true, force: true, maxRetries: 3 });
     this.stopping = Promise.allSettled([previous, this.installing, ...profiles.map(async profile => (await profile).chrome.close())]).then(() => undefined);
     return this.stopping;
   }
@@ -521,7 +527,7 @@ export class ManagedBrowser {
     return lease;
   }
 
-  private async target(accountId: string, tabId: string) {
+  private async resolveTarget(accountId: string, tabId: string) {
     const account = this.account(accountId);
     const slot = account.tabs.find(tab => tab.id === tabId);
     if (!slot) throw tabMissing();
@@ -539,7 +545,7 @@ export class ManagedBrowser {
 
   async watchLogin(accountId: string, tabId: string, condition: BrowserCondition) {
     return this.serial(accountId, tabId, async () => {
-      const {chrome, sessionId, live} = await this.target(accountId, tabId);
+      const {chrome, sessionId, live} = await this.resolveTarget(accountId, tabId);
       const signature = JSON.stringify(condition);
       if (live.loginWatch === signature) return;
       const world = "mao-login-observer";
@@ -581,7 +587,7 @@ export class ManagedBrowser {
   }
 
   async incarnation(accountId: string, tabId: string): Promise<string> {
-    return (await this.target(accountId, tabId)).info.targetId;
+    return (await this.resolveTarget(accountId, tabId)).info.targetId;
   }
 
   async focusAuthorization(accountId: string, tabId: string, handoffId = tabId,
@@ -649,7 +655,7 @@ export class ManagedBrowser {
 
   async authorizationNeedsHumanVerification(accountId: string, tabId: string): Promise<boolean> {
     return this.serial(accountId, tabId, async () => {
-      const { chrome, sessionId, info } = await this.target(accountId, tabId);
+      const { chrome, sessionId, info } = await this.resolveTarget(accountId, tabId);
       if (!URL.canParse(info.url)) return false;
       const origin = new URL(info.url).origin;
       const result = await browserPageAction(chrome, sessionId, { type: "captcha", settleMs: 0 }, [origin], 1, false, true);
@@ -659,7 +665,7 @@ export class ManagedBrowser {
 
   async watchAuthorizationDialog(accountId: string, tabId: string): Promise<ChromeDialogType | undefined> {
     return this.serial(accountId, tabId, async () => {
-      const {chrome, sessionId, live} = await this.target(accountId, tabId);
+      const {chrome, sessionId, live} = await this.resolveTarget(accountId, tabId);
       if (!live.dialogWatch) {
         await chrome.send("Page.enable", {}, sessionId);
         live.dialogWatch = true;
@@ -675,7 +681,7 @@ export class ManagedBrowser {
 
   async respondToDialog(accountId:string, tabId:string, dialogId:string, accept:boolean, promptText?:string, current?:()=>Promise<boolean>) {
     return this.serial(accountId,tabId,async()=>{
-      const {chrome, sessionId}=await this.target(accountId,tabId);
+      const {chrome, sessionId}=await this.resolveTarget(accountId,tabId);
       if (current && !await current()) throw tabBusy();
       const dialog=chrome.dialogInfo(tabId);
       if (!dialog || dialog.id!==dialogId || typeof accept!=="boolean" ||
@@ -700,7 +706,7 @@ export class ManagedBrowser {
   }
 
   private async viewportTarget(accountId: string, tabId: string, viewport?: Viewport, streaming = false) {
-    const target = await this.target(accountId, tabId);
+    const target = await this.resolveTarget(accountId, tabId);
     if (viewport) {
       // The workbench panel can be wider than the real Chrome window. Emulating that
       // panel size would make innerWidth exceed outerWidth, which is an impossible
@@ -778,7 +784,7 @@ export class ManagedBrowser {
     const within=async()=>{
       this.checkProjectionAccess(accountId,tabId);
       if (!await allowed()) throw denied();
-      const target=await this.target(accountId,tabId);
+      const target=await this.resolveTarget(accountId,tabId);
       if (target.info.targetId !== incarnation || (!unrestricted && new URL(target.info.url).origin !== origin)) throw denied();
       return target;
     };
@@ -934,7 +940,7 @@ export class ManagedBrowser {
 
   async observe(accountId: string, tabId: string, condition?: BrowserCondition, access?: Scope): Promise<BrowserTab & { matches?: boolean }> {
     return this.serial(accountId, tabId, async () => {
-      const { chrome, sessionId, info, slot } = await this.target(accountId, tabId);
+      const { chrome, sessionId, info, slot } = await this.resolveTarget(accountId, tabId);
       if (access) checkOrigin(info.url, access.origins, true);
       const tab = this.publicTab(slot, info);
       if (tab.url !== "about:blank" && tab.url !== slot.url) {
@@ -957,7 +963,7 @@ export class ManagedBrowser {
       this.checkProjectionAccess(accountId,tabId,owner);
       if (guard && !await guard()) throw tabBusy();
       if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
-      const { chrome, sessionId, live } = await this.target(accountId, tabId);
+      const { chrome, sessionId, live } = await this.resolveTarget(accountId, tabId);
       if (input.type === "mouse" && input.normalized && live.viewport) {
         input={...input,x:input.x*live.viewport.width,y:input.y*live.viewport.height};
       }
@@ -973,13 +979,192 @@ export class ManagedBrowser {
     return this.perform(accountId, tabId, token, { type: "navigate", url });
   }
 
+  private transferDirectory(): string {
+    const directory = join(this.options.root, "transfers");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    return directory;
+  }
+
+  private transfer(input: unknown): BrowserTransfer {
+    if (typeof input !== "string" || !/^[A-Za-z0-9-]{20,80}$/.test(input)) {
+      throw new FactoryError("BROWSER_FILE_INVALID", "浏览器文件句柄无效");
+    }
+    const transfer = this.transfers.get(input);
+    if (!transfer || !transfer.complete) throw new FactoryError("BROWSER_FILE_MISSING", "浏览器文件句柄不存在或尚未完成");
+    return transfer;
+  }
+
+  /** Stage files from the workbench mailbox or an authorized local source. */
+  fileStage(...args: unknown[]): Record<string, unknown> {
+    const raw = (args.length === 1 ? args[0] : args[3]) as Record<string, unknown> | undefined;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new FactoryError("BROWSER_FILE_INVALID", "浏览器文件参数无效");
+    const phase = raw.phase;
+    if (phase === "start") {
+      const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : "upload.bin";
+      const mimeType = typeof raw.mimeType === "string" ? raw.mimeType.slice(0, 160) : "application/octet-stream";
+      const size = Number(raw.size);
+      if (!Number.isSafeInteger(size) || size < 0 || size > 128 * 1024 * 1024 || /[\\/\u0000-\u001f]/.test(name)) {
+        throw new FactoryError("BROWSER_FILE_INVALID", "浏览器文件大小或名称无效");
+      }
+      const id = "file-" + randomUuid();
+      const path = join(this.transferDirectory(), id + ".part");
+      writeFileSync(path, Buffer.alloc(0), { flag: "wx", mode: 0o600 });
+      this.transfers.set(id, { id, path, name, mimeType, size, received: 0, complete: false });
+      return { transferId: id, size, received: 0 };
+    }
+    if (phase === "chunk") {
+      const transfer = this.transfers.get(String(raw.transferId ?? ""));
+      const offset = Number(raw.offset);
+      if (!transfer || transfer.complete || !Number.isSafeInteger(offset) || offset !== transfer.received || typeof raw.base64 !== "string") {
+        throw new FactoryError("BROWSER_FILE_INVALID", "浏览器文件分块无效");
+      }
+      const bytes = Buffer.from(raw.base64, "base64");
+      if (!bytes.length && transfer.size !== transfer.received || transfer.received + bytes.length > transfer.size) {
+        throw new FactoryError("BROWSER_FILE_INVALID", "浏览器文件分块大小无效");
+      }
+      appendFileSync(transfer.path, bytes);
+      transfer.received += bytes.length;
+      return { transferId: transfer.id, received: transfer.received };
+    }
+    if (phase === "complete") {
+      const transfer = this.transfers.get(String(raw.transferId ?? ""));
+      if (!transfer || transfer.complete || transfer.received !== transfer.size || statSync(transfer.path).size !== transfer.size) {
+        throw new FactoryError("BROWSER_FILE_INVALID", "浏览器文件尚未完整上传");
+      }
+      transfer.complete = true;
+      return { id: transfer.id, name: transfer.name, mimeType: transfer.mimeType, size: transfer.size };
+    }
+    if (raw.kind === "inline" && typeof raw.base64 === "string") {
+      const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : "upload.bin";
+      const bytes = Buffer.from(raw.base64, "base64");
+      if (bytes.length > 128 * 1024 * 1024 || /[\\/\u0000-\u001f]/.test(name)) throw new FactoryError("BROWSER_FILE_INVALID", "浏览器文件无效");
+      const id = "file-" + randomUuid();
+      const path = join(this.transferDirectory(), id + ".part");
+      writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+      this.transfers.set(id, { id, path, name, mimeType: typeof raw.mimeType === "string" ? raw.mimeType : "application/octet-stream", size: bytes.length, received: bytes.length, complete: true });
+      return { id, name, mimeType: typeof raw.mimeType === "string" ? raw.mimeType : "application/octet-stream", size: bytes.length };
+    }
+    if (raw.kind === "path" && typeof raw.path === "string") {
+      const source = raw.path;
+      const info = statSync(source);
+      if (!info.isFile() || info.size > 128 * 1024 * 1024) throw new FactoryError("BROWSER_FILE_INVALID", "浏览器文件路径无效");
+      const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : source.split(/[\\/]/).at(-1) ?? "upload.bin";
+      const id = "file-" + randomUuid();
+      const path = join(this.transferDirectory(), id + ".part");
+      copyFileSync(source, path);
+      this.transfers.set(id, { id, path, name, mimeType: typeof raw.mimeType === "string" ? raw.mimeType : "application/octet-stream", size: info.size, received: info.size, complete: true });
+      return { id, name, mimeType: typeof raw.mimeType === "string" ? raw.mimeType : "application/octet-stream", size: info.size };
+    }
+    if (typeof raw.fileHandle === "string") return { id: this.transfer(raw.fileHandle).id };
+    throw new FactoryError("BROWSER_FILE_INVALID", "浏览器文件暂存操作无效");
+  }
+
+  async fileUpload(accountId: string, tabId: string, token: string, input: Record<string, unknown>): Promise<unknown> {
+    const handles = Array.isArray(input.files) ? input.files : input.fileHandle === undefined ? [] : [input.fileHandle];
+    if (!handles.length || handles.some(handle => typeof handle !== "string")) throw new FactoryError("BROWSER_FILE_INVALID", "浏览器上传缺少文件");
+    const files = handles.map(handle => this.transfer(handle).path);
+    const nodeId = Number.isSafeInteger(input.nodeId) ? Number(input.nodeId) : Number.isSafeInteger(input.backendNodeId) ? Number(input.backendNodeId) : undefined;
+    const target = await this.resolveTarget(accountId, tabId);
+    let resolvedNode = nodeId;
+    if (resolvedNode === undefined) {
+      const document = await target.chrome.send<{ root: { nodeId: number } }>("DOM.getDocument", { depth: 1 }, target.sessionId);
+      const found = await target.chrome.send<{ nodeId: number }>("DOM.querySelector", { nodeId: document.root.nodeId, selector: "input[type=file]" }, target.sessionId);
+      resolvedNode = found.nodeId;
+    }
+    if (!resolvedNode) throw new FactoryError("BROWSER_ELEMENT_UNAVAILABLE", "找不到文件输入控件");
+    return this.perform(accountId, tabId, token, { type: "cdp", method: "DOM.setFileInputFiles", params: { nodeId: resolvedNode, files } });
+  }
+
+  async fileDownload(accountId: string, tabId: string, token: string, input: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return this.serial(accountId, tabId, async () => {
+      const lease = this.lease(accountId, tabId, token);
+      const target = await this.resolveTarget(accountId, tabId);
+      const path = this.transferDirectory();
+      await target.chrome.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: path }, undefined);
+      return { downloadPath: path, origin: lease.owner.origins ?? ["*"] , ...input };
+    });
+  }
+
+  async cdpSubscribe(accountId: string, tabId: string, token: string, input: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return this.serial(accountId, tabId, async () => {
+      this.lease(accountId, tabId, token);
+      const target = await this.resolveTarget(accountId, tabId);
+      const methods = Array.isArray(input.methods) ? new Set(input.methods.filter((value): value is string => typeof value === "string")) : undefined;
+      const waitMs = Number.isFinite(Number(input.waitMs)) ? Math.max(0, Math.min(10_000, Number(input.waitMs))) : 250;
+      const events: Array<{ method: string; params: Record<string, unknown> }> = [];
+      const unsubscribe = target.chrome.subscribe((method, params, session) => {
+        if (session !== undefined && session !== target.sessionId) return;
+        if (methods && !methods.has(method)) return;
+        if (events.length < 256) events.push({ method, params });
+      });
+      await new Promise<void>(resolve => setTimeout(resolve, waitMs));
+      unsubscribe();
+      return { events, nextCursor: String(events.length) };
+    });
+  }
+
+  async cdp(accountId: string, tabId: string, token: string, input: Record<string, unknown>): Promise<unknown> {
+    const lease = this.lease(accountId, tabId, token);
+    return performBrowserCapability(this, accountId, tabId, token, "browser.cdp.send", input, { origins: lease.owner.origins, allowBrowserScope: lease.owner.kind === "human" });
+  }
+
+  async scriptEvaluate(accountId: string, tabId: string, token: string, input: Record<string, unknown>): Promise<unknown> {
+    return performBrowserCapability(this, accountId, tabId, token, "browser.script.evaluate", input);
+  }
+
+  async clipboard(accountId: string, tabId: string, token: string, input: Record<string, unknown>): Promise<unknown> {
+    const operation = input.action === "write" ? "browser.clipboard.write" : "browser.clipboard.read";
+    return performBrowserCapability(this, accountId, tabId, token, operation, input);
+  }
+
+  async permission(accountId: string, tabId: string, token: string, input: Record<string, unknown>): Promise<unknown> {
+    const operation = input.operation === "grant" ? "browser.permission.grant" : input.operation === "reset" ? "browser.permission.reset" : "browser.permission.get";
+    return performBrowserCapability(this, accountId, tabId, token, operation, input, { allowBrowserScope: true });
+  }
+
+  async target(accountId: string, tabId: string, token: string, input: Record<string, unknown>): Promise<unknown>;
+  async target(accountId: string, tabId: string, tokenOrInput?: string | Record<string, unknown>, input?: Record<string, unknown>): Promise<unknown> {
+    if (typeof tokenOrInput === "string") {
+      const lease = this.lease(accountId, tabId, tokenOrInput);
+      return performBrowserCapability(this, accountId, tabId, tokenOrInput, "browser.target." + String(input?.operation ?? "list"), input ?? {}, { origins: lease.owner.origins, allowBrowserScope: true });
+    }
+    const account = this.account(accountId);
+    const slot = account.tabs.find(tab => tab.id === tabId);
+    if (!slot) throw tabMissing();
+    const running = await this.profile(account);
+    const live = running.tabs.get(tabId);
+    if (!live) throw tabMissing();
+    const info = (await running.chrome.targets(tabId)).find(target => target.targetId === live.targetId);
+    if (!info) throw tabMissing();
+    if (!live.sessionId) {
+      live.sessionId = (await running.chrome.send<{ sessionId: string }>("Target.attachToTarget", { targetId: live.targetId, flatten: true })).sessionId;
+      running.chrome.labelSession(live.sessionId, tabId);
+    }
+    return { chrome: running.chrome, sessionId: live.sessionId, info, slot, live };
+  }
+
   async perform(accountId: string, tabId: string, token: string, action: BrowserAction): Promise<BrowserActionResult> {
     const execute = () => this.serial(accountId, tabId, async () => {
       const lease = this.lease(accountId, tabId, token);
       const origins = lease.owner.kind === "human" ? undefined : lease.owner.origins;
       const address = action.type === "navigate" ? browserAddress(action.url, this.options.allowLoopback) : undefined;
       if (address && origins) checkOrigin(address, origins);
-      const { chrome, sessionId, info, slot, live } = await this.target(accountId, tabId);
+      const { chrome, sessionId, info, slot, live } = await this.resolveTarget(accountId, tabId);
+      if (action.type === "cdp") {
+        const scope = browserCdpMethodScope(action.method);
+        if (scope === "unknown") throw new FactoryError("BROWSER_CDP_SCOPE_FORBIDDEN", "未知 CDP 方法需要明确的能力授权");
+        if (scope === "browser" && lease.owner.kind !== "human" && action.scope !== "browser") {
+          throw new FactoryError("BROWSER_CDP_SCOPE_FORBIDDEN", "浏览器级 CDP 方法需要显式能力授权");
+        }
+        if (scope === "target" && lease.owner.kind !== "human" && action.scope !== "target") {
+          throw new FactoryError("BROWSER_CDP_SCOPE_FORBIDDEN", "目标级 CDP 方法需要显式能力授权");
+        }
+        if (action.method === "Page.navigate" && origins) {
+          const targetUrl = action.params?.url;
+          if (typeof targetUrl !== "string") throw new FactoryError("BROWSER_INPUT_INVALID", "导航地址无效");
+          checkOrigin(browserAddress(targetUrl, this.options.allowLoopback), origins);
+        }
+      }
       if (["navigate", "click", "fill", "press", "captchaOpen", "captchaCommit", "captchaFill", "clickAt", "drag"].includes(action.type)
         || action.type === "cardControl" && action.activate) live.unopenedAuthorization = undefined;
       if (origins) checkOrigin(info.url, origins, action.type === "navigate" || action.type === "waitFor");
@@ -1005,3 +1190,5 @@ export class ManagedBrowser {
     throw new FactoryError("BROWSER_ELEMENT_TIMEOUT", "等待网页元素超时");
   }
 }
+
+

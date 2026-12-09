@@ -11,7 +11,7 @@ export type BrowserCheckedState = boolean | "mixed";
 export type CardControl = { id: string; name: string; role?: "button" | "link" | "tab" | "checkbox" | "radio"; selector?: string; expectedChecked?: BrowserCheckedState };
 export type BrowserAction =
   | { type: "navigate"; url: string }
-  | { type: "cdp"; method: string; params?: Record<string, unknown>; timeoutMs?: number; maxBytes?: number }
+  | { type: "cdp"; method: string; params?: Record<string, unknown>; scope?: "target" | "browser"; timeoutMs?: number; maxBytes?: number }
   | { type: "script"; expression: string; context?: "isolated" | "main"; frameId?: string; awaitPromise?: boolean; userGesture?: boolean; timeoutMs?: number; maxBytes?: number }
   | { type: "snapshot" }
   | { type: "cardControl"; control: CardControl; activate?: boolean; documentId?: string }
