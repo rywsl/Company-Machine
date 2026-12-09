@@ -3088,7 +3088,7 @@ export class AsyncBusinessStore {
 
   async listForemanInbox(limit = 50): Promise<ForemanEnvelope[]> {
     const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
-    const rows = await this.db.query("SELECT * FROM foreman_outbox WHERE status IN ('queued','claimed') ORDER BY queue_seq,id LIMIT ?").all(bounded);
+    const rows = await this.db.query("SELECT * FROM foreman_outbox WHERE status IN ('queued','claimed','processing') ORDER BY queue_seq,id LIMIT ?").all(bounded);
     return rows.map((row) => this.envelopeFromRow(row));
   }
 
@@ -3397,12 +3397,12 @@ export class AsyncBusinessStore {
       const row = await db.query<{ status: string; started_at: string | null; queued_at: string; created_at: string }>(
         "SELECT status,started_at,queued_at,created_at FROM foreman_outbox WHERE id=?",
       ).get(id);
-      if (!row || (row.status !== "queued" && row.status !== "claimed")) return row ? this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id)) : undefined;
+      if (!row || !["queued", "claimed", "processing"].includes(row.status)) return row ? this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id)) : undefined;
       const at = this.timestamp();
-      const execution = row.status === "claimed" ? await this.getForemanExecution(id, db) : undefined;
+      const execution = row.status === "queued" ? undefined : await this.getForemanExecution(id, db);
       const elapsedMs = Math.max(0, Date.parse(at) - Date.parse(row.started_at ?? row.queued_at ?? row.created_at));
       const changed = await db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status=?,business_reason='paused',elapsed_ms=? WHERE id=? AND status=?")
-        .run(at, row.status === "claimed" ? "in_progress" : "not_started", elapsedMs, id, row.status);
+        .run(at, row.status === "queued" ? "not_started" : "in_progress", elapsedMs, id, row.status);
       if (!changed.changes) return this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       if (execution) await this.releaseForemanExecution(db, id, execution.resumeId);
       const value = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));

@@ -141,7 +141,7 @@ export class ForemanCoordinator {
   pause(id: string): { paused: boolean; foremanTurn?: ForemanTurnState } {
     const current = this.options.store.getForemanMessage(id);
     const owner = this.turns.get(id);
-    if (current?.status === "queued" || (current?.status === "claimed" && owner)) {
+    if (current?.status === "queued" || current?.status === "processing" || (current?.status === "claimed" && owner)) {
       const committed = this.options.store.pauseForemanTurn(id, current.status, owner?.claimToken, owner?.resume);
       if (committed) {
         if (owner) {

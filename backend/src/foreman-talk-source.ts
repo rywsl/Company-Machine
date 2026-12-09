@@ -53,7 +53,7 @@ export async function restoreForemanTalkSources(db: Database, messages: TalkMess
   const inboxes = buildInClause([...new Set(replies)]);
   const rows = await db.query<TalkSourceRow>(`SELECT message.id,message.role,message.body,message.metadata,message.created_at,inbox.id AS inbox_id
     FROM foreman_outbox inbox JOIN business_talk_messages message ON message.id=inbox.message_id
-    WHERE inbox.status<>'cancelled' AND (inbox.status IN ('queued','claimed','processing')${inboxes.params.length ? ` OR inbox.id IN (${inboxes.sql})` : ""})`).all(...inboxes.params);
+    WHERE inbox.status<>'cancelled' AND (inbox.status IN ('queued','claimed','processing','paused')${inboxes.params.length ? ` OR inbox.id IN (${inboxes.sql})` : ""})`).all(...inboxes.params);
   const restored: TalkMessage[] = [];
   for (const row of rows) {
     if (visibleIds.has(row.id)) continue;

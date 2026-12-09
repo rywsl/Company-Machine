@@ -3391,7 +3391,7 @@ export class SqliteStore {
 
   listForemanInbox(limit = 50): ForemanEnvelope[] {
     const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
-    return this.db.query("SELECT * FROM foreman_outbox WHERE status IN ('queued','claimed') ORDER BY queue_seq, id LIMIT ?").all(bounded).map((row: any) => this.foremanEnvelopeFromRow(row));
+    return this.db.query("SELECT * FROM foreman_outbox WHERE status IN ('queued','claimed','processing') ORDER BY queue_seq, id LIMIT ?").all(bounded).map((row: any) => this.foremanEnvelopeFromRow(row));
   }
 
   retryCancelledForemanTurn(id: string) {
@@ -3574,7 +3574,7 @@ export class SqliteStore {
     }).immediate();
   }
 
-  pauseForemanTurn(id: string, expected: "queued" | "claimed", claimToken?: string, resume?: { profileId: string; sessionId: string }) {
+  pauseForemanTurn(id: string, expected: "queued" | "claimed" | "processing", claimToken?: string, resume?: { profileId: string; sessionId: string }) {
     return this.db.transaction(() => {
       const at = this.timestamp();
       const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string; status: string; claim_token: string | null }>(
@@ -3582,7 +3582,7 @@ export class SqliteStore {
       ).get(id);
       if (!current || current.status !== expected || (expected === "claimed" && (!claimToken || current.claim_token !== claimToken))) return undefined;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
-      const changed = this.db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status=?,business_reason='paused',elapsed_ms=? WHERE id=? AND status=?").run(at, expected === "claimed" ? "in_progress" : "not_started", elapsedMs, id, expected);
+      const changed = this.db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status=?,business_reason='paused',elapsed_ms=? WHERE id=? AND status=?").run(at, expected === "queued" ? "not_started" : "in_progress", elapsedMs, id, expected);
       if (!changed.changes) return undefined;
       if (resume) this.saveForemanSession(resume.profileId, resume.sessionId);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
