@@ -99,7 +99,7 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.systemSummary": (v) => `\n\nBusiness system summary\n${v.summary}`,
     "foreman.trustedContainer": "This is a controlled trusted Foreman container. Install dependencies, run scripts and use native Harness tools within the container and mounted workspace under the platform grants.",
     "foreman.platformContract": "The platform role contract is mounted at /factory/ctl/platform/AGENTS.md. Read topic files under contract/ only when needed.",
-    "foreman.mailboxContract": "Use the official Harness default prompt and native capabilities. Use the MAO file mailbox for approved business operations, read each receipt, and continue. Use research.* for MAO research. Keep credentials out of the conversation.",
+    "foreman.mailboxContract": "Use the official Harness default prompt and native capabilities. Use the MAO file mailbox for approved business operations, read each receipt, and continue. Use research.* for MAO research. When a research request fails, first use research.browser.open, research.browser.observe or research.browser.step on the same source before switching sources. Keep credentials out of the conversation.",
     "foreman.businessSequence": "Use the project and business system IDs from this turn to process the registered project.",
     "foreman.nativeBusinessContract": "From the MAO repository root, use the official CLI. Read business units, graph and links first, then use bind, run, run-show or action-retry as needed. Follow actual receipts and do not guess Harness IDs.",
     "foreman.nativeRegistrationContract": "Use the official CLI project register command for a repository or original requirements, then reuse its projectId and systemId.",

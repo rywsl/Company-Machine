@@ -11,12 +11,12 @@ test("projects research source and recovery fields into the public Foreman trace
   const source = "https://newsnow.busiyi.world/";
   const detail = { input: { url: source }, output: { code: "RESEARCH_HTTP_ERROR", detail: { research: {
     source, status: 403, errorCode: "RESEARCH_HTTP_ERROR", retryCount: 0,
-    fallbackPath: ["alternate-source"], sourceUnavailable: true,
+    fallbackPath: ["research-browser", "alternate-source"], sourceUnavailable: true,
   } } } };
-  expect(foremanResearchTrace("research.fetch", detail)).toMatchObject({ source, status: 403, errorCode: "RESEARCH_HTTP_ERROR", retryCount: 0, fallbackPath: ["alternate-source"] });
+  expect(foremanResearchTrace("research.fetch", detail)).toMatchObject({ source, status: 403, errorCode: "RESEARCH_HTTP_ERROR", retryCount: 0, fallbackPath: ["research-browser", "alternate-source"] });
   expect(publicForemanEventData("foreman.mailbox.op", {
     inboxId: "fixture", op: "research.fetch", ok: false, code: "RESEARCH_HTTP_ERROR", detail,
-  })).toMatchObject({ research: { source, status: 403, errorCode: "RESEARCH_HTTP_ERROR", fallbackPath: ["alternate-source"] } });
+  })).toMatchObject({ research: { source, status: 403, errorCode: "RESEARCH_HTTP_ERROR", fallbackPath: ["research-browser", "alternate-source"] } });
   expect(publicForemanEventData("foreman.mailbox.op", {
     inboxId: "fixture", op: "research.fetch", ok: true, detail: { input: { url: source }, output: { evidence: { requestedUrl: source, status: 200 } } },
   })).toMatchObject({ research: { source, status: 200, retryCount: 0, fallbackPath: ["direct-url"] } });
