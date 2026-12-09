@@ -12,13 +12,14 @@ export function ForemanPlanIcon() {
   return <span className="foreman-plan-icon" aria-hidden="true" />;
 }
 
-export function ForemanPlanCard({ plan, locale, pending, disabled, error, onExecute }: {
+export function ForemanPlanCard({ plan, locale, pending, disabled, error, onExecute, onRequestRevision }: {
   plan: ForemanPlan;
   locale: Locale;
   pending: boolean;
   disabled: boolean;
   error?: string;
   onExecute: () => void;
+  onRequestRevision: () => void;
 }) {
   const id = `foreman-plan-title-${plan.inboxId}`;
   const progress = plan.entries.length > 0 && (
@@ -51,9 +52,14 @@ export function ForemanPlanCard({ plan, locale, pending, disabled, error, onExec
       {plan.status !== "draft" && (
         <footer className="foreman-plan-actions">
           {plan.status === "ready" ? (
-            <button className="foreman-plan-execute" type="button" disabled={disabled} onClick={onExecute}>
-              {t(locale, pending ? "foremanStartingPlan" : "foremanExecutePlan")}
-            </button>
+            <>
+              <button className="foreman-plan-execute" type="button" disabled={disabled} onClick={onExecute}>
+                {t(locale, pending ? "foremanStartingPlan" : "foremanExecutePlan")}
+              </button>
+              <button className="foreman-plan-revise" type="button" disabled={disabled} onClick={onRequestRevision}>
+                {t(locale, "foremanSuggestRevision")}
+              </button>
+            </>
           ) : <span className="foreman-plan-status" role="status">{t(locale, "foremanPlanExecuting")}</span>}
           {error && <span className="foreman-plan-error" role="alert">{error}</span>}
         </footer>
