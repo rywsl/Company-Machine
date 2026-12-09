@@ -11,6 +11,8 @@ export type BrowserCheckedState = boolean | "mixed";
 export type CardControl = { id: string; name: string; role?: "button" | "link" | "tab" | "checkbox" | "radio"; selector?: string; expectedChecked?: BrowserCheckedState };
 export type BrowserAction =
   | { type: "navigate"; url: string }
+  | { type: "cdp"; method: string; params?: Record<string, unknown>; timeoutMs?: number; maxBytes?: number }
+  | { type: "script"; expression: string; context?: "isolated" | "main"; frameId?: string; awaitPromise?: boolean; userGesture?: boolean; timeoutMs?: number; maxBytes?: number }
   | { type: "snapshot" }
   | { type: "cardControl"; control: CardControl; activate?: boolean; documentId?: string }
   | { type: "click"; selector: string }
@@ -29,12 +31,30 @@ type ElementInfo = { tag: string; role?: string; label: string; selector?: strin
 export type BrowserActionResult = {
   url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean; documentId?: string;
   checked?: BrowserCheckedState; captcha?: CaptchaScan; viewport?: { width: number; height: number };
-  clicked?: { x: number; y: number };
+  clicked?: { x: number; y: number }; value?: unknown;
 };
 export type BrowserInput =
   | { type: "mouse"; action: "move" | "down" | "up" | "wheel"; normalized?: boolean; x: number; y: number; button?: "left" | "middle" | "right"; buttons?: number; deltaX?: number; deltaY?: number; modifiers?: number; clickCount?: number }
+  | { type: "touch"; action: "start" | "move" | "end" | "cancel"; points: Array<{ x: number; y: number; id?: number; radiusX?: number; radiusY?: number; rotationAngle?: number; force?: number }>; modifiers?: number }
+  | { type: "pointer"; action: "move" | "down" | "up" | "cancel"; x: number; y: number; pointerType?: "mouse" | "pen" | "touch"; pointerId?: number; button?: "left" | "middle" | "right"; buttons?: number; pressure?: number; tangentialPressure?: number; tiltX?: number; tiltY?: number; twist?: number; modifiers?: number; clickCount?: number }
   | { type: "key"; action: "down" | "up"; key: string; code?: string; keyCode?: number; modifiers?: number }
+  | { type: "composition"; action: "start" | "update" | "end"; text: string; selectionStart?: number; selectionEnd?: number; replacementStart?: number; replacementEnd?: number }
   | { type: "text"; text: string };
+
+export type BrowserScriptResult = { value?: unknown; exceptionDetails?: unknown; contextId?: number };
+
+export type BrowserClipboardAction = { type: "read"; format?: "text" } | { type: "write"; format?: "text"; text: string };
+
+export type BrowserCdpMethodScope = "page" | "navigation" | "target" | "browser" | "unknown";
+
+/** Classifies raw CDP methods so the owning browser layer can apply target and origin checks. */
+export function browserCdpMethodScope(method: string): BrowserCdpMethodScope {
+  if (/^Page\.(?:navigate|reload|setDocumentContent)$/.test(method)) return "navigation";
+  if (method.startsWith("Target.")) return "target";
+  if (/^(?:Browser|SystemInfo|HeadlessExperimental)\./.test(method)) return "browser";
+  if (/^(?:Accessibility|Animation|Audits|Autofill|Console|DOM|DOMDebugger|DOMSnapshot|Emulation|EventBreakpoints|Extensions|FedCm|Fetch|FileSystem|Input|Inspector|IO|LayerTree|Log|Media|Memory|Network|Overlay|PWA|Page|Performance|PerformanceTimeline|Preload|Security|ServiceWorker|Storage|SystemInfo|Tracing|WebAudio|WebAuthn)\./.test(method)) return "page";
+  return "unknown";
+}
 
 type PageAction = Exclude<BrowserAction, { type: "navigate" }> | { type: "probe"; condition: BrowserCondition };
 type PageResult = Omit<BrowserActionResult, "captcha"> & {
@@ -105,11 +125,80 @@ async function keyInput(chrome: ChromeSession, sessionId: string, input: Extract
   }, sessionId);
 }
 
-export async function browserInput(chrome: ChromeSession, sessionId: string, input: BrowserInput, scale = 1) {
+function validCoordinate(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 8192;
+}
+
+function validateTouch(input: Extract<BrowserInput, { type: "touch" }>) {
+  if (!["start", "move", "end", "cancel"].includes(input.action) || !Array.isArray(input.points) || input.points.length > 16
+    || (input.action === "start" || input.action === "move") && input.points.length < 1
+    || input.points.some(point => !validCoordinate(point.x) || !validCoordinate(point.y)
+      || (point.id !== undefined && (!Number.isInteger(point.id) || point.id < 0 || point.id > 32_767))
+      || (point.radiusX !== undefined && (!Number.isFinite(point.radiusX) || point.radiusX < 0 || point.radiusX > 8192))
+      || (point.radiusY !== undefined && (!Number.isFinite(point.radiusY) || point.radiusY < 0 || point.radiusY > 8192))
+      || (point.rotationAngle !== undefined && (!Number.isFinite(point.rotationAngle) || point.rotationAngle < 0 || point.rotationAngle > 360))
+      || (point.force !== undefined && (!Number.isFinite(point.force) || point.force < 0 || point.force > 1)))) throw invalidInput();
+}
+
+function validatePointer(input: Extract<BrowserInput, { type: "pointer" }>) {
+  if (!["move", "down", "up", "cancel"].includes(input.action) || !validCoordinate(input.x) || !validCoordinate(input.y)
+    || (input.pointerType !== undefined && !["mouse", "pen", "touch"].includes(input.pointerType))
+    || (input.pointerId !== undefined && (!Number.isInteger(input.pointerId) || input.pointerId < 0 || input.pointerId > 32_767))
+    || (input.pressure !== undefined && (!Number.isFinite(input.pressure) || input.pressure < 0 || input.pressure > 1))
+    || (input.tangentialPressure !== undefined && (!Number.isFinite(input.tangentialPressure) || input.tangentialPressure < -1 || input.tangentialPressure > 1))
+    || (input.tiltX !== undefined && (!Number.isFinite(input.tiltX) || input.tiltX < -90 || input.tiltX > 90))
+    || (input.tiltY !== undefined && (!Number.isFinite(input.tiltY) || input.tiltY < -90 || input.tiltY > 90))
+    || (input.twist !== undefined && (!Number.isFinite(input.twist) || input.twist < 0 || input.twist > 359))
+    || (input.buttons !== undefined && (!Number.isInteger(input.buttons) || input.buttons < 0 || input.buttons > 7))
+    || (input.modifiers !== undefined && (!Number.isInteger(input.modifiers) || input.modifiers < 0 || input.modifiers > 15))) throw invalidInput();
+}
+
+function validateComposition(input: Extract<BrowserInput, { type: "composition" }>) {
+  if (!["start", "update", "end"].includes(input.action) || typeof input.text !== "string" || input.text.length > 16_384
+    || (input.selectionStart !== undefined && (!Number.isInteger(input.selectionStart) || input.selectionStart < 0))
+    || (input.selectionEnd !== undefined && (!Number.isInteger(input.selectionEnd) || input.selectionEnd < 0))
+    || (input.replacementStart !== undefined && (!Number.isInteger(input.replacementStart) || input.replacementStart < 0))
+    || (input.replacementEnd !== undefined && (!Number.isInteger(input.replacementEnd) || input.replacementEnd < 0))) throw invalidInput();
+}
+
+export async function browserInput(chrome: ChromeSession, sessionId: string, input: BrowserInput, scale = 1): Promise<unknown> {
   if (input.type === "key") return keyInput(chrome, sessionId, input);
   if (input.type === "text") {
     if (typeof input.text !== "string" || input.text.length > 16_384) throw invalidInput();
     await chrome.send("Input.insertText", { text: input.text }, sessionId);
+    return;
+  }
+  if (input.type === "touch") {
+    validateTouch(input);
+    const type = input.action === "start" ? "touchStart" : input.action === "move" ? "touchMove" : input.action === "end" ? "touchEnd" : "touchCancel";
+    await chrome.send("Input.dispatchTouchEvent", {
+      type,
+      touchPoints: input.action === "end" || input.action === "cancel" ? [] : input.points.map((point, index) => ({
+        x: point.x * scale, y: point.y * scale, id: point.id ?? index,
+        radiusX: point.radiusX, radiusY: point.radiusY, rotationAngle: point.rotationAngle, force: point.force,
+      })),
+      modifiers: input.modifiers ?? 0,
+    }, sessionId);
+    return;
+  }
+  if (input.type === "pointer") {
+    validatePointer(input);
+    const type = input.action === "move" ? "mouseMoved" : input.action === "down" ? "mousePressed" : input.action === "up" ? "mouseReleased" : "mouseMoved";
+    await chrome.send("Input.dispatchMouseEvent", {
+      type, x: input.x * scale, y: input.y * scale, pointerType: input.pointerType ?? "mouse",
+      button: input.button ?? (input.action === "down" || input.action === "up" ? "left" : "none"),
+      buttons: input.buttons, pressure: input.pressure, tangentialPressure: input.tangentialPressure,
+      tiltX: input.tiltX, tiltY: input.tiltY, twist: input.twist, modifiers: input.modifiers,
+      clickCount: input.clickCount ?? 0,
+    }, sessionId);
+    return;
+  }
+  if (input.type === "composition") {
+    validateComposition(input);
+    await chrome.send("Input.imeSetComposition", {
+      text: input.text, selectionStart: input.selectionStart ?? input.text.length, selectionEnd: input.selectionEnd ?? input.text.length,
+      replacementStart: input.replacementStart ?? -1, replacementEnd: input.replacementEnd ?? -1,
+    }, sessionId);
     return;
   }
   if (input.type !== "mouse" || !Object.hasOwn(mouseEvents, input.action)
@@ -507,8 +596,15 @@ async function captchaTargetInPage(
 }
 
 function checkPageAction(action: PageAction) {
-  if (!["probe", "snapshot", "click", "fill", "press", "waitFor", "read", "cardControl", "captcha",
+  if (!["probe", "snapshot", "click", "fill", "press", "waitFor", "read", "cardControl", "captcha", "cdp", "script",
     "captchaOpen", "captchaCommit", "captchaFill", "clickAt", "drag"].includes(action.type)) throw invalidInput();
+  if (action.type === "cdp" && (typeof action.method !== "string" || !/^[A-Za-z][A-Za-z0-9_.-]{0,127}$/.test(action.method)
+    || action.params !== undefined && (!action.params || typeof action.params !== "object" || Array.isArray(action.params))
+    || action.timeoutMs !== undefined && (!Number.isInteger(action.timeoutMs) || action.timeoutMs < 100 || action.timeoutMs > 120_000))) throw invalidInput();
+  if (action.type === "script" && (typeof action.expression !== "string" || !action.expression || action.expression.length > 256 * 1024
+    || action.context !== undefined && !["isolated", "main"].includes(action.context)
+    || action.frameId !== undefined && (typeof action.frameId !== "string" || !/^[\w-]{1,128}$/.test(action.frameId))
+    || action.timeoutMs !== undefined && (!Number.isInteger(action.timeoutMs) || action.timeoutMs < 100 || action.timeoutMs > 120_000))) throw invalidInput();
   const selector = action.type === "probe" ? action.condition.selector : "selector" in action ? action.selector : undefined;
   if (selector !== undefined && (typeof selector !== "string" || !selector || selector.length > 1024)) throw invalidInput();
   if (action.type === "fill" && (typeof action.text !== "string" || action.text.length > 16_384)) throw invalidInput();
@@ -580,6 +676,27 @@ export async function browserPageAction(
     }
     return evaluation.result.value;
   };
+  if (action.type === "cdp") {
+    const value = await chrome.send(action.method, action.params ?? {}, sessionId, undefined, action.timeoutMs);
+    const encoded = JSON.stringify(value);
+    if (encoded && new TextEncoder().encode(encoded).byteLength > (action.maxBytes ?? 512 * 1024)) throw new FactoryError("BROWSER_RESULT_TOO_LARGE", "浏览器命令结果过大");
+    const location = await chrome.send<{ result?: { value?: unknown } }>("Runtime.evaluate", { expression: "location.href", returnByValue: true }, sessionId).catch(() => undefined);
+    return { url: typeof location?.result?.value === "string" ? location.result.value : "about:blank", title: "", value };
+  }
+  if (action.type === "script") {
+    const contextId = action.context === "isolated"
+      ? (await chrome.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId: action.frameId ?? frameTree.frame.id, worldName: "mao-browser-script" }, sessionId)).executionContextId
+      : undefined;
+    const result = await chrome.send<{ result?: { value?: unknown; unserializableValue?: string }; exceptionDetails?: unknown }>("Runtime.evaluate", {
+      expression: action.expression, ...(contextId === undefined ? {} : { contextId }), awaitPromise: action.awaitPromise !== false,
+      returnByValue: true, userGesture: action.userGesture === true,
+    }, sessionId, undefined, action.timeoutMs);
+    if (result.exceptionDetails) throw new FactoryError("BROWSER_SCRIPT_FAILED", "浏览器脚本执行失败");
+    const value = result.result?.value;
+    const encoded = JSON.stringify(value);
+    if (encoded && new TextEncoder().encode(encoded).byteLength > (action.maxBytes ?? 512 * 1024)) throw new FactoryError("BROWSER_RESULT_TOO_LARGE", "浏览器脚本结果过大");
+    return { url: "about:blank", title: "", value };
+  }
   const scanExpression = (settleMs: number, deep = false) => `(${inspectPage.toString()})(`
     + `${JSON.stringify({ type: "captcha", deep })}, ${JSON.stringify(origins)}, (${scanCaptchaInPage.toString()}), ${JSON.stringify(CAPTCHA_PATTERNS)}, `
     + `${JSON.stringify(settleMs)}, true, ${JSON.stringify(CAPTCHA_GATE_TEXTS)})`;
