@@ -285,13 +285,6 @@ export class ForemanCoordinator {
       if (recoverable) this.options.store.saveForemanSession(profile.id, recoverableSessionId!);
       const event = this.options.store.failForemanMessage(id, { sessionId: recoverableSessionId ?? sessionId, harness: definition.id, reason, recoverable }, claimToken);
       if (event) this.options.events.notifyCommitted(event);
-      const metadata = this.options.store.talkMessageMetadata(claimed.messageId);
-      this.options.store.createHumanActionCard({
-        kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理",
-        detail: reason, businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
-        projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined, sourceRef: id,
-        payload: { inbox_id: id, reason, recoverable }, answerSchema: { type: "object", required: ["action"], properties: { action: { enum: recoverable ? ["recover_session", "retry", "acknowledge"] : ["retry", "acknowledge"] } } }, idempotencyKey: `foreman-failed:${id}`,
-      });
     };
     try {
       this.options.events.publish("foreman.message.claim", { ...claimed, cancellable: true });
