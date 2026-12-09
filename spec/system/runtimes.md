@@ -189,7 +189,7 @@ Kimi Code 本机进程和本地 Linux 容器使用平台临时生成的 provider
 
 活动 Bun 控制面只传递官方已确认的执行参数。Claude Code 的 `thinking_effort` 映射为 `--effort`，Codex 的 `thinking_effort` 映射为 `-c model_reasoning_effort=...`。ACP 在 `session/new`、`session/resume` 或 `session/load` 返回 `configOptions` 后，按 Harness 声明的 option id 设置 `model`、`thinking_effort`、`context` 和 `max_turns`，未声明的选项不会伪造 CLI 参数。可信 Foreman 容器才允许 Claude Code `--dangerously-skip-permissions`、Codex `--dangerously-bypass-approvals-and-sandbox` 和 Kimi Code `--auto`，普通 Operator 与宿主执行不传入这些选项。
 
-Foreman ACP 会话按各官方 adapter 声明协商 `subagents`、session cursors 和 prompt suggestions 等客户端能力。没有 MAO Worker MCP 时，控制面省略 `mcpServers` 字段，保留 Harness 自己的 MCP、插件、技能和配置。存在 MAO Worker MCP 时，只把该服务追加到会话声明。ACP、官方 CLI 和 Pi JSONL 中的未知工具、图片、资源和未来事件保留为原始 Harness 事件，经过现有脱敏和大小限制后进入诊断。原生 browser、computer、web search、image、MCP 和 subagent 能力由当前 Harness、版本、模型、端点与会话配置决定，控制面不为未声明能力创建替代工具。Codex 的 `CODEX_CONFIG` provider 注入与已有 JSON 配置合并，保留 `browser_use`、`computer_use`、full CDP、features 和 MCP 设置。
+Foreman ACP 会话按各官方 adapter 声明协商 `subagents`、session cursors 和 prompt suggestions 等客户端能力。没有 MAO Worker MCP 时，控制面通常省略 `mcpServers` 字段，保留 Harness 自己的 MCP、插件、技能和配置。Codex ACP protocol v1 要求 `session/new`、`session/load` 和 `session/resume` 仍发送空数组。存在 MAO Worker MCP 时，只把该服务追加到会话声明。ACP、官方 CLI 和 Pi JSONL 中的未知工具、图片、资源和未来事件保留为原始 Harness 事件，经过现有脱敏和大小限制后进入诊断。原生 browser、computer、web search、image、MCP 和 subagent 能力由当前 Harness、版本、模型、端点与会话配置决定，控制面不为未声明能力创建替代工具。Codex 的 `CODEX_CONFIG` provider 注入与已有 JSON 配置合并，保留 `browser_use`、`computer_use`、full CDP、features 和 MCP 设置。
 
 所有官方 CLI 和 ACP 请求保留官方 Harness 默认系统提示词，再追加稳定的 MAO 上下文和本轮任务。Foreman、Operator 和平台角色提示只描述职责、授权、入口和回执，原生工具说明继续由 Harness 提供。
 

@@ -1209,6 +1209,33 @@ describe("official Harness boundary", () => {
     await collectPrompt(session);
   });
 
+  test("sends an empty MCP list to Codex ACP for new and restored sessions", async () => {
+    const definition = officialHarness("codex")!;
+    const newSession = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "codex-new" } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, definition);
+    await collectPrompt(await newSession.transport.start({ ...acpRequest, model: "gpt-6.2-sol" }));
+    expect(newSession.writes[1].params?.mcpServers).toEqual([]);
+
+    const loadedSession = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }),
+      frame({ jsonrpc: "2.0", id: 2, result: {} }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, definition);
+    await collectPrompt(await loadedSession.transport.start({ ...acpRequest, model: "gpt-6.2-sol", resumeId: "codex-loaded" }));
+    expect(loadedSession.writes[1].params?.mcpServers).toEqual([]);
+
+    const resumedSession = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "codex-resumed" } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, definition);
+    await collectPrompt(await resumedSession.transport.start({ ...acpRequest, model: "gpt-6.2-sol", resumeId: "codex-resumed", requireSessionResume: true }));
+    expect(resumedSession.writes[1].params?.mcpServers).toEqual([]);
+  });
+
   test("passes Kimi's official autonomous mode only to a trusted Foreman ACP process", async () => {
     const argv: string[] = [];
     const body = [

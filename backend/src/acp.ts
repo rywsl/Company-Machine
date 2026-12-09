@@ -460,7 +460,10 @@ class AcpSession implements HarnessSession {
     const workspace = {
       cwd: request.containerImage ? "/tmp" : request.cwd,
       ...(definition.id === "codex" && !request.trustedForeman && additionalDirectories.length ? { additionalDirectories } : {}),
-      ...(mcpServers.length ? { mcpServers } : {}),
+      // Codex ACP protocol v1 requires this field even when no client MCP
+      // server is configured. Other adapters may continue to omit it when
+      // the list is empty.
+      ...(definition.id === "codex" || mcpServers.length ? { mcpServers } : {}),
     };
     let nextId = 2;
     const requestId = () => { if (nextId === PROMPT_ID) nextId++; return nextId++; };
