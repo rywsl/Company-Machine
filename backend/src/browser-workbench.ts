@@ -243,10 +243,13 @@ export class BrowserWorkbench {
                 await this.chrome.input(account,tab,token,input as BrowserInput,guard,owner);
                 return json({ok:true});
               }
+              const capabilityInput = input && typeof input === "object" && !Array.isArray(input)
+                ? input as Record<string, unknown> : undefined;
+              if (!capabilityInput) return denied();
               const capabilityOp = target[3] === "cdp" ? "browser.cdp.send" : target[3] === "script" ? "browser.script.evaluate"
-                : target[3] === "clipboard" ? (input.action === "paste" ? "browser.clipboard.write" : `browser.clipboard.${String(input.action ?? "read")}`)
-                  : target[3] === "permission" ? `browser.permission.${String(input.operation ?? "get")}` : undefined;
-              if (capabilityOp) return json(await performBrowserCapability(this.chrome,account,tab,token,capabilityOp,input,{origins:[new URL(spec.entry).origin,...(spec.businessOrigin ? [spec.businessOrigin] : [])],allowBrowserScope:false}));
+                : target[3] === "clipboard" ? (capabilityInput.action === "paste" ? "browser.clipboard.write" : `browser.clipboard.${String(capabilityInput.action ?? "read")}`)
+                  : target[3] === "permission" ? `browser.permission.${String(capabilityInput.operation ?? "get")}` : undefined;
+              if (capabilityOp) return json(await performBrowserCapability(this.chrome,account,tab,token,capabilityOp,capabilityInput,{origins:[new URL(spec.entry).origin,...(spec.businessOrigin ? [spec.businessOrigin] : [])],allowBrowserScope:false}));
               const extended = this.chrome as unknown as {
                 cdp?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
                 scriptEvaluate?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
@@ -255,11 +258,11 @@ export class BrowserWorkbench {
                 clipboard?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
                 permission?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
               };
-              if (target[3] === "file-upload" && typeof input.phase === "string" && extended.fileStage) return json(await extended.fileStage(input));
+              if (target[3] === "file-upload" && typeof capabilityInput.phase === "string" && extended.fileStage) return json(await extended.fileStage(capabilityInput));
               const operation = target[3] === "cdp" ? extended.cdp : target[3] === "script" ? extended.scriptEvaluate
                 : target[3] === "file-upload" ? extended.fileUpload : target[3] === "clipboard" ? extended.clipboard : extended.permission;
               if (!operation) return json({code:"BROWSER_CAPABILITY_UNAVAILABLE",error:"当前浏览器运行时尚未提供此能力"},501);
-              return json(await operation(account,tab,token,input));
+              return json(await operation(account,tab,token,capabilityInput));
             });
             return ticket ? json(ticket) : json({error:"工作台正在重新连接"},503);
           }
