@@ -98,7 +98,7 @@ export async function performBrowserCapability(
   if (op === "browser.cdp.subscribe") {
     const subscribe = (browser as unknown as { cdpSubscribe?: (...input: unknown[]) => unknown }).cdpSubscribe;
     if (typeof subscribe !== "function") throw unavailable("当前浏览器没有 CDP 事件订阅能力");
-    return await subscribe.call(browser, accountId, tabId, token, jsonObject(args));
+    return await subscribe.call(browser, accountId, tabId, token, jsonObject(args)) as BrowserActionResult | Record<string, unknown>;
   }
   if (op === "browser.cdp.send") {
     if (!boundedText(args.method, 128)) throw invalid("CDP 方法名无效");
@@ -116,11 +116,11 @@ export async function performBrowserCapability(
   if (op === "browser.file.stage") {
     const stage = (browser as unknown as { fileStage?: (...input: unknown[]) => unknown }).fileStage;
     if (typeof stage !== "function") throw unavailable("当前浏览器没有文件暂存能力");
-    return await stage.call(browser, accountId, tabId, token, jsonObject(args));
+    return await stage.call(browser, accountId, tabId, token, jsonObject(args)) as BrowserActionResult | Record<string, unknown>;
   }
   if (op === "browser.file.upload") {
     const upload = (browser as unknown as { fileUpload?: (...input: unknown[]) => unknown }).fileUpload;
-    if (typeof upload === "function") return await upload.call(browser, accountId, tabId, token, args);
+    if (typeof upload === "function") return await upload.call(browser, accountId, tabId, token, args) as BrowserActionResult | Record<string, unknown>;
     const files = args.files;
     if (!Array.isArray(files) || files.length < 1 || files.length > 100 || files.some(item => !boundedText(item, 4096))) throw invalid("上传文件列表无效");
     const params: Record<string, unknown> = { files };
@@ -137,7 +137,7 @@ export async function performBrowserCapability(
   if (op === "browser.file.download") {
     const download = (browser as unknown as { fileDownload?: (...input: unknown[]) => unknown }).fileDownload;
     if (typeof download !== "function") throw unavailable("当前浏览器没有下载管理能力");
-    return await download.call(browser, accountId, tabId, token, jsonObject(args));
+    return await download.call(browser, accountId, tabId, token, jsonObject(args)) as BrowserActionResult | Record<string, unknown>;
   }
   if (op === "browser.clipboard.read") return await browser.perform(accountId, tabId, token, scriptAction({ expression: "navigator.clipboard.readText()", context: "main", awaitPromise: true }));
   if (op === "browser.clipboard.write") {

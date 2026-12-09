@@ -451,7 +451,9 @@ export class BrowserMachineRuntime {
     return (await this.head(machineId))?.id === id ? id : null;
   }
 
-  async invoke(op: string, args: Record<string, unknown>, context: Context) {
+  async invoke(op: "machine.browser.capabilities", args: Record<string, unknown>, context: Context): Promise<ReturnType<typeof browserCapabilities>>;
+  async invoke(op: string, args: Record<string, unknown>, context: Context): Promise<Awaited<ReturnType<BrowserMachineRuntime["run"]>>>;
+  async invoke(op: string, args: Record<string, unknown>, context: Context): Promise<unknown> {
     const { machine, caller, requestId } = context;
     const definition = browserMachineDefinition(machine);
     if (!definition || !this.browser.hasAccount(definition.accountId)) throw failed("BROWSER_MACHINE_ACCOUNT_REQUIRED", "网页 Machine 需要可用的浏览器账号");
