@@ -517,6 +517,13 @@ export function ForemanCopilotDock({
     }
   };
 
+  const requestPlanRevision = (plan: ForemanPlan) => {
+    if (planAction || sending) return;
+    setPlanError(undefined);
+    setAppendToInboxId(plan.inboxId);
+    composerInputRef.current?.focus();
+  };
+
   const addAttachments = (files: File[]) => {
     const accepted = files.filter((file) => file.size > 0 && !attachments.some((item) => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified));
     if (accepted.length) setAttachments((current) => [...current, ...accepted]);
@@ -874,6 +881,7 @@ export function ForemanCopilotDock({
                     disabled={Boolean(planAction || sending)}
                     error={planError?.inboxId === plan.inboxId && planError.version === plan.version ? planError.message : undefined}
                     onExecute={() => void submitPlanExecution(plan)}
+                    onRequestRevision={() => requestPlanRevision(plan)}
                   />
                 );
                 const msgRefs = Array.isArray(item.metadata?.references)
