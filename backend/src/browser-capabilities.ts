@@ -29,9 +29,9 @@ function action(value: BrowserAction): BrowserAction {
   return value;
 }
 
-function cdpAction(method: string, params: unknown): BrowserAction {
+function cdpAction(method: string, params: unknown, scope?: "target" | "browser"): BrowserAction {
   if (!/^[A-Za-z][A-Za-z0-9.]{1,127}$/.test(method)) throw invalid("CDP 方法名无效");
-  return action({ type: "cdp", method, params: jsonObject(params ?? {}) } as BrowserAction);
+  return action({ type: "cdp", method, params: jsonObject(params ?? {}), ...(scope ? { scope } : {}) } as BrowserAction);
 }
 
 export function browserCdpMethodScope(method: string): "page" | "browser" | "unknown" {
@@ -69,9 +69,9 @@ function scriptAction(args: Record<string, unknown>): BrowserAction {
 function targetAction(op: string, args: Record<string, unknown>): BrowserAction {
   const targetId = args.targetId;
   if (!boundedText(targetId, 256)) throw invalid("目标标识无效");
-  if (op === "browser.target.close") return cdpAction("Target.closeTarget", { targetId });
-  if (op === "browser.target.activate") return cdpAction("Target.activateTarget", { targetId });
-  if (op === "browser.target.list") return cdpAction("Target.getTargets", {});
+  if (op === "browser.target.close") return cdpAction("Target.closeTarget", { targetId }, "target");
+  if (op === "browser.target.activate") return cdpAction("Target.activateTarget", { targetId }, "target");
+  if (op === "browser.target.list") return cdpAction("Target.getTargets", {}, "target");
   throw invalid("目标操作无效");
 }
 
@@ -109,7 +109,7 @@ export async function performBrowserCapability(
   if (op.startsWith("browser.target.")) {
     if (op === "browser.target.create") {
       const params = jsonObject(args.params ?? {});
-      return await browser.perform(accountId, tabId, token, cdpAction("Target.createTarget", params));
+      return await browser.perform(accountId, tabId, token, cdpAction("Target.createTarget", params, "target"));
     }
     return await browser.perform(accountId, tabId, token, targetAction(op, args));
   }
@@ -119,6 +119,8 @@ export async function performBrowserCapability(
     return await stage.call(browser, accountId, tabId, token, jsonObject(args));
   }
   if (op === "browser.file.upload") {
+    const upload = (browser as unknown as { fileUpload?: (...input: unknown[]) => unknown }).fileUpload;
+    if (typeof upload === "function") return await upload.call(browser, accountId, tabId, token, args);
     const files = args.files;
     if (!Array.isArray(files) || files.length < 1 || files.length > 100 || files.some(item => !boundedText(item, 4096))) throw invalid("上传文件列表无效");
     const params: Record<string, unknown> = { files };
@@ -151,7 +153,7 @@ export async function performBrowserCapability(
       }));
     }
     const method = op === "browser.permission.grant" ? "Browser.grantPermissions" : "Browser.resetPermissions";
-    return await browser.perform(accountId, tabId, token, cdpAction(method, args.params ?? {}));
+    return await browser.perform(accountId, tabId, token, cdpAction(method, args.params ?? {}, "browser"));
   }
   throw invalid("未知的浏览器能力操作");
 }
