@@ -5,10 +5,22 @@ import type { WebVerificationProgress } from "./browser-authorization-status";
 import type { BrowserTab } from "./managed-browser";
 
 export const workbenchSocketPath = /^\/api\/(?:v1|async)\/browser\/socket$/;
-const protocol = "mao.browser.v1";
+const protocols = new Set(["mao.browser.v1", "mao.browser.v2"]);
+export const browserWorkbenchCapabilities = {
+  protocol: "mao.browser.v2",
+  cdp: true,
+  script: true,
+  targets: true,
+  fileUpload: true,
+  fileDownload: true,
+  clipboard: true,
+  permissions: true,
+  input: ["mouse", "touch", "pointer", "pen", "keyboard", "composition", "clipboard"],
+} as const;
 const safeId = /^[\w.:%-]{1,192}$/;
-const safeCommand = /^\/(?:settings|retry|accounts\/[\w.:%-]+\/tabs(?:\/[\w.:%-]+\/(?:claim|release|input|navigate|close))?|authorizations\/[\w.:%-]+\/code)$/;
-const scopedCommand = /^\/accounts\/([\w.:%-]+)\/tabs\/([\w.:%-]+)\/(claim|input|release|dialog)$/;
+const extendedActions = "claim|release|input|navigate|close|file-upload|file-download|clipboard|permission|target|cdp|script";
+const safeCommand = new RegExp("^\\/(?:settings|retry|accounts\\/[\\w.:%-]+\\/tabs(?:\\/[\\w.:%-]+\\/(?:" + extendedActions + "))?|authorizations\\/[\\w.:%-]+\\/code)$");
+const scopedCommand = new RegExp("^\\/accounts\\/([\\w.:%-]+)\\/tabs\\/([\\w.:%-]+)\\/(claim|input|release|dialog|file-upload|file-download|clipboard|permission|target|cdp|script)$");
 type Command = (path: string, data: unknown, current?: () => Promise<boolean>, owner?: string) => Promise<Response>;
 type ReadAuthorization = () => Promise<BrowserAuthorizationStatus | undefined>;
 type Viewport = {width:number;height:number;scale:number};
@@ -62,7 +74,7 @@ export class WorkbenchSockets {
   upgrade(request: Request, server: UpgradeServer) {
     const [version, token] = (request.headers.get("sec-websocket-protocol") ?? "").split(",").map(value => value.trim());
     const ticket = this.tickets.get(token);
-    if (version !== protocol || !ticket || ticket.expires <= this.clock.monotonic() ||
+    if (!protocols.has(version) || !ticket || ticket.expires <= this.clock.monotonic() ||
         request.headers.get("origin") !== ticket.origin ||
         (new URL(request.url).origin !== ticket.origin && ticket.origin !== this.publicOrigin)) return new Response(null,{status:403});
     this.tickets.delete(token);
@@ -70,7 +82,7 @@ export class WorkbenchSockets {
     const viewer: BrowserViewer = "readAuthorization" in ticket.access
       ? new AuthorizationStatusViewer(ticket.access.readAuthorization, remove)
       : new WorkbenchViewer(this.chrome, this.auth, ticket.access.command, remove, this.clock, this.showWorkbench, ticket.access.scope);
-    if (!server.upgrade(request,{data:{viewer}, headers:{"sec-websocket-protocol":protocol}})) return new Response(null,{status:400});
+    if (!server.upgrade(request,{data:{viewer}, headers:{"sec-websocket-protocol":version}})) return new Response(null,{status:400});
     this.viewers.add(viewer);
   }
   changed() { for (const viewer of this.viewers) viewer.refresh(); }
@@ -233,7 +245,8 @@ export class WorkbenchViewer {
           workspace = status.showWorkbench && status.state === "ready" && watch.workspace ? await this.chrome.workspaceTabs() : undefined;
           location = watch.authorization ? await this.auth.location(watch.authorization) : undefined;
         }
-        const snapshot = JSON.stringify({type:"state", status, workspace, location, dialog, ...(scope && {viewRevision:this.viewRevision})});
+        const snapshot = JSON.stringify({type:"state", status, workspace, location, dialog,
+          capabilities: browserWorkbenchCapabilities, ...(scope && {viewRevision:this.viewRevision})});
         if (this.watch === watch && status.showWorkbench === this.visible() && snapshot !== this.last) { this.last = snapshot; this.socket?.send(snapshot); }
         if (scope && !this.viewDialog) this.resumeFrames();
         this.flush();
