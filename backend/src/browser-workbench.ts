@@ -5,6 +5,7 @@ import { ManagedBrowser } from "./managed-browser";
 import { WorkbenchSockets } from "./browser-socket";
 import type { BrowserAction, BrowserInput } from "./managed-browser";
 import { BrowserAuthorizations, loginSpec } from "./browser-authorization";
+import { performBrowserCapability } from "./browser-capabilities";
 import { completeBrowserResource, getPendingBusinessResourceSignal } from "./business-resource-grants";
 import { webBusinessOrigin } from "./browser-verification";
 
@@ -242,6 +243,10 @@ export class BrowserWorkbench {
                 await this.chrome.input(account,tab,token,input as BrowserInput,guard,owner);
                 return json({ok:true});
               }
+              const capabilityOp = target[3] === "cdp" ? "browser.cdp.send" : target[3] === "script" ? "browser.script.evaluate"
+                : target[3] === "clipboard" ? (input.action === "paste" ? "browser.clipboard.write" : `browser.clipboard.${String(input.action ?? "read")}`)
+                  : target[3] === "permission" ? `browser.permission.${String(input.operation ?? "get")}` : undefined;
+              if (capabilityOp) return json(await performBrowserCapability(this.chrome,account,tab,token,capabilityOp,input,{origins:[new URL(spec.entry).origin,...(spec.businessOrigin ? [spec.businessOrigin] : [])],allowBrowserScope:false}));
               const extended = this.chrome as unknown as {
                 cdp?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
                 scriptEvaluate?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
@@ -409,6 +414,11 @@ export class BrowserWorkbench {
               permission?: (accountId:string, tabId:string, token:string, input:Record<string,unknown>) => Promise<unknown>;
             };
             const input = b as Record<string,unknown>;
+            const capabilityOp = action === "cdp" ? "browser.cdp.send" : action === "script" ? "browser.script.evaluate"
+              : action === "clipboard" ? (input.action === "paste" ? "browser.clipboard.write" : `browser.clipboard.${String(input.action ?? "read")}`)
+                : action === "permission" ? `browser.permission.${String(input.operation ?? "get")}`
+                  : action === "target" ? `browser.target.${String(input.operation ?? "list")}` : undefined;
+            if (capabilityOp) return json(await performBrowserCapability(this.chrome, id, tabId, b.token, capabilityOp, input, { origins: ["*"], allowBrowserScope: true }));
             if (action === "file-upload" && typeof input.phase === "string" && extended.fileStage) {
               return json(await extended.fileStage(input));
             }
