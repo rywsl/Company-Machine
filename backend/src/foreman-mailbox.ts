@@ -106,7 +106,7 @@ export function permissionGrantTargetMatches(
 export const foremanMailboxContract = [
   "通过 MAO_FOREMAN_MAILBOX 文件邮箱执行获准操作。原子写入 requests/<r-id>.json，读取 responses/<id>.json 的回执后继续。",
   "用 management.capabilities 和 management.help 查询当前能力、参数与回读方式。业务操作按当前范围传入真实 systemId、runId 和 unitId。",
-  "project.register、business.units、business.graph 使用 systemId、business.run、business.run.show、business.action.retry、project.secret.request 和 permission 操作按需使用。research.* 用于 MAO 额外研究。",
+  "project.register、business.units、business.graph 使用 systemId、business.run、business.run.show、business.action.retry、project.secret.request 和 permission 操作按需使用。research.* 用于 MAO 额外研究。研究请求失败时，先对同一来源使用 research.browser.open、research.browser.observe 或 research.browser.step，再切换其他来源。",
   "每次写入使用本轮唯一请求 ID，凭据不进入对话。",
 ].join(" ");
 
@@ -693,10 +693,6 @@ function denied(id: string, code: string, message: string, detail?: Record<strin
   return { id, ok: false, result: null, error: { code, message, ...(detail && { detail }) } };
 }
 
-export const FOREMAN_RESEARCH_MAX_CALLS = 8;
-export const FOREMAN_RESEARCH_MAX_RETRIES = 2;
-export const FOREMAN_RESEARCH_MAX_DURATION_MS = 300_000;
-
 type ResearchFailure = {
   source?: string;
   status?: number;
@@ -705,7 +701,7 @@ type ResearchFailure = {
   fallbackPath?: string[];
 };
 
-type ResearchAttempt = { attempts: number; timeoutStreak: number; result?: unknown; lastFailure?: ResearchFailure };
+type ResearchAttempt = { attempts: number; result?: unknown; lastFailure?: ResearchFailure };
 
 function researchRequestKey(op: string, args: Record<string, unknown>): string {
   return digestBytes(canonicalBytes({ op, args }));
@@ -726,13 +722,20 @@ function researchStatus(error: unknown): number | undefined {
 }
 
 function researchFallbackPath(failureClass: string): string[] {
-  if (failureClass === "transient") return ["alternate-search-provider", "direct-url", "research-browser"];
-  if (failureClass === "source_unavailable") return ["alternate-source"];
+  if (failureClass === "transient") return ["research-browser", "alternate-search-provider", "direct-url"];
+  if (failureClass === "source_unavailable") return ["research-browser", "alternate-source"];
   if (failureClass === "policy") return ["stop-source"];
   return ["correct-request"];
 }
 
-function researchLimitedDetail(input: {
+function researchNextAction(failureClass?: string): string {
+  if (failureClass === "source_unavailable") return "先对同一来源使用 research.browser.open、research.browser.observe 或 research.browser.step，再切换其他来源";
+  if (failureClass === "transient") return "继续研究，必要时使用 research.browser.* 或切换研究路径";
+  if (failureClass === "policy") return "停止此来源并遵守公开地址策略";
+  return "修正研究请求后继续";
+}
+
+function researchDetail(input: {
   attempts: number;
   calls: number;
   elapsedMs: number;
@@ -744,17 +747,13 @@ function researchLimitedDetail(input: {
   retryCount?: number;
   retryable?: boolean;
   sourceUnavailable?: boolean;
-  limited?: boolean;
 }) {
   return {
     research: {
       attempts: input.attempts,
       retryCount: input.retryCount ?? Math.max(0, input.attempts - 1),
-      maxRetries: FOREMAN_RESEARCH_MAX_RETRIES,
       callsUsed: input.calls,
-      callsRemaining: Math.max(0, FOREMAN_RESEARCH_MAX_CALLS - input.calls),
       elapsedMs: input.elapsedMs,
-      maxDurationMs: FOREMAN_RESEARCH_MAX_DURATION_MS,
       ...(input.source ? { source: input.source } : {}),
       ...(input.status !== undefined ? { status: input.status } : {}),
       ...(input.errorCode ? { errorCode: input.errorCode } : {}),
@@ -762,8 +761,8 @@ function researchLimitedDetail(input: {
       ...(input.fallbackPath?.length ? { fallbackPath: input.fallbackPath } : {}),
       retryable: input.retryable ?? false,
       sourceUnavailable: input.sourceUnavailable ?? false,
-      limited: input.limited ?? false,
-      nextAction: input.sourceUnavailable ? "切换其他来源或继续使用已有证据" : "停止重复研究并输出当前阶段计划",
+      limited: false,
+      nextAction: researchNextAction(input.failureClass),
     },
   } satisfies Record<string, unknown>;
 }
@@ -839,21 +838,10 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (scope.readOnly) return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知不允许启动外部研究");
           if (!scope.research) return denied(id, "FOREMAN_RESEARCH_UNAVAILABLE", "当前 Foreman 没有外部研究能力");
           const key = researchRequestKey(op, args);
-          const previous = researchAttempts.get(key) ?? { attempts: 0, timeoutStreak: 0 };
+          const previous = researchAttempts.get(key) ?? { attempts: 0 };
           if (previous.result !== undefined) {
             recordEffect("external");
             return { id, ok: true, result: previous.result, error: null };
-          }
-          const elapsedMs = researchElapsedMs();
-          if (researchCalls >= FOREMAN_RESEARCH_MAX_CALLS || elapsedMs >= FOREMAN_RESEARCH_MAX_DURATION_MS || previous.timeoutStreak >= 3) {
-            return denied(id, "FOREMAN_RESEARCH_LIMITED", "研究预算已耗尽，请使用当前证据输出阶段性计划", researchLimitedDetail({
-              attempts: previous.attempts, calls: researchCalls, elapsedMs, ...previous.lastFailure, limited: true,
-            }));
-          }
-          if (previous.attempts > FOREMAN_RESEARCH_MAX_RETRIES) {
-            return denied(id, "FOREMAN_RESEARCH_LIMITED", "相同研究请求已达到重试上限，请切换来源或继续输出计划", researchLimitedDetail({
-              attempts: previous.attempts, calls: researchCalls, elapsedMs, ...previous.lastFailure, limited: true,
-            }));
           }
           previous.attempts++;
           researchAttempts.set(key, previous);
@@ -861,19 +849,14 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           try {
             const result = await scope.research.execute(op, args, { inboxId: scope.inboxId, projectId: scope.projectId });
             previous.result = result;
-            previous.timeoutStreak = 0;
             recordEffect("external");
             return { id, ok: true, result, error: null };
           } catch (error) {
             const message = scope.redactText?.(error instanceof Error ? error.message : String(error)) ?? String(error);
             const code = error instanceof ForemanResearchError ? error.code : "FOREMAN_RESEARCH_FAILED";
             const failureClass = error instanceof ForemanResearchError ? classifyResearchError(error.code) : "transient";
-            if (failureClass === "transient") previous.timeoutStreak++;
-            else previous.timeoutStreak = 0;
             const sourceUnavailable = failureClass === "source_unavailable" || failureClass === "policy";
-            const retryable = failureClass === "transient" && previous.attempts <= FOREMAN_RESEARCH_MAX_RETRIES
-              && previous.timeoutStreak < 3 && researchCalls < FOREMAN_RESEARCH_MAX_CALLS;
-            const limited = !retryable && !sourceUnavailable;
+            const retryable = failureClass === "transient";
             previous.lastFailure = {
               source: researchSource(op, args, error),
               status: researchStatus(error),
@@ -881,10 +864,10 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
               failureClass,
               fallbackPath: researchFallbackPath(failureClass),
             };
-            return denied(id, code, message.slice(0, 400), researchLimitedDetail({
+            return denied(id, code, message.slice(0, 400), researchDetail({
               attempts: previous.attempts, calls: researchCalls, elapsedMs: researchElapsedMs(),
               ...previous.lastFailure,
-              failureClass, retryable, sourceUnavailable, limited,
+              failureClass, retryable, sourceUnavailable,
             }));
           }
         }

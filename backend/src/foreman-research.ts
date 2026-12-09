@@ -595,6 +595,48 @@ export type ResearchBrowserGateway = {
   close: (owner: string, sessionId?: string) => Promise<unknown>;
 };
 
+type ResearchBrowserPage = {
+  id: string;
+  url: string;
+  title?: string;
+  text?: string;
+};
+
+function researchBrowserPage(value: unknown): ResearchBrowserPage | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const page = value as Record<string, unknown>;
+  if (typeof page.id !== "string" || typeof page.url !== "string") return;
+  return {
+    id: page.id,
+    url: page.url,
+    ...(typeof page.title === "string" ? { title: page.title } : {}),
+    ...(typeof page.text === "string" ? { text: page.text } : {}),
+  };
+}
+
+function browserResearchResult(requestedUrl: string, page: ResearchBrowserPage, maxBytes: number) {
+  const sourceText = page.text ?? "";
+  const bytes = new TextEncoder().encode(sourceText);
+  const output = bytes.byteLength > maxBytes ? bytes.slice(0, maxBytes) : bytes;
+  const text = new TextDecoder().decode(output);
+  const evidence: ResearchEvidence = {
+    requestedUrl,
+    finalUrl: page.url,
+    status: 200,
+    contentType: "text/html",
+    size: bytes.byteLength,
+    digest: digestBytes(bytes),
+    ...(page.title && cleanText(page.title) ? { title: cleanText(page.title).slice(0, 300) } : {}),
+    summary: cleanText(sourceText).slice(0, 2_000),
+  };
+  return { evidence, text: text.slice(0, 20_000) };
+}
+
+function browserFallbackEligible(errorValue: unknown): boolean {
+  if (!(errorValue instanceof ForemanResearchError)) return true;
+  return errorValue.code === "RESEARCH_HTTP_ERROR" || errorValue.code === "RESEARCH_TIMEOUT";
+}
+
 export function createForemanResearchGateway(options: ForemanResearchOptions & { browser?: ResearchBrowserGateway } = {}): ForemanResearchGateway {
   const searchProvider = options.searchProvider ?? chinaSearchProvider(options.fetcher ?? fetch, options.lookup);
   return {
@@ -626,9 +668,28 @@ export function createForemanResearchGateway(options: ForemanResearchOptions & {
       const headers = args.headers === undefined ? undefined : args.headers as HeadersInit;
       const body = args.body === undefined ? undefined : typeof args.body === "string" ? args.body : undefined;
       if (args.body !== undefined && body === undefined) throw error("RESEARCH_REQUEST_INVALID", "研究请求体必须是字符串", url);
-      const document = await fetchResearchUrl({ url, method, headers, body }, options);
-      const evidence = summarizeResearch(document);
-      return { evidence, text: new TextDecoder().decode(document.bytes).slice(0, 20_000) };
+      const requestOptions = args.maxBytes === undefined ? options : { ...options, maxBytes: Number(args.maxBytes) };
+      try {
+        const document = await fetchResearchUrl({ url, method, headers, body }, requestOptions);
+        const evidence = summarizeResearch(document);
+        return { evidence, text: new TextDecoder().decode(document.bytes).slice(0, 20_000) };
+      } catch (cause) {
+        const browserMethod = method === undefined || method.trim().toUpperCase() === "GET";
+        if (!options.browser || !browserMethod || !browserFallbackEligible(cause)) throw cause;
+        const maxBytes = typeof requestOptions.maxBytes === "number" && Number.isSafeInteger(requestOptions.maxBytes) && requestOptions.maxBytes > 0
+          ? requestOptions.maxBytes : DEFAULT_MAX_BYTES;
+        const owner = "foreman:fetch-fallback:" + context.inboxId;
+        let page: ResearchBrowserPage | undefined;
+        try {
+          page = researchBrowserPage(await options.browser.open(owner, url));
+          if (!page) throw new Error("研究浏览器未返回页面内容");
+          return browserResearchResult(url, page, maxBytes);
+        } catch {
+          throw cause;
+        } finally {
+          if (page) await options.browser.close(owner, page.id).catch(() => undefined);
+        }
+      }
     },
   };
 }

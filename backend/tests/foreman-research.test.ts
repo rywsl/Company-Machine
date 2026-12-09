@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
-import { ForemanResearchError, bingSearchProvider, chinaSearchProvider, createResearchWorkspace, fetchResearchUrl, retrieveResearchUrls, searchResearch, summarizeResearch } from "../src/foreman-research";
+import { ForemanResearchError, bingSearchProvider, chinaSearchProvider, createForemanResearchGateway, createResearchWorkspace, fetchResearchUrl, retrieveResearchUrls, searchResearch, summarizeResearch } from "../src/foreman-research";
 
 const publicLookup = async () => [{ address: "93.184.216.34", family: 4 as const }];
 
@@ -57,6 +57,63 @@ test("research fetch supports explicit API methods, bodies, and headers", async 
   expect(document.status).toBe(200);
   await expect(fetchResearchUrl({ url: "https://api.example.com/analyze", method: "GET", body: "invalid" }, { lookup: publicLookup })).rejects.toMatchObject({ code: "RESEARCH_REQUEST_INVALID" });
   await expect(fetchResearchUrl({ url: "https://api.example.com/analyze", method: "POST", body: "1234" }, { lookup: publicLookup, maxBodyBytes: 3 })).rejects.toMatchObject({ code: "RESEARCH_REQUEST_TOO_LARGE" });
+});
+
+test("Foreman fetch transparently falls back to one browser page fetch after an HTTP error", async () => {
+  let directCalls = 0;
+  const opened: Array<{ owner: string; url: string }> = [];
+  const closed: Array<{ owner: string; sessionId?: string }> = [];
+  const gateway = createForemanResearchGateway({
+    lookup: publicLookup,
+    fetcher: async () => { directCalls++; return new Response("blocked", { status: 403 }); },
+    browser: {
+      open: async (owner, url) => {
+        opened.push({ owner, url });
+        return { id: "browser-session", url, title: "Rendered page", text: "页面由浏览器渲染后可读" };
+      },
+      observe: async () => { throw new Error("observe should not be called"); },
+      step: async () => { throw new Error("step should not be called"); },
+      close: async (owner, sessionId) => { closed.push({ owner, sessionId }); return { closed: true }; },
+    },
+  });
+  const result = await gateway.execute("research.fetch", { url: "https://example.com/page", method: "GET", maxBytes: 60_000 }, { inboxId: "fallback" });
+  expect(result).toMatchObject({ evidence: {
+    requestedUrl: "https://example.com/page", finalUrl: "https://example.com/page", status: 200,
+    contentType: "text/html", title: "Rendered page", summary: "页面由浏览器渲染后可读",
+  }, text: "页面由浏览器渲染后可读" });
+  expect(directCalls).toBe(1);
+  expect(opened).toEqual([{ owner: "foreman:fetch-fallback:fallback", url: "https://example.com/page" }]);
+  expect(closed).toEqual([{ owner: "foreman:fetch-fallback:fallback", sessionId: "browser-session" }]);
+});
+
+test("Foreman fetch also falls back after a transport error", async () => {
+  let opened = 0;
+  const gateway = createForemanResearchGateway({
+    lookup: publicLookup,
+    fetcher: async () => { throw new Error("connection reset"); },
+    browser: {
+      open: async (_owner, url) => { opened++; return { id: "browser-session", url, text: "transport fallback" }; },
+      observe: async () => ({}), step: async () => ({}), close: async () => ({ closed: true }),
+    },
+  });
+  await expect(gateway.execute("research.fetch", { url: "https://example.com/page" }, { inboxId: "transport-fallback" }))
+    .resolves.toMatchObject({ text: "transport fallback" });
+  expect(opened).toBe(1);
+});
+
+test("Foreman fetch does not replay non-GET requests through a browser", async () => {
+  let opened = 0;
+  const gateway = createForemanResearchGateway({
+    lookup: publicLookup,
+    fetcher: async () => new Response("blocked", { status: 403 }),
+    browser: {
+      open: async () => { opened++; return { id: "browser-session", url: "https://example.com", text: "unused" }; },
+      observe: async () => ({}), step: async () => ({}), close: async () => ({ closed: true }),
+    },
+  });
+  await expect(gateway.execute("research.fetch", { url: "https://example.com/api", method: "POST", body: "payload" }, { inboxId: "no-fallback" }))
+    .rejects.toMatchObject({ code: "RESEARCH_HTTP_ERROR" });
+  expect(opened).toBe(0);
 });
 
 test("research POST redirects drop credentials when the origin changes", async () => {

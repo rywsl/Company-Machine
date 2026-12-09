@@ -70,7 +70,7 @@ test("the planned Foreman can use external research while MAO writes remain fenc
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 
-test("planned research deduplicates successful calls and returns bounded failure detail", async () => {
+test("planned research deduplicates successful calls without a turn research budget", async () => {
   let calls = 0;
   const mailbox = openForemanMailbox({
     inboxId: "research-budget",
@@ -89,7 +89,7 @@ test("planned research deduplicates successful calls and returns bounded failure
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 
-test("planned research classifies repeated timeouts and stops after the streak budget", async () => {
+test("planned research keeps retrying transient failures without a turn retry limit", async () => {
   let calls = 0;
   const mailbox = openForemanMailbox({
     inboxId: "research-timeouts",
@@ -100,15 +100,17 @@ test("planned research classifies repeated timeouts and stops after the streak b
   }, async () => { throw new Error("research test must not dispatch business HTTP"); });
   try {
     const query = (_id: number) => request("research.search", { query: "热点", maxResults: 1 }, { ctl: mailbox.root, timeoutMs: 5000 });
-    const first = await query(1);
-    const second = await query(2);
-    const third = await query(3);
-    const fourth = await query(4);
-    expect(first).toMatchObject({ ok: false, error: { code: "RESEARCH_TIMEOUT", detail: { research: { retryable: true } } } });
-    expect(second).toMatchObject({ ok: false, error: { code: "RESEARCH_TIMEOUT", detail: { research: { retryable: true } } } });
-    expect(third).toMatchObject({ ok: false, error: { code: "RESEARCH_TIMEOUT", detail: { research: { retryable: false, limited: true } } } });
-    expect(fourth).toMatchObject({ ok: false, error: { code: "FOREMAN_RESEARCH_LIMITED", detail: { research: { limited: true } } } });
-    expect(calls).toBe(3);
+    const results = await Promise.all(Array.from({ length: 9 }, (_, index) => query(index + 1)));
+    const researchDetail = (result: typeof results[number]) => {
+      const detail = result.error?.detail;
+      return detail && typeof detail === "object" && !Array.isArray(detail)
+        ? (detail as { research?: { retryable?: unknown; limited?: unknown } }).research
+        : undefined;
+    };
+    expect(results.every((result) => result.ok === false && result.error?.code === "RESEARCH_TIMEOUT")).toBe(true);
+    expect(results.every((result) => researchDetail(result)?.retryable === true)).toBe(true);
+    expect(results.every((result) => researchDetail(result)?.limited === false)).toBe(true);
+    expect(calls).toBe(9);
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 
@@ -124,7 +126,10 @@ test("planned research reports source failures without exhausting the whole turn
     }, async () => { throw new Error("research test must not dispatch business HTTP"); });
     try {
       const result = await request("research.fetch", { url: "https://example.com" }, { ctl: mailbox.root, timeoutMs: 5000 });
-      expect(result).toMatchObject({ ok: false, error: { code, detail: { research: { sourceUnavailable: true, limited: false, retryable: false } } } });
+      expect(result).toMatchObject({ ok: false, error: { code, detail: { research: {
+        sourceUnavailable: true, limited: false, retryable: false,
+        fallbackPath: code === "RESEARCH_PRIVATE_ADDRESS" ? ["stop-source"] : ["research-browser", "alternate-source"],
+      } } } });
     } finally { await mailbox.stop(); mailbox.remove(); }
   }
 });
@@ -147,7 +152,7 @@ test("NewsNow 403 keeps source evidence while the plan can continue", async () =
         status: 403,
         errorCode: "RESEARCH_HTTP_ERROR",
         sourceUnavailable: true,
-        fallbackPath: ["alternate-source"],
+        fallbackPath: ["research-browser", "alternate-source"],
       } },
     } });
   } finally { await mailbox.stop(); mailbox.remove(); }
