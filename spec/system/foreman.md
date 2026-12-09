@@ -31,7 +31,7 @@ Foreman 使用当前官方 Harness 会话实际声明的原生工具。Claude Co
 
 官方 Harness 默认系统提示词、原生工具说明和会话能力始终保留。MAO 的 Foreman 和 Operator 上下文只补充当前业务范围、授权和回执要求，保持短提示结构，避免覆盖 Harness 的原生行为。
 
-ACP 初始化按 adapter 声明协商客户端能力。没有 MAO Worker MCP 时不发送空的 `mcpServers` 覆盖，Harness 自己的 MCP、插件、技能和配置继续生效。需要 MAO Worker MCP 时只追加该服务。未知工具和未来事件保留为原始事件，并经过现有敏感信息脱敏和大小限制。
+ACP 初始化按 adapter 声明协商客户端能力。没有 MAO Worker MCP 时通常不发送空的 `mcpServers` 覆盖，Harness 自己的 MCP、插件、技能和配置继续生效。Codex ACP protocol v1 的 `session/new`、`session/load` 和 `session/resume` 仍发送空数组以满足其请求 schema。需要 MAO Worker MCP 时只追加该服务。未知工具和未来事件保留为原始事件，并经过现有敏感信息脱敏和大小限制。
 
 Codex 的 browser、computer、web search、image、MCP 和 subagent 能力直接由 Codex 提供。Qwen Code 的 Computer Use 和 Browser Use 通过其原生 MCP 能力提供。其他 Harness 以当前会话实际声明为准。`research.browser.*` 复用 MAO 浏览器工作台的 Chrome 实例和选定账号 profile，研究会话只持有自己的标签页租约。
 
