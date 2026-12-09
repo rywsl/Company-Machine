@@ -46,6 +46,10 @@ export class ChromeSession {
     return () => { this.events.delete(listener); };
   }
 
+  subscribe(listener: (method: string, params: Record<string, any>, session?: string) => void) {
+    return this.onEvent(listener);
+  }
+
   labelSession(session: string, tabId: string) { this.labels.set(session, tabId); }
   dialog(tabId: string): ChromeDialogType | undefined { return this.dialogs.get(tabId)?.type; }
   dialogInfo(tabId: string): ChromeDialog | undefined { return this.dialogs.get(tabId); }
@@ -137,7 +141,7 @@ export class ChromeSession {
     return this.child.exitCode === null && this.socket.readyState === WebSocket.OPEN;
   }
 
-  send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string, tabId?:string): Promise<T> {
+  send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string, tabId?: string, timeoutMs = 12_000): Promise<T> {
     if (!this.alive) return Promise.reject(disconnected());
     const blockedByDialog = sessionId && !modalSafeCommands.has(method) ? this.labels.get(sessionId) : undefined;
     if (blockedByDialog && this.dialogs.has(blockedByDialog)) return Promise.reject(dialogPending());
@@ -150,7 +154,7 @@ export class ChromeSession {
           tabId: tabId ?? (sessionId ? this.labels.get(sessionId) : undefined)};
         console.error("Chrome command timed out", detail);
         reject(new FactoryError("BROWSER_ACTION_TIMEOUT", "Chrome 操作超时", detail));
-      }, 12_000);
+      }, Math.max(100, Math.min(120_000, Number.isFinite(timeoutMs) ? timeoutMs : 12_000)));
       this.commands.set(id, { resolve, reject, timer, blockedByDialog });
       try {
         this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
@@ -160,6 +164,10 @@ export class ChromeSession {
         reject(disconnected());
       }
     });
+  }
+
+  sendCdp<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = 12_000): Promise<T> {
+    return this.send<T>(method, params, sessionId, undefined, timeoutMs);
   }
 
   async targets(tabId?:string): Promise<ChromeTarget[]> {
