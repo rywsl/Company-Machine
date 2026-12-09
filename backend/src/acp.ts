@@ -33,6 +33,26 @@ function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+function acpTransportFailureReason(event: HarnessEvent): string | undefined {
+  const update = object(event.metadata?.update);
+  const codex = object(object(update?._meta)?.codex);
+  const error = object(codex?.error);
+  const errorInfo = object(error?.codexErrorInfo);
+  const disconnected = object(errorInfo?.responseStreamDisconnected);
+  const details = typeof error?.additionalDetails === "string" && error.additionalDetails.trim()
+    ? error.additionalDetails.trim() : undefined;
+  const message = typeof error?.message === "string" && error.message.trim() ? error.message.trim() : undefined;
+  const status = disconnected && (typeof disconnected.httpStatusCode === "number" || typeof disconnected.httpStatusCode === "string")
+    ? `HTTP ${disconnected.httpStatusCode}` : undefined;
+  if (!disconnected && !details && !message) return undefined;
+  if (!disconnected && !details && !message?.match(/reconnect|stream|overload|service unavailable|503/i)) return undefined;
+  return details ?? (status && message ? `${message} (${status})` : message ?? status ?? "ACP response stream disconnected");
+}
+
+function isTransportFailureText(text: string | undefined): boolean {
+  return typeof text === "string" && /stream disconnected|service unavailable|servers are currently overloaded|response stream|\b503\b/i.test(text);
+}
+
 function mergeCodexProviderConfig(raw: string | undefined, baseUrl: string): string {
   let config: Record<string, unknown> = {};
   if (raw !== undefined) {
@@ -823,10 +843,15 @@ class AcpSession implements HarnessSession {
 
   async *events(): AsyncIterable<HarnessEvent> {
     const records = new AcpTextRecords();
+    let transportFailure: string | undefined;
     try {
       for (const event of this.queued.splice(0)) {
         if (this.closed) return;
         if (event.type !== "session.finished" && event.type !== "session.failed" && (!event.sessionId || event.sessionId === this.id)) {
+          const failure = acpTransportFailureReason(event);
+          if (failure) transportFailure = failure;
+          else if (transportFailure && event.type !== "raw" && !isTransportFailureText(event.text)) transportFailure = undefined;
+          if (transportFailure && event.type === "text.delta" && isTransportFailureText(event.text)) continue;
           yield* records.write({ ...event, sessionId: this.id });
         }
       }
@@ -841,13 +866,14 @@ class AcpSession implements HarnessSession {
           const rpcError = object(message.error);
           const stopReason = result?.stopReason;
           const reason = typeof rpcError?.message === "string" ? rpcError.message : rpcError ? "ACP session/prompt returned a JSON-RPC error" : undefined;
-          const tail = records.finish(this.id, !reason);
+          const terminalFailure = reason ?? transportFailure;
+          const tail = records.finish(this.id, !terminalFailure);
           if (tail) yield tail;
           yield {
             type: "raw", sessionId: this.id,
             metadata: {
               terminal: true,
-              ...(reason ? { transportError: reason, reason } : {}),
+              ...(terminalFailure ? { transportError: terminalFailure, reason: terminalFailure } : {}),
               ...(stopReason === "refusal" ? { officialFailure: true } : {}),
               ...(stopReason !== undefined ? { stopReason } : {}),
             },
@@ -863,9 +889,17 @@ class AcpSession implements HarnessSession {
         if (!event || (event.sessionId && event.sessionId !== this.id)) continue;
         const terminal = event.type === "session.finished" || event.type === "session.failed";
         if (terminal && message.jsonrpc === "2.0") continue;
+        const failure = acpTransportFailureReason(event);
+        if (failure) transportFailure = failure;
+        else if (transportFailure && !terminal && event.type !== "raw" && !isTransportFailureText(event.text)) transportFailure = undefined;
+        if (transportFailure && event.type === "text.delta" && isTransportFailureText(event.text)) continue;
         if (terminal) {
-          const tail = records.finish(this.id, event.type === "session.finished");
+          const tail = records.finish(this.id, event.type === "session.finished" && !transportFailure);
           if (tail) yield tail;
+          if (transportFailure && event.type === "session.finished") {
+            yield { type: "raw", sessionId: this.id, metadata: { terminal: true, transportError: transportFailure, reason: transportFailure }, raw: event.raw };
+            return;
+          }
         }
         yield* records.write({ ...event, sessionId: this.id });
         if (terminal) return;
@@ -874,11 +908,13 @@ class AcpSession implements HarnessSession {
       if (this.closed) return;
       const tail = records.finish(this.id, false);
       if (tail) yield tail;
+      const reason = transportFailure ?? (error instanceof Error ? error.message : "ACP transport failed");
       yield {
         type: "raw", sessionId: this.id,
         metadata: {
           terminal: true,
-          transportError: error instanceof Error ? error.message : "ACP transport failed",
+          transportError: reason,
+          reason,
           ...(error instanceof AcpParseError ? { rawLine: error.line } : {}),
         },
         raw: error instanceof AcpParseError ? { line: error.line } : undefined,

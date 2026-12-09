@@ -1381,6 +1381,31 @@ describe("official Harness boundary", () => {
     }
   });
 
+  test("keeps an exhausted ACP reconnect from becoming a successful reply", async () => {
+    const { transport } = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }),
+      frame({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: "s", update: { sessionUpdate: "session_info_update", _meta: { codex: {
+          error: { message: "Reconnecting... 5/5", additionalDetails: "unexpected status 503 Service Unavailable: overloaded", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } } },
+        } } },
+      } }),
+      frame({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "stream disconnected before completion" } },
+      } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], true);
+    const events = await collectPrompt(await transport.start(acpRequest));
+    expect(events.some((event) => event.type === "raw" && typeof event.metadata?.transportError === "string"
+      && event.metadata.transportError.includes("503"))).toBe(true);
+    expect(events.some((event) => event.type === "text.delta")).toBe(false);
+    const terminal = events.at(-1);
+    expect(terminal?.type).toBe("raw");
+    expect(terminal?.metadata?.terminal).toBe(true);
+    expect(typeof terminal?.metadata?.transportError).toBe("string");
+    expect(String(terminal?.metadata?.transportError)).toContain("503");
+  });
+
   test("passes an oversized unterminated ACP frame to the protocol parser", async () => {
     const { transport, killed } = terminalFixture([
       frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
