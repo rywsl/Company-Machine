@@ -1548,6 +1548,23 @@ describe("Foreman official Harness dispatch", () => {
     } finally { app.stop(); }
   });
 
+  test("sync Foreman creates one retryable card after a Harness failure", async () => {
+    const app = createApp({
+      dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      foreman: { spawn: () => fakeProcess([JSON.stringify({ type: "error", message: "503 Service Unavailable" })]) },
+    });
+    try {
+      app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
+      const { envelope } = app.store.enqueueForemanTalk({ role: "user", body: "触发一次 Harness 失败", metadata: {} }, true);
+      await app.foreman.dispatch(envelope.id);
+      expect(app.store.getForemanMessage(envelope.id)).toMatchObject({ status: "failed", businessStatus: "failed" });
+      const cards = app.store.listHumanActionCards().filter(({ kind, sourceRef }) => kind === "foreman_failed" && sourceRef === envelope.id);
+      expect(cards).toHaveLength(1);
+      expect(cards[0]?.answerSchema).toMatchObject({ properties: { action: { enum: ["retry", "acknowledge"] } } });
+      expect(app.store.retryForemanMessage(envelope.id, "tester")).toMatchObject({ id: envelope.id, status: "queued" });
+    } finally { app.stop(); }
+  });
+
   test("binds each Foreman deployment credential to its vendor profile and endpoint", () => {
     const keys = ["MAO_FOREMAN_ANTHROPIC_API_KEY", "MAO_FOREMAN_ANTHROPIC_BASE_URL", "MAO_FOREMAN_CODEX_API_KEY", "MAO_FOREMAN_CODEX_BASE_URL", "MAO_FOREMAN_KIMI_API_KEY", "MAO_FOREMAN_KIMI_BASE_URL", "MAO_FOREMAN_DEEPSEEK_API_KEY", "MAO_FOREMAN_DEEPSEEK_BASE_URL"];
     const previous = keys.map((key) => process.env[key]);
