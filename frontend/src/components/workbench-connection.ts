@@ -12,7 +12,8 @@ export function verificationLabel(progress?:WebVerificationProgress) {
 export type Location = {id:string; status:string; detail:string; accountId:string; tabId:string; userCode?:string; canEnterCode:boolean;
   verification?:WebVerificationProgress; canOpenVerification?:boolean; canConfirmLogin?:boolean};
 export type BrowserDialog = {id:string;type:"alert"|"confirm"|"prompt"|"beforeunload";message:string;origin:string};
-export type Snapshot = {status:Status; workspace?:{tabs:Tab[]; defaultAccountId:string}; location?:Location;dialog?:BrowserDialog;viewRevision?:number};
+export type BrowserCapabilities = {protocol:string;cdp:boolean;script:boolean;targets:boolean;fileUpload:boolean;fileDownload:boolean;clipboard:boolean;permissions:boolean;input:string[]};
+export type Snapshot = {status:Status; workspace?:{tabs:Tab[]; defaultAccountId:string}; location?:Location;dialog?:BrowserDialog;capabilities?:BrowserCapabilities;events?:Array<Record<string,unknown>>;viewRevision?:number};
 type View = {account:string;tab:string;width:number;height:number;scale:number};
 type FrameSink = (image:ArrayBuffer,ack:()=>void) => void;
 const disconnected = () => Error("工作台连接中断，请检查操作结果");
@@ -30,7 +31,7 @@ export class WorkbenchConnection {
   get displayGeneration() { return this.generation; }
   connect(workspace:boolean, authorization:string|undefined, state:(value:Snapshot|undefined)=>void, connectionStatus:(value:string)=>void, onFinished?:()=>void) {
     this.scoped=!!authorization;
-    let active = true, timer = 0, delay = 400, warning = 0;
+    let active = true, timer = 0, delay = 400, warning = 0, useV2 = true;
     const checkFinished = async () => {
       if (!authorization || !onFinished) return;
       try {
@@ -45,7 +46,7 @@ export class WorkbenchConnection {
         if (!active) return;
         const url = new URL("/api/v1/browser/socket",window.location.href);
         url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(url,["mao.browser.v1",ticket]);
+        const ws = new WebSocket(url,[useV2 ? "mao.browser.v2" : "mao.browser.v1",ticket]);
         this.socket = ws;
         ws.binaryType = "arraybuffer";
         ws.onopen = () => {
@@ -80,7 +81,9 @@ export class WorkbenchConnection {
         };
         ws.onclose = event => {
           if (!active || this.socket !== ws) return;
+          const shouldFallback = useV2 && !this.synchronized && (event.code === 1002 || event.code === 1006 || event.code === 1008);
           this.disconnect();
+          if (shouldFallback) { useV2=false; delay=400; retry(); return; }
           if (authorization && event.code===1008) { state(undefined); clearTimeout(warning); connectionStatus("授权页面已关闭，请返回看板查看当前状态"); void checkFinished(); return; }
           retry();
         };

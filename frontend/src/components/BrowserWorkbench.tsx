@@ -92,7 +92,7 @@ function useTabInput(onError: (message: string) => void, link:WorkbenchConnectio
         lease.current = {path, token: result.token,epoch};
       }
       try {
-        await write(path + "/" + action, {...payload, token: lease.current.token},generation);
+        return await write(path + "/" + action, {...payload, token: lease.current.token},generation);
       } catch (e) {
         await release();
         throw e;
@@ -101,7 +101,7 @@ function useTabInput(onError: (message: string) => void, link:WorkbenchConnectio
         if (!hold) releaseTimer.current = window.setTimeout(() => { void queue.current.then(release); }, 700);
       }
     });
-    queue.current = run.catch(e => { if (mounted.current) onError(message(e)); });
+    queue.current = run.then(() => undefined, e => { if (mounted.current) onError(message(e)); });
     return run;
   }, [onError, release, link, write]);
   return {act, release};
@@ -184,6 +184,9 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
         if ((e.nativeEvent as InputEvent).isComposing) return;
         if (e.currentTarget.value) send({type:"text",text:e.currentTarget.value});
         e.currentTarget.value="";
+      }} onPaste={e=>{
+        const text=e.clipboardData.getData("text/plain");
+        if (text) { e.preventDefault(); send({type:"clipboard",action:"paste",text}); }
       }}/>
   </div>;
 }
@@ -223,6 +226,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   const location=snapshot?.location;
   const [address,setAddress]=useState("");
   const input=useRef<HTMLInputElement>(null);
+  const fileInput=useRef<HTMLInputElement>(null);
   const {act}=useTabInput(setError,link);
   const active=workspace.tabs.find(t=>tabPath(t)===selected) || workspace.tabs[0];
   const activePath=active ? tabPath(active) : "";
@@ -262,6 +266,25 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
     } catch (error) { setError(message(error)); }
     finally { setRequesting(undefined); }
   };
+  const upload=async(file:File)=>{
+    if (!activePath) return;
+    if (file.size > 128 * 1024 * 1024) throw Error("上传文件不能超过 128 MB");
+    const bytes=new Uint8Array(await file.arrayBuffer());
+    const chunk=0x6000;
+    const start=await act(activePath,"file-upload",{phase:"start",name:file.name,mimeType:file.type,size:file.size});
+    const transferId=(start as {transferId?:unknown}).transferId;
+    if (typeof transferId !== "string") throw Error("浏览器文件暂存未返回传输标识");
+    for(let offset=0;offset<bytes.length;offset+=chunk) {
+      let binary="";
+      const part=bytes.subarray(offset,Math.min(bytes.length,offset+chunk));
+      binary=String.fromCharCode(...part);
+      await act(activePath,"file-upload",{phase:"chunk",transferId,offset,base64:btoa(binary)});
+    }
+    const completed=await act(activePath,"file-upload",{phase:"complete",transferId});
+    const fileHandle=(completed as {id?:unknown}).id;
+    if (typeof fileHandle !== "string") throw Error("浏览器文件暂存未返回文件句柄");
+    await act(activePath,"file-upload",{fileHandle});
+  };
   return <section className="page browser-page" aria-label="浏览器工作台">
     <header className="browser-titlebar"><button className="browser-back" aria-label="返回上一工作区" title="返回上一工作区" onClick={onClose}>‹</button><MonitorIcon/><h1>{authorizationId ? "MAO 浏览器 · 授权页面" : "浏览器工作台"}</h1></header>
     {!authorizationId && status && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
@@ -300,7 +323,11 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
       });}}>
         <div className="browser-omnibox"><span aria-hidden="true" className="browser-globe"/><input ref={input} aria-label="网页地址" placeholder="输入网址" autoCapitalize="off" autoComplete="off" spellCheck={false} value={address}
           onChange={e=>setAddress(e.target.value)} onFocus={e=>e.target.select()}/>
-          <button type="submit" aria-label="前往" title="前往" disabled={!address.trim()}>→</button></div>
+          <button type="submit" aria-label="前往" title="前往" disabled={!address.trim()}>→</button>
+          <button type="button" className="browser-upload-button" aria-label="上传文件" title="上传文件" disabled={!activePath}
+            onClick={()=>fileInput.current?.click()}>⇧</button>
+          <input ref={fileInput} type="file" className="browser-file-input" onChange={e=>{const file=e.target.files?.[0];e.currentTarget.value="";if(file) guarded(()=>upload(file));}} />
+        </div>
       </form>}
       {active && activePath ? <BrowserViewport key={activePath + "/" + (snapshot?.viewRevision ?? 0)} path={activePath} tab={active} act={act} onError={setError} link={link}/> : <div className="browser-empty"/>}
       {authorizationId && activePath && snapshot?.dialog && <RemoteDialog key={snapshot.dialog.id} dialog={snapshot.dialog} respond={async(accept,promptText)=>{

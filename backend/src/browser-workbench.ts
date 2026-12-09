@@ -212,7 +212,7 @@ export class BrowserWorkbench {
               },
             };
             const ticket = this.sockets.authorizationWorkbenchTicket(ticketOrigin, scope, async (path,payload,guard,owner) => {
-              const target = /^\/accounts\/([^/]+)\/tabs\/([^/]+)\/(claim|release|input|dialog)$/.exec(path);
+              const target = /^\/accounts\/([^/]+)\/tabs\/([^/]+)\/(claim|release|input|dialog|file-upload|clipboard|permission|cdp|script)$/.exec(path);
               if (!target || !payload || typeof payload !== "object" || Array.isArray(payload)) return denied();
               const account = decodeURIComponent(target[1]);
               const tab = decodeURIComponent(target[2]);
@@ -238,8 +238,23 @@ export class BrowserWorkbench {
                 return json({ok:true});
               }
               if (typeof token !== "string") return denied();
-              await this.chrome.input(account,tab,token,input as BrowserInput,guard,owner);
-              return json({ok:true});
+              if (target[3] === "input") {
+                await this.chrome.input(account,tab,token,input as BrowserInput,guard,owner);
+                return json({ok:true});
+              }
+              const extended = this.chrome as unknown as {
+                cdp?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
+                scriptEvaluate?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
+                fileStage?: (value:Record<string,unknown>) => Promise<unknown>;
+                fileUpload?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
+                clipboard?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
+                permission?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
+              };
+              if (target[3] === "file-upload" && typeof input.phase === "string" && extended.fileStage) return json(await extended.fileStage(input));
+              const operation = target[3] === "cdp" ? extended.cdp : target[3] === "script" ? extended.scriptEvaluate
+                : target[3] === "file-upload" ? extended.fileUpload : target[3] === "clipboard" ? extended.clipboard : extended.permission;
+              if (!operation) return json({code:"BROWSER_CAPABILITY_UNAVAILABLE",error:"当前浏览器运行时尚未提供此能力"},501);
+              return json(await operation(account,tab,token,input));
             });
             return ticket ? json(ticket) : json({error:"工作台正在重新连接"},503);
           }
@@ -382,7 +397,35 @@ export class BrowserWorkbench {
           if (action === "release") await this.chrome.release(id,tabId,b.token);
           else if (action === "input") await this.chrome.input(id,tabId,b.token,b.input as BrowserInput);
           else if (action === "navigate") await this.chrome.navigate(id,tabId,String(b.url ?? ""),b.token);
-          else return json({error:"未知的浏览器操作"},404);
+          else {
+            const extended = this.chrome as unknown as {
+              cdp?: (accountId:string, tabId:string, token:string, input:Record<string,unknown>) => Promise<unknown>;
+              scriptEvaluate?: (accountId:string, tabId:string, token:string, input:Record<string,unknown>) => Promise<unknown>;
+              target?: (accountId:string, tabId:string, token:string, input:Record<string,unknown>) => Promise<unknown>;
+              fileStage?: (input:Record<string,unknown>) => Promise<unknown>;
+              fileUpload?: (accountId:string, tabId:string, token:string, input:Record<string,unknown>) => Promise<unknown>;
+              fileDownload?: (accountId:string, tabId:string, token:string, input:Record<string,unknown>) => Promise<unknown>;
+              clipboard?: (accountId:string, tabId:string, token:string, input:Record<string,unknown>) => Promise<unknown>;
+              permission?: (accountId:string, tabId:string, token:string, input:Record<string,unknown>) => Promise<unknown>;
+            };
+            const input = b as Record<string,unknown>;
+            if (action === "file-upload" && typeof input.phase === "string" && extended.fileStage) {
+              return json(await extended.fileStage(input));
+            }
+            const operation = action === "cdp" ? extended.cdp : action === "script" ? extended.scriptEvaluate
+              : action === "target" ? extended.target : action === "clipboard" ? extended.clipboard
+                : action === "permission" ? extended.permission : action === "file-download" ? extended.fileDownload : extended.fileUpload;
+            if (!operation) return json({code:"BROWSER_CAPABILITY_UNAVAILABLE",error:"当前浏览器运行时尚未提供此能力"},501);
+            if (action === "file-upload" && !input.fileHandle && typeof input.base64 === "string") {
+              if (input.base64.length > 128 * 1024 * 1024) return json({error:"上传文件过大"},413);
+              const staged = extended.fileStage ? await extended.fileStage({
+                kind: "inline", name: input.name, mimeType: input.mimeType, base64: input.base64,
+              }) : undefined;
+              if (!staged) return json({code:"BROWSER_CAPABILITY_UNAVAILABLE",error:"当前浏览器运行时尚未提供文件暂存能力"},501);
+              input.fileHandle = (staged as {id?:unknown}).id;
+            }
+            return json(await operation(id,tabId,b.token,input));
+          }
           return json({ok:true});
         }
       }
