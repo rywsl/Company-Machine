@@ -5,6 +5,23 @@ import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
 import { foremanDiagnosticQueries, foremanTurnDiagnostics } from "../src/foreman-tool-diagnostics";
 
+test("Foreman question answers can append to a completed session", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Question continuation" });
+    const original = app.store.enqueueForemanTalk({ body: "请确认配置", metadata: { business_system_id: system.id } }).envelope;
+    expect(app.store.claimForemanMessage(original.id)).toBeDefined();
+    app.store.finishForemanTurn(original.id, { reply: { body: "请选择一个方案", metadata: { inbox_id: original.id } } });
+    const response = await app.fetch(new Request("http://localhost/api/web/talk", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "请确认配置\n方案 A", business_system_id: system.id, append_to_inbox_id: original.id }),
+    }));
+    expect(response.status).toBe(201);
+    const result = await response.json();
+    expect(result.message.metadata.append_to_inbox_id).toBe(original.id);
+  } finally { app.stop(); }
+});
+
 test("scoped Foreman history recovers old replies and pages past the global log window", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {

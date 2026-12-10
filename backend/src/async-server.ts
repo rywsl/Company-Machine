@@ -1417,8 +1417,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (appendToInboxId) {
           const target = await business.getForemanMessage(appendToInboxId);
           if (!target) return response({ code: "FOREMAN_SESSION_NOT_FOUND", message: "目标厂长会话不存在" }, 404);
-          if (!["queued", "claimed", "processing", "paused"].includes(target.status)) {
-            return response({ code: "FOREMAN_SESSION_NOT_ACTIVE", message: "只能向仍在处理中的会话附加对话" }, 409);
+          if (target.status === "cancelled") {
+            return response({ code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "已取消的厂长会话不能继续附加对话" }, 409);
           }
           const targetMessage = await business.getTalkMessage(target.messageId);
           const targetMetadata = targetMessage?.metadata ?? {};
