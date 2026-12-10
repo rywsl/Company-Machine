@@ -3,6 +3,11 @@ declare module "*.mrl" {
   export default source;
 }
 
+declare module "*.mjs" {
+  const source: string;
+  export default source;
+}
+
 declare module "bun:sqlite" {
   export const constants: { SQLITE_OPEN_READONLY: number; SQLITE_OPEN_URI: number };
   export interface Statement<T = any> {

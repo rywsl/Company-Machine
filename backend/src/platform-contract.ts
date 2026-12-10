@@ -9,6 +9,7 @@ import type { PlatformLocale } from "./platform-settings";
 import { machineDevelopmentOperations } from "./machine-development";
 import type { OperatorTools } from "./operator-tools";
 import { operatorSkillOperations, type OperatorSkillMailbox } from "./operator-skills";
+import { writeForemanSkill } from "./foreman-skill";
 
 export const platformContractTarget = "/factory/ctl/platform";
 export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
@@ -162,6 +163,7 @@ export function writePlatformContract(root: string, role: PlatformContractRole, 
   writeFileSync(join(directory, "AGENTS.md"), agents, { encoding: "utf8", mode: 0o644 });
   if (role !== "foreman") writeFileSync(join(directory, "machine.mjs"), machineClient, { encoding: "utf8", mode: 0o644 });
   for (const [name, contents] of Object.entries(CONTRACTS)) writeFileSync(join(contract, name), contents + "\n", { encoding: "utf8", mode: 0o644 });
+  if (role === "foreman") writeForemanSkill(directory);
   return directory;
 }
 

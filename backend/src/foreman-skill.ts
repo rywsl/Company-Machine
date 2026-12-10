@@ -1,0 +1,71 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import foremanMailboxClient from "./foreman-mailbox-client.mjs" with { type: "text" };
+
+export const foremanSkillPrompt = [
+  "Foreman 专属技能已挂载。先读取 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md，再只读取下一步操作所需的一个分片。",
+  "邮箱请求优先使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取并验证同一请求的回执后才能继续。不要自行改写 requestId、operation 或响应路径。",
+].join(" ");
+
+const fragments: Record<string, string> = {
+  "mailbox.md": [
+    "# Foreman mailbox protocol",
+    "",
+    "Use the mounted helper at `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs` when `MAO_FOREMAN_MAILBOX` is set.",
+    "Call `request(op, args)` from the helper, or run `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'`.",
+    "The helper writes `$MAO_FOREMAN_MAILBOX/requests/<id>.json` atomically and waits for `$MAO_FOREMAN_MAILBOX/responses/<id>.json`.",
+    "The request JSON fields are exactly `{\"id\":\"r-<32 lowercase hex>\",\"op\":\"<registered operation>\",\"args\":{}}`. The filename stem and `id` must match.",
+    "Use `id`, never `requestId`. Use `op`, never `operation`. `args` is always an object.",
+    "A response is `{id,ok,result,error}`. Read the response before the next dependent operation. An error response is authoritative and includes a stable error code.",
+    "For `foreman.diagnostics.get`, call `request(\"foreman.diagnostics.get\", {})`. For unknown operations, call `request(\"management.capabilities\", {})` first.",
+    "Keep one request ID per logical call and do not retry a write whose response is unknown. Use a new request ID only for a new logical call.",
+  ].join("\n"),
+  "diagnostics.md": [
+    "# Foreman diagnostics",
+    "",
+    "Read this file when a Harness tool, mailbox operation or external research call fails.",
+    "Call `foreman.diagnostics.get` with an empty object. Use its receipts to distinguish Harness review, MAO mailbox denial and ordinary tool failure.",
+    "Do not infer a successful operation from a process exit code or from a missing response file.",
+  ].join("\n"),
+  "research.md": [
+    "# Foreman research",
+    "",
+    "Read this file before `research.fetch`, `research.search` or `research.browser.*`.",
+    "Use the registered research operation through the mailbox helper. Preserve the source, status, error code, retryability and fallback path from each response.",
+    "When a source fails, follow the returned fallback path. Do not treat a source failure as a completed research result.",
+  ].join("\n"),
+  "business.md": [
+    "# Foreman business operations",
+    "",
+    "Read this file before business graph, run, artifact, resource or Machine operations.",
+    "Call `management.capabilities` when the exact operation or parameters are unknown. Use IDs and scopes from the current turn and inspect every response before continuing.",
+    "Keep business writes within the active turn grant. Plan mode permits capability discovery and reads, while business writes require the current execution boundary.",
+  ].join("\n"),
+};
+
+const index = [
+  "# Foreman skill index",
+  "",
+  "This is the Foreman's on-demand platform skill. Keep the main prompt short and read only the fragment needed for the next operation.",
+  "",
+  "- `foreman/mailbox.md` for the exact request and response protocol",
+  "- `foreman/diagnostics.md` after a tool or mailbox failure",
+  "- `foreman/research.md` before external research",
+  "- `foreman/business.md` before business or Machine operations",
+  "",
+  "The official Harness prompt and native tools remain active. The fragments supplement the current Foreman scope, authorization and receipt rules.",
+].join("\n");
+
+export const foremanSkillFiles = { index, fragments } as const;
+
+export function writeForemanSkill(root: string): string {
+  const directory = resolve(root);
+  const skillDirectory = join(directory, "contract", "foreman");
+  mkdirSync(skillDirectory, { recursive: true, mode: 0o755 });
+  writeFileSync(join(skillDirectory, "index.md"), `${index}\n`, { encoding: "utf8", mode: 0o644 });
+  for (const [name, contents] of Object.entries(fragments)) {
+    writeFileSync(join(skillDirectory, name), `${contents}\n`, { encoding: "utf8", mode: 0o644 });
+  }
+  writeFileSync(join(directory, "foreman-mailbox.mjs"), foremanMailboxClient, { encoding: "utf8", mode: 0o644 });
+  return directory;
+}

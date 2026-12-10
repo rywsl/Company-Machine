@@ -143,6 +143,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/constitution-governance.test.ts` | 核对宪法草案、发起人、原子签批、生效基线及历史记录迁移 |
 | `backend/tests/factory-maintenance.test.ts` | 独立宿主日志、受管服务恢复与发布探针 |
 | `backend/tests/management-capabilities.test.ts` | 厂长邮箱、CLI 和 Web 管理能力目录与实际操作契约一致 |
+| `backend/tests/foreman-skill.test.ts` | Foreman 专属按需 skill 分片、精确邮箱请求协议、原子请求 helper 及 Foreman/Operator skill 隔离 |
 | `backend/tests/operator-configuration-preflight.test.ts` | 同步与异步服务在无运行时检测共享配置影响，派发受影响工位，核对修复结果 |
 | `backend/tests/operator-credential-delegation.test.ts` | 具名工位分配、端点及模型授权与撤销 |
 | `backend/tests/operator-faults.test.ts` | 故障去重、丢失通知补建、显式重试和产物验证 |
