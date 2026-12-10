@@ -87,15 +87,13 @@ export function ForemanQuestionPager({
   collapsedInitially?: boolean;
   onSelect: (option: ForemanQuestionOption) => void | Promise<void>;
 }): ReactElement | null {
-  const pages = [
-    ...(question.body ? [{ kind: "intro" as const, body: question.body }] : []),
-    ...question.blocks.map((block, index) => ({ kind: "question" as const, block, index })),
-  ];
+  const pages = question.blocks.map((block, index) => ({ block, index }));
   const [page, setPage] = useState(0);
   const [collapsed, setCollapsed] = useState(collapsedInitially);
   const [pending, setPending] = useState<string>();
   const [selected, setSelected] = useState<string>();
   const [customValue, setCustomValue] = useState("");
+  const [contextExpanded, setContextExpanded] = useState(false);
   useEffect(() => {
     if (collapsedInitially) setCollapsed(true);
   }, [collapsedInitially]);
@@ -105,7 +103,7 @@ export function ForemanQuestionPager({
     if (disabled || pending !== undefined) return;
     setPending(option.value);
     try {
-      const prompt = current.kind === "question" ? stripMarkdown(current.block.prompt) : "";
+      const prompt = stripMarkdown(current.block.prompt);
       await onSelect({ ...option, value: prompt ? `${prompt}\n${option.value}` : option.value });
       setSelected(option.value);
       setCollapsed(true);
@@ -116,6 +114,7 @@ export function ForemanQuestionPager({
     }
   };
   const collapsedView = collapsed || selected !== undefined;
+  const currentOptions = current.block.options;
   return (
     <section className={`foreman-question-card${collapsedView ? " is-collapsed" : ""}`} aria-label="问题">
       <header className="foreman-question-header">
@@ -133,33 +132,40 @@ export function ForemanQuestionPager({
       </header>
       {collapsed ? (
         <button type="button" className="foreman-question-collapsed-summary" onClick={() => setCollapsed(false)}>
-          {selected ? `已选择：${selected}` : current.kind === "intro" ? "说明" : current.block.prompt}
+          {selected ? `已选择：${selected}` : current.block.prompt}
         </button>
       ) : (
         <div className="foreman-question-page">
-          {current.kind === "intro" ? <MarkdownRenderer source={current.body} /> : (
-            <>
-              <MarkdownRenderer source={current.block.prompt} />
-              <div className="foreman-question-options" role="group" aria-label="问题选项">
-                {current.block.options.map((option) => (
-                  <button
-                    type="button"
-                    className="foreman-question-option"
-                    key={option.value}
-                    disabled={disabled || pending !== undefined}
-                    aria-label={`选择 ${option.label}`}
-                    onClick={() => void choose(option)}
-                  >
-                    {pending === option.value ? "发送中…" : option.label}
-                  </button>
-                ))}
-                <form className="foreman-question-custom" onSubmit={(event) => { event.preventDefault(); const value = customValue.trim(); if (value) { setCustomValue(""); void choose({ label: value, value }); } }}>
-                  <input aria-label="用户输入" placeholder="用户输入" value={customValue} disabled={disabled || pending !== undefined} onChange={(event) => setCustomValue(event.target.value)} />
-                  <button type="submit" disabled={disabled || pending !== undefined || !customValue.trim()}>{pending && !current.block.options.some(({ value }) => value === pending) ? "发送中…" : "发送"}</button>
-                </form>
-              </div>
-            </>
+          {question.body && (
+            <button
+              type="button"
+              className={`foreman-question-context${contextExpanded ? " is-expanded" : ""}`}
+              title={question.body}
+              aria-expanded={contextExpanded}
+              onClick={() => setContextExpanded((value) => !value)}
+            >
+              {question.body}
+            </button>
           )}
+          <MarkdownRenderer source={current.block.prompt} />
+          <div className="foreman-question-options" role="group" aria-label="问题选项">
+            {currentOptions.map((option) => (
+              <button
+                type="button"
+                className="foreman-question-option"
+                key={option.value}
+                disabled={disabled || pending !== undefined}
+                aria-label={`选择 ${option.label}`}
+                onClick={() => void choose(option)}
+              >
+                {pending === option.value ? "发送中…" : option.label}
+              </button>
+            ))}
+            <form className="foreman-question-custom" onSubmit={(event) => { event.preventDefault(); const value = customValue.trim(); if (value) { setCustomValue(""); void choose({ label: value, value }); } }}>
+              <input aria-label="用户输入" placeholder="用户输入" value={customValue} disabled={disabled || pending !== undefined} onChange={(event) => setCustomValue(event.target.value)} />
+              <button type="submit" disabled={disabled || pending !== undefined || !customValue.trim()}>{pending && !currentOptions.some(({ value }) => value === pending) ? "发送中…" : "发送"}</button>
+            </form>
+          </div>
         </div>
       )}
     </section>

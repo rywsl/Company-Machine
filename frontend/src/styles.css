@@ -2269,6 +2269,29 @@ button:disabled {
 .foreman-question-page > .markdown-renderer {
   margin: 0;
 }
+.foreman-question-context {
+  display: -webkit-box;
+  overflow: hidden;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  color: var(--text-secondary);
+  background: transparent;
+  text-align: left;
+  font-size: 11px;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  cursor: help;
+}
+.foreman-question-context.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  cursor: pointer;
+}
+.foreman-question-context:hover {
+  color: var(--blue);
+}
 .foreman-question-collapsed-summary {
   display: block;
   width: 100%;
