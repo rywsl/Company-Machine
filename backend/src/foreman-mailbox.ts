@@ -104,7 +104,7 @@ export function permissionGrantTargetMatches(
 }
 
 export const foremanMailboxContract = [
-  "通过 MAO_FOREMAN_MAILBOX 文件邮箱执行获准操作。原子写入 requests/<r-id>.json，读取 responses/<id>.json 的回执后继续。",
+  "通过 MAO_FOREMAN_MAILBOX 文件邮箱执行操作。原子写入 requests/<r-id>.json，读取 responses/<id>.json 的回执后继续。写入请求文件只是控制面通信，不等于业务写入；计划模式下仍可提交 management.capabilities、management.help、research.* 和其他只读查询。",
   "用 management.capabilities 和 management.help 查询当前能力、参数与回读方式。业务操作按当前范围传入真实 systemId、runId 和 unitId。",
   "project.register、business.units、business.graph 使用 systemId、business.run、business.run.show、business.action.retry、project.secret.request 和 permission 操作按需使用。research.* 用于 MAO 额外研究。研究请求失败时，先对同一来源使用 research.browser.open、research.browser.observe 或 research.browser.step，再切换其他来源。",
   "每次写入使用本轮唯一请求 ID，凭据不进入对话。",
