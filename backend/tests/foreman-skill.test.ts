@@ -22,7 +22,6 @@ test("stages the Foreman skill index, fragments and mailbox helper only for Fore
 });
 
 test("the Foreman mailbox helper uses the exact id/op protocol and reads its receipt", async () => {
-  const root = mkdtempSync(join(tmpdir(), "mao-foreman-helper-"));
   const mailbox = openForemanMailbox({
     inboxId: "helper-test", systems: new Set(), projectSystem: () => undefined,
     diagnostics: () => ({ permissionMode: "default", failures: [] }),
@@ -41,6 +40,5 @@ test("the Foreman mailbox helper uses the exact id/op protocol and reads its rec
   } finally {
     await mailbox.stop();
     mailbox.remove();
-    rmSync(root, { recursive: true, force: true });
   }
 });
