@@ -682,6 +682,7 @@ function recoveryFailure(errorValue: unknown, recovery: { attempted: readonly ("
 }
 
 type BrowserFallbackResult = { evidence: ResearchEvidence; text: string };
+type RecoveryCandidate = Promise<{ evidence: ResearchEvidence; text: string; strategy: "direct-retry" | "browser" }>;
 
 async function browserFallback(
   browser: ResearchBrowserGateway,
@@ -728,7 +729,7 @@ async function recoverResearchFetch(
   const failures: Record<string, string> = {};
   const retryInput = { ...input };
   const retryOptions = { ...requestOptions, timeoutMs };
-  const direct = directRetryEligible(firstError)
+  const direct: RecoveryCandidate | undefined = directRetryEligible(firstError)
     ? (async () => {
         attempted.push("direct-retry");
         await waitForRetry(delayMs);
@@ -741,7 +742,7 @@ async function recoverResearchFetch(
         }
       })()
     : undefined;
-  const browser = browserGateway
+  const browser: RecoveryCandidate | undefined = browserGateway
     ? (async () => {
         attempted.push("browser");
         await waitForRetry(delayMs);
@@ -756,7 +757,7 @@ async function recoverResearchFetch(
         }
       })()
     : undefined;
-  const candidates = [direct, browser].filter((candidate): candidate is Promise<{ evidence: ResearchEvidence; text: string; strategy: "direct-retry" | "browser" }> => Boolean(candidate));
+  const candidates: RecoveryCandidate[] = [direct, browser].filter((candidate): candidate is RecoveryCandidate => candidate !== undefined);
   if (!candidates.length) throw recoveryFailure(firstError, { attempted, failures });
   try {
     const result = await Promise.any(candidates);
