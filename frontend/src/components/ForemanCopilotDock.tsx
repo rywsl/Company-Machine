@@ -23,6 +23,7 @@ import { CancelledForemanSessions } from "./CancelledForemanSessions";
 import { t } from "../i18n";
 import { ForemanPlanCard, ForemanPlanIcon } from "./ForemanPlanCard";
 import { ForemanTrace, timelineClock, type ForemanTraceDetail, type ForemanTraceItem } from "./ForemanTrace";
+import { ForemanQuestionPager, parseForemanQuestion, type ForemanQuestionOption } from "./ForemanQuestionOptions";
 import { foremanPlanMarkdown } from "../../../backend/src/foreman-plan-markdown";
 
 const foremanTurnStatus: Record<ForemanTurn["status"], { rank: number; label: string }> = {
@@ -290,6 +291,7 @@ export function ForemanCopilotDock({
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [showCancelled, setShowCancelled] = useState(false);
   const [startingNewSession, setStartingNewSession] = useState(false);
+  const [questionAnswering, setQuestionAnswering] = useState<string>();
   const [appendToInboxId, setAppendToInboxId] = useState<string>();
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [hiddenMessageIds, setHiddenMessageIds] = useState<Set<string>>(() => {
@@ -348,7 +350,7 @@ export function ForemanCopilotDock({
   });
   const historyInboxes = new Set(visibleTalk.flatMap((message) => {
     const id = talkInboxId(message, turns);
-    return id && !queuedIds.has(id) ? [id] : [];
+    return id ? [id] : [];
   }));
   const inboxKey = [...historyInboxes].slice(-80).sort().join(",");
   const activeTimeline = runningIds.size > 0;
@@ -496,7 +498,24 @@ export function ForemanCopilotDock({
     }
   };
 
-  const appendButton = (turn: ForemanTurn) => (runningIds.has(turn.id) || turn.status === "paused") && (
+  const replyToQuestion = async (option: ForemanQuestionOption, turn: ForemanTurn | undefined) => {
+    if (!chatReady || sending || planAction) return;
+    const key = `${turn?.id ?? "new"}:${option.value}`;
+    setQuestionAnswering(key);
+    setInlineMessage("");
+    try {
+      await onSend(option.value, references, turn?.id);
+      setAppendToInboxId(undefined);
+      onClearReferences();
+    } catch (cause) {
+      setInlineMessage(cause instanceof Error ? cause.message : "回答发送失败");
+      throw cause;
+    } finally {
+      setQuestionAnswering(undefined);
+    }
+  };
+
+  const appendButton = (turn: ForemanTurn) => (turn.status === "queued" || runningIds.has(turn.id) || turn.status === "paused") && (
     <button type="button" className="text-button" disabled={Boolean(pausing || cancelling)} onClick={() => {
       setAppendToInboxId(turn.id);
       composerInputRef.current?.focus();
@@ -652,7 +671,7 @@ export function ForemanCopilotDock({
   });
   const runningGroups = groups.filter(({ inboxId }) => inboxId && runningIds.has(inboxId));
   const queuedGroups = groups.filter(({ turn }) => turn?.status === "queued");
-  const historyGroups = groups.filter(({ turn }) => turn?.status !== "queued");
+  const historyGroups = groups;
   const appendTargetLabel = appendToInboxId
     ? groups.find(({ inboxId }) => inboxId === appendToInboxId)?.view.title ?? "当前会话"
     : "";
@@ -939,10 +958,11 @@ export function ForemanCopilotDock({
                           </details>
                         ) : rendered;
                       }
+                      const question = parseForemanQuestion(body);
                       const fallbackOutput = {
                         id: `${item.id ?? index}:fallback`,
                         kind: "output" as const,
-                        body,
+                        body: question ? "" : body,
                         title: "Foreman 输出",
                         status: "已输出",
                         at: item.createdAt ?? item.at ?? turn?.lastEventAt ?? turn?.startedAt ?? turn?.queuedAt,
@@ -961,7 +981,8 @@ export function ForemanCopilotDock({
                           {groupForemanTimeline(outputTimeline).map((group) => {
                             const [event] = group;
                             if (event.kind === "output") {
-                              const eventBody = conversationOutsidePlan(String(event.body ?? "—"), turnPlan);
+                              const rawEventBody = conversationOutsidePlan(String(event.body ?? "—"), turnPlan);
+                              const eventBody = parseForemanQuestion(rawEventBody) ? "" : rawEventBody;
                               if (!eventBody) return null;
                               const collapsible = eventBody.length > 900 || eventBody.split(/\r?\n/).length > 14;
                               const rendered = <MarkdownRenderer source={eventBody} />;
@@ -987,6 +1008,14 @@ export function ForemanCopilotDock({
                               </details>
                             );
                           })}
+                          {question && (
+                            <ForemanQuestionPager
+                              question={question}
+                              collapsedInitially={Boolean(turn && foremanTurnStatus[turn.status].rank >= 2)}
+                              disabled={!chatReady || Boolean(questionAnswering) || Boolean(planAction)}
+                              onSelect={(option) => replyToQuestion(option, turn)}
+                            />
+                          )}
                         </div>
                       );
                     })()}

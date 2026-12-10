@@ -319,8 +319,8 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
   if (appendToInboxId) {
     const target = store.getForemanMessage(appendToInboxId);
     if (!target) return { error: { error: "target Foreman session was not found" }, status: 404 };
-    if (!["queued", "claimed", "processing", "paused"].includes(target.status)) {
-      return { error: { code: "FOREMAN_SESSION_NOT_ACTIVE", message: "只能向仍在处理中的会话附加对话" }, status: 409 };
+    if (target.status === "cancelled") {
+      return { error: { code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "已取消的厂长会话不能继续附加对话" }, status: 409 };
     }
     if (principal && !talkEnvelopeVisible(principal, store, target)) return { error: { code: "FORBIDDEN_SCOPE", message: "当前凭据没有该会话权限" }, status: 403 };
     const targetMetadata = store.talkMessageMetadata(target.messageId);

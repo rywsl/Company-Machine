@@ -2204,6 +2204,146 @@ button:disabled {
   gap: 10px;
   min-width: 0;
 }
+.foreman-question-options {
+  display: grid;
+  gap: 8px;
+  padding-top: 2px;
+}
+.foreman-question-card {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-hover);
+}
+.foreman-question-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.foreman-question-header strong {
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.foreman-question-pagination {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.foreman-question-pagination button,
+.foreman-question-collapse {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+.foreman-question-pagination button:hover:not(:disabled),
+.foreman-question-collapse:hover {
+  border-color: var(--line);
+  color: var(--blue);
+}
+.foreman-question-pagination button:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+.foreman-question-collapse {
+  margin-left: auto;
+  width: auto;
+  padding: 0 6px;
+  font-size: 11px;
+}
+.foreman-question-page {
+  display: grid;
+  gap: 10px;
+  padding: 11px 10px 10px;
+}
+.foreman-question-page > .markdown-renderer {
+  margin: 0;
+}
+.foreman-question-collapsed-summary {
+  display: block;
+  width: 100%;
+  padding: 10px;
+  border: 0;
+  color: var(--text-secondary);
+  background: transparent;
+  text-align: left;
+  font-size: 11px;
+  cursor: pointer;
+}
+.foreman-question-collapsed-summary:hover {
+  color: var(--blue);
+}
+.foreman-question-card.is-collapsed .foreman-question-header {
+  border-bottom: 0;
+}
+.foreman-question-block {
+  display: grid;
+  gap: 8px;
+}
+.foreman-question-block + .foreman-question-block {
+  padding-top: 4px;
+  border-top: 1px solid var(--line-soft);
+}
+.foreman-question-block > .markdown-renderer {
+  margin: 0;
+}
+.foreman-question-option {
+  width: 100%;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.foreman-question-option:hover:not(:disabled) {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+.foreman-question-option:disabled {
+  cursor: default;
+  opacity: 0.58;
+}
+.foreman-question-custom {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.foreman-question-custom input {
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-app);
+  font-size: 12px;
+}
+.foreman-question-custom button {
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--bg-app);
+  background: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+.foreman-question-custom button:disabled {
+  cursor: default;
+  opacity: 0.58;
+}
 .foreman-plan-card {
   margin-top: 8px;
   overflow: hidden;
