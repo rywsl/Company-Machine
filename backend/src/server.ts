@@ -2689,15 +2689,31 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       store.setForemanPlanMode(input.enabled, (event) => events.notifyCommitted(event));
       return response({ enabled: input.enabled });
     }
+    const foremanContinue = url.pathname.match(/^\/api\/web\/foreman\/inbox\/([^/]+)\/continue$/);
     const cancelledRetry = url.pathname.match(/^\/api\/web\/foreman\/cancelled\/([^/]+)\/retry$/);
-    if ((url.pathname === "/api/web/foreman/cancelled" && request.method === "GET")
+    if ((foremanContinue && request.method === "POST")
+      || (url.pathname === "/api/web/foreman/cancelled" && request.method === "GET")
       || (cancelledRetry && request.method === "POST")) {
       const mayRetry = !principal?.scoped || canMutate(principal, "foreman");
-      if (cancelledRetry && !mayRetry) return response({ code: "FORBIDDEN_ROLE", error: "当前凭据没有厂长控制权限" }, 403);
+      if ((foremanContinue || cancelledRetry) && !mayRetry) return response({ code: "FORBIDDEN_ROLE", error: "当前凭据没有厂长控制权限" }, 403);
       const scope = webReadScope(url, principal, store);
       if (scope instanceof Response) return scope;
       const systems = visibleBusinessSystemIds(principal, store);
       const visible = (message: TalkMessage) => talkMetadataVisible(store, message.metadata, principal, systems, scope);
+      if (foremanContinue) {
+        let inboxId: string;
+        try { inboxId = decodeURIComponent(foremanContinue[1]); } catch { return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404); }
+        const original = inboxId && store.getForemanMessage(inboxId);
+        const source = original && store.listTalkMessages().find((message) => message.id === original.messageId);
+        if (!original || !source) return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404);
+        if (!visible(source)) return response({ code: "FORBIDDEN_SCOPE", error: "当前凭据没有该轮次权限" }, 403);
+        if (original.status !== "failed") return response({ code: "FOREMAN_SESSION_NOT_FAILED", error: "只有失败的厂长会话可以继续" }, 409);
+        const continued = store.retryForemanMessage(inboxId, "human", "continue");
+        if (!continued) return response({ code: "FOREMAN_SESSION_NOT_FAILED", error: "该厂长会话当前无法继续，请刷新后查看最新状态" }, 409);
+        dispatchForemanIfConfigured(continued.id);
+        const [message] = await projectForemanTalkSources(store.db, [source]);
+        return response({ foremanTurn: foreman.turnState(continued), message }, 202);
+      }
       if (cancelledRetry) {
         let inboxId: string;
         try { inboxId = decodeURIComponent(cancelledRetry[1]); } catch { return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404); }

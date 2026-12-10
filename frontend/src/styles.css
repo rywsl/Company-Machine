@@ -2076,6 +2076,9 @@ button:disabled {
   flex-wrap: wrap;
   gap: 8px;
 }
+.talk-turn-action-error {
+  color: var(--status-bad);
+}
 .talk-turn .talk-message {
   margin-bottom: 10px;
 }

@@ -3521,12 +3521,13 @@ export class AsyncBusinessStore {
     });
   }
 
-  async retryForemanMessage(id: string, by = "human"): Promise<ForemanEnvelope | undefined> {
+  async retryForemanMessage(id: string, by = "human", prompt?: string): Promise<ForemanEnvelope | undefined> {
     return this.atomic(async (transaction) => {
       const at = this.timestamp();
       const changed = await transaction.query(requeueForemanSql)
         .run(at, at, `retry requested by ${by}`, id, "failed");
       if (!changed.changes) return undefined;
+      if (prompt !== undefined) await transaction.query("UPDATE foreman_outbox SET text=? WHERE id=?").run(prompt, id);
       const envelope = this.envelopeFromRow(await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       await this.appendEventWith(transaction, "foreman.message.requeued", { ...envelope, inboxId: id, reason: "HUMAN_RETRY", by });
       return envelope;
@@ -3886,7 +3887,7 @@ export class AsyncBusinessStore {
       const failed = this.envelopeFromRow(await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const metadata = parseJson(original?.metadata);
-      await this.insertHumanActionCard(transaction, {
+      if (!(recoverable || /stream disconnected|servers are currently overloaded/i.test(safeReason))) await this.insertHumanActionCard(transaction, {
         kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理", detail: safeReason,
         businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
         projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined,
