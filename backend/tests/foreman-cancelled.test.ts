@@ -26,7 +26,7 @@ for (const mode of ["sync", "async"] as const) {
         sync.store.failForemanMessage(queued.envelope.id, { sessionId: "fixture-session", harness: "codex", reason: "stream disconnected before completion" }, "failed-claim");
       } else {
         await store.claimForemanMessage(queued.envelope.id, "failed-claim");
-        await store.failForemanMessage(queued.envelope.id, "stream disconnected before completion", "failed-claim", true);
+        await (await async!.store).failForemanMessage(queued.envelope.id, "stream disconnected before completion", "failed-claim", true);
       }
       const response = await app.fetch(new Request(`http://localhost/api/web/foreman/inbox/${queued.envelope.id}/continue`, { method: "POST" }));
       expect(response.status).toBe(202);
