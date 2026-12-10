@@ -2,10 +2,17 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import foremanMailboxClient from "./foreman-mailbox-client.mjs" with { type: "text" };
 
-export const foremanSkillPrompt = [
-  "Foreman 专属技能已挂载。先读取 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md，再只读取下一步操作所需的一个分片。",
-  "邮箱请求优先使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取并验证同一请求的回执后才能继续。不要自行改写 requestId、operation 或响应路径。",
-].join(" ");
+export function foremanSkillPrompt(locale: "zh-CN" | "en-US"): string {
+  return locale === "en-US"
+    ? [
+      "The Foreman on-demand skill is mounted. Read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md first, then read only the one fragment needed for the next operation.",
+      "Use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs for mailbox requests, read and validate the matching receipt before continuing, and never invent requestId, operation or response paths. management.capabilities and management.help discover current operations and parameters. Mailbox requests are control-plane communication.",
+    ].join(" ")
+    : [
+      "Foreman 专属按需技能已挂载。先读取 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md，再只读取下一步操作所需的一个分片。",
+      "邮箱请求优先使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取并验证同一请求的回执后才能继续。不要自行改写 requestId、operation 或响应路径。management.capabilities 和 management.help 用于发现当前操作和参数，邮箱请求属于控制面通信。",
+    ].join(" ");
+}
 
 const fragments: Record<string, string> = {
   "mailbox.md": [

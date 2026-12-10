@@ -496,6 +496,9 @@ export class AsyncForemanCoordinator {
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), ".home")
         : undefined;
       if (foremanHome) mkdirSync(foremanHome, { recursive: true });
+      const platformContractRoot = this.options.foremanWorkspaceRoot
+        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(projectId ?? "general")), "foreman", getActivePlatformSettings().promptLocale)
+        : undefined;
       const recovering = envelope.businessReason === "worker-stale-recovered";
       const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId }))
         .map(({ role, body }) => ({ role, body: redactForemanText(body, credential?.value) }));
@@ -549,6 +552,7 @@ export class AsyncForemanCoordinator {
         env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase),
           ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}) },
         foremanMailbox: mailbox?.root,
+        platformContractRoot,
         nativeToolPassthrough: true,
         resumeId: attemptResumeId,
         requireSessionResume: requireResume || Boolean(recovering && attemptResumeId),

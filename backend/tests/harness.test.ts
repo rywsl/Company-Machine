@@ -394,12 +394,17 @@ test("authorizes bridge through the role or network grant while retaining Operat
 
 test("passes a native Foreman mailbox through its local environment", () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-native-foreman-mailbox-"));
+  const platform = mkdtempSync(join(realpathSync(tmpdir()), "mao-native-foreman-platform-"));
   try {
-    const result = harnessProcessCommand(["codex"], { env: {}, foremanMailbox: root });
+    const result = harnessProcessCommand(["codex"], { env: {}, foremanMailbox: root, platformContractRoot: platform });
     expect(result.env.MAO_FOREMAN_MAILBOX).toBe(root);
     expect(result.env.MAO_FOREMAN_MAILBOX_NATIVE).toBe("1");
+    expect(result.env.MAO_PLATFORM_CONTRACT_ROOT).toBe(platform);
     expect(result.command).not.toContain("--mount");
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(platform, { recursive: true, force: true });
+  }
 });
 
 test("mounts only validated Operator material files on a local Linux container engine", () => {
