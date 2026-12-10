@@ -17,7 +17,7 @@ import { PassiveActionCard, PassiveSecretRequestCard } from "./PassiveActionCard
 import { ReferenceChipBar } from "./ReferenceChipBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { MentionPicker } from "./MentionPicker";
-import { ApiError, getForemanTimeline, pauseForemanTurn, resumeForemanTurn } from "../api";
+import { ApiError, continueForemanSession, getForemanTimeline, pauseForemanTurn, resumeForemanTurn } from "../api";
 import type { WebScope } from "../api";
 import { CancelledForemanSessions } from "./CancelledForemanSessions";
 import { t } from "../i18n";
@@ -275,6 +275,8 @@ export function ForemanCopilotDock({
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState<string>();
   const [pausing, setPausing] = useState<string>();
+  const [continuing, setContinuing] = useState<string>();
+  const [continueError, setContinueError] = useState<{ id: string; message: string }>();
   const [clock, setClock] = useState(() => Date.now());
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<File[]>([]);
@@ -461,6 +463,19 @@ export function ForemanCopilotDock({
     setPausing(id);
     try { await resumeForemanTurn(id); await onRefresh(); }
     finally { setPausing(undefined); }
+  };
+
+  const continueSession = async (turn: ForemanTurn, message: TalkMessage) => {
+    setContinuing(turn.id);
+    setContinueError(undefined);
+    try {
+      const result = await continueForemanSession(turn.id, scope);
+      onRetried(result.foremanTurn, result.message ?? message);
+    } catch (cause) {
+      setContinueError({ id: turn.id, message: cause instanceof Error ? cause.message : "继续会话失败" });
+    } finally {
+      setContinuing(undefined);
+    }
   };
 
   const submit = async (event: React.FormEvent) => {
@@ -655,6 +670,14 @@ export function ForemanCopilotDock({
     <button type="button" className="text-button" disabled={Boolean(pausing || cancelling)} onClick={() => void resume(turn.id)}>
       {pausing === turn.id ? "继续中…" : "继续会话"}
     </button>
+  );
+  const continueButton = (turn: ForemanTurn, message: TalkMessage) => turn.status === "failed" && (
+    <>
+      <button type="button" className="text-button" disabled={Boolean(continuing || pausing || cancelling)} onClick={() => void continueSession(turn, message)}>
+        {continuing === turn.id ? "继续中…" : "继续会话"}
+      </button>
+      {continueError?.id === turn.id && <span className="talk-turn-action-error" role="alert">{continueError.message}</span>}
+    </>
   );
   const focusRunningGroup = (inboxId: string) => {
     const history = historyViewport.current;
@@ -980,6 +1003,7 @@ export function ForemanCopilotDock({
                   {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : turn ? turnStatusLine(turn, lastMessage) : lastMessage.state}
                   {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
                   {turn && appendButton(turn)}
+                  {turn && continueButton(turn, lastMessage)}
                   {active && pauseButton(turn)}
                   {turn && resumeButton(turn)}
                   {turn && cancelButton(turn)}

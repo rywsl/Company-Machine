@@ -13,6 +13,34 @@ type Retry = { foremanTurn: ForemanEnvelope; message: TalkMessage; duplicate: bo
 const path = "/api/web/foreman/cancelled";
 
 for (const mode of ["sync", "async"] as const) {
+  test(`${mode} continues a failed Foreman session from the conversation`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-continue-"));
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = sync ?? async!;
+    try {
+      const store = await app.store;
+      const queued = await store.enqueueForemanTalk({ role: "user", body: "继续这个会话", metadata: {} });
+      if (sync) {
+        sync.store.claimForemanMessage(queued.envelope.id, "failed-claim");
+        sync.store.failForemanMessage(queued.envelope.id, { sessionId: "fixture-session", harness: "codex", reason: "stream disconnected before completion" }, "failed-claim");
+      } else {
+        await store.claimForemanMessage(queued.envelope.id, "failed-claim");
+        await store.failForemanMessage(queued.envelope.id, "stream disconnected before completion", "failed-claim", true);
+      }
+      const response = await app.fetch(new Request(`http://localhost/api/web/foreman/inbox/${queued.envelope.id}/continue`, { method: "POST" }));
+      expect(response.status).toBe(202);
+      expect(await response.json()).toMatchObject({
+        foremanTurn: { id: queued.envelope.id, status: "queued" },
+        message: { id: queued.message.id, body: queued.message.body },
+      });
+      expect(await store.getForemanMessage(queued.envelope.id)).toMatchObject({ status: "queued", text: "continue" });
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   test(`${mode} pages recent cancellations by completion time and retries once at the queue tail`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-foreman-cancelled-"));
     const previousScopes = process.env.MAO_AUTH_SCOPES_JSON;

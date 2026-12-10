@@ -3641,12 +3641,13 @@ export class SqliteStore {
     }).immediate();
   }
 
-  retryForemanMessage(id: string, by = "human"): ForemanEnvelope | undefined {
+  retryForemanMessage(id: string, by = "human", prompt?: string): ForemanEnvelope | undefined {
     return this.db.transaction(() => {
       const at = this.timestamp();
       const changed = this.db.query(requeueForemanSql)
         .run(at, at, `retry requested by ${by}`, id, "failed");
       if (!changed.changes) return undefined;
+      if (prompt !== undefined) this.db.query("UPDATE foreman_outbox SET text=? WHERE id=?").run(prompt, id);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       this.appendEvent("foreman.message.requeued", { ...envelope, inboxId: id, reason: "HUMAN_RETRY", by });
       return envelope;
@@ -3868,7 +3869,8 @@ export class SqliteStore {
         recoverable: failure?.recoverable === true,
       };
       const metadata = this.talkMessageMetadata(current.message_id);
-      this.db.query("INSERT OR IGNORE INTO human_action_cards(id,kind,status,business_system_id,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      const directContinue = safeFailure.recoverable || /stream disconnected|servers are currently overloaded/i.test(safeFailure.reason);
+      if (!directContinue) this.db.query("INSERT OR IGNORE INTO human_action_cards(id,kind,status,business_system_id,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(this.uuid(), "foreman_failed", "open", typeof metadata.business_system_id === "string" ? metadata.business_system_id : null,
           typeof metadata.project_id === "string" ? metadata.project_id : null, id, "Foreman 本轮处理失败", "Foreman 未能完成本轮处理", safeFailure.reason,
           json({ inbox_id: id, reason: safeFailure.reason, session_id: safeFailure.sessionId, harness: safeFailure.harness, recoverable: safeFailure.recoverable }),

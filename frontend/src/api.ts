@@ -242,6 +242,10 @@ export const pauseForemanTurn = (id: string) =>
 export const resumeForemanTurn = (id: string) =>
   api<{ foremanTurn: ForemanTurn }>(`/api/v1/foreman/inbox/${encodeURIComponent(id)}/resume`, { method: "POST" });
 
+export const continueForemanSession = (id: string, scope?: WebScope) =>
+  api<{ foremanTurn: ForemanTurn; message: TalkMessage }>(
+    `/api/web/foreman/inbox/${encodeURIComponent(id)}/continue${scopeQuery(scope).replace(/^&/, "?")}`, { method: "POST" });
+
 export type CancelledForemanSession = { foremanTurn: ForemanTurn; message: TalkMessage; retryAvailable: boolean; retryReason?: string };
 export const getCancelledForemanSessions = (scope: WebScope | undefined, cursor?: string, signal?: AbortSignal) =>
   api<{ items: CancelledForemanSession[]; nextCursor: string | null }>(

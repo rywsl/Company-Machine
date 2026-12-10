@@ -2406,15 +2406,33 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         await business.setForemanPlanMode(input.enabled);
         return response({ enabled: input.enabled });
       }
+      const foremanContinue = url.pathname.match(/^\/api\/web\/foreman\/inbox\/([^/]+)\/continue$/);
       const cancelledRetry = url.pathname.match(/^\/api\/web\/foreman\/cancelled\/([^/]+)\/retry$/);
-      if ((url.pathname === "/api/web/foreman/cancelled" && method === "GET") || (cancelledRetry && method === "POST")) {
+      if ((foremanContinue && method === "POST") || (url.pathname === "/api/web/foreman/cancelled" && method === "GET") || (cancelledRetry && method === "POST")) {
         const denied = roleDenied("foreman");
-        if (cancelledRetry && denied) return denied;
+        if ((foremanContinue || cancelledRetry) && denied) return denied;
         if (webSystemFilter === "" || webProjectFilter === "") return response({ code: "INVALID_SCOPE", error: "业务范围标识不能为空" }, 400);
         if (webSystemFilter && !await visibleAsyncSystem(webSystemFilter)) return response({ code: "FORBIDDEN_SCOPE", error: "无法读取该业务系统" }, 403);
         if (webProjectFilter && !await visibleAsyncProject(webProjectFilter)) return response({ code: "FORBIDDEN_SCOPE", error: "无法读取该项目" }, 403);
         if (webSystemFilter && webProjectFilter && (await business.getProject(webProjectFilter))?.businessSystemId !== webSystemFilter) {
           return response({ code: "PROJECT_SYSTEM_MISMATCH", error: "项目不属于该业务系统" }, 400);
+        }
+        if (foremanContinue) {
+          let inboxId: string;
+          try { inboxId = id(foremanContinue[1]); } catch { return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404); }
+          const original = await business.getForemanMessage(inboxId);
+          const source = original && await business.getTalkMessage(original.messageId);
+          if (!original || !source) return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404);
+          if (!await visibleForeman(original)) return response({ code: "FORBIDDEN_SCOPE", error: "当前凭据没有该轮次权限" }, 403);
+          if (original.status !== "failed") return response({ code: "FOREMAN_SESSION_NOT_FAILED", error: "只有失败的厂长会话可以继续" }, 409);
+          const continued = await business.retryForemanMessage(inboxId, "human", "continue");
+          if (!continued) return response({ code: "FOREMAN_SESSION_NOT_FAILED", error: "该厂长会话当前无法继续，请刷新后查看最新状态" }, 409);
+          const retryForeman = dispatchers.retryForeman;
+          if (retryForeman) void Promise.resolve(retryForeman(continued.id, business)).catch(() => undefined);
+          else dispatch("foreman", continued.id, business, dispatchers, true);
+          const [message] = await projectForemanTalkSources(business.db, [source]);
+          const { text: _text, ...state } = continued;
+          return response({ foremanTurn: { ...state, cancellable: true }, message }, 202);
         }
         if (cancelledRetry) {
           let inboxId: string;
