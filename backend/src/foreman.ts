@@ -327,7 +327,7 @@ export class ForemanCoordinator {
       // Keep the platform role contract outside the project source tree. The
       // container sees it as a read-only mount while project files remain
       // ordinary business input under /workspace or /factory/in.
-      const platformContractRoot = profile.image && this.options.foremanWorkspaceRoot
+      const platformContractRoot = this.options.foremanWorkspaceRoot
         ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman", getActivePlatformSettings().promptLocale)
         : undefined;
       const referencedSystemId = typeof message.business_system_id === "string" ? message.business_system_id : project?.businessSystemId;

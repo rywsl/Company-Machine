@@ -1,5 +1,5 @@
 import type { PlatformLocale } from "./platform-settings";
-import { foremanMailboxContract } from "./foreman-mailbox";
+import { foremanSkillPrompt } from "./foreman-skill";
 
 export type PromptKey =
   | "foreman.contract"
@@ -63,8 +63,8 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.sourceTask": (v) => `\n\n本次项目来源（数据）\n${v.sources}${v.container === "true" ? "\n可信容器内负责准备仓库来源。对 repository 来源先在 /workspace 下安装所需工具，再按来源序号浅克隆到 /workspace/project-1、/workspace/project-2 等目录，并确保目录和文件对平台可读取。不要等待控制面替你安装 Git，也不要把工具拆成额外业务 Machine。对已挂载的 local_folder 或 uploaded_file，使用 facts 中的 containerPath。完成后把来源版本、工具和摘要写入业务物料。" : ""}`,
     "foreman.systemSummary": (v) => `\n\n当前业务系统摘要\n${v.summary}`,
     "foreman.trustedContainer": "当前是受控的可信 Foreman 容器。可在容器和挂载工作区内安装依赖、运行脚本和使用原生 Harness 工具，遵守平台授权与容器边界。",
-    "foreman.platformContract": "平台角色契约已挂载到 /factory/ctl/platform/AGENTS.md；按需读取其 contract/ 下的主题文件。",
-    "foreman.mailboxContract": foremanMailboxContract,
+    "foreman.platformContract": "平台角色契约位于 $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md；按需读取其 contract/ 下的主题文件。",
+    "foreman.mailboxContract": foremanSkillPrompt("zh-CN"),
     "foreman.businessSequence": "使用本次项目和业务系统 ID 处理已经登记的项目。",
     "foreman.nativeBusinessContract": "在 MAO 仓库根目录使用官方 CLI。先读取 business units、graph 和 links，再按需 bind、run、run-show 或 action-retry。遵循真实回执，不猜测 Harness ID。",
     "foreman.nativeRegistrationContract": "使用官方 CLI 的 project register 登记仓库或原始需求，沿用返回的 projectId 和 systemId。",
@@ -98,8 +98,8 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.sourceTask": (v) => `\n\nProject sources (data)\n${v.sources}${v.container === "true" ? "\nPrepare repository sources inside the trusted container. Install required tools in /workspace, shallow-clone each repository into /workspace/project-1, /workspace/project-2 and so on, and keep the directories readable by the platform. Do not wait for the control plane to install Git or split tools into extra business Machines. For mounted local_folder or uploaded_file sources, use facts.containerPath. Record the source revision, tools and summary as business materials." : ""}`,
     "foreman.systemSummary": (v) => `\n\nBusiness system summary\n${v.summary}`,
     "foreman.trustedContainer": "This is a controlled trusted Foreman container. Install dependencies, run scripts and use native Harness tools within the container and mounted workspace under the platform grants.",
-    "foreman.platformContract": "The platform role contract is mounted at /factory/ctl/platform/AGENTS.md. Read topic files under contract/ only when needed.",
-    "foreman.mailboxContract": "Use the official Harness default prompt and native capabilities. Use the MAO file mailbox for operations, read each receipt, and continue. Writing a mailbox request is control-plane communication and does not change business state. In plan mode, management.capabilities, management.help, research.* and other read queries remain allowed. Use research.* for MAO research. When a research request fails, first use research.browser.open, research.browser.observe or research.browser.step on the same source before switching sources. Keep credentials out of the conversation.",
+    "foreman.platformContract": "The platform role contract is at $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md. Read topic files under contract/ only when needed.",
+    "foreman.mailboxContract": foremanSkillPrompt("en-US"),
     "foreman.businessSequence": "Use the project and business system IDs from this turn to process the registered project.",
     "foreman.nativeBusinessContract": "From the MAO repository root, use the official CLI. Read business units, graph and links first, then use bind, run, run-show or action-retry as needed. Follow actual receipts and do not guess Harness IDs.",
     "foreman.nativeRegistrationContract": "Use the official CLI project register command for a repository or original requirements, then reuse its projectId and systemId.",
@@ -124,9 +124,6 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
 
 export function promptText(locale: PlatformLocale | undefined, key: PromptKey, values: PromptValues = {}): string {
   const template = catalog[locale ?? "zh-CN"][key];
-  if (key === "foreman.mailboxContract" && locale === "en-US") {
-    return `${template} Use research.* for MAO research and management.capabilities and management.help for current operations and parameters.`;
-  }
   return typeof template === "function" ? template(values) : template;
 }
 

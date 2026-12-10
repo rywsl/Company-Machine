@@ -27,6 +27,18 @@ describe("locale settings and prompt catalog", () => {
     }
   });
 
+  test("keeps Foreman mailbox instructions as a compact on-demand skill pointer", () => {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const prompt = promptText(locale, "foreman.mailboxContract");
+      expect(prompt).toContain("contract/foreman/index.md");
+      expect(prompt).toContain("foreman-mailbox.mjs");
+      expect(prompt).toContain("management.capabilities");
+      expect(prompt).toContain("management.help");
+      expect(prompt.length).toBeLessThan(500);
+      expect(prompt).not.toContain('"requestId"');
+    }
+  });
+
   for (const [locale, role, readOnly] of [
     ["zh-CN", "你是本工厂厂长", "只读"],
     ["en-US", "You are this factory's Foreman", "read-only"],
