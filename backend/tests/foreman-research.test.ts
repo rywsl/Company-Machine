@@ -16,6 +16,18 @@ test("research fetch validates public HTTPS URLs and blocks SSRF addresses", asy
   })).rejects.toMatchObject({ code: "RESEARCH_PRIVATE_ADDRESS" });
 });
 
+test("research normalizes a single Markdown link before fetching", async () => {
+  const calls: string[] = [];
+  await fetchResearchUrl("[Example](https://example.com/page)", {
+    lookup: publicLookup,
+    fetcher: async input => {
+      calls.push(String(input));
+      return new Response("ok", { status: 200 });
+    },
+  });
+  expect(calls).toEqual(["https://example.com/page"]);
+});
+
 test("research fetch follows bounded public redirects and preserves evidence digest", async () => {
   const calls: string[] = [];
   const document = await fetchResearchUrl("https://example.com/start", {
@@ -80,10 +92,14 @@ test("Foreman fetch transparently falls back to one browser page fetch after an 
   expect(result).toMatchObject({ evidence: {
     requestedUrl: "https://example.com/page", finalUrl: "https://example.com/page", status: 200,
     contentType: "text/html", title: "Rendered page", summary: "页面由浏览器渲染后可读",
-  }, text: "页面由浏览器渲染后可读" });
+  }, text: "页面由浏览器渲染后可读", recovery: { attempted: ["browser"], selected: "browser" } });
   expect(directCalls).toBe(1);
-  expect(opened).toEqual([{ owner: "foreman:fetch-fallback:fallback", url: "https://example.com/page" }]);
-  expect(closed).toEqual([{ owner: "foreman:fetch-fallback:fallback", sessionId: "browser-session" }]);
+  expect(opened).toHaveLength(1);
+  expect(opened[0]?.owner.startsWith("foreman:fetch-recovery:fallback:")).toBe(true);
+  expect(opened[0]?.url).toBe("https://example.com/page");
+  expect(closed).toHaveLength(1);
+  expect(closed[0]?.owner.startsWith("foreman:fetch-recovery:fallback:")).toBe(true);
+  expect(closed[0]?.sessionId).toBe("browser-session");
 });
 
 test("Foreman fetch also falls back after a transport error", async () => {
@@ -97,8 +113,62 @@ test("Foreman fetch also falls back after a transport error", async () => {
     },
   });
   await expect(gateway.execute("research.fetch", { url: "https://example.com/page" }, { inboxId: "transport-fallback" }))
-    .resolves.toMatchObject({ text: "transport fallback" });
+    .resolves.toMatchObject({ text: "transport fallback", recovery: { attempted: ["direct-retry", "browser"], selected: "browser" } });
   expect(opened).toBe(1);
+});
+
+test("Foreman recovery selects a successful direct retry while probing the browser in parallel", async () => {
+  let directCalls = 0;
+  let opened = 0;
+  let closed = 0;
+  const gateway = createForemanResearchGateway({
+    lookup: publicLookup,
+    adaptiveRetryDelayMs: 0,
+    adaptiveRetryTimeoutMs: 100,
+    fetcher: async () => {
+      directCalls++;
+      if (directCalls === 1) throw new Error("connection reset");
+      return new Response("direct retry succeeded", { status: 200, headers: { "content-type": "text/plain" } });
+    },
+    browser: {
+      open: async (owner, url) => {
+        opened++;
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return { id: "browser-session", owner, url, text: "browser probe" };
+      },
+      observe: async () => ({}), step: async () => ({}),
+      close: async () => { closed++; return { closed: true }; },
+    },
+  });
+  await expect(gateway.execute("research.fetch", { url: "https://example.com/page" }, { inboxId: "direct-recovery" }))
+    .resolves.toMatchObject({ text: "direct retry succeeded", recovery: { attempted: ["direct-retry", "browser"], selected: "direct-retry" } });
+  expect(directCalls).toBe(2);
+  expect(opened).toBe(1);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  expect(closed).toBe(1);
+});
+
+test("Foreman recovery retains both strategy failures after the probe window", async () => {
+  const gateway = createForemanResearchGateway({
+    lookup: publicLookup,
+    adaptiveRetryDelayMs: 0,
+    adaptiveRetryTimeoutMs: 20,
+    fetcher: async () => { throw new Error("socket closed"); },
+    browser: {
+      open: async () => { throw new Error("browser unavailable"); },
+      observe: async () => ({}), step: async () => ({}), close: async () => ({ closed: true }),
+    },
+  });
+  try {
+    await gateway.execute("research.fetch", { url: "https://example.com/page" }, { inboxId: "failed-recovery" });
+    throw new Error("expected recovery failure");
+  } catch (error) {
+    expect((error as { message?: string }).message).toBe("socket closed");
+    expect((error as { researchDetail?: { recovery?: unknown } }).researchDetail).toMatchObject({ recovery: {
+      attempted: ["direct-retry", "browser"],
+      failures: { "direct-retry": "socket closed", browser: "browser unavailable" },
+    } });
+  }
 });
 
 test("Foreman fetch does not replay non-GET requests through a browser", async () => {

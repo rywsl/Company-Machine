@@ -20,7 +20,7 @@ import { FactoryError } from "./legacy/errors";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
 import { ForemanExperienceError, type ForemanExperience } from "./foreman-experience";
 import { operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
-import { classifyResearchError, ForemanResearchError } from "./foreman-research";
+import { classifyResearchError, ForemanResearchError, normalizeResearchUrl } from "./foreman-research";
 
 export const foremanMailboxTarget = "/mao/foreman";
 
@@ -105,7 +105,7 @@ export function permissionGrantTargetMatches(
 
 export const foremanMailboxContract = [
   "Foreman 使用 MAO_PLATFORM_CONTRACT_ROOT/contract/foreman 的按需技能和 foreman-mailbox.mjs。邮箱请求 JSON 必须是 {id,op,args}，文件名与 id 相同；读取同一 id 的 responses/<id>.json 回执后再继续。",
-  "management.capabilities 和 management.help 用于发现当前能力、参数与回读方式。计划模式允许这些控制面读取和 research.*，业务写入仍遵守当前轮次授权。",
+  "management.capabilities 和 management.help 用于发现当前能力、参数与回读方式。research.browser.open 的 accountId 可省略以使用匿名 profile，URL 使用纯 HTTPS 字符串。计划模式允许这些控制面读取和 research.*，业务写入仍遵守当前轮次授权。",
 ].join(" ");
 
 export const foremanAuthoredProjectContract = [
@@ -697,12 +697,20 @@ type ResearchFailure = {
   errorCode?: string;
   failureClass?: string;
   fallbackPath?: string[];
+  retryable?: boolean;
+  message?: string;
+  detail?: Record<string, unknown>;
 };
 
 type ResearchAttempt = { attempts: number; result?: unknown; lastFailure?: ResearchFailure };
 
 function researchRequestKey(op: string, args: Record<string, unknown>): string {
   return digestBytes(canonicalBytes({ op, args }));
+}
+
+function normalizedResearchArgs(op: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (!op.startsWith("research.") || typeof args.url !== "string") return args;
+  return { ...args, url: normalizeResearchUrl(args.url) };
 }
 
 function researchSource(op: string, args: Record<string, unknown>, error?: unknown): string | undefined {
@@ -719,6 +727,13 @@ function researchStatus(error: unknown): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
+function researchErrorDetail(error: unknown): Record<string, unknown> | undefined {
+  if (error instanceof ForemanResearchError && object(error.detail)) return error.detail;
+  if (object(error) && object(error.detail)) return error.detail;
+  if (object(error) && object(error.researchDetail)) return error.researchDetail;
+  return undefined;
+}
+
 function researchFallbackPath(failureClass: string): string[] {
   if (failureClass === "transient") return ["research-browser", "alternate-search-provider", "direct-url"];
   if (failureClass === "source_unavailable") return ["research-browser", "alternate-source"];
@@ -733,6 +748,10 @@ function researchNextAction(failureClass?: string): string {
   return "修正研究请求后继续";
 }
 
+function factoryResearchFailureClass(code: string): "transient" | "invalid" {
+  return code === "BROWSER_NOT_READY" || code === "BROWSER_TAB_BUSY" ? "transient" : "invalid";
+}
+
 function researchDetail(input: {
   attempts: number;
   calls: number;
@@ -745,6 +764,7 @@ function researchDetail(input: {
   retryCount?: number;
   retryable?: boolean;
   sourceUnavailable?: boolean;
+  detail?: Record<string, unknown>;
 }) {
   return {
     research: {
@@ -757,6 +777,7 @@ function researchDetail(input: {
       ...(input.errorCode ? { errorCode: input.errorCode } : {}),
       ...(input.failureClass ? { failureClass: input.failureClass } : {}),
       ...(input.fallbackPath?.length ? { fallbackPath: input.fallbackPath } : {}),
+      ...(input.detail ? { detail: input.detail } : {}),
       retryable: input.retryable ?? false,
       sourceUnavailable: input.sourceUnavailable ?? false,
       limited: false,
@@ -835,32 +856,44 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (op === "research.fetch" || op === "research.search" || op === "research.browser.open" || op === "research.browser.observe" || op === "research.browser.step" || op === "research.browser.close") {
           if (scope.readOnly) return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知不允许启动外部研究");
           if (!scope.research) return denied(id, "FOREMAN_RESEARCH_UNAVAILABLE", "当前 Foreman 没有外部研究能力");
-          const key = researchRequestKey(op, args);
+          const requestArgs = normalizedResearchArgs(op, args);
+          const key = researchRequestKey(op, requestArgs);
           const previous = researchAttempts.get(key) ?? { attempts: 0 };
           if (previous.result !== undefined) {
             recordEffect("external");
             return { id, ok: true, result: previous.result, error: null };
           }
+          if (previous.lastFailure?.retryable === false) {
+            return denied(id, previous.lastFailure.errorCode ?? "FOREMAN_RESEARCH_FAILED", previous.lastFailure.message ?? "研究请求需要先修正参数", researchDetail({
+              attempts: previous.attempts, calls: researchCalls, elapsedMs: researchElapsedMs(), ...previous.lastFailure,
+            }));
+          }
           previous.attempts++;
           researchAttempts.set(key, previous);
           researchCalls++;
           try {
-            const result = await scope.research.execute(op, args, { inboxId: scope.inboxId, projectId: scope.projectId });
+            const result = await scope.research.execute(op, requestArgs, { inboxId: scope.inboxId, projectId: scope.projectId });
             previous.result = result;
             recordEffect("external");
             return { id, ok: true, result, error: null };
           } catch (error) {
             const message = scope.redactText?.(error instanceof Error ? error.message : String(error)) ?? String(error);
-            const code = error instanceof ForemanResearchError ? error.code : "FOREMAN_RESEARCH_FAILED";
-            const failureClass = error instanceof ForemanResearchError ? classifyResearchError(error.code) : "transient";
+            const factoryError = error instanceof FactoryError ? error : undefined;
+            const code = error instanceof ForemanResearchError ? error.code : factoryError?.code ?? "FOREMAN_RESEARCH_FAILED";
+            const failureClass = error instanceof ForemanResearchError ? classifyResearchError(error.code)
+              : factoryError ? factoryResearchFailureClass(factoryError.code) : "transient";
             const sourceUnavailable = failureClass === "source_unavailable" || failureClass === "policy";
             const retryable = failureClass === "transient";
+            const detail = researchErrorDetail(error);
             previous.lastFailure = {
-              source: researchSource(op, args, error),
+              source: researchSource(op, requestArgs, error),
               status: researchStatus(error),
               errorCode: code,
               failureClass,
               fallbackPath: researchFallbackPath(failureClass),
+              retryable,
+              message,
+              ...(detail && Object.keys(detail).length ? { detail } : {}),
             };
             return denied(id, code, message.slice(0, 400), researchDetail({
               attempts: previous.attempts, calls: researchCalls, elapsedMs: researchElapsedMs(),
