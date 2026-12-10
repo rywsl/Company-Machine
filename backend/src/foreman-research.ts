@@ -3,7 +3,7 @@ import { isIP } from "node:net";
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { digestBytes } from "./legacy/foundation";
+import { digestBytes, randomUuid } from "./legacy/foundation";
 
 export type ResearchAddress = { address: string; family: 4 | 6 };
 export type ResearchLookup = (hostname: string, signal?: AbortSignal) => Promise<readonly ResearchAddress[]>;
@@ -16,6 +16,8 @@ export type ForemanResearchOptions = {
   maxRedirects?: number;
   maxUrls?: number;
   timeoutMs?: number;
+  adaptiveRetryTimeoutMs?: number;
+  adaptiveRetryDelayMs?: number;
   userAgent?: string;
   searchProvider?: ResearchSearchProvider;
 };
@@ -68,6 +70,11 @@ export type ResearchErrorCode =
 
 export type ResearchFailureClass = "transient" | "source_unavailable" | "policy" | "invalid";
 
+export type ResearchRecovery = {
+  attempted: readonly ("direct-retry" | "browser")[];
+  selected: "direct-retry" | "browser";
+};
+
 export function classifyResearchError(code: ResearchErrorCode): ResearchFailureClass {
   if (code === "RESEARCH_TIMEOUT") return "transient";
   if (code === "RESEARCH_HTTP_ERROR") return "source_unavailable";
@@ -76,7 +83,7 @@ export function classifyResearchError(code: ResearchErrorCode): ResearchFailureC
 }
 
 export class ForemanResearchError extends Error {
-  constructor(readonly code: ResearchErrorCode, message: string, readonly url?: string) {
+  constructor(readonly code: ResearchErrorCode, message: string, readonly url?: string, readonly detail?: Record<string, unknown>) {
     super(message);
     this.name = "ForemanResearchError";
   }
@@ -86,6 +93,8 @@ const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS = 4;
 const DEFAULT_MAX_URLS = 16;
+const DEFAULT_ADAPTIVE_RETRY_TIMEOUT_MS = 8_000;
+const DEFAULT_ADAPTIVE_RETRY_DELAY_MS = 200;
 export const FOREMAN_RESEARCH_REQUEST_TIMEOUT_MS = 60_000;
 export const FOREMAN_RESEARCH_SEARCH_PROVIDER_TIMEOUT_MS = 24_000;
 const DEFAULT_USER_AGENT = "machine-agent-org-foreman-research/1";
@@ -246,8 +255,14 @@ function validateUrl(value: string): URL {
   return url;
 }
 
+export function normalizeResearchUrl(value: string): string {
+  const trimmed = value.trim();
+  const markdown = trimmed.match(/^\[[^\]]*\]\(\s*(https?:\/\/[^)\s]+)\s*\)$/iu);
+  return markdown?.[1] ?? trimmed;
+}
+
 export async function resolvePublicResearchUrl(value: string, lookup: ResearchLookup, signal?: AbortSignal): Promise<URL> {
-  const url = validateUrl(value);
+  const url = validateUrl(normalizeResearchUrl(value));
   const hostname = hostnameOf(url);
   if (!isIP(hostname)) {
     let addresses: readonly ResearchAddress[];
@@ -268,6 +283,22 @@ function timeoutSignal(timeoutMs: number, signal?: AbortSignal): { signal: Abort
   const abort = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", abort, { once: true });
   return { signal: controller.signal, close: () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); } };
+}
+
+function waitForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("research retry aborted"));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, delayMs);
+    const abort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      reject(signal?.reason ?? new Error("research retry aborted"));
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+  });
 }
 
 function requestMethod(value: string | undefined): string {
@@ -637,14 +668,114 @@ function browserFallbackEligible(errorValue: unknown): boolean {
   return errorValue.code === "RESEARCH_HTTP_ERROR" || errorValue.code === "RESEARCH_TIMEOUT";
 }
 
+function directRetryEligible(errorValue: unknown): boolean {
+  if (!(errorValue instanceof ForemanResearchError)) return true;
+  return errorValue.code === "RESEARCH_TIMEOUT";
+}
+
+function recoveryFailure(errorValue: unknown, recovery: { attempted: readonly ("direct-retry" | "browser")[]; failures: Record<string, string> }): unknown {
+  if (!(errorValue instanceof ForemanResearchError)) {
+    if (errorValue && typeof errorValue === "object") Object.defineProperty(errorValue, "researchDetail", { value: { recovery }, enumerable: false, configurable: true });
+    return errorValue;
+  }
+  return new ForemanResearchError(errorValue.code, errorValue.message, errorValue.url, { recovery });
+}
+
+type BrowserFallbackResult = { evidence: ResearchEvidence; text: string };
+
+async function browserFallback(
+  browser: ResearchBrowserGateway,
+  owner: string,
+  url: string,
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<BrowserFallbackResult> {
+  let page: ResearchBrowserPage | undefined;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const opened = browser.open(owner, url).then(value => {
+    page = researchBrowserPage(value);
+    if (timedOut && page) void browser.close(owner, page.id).catch(() => undefined);
+    return page;
+  });
+  const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => {
+    timedOut = true;
+    reject(new Error("研究浏览器恢复探测超时"));
+  }, timeoutMs); });
+  try {
+    const result = await Promise.race([opened, timeout]);
+    if (!result) throw new Error("研究浏览器未返回页面内容");
+    return browserResearchResult(url, result, maxBytes);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (page && !timedOut) await browser.close(owner, page.id).catch(() => undefined);
+  }
+}
+
+async function recoverResearchFetch(
+  input: ResearchRequest,
+  requestOptions: ForemanResearchOptions,
+  browserGateway: ResearchBrowserGateway | undefined,
+  context: { inboxId: string },
+  firstError: unknown,
+): Promise<{ result: { evidence: ResearchEvidence; text: string }; recovery: ResearchRecovery }> {
+  const timeoutMs = Math.max(1, Math.min(
+    requestOptions.adaptiveRetryTimeoutMs ?? DEFAULT_ADAPTIVE_RETRY_TIMEOUT_MS,
+    requestOptions.timeoutMs ?? FOREMAN_RESEARCH_REQUEST_TIMEOUT_MS,
+  ));
+  const delayMs = Math.max(0, requestOptions.adaptiveRetryDelayMs ?? DEFAULT_ADAPTIVE_RETRY_DELAY_MS);
+  const attempted: Array<"direct-retry" | "browser"> = [];
+  const failures: Record<string, string> = {};
+  const retryInput = { ...input };
+  const retryOptions = { ...requestOptions, timeoutMs };
+  const direct = directRetryEligible(firstError)
+    ? (async () => {
+        attempted.push("direct-retry");
+        await waitForRetry(delayMs);
+        try {
+          const document = await fetchResearchUrl(retryInput, retryOptions);
+          return { evidence: summarizeResearch(document), text: new TextDecoder().decode(document.bytes).slice(0, 20_000), strategy: "direct-retry" as const };
+        } catch (errorValue) {
+          failures["direct-retry"] = errorValue instanceof Error ? errorValue.message : String(errorValue);
+          throw errorValue;
+        }
+      })()
+    : undefined;
+  const browser = browserGateway
+    ? (async () => {
+        attempted.push("browser");
+        await waitForRetry(delayMs);
+        try {
+          const maxBytes = typeof requestOptions.maxBytes === "number" && Number.isSafeInteger(requestOptions.maxBytes) && requestOptions.maxBytes > 0
+            ? requestOptions.maxBytes : DEFAULT_MAX_BYTES;
+          const owner = "foreman:fetch-recovery:" + context.inboxId + ":" + randomUuid();
+          return { ...(await browserFallback(browserGateway, owner, input.url, maxBytes, timeoutMs)), strategy: "browser" as const };
+        } catch (errorValue) {
+          failures["browser"] = errorValue instanceof Error ? errorValue.message : String(errorValue);
+          throw errorValue;
+        }
+      })()
+    : undefined;
+  const candidates = [direct, browser].filter((candidate): candidate is Promise<{ evidence: ResearchEvidence; text: string; strategy: "direct-retry" | "browser" }> => Boolean(candidate));
+  if (!candidates.length) throw recoveryFailure(firstError, { attempted, failures });
+  try {
+    const result = await Promise.any(candidates);
+    const { strategy, ...value } = result;
+    return { result: value, recovery: { attempted: [...attempted], selected: strategy } };
+  } catch {
+    throw recoveryFailure(firstError, { attempted: [...attempted], failures });
+  }
+}
+
 export function createForemanResearchGateway(options: ForemanResearchOptions & { browser?: ResearchBrowserGateway } = {}): ForemanResearchGateway {
   const searchProvider = options.searchProvider ?? chinaSearchProvider(options.fetcher ?? fetch, options.lookup);
   return {
     execute: async (op, args, context) => {
       if (op === "research.browser.open") {
         if (!options.browser || typeof args.url !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器需要公开 HTTPS URL");
-        if (args.accountId !== undefined && typeof args.accountId !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器账号标识无效");
-        return options.browser.open("foreman:" + context.inboxId, args.url, args.accountId as string | undefined);
+        if (args.accountId !== undefined && args.accountId !== null && typeof args.accountId !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器账号标识无效");
+        const accountId = typeof args.accountId === "string" && args.accountId.trim() ? args.accountId.trim() : undefined;
+        return options.browser.open("foreman:" + context.inboxId, normalizeResearchUrl(args.url), accountId);
       }
       if (op === "research.browser.observe") {
         if (!options.browser || typeof args.sessionId !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器会话标识无效");
@@ -663,7 +794,7 @@ export function createForemanResearchGateway(options: ForemanResearchOptions & {
         const maxResults = args.maxResults === undefined ? undefined : Number(args.maxResults);
         return { items: await searchResearch(query, { ...options, ...(maxResults === undefined ? {} : { maxUrls: maxResults }), searchProvider }) };
       }
-      const url = typeof args.url === "string" ? args.url : "";
+      const url = typeof args.url === "string" ? normalizeResearchUrl(args.url) : "";
       const method = args.method === undefined ? undefined : typeof args.method === "string" ? args.method : "";
       const headers = args.headers === undefined ? undefined : args.headers as HeadersInit;
       const body = args.body === undefined ? undefined : typeof args.body === "string" ? args.body : undefined;
@@ -675,20 +806,9 @@ export function createForemanResearchGateway(options: ForemanResearchOptions & {
         return { evidence, text: new TextDecoder().decode(document.bytes).slice(0, 20_000) };
       } catch (cause) {
         const browserMethod = method === undefined || method.trim().toUpperCase() === "GET";
-        if (!options.browser || !browserMethod || !browserFallbackEligible(cause)) throw cause;
-        const maxBytes = typeof requestOptions.maxBytes === "number" && Number.isSafeInteger(requestOptions.maxBytes) && requestOptions.maxBytes > 0
-          ? requestOptions.maxBytes : DEFAULT_MAX_BYTES;
-        const owner = "foreman:fetch-fallback:" + context.inboxId;
-        let page: ResearchBrowserPage | undefined;
-        try {
-          page = researchBrowserPage(await options.browser.open(owner, url));
-          if (!page) throw new Error("研究浏览器未返回页面内容");
-          return browserResearchResult(url, page, maxBytes);
-        } catch {
-          throw cause;
-        } finally {
-          if (page) await options.browser.close(owner, page.id).catch(() => undefined);
-        }
+        if (!browserMethod || !browserFallbackEligible(cause) || (!options.browser && !directRetryEligible(cause))) throw cause;
+        const recovered = await recoverResearchFetch({ url, method, headers, body }, requestOptions, options.browser, context, cause);
+        return { ...recovered.result, recovery: recovered.recovery };
       }
     },
   };

@@ -5,11 +5,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openForemanMailbox } from "../src/foreman-mailbox";
-import { ForemanResearchError } from "../src/foreman-research";
+import { createForemanResearchGateway, ForemanResearchError } from "../src/foreman-research";
 import { request } from "../src/legacy/factoryctl";
 import { machineDevelopmentOperations, isMachineDevelopmentRead } from "../src/machine-development";
 import { managementCapabilities, managementCapabilityDocument } from "../src/management-capabilities";
 import { promptText } from "../src/prompt-catalog";
+import { FactoryError } from "../src/legacy/errors";
 
 test("the management catalog covers Foreman, Machine development and maintenance operations without stale readback links", async () => {
   const source = await Bun.file(join(import.meta.dir, "../src/foreman-mailbox.ts")).text();
@@ -34,6 +35,7 @@ test("the management catalog covers Foreman, Machine development and maintenance
   }
   expect(promptText("zh-CN", "foreman.planContract")).toContain("邮箱请求是控制面通信");
   expect(promptText("en-US", "foreman.planContract")).toContain("Mailbox requests are control-plane communication");
+  expect(managementCapabilities.get("research.browser.open")?.description).toContain("匿名");
 });
 
 test("the planned Foreman can discover operation contracts without acquiring write access", async () => {
@@ -114,6 +116,54 @@ test("planned research keeps retrying transient failures without a turn retry li
     expect(results.every((result) => researchDetail(result)?.retryable === true)).toBe(true);
     expect(results.every((result) => researchDetail(result)?.limited === false)).toBe(true);
     expect(calls).toBe(9);
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
+
+test("planned research exposes adaptive recovery strategy failures", async () => {
+  const research = createForemanResearchGateway({
+    lookup: async () => [{ address: "93.184.216.34", family: 4 as const }],
+    adaptiveRetryDelayMs: 0,
+    adaptiveRetryTimeoutMs: 20,
+    fetcher: async () => { throw new Error("socket closed"); },
+    browser: {
+      open: async () => { throw new Error("browser unavailable"); },
+      observe: async () => ({}), step: async () => ({}), close: async () => ({ closed: true }),
+    },
+  });
+  const mailbox = openForemanMailbox({
+    inboxId: "research-recovery-detail",
+    systems: new Set(["fixture"]),
+    projectSystem: () => undefined,
+    canWrite: () => false,
+    research,
+  }, async () => { throw new Error("research test must not dispatch business HTTP"); });
+  try {
+    const result = await request("research.fetch", { url: "https://example.com/page" }, { ctl: mailbox.root, timeoutMs: 5000 });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "FOREMAN_RESEARCH_FAILED",
+      detail: { research: { failureClass: "transient", detail: { recovery: {
+        attempted: ["direct-retry", "browser"],
+        failures: { "direct-retry": "socket closed", browser: "browser unavailable" },
+      } } } },
+    } });
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
+
+test("planned research stops repeating a non-retryable browser argument failure", async () => {
+  let calls = 0;
+  const mailbox = openForemanMailbox({
+    inboxId: "research-account-required", systems: new Set(), projectSystem: () => undefined,
+    research: { execute: async () => { calls++; throw new FactoryError("BROWSER_ACCOUNT_REQUIRED", "请使用匿名 profile 或明确指定 accountId", { accounts: [{ id: "writer", name: "Writer" }] }); } },
+  }, async () => { throw new Error("research test must not dispatch business HTTP"); });
+  try {
+    const query = () => request("research.browser.open", { url: "https://example.com" }, { ctl: mailbox.root, timeoutMs: 5000 });
+    const first = await query();
+    const second = await query();
+    expect(first).toMatchObject({ ok: false, error: { code: "BROWSER_ACCOUNT_REQUIRED", detail: { research: {
+      retryable: false, nextAction: "修正研究请求后继续",
+    } } } });
+    expect(second).toMatchObject({ ok: first.ok, result: first.result, error: first.error });
+    expect(calls).toBe(1);
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 
