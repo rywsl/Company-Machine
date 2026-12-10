@@ -5,12 +5,12 @@ import foremanMailboxClient from "./foreman-mailbox-client.mjs" with { type: "te
 export function foremanSkillPrompt(locale: "zh-CN" | "en-US"): string {
   return locale === "en-US"
     ? [
-      "The Foreman on-demand skill is mounted. Read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md first, then read only the one fragment needed for the next operation.",
-      "Use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs for mailbox requests, read and validate the matching receipt before continuing, and never invent requestId, operation or response paths. management.capabilities and management.help discover current operations and parameters. Mailbox requests are control-plane communication.",
+      "Foreman skill index: read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md, then only the next fragment.",
+      "When MAO_FOREMAN_MAILBOX is set, use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs, read its receipt, and never invent requestId, operation or response paths. Use management.capabilities and management.help for operations. Use project.register, project.secret.request, business.graph or research.*. Mailbox requests are control-plane communication.",
     ].join(" ")
     : [
-      "Foreman 专属按需技能已挂载。先读取 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md，再只读取下一步操作所需的一个分片。",
-      "邮箱请求优先使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取并验证同一请求的回执后才能继续。不要自行改写 requestId、operation 或响应路径。management.capabilities 和 management.help 用于发现当前操作和参数，邮箱请求属于控制面通信。",
+      "Foreman 专属 skill 索引位于 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md，只读取下一步操作所需的分片。",
+      "设置 MAO_FOREMAN_MAILBOX 后使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取同一请求回执，不要自行改写 requestId、operation 或响应路径。management.capabilities 和 management.help 用于发现操作和参数。project.register、project.secret.request、business.graph 和 research.* 是已登记的操作族，邮箱请求属于控制面通信。",
     ].join(" ");
 }
 
