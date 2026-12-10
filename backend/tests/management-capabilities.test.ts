@@ -30,7 +30,10 @@ test("the management catalog covers Foreman, Machine development and maintenance
   for (const locale of ["en-US", "zh-CN"] as const) {
     expect(promptText(locale, "foreman.mailboxContract")).toContain("management.capabilities");
     expect(promptText(locale, "foreman.mailboxContract")).toContain("management.help");
+    expect(promptText(locale, "foreman.mailboxContract")).toContain(locale === "zh-CN" ? "控制面通信" : "control-plane communication");
   }
+  expect(promptText("zh-CN", "foreman.planContract")).toContain("邮箱请求是控制面通信");
+  expect(promptText("en-US", "foreman.planContract")).toContain("Mailbox requests are control-plane communication");
 });
 
 test("the planned Foreman can discover operation contracts without acquiring write access", async () => {

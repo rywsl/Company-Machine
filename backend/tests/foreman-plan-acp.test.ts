@@ -161,7 +161,8 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
     expect(plan).toMatchObject({ status: "ready", body: planBody, nativeReview: true });
     expect(prompt).toContain("你是本工厂厂长");
     expect(prompt).toContain("本轮只读 MAO 业务状态");
-    expect(prompt).toContain("收到明确批准后");
+    expect(prompt).toContain("邮箱请求是控制面通信");
+    expect(prompt).toContain("业务写入须经明确批准");
     expect(rejected).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
     expect((await store.getBusinessSystem(systemId))?.metadata.hidden).toBeUndefined();
     const executions = await Promise.all([
