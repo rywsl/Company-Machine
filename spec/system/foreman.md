@@ -25,6 +25,14 @@
 
 厂长可以将工厂画布上两张获准管理的生产单元卡片串联。通过邮箱 `factory.links` 查询卡片和连线，向 `factory.link.connect` 传入上游 `sourceSystemId` 和下游 `targetSystemId`，通过 `factory.link.disconnect` 断开。重复连接同一对卡片只产生一条边。自连和形成环的连接会被拒绝。本机 CLI 提供对应的 `factory business links`、`link SOURCE_SYSTEM TARGET_SYSTEM` 和 `unlink SOURCE_SYSTEM TARGET_SYSTEM`。
 
+### Foreman 主提示与按需技能
+
+官方 Harness 的默认系统提示词、原生工具、MCP、终端、浏览器、图片和子代理能力保持在会话中。MAO 主提示只补充本轮业务范围、授权、回执和一个稳定的 Foreman 技能索引，不把所有工具协议拼入每轮动态消息。
+
+有 `MAO_FOREMAN_MAILBOX` 时，平台同时设置 `MAO_PLATFORM_CONTRACT_ROOT`。Foreman 先读取 `$MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md`，只在需要时读取 `mailbox.md`、`diagnostics.md`、`research.md` 或 `business.md`。平台通过 `foreman-mailbox.mjs` 提供原子请求和回执读取，避免模型自行拼接 Shell 或 Python 邮箱协议。
+
+邮箱请求的 JSON 字段固定为 `id`、`op` 和对象类型的 `args`。请求文件名和 `id` 使用同一个 `r-` 标识。回执固定包含 `id`、`ok`、`result` 和 `error`。模型必须读取同一请求的回执后继续，响应超时不能推断业务成功。能力未知时先读取 `management.capabilities` 或 `management.help` 的回执。
+
 ### 官方 Harness 原生能力透传
 
 Foreman 使用当前官方 Harness 会话实际声明的原生工具。Claude Code、Codex、DeepSeek Harness、Pi、Qwen Code、Kimi Code、ZCode 和 Antigravity CLI 的 ACP 工具调用、图片、资源、MCP、subagent、终端和扩展事件均沿用各自协议。具体能力取决于 Harness 版本、模型、端点和会话配置。
