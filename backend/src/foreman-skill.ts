@@ -38,8 +38,10 @@ const fragments: Record<string, string> = {
     "# Foreman research",
     "",
     "Read this file before `research.fetch`, `research.search` or `research.browser.*`.",
+    "For `research.browser.open`, pass a plain HTTPS URL. `accountId` is optional. Omit it for an anonymous browser profile. When a logged-in profile is required, read `factory.resources` and pass the matching `browser_account` resourceId.",
+    "Use `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{\"url\":\"https://example.com\"}'` or the helper API. Do not send a Markdown link or invoke the operation through an unrelated CLI.",
     "Use the registered research operation through the mailbox helper. Preserve the source, status, error code, retryability and fallback path from each response.",
-    "When a source fails, follow the returned fallback path. Do not treat a source failure as a completed research result.",
+    "When a source fails, follow the returned fallback path. A non-retryable error requires corrected arguments before another call. Do not treat a source failure as a completed research result.",
   ].join("\n"),
   "business.md": [
     "# Foreman business operations",
