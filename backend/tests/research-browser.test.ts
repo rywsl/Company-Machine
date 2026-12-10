@@ -72,7 +72,7 @@ test("research browser factory fallback still cleans up its private profile", as
   expect(existsSync(browsers[0].roots[0])).toBe(false);
 });
 
-test("research browser requires an account when the workbench has multiple accounts", async () => {
+test("research browser opens an anonymous profile when no account is selected", async () => {
   const browser = new FakeBrowser();
   browser.accountRecords.push("writer");
   const runtime = new ResearchBrowserRuntime({
@@ -80,8 +80,10 @@ test("research browser requires an account when the workbench has multiple accou
     lookup: async () => [{ address: "93.184.216.34", family: 4 }],
     browser: browser as never,
   });
-  await expect(runtime.open("foreman:turn-3", "https://example.com/", undefined))
-    .rejects.toHaveProperty("code", "BROWSER_ACCOUNT_REQUIRED");
+  const session = await runtime.open("foreman:turn-3", "https://example.com/", undefined);
+  expect(session.accountId).toBe("research-anonymous");
+  expect(browser.openedAccounts).toEqual(["research-anonymous"]);
+  await runtime.closeAll();
 });
 
 test("research browser rejects private DNS results", async () => {

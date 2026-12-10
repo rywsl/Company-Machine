@@ -14,4 +14,6 @@ Foreman 会继承官方 Harness 的系统提示词、原生工具、MCP、终端
 
 诊断读取 `foreman/diagnostics.md`。研究读取 `foreman/research.md`。业务和 Machine 操作读取 `foreman/business.md`。
 
+研究浏览器的 `accountId` 可以省略。省略时使用无登录的匿名 profile。需要登录态时先读取 `factory.resources`，再把 `browser_account` 的 `resourceId` 传给 `research.browser.open`。URL 使用纯 HTTPS 字符串，不传 Markdown 链接，也不要通过无关 CLI 拼接研究操作。
+
 每次操作都读取同一请求的回执，根据 `ok`、`result` 和 `error` 决定下一步。缺少回执时保留等待状态并检查邮箱路径和消费者状态，不把超时当成成功。

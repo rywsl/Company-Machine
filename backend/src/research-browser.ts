@@ -115,16 +115,15 @@ export class ResearchBrowserRuntime {
   }
 
   private sharedAccount(browser: ManagedBrowser, requested?: string): string {
-    if (requested !== undefined) {
-      if (typeof requested !== "string" || !requested || !browser.hasAccount(requested)) {
+    if (requested !== undefined && (typeof requested !== "string" || requested.trim())) {
+      if (typeof requested !== "string" || !requested.trim() || !browser.hasAccount(requested.trim())) {
         throw new FactoryError("BROWSER_ACCOUNT_MISSING", "研究浏览器账号不存在");
       }
-      return requested;
+      return requested.trim();
     }
-    const accounts = browser.accounts();
-    if (accounts.length === 1) return accounts[0].id;
-    if (accounts.length > 1) throw new FactoryError("BROWSER_ACCOUNT_REQUIRED", "研究浏览器有多个账号，请明确指定 accountId");
-    return browser.createAccount({ id: "research", name: "研究浏览器" }).id;
+    const anonymousId = "research-anonymous";
+    if (browser.hasAccount(anonymousId)) return anonymousId;
+    return browser.createAccount({ id: anonymousId, name: "研究浏览器（无登录账号）" }).id;
   }
 
   private async snapshot(session: Session): Promise<ResearchBrowserSession> {

@@ -11,6 +11,8 @@ test("stages the Foreman skill index, fragments and mailbox helper only for Fore
     const foreman = writePlatformContract(join(root, "foreman"), "foreman");
     expect(existsSync(join(foreman, "contract", "foreman", "index.md"))).toBe(true);
     expect(readFileSync(join(foreman, "contract", "foreman", "mailbox.md"), "utf8")).toContain('"id":"r-<32 lowercase hex>"');
+    expect(readFileSync(join(foreman, "contract", "foreman", "research.md"), "utf8")).toContain("is optional");
+    expect(readFileSync(join(foreman, "contract", "foreman", "research.md"), "utf8")).toContain("Do not send a Markdown link");
     expect(readFileSync(join(foreman, "foreman-mailbox.mjs"), "utf8")).toContain("JSON.stringify({ id, op, args })");
 
     const operator = writePlatformContract(join(root, "operator"), "operator");
