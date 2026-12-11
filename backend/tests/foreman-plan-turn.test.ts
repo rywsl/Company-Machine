@@ -6,6 +6,18 @@ import { join } from "node:path";
 import { foremanTurnPresentation, isForemanReply } from "../../frontend/src/foreman-turn-presentation";
 import { groupForemanTalk } from "../../frontend/src/foreman-talk-history";
 import type { ForemanTurn } from "../../frontend/src/types";
+import { promptText } from "../src/prompt-catalog";
+
+test("Foreman contracts use the structured question event", () => {
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const contract = promptText(locale, "foreman.contract");
+    const planContract = promptText(locale, "foreman.planContract");
+    expect(`${contract}\n${planContract}`).toContain("operator.signal");
+    expect(`${contract}\n${planContract}`).toContain("kind=question");
+    expect(`${contract}\n${planContract}`).toContain("options");
+    expect(`${contract}\n${planContract}`).toMatch(/value.*label/iu);
+  }
+});
 
 test("projects research source and recovery fields into the public Foreman trace", () => {
   const source = "https://newsnow.busiyi.world/";

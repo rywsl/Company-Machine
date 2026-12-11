@@ -16,6 +16,27 @@ async function factory(dsn = "sqlite://:memory:") {
   return { store, system, project, unit };
 }
 
+test("async Foreman terminal replies and failures retain elapsed time", async () => {
+  const { store } = await factory();
+  try {
+    const replied = await store.enqueueForemanTalk({ body: "reply timing" });
+    const replyClaim = "reply-claim";
+    expect(await store.claimForemanMessage(replied.envelope.id, replyClaim)).toBeTruthy();
+    const reply = await store.replyForemanMessage(replied.envelope.id, "完成", {}, replyClaim);
+    expect(reply?.envelope.status).toBe("done");
+    expect(typeof reply?.envelope.elapsedMs).toBe("number");
+
+    const failed = await store.enqueueForemanTalk({ body: "failure timing" });
+    const failureClaim = "failure-claim";
+    expect(await store.claimForemanMessage(failed.envelope.id, failureClaim)).toBeTruthy();
+    const failure = await store.failForemanMessage(failed.envelope.id, "fixture failure", failureClaim);
+    expect(failure?.status).toBe("failed");
+    expect(typeof failure?.elapsedMs).toBe("number");
+  } finally {
+    await store.close();
+  }
+});
+
 test("new_run converts feedback to exactly one runnable work item with its material", async () => {
   const { store, system, project } = await factory();
   try {

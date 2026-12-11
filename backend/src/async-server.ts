@@ -2477,7 +2477,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const result = await business.executeForemanPlan(inboxId, input.version);
         if (result.code !== 200) return response({ error: result.code === 404 ? "计划不存在" : "计划尚未定稿或版本已更新" }, result.code);
         if (result.queued) dispatch("foreman", result.queued.envelope.id, business, dispatchers);
-        return response({ plan: result.plan, enabled: result.enabled, message: result.queued?.message });
+        const executionEnvelope = result.queued?.envelope
+          ?? await business.getForemanMessage(result.plan.executionInboxId ?? inboxId);
+        return response({ plan: result.plan, enabled: result.enabled, message: result.queued?.message,
+          ...(executionEnvelope ? { foremanTurn: { id: executionEnvelope.id, messageId: executionEnvelope.messageId,
+            status: executionEnvelope.status, createdAt: executionEnvelope.createdAt, queuedAt: executionEnvelope.queuedAt,
+            claimedAt: executionEnvelope.claimedAt, startedAt: executionEnvelope.startedAt, lastEventAt: executionEnvelope.lastEventAt,
+            completedAt: executionEnvelope.completedAt, elapsedMs: executionEnvelope.elapsedMs,
+            businessStatus: executionEnvelope.businessStatus, businessReason: executionEnvelope.businessReason,
+            cancellable: executionEnvelope.status === "queued" || executionEnvelope.status === "claimed" } } : {}) });
       }
       const foremanCancel = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/cancel$/);
       if (foremanCancel && method === "POST") {
