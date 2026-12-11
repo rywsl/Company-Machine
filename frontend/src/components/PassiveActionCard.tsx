@@ -81,6 +81,8 @@ export function PassiveActionCard({
   const [showPassword, setShowPassword] = useState(false);
   const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
   const [cancelledLocally, setCancelledLocally] = useState(false);
+  const [questionSelection, setQuestionSelection] = useState<string>();
+  const [questionCollapsed, setQuestionCollapsed] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [evidence, setEvidence] = useState<HumanActionEvidence | null>(null);
 
@@ -98,6 +100,13 @@ export function PassiveActionCard({
   const resolved = cancelledLocally || !["open", "claimed"].includes(card.status);
   const actionLabel = cancelledLocally ? ACTION_LABELS.cancel : humanActionLabel(card);
   const actionActor = cancelledLocally ? "用户" : card.answeredBy === "human" ? "用户" : card.answeredBy;
+  const questionOptions = (Array.isArray(card.payload.options) ? card.payload.options : []).flatMap((option, index) => {
+    const record = option && typeof option === "object" && !Array.isArray(option) ? option as Record<string, unknown> : undefined;
+    const value = typeof option === "string" ? option : typeof record?.value === "string" ? record.value : undefined;
+    const label = typeof option === "string" ? option : typeof record?.label === "string" ? record.label : value;
+    return value && label ? [{ value, label, key: `${value}:${index}` }] : [];
+  });
+  const selectedQuestionLabel = questionOptions.find(({ value }) => value === questionSelection)?.label ?? questionSelection;
   const referenceButton = onAskForeman && (
     <AskForemanButton
       compact
@@ -124,6 +133,10 @@ export function PassiveActionCard({
       if (!claimed.claimToken) throw new Error("无法认领该事项");
       await answerHumanActionCard(card.id, claimed.claimToken, answerPayload);
       setInputValue("");
+      if (question && answerPayload.action === "select" && typeof answerPayload.value === "string") {
+        setQuestionSelection(answerPayload.value);
+        setQuestionCollapsed(true);
+      }
       setFeedback(action === "retry" ? answerPayload.action === "recover_session" ? "已提交会话恢复，正在原会话中继续。" : "重试已提交，正在重新连接厂长。" : "已验证并生效，关联流程正在自动恢复。");
       setBusyAction(null);
       void onChanged().catch(() => undefined);
@@ -431,15 +444,27 @@ export function PassiveActionCard({
           )}
 
           {question && (
-            <div className="passive-card-option-list" role="group" aria-label="厂长问题选项">
-              {(Array.isArray(card.payload.options) ? card.payload.options : []).map((option, index) => {
-                const record = option && typeof option === "object" && !Array.isArray(option) ? option as Record<string, unknown> : undefined;
-                const value = typeof option === "string" ? option : typeof record?.value === "string" ? record.value : undefined;
-                const label = typeof option === "string" ? option : typeof record?.label === "string" ? record.label : value;
-                if (!value || !label) return null;
-                return <button key={`${value}:${index}`} type="button" className="secondary-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "select", value })}>{busyAction === "answer" ? "提交中…" : label}</button>;
-              })}
-            </div>
+            <section className={`foreman-question-card${questionCollapsed ? " is-collapsed" : ""}`} aria-label="问题">
+              <header className="foreman-question-header">
+                <strong>问题</strong>
+                <button type="button" className="foreman-question-collapse" aria-expanded={!questionCollapsed} onClick={() => setQuestionCollapsed((value) => !value)}>
+                  {questionCollapsed ? "展开" : "收起"}
+                </button>
+              </header>
+              {questionCollapsed ? (
+                <button type="button" className="foreman-question-collapsed-summary" onClick={() => setQuestionCollapsed(false)}>
+                  {selectedQuestionLabel ? `已选择：${selectedQuestionLabel}` : "问题选项"}
+                </button>
+              ) : (
+                <div className="passive-card-option-list" role="group" aria-label="厂长问题选项">
+                  {questionOptions.map(({ value, label, key }) => (
+                    <button key={key} type="button" className="secondary-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "select", value })}>
+                      {busyAction === "answer" ? "提交中…" : label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
           )}
 
           {!secret && (
