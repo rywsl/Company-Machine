@@ -82,6 +82,11 @@ const parseJson = (value: unknown): Record<string, unknown> => {
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
   } catch { return {}; }
 };
+const elapsedMilliseconds = (start: string | null | undefined, end: string): number => {
+  const startMs = start ? Date.parse(start) : Number.NaN;
+  const endMs = Date.parse(end);
+  return Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : 0;
+};
 
 type ArtifactInput = Omit<Artifact, "id" | "createdAt">;
 export type AsyncArtifactFileGrant = { position: number; digest: string; size: number };
@@ -3356,9 +3361,13 @@ export class AsyncBusinessStore {
 
   async completeForemanMessage(id: string, claimToken?: string): Promise<ForemanEnvelope | undefined> {
     const at = this.timestamp();
+    const current = await this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string }>(
+      "SELECT started_at,queued_at,created_at FROM foreman_outbox WHERE id=?",
+    ).get(id);
+    const elapsedMs = elapsedMilliseconds(current?.started_at ?? current?.queued_at ?? current?.created_at, at);
     const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
-    const params = claimToken ? [at, at, id, claimToken] : [at, at, id];
-    const changed = await this.db.query(`UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status='no_change' WHERE ${predicate}`).run(...params);
+    const changed = await this.db.query(`UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,elapsed_ms=?,business_status='no_change' WHERE ${predicate}`)
+      .run(...(claimToken ? [at, at, elapsedMs, id, claimToken] : [at, at, elapsedMs, id]));
     const value = await this.getForemanMessage(id);
     if (changed.changes && value) await this.appendEvent("foreman.message.completed", { id: value.id, messageId: value.messageId, status: value.status });
     return value;
@@ -3370,6 +3379,7 @@ export class AsyncBusinessStore {
       if (!current || !["queued", "claimed"].includes(String(current.status)) || (claimToken && current.claim_token !== claimToken)) return undefined;
       const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const scope = parseJson(original?.metadata);
+      const appended = scope.append_pending === true;
       if (scope.signal_kind === "permission_request" && typeof scope.business_system_id === "string") {
         await this.lockRuntimeSystem(transaction, scope.business_system_id);
       }
@@ -3384,12 +3394,17 @@ export class AsyncBusinessStore {
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
         .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
       const at = message.createdAt;
+      const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
       const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
       const reason = permissionReason ?? (businessStatus === "blocked_input" ? "project-source-unavailable" : null);
       const displayed = faultTurnOutcome(linkedSignals.find(signal => signal.fault_status)?.fault_status, businessStatus) ?? businessStatus;
-      const params = claimToken ? [at, at, displayed, reason, id, claimToken] : [at, at, displayed, reason, id];
-      await transaction.query(`UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status=?,business_reason=? WHERE ${predicate}`)
+      const params = claimToken
+        ? [appended ? "queued" : "done", appended ? null : at, at, elapsedMs, appended ? "not_started" : displayed, appended ? "appended" : reason, id, claimToken]
+        : [appended ? "queued" : "done", appended ? null : at, at, elapsedMs, appended ? "not_started" : displayed, appended ? "appended" : reason, id];
+      await transaction.query(`UPDATE foreman_outbox SET status=?,completed_at=?,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=?,claim_token=NULL,claimed_at=NULL WHERE ${predicate}`)
         .run(...params);
+      if (appended) await transaction.query("UPDATE business_talk_messages SET metadata=? WHERE id=?")
+        .run(json({ ...scope, append_pending: false }), current.message_id);
       const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : "no_change";
       for (const signal of linkedSignals) {
         if (!signal.requires_action || signal.source === businessResourceSource) continue;
@@ -3409,7 +3424,9 @@ export class AsyncBusinessStore {
       const envelopeRow = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
       await this.appendEventWith(transaction, "talk.message.created", message);
       const envelope = this.envelopeFromRow(envelopeRow);
-      await this.appendEventWith(transaction, "foreman.message.completed", { ...envelope, inboxId: id, businessSystemId: scope.business_system_id, projectId: scope.project_id });
+      await this.appendEventWith(transaction, appended ? "foreman.message.requeued" : "foreman.message.completed", {
+        ...envelope, inboxId: id, ...(appended ? { reason: "appended" } : {}), businessSystemId: scope.business_system_id, projectId: scope.project_id,
+      });
       return { message, envelope };
     });
   }
@@ -3907,13 +3924,14 @@ export class AsyncBusinessStore {
     return this.atomic(async (transaction) => {
       const safeReason = redactHumanActionText(reason) ?? "official-harness-failed";
       const at = this.timestamp();
-      const current = await transaction.query<{ message_id: string; status: string }>(
-        "SELECT message_id,status FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"),
+      const current = await transaction.query<{ message_id: string; status: string; started_at: string | null; queued_at: string | null; created_at: string }>(
+        "SELECT message_id,status,started_at,queued_at,created_at FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"),
       ).get(id);
       if (!current || current.status !== "claimed") return undefined;
+      const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
       const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status='claimed'";
-      const params = claimToken ? [at, at, safeReason, id, claimToken] : [at, at, safeReason, id];
-      const changed = await transaction.query(`UPDATE foreman_outbox SET status='failed',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE ${predicate}`)
+      const params = claimToken ? [at, at, elapsedMs, safeReason, id, claimToken] : [at, at, elapsedMs, safeReason, id];
+      const changed = await transaction.query(`UPDATE foreman_outbox SET status='failed',completed_at=?,last_event_at=?,elapsed_ms=?,business_status='failed',business_reason=? WHERE ${predicate}`)
         .run(...params);
       if (!changed.changes) return undefined;
       await this.releaseForemanExecution(transaction, id);
@@ -4877,6 +4895,7 @@ export class AsyncBusinessStore {
       const queued = live ? undefined : await this.insertForemanTalk(db, planExecutionInput(plan, metadata));
       plan.status = "executing";
       plan.nativeReview = false;
+      plan.executionInboxId = queued?.envelope.id ?? inboxId;
       await db.query("UPDATE foreman_plans SET status='executing',review_token=?,execution_id=? WHERE id=?")
         .run(live ? row.review_token : null, queued?.envelope.id ?? inboxId, inboxId);
       const enabled = replay && await this.getForemanPlanMode(db);

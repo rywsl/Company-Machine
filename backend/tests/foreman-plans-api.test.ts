@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
+import type { ForemanPlan } from "../src/foreman-plans";
 
 for (const mode of ["sync", "async"] as const) {
   test(`${mode} persists the selected plan, scope and single execution across a restart`, { timeout: 30_000 }, async () => {
@@ -38,6 +39,12 @@ for (const mode of ["sync", "async"] as const) {
       expect((await call(planUrl + "/execute", "POST", { version: 1 })).status).toBe(409);
       const results = await Promise.all([1, 2].map(() => call(planUrl + "/execute", "POST", { version: 2 })));
       expect(results.map(r => r.status)).toEqual([200, 200]);
+      const executionResponse = await results[0].json() as { plan: ForemanPlan; foremanTurn?: { id: string; status: string; cancellable: boolean } };
+      expect(executionResponse.plan.status).toBe("executing");
+      expect(typeof executionResponse.plan.executionInboxId).toBe("string");
+      expect(executionResponse.foremanTurn?.id).toBe(executionResponse.plan.executionInboxId);
+      expect(typeof executionResponse.foremanTurn?.status).toBe("string");
+      expect(typeof executionResponse.foremanTurn?.cancellable).toBe("boolean");
       const messages = (await reboot.listTalkMessages()).filter(item => item.metadata.foreman_plan_source === id);
       expect(messages).toHaveLength(1);
       expect(messages[0].body).toContain(second!.body);

@@ -27,6 +27,19 @@ describe("locale settings and prompt catalog", () => {
     }
   });
 
+  test("uses structured Foreman questions for user choices", () => {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const contract = promptText(locale, "foreman.contract");
+      const plan = promptText(locale, "foreman.planContract");
+      for (const prompt of [contract, plan]) {
+        expect(prompt).toContain("operator.signal");
+        expect(prompt).toContain("kind=question");
+        expect(prompt).toContain("options[{value,label}]");
+        expect(prompt).toContain("Markdown");
+      }
+    }
+  });
+
   test("keeps Foreman mailbox instructions as a compact on-demand skill pointer", () => {
     for (const locale of ["zh-CN", "en-US"] as const) {
       const prompt = promptText(locale, "foreman.mailboxContract");

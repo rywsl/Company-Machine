@@ -275,6 +275,38 @@ test("persists no-change and failed Foreman action receipts without resolving th
   }
 });
 
+test("persists async Foreman elapsed time for completion, reply, failure and appended turns", async () => {
+  const clock = new FakeClock();
+  const store = await AsyncBusinessStore.open(
+    AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock },
+  );
+  try {
+    const completed = await store.enqueueForemanTalk({ body: "complete" });
+    clock.advance(2);
+    expect((await store.completeForemanMessage(completed.envelope.id))?.elapsedMs).toBe(2_000);
+
+    const replied = await store.enqueueForemanTalk({ body: "reply" });
+    await store.claimForemanMessage(replied.envelope.id, "reply-claim");
+    clock.advance(3.5);
+    expect((await store.replyForemanMessage(replied.envelope.id, "done", {}, "reply-claim"))?.envelope.elapsedMs).toBe(3_500);
+
+    const failed = await store.enqueueForemanTalk({ body: "fail" });
+    await store.claimForemanMessage(failed.envelope.id, "fail-claim");
+    clock.advance(1.25);
+    expect((await store.failForemanMessage(failed.envelope.id, "failed", "fail-claim"))?.elapsedMs).toBe(1_250);
+
+    const appended = await store.enqueueForemanTalk({ body: "append" });
+    await store.claimForemanMessage(appended.envelope.id, "append-claim");
+    clock.advance(4);
+    await store.appendForemanConversation(appended.envelope.id, "follow-up");
+    clock.advance(2);
+    expect((await store.replyForemanMessage(appended.envelope.id, "queued again", {}, "append-claim"))?.envelope)
+      .toMatchObject({ status: "queued", elapsedMs: 6_000, completedAt: undefined });
+  } finally {
+    await store.close();
+  }
+});
+
 test("HumanActionCard answer is idempotent for the same claim token", async () => {
   const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
   try {

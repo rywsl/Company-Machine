@@ -8,6 +8,7 @@ export interface ForemanPlanEntry {
 
 export interface ForemanPlan {
   inboxId: string;
+  executionInboxId?: string;
   version: number;
   body: string;
   entries: ForemanPlanEntry[];
@@ -41,7 +42,8 @@ export function foremanPlanScope(metadata: Record<string, unknown>): string {
 
 export function projectForemanPlan(row: ForemanPlanRow): ForemanPlan {
   return { inboxId: row.id, version: Number(row.version), body: row.body, entries: JSON.parse(row.entries),
-    status: row.status, nativeReview: row.status === "ready" && Boolean(row.review_token) };
+    status: row.status, nativeReview: row.status === "ready" && Boolean(row.review_token),
+    ...(row.execution_id ? { executionInboxId: row.execution_id } : {}) };
 }
 
 export function nextForemanPlan(inboxId: string, old: ForemanPlan | undefined, patch: ForemanPlanPatch): ForemanPlan {

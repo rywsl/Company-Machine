@@ -1565,6 +1565,48 @@ describe("Foreman official Harness dispatch", () => {
     } finally { app.stop(); }
   });
 
+  test("sync and async Foreman structured questions pause and resume the original inbox", { timeout: 30_000 }, async () => {
+    for (const mode of ["sync", "async"] as const) {
+      const root = mkdtempSync(join(tmpdir(), "mao-foreman-question-"));
+      const spawn: OfficialSpawn = async () => fakeProcess([JSON.stringify({
+        type: "operator.signal",
+        kind: "question",
+        summary: "选择首期范围",
+        detail: "请选择一个首期交付范围。",
+        options: [{ value: "mvp", label: "可运行 MVP" }, { value: "production", label: "端到端生产" }],
+      })]);
+      const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false, foreman: { spawn } }) : undefined;
+      const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, ensureRuntime: async () => {}, spawn }) : undefined;
+      try {
+        const app = sync ?? asynchronous!;
+        const store = sync?.store ?? await asynchronous!.store;
+        await store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
+        const queued = await store.enqueueForemanTalk({ role: "user", body: "请选择首期范围", metadata: {} });
+        if (sync) await sync.foreman.dispatch(queued.envelope.id);
+        else {
+          await asynchronous!.recoverQueuedWork();
+          for (let attempt = 0; attempt < 100 && (await store.getForemanMessage(queued.envelope.id))?.status !== "paused"; attempt++) {
+            await new Promise((done) => setTimeout(done, 10));
+          }
+        }
+        const card = (await store.listHumanActionCards()).find((item) => item.kind === "foreman_question" && item.sourceRef === queued.envelope.id);
+        expect(card).toMatchObject({ sourceRef: queued.envelope.id, payload: { options: [{ value: "mvp", label: "可运行 MVP" }, { value: "production", label: "端到端生产" }] } });
+        const claimed = await app.fetch(new Request(`http://localhost/${mode === "sync" ? "api/v1" : "api/async"}/human-actions/${card!.id}/claim`, { method: "POST", body: JSON.stringify({ by: "tester" }) }));
+        const claim = await claimed.json() as { claimToken: string };
+        const answered = await app.fetch(new Request(`http://localhost/${mode === "sync" ? "api/v1" : "api/async"}/human-actions/${card!.id}/answer`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ claim_token: claim.claimToken, answer: { action: "select", value: "mvp" }, by: "tester" }),
+        }));
+        expect(answered.status).toBe(200);
+        expect(["queued", "claimed"]).toContain((await store.getForemanMessage(queued.envelope.id))?.status);
+        expect((await store.listTalkMessages()).some((message) => message.metadata.inbox_id === queued.envelope.id && message.body === "mvp")).toBe(true);
+      } finally {
+        if (sync) sync.stop();
+        else await asynchronous!.shutdown();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
   test("binds each Foreman deployment credential to its vendor profile and endpoint", () => {
     const keys = ["MAO_FOREMAN_ANTHROPIC_API_KEY", "MAO_FOREMAN_ANTHROPIC_BASE_URL", "MAO_FOREMAN_CODEX_API_KEY", "MAO_FOREMAN_CODEX_BASE_URL", "MAO_FOREMAN_KIMI_API_KEY", "MAO_FOREMAN_KIMI_BASE_URL", "MAO_FOREMAN_DEEPSEEK_API_KEY", "MAO_FOREMAN_DEEPSEEK_BASE_URL"];
     const previous = keys.map((key) => process.env[key]);

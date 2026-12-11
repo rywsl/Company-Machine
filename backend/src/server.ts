@@ -2758,7 +2758,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (result.code !== 200) return response({ error: result.code === 404 ? "计划不存在" : "计划尚未定稿或版本已更新" }, result.code);
       for (const event of result.events) events.notifyCommitted(event);
       if (result.queued) dispatchForemanIfConfigured(result.queued.envelope.id);
-      return response({ plan: result.plan, enabled: result.enabled, message: result.queued?.message });
+      const executionEnvelope = result.queued?.envelope
+        ?? store.getForemanMessage(result.plan.executionInboxId ?? inboxId);
+      return response({ plan: result.plan, enabled: result.enabled, message: result.queued?.message,
+        ...(executionEnvelope ? { foremanTurn: foreman.turnState(executionEnvelope) } : {}) });
     }
     const foremanCancel = url.pathname.match(/^\/api\/v1\/foreman\/inbox\/([^/]+)\/cancel$/);
     if (foremanCancel && request.method === "POST") {

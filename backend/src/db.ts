@@ -4283,6 +4283,7 @@ export class SqliteStore {
       const queued = live ? undefined : this.enqueueForemanTalk(planExecutionInput(plan, metadata));
       plan.status = "executing";
       plan.nativeReview = false;
+      plan.executionInboxId = queued?.envelope.id ?? inboxId;
       this.db.query("UPDATE foreman_plans SET status='executing',review_token=?,execution_id=? WHERE id=?")
         .run(live ? row.review_token : null, queued?.envelope.id ?? inboxId, inboxId);
       const enabled = replay && this.getForemanPlanMode();
