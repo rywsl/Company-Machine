@@ -30,7 +30,7 @@ import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
-import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type Event, type HarnessProfile } from "./models";
+import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type Event, type ForemanEnvelope, type HarnessProfile, type TalkMessage } from "./models";
 import { isMachineProducerProof } from "./machine-provenance";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness } from "./harness";
 import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
@@ -268,6 +268,7 @@ export interface AsyncDispatchers {
   /** External workers own official Harness execution. The async control plane only persists and dispatches durable IDs. */
   foreman?: (inboxId: string, store: AsyncBusinessStore) => Promise<void> | void;
   retryForeman?: (inboxId: string, store: AsyncBusinessStore) => Promise<void> | void;
+  appendForeman?: (inboxId: string, body: string, metadata: Record<string, unknown>, store: AsyncBusinessStore) => Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined>;
   operator?: (runId: string, store: AsyncBusinessStore) => Promise<void> | void;
   machine?: AsyncCoordinatorOptions["machine"];
   cancelRun?: (runId: string) => Promise<void> | void;
@@ -1446,6 +1447,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           ...(appendToInboxId ? { append_to_inbox_id: appendToInboxId } : {}),
           ...(references?.length ? { references } : {}),
         };
+        if (appendToInboxId) {
+          const append = (await dispatchersPromise).appendForeman;
+          if (!append) return response({ code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "目标厂长会话当前不能附加对话" }, 409);
+          const appended = await append(appendToInboxId, input.text.trim(), metadata, business);
+          if (!appended) return response({ code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "目标厂长会话当前不能附加对话" }, 409);
+          const foremanProfile = (await business.listHarnessProfiles()).find((profile) => profile.role === "foreman");
+          return response({ state: foremanProfile ? "accepted" : "waiting_foreman", setup_required: !foremanProfile, message: appended.message,
+            foremanTurn: { id: appended.envelope.id, messageId: appended.message.id, status: appended.envelope.status, cancellable: appended.envelope.status === "queued", queuedAt: appended.envelope.queuedAt, businessStatus: appended.envelope.businessStatus } }, 202);
+        }
         const queued = await business.enqueueForemanTalk({ body: input.text.trim(), role: "user", metadata }, feedback && businessSystemId ? {
           businessSystemId,
           projectId,
@@ -2794,6 +2804,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            if (!deferred) return response({ error: "human action card claim is invalid or expired" }, 409);
            await business.appendEvent("human-action.updated", { id: deferred.id, kind: deferred.kind, status: deferred.status, businessSystemId: deferred.businessSystemId, projectId: deferred.projectId });
            return response(deferred);
+         }
+         if (card.kind === "foreman_question") {
+           if (!card.sourceRef || typeof safeAnswer.value !== "string") return response({ error: "厂长问题缺少会话引用" }, 409);
+           const append = (await dispatchersPromise).appendForeman;
+           const appended = append ? await append(card.sourceRef, safeAnswer.value, { foreman_question_id: card.id }, business) : undefined;
+           if (!appended) return response({ error: "原厂长会话当前无法继续" }, 409);
          }
         if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session")) {
            if (!card.sourceRef) return response({ error: "Foreman 轮次缺少可重试引用" }, 409);

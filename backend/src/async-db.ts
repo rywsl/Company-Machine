@@ -3158,6 +3158,39 @@ export class AsyncBusinessStore {
     return row ? this.envelopeFromRow(row) : undefined;
   }
 
+  async appendForemanConversation(id: string, body: string, metadata: Record<string, unknown> = {}): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined> {
+    return this.atomic(async (db) => {
+      const current = await db.query<{ id: string; message_id: string; text: string; status: ForemanEnvelope["status"] }>(
+        "SELECT id,message_id,text,status FROM foreman_outbox WHERE id=?",
+      ).get(id);
+      if (!current || current.status === "cancelled") return undefined;
+      const original = await db.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
+      const sourceMetadata = parseJson(original?.metadata);
+      const message: TalkMessage = {
+        id: this.uuid(), role: "user", body,
+        metadata: { ...sourceMetadata, ...metadata, inbox_id: id, append_to_inbox_id: id },
+        createdAt: this.timestamp(),
+      };
+      await db.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
+        .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
+      const text = current.text ? `${current.text}\n\n${body}` : body;
+      if (current.status === "claimed" || current.status === "processing") {
+        await db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?")
+          .run(json({ ...sourceMetadata, append_pending: true }), current.message_id);
+      }
+      const events: Event[] = [await this.appendEventWith(db, "talk.message.created", message)];
+      if (["paused", "done", "failed"].includes(current.status)) {
+        await db.query("UPDATE foreman_outbox SET text=?,status='queued',claim_token=NULL,claimed_at=NULL,completed_at=NULL,last_event_at=?,business_status='not_started',business_reason='appended' WHERE id=?")
+          .run(text, message.createdAt, id);
+      } else {
+        await db.query("UPDATE foreman_outbox SET text=?,last_event_at=? WHERE id=?").run(text, message.createdAt, id);
+      }
+      const envelope = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      if (envelope.status === "queued") events.push(await this.appendEventWith(db, "foreman.message.requeued", { ...envelope, inboxId: id, reason: "appended" }));
+      return { message, envelope, events };
+    });
+  }
+
   async applyForemanMailboxWrite(inboxId: string, claimToken: string, request: { id: string; digest: string },
     apply: (store: AsyncBusinessStore) => Promise<CtlResponse>): Promise<CtlResponse> {
     const reject = (code: string, message: string): CtlResponse => ({ id: request.id, ok: false, result: null, error: { code, message } });

@@ -334,6 +334,19 @@ export class AsyncForemanCoordinator {
     await this.dispatch(id);
   }
 
+  async append(id: string, body: string, metadata: Record<string, unknown> = {}) {
+    const current = await this.options.store.getForemanMessage(id);
+    if (!current || current.status === "cancelled") return undefined;
+    if (["claimed", "processing"].includes(current.status)) {
+      await this.options.store.pauseForemanMessage(id);
+      await this.turns.get(id)?.close();
+    }
+    const appended = await this.options.store.appendForemanConversation(id, body, metadata);
+    if (!appended) return undefined;
+    if (appended.envelope.status === "queued") void this.dispatchRetry(id);
+    return appended;
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     await Promise.allSettled([...this.turns.values()].map((turn) => turn.close()));
@@ -587,6 +600,31 @@ export class AsyncForemanCoordinator {
             await store.appendEvent(`foreman.session.${event.type}`, { inboxId: id, ...receipt, ...(detail && { detail }) });
             continue;
           }
+          if (event.type === "operator.signal") {
+            const rawOptions = Array.isArray(event.metadata?.options) ? event.metadata.options : [];
+            const options: Array<string | { value: string; label: string }> = rawOptions.flatMap((option): Array<string | { value: string; label: string }> => {
+              if (typeof option === "string" && option.trim()) return [option.trim()];
+              if (option && typeof option === "object" && !Array.isArray(option)) {
+                const value = (option as Record<string, unknown>).value;
+                const label = (option as Record<string, unknown>).label;
+                return typeof value === "string" && value.trim() ? [{ value: value.trim(), label: typeof label === "string" ? label : value.trim() }] : [];
+              }
+              return [];
+            });
+            const summary = typeof event.metadata?.summary === "string" ? event.metadata.summary.trim() : typeof event.text === "string" ? event.text.trim() : "";
+            if (event.metadata?.kind === "question" && summary && options.length > 0) {
+              const card = await store.createHumanActionCard({
+                kind: "foreman_question", title: summary, summary, detail: typeof event.metadata.detail === "string" ? event.metadata.detail : undefined,
+                businessSystemId: systemId, projectId, sourceRef: id, payload: { options },
+                answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
+                idempotencyKey: `foreman-question:${id}:${summary}:${JSON.stringify(options)}`,
+              });
+              await store.appendEvent("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
+              await store.pauseForemanMessage(id);
+              await turn.close();
+              return "foreman-question";
+            }
+          }
           if (event.type === "plan.update" && event.plan) {
             await plan.observeUpdate(event.plan);
           }
@@ -613,6 +651,7 @@ export class AsyncForemanCoordinator {
       } catch (error) {
         failure = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
       }
+      if (failure === "foreman-question") return;
       if (session?.reportedCost && !await store.recordHarnessCostReceipt("foreman", id, claimToken, session.reportedCost)) return;
       await turn.close();
       if (failure) {
@@ -1392,6 +1431,7 @@ export function createAsyncDispatchers(options: AsyncCoordinatorOptions) {
   return {
     foreman: (id: string) => foreman.dispatch(id),
     retryForeman: (id: string) => foreman.dispatchRetry(id),
+    appendForeman: (id: string, body: string, metadata: Record<string, unknown>) => foreman.append(id, body, metadata),
     cancelForeman: (id: string) => foreman.cancel(id),
     operator: (runId: string) => operator.dispatch(runId),
     cancelRun: (runId: string) => operator.cancelRun(runId),

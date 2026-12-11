@@ -166,6 +166,17 @@ export class ForemanCoordinator {
     return this.turnState(resumed.foremanTurn);
   }
 
+  append(id: string, body: string, metadata: Record<string, unknown> = {}) {
+    const current = this.options.store.getForemanMessage(id);
+    if (!current || current.status === "cancelled") return undefined;
+    if (current.status === "claimed" && this.turns.has(id)) this.pause(id);
+    const appended = this.options.store.appendForemanConversation(id, body, metadata);
+    if (!appended) return undefined;
+    for (const event of appended.events) this.options.events.notifyCommitted(event);
+    if (appended.envelope.status === "queued") void this.dispatchRetry(id);
+    return appended;
+  }
+
   stop(): void {
     this.closed = true;
     for (const { turn } of this.turns.values()) void turn.close();
@@ -535,6 +546,33 @@ export class ForemanCoordinator {
             });
             this.options.events.notifyCommitted(recorded);
             continue;
+          }
+          if (event.type === "operator.signal") {
+            const metadata = event.metadata ?? {};
+            const rawOptions = Array.isArray(metadata.options) ? metadata.options : [];
+            const options: Array<string | { value: string; label: string }> = rawOptions.flatMap((option): Array<string | { value: string; label: string }> => {
+              if (typeof option === "string" && option.trim()) return [option.trim()];
+              if (option && typeof option === "object" && !Array.isArray(option)) {
+                const value = (option as Record<string, unknown>).value;
+                const label = (option as Record<string, unknown>).label;
+                return typeof value === "string" && value.trim() ? [{ value: value.trim(), label: typeof label === "string" ? label : value.trim() }] : [];
+              }
+              return [];
+            });
+            const summary = typeof metadata.summary === "string" ? metadata.summary.trim() : typeof event.text === "string" ? event.text.trim() : "";
+            const kind = typeof metadata.kind === "string" ? metadata.kind : "";
+            if (kind === "question" && summary && options.length > 0) {
+              const card = this.options.store.createHumanActionCard({
+                kind: "foreman_question", title: summary, summary, detail: typeof metadata.detail === "string" ? metadata.detail : undefined,
+                businessSystemId: typeof message.business_system_id === "string" ? message.business_system_id : undefined,
+                projectId, sourceRef: id, payload: { options },
+                answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
+                idempotencyKey: `foreman-question:${id}:${summary}:${JSON.stringify(options)}`,
+              });
+              this.options.events.publish("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
+              this.pause(id);
+              break;
+            }
           }
           const isReply = event.type === "text.delta" || (event.type === "session.finished" && !receivedDelta);
           const text = event.text === undefined ? undefined : isReply ? redactor.write(event.text) : redactForemanText(event.text, credential?.value);
