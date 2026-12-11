@@ -1,7 +1,7 @@
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
 
-export type HumanActionCardKind = "secret_request" | "browser_authorization" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request" | "harness_credential" | "constitution_proposal";
+export type HumanActionCardKind = "secret_request" | "browser_authorization" | "foreman_unavailable" | "foreman_failed" | "foreman_question" | "capability_resolution" | "constitution_request" | "harness_credential" | "constitution_proposal";
 export type HumanActionCardStatus = "open" | "claimed" | "answered" | "validated" | "applied" | "cancelled" | "expired" | "rejected";
 
 export interface HumanActionCard {
@@ -81,6 +81,18 @@ export function validateHumanActionAnswer(card: Pick<HumanActionCard, "kind" | "
     return { action, ...(comment ? { comment } : {}) };
   }
   const action = value.action;
+  if (card.kind === "foreman_question") {
+    if (value.action === "defer") return { action: "defer" };
+    if (value.action !== "select" || typeof value.value !== "string" || !value.value.trim()) throw new Error("HUMAN_ACTION_OPTION_INVALID");
+    const options = Array.isArray(card.payload.options) ? card.payload.options : [];
+    const allowed = options.flatMap((option) => {
+      if (typeof option === "string") return [option];
+      if (option && typeof option === "object" && !Array.isArray(option) && typeof (option as Record<string, unknown>).value === "string") return [(option as Record<string, unknown>).value as string];
+      return [];
+    });
+    if (!allowed.includes(value.value)) throw new Error("HUMAN_ACTION_OPTION_INVALID");
+    return { action: "select", value: value.value };
+  }
   const allowed = card.kind === "foreman_unavailable" ? ["configure", "acknowledge", "defer"]
     : card.kind === "foreman_failed" ? ["retry", "acknowledge", "defer"]
       : card.kind === "capability_resolution" ? ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"]

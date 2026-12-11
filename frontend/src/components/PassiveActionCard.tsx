@@ -22,6 +22,7 @@ const KIND_BADGE: Record<string, { label: string; tone: "warn" | "bad" | "good" 
   constitution_request: { label: "治理申请", tone: "quiet" },
   foreman_unavailable: { label: "厂长待就绪", tone: "warn" },
   foreman_failed: { label: "厂长轮次异常", tone: "bad" },
+  foreman_question: { label: "厂长需要选择", tone: "warn" },
 };
 
 const ACTION_LABELS: Record<string, string> = {
@@ -47,6 +48,7 @@ function humanActionLabel(card: HumanActionCard): string | undefined {
   const answer = card.answer;
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) return undefined;
   const action = typeof answer.action === "string" ? answer.action : undefined;
+  if (action === "select" && typeof answer.value === "string") return answer.value;
   if (action) return ACTION_LABELS[action] ?? action;
   const state = typeof answer.state === "string" ? answer.state : undefined;
   if (state === "available") return "配置资源并完成验证";
@@ -86,6 +88,7 @@ export function PassiveActionCard({
   const harnessCred = card.kind === "harness_credential";
   const unavailable = card.kind === "foreman_unavailable";
   const failed = card.kind === "foreman_failed";
+  const question = card.kind === "foreman_question";
   const capability = card.kind === "capability_resolution";
   const constitutionReq = card.kind === "constitution_request";
   const constitutionProp = card.kind === "constitution_proposal";
@@ -425,6 +428,18 @@ export function PassiveActionCard({
             >
               提交治理申请
             </button>
+          )}
+
+          {question && (
+            <div className="passive-card-option-list" role="group" aria-label="厂长问题选项">
+              {(Array.isArray(card.payload.options) ? card.payload.options : []).map((option, index) => {
+                const record = option && typeof option === "object" && !Array.isArray(option) ? option as Record<string, unknown> : undefined;
+                const value = typeof option === "string" ? option : typeof record?.value === "string" ? record.value : undefined;
+                const label = typeof option === "string" ? option : typeof record?.label === "string" ? record.label : value;
+                if (!value || !label) return null;
+                return <button key={`${value}:${index}`} type="button" className="secondary-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "select", value })}>{busyAction === "answer" ? "提交中…" : label}</button>;
+              })}
+            </div>
           )}
 
           {!secret && (

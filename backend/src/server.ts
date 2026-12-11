@@ -2406,6 +2406,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const scope = talkScopeMetadata(body, principal, store);
       if (scope.error) return response(scope.error, scope.status);
       const metadata = { ...(scope.metadata ?? {}) };
+      const appendToInboxId = typeof metadata.append_to_inbox_id === "string" ? metadata.append_to_inbox_id : undefined;
+      if (appendToInboxId) {
+        const appended = foreman.append(appendToInboxId, redactText(text), metadata);
+        if (!appended) return response({ code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "目标厂长会话当前不能附加对话" }, 409);
+        return response({ ...foremanQueueState(), message: appended.message, eventCursor: store.latestEventSequence(), foremanTurn: foreman.turnState(appended.envelope) }, 202);
+      }
       const improvement = improvementFromTalk(metadata);
       if (improvement) metadata.improvement_id = improvement.id;
       const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata }, true);
@@ -2542,6 +2548,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           if (!deferred) return response({ error: "human action card claim is invalid or expired" }, 409);
           events.publish("human-action.updated", { id: deferred.id, kind: deferred.kind, status: deferred.status, businessSystemId: deferred.businessSystemId, projectId: deferred.projectId });
           return response(deferred);
+        }
+        if (card.kind === "foreman_question") {
+          if (!card.sourceRef || typeof safeAnswer.value !== "string") return response({ error: "厂长问题缺少会话引用" }, 409);
+          const appended = foreman.append(card.sourceRef, safeAnswer.value, { foreman_question_id: card.id });
+          if (!appended) return response({ error: "原厂长会话当前无法继续" }, 409);
         }
         if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session")) {
           if (!card.sourceRef) return response({ error: "Foreman 轮次缺少可重试引用" }, 409);
@@ -3501,6 +3512,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const scope = talkScopeMetadata(body, principal, store);
       if (scope.error) return response(scope.error, scope.status);
       const metadata = { ...(scope.metadata ?? {}) };
+      const appendToInboxId = typeof metadata.append_to_inbox_id === "string" ? metadata.append_to_inbox_id : undefined;
+      if (appendToInboxId) {
+        const appended = foreman.append(appendToInboxId, redactText(text), metadata);
+        if (!appended) return response({ code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "目标厂长会话当前不能附加对话" }, 409);
+        return response({ ...foremanQueueState(), message: appended.message, eventCursor: store.latestEventSequence(), foremanTurn: foreman.turnState(appended.envelope) }, 202);
+      }
       const improvement = improvementFromTalk(metadata);
       if (improvement) metadata.improvement_id = improvement.id;
       const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata }, true);

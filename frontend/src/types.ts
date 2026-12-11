@@ -402,7 +402,7 @@ export interface OperatorSignal {
 export interface HumanActionCard {
   id: string;
   correlationId?: string;
-  kind: "secret_request" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request" | "harness_credential" | "constitution_proposal" | string;
+  kind: "secret_request" | "foreman_unavailable" | "foreman_failed" | "foreman_question" | "capability_resolution" | "constitution_request" | "harness_credential" | "constitution_proposal" | string;
   status: "open" | "claimed" | "answered" | "validated" | "applied" | "cancelled" | "expired" | "rejected" | string;
   businessSystemId?: string;
   projectId?: string;

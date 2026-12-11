@@ -9,16 +9,19 @@ test("Foreman question answers can append to a completed session", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {
     const system = app.store.createBusinessSystem({ name: "Question continuation" });
-    const original = app.store.enqueueForemanTalk({ body: "请确认配置", metadata: { business_system_id: system.id } }).envelope;
+    const originalTask = app.store.enqueueForemanTalk({ body: "请确认配置", metadata: { business_system_id: system.id } });
+    const original = originalTask.envelope;
     expect(app.store.claimForemanMessage(original.id)).toBeDefined();
     app.store.finishForemanTurn(original.id, { reply: { body: "请选择一个方案", metadata: { inbox_id: original.id } } });
     const response = await app.fetch(new Request("http://localhost/api/web/talk", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ text: "请确认配置\n方案 A", business_system_id: system.id, append_to_inbox_id: original.id }),
     }));
-    expect(response.status).toBe(201);
+    expect(response.status).toBe(202);
     const result = await response.json();
     expect(result.message.metadata.append_to_inbox_id).toBe(original.id);
+    expect(result.foremanTurn.id).toBe(original.id);
+    expect(app.store.listForemanTurns([originalTask.message.id])).toHaveLength(1);
   } finally { app.stop(); }
 });
 

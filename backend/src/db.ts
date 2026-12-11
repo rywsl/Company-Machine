@@ -3196,6 +3196,44 @@ export class SqliteStore {
     }).immediate();
   }
 
+  /**
+   * Adds a user message to an existing Foreman turn. The turn id stays stable
+   * so the official Harness session and the UI conversation remain the same.
+   * A live claim finishes its current prompt first, then is requeued for the
+   * appended input. Queued and paused turns can be dispatched immediately.
+   */
+  appendForemanConversation(id: string, body: string, metadata: Record<string, unknown> = {}): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined {
+    return this.db.transaction(() => {
+      const current = this.db.query<{ id: string; message_id: string; text: string; status: ForemanEnvelope["status"] }>(
+        "SELECT id,message_id,text,status FROM foreman_outbox WHERE id=?",
+      ).get(id);
+      if (!current || current.status === "cancelled") return undefined;
+      const original = this.db.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
+      const sourceMetadata = parseJson(original?.metadata);
+      const message: TalkMessage = {
+        id: this.uuid(), role: "user", body,
+        metadata: { ...sourceMetadata, ...metadata, inbox_id: id, append_to_inbox_id: id },
+        createdAt: this.timestamp(),
+      };
+      this.db.query("INSERT INTO business_talk_messages (id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
+        .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
+      const text = current.text ? `${current.text}\n\n${body}` : body;
+      const events: Event[] = [this.appendEvent("talk.message.created", message)];
+      if (current.status === "claimed" || current.status === "processing") {
+        this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json({ ...sourceMetadata, append_pending: true }), current.message_id);
+      }
+      if (current.status === "paused" || current.status === "done" || current.status === "failed") {
+        this.db.query("UPDATE foreman_outbox SET text=?,status='queued',claim_token=NULL,claimed_at=NULL,completed_at=NULL,last_event_at=?,business_status='not_started',business_reason='appended' WHERE id=?")
+          .run(text, message.createdAt, id);
+      } else {
+        this.db.query("UPDATE foreman_outbox SET text=?,last_event_at=? WHERE id=?").run(text, message.createdAt, id);
+      }
+      const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      if (envelope.status === "queued") events.push(this.appendEvent("foreman.message.requeued", { ...envelope, inboxId: id, reason: "appended" }));
+      return { message, envelope, events };
+    }).immediate();
+  }
+
   enqueueOperatorConfigurationTasks(tasks: readonly OperatorConfigurationTask[]) {
     return this.db.transaction(() => tasks.flatMap(({ key, body, metadata }) => {
       const recordKey = `operator-configuration:${createHash("sha256").update(key).digest("hex")}`;
@@ -3507,15 +3545,20 @@ export class SqliteStore {
       const completedAt = this.timestamp();
       const current = this.db.query<{ message_id: string; started_at: string | null; queued_at: string | null; created_at: string }>("SELECT message_id,started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)").get(id, result.claimToken ?? null, result.claimToken ?? null);
       if (!current) return [];
+      const sourceMetadata = this.talkMessageMetadata(current.message_id);
+      const appended = sourceMetadata.append_pending === true;
       const linkedSignals = this.db.query<PermissionSignalRow>(permissionTurnSignals).all(id);
       const { pending, reason } = permissionTurnDisposition(linkedSignals, result.businessStatus);
       const businessStatus = reason ? "no_change" : result.businessStatus;
       const faultOutcome = faultTurnOutcome(linkedSignals.find(signal => signal.fault_status)?.fault_status, businessStatus);
       const businessReason = reason ?? result.businessReason;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
-      const completed = this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)")
-        .run(completedAt, completedAt, elapsedMs, faultOutcome ?? businessStatus ?? "no_change", businessReason ?? null, id, result.claimToken ?? null, result.claimToken ?? null);
+      const completed = this.db.query(`UPDATE foreman_outbox SET status=?,completed_at=?,claim_token=NULL,claimed_at=NULL,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)`)
+        .run(appended ? "queued" : "done", appended ? null : completedAt, completedAt, elapsedMs,
+          appended ? "not_started" : faultOutcome ?? businessStatus ?? "no_change", appended ? "appended" : businessReason ?? null,
+          id, result.claimToken ?? null, result.claimToken ?? null);
       if (!completed.changes) return [];
+      if (appended) this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json({ ...sourceMetadata, append_pending: false }), current.message_id);
       const events: Event[] = [];
       if (pending.length || linkedSignals.some(({ source }) => source === operatorFaultSource) || Object.hasOwn(result, "businessStatus")) {
         const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : businessStatus === "failed" ? "failed" : "no_change";
@@ -3547,7 +3590,10 @@ export class SqliteStore {
         } });
         events.push(this.appendEvent("talk.foreman.replied", { ...message, inboxId: id }));
       }
-      events.push(this.appendEvent("foreman.message.done", this.getForemanMessage(id)!));
+      const updated = this.getForemanMessage(id)!;
+      events.push(this.appendEvent(appended ? "foreman.message.requeued" : "foreman.message.done", {
+        ...updated, inboxId: id, ...(appended ? { reason: "appended" } : {}),
+      }));
       return events;
     }).immediate();
   }
