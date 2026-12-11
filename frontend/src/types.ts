@@ -784,6 +784,7 @@ export interface TalkMessage {
 
 export interface ForemanPlan {
   inboxId: string;
+  executionInboxId?: string;
   version: number;
   body: string;
   entries: Array<{ content: string; status: "pending" | "in_progress" | "completed"; priority: "high" | "medium" | "low" }>;

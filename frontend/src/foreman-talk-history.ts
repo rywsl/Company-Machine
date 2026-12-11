@@ -11,7 +11,17 @@ export type TalkTurnGroup = {
   inboxId?: string;
   turn?: ForemanTurn;
   source?: TalkMessage;
+  /** All user messages in this continuous Foreman conversation. */
+  sources: TalkMessage[];
   replies: TalkMessage[];
+  /** Messages in chronological order, including generated execution prompts. */
+  messages: TalkMessage[];
+  /** Inbox ids projected into this continuous conversation. */
+  inboxIds: string[];
+  executionInboxId?: string;
+  executionTurn?: ForemanTurn;
+  /** Generated plan execution prompts remain in history but are hidden in the chat. */
+  hiddenMessageIds: string[];
 };
 
 function time(value?: string) {
@@ -19,7 +29,48 @@ function time(value?: string) {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-export function groupForemanTalk(messages: TalkMessage[], turns: Record<string, ForemanTurn>): TalkTurnGroup[] {
+function messageTime(message: TalkMessage): number | undefined {
+  return time(message.createdAt) ?? time(message.at);
+}
+
+function isPlanExecutionSource(message: TalkMessage): boolean {
+  return message.role !== "foreman"
+    && typeof message.metadata?.foreman_plan_source === "string"
+    && /^执行以下已确认的计划(?:。|\n|$)/u.test(String(message.body ?? "").trim());
+}
+
+function mergePlanExecutionGroups(groups: TalkTurnGroup[], turns: Record<string, ForemanTurn>, executionPlanSources: Record<string, string>): TalkTurnGroup[] {
+  const byInbox = new Map(groups.flatMap((group) => group.inboxId ? [[group.inboxId, group] as const] : []));
+  const merged = new Set<string>();
+  for (const execution of groups) {
+    if (!execution.inboxId) continue;
+    const source = execution.sources.find((message) => isPlanExecutionSource(message));
+    const planInboxId = typeof source?.metadata?.foreman_plan_source === "string"
+      ? source.metadata.foreman_plan_source
+      : executionPlanSources[execution.inboxId];
+    const target = planInboxId ? byInbox.get(planInboxId) : undefined;
+    if (!target || target === execution) continue;
+    target.messages.push(...execution.messages);
+    target.sources.push(...execution.sources);
+    target.replies.push(...execution.replies);
+    target.inboxIds.push(...execution.inboxIds);
+    target.executionInboxId = execution.inboxId;
+    target.executionTurn = execution.turn;
+    target.turn = execution.turn ?? target.turn;
+    target.hiddenMessageIds.push(...execution.sources.filter(isPlanExecutionSource).flatMap((message) => message.id ? [message.id] : []));
+    target.messages.sort((left, right) => {
+      const leftTime = messageTime(left) ?? Number.MIN_SAFE_INTEGER;
+      const rightTime = messageTime(right) ?? Number.MIN_SAFE_INTEGER;
+      return leftTime - rightTime || (left.role === "foreman" ? 1 : 0) - (right.role === "foreman" ? 1 : 0);
+    });
+    target.sources.sort((left, right) => (messageTime(left) ?? Number.MIN_SAFE_INTEGER) - (messageTime(right) ?? Number.MIN_SAFE_INTEGER));
+    target.replies.sort((left, right) => (messageTime(left) ?? Number.MIN_SAFE_INTEGER) - (messageTime(right) ?? Number.MIN_SAFE_INTEGER));
+    merged.add(execution.key);
+  }
+  return groups.filter((group) => !merged.has(group.key));
+}
+
+export function groupForemanTalk(messages: TalkMessage[], turns: Record<string, ForemanTurn>, executionPlanSources: Record<string, string> = {}): TalkTurnGroup[] {
   const turnsByInbox = new Map(Object.values(turns).map(turn => [turn.id, turn]));
   const groups = new Map<string, TalkTurnGroup>();
   for (const [index, message] of messages.entries()) {
@@ -27,13 +78,27 @@ export function groupForemanTalk(messages: TalkMessage[], turns: Record<string, 
     const key = inboxId ?? `unlinked:${message.id ?? index}`;
     let group = groups.get(key);
     if (!group) {
-      group = { key, inboxId, turn: inboxId ? turnsByInbox.get(inboxId) : undefined, replies: [] };
+      group = {
+        key,
+        inboxId,
+        turn: inboxId ? turnsByInbox.get(inboxId) : undefined,
+        replies: [],
+        sources: [],
+        messages: [],
+        inboxIds: inboxId ? [inboxId] : [],
+        hiddenMessageIds: [],
+      };
       groups.set(key, group);
     }
+    group.messages.push(message);
     if (isForemanReply(message)) group.replies.push(message);
-    else group.source = message;
+    else {
+      group.sources.push(message);
+      if (!group.source) group.source = message;
+    }
   }
-  const chronological = [...groups.values()].map(group => {
+  const projected = mergePlanExecutionGroups([...groups.values()], turns, executionPlanSources);
+  const chronological = projected.map(group => {
     const { turn, source } = group;
     const standalone = !group.inboxId ? group.replies[0] : undefined;
     const started = time(turn?.createdAt) ?? time(source?.createdAt) ?? time(source?.at) ?? time(turn?.queuedAt)

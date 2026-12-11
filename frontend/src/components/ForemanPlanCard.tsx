@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { t, type Locale } from "../i18n";
 import type { ForemanPlan } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -12,16 +13,25 @@ export function ForemanPlanIcon() {
   return <span className="foreman-plan-icon" aria-hidden="true" />;
 }
 
-export function ForemanPlanCard({ plan, locale, pending, disabled, error, onExecute, onRequestRevision }: {
+export function ForemanPlanCard({ plan, locale, pending, disabled, error, collapsed = false, onExecute, onRequestRevision }: {
   plan: ForemanPlan;
   locale: Locale;
   pending: boolean;
   disabled: boolean;
   error?: string;
+  collapsed?: boolean;
   onExecute: () => void;
   onRequestRevision: () => void;
 }) {
   const id = `foreman-plan-title-${plan.inboxId}`;
+  const contentId = `foreman-plan-content-${plan.inboxId}`;
+  const [expanded, setExpanded] = useState(!collapsed);
+  const planKey = `${plan.inboxId}:${plan.version}`;
+  const previousPlanKey = useRef(planKey);
+  useEffect(() => {
+    if (previousPlanKey.current !== planKey || collapsed) setExpanded(!collapsed);
+    previousPlanKey.current = planKey;
+  }, [collapsed, planKey]);
   const progress = plan.entries.length > 0 && (
     <ul className="foreman-plan-steps" aria-label={t(locale, "foremanPlanProgress")}>
       {plan.entries.map((entry, index) => (
@@ -34,13 +44,21 @@ export function ForemanPlanCard({ plan, locale, pending, disabled, error, onExec
     </ul>
   );
   return (
-    <section className="foreman-plan-card" aria-labelledby={id}>
+    <section className={`foreman-plan-card${expanded ? " is-expanded" : " is-collapsed"}`} aria-labelledby={id}>
       <header className="foreman-plan-header">
-        <ForemanPlanIcon />
-        <strong id={id}>{t(locale, "foremanProposedPlan")}</strong>
+        <button
+          type="button"
+          className="foreman-plan-toggle"
+          aria-expanded={expanded}
+          aria-controls={contentId}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <ForemanPlanIcon />
+          <strong id={id}>{t(locale, "foremanProposedPlan")}</strong>
+        </button>
         {plan.status === "draft" && <span className="foreman-plan-status" role="status">{t(locale, "foremanPlanDraft")}</span>}
       </header>
-      <div className="foreman-plan-content">
+      <div id={contentId} className="foreman-plan-content" hidden={!expanded}>
         {plan.body && <MarkdownRenderer source={plan.body} />}
         {progress && (plan.body ? (
           <details className="foreman-plan-progress" open={plan.status === "draft"}>

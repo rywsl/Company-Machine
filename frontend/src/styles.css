@@ -2388,6 +2388,22 @@ button:disabled {
 .foreman-plan-header {
   border-bottom: 1px solid var(--line-soft);
 }
+.foreman-plan-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+}
+.foreman-plan-toggle:focus-visible,
+.foreman-question-collapse:focus-visible,
+.foreman-question-collapsed-summary:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
 .foreman-plan-header strong {
   color: var(--text-primary);
   font-size: 12px;
