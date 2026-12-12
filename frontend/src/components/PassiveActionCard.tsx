@@ -82,6 +82,7 @@ export function PassiveActionCard({
   const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
   const [cancelledLocally, setCancelledLocally] = useState(false);
   const [questionSelection, setQuestionSelection] = useState<string>();
+  const [customQuestionInput, setCustomQuestionInput] = useState("");
   const [questionCollapsed, setQuestionCollapsed] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [evidence, setEvidence] = useState<HumanActionEvidence | null>(null);
@@ -107,6 +108,7 @@ export function PassiveActionCard({
     return value && label ? [{ value, label, key: `${value}:${index}` }] : [];
   });
   const selectedQuestionLabel = questionOptions.find(({ value }) => value === questionSelection)?.label ?? questionSelection;
+  const allowCustomQuestionInput = card.payload.allow_custom !== false && card.payload.allowCustomInput !== false;
   const referenceButton = onAskForeman && (
     <AskForemanButton
       compact
@@ -456,13 +458,36 @@ export function PassiveActionCard({
                   {selectedQuestionLabel ? `已选择：${selectedQuestionLabel}` : "问题选项"}
                 </button>
               ) : (
-                <div className="passive-card-option-list" role="group" aria-label="厂长问题选项">
-                  {questionOptions.map(({ value, label, key }) => (
-                    <button key={key} type="button" className="secondary-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "select", value })}>
-                      {busyAction === "answer" ? "提交中…" : label}
-                    </button>
-                  ))}
-                </div>
+                <>
+                  <div className="passive-card-option-list" role="group" aria-label="厂长问题选项">
+                    {questionOptions.map(({ value, label, key }) => (
+                      <button key={key} type="button" className="secondary-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "select", value })}>
+                        {busyAction === "answer" ? "提交中…" : label}
+                      </button>
+                    ))}
+                  </div>
+                  {allowCustomQuestionInput && (
+                    <form
+                      className="foreman-question-custom"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        const value = customQuestionInput.trim();
+                        if (value) void submitAnswer({ action: "select", value });
+                      }}
+                    >
+                      <input
+                        value={customQuestionInput}
+                        aria-label="自定义回答"
+                        placeholder="其他，请输入你的方案"
+                        disabled={busyAction !== null}
+                        onChange={(event) => setCustomQuestionInput(event.target.value)}
+                      />
+                      <button type="submit" disabled={!customQuestionInput.trim() || busyAction !== null}>
+                        {busyAction === "answer" ? "提交中…" : "提交"}
+                      </button>
+                    </form>
+                  )}
+                </>
               )}
             </section>
           )}
