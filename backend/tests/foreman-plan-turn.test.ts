@@ -16,6 +16,7 @@ test("Foreman contracts use the structured question event", () => {
     expect(`${contract}\n${planContract}`).toContain("kind=question");
     expect(`${contract}\n${planContract}`).toContain("options");
     expect(`${contract}\n${planContract}`).toMatch(/value.*label/iu);
+    expect(`${contract}\n${planContract}`).toContain("allow_custom");
   }
 });
 

@@ -1592,15 +1592,21 @@ describe("Foreman official Harness dispatch", () => {
           }
         }
         const card = (await store.listHumanActionCards()).find((item) => item.kind === "foreman_question" && item.sourceRef === queued.envelope.id);
-        expect(card).toMatchObject({ sourceRef: queued.envelope.id, payload: { options: [{ value: "mvp", label: "可运行 MVP" }, { value: "production", label: "端到端生产" }] } });
+        expect(card).toMatchObject({
+          sourceRef: queued.envelope.id,
+          payload: {
+            options: [{ value: "mvp", label: "可运行 MVP" }, { value: "production", label: "端到端生产" }],
+            allowCustomInput: true,
+          },
+        });
         const claimed = await app.fetch(new Request(`http://localhost/${mode === "sync" ? "api/v1" : "api/async"}/human-actions/${card!.id}/claim`, { method: "POST", body: JSON.stringify({ by: "tester" }) }));
         const claim = await claimed.json() as { claimToken: string };
         const answered = await app.fetch(new Request(`http://localhost/${mode === "sync" ? "api/v1" : "api/async"}/human-actions/${card!.id}/answer`, {
-          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ claim_token: claim.claimToken, answer: { action: "select", value: "mvp" }, by: "tester" }),
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ claim_token: claim.claimToken, answer: { action: "select", value: "不复用，重新搭建" }, by: "tester" }),
         }));
         expect(answered.status).toBe(200);
         expect(["queued", "claimed"]).toContain((await store.getForemanMessage(queued.envelope.id))?.status);
-        expect((await store.listTalkMessages()).some((message) => message.metadata.inbox_id === queued.envelope.id && message.body === "mvp")).toBe(true);
+        expect((await store.listTalkMessages()).some((message) => message.metadata.inbox_id === queued.envelope.id && message.body === "不复用，重新搭建")).toBe(true);
       } finally {
         if (sync) sync.stop();
         else await asynchronous!.shutdown();

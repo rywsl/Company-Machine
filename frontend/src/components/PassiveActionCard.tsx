@@ -137,6 +137,7 @@ export function PassiveActionCard({
       setInputValue("");
       if (question && answerPayload.action === "select" && typeof answerPayload.value === "string") {
         setQuestionSelection(answerPayload.value);
+        setCustomQuestionInput("");
         setQuestionCollapsed(true);
       }
       setFeedback(action === "retry" ? answerPayload.action === "recover_session" ? "已提交会话恢复，正在原会话中继续。" : "重试已提交，正在重新连接厂长。" : "已验证并生效，关联流程正在自动恢复。");
@@ -479,6 +480,7 @@ export function PassiveActionCard({
                         value={customQuestionInput}
                         aria-label="自定义回答"
                         placeholder="其他，请输入你的方案"
+                        maxLength={4000}
                         disabled={busyAction !== null}
                         onChange={(event) => setCustomQuestionInput(event.target.value)}
                       />

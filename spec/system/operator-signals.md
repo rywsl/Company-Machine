@@ -4,7 +4,7 @@ Operator 运行期间遇到能力边界、缺少资源、权限请求、失败�
 
 ## 消息字段
 
-每条消息包含 `runId`、`unitRunId`、`unitId`、`businessSystemId`、面向人的 `summary`，可选的 `detail`、`requiredResource`、`requestedAction` 和文件或物料 `refs`。`kind` 支持 `permission_request`、`secret_request`、`resource_request`、`blocked`、`failed`、`artifact_produced`、`completed` 和 `question`。`severity` 支持 `info`、`warning`、`blocking` 和 `error`。`permission_request` 可以增加结构化 `permissionRequest`，字段包括 `runAs`、`uid`、`gid`、`linuxCapabilities`、`noNewPrivileges`、`readOnly`、`writableMounts`、`sourceWrite`、`mcpTools`、`services` 和 `network`。
+每条消息包含 `runId`、`unitRunId`、`unitId`、`businessSystemId`、面向人的 `summary`，可选的 `detail`、`requiredResource`、`requestedAction` 和文件或物料 `refs`。`kind` 支持 `permission_request`、`secret_request`、`resource_request`、`blocked`、`failed`、`artifact_produced`、`completed` 和 `question`。`severity` 支持 `info`、`warning`、`blocking` 和 `error`。`permission_request` 可以增加结构化 `permissionRequest`，字段包括 `runAs`、`uid`、`gid`、`linuxCapabilities`、`noNewPrivileges`、`readOnly`、`writableMounts`、`sourceWrite`、`mcpTools`、`services` 和 `network`。`question` 还要求 `options` 为非空的 `{value,label}` 数组，可选 `allow_custom` 布尔值。未提供 `allow_custom` 时人工问题卡保留第四行自由文本输入，传入 `false` 时只接受预置选项。自由文本与预置选项都沿用原 Foreman `inboxId` 追加回答，长度上限为 4000 个字符。
 
 Harness 可以通过 `mao.operator_signal` 事件发送消息。脚本 Operator 使用同一平台消息端口，平台写入 `MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md` 和按需读取的 `contract/` 文件，项目自身的 `AGENTS.md` 与文档仍属于项目输入。
 
