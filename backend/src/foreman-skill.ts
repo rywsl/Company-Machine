@@ -5,12 +5,12 @@ import foremanMailboxClient from "./foreman-mailbox-client.mjs" with { type: "te
 export function foremanSkillPrompt(locale: "zh-CN" | "en-US"): string {
   return locale === "en-US"
     ? [
-      "Foreman skill index: read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md, then only the next fragment.",
-      "When MAO_FOREMAN_MAILBOX is set, use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs, read its receipt, and never invent requestId, operation or response paths. Use management.capabilities and management.help for operations. Use project.register, project.secret.request, business.graph or research.*. Mailbox requests are control-plane communication.",
+      "Read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md and the needed fragment.",
+      "With MAO_FOREMAN_MAILBOX, call $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs, read its receipt, and use management.capabilities and management.help. For a user choice call operator.signal with kind=question, summary, optional detail and options[{value,label}], then stop after accepted. Use project.register, project.secret.request, business.graph and research.*. Mailbox calls are control-plane communication.",
     ].join(" ")
     : [
       "Foreman 专属 skill 索引位于 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md，只读取下一步操作所需的分片。",
-      "设置 MAO_FOREMAN_MAILBOX 后使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取同一请求回执，不要自行改写 requestId、operation 或响应路径。management.capabilities 和 management.help 用于发现操作和参数。project.register、project.secret.request、business.graph 和 research.* 是已登记的操作族，邮箱请求属于控制面通信。",
+      "设置 MAO_FOREMAN_MAILBOX 后使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取同一请求回执，不要自行改写 requestId、operation 或响应路径。management.capabilities 和 management.help 用于发现操作和参数。需要用户选择时使用 operator.signal，参数为 kind=question、summary、可选 detail 和 options[{value,label}]，收到 accepted 回执后立即结束本轮。project.register、project.secret.request、business.graph 和 research.* 是已登记的操作族，邮箱请求属于控制面通信。",
     ].join(" ");
 }
 
@@ -25,6 +25,7 @@ const fragments: Record<string, string> = {
     "Use `id`, never `requestId`. Use `op`, never `operation`. `args` is always an object.",
     "A response is `{id,ok,result,error}`. Read the response before the next dependent operation. An error response is authoritative and includes a stable error code.",
     "For `foreman.diagnostics.get`, call `request(\"foreman.diagnostics.get\", {})`. For unknown operations, call `request(\"management.capabilities\", {})` first.",
+    "For a user choice, call `request(\"operator.signal\", { kind: \"question\", summary: \"...\", detail: \"...\", options: [{ value: \"...\", label: \"...\" }] })`. Read the accepted response, stop the current turn and wait for the user's answer. Do not render the choices as a Markdown list.",
     "Keep one request ID per logical call and do not retry a write whose response is unknown. Use a new request ID only for a new logical call.",
   ].join("\n"),
   "diagnostics.md": [

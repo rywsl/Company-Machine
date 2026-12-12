@@ -104,8 +104,8 @@ export function permissionGrantTargetMatches(
 }
 
 export const foremanMailboxContract = [
-  "Foreman 使用 MAO_PLATFORM_CONTRACT_ROOT/contract/foreman 的按需技能和 foreman-mailbox.mjs。邮箱请求 JSON 必须是 {id,op,args}，文件名与 id 相同；读取同一 id 的 responses/<id>.json 回执后再继续。",
-  "management.capabilities 和 management.help 用于发现当前能力、参数与回读方式。research.browser.open 的 accountId 可省略以使用匿名 profile，URL 使用纯 HTTPS 字符串。计划模式允许这些控制面读取和 research.*，业务写入仍遵守当前轮次授权。",
+  "Foreman 使用 MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md 和 foreman-mailbox.mjs。邮箱请求为 {id,op,args}，读取同 id 的 responses/<id>.json 回执后再继续。",
+  "management.capabilities/help 用于发现操作。需要用户选择时调用 operator.signal，提交 kind=question、summary、可选 detail 和 options[{value,label}]，收到 accepted 回执后停止本轮。计划模式允许控制面读取，业务写入仍遵守当前授权。",
 ].join(" ");
 
 export const foremanAuthoredProjectContract = [
@@ -124,6 +124,8 @@ export type ForemanMailboxMutation = (
   request: { id: string; digest: string },
   apply: (services: ForemanMailboxServices) => Promise<CtlResponse>,
 ) => Promise<CtlResponse>;
+export type ForemanQuestionOption = { value: string; label: string };
+export type ForemanQuestion = { summary: string; detail?: string; options: ForemanQuestionOption[] };
 type Scope = {
   inboxId: string;
   foremanProfileId?: string;
@@ -152,6 +154,8 @@ type Scope = {
   handlingRunFault?: boolean;
   configurationTargetIds?: ReadonlySet<string>;
   onConfigurationChecked?: (unitId: string, readiness: Record<string, unknown>) => void | Promise<void>;
+  onQuestion?: (question: ForemanQuestion) => void | Promise<void>;
+  onQuestionAccepted?: () => void | Promise<void>;
   machineDevelopment?: { service: MachineDevelopment; subjectId: string; active: () => boolean | Promise<boolean>; workspace?: MachineWorkspace };
   machineGateway?: { service: Pick<MachineWebPlatform, "settings" | "configure">; canConfigureSharedPort: boolean };
   research?: ForemanResearchGateway;
@@ -170,6 +174,28 @@ const text = (value: unknown): value is string => typeof value === "string" && B
 const reference = (value: unknown): value is string =>
   text(value) && !/^(?:[\\/]|[a-z]:[\\/]|(?:file|vault|secret):)/i.test(value.trim());
 const references = (value: unknown): boolean => value === undefined || Array.isArray(value) && value.every(reference);
+
+/** Accept both direct signal arguments and Harness records with a nested metadata object. */
+export function foremanQuestionFromSignal(value: unknown, allowStringOptions = false): ForemanQuestion | undefined {
+  if (!object(value)) return undefined;
+  const nested = object(value.metadata) ? value.metadata : undefined;
+  const signal = nested ? { ...value, ...nested } : value;
+  if (signal.kind !== "question" || typeof signal.summary !== "string") return undefined;
+  const summary = signal.summary.trim();
+  if (!summary || summary.length > 4000 || !Array.isArray(signal.options) || signal.options.length === 0) return undefined;
+  const options = signal.options.flatMap((option): ForemanQuestionOption[] => {
+    if (allowStringOptions && typeof option === "string" && option.trim()) {
+      const value = option.trim();
+      return [{ value, label: value }];
+    }
+    if (!object(option) || typeof option.value !== "string" || !option.value.trim()
+      || typeof option.label !== "string" || !option.label.trim()) return [];
+    return [{ value: option.value.trim(), label: option.label.trim() }];
+  });
+  if (options.length !== signal.options.length || new Set(options.map(({ value }) => value)).size !== options.length) return undefined;
+  const detail = typeof signal.detail === "string" && signal.detail.trim() ? signal.detail.trim() : undefined;
+  return { summary, ...(detail ? { detail } : {}), options };
+}
 
 function projectInScope(projectId: unknown, scope: Scope): projectId is string {
   if (!identifier(projectId) || (scope.projectId && projectId !== scope.projectId)) return false;
@@ -813,10 +839,21 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     };
     const researchAttempts = new Map<string, ResearchAttempt>();
     let researchCalls = 0;
+    let questionPending = false;
     const execute = async (command: CtlRequest, recordEffect: (effect: string) => void): Promise<CtlResponse> => {
         const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
         if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
+        if (op === "operator.signal") {
+          const question = foremanQuestionFromSignal(args);
+          if (!scope.onQuestion || !question) {
+            return denied(id, "FOREMAN_OPERATION_INVALID", "operator.signal 只接受 kind=question、summary、detail 和 options[{value,label}]");
+          }
+          await scope.onQuestion(question);
+          questionPending = true;
+          recordEffect("pending");
+          return { id, ok: true, result: { accepted: true, paused: true, signal_id: id }, error: null };
+        }
         if (op === "management.capabilities" || op === "management.help") {
           const key = op === "management.help" ? "op" : "prefix";
           const filter = args[key];
@@ -827,6 +864,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           const result = managementCapabilityDocument(typeof filter === "string" ? { [key]: filter } : {}, (entry) => {
             if (!entry.execution.identities.includes("foreman")) return false;
             if (scope.readOnly) return entry.op === "business.run.show" || entry.scope === "turn";
+            if (entry.op === "operator.signal") return Boolean(scope.onQuestion);
             if (entry.op === "foreman.experience.list") return Boolean(scope.experience);
             if (entry.op === "foreman.experience.save") return Boolean(scope.experience && scope.canWrite?.());
             if (entry.effect === "write" && scope.canWrite?.() === false) return false;
@@ -1188,11 +1226,17 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         }
         return reply;
       },
-    }, { responseMode: 0o644 });
+    }, {
+      responseMode: 0o644,
+      afterResponse: async (command, response) => {
+        if (command.op === "operator.signal" && response.ok && questionPending) await scope.onQuestionAccepted?.();
+      },
+    });
     server.start();
     return {
       root,
       get operationCount() { return operationCount; },
+      get questionPending() { return questionPending; },
       flush: () => server.pollOnce(),
       stop: () => { active = false; return stopped ??= server.stop(); },
       remove: () => rmSync(root, { recursive: true, force: true, maxRetries: 3 }),

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { SqliteStore } from "../src/db";
 import { decodeOfficialLine } from "../src/harness";
 import { RuntimeRevisionStore } from "../src/runtime-revisions";
+import { foremanQuestionFromSignal } from "../src/foreman-mailbox";
 
 describe("Operator signals", () => {
   test("persists a Foreman message once and deduplicates retries", () => {
@@ -31,6 +32,13 @@ describe("Operator signals", () => {
     expect(decodeOfficialLine(JSON.stringify({
       type: "mao.operator_signal", kind: "permission_request", severity: "blocking", summary: "需要权限",
     }))).toMatchObject({ type: "operator.signal", metadata: { kind: "permission_request" } });
+  });
+
+  test("normalizes question metadata nested in an official signal record", () => {
+    expect(foremanQuestionFromSignal({
+      type: "operator.signal",
+      metadata: { kind: "question", summary: "选择承载系统", options: [{ value: "x", label: "复用 x" }] },
+    })).toEqual({ summary: "选择承载系统", options: [{ value: "x", label: "复用 x" }] });
   });
 
   test("keeps a text-only Foreman reply open for a later action", () => {

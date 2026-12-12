@@ -7,7 +7,7 @@ import { projectSourceFacts } from "./project-sources";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
-import { configurationFaultTargets, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal, type ForemanResearchGateway } from "./foreman-mailbox";
+import { configurationFaultTargets, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, foremanQuestionFromSignal, openForemanMailbox, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
 import type { MachineDevelopment } from "./machine-development";
@@ -344,6 +344,15 @@ export class ForemanCoordinator {
       const referencedSystemId = typeof message.business_system_id === "string" ? message.business_system_id : project?.businessSystemId;
       const scopedSystem = referencedSystemId ? this.options.store.getBusinessSystem(referencedSystemId) : undefined;
       const systems = scopedSystem ? [scopedSystem] : intake || referencedSystemId ? [] : this.options.store.listBusinessSystems();
+      const createQuestionCard = (question: ForemanQuestion) => {
+        const card = this.options.store.createHumanActionCard({
+          kind: "foreman_question", title: question.summary, summary: question.summary, detail: question.detail,
+          businessSystemId: referencedSystemId, projectId, sourceRef: id, payload: { options: question.options },
+          answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
+          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify(question.options)}`,
+        });
+        this.options.events.publish("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
+      };
       if (this.options.fetchBusiness) {
         let permissionSignal: ForemanPermissionSignal | null | undefined;
         if (message.signal_kind === "permission_request") {
@@ -365,6 +374,8 @@ export class ForemanCoordinator {
           onConfigurationChecked: (unitId, readiness) => {
             this.options.events.publish("operator.configuration.checked", { inboxId: id, unitId, readiness });
           },
+          onQuestion: createQuestionCard,
+          onQuestionAccepted: () => { this.pause(id); },
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
           redactText: (text) => redactForemanText(text, credential?.value),
           traceRedact: (text) => credential?.value ? text.replaceAll(credential.value, "[REDACTED]") : text,
@@ -549,27 +560,12 @@ export class ForemanCoordinator {
           }
           if (event.type === "operator.signal") {
             const metadata = event.metadata ?? {};
-            const rawOptions = Array.isArray(metadata.options) ? metadata.options : [];
-            const options: Array<string | { value: string; label: string }> = rawOptions.flatMap((option): Array<string | { value: string; label: string }> => {
-              if (typeof option === "string" && option.trim()) return [option.trim()];
-              if (option && typeof option === "object" && !Array.isArray(option)) {
-                const value = (option as Record<string, unknown>).value;
-                const label = (option as Record<string, unknown>).label;
-                return typeof value === "string" && value.trim() ? [{ value: value.trim(), label: typeof label === "string" ? label : value.trim() }] : [];
-              }
-              return [];
-            });
-            const summary = typeof metadata.summary === "string" ? metadata.summary.trim() : typeof event.text === "string" ? event.text.trim() : "";
-            const kind = typeof metadata.kind === "string" ? metadata.kind : "";
-            if (kind === "question" && summary && options.length > 0) {
-              const card = this.options.store.createHumanActionCard({
-                kind: "foreman_question", title: summary, summary, detail: typeof metadata.detail === "string" ? metadata.detail : undefined,
-                businessSystemId: typeof message.business_system_id === "string" ? message.business_system_id : undefined,
-                projectId, sourceRef: id, payload: { options },
-                answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
-                idempotencyKey: `foreman-question:${id}:${summary}:${JSON.stringify(options)}`,
-              });
-              this.options.events.publish("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
+            const question = foremanQuestionFromSignal({
+              ...metadata,
+              ...(typeof metadata.summary !== "string" && typeof event.text === "string" ? { summary: event.text } : {}),
+            }, true);
+            if (question) {
+              createQuestionCard(question);
               this.pause(id);
               break;
             }

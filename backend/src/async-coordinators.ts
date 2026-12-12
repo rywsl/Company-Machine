@@ -20,7 +20,7 @@ import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialInputRoot, type createMaterialFileStage } from "./material-files";
 import { operatorScriptInputPath, runOperatorScript } from "./script-operator-container";
 import type { ContainerProvider, Mount } from "../runtime/podman";
-import { configurationFaultTargets, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal, type ForemanResearchGateway } from "./foreman-mailbox";
+import { configurationFaultTargets, foremanQuestionFromSignal, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
@@ -444,6 +444,15 @@ export class AsyncForemanCoordinator {
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
         : undefined;
       if (workspace) mkdirSync(workspace, { recursive: true });
+      const createQuestionCard = async (question: ForemanQuestion) => {
+        const card = await store.createHumanActionCard({
+          kind: "foreman_question", title: question.summary, summary: question.summary, detail: question.detail,
+          businessSystemId: systemId, projectId, sourceRef: id, payload: { options: question.options },
+          answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
+          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify(question.options)}`,
+        });
+        await store.appendEvent("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
+      };
       if (this.options.foremanFetch) {
         const systems = new Set(systemId ? [systemId] : projectId ? [] : (await this.options.store.listBusinessSystems()).map(({ id }) => id));
         const register = this.options.registerRepository;
@@ -463,6 +472,8 @@ export class AsyncForemanCoordinator {
             handlingRunFault: typeof metadata.signal_id === "string" && Boolean(await store.db.query(
               "SELECT 1 FROM operator_faults WHERE signal_id=?").get(metadata.signal_id)),
             onConfigurationChecked: async (unitId, readiness) => { await store.appendEvent("operator.configuration.checked", { inboxId: id, unitId, readiness }); },
+            onQuestion: createQuestionCard,
+            onQuestionAccepted: async () => { await store.pauseForemanMessage(id); void turn.close(); },
             redactText: (text) => redactForemanText(text, credential?.value),
             traceRedact: (text) => credential?.value ? text.replaceAll(credential.value, "[REDACTED]") : text,
             traceNow: () => store.timestamp(),
@@ -601,25 +612,13 @@ export class AsyncForemanCoordinator {
             continue;
           }
           if (event.type === "operator.signal") {
-            const rawOptions = Array.isArray(event.metadata?.options) ? event.metadata.options : [];
-            const options: Array<string | { value: string; label: string }> = rawOptions.flatMap((option): Array<string | { value: string; label: string }> => {
-              if (typeof option === "string" && option.trim()) return [option.trim()];
-              if (option && typeof option === "object" && !Array.isArray(option)) {
-                const value = (option as Record<string, unknown>).value;
-                const label = (option as Record<string, unknown>).label;
-                return typeof value === "string" && value.trim() ? [{ value: value.trim(), label: typeof label === "string" ? label : value.trim() }] : [];
-              }
-              return [];
-            });
-            const summary = typeof event.metadata?.summary === "string" ? event.metadata.summary.trim() : typeof event.text === "string" ? event.text.trim() : "";
-            if (event.metadata?.kind === "question" && summary && options.length > 0) {
-              const card = await store.createHumanActionCard({
-                kind: "foreman_question", title: summary, summary, detail: typeof event.metadata.detail === "string" ? event.metadata.detail : undefined,
-                businessSystemId: systemId, projectId, sourceRef: id, payload: { options },
-                answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
-                idempotencyKey: `foreman-question:${id}:${summary}:${JSON.stringify(options)}`,
-              });
-              await store.appendEvent("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
+            const metadata = event.metadata ?? {};
+            const question = foremanQuestionFromSignal({
+              ...metadata,
+              ...(typeof metadata.summary !== "string" && typeof event.text === "string" ? { summary: event.text } : {}),
+            }, true);
+            if (question) {
+              await createQuestionCard(question);
               await store.pauseForemanMessage(id);
               await turn.close();
               return "foreman-question";
@@ -642,6 +641,7 @@ export class AsyncForemanCoordinator {
           }
           if (!useAcp && definition.id === "codex" && event.metadata?.type === "turn.completed") break;
         }
+        if (mailbox?.questionPending) return "foreman-question";
         return currentFailure;
       };
       let session: Awaited<ReturnType<typeof turn.start>> | undefined;
