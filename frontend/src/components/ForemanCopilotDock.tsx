@@ -13,7 +13,7 @@ import type {
   SecretRecord,
   TalkMessage,
 } from "../types";
-import { PassiveActionCard, PassiveSecretRequestCard } from "./PassiveActionCard";
+import { humanActionLabel } from "./PassiveActionCard";
 import { ReferenceChipBar } from "./ReferenceChipBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { MentionPicker } from "./MentionPicker";
@@ -184,6 +184,36 @@ function conversationOutsidePlan(text: string, plan?: ForemanPlan): string {
   return prose === plan.body.trim() ? "" : prose;
 }
 
+function messageTimestamp(message: TalkMessage | undefined, turn?: ForemanTurn): string | undefined {
+  return message?.createdAt ?? message?.at ?? turn?.lastEventAt ?? turn?.startedAt ?? turn?.queuedAt;
+}
+
+export function planInsertAfterIndex(messages: TalkMessage[], planAt: number | undefined, turn?: ForemanTurn): number {
+  if (!messages.length) return -1;
+  const firstUserIndex = messages.findIndex((message) => !isForemanReply(message));
+  const fallback = firstUserIndex >= 0 ? firstUserIndex : -1;
+  if (planAt === undefined) return fallback;
+  const timedIndex = messages.reduce((last, message, index) => {
+    const at = Date.parse(String(messageTimestamp(message, turn) ?? ""));
+    return Number.isFinite(at) && at <= planAt ? index : last;
+  }, -1);
+  return timedIndex >= 0 ? timedIndex : fallback;
+}
+
+function answerLabel(card: HumanActionCard, fallback: string): string {
+  const resolved = humanActionLabel(card);
+  if (resolved) return resolved;
+  const option = Array.isArray(card.payload.options) ? card.payload.options.find((item) => {
+    if (typeof item === "string") return item === fallback;
+    return Boolean(item && typeof item === "object" && !Array.isArray(item) && (item as Record<string, unknown>).value === fallback);
+  }) : undefined;
+  if (option && typeof option === "object" && !Array.isArray(option)) {
+    const label = (option as Record<string, unknown>).label;
+    if (typeof label === "string" && label.trim()) return label;
+  }
+  return fallback;
+}
+
 function TalkHistory({ children, viewport }: { children: ReactNode; viewport: RefObject<HTMLDivElement | null> }) {
   const content = useRef<HTMLDivElement>(null);
 
@@ -278,6 +308,7 @@ export function ForemanCopilotDock({
   const [continuing, setContinuing] = useState<string>();
   const [continueError, setContinueError] = useState<{ id: string; message: string }>();
   const [clock, setClock] = useState(() => Date.now());
+  const [copiedMessageId, setCopiedMessageId] = useState<string>();
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<File[]>([]);
   const [dragActive, setDragActive] = useState(false);
@@ -301,15 +332,6 @@ export function ForemanCopilotDock({
       return new Set();
     }
   });
-  const [hiddenCardIds, setHiddenCardIds] = useState<Set<string>>(() => {
-    try {
-      const stored = window.localStorage.getItem(`mao.foreman.hidden-cards.${scopeTitle ?? "global"}`);
-      const values = stored ? JSON.parse(stored) : [];
-      return new Set(Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []);
-    } catch {
-      return new Set();
-    }
-  });
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const historyViewport = useRef<HTMLDivElement>(null);
 
@@ -327,15 +349,6 @@ export function ForemanCopilotDock({
       setHiddenMessageIds(new Set(Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []));
     } catch {
       setHiddenMessageIds(new Set());
-    }
-  }, [scopeTitle]);
-  useEffect(() => {
-    try {
-      const stored = window.localStorage.getItem(`mao.foreman.hidden-cards.${scopeTitle ?? "global"}`);
-      const values = stored ? JSON.parse(stored) : [];
-      setHiddenCardIds(new Set(Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []));
-    } catch {
-      setHiddenCardIds(new Set());
     }
   }, [scopeTitle]);
   const turnList = Object.values(turns);
@@ -440,10 +453,6 @@ export function ForemanCopilotDock({
       return !runtime || !candidates?.length || candidates.some(candidate => candidate.runtime === runtime);
     });
   }, [composerMenu, bootstrap.harness_profiles, foreman.model, profile?.runtime]);
-  const openCards = (bootstrap.human_action_cards ?? []).filter((c) =>
-    (c.status === "open" || c.status === "claimed") && !hiddenCardIds.has(c.id),
-  );
-
   const cancel = async (id: string) => {
     setCancelling(id);
     try {
@@ -639,15 +648,7 @@ export function ForemanCopilotDock({
     return parts.join(" · ");
   };
 
-  const cardsByInbox = new Map<string, HumanActionCard[]>();
-  for (const card of openCards) {
-    const ref = card.sourceRef ?? (typeof card.payload.inbox_id === "string" ? card.payload.inbox_id : undefined);
-    if (ref) {
-      const list = cardsByInbox.get(ref) ?? [];
-      list.push(card);
-      cardsByInbox.set(ref, list);
-    }
-  }
+  const cardsById = new Map((bootstrap.human_action_cards ?? []).map((card) => [card.id, card]));
 
   const failedInboxIds = new Set(Object.values(turns).filter((turn) => turn.status === "failed").map((turn) => turn.id));
   const failedMessageIds = new Set(
@@ -730,19 +731,20 @@ export function ForemanCopilotDock({
     });
     setClearMenuOpen(false);
   };
+  const copyMessage = async (id: string, body: string) => {
+    try {
+      await navigator.clipboard.writeText(body);
+      setCopiedMessageId(id);
+      window.setTimeout(() => setCopiedMessageId((current) => current === id ? undefined : current), 1_500);
+    } catch {
+      setInlineMessage("复制失败，请重试");
+    }
+  };
   const confirmClearAllMessages = () => {
     const messageIds = orderedTalk.map((message, index) => talkMessageKey(message, index));
-    const cardIds = (bootstrap.human_action_cards ?? [])
-      .filter((card) => card.status === "open" || card.status === "claimed")
-      .map((card) => card.id);
     setHiddenMessageIds((current) => {
       const next = new Set([...current, ...messageIds]);
       try { window.localStorage.setItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`, JSON.stringify([...next])); } catch { /* keep the in-memory view cleared */ }
-      return next;
-    });
-    setHiddenCardIds((current) => {
-      const next = new Set([...current, ...cardIds]);
-      try { window.localStorage.setItem(`mao.foreman.hidden-cards.${scopeTitle ?? "global"}`, JSON.stringify([...next])); } catch { /* keep the in-memory cards cleared */ }
       return next;
     });
     onClearAllCards?.();
@@ -872,34 +874,12 @@ export function ForemanCopilotDock({
       )}
 
       <TalkHistory key={scopeTitle} viewport={historyViewport}>
-        {/* Render any open cards that aren't bound to a specific message turn so the user never misses a passive prompt */}
-        {openCards
-          .filter((card) => {
-            const ref = card.sourceRef ?? (typeof card.payload.inbox_id === "string" ? card.payload.inbox_id : undefined);
-            return !ref || !historyInboxes.has(ref);
-          })
-          .map((card) => (
-            <PassiveActionCard
-              key={card.id}
-              card={card}
-              inline
-              onChanged={onRefresh}
-              onConfigureForeman={onConfigureForeman}
-              onOpenSettings={onOpenSettings}
-            />
-          ))}
-
-        {firstRequest && openCards.every((c) => c.kind !== "secret_request") && (
-          <PassiveSecretRequestCard secret={firstRequest} onSaved={onRefresh} />
-        )}
-
         {historyGroups.map(group => {
           const { key, inboxId, source, turn, view, runTarget } = group;
           const turnPlan = inboxId ? plansByInbox.get(inboxId) : undefined;
           const latestReply = group.replies.at(-1);
           const latestReplyInboxId = latestReply ? talkInboxId(latestReply, turns) : group.executionInboxId ?? inboxId;
           const events = latestReplyInboxId ? timelineByInbox.get(latestReplyInboxId) ?? [] : [];
-          const attachedCards = group.inboxIds.flatMap((id) => cardsByInbox.get(id) ?? []);
           const visibleMessages = group.messages.filter((item) => !(view.systemBody && item === source) && (!item.id || !group.hiddenMessageIds.includes(item.id)));
           const messageItems = visibleMessages.length || (!events.length && !turnPlan?.body && !turnPlan?.entries.length)
             ? visibleMessages
@@ -909,13 +889,19 @@ export function ForemanCopilotDock({
           const lastMessage = [...messageItems].reverse().find((item) => isForemanReply(item)) ?? [...messageItems].at(-1) ?? source;
           const historicalOrphan = lastMessage?.metadata?.historical_orphan === true || lastMessage?.metadata?.historicalOrphan === true;
           const plan = turnPlan?.body || turnPlan?.entries.length ? turnPlan : undefined;
-          const firstReplyIndex = plan ? messageItems.findIndex((item) => isForemanReply(item)) : -1;
+          const planEventTimes = bootstrap.logs
+            .filter((log) => log.kind === "foreman.plan.updated" && log.data?.inboxId === inboxId && typeof log.at === "string")
+            .map((log) => Date.parse(log.at as string))
+            .filter(Number.isFinite);
+          const planAt = planEventTimes.length ? Math.min(...planEventTimes) : undefined;
+          const planInsertAfter = plan ? planInsertAfterIndex(messageItems, planAt, turn) : -1;
           const latestSourceAt = group.sources.map((item) => item.createdAt ?? item.at).filter(Boolean).at(-1);
           const latestReplyAt = group.replies.map((item) => item.createdAt ?? item.at).filter(Boolean).at(-1);
           const pendingPlanFollowUp = Boolean(latestSourceAt && latestReplyAt && Date.parse(latestSourceAt) > Date.parse(latestReplyAt));
           const planCollapsed = Boolean(plan && (plan.status === "executing" || group.executionInboxId || pendingPlanFollowUp));
-          const planCard = plan && (
+          const renderPlanCard = () => plan && (
             <ForemanPlanCard
+              key={`plan:${plan.inboxId}:${plan.version}`}
               plan={plan}
               locale={locale}
               collapsed={planCollapsed}
@@ -933,11 +919,26 @@ export function ForemanCopilotDock({
             const msgRefs = Array.isArray(item.metadata?.references)
               ? (item.metadata.references as Array<{ kind?: string; label?: string; id?: string }>)
               : [];
+            const questionId = typeof item.metadata?.foreman_question_id === "string" ? item.metadata.foreman_question_id : undefined;
+            const questionCard = questionId ? cardsById.get(questionId) : undefined;
+            const rawBody = String(item.body ?? "—");
+            const displayedBody = human && questionCard?.kind === "foreman_question" ? answerLabel(questionCard, rawBody) : rawBody;
+            const messageId = item.id ?? `${item.at}-${index}`;
+            const messageTime = messageTimestamp(item, turn);
+            const messageTimeLabel = timelineClock(messageTime);
             return (
-              <div
-                className={`talk-message ${human ? "human" : "agent"}${historicalOrphan ? " historical" : ""}`}
-                key={item.id ?? `${item.at}-${index}`}
-              >
+              <Fragment key={messageId}>
+                {human && questionCard?.kind === "foreman_question" && (
+                  <div className="talk-question-prompt">
+                    <span className="talk-role">Foreman 问题</span>
+                    <MarkdownRenderer source={questionCard.title || questionCard.summary} />
+                    {questionCard.detail && <small>{questionCard.detail}</small>}
+                  </div>
+                )}
+                <div
+                  className={`talk-message ${human ? "human" : "agent"}${historicalOrphan ? " historical" : ""}`}
+                  data-question-id={questionId}
+                >
                 <span className="talk-role">{human ? "你" : "Foreman"}</span>
                 {msgRefs.length > 0 && (
                   <div className="talk-attached-refs">
@@ -949,7 +950,7 @@ export function ForemanCopilotDock({
                   </div>
                 )}
                 {(() => {
-                  const body = conversationOutsidePlan(String(item.body ?? "—"), turnPlan);
+                  const body = conversationOutsidePlan(displayedBody, turnPlan);
                   if (human) {
                     const collapsible = body.length > 900 || body.split(/\r?\n/).length > 14;
                     const rendered = <MarkdownRenderer source={body} />;
@@ -992,7 +993,12 @@ export function ForemanCopilotDock({
                                   {rendered}
                                 </details>
                               ) : rendered}
-                              {timelineClock(event.at) && <small className="foreman-timeline-time">{timelineClock(event.at)}</small>}
+                              <div className="talk-message-actions foreman-output-actions">
+                                {timelineClock(event.at) && <time dateTime={event.at}>{timelineClock(event.at)}</time>}
+                                <button type="button" className="talk-message-copy" onClick={() => void copyMessage(`output:${event.id}`, eventBody)}>
+                                  <span aria-hidden="true">▣</span>{copiedMessageId === `output:${event.id}` ? "已复制" : "复制"}
+                                </button>
+                              </div>
                             </div>
                           );
                         }
@@ -1009,7 +1015,14 @@ export function ForemanCopilotDock({
                     </div>
                   );
                 })()}
-              </div>
+                <div className="talk-message-actions">
+                  {messageTimeLabel && <time dateTime={messageTime}>{messageTimeLabel}</time>}
+                  <button type="button" className="talk-message-copy" onClick={() => void copyMessage(messageId, displayedBody)}>
+                    <span aria-hidden="true">▣</span>{copiedMessageId === messageId ? "已复制" : "复制"}
+                  </button>
+                </div>
+                </div>
+              </Fragment>
             );
           };
           return (
@@ -1024,17 +1037,14 @@ export function ForemanCopilotDock({
                   <p>{view.systemBody}</p>
                 </div>
               )}
-              {firstReplyIndex < 0 && planCard}
               {messageItems.map((item, index) => (
                 <Fragment key={item.id ?? `${item.at}-${index}`}>
+                  {plan && index === 0 && planInsertAfter < 0 && renderPlanCard()}
                   {renderMessage(item, index)}
-                  {planCard && index === firstReplyIndex && planCard}
+                  {plan && index === planInsertAfter && renderPlanCard()}
                 </Fragment>
               ))}
-              {attachedCards.map(card => (
-                <PassiveActionCard key={card.id} card={card} inline onChanged={onRefresh}
-                  onConfigureForeman={onConfigureForeman} onOpenSettings={onOpenSettings} />
-              ))}
+              {plan && messageItems.length === 0 && renderPlanCard()}
               {lastMessage && (
                 <footer className="talk-turn-footer">
                   {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : turn ? turnStatusLine(turn, lastMessage, group) : lastMessage.state}
