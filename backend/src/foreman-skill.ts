@@ -6,11 +6,11 @@ export function foremanSkillPrompt(locale: "zh-CN" | "en-US"): string {
   return locale === "en-US"
     ? [
       "Read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md and the needed fragment.",
-      "With MAO_FOREMAN_MAILBOX, call $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs, read its receipt, and use management.capabilities and management.help. For a user choice call operator.signal with kind=question, summary, optional detail and options[{value,label}], then stop after accepted. Use project.register, project.secret.request, business.graph and research.*. Mailbox calls are control-plane communication.",
+      "With MAO_FOREMAN_MAILBOX, call $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs, read its receipt, and use management.capabilities and management.help. For a user choice call operator.signal with kind=question, summary, optional detail, options[{value,label}], and optional allow_custom=true when a free-form answer is useful, then stop after accepted. Use project.register, project.secret.request, business.graph and research.*. Mailbox calls are control-plane communication.",
     ].join(" ")
     : [
       "Foreman 专属 skill 索引位于 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md，只读取下一步操作所需的分片。",
-      "设置 MAO_FOREMAN_MAILBOX 后使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取同一请求回执，不要自行改写 requestId、operation 或响应路径。management.capabilities 和 management.help 用于发现操作和参数。需要用户选择时使用 operator.signal，参数为 kind=question、summary、可选 detail 和 options[{value,label}]，收到 accepted 回执后立即结束本轮。project.register、project.secret.request、business.graph 和 research.* 是已登记的操作族，邮箱请求属于控制面通信。",
+      "设置 MAO_FOREMAN_MAILBOX 后使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取同一请求回执，不要自行改写 requestId、operation 或响应路径。management.capabilities 和 management.help 用于发现操作和参数。需要用户选择时使用 operator.signal，参数为 kind=question、summary、可选 detail、options[{value,label}]，需要自由回答时可加 allow_custom=true，收到 accepted 回执后立即结束本轮。project.register、project.secret.request、business.graph 和 research.* 是已登记的操作族，邮箱请求属于控制面通信。",
     ].join(" ");
 }
 

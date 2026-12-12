@@ -90,8 +90,11 @@ export function validateHumanActionAnswer(card: Pick<HumanActionCard, "kind" | "
       if (option && typeof option === "object" && !Array.isArray(option) && typeof (option as Record<string, unknown>).value === "string") return [(option as Record<string, unknown>).value as string];
       return [];
     });
-    if (!allowed.includes(value.value)) throw new Error("HUMAN_ACTION_OPTION_INVALID");
-    return { action: "select", value: value.value };
+    const selected = value.value.trim();
+    const allowCustomInput = card.payload.allowCustomInput === true || card.payload.allow_custom === true;
+    if (!allowed.includes(selected) && !allowCustomInput) throw new Error("HUMAN_ACTION_OPTION_INVALID");
+    if (selected.length > 4000) throw new Error("HUMAN_ACTION_OPTION_INVALID");
+    return { action: "select", value: selected };
   }
   const allowed = card.kind === "foreman_unavailable" ? ["configure", "acknowledge", "defer"]
     : card.kind === "foreman_failed" ? ["retry", "acknowledge", "defer"]

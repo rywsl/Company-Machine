@@ -3,6 +3,7 @@ import { SqliteStore } from "../src/db";
 import { decodeOfficialLine } from "../src/harness";
 import { RuntimeRevisionStore } from "../src/runtime-revisions";
 import { foremanQuestionFromSignal } from "../src/foreman-mailbox";
+import { validateHumanActionAnswer } from "../src/human-action-cards";
 
 describe("Operator signals", () => {
   test("persists a Foreman message once and deduplicates retries", () => {
@@ -39,6 +40,24 @@ describe("Operator signals", () => {
       type: "operator.signal",
       metadata: { kind: "question", summary: "选择承载系统", options: [{ value: "x", label: "复用 x" }] },
     })).toEqual({ summary: "选择承载系统", options: [{ value: "x", label: "复用 x" }] });
+  });
+
+  test("supports an optional free-form answer for structured Foreman questions", () => {
+    expect(foremanQuestionFromSignal({
+      kind: "question", summary: "选择承载系统", allow_custom: true,
+      options: [{ value: "x", label: "复用 x" }],
+    })).toMatchObject({ allowCustomInput: true });
+    expect(foremanQuestionFromSignal({
+      kind: "question", summary: "选择承载系统", allowCustomInput: false,
+      options: [{ value: "x", label: "复用 x" }],
+    })).toMatchObject({ allowCustomInput: false });
+    expect(foremanQuestionFromSignal({
+      kind: "question", summary: "选择承载系统", allow_custom: "yes",
+      options: [{ value: "x", label: "复用 x" }],
+    })).toBeUndefined();
+    const card = { kind: "foreman_question" as const, payload: { options: [{ value: "x", label: "复用 x" }], allowCustomInput: true } };
+    expect(validateHumanActionAnswer(card, { action: "select", value: "不复用，重新搭建" })).toEqual({ action: "select", value: "不复用，重新搭建" });
+    expect(() => validateHumanActionAnswer({ ...card, payload: { ...card.payload, allowCustomInput: false } }, { action: "select", value: "不复用，重新搭建" })).toThrow("HUMAN_ACTION_OPTION_INVALID");
   });
 
   test("keeps a text-only Foreman reply open for a later action", () => {
