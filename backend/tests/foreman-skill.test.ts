@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { openForemanMailbox } from "../src/foreman-mailbox";
+import { foremanQuestionFromSignal, openForemanMailbox } from "../src/foreman-mailbox";
 import { writePlatformContract } from "../src/platform-contract";
 
 test("stages the Foreman skill index, fragments and mailbox helper only for Foreman", () => {
@@ -39,6 +39,38 @@ test("the Foreman mailbox helper uses the exact id/op protocol and reads its rec
     expect(exit).toBe(0);
     expect(stderr).toBe("");
     expect(JSON.parse(stdout)).toMatchObject({ ok: true, result: { permissionMode: "default" } });
+  } finally {
+    await mailbox.stop();
+    mailbox.remove();
+  }
+});
+
+test("the Foreman mailbox accepts structured operator questions and unwraps nested signal metadata", async () => {
+  let question: unknown;
+  let accepted = false;
+  const mailbox = openForemanMailbox({
+    inboxId: "question-test", systems: new Set(), projectSystem: () => undefined, ownsClaim: () => true,
+    onQuestion: (value) => { question = value; },
+    onQuestionAccepted: () => { accepted = true; },
+  }, async () => { throw new Error("question test must not call business HTTP"); });
+  try {
+    const id = "r-" + "1".repeat(32);
+    const request = join(mailbox.root, "requests", `${id}.json`);
+    await Bun.write(`${request}.part`, JSON.stringify({ id, op: "operator.signal", args: {
+      kind: "question", summary: "选择范围", detail: "请选择首期范围。",
+      options: [{ value: "mvp", label: "可运行 MVP" }, { value: "production", label: "端到端生产" }],
+    } }));
+    renameSync(`${request}.part`, request);
+    const response = join(mailbox.root, "responses", `${id}.json`);
+    for (let attempt = 0; attempt < 100 && !existsSync(response); attempt++) await new Promise((done) => setTimeout(done, 10));
+    expect(JSON.parse(await Bun.file(response).text())).toMatchObject({ ok: true, result: { accepted: true, paused: true } });
+    expect(question).toEqual({ summary: "选择范围", detail: "请选择首期范围。", options: [
+      { value: "mvp", label: "可运行 MVP" }, { value: "production", label: "端到端生产" },
+    ] });
+    expect(accepted).toBe(true);
+    expect(foremanQuestionFromSignal({ type: "operator.signal", metadata: {
+      kind: "question", summary: "嵌套问题", options: [{ value: "one", label: "一个" }],
+    }})).toEqual({ summary: "嵌套问题", options: [{ value: "one", label: "一个" }] });
   } finally {
     await mailbox.stop();
     mailbox.remove();

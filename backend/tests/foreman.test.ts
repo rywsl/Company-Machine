@@ -1568,13 +1568,15 @@ describe("Foreman official Harness dispatch", () => {
   test("sync and async Foreman structured questions pause and resume the original inbox", { timeout: 30_000 }, async () => {
     for (const mode of ["sync", "async"] as const) {
       const root = mkdtempSync(join(tmpdir(), "mao-foreman-question-"));
-      const spawn: OfficialSpawn = async () => fakeProcess([JSON.stringify({
-        type: "operator.signal",
-        kind: "question",
-        summary: "选择首期范围",
-        detail: "请选择一个首期交付范围。",
-        options: [{ value: "mvp", label: "可运行 MVP" }, { value: "production", label: "端到端生产" }],
-      })]);
+      const spawn: OfficialSpawn = async (_argv, options) => {
+        if (!options.foremanMailbox) throw new Error("Expected a Foreman mailbox");
+        const signal = await askMailbox(options.foremanMailbox, 1, "operator.signal", {
+          kind: "question", summary: "选择首期范围", detail: "请选择一个首期交付范围。",
+          options: [{ value: "mvp", label: "可运行 MVP" }, { value: "production", label: "端到端生产" }],
+        });
+        expect(signal).toMatchObject({ ok: true, result: { accepted: true, paused: true } });
+        return fakeProcess([JSON.stringify({ type: "result", result: "等待用户选择" })]);
+      };
       const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false, foreman: { spawn } }) : undefined;
       const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, ensureRuntime: async () => {}, spawn }) : undefined;
       try {
