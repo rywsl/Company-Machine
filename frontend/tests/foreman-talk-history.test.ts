@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { groupForemanTalk } from "../src/foreman-talk-history";
-import { orderTalkMessages } from "../src/components/ForemanCopilotDock";
+import { orderTalkMessages, planInsertAfterIndex } from "../src/components/ForemanCopilotDock";
 import type { ForemanTurn, TalkMessage } from "../src/types";
 
 function turn(id: string, messageId: string, status: ForemanTurn["status"]): ForemanTurn {
@@ -100,4 +100,36 @@ test("keeps a follow-up after the existing Foreman reply in one inbox", () => {
   ];
   const ordered = orderTalkMessages(messages, { inbox: turn("inbox", "source", "done") });
   expect(ordered.map((message) => message.id)).toEqual(["source", "plan-reply", "follow-up", "follow-up-reply"]);
+});
+
+test("orders late execution replies after the original plan conversation", () => {
+  const messages: TalkMessage[] = [
+    { id: "first", role: "user", body: "第一句话", createdAt: "2026-01-01T00:00:00.000Z", metadata: { inbox_id: "plan" } },
+    { id: "plan-reply", role: "foreman", body: "已形成计划", createdAt: "2026-01-01T00:00:05.000Z", metadata: { inbox_id: "plan" } },
+    { id: "execution", role: "foreman", body: "执行输出", createdAt: "2026-01-01T00:00:20.000Z", metadata: { inbox_id: "execution" } },
+    { id: "second", role: "user", body: "补充信息", createdAt: "2026-01-01T00:00:10.000Z", metadata: { inbox_id: "plan" } },
+  ];
+  const turns = {
+    first: { ...turn("plan", "first", "done"), createdAt: "2026-01-01T00:00:00.000Z" },
+    execution: { ...turn("execution", "execution", "processing"), createdAt: "2026-01-01T00:00:15.000Z" },
+  };
+  const ordered = orderTalkMessages(messages, turns);
+  expect(ordered.map((message) => message.id)).toEqual(["first", "plan-reply", "second", "execution"]);
+});
+
+test("keeps a plan card after the first user message when plan timing is unavailable", () => {
+  const messages: TalkMessage[] = [
+    { id: "first-reply", role: "foreman", body: "计划说明" },
+    { id: "first-user", role: "user", body: "最开始的问题" },
+  ];
+  expect(planInsertAfterIndex(messages, undefined)).toBe(1);
+});
+
+test("uses the plan event time to place the plan before later execution output", () => {
+  const messages: TalkMessage[] = [
+    { id: "source", role: "user", body: "开始", createdAt: "2026-01-01T00:00:00.000Z" },
+    { id: "reply", role: "foreman", body: "说明", createdAt: "2026-01-01T00:00:05.000Z" },
+    { id: "execution", role: "foreman", body: "执行", createdAt: "2026-01-01T00:00:20.000Z" },
+  ];
+  expect(planInsertAfterIndex(messages, Date.parse("2026-01-01T00:00:06.000Z"))).toBe(1);
 });

@@ -44,11 +44,22 @@ const ACTION_LABELS: Record<string, string> = {
   expired: "事项自动过期",
 };
 
-function humanActionLabel(card: HumanActionCard): string | undefined {
+export function humanActionLabel(card: HumanActionCard): string | undefined {
   const answer = card.answer;
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) return undefined;
   const action = typeof answer.action === "string" ? answer.action : undefined;
-  if (action === "select" && typeof answer.value === "string") return answer.value;
+  if (action === "select" && typeof answer.value === "string") {
+    const options = Array.isArray(card.payload.options) ? card.payload.options : [];
+    const selected = options.find((option) => {
+      if (typeof option === "string") return option === answer.value;
+      return Boolean(option && typeof option === "object" && !Array.isArray(option) && (option as Record<string, unknown>).value === answer.value);
+    });
+    if (selected && typeof selected === "object" && !Array.isArray(selected)) {
+      const label = (selected as Record<string, unknown>).label;
+      if (typeof label === "string" && label.trim()) return label;
+    }
+    return answer.value;
+  }
   if (action) return ACTION_LABELS[action] ?? action;
   const state = typeof answer.state === "string" ? answer.state : undefined;
   if (state === "available") return "配置资源并完成验证";
