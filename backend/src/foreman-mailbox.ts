@@ -105,7 +105,7 @@ export function permissionGrantTargetMatches(
 
 export const foremanMailboxContract = [
   "Foreman 使用 MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md 和 foreman-mailbox.mjs。邮箱请求为 {id,op,args}，读取同 id 的 responses/<id>.json 回执后再继续。",
-  "management.capabilities/help 用于发现操作。需要用户选择时调用 operator.signal，提交 kind=question、summary、可选 detail 和 options[{value,label}]，收到 accepted 回执后停止本轮。计划模式允许控制面读取，业务写入仍遵守当前授权。",
+  "management.capabilities/help 用于发现操作。需要用户选择时调用 operator.signal，提交 kind=question、summary、可选 detail、options[{value,label}]，以及可选 allow_custom=true 以显示用户自定义输入。收到 accepted 回执后停止本轮。计划模式允许控制面读取，业务写入仍遵守当前授权。",
 ].join(" ");
 
 export const foremanAuthoredProjectContract = [
@@ -125,7 +125,7 @@ export type ForemanMailboxMutation = (
   apply: (services: ForemanMailboxServices) => Promise<CtlResponse>,
 ) => Promise<CtlResponse>;
 export type ForemanQuestionOption = { value: string; label: string };
-export type ForemanQuestion = { summary: string; detail?: string; options: ForemanQuestionOption[] };
+export type ForemanQuestion = { summary: string; detail?: string; options: ForemanQuestionOption[]; allowCustomInput?: boolean };
 type Scope = {
   inboxId: string;
   foremanProfileId?: string;
@@ -194,7 +194,9 @@ export function foremanQuestionFromSignal(value: unknown, allowStringOptions = f
   });
   if (options.length !== signal.options.length || new Set(options.map(({ value }) => value)).size !== options.length) return undefined;
   const detail = typeof signal.detail === "string" && signal.detail.trim() ? signal.detail.trim() : undefined;
-  return { summary, ...(detail ? { detail } : {}), options };
+  const customInput = signal.allow_custom ?? signal.allowCustomInput;
+  if (customInput !== undefined && typeof customInput !== "boolean") return undefined;
+  return { summary, ...(detail ? { detail } : {}), options, ...(customInput === undefined ? {} : { allowCustomInput: customInput }) };
 }
 
 function projectInScope(projectId: unknown, scope: Scope): projectId is string {
@@ -847,7 +849,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (op === "operator.signal") {
           const question = foremanQuestionFromSignal(args);
           if (!scope.onQuestion || !question) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "operator.signal 只接受 kind=question、summary、detail 和 options[{value,label}]");
+            return denied(id, "FOREMAN_OPERATION_INVALID", "operator.signal 只接受 kind=question、summary、detail、options[{value,label}]，以及可选 allow_custom 布尔值");
           }
           await scope.onQuestion(question);
           questionPending = true;

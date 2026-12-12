@@ -47,7 +47,7 @@ const entries = [
   capability("management.help", "read", "turn", "op"),
   {
     ...capability("operator.signal", "write", "turn", "kind summary options", "detail"),
-    description: "需要用户选择时提交 kind=question、summary、detail 和 options[{value,label}]。成功后本轮暂停，用户回答会追加到同一 Foreman 会话。",
+    description: "需要用户选择时提交 kind=question、summary、detail、options[{value,label}]，需要自由回答时可加 allow_custom=true。成功后本轮暂停，用户回答会追加到同一 Foreman 会话。",
   },
   capability("foreman.diagnostics.get", "read", "turn"),
   capability("foreman.experience.list", "read", "experience", "", "key"),

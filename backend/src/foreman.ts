@@ -347,9 +347,9 @@ export class ForemanCoordinator {
       const createQuestionCard = (question: ForemanQuestion) => {
         const card = this.options.store.createHumanActionCard({
           kind: "foreman_question", title: question.summary, summary: question.summary, detail: question.detail,
-          businessSystemId: referencedSystemId, projectId, sourceRef: id, payload: { options: question.options },
+          businessSystemId: referencedSystemId, projectId, sourceRef: id, payload: { options: question.options, allowCustomInput: question.allowCustomInput !== false },
           answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
-          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify(question.options)}`,
+          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify({ options: question.options, allowCustomInput: question.allowCustomInput !== false })}`,
         });
         this.options.events.publish("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
       };
