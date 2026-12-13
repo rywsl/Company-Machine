@@ -1,6 +1,7 @@
 /** Domain contracts shared by the storage and HTTP layers. */
 
 import type { HarnessInterfaceType } from "./harness-interfaces";
+import type { BusinessArchitecture, ProductionLifecycleState, ProductionUnitContract } from "./production-architecture";
 
 export type BusinessSystemStatus = "active" | "disabled" | "archived";
 
@@ -12,6 +13,8 @@ export interface BusinessSystem {
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+  /** Canonical production architecture; legacy systems may omit this field. */
+  productionArchitecture?: BusinessArchitecture;
 }
 
 export function businessSystemDisabled(system: Pick<BusinessSystem, "status">): boolean {
@@ -39,6 +42,8 @@ export interface BusinessUnit {
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+  /** New systems expose one explicit business production unit per primary Operator/Machine pair. */
+  productionUnit?: ProductionUnitContract;
 }
 
 export function callableMachineUnit(unit: Pick<BusinessUnit, "kind" | "metadata">): boolean {
@@ -145,7 +150,10 @@ export interface Artifact {
   metadata: Record<string, unknown>;
   summary?: string;
   purpose?: string;
-  status?: string;
+  status?: ProductionLifecycleState | string;
+  phaseKey?: string;
+  version?: string;
+  supersedes?: string;
   producer?: { operator?: string; machine?: string; harness?: string; runId?: string; unitRunId?: string; attempt?: number; callId?: string; revisionId?: string; ownershipDigest?: string };
   files?: Array<{ ref: string; path?: string; mediaType?: string; digest?: string; size?: number }>;
   inputs?: string[];

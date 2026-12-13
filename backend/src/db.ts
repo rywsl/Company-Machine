@@ -28,12 +28,13 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
-import { foremanPlanModeKey, foremanPlanScope, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry } from "./foreman-plans";
+import { foremanPlanModeKey, foremanPlanScope, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { authoredMachineStateSchema } from "./authored-machine-state";
 import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
+import { architectureGraph, architectureInputGraph, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunMaterialReference } from "./factory-run-inputs";
 import { foremanExperienceSchema } from "./foreman-experience";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
@@ -748,10 +749,13 @@ export class SqliteStore {
   }
 
   private businessSystemFromRow(row: any): BusinessSystem {
-    return {
+    const metadata = parseJson(row.metadata);
+    const value = {
       id: row.id, name: row.name, description: row.description ?? undefined, status: row.status,
-      metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at,
-    };
+      metadata, createdAt: row.created_at, updatedAt: row.updated_at,
+    } as BusinessSystem;
+    const architecture = readBusinessArchitecture(value);
+    return architecture ? { ...value, productionArchitecture: architecture } : value;
   }
 
   listProjects(businessSystemId?: string): Project[] {
@@ -900,6 +904,34 @@ export class SqliteStore {
         .run(status, json(redactStoredValue(metadata)), updatedAt, id);
       return { ...current, status, metadata, updatedAt };
     }).immediate();
+  }
+
+  updateBusinessUnitMetadata(businessSystemId: string, id: string, metadata: Record<string, unknown>): BusinessUnit | undefined {
+    return this.db.transaction(() => {
+      const current = this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=?").get(id, businessSystemId) as any;
+      if (!current) return undefined;
+      const merged = redactStoredValue({ ...parseJson(current.metadata), ...metadata }) as Record<string, unknown>;
+      const updatedAt = this.timestamp();
+      this.db.query("UPDATE business_units SET metadata=?,updated_at=? WHERE id=? AND business_system_id=?")
+        .run(json(merged), updatedAt, id, businessSystemId);
+      return this.businessUnitFromRow(this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=?").get(id, businessSystemId));
+    }).immediate();
+  }
+
+  saveForemanDecision(scopeKey: string, decisionKey: string, value: unknown, sourceTurnId: string | undefined, status: ForemanDecisionStatus = "confirmed"): ForemanDecision {
+    const at = this.timestamp();
+    const serialized = value === undefined ? null : json(redactStoredValue(value));
+    this.db.query(`INSERT INTO foreman_decisions(scope_key,decision_key,value,source_turn_id,confirmed_at,status) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(scope_key,decision_key) DO UPDATE SET value=excluded.value,source_turn_id=excluded.source_turn_id,confirmed_at=excluded.confirmed_at,status=excluded.status`)
+      .run(scopeKey, decisionKey, serialized, sourceTurnId ?? null, status === "confirmed" ? at : null, status);
+    return { scopeKey, decisionKey, ...(value === undefined ? {} : { value }), ...(sourceTurnId ? { sourceTurnId } : {}), ...(status === "confirmed" ? { confirmedAt: at } : {}), status };
+  }
+
+  listForemanDecisions(scopeKey: string): ForemanDecision[] {
+    return this.db.query("SELECT * FROM foreman_decisions WHERE scope_key=? ORDER BY decision_key").all(scopeKey).map((row: any) => ({
+      scopeKey: row.scope_key, decisionKey: row.decision_key, ...(row.value === null ? {} : { value: parseJson(row.value) }),
+      ...(row.source_turn_id ? { sourceTurnId: row.source_turn_id } : {}), ...(row.confirmed_at ? { confirmedAt: row.confirmed_at } : {}), status: row.status,
+    }));
   }
 
   listGraphReleases(systemId: string) {
@@ -1255,7 +1287,11 @@ export class SqliteStore {
         const raw = new Set(this.rawRunInputs(businessSystemId).map(({ id }) => `material://${id}`));
         if (options.rawInputs.some((ref) => !raw.has(ref))) throw new Error(rawInputUnavailable.code);
       }
-      const runInputs = businessRunInputs(system.metadata.graph, [...inputs, ...(options?.rawInputs ?? []), ...(selected?.refs ?? [])], options?.parameters);
+      const architecture = readBusinessArchitecture(system);
+      const inputGraph = architecture ? architectureInputGraph(architecture) : system.metadata.graph;
+      const missingExternalInputs = architecture ? architectureInputGraph(architecture).missingExternalInputs : [];
+      if (missingExternalInputs.length) throw new Error("BUSINESS_INPUT_CONTRACT_MISSING");
+      const runInputs = businessRunInputs(inputGraph, [...inputs, ...(options?.rawInputs ?? []), ...(selected?.refs ?? [])], options?.parameters);
       const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived" && !callableMachineUnit(unit));
       const graph = this.businessGraph(businessSystemId);
       const executionUnits = graph.nodes ? units.filter((unit) => graph.nodes!.has(unit.id)) : units;
@@ -2399,9 +2435,13 @@ export class SqliteStore {
   }
 
   private businessGraph(businessSystemId: string): { edges: BusinessRunEdge[]; nodes?: Set<string> } {
-    const row = this.db.query("SELECT metadata FROM business_systems WHERE id=?").get(businessSystemId) as { metadata?: string } | undefined;
-    const metadata = parseJson(row?.metadata);
-    const graph = metadata.graph && typeof metadata.graph === "object" ? metadata.graph as { nodes?: unknown; edges?: unknown } : {};
+    const system = this.getBusinessSystem(businessSystemId);
+    const architecture = system ? readBusinessArchitecture(system) : undefined;
+    if (architecture) {
+      const graph = architectureGraph(architecture);
+      return { nodes: new Set(graph.nodes.map((node) => String(node.id))), edges: graph.edges.flatMap((edge) => typeof edge.source === "string" && typeof edge.target === "string" ? [{ source: edge.source, target: edge.target }] : []) };
+    }
+    const graph = system?.metadata.graph && typeof system.metadata.graph === "object" ? system.metadata.graph as { nodes?: unknown; edges?: unknown } : {};
     const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived" && !callableMachineUnit(unit));
     const unitIds = new Set(units.map((unit) => unit.id));
     const aliases = new Map<string, string>();
@@ -2438,7 +2478,9 @@ export class SqliteStore {
   }
 
   private businessUnitFromRow(row: any): BusinessUnit {
-    return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, profileId: row.profile_id ?? undefined, model: row.model ?? undefined, machineRef: row.machine_ref ?? undefined, status: row.status, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at };
+    const metadata = parseJson(row.metadata);
+    const productionUnit = metadata.productionUnit && typeof metadata.productionUnit === "object" ? metadata.productionUnit as BusinessUnit["productionUnit"] : undefined;
+    return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, profileId: row.profile_id ?? undefined, model: row.model ?? undefined, machineRef: row.machine_ref ?? undefined, status: row.status, metadata, createdAt: row.created_at, updatedAt: row.updated_at, ...(productionUnit ? { productionUnit } : {}) };
   }
 
   private businessRunFromRow(row: any): BusinessRun {
@@ -2510,6 +2552,9 @@ export class SqliteStore {
       inputs: input.inputs ?? input.metadata?.inputs,
       outputs: input.outputs ?? input.metadata?.outputs,
       lineage: input.lineage ?? input.metadata?.lineage,
+      phase_key: input.phaseKey ?? input.metadata?.phase_key ?? input.metadata?.phaseKey,
+      version: input.version ?? input.metadata?.version,
+      supersedes: input.supersedes ?? input.metadata?.supersedes,
     }) as Record<string, unknown>;
     const value: Artifact = {
       ...input,
@@ -2529,10 +2574,34 @@ export class SqliteStore {
       inputs: Array.isArray(metadata.inputs) ? metadata.inputs as string[] : undefined,
       outputs: Array.isArray(metadata.outputs) ? metadata.outputs as string[] : undefined,
       lineage: Array.isArray(metadata.lineage) ? metadata.lineage as string[] : undefined,
+      phaseKey: typeof metadata.phase_key === "string" ? metadata.phase_key : typeof metadata.phaseKey === "string" ? metadata.phaseKey : undefined,
+      version: typeof metadata.version === "string" ? metadata.version : undefined,
+      supersedes: typeof metadata.supersedes === "string" ? metadata.supersedes : undefined,
     };
     this.db.query("INSERT INTO artifacts (id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
       .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(value.metadata), value.createdAt);
     return value;
+  }
+
+  /** Record a business value idempotently by its project-scoped reference. */
+  recordBusinessArtifact(input: Omit<Artifact, "id" | "createdAt">): Artifact {
+    return this.db.transaction(() => {
+      const existing = this.db.query("SELECT * FROM artifacts WHERE project_id=? AND ref=? ORDER BY created_at,id LIMIT 1")
+        .get(input.projectId, input.ref) as any;
+      if (existing) {
+        const prior = this.artifactFromRow(existing);
+        if (prior.kind !== input.kind || prior.recordType !== (input.recordType ?? "artifact")) throw new Error("BUSINESS_ARTIFACT_IDENTITY_CONFLICT");
+        return prior;
+      }
+      const value = this.addArtifact(input);
+      if (input.supersedes) {
+        const previous = this.db.query("SELECT * FROM artifacts WHERE id=? AND project_id=?").get(input.supersedes, input.projectId) as any;
+        if (!previous) throw new Error("BUSINESS_ARTIFACT_SUPERSEDES_NOT_FOUND");
+        const metadata = { ...parseJson(previous.metadata), status: "superseded", superseded_by: value.id };
+        this.db.query("UPDATE artifacts SET metadata=? WHERE id=?").run(json(metadata), input.supersedes);
+      }
+      return value;
+    }).immediate();
   }
 
   recordMachineOutputs(input: {
@@ -2823,6 +2892,9 @@ export class SqliteStore {
       inputs: Array.isArray(metadata.inputs) ? metadata.inputs : undefined,
       outputs: Array.isArray(metadata.outputs) ? metadata.outputs : undefined,
       lineage: Array.isArray(metadata.lineage) ? metadata.lineage : undefined,
+      phaseKey: typeof metadata.phase_key === "string" ? metadata.phase_key : typeof metadata.phaseKey === "string" ? metadata.phaseKey : undefined,
+      version: typeof metadata.version === "string" ? metadata.version : undefined,
+      supersedes: typeof metadata.supersedes === "string" ? metadata.supersedes : undefined,
       createdAt: row.created_at,
     };
   }

@@ -35,6 +35,8 @@ import { currentProjectSourceWait } from "./foreman-action-retry";
 import type { ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
 import { ForemanExperience } from "./foreman-experience";
+import { foremanDecisionContext, foremanPlanScope } from "./foreman-plans";
+import { readBusinessArchitecture, validateBusinessArchitecture } from "./production-architecture";
 import type { MachineWebPlatform } from "./machine-web-platform";
 import { join } from "node:path";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -451,10 +453,11 @@ export class AsyncForemanCoordinator {
       const createQuestionCard = async (question: ForemanQuestion) => {
         const card = await store.createHumanActionCard({
           kind: "foreman_question", title: question.summary, summary: question.summary, detail: question.detail,
-          businessSystemId: systemId, projectId, sourceRef: id, payload: { options: question.options, allowCustomInput: question.allowCustomInput !== false },
+          businessSystemId: systemId, projectId, sourceRef: id, payload: { options: question.options, allowCustomInput: question.allowCustomInput !== false, ...(question.decisionKey ? { decisionKey: question.decisionKey } : {}) },
           answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
-          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify({ options: question.options, allowCustomInput: question.allowCustomInput !== false })}`,
+          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify({ options: question.options, allowCustomInput: question.allowCustomInput !== false, decisionKey: question.decisionKey ?? null })}`,
         });
+        if (question.decisionKey) await store.saveForemanDecision(foremanPlanScope({ business_system_id: systemId, project_id: projectId }), question.decisionKey, undefined, id, "pending");
         await store.appendEvent("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
       };
       if (this.options.foremanFetch) {
@@ -531,6 +534,16 @@ export class AsyncForemanCoordinator {
       const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId }))
         .map(({ role, body }) => ({ role, body: redactForemanText(body, credential?.value) }));
       const locale = getActivePlatformSettings().promptLocale;
+      const system = systemId ? await store.getBusinessSystem(systemId) : undefined;
+      const decisionRows = await store.listForemanDecisions(foremanPlanScope({ business_system_id: systemId, project_id: projectId }));
+      const decisionState = foremanDecisionContext(decisionRows);
+      const architecture = system ? readBusinessArchitecture(system) : undefined;
+      const architectureValidation = architecture ? validateBusinessArchitecture(architecture, await store.listBusinessUnits(architecture.systemId)) : { errors: [], warnings: [] };
+      const executionState = typeof metadata.run_id === "string" ? metadata.run_id : "not_started";
+      const decisionPrompt = promptText(locale, "foreman.decisionState", {
+        confirmedDecisions: JSON.stringify(decisionState.confirmedDecisions), pendingDecisions: JSON.stringify(decisionState.pendingDecisions),
+        architectureWarnings: JSON.stringify([...architectureValidation.warnings, ...(architecture ? [] : ["PRODUCTION_ARCHITECTURE_UNDECLARED"]) ]), executionState,
+      });
       const waits = systemId && !readOnlyResult ? await foremanActionContext(store.db, {
         systemId, projectId, metadata, credential: credential?.value,
       }) : [];
@@ -543,7 +556,7 @@ export class AsyncForemanCoordinator {
       const appendedContext = appendedSession
         ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
         : "";
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}${context}`;
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}${context}${decisionPrompt}`;
       if (!await store.ownsForemanClaim(id, claimToken)) return;
       const recordOfficialSession = async (sessionId: string) => {
         if (recovering && resumeId && sessionId !== resumeId) throw new Error("foreman-session-resume-mismatch");

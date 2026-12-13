@@ -23,6 +23,8 @@ import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, unitActivityChangedEvent, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
+import { architectureGraph, architectureInputGraph, architectureSchemaHelp, architectureWithConversion, architectureWithUnit, emptyBusinessArchitecture,
+  parseBusinessArchitecture, parseProductionUnitContract, productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionConversion, type ProductionUnitContract } from "./production-architecture";
 import { isDeploymentVaultReference, UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
@@ -46,6 +48,7 @@ import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foreman
 import { createForemanResearchGateway } from "./foreman-research";
 import { ResearchBrowserRuntime } from "./research-browser";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
+import { foremanPlanScope } from "./foreman-plans";
 import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
 import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienceReview, readScheduledTasks,
@@ -1498,17 +1501,179 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (result.error === "units") return response({ code: "GRAPH_RELEASE_UNITS_INVALID", message: "图中的工位必须属于当前业务系统且类型匹配" }, 400);
       return response({ error: "business system or graph release was not found" }, 404);
     }
+    const architectureMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/architecture$/);
+    if (architectureMatch && request.method === "GET") {
+      const systemId = decodeURIComponent(architectureMatch[1]);
+      if (principal?.scoped && !canViewBusinessSystemProjection(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      const system = store.getBusinessSystem(systemId);
+      if (!system) return response({ error: "business system was not found" }, 404);
+      const architecture = readBusinessArchitecture(system);
+      const units = store.listBusinessUnits(systemId);
+      const whole = !principal?.scoped || canAccessBusinessSystem(principal, store, systemId);
+      const visibleUnits = whole ? units : units.filter((unit) => Boolean(unit.projectId && canAccessProject(principal, store, unit.projectId)));
+      const visibleUnitIds = whole ? undefined : new Set(visibleUnits.map((unit) => unit.id));
+      const projectedArchitecture = architecture ? visibleBusinessArchitecture(architecture, visibleUnitIds) : undefined;
+      const validation = projectedArchitecture ? validateBusinessArchitecture(projectedArchitecture, visibleUnits) : { errors: [], warnings: ["PRODUCTION_ARCHITECTURE_UNDECLARED"] };
+      const productionUnits = projectedArchitecture?.units.map((item) => ({
+        ...item,
+        operator: units.find((unit) => unit.id === item.primaryOperatorId),
+        machine: units.find((unit) => unit.id === item.primaryMachineId),
+      })) ?? [];
+      const artifacts = store.listBusinessSystemArtifacts(systemId).filter((item) => whole || canAccessProject(principal!, store, item.projectId));
+      const conversions = store.listBusinessConversions(systemId).filter((item) => {
+        if (whole) return true;
+        const projectId = typeof item.metadata?.project_id === "string" ? item.metadata.project_id : typeof item.metadata?.projectId === "string" ? item.metadata.projectId : undefined;
+        return Boolean(projectId && canAccessProject(principal!, store, projectId));
+      });
+      return response({
+        schemaVersion: "mao.business-architecture/1",
+        systemId,
+        declared: Boolean(architecture),
+        legacyAggregate: !architecture,
+        visibility: { hidden: businessSystemHidden(system), hiddenReason: system.metadata.hiddenReason ?? (businessSystemHidden(system) ? "system-control" : undefined) },
+        actualProductionUnitCount: productionUnits.length,
+        canonicalProductionUnitCount: architecture?.units.length ?? 0,
+        productionUnits,
+        architecture: projectedArchitecture ?? emptyBusinessArchitecture(systemId),
+        validation,
+        artifacts: artifacts.map(publicArtifact),
+        conversions: conversions.map(publicConversion),
+      });
+    }
+    const architectureValidateMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/architecture\/validate$/);
+    if (architectureValidateMatch && request.method === "POST") {
+      const systemId = decodeURIComponent(architectureValidateMatch[1]);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      const system = store.getBusinessSystem(systemId);
+      if (!system) return response({ error: "business system was not found" }, 404);
+      const body = await readJson(request);
+      const candidate = body.architecture ?? system.metadata.productionArchitecture ?? system.metadata.production_architecture ?? body;
+      const architecture = parseBusinessArchitecture(candidate, systemId);
+      if (!architecture) return response({ code: "BUSINESS_ARCHITECTURE_SCHEMA_INVALID", message: "architecture 不符合 mao.business-architecture/1", help: architectureSchemaHelp() }, 400);
+      const validation = validateBusinessArchitecture(architecture, store.listBusinessUnits(systemId));
+      return response({ valid: validation.errors.length === 0, ...validation, architecture });
+    }
+    const productionUnitMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/production-units$/);
+    if (productionUnitMatch && request.method === "POST") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以声明生产单元" }, 403);
+      const systemId = decodeURIComponent(productionUnitMatch[1]);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      const system = store.getBusinessSystem(systemId);
+      if (!system) return response({ error: "business system was not found" }, 404);
+      const body = await readJson(request);
+      const parsed = parseProductionUnitContract(body.unit ?? body, systemId);
+      if (!parsed) return response({ code: "BUSINESS_PRODUCTION_UNIT_SCHEMA_INVALID", message: "unit 不符合生产单元契约", help: architectureSchemaHelp() }, 400);
+      const current = readBusinessArchitecture(system);
+      const sameStage = current?.units.find((item) => item.stageKey === parsed.stageKey);
+       if (sameStage) {
+         if (!current) return response({ code: "BUSINESS_ARCHITECTURE_STATE_INVALID", message: "已找到生产阶段但未找到架构" }, 409);
+         if (sameStage.unitId !== parsed.unitId) {
+           if (JSON.stringify(sameStage) !== JSON.stringify(parsed)) return response({ code: "BUSINESS_PRODUCTION_UNIT_IDEMPOTENCY_CONFLICT", message: "stageKey 已绑定另一个生产单元" }, 409);
+         } else if (JSON.stringify(sameStage) !== JSON.stringify(parsed)) {
+           return response({ code: "BUSINESS_PRODUCTION_UNIT_IDEMPOTENCY_CONFLICT", message: "unitId 已绑定不同的生产单元契约" }, 409);
+         }
+         return response({ idempotent: true, unit: sameStage, architecture: current, validation: validateBusinessArchitecture(current, store.listBusinessUnits(systemId)) });
+      }
+      const operator = store.getBusinessUnit(parsed.primaryOperatorId);
+      const machine = store.getBusinessUnit(parsed.primaryMachineId);
+      if (!operator || operator.businessSystemId !== systemId || operator.kind !== "operator") return response({ code: "BUSINESS_PRODUCTION_OPERATOR_INVALID", message: "primaryOperatorId 必须是当前业务系统的 Operator" }, 400);
+      if (!machine || machine.businessSystemId !== systemId || machine.kind !== "machine") return response({ code: "BUSINESS_PRODUCTION_MACHINE_INVALID", message: "primaryMachineId 必须是当前业务系统的 Machine" }, 400);
+      const architecture = architectureWithUnit(system, parsed);
+      if (body.complexityHint === "singleStage" || body.complexityHint === "multiStage" || body.complexityHint === "unknown") architecture.complexityHint = body.complexityHint;
+      const validation = validateBusinessArchitecture(architecture, store.listBusinessUnits(systemId));
+      if (validation.errors.length) return response({ code: "BUSINESS_ARCHITECTURE_INVALID", ...validation, architecture }, 400);
+      const updated = store.updateBusinessSystemMetadata(systemId, {
+        productionArchitecture: architecture,
+        productionArchitectureMode: "value-boundary-v1",
+        productionArchitectureRevisionId: architecture.revisionId,
+      });
+      if (!updated) return response({ error: "business system was not found" }, 404);
+      store.updateBusinessUnitMetadata(systemId, operator.id, { productionUnit: parsed, productionUnitId: parsed.unitId, productionStageKey: parsed.stageKey });
+      store.updateBusinessUnitMetadata(systemId, machine.id, { productionUnitId: parsed.unitId, productionStageKey: parsed.stageKey });
+      events.notifyCommitted(store.appendEvent("business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, unitId: parsed.unitId, stageKey: parsed.stageKey }));
+      return response({ idempotent: Boolean(current?.units.some((item) => item.unitId === parsed.unitId)), unit: parsed, architecture, validation }, 201);
+    }
+    const productionArtifactMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/(artifacts|materials)$/);
+    if (productionArtifactMatch && request.method === "POST") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以登记物料和产物" }, 403);
+      const systemId = decodeURIComponent(productionArtifactMatch[1]);
+      if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      const body = await readJson(request);
+      const projectId = typeof body.projectId === "string" ? body.projectId : typeof body.project_id === "string" ? body.project_id : undefined;
+      if (!projectId) return response({ code: "BUSINESS_ARTIFACT_PROJECT_REQUIRED", message: "projectId is required" }, 400);
+      const project = store.getProject(projectId);
+      if (!project || project.businessSystemId !== systemId) return response({ code: "BUSINESS_ARTIFACT_PROJECT_INVALID", message: "projectId 必须属于当前业务系统" }, 400);
+      if (principal?.scoped && !canAccessProject(principal, store, projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能登记自己的项目物料和产物" }, 403);
+      const recordType = productionArtifactMatch[2] === "materials" ? "material" : body.recordType === "material" ? "material" : "artifact";
+      const requestedUnitId = typeof body.unitId === "string" ? body.unitId : typeof body.unit_id === "string" ? body.unit_id : undefined;
+      const system = store.getBusinessSystem(systemId)!;
+      const declaredUnit = resolveProductionUnitReference(readBusinessArchitecture(system), requestedUnitId);
+      const unit = requestedUnitId ? store.getBusinessUnit(requestedUnitId) : undefined;
+      if (requestedUnitId && !declaredUnit && (!unit || unit.businessSystemId !== systemId)) return response({ code: "BUSINESS_ARTIFACT_UNIT_INVALID", message: "unitId 必须是当前业务系统的生产单元 ID" }, 400);
+      if (recordType === "artifact" && !declaredUnit) return response({ code: "BUSINESS_ARTIFACT_UNIT_REQUIRED", message: "产物必须绑定明确的生产单元 ID" }, 400);
+      const scopeUnits = declaredUnit ? [store.getBusinessUnit(declaredUnit.primaryOperatorId), store.getBusinessUnit(declaredUnit.primaryMachineId)] : [unit];
+      if (principal?.scoped && scopeUnits.some((item) => !item?.projectId || !canAccessProject(principal, store, item.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能登记自己的生产单元产物" }, 403);
+      const canonicalUnitId = declaredUnit?.unitId ?? (unit?.metadata.productionUnitId as string | undefined) ?? requestedUnitId;
+      if (typeof body.kind !== "string" || !body.kind.trim() || typeof body.ref !== "string" || !body.ref.trim() || typeof body.summary !== "string" || !body.summary.trim()) {
+        return response({ code: "BUSINESS_ARTIFACT_SCHEMA_INVALID", message: "kind、ref 和 summary 是必填项" }, 400);
+      }
+       const requestedStatus = body.status;
+       if (requestedStatus !== undefined && (typeof requestedStatus !== "string" || !productionLifecycleStates.includes(requestedStatus as typeof productionLifecycleStates[number]))) return response({ code: "BUSINESS_ARTIFACT_STATUS_INVALID", message: "status 不属于生产生命周期" }, 400);
+       const status = typeof requestedStatus === "string" ? requestedStatus as typeof productionLifecycleStates[number] : undefined;
+       const digest = typeof body.digest === "string" && body.digest.startsWith("cas://") ? body.digest.slice(6) : body.digest;
+       if (digest !== undefined && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) return response({ code: "BUSINESS_ARTIFACT_DIGEST_INVALID", message: "digest 必须是 sha256:<64位十六进制>" }, 400);
+       if (body.attempt !== undefined && (typeof body.attempt !== "number" || !Number.isSafeInteger(body.attempt) || body.attempt < 1)) return response({ code: "BUSINESS_ARTIFACT_ATTEMPT_INVALID", message: "attempt 必须是正整数" }, 400);
+      const runId = typeof body.runId === "string" ? body.runId : typeof body.run_id === "string" ? body.run_id : undefined;
+      const unitRunId = typeof body.unitRunId === "string" ? body.unitRunId : typeof body.unit_run_id === "string" ? body.unit_run_id : undefined;
+      if (runId && (!store.getBusinessRun(runId) || store.getBusinessRun(runId)?.businessSystemId !== systemId)) return response({ code: "BUSINESS_ARTIFACT_RUN_INVALID", message: "runId 必须属于当前业务系统" }, 400);
+      if (unitRunId && (!runId || !store.getUnitRun(runId, unitRunId))) return response({ code: "BUSINESS_ARTIFACT_UNIT_RUN_INVALID", message: "unitRunId 必须关联当前 runId" }, 400);
+      const refs = [...(Array.isArray(body.inputs) ? body.inputs : []), ...(Array.isArray(body.lineage) ? body.lineage : [])].filter((item): item is string => typeof item === "string");
+      const invalid = store.invalidBusinessInputRefs(systemId, refs);
+      if (invalid.length) return response({ code: "BUSINESS_ARTIFACT_INPUT_INVALID", message: "输入和血缘必须引用当前业务系统可见物料", refs: invalid }, 400);
+      const producer = body.producer && typeof body.producer === "object" && !Array.isArray(body.producer) ? portableValue(body.producer) : undefined;
+      const metadata = body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? portableValue(body.metadata) as Record<string, unknown> : {};
+      const artifact = store.recordBusinessArtifact({
+        projectId, recordType, kind: body.kind.trim(), ref: body.ref.trim(), summary: body.summary.trim(),
+        title: typeof body.title === "string" ? body.title : undefined, description: typeof body.description === "string" ? body.description : undefined,
+        purpose: typeof body.purpose === "string" ? body.purpose : undefined, status: status ?? (recordType === "material" ? "staged" : "produced"),
+        phaseKey: typeof body.phaseKey === "string" ? body.phaseKey : typeof body.phase_key === "string" ? body.phase_key : undefined,
+        version: typeof body.version === "string" ? body.version : undefined, supersedes: typeof body.supersedes === "string" ? body.supersedes : undefined,
+        producer: producer as any, files: Array.isArray(body.files) ? body.files : undefined, inputs: refs,
+        outputs: Array.isArray(body.outputs) ? body.outputs.filter((item: unknown): item is string => typeof item === "string") : [], lineage: Array.isArray(body.lineage) ? body.lineage.filter((item: unknown): item is string => typeof item === "string") : [],
+        metadata: { ...metadata, business_system_id: systemId, ...(canonicalUnitId ? { unit_id: canonicalUnitId, production_unit_id: canonicalUnitId } : {}), ...(runId ? { run_id: runId } : {}), ...(unitRunId ? { unit_run_id: unitRunId } : {}), ...(body.attempt === undefined ? {} : { attempt: body.attempt }), ...(digest !== undefined ? { content_digest: digest } : {}) },
+      });
+      return response(publicArtifact(artifact), 201);
+    }
     const graphMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/graph$/);
     if (graphMatch && request.method === "GET") {
-      if (principal?.scoped && !canAccessBusinessSystem(principal, store, graphMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if (principal?.scoped && !canViewBusinessSystemProjection(principal, store, graphMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       const system = store.getBusinessSystem(graphMatch[1]);
       if (!system) return response({ error: "business system was not found" }, 404);
+      const architecture = readBusinessArchitecture(system);
+      if (architecture) {
+        const whole = !principal?.scoped || canAccessBusinessSystem(principal, store, graphMatch[1]);
+        const visibleUnitIds = whole ? undefined : new Set(store.listBusinessUnits(graphMatch[1]).filter((unit) => Boolean(unit.projectId && canAccessProject(principal!, store, unit.projectId))).map((unit) => unit.id));
+        const visibleArchitecture = visibleBusinessArchitecture(architecture, visibleUnitIds);
+        return response({ ...architectureGraph(visibleArchitecture), productionArchitecture: visibleArchitecture, canonicalProductionUnitCount: architecture.units.length });
+      }
       return response(portableValue(system.metadata.graph ?? graphProjection(store, "workarea", system.id)));
     }
     if (graphMatch && request.method === "POST") {
       if (principal?.scoped && !canAccessBusinessSystem(principal, store, graphMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新业务产线" }, 403);
       const body = await readJson(request);
+      if (body.architecture !== undefined) {
+        const system = store.getBusinessSystem(graphMatch[1]);
+        const architecture = parseBusinessArchitecture(body.architecture, graphMatch[1]);
+        if (!system) return response({ error: "business system was not found" }, 404);
+        if (!architecture) return response({ code: "BUSINESS_ARCHITECTURE_SCHEMA_INVALID", message: "architecture 不符合 mao.business-architecture/1", help: architectureSchemaHelp() }, 400);
+        const validation = validateBusinessArchitecture(architecture, store.listBusinessUnits(graphMatch[1]));
+        if (validation.errors.length) return response({ code: "BUSINESS_ARCHITECTURE_INVALID", ...validation, architecture }, 400);
+        const updated = store.updateBusinessSystemMetadata(graphMatch[1], { productionArchitecture: architecture, productionArchitectureMode: "value-boundary-v1", productionArchitectureRevisionId: architecture.revisionId });
+        if (!updated) return response({ error: "business system was not found" }, 404);
+        events.notifyCommitted(store.appendEvent("business.architecture.updated", { businessSystemId: graphMatch[1], revisionId: architecture.revisionId, source: "business.graph" }));
+        return response({ ...publicBusinessSystem(updated), architecture, validation, graph: architectureGraph(architecture) }, 200);
+      }
       if (!body.graph || typeof body.graph !== "object") return response({ error: "graph is required" }, 400);
       const graphError = validateBusinessGraph(store, graphMatch[1], body.graph);
       if (graphError) return response({ error: graphError }, 400);
@@ -1524,27 +1689,71 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const systemArtifactsMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/(artifacts|materials)$/);
     if (systemArtifactsMatch && request.method === "GET") {
-      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemArtifactsMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if (principal?.scoped && !canViewBusinessSystemProjection(principal, store, systemArtifactsMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       const system = store.getBusinessSystem(systemArtifactsMatch[1]);
       if (!system) return response({ error: "business system was not found" }, 404);
-      const artifacts = store.listBusinessSystemArtifacts(system.id);
+      const whole = !principal?.scoped || canAccessBusinessSystem(principal, store, system.id);
+      const artifacts = store.listBusinessSystemArtifacts(system.id).filter((item) => whole || canAccessProject(principal!, store, item.projectId));
       return response((systemArtifactsMatch[2] === "materials" ? artifacts.filter((item) => item.recordType === "material") : artifacts).map(publicArtifact));
     }
     const conversionMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/conversions$/);
     if (conversionMatch && request.method === "GET") {
-      if (principal?.scoped && !canAccessBusinessSystem(principal, store, conversionMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if (principal?.scoped && !canViewBusinessSystemProjection(principal, store, conversionMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       if (!store.getBusinessSystem(conversionMatch[1])) return response({ error: "business system was not found" }, 404);
-      return response(store.listBusinessConversions(conversionMatch[1]).map(publicConversion));
+      const whole = !principal?.scoped || canAccessBusinessSystem(principal, store, conversionMatch[1]);
+      const conversions = store.listBusinessConversions(conversionMatch[1]).filter((item) => {
+        if (whole) return true;
+        const projectId = typeof item.metadata?.project_id === "string" ? item.metadata.project_id : typeof item.metadata?.projectId === "string" ? item.metadata.projectId : undefined;
+        return Boolean(projectId && canAccessProject(principal!, store, projectId));
+      });
+      return response(conversions.map(publicConversion));
     }
     if (conversionMatch && request.method === "POST") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以登记 Conversion" }, 403);
       const body = await readJson(request);
+      const systemId = decodeURIComponent(conversionMatch[1]);
+      const system = store.getBusinessSystem(systemId);
+      if (!system) return response({ error: "business system was not found" }, 404);
+      if (body.architecture !== undefined) {
+        const raw = body.architecture;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return response({ code: "BUSINESS_CONVERSION_SCHEMA_INVALID", message: "architecture conversion 必须是对象" }, 400);
+        const item: ProductionConversion = {
+          sourceUnitId: String((raw as any).sourceUnitId ?? ""), sourcePortId: String((raw as any).sourcePortId ?? ""),
+          targetUnitId: String((raw as any).targetUnitId ?? ""), targetPortId: String((raw as any).targetPortId ?? ""),
+          ...(typeof (raw as any).materialKind === "string" ? { materialKind: (raw as any).materialKind } : {}),
+        };
+        if (!item.sourceUnitId || !item.sourcePortId || !item.targetUnitId || !item.targetPortId || !item.materialKind) return response({ code: "BUSINESS_CONVERSION_SCHEMA_INVALID", message: "source/target port 和 materialKind 是必填项" }, 400);
+         const idempotent = Boolean(readBusinessArchitecture(system)?.conversions.some((conversion) => conversion.sourceUnitId === item.sourceUnitId && conversion.sourcePortId === item.sourcePortId && conversion.targetUnitId === item.targetUnitId && conversion.targetPortId === item.targetPortId));
+         const inputRefs = Array.isArray(body.inputs) ? body.inputs.filter((value: unknown): value is string => typeof value === "string") : [];
+         const outputRefs = Array.isArray(body.outputs) ? body.outputs.filter((value: unknown): value is string => typeof value === "string") : [];
+         if ((body.inputs !== undefined && inputRefs.length !== body.inputs.length) || (body.outputs !== undefined && outputRefs.length !== body.outputs.length)) {
+           return response({ code: "BUSINESS_CONVERSION_REFS_INVALID", message: "inputs 和 outputs 必须是字符串引用数组" }, 400);
+         }
+         const invalidRefs = store.invalidBusinessInputRefs(systemId, [...inputRefs, ...outputRefs]);
+         if (invalidRefs.length) return response({ code: "BUSINESS_CONVERSION_REFS_INVALID", message: "转换引用必须属于当前业务系统", refs: invalidRefs }, 400);
+         const architecture = architectureWithConversion(system, item);
+         const validation = validateBusinessArchitecture(architecture, store.listBusinessUnits(systemId));
+         if (validation.errors.length) return response({ code: "BUSINESS_ARCHITECTURE_INVALID", ...validation, architecture }, 400);
+         const updated = store.updateBusinessSystemMetadata(systemId, { productionArchitecture: architecture, productionArchitectureMode: "value-boundary-v1", productionArchitectureRevisionId: architecture.revisionId });
+         if (!updated) return response({ error: "business system was not found" }, 404);
+         const conversion = store.createBusinessConversion({
+           businessSystemId: systemId,
+           kind: typeof body.kind === "string" && body.kind.trim() ? body.kind.trim() : "production.port-conversion",
+           summary: typeof body.summary === "string" && body.summary.trim() ? body.summary.trim() : `${item.sourceUnitId}.${item.sourcePortId} -> ${item.targetUnitId}.${item.targetPortId}`,
+           status: "completed",
+           inputs: inputRefs,
+           outputs: outputRefs,
+           producer: body.producer && typeof body.producer === "object" && !Array.isArray(body.producer) ? portableValue(body.producer) as BusinessConversion["producer"] : undefined,
+           metadata: { production_architecture: true, source_unit_id: item.sourceUnitId, source_port_id: item.sourcePortId, target_unit_id: item.targetUnitId, target_port_id: item.targetPortId, material_kind: item.materialKind },
+         });
+         events.notifyCommitted(store.appendEvent("business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, conversion: item }));
+         return response({ idempotent, conversion: item, record: publicConversion(conversion), architecture, validation }, 201);
+       }
       if (typeof body.kind !== "string" || typeof body.summary !== "string") return response({ error: "kind and summary are required" }, 400);
       if (body.inputs !== undefined && (!Array.isArray(body.inputs) || body.inputs.some((item: unknown) => typeof item !== "string"))) return response({ error: "inputs must be string references" }, 400);
       if (body.outputs !== undefined && (!Array.isArray(body.outputs) || body.outputs.some((item: unknown) => typeof item !== "string"))) return response({ error: "outputs must be string references" }, 400);
-      if (!store.getBusinessSystem(conversionMatch[1])) return response({ error: "business system was not found" }, 404);
       const refs = [...(Array.isArray(body.inputs) ? body.inputs : []), ...(Array.isArray(body.outputs) ? body.outputs : [])];
-      const invalid = store.invalidBusinessInputRefs(conversionMatch[1], refs);
+      const invalid = store.invalidBusinessInputRefs(systemId, refs);
       if (invalid.length) return response({ error: "conversion references must belong to the current business system", detail: { refs: invalid } }, 400);
       const producer = body.producer && typeof body.producer === "object" ? portableValue(body.producer) : undefined;
       if (!isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);
@@ -1792,10 +2001,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const unitsMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units$/);
     if (unitsMatch && request.method === "GET") {
-      if (!store.getBusinessSystem(unitsMatch[1])) return response({ error: "business system was not found" }, 404);
+      const systemId = decodeURIComponent(unitsMatch[1]);
+      if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      if (principal?.scoped && !canViewBusinessSystemProjection(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       const profiles = store.listHarnessProfiles();
       const selectedId = url.searchParams.get("unit_id");
-      return response(store.listBusinessUnits(decodeURIComponent(unitsMatch[1])).filter(({ id }) => !selectedId || selectedId === id).map(unit => ({
+      const whole = !principal?.scoped || canAccessBusinessSystem(principal, store, systemId);
+      return response(store.listBusinessUnits(systemId).filter((unit) => (whole || Boolean(unit.projectId && canAccessProject(principal!, store, unit.projectId))) && (!selectedId || selectedId === unit.id)).map(unit => ({
         ...publicUnit(unit), ...(unit.kind === "operator" && { operatorBinding: operatorBindingView(unit, profiles),
           operatorReadiness: operatorConfigurationState(unit, profiles, getActivePlatformSettings().acp.enabled) }),
       })));
@@ -2551,6 +2763,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         }
         if (card.kind === "foreman_question") {
           if (!card.sourceRef || typeof safeAnswer.value !== "string") return response({ error: "厂长问题缺少会话引用" }, 409);
+          const decisionKey = typeof card.payload.decisionKey === "string" ? card.payload.decisionKey : undefined;
+          if (decisionKey) {
+            const metadata = store.talkMessageMetadata(card.sourceRef);
+            store.saveForemanDecision(foremanPlanScope(metadata), decisionKey, safeAnswer.value, card.id, "confirmed");
+          }
           const appended = foreman.append(card.sourceRef, safeAnswer.value, { foreman_question_id: card.id });
           if (!appended) return response({ error: "原厂长会话当前无法继续" }, 409);
         }
@@ -3749,10 +3966,16 @@ function publicBusinessRun(run: any) {
 }
 
 function publicBusinessSystem(system: any) {
+  const architecture = readBusinessArchitecture(system);
+  const hidden = businessSystemHidden(system);
   return {
     ...system,
     disabled: businessSystemDisabled(system),
-    hidden: businessSystemHidden(system),
+    hidden,
+    visibility: { hidden, hiddenReason: system.metadata?.hiddenReason ?? (hidden ? "system-control" : undefined) },
+    actualProductionUnitCount: architecture?.units.length ?? 0,
+    legacyAggregate: !architecture,
+    ...(architecture ? { productionArchitecture: architecture } : {}),
     metadata: portableValue(system.metadata ?? {}),
   };
 }
@@ -3764,6 +3987,26 @@ function publicConversion(conversion: any) {
     outputs: publicReferences(conversion.outputs),
     metadata: portableValue(conversion.metadata ?? {}),
     producer: portableValue(conversion.producer ?? {}),
+  };
+}
+
+function publicProductionUnit(unit: any, architecture: any) {
+  const contract = architecture?.units?.find((item: any) => item?.unitId === unit?.productionUnit?.unitId);
+  return {
+    id: contract?.unitId ?? unit?.productionUnit?.unitId,
+    stageKey: contract?.stageKey,
+    name: contract?.name ?? unit?.name,
+    purpose: contract?.purpose,
+    primaryOperatorId: contract?.primaryOperatorId,
+    primaryMachineId: contract?.primaryMachineId,
+    inputs: contract?.inputs ?? [],
+    outputs: contract?.outputs ?? [],
+    retryBoundary: contract?.retryBoundary ?? "unit",
+    archivePolicy: contract?.archivePolicy ?? "retain",
+    boundaryReasons: contract?.boundaryReasons ?? [],
+    automation: contract?.automation ?? { preferredMode: "agent", replacementMode: "program", replaceable: true, deterministicInput: true },
+    operator: contract?.primaryOperatorId ? { id: contract.primaryOperatorId } : undefined,
+    machine: contract?.primaryMachineId ? { id: contract.primaryMachineId } : undefined,
   };
 }
 
@@ -4255,6 +4498,35 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
   if (scope === "workarea" && workarea) {
     const selectedSystem = store.getBusinessSystem(workarea);
     const units = selectedSystem ? store.listBusinessUnits(selectedSystem.id) : [];
+    const architecture = selectedSystem ? readBusinessArchitecture(selectedSystem) : undefined;
+    if (selectedSystem && architecture) {
+      const validation = validateBusinessArchitecture(architecture, units);
+      const profiles = store.listHarnessProfiles();
+      const operatorById = new Map(units.filter((unit) => unit.kind === "operator").map((unit) => [unit.id, unit]));
+      const nodes = architectureGraph(architecture).nodes.map((node, index) => {
+        const unit = operatorById.get(String(node.id));
+        return {
+          ...node,
+          group: selectedSystem.id,
+          position: { x: 170, y: 130 + index * 180 },
+          status: unit?.status === "pending" ? "waiting" : unit?.status ?? "ready",
+          metadata: { productionUnitId: node.productionUnitId, stageKey: node.stageKey, primaryMachineId: node.primaryMachineId, visibility: { hidden: businessSystemHidden(selectedSystem), hiddenReason: selectedSystem.metadata.hiddenReason ?? (businessSystemHidden(selectedSystem) ? "system-control" : undefined) } },
+          ...(unit ? { operatorBinding: operatorBindingView(unit, profiles) } : {}),
+        };
+      });
+      return {
+        scope: "workarea", id: workarea, title: selectedSystem.name, nodes,
+        edges: architectureGraph(architecture).edges,
+        metadata: {
+          productionArchitecture: architecture,
+          productionUnitCount: architecture.units.length,
+          visibility: { hidden: businessSystemHidden(selectedSystem), hiddenReason: selectedSystem.metadata.hiddenReason ?? (businessSystemHidden(selectedSystem) ? "system-control" : undefined) },
+          architectureWarnings: validation.warnings,
+          ...(selectedSystem.metadata.graphReleaseId ? { graphReleaseId: selectedSystem.metadata.graphReleaseId } : {}),
+          inputParameters: businessRunParameters(architecture),
+        },
+      };
+    }
     const operatorUnits = units.filter((unit) => unit.kind === "operator");
     const selectedProjects = operatorUnits.length ? [] : store.listProjects(workarea);
     // A workarea link can also refer directly to a project from an earlier layout.
@@ -4320,6 +4592,8 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
     const workareaMetadata = selectedSystem ? {
       ...(selectedSystem.status !== "active" ? { workarea_status: selectedSystem.status } : {}),
       ...(businessSystemHidden(selectedSystem) ? { hidden: true } : {}),
+      ...(selectedSystem ? { visibility: { hidden: businessSystemHidden(selectedSystem), hiddenReason: selectedSystem.metadata.hiddenReason ?? (businessSystemHidden(selectedSystem) ? "system-control" : undefined) } } : {}),
+      actualProductionUnitCount: 0,
       ...(released ? { graphReleaseId: selectedSystem.metadata.graphReleaseId } : {}),
       ...(inputParameters.length ? { inputParameters } : {}),
     } : undefined;

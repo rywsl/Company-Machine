@@ -13,7 +13,7 @@ import { parseDeveloperOperator, validOperatorProfileId } from "./operator-bindi
 import { parseRepositoryRegistration, type CaptureProjectSource, type CheckoutAuthoredProject, type PublishAuthoredProject, type RegisterAuthoredProject,
   type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
-import { businessRunParameters } from "./business-run-parameters";
+import { businessRunParameterContract } from "./business-run-parameters";
 import { isMachineDevelopmentRead, machineDevelopmentOperations, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { MachineWebPlatform } from "./machine-web-platform";
 import { FactoryError } from "./legacy/errors";
@@ -125,7 +125,7 @@ export type ForemanMailboxMutation = (
   apply: (services: ForemanMailboxServices) => Promise<CtlResponse>,
 ) => Promise<CtlResponse>;
 export type ForemanQuestionOption = { value: string; label: string };
-export type ForemanQuestion = { summary: string; detail?: string; options: ForemanQuestionOption[]; allowCustomInput?: boolean };
+export type ForemanQuestion = { summary: string; detail?: string; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string };
 type Scope = {
   inboxId: string;
   foremanProfileId?: string;
@@ -196,7 +196,9 @@ export function foremanQuestionFromSignal(value: unknown, allowStringOptions = f
   const detail = typeof signal.detail === "string" && signal.detail.trim() ? signal.detail.trim() : undefined;
   const customInput = signal.allow_custom ?? signal.allowCustomInput;
   if (customInput !== undefined && typeof customInput !== "boolean") return undefined;
-  return { summary, ...(detail ? { detail } : {}), options, ...(customInput === undefined ? {} : { allowCustomInput: customInput }) };
+  const decisionKey = signal.decision_key ?? signal.decisionKey;
+  if (decisionKey !== undefined && (typeof decisionKey !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$/.test(decisionKey))) return undefined;
+  return { summary, ...(detail ? { detail } : {}), options, ...(customInput === undefined ? {} : { allowCustomInput: customInput }), ...(decisionKey ? { decisionKey } : {}) };
 }
 
 function projectInScope(projectId: unknown, scope: Scope): projectId is string {
@@ -349,6 +351,28 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   if (op === "project.resource.ready") {
     if (!projectInScope(args.projectId, scope) || !identifier(args.requestId)) return;
     return { method: "POST", path: "/api/v1/secrets/requests/" + encodeURIComponent(args.requestId) + "/ready", body: { project_id: args.projectId } };
+  }
+  if (op === "business.unit.declare" || op === "business.architecture.validate" || op === "business.artifact.record"
+    || op === "business.material.register" || op === "business.conversion.register") {
+    const effectiveSystemId = identifier(systemId) ? systemId : typeof projectId === "string" ? scope.projectSystem(projectId) : undefined;
+    if (!identifier(effectiveSystemId) || !scope.systems.has(effectiveSystemId)) return;
+    if ((op === "business.artifact.record" || op === "business.material.register") && (!projectInScope(projectId, scope) || !identifier(ref) || !text(kind) || !text(summary))) return;
+    const path = "/api/v1/business-systems/" + encodeURIComponent(effectiveSystemId);
+    if (op === "business.unit.declare") {
+      const unit = object(args.unit) ? args.unit : args;
+      if (!identifier(unit.unitId) && !identifier(args.unitId)) return;
+      if (!text(unit.stageKey ?? args.stageKey) || !text(unit.name ?? args.name) || !text(unit.purpose ?? args.purpose)) return;
+      return { method: "POST", path: path + "/production-units", body: { ...unit, ...(args.unitId === undefined ? {} : { unitId: args.unitId }), ...(args.projectId === undefined ? {} : { projectId: args.projectId }) } };
+    }
+    if (op === "business.architecture.validate") {
+      const architecture = object(args.architecture) ? args.architecture : undefined;
+      return { method: "POST", path: path + "/architecture/validate", ...(architecture ? { body: { architecture } } : {}) };
+    }
+    if (op === "business.artifact.record") return { method: "POST", path: path + "/artifacts", body: { ...args, project_id: args.projectId ?? args.project_id } };
+    if (op === "business.material.register") return { method: "POST", path: path + "/materials", body: { ...args, project_id: args.projectId ?? args.project_id } };
+    return { method: "POST", path: path + "/conversions", body: { ...args, architecture: args.architecture ?? {
+      sourceUnitId: args.sourceUnitId, sourcePortId: args.sourcePortId, targetUnitId: args.targetUnitId, targetPortId: args.targetPortId, materialKind: args.materialKind,
+    } } };
   }
   if (op === "business.artifact") {
     return;
@@ -530,6 +554,8 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     case "business.units":
       if (args.unitId !== undefined && (!identifier(args.unitId) || (scope.configurationTargetIds && !scope.configurationTargetIds.has(args.unitId)))) return;
       return { method: "GET", path: path + "/units" + (args.unitId ? "?unit_id=" + encodeURIComponent(args.unitId) : "") };
+    case "business.architecture":
+      return { method: "GET", path: path + "/architecture" };
     case "business.runs":
       return { method: "GET", path: path + "/runs" + projectScope };
     case "business.run.parameters":
@@ -541,6 +567,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     case "business.conversions":
       return { method: "GET", path: path + "/conversions" };
     case "business.graph":
+      if (object(args.architecture)) return { method: "POST", path: path + "/graph", body: { architecture: args.architecture, by: "foreman" } };
       if (object(graph)) return { method: "POST", path: path + "/graph", body: { graph, by: "foreman" } };
       return;
     case "business.bind":
@@ -556,6 +583,22 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       }
       return;
     case "business.conversion":
+      // Keep the historical, free-form conversion operation fenced.  A
+      // structured value-boundary conversion can use the old mailbox name as
+      // a compatibility alias, but it must carry the complete port contract
+      // so the Foreman never has to guess how `kind`/`summary` map to the
+      // production architecture.
+      if (identifier(args.sourceUnitId) && text(args.sourcePortId)
+        && identifier(args.targetUnitId) && text(args.targetPortId) && text(args.materialKind)) {
+        return {
+          method: "POST", path: path + "/conversions",
+          body: { architecture: {
+            sourceUnitId: args.sourceUnitId, sourcePortId: args.sourcePortId,
+            targetUnitId: args.targetUnitId, targetPortId: args.targetPortId,
+            materialKind: args.materialKind,
+          } },
+        };
+      }
       return;
     case "business.run":
       return {
@@ -567,7 +610,16 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
 }
 
 function reported(op: string, value: unknown, scope: Scope): unknown {
-  if (op === "business.run.parameters") return { parameters: businessRunParameters(value) };
+  if (op === "business.run.parameters") {
+    const contract = businessRunParameterContract(value);
+    return {
+      declared: contract.declared,
+      parameters: contract.parameters,
+      rootInputs: contract.rootInputs,
+      missingExternalInputs: contract.missingExternalInputs,
+      architectureWarnings: contract.architectureWarnings,
+    };
+  }
   if (op === "factory.resources" || op === "external.resources") return value;
   if (op === "factory.links") {
     const result = object(value) ? value : {};
@@ -583,8 +635,13 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
     if (!Array.isArray(items)) return [];
     return items.filter(object).filter(item => (!scope.projectId || item.projectId === scope.projectId)
       && (!scope.configurationTargetIds || (typeof item.id === "string" && scope.configurationTargetIds.has(item.id))))
-      .map(({ id, kind, projectId, name, status, harnessRuntime, model, operatorBinding, operatorReadiness }) => ({
-        id, kind, projectId, name, status, harnessRuntime, model, operatorBinding: reportedOperatorBinding(operatorBinding), operatorReadiness,
+      .map(({ id, kind, projectId, name, status, harnessRuntime, model, operatorBinding, operatorReadiness,
+        productionUnit, productionUnitId, productionStageKey }) => ({
+        id, kind, projectId, name, status, harnessRuntime, model,
+        ...(productionUnit ? { productionUnit } : {}),
+        ...(typeof productionUnitId === "string" ? { productionUnitId } : {}),
+        ...(typeof productionStageKey === "string" ? { productionStageKey } : {}),
+        operatorBinding: reportedOperatorBinding(operatorBinding), operatorReadiness,
       }));
   }
   if (["business.runs", "business.artifacts", "business.materials", "business.conversions", "business.improvements", "business.revisions", "business.controls"].includes(op)) {
@@ -1134,6 +1191,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
               return denied(id, "BUSINESS_RUN_PARAMETERS_INVALID", "parameters 须为表单键值对象。请用 business.run.parameters 查询字段。", { field: "parameters" });
             }
           }
+        }
+        if (op === "business.artifact") {
+          return denied(id, "BUSINESS_ARTIFACT_OPERATION_RETIRED", "business.artifact 不再是空的兼容操作，请使用 business.artifact.record 写入或 business.artifacts 查询");
         }
         const request = operation(id, op, args, operations);
         if (!request) {
