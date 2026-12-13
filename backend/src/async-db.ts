@@ -19,11 +19,12 @@ import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema,
 import { foremanExperienceSchema } from "./foreman-experience";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
+import { architectureGraph, architectureInputGraph, parseBusinessArchitecture, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
-import { foremanPlanModeKey, foremanPlanScope, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry } from "./foreman-plans";
+import { foremanPlanModeKey, foremanPlanScope, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { archivePublicationSchema } from "./archive-publications";
 import { archiveInstallationSchema } from "./archive-installation-schema";
 import { authoredMachineStateSchema } from "./authored-machine-state";
@@ -129,7 +130,16 @@ type ProjectIntakeInput = { name: string; businessSystemId?: string; requirement
 const dueDelivery = "((status='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))";
 
 function businessGraph(value: unknown) {
-  const graph = value && typeof value === "object" ? value as Record<string, unknown> : undefined;
+  const source = value && typeof value === "object" ? value as Record<string, unknown> : undefined;
+  const architectureValue = source?.productionArchitecture ?? source?.production_architecture;
+  const architecture = architectureValue && typeof architectureValue === "object" && typeof (architectureValue as any).systemId === "string"
+    ? parseBusinessArchitecture(architectureValue, (architectureValue as any).systemId, { allowLegacy: true }) : undefined;
+  if (architecture) {
+    const graph = architectureGraph(architecture);
+    return { nodes: new Set(graph.nodes.map((node) => String(node.id))), edges: graph.edges.flatMap((edge): RunEdge[] =>
+      typeof edge.source === "string" && typeof edge.target === "string" ? [{ source: edge.source, target: edge.target }] : []) };
+  }
+  const graph = source?.graph && typeof source.graph === "object" ? source.graph as Record<string, unknown> : source;
   const nodes = Array.isArray(graph?.nodes) ? new Set(graph.nodes.flatMap((node) =>
     node && typeof node.id === "string" ? [node.id as string] : [])) : undefined;
   const edges = Array.isArray(graph?.edges) ? graph.edges.flatMap((edge): RunEdge[] =>
@@ -621,8 +631,21 @@ export class AsyncBusinessStore {
   }
 
   private businessSystemFromRow(row: any): BusinessSystem {
-    return { id: row.id, name: row.name, description: row.description ?? undefined, status: row.status,
-      metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at };
+    const metadata = parseJson(row.metadata);
+    const value = { id: row.id, name: row.name, description: row.description ?? undefined, status: row.status,
+      metadata, createdAt: row.created_at, updatedAt: row.updated_at } as BusinessSystem;
+    const architecture = readBusinessArchitecture(value);
+    return architecture ? { ...value, productionArchitecture: architecture } : value;
+  }
+
+  private businessUnitFromRow(row: any): BusinessUnit {
+    const metadata = parseJson(row.metadata);
+    const productionUnit = metadata.productionUnit && typeof metadata.productionUnit === "object"
+      ? metadata.productionUnit as BusinessUnit["productionUnit"] : undefined;
+    return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
+      kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, profileId: row.profile_id ?? undefined,
+      model: row.model ?? undefined, machineRef: row.machine_ref ?? undefined, status: row.status, metadata,
+      createdAt: row.created_at, updatedAt: row.updated_at, ...(productionUnit ? { productionUnit } : {}) };
   }
 
   private ingressRouteFromRow(row: any): IngressRoute {
@@ -726,6 +749,34 @@ export class AsyncBusinessStore {
         .run(status, json(metadata), updatedAt, id);
       return { ...current, status, metadata, updatedAt };
     });
+  }
+
+  async updateBusinessUnitMetadata(businessSystemId: string, id: string, metadata: Record<string, unknown>): Promise<BusinessUnit | undefined> {
+    return this.atomic(async (db) => {
+      const current = await db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=?").get(id, businessSystemId) as any;
+      if (!current) return undefined;
+      const merged = redactStoredValue({ ...parseJson(current.metadata), ...metadata }) as Record<string, unknown>;
+      const updatedAt = this.timestamp();
+      await db.query("UPDATE business_units SET metadata=?,updated_at=? WHERE id=? AND business_system_id=?")
+        .run(json(merged), updatedAt, id, businessSystemId);
+      return this.businessUnitFromRow(await db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=?").get(id, businessSystemId));
+    });
+  }
+
+  async saveForemanDecision(scopeKey: string, decisionKey: string, value: unknown, sourceTurnId: string | undefined, status: ForemanDecisionStatus = "confirmed"): Promise<ForemanDecision> {
+    const at = this.timestamp();
+    const serialized = value === undefined ? null : json(redactStoredValue(value));
+    await this.db.query(upsert(this.dbDialect, "foreman_decisions", ["scope_key", "decision_key", "value", "source_turn_id", "confirmed_at", "status"], ["scope_key", "decision_key"], ["value", "source_turn_id", "confirmed_at", "status"]))
+      .run(scopeKey, decisionKey, serialized, sourceTurnId ?? null, status === "confirmed" ? at : null, status);
+    return { scopeKey, decisionKey, ...(value === undefined ? {} : { value }), ...(sourceTurnId ? { sourceTurnId } : {}), ...(status === "confirmed" ? { confirmedAt: at } : {}), status };
+  }
+
+  async listForemanDecisions(scopeKey: string): Promise<ForemanDecision[]> {
+    const rows = await this.db.query("SELECT * FROM foreman_decisions WHERE scope_key=? ORDER BY decision_key").all(scopeKey);
+    return rows.map((row: any) => ({
+      scopeKey: row.scope_key, decisionKey: row.decision_key, ...(row.value === null ? {} : { value: parseJson(row.value) }),
+      ...(row.source_turn_id ? { sourceTurnId: row.source_turn_id } : {}), ...(row.confirmed_at ? { confirmedAt: row.confirmed_at } : {}), status: row.status,
+    }));
   }
 
   async listGraphReleases(systemId: string) {
@@ -1313,9 +1364,7 @@ export class AsyncBusinessStore {
 
   async listBusinessUnits(businessSystemId: string): Promise<BusinessUnit[]> {
     const rows = await this.db.query("SELECT * FROM business_units WHERE business_system_id=? ORDER BY kind,created_at,id").all(businessSystemId);
-    return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
-      kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, profileId: row.profile_id ?? undefined, model: row.model ?? undefined,
-      machineRef: row.machine_ref ?? undefined, status: row.status, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at }));
+    return rows.map((row: any) => this.businessUnitFromRow(row));
   }
 
   async updateOperatorBinding(businessSystemId: string, id: string, binding: OperatorBinding): Promise<BusinessUnit | undefined> {
@@ -1345,12 +1394,7 @@ export class AsyncBusinessStore {
 
   private async getExecutionUnit(db: AsyncStateDatabase, id: string): Promise<BusinessUnit | undefined> {
     const row = await db.query("SELECT * FROM business_units WHERE id=?").get(id) as any;
-    return row ? {
-      id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
-      kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, profileId: row.profile_id ?? undefined,
-      model: row.model ?? undefined, machineRef: row.machine_ref ?? undefined, status: row.status,
-      metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at,
-    } : undefined;
+    return row ? this.businessUnitFromRow(row) : undefined;
   }
 
   private async getExecutionRevision(db: AsyncStateDatabase, unit: BusinessUnit, id?: string) {
@@ -1560,9 +1604,13 @@ export class AsyncBusinessStore {
       return { ...parseJson(existing.metadata), id: existing.id, projectId: existing.project_id, sourceId: existing.source_id ?? undefined,
         kind: existing.kind, ref: existing.ref, createdAt: existing.created_at } as Artifact;
     }
-    const value: Artifact = { ...input, id: this.uuid(), createdAt: this.timestamp() };
+    const value: Artifact = { ...input, id: this.uuid(), createdAt: this.timestamp(),
+      ...(input.phaseKey ? { phaseKey: input.phaseKey } : {}),
+      ...(input.version ? { version: input.version } : {}),
+      ...(input.supersedes ? { supersedes: input.supersedes } : {}) };
+    const stored = { ...value, phase_key: value.phaseKey, version: value.version, supersedes: value.supersedes };
     await transaction.query("INSERT INTO artifacts(id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
-      .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(value), value.createdAt);
+      .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(stored), value.createdAt);
     const project = consequence ? undefined : await transaction.query<{ business_system_id: string | null }>("SELECT business_system_id FROM projects WHERE id=?").get(value.projectId);
     const recordRef = `${value.recordType ?? "material"}://${value.id}`;
     await this.appendEventWith(transaction, value.recordType === "material" ? "material.created" : "artifact.created", {
@@ -1577,6 +1625,27 @@ export class AsyncBusinessStore {
 
   async createArtifact(input: ArtifactInput): Promise<Artifact> {
     return this.atomic((transaction) => this.createArtifactInTransaction(transaction, input));
+  }
+
+  /** Record a business value idempotently by its project-scoped reference. */
+  async recordBusinessArtifact(input: ArtifactInput): Promise<Artifact> {
+    return this.atomic(async (transaction) => {
+      const existing = await transaction.query("SELECT * FROM artifacts WHERE project_id=? AND ref=? ORDER BY created_at,id LIMIT 1")
+        .get(input.projectId, input.ref) as any;
+      if (existing) {
+        const prior = this.artifactFromRow(existing);
+        if (prior.kind !== input.kind || prior.recordType !== (input.recordType ?? "artifact")) throw new Error("BUSINESS_ARTIFACT_IDENTITY_CONFLICT");
+        return prior;
+      }
+      const value = await this.createArtifactInTransaction(transaction, input);
+      if (input.supersedes) {
+        const previous = await transaction.query("SELECT * FROM artifacts WHERE id=? AND project_id=?").get(input.supersedes, input.projectId) as any;
+        if (!previous) throw new Error("BUSINESS_ARTIFACT_SUPERSEDES_NOT_FOUND");
+        const metadata = { ...parseJson(previous.metadata), status: "superseded", superseded_by: value.id };
+        await transaction.query("UPDATE artifacts SET metadata=? WHERE id=?").run(json(metadata), input.supersedes);
+      }
+      return value;
+    });
   }
 
   async recordMachineOutputs(input: {
@@ -1662,13 +1731,26 @@ export class AsyncBusinessStore {
 
   async listArtifacts(projectId: string): Promise<Artifact[]> {
     const rows = await this.db.query("SELECT * FROM artifacts WHERE project_id=? ORDER BY created_at,id").all(projectId);
-    return rows.map((row: any) => ({ ...parseJson(row.metadata), id: row.id, projectId: row.project_id, sourceId: row.source_id ?? undefined,
-      kind: row.kind, ref: row.ref, createdAt: row.created_at } as Artifact));
+    return rows.map((row: any) => {
+      const stored = parseJson(row.metadata);
+      return { ...stored, id: row.id, projectId: row.project_id, sourceId: row.source_id ?? undefined,
+        kind: row.kind, ref: row.ref, phaseKey: typeof stored.phase_key === "string" ? stored.phase_key : stored.phaseKey,
+        version: typeof stored.version === "string" ? stored.version : undefined,
+        supersedes: typeof stored.supersedes === "string" ? stored.supersedes : undefined,
+        createdAt: row.created_at } as Artifact;
+    });
   }
 
   async listBusinessSystemArtifacts(businessSystemId: string): Promise<Artifact[]> {
     const rows = await this.db.query("SELECT artifacts.* FROM artifacts JOIN projects ON projects.id=artifacts.project_id WHERE projects.business_system_id=? ORDER BY artifacts.created_at,artifacts.id").all(businessSystemId);
-    return rows.map((row: any) => ({ ...parseJson(row.metadata), id: row.id, projectId: row.project_id, sourceId: row.source_id ?? undefined, kind: row.kind, ref: row.ref, createdAt: row.created_at } as Artifact));
+    return rows.map((row: any) => {
+      const stored = parseJson(row.metadata);
+      return { ...stored, id: row.id, projectId: row.project_id, sourceId: row.source_id ?? undefined,
+        kind: row.kind, ref: row.ref, phaseKey: typeof stored.phase_key === "string" ? stored.phase_key : stored.phaseKey,
+        version: typeof stored.version === "string" ? stored.version : undefined,
+        supersedes: typeof stored.supersedes === "string" ? stored.supersedes : undefined,
+        createdAt: row.created_at } as Artifact;
+    });
   }
 
   async resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[], db = this.db): Promise<Array<{ ref: string; record?: Artifact }>> {
@@ -1870,7 +1952,7 @@ export class AsyncBusinessStore {
       throw new Error("package acceptance run did not complete");
     }
     const system = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(systemId);
-    const graph = businessGraph(parseJson(system?.metadata).graph);
+    const graph = businessGraph(parseJson(system?.metadata));
     const current = await this.businessExecutionUnits(db, systemId, graph.nodes);
     if (current.length !== rows.length || current.some(({ id }) => !rows.some(({ unit_id }) => unit_id === id))) {
       throw new Error("buyer units changed during acceptance");
@@ -1916,8 +1998,14 @@ export class AsyncBusinessStore {
       const raw = new Set((await this.rawRunInputs(input.businessSystemId, transaction)).map(({ id }) => `material://${id}`));
       if (input.rawInputs.some((ref) => !raw.has(ref))) throw new Error(rawInputUnavailable.code);
     }
-    const runInputs = json([...new Set(businessRunInputs(metadata.graph, [...(input.inputs ?? []), ...(input.rawInputs ?? []), ...(input.upstream?.refs ?? [])], input.parameters))]);
-    const graph = businessGraph(metadata.graph);
+    const architecture = readBusinessArchitecture({ id: input.businessSystemId, metadata } as BusinessSystem);
+    const inputGraph = architecture ? architectureInputGraph(architecture) : metadata.graph;
+    if (architecture) {
+      const missingExternalInputs = architectureInputGraph(architecture).missingExternalInputs;
+      if (missingExternalInputs.length) throw new Error("BUSINESS_INPUT_CONTRACT_MISSING");
+    }
+    const runInputs = json([...new Set(businessRunInputs(inputGraph, [...(input.inputs ?? []), ...(input.rawInputs ?? []), ...(input.upstream?.refs ?? [])], input.parameters))]);
+    const graph = businessGraph(metadata);
     const executionUnits = await this.businessExecutionUnits(transaction, input.businessSystemId, graph.nodes);
     const unitIds = new Set(executionUnits.map(({ id }) => id));
     const verification = input.verificationFor;
@@ -2026,7 +2114,7 @@ export class AsyncBusinessStore {
       if (!system) return { edges: [], dispatchAllowed: false };
       const units = await database.query<{ unit_id: string }>("SELECT unit_id FROM unit_runs WHERE run_id=?").all(runId);
       const unitIds = new Set(units.map(({ unit_id }) => unit_id));
-      const edges = businessGraph(parseJson(system.metadata).graph).edges.filter(({ source, target }) => unitIds.has(source) && unitIds.has(target));
+      const edges = businessGraph(parseJson(system.metadata)).edges.filter(({ source, target }) => unitIds.has(source) && unitIds.has(target));
       await database.query(insertIgnore(this.dbDialect, "async_business_run_plans", ["run_id", "edges", "dispatch_allowed"], ["run_id"], ["?", "?", "?"]))
         .run(runId, json(edges), 1);
       plan = await query.get(runId);

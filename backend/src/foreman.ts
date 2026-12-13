@@ -21,8 +21,10 @@ import { randomUuid } from "./legacy/foundation";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
 import { foremanActionContext } from "./foreman-action-context";
+import { readBusinessArchitecture, validateBusinessArchitecture } from "./production-architecture";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import { foremanResultRun } from "./foreman-cancelled";
+import { foremanDecisionContext, foremanPlanScope } from "./foreman-plans";
 import { ForemanExperience } from "./foreman-experience";
 import type { MachineWebPlatform } from "./machine-web-platform";
 
@@ -351,10 +353,11 @@ export class ForemanCoordinator {
       const createQuestionCard = (question: ForemanQuestion) => {
         const card = this.options.store.createHumanActionCard({
           kind: "foreman_question", title: question.summary, summary: question.summary, detail: question.detail,
-          businessSystemId: referencedSystemId, projectId, sourceRef: id, payload: { options: question.options, allowCustomInput: question.allowCustomInput !== false },
+          businessSystemId: referencedSystemId, projectId, sourceRef: id, payload: { options: question.options, allowCustomInput: question.allowCustomInput !== false, ...(question.decisionKey ? { decisionKey: question.decisionKey } : {}) },
           answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
-          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify({ options: question.options, allowCustomInput: question.allowCustomInput !== false })}`,
+          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify({ options: question.options, allowCustomInput: question.allowCustomInput !== false, decisionKey: question.decisionKey ?? null })}`,
         });
+        if (question.decisionKey) this.options.store.saveForemanDecision(foremanPlanScope({ business_system_id: referencedSystemId, project_id: projectId }), question.decisionKey, undefined, id, "pending");
         this.options.events.publish("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
       };
       if (this.options.fetchBusiness) {
@@ -431,6 +434,15 @@ export class ForemanCoordinator {
         systemId: referencedSystemId, projectId, metadata: message, credential: credential?.value,
       }) : [];
       const locale = getActivePlatformSettings().promptLocale;
+      const decisionRows = this.options.store.listForemanDecisions(foremanPlanScope({ business_system_id: referencedSystemId, project_id: projectId }));
+      const decisionState = foremanDecisionContext(decisionRows);
+      const architecture = scopedSystem ? readBusinessArchitecture(scopedSystem) : undefined;
+      const architectureValidation = architecture ? validateBusinessArchitecture(architecture, this.options.store.listBusinessUnits(architecture.systemId)) : { errors: [], warnings: [] };
+      const executionState = referencedRun ? referencedRun.status : (typeof message.business_status === "string" ? message.business_status : "not_started");
+      const decisionPrompt = promptText(locale, "foreman.decisionState", {
+        confirmedDecisions: JSON.stringify(decisionState.confirmedDecisions), pendingDecisions: JSON.stringify(decisionState.pendingDecisions),
+        architectureWarnings: JSON.stringify([...architectureValidation.warnings, ...(architecture ? [] : ["PRODUCTION_ARCHITECTURE_UNDECLARED"]) ]), executionState,
+      });
       const referenceContext = referencedRecords.length || runContext || runtimeContext || explicitRefs.length || waits.length
         ? promptText(locale, "foreman.referenceContext", { context: JSON.stringify({ businessSystemId: referencedSystemId, artifacts: referencedRecords, run: runContext, runtime: runtimeContext, references: explicitRefs, waits }) }) : "";
       const projectContext = project
@@ -445,7 +457,7 @@ export class ForemanCoordinator {
       const appendedContext = appendedSession
         ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
         : "";
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}`;
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}${decisionPrompt}`;
       const contract = resultNotification ? promptText(locale, "foreman.readOnlyContract") : planMode
         ? promptText(locale, "foreman.planContract") + (mailbox ? " " + promptText(locale, "foreman.mailboxContract") : "")
         : promptText(locale, "foreman.contract")

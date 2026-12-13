@@ -6,11 +6,11 @@ export function foremanSkillPrompt(locale: "zh-CN" | "en-US"): string {
   return locale === "en-US"
     ? [
       "Read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md.",
-      "With MAO_FOREMAN_MAILBOX, use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs; read receipts. Discover ops with management.capabilities and management.help. For choices call operator.signal kind=question, summary, detail, options[{value,label}], allow_custom=true for free text; stop after accepted. Use project.register, project.secret.request, business.graph and research.*; mailbox calls are control-plane communication.",
+      "With MAO_FOREMAN_MAILBOX, use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs; read receipts without changing requestId, operation or paths. Discover via management.capabilities and management.help; use operator.signal for choices and stop after accepted. Read business.architecture/units before treating an Operator as a production unit. Mailbox calls are control-plane communication; use business.graph/project.secret.request for state.",
     ].join(" ")
     : [
-      "Foreman 专属 skill 索引位于 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md，只读取下一步操作所需的分片。",
-      "设置 MAO_FOREMAN_MAILBOX 后使用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读取同一请求回执，不要自行改写 requestId、operation 或响应路径。management.capabilities 和 management.help 用于发现操作和参数。需要用户选择时使用 operator.signal，参数为 kind=question、summary、可选 detail、options[{value,label}]，需要自由回答时可加 allow_custom=true，收到 accepted 回执后立即结束本轮。project.register、project.secret.request、business.graph 和 research.* 是已登记的操作族，邮箱请求属于控制面通信。",
+      "Skill: $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md；只读下一步所需分片。",
+      "设置 MAO_FOREMAN_MAILBOX 后用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读回执，不改 requestId、operation、路径。用 management.capabilities 和 management.help 发现操作；选择用 operator.signal，accepted 后停轮。先读 business.architecture/units，不以 Operator 数量认定单元。邮箱请求是控制面通信；业务图用 business.graph，项目资源用 project.secret.request。",
     ].join(" ");
 }
 
@@ -49,6 +49,8 @@ const fragments: Record<string, string> = {
     "",
     "Read this file before business graph, run, artifact, resource or Machine operations.",
     "Call `management.capabilities` when the exact operation or parameters are unknown. Use IDs and scopes from the current turn and inspect every response before continuing.",
+    "A business system is a container of production units. Define units by material and artifact value: if a generated result has archival, phase, reuse, or branching value in the target system, especially if the same downstream branch may later produce a different result, register it as an artifact and make it a unit boundary instead of an internal loop. Only tightly coupled micro-steps with no independent material/artifact, retry or replacement value belong inside the Machine; each unit has one primary Operator and one primary Machine; every new declaration must explicitly provide retryBoundary=unit, archivePolicy=retain|supersede and automation.preferredMode/replacementMode/replaceable/deterministicInput.",
+    "Minimize AI Operators: first reuse an existing script/program, then build the smallest deterministic script/program that can satisfy the value contract. Use one AI agent only for unresolved reasoning or external interaction at a material/artifact boundary; never add agents for orchestration, approval or to compensate for unclear contracts, and do not merge or split units just to manipulate agent counts. If an AI agent bootstraps a unit, declare replacementMode=script or program and keep machine-readable inputs, outputs, acceptance and lineage stable so the employee can be replaced. The first successful run is usable business; do not call it a framework or MVP. Use business.unit.declare, business.architecture.validate, business.material.register, business.artifact.record and business.conversion.register before business.run. An empty but declared run parameter contract permits parameters={}; missing contracts are hard errors, while suspected under-decomposition is a warning.",
     "Keep business writes within the active turn grant. Plan mode permits capability discovery and reads, while business writes require the current execution boundary.",
   ].join("\n"),
 };

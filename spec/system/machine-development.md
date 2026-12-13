@@ -2,7 +2,9 @@
 
 ## Code ownership and private revisions
 
-Machine is a cohesive group of BunJS tools, shared state, contracts and resource bindings. Its manifest may declare tool entries and explicit path ownership. Unmatched paths default to Foreman ownership.
+Machine is the implementation asset of one business production unit: a cohesive group of BunJS tools, shared state, contracts and resource bindings. A business system may contain many production units, each with its own primary Machine and Operator. Its manifest may declare tool entries and explicit path ownership. Unmatched paths default to Foreman ownership.
+
+The production unit is selected by the value carried by its materials and artifacts, not by how many Operators happen to exist. A generated value with archival, phase, reuse or branching value—including a different result on a later run through the same downstream branch—is an explicit artifact and a unit boundary. Machine-internal steps must have no independent material/artifact, retry or replacement value. Minimize AI Operators: reuse an existing script/program first, then create the smallest deterministic implementation for the value boundary; use an AI agent only for unresolved reasoning, external interaction or exceptions. Every Machine must keep the unit input/output, acceptance and lineage contract stable, declare a script/program replacement target, and make the first successful run usable business rather than a framework or MVP.
 
 Foreman can edit all Machine code and configuration, change ownership, approve code-change requests, publish shared revisions and roll back releases. An Operator can edit and run only paths assigned to that Operator. Those commits form private revisions bound to the current UnitRun. A commit touching a Foreman-owned path remains a draft and creates a code-change request. It cannot enter the shared active revision until Foreman approves and merges it.
 

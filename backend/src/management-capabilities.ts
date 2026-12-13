@@ -23,6 +23,8 @@ type Capability = {
   scope: Scope;
   authorization: string[];
   parameters: { required: string[]; optional: string[] };
+  parameterSchema?: { type: "object"; properties: Record<string, Record<string, unknown>>; required: string[] };
+  examples?: Array<Record<string, unknown>>;
   description?: string;
   readBack: string[];
   execution: { channel: Channel; identities: ("foreman" | "local-maintainer")[] };
@@ -42,7 +44,7 @@ const maintenance = (op: string, effect: Effect, required = "", readBack = "", m
   capability(op, effect, "maintenance", required, mailbox && op === "maintenance.repair" ? "requestId" : "", readBack, "maintenance",
     mailbox ? ["foreman", "local-maintainer"] : ["local-maintainer"]);
 
-const entries = [
+const entries: Capability[] = [
   capability("management.capabilities", "read", "turn", "", "prefix"),
   capability("management.help", "read", "turn", "op"),
   {
@@ -68,10 +70,22 @@ const entries = [
   capability("factory.link.disconnect", "write", "factory", "sourceSystemId targetSystemId", "", "factory.links"),
   capability("business.system.update", "write", "system", "systemId", "status hidden", "factory.links"),
   capability("business.units", "read", "system", "systemId", "unitId"),
+  capability("business.architecture", "read", "system", "systemId", "", "business.units business.artifacts business.materials business.conversions"),
   capability("business.bind", "write", "unit", "systemId unitId harness", "profileId model", "business.units"),
   capability("business.credential.delegate", "write", "unit", "systemId unitId profileId", "", "business.units business.run.show"),
   capability("business.credential.revoke", "write", "unit", "systemId unitId profileId"),
   capability("business.operator.create", "write", "system", "systemId name", "requirements harness model", "business.units"),
+  {
+    ...capability("business.unit.declare", "write", "system", "systemId unitId stageKey name purpose primaryOperatorId primaryMachineId inputs outputs retryBoundary archivePolicy automation", "complexityHint boundaryReasons metadata", "business.units business.architecture business.architecture.validate"),
+    description: "按物料和产物的价值边界声明一个生产单元。具有归档、阶段、复用、分叉、独立重试或实现替换价值的生成物必须形成边界；当前可由 AI Operator 先跑通，但输入输出契约必须允许 script/program 替换。stageKey 是幂等键。",
+    parameterSchema: { type: "object", required: ["systemId", "unitId", "stageKey", "name", "purpose", "primaryOperatorId", "primaryMachineId", "inputs", "outputs", "retryBoundary", "archivePolicy", "automation"], properties: { systemId: { type: "string" }, unitId: { type: "string" }, stageKey: { type: "string" }, name: { type: "string" }, purpose: { type: "string" }, primaryOperatorId: { type: "string" }, primaryMachineId: { type: "string" }, inputs: { type: "array", items: { type: "object" } }, outputs: { type: "array", items: { type: "object" } }, retryBoundary: { type: "string", enum: ["unit"] }, archivePolicy: { type: "string", enum: ["retain", "supersede"] }, automation: { type: "object", required: ["preferredMode", "replacementMode", "replaceable", "deterministicInput"], properties: { preferredMode: { type: "string", enum: ["agent", "script", "program", "hybrid"] }, replacementMode: { type: "string", enum: ["script", "program"] }, replaceable: { type: "boolean", enum: [true] }, deterministicInput: { type: "boolean" } } } } },
+    examples: [{ systemId: "system", unitId: "unit:collect", stageKey: "collect", name: "采集", purpose: "形成可归档采集物料", primaryOperatorId: "operator:collect", primaryMachineId: "machine:collect", inputs: [], outputs: [{ portId: "captured", artifactKind: "captured.material", phaseKey: "captured", schema: { type: "object" }, acceptance: { required: true } }], retryBoundary: "unit", archivePolicy: "retain", automation: { preferredMode: "script", replacementMode: "script", replaceable: true, deterministicInput: true } }],
+  },
+  {
+    ...capability("business.architecture.validate", "write", "system", "systemId", "architecture", "business.units business.architecture"),
+    description: "校验生产单元、物料/产物端口、转换 DAG、系统输入输出和 AI 可替换实现契约。拆分不足只返回 warning，不因单元数量不足阻止运行。",
+    parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, architecture: { type: "object", description: "mao.business-architecture/1；省略时校验系统当前架构" } } },
+  },
   capability("business.script.get", "read", "unit", "systemId unitId"),
   capability("business.script.update", "write", "unit", "systemId unitId source", "", "business.script.get"),
   capability("business.operator.skill.list", "read", "system", "systemId", "unitId"),
@@ -80,12 +94,27 @@ const entries = [
   capability("business.machine.publish", "write", "project", "systemId projectId sourceId name entrypoint", "usage access unitId", "business.units"),
   capability("business.machine.browser.publish", "write", "project", "systemId projectId accountId entryUrl name", "usage access recipe unitId", "business.units"),
   capability("business.machine.browser.rollback", "write", "project", "systemId projectId unitId", "", "business.units"),
-  capability("business.artifact", "write", "project", "projectId kind ref summary", "recordType files", "business.artifacts business.materials"),
+  capability("business.artifact", "write", "project", "projectId kind ref summary", "recordType files phaseKey status version supersedes", "business.artifacts business.materials"),
+  {
+    ...capability("business.artifact.record", "write", "project", "projectId kind ref summary", "recordType files phaseKey status version supersedes unitId runId unitRunId attempt inputs outputs lineage producer metadata", "business.artifacts business.materials business.conversions"),
+    parameterSchema: { type: "object", required: ["projectId", "kind", "ref", "summary"], properties: { projectId: { type: "string" }, kind: { type: "string" }, ref: { type: "string" }, summary: { type: "string" }, recordType: { type: "string", enum: ["artifact"] }, status: { type: "string", enum: ["staged", "produced", "validated", "archived", "superseded", "rejected"] }, unitId: { type: "string" }, runId: { type: "string" }, unitRunId: { type: "string" }, attempt: { type: "integer", minimum: 1 }, inputs: { type: "array", items: { type: "string" } }, outputs: { type: "array", items: { type: "string" } }, lineage: { type: "array", items: { type: "string" } } } },
+  },
+  {
+    ...capability("business.material.register", "write", "project", "projectId kind ref summary", "files phaseKey status version supersedes unitId runId unitRunId attempt inputs outputs lineage producer metadata", "business.materials"),
+    parameterSchema: { type: "object", required: ["projectId", "kind", "ref", "summary"], properties: { projectId: { type: "string" }, kind: { type: "string" }, ref: { type: "string" }, summary: { type: "string" }, recordType: { type: "string", enum: ["material"] }, status: { type: "string", enum: ["staged", "produced", "validated", "archived", "superseded", "rejected"] }, unitId: { type: "string" }, runId: { type: "string" }, unitRunId: { type: "string" }, attempt: { type: "integer", minimum: 1 }, inputs: { type: "array", items: { type: "string" } }, outputs: { type: "array", items: { type: "string" } }, lineage: { type: "array", items: { type: "string" } } } },
+  },
   capability("business.artifacts", "read", "system", "systemId"),
   capability("business.materials", "read", "system", "systemId"),
-  capability("business.conversion", "write", "system", "systemId kind summary", "inputs outputs", "business.conversions"),
+  capability("business.conversion", "write", "system", "systemId kind summary", "inputs outputs sourceUnitId sourcePortId targetUnitId targetPortId materialKind producer", "business.conversions business.graph"),
+  {
+    ...capability("business.conversion.register", "write", "system", "systemId sourceUnitId sourcePortId targetUnitId targetPortId", "kind summary inputs outputs materialKind producer", "business.conversions business.graph"),
+    parameterSchema: { type: "object", required: ["systemId", "sourceUnitId", "sourcePortId", "targetUnitId", "targetPortId"], properties: { systemId: { type: "string" }, sourceUnitId: { type: "string" }, sourcePortId: { type: "string" }, targetUnitId: { type: "string" }, targetPortId: { type: "string" }, materialKind: { type: "string" } } },
+  },
   capability("business.conversions", "read", "system", "systemId"),
-  capability("business.graph", "write", "system", "systemId graph", "", "business.units"),
+  {
+    ...capability("business.graph", "write", "system", "systemId", "graph architecture", "business.units"),
+    parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, graph: { type: "object", description: "兼容图结构；建议改用 architecture" }, architecture: { type: "object", description: "mao.business-architecture/1" } } },
+  },
   capability("business.graph.release.publish", "write", "system", "systemId releaseId", "expectedInputChanges"),
   capability("business.graph.release.rollback", "write", "system", "systemId releaseId"),
   capability("business.graph.release.shadow", "write", "system", "systemId releaseId"),
@@ -97,6 +126,7 @@ const entries = [
   {
     ...capability("business.run", "write", "system", "systemId", "inputs parameters mode verificationFor", "business.run.show business.artifacts"),
     description: "Use business.run.parameters to discover form fields. Pass form values in the parameters object and material references in the inputs string array. A fault verification needs debug mode and verificationFor with runId, unitRunId and attempt.",
+    parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, inputs: { type: "array", items: { type: "string" } }, parameters: { type: "object" }, mode: { type: "string", enum: ["start", "debug"] }, verificationFor: { type: "object" } } },
   },
   capability("business.run.show", "read", "run", "systemId runId", "unitRunId"),
   capability("business.run.retry", "write", "run", "systemId runId unitRunId attempt", "", "business.run.show"),

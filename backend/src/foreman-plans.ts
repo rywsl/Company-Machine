@@ -6,6 +6,17 @@ export interface ForemanPlanEntry {
   status: string;
 }
 
+export type ForemanDecisionStatus = "pending" | "confirmed" | "superseded";
+
+export interface ForemanDecision {
+  scopeKey: string;
+  decisionKey: string;
+  value?: unknown;
+  sourceTurnId?: string;
+  confirmedAt?: string;
+  status: ForemanDecisionStatus;
+}
+
 export interface ForemanPlan {
   inboxId: string;
   executionInboxId?: string;
@@ -26,7 +37,13 @@ export const foremanPlansSchema = `
     review_token VARCHAR(128), execution_id VARCHAR(128)
   );
   CREATE INDEX IF NOT EXISTS foreman_plan_reviews ON foreman_plans(scope_key, review_token);
-  CREATE INDEX IF NOT EXISTS foreman_plan_executions ON foreman_plans(execution_id);`;
+  CREATE INDEX IF NOT EXISTS foreman_plan_executions ON foreman_plans(execution_id);
+  CREATE TABLE IF NOT EXISTS foreman_decisions (
+    scope_key VARCHAR(64) NOT NULL, decision_key VARCHAR(256) NOT NULL, value TEXT,
+    source_turn_id VARCHAR(128), confirmed_at TEXT, status VARCHAR(16) NOT NULL,
+    PRIMARY KEY(scope_key, decision_key)
+  );
+  CREATE INDEX IF NOT EXISTS foreman_decision_scope ON foreman_decisions(scope_key, status, decision_key);`;
 
 export interface ForemanPlanRow {
   id: string; version: number; body: string; entries: string; status: ForemanPlan["status"];
@@ -38,6 +55,13 @@ export const planOwnerQuery = `SELECT t.claim_token,t.status,t.queue_seq,m.metad
 
 export function foremanPlanScope(metadata: Record<string, unknown>): string {
   return createHash("sha256").update(JSON.stringify([metadata.business_system_id ?? null, metadata.project_id ?? null])).digest("hex");
+}
+
+export function foremanDecisionContext(decisions: readonly ForemanDecision[]) {
+  return {
+    confirmedDecisions: decisions.filter((item) => item.status === "confirmed").map((item) => ({ decisionKey: item.decisionKey, value: item.value, sourceTurnId: item.sourceTurnId, confirmedAt: item.confirmedAt })),
+    pendingDecisions: decisions.filter((item) => item.status === "pending").map((item) => ({ decisionKey: item.decisionKey, value: item.value, sourceTurnId: item.sourceTurnId })),
+  };
 }
 
 export function projectForemanPlan(row: ForemanPlanRow): ForemanPlan {

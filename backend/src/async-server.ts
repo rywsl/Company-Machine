@@ -21,7 +21,9 @@ import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type AsyncHarnessProfile, type RuntimeControlEffects } from "./async-db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
-import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
+import { BusinessRunParameterError, businessRunParameterContract, businessRunParameters } from "./business-run-parameters";
+import { architectureGraph, architectureInputGraph, architectureSchemaHelp, architectureWithConversion, architectureWithUnit, emptyBusinessArchitecture,
+  parseBusinessArchitecture, parseProductionUnitContract, productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionConversion, type ProductionUnitContract } from "./production-architecture";
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
 import { cancelledForemanPage, cancelledRetryKey, readCancelledCursor } from "./foreman-cancelled";
@@ -36,6 +38,7 @@ import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, h
 import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
 import { modelCredentialEndpoint, operatorCredentialChange, operatorCredentialKey } from "./operator-credential-delegation";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
+import { foremanPlanScope } from "./foreman-plans";
 import { handleOperatorSkillManagement, OperatorSkills, readOperatorSkillHistory } from "./operator-skills";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { missingArchiveBindings, rebindArchiveResources } from "./archive-workflow";
@@ -1236,6 +1239,30 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const system = await business.getBusinessSystem(systemId);
         if (!system) return undefined;
         const units = await business.listBusinessUnits(systemId);
+        const architecture = readBusinessArchitecture(system);
+        const scope = await systemScope(systemId);
+        const visibleUnits = scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)));
+        const visibleUnitIds = scope.whole ? undefined : new Set(visibleUnits.map((unit) => unit.id));
+        if (architecture) {
+          const visibleArchitecture = visibleBusinessArchitecture(architecture, scope.whole ? undefined : visibleUnitIds);
+          const validation = validateBusinessArchitecture(visibleArchitecture, visibleUnits);
+          const profiles = bindingProfiles(await business.listHarnessProfiles());
+          const operatorById = new Map(units.filter((unit) => unit.kind === "operator").map((unit) => [unit.id, unit]));
+          const canonical = architectureGraph(visibleArchitecture);
+          const nodes = canonical.nodes.map((node, index) => {
+            const unit = operatorById.get(String(node.id));
+            return { ...node, group: system.id, position: position(index), status: unit?.status === "pending" ? "waiting" : unit?.status ?? "ready",
+              metadata: { productionUnitId: node.productionUnitId, stageKey: node.stageKey, primaryMachineId: node.primaryMachineId, visibility: { hidden: businessSystemHidden(system), hiddenReason: system.metadata.hiddenReason ?? (businessSystemHidden(system) ? "system-control" : undefined) } },
+              ...(unit ? { operatorBinding: operatorBindingView(unit, profiles) } : {}) };
+          });
+          return { scope: "workarea", id: system.id, title: system.name, nodes, edges: canonical.edges, metadata: {
+            productionArchitecture: visibleArchitecture, productionUnitCount: visibleArchitecture.units.length,
+            canonicalProductionUnitCount: architecture.units.length,
+            visibility: { hidden: businessSystemHidden(system), hiddenReason: system.metadata.hiddenReason ?? (businessSystemHidden(system) ? "system-control" : undefined) },
+            architectureWarnings: validation.warnings, ...(typeof system.metadata.graphReleaseId === "string" ? { graphReleaseId: system.metadata.graphReleaseId } : {}),
+            inputParameters: businessRunParameters(visibleArchitecture),
+          } };
+        }
         const authored = system.metadata.graph && typeof system.metadata.graph === "object" ? system.metadata.graph as Record<string, unknown> : {};
         const unitById = new Map(units.map((unit) => [unit.id, unit]));
         const profiles = bindingProfiles(await business.listHarnessProfiles());
@@ -1251,6 +1278,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const inputParameters = businessRunParameters(authored);
         const metadata = {
           ...(system.status !== "active" ? { workarea_status: system.status } : {}),
+          visibility: { hidden: businessSystemHidden(system), hiddenReason: system.metadata.hiddenReason ?? (businessSystemHidden(system) ? "system-control" : undefined) },
+          actualProductionUnitCount: 0,
           ...(typeof system.metadata.graphReleaseId === "string" ? { graphReleaseId: system.metadata.graphReleaseId } : {}),
           ...(inputParameters.length ? { inputParameters } : {}),
         };
@@ -1318,7 +1347,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           .map((system) => ({ id: system.id, name: system.name, description: system.description, status: system.status, hidden: true }));
         const dashboard = {
           observedAt: business.timestamp(),
-          running: countRunningFactoryWorkstations(factory.nodes),
+          running: countRunningFactoryWorkstations(factory.nodes.map((node) => ({
+            metadata: { active: typeof (node as { metadata?: { active?: unknown } }).metadata?.active === "number"
+              ? (node as { metadata: { active: number } }).metadata.active : 0 },
+          }))),
           completed: Number(runStatus.completed ?? 0),
           workareas: systems.length,
           exceptions: Number(runStatus.failed ?? 0) + signals.filter((signal) => signal.severity === "error" || signal.severity === "blocking").length,
@@ -2126,6 +2158,133 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         await business.appendEvent("business-unit.script.changed", { unitId: updated.id, businessSystemId: updated.businessSystemId, projectId: updated.projectId });
         return response({ unit: updated, script: updated.metadata.script });
       }
+      const architectureMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/architecture$/);
+      if (architectureMatch && method === "GET") {
+        const systemId = id(architectureMatch[1]);
+        if (!(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+        const system = await business.getBusinessSystem(systemId);
+        if (!system) return response({ error: "business system was not found" }, 404);
+        const architecture = readBusinessArchitecture(system);
+        const units = await business.listBusinessUnits(systemId);
+        const scope = await systemScope(systemId);
+        const visibleUnits = scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)));
+        const visibleUnitIds = scope.whole ? undefined : new Set(visibleUnits.map((unit) => unit.id));
+        const projectedArchitecture = architecture ? visibleBusinessArchitecture(architecture, visibleUnitIds) : undefined;
+        const validation = projectedArchitecture ? validateBusinessArchitecture(projectedArchitecture, visibleUnits) : { errors: [], warnings: ["PRODUCTION_ARCHITECTURE_UNDECLARED"] };
+        const productionUnits = projectedArchitecture?.units.map((item) => ({ ...item, operator: units.find((unit) => unit.id === item.primaryOperatorId), machine: units.find((unit) => unit.id === item.primaryMachineId) })) ?? [];
+        const artifacts = await business.listBusinessSystemArtifacts(systemId);
+        const visibleArtifacts = scope.whole ? artifacts : (await Promise.all(artifacts.map(async (item) => await visibleAsyncProject(item.projectId) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item));
+        return response({ schemaVersion: "mao.business-architecture/1", systemId, declared: Boolean(architecture), legacyAggregate: !architecture,
+          visibility: { hidden: businessSystemHidden(system), hiddenReason: system.metadata.hiddenReason ?? (businessSystemHidden(system) ? "system-control" : undefined) },
+          actualProductionUnitCount: productionUnits.length, canonicalProductionUnitCount: architecture?.units.length ?? 0, productionUnits,
+          architecture: projectedArchitecture ?? emptyBusinessArchitecture(systemId), validation,
+          artifacts: visibleArtifacts.map((item) => assetView(item, systemId)),
+          conversions: (await business.listBusinessConversions(systemId)).filter((item) => visibleConversion(item, scope.projectIds, scope.whole)) });
+      }
+      const architectureValidateMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/architecture\/validate$/);
+      if (architectureValidateMatch && method === "POST") {
+        const systemId = id(architectureValidateMatch[1]);
+        if (!(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+        const system = await business.getBusinessSystem(systemId);
+        if (!system) return response({ error: "business system was not found" }, 404);
+        const input = await body();
+        const architecture = parseBusinessArchitecture(input.architecture ?? system.metadata.productionArchitecture ?? system.metadata.production_architecture ?? input, systemId);
+        if (!architecture) return response({ code: "BUSINESS_ARCHITECTURE_SCHEMA_INVALID", message: "architecture 不符合 mao.business-architecture/1", help: architectureSchemaHelp() }, 400);
+        const validation = validateBusinessArchitecture(architecture, await business.listBusinessUnits(systemId));
+        return response({ valid: validation.errors.length === 0, ...validation, architecture });
+      }
+      const productionUnitMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/production-units$/);
+      if (productionUnitMatch && method === "POST") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const systemId = id(productionUnitMatch[1]);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以声明生产单元" }, 403);
+        const system = await business.getBusinessSystem(systemId);
+        if (!system) return response({ error: "business system was not found" }, 404);
+        const input = await body();
+        const parsed = parseProductionUnitContract(input.unit ?? input, systemId);
+        if (!parsed) return response({ code: "BUSINESS_PRODUCTION_UNIT_SCHEMA_INVALID", message: "unit 不符合生产单元契约", help: architectureSchemaHelp() }, 400);
+        const current = readBusinessArchitecture(system);
+        const sameStage = current?.units.find((item) => item.stageKey === parsed.stageKey);
+        if (sameStage) {
+          if (!current) return response({ code: "BUSINESS_ARCHITECTURE_STATE_INVALID", message: "已找到生产阶段但未找到架构" }, 409);
+          if (sameStage.unitId !== parsed.unitId) {
+            if (JSON.stringify(sameStage) !== JSON.stringify(parsed)) return response({ code: "BUSINESS_PRODUCTION_UNIT_IDEMPOTENCY_CONFLICT", message: "stageKey 已绑定另一个生产单元" }, 409);
+          } else if (JSON.stringify(sameStage) !== JSON.stringify(parsed)) {
+            return response({ code: "BUSINESS_PRODUCTION_UNIT_IDEMPOTENCY_CONFLICT", message: "unitId 已绑定不同的生产单元契约" }, 409);
+          }
+          return response({ idempotent: true, unit: sameStage, architecture: current, validation: validateBusinessArchitecture(current, await business.listBusinessUnits(systemId)) });
+        }
+        const operator = await business.getBusinessUnit(parsed.primaryOperatorId);
+        const machine = await business.getBusinessUnit(parsed.primaryMachineId);
+        if (!operator || operator.businessSystemId !== systemId || operator.kind !== "operator") return response({ code: "BUSINESS_PRODUCTION_OPERATOR_INVALID", message: "primaryOperatorId 必须是当前业务系统的 Operator" }, 400);
+        if (!machine || machine.businessSystemId !== systemId || machine.kind !== "machine") return response({ code: "BUSINESS_PRODUCTION_MACHINE_INVALID", message: "primaryMachineId 必须是当前业务系统的 Machine" }, 400);
+        const architecture = architectureWithUnit(system, parsed);
+        if (input.complexityHint === "singleStage" || input.complexityHint === "multiStage" || input.complexityHint === "unknown") architecture.complexityHint = input.complexityHint;
+        const validation = validateBusinessArchitecture(architecture, await business.listBusinessUnits(systemId));
+        if (validation.errors.length) return response({ code: "BUSINESS_ARCHITECTURE_INVALID", ...validation, architecture }, 400);
+        const updated = await business.updateBusinessSystemMetadata(systemId, { productionArchitecture: architecture, productionArchitectureMode: "value-boundary-v1", productionArchitectureRevisionId: architecture.revisionId });
+        if (!updated) return response({ error: "business system was not found" }, 404);
+        await business.updateBusinessUnitMetadata(systemId, operator.id, { productionUnit: parsed, productionUnitId: parsed.unitId, productionStageKey: parsed.stageKey });
+        await business.updateBusinessUnitMetadata(systemId, machine.id, { productionUnitId: parsed.unitId, productionStageKey: parsed.stageKey });
+        await business.appendEvent("business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, unitId: parsed.unitId, stageKey: parsed.stageKey });
+        return response({ idempotent: Boolean(current?.units.some((item) => item.unitId === parsed.unitId)), unit: parsed, architecture, validation }, 201);
+      }
+      const productionArtifactMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/(artifacts|materials)$/);
+      if (productionArtifactMatch && method === "POST") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const systemId = id(productionArtifactMatch[1]);
+        if (!await business.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+        const input = await body();
+        const projectId = typeof input.projectId === "string" ? input.projectId : typeof input.project_id === "string" ? input.project_id : undefined;
+        if (!projectId) return response({ code: "BUSINESS_ARTIFACT_PROJECT_REQUIRED", message: "projectId is required" }, 400);
+        const project = await business.getProject(projectId);
+        if (!project || project.businessSystemId !== systemId) return response({ code: "BUSINESS_ARTIFACT_PROJECT_INVALID", message: "projectId 必须属于当前业务系统" }, 400);
+        if (!hasWholeSystemScope(systemId) && !await visibleAsyncProject(projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能登记自己的项目物料和产物" }, 403);
+        const recordType = productionArtifactMatch[2] === "materials" ? "material" : input.recordType === "material" ? "material" : "artifact";
+        const requestedUnitId = typeof input.unitId === "string" ? input.unitId : typeof input.unit_id === "string" ? input.unit_id : undefined;
+        const system = await business.getBusinessSystem(systemId);
+        const declaredUnit = resolveProductionUnitReference(system ? readBusinessArchitecture(system) : undefined, requestedUnitId);
+        const unit = requestedUnitId ? await business.getBusinessUnit(requestedUnitId) : undefined;
+        if (requestedUnitId && !declaredUnit && (!unit || unit.businessSystemId !== systemId)) return response({ code: "BUSINESS_ARTIFACT_UNIT_INVALID", message: "unitId 必须是当前业务系统的生产单元 ID" }, 400);
+        if (recordType === "artifact" && !declaredUnit) return response({ code: "BUSINESS_ARTIFACT_UNIT_REQUIRED", message: "产物必须绑定明确的生产单元 ID" }, 400);
+        const scopeUnits = declaredUnit ? [await business.getBusinessUnit(declaredUnit.primaryOperatorId), await business.getBusinessUnit(declaredUnit.primaryMachineId)] : [unit];
+        const scopeVisible = await Promise.all(scopeUnits.map(async (item) => Boolean(item?.projectId && await visibleAsyncProject(item.projectId))));
+        if (!hasWholeSystemScope(systemId) && scopeVisible.some((visible) => !visible)) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能登记自己的生产单元产物" }, 403);
+        const canonicalUnitId = declaredUnit?.unitId ?? (unit?.metadata.productionUnitId as string | undefined) ?? requestedUnitId;
+        if (typeof input.kind !== "string" || !input.kind.trim() || typeof input.ref !== "string" || !input.ref.trim() || typeof input.summary !== "string" || !input.summary.trim()) return response({ code: "BUSINESS_ARTIFACT_SCHEMA_INVALID", message: "kind、ref 和 summary 是必填项" }, 400);
+        const requestedStatus = input.status;
+        if (requestedStatus !== undefined && (typeof requestedStatus !== "string" || !productionLifecycleStates.includes(requestedStatus as typeof productionLifecycleStates[number]))) {
+          return response({ code: "BUSINESS_ARTIFACT_STATUS_INVALID", message: "status 不属于生产生命周期" }, 400);
+        }
+        const status = typeof requestedStatus === "string" ? requestedStatus as typeof productionLifecycleStates[number] : undefined;
+         const digest = typeof input.digest === "string" && input.digest.startsWith("cas://") ? input.digest.slice(6) : input.digest;
+         if (digest !== undefined && (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))) return response({ code: "BUSINESS_ARTIFACT_DIGEST_INVALID", message: "digest 必须是 sha256:<64位十六进制>" }, 400);
+         if (input.attempt !== undefined && (typeof input.attempt !== "number" || !Number.isSafeInteger(input.attempt) || input.attempt < 1)) return response({ code: "BUSINESS_ARTIFACT_ATTEMPT_INVALID", message: "attempt 必须是正整数" }, 400);
+        const runId = typeof input.runId === "string" ? input.runId : typeof input.run_id === "string" ? input.run_id : undefined;
+        const unitRunId = typeof input.unitRunId === "string" ? input.unitRunId : typeof input.unit_run_id === "string" ? input.unit_run_id : undefined;
+        const run = runId ? await business.getBusinessRun(runId) : undefined;
+        if (runId && (!run || run.businessSystemId !== systemId)) return response({ code: "BUSINESS_ARTIFACT_RUN_INVALID", message: "runId 必须属于当前业务系统" }, 400);
+        if (unitRunId && (!runId || !await business.getUnitRun(runId, unitRunId))) return response({ code: "BUSINESS_ARTIFACT_UNIT_RUN_INVALID", message: "unitRunId 必须关联当前 runId" }, 400);
+        const refs = [...(Array.isArray(input.inputs) ? input.inputs : []), ...(Array.isArray(input.lineage) ? input.lineage : [])].filter((item): item is string => typeof item === "string");
+        const invalid = await business.invalidBusinessInputRefs(systemId, refs);
+        if (invalid.length) return response({ code: "BUSINESS_ARTIFACT_INPUT_INVALID", message: "输入和血缘必须引用当前业务系统可见物料", refs: invalid }, 400);
+        const producer = input.producer && typeof input.producer === "object" && !Array.isArray(input.producer) ? input.producer as any : undefined;
+        const metadata = input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata) ? input.metadata as Record<string, unknown> : {};
+        const outputRefs = Array.isArray(input.outputs) ? input.outputs.filter((item): item is string => typeof item === "string") : [];
+        const lineageRefs = Array.isArray(input.lineage) ? input.lineage.filter((item): item is string => typeof item === "string") : [];
+        const artifact = await business.recordBusinessArtifact({ projectId, recordType, kind: input.kind.trim(), ref: input.ref.trim(), summary: input.summary.trim(),
+          title: typeof input.title === "string" ? input.title : undefined, description: typeof input.description === "string" ? input.description : undefined,
+          purpose: typeof input.purpose === "string" ? input.purpose : undefined, status: status ?? (recordType === "material" ? "staged" : "produced"),
+          phaseKey: typeof input.phaseKey === "string" ? input.phaseKey : typeof input.phase_key === "string" ? input.phase_key : undefined,
+          version: typeof input.version === "string" ? input.version : undefined, supersedes: typeof input.supersedes === "string" ? input.supersedes : undefined,
+          producer, files: Array.isArray(input.files) ? input.files : undefined, inputs: refs,
+          outputs: outputRefs, lineage: lineageRefs,
+          metadata: { ...metadata, business_system_id: systemId, ...(canonicalUnitId ? { unit_id: canonicalUnitId, production_unit_id: canonicalUnitId } : {}), ...(runId ? { run_id: runId } : {}), ...(unitRunId ? { unit_run_id: unitRunId } : {}), ...(input.attempt === undefined ? {} : { attempt: input.attempt }), ...(digest !== undefined ? { content_digest: digest } : {}) },
+        });
+        return response(assetView(artifact, systemId), 201);
+      }
       const graphMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/graph$/);
       const graphReleaseMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/graph\/releases(?:\/([^/]+)\/(publish|rollback|shadow))?$/);
       if (graphReleaseMatch && (method === "GET" || method === "POST")) {
@@ -2189,6 +2348,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const visibleUnits = scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)));
         const visibleUnitIds = new Set(visibleUnits.map((unit) => unit.id));
         const graph = system.metadata.graph && typeof system.metadata.graph === "object" ? system.metadata.graph as Record<string, unknown> : undefined;
+        const architecture = readBusinessArchitecture(system);
+        if (architecture) {
+          const visibleArchitecture = visibleBusinessArchitecture(architecture, scope.whole ? undefined : visibleUnitIds);
+          return response({ ...architectureGraph(visibleArchitecture), productionArchitecture: visibleArchitecture, canonicalProductionUnitCount: architecture.units.length });
+        }
         if (graph && !scope.whole) {
           const nodes = Array.isArray(graph.nodes) ? graph.nodes.filter((node) => node && typeof node === "object" && visibleUnitIds.has(String((node as Record<string, unknown>).id))) : [];
           const edges = Array.isArray(graph.edges) ? graph.edges.filter((edge) => edge && typeof edge === "object" && visibleUnitIds.has(String((edge as Record<string, unknown>).source)) && visibleUnitIds.has(String((edge as Record<string, unknown>).target))) : [];
@@ -2202,6 +2366,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const systemId = id(graphMatch[1]);
          if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以修改业务图" }, 403);
         const input = await body();
+        if (input.architecture !== undefined) {
+          const architecture = parseBusinessArchitecture(input.architecture, systemId);
+          if (!architecture) return response({ code: "BUSINESS_ARCHITECTURE_SCHEMA_INVALID", message: "architecture 不符合 mao.business-architecture/1", help: architectureSchemaHelp() }, 400);
+          const validation = validateBusinessArchitecture(architecture, await business.listBusinessUnits(systemId));
+          if (validation.errors.length) return response({ code: "BUSINESS_ARCHITECTURE_INVALID", ...validation, architecture }, 400);
+          const updated = await business.updateBusinessSystemMetadata(systemId, { productionArchitecture: architecture, productionArchitectureMode: "value-boundary-v1", productionArchitectureRevisionId: architecture.revisionId });
+          if (!updated) return response({ error: "business system was not found" }, 404);
+          await business.appendEvent("business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, source: "business.graph" });
+          return response({ ...updated, architecture, validation, graph: architectureGraph(architecture) });
+        }
         const graph = input.graph && typeof input.graph === "object" ? input.graph as Record<string, unknown> : input;
         const graphError = validateAsyncGraph(graph);
         if (graphError) return response({ error: graphError }, 400);
@@ -2815,6 +2989,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          }
          if (card.kind === "foreman_question") {
            if (!card.sourceRef || typeof safeAnswer.value !== "string") return response({ error: "厂长问题缺少会话引用" }, 409);
+           const decisionKey = typeof card.payload.decisionKey === "string" ? card.payload.decisionKey : undefined;
+           if (decisionKey) {
+             const source = await business.getTalkMessage(card.sourceRef);
+             await business.saveForemanDecision(foremanPlanScope(source?.metadata ?? {}), decisionKey, safeAnswer.value, card.id, "confirmed");
+           }
            const append = (await dispatchersPromise).appendForeman;
            const appended = append ? await append(card.sourceRef, safeAnswer.value, { foreman_question_id: card.id }, business) : undefined;
            if (!appended) return response({ error: "原厂长会话当前无法继续" }, 409);
@@ -2940,8 +3119,44 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const denied = roleDenied("foreman");
         if (denied) return denied;
         const systemId = id(systemConversions[1]);
-         if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以创建业务转换" }, 403);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以创建业务转换" }, 403);
         const input = await body();
+        const system = await business.getBusinessSystem(systemId);
+        if (!system) return response({ error: "business system was not found" }, 404);
+        if (input.architecture !== undefined) {
+          const raw = input.architecture;
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return response({ code: "BUSINESS_CONVERSION_SCHEMA_INVALID", message: "architecture conversion 必须是对象" }, 400);
+          const item: ProductionConversion = { sourceUnitId: String((raw as any).sourceUnitId ?? ""), sourcePortId: String((raw as any).sourcePortId ?? ""), targetUnitId: String((raw as any).targetUnitId ?? ""), targetPortId: String((raw as any).targetPortId ?? ""), ...(typeof (raw as any).materialKind === "string" ? { materialKind: (raw as any).materialKind } : {}) };
+          if (!item.sourceUnitId || !item.sourcePortId || !item.targetUnitId || !item.targetPortId || !item.materialKind) return response({ code: "BUSINESS_CONVERSION_SCHEMA_INVALID", message: "source/target port 和 materialKind 是必填项" }, 400);
+           const idempotent = Boolean(readBusinessArchitecture(system)?.conversions.some((conversion) => conversion.sourceUnitId === item.sourceUnitId && conversion.sourcePortId === item.sourcePortId && conversion.targetUnitId === item.targetUnitId && conversion.targetPortId === item.targetPortId));
+           const inputArray = input.inputs === undefined ? undefined : Array.isArray(input.inputs) ? input.inputs : null;
+           const outputArray = input.outputs === undefined ? undefined : Array.isArray(input.outputs) ? input.outputs : null;
+           if (inputArray === null || outputArray === null) return response({ code: "BUSINESS_CONVERSION_REFS_INVALID", message: "inputs 和 outputs 必须是字符串引用数组" }, 400);
+           const inputRefs = inputArray ? inputArray.filter((value): value is string => typeof value === "string") : [];
+           const outputRefs = outputArray ? outputArray.filter((value): value is string => typeof value === "string") : [];
+           if ((inputArray && inputRefs.length !== inputArray.length) || (outputArray && outputRefs.length !== outputArray.length)) {
+             return response({ code: "BUSINESS_CONVERSION_REFS_INVALID", message: "inputs 和 outputs 必须是字符串引用数组" }, 400);
+           }
+           const invalidRefs = await business.invalidBusinessInputRefs(systemId, [...inputRefs, ...outputRefs]);
+           if (invalidRefs.length) return response({ code: "BUSINESS_CONVERSION_REFS_INVALID", message: "转换引用必须属于当前业务系统", refs: invalidRefs }, 400);
+          const architecture = architectureWithConversion(system, item);
+          const validation = validateBusinessArchitecture(architecture, await business.listBusinessUnits(systemId));
+          if (validation.errors.length) return response({ code: "BUSINESS_ARCHITECTURE_INVALID", ...validation, architecture }, 400);
+          const updated = await business.updateBusinessSystemMetadata(systemId, { productionArchitecture: architecture, productionArchitectureMode: "value-boundary-v1", productionArchitectureRevisionId: architecture.revisionId });
+          if (!updated) return response({ error: "business system was not found" }, 404);
+           const conversion = await business.createBusinessConversion({
+             businessSystemId: systemId,
+             kind: typeof input.kind === "string" && input.kind.trim() ? input.kind.trim() : "production.port-conversion",
+             summary: typeof input.summary === "string" && input.summary.trim() ? input.summary.trim() : `${item.sourceUnitId}.${item.sourcePortId} -> ${item.targetUnitId}.${item.targetPortId}`,
+             status: "completed",
+             inputs: inputRefs,
+             outputs: outputRefs,
+             producer: input.producer && typeof input.producer === "object" && !Array.isArray(input.producer) ? input.producer as BusinessConversion["producer"] : undefined,
+             metadata: { production_architecture: true, source_unit_id: item.sourceUnitId, source_port_id: item.sourcePortId, target_unit_id: item.targetUnitId, target_port_id: item.targetPortId, material_kind: item.materialKind },
+           });
+          await business.appendEvent("business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, conversion: item });
+           return response({ idempotent, conversion: item, record: conversion, architecture, validation }, 201);
+        }
         if (typeof input.kind !== "string" || typeof input.summary !== "string") return response({ error: "kind and summary are required" }, 400);
         const producer = input.producer && typeof input.producer === "object" ? input.producer as BusinessConversion["producer"] : undefined;
         if (!isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);

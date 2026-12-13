@@ -1,3 +1,5 @@
+import { architectureInputGraph, readBusinessArchitecture, validateBusinessArchitecture, type BusinessArchitecture, type ProductionPort } from "./production-architecture";
+
 type ParameterValue = string | number | boolean;
 type ParameterType = "string" | "date" | "number" | "integer" | "boolean";
 
@@ -11,6 +13,14 @@ export type BusinessRunParameter = {
   minimum?: number;
   maximum?: number;
   choices?: ParameterValue[];
+};
+
+export type BusinessRunParameterContract = {
+  declared: boolean;
+  parameters: BusinessRunParameter[];
+  rootInputs: Array<ProductionPort & { unitId: string; stageKey: string; external: boolean }>;
+  missingExternalInputs: Array<ProductionPort & { unitId: string; stageKey: string; external: boolean }>;
+  architectureWarnings: string[];
 };
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -29,6 +39,28 @@ function isParameterValue(value: unknown): value is ParameterValue {
   return typeof value === "string" || typeof value === "boolean" || finiteNumber(value) !== undefined;
 }
 
+function architectureFromValue(value: Record<string, unknown> | undefined): BusinessArchitecture | undefined {
+  const architecture = record(value?.architecture) ?? record(value?.productionArchitecture) ?? (value?.schemaVersion === "mao.business-architecture/1" ? value : undefined);
+  if (!architecture || typeof architecture.systemId !== "string") return undefined;
+  return readBusinessArchitecture({ id: architecture.systemId, metadata: { productionArchitecture: architecture } });
+}
+
+function architectureInputs(value: Record<string, unknown> | undefined): Map<string, Record<string, unknown>> {
+  const architecture = record(value?.architecture) ?? record(value?.productionArchitecture) ?? (value?.schemaVersion === "mao.business-architecture/1" ? value : undefined);
+  const rows = architecture && Array.isArray(architecture.systemInputs) ? architecture.systemInputs : undefined;
+  const result = new Map<string, Record<string, unknown>>();
+  if (!rows) return result;
+  for (const row of rows) {
+    const item = record(row);
+    if (!item) continue;
+    const key = item?.portId;
+    if (typeof key !== "string" || !key.trim()) continue;
+    const schema = record(item.schema) ?? { type: "string", title: key };
+    result.set(key, { ...schema, required: item.required !== false });
+  }
+  return result;
+}
+
 function parameterKey(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.trim() === value && !/[=\r\n]/.test(value);
 }
@@ -44,10 +76,23 @@ export function preserveBusinessRunParameters(current: unknown, replacement: Rec
 }
 
 export function businessRunParameters(graph: unknown): BusinessRunParameter[] {
+  return businessRunParameterContract(graph).parameters;
+}
+
+/**
+ * Return the run contract from the canonical production architecture. The
+ * legacy graph/inputSchema path remains readable for old systems, but a new
+ * architecture distinguishes an intentionally empty input contract from a
+ * missing contract.
+ */
+export function businessRunParameterContract(graph: unknown): BusinessRunParameterContract {
   const authored = record(graph);
+  const architecture = architectureFromValue(authored);
+  const architectureContract = architecture ? architectureInputGraph(architecture) : undefined;
   const inputSchema = record(authored?.inputSchema);
-  const inputProperties = record(inputSchema?.properties);
-  const required = new Set(Array.isArray(inputSchema?.required) ? inputSchema.required : []);
+  const architectureProperties = architectureInputs(authored);
+  const inputProperties = record(inputSchema?.properties) ?? (architectureProperties.size ? Object.fromEntries(architectureProperties) : undefined);
+  const required = new Set(Array.isArray(inputSchema?.required) ? inputSchema.required : [...architectureProperties.entries()].filter(([, field]) => field.required === true).map(([key]) => key));
   const explicitFields = new Map<string, Record<string, unknown>>();
   if (Array.isArray(authored?.inputs)) {
     for (const row of authored.inputs) {
@@ -76,7 +121,18 @@ export function businessRunParameters(graph: unknown): BusinessRunParameter[] {
       choices: Array.isArray(declaration.enum) && declaration.enum.every(isParameterValue) ? declaration.enum : undefined,
     });
   }
-  return result;
+  const rootInputs = architectureContract?.rootInputs ?? [];
+  const missingExternalInputs = architectureContract?.missingExternalInputs ?? [];
+  const architectureWarnings = architecture
+    ? validateBusinessArchitecture(architecture, []).warnings
+    : [];
+  return {
+    declared: Boolean(architecture || inputSchema || explicitFields.size),
+    parameters: result,
+    rootInputs,
+    missingExternalInputs,
+    architectureWarnings,
+  };
 }
 
 export class BusinessRunParameterError extends Error {
@@ -122,7 +178,10 @@ export function businessRunInputs(graph: unknown, materialInputs: string[], valu
   const parameters = record(value);
   if (!parameters) throw new BusinessRunParameterError("运行参数须为对象");
   const fields = businessRunParameters(graph);
-  if (!fields.length) throw new BusinessRunParameterError("此生产单元没有声明可填写的运行参数");
+  if (!fields.length) {
+    if (Object.keys(parameters).length === 0) return materialInputs;
+    throw new BusinessRunParameterError("此业务系统已声明无外部运行参数，不能传入额外参数");
+  }
   const required = record(record(graph)?.inputSchema)?.required;
   const keys = new Set(fields.map(({ key }) => key));
   if (Array.isArray(required) && required.some((key) => typeof key !== "string" || !keys.has(key))) {

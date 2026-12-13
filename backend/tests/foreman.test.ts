@@ -838,7 +838,7 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
     });
     await app.foreman.dispatch(body.foreman_inbox_id);
     expect(replies.map(({ error }) => error?.code ?? null)).toEqual([
-      null, null, null, null, "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", null, null, null, null, null, null, null,
+      null, null, null, null, "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "BUSINESS_ARTIFACT_OPERATION_RETIRED", null, "BUSINESS_ARTIFACT_OPERATION_RETIRED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", null, null, null, null, null, null, null,
     ]);
     expect(replies[0].result).toHaveLength(2);
     expect(replies[8].result).toMatchObject({ id: project.id + ":operator", harness: "codex", model: "fixture-model" });
