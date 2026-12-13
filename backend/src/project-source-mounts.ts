@@ -2,7 +2,7 @@ import { chmodSync, constants, existsSync, lstatSync, mkdtempSync, readdirSync, 
 import { copyFile, mkdir, open, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { authoredProjectSourceFormat, extractAuthoredProjectSource, maxAuthoredProjectSourceSize, readAuthoredProjectSourceArchive } from "./authored-project-source";
+import { authoredProjectSourceFormat, extractAuthoredProjectSource, readAuthoredProjectSourceArchive } from "./authored-project-source";
 import { digestBytes } from "./legacy/foundation";
 import type { Project } from "./models";
 import { projectSourceFacts, repositoryReference, requirementsOnlySourceReady } from "./project-sources";
@@ -96,7 +96,6 @@ export async function prepareProjectSources(
             const info = lstatSync(candidate);
             if (info.isFile() && info.size === blob.size) {
               if (source.metadata.format === authoredProjectSourceFormat) {
-                if (info.size > maxAuthoredProjectSourceSize) throw new Error("project-source-unavailable");
                 const bytes = await readFile(candidate);
                 if (digestBytes(bytes) !== digest) throw new Error("project-source-unavailable");
                 const files = await readAuthoredProjectSourceArchive(bytes).catch(() => {

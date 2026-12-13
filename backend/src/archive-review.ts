@@ -16,7 +16,7 @@ import { getActivePlatformSettings } from "./platform-settings";
 import { REDACTED } from "./portable-sanitizer";
 import type { BlobProvider, SecretProvider } from "./providers";
 import type { FactoryLink } from "./factory-links";
-import { maxAuthoredProjectSourceSize, readAuthoredProjectSourceArchive } from "./authored-project-source";
+import { readAuthoredProjectSourceArchive } from "./authored-project-source";
 import { portableAuthoredSourceDigests } from "./portable-authored-sources";
 import { createZip } from "./zip";
 import { printOperatorHtml } from "./operator-print";
@@ -424,7 +424,9 @@ async function reviewPortableBlob(
   try {
     const info = await context.blob.head(digest);
     if (!info) return omitted("unavailable");
-    if (info.size > (authoredSource ? maxAuthoredProjectSourceSize : 16 * 1024 * 1024)) return omitted("uninspectable");
+    // Authored sources have no MAO product size cap. Non-source platform blobs
+    // retain the review worker's bounded inspection budget.
+    if (!authoredSource && info.size > 16 * 1024 * 1024) return omitted("uninspectable");
     const input = await context.blob.get(digest);
     if (digestBytes(input) !== digest) return omitted("unavailable");
     if (context.knownSecrets?.some((secret) => secret && Buffer.from(input).includes(Buffer.from(secret, "utf8")))) return omitted("sensitive");

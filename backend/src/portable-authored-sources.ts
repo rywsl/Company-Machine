@@ -1,4 +1,4 @@
-import { authoredProjectSourceFormat, maxAuthoredProjectSourceSize, readAuthoredProjectSourceArchive } from "./authored-project-source";
+import { authoredProjectSourceFormat, readAuthoredProjectSourceArchive } from "./authored-project-source";
 
 const digestPattern = /^sha256:[a-f0-9]{64}$/;
 
@@ -33,6 +33,5 @@ export function portableAuthoredSourceDigests(document: unknown): Set<string> {
 
 export async function verifyPortableAuthoredSourceFile(path: string): Promise<void> {
   const file = Bun.file(path);
-  if (file.size > maxAuthoredProjectSourceSize) throw new Error("portable authored project source is too large");
   await readAuthoredProjectSourceArchive(new Uint8Array(await file.arrayBuffer()));
 }

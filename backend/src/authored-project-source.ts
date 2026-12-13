@@ -1,15 +1,17 @@
-import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { constants, mkdtempSync } from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { digestBytes } from "./legacy/foundation";
 import type { Project, ProjectSource } from "./models";
 import type { BlobProvider } from "./providers";
 import { repositoryReference } from "./project-sources";
+import { writeBusinessZip } from "./business-archive-files";
 import { createZip, readZip } from "./zip";
 
 export const authoredProjectSourceFormat = "mao-project-source/v1";
-export const maxAuthoredProjectSourceSize = 48 * 1024 * 1024;
-const maxFiles = 10_000;
+/** Kept as a compatibility export; authored sources no longer have a product size cap. */
+export const maxAuthoredProjectSourceSize = Number.MAX_SAFE_INTEGER;
 const casReference = /^cas:\/\/sha256:[0-9a-f]{64}$/;
 
 export type AuthoredProjectSnapshot = {
@@ -37,10 +39,11 @@ function validSegment(name: string): boolean {
     && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name);
 }
 
-function validateFiles(entries: ReadonlyMap<string, Uint8Array>): void {
-  if (!entries.size || entries.size > maxFiles) invalidSource("项目源码文件数量无效");
+function validateFileNames(names: Iterable<string>): void {
   const paths = new Map<string, { path: string; file: boolean }>();
-  for (const path of entries.keys()) {
+  let count = 0;
+  for (const path of names) {
+    count += 1;
     const parts = path.split("/");
     if (parts.length > 64 || !parts.every(validSegment)) invalidSource("项目源码包含不可移植路径");
     for (const [index] of parts.entries()) {
@@ -52,10 +55,15 @@ function validateFiles(entries: ReadonlyMap<string, Uint8Array>): void {
       paths.set(key, { path: prefix, file });
     }
   }
+  if (!count) invalidSource("项目源码文件数量无效");
+}
+
+function validateFiles(entries: ReadonlyMap<string, Uint8Array>): void {
+  validateFileNames(entries.keys());
 }
 
 export async function readAuthoredProjectSourceArchive(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
-  const entries = await readZip(bytes, maxAuthoredProjectSourceSize, { storedOnly: true });
+  const entries = await readZip(bytes, undefined, { storedOnly: true });
   validateFiles(entries);
   return entries;
 }
@@ -82,7 +90,7 @@ function sameFile(before: FileIdentity, after: FileIdentity): boolean {
     && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
 }
 
-async function snapshotFiles(workspace: string, directory: string, container: boolean) {
+async function snapshotFiles(workspace: string, directory: string, container: boolean, streaming = false) {
   const canonicalWorkspace = await realpath(workspace);
   let target = canonicalWorkspace;
   for (const part of workspaceRelativePath(workspace, directory, container).split("/").filter(Boolean)) {
@@ -91,7 +99,7 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
   }
 
   const entries = new Map<string, Uint8Array>();
-  let size = 22;
+  const sources = new Map<string, string>();
   const visit = async (folder: string, prefix: string, depth: number) => {
     if (depth > 64) invalidSource("项目源码目录层级过深");
     const before = await lstat(folder);
@@ -111,25 +119,28 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
         continue;
       }
       if (!info.isFile() || info.nlink !== 1) invalidSource("项目源码只支持普通文件和目录");
-      size += info.size + Buffer.byteLength(entry) * 2 + 76;
-      if (size > maxAuthoredProjectSourceSize || entries.size >= maxFiles) invalidSource("项目源码超过归档大小或文件数量限制");
       const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
       try {
         const opened = await handle.stat();
         if (!sameFile(info, opened) || opened.nlink !== 1 || await realpath(path) !== path) {
           invalidSource("项目源码在归档时发生改变，请保存后重试");
         }
-        const data = new Uint8Array(info.size);
-        let bytesRead = 0;
-        while (bytesRead < data.length) {
-          const next = await handle.read(data, bytesRead, data.length - bytesRead, bytesRead);
-          if (!next.bytesRead) break;
-          bytesRead += next.bytesRead;
+        if (streaming) {
+          if (!sameFile(opened, await handle.stat())) invalidSource("项目源码在归档时发生改变，请保存后重试");
+          sources.set(entry, path);
+        } else {
+          const data = new Uint8Array(info.size);
+          let bytesRead = 0;
+          while (bytesRead < data.length) {
+            const next = await handle.read(data, bytesRead, data.length - bytesRead, bytesRead);
+            if (!next.bytesRead) break;
+            bytesRead += next.bytesRead;
+          }
+          if (bytesRead !== info.size || !sameFile(opened, await handle.stat())) {
+            invalidSource("项目源码在归档时发生改变，请保存后重试");
+          }
+          entries.set(entry, data);
         }
-        if (bytesRead !== info.size || !sameFile(opened, await handle.stat())) {
-          invalidSource("项目源码在归档时发生改变，请保存后重试");
-        }
-        entries.set(entry, data);
       } finally {
         await handle.close();
       }
@@ -137,24 +148,40 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
     if (!sameFile(before, await lstat(folder))) invalidSource("项目源码目录在归档时发生改变，请保存后重试");
   };
   await visit(target, "", 1);
-  validateFiles(entries);
-  return { entries, name: basename(target) + ".zip" };
+  if (streaming) validateFileNames(sources.keys()); else validateFiles(entries);
+  return { entries, sources, name: basename(target) + ".zip" };
 }
 
 export async function captureAuthoredProjectSource(
-  blob: Pick<BlobProvider, "put">, workspace: string, directory: string, container: boolean, repoUrl?: string,
+  blob: Pick<BlobProvider, "put"> & Partial<Pick<BlobProvider, "putFile">>, workspace: string, directory: string, container: boolean, repoUrl?: string,
 ): Promise<AuthoredProjectSnapshot> {
-  const { entries, name } = await snapshotFiles(workspace, directory, container).catch((error) => {
+  const streaming = typeof blob.putFile === "function";
+  const snapshot = await snapshotFiles(workspace, directory, container, streaming).catch((error) => {
     if (error instanceof AuthoredProjectSourceError) throw error;
     return invalidSource("无法读取当前厂长工作区内的项目目录");
   });
-  const bytes = await createZip(entries);
-  const digest = digestBytes(bytes);
-  if (await blob.put(bytes, digest) !== digest) throw new Error("project source archive storage checksum mismatch");
+  let digest: string;
+  let size: number;
+  if (streaming) {
+    const temporary = mkdtempSync(join(tmpdir(), "mao-authored-source-"));
+    const archive = join(temporary, snapshot.name);
+    try {
+      await writeBusinessZip(archive, snapshot.sources);
+      size = (await stat(archive)).size;
+      digest = await blob.putFile!(archive);
+    } finally {
+      await rm(temporary, { recursive: true, force: true });
+    }
+  } else {
+    const bytes = await createZip(snapshot.entries);
+    digest = digestBytes(bytes);
+    if (await blob.put(bytes, digest) !== digest) throw new Error("project source archive storage checksum mismatch");
+    size = bytes.byteLength;
+  }
   const upstream = repositoryReference(repoUrl, "intake");
   return {
-    kind: "uploaded_file", ref: `cas://${digest}`, size: bytes.byteLength,
-    metadata: { format: authoredProjectSourceFormat, name, digest, revisions: [], ...(upstream ? { upstream } : {}) },
+    kind: "uploaded_file", ref: "cas://" + digest, size,
+    metadata: { format: authoredProjectSourceFormat, name: snapshot.name, digest, revisions: [], ...(upstream ? { upstream } : {}) },
   };
 }
 
@@ -203,7 +230,7 @@ export async function checkoutAuthoredProjectSource(
   const name = workspaceRelativePath(workspace, input.workspaceDir, container);
   if (!validSegment(name)) invalidSource("签出目标须是厂长工作区中的新建子目录");
   const info = await blob.head(sourceDigest);
-  if (!info || info.size > maxAuthoredProjectSourceSize) invalidSource("项目源码归档不可用");
+  if (!info) invalidSource("项目源码归档不可用");
   const bytes = await blob.get(sourceDigest);
   if (digestBytes(bytes) !== sourceDigest) invalidSource("项目源码归档校验失败");
   const files = await readAuthoredProjectSourceArchive(bytes);
