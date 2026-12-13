@@ -439,6 +439,10 @@ export class AsyncForemanCoordinator {
         ownsClaim: () => store.ownsForemanClaim(id, claimToken),
       }, (value) => redactForemanText(value, credential?.value), planning, executingPlan);
       await plan.recover();
+      // Approval may be persisted immediately before pause, process
+      // shutdown, or a transport interruption. Continue an approved plan in
+      // ordinary execution mode instead of reopening a stale plan review.
+      const planMode = planning && !plan.isExecuting;
       const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
       const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
@@ -552,7 +556,7 @@ export class AsyncForemanCoordinator {
         task,
         contract: (readOnlyResult
           ? promptText(locale, "foreman.readOnlyContract")
-          : planning
+          : planMode
             ? promptText(locale, "foreman.planContract") + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : "")
             : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : "")
             + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "")
@@ -568,9 +572,9 @@ export class AsyncForemanCoordinator {
         network: foremanContainerNetwork(profile.image, profile.network),
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
         trustedForeman: Boolean(profile.image),
-        foremanManagement: Boolean(mailbox && !planning && !readOnlyResult),
-        foremanResearch: planning && Boolean(profile.image),
-        ...(planning ? { foremanMode: "plan" } : {}),
+        foremanManagement: Boolean(mailbox && !planMode && !readOnlyResult),
+        foremanResearch: planMode && Boolean(profile.image),
+        ...(planMode ? { foremanMode: "plan" } : {}),
         foremanWorkspace: !readOnlyResult && profile.image ? workspace : undefined,
         foremanHome,
         env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase),
@@ -581,8 +585,8 @@ export class AsyncForemanCoordinator {
         resumeId: attemptResumeId,
         requireSessionResume: requireResume || Boolean(recovering && attemptResumeId),
         ...(persistentSession ? { onOfficialSession: recordOfficialSession } : {}),
-        ...(useAcp && (planning || metadata.foreman_mode === "default" || executingPlan || typeof priorMode === "string") ? {
-          foremanMode: planning ? "plan" : "default",
+        ...(useAcp && (planMode || metadata.foreman_mode === "default" || executingPlan || typeof priorMode === "string") ? {
+          foremanMode: planMode ? "plan" : "default",
           foremanPreviousMode: typeof priorMode === "string" ? priorMode : undefined,
           onForemanPreviousMode: async (mode: string, sessionId: string) => {
             await store.setPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, sessionId), { mode });

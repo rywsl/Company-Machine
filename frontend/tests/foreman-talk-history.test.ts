@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { groupForemanTalk } from "../src/foreman-talk-history";
-import { orderTalkMessages, planInsertAfterIndex } from "../src/components/ForemanCopilotDock";
+import { foremanTimelineForInboxes, orderTalkMessages, planInsertAfterIndex } from "../src/components/ForemanCopilotDock";
 import type { ForemanTurn, TalkMessage } from "../src/types";
 
 function turn(id: string, messageId: string, status: ForemanTurn["status"]): ForemanTurn {
@@ -89,6 +89,15 @@ test("uses the persisted execution inbox link when the generated prompt is missi
   expect(group.inboxIds).toEqual(["plan-inbox", "execution-inbox"]);
   expect(group.executionInboxId).toBe("execution-inbox");
   expect(group.replies.map((message) => message.id)).toEqual(["plan-reply", "execution-reply"]);
+});
+
+test("keeps tool and mailbox traces from every inbox in a merged plan conversation", () => {
+  const events = new Map([
+    ["plan-inbox", [{ id: "plan-tool", seq: 10, kind: "tool" as const, title: "计划读取", status: "已完成" }]],
+    ["execution-inbox", [{ id: "execution-tool", seq: 12, kind: "tool" as const, title: "执行写入", status: "已完成" }]],
+  ]);
+  expect(foremanTimelineForInboxes(["plan-inbox", "execution-inbox"], events).map(({ id }) => id))
+    .toEqual(["plan-tool", "execution-tool"]);
 });
 
 test("keeps a follow-up after the existing Foreman reply in one inbox", () => {

@@ -5,8 +5,8 @@ import foremanMailboxClient from "./foreman-mailbox-client.mjs" with { type: "te
 export function foremanSkillPrompt(locale: "zh-CN" | "en-US"): string {
   return locale === "en-US"
     ? [
-      "Read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md and the needed fragment.",
-      "With MAO_FOREMAN_MAILBOX, call $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs, read its receipt, and use management.capabilities and management.help. For a user choice call operator.signal with kind=question, summary, optional detail, options[{value,label}], and optional allow_custom=true when a free-form answer is useful, then stop after accepted. Use project.register, project.secret.request, business.graph and research.*. Mailbox calls are control-plane communication.",
+      "Read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md.",
+      "With MAO_FOREMAN_MAILBOX, use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs; read receipts. Discover ops with management.capabilities and management.help. For choices call operator.signal kind=question, summary, detail, options[{value,label}], allow_custom=true for free text; stop after accepted. Use project.register, project.secret.request, business.graph and research.*; mailbox calls are control-plane communication.",
     ].join(" ")
     : [
       "Foreman 专属 skill 索引位于 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md，只读取下一步操作所需的分片。",

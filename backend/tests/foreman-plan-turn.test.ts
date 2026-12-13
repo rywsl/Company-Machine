@@ -318,6 +318,18 @@ test("interrupted native review can be presented again and settles without writa
   expect(recovered.plan.canWrite).toBe(false);
 });
 
+test("resumes an approved planning turn as writable execution after interruption", async () => {
+  const recovered = fixture({
+    inboxId: "inbox", version: 1, body: "Approved plan", entries: [
+      { content: "Apply the change", priority: "medium", status: "pending" },
+    ], status: "executing", nativeReview: false,
+  });
+  await recovered.plan.recover();
+  expect(recovered.plan.isExecuting).toBe(true);
+  expect(recovered.plan.canWrite).toBe(true);
+  expect(recovered.plan.reply("The change is applied.")).toContain("Approved plan");
+});
+
 test("stale native reviewers cannot execute an approval already assigned elsewhere", async () => {
   const { plan, reviewPublished, update } = fixture(undefined, () => false);
   const review = plan.review("Candidate plan");

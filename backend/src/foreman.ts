@@ -301,6 +301,10 @@ export class ForemanCoordinator {
       this.options.events.publish("foreman.message.claim", { ...claimed, cancellable: true });
       if (stopped()) return;
       await plan.recover();
+      // A plan can be approved and then paused before the original Harness
+      // turn finishes. That turn must resume in ordinary execution mode; the
+      // persisted plan state remains useful for reply shaping and progress.
+      const planMode = planning && !plan.isExecuting;
       this.options.events.publish("foreman.session.started", { inboxId: id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli" });
       if (stopped()) return;
       const persistent = definition.supportsResume && !(definition.id === "kimi-code" && Boolean(credential?.value && profile.baseUrl));
@@ -433,7 +437,7 @@ export class ForemanCoordinator {
         ? promptText(locale, "foreman.projectContext", { projectId: project.id, systemId: project.businessSystemId ?? "" })
         : "";
       const sourceTask = project && sources?.length
-        ? promptText(locale, "foreman.sourceTask", { sources: JSON.stringify(sources), container: profile.image && !planning ? "true" : "false" })
+        ? promptText(locale, "foreman.sourceTask", { sources: JSON.stringify(sources), container: profile.image && !planMode ? "true" : "false" })
         : "";
       const summary = systems.map((system) => `- ${system.id} ${system.name} (${system.status}${businessSystemHidden(system) ? ", hidden" : ""})`).join("\n") || (locale === "en-US" ? "- No business systems" : "- 尚未建立业务系统");
       const appendToInboxId = typeof message.append_to_inbox_id === "string" ? message.append_to_inbox_id : undefined;
@@ -442,7 +446,7 @@ export class ForemanCoordinator {
         ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
         : "";
       const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}`;
-      const contract = resultNotification ? promptText(locale, "foreman.readOnlyContract") : planning
+      const contract = resultNotification ? promptText(locale, "foreman.readOnlyContract") : planMode
         ? promptText(locale, "foreman.planContract") + (mailbox ? " " + promptText(locale, "foreman.mailboxContract") : "")
         : promptText(locale, "foreman.contract")
         + " " + promptText(locale, "foreman.diagnosis")
@@ -461,7 +465,7 @@ export class ForemanCoordinator {
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
         env: {
-          ...(!profile.image && !planning ? this.options.factoryEnv : undefined), ...harnessEndpointEnv(definition, credential?.baseUrl ?? profile.baseUrl),
+          ...(!profile.image && !planMode ? this.options.factoryEnv : undefined), ...harnessEndpointEnv(definition, credential?.baseUrl ?? profile.baseUrl),
           ...(credential ? { [credential.variable]: credential.value } : undefined),
           MAO_FOREMAN_TURN_ID: id,
           ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}),
@@ -474,15 +478,15 @@ export class ForemanCoordinator {
         egressBaseUrl: credential?.baseUrl ?? profile.baseUrl,
         foremanMailbox: mailbox?.root,
         trustedForeman: Boolean(profile.image),
-        foremanManagement: Boolean(mailbox && !planning && !resultNotification),
-        foremanResearch: planning && Boolean(profile.image),
-        ...(planning ? { foremanMode: "plan" } : {}),
+        foremanManagement: Boolean(mailbox && !planMode && !resultNotification),
+        foremanResearch: planMode && Boolean(profile.image),
+        ...(planMode ? { foremanMode: "plan" } : {}),
         foremanWorkspace: !resultNotification && profile.image ? workspace : undefined,
         foremanHome,
         projectSources: sourceMounts?.mounts,
         platformContractRoot,
-        ...(useAcp && (planning || message.foreman_mode === "default" || executingPlan || typeof priorMode === "string") ? {
-          foremanMode: planning ? "plan" : "default",
+        ...(useAcp && (planMode || message.foreman_mode === "default" || executingPlan || typeof priorMode === "string") ? {
+          foremanMode: planMode ? "plan" : "default",
           foremanPreviousMode: attemptResumeId === resumeId && typeof priorMode === "string" ? priorMode : undefined,
           onForemanPreviousMode: (mode, sessionId) => { this.options.store.setPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, sessionId), { mode }); },
           onForemanPlanReview: async (body) => {
