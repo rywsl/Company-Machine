@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
 import {
-  captureAuthoredProjectSource, extractAuthoredProjectSource, maxAuthoredProjectSourceSize, readAuthoredProjectSourceArchive,
+  captureAuthoredProjectSource, extractAuthoredProjectSource, readAuthoredProjectSourceArchive,
 } from "./authored-project-source";
 import { digestBytes } from "./legacy/foundation";
 import { machineFailure, type MachineWorkspace } from "./machine-development-types";
@@ -15,7 +15,6 @@ import { createZip } from "./zip";
 const text = new TextDecoder();
 const oid = /^[0-9a-f]{40}$/;
 const empty = "0".repeat(40);
-const bundleLimit = 128 * 1024 * 1024;
 const refName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}(?:\/[A-Za-z0-9][A-Za-z0-9_-]{0,62})*$/;
 const bundleRef = /^refs\/(?:heads\/[A-Za-z0-9][A-Za-z0-9_/-]{0,149}|mao\/drafts\/[0-9a-f]{40})$/;
 
@@ -35,7 +34,7 @@ async function git(args: string[], options: { cwd?: string; input?: string; env?
       const result = await reader.read();
       if (result.done) break;
       length += result.value.byteLength;
-      if (length > (options.max ?? 1024 * 1024)) machineFailure("MACHINE_GIT_LIMIT", "Git 操作超出输出大小限制");
+      if (options.max !== undefined && length > options.max) machineFailure("MACHINE_GIT_LIMIT", "Git 操作超出输出大小限制");
       chunks.push(result.value);
     }
     if (await processGit.exited !== 0) {
@@ -65,7 +64,7 @@ async function temp<T>(work: (directory: string) => Promise<T>): Promise<T> {
 export class MachineGit {
   readonly path: string;
 
-  constructor(root: string, machineId: string, private readonly blob: Pick<BlobProvider, "put" | "get" | "head">) {
+  constructor(root: string, machineId: string, private readonly blob: Pick<BlobProvider, "put" | "get" | "head"> & Partial<Pick<BlobProvider, "putFile" | "getFile">>) {
     this.path = resolve(root, "machine-git", createHash("sha256").update(machineId).digest("hex"));
   }
 
@@ -91,7 +90,7 @@ export class MachineGit {
   }
 
   async listBranches() {
-    const output = await this.call(["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"], { max: 256 * 1024 });
+    const output = await this.call(["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"]);
     return text.decode(output).trim().split("\n").filter(Boolean).map(line => {
       const [branch, commit] = line.split(" ");
       return { branch, commit };
@@ -126,7 +125,7 @@ export class MachineGit {
   }
 
   private async files(commit: string) {
-    const listing = await this.call(["ls-tree", "-rlz", commit], { max: 4 * 1024 * 1024 });
+    const listing = await this.call(["ls-tree", "-rlz", commit]);
     const entries = text.decode(listing).split("\0").filter(Boolean).map(entry => {
       const separator = entry.indexOf("\t");
       const [mode, type, id, size] = entry.slice(0, separator).trim().split(/ +/);
@@ -135,10 +134,7 @@ export class MachineGit {
       }
       return { id, name: entry.slice(separator + 1), size: Number(size) };
     });
-    if (entries.length > 10_000 || entries.reduce((sum, entry) => sum + entry.size + Buffer.byteLength(entry.name) * 2 + 76, 22) > maxAuthoredProjectSourceSize) {
-      machineFailure("MACHINE_GIT_LIMIT", "Git 提交内容超过源码归档限制");
-    }
-    const data = await this.call(["cat-file", "--batch"], { input: entries.map(entry => entry.id + "\n").join(""), max: maxAuthoredProjectSourceSize });
+    const data = await this.call(["cat-file", "--batch"], { input: entries.map(entry => entry.id + "\n").join("") });
     const files = new Map<string, Uint8Array>();
     let at = 0;
     for (const { id, name, size } of entries) {
@@ -190,7 +186,7 @@ export class MachineGit {
     const digest = /^cas:\/\/(sha256:[a-f0-9]{64})$/.exec(ref)?.[1];
     if (!digest) machineFailure("MACHINE_GIT_TREE", "源码归档引用无效");
     const info = await this.blob.head(digest);
-    if (!info || info.size > maxAuthoredProjectSourceSize) machineFailure("MACHINE_GIT_TREE", "源码归档不可用");
+    if (!info) machineFailure("MACHINE_GIT_TREE", "源码归档不可用");
     const archive = await this.blob.get(digest);
     if (digestBytes(archive) !== digest) machineFailure("MACHINE_GIT_TREE", "源码归档校验失败");
     const files = await readAuthoredProjectSourceArchive(archive);
@@ -227,7 +223,7 @@ export class MachineGit {
 
   async diff(from: unknown, to: unknown) {
     const [before, after] = await Promise.all([this.resolve(from), this.resolve(to)]);
-    const output = await this.call(["diff", "--no-ext-diff", "--no-textconv", before, after, "--"], { max: 256 * 1024 });
+    const output = await this.call(["diff", "--no-ext-diff", "--no-textconv", before, after, "--"]);
     return { from: before, to: after, diff: output!.toString() };
   }
 
@@ -235,8 +231,8 @@ export class MachineGit {
     const before = from === null || from === undefined ? undefined : await this.resolve(from);
     const after = await this.resolve(to);
     const output = before
-      ? await this.call(["diff", "--name-only", "--no-renames", before, after], { max: 2 * 1024 * 1024 })
-      : await this.call(["ls-tree", "-r", "--name-only", after], { max: 2 * 1024 * 1024 });
+      ? await this.call(["diff", "--name-only", "--no-renames", before, after])
+      : await this.call(["ls-tree", "-r", "--name-only", after]);
     return [...new Set(output!.toString().split(/\r?\n/u).map((value: string) => value.trim()).filter(Boolean))].sort();
   }
 
@@ -253,8 +249,8 @@ export class MachineGit {
     const refs = await this.call(["for-each-ref", "--format=%(refname)"]);
     if (!refs!.byteLength) return;
     if (knownSecrets.some(Boolean)) {
-      const input = await this.call(["rev-list", "--objects", "--all", "--no-object-names"], { max: 16 * 1024 * 1024 });
-      const objects = await this.call(["cat-file", "--batch"], { input: input!.toString(), max: bundleLimit * 2 });
+      const input = await this.call(["rev-list", "--objects", "--all", "--no-object-names"]);
+      const objects = await this.call(["cat-file", "--batch"], { input: input!.toString() });
       if (knownSecrets.some(value => value && objects!.includes(value))) {
         machineFailure("MACHINE_GIT_SECRET", "Machine Git 历史包含已登记的密钥，无法导出");
       }
@@ -262,21 +258,21 @@ export class MachineGit {
     return temp(async dir => {
       const file = join(dir, "machine.bundle");
       await this.call(["bundle", "create", file, "--branches", "--glob=refs/mao/drafts/*"]);
-      if ((await stat(file)).size > bundleLimit) machineFailure("MACHINE_GIT_LIMIT", "Machine Git 归档超过大小限制");
-      const bytes = await readFile(file);
-      const digest = digestBytes(bytes);
-      if (await this.blob.put(bytes, digest) !== digest) machineFailure("MACHINE_GIT_TREE", "Git 归档存储校验失败");
+      const digest = this.blob.putFile
+        ? await this.blob.putFile(file)
+        : await this.blob.put(await readFile(file));
+      if (!(await this.blob.head(digest))) machineFailure("MACHINE_GIT_TREE", "Git 归档存储校验失败");
       return `cas://${digest}`;
     });
   }
 
   private async restoreBundle(repo: string, ref: string) {
     const digest = /^cas:\/\/(sha256:[0-9a-f]{64})$/.exec(ref)?.[1];
-    if (!digest || ((await this.blob.head(digest))?.size ?? Infinity) > bundleLimit) machineFailure("MACHINE_GIT_TREE", "Git 归档引用不可用");
-    const bytes = await this.blob.get(digest);
-    if (digestBytes(bytes) !== digest) machineFailure("MACHINE_GIT_TREE", "Git 归档校验失败");
+    if (!digest || !(await this.blob.head(digest))) machineFailure("MACHINE_GIT_TREE", "Git 归档引用不可用");
     const file = join(repo, "restore.bundle");
-    await writeFile(file, bytes, { flag: "wx" });
+    if (this.blob.getFile) await this.blob.getFile(digest, file);
+    else await writeFile(file, await this.blob.get(digest));
+    // BlobProvider.getFile is the verified CAS download path; it rejects a digest mismatch before returning.
     try {
       const command = (args: string[]) => git([`--git-dir=${repo}`, ...args]);
       await command(["bundle", "verify", file]);

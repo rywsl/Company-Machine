@@ -610,13 +610,10 @@ export class Instances {
       if (count >= config.emitPerMin) throw new FactoryError("EMIT_RATE_LIMITED", "实例产出速率超过限制", { station, limit: config.emitPerMin });
     }
     const names = readdirSync(input.source);
-    let total = 0;
     for (const name of names) {
       const path = join(input.source, name);
       const info = lstatSync(path);
       if (info.isSymbolicLink()) throw new FactoryError("EMIT_INVALID", "产出目录不能包含符号链接", { reason: "dir" });
-      total += info.isFile() ? info.size : this.directorySize(path);
-      if (total > 64 * 1024 * 1024) throw new FactoryError("EMIT_INVALID", "产出目录超过大小限制", { reason: "dir" });
     }
     const staging = join(this.context.root, "tmp", `emit-${this.context.ids.new("emit")}`);
     const portDir = join(staging, input.port);
@@ -649,13 +646,6 @@ export class Instances {
     return resolved === base || resolved.startsWith(`${base}${sep}`) ? resolved : undefined;
   }
 
-  private directorySize(path: string): number {
-    const info = lstatSync(path);
-    if (info.isSymbolicLink()) throw new FactoryError("EMIT_INVALID", "产出目录不能包含符号链接", { reason: "dir" });
-    if (info.isFile()) return info.size;
-    if (!info.isDirectory()) return 0;
-    return readdirSync(path).reduce((size, name) => size + this.directorySize(join(path, name)), 0);
-  }
 
   async acquire(job: Job, station: string, machine: Record<string, any>, spec: SandboxSpec): Promise<InstanceLease> {
     await this.recover();
