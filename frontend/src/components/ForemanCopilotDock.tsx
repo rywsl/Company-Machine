@@ -82,14 +82,14 @@ function talkMessageKey(message: TalkMessage, index: number): string {
   return message.id ?? `${message.role}:${message.createdAt ?? message.at ?? index}:${index}`;
 }
 
-type ForemanTimelineItem = ForemanTraceItem | {
+type ForemanTimelineItem = (ForemanTraceItem | {
   id: string;
   kind: "output";
   body?: string;
   title: string;
   status: string;
   at?: string;
-};
+}) & { seq?: number };
 
 function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelineItem[]> {
   const byInbox = new Map<string, ForemanTimelineItem[]>();
@@ -103,7 +103,7 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
       if (last?.kind === "output") {
         last.body += data.text;
       } else {
-        list.push({ id: log.id, kind: "output", body: data.text, title: "Foreman 输出", status: "输出中", at: log.at });
+        list.push({ id: log.id, seq: log.seq, kind: "output", body: data.text, title: "Foreman 输出", status: "输出中", at: log.at });
       }
       byInbox.set(inboxId, list);
       continue;
@@ -114,6 +114,7 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
       const target = typeof data.target === "string" && data.target ? ` (${data.target})` : "";
       list.push({
         id: log.id,
+        seq: log.seq,
         kind: "mailbox",
         title: `邮箱操作: ${op}${target}`,
         status: data.ok === false ? String(data.code ?? "失败")
@@ -144,13 +145,26 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
       };
       if (finished) Object.assign(pending, { status, completedAt: log.at, failed });
     } else list.push({
-      id: log.id, kind: "tool", title, status, callId, detail, failed,
+      id: log.id, seq: log.seq, kind: "tool", title, status, callId, detail, failed,
       at: finished ? undefined : log.at,
       completedAt: finished ? log.at : undefined,
     });
     byInbox.set(inboxId, list);
   }
   return byInbox;
+}
+
+/** Returns one chronological trace for a conversation that spans inboxes. */
+export function foremanTimelineForInboxes(
+  inboxIds: string[],
+  timelineByInbox: ReadonlyMap<string, ForemanTimelineItem[]>,
+): ForemanTimelineItem[] {
+  return inboxIds.flatMap((inboxId) => timelineByInbox.get(inboxId) ?? []).sort((left, right) => {
+    if (left.seq !== undefined && right.seq !== undefined) return left.seq - right.seq;
+    if (left.seq !== undefined) return -1;
+    if (right.seq !== undefined) return 1;
+    return (Date.parse(left.at ?? "") || 0) - (Date.parse(right.at ?? "") || 0);
+  });
 }
 
 function linkedRun(source?: TalkMessage) {
@@ -877,9 +891,7 @@ export function ForemanCopilotDock({
         {historyGroups.map(group => {
           const { key, inboxId, source, turn, view, runTarget } = group;
           const turnPlan = inboxId ? plansByInbox.get(inboxId) : undefined;
-          const latestReply = group.replies.at(-1);
-          const latestReplyInboxId = latestReply ? talkInboxId(latestReply, turns) : group.executionInboxId ?? inboxId;
-          const events = latestReplyInboxId ? timelineByInbox.get(latestReplyInboxId) ?? [] : [];
+          const events = foremanTimelineForInboxes(group.inboxIds, timelineByInbox);
           const visibleMessages = group.messages.filter((item) => !(view.systemBody && item === source) && (!item.id || !group.hiddenMessageIds.includes(item.id)));
           const messageItems = visibleMessages.length || (!events.length && !turnPlan?.body && !turnPlan?.entries.length)
             ? visibleMessages

@@ -46,10 +46,22 @@ export class ForemanPlanTurn {
 
   get canWrite(): boolean { return !this.planning || this.executing; }
 
+  /** Whether a planning turn has already crossed its approval boundary. */
+  get isExecuting(): boolean { return this.executing; }
+
   async recover(): Promise<void> {
     if (!this.planning) return;
     const old = await this.access.get();
-    if (old?.status === "executing") throw new Error("计划已经批准，原执行会话已中断");
+    if (old?.status === "executing") {
+      // Approval may have been persisted immediately before pause, process
+      // shutdown, or a transport interruption. Resume the approved turn as a
+      // writable execution instead of treating it as a stale review.
+      this.entries = old.entries.map((entry) => ({ ...entry, content: this.redact(entry.content) }));
+      this.nativeBody = old.body.trim() ? this.redact(old.body) : undefined;
+      this.reviewOwner = undefined;
+      this.executing = true;
+      return;
+    }
     if (old?.status === "withdrawn") this.published = { status: "withdrawn", body: "", entries: [], nativeReview: false };
     if (old?.status === "ready" && old.nativeReview) {
       await this.access.save({ body: old.body, entries: old.entries, status: "ready", nativeReview: false });
