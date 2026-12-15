@@ -104,10 +104,10 @@ export class IngressService {
       if (byKey && byEvent && byKey.id !== byEvent.id) return { response: reply({ code: "INGRESS_IDENTITY_CONFLICT" }, 409) };
       const existing = byKey || byEvent;
       if (!existing) return;
+      if (existing.bodyDigest && existing.bodyDigest !== bodyDigest) return { response: reply({ code: "INGRESS_IDENTITY_CONFLICT" }, 409) };
       if (existing.status === "rejected") {
         return { response: reply({ code: "INGRESS_PAYLOAD_INVALID", request_id: existing.id }, 422), request: existing, duplicate: true };
       }
-      if (existing.bodyDigest && existing.bodyDigest !== bodyDigest) return { response: reply({ code: "INGRESS_IDENTITY_CONFLICT" }, 409) };
       // Completed receipts imported from an archive intentionally have no local Run.
       if (existing.runId || existing.status === "completed") {
         const state = this.linkedStatus(existing);
