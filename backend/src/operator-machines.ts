@@ -9,9 +9,84 @@ import type { AttemptBrowserVision } from "./browser-vision";
 import { machineDevelopmentOperations, machineOwnershipDigest, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { ResearchBrowserRuntime } from "./research-browser";
 import { browserCapabilityOperations, sessionBrowserActions, machineBrowserActions } from "./browser-capabilities";
+import { evaluateDelivery, frozenProduction, productionInputs, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow } from "./production-delivery";
+import { sanitizePortableValue } from "./portable-sanitizer";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
   && typeof (value as { type?: unknown }).type === "string" ? String((value as { type: string }).type).slice(0, 32) : "";
+
+type OperatorStore = SqliteStore | AsyncBusinessStore;
+export type OperatorTaskContext = {
+  files?: readonly { artifactId: string; position: number; localPath?: string; containerPath: string }[];
+  script?: boolean;
+};
+
+async function listMachines(runtime: AuthoredMachineRuntime, store: OperatorStore,
+  caller: { businessSystemId: string; unitId: string }, args: Record<string, unknown>, primaryMachineId?: string) {
+  const { machineId } = args;
+  if (machineId !== undefined && (typeof machineId !== "string" || !machineId || machineId.length > 192)) {
+    throw new FactoryError("CTL_REQUEST_INVALID", "Machine ID 无效");
+  }
+  const after = machineId ? "" : args.after ?? "";
+  if (typeof after !== "string" || after.length > 192) throw new FactoryError("CTL_REQUEST_INVALID", "Machine 列表游标无效");
+  const db = store.db;
+  const field = (type: "authoredMachine" | "browserMachine", key: "access" | "accountId") => db.dialect === "postgres"
+    ? `u.metadata::jsonb -> '${type}' ->> '${key}'`
+    : db.dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(u.metadata,'$.${type}.${key}'))` : `json_extract(u.metadata,'$.${type}.${key}')`;
+  const grant = `EXISTS (SELECT 1 FROM business_resource_grants g WHERE g.kind='machine' AND g.unit_id=? AND g.resource_id=u.id AND g.revoked_at IS NULL)`;
+  const accountGrant = `EXISTS (SELECT 1 FROM business_resource_grants a WHERE a.kind='browser_account' AND a.unit_id=u.id AND a.resource_id=${field("browserMachine", "accountId")} AND a.revoked_at IS NULL)`;
+  const ids = await db.query<{ id: string }>(`SELECT u.id FROM business_units u JOIN business_systems s ON s.id=u.business_system_id
+    WHERE s.status='active' AND u.kind='machine' AND u.status='ready' AND u.id>? ${machineId ? 'AND u.id=?' : ''}
+    AND ((u.machine_ref LIKE 'cas://sha256:%' AND (${field("authoredMachine", "access")}='factory' OR u.business_system_id=? OR ${grant}))
+      OR (u.machine_ref LIKE 'browser://machine/%' AND ${accountGrant} AND (u.business_system_id=? OR ${grant})))
+    ORDER BY u.id LIMIT 51`).all(after, ...(machineId ? [machineId] : []), caller.businessSystemId, caller.unitId, caller.businessSystemId, caller.unitId);
+  const rows = await Promise.all(ids.slice(0, 50).map(({ id }) => store.getBusinessUnit(id)));
+  const items = rows.flatMap((machine) => {
+    if (!machine) return [];
+    const browser = runtime.browser && browserMachineDefinition(machine);
+    const definition = browser ?? authoredMachineForCaller(machine, caller.businessSystemId, true);
+    const tools = definition && "tools" in definition && Array.isArray(definition.tools) ? definition.tools as Array<{ name: string; inputSchema?: unknown; outputSchema?: unknown; effects?: unknown; productKinds?: unknown }> : [];
+    return definition ? [{ id: machine.id, name: machine.name, ...(machine.id === primaryMachineId && { primary: true }), systemId: machine.businessSystemId, access: definition.access, usage: definition.usage,
+      ...(tools.length ? { tools: tools.map(({ name, inputSchema, outputSchema, effects, productKinds }) => ({ name, inputSchema, outputSchema, effects, productKinds })) } : {}),
+      ...(browser && { kind: "browser" }) }] : [];
+  });
+  return { items, nextCursor: ids.length > 50 ? ids[49].id : null };
+}
+
+export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, store: OperatorStore, unit: BusinessUnit,
+  attempt: UnitRun, context: OperatorTaskContext) {
+  const contract = frozenProduction(await store.db.query<FrozenRow>(selectFrozen).get(attempt.id));
+  const primaryMachineId = contract?.primaryMachineId;
+  const caller = { unitId: unit.id, businessSystemId: unit.businessSystemId };
+  const machine = runtime && primaryMachineId ? (await listMachines(runtime, store, caller, { machineId: primaryMachineId }, primaryMachineId)).items[0] : undefined;
+  const assigned = primaryMachineId && !machine ? await store.getBusinessUnit(primaryMachineId) : undefined;
+  const problem = !primaryMachineId || machine ? undefined : !runtime ? "Machine 调用服务不可用"
+    : !assigned?.machineRef || assigned.status !== "ready" ? "主 Machine 尚未发布或未就绪" : "主 Machine 或其依赖账号未授权或不可用";
+  const bindings = contract && productionInputs(contract, await store.db.query<SourceRow>(selectSources).all(attempt.runId))?.bindings;
+  const products = await store.db.query<ProductRow & { metadata: string; kind: string; ref: string }>(selectProducts).all(attempt.id, attempt.attempt);
+  const receipt = evaluateDelivery(attempt, unit, contract, products, row => {
+    const item = row as typeof products[number];
+    const stored = JSON.parse(item.metadata);
+    return { ...stored, id: row.id, kind: item.kind, ref: item.ref, recordType: stored.record_type ?? stored.recordType,
+      metadata: stored.metadata ?? stored };
+  }, true);
+  const faults = await store.db.query<{ reason: string; attempt: number }>(
+    "SELECT reason,attempt FROM operator_faults WHERE unit_run_id=? AND status IN ('open','waiting_human') ORDER BY attempt DESC LIMIT 10",
+  ).all(attempt.id);
+  const summary = problem && `${problem}，请检查 ${primaryMachineId} 的发布和授权。`;
+  return {
+    runId: attempt.runId, unitRunId: attempt.id, attempt: attempt.attempt, operatorId: unit.id,
+    contract: sanitizePortableValue(contract, []), bindings: sanitizePortableValue(bindings, []),
+    inputs: sanitizePortableValue(attempt.inputs, []),
+    files: context.files?.map(({ artifactId, position, localPath, containerPath }) => ({
+      artifactId, position, ...(localPath ? { localPath } : { containerPath }),
+    })),
+    primaryMachineId, primaryMachine: machine ? sanitizePortableValue({ ...machine, operation: "machine.call" }, []) : undefined,
+    ...(summary && { problem, request: { op: context.script ? "mao.signal" : "operator.signal",
+      args: { kind: "resource_request", summary, required_resource: primaryMachineId, requires_action: true } } }),
+    receipts: receipt.accepted, outstanding: receipt.error, faults,
+  };
+}
 
 /** Capabilities of a single claimed Operator attempt. The guest supplies only the target and input. */
 export function operatorMachines(
@@ -20,9 +95,9 @@ export function operatorMachines(
   log: (event: string, data: Record<string, unknown>) => unknown,
   development?: { service: MachineDevelopment; workspace: MachineWorkspace },
   recordProducts?: (input: { machine: BusinessUnit; caller: AuthoredMachineCaller; requestId: string; result: AuthoredMachineResult; products: MachineProductDraft[] }) => Promise<void> | void,
-  researchBrowser?: ResearchBrowserRuntime,
+  researchBrowser?: ResearchBrowserRuntime, task?: OperatorTaskContext,
 ) {
-  if (!runtime && !development && !researchBrowser) return;
+  if (!runtime && !development && !researchBrowser && !task) return;
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
@@ -39,6 +114,12 @@ export function operatorMachines(
     if (machineBrowserActions.has(op) && (typeof args.machineId !== "string" || !args.machineId.trim() || args.sessionId !== undefined
       || op !== "machine.browser.capabilities" && !args.requestId))
       throw new FactoryError("CTL_REQUEST_INVALID", "请提供 machineId，继续时沿用 machine.call 的 requestId 和 input");
+    if (op === "operator.task.get") {
+      if (Object.keys(args).length) throw new FactoryError("CTL_REQUEST_INVALID", "只能读取当前工位任务，无须参数");
+      const result = await operatorTask(runtime, store, unit, attempt, task ?? {});
+      if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+      return result;
+    }
     if (machineDevelopmentOperations.has(op)) {
       if (!development) throw new FactoryError("MACHINE_DEVELOPMENT_FORBIDDEN", "此工位没有 Machine 开发工作区");
       return development.service.execute(op, args, { role: "operator", id: unit.id,
@@ -75,30 +156,8 @@ export function operatorMachines(
       return result;
     }
     if (op === "machine.list") {
-      const after = args.after ?? "";
-      if (typeof after !== "string" || after.length > 192) throw new FactoryError("CTL_REQUEST_INVALID", "Machine 列表游标无效");
-      const db = store.db;
-      const field = (type: "authoredMachine" | "browserMachine", key: "access" | "accountId") => db.dialect === "postgres"
-        ? `u.metadata::jsonb -> '${type}' ->> '${key}'`
-        : db.dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(u.metadata,'$.${type}.${key}'))` : `json_extract(u.metadata,'$.${type}.${key}')`;
-      const grant = `EXISTS (SELECT 1 FROM business_resource_grants g WHERE g.kind='machine' AND g.unit_id=? AND g.resource_id=u.id AND g.revoked_at IS NULL)`;
-      const accountGrant = `EXISTS (SELECT 1 FROM business_resource_grants a WHERE a.kind='browser_account' AND a.unit_id=u.id AND a.resource_id=${field("browserMachine", "accountId")} AND a.revoked_at IS NULL)`;
-      const ids = await db.query<{ id: string }>(`SELECT u.id FROM business_units u JOIN business_systems s ON s.id=u.business_system_id
-        WHERE s.status='active' AND u.kind='machine' AND u.status='ready' AND u.id>?
-        AND ((u.machine_ref LIKE 'cas://sha256:%' AND (${field("authoredMachine", "access")}='factory' OR u.business_system_id=? OR ${grant}))
-          OR (u.machine_ref LIKE 'browser://machine/%' AND ${accountGrant} AND (u.business_system_id=? OR ${grant})))
-        ORDER BY u.id LIMIT 51`).all(after, caller.businessSystemId, caller.unitId, caller.businessSystemId, caller.unitId);
-      const rows = await Promise.all(ids.slice(0, 50).map(({ id }) => store.getBusinessUnit(id)));
-      const items = rows.flatMap((machine) => {
-        if (!machine) return [];
-        const browser = runtime.browser && browserMachineDefinition(machine);
-        const definition = browser ?? authoredMachineForCaller(machine, caller.businessSystemId, true);
-        const tools = definition && "tools" in definition && Array.isArray(definition.tools) ? definition.tools as Array<{ name: string; inputSchema?: unknown; outputSchema?: unknown; effects?: unknown; productKinds?: unknown }> : [];
-        return definition ? [{ id: machine.id, name: machine.name, systemId: machine.businessSystemId, access: definition.access, usage: definition.usage,
-          ...(tools.length ? { tools: tools.map(({ name, inputSchema, outputSchema, effects, productKinds }) => ({ name, inputSchema, outputSchema, effects, productKinds })) } : {}),
-          ...(browser && { kind: "browser" }) }] : [];
-      });
-      return { items, nextCursor: ids.length > 50 ? ids[49].id : null };
+      const primary = frozenProduction(await store.db.query<FrozenRow>(selectFrozen).get(attempt.id))?.primaryMachineId;
+      return listMachines(runtime, store, caller, args, primary);
     }
     const { machineId, input } = args;
     const tool = args.tool === undefined ? undefined : typeof args.tool === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/.test(args.tool) ? args.tool : undefined;

@@ -1,0 +1,227 @@
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import { isMachineProducerProof, sameMachineProducerProof, type MachineProducerProof } from "./machine-provenance";
+import type { Artifact, BusinessUnit, UnitRun } from "./models";
+import { operatorFaultContract } from "./operator-faults";
+import { operatorOutputGate } from "./operator-output-gate";
+import { BusinessRunParameterError } from "./business-run-parameters";
+import { systemInputMatches } from "./production-architecture";
+import type { BusinessArchitecture, ProductionPort, ProductionUnitContract } from "./production-architecture";
+import { insertIgnore, type SqlDialect } from "./sql";
+
+// A public Artifact (even one containing a producer field) is not a control-plane receipt.
+export const productionDeliverySchema = `
+  CREATE TABLE IF NOT EXISTS unit_machine_products (
+    unit_run_id VARCHAR(191) NOT NULL, attempt INTEGER NOT NULL, artifact_id VARCHAR(191) NOT NULL,
+    producer TEXT NOT NULL, port_id VARCHAR(191), reused INTEGER NOT NULL,
+    PRIMARY KEY(unit_run_id,attempt,artifact_id)
+  );
+`;
+
+export function productReceiptInsert(dialect: SqlDialect = "sqlite") {
+  return insertIgnore(dialect, "unit_machine_products", ["unit_run_id", "attempt", "artifact_id", "producer", "port_id", "reused"],
+    ["unit_run_id", "attempt", "artifact_id"]);
+}
+
+export function productReceiptValues(unitRunId: string, attempt: number, artifactId: string, proof: MachineProducerProof,
+  portId?: string | null, reused = false) {
+  if (proof.unitRunId !== unitRunId || (reused ? proof.attempt >= attempt : proof.attempt !== attempt)) throw new Error("MACHINE_OUTPUT_CONTEXT_INVALID");
+  return [unitRunId, attempt, artifactId, JSON.stringify(proof), portId ?? null, reused ? 1 : 0] as const;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+export function productPortId(product: Record<string, unknown>) {
+  const portId = product.portId ?? product.port_id ?? record(product.metadata)?.portId;
+  if (portId === undefined) return;
+  if (typeof portId !== "string" || !portId.trim() || portId.length > 191) throw new Error("MACHINE_PRODUCT_PORT_INVALID");
+  return portId;
+}
+
+type DeliveryPort = ProductionPort & {
+  required: boolean;
+  requiredFiles: string[];
+  review: boolean;
+};
+
+type Intake = { portId: string; refs: string[] };
+type Link = { operatorId: string; sourcePortId: string; targetPortId: string };
+export type FrozenProduction = Pick<ProductionUnitContract, "unitId" | "stageKey" | "purpose" | "name" | "primaryMachineId" | "primaryOperatorId" | "inputs"> & {
+  revisionId: string;
+  outputs: DeliveryPort[];
+  incoming: Link[];
+  external: Intake[];
+  digest: string;
+};
+
+function deliveryPort(port: ProductionPort, linkedRequired: boolean, external: ProductionPort[]) {
+  const contracts = [port, ...external];
+  const rules = contracts.map(p => record(p.acceptance));
+  const required = linkedRequired || contracts.some((p, i) => (p.required ?? rules[i]?.required) !== false);
+  const requiredFiles = [...new Set(rules.flatMap(r => {
+    const files = r?.requiredFiles ?? r?.required_files;
+    return Array.isArray(files) ? files.filter((f): f is string => typeof f === "string") : [];
+  }))];
+  // Unstructured business criteria are evaluated by the assigned Machine, not the scheduler.
+  const review = contracts.some((p, i) => p.acceptance !== undefined && (!rules[i]
+    || Object.keys(rules[i]).some(k => !["required", "requiredFiles", "required_files"].includes(k))));
+  return { ...port, required, requiredFiles, review, ...(external.length ? { systemAcceptance: external.map(p => p.acceptance) } : {}) };
+}
+
+export function freezeProduction(architecture: BusinessArchitecture | undefined,
+  inputs: readonly { ref: string; record?: Pick<Artifact, "kind"> }[]) {
+  const result = new Map<string, FrozenProduction>();
+  if (!architecture) return result;
+  const byId = new Map(architecture.units.map(u => [u.unitId, u]));
+  for (const unit of architecture.units) {
+    const incoming = architecture.conversions.filter(c => c.targetUnitId === unit.unitId).map(c => ({
+      operatorId: byId.get(c.sourceUnitId)!.primaryOperatorId, sourcePortId: c.sourcePortId, targetPortId: c.targetPortId,
+    }));
+    const external = unit.inputs.filter(p => !incoming.some(c => c.targetPortId === p.portId)).map(p => {
+      const keys = architecture.systemInputs.filter(s => systemInputMatches(s, unit.unitId, p.portId)).map(s => s.portId);
+      const refs = inputs.flatMap(input => keys.some(k => input.ref.startsWith(k + "=") && input.ref.slice(k.length + 1).trim())
+        || input.record?.kind === p.materialKind ? [input.ref] : []);
+      return { portId: p.portId, refs };
+    });
+    const outputs = unit.outputs.map(p => {
+      const linked = architecture.conversions.some(c => c.sourceUnitId === unit.unitId && c.sourcePortId === p.portId
+        && byId.get(c.targetUnitId)?.inputs.find(input => input.portId === c.targetPortId)?.required !== false);
+      const externalOutputs = architecture.systemOutputs.filter(s => s.targetUnitId && s.targetPortId
+        ? s.targetUnitId === unit.unitId && s.targetPortId === p.portId : s.portId === p.portId);
+      return deliveryPort(p, linked, externalOutputs);
+    });
+    const { unitId, stageKey, name, purpose, primaryMachineId, primaryOperatorId } = unit;
+    const digest = digestBytes(canonicalBytes(JSON.parse(JSON.stringify({ unitId, primaryMachineId, outputs }))));
+    result.set(primaryOperatorId, { unitId, stageKey, name, purpose, primaryMachineId, primaryOperatorId, inputs: unit.inputs,
+      outputs, incoming, external, digest, revisionId: architecture.revisionId });
+  }
+  return result;
+}
+
+export const selectFrozen = "SELECT production_contract FROM unit_runs WHERE id=?";
+export type FrozenRow = { production_contract?: string | null };
+export function frozenProduction(row?: FrozenRow | null): FrozenProduction | undefined {
+  if (row?.production_contract) return JSON.parse(row.production_contract);
+}
+
+export const selectProducts = `
+  SELECT a.*, link.producer AS receipt_producer, link.port_id, link.reused,
+    f.position AS file_position, f.digest AS file_digest, f.size AS file_size
+  FROM unit_machine_products link JOIN artifacts a ON a.id=link.artifact_id
+  JOIN projects p ON p.id=a.project_id JOIN unit_runs u ON u.id=link.unit_run_id
+  JOIN business_runs r ON r.id=u.run_id AND r.business_system_id=p.business_system_id
+  LEFT JOIN artifact_file_grants f ON f.artifact_id=a.id
+  WHERE link.unit_run_id=? AND link.attempt=?
+  ORDER BY a.created_at,a.id,f.position`;
+
+type FileGrant = { file_position: number | null; file_digest: string | null; file_size: number | null };
+export type ProductRow = FileGrant & { id: string; port_id: string | null; reused: number; receipt_producer: string };
+type AcceptedProduct = { portId?: string; ref: string; kind: string; producer: MachineProducerProof; reused: boolean };
+export type ProductionReceipt = {
+  attempt: number;
+  accepted: AcceptedProduct[];
+  contractDigest?: string;
+  outputContract?: string;
+  error?: string;
+};
+
+function filesValid(artifact: Artifact, grants: FileGrant[], paths: string[]) {
+  const files = artifact.files ?? [];
+  if (!Array.isArray(files) || files.length !== grants.filter(g => g.file_position != null).length) return false;
+  if (paths.some(path => files.filter(f => f?.path === path).length !== 1)) return false;
+  return files.every((f, i) => f && /^sha256:[a-f0-9]{64}$/.test(f.digest ?? "") && f.ref === "cas://" + f.digest
+    && Number.isSafeInteger(f.size) && f.size! >= 0 && Number(grants[i]?.file_position) === i
+    && grants[i]?.file_digest === f.digest && Number(grants[i]?.file_size) === f.size);
+}
+
+function verifiedProduct(run: UnitRun, unit: BusinessUnit, proof: MachineProducerProof, reused: boolean) {
+  return proof.runId === run.runId && proof.unitRunId === run.id
+    && (reused ? proof.attempt < run.attempt : proof.attempt === run.attempt)
+    && (unit.kind === "operator" ? proof.operator === unit.id : proof.machine === unit.id && !proof.operator);
+}
+
+/** Only inputs and products linked to this attempt can satisfy a frozen port. */
+export function evaluateDelivery(run: UnitRun, unit: BusinessUnit, contract: FrozenProduction | undefined,
+  rows: ProductRow[], toArtifact: (row: ProductRow) => Artifact, preview = false): ProductionReceipt {
+  const accepted: AcceptedProduct[] = [];
+  const rejected: string[] = [];
+  const byId = new Map<string, ProductRow[]>();
+  for (const row of rows) {
+    const group = byId.get(row.id) ?? [];
+    group.push(row);
+    byId.set(row.id, group);
+  }
+  let legacyGate: ReturnType<typeof operatorOutputGate>;
+  if (!contract && unit.kind === "operator") {
+    try { legacyGate = operatorOutputGate(unit.metadata.output_gate); } catch { return { attempt: run.attempt, accepted }; }
+  }
+  const submitted = new Set(run.outputs);
+  for (const group of byId.values()) {
+    const row = group[0], artifact = toArtifact(row);
+    const ref = (artifact.recordType ?? "material") + "://" + artifact.id;
+    if (!preview && !submitted.has(ref) && !submitted.has(artifact.ref)) continue;
+    const proof = JSON.parse(row.receipt_producer) as unknown;
+    const reused = Boolean(Number(row.reused));
+    if (!isMachineProducerProof(proof) || !sameMachineProducerProof(artifact.producer, proof) || !verifiedProduct(run, unit, proof, reused)
+      || !["produced", "validated", "sealed", "archived"].includes(artifact.status ?? "produced")) continue;
+    let port: DeliveryPort | undefined;
+    if (contract) {
+      const matches = contract.outputs.filter(p => p.artifactKind === artifact.kind && (row.port_id == null || row.port_id === p.portId));
+      if (matches.length !== 1) {
+        rejected.push(ref + (matches.length > 1 ? ":ambiguous-port" : ":unexpected-kind-or-port"));
+        continue;
+      }
+      port = matches[0];
+      if (proof.machine !== contract.primaryMachineId) { rejected.push(ref + ":wrong-machine"); continue; }
+      if (!Array.isArray(artifact.inputs) || !Array.isArray(artifact.lineage)
+        || run.inputs.some(input => !artifact.inputs!.includes(input) || !artifact.lineage!.includes(input))) {
+        rejected.push(ref + ":missing-lineage"); continue;
+      }
+      if (port.review && (artifact.status !== "validated" || !Object.keys(record(artifact.metadata?.evidence) ?? {}).length)) {
+        rejected.push(ref + ":machine-validation-required"); continue;
+      }
+    } else if (legacyGate && artifact.kind !== legacyGate.kind) continue;
+    if (!filesValid(artifact, group, port?.requiredFiles ?? legacyGate?.required_files ?? [])) {
+      rejected.push(ref + ":invalid-files"); continue;
+    }
+    accepted.push({ ...(port && { portId: port.portId }), ref, kind: artifact.kind, producer: proof, reused });
+  }
+  const missing = contract?.outputs.filter(port => port.required && !accepted.some(p => p.portId === port.portId)) ?? [];
+  const receipt: ProductionReceipt = { attempt: run.attempt, accepted, contractDigest: contract?.digest };
+  if (missing.length || (contract && rejected.length && !accepted.length)) {
+    receipt.error = "operator-output-gate-missing: " + JSON.stringify({
+      missing: missing.map(({ portId, artifactKind, requiredFiles }) => ({ portId, artifactKind, requiredFiles })),
+      received: preview ? accepted.map(p => p.ref) : run.outputs, rejected,
+      nextStep: "请调用主 Machine 补齐缺少的产物并核实回执。相同类型的多个端口需要分别指定 portId。",
+    });
+  } else if (accepted.some(p => !p.reused) && (!contract || contract.outputs.every(port => !port.required || accepted.some(p => p.portId === port.portId && !p.reused)))) {
+    receipt.outputContract = contract?.digest ?? (unit.kind === "machine" ? "machine" : operatorFaultContract(unit));
+  }
+  return receipt;
+}
+
+export const selectSources = "SELECT unit_id,status,attempt,production_receipt FROM unit_runs WHERE run_id=?";
+export type SourceRow = { unit_id: string; status: string; attempt: number; production_receipt: string | null };
+
+export function externalInputs(contract: FrozenProduction) {
+  const missing = contract.external.filter(binding => !binding.refs.length
+    && contract.inputs.some(port => port.portId === binding.portId && port.required !== false));
+  if (missing.length) throw new BusinessRunParameterError("缺少必填输入 " + missing.map(binding => binding.portId).join(", "));
+  return [...new Set(contract.external.flatMap(binding => binding.refs))];
+}
+
+/** Dispatch cannot take caller-provided references as evidence of predecessor completion. */
+export function productionInputs(contract: FrozenProduction, sources: SourceRow[]) {
+  const bindings = [...contract.external];
+  for (const edge of contract.incoming) {
+    const row = sources.find(s => s.unit_id === edge.operatorId);
+    if (!row?.production_receipt || row.status !== "completed") return;
+    const receipt: ProductionReceipt = JSON.parse(row.production_receipt);
+    if (receipt.attempt !== Number(row.attempt) || receipt.error) return;
+    const refs = receipt.accepted.filter(p => p.portId === edge.sourcePortId).map(p => p.ref);
+    bindings.push({ portId: edge.targetPortId, refs });
+  }
+  if (contract.inputs.some(port => port.required !== false && !bindings.some(b => b.portId === port.portId && b.refs.length))) return;
+  return { bindings, inputs: [...new Set(bindings.flatMap(b => b.refs))] };
+}

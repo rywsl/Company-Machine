@@ -22,6 +22,7 @@ import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema,
 import { foremanExperienceSchema } from "./foreman-experience";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
+import { evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
 import { architectureGraph, architectureInputGraph, parseBusinessArchitecture, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
@@ -387,6 +388,7 @@ export class AsyncBusinessStore {
         unit_run_id TEXT PRIMARY KEY, state TEXT NOT NULL
       );
       ${operatorFaultSchema}
+      ${productionDeliverySchema}
       ${operatorSkillSchema}
       ${foremanPatrolSchema}
       CREATE TABLE IF NOT EXISTS async_harness_cost_receipts (
@@ -567,6 +569,8 @@ export class AsyncBusinessStore {
       `ALTER TABLE unit_runs ADD COLUMN waiting_foreman_id ${legacyColumnType}`,
       "ALTER TABLE unit_runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
       `ALTER TABLE unit_runs ADD COLUMN accepted_output_contract ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
+      `ALTER TABLE unit_runs ADD COLUMN production_contract ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
+      `ALTER TABLE unit_runs ADD COLUMN production_receipt ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
       `ALTER TABLE unit_runs ADD COLUMN coordination_id ${legacyColumnType}`,
       `ALTER TABLE unit_runs ADD COLUMN context_ref ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
       "ALTER TABLE async_unit_execution ADD COLUMN checkpoint_engine VARCHAR(64)",
@@ -1786,6 +1790,7 @@ export class AsyncBusinessStore {
             machine_output: true,
             ...(product.evidence && typeof product.evidence === "object" && !Array.isArray(product.evidence) ? { evidence: product.evidence } : {}),
             ...(product.metadata && typeof product.metadata === "object" ? product.metadata as Record<string, unknown> : {}),
+            ...(productPortId(product) && { portId: productPortId(product) }),
           },
         }, { run });
         if (!isMachineProducerProof(artifact.producer)) throw new Error("MACHINE_PRODUCER_REQUIRED");
@@ -1802,6 +1807,8 @@ export class AsyncBusinessStore {
             metadata: { artifact_id: artifact.id, machine_output: true, schema: "mao.business-record/1" },
           }, run.id);
         }
+        if (!existing) await transaction.query(productReceiptInsert(this.dbDialect))
+          .run(...productReceiptValues(unitRun.id, unitRun.attempt, artifact.id, proof, productPortId(product)));
         outputs.push(`${artifact.recordType ?? recordType}://${artifact.id}`);
       }
       return outputs;
@@ -2160,7 +2167,7 @@ export class AsyncBusinessStore {
       const missingExternalInputs = architectureInputGraph(architecture).missingExternalInputs;
       if (missingExternalInputs.length) throw new Error("BUSINESS_INPUT_CONTRACT_MISSING");
     }
-    const runInputs = json([...new Set(businessRunInputs(inputGraph, [...(input.inputs ?? []), ...(input.rawInputs ?? []), ...(input.upstream?.refs ?? [])], input.parameters))]);
+    const runInputs = [...new Set(businessRunInputs(inputGraph, [...(input.inputs ?? []), ...(input.rawInputs ?? []), ...(input.upstream?.refs ?? [])], input.parameters))];
     const graph = businessGraph(metadata);
     const executionUnits = await this.businessExecutionUnits(transaction, input.businessSystemId, graph.nodes);
     const unitIds = new Set(executionUnits.map(({ id }) => id));
@@ -2172,7 +2179,7 @@ export class AsyncBusinessStore {
         .get(input.businessSystemId, verification.runId, verification.unitRunId, verification.attempt, verification.inboxId);
       const unit = fault && await this.getExecutionUnit(transaction, fault.unit_id);
       const contract = fault && (JSON.parse(fault.details) as OperatorFaultDetails).outputContract;
-      if (input.factory?.mode !== "debug" || !unit || !unitIds.has(unit.id) || contract === undefined || operatorFaultContract(unit) !== contract) {
+      if (input.factory?.mode !== "debug" || !unit || !unitIds.has(unit.id) || contract === undefined || (freezeProduction(architecture, []).get(unit.id)?.digest ?? operatorFaultContract(unit)) !== contract) {
         throw new Error(operatorFaultVerificationUnavailable);
       }
       verifiedUnit = { id: unit.id, contract };
@@ -2204,10 +2211,12 @@ export class AsyncBusinessStore {
     await transaction.query("INSERT INTO async_business_run_plans(run_id,edges,dispatch_allowed) VALUES (?,?,?)")
       .run(value.id, json(edges), input.dispatch === false ? 0 : 1);
     if (input.factory?.mode === "start" && value.status === "queued") await this.planFactoryRunContinuations(transaction, value, factoryRootRunId, input.factory.canStartTarget);
+    const contracts = freezeProduction(architecture, architecture ? await this.resolveBusinessRunMaterialRefs(input.businessSystemId, value.id, runInputs, transaction) : []);
     for (const unit of executionUnits) {
       const unitRunId = this.uuid();
-      await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,coordination_id,context_ref,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?,?,?)")
-        .run(unitRunId, value.id, unit.id, runInputs, coordinationId ?? null, contextRef ?? null, timestamp, timestamp);
+      const contract = contracts.get(unit.id);
+      await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,coordination_id,context_ref,created_at,updated_at,production_contract) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?,?,?,?)")
+        .run(unitRunId, value.id, unit.id, json(contract ? externalInputs(contract) : runInputs), coordinationId ?? null, contextRef ?? null, timestamp, timestamp, contract ? json(contract) : null);
       const definition = await this.getExecutionUnit(transaction, unit.id);
       if (definition) await this.writeUnitExecution(transaction, unitRunId, await this.captureUnitExecution(transaction, definition));
     }
@@ -2378,7 +2387,7 @@ export class AsyncBusinessStore {
       if (!await this.lockBusinessRunSystem(transaction, runId)) return undefined;
       const run = await this.lockBusinessRun(transaction, runId);
       if (!run || run.status === "completed" || run.status === "cancelled" || !(await this.businessRunPlan(transaction, runId)).dispatchAllowed) return undefined;
-      const pending = await transaction.query<{ id: string; attempt: number; inputs: string; error: string | null }>("SELECT id,attempt,inputs,error FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
+      const pending = await transaction.query<FrozenRow & { id: string; attempt: number; inputs: string; error: string | null }>("SELECT id,attempt,inputs,error,production_contract FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
       if (!pending || (expectedAttempt !== undefined && Number(pending.attempt) !== expectedAttempt)) return undefined;
       let preparedBinding: UnitExecution | undefined;
       if (preparedProfile) {
@@ -2390,7 +2399,10 @@ export class AsyncBusinessStore {
           preparedBinding = { ...binding, profile: { ...binding.profile, image: preparedProfile.prepared.image, image_origin: preparedProfile.prepared.image_origin } };
         }
       }
-      const inputs = mergeBusinessGraphInputs(JSON.parse(pending.inputs) as string[], upstreamOutputs);
+      const contract = frozenProduction(pending);
+      const inputs = contract ? productionInputs(contract, await transaction.query<SourceRow>(selectSources).all(runId))?.inputs
+        : mergeBusinessGraphInputs(JSON.parse(pending.inputs) as string[], upstreamOutputs);
+      if (!inputs) return;
       const result = await transaction.query(`UPDATE unit_runs SET status='running',session_id=?,inputs=?,error=NULL,updated_at=? WHERE run_id=? AND unit_id=?
         AND (status='queued' OR (status='waiting_resources' AND error IN (${dispatchWaitClause.sql})))`)
         .run(sessionId, json(inputs), at, runId, unitId, ...dispatchWaitClause.params);
@@ -4073,7 +4085,7 @@ export class AsyncBusinessStore {
     const units = await transaction.query<{ id: string; unit_id: string }>(`SELECT id,unit_id FROM unit_runs WHERE run_id=? AND ${predicate}`).all(...params);
     if (!units.length) return false;
     await transaction.query("DELETE FROM business_recycle_stops WHERE run_id=?").run(run.id);
-    await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,waiting_foreman_id=NULL,accepted_output_contract=NULL,updated_at=?,
+    await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,waiting_foreman_id=NULL,accepted_output_contract=NULL,production_receipt=NULL,updated_at=?,
       attempt=attempt+1
       WHERE run_id=? AND ${predicate}`).run(at, ...params);
     for (const row of units) {
@@ -4099,7 +4111,7 @@ export class AsyncBusinessStore {
   async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string | OperatorBindingFailure, expectedSessionId?: string, artifacts: readonly AsyncUnitRunArtifact[] = [], expectedAttempt?: number): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     if (!["completed", "failed", "blocked", "waiting_resources", "cancelled"].includes(status)) return undefined;
-    const errorCode = typeof error === "object" ? error.reason : error;
+    let errorCode = typeof error === "object" ? error.reason : error;
     return this.atomic(async (transaction) => {
       const binding = await transaction.query<{ run_id: string }>("SELECT run_id FROM unit_runs WHERE id=?").get(id);
       if (!binding) return undefined;
@@ -4119,13 +4131,30 @@ export class AsyncBusinessStore {
             await this.registerUnitArtifactFiles(transaction, artifact, fileGrants);
             output = `${artifact.recordType ?? "material"}://${artifact.id}`;
           }
+          if (isMachineProducerProof(artifact.producer) && artifact.producer.runId === run.id
+            && artifact.producer.unitRunId === id && artifact.producer.attempt === Number(row.attempt)
+            && sameMachineProducerProof(draft.producer, artifact.producer)) {
+            await transaction.query(productReceiptInsert(this.dbDialect))
+              .run(...productReceiptValues(id, Number(row.attempt), artifact.id, artifact.producer, productPortId(draft)));
+          }
           committedOutputs.add(output);
           if (conversion) await this.createBusinessConversionInTransaction(transaction, { ...conversion, businessSystemId: run.businessSystemId,
             status: "completed", outputs: [output], metadata: { ...conversion.metadata, artifact_id: artifact.id, run_id: run.id } }, run.id);
         }
       }
-      await transaction.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=?")
-        .run(status, json([...committedOutputs]), errorCode ?? null, at, id);
+      let receipt: ProductionReceipt | undefined;
+      if (status === "completed") {
+        const execution = await this.getUnitExecution(id, transaction);
+        const definition = execution?.unit ?? await this.getExecutionUnit(transaction, row.unit_id);
+        if (definition) {
+          const attempt = this.unitRunFromRow({ ...row, outputs: json([...committedOutputs]) });
+          const products = await transaction.query<ProductRow>(selectProducts).all(id, attempt.attempt);
+          receipt = evaluateDelivery(attempt, definition, frozenProduction(row), products, item => this.artifactFromRow(item));
+          if (receipt.error) { status = "failed"; errorCode = receipt.error; }
+        }
+      }
+      await transaction.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=?,production_receipt=?,accepted_output_contract=? WHERE id=?")
+        .run(status, json([...committedOutputs]), errorCode ?? null, at, receipt ? json(receipt) : null, receipt?.outputContract ?? null, id);
       if (row.status === "running") await this.appendUnitActivityByDefinition(transaction, row.unit_id);
       const unitStatus = status === "completed" ? "ready" : status === "cancelled" ? "pending" : "blocked";
       await transaction.query("UPDATE business_units SET status=?,updated_at=? WHERE id=? AND status<>'archived'").run(unitStatus, at, row.unit_id);
@@ -4154,16 +4183,7 @@ export class AsyncBusinessStore {
         const details = unit && unitFaultDetails(unit, value);
         if (unit && details) await this.queueOperatorFault(transaction, value, unit, typeof error === "object" ? { ...details, ...error } : details);
       }
-      if (status === "completed" && artifacts.length && committedOutputs.size) {
-        const execution = await this.getUnitExecution(id, transaction);
-        if (execution?.unit.kind === "machine" || execution?.profile) {
-          const contract = execution.unit.kind === "machine" ? "machine" : operatorFaultContract(execution.unit);
-          if (contract !== undefined) {
-            await transaction.query("UPDATE unit_runs SET accepted_output_contract=? WHERE id=?").run(contract, id);
-            await transaction.query(markOperatorFaultVerification).run(run.id, row.unit_id, contract);
-          }
-        }
-      }
+      if (receipt?.outputContract) await transaction.query(markOperatorFaultVerification).run(run.id, row.unit_id, receipt.outputContract);
       if (runStatus === "completed") await this.verifyOperatorFaults(transaction, run.id, at);
       return value;
     });
@@ -4173,6 +4193,8 @@ export class AsyncBusinessStore {
     const fault = await db.query<{ details: string; signal_id: string }>(
       "SELECT details,signal_id FROM operator_faults WHERE unit_run_id=? AND attempt=?",
     ).get(run.id, run.attempt);
+    const contract = frozenProduction(await db.query<FrozenRow>(selectFrozen).get(run.id));
+    if (contract) details = { ...details, outputContract: contract.digest };
     const input = operatorFaultSignal(unit, run, fault ? JSON.parse(fault.details) as OperatorFaultDetails : details);
     const queued = await this.recordOperatorSignalAndWakeIn(db, input, undefined, undefined, fault?.signal_id);
     const at = this.timestamp();

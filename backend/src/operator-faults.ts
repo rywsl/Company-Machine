@@ -233,7 +233,7 @@ export const operatorFaultVerificationSource = `
 
 export const retryFaultedUnit = `
   UPDATE unit_runs SET status='queued',attempt=attempt+1,session_id=NULL,outputs='[]',error=NULL,
-    waiting_foreman_id=NULL,accepted_output_contract=NULL,updated_at=?
+    waiting_foreman_id=NULL,accepted_output_contract=NULL,production_receipt=NULL,updated_at=?
   WHERE run_id=? AND (id=? OR (status='blocked' AND error='predecessor-failed'))
 `;
 
@@ -252,7 +252,7 @@ export function operatorFaultSignal(unit: BusinessUnit, run: UnitRun, details: O
   return {
     runId: run.runId, unitRunId: run.id, unitId: unit.id, businessSystemId: unit.businessSystemId,
     projectId: unit.projectId, kind: "blocked" as const, severity: "blocking" as const, summary,
-    detail: details.reason, source: operatorFaultSource as typeof operatorFaultSource, requiresAction: true,
+    detail: details.reason === "operator-output-gate-missing" ? run.error ?? details.reason : details.reason, source: operatorFaultSource as typeof operatorFaultSource, requiresAction: true,
     refs: [`unit-run:${run.id}:attempt:${run.attempt}`], dedupeKey: `${run.id}:binding-fault:${run.attempt}`,
   };
 }
@@ -274,7 +274,7 @@ export function unitFaultDetails(unit: BusinessUnit, run: UnitRun): OperatorFaul
     || /^operator-output-gate-(invalid|kind-mismatch|file-required)$/.test(error);
   if (!known && run.status !== "failed" && run.status !== "blocked") return;
   return {
-    reason: known ? error : `${unit.kind}-execution-failed`,
+    reason: error.startsWith("operator-output-gate-missing:") ? "operator-output-gate-missing" : known ? error : `${unit.kind}-execution-failed`,
     outputContract: unit.kind === "machine" ? "machine" : operatorFaultContract(unit),
   };
 }

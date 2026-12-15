@@ -261,6 +261,18 @@ for (const mode of ["sync", "async"] as const) {
   });
 }
 
+function produceVerifiedGift(store: SqliteStore, runId: string, operatorId: string) {
+  const operator = store.getBusinessUnit(operatorId)!;
+  const project = store.createIntake({ business_system_id: operator.businessSystemId, name: "Gift", skip_default_units: true });
+  const machine = store.createBusinessUnit({ id: "machine-" + runId, businessSystemId: operator.businessSystemId, projectId: project.id,
+    kind: "machine", name: "Gift", status: "ready", metadata: { authoredMachine: {} } });
+  const claimed = store.claimUnitRun(runId, operatorId, "test")!;
+  const digest = "sha256:" + "a".repeat(64);
+  const refs = store.recordMachineOutputs({ machineId: machine.id, operatorId, runId, unitRunId: claimed.id, attempt: claimed.attempt,
+    callId: "verified-" + claimed.id, products: [{ kind: "gift-card", summary: "Verified gift", files: [{ ref: "cas://" + digest, digest, path: "gift.png", size: 5 }] }] });
+  store.completeUnitRun(claimed.id, "completed", refs);
+}
+
 test("sync binding faults wake once per attempt, repair a missing message and close on accepted original outputs", () => {
   const store = new SqliteStore(":memory:", ":memory:");
   try {
@@ -291,7 +303,7 @@ test("sync binding faults wake once per attempt, repair a missing message and cl
     expect(third.attempt).toBe(3);
     store.saveHarnessProfile({ role: "operator", runtime: "codex", model: "repaired", baseUrl: "", mode: "subscription" });
     expect(store.prepareOperatorBinding(third, unit)?.binding).toMatchObject({ model: "repaired" });
-    store.completeUnitRun(third.id, "completed", ["material://verified"]);
+    produceVerifiedGift(store, run.id, unit.id);
     expect(store.getActionRequest(`action:${fault.signal.id}`)?.status).toBe("resolved");
     expect(store.getActionRequest(`action:${repeated.signal.id}`)?.status).toBe("resolved");
   } finally {
@@ -361,14 +373,17 @@ test("a debug result verifies the original unit only when linked to the active f
     const link = { runId: run.id, unitRunId: original.id, attempt: original.attempt, inboxId: envelope.id };
     expect(() => store.createBusinessRun(system.id, "foreman", {}, [], true, {}, { mode: "debug" },
       { verificationFor: { ...link, inboxId: "unrelated" } })).toThrow("OPERATOR_FAULT_VERIFICATION_UNAVAILABLE");
-    const runAndComplete = (verificationFor?: typeof link) => {
+    const runAndComplete = (verificationFor?: typeof link, bareRef = false) => {
       const created = store.createBusinessRun(system.id, "foreman", {}, [], true, {}, { mode: "debug" }, { verificationFor })!;
       const [debug] = store.listUnitRuns(created.id);
       expect(store.prepareOperatorBinding(debug, unit)?.binding).toMatchObject({ model: "repaired" });
-      store.completeUnitRun(debug.id, "completed", ["material://validated-gift"]);
+      if (bareRef) store.completeUnitRun(debug.id, "completed", ["material://validated-gift"]);
+      else produceVerifiedGift(store, created.id, unit.id);
       return created.id;
     };
     runAndComplete();
+    expect(store.getActionRequest(action)?.status).toBe("open");
+    runAndComplete(link, true);
     expect(store.getActionRequest(action)?.status).toBe("open");
     const debugId = runAndComplete(link);
     expect(store.getActionRequest(action)?.status).toBe("resolved");
