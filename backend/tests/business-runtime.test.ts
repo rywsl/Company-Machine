@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createApp } from "../src/server";
+import { SqliteStore } from "../src/db";
 import { businessResourceRoutes, getPendingBusinessResourceSignal } from "../src/business-resource-grants";
 import type { OfficialProcess } from "../src/harness";
 import { HarnessEgressUnavailable, operatorStartupPermission } from "../src/harness-sandbox";
@@ -38,6 +39,28 @@ function processForForemanSignal(): OfficialProcess {
 }
 
 describe("Bun business execution loop", () => {
+  test("a parallel Machine retains its claim and can still fail after its Operator finishes", () => {
+    const store = new SqliteStore(":memory:");
+    try {
+      const system = store.createBusinessSystem({ name: "Parallel settlement" });
+      const project = store.createIntake({ name: "Fixture", business_system_id: system.id });
+      const operatorId = project.id + ":operator";
+      const machineId = project.id + ":machine";
+      store.updateBusinessSystemMetadata(system.id, { graph: { nodes: [{ id: machineId }, { id: operatorId }], edges: [] } });
+      const run = store.createBusinessRun(system.id)!;
+      store.listReadyUnitRuns(run.id);
+      const operator = store.claimUnitRun(run.id, operatorId, "parallel-operator")!;
+      const [machine] = store.listReadySourceMachineRuns(run.id);
+      const attempt = store.startMachineAttempt(machine.id, machine.sessionId!, false)!;
+      expect(store.completeUnitRun(operator.id, "completed")).toBeDefined();
+      expect(store.getBusinessRun(run.id)?.status).toBe("running");
+      expect(store.getUnitRun(run.id, machine.id)).toMatchObject({ status: "running", sessionId: machine.sessionId });
+      expect(store.getUnitRunOwnerToken(machine.id)).toBe(attempt.ownerToken);
+      expect(store.completeUnitRun(machine.id, "failed", [], "source unavailable", attempt.ownerToken)?.status).toBe("failed");
+      expect(store.getBusinessRun(run.id)?.status).toBe("failed");
+    } finally { store.close(); }
+  });
+
   test("shows script Machine calls and historical Harness details in the original run's work log", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-run-work-log-"));
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
