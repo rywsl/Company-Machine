@@ -255,6 +255,7 @@ export class DeliveryWebhookManager {
     try {
       const subscription = this.get(record.subscriptionId); if (!subscription || !subscription.enabled || record.status === "cancelled" || record.status === "delivered") return;
       const secret = await this.secrets.get(subscription.secretRef);
+      if (!this.getDelivery(record.id)) return;
       if (!secret) { this.fail(record, "delivery secret is unavailable", undefined, subscription); return; }
       const body = JSON.stringify(record.payload); const timestamp = String(Math.floor(this.clock.now().getTime() / 1000));
       const headers: Record<string, string> = { "content-type": "application/json", "x-mao-event-id": record.eventId, "x-mao-timestamp": timestamp };

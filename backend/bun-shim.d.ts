@@ -173,7 +173,7 @@ declare const Bun: {
   }): {
     stdout: ReadableStream<Uint8Array>; stderr: ReadableStream<Uint8Array>;
     stdin?: { write(value: string | Uint8Array): number; end(): void };
-    pid: number; exitCode: number | null; exited: Promise<number>; kill(): void;
+    pid: number; exitCode: number | null; exited: Promise<number>; kill(signal?: string | number): void;
   };
   serve(options: { port: number; hostname?: string; websocket?: typeof import("./src/browser-socket").viewerWebSocket;
     fetch: (request: Request, server: import("./src/browser-socket").UpgradeServer & { timeout(request: Request, seconds: number): void }) => Response | undefined | Promise<Response | undefined> }): { url: URL; port: number; stop(closeActiveConnections?:boolean): Promise<void> };

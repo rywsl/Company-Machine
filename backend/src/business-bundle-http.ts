@@ -1,3 +1,4 @@
+import { isRecycled } from "./business-recycle";
 import { FactoryError } from "./legacy/errors";
 import { importBusinessBundleFile, writeBusinessBundleDirectory, writeBusinessBundleFile, type BusinessBundleManifest, type BusinessBundleTarget, type BundleContext } from "./business-bundle";
 import { publishArchiveDownload } from "./archive-transfer";
@@ -97,7 +98,12 @@ export async function importBusinessBundleResponse(request: Request, options: Op
 
 export async function installBusinessBundleResponse(file: string, options: Options, installationId?: string): Promise<Response> {
   try {
-    const previous = installationId ? (await options.store.listBusinessSystems()).filter((system) => system.metadata.bundleInstallationId === installationId) : [];
+    const previous = installationId ? (await options.store.listBusinessSystems(true)).filter((system) => system.metadata.bundleInstallationId === installationId) : [];
+    for (const system of previous) {
+      if (system.status === "archived" && await isRecycled(options.store.db, system.id)) {
+        return failure(409, "BUNDLE_MEMBER_RECYCLED", "请先从回收站恢复该业务包的生产单元");
+      }
+    }
     const imported = previous.length ? {
       installationId,
       systems: previous.map(({ id, name, metadata }) => ({ id, name, kind: metadata.bundleMemberKind, sourceId: metadata.bundleSourceId })),

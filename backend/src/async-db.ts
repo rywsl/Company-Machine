@@ -1,6 +1,7 @@
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
+import { businessRecycleSchema } from "./business-recycle";
 import { cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
 import { createHash } from "node:crypto";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
@@ -15,7 +16,7 @@ import { businessSystemDisabled, callableMachineUnit, type ActionReceipt, type A
 import { isMachineProducerProof, sameMachineProducerProof, type MachineProducerProof } from "./machine-provenance";
 import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
-import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunMaterialReference } from "./factory-run-inputs";
+import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, runInputFileFromRow, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, selectRunUpstreamInputFiles, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunInputFileRow, type RunMaterialReference } from "./factory-run-inputs";
 import { foremanExperienceSchema } from "./foreman-experience";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
@@ -220,6 +221,17 @@ type BusinessStoreOptions = {
   };
 };
 
+// Keep the interpolated predicate on one SQL line so Bun.SQL SQLite reports the UPDATE count.
+const visibleActionCard = "NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle "
+  + "WHERE recycle.business_system_id=human_action_cards.business_system_id) AND NOT EXISTS (SELECT 1 FROM projects AS project "
+  + "JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id "
+  + "WHERE project.id=human_action_cards.project_id)";
+
+const visibleDelivery = `NOT EXISTS (
+  SELECT 1 FROM delivery_webhooks AS webhook JOIN business_recycle_bin AS recycle ON recycle.business_system_id=webhook.business_system_id
+  WHERE webhook.id=deliveries.subscription_id
+)`;
+
 export class AsyncBusinessStore {
   readonly clock: Clock;
   readonly uuid: () => string;
@@ -276,6 +288,7 @@ export class AsyncBusinessStore {
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       ${factoryLinksSchema}
+      ${businessRecycleSchema}
       ${foremanPlansSchema}
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY, business_system_id TEXT, name TEXT NOT NULL,
@@ -680,8 +693,10 @@ export class AsyncBusinessStore {
       businessStatus: row.business_status ?? "not_started", businessReason: row.business_reason ?? undefined };
   }
 
-  async listBusinessSystems(): Promise<BusinessSystem[]> {
-    const rows = await this.db.query("SELECT * FROM business_systems ORDER BY created_at").all();
+  async listBusinessSystems(includeRecycled = false): Promise<BusinessSystem[]> {
+    const rows = await this.db.query(`SELECT * FROM business_systems WHERE (?=1 OR NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id))
+      ORDER BY created_at`).all(Number(includeRecycled));
     return rows.map((row) => this.businessSystemFromRow(row));
   }
 
@@ -692,12 +707,11 @@ export class AsyncBusinessStore {
 
   async mutateFactoryLink(link: FactoryLink, connect: boolean): Promise<FactoryLinkMutation> {
     return this.atomic(async (db): Promise<FactoryLinkMutation> => {
-      await db.query("UPDATE business_sequences SET value=value WHERE name='factory_links'").run();
       const { sourceSystemId, targetSystemId } = link;
-      const systemExists = (systemId: string) => db.query("SELECT 1 FROM business_systems WHERE id=?").get(systemId);
-      if (!await systemExists(sourceSystemId) || !await systemExists(targetSystemId)) {
-        return { code: "FACTORY_LINK_SYSTEM_NOT_FOUND" };
+      for (const systemId of [sourceSystemId, targetSystemId].sort()) {
+        if (!await this.lockAvailableBusinessSystem(db, systemId)) return { code: "FACTORY_LINK_SYSTEM_NOT_FOUND" };
       }
+      await db.query("UPDATE business_sequences SET value=value WHERE name='factory_links'").run();
       const queries = lockedFactoryLinksQueries(this.dbDialect);
       const exists = await db.query(queries.find).get(sourceSystemId, targetSystemId);
       if (Boolean(exists) === connect) return { changed: false };
@@ -715,17 +729,32 @@ export class AsyncBusinessStore {
   }
 
   async getBusinessSystem(id: string): Promise<BusinessSystem | undefined> {
-    const row = await this.db.query("SELECT * FROM business_systems WHERE id=?").get(id);
+    const row = await this.db.query(`SELECT * FROM business_systems WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id)`).get(id);
     return row ? this.businessSystemFromRow(row) : undefined;
+  }
+
+  private async lockAvailableBusinessSystem(database: AsyncStateDatabase, id: string): Promise<BusinessSystem | undefined> {
+    if (this.dbDialect === "sqlite") await database.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(id);
+    const lock = this.dbDialect === "sqlite" ? "" : " FOR UPDATE";
+    const systemQuery = "SELECT * FROM business_systems WHERE id=?" + lock;
+    const recycleQuery = "SELECT 1 FROM business_recycle_bin WHERE business_system_id=?" + lock;
+    const row = await database.query(systemQuery).get(id);
+    if (!row || row.status === "archived" && await database.query(recycleQuery).get(id)) return undefined;
+    return this.businessSystemFromRow(row);
+  }
+
+  private async requireAvailableBusinessSystem(database: AsyncStateDatabase, id: string): Promise<void> {
+    if (!await this.lockAvailableBusinessSystem(database, id)) {
+      throw new FactoryError("BUSINESS_SYSTEM_NOT_FOUND", "business system was not found");
+    }
   }
 
   async updateBusinessSystemMetadata(id: string, metadata: Record<string, unknown>): Promise<BusinessSystem | undefined> {
     const { portability: _portability, portable_registry_binding: _registry, ...changes } = metadata;
     return this.atomic(async (db) => {
-      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(id);
-      const row = await db.query("SELECT * FROM business_systems WHERE id=?").get(id);
-      if (!row) return undefined;
-      const current = this.businessSystemFromRow(row);
+      const current = await this.lockAvailableBusinessSystem(db, id);
+      if (!current) return undefined;
       const updatedAt = this.timestamp();
       const { graph: requestedGraph, graphReleaseId: _release, ...fields } = changes;
       const graphControlled = current.metadata.graphReleaseId || (requestedGraph !== undefined
@@ -738,10 +767,8 @@ export class AsyncBusinessStore {
 
   async updateBusinessSystemControl(id: string, input: { status?: BusinessSystem["status"]; hidden?: boolean }): Promise<BusinessSystem | undefined> {
     return this.atomic(async (db) => {
-      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(id);
-      const row = await db.query("SELECT * FROM business_systems WHERE id=?").get(id);
-      if (!row) return undefined;
-      const current = this.businessSystemFromRow(row);
+      const current = await this.lockAvailableBusinessSystem(db, id);
+      if (!current) return undefined;
       const status = input.status ?? current.status;
       const metadata = { ...current.metadata, ...(input.hidden === undefined ? {} : { hidden: input.hidden }) };
       const updatedAt = this.timestamp();
@@ -753,6 +780,7 @@ export class AsyncBusinessStore {
 
   async updateBusinessUnitMetadata(businessSystemId: string, id: string, metadata: Record<string, unknown>): Promise<BusinessUnit | undefined> {
     return this.atomic(async (db) => {
+      if (!await this.lockAvailableBusinessSystem(db, businessSystemId)) return undefined;
       const current = await db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=?").get(id, businessSystemId) as any;
       if (!current) return undefined;
       const merged = redactStoredValue({ ...parseJson(current.metadata), ...metadata }) as Record<string, unknown>;
@@ -957,12 +985,16 @@ export class AsyncBusinessStore {
   }
 
   async listBusinessSystemSummaries(): Promise<Array<Pick<BusinessSystem, "id" | "name" | "status"> & { description?: string }>> {
-    const rows = await this.db.query("SELECT id,name,status,description FROM business_systems ORDER BY created_at").all();
+    const rows = await this.db.query(`SELECT id,name,status,description FROM business_systems WHERE NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id) ORDER BY created_at`).all();
     return rows.map((row: any) => ({ id: row.id, name: row.name, status: row.status, ...(row.description ? { description: row.description } : {}) }));
   }
 
   async countProjectsByBusinessSystem(): Promise<Map<string, number>> {
-    const rows = await this.db.query<{ id: string; count: number }>("SELECT business_system_id AS id,COUNT(*) AS count FROM projects WHERE business_system_id IS NOT NULL GROUP BY business_system_id").all();
+    const rows = await this.db.query<{ id: string; count: number }>(`SELECT business_system_id AS id,COUNT(*) AS count FROM projects
+      WHERE business_system_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id
+      ) GROUP BY business_system_id`).all();
     return new Map(rows.map(({ id, count }) => [id, Number(count)]));
   }
 
@@ -986,15 +1018,17 @@ export class AsyncBusinessStore {
   }
 
   async listProjects(businessSystemId?: string): Promise<Project[]> {
-    const statement = businessSystemId === undefined
-      ? this.db.query("SELECT * FROM projects ORDER BY created_at,id")
-      : this.db.query("SELECT * FROM projects WHERE business_system_id=? ORDER BY created_at,id");
-    const rows = businessSystemId === undefined ? await statement.all() : await statement.all(businessSystemId);
+    const scope = businessSystemId === undefined ? "" : " AND business_system_id=?";
+    const rows = await this.db.query(`SELECT * FROM projects
+      WHERE NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id)
+      ${scope} ORDER BY created_at,id`).all(...(businessSystemId === undefined ? [] : [businessSystemId]));
     return rows.map((row) => this.projectFromRow(row));
   }
 
   async listProjectSources(projectId: string): Promise<ProjectSource[]> {
-    const rows = await this.db.query("SELECT * FROM project_sources WHERE project_id=? ORDER BY created_at,id").all(projectId);
+    const rows = await this.db.query(`SELECT * FROM project_sources WHERE project_id=? AND NOT EXISTS (
+      SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+      WHERE project.id=project_sources.project_id) ORDER BY created_at,id`).all(projectId);
     return rows.map((row: any) => ({ id: row.id, projectId: row.project_id, kind: row.kind, repoUrl: row.repo_url ?? undefined,
       fileRef: row.file_ref ?? undefined, localFolder: row.local_folder ?? undefined, metadata: parseJson(row.metadata), createdAt: row.created_at }));
   }
@@ -1008,20 +1042,25 @@ export class AsyncBusinessStore {
     const value: Project = { id: input.id ?? this.uuid(), businessSystemId: input.businessSystemId,
       name: input.name, metadata: input.metadata ?? {}, createdAt: timestamp, updatedAt: timestamp,
       sources: [], secretRequests: [] };
-    await this.db.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
-      .run(value.id, value.businessSystemId ?? null, value.name, json(value.metadata), timestamp, timestamp);
-    return value;
+    return this.atomic(async (db) => {
+      if (value.businessSystemId) await this.requireAvailableBusinessSystem(db, value.businessSystemId);
+      await db.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
+        .run(value.id, value.businessSystemId ?? null, value.name, json(value.metadata), timestamp, timestamp);
+      return value;
+    });
   }
 
   async getProject(id: string): Promise<Project | undefined> {
-    const row = await this.db.query("SELECT * FROM projects WHERE id=?").get(id);
+    const row = await this.db.query(`SELECT * FROM projects WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id)`).get(id);
     return row ? this.projectFromRow(row) : undefined;
   }
 
   async publishAuthoredProjectSource(input: AuthoredProjectPublication, snapshot: AuthoredProjectSnapshot) {
     return this.atomic(async (transaction) => {
       await transaction.query("UPDATE projects SET id=id WHERE id=?").run(input.projectId);
-      const row = await transaction.query("SELECT * FROM projects WHERE id=?").get(input.projectId) as any;
+      const row = await transaction.query(`SELECT * FROM projects WHERE id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id)`).get(input.projectId) as any;
       if (!row) return undefined;
       const sources = await transaction.query("SELECT * FROM project_sources WHERE project_id=? ORDER BY created_at,id").all(input.projectId);
       const project = {
@@ -1051,7 +1090,8 @@ export class AsyncBusinessStore {
   async updateProject(id: string, input: ProjectUpdate): Promise<Project | undefined> {
     return this.atomic(async (transaction) => {
       await transaction.query("UPDATE projects SET id=id WHERE id=?").run(id);
-      const row = await transaction.query("SELECT * FROM projects WHERE id=?").get(id) as any;
+      const row = await transaction.query(`SELECT * FROM projects WHERE id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id)`).get(id) as any;
       if (!row) return undefined;
       const sourceRows = await transaction.query("SELECT * FROM project_sources WHERE project_id=? ORDER BY created_at,id").all(id);
       const current: Project = {
@@ -1103,14 +1143,16 @@ export class AsyncBusinessStore {
   }
 
   async listIngressRoutes(businessSystemId?: string): Promise<IngressRoute[]> {
-    const rows = businessSystemId === undefined
-      ? await this.db.query("SELECT * FROM ingress_routes ORDER BY business_system_id,route,id").all()
-      : await this.db.query("SELECT * FROM ingress_routes WHERE business_system_id=? ORDER BY route,id").all(businessSystemId);
+    const scope = businessSystemId === undefined ? "" : " AND business_system_id=?";
+    const rows = await this.db.query(`SELECT * FROM ingress_routes WHERE NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_routes.business_system_id)
+      ${scope} ORDER BY business_system_id,route,id`).all(...(businessSystemId === undefined ? [] : [businessSystemId]));
     return rows.map((row: any) => this.ingressRouteFromRow(row));
   }
 
   async getIngressRoute(id: string): Promise<IngressRoute | undefined> {
-    const row = await this.db.query("SELECT * FROM ingress_routes WHERE id=?").get(id);
+    const row = await this.db.query(`SELECT * FROM ingress_routes WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_routes.business_system_id)`).get(id);
     return row ? this.ingressRouteFromRow(row as any) : undefined;
   }
 
@@ -1128,7 +1170,9 @@ export class AsyncBusinessStore {
   }
 
   async getIngressRouteByPath(route: string): Promise<IngressRoute | undefined> {
-    const row = await this.db.query("SELECT * FROM ingress_routes WHERE route=? ORDER BY id LIMIT 1").get(route);
+    const row = await this.db.query(`SELECT * FROM ingress_routes WHERE route=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_routes.business_system_id)
+      ORDER BY id LIMIT 1`).get(route);
     return row ? this.ingressRouteFromRow(row) : undefined;
   }
 
@@ -1169,15 +1213,17 @@ export class AsyncBusinessStore {
   }
 
   async getIngressRequest(id: string): Promise<IngressRequest | undefined> {
-    const row = await this.db.query("SELECT * FROM ingress_requests WHERE id=?").get(id);
+    const row = await this.db.query(`SELECT * FROM ingress_requests WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_requests.business_system_id)`).get(id);
     return row ? this.ingressRequestFromRow(row) : undefined;
   }
 
   async listIngressRequests(businessSystemId?: string, limit = 100): Promise<IngressRequest[]> {
     const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
-    const rows = businessSystemId === undefined
-      ? await this.db.query("SELECT * FROM ingress_requests ORDER BY received_at DESC,id DESC LIMIT ?").all(bounded)
-      : await this.db.query("SELECT * FROM ingress_requests WHERE business_system_id=? ORDER BY received_at DESC,id DESC LIMIT ?").all(businessSystemId, bounded);
+    const scope = businessSystemId === undefined ? "" : " AND business_system_id=?";
+    const rows = await this.db.query(`SELECT * FROM ingress_requests WHERE NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_requests.business_system_id)
+      ${scope} ORDER BY received_at DESC,id DESC LIMIT ?`).all(...(businessSystemId === undefined ? [] : [businessSystemId]), bounded);
     return rows.map((row: any) => this.ingressRequestFromRow(row));
   }
 
@@ -1204,8 +1250,7 @@ export class AsyncBusinessStore {
     { status: "accepted"; request: IngressRequest } | { status: "duplicate"; request: IngressRequest } | { status: "replay" | "identity-conflict" | "rate-limited" | "route-changed" }
   > {
     return this.atomic(async (transaction) => {
-      // SQLite serializes writers; acquire its write transaction before looking up request keys.
-      if (this.dbDialect === "sqlite") await transaction.query("UPDATE ingress_routes SET updated_at=updated_at WHERE id=?").run(request.routeId);
+      if (!await this.lockAvailableBusinessSystem(transaction, request.businessSystemId)) return { status: "route-changed" };
       const route = await transaction.query(`SELECT * FROM ingress_routes WHERE id=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(request.routeId);
       if (!route || !booleanValue(route.enabled) || route.project_id !== request.projectId || route.business_system_id !== request.businessSystemId) return { status: "route-changed" };
       const existing = await this.lookupIngressIdentity(request.routeId, request.idempotencyKey, request.externalId, transaction);
@@ -1226,7 +1271,9 @@ export class AsyncBusinessStore {
 
   async listStagedIngressRequestIds(): Promise<string[]> {
     const rows = await this.db.query<{ id: string }>(`SELECT id FROM ingress_requests WHERE status='materializing'
-      AND material_ref IS NOT NULL AND target_binding IS NOT NULL AND run_id IS NULL ORDER BY received_at,id`).all();
+      AND material_ref IS NOT NULL AND target_binding IS NOT NULL AND run_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_requests.business_system_id)
+      ORDER BY received_at,id`).all();
     return rows.map(({ id }) => id);
   }
 
@@ -1238,7 +1285,8 @@ export class AsyncBusinessStore {
 
   async enqueueStagedIngressRequest(id: string, retry = false): Promise<{ request: IngressRequest; created: boolean } | undefined> {
     return this.atomic(async (transaction) => {
-      if (this.dbDialect === "sqlite") await transaction.query("UPDATE ingress_requests SET status=status WHERE id=?").run(id);
+      const owner = await transaction.query<{ business_system_id: string }>("SELECT business_system_id FROM ingress_requests WHERE id=?").get(id);
+      if (!owner || !await this.lockAvailableBusinessSystem(transaction, owner.business_system_id)) return undefined;
       const row = await transaction.query(`SELECT * FROM ingress_requests WHERE id=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(id);
       if (!row) return undefined;
       const request = this.ingressRequestFromRow(row);
@@ -1272,7 +1320,10 @@ export class AsyncBusinessStore {
   }
 
   async createIntake(input: ProjectIntakeInput): Promise<Project> {
-    return this.atomic((transaction) => this.insertIntake(transaction, input));
+    return this.atomic(async (transaction) => {
+      if (input.businessSystemId) await this.requireAvailableBusinessSystem(transaction, input.businessSystemId);
+      return this.insertIntake(transaction, input);
+    });
   }
 
   private async insertIntake(transaction: AsyncStateDatabase, input: ProjectIntakeInput): Promise<Project> {
@@ -1305,11 +1356,9 @@ export class AsyncBusinessStore {
     return this.atomic(async (transaction) => {
       let system: BusinessSystem;
       if (input.businessSystemId) {
-        const row = await transaction.query(
-          "SELECT * FROM business_systems WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"),
-        ).get(input.businessSystemId);
-        if (!row) return undefined;
-        system = this.businessSystemFromRow(row);
+        const existing = await this.lockAvailableBusinessSystem(transaction, input.businessSystemId);
+        if (!existing) return undefined;
+        system = existing;
       } else {
         system = await this.createBusinessSystem({ name: input.name, metadata: { intake: true } }, transaction);
         await this.appendEventWith(transaction, "business-system.created", system);
@@ -1353,7 +1402,11 @@ export class AsyncBusinessStore {
     });
   }
 
-  async createBusinessUnit(input: Omit<BusinessUnit, "createdAt" | "updatedAt">, db = this.db): Promise<BusinessUnit> {
+  async createBusinessUnit(input: Omit<BusinessUnit, "createdAt" | "updatedAt">, db?: AsyncStateDatabase): Promise<BusinessUnit> {
+    if (!db) return this.atomic(async (transaction) => {
+      await this.requireAvailableBusinessSystem(transaction, input.businessSystemId);
+      return this.createBusinessUnit(input, transaction);
+    });
     const timestamp = this.timestamp();
     const value: BusinessUnit = { ...input, createdAt: timestamp, updatedAt: timestamp };
     await db.query("INSERT INTO business_units(id,business_system_id,project_id,kind,name,harness_runtime,profile_id,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -1363,28 +1416,34 @@ export class AsyncBusinessStore {
   }
 
   async listBusinessUnits(businessSystemId: string): Promise<BusinessUnit[]> {
-    const rows = await this.db.query("SELECT * FROM business_units WHERE business_system_id=? ORDER BY kind,created_at,id").all(businessSystemId);
+    const rows = await this.db.query(`SELECT * FROM business_units WHERE business_system_id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_units.business_system_id)
+      ORDER BY kind,created_at,id`).all(businessSystemId);
     return rows.map((row: any) => this.businessUnitFromRow(row));
   }
 
   async updateOperatorBinding(businessSystemId: string, id: string, binding: OperatorBinding): Promise<BusinessUnit | undefined> {
-    const current = await this.db.query("SELECT metadata,profile_id FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string; profile_id: string | null } | undefined;
-    if (!current) return undefined;
-    const metadata = { ...parseJson(current.metadata), operator_mode: "harness" };
-    const result = await this.db.query("UPDATE business_units SET harness_runtime=?, profile_id=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
-      .run(binding.harnessRuntime, binding.profileId === undefined ? current.profile_id : binding.profileId, binding.model ?? null, json(metadata), this.timestamp(), id, businessSystemId);
-    return result.changes ? this.getBusinessUnit(id) : undefined;
+    return this.atomic(async (db) => {
+      if (!await this.lockAvailableBusinessSystem(db, businessSystemId)) return undefined;
+      const current = await db.query("SELECT metadata,profile_id FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string; profile_id: string | null } | undefined;
+      if (!current) return undefined;
+      const metadata = { ...parseJson(current.metadata), operator_mode: "harness" };
+      const result = await db.query("UPDATE business_units SET harness_runtime=?, profile_id=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+        .run(binding.harnessRuntime, binding.profileId === undefined ? current.profile_id : binding.profileId, binding.model ?? null, json(metadata), this.timestamp(), id, businessSystemId);
+      return result.changes ? this.getExecutionUnit(db, id) : undefined;
+    });
   }
 
   async updateBusinessUnitScript(businessSystemId: string, id: string, source: string, updatedBy = "foreman"): Promise<BusinessUnit | undefined> {
     return this.atomic(async (db) => {
+      if (!await this.lockAvailableBusinessSystem(db, businessSystemId)) return undefined;
       const current = await db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as any;
       if (!current) return undefined;
       const timestamp = this.timestamp();
       const metadata = { ...parseJson(current.metadata), operator_mode: "script", script: { language: "javascript", source, updated_at: timestamp, updated_by: updatedBy } };
       await db.query("UPDATE business_units SET metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
         .run(json(metadata), timestamp, id, businessSystemId);
-      return this.getBusinessUnit(id);
+      return this.getExecutionUnit(db, id);
     });
   }
 
@@ -1393,7 +1452,8 @@ export class AsyncBusinessStore {
   }
 
   private async getExecutionUnit(db: AsyncStateDatabase, id: string): Promise<BusinessUnit | undefined> {
-    const row = await db.query("SELECT * FROM business_units WHERE id=?").get(id) as any;
+    const row = await db.query(`SELECT * FROM business_units WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_units.business_system_id)`).get(id);
     return row ? this.businessUnitFromRow(row) : undefined;
   }
 
@@ -1730,7 +1790,9 @@ export class AsyncBusinessStore {
   }
 
   async listArtifacts(projectId: string): Promise<Artifact[]> {
-    const rows = await this.db.query("SELECT * FROM artifacts WHERE project_id=? ORDER BY created_at,id").all(projectId);
+    const rows = await this.db.query(`SELECT * FROM artifacts WHERE project_id=? AND NOT EXISTS (
+      SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+      WHERE project.id=artifacts.project_id) ORDER BY created_at,id`).all(projectId);
     return rows.map((row: any) => {
       const stored = parseJson(row.metadata);
       return { ...stored, id: row.id, projectId: row.project_id, sourceId: row.source_id ?? undefined,
@@ -1742,7 +1804,10 @@ export class AsyncBusinessStore {
   }
 
   async listBusinessSystemArtifacts(businessSystemId: string): Promise<Artifact[]> {
-    const rows = await this.db.query("SELECT artifacts.* FROM artifacts JOIN projects ON projects.id=artifacts.project_id WHERE projects.business_system_id=? ORDER BY artifacts.created_at,artifacts.id").all(businessSystemId);
+    const rows = await this.db.query(`SELECT artifacts.* FROM artifacts JOIN projects ON projects.id=artifacts.project_id
+      WHERE projects.business_system_id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id)
+      ORDER BY artifacts.created_at,artifacts.id`).all(businessSystemId);
     return rows.map((row: any) => {
       const stored = parseJson(row.metadata);
       return { ...stored, id: row.id, projectId: row.project_id, sourceId: row.source_id ?? undefined,
@@ -1755,9 +1820,12 @@ export class AsyncBusinessStore {
 
   async resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[], db = this.db): Promise<Array<{ ref: string; record?: Artifact }>> {
     const byId = db.query(`SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
-      WHERE artifact.id=? AND project.business_system_id=?`);
+      WHERE artifact.id=? AND project.business_system_id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)`);
     const byRef = db.query(`SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
-      WHERE artifact.ref=? AND project.business_system_id=? ORDER BY artifact.created_at DESC,artifact.id DESC LIMIT 1`);
+      WHERE artifact.ref=? AND project.business_system_id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
+      ORDER BY artifact.created_at DESC,artifact.id DESC LIMIT 1`);
     return Promise.all([...new Set(refs)].map(async (ref) => {
       const row = await byId.get(ref.replace(/^(?:artifact|record|material):\/\//, ""), businessSystemId) ?? await byRef.get(ref, businessSystemId);
       return { ref, record: row ? this.artifactFromRow(row) : undefined };
@@ -1785,9 +1853,13 @@ export class AsyncBusinessStore {
 
   async resolveBusinessRunMaterialRefs(businessSystemId: string, runId: string, refs: readonly string[], db = this.db): Promise<RunMaterialReference[]> {
     const upstream = db.query(selectRunUpstreamInput);
+    const files = db.query<RunInputFileRow>(selectRunUpstreamInputFiles);
     return Promise.all((await this.resolveBusinessMaterialRefs(businessSystemId, refs, db)).map(async ({ ref, record }) => {
       const granted = await upstream.get(runId, businessSystemId, ref);
-      return granted ? { ref, record: this.artifactFromRow(granted), upstream: true } : { ref, record };
+      if (!granted) return { ref, record };
+      const artifact = this.artifactFromRow(granted);
+      const upstreamFiles = artifact.files?.length ? (await files.all(runId, businessSystemId, ref)).map(runInputFileFromRow) : [];
+      return { ref, record: artifact, upstream: true, upstreamFiles };
     }));
   }
 
@@ -1827,6 +1899,7 @@ export class AsyncBusinessStore {
     const rows = await db.query(`SELECT file_grant.artifact_id,file_grant.position,file_grant.digest,file_grant.size FROM artifact_file_grants AS file_grant
       JOIN artifacts AS artifact ON artifact.id=file_grant.artifact_id JOIN projects AS project ON project.id=artifact.project_id
       WHERE file_grant.artifact_id IN (${inClause.sql})${businessSystemId === undefined ? "" : " AND project.business_system_id=?"}
+      AND NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
       ORDER BY file_grant.artifact_id,file_grant.position`).all(...inClause.params, ...(businessSystemId === undefined ? [] : [businessSystemId]));
     return rows.map((row: any) => ({ artifactId: row.artifact_id, position: Number(row.position), digest: row.digest, size: Number(row.size) }));
   }
@@ -1834,7 +1907,9 @@ export class AsyncBusinessStore {
   async projectArtifactFile(projectId: string, artifactId: string, digest: string): Promise<{ size: number; path?: string; mediaType?: string } | undefined> {
     const row = await this.db.query<{ size: number; position: number; metadata: string }>(`SELECT file_grant.size,file_grant.position,artifact.metadata
       FROM artifact_file_grants AS file_grant JOIN artifacts AS artifact ON artifact.id=file_grant.artifact_id
-      WHERE artifact.project_id=? AND artifact.id=? AND file_grant.digest=? ORDER BY file_grant.position LIMIT 1`).get(projectId, artifactId, digest);
+      WHERE artifact.project_id=? AND artifact.id=? AND file_grant.digest=? AND NOT EXISTS (
+        SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+        WHERE project.id=artifact.project_id) ORDER BY file_grant.position LIMIT 1`).get(projectId, artifactId, digest);
     if (!row) return undefined;
     const files = parseJson(row.metadata).files;
     const file = Array.isArray(files) ? files[row.position] : undefined;
@@ -1859,9 +1934,11 @@ export class AsyncBusinessStore {
 
   async findBusinessRun(input: { businessSystemId: string; externalId?: string; idempotencyKey?: string }): Promise<BusinessRun | undefined> {
     const row = input.idempotencyKey
-      ? await this.db.query("SELECT * FROM business_runs WHERE business_system_id=? AND idempotency_key=?").get(input.businessSystemId, input.idempotencyKey)
+      ? await this.db.query(`SELECT * FROM business_runs WHERE business_system_id=? AND idempotency_key=? AND NOT EXISTS (
+          SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)`).get(input.businessSystemId, input.idempotencyKey)
       : input.externalId
-      ? await this.db.query("SELECT * FROM business_runs WHERE business_system_id=? AND external_id=?").get(input.businessSystemId, input.externalId)
+      ? await this.db.query(`SELECT * FROM business_runs WHERE business_system_id=? AND external_id=? AND NOT EXISTS (
+          SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)`).get(input.businessSystemId, input.externalId)
       : null;
     return row ? this.businessRunFromRow(row) : undefined;
   }
@@ -1980,13 +2057,13 @@ export class AsyncBusinessStore {
   }
 
   private async insertBusinessRun(transaction: AsyncStateDatabase, input: Parameters<AsyncBusinessStore["createBusinessRunResult"]>[0], packageAcceptance = false, factoryRootRunId?: string): Promise<BusinessRun> {
-    await verifyRegistryRunRoute(transaction, input.metadata?.kernel);
     const { externalId, idempotencyKey } = input;
     const timestamp = this.timestamp();
-    const system = await transaction.query<{ metadata: string; status: string }>("SELECT metadata,status FROM business_systems WHERE id=?").get(input.businessSystemId);
+    const system = await this.lockAvailableBusinessSystem(transaction, input.businessSystemId);
     if (!system) throw new Error("business system was not found");
-    const metadata = parseJson(system.metadata);
-    if (businessSystemDisabled({ status: system.status as BusinessSystem["status"] })) throw new Error("BUSINESS_SYSTEM_DISABLED");
+    const metadata = system.metadata;
+    if (businessSystemDisabled(system)) throw new Error("BUSINESS_SYSTEM_DISABLED");
+    await verifyRegistryRunRoute(transaction, input.metadata?.kernel);
     if (((metadata.portability as { state?: string } | undefined)?.state === "needs_acceptance") !== packageAcceptance) {
       throw new Error("BUSINESS_ACCEPTANCE_REQUIRED");
     }
@@ -2087,10 +2164,11 @@ export class AsyncBusinessStore {
   async resolveFactoryRunContinuation(sourceRunId: string, targetSystemId: string, result: { metadata: Record<string, unknown> } | { reason: string }) {
     return this.atomic(async (transaction) => {
       const lock = this.dbDialect === "sqlite" ? "" : " FOR UPDATE";
+      // Expiry locks the target before removing its continuation rows.
+      const system = await transaction.query<{ status: string; metadata: string }>("SELECT status,metadata FROM business_systems WHERE id=?" + lock).get(targetSystemId);
       const sql = selectFactoryRunContinuation + lock;
       const row = await transaction.query<FactoryRunContinuationRow>(sql).get(sourceRunId, targetSystemId);
       if (!row) return undefined;
-      const system = await transaction.query<{ status: string; metadata: string }>("SELECT status,metadata FROM business_systems WHERE id=?" + lock).get(targetSystemId);
       const metadata = parseJson(system?.metadata);
       const bundle = typeof metadata.bundleInstallationId === "string" ? await transaction.query<{ metadata: string }>("SELECT metadata FROM business_systems").all() : [];
       const unavailable = factoryTargetUnavailable(system ?? undefined)
@@ -2165,7 +2243,9 @@ export class AsyncBusinessStore {
   }
 
   async listBusinessRuns(businessSystemId: string): Promise<BusinessRun[]> {
-    const rows = await this.db.query("SELECT * FROM business_runs WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+    const rows = await this.db.query(`SELECT * FROM business_runs WHERE business_system_id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)
+      ORDER BY created_at,id`).all(businessSystemId);
     return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, externalId: row.external_id ?? undefined, idempotencyKey: row.idempotency_key ?? undefined, status: row.status, trigger: row.trigger,
       metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at }));
   }
@@ -2216,6 +2296,7 @@ export class AsyncBusinessStore {
     preparedProfile?: { expected: UnitExecution; prepared: AsyncHarnessProfile; expectedError?: string }, expectedAttempt?: number): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     return this.atomic(async (transaction) => {
+      if (!await this.lockBusinessRunSystem(transaction, runId)) return undefined;
       const run = await this.lockBusinessRun(transaction, runId);
       if (!run || run.status === "completed" || run.status === "cancelled" || !(await this.businessRunPlan(transaction, runId)).dispatchAllowed) return undefined;
       const pending = await transaction.query<{ id: string; attempt: number; inputs: string; error: string | null }>("SELECT id,attempt,inputs,error FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
@@ -2251,6 +2332,15 @@ export class AsyncBusinessStore {
   private async lockBusinessRun(transaction: AsyncStateDatabase, runId: string): Promise<BusinessRun | undefined> {
     const row = await transaction.query(`SELECT * FROM business_runs WHERE id=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(runId);
     return row ? this.businessRunFromRow(row) : undefined;
+  }
+
+  private async lockBusinessRunSystem(transaction: AsyncStateDatabase, runId: string): Promise<BusinessSystem | undefined> {
+    if (this.dbDialect === "sqlite") {
+      await transaction.query(`UPDATE business_systems SET updated_at=updated_at
+        WHERE id=(SELECT business_system_id FROM business_runs WHERE id=?)`).run(runId);
+    }
+    const row = await transaction.query<{ business_system_id: string }>("SELECT business_system_id FROM business_runs WHERE id=?").get(runId);
+    return row ? this.lockAvailableBusinessSystem(transaction, row.business_system_id) : undefined;
   }
 
   async touchUnitRunClaim(id: string, claimId: string): Promise<void> {
@@ -2311,7 +2401,8 @@ export class AsyncBusinessStore {
   }
 
   async getBusinessRun(id: string): Promise<BusinessRun | undefined> {
-    const row = await this.db.query("SELECT * FROM business_runs WHERE id=?").get(id) as any;
+    const row = await this.db.query(`SELECT * FROM business_runs WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)`).get(id);
     return row ? this.businessRunFromRow(row) : undefined;
   }
 
@@ -2379,9 +2470,11 @@ export class AsyncBusinessStore {
   }
 
   async listSecretRequests(projectId?: string): Promise<SecretRequest[]> {
-    const rows = projectId === undefined
-      ? await this.db.query("SELECT * FROM secret_requests ORDER BY created_at,id").all()
-      : await this.db.query("SELECT * FROM secret_requests WHERE project_id=? ORDER BY created_at,id").all(projectId);
+    const scope = projectId === undefined ? "" : " AND request.project_id=?";
+    const rows = await this.db.query(`SELECT request.* FROM secret_requests AS request
+      LEFT JOIN projects AS project ON project.id=request.project_id
+      WHERE NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
+      ${scope} ORDER BY request.created_at,request.id`).all(...(projectId === undefined ? [] : [projectId]));
     return rows.map((row: any) => ({ id: row.id, projectId: row.project_id, name: row.name, vaultRef: row.vault_ref,
       status: row.status, metadata: redactStoredValue(parseJson(row.metadata)) as Record<string, unknown>, createdAt: row.created_at, updatedAt: row.updated_at }));
   }
@@ -2461,17 +2554,19 @@ export class AsyncBusinessStore {
 
   async listWorkbenchCards() {
     const rows = await this.db.query(`SELECT * FROM human_action_cards
-      WHERE ${activeActionSql} OR id IN (SELECT id FROM
-        (SELECT id FROM human_action_cards ORDER BY created_at DESC,id DESC LIMIT 100) AS recent)
+      WHERE ${visibleActionCard} AND (${activeActionSql} OR id IN (SELECT id FROM
+        (SELECT id FROM human_action_cards WHERE ${visibleActionCard} ORDER BY created_at DESC,id DESC LIMIT 100) AS recent))
       ORDER BY created_at DESC,id DESC`).all();
     return rows.map((row: any) => this.humanActionCardFromRow(row));
   }
 
   async listHumanActionCards(limit = 100, businessSystemId?: string, projectId?: string): Promise<HumanActionCard[]> {
     const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
-    const rows = businessSystemId || projectId
-      ? await this.db.query("SELECT * FROM human_action_cards WHERE (? IS NULL OR business_system_id=?) AND (? IS NULL OR project_id=?) ORDER BY created_at DESC,id DESC LIMIT ?").all(businessSystemId ?? null, businessSystemId ?? null, projectId ?? null, projectId ?? null, bounded)
-      : await this.db.query("SELECT * FROM human_action_cards ORDER BY created_at DESC,id DESC LIMIT ?").all(bounded);
+    const bySystem = businessSystemId === undefined ? "" : " AND business_system_id=?";
+    const byProject = projectId === undefined ? "" : " AND project_id=?";
+    const rows = await this.db.query(`SELECT * FROM human_action_cards WHERE ${visibleActionCard}${bySystem}${byProject}
+      ORDER BY created_at DESC,id DESC LIMIT ?`).all(...(businessSystemId === undefined ? [] : [businessSystemId]),
+        ...(projectId === undefined ? [] : [projectId]), bounded);
     return rows.map((row: any) => this.humanActionCardFromRow(row));
   }
 
@@ -2502,7 +2597,7 @@ export class AsyncBusinessStore {
     await this.expireHumanActionCards(at);
     const lease = humanActionClaimTimeoutSeconds();
     const claimExpiresAt = lease > 0 ? new Date(Date.parse(at) + lease * 1_000).toISOString() : null;
-    const changed = await this.db.query("UPDATE human_action_cards SET status='claimed',claim_token=?,claimed_by=?,claim_expires_at=?,updated_at=? WHERE id=? AND status='open'").run(token, by, claimExpiresAt, at, id);
+    const changed = await this.db.query(`UPDATE human_action_cards SET status='claimed',claim_token=?,claimed_by=?,claim_expires_at=?,updated_at=? WHERE id=? AND status='open' AND ${visibleActionCard}`).run(token, by, claimExpiresAt, at, id);
     if (!changed.changes) return undefined;
     const row = await this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
@@ -2510,11 +2605,11 @@ export class AsyncBusinessStore {
 
   async answerHumanActionCard(id: string, claimToken: string, answer: Record<string, unknown>, by: string): Promise<HumanActionCard | undefined> {
     const at = this.timestamp();
-    const existing = await this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
+    const existing = await this.db.query(`SELECT * FROM human_action_cards WHERE id=? AND ${visibleActionCard}`).get(id) as any;
     if (existing?.status === "answered" || existing?.status === "validated" || existing?.status === "applied") {
       return existing.claim_token === claimToken ? this.humanActionCardFromRow(existing) : undefined;
     }
-    const changed = await this.db.query("UPDATE human_action_cards SET status='answered',answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?").run(json(answer), by, at, id, claimToken);
+    const changed = await this.db.query(`UPDATE human_action_cards SET status='answered',answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=? AND ${visibleActionCard}`).run(json(answer), by, at, id, claimToken);
     if (!changed.changes) return undefined;
     await this.db.query("INSERT INTO human_action_answers(id,card_id,claim_token,answer,answered_by,created_at) VALUES (?,?,?,?,?,?)")
       .run(this.uuid(), id, claimToken, json(answer), by, at);
@@ -2524,7 +2619,7 @@ export class AsyncBusinessStore {
 
   async cancelHumanActionCard(id: string, by: string): Promise<HumanActionCard | undefined> {
     const at = this.timestamp();
-    const changed = await this.db.query("UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status IN ('open','claimed')").run(json({ action: "cancel" }), by, at, id);
+    const changed = await this.db.query(`UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status IN ('open','claimed') AND ${visibleActionCard}`).run(json({ action: "cancel" }), by, at, id);
     if (!changed.changes) return undefined;
     const row = await this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
@@ -2532,7 +2627,7 @@ export class AsyncBusinessStore {
 
   async deferHumanActionCard(id: string, claimToken: string, by: string): Promise<HumanActionCard | undefined> {
     const at = this.timestamp();
-    const changed = await this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?")
+    const changed = await this.db.query(`UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=? AND ${visibleActionCard}`)
       .run(json({ action: "defer" }), by, at, id, claimToken);
     if (!changed.changes) return undefined;
     const row = await this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
@@ -2571,8 +2666,9 @@ export class AsyncBusinessStore {
   }
 
   async getSecretRequest(id: string): Promise<SecretRequest | undefined> {
-    const rows = await this.db.query("SELECT * FROM secret_requests WHERE id=?").all(id);
-    const row = rows[0] as any;
+    const row = await this.db.query(`SELECT request.* FROM secret_requests AS request
+      LEFT JOIN projects AS project ON project.id=request.project_id WHERE request.id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)`).get(id) as any;
     return row ? { id: row.id, projectId: row.project_id, name: row.name, vaultRef: row.vault_ref, status: row.status, metadata: redactStoredValue(parseJson(row.metadata)) as Record<string, unknown>, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
   }
 
@@ -3674,6 +3770,7 @@ export class AsyncBusinessStore {
 
   async authorizeBusinessRun(id: string): Promise<BusinessRun | undefined> {
     return this.atomic(async (transaction) => {
+      if (!await this.lockBusinessRunSystem(transaction, id)) return undefined;
       const run = await this.lockBusinessRun(transaction, id);
       if (!run || (run.status !== "queued" && run.status !== "running")) return run;
       await this.businessRunPlan(transaction, id);
@@ -3683,39 +3780,61 @@ export class AsyncBusinessStore {
   }
 
   async cancelBusinessRun(id: string): Promise<BusinessRun | undefined> {
-    const at = this.timestamp();
     await this.atomic(async (transaction) => {
-      const run = await this.lockBusinessRun(transaction, id);
-      if (!run || run.status === "completed" || run.status === "cancelled") return;
-      const activeProjects = await transaction.query<{ project_id: string | null }>(runningUnitActivityProjects).all(id);
-      const updated = await transaction.query("UPDATE unit_runs SET status='cancelled',session_id=NULL,error='run-cancelled',updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(at, id);
-      if (run.status === "failed" && !updated.changes && !await transaction.query(operatorFaultSignals).get(id)
-        && !await transaction.query(`${recoverableOperatorFaults} AND unit.run_id=?`).get(...recoverableOperatorFaultParams, id)) return;
-      await transaction.query("UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=?").run(at, id);
-      await transaction.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='run-cancelled',completed_at=?
-        WHERE status IN ('queued','claimed') AND id IN (${operatorFaultEnvelopes})`).run(at, id);
-      await transaction.query(`UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE id IN (${operatorFaultSignals})`).run(at, id);
-      await transaction.query(`UPDATE action_requests SET status='cancelled',updated_at=? WHERE source='operator_signal' AND source_id IN (${operatorFaultSignals})`).run(at, id);
-      await transaction.query("UPDATE operator_faults SET status='cancelled',updated_at=? WHERE status IN ('open','waiting_human') AND unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(at, id);
-      await this.updateLinkedImprovements(transaction, run, "failed", at);
-      for (const { project_id } of activeProjects) await this.appendUnitActivityChanged(transaction, run.businessSystemId, project_id);
-      const event = await this.appendEventWith(transaction, "business.run.cancelled", { runId: id, businessSystemId: run.businessSystemId });
-      await this.recordForemanRunResult(transaction, id, "cancelled", event.seq);
+      if (await this.lockBusinessRunSystem(transaction, id)) await this.cancelBusinessRunIn(transaction, id);
     });
     return this.getBusinessRun(id);
+  }
+
+  async cancelBusinessRunIn(transaction: AsyncStateDatabase, id: string): Promise<void> {
+    const at = this.timestamp();
+    const run = await this.lockBusinessRun(transaction, id);
+    if (!run || run.status === "completed" || run.status === "cancelled") return;
+    const activeProjects = await transaction.query<{ project_id: string | null }>(runningUnitActivityProjects).all(id);
+    const updated = await transaction.query("UPDATE unit_runs SET status='cancelled',session_id=NULL,error='run-cancelled',updated_at=? WHERE run_id=? AND status IN ('queued','running','paused','waiting_resources')").run(at, id);
+    if (run.status === "failed" && !updated.changes && !await transaction.query(operatorFaultSignals).get(id)
+      && !await transaction.query(`${recoverableOperatorFaults} AND unit.run_id=?`).get(...recoverableOperatorFaultParams, id)) return;
+    await transaction.query("UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=?").run(at, id);
+    await this.releaseLegacyRunOwners(transaction, id, at, "run-cancelled");
+    await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=0 WHERE run_id=?").run(id);
+    await transaction.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='run-cancelled',completed_at=?
+      WHERE status IN ('queued','claimed') AND id IN (${operatorFaultEnvelopes})`).run(at, id);
+    await transaction.query(`UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE id IN (${operatorFaultSignals})`).run(at, id);
+    await transaction.query(`UPDATE action_requests SET status='cancelled',updated_at=? WHERE source='operator_signal' AND source_id IN (${operatorFaultSignals})`).run(at, id);
+    await transaction.query("UPDATE operator_faults SET status='cancelled',updated_at=? WHERE status IN ('open','waiting_human') AND unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(at, id);
+    await this.updateLinkedImprovements(transaction, run, "failed", at);
+    for (const { project_id } of activeProjects) await this.appendUnitActivityChanged(transaction, run.businessSystemId, project_id);
+    const event = await this.appendEventWith(transaction, "business.run.cancelled", { runId: id, businessSystemId: run.businessSystemId });
+    await this.recordForemanRunResult(transaction, id, "cancelled", event.seq);
+  }
+
+  // Only SQLite databases previously opened by the full control plane have
+  // synchronous Machine attempts and process ownership records.
+  private async releaseLegacyRunOwners(db: AsyncStateDatabase, id: string, at: string, reason: string) {
+    if (this.dbDialect !== "sqlite") return;
+    if ((await asyncTableColumns(db, "machine_attempts")).size) {
+      await db.query("UPDATE machine_attempts SET status='failed',error=?,finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(reason, at, id);
+    }
+    if ((await asyncTableColumns(db, "unit_run_owners")).size) {
+      await db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(id);
+    }
+  }
+
+  appendRecycleEvent(transaction: AsyncStateDatabase, type: "business-system.deleted" | "business-system.restored" | "business-system.purged", data: Record<string, unknown>) {
+    return this.appendEventWith(transaction, type, data);
   }
 
   /** Pause an active run while retaining the persisted Harness session/checkpoint. */
   async pauseBusinessRun(id: string): Promise<BusinessRun | undefined> {
     const at = this.timestamp();
     await this.atomic(async (transaction) => {
+      if (!await this.lockBusinessRunSystem(transaction, id)) return;
       const run = await this.lockBusinessRun(transaction, id);
       if (!run || (run.status !== "queued" && run.status !== "running")) return;
       const activeProjects = await transaction.query<{ project_id: string | null }>(runningUnitActivityProjects).all(id);
       await transaction.query("UPDATE business_runs SET status='paused',updated_at=? WHERE id=? AND status IN ('queued','running')").run(at, id);
       await transaction.query("UPDATE unit_runs SET status='paused',error='run-paused',updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(at, id);
-      await transaction.query("UPDATE machine_attempts SET status='failed',error='run-paused',finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(at, id);
-      await transaction.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(id);
+      await this.releaseLegacyRunOwners(transaction, id, at, "run-paused");
       await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=0 WHERE run_id=?").run(id);
       for (const { project_id } of activeProjects) await this.appendUnitActivityChanged(transaction, run.businessSystemId, project_id);
       await this.appendEventWith(transaction, "business.run.paused", { runId: id, businessSystemId: run.businessSystemId });
@@ -3727,6 +3846,7 @@ export class AsyncBusinessStore {
   async resumeBusinessRun(id: string): Promise<BusinessRun | undefined> {
     const at = this.timestamp();
     await this.atomic(async (transaction) => {
+      if (!await this.lockBusinessRunSystem(transaction, id)) return;
       const run = await this.lockBusinessRun(transaction, id);
       if (!run || run.status !== "paused") return;
       await transaction.query("UPDATE unit_runs SET status='queued',error=NULL,updated_at=? WHERE run_id=? AND status='paused'").run(at, id);
@@ -3740,6 +3860,7 @@ export class AsyncBusinessStore {
 
   async retryBusinessRun(id: string): Promise<BusinessRun | undefined> {
     await this.atomic(async (transaction) => {
+      if (!await this.lockBusinessRunSystem(transaction, id)) return;
       const run = await this.lockBusinessRun(transaction, id);
       if (run) await this.retryBusinessRunIn(transaction, run);
     });
@@ -3901,6 +4022,7 @@ export class AsyncBusinessStore {
   async recoverOperatorFaults(): Promise<void> {
     const candidates = await this.db.query<{ id: string; run_id: string }>(recoverableOperatorFaults).all(...recoverableOperatorFaultParams);
     for (const candidate of candidates) await this.atomic(async (db) => {
+      if (!await this.lockBusinessRunSystem(db, candidate.run_id)) return;
       await this.lockBusinessRun(db, candidate.run_id);
       const row = await db.query(`${recoverableOperatorFaults} AND unit.id=?`).get(...recoverableOperatorFaultParams, candidate.id);
       if (!row) return;
@@ -3915,6 +4037,7 @@ export class AsyncBusinessStore {
     const cutoff = new Date(this.clock.now().getTime() - 60_000).toISOString();
     const unattended = await this.db.query<UnattendedFault>(unattendedFaults).all(cutoff);
     for (const candidate of unattended) await this.atomic(async (db) => {
+      if (!await this.lockBusinessRunSystem(db, candidate.run_id)) return;
       await this.lockBusinessRun(db, candidate.run_id);
       const fault = await db.query<UnattendedFault>(`${unattendedFaults} AND fault.signal_id=?`).get(cutoff, candidate.signal_id);
       if (!fault) return;
@@ -4736,7 +4859,9 @@ export class AsyncBusinessStore {
   }
 
   async listDeliveryWebhooks(businessSystemId: string): Promise<Array<Record<string, unknown>>> {
-    return this.db.query("SELECT * FROM delivery_webhooks WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+    return this.db.query(`SELECT * FROM delivery_webhooks WHERE business_system_id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=delivery_webhooks.business_system_id)
+      ORDER BY created_at,id`).all(businessSystemId);
   }
 
   async listEventDeliveryWebhooks(businessSystemId: string, event: Event): Promise<Array<Record<string, unknown>>> {
@@ -4744,12 +4869,15 @@ export class AsyncBusinessStore {
     const runId = data?.runId ?? data?.run_id;
     if (typeof runId === "string" && (await this.getBusinessRun(runId))?.trigger === packageAcceptanceTrigger) return [];
     return this.db.query(`SELECT * FROM delivery_webhooks WHERE business_system_id=? AND enabled=1
-      AND (after_event_seq<? OR (after_event_seq IS NULL AND created_at<=?)) ORDER BY created_at,id`)
+      AND (after_event_seq<? OR (after_event_seq IS NULL AND created_at<=?))
+      AND NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=delivery_webhooks.business_system_id)
+      ORDER BY created_at,id`)
       .all(businessSystemId, event.seq, event.createdAt);
   }
 
   async getDeliveryWebhook(id: string): Promise<Record<string, unknown> | undefined> {
-    return await this.db.query("SELECT * FROM delivery_webhooks WHERE id=?").get(id) as Record<string, unknown> | undefined;
+    return await this.db.query(`SELECT * FROM delivery_webhooks WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=delivery_webhooks.business_system_id)`).get(id) as Record<string, unknown> | undefined;
   }
 
   async updateDeliveryWebhook(id: string, input: Record<string, unknown>): Promise<void> {
@@ -4762,20 +4890,20 @@ export class AsyncBusinessStore {
   }
 
   async listDeliveries(subscriptionId?: string): Promise<Array<Record<string, unknown>>> {
-    return subscriptionId
-      ? this.db.query("SELECT * FROM deliveries WHERE subscription_id=? ORDER BY created_at,id").all(subscriptionId)
-      : this.db.query("SELECT * FROM deliveries ORDER BY created_at,id").all();
+    const scope = subscriptionId === undefined ? "" : " AND subscription_id=?";
+    return this.db.query(`SELECT * FROM deliveries WHERE ${visibleDelivery}${scope} ORDER BY created_at,id`)
+      .all(...(subscriptionId === undefined ? [] : [subscriptionId]));
   }
 
   async listRecoverableDeliveries(): Promise<Array<Record<string, unknown>>> {
     const now = this.timestamp();
     return this.db.query(`SELECT * FROM deliveries WHERE ${dueDelivery}
-      AND EXISTS (SELECT 1 FROM delivery_webhooks WHERE id=deliveries.subscription_id AND enabled=1)
+      AND EXISTS (SELECT 1 FROM delivery_webhooks WHERE id=deliveries.subscription_id AND enabled=1) AND ${visibleDelivery}
       ORDER BY created_at,id LIMIT 100`).all(now, now);
   }
 
   async getDelivery(id: string): Promise<Record<string, unknown> | undefined> {
-    return await this.db.query("SELECT * FROM deliveries WHERE id=?").get(id) as Record<string, unknown> | undefined;
+    return await this.db.query(`SELECT * FROM deliveries WHERE id=? AND ${visibleDelivery}`).get(id) as Record<string, unknown> | undefined;
   }
 
   async createDelivery(input: Record<string, unknown>): Promise<boolean> {
@@ -4804,6 +4932,10 @@ export class AsyncBusinessStore {
   async claimDelivery(id: string, token: string, claimUntil: string): Promise<Record<string, unknown> | undefined> {
     const now = this.timestamp();
     return this.atomic(async (db) => {
+      const owner = await db.query<{ business_system_id: string }>(`SELECT webhook.business_system_id
+        FROM deliveries AS delivery JOIN delivery_webhooks AS webhook ON webhook.id=delivery.subscription_id
+        WHERE delivery.id=?`).get(id);
+      if (!owner || !await this.lockAvailableBusinessSystem(db, owner.business_system_id)) return undefined;
       await db.query(`UPDATE deliveries SET status='delivering',attempts=attempts+1,next_attempt_at=NULL,claim_token=?,claim_until=?,updated_at=?
         WHERE id=? AND ${dueDelivery} AND EXISTS (
           SELECT 1 FROM delivery_webhooks WHERE id=deliveries.subscription_id AND enabled=1 AND max_attempts>deliveries.attempts)`)

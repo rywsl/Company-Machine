@@ -79,6 +79,7 @@ export class IngressService {
       authenticated = safeEqual(supplied, raw) || safeEqual(supplied, signed);
     }
     if (!authenticated) return { response: reply({ code: "INGRESS_AUTH_FAILED" }, 401) };
+    if (!this.options.store.getIngressRoute(route.id)) return { response: reply({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404) };
     this.accepted.set(route.id, [...recent, now]);
     const externalId = request.headers.get("x-event-id") ?? request.headers.get("x-external-id") ?? undefined;
     const idempotencyKey = request.headers.get("idempotency-key") ?? externalId;
@@ -103,6 +104,7 @@ export class IngressService {
       material = this.options.store.addArtifact({ projectId: route.projectId, recordType: "material", kind: route.sourceKind || "external.json", ref: `material://ingress/${record.id}`, summary: `External ${route.route} payload`, purpose: "External system ingress", status: "sealed", inputs: [], outputs: [], lineage: [], producer: intakeProducer(route.projectId, record.id), metadata: { schema: "mao.business-record/1", ingress_request_id: record.id, content_type: contentType, body_digest: bodyDigest, validation: { state: "passed", checks: ["authentication", "body_limit", "json", "content_digest"] }, payload } });
     } else {
       const bodyRef = await this.options.blob.put(body);
+      if (!this.options.store.getIngressRoute(route.id)) return { response: reply({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404) };
       material = this.options.store.addArtifact({ projectId: route.projectId, recordType: "material", kind: route.sourceKind || "external.binary", ref: `material://ingress/${record.id}`, summary: `External ${route.route} binary`, purpose: "External system ingress", status: "sealed", files: [{ ref: `cas://${bodyRef}`, mediaType: contentType, digest: bodyRef }], producer: intakeProducer(route.projectId, record.id), metadata: { schema: "mao.business-record/1", ingress_request_id: record.id, content_type: contentType, body_digest: bodyRef, validation: { state: "passed", checks: ["authentication", "body_limit", "cas_digest"] } } });
       this.options.store.registerArtifactFiles(material.id, [{ position: 0, digest: bodyRef, size: body.byteLength }]);
     }
@@ -111,6 +113,7 @@ export class IngressService {
     const materialRef = material.ref;
     let run: { id: string } | undefined;
     if (this.options.createRun) run = await this.options.createRun(route.businessSystemId, "ingress", { source_request_id: record.id, ingress_route: route.route }, [materialRef], { externalId, idempotencyKey });
+    if (!this.options.store.getIngressRoute(route.id)) return { response: reply({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404) };
     const updated = this.options.store.updateIngressRequest(record.id, { status: run ? "queued" : "completed", materialRef, runId: run?.id }) ?? record;
     if (run) this.options.events.publish("business-run.created", { run_id: run.id, trigger: "ingress", source_request_id: record.id, material_refs: [materialRef] });
     this.options.events.publish("ingress.queued", { request_id: record.id, material_ref: materialRef, run_id: run?.id });

@@ -319,8 +319,12 @@ export class LineRunner {
     return "ready";
   }
 
-  async run(id: string): Promise<Run> {
+  async run(id: string, signal?: AbortSignal): Promise<Run> {
     for (;;) {
+      if (signal?.aborted) {
+        const { state } = this.runs.get(id);
+        if (state === "PENDING" || state === "RUNNING") this.runs.cancel(id, "business-run");
+      }
       const jobs: string[] = [];
       this.tick(id, (pending) => jobs.push(...pending));
       const run = this.runs.get(id);
@@ -328,7 +332,7 @@ export class LineRunner {
       if (!jobs.length) throw new FactoryError("RUN_STUCK", "产线没有可继续推进的任务", { run: id, state: run.state });
       let waiting = 0;
       for (const job of jobs) if ((await this.runner.run(job)).state === "AWAITING_APPROVAL") waiting += 1;
-      if (waiting > 0 && waiting === jobs.length) return this.runs.get(id);
+      if (!signal?.aborted && waiting > 0 && waiting === jobs.length) return this.runs.get(id);
     }
   }
 

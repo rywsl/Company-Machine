@@ -95,6 +95,7 @@ import { buildConstitutionDraft } from "./constitution-draft";
 import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { buildWebMentionTree } from "./web-mentions";
+import { handleRecycleRequest, isRecycled, purgeExpiredBusinessSystems } from "./business-recycle";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
 import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { defaultTrustedForemanImage, isManagedHarnessImageProfile, isManagedHarnessImageReference, ManagedHarnessImageResolver, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
@@ -799,6 +800,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     return recovered.length;
   };
   const activeKernelMachines = new Map<string, Promise<void>>();
+  const activeKernelCancellations = new Map<string, AbortController>();
   const activeKernelContexts = new Map<string, Context>();
   const legacyResumers = new Map<string, () => void>();
   const legacyResumeKey = (runId: string, unitRunId: string) => `${runId}:${unitRunId}`;
@@ -818,7 +820,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     events.publish("business-conversion.created", conversion);
   };
   const activeBusinessBeanConversions = new Map<string, Promise<string>>();
-  const materializeBusinessArtifactAsBean = async (businessSystemId: string, runId: string, context: Context, artifact: Artifact, upstreamRef?: string): Promise<string> => {
+  const materializeBusinessArtifactAsBean = async (businessSystemId: string, runId: string, context: Context, artifact: Artifact,
+    upstreamRef?: string, upstreamFiles?: readonly { position: number; digest: string }[]): Promise<string> => {
     const legacyBean = artifact.metadata.legacy_bean_id;
     if (!upstreamRef && typeof legacyBean === "string" && legacyBean.length > 0) {
       ensureMaterialToBeanConversion(businessSystemId, artifact, legacyBean, runId);
@@ -829,7 +832,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       throw new Error(`business material ${artifact.ref} has no legacy Bean type`);
     }
     const files = artifact.files ?? [];
-    const grants = new Map(store.artifactFileGrants(upstreamRef ? null : businessSystemId, [artifact.id]).map((grant) => [grant.position, grant]));
+    const grants = new Map((upstreamRef ? upstreamFiles ?? [] : store.artifactFileGrants(businessSystemId, [artifact.id]))
+      .map((grant) => [grant.position, grant]));
     const stage = join(context.root, "tmp", `business-input-${store.uuid()}`);
     mkdirSync(stage, { recursive: true });
     try {
@@ -849,6 +853,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const facts = artifact.metadata.legacy_facts && typeof artifact.metadata.legacy_facts === "object" && !Array.isArray(artifact.metadata.legacy_facts)
         ? artifact.metadata.legacy_facts as Record<string, unknown> : {};
       const bean = await context.warehouse.add({ type, meta, files: paths });
+      if (!store.getBusinessRun(runId)) throw new Error("business run is unavailable");
       context.warehouse.sealMany([[bean.id, facts]], null, digestBytes(canonicalBytes({ artifact: artifact.id, type, facts })));
       if (!upstreamRef) store.updateArtifactMetadata(artifact.id, { legacy_bean_id: bean.id, legacy_type: type, legacy_facts: facts });
       ensureMaterialToBeanConversion(businessSystemId, artifact, bean.id, runId, upstreamRef);
@@ -861,12 +866,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (!inputs) return undefined;
     const resolveOne = async (value: string) => {
       if (!/^(?:artifact|material|record):\/\//.test(value)) return value;
-      const { record, upstream } = store.resolveBusinessRunMaterialRefs(businessSystemId, runId, [value])[0] ?? {};
+      const { record, upstream, upstreamFiles } = store.resolveBusinessRunMaterialRefs(businessSystemId, runId, [value])[0] ?? {};
       if (!record) throw new Error(`business material ${value} was not found`);
       const conversionKey = `${context.root}:${businessSystemId}:${record.id}`;
       const existing = activeBusinessBeanConversions.get(conversionKey);
       if (existing) return existing;
-      const pending = materializeBusinessArtifactAsBean(businessSystemId, runId, context, record, upstream ? value : undefined)
+      const pending = materializeBusinessArtifactAsBean(businessSystemId, runId, context, record, upstream ? value : undefined, upstreamFiles)
         .finally(() => activeBusinessBeanConversions.delete(conversionKey));
       activeBusinessBeanConversions.set(conversionKey, pending);
       return pending;
@@ -876,7 +881,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       ? await Promise.all(value.map(resolveOne)) : await resolveOne(value);
     return resolved;
   };
-  const materializeLegacyOutputs = async (runId: string, unitRunId: string, context: Context, beanIds: readonly string[]): Promise<string[]> => {
+  const materializeLegacyOutputs = async (runId: string, unitRunId: string, context: Context, beanIds: readonly string[], signal: AbortSignal): Promise<string[]> => {
     const run = store.getBusinessRun(runId);
     const unitRun = run ? store.getUnitRun(runId, unitRunId) : undefined;
     const unit = unitRun ? store.getBusinessUnit(unitRun.unitId) : undefined;
@@ -915,6 +920,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         await context.warehouse.ensureLocal(file.digest);
         await uploads().ensureLocal(file.digest);
       }
+      signal.throwIfAborted();
       const artifact = store.addArtifact({
         projectId: unit.projectId,
         recordType: "material",
@@ -959,6 +965,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const dispatchKernelMachine = (runId: string, unitRunId: string, recovering = false): Promise<void> => {
     const existing = activeKernelMachines.get(unitRunId);
     if (existing) return existing;
+    const cancellation = new AbortController();
+    activeKernelCancellations.set(unitRunId, cancellation);
     const work = (async () => {
       const unitRun = store.getUnitRun(runId, unitRunId);
       const run = store.getBusinessRun(runId);
@@ -980,6 +988,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         const kernel = frozenEpoch
           ? await materializeBusinessKernel(system, root, frozenEpoch, frozenLine)
           : await loadBusinessKernel(system);
+        cancellation.signal.throwIfAborted();
         const frozenInputs = runKernel.inputs && typeof runKernel.inputs === "object" && !Array.isArray(runKernel.inputs)
           ? runKernel.inputs as Record<string, string | string[]> : kernel?.inputs;
         if (!kernel || !frozenInputs) throw new Error("business kernel execution requires kernel.inputs grouped by Line port");
@@ -990,7 +999,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         context = Context.open(root, { clock: store.clock, database: store.db, blob: storage.blob });
         activeKernelContexts.set(unitRunId, context);
         const executableKernel = { ...kernel, inputs: await resolveKernelInputs(system.id, runId, context, frozenInputs) };
+        cancellation.signal.throwIfAborted();
         const execution = createBusinessKernelExecution(context, provider, (signal, resume) => {
+          if (cancellation.signal.aborted) { resume(); return; }
           const summary = typeof signal.summary === "string" ? signal.summary.trim() : "";
           if (!summary) return;
           const kinds = new Set(["permission_request", "secret_request", "resource_request", "blocked", "failed", "artifact_produced", "completed", "question"]);
@@ -1017,15 +1028,17 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
               resume();
             }
           }
-        });
+        }, cancellation.signal);
         const result = legacyRunId
           ? await execution.resume(executableKernel, legacyRunId)
           : await execution.start(executableKernel, (started) => {
             const updated = store.updateBusinessRunMetadata(run.id, { legacy_run_id: started.id, legacy_state: started.state });
             if (updated) events.publish("business-run.legacy.bound", { runId, unitRunId, legacyRunId: started.id, state: started.state });
           });
+        if (cancellation.signal.aborted) return;
         const beanIds = Object.values(result.outputs).flatMap((value) => Array.isArray(value) ? value : [value]).filter((value): value is string => typeof value === "string");
-        const outputs = await materializeLegacyOutputs(runId, unitRunId, context, beanIds);
+        const outputs = await materializeLegacyOutputs(runId, unitRunId, context, beanIds, cancellation.signal);
+        cancellation.signal.throwIfAborted();
         store.updateBusinessRunMetadata(run.id, { legacy_run_id: result.id, legacy_state: result.state });
         const failure = result.state === "SUCCEEDED" ? undefined : (typeof result.error?.message === "string" ? result.error.message : `legacy-run-${result.state.toLowerCase()}`);
         const completed = store.completeUnitRun(unitRun.id, result.state === "SUCCEEDED" ? "completed" : "failed", outputs, failure);
@@ -1034,6 +1047,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           dispatchOperatorRun(runId, completed.id);
         }
       } catch (error) {
+        if (cancellation.signal.aborted) return;
         const failed = store.completeUnitRun(unitRun.id, "failed", [], error instanceof Error ? error.message : String(error));
         if (failed) {
           events.publish("machine.run.failed", { runId, unitRunId, error: failed.error });
@@ -1044,7 +1058,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         activeKernelContexts.delete(unitRunId);
         context?.close();
       }
-    })().finally(() => { activeKernelMachines.delete(unitRunId); });
+    })().finally(() => {
+      activeKernelMachines.delete(unitRunId);
+      activeKernelCancellations.delete(unitRunId);
+    });
     activeKernelMachines.set(unitRunId, work);
     return work;
   };
@@ -1098,6 +1115,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     },
   });
   const dispatchSourceMachine = (runId: string, unitRunId: string, recovering = false): Promise<void> => machineExecutor.dispatch(runId, unitRunId, recovering);
+  const stopKernelRun = async (runId: string): Promise<void> => {
+    const units = store.listUnitRuns(runId);
+    for (const { id } of units) {
+      activeKernelCancellations.get(id)?.abort();
+      legacyResumers.get(legacyResumeKey(runId, id))?.();
+    }
+    await Promise.all(units.map(({ id }) => activeKernelMachines.get(id)));
+  };
   const activeFactoryContinuations = new Map<string, Promise<void>>();
   const captureRunKernel = async (system: BusinessSystem) => {
     const kernel = await loadBusinessKernel(system);
@@ -1178,7 +1203,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const url = new URL(request.url);
     if (url.pathname === browserCallbackPath) return browserWorkbench.callback(request);
     if (archiveRoutesAvailable && isArchiveRoute(url.pathname)) return archiveRequest(request);
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
     const factoryLinksPath = url.pathname === "/api/v1/factory/links" || url.pathname === "/api/v1/factory/links/disconnect";
     const authoredMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/authored$/);
     const browserMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/browser(?:\/([^/]+)\/rollback)?$/);
@@ -1253,6 +1278,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal.role === "foreman" && (url.pathname === "/api/v1/talk" || url.pathname === "/api/v1/foreman/inbox") && request.method === "GET") {
         return response({ code: "FORBIDDEN_SCOPE", message: "范围厂长需要通过具体业务系统上下文读取对话" }, 403);
       }
+    }
+    if (principal && (url.pathname === "/api/v1/recycle-bin" || url.pathname.startsWith("/api/v1/business-systems/"))) {
+      const result = await handleRecycleRequest(request, url.pathname, {
+        store, response, canManage: !trustedMailbox && canMutate(principal, "foreman"),
+        allowed: id => canAccessSystem(principal, id),
+        notify: event => events.notifyCommitted(event),
+        stopRun: async id => { await Promise.all([operator.cancelRun(id), machineExecutor.cancelRun(id), stopKernelRun(id)]); },
+        reconcile: () => machineWeb.reconcile(),
+      });
+      if (result) return result;
     }
     if (factoryLinksPath && principal) {
       if (request.method === "GET" && url.pathname === "/api/v1/factory/links") {
@@ -3172,6 +3207,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (scope === "workarea") {
         const businessSystem = store.getBusinessSystem(workarea!);
         if (businessSystem) return response(graphProjection(store, scope, workarea));
+        if (await isRecycled(store.db, workarea!)) return response({ code: "WORKAREA_NOT_FOUND" }, 404);
         const registryGraph = await registryWorkareaProjection(store, storageRoot, workarea!);
         return registryGraph ? response(registryGraph) : response({ code: "WORKAREA_NOT_FOUND", message: "生产单元不存在" }, 404);
       }
@@ -4246,7 +4282,8 @@ async function factoryGraphProjection(store: SqliteStore, storageRoot: string) {
   const businessGraph = businessFactoryGraphProjection(store);
   const snapshot = await factoryRegistrySnapshot(store, storageRoot);
   if (!snapshot) return businessGraph;
-  const lineKeys = snapshot.keys("Line");
+  const recycledIds = new Set(store.db.query<{ business_system_id: string }>("SELECT business_system_id FROM business_recycle_bin").all().map(row => row.business_system_id));
+  const lineKeys = snapshot.keys("Line").filter(key => !recycledIds.has(key));
   const businessRuns = businessRunFactsByLine(store, lineKeys);
   const activeByLine = legacyActiveUnitsByLine(store);
 
@@ -4609,7 +4646,16 @@ function businessFactoryGraphProjection(store: SqliteStore, principal?: AuthPrin
     (systemId, assignedProjectId) => (!projectId || assignedProjectId === projectId)
       && (!principal || canAccessSystem(principal, systemId)
         || Boolean(assignedProjectId && (principal.projects?.has("*") || principal.projects?.has(assignedProjectId)))));
-  const nodes = systems.map((system, index) => ({ id: system.id, type: "workarea", group: "factory", label: system.name, position: { x: 180 + (index % 3) * 300, y: 160 + Math.floor(index / 3) * 200 }, status: system.status === "active" ? "ready" : system.status, metadata: { description: system.description, ...(counts.get(system.id) ?? { active: 0, project_count: 0 }), ...(system.status !== "active" ? { workarea_status: system.status } : {}) } }));
+  const nodes = systems.map((system, index) => ({
+    id: system.id, type: "workarea", group: "factory", label: system.name,
+    position: { x: 180 + (index % 3) * 300, y: 160 + Math.floor(index / 3) * 200 },
+    status: system.status === "active" ? "ready" : system.status,
+    metadata: {
+      description: system.description, ...(counts.get(system.id) ?? { active: 0, project_count: 0 }),
+      ...(system.status !== "active" ? { workarea_status: system.status } : {}),
+      can_delete: !principal || canMutate(principal, "foreman") && canAccessSystem(principal, system.id),
+    },
+  }));
   return { scope: "factory", id: "factory", title: "工厂", nodes, edges: factoryLinkEdges(store.listFactoryLinks(), new Set(nodes.map((node) => node.id))) };
 }
 
@@ -4894,6 +4940,13 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
   let gatewayReady: Promise<void> = Promise.resolve();
   let server: ReturnType<typeof Bun.serve> | undefined;
   try {
+    let cleanup: Promise<void> | undefined;
+    const cleanRecycleBin = () => {
+      if (!cleanup) cleanup = purgeExpiredBusinessSystems(app.store, app.storage.secret)
+        .catch(error => console.error("Recycle bin cleanup failed", redactText(String(error))))
+        .finally(() => { cleanup = undefined; });
+    };
+    cleanRecycleBin();
     server = Bun.serve({
       port: options.port ?? Number(process.env.PORT ?? 3000),
       hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
@@ -4928,6 +4981,8 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
       }
     }, 250);
     const faultRecovery = setInterval(() => {
+      try { cleanRecycleBin(); }
+      catch (error) { console.error("Recycle bin cleanup failed", redactText(String(error))); }
       if (options.dispatchWork !== false) {
         try { app.recoverQueuedWork(); }
         catch (error) { console.error("Scheduled work recovery failed", redactText(error instanceof Error ? error.message : String(error))); }
@@ -4942,6 +4997,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
         clearInterval(externalWork);
         clearInterval(faultRecovery);
         draining = true;
+        await cleanup;
         try { await app.shutdown(); } finally {
           // Let Bun flush the final SSE chunk before retiring idle keep-alive connections.
           await new Promise(resolve => setTimeout(resolve, 0));

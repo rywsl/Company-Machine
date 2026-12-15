@@ -26,7 +26,7 @@ export class Runner {
   readonly instances: Instances;
 
   constructor(readonly context: Context, readonly snapshot: Snapshot, readonly provider: ContainerProvider,
-    readonly options: { onOperatorSignal?: (signal: Record<string, unknown>, resume: () => void) => void | Promise<void>; gateway?: ServiceGateway; instances?: Instances } = {}) {
+    readonly options: { onOperatorSignal?: (signal: Record<string, unknown>, resume: () => void) => void | Promise<void>; gateway?: ServiceGateway; instances?: Instances; signal?: AbortSignal } = {}) {
     this.jobs = new JobStore(context.db, context.clock, context.ids);
     this.approvals = new Approvals(context, snapshot, this.jobs);
     this.receipts = new ReceiptStore(context);
@@ -137,6 +137,7 @@ export class Runner {
     this.jobs.acquireExecution(id);
 
     try {
+      if (this.options.signal?.aborted) return this.cancelJob(job);
       if (error) {
         return this.context.db.transaction(() => {
           const current = this.jobs.get(id);
@@ -149,6 +150,20 @@ export class Runner {
     } finally {
       this.jobs.releaseExecution(id);
     }
+  }
+
+  private cancelJob(job: Job): Job {
+    if (terminalStates.has(job.state)) return job;
+    const cause = { code: "RUN_CANCELLED" };
+    const error = job.phase === "execute" && this.snapshot.spec(job.station).role === "sink" && this.receipts.forJob(job.id)
+      ? { code: "SINK_OUTCOME_UNKNOWN", detail: { job: job.id, cause } } : cause;
+    return this.context.db.transaction(() => {
+      if (job.state === "AWAITING_APPROVAL" || job.state === "AWAITING_FOREMAN") {
+        this.approvals.closePending({ jobId: job.id, attempt: job.attempt }, "产线运行已取消");
+        this.jobs.transition(job.id, "FAILED", { error });
+      }
+      return this.jobs.transition(job.id, "DEAD", { error });
+    }).immediate();
   }
 
   private async runLoop(initial: Job): Promise<Job> {
@@ -178,6 +193,7 @@ export class Runner {
       return this.failSink(job, { code: "OPERATOR_INTERRUPTED" });
     }
     while (!terminalStates.has(job.state)) {
+      if (this.options.signal?.aborted) return this.cancelJob(job);
       if (job.state === "FAILED" || job.state === "REJECTED") {
         const limit = station.limits?.retries?.[job.state.toLowerCase()] ?? 0;
         const retry = this.jobs.countTransitions(job.id, job.state) <= limit;
@@ -216,10 +232,12 @@ export class Runner {
           if (terminalStates.has(job.state)) return job;
         }
         if (job.state !== "GATING") job = await this.runAttempt(job);
+        if (this.options.signal?.aborted) return this.cancelJob(this.jobs.get(job.id));
         if (job.phase === "propose" && job.state === "AWAITING_APPROVAL") return job;
         if (job.state === "GATING") job = await this.finishAttempt(job);
       } catch (error) {
         job = this.jobs.get(job.id);
+        if (this.options.signal?.aborted) return this.cancelJob(job);
         if (terminalStates.has(job.state) || job.state === "FAILED" || job.state === "REJECTED") throw error;
         const factoryError = error instanceof FactoryError || error instanceof PodmanError;
         const failure = {
@@ -283,6 +301,7 @@ export class Runner {
     return runStationAttempt(job, {
       root: this.context.root, snapshot: this.snapshot, provider: this.provider,
       warehouse: this.context.warehouse, instances: this.instances, gateway: this.options.gateway,
+      signal: this.options.signal,
       loadInputs: (current) => this.loadInputs(current), getJob: (id) => this.jobs.get(id),
       transition: (id, state, patch) => this.jobs.transition(id, state, patch),
       listApprovals: (current) => this.approvals.list({ jobId: current.id, attempt: current.attempt }),
@@ -354,6 +373,7 @@ export class Runner {
   }
 
   private async finishAttempt(job: Job): Promise<Job> {
+    this.options.signal?.throwIfAborted();
     const attemptRoot = this.attemptPath(job);
     const outDir = join(attemptRoot, "out");
     const station = this.snapshot.spec(job.station);
@@ -372,10 +392,11 @@ export class Runner {
         return this.jobs.transition(job.id, "FAILED", { error: { code: "HARVEST_FAILED", detail: result } });
       }
     }
-    const gate = new Gate(this.snapshot, this.context.warehouse, join(attemptRoot, "gate"), this.provider, job.timeoutMs);
+    const gate = new Gate(this.snapshot, this.context.warehouse, join(attemptRoot, "gate"), this.provider, job.timeoutMs, this.options.signal);
     const report = await gate.inspect(job.station, {
       jobId: job.id, attempt: job.attempt, outDir, inputs, params: job.params,
     });
+    this.options.signal?.throwIfAborted();
     if (report.data.verdict !== "pass") {
       const error = report.data.verdict === "error";
       return this.jobs.transition(job.id, error ? "FAILED" : "REJECTED", {
@@ -401,6 +422,7 @@ export class Runner {
         if (!(error instanceof SyntaxError)) throw error;
         return this.jobs.transition(job.id, "REJECTED", { feedback: "- E-SCHEMA: plan.json 不是有效的 JSON", error: { code: "PLAN_INVALID" } });
       }
+      this.options.signal?.throwIfAborted();
       const runs = new RunStore(this.context.db, this.context.clock, this.context.ids);
       const checked = compilePlan(this.snapshot, document, { plannerKey: job.station, run: runs.get(runId), deferRunBudget: true });
       const missing = recordPlanResolutions(this.context, this.snapshot, checked.resolutions);
@@ -457,6 +479,7 @@ export class Runner {
     if (receipt.status === "claimed") {
       try {
         const payload = await readReceiptPayload(ctl, job.id) ?? renderReceiptPayload(recipe.receipt, inputs, job.params);
+        this.options.signal?.throwIfAborted();
         if (!payload) throw new FactoryError("RECEIPT_MISSING", "发布工位没有留下回执", { job: job.id });
         receipt = this.receipts.publish(receipt.id, payload);
       } catch (error) {
@@ -465,7 +488,8 @@ export class Runner {
       }
     }
     if (receipt.status === "verified") return this.jobs.transition(job.id, "SEALED");
-    const result = await verifyReceipt(this.context, this.snapshot, this.provider, receipt);
+    const result = await verifyReceipt(this.context, this.snapshot, this.provider, receipt, this.options.signal);
+    this.options.signal?.throwIfAborted();
     const receiptId = receipt.id;
     return this.context.db.transaction(() => {
       this.receipts.settle(receiptId, result);

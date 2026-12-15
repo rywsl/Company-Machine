@@ -101,6 +101,7 @@ import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitu
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { defaultTrustedForemanImage, HarnessImagePreparation, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
+import { handleRecycleRequest, isRecycled, purgeExpiredAsyncBusinessSystems } from "./business-recycle";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
 import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
@@ -601,7 +602,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
   const runAdmissionDenied = async (business: AsyncBusinessStore, systemId: string) => {
     const system = await business.getBusinessSystem(systemId);
-    return runAcceptanceFailure(system, typeof system?.metadata.bundleInstallationId === "string" ? await business.listBusinessSystems() : []);
+    return runAcceptanceFailure(system, typeof system?.metadata.bundleInstallationId === "string" ? await business.listBusinessSystems(true) : []);
   };
   const startFactoryContinuation = async (business: AsyncBusinessStore, dispatchers: AsyncDispatchers, { sourceRunId, targetSystemId }: FactoryRunContinuation) => {
     const system = await business.getBusinessSystem(targetSystemId);
@@ -890,6 +891,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const roleDenied = (...roles: AuthRole[]) => !roleAllowed(...roles)
         ? response({ code: "FORBIDDEN_ROLE", message: "当前凭据角色不能执行此操作" }, 403)
         : undefined;
+      if (principal && (url.pathname === "/api/async/recycle-bin" || url.pathname.startsWith("/api/async/business-systems/"))) {
+        const result = await handleRecycleRequest(request, url.pathname, {
+          store: business, response, canManage: !mailboxRequest && roleAllowed("foreman"),
+          allowed: hasWholeSystemScope, stopRun: cancelRun, reconcile: async () => (await machineWeb).reconcile(),
+        });
+        if (result) return result;
+      }
       if (url.pathname === "/api/async/factory/links" && method === "GET") {
         const systems = (await visibleAsyncSystems()).filter((system) => !businessSystemHidden(system));
         return response(factoryLinkListing(systems, await business.listFactoryLinks()));
@@ -1231,7 +1239,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             && (hasWholeSystemScope(id) || Boolean(projectId && (principal?.projects?.has("*") || principal?.projects?.has(projectId)))));
           const systems = allSystems.filter((system) => !businessSystemHidden(system));
           const nodes = systems.map((item, index) => ({ id: item.id, type: "workarea", group: "factory", label: item.name, status: item.status === "active" ? "ready" : item.status,
-            metadata: { ...(counts.get(item.id) ?? { active: 0, project_count: 0 }), ...(item.status !== "active" ? { workarea_status: item.status } : {}) }, position: position(index, item.metadata.position) }))
+            metadata: { ...(counts.get(item.id) ?? { active: 0, project_count: 0 }), ...(item.status !== "active" ? { workarea_status: item.status } : {}),
+              can_delete: roleAllowed("foreman") && hasWholeSystemScope(item.id) }, position: position(index, item.metadata.position) }))
             .filter((node) => !factorySystems || factorySystems.has(node.id));
           const edges = factoryLinkEdges(links, new Set(nodes.map((node) => node.id)));
           return { scope: "factory", id: "factory", title: "Factory", nodes, edges };
@@ -1874,9 +1883,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const bundleMatch = url.pathname.match(/^\/api\/async\/business-bundles\/([^/]+)(?:\/(accept|rollback))?$/);
       if (bundleMatch) {
         const installationId = id(bundleMatch[1]);
-        const systems = (await business.listBusinessSystems()).filter((system) => system.metadata.bundleInstallationId === installationId);
+        const systems = (await business.listBusinessSystems(true)).filter((system) => system.metadata.bundleInstallationId === installationId);
         if (!systems.length) return response({ code: "BUNDLE_NOT_FOUND", message: "导入安装实例不存在" }, 404);
         if (systems.some((system) => !hasWholeSystemScope(system.id))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有完整业务 bundle 权限" }, 403);
+        for (const system of systems) {
+          if (system.status === "archived" && await isRecycled(business.db, system.id)) {
+            return response({ code: "BUNDLE_MEMBER_RECYCLED", message: "请先从回收站恢复该业务包的生产单元" }, 409);
+          }
+        }
         if (method === "GET" && !bundleMatch[2]) {
           const members = await Promise.all(systems.map(async (system) => {
             const projects = await business.listProjects(system.id);
@@ -3814,6 +3828,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (method === "GET" && !url.pathname.startsWith("/api/")) return webStaticResponse(url.pathname, options.env?.MAO_WEB_DIST);
       return response({ error: "route not found" }, 404);
     } catch (error) {
+      if (error instanceof FactoryError && error.code === "BUSINESS_SYSTEM_NOT_FOUND") return response({ code: error.code }, 404);
       const message = redactError(error instanceof Error ? error.message : String(error));
       return response({ code: "INTERNAL_ERROR", message: "异步控制面处理失败", detail: { diagnostic: message.slice(0, 240) } }, 500);
     }
@@ -3844,7 +3859,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
 export async function startAsyncServer(options: AsyncBusinessAppOptions & { port?: number; hostname?: string } = {}): Promise<AsyncServer> {
   const app = createAsyncApp(options);
   let draining = false;
-  await Promise.all([app.store, app.legacy]);
+  const [store] = await Promise.all([app.store, app.legacy]);
+  try { await purgeExpiredAsyncBusinessSystems(store, app.storage.secret); }
+  catch (error) { console.error("Recycle bin cleanup failed", redactError(String(error))); }
   await app.recoverQueuedWork();
   const web = await app.machineWeb;
   let gatewayReady: Promise<void> = Promise.resolve();
@@ -3866,6 +3883,12 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
   });
   gatewayReady = web.attach(server.port);
   try { await gatewayReady; } catch (error) { await server.stop(true); await app.shutdown(); throw error; }
+  let cleanup: Promise<void> | undefined;
+  const recycleTimer = setInterval(() => {
+    if (!cleanup) cleanup = purgeExpiredAsyncBusinessSystems(store, app.storage.secret)
+      .catch(error => console.error("Recycle bin cleanup failed", redactError(String(error))))
+      .finally(() => { cleanup = undefined; });
+  }, 60_000);
   const polling = setInterval(() => {
     void web.reconcile().catch(() => {});
     void app.recoverQueuedWork().catch((error) => {
@@ -3874,7 +3897,9 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
   }, 5_000);
   return { app, server, shutdown: async () => {
     clearInterval(polling);
+    clearInterval(recycleTimer);
     draining = true;
+    await cleanup;
     try { await app.shutdown(); } finally {
       await new Promise(resolve => setTimeout(resolve, 0));
       await server.stop(true);

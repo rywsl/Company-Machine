@@ -941,7 +941,10 @@ export class AsyncOperatorCoordinator {
     if (projectId && project?.businessSystemId !== businessSystemId) throw new Error("operator-project-unavailable");
     const sources = projectId ? await store.listProjectSources(projectId) : [];
     const materials = await store.resolveBusinessRunMaterialRefs(businessSystemId, runId, claimed.inputs);
-    const grants = await store.artifactFileGrants(materials.flatMap(({ record }) => record ? [record.id] : []));
+    const grants = [
+      ...await store.artifactFileGrants(materials.flatMap(({ record, upstream }) => record && !upstream ? [record.id] : []), businessSystemId),
+      ...materials.flatMap(({ upstreamFiles }) => upstreamFiles ?? []),
+    ];
     const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
     const developer = isDeveloperOperator(unit);
     const stage = this.options.materialStage?.();
@@ -1187,8 +1190,11 @@ export class AsyncOperatorCoordinator {
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, sources, sourceMounts);
       stage = profile.image || !developer ? this.options.materialStage?.() : undefined;
-      const artifactIds = materials.flatMap(({ record, upstream }) => record && (stage || upstream) ? [record.id] : []);
-      const grants = await store.artifactFileGrants(artifactIds);
+      const localArtifactIds = materials.flatMap(({ record, upstream }) => record && stage && !upstream ? [record.id] : []);
+      const grants = [
+        ...await store.artifactFileGrants(localArtifactIds, unit.businessSystemId),
+        ...materials.flatMap(({ upstreamFiles }) => upstreamFiles ?? []),
+      ];
       if (!profile.image && grants.length && !stage) nativeInputStage = this.options.materialStage?.();
       const mounted = await (stage ?? nativeInputStage)?.prepareInputs(grants, { native: !profile.image });
       const positions = new Map(mounted?.files.map((file) => [file.artifactId + ":" + file.position, file]));
