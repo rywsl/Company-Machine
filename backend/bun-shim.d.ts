@@ -38,6 +38,7 @@ declare module "node:util" {
 }
 
 declare module "node:zlib" {
+  export function deflateRawSync(bytes: Uint8Array): Buffer;
   export function inflateSync(bytes: Uint8Array, options?: { maxOutputLength?: number }): Buffer;
 }
 
@@ -115,6 +116,8 @@ declare module "node:path" {
 }
 
 declare module "node:fs/promises" {
+  export const chmod: (path: string, mode: number) => Promise<void>;
+  export const symlink: (target: string, path: string) => Promise<void>;
   export const lstat: (path: string) => Promise<ReturnType<typeof import("node:fs").lstatSync>>;
   export const realpath: (path: string) => Promise<string>;
   export const open: (path: string, flags: string | number, mode?: number) => Promise<{
