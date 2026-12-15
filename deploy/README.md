@@ -22,7 +22,7 @@ systemctl --user enable --now mao-control-plane.service
 curl --fail http://127.0.0.1:3000/healthz
 ```
 
-`/healthz` checks process liveness. `/readyz` checks SQLite and the configured Podman or Kiri runtime. A failed readiness response keeps the service running for recovery while preventing a process manager from treating the control plane as ready.
+`/healthz` reports liveness and release identity. `/readyz` queries the state database on every request and checks the configured runtime with a five-second cache. Expect 200 when ready and 503 on failure. The full service returns `ok` and runtime health details. The async service returns `ready` and the runtime name. Set `PORT=3000` in the service environment to use the examples below in both modes. The service starts `backend/src/index.ts`, which defaults to 3000 in full mode and 8787 with `MAO_ASYNC_SQL=1`.
 
 For Linux Podman, enable the rootless socket for the same user. The control plane and Podman CLI intentionally share the user and filesystem namespace so local project sources, material files and Foreman mailbox mounts remain usable.
 

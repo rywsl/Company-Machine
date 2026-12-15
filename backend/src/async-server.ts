@@ -347,7 +347,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
   const runtimeHealth = async (refresh = false): Promise<RuntimeHealth> => {
     const now = runtimeNow();
-    if (!refresh && runtimeCache && now - runtimeCache.at < 5_000) return runtimeCache.health;
+    if (!refresh && runtimeCache && now - runtimeCache.at < 5) return runtimeCache.health;
     const previous = runtimeCache;
     const pending = runtimeHealthPromise ?? (runtimeHealthPromise = (async () => {
       const health = await runtime.health();
@@ -777,6 +777,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (url.pathname === browserCallbackPath.replace("/v1/", "/async/")) return (await browserWorkbench).callback(request);
     const download = /^\/api\/archive-downloads\/([^/]+)$/.exec(url.pathname);
     if (download && (method === "GET" || method === "HEAD")) return archiveDownloadResponse(request, asyncRoot, download[1], (await storePromise).clock);
+    if (method === "GET" && url.pathname === "/readyz") {
+      try {
+        await (await storePromise).checkReadiness();
+        const health = await runtimeHealth();
+        return response({ ready: health.available, runtime: runtime.name }, health.available ? 200 : 503);
+      } catch {
+        return response({ ready: false, runtime: runtime.name }, 503);
+      }
+    }
     try {
       const baseStore = await storePromise;
       const business = mailboxTransaction?.store ?? baseStore;
@@ -817,10 +826,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return (await browserWorkbench).handle(request, { admin: principal?.role === "admin", mailbox: mailboxRequest, inboxId,
             canProject: async projectId => !principal?.scoped || principal.role === "admin" || Boolean(principal.projects?.has(projectId) || explicitSystemScope(principal,(await business.getProject(projectId))?.businessSystemId ?? "")),
             transaction: mailboxTransaction?.store, afterCommit: mailboxTransaction ? wake => { mailboxTransaction.afterCommit.push(wake); } : undefined });
-        }
-        if (method === "GET" && url.pathname === "/readyz") {
-          const health = await runtimeHealth();
-          return response({ ready: health.available, runtime: runtime.name }, health.available ? 200 : 503);
         }
         if (method === "POST" && url.pathname === "/api/async/business-systems/import-package") {
           if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以导入业务包" }, 403);

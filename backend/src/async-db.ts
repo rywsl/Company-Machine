@@ -293,6 +293,10 @@ export class AsyncBusinessStore {
     for (const listener of this.eventListeners) queueMicrotask(() => { void Promise.resolve(listener(event)).catch(() => {}); });
   }
 
+  async checkReadiness(): Promise<void> {
+    await this.db.query("SELECT 1").get();
+  }
+
   async init(): Promise<void> {
     const schema = `
       CREATE TABLE IF NOT EXISTS business_systems (
