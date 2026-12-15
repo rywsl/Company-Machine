@@ -19,8 +19,8 @@ bun run factory archive --help
 | --- | --- |
 | `serve` / `web` | Start a persistent server on port 3000 by default in either mode. The former reads the listening configuration and the latter binds to loopback. Build the Web App first. |
 | `status` | Inspect local state. Check the working directory and `FACTORY_ROOT` first. |
-| `runtime status` | Check the container runtime. |
-| `runtime ensure-ready` / `runtime doctor` | Attempt readiness and diagnose problems. The latter accepts `--image` to test a SHA-256 digest-pinned image. |
+| `runtime status` | Check the selected runtime, including local Bun. |
+| `runtime ensure-ready` / `runtime doctor` | Attempt readiness and diagnose problems. In container mode the latter accepts `--image` to test a SHA-256 digest-pinned image. |
 | `project intake --name NAME --folder PATH` | Add a local project. Use `--repo URL` for a real repository instead. |
 | `business graph SYSTEM` / `business units SYSTEM` | Inspect the graph and its steps. |
 | `business bind SYSTEM UNIT --harness ID` | Change an Operator binding. Optionally specify `--model ID`. |

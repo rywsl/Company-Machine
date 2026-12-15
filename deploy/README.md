@@ -1,6 +1,6 @@
 # MAO Podman deployment
 
-The control plane is a Bun process and launches official Harnesses through the embedded rootless Podman or headless Kiri provider. The supported production topology runs Bun as the same user that owns the local container runtime. This keeps project and material bind mounts in one host path namespace. In this guide, `factory` is shorthand for `bun run factory` from the repository root.
+The Bun control plane defaults to trusted local execution. For the container deployment below, select Podman or Kiri in Settings or set `MAO_CONTAINER_RUNTIME=podman` or `MAO_CONTAINER_RUNTIME=kiri` before first launch. The supported production topology runs Bun as the same user that owns the local container runtime. This keeps project and material bind mounts in one host path namespace. In this guide, `factory` is shorthand for `bun run factory` from the repository root.
 
 For a pinned DeepSeek container image using `dsh-acp` 0.4.41, warm the vendor runtime during the image build and set `DSH_ACP_CACHE_DIR` in the image to that cache. Cold expansion of the bundled runtime can exhaust the Operator's 256 MiB `/tmp`. Keep the runtime cache in the image and let the control plane mount the separate UnitRun session directory at launch.
 
@@ -25,7 +25,7 @@ systemctl --user enable --now mao-control-plane.service
 curl --fail http://127.0.0.1:3000/healthz
 ```
 
-`/healthz` reports liveness and release identity. `/readyz` queries the state database on every request and checks the configured runtime with a five-second cache. Expect 200 when ready and 503 on failure. The full service returns `ok` and runtime health details. The async service returns `ready` and the runtime name. Set `PORT=3000` in the service environment to use the examples below in both modes. The service starts `backend/src/index.ts`, which defaults to 3000 in full mode and 8787 with `MAO_ASYNC_SQL=1`.
+`/healthz` reports liveness and release identity. `/readyz` queries the state database on every request and checks the selected local or container runtime with a five-second cache. Expect 200 when ready and 503 on failure. The full service returns `ok` and runtime health details. The async service returns `ready` and the runtime name. Set `PORT=3000` in the service environment to use the examples below in both modes. The service starts `backend/src/index.ts`, which defaults to 3000 in full mode and 8787 with `MAO_ASYNC_SQL=1`.
 
 For Linux Podman, enable the rootless socket for the same user. The control plane and Podman CLI intentionally share the user and filesystem namespace so local project sources, material files and Foreman mailbox mounts remain usable.
 
@@ -85,9 +85,9 @@ Verify the business probe returns the registered value. For a rollback drill wit
 
 ## Browser runtime
 
-The built-in browser prefers an installed, pinned **Google Chrome** and never downloads a browser at process startup. Downloads happen only after an administrator enables the built-in browser feature and no usable installation exists.
+The built-in browser prefers installed **Google Chrome or Chromium** and never downloads a browser at process startup. Downloads happen only after an administrator enables the built-in browser feature and no usable installation exists.
 
-- Set `MAO_CHROME_EXECUTABLE` to a fixed Google Chrome binary in the image or a bind-mounted host installation, and `MAO_CHROME_MAJOR` to the expected major version (default `158`). The control plane validates the actual version and reports a clear error when it differs.
+- Optionally set `MAO_CHROME_EXECUTABLE` to the browser executable and `MAO_CHROME_MAJOR` to require a specific major version. By default MAO detects the actual browser version. The control plane validates the actual version and reports a clear error when it differs.
 - Without a configured installation, the existing installer downloads Chrome for Testing and keeps the install progress in the browser settings. The GeoIP lookup selects `https://cdn.npmmirror.com/binaries/chrome-for-testing` for mainland China and `https://storage.googleapis.com/chrome-for-testing-public` elsewhere. Override with `MAO_CHROME_DOWNLOAD_MIRROR`; pin a version with `MAO_CHROME_CFT_VERSION`, or force the region with `MAO_GEOIP_COUNTRY`.
 - `rebrowser-puppeteer-core` is a browser-control dependency only; it does not download a browser. The browser host runs on Bun, not Node.
 - Ordinary browser tabs run headless with a normal desktop User-Agent and virtual screen, so the workbench does not open a visible Chrome window. Only an explicit authorization handoff opens a headed Chrome window when a display is available. A container without a display keeps the headless path for authorization too.

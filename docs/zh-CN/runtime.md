@@ -11,11 +11,21 @@
 在仓库根目录按[首次运行](getting-started.md)构建并启动服务。`bun run backend:dev` 默认监听 `127.0.0.1:3000`，启用 `MAO_ASYNC_SQL=1` 时默认端口为 `8787`。`bun run factory serve` 和 `bun run factory web` 在两种模式下都默认使用 `3000`。通过 `PORT` 指定其他端口，`HOST` 控制监听地址，其中 `factory web` 固定绑定 `127.0.0.1`。服务和管理命令应使用同一账号、`FACTORY_ROOT` 和存储配置。修改进程环境后重启服务。
 
 - `GET /healthz` 检查进程及发布健康状态。
-- `GET /readyz` 检查数据库和容器运行时。默认模式看 `ok`，异步模式看 `ready`，均以 HTTP 200 判断就绪。遇到 503 时保留服务排查，两种模式每次均检查数据库，容器运行时健康结果按单调时钟缓存 5 秒。另行验证模型、物料存储、凭据和一次实际业务运行。
+- `GET /readyz` 检查数据库和所选运行时。默认模式看 `ok`，异步模式看 `ready`，均以 HTTP 200 判断就绪。遇到 503 时保留服务排查，两种模式每次均检查数据库，运行时健康结果按单调时钟缓存 5 秒。另行验证模型、物料存储、凭据和一次实际业务运行。
+
+## 本机运行
+
+在仓库根目录执行 `bun start`。首次启动使用 `bun.lock` 准备缺少的浏览器驱动，在 `.factory` 初始化 SQLite、文件存储和本地保险箱。已有 Web 构建时无需全量安装开发依赖。受限网络可以在启动前设置 `BUN_CONFIG_REGISTRY`。切换运行模式无需重新初始化数据。
+
+- 「设置 → 运行环境 → 运行模式」默认选「本机」。选择「容器 · Podman」或「容器 · Kiri」并保存后，后续任务使用所选引擎。原有本机 Harness 可以单独选择运行位置。切回本机时，已存的容器镜像仍可供以后切回使用。新工厂也可通过 `MAO_CONTAINER_RUNTIME` 指定 `local`、`podman` 或 `kiri`。已保存的选择优先。
+- 本机模式按系统账号权限启动子进程。工位使用独立工作目录、临时文件和邮箱，源码副本与凭据按任务准备。Web Machine 使用本机回环端口。程序仍有该系统账号的文件和网络权限。只运行可信代码。需要硬性网络、文件或资源隔离时，应使用支持这些限制的容器并单独验收。
+- 选择 Codex 或 Claude Code 时优先复用已有 ACP 程序和 CLI。缺少协议适配器时下载锁定的适配器和必要运行时。缺少 CLI 时按所选 Harness 准备受管包。首次安装需要网络。登录、密钥和模型服务需自行提供。仅有镜像的业务需要提供本机可执行入口。业务依赖的原生程序和外部服务仍需可用。
+- 在设置中启用内置浏览器时，优先复用本机 Chrome 或 Chromium。各账号使用独立资料目录。可用 `MAO_CHROME_EXECUTABLE` 指定程序，按需用 `MAO_CHROME_MAJOR` 固定主版本。缺少浏览器时独立安装 Chrome for Testing，`MAO_CHROME_CFT_VERSION` 只指定下载版本。Linux 还需要浏览器所需的系统库和可用的沙箱。安装包取决于平台与架构。
+- Machine 自带源码版本管理可在没有 Git 的环境运行。未装 Git 时，厂长执行轮可下载已登记的公开 GitHub 仓库归档。私有源、其他 Git 主机或外部 Registry 操作可能需要 Git 和相应授权。
 
 ## 容器运行时
 
-默认使用 Podman。Windows 或 macOS 上首次创建默认虚拟机时可执行下列命令。已有虚拟机时按需用 `podman machine start` 启动，Linux 本机可直接检查 rootless Podman。找不到可执行文件时设置 `MAO_PODMAN_EXECUTABLE`。
+选择 Podman 时，Windows 或 macOS 上首次创建默认虚拟机时可执行下列命令。已有虚拟机时按需用 `podman machine start` 启动，Linux 本机可直接检查 rootless Podman。找不到可执行文件时设置 `MAO_PODMAN_EXECUTABLE`。
 
 ```bash
 podman machine init --now podman-machine-default

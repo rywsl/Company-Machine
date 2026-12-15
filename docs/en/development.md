@@ -18,6 +18,10 @@ bun run verify:bun
 
 Documentation checks help detect drift between references and implementation. The [verification entry point](../../tools/harness.ts) organizes active acceptance tests from the specification mapping. Full verification also covers policy regressions, MRL, backend and Web type checks, Web tests and the release build. Follow repository rules on dependencies, test integrity and credential handling. Route model calls through Harnesses.
 
+## Local acceptance
+
+Run `bun run verify:local` with an isolated home and a Bun-only PATH. Add `--install` to include cold dependency installation and real HTTP checks for both control planes. The Windows, macOS and Linux workflow uses this option. The protocol and ZIP fixtures do not test external model credentials or real browser compatibility.
+
 ## Optional live checks
 
 With [Podman or Kiri](runtime.md) ready, build the test images and verify the station and Foreman mailbox separately. Building images uses the network. The default base supports region-based mirror selection. Configure `MAO_GEOIP_COUNTRY`, `MAO_GEOIP_URL` or `MAO_DOCKERHUB_MIRRORS`, or specify an image with `--base`.

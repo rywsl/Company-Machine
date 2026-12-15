@@ -9,12 +9,10 @@
 在仓库根目录操作。[项目清单](package.json)指定 Bun 1.4.5。
 
 ```bash
-bun install
-bun run build:web
-bun run backend:dev
+bun start
 ```
 
-保持服务运行，打开 [Web 工厂](http://127.0.0.1:3000/)。本地数据默认保存在 `.factory`。首次打开页面时，容器运行时和 Harness 可以尚未就绪。实际执行前需配置相应的 Harness，容器任务还需准备 Podman 或 Kiri。使用模型可能产生费用。
+保持服务运行，打开 [Web 工厂](http://127.0.0.1:3000/)。本地数据默认保存在 `.factory`。新工厂默认在本机运行。启动时自动安装锁定的依赖并初始化存储。任务具有当前系统账号的权限，请只运行可信项目。选择 Harness 后可使用本机登录或配置 API Key。如需容器，在「设置 → 运行环境」选择 Podman 或 Kiri。使用模型可能产生费用。
 
 1. 按[首次运行](docs/zh-CN/getting-started.md)从空工厂开始，也可[导入编排归档](docs/zh-CN/business-archives.md)。
 2. 了解[业务流程](docs/zh-CN/concepts.md)，按[运行与维护](docs/zh-CN/runtime.md)配置凭据、网络和恢复方式。
