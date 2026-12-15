@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/db.ts#answerCapabilityCard`
+- 实现：`backend/src/async-db.ts#answerCapabilityCard`
 - 实现：`backend/src/human-action-cards.ts#validateHumanActionAnswer`
 - 实现：`backend/src/db.ts#answerForemanQuestion`
 - 实现：`backend/src/async-db.ts#answerForemanQuestion`
@@ -23,6 +25,7 @@
 1. 卡片由 `open` 进入 `claimed`。默认领取期限为 15 分钟，未回答卡片默认有效 7 天。`MAO_HUMAN_ACTION_CARD_TTL_S=0` 关闭自动过期。
 2. 按类别校验回答。`secret_request` 要求非空值，供卡片记录的结果只含 `state: available` 和 `request_id`。凭据使用专用存储路径。
 3. 回答 `foreman_question` 时复核来源、范围和期限，在同一事务中回答卡片、向原轮次附加答复、按需记录决策并写事件。相同领取凭据重放已回答问题时不再派发。
+4. 被取消的厂长轮次不再接受提问卡和关联能力卡的旧领取凭据。重新提交后使用新轮次的卡片。能力办理事务在应用镜像、调整权限或记录策略申请前核实有效领取权、原工位尝试与等待。
 
 ## 6. 错误
 
@@ -30,6 +33,7 @@
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/foreman-cancelled.test.ts#cancelling a Foreman wait revokes old claims and retries the same question or permission in a new inbox`
 - 验收：`backend/tests/foreman.test.ts#sync and async Foreman structured questions pause and resume the original inbox`
 - 验收：`backend/tests/business-secret-governance.test.ts#sanitizes secret request metadata and audit details at the storage boundary`
 

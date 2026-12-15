@@ -1365,14 +1365,16 @@ describe("Foreman official Harness dispatch", () => {
       await checked;
       const response = await cancelTurn(app, foremanTurn.id);
       expect(response.status).toBe(200);
-      const { foremanTurn: cancelled } = await response.json();
+      const cancellation = await response.json();
+      const { foremanTurn: cancelled } = cancellation;
+      expect(cancellation).toEqual({ foremanTurn: cancelled, retryAvailable: true, retryPath: "/api/web/foreman/cancelled/" + foremanTurn.id + "/retry" });
       expect(cancelled).toMatchObject({ id: foremanTurn.id, messageId: foremanTurn.messageId, status: "cancelled", cancellable: false, businessStatus: "failed", businessReason: "cancelled" });
       expect(typeof cancelled.completedAt).toBe("string");
       expect(typeof cancelled.lastEventAt).toBe("string");
       expect(typeof cancelled.elapsedMs).toBe("number");
       const retried = await cancelTurn(app, foremanTurn.id);
       expect(retried.status).toBe(200);
-      expect(await retried.json()).toEqual({ foremanTurn: cancelled });
+      expect(await retried.json()).toEqual(cancellation);
       finishReadiness();
       await work;
       expect(launches).toBe(0);

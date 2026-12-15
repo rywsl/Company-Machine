@@ -5,12 +5,131 @@ import { join } from "node:path";
 import { createAsyncApp } from "../src/async-server";
 import { createApp } from "../src/server";
 import type { ForemanEnvelope, TalkMessage } from "../src/models";
+import { createUnitRunOwner } from "../src/unit-run-owner";
+import { operatorSignalForTurn } from "../src/operator-signal";
 import type { OfficialSpawn } from "../src/harness";
 import { request as mailboxRequest } from "../src/legacy/factoryctl";
 
 type Page = { items: Array<{ foremanTurn: ForemanEnvelope; message: TalkMessage; retryAvailable: boolean }>; nextCursor: string | null };
 type Retry = { foremanTurn: ForemanEnvelope; message: TalkMessage; duplicate: boolean };
 const path = "/api/web/foreman/cancelled";
+
+test("cancelling a Foreman wait revokes old claims and retries the same question or permission in a new inbox", { timeout: 30_000 }, async () => {
+  for (const mode of ["sync", "async"] as const) for (const scenario of ["question", "permission", "capability", "paused-capability"]) {
+    const permission = scenario !== "question";
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-cancel-wait-"));
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = sync ?? async!;
+    const api = mode === "sync" ? "/api/v1" : "/api/async";
+    const post = (url: string, body = {}) => app.fetch(new Request("http://localhost" + url,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "Handoff" });
+      const unit = await store.createBusinessUnit({ id: "op", name: "Operator", businessSystemId: system.id,
+        kind: "operator", status: "ready", metadata: {} });
+      const run = sync ? sync.store.createBusinessRun(system.id, "manual", {}, [], true)!
+        : await (await async!.store).createBusinessRun({ businessSystemId: system.id });
+      const owner = createUnitRunOwner();
+      const attempt = sync ? sync.store.claimUnitRun(run.id, unit.id, "operator", owner)!
+        : (await (await async!.store).claimUnitRun(run.id, unit.id, owner.token))!;
+      const options = [{ value: "USD", label: "Dollar" }, { value: "EUR", label: "Euro" }];
+      const input = operatorSignalForTurn(unit, attempt, "harness", permission
+        ? { kind: "permission_request", summary: "Source write", permission_request: { sourceWrite: true } }
+        : { kind: "question", summary: "Currency?", options, allow_custom: false });
+      const pending = sync ? sync.store.waitForOperatorPermission(input, [], owner.token)!
+        : await (await async!.store).recordOperatorSignalAndWake(input, owner.token, "waiting-foreman-action");
+      const signalId = String(pending.signal.id);
+      const original = pending.envelope!.id;
+      const act = async (inboxId: string, token: string) => {
+        expect(await store.claimForemanMessage(inboxId, token)).toBeDefined();
+        if (permission) await store.prepareCapabilityResolution({ businessSystemId: system.id, targetId: unit.id,
+          signalId, unitRunId: attempt.id, grant: { sourceWrite: true } });
+        await store.pauseForForemanQuestion(inboxId, token, {
+          requestId: "clarify", summary: "Currency?", options, allowCustomInput: false, ...(!permission && { signalId }),
+        }, system.id, undefined, { profileId: "foreman", sessionId: "old-session" });
+        const cards = (await store.listHumanActionCards()).filter(card => card.status === "open");
+        expect(cards).toHaveLength(permission ? 2 : 1);
+        return Promise.all(cards.map(async card => (await store.claimHumanActionCard(card.id, "tester"))!));
+      };
+      const cancelAndRetry = async (inboxId: string) => {
+        const cancel = await post(api + "/foreman/inbox/" + inboxId + "/cancel");
+        expect(cancel.status).toBe(200);
+        const result = await cancel.json() as { retryAvailable: boolean; retryPath: string };
+        expect(result).toMatchObject({ retryAvailable: true, retryPath: path + "/" + inboxId + "/retry" });
+        expect((await store.getUnitRun(run.id, attempt.id))?.status).toBe("waiting_resources");
+        if (sync) expect(sync.store.foremanSession("foreman")).toBeUndefined();
+        const reply = await post(result.retryPath);
+        expect(reply.status).toBe(202);
+        const next = (await reply.json() as Retry).foremanTurn.id;
+        expect(next).not.toBe(inboxId);
+        expect((await post(result.retryPath)).status).toBe(200);
+        expect(await store.getActionRequest("action:" + signalId)).toMatchObject({ status: "open", foremanInboxId: next });
+        expect(await store.getActionReceipt("action:" + signalId)).toBeUndefined();
+        expect(await store.getUnitRun(run.id, attempt.id)).toMatchObject({ attempt: 1, status: "waiting_resources", error: "waiting-foreman-action" });
+        return next;
+      };
+      const oldCards = await act(original, "first");
+      if (async && permission) {
+        for (const [id, status] of [["permission", "needs_human"], ["other", "applied"]]) {
+          await store.db.query("INSERT INTO foreman_mailbox_receipts(message_id,request_id,digest,reply) VALUES (?,?,?,?)")
+            .run(original, id, "digest", JSON.stringify({ ok: true, result: { status, actionRequestId: "action:" + signalId } }));
+        }
+      }
+      if (scenario === "paused-capability") await store.pauseBusinessRun(run.id);
+      const next = await cancelAndRetry(original);
+      if (async && permission) {
+        expect(await store.db.query("SELECT request_id FROM foreman_mailbox_receipts WHERE message_id=?").all(next)).toEqual([{ request_id: "other" }]);
+      }
+      const fresh = await act(next, "second");
+      for (const card of oldCards) {
+        expect(fresh.some(current => current.id === card.id)).toBe(false);
+        const previous = (await store.listHumanActionCards()).find(item => item.id === card.id);
+        expect(previous?.status).toBe("cancelled");
+        expect(previous?.claimToken).toBeUndefined();
+        const answer = card.kind === "foreman_question" ? { action: "select", value: "EUR" } : { action: "deny_and_adapt_operator" };
+        expect((await post(api + "/human-actions/" + card.id + "/answer", { claim_token: card.claimToken, answer })).status).toBe(409);
+      }
+      expect((await store.getUnitRun(run.id, attempt.id))?.status).toBe("waiting_resources");
+      const capability = scenario === "capability" || scenario === "paused-capability";
+      if (capability) {
+        const card = fresh.find(item => item.kind === "capability_resolution")!;
+        const answer = { action: "narrow_grant", grant: {} };
+        const current = () => post(api + "/human-actions/" + card.id + "/answer", { claim_token: card.claimToken, answer });
+        expect((await post(api + "/human-actions/" + card.id + "/answer", { claim_token: "stale", answer })).status).toBe(409);
+        expect(await store.getUnitRun(run.id, attempt.id)).toMatchObject({ status: "waiting_resources", error: "SANDBOX_GRANT_UNSUPPORTED" });
+        expect((await current()).status).toBe(200);
+        expect((await current()).status).toBe(200);
+        expect((await store.listOperatorSignals(system.id)).find(item => item.id === signalId)?.status).toBe("resolved");
+        if (scenario === "paused-capability") {
+          expect((await store.getBusinessRun(run.id))?.status).toBe("paused");
+          expect((await store.getUnitRun(run.id, attempt.id))?.status).toBe("paused");
+          await store.resumeBusinessRun(run.id);
+        }
+      } else if (permission) {
+        const current = await cancelAndRetry(next);
+        await store.claimForemanMessage(current, "third");
+        const respond = (inboxId: string) => store.respondToOperatorPermission({ signalId, inboxId, businessSystemId: system.id,
+          runId: run.id, unitRunId: attempt.id, decision: "revise", reason: "Use workspace", nextStep: "Write a copy" });
+        expect(await respond(original)).toBeUndefined();
+        expect(await respond(current)).toMatchObject({ resumed: true });
+        expect(await store.getOperatorPermissionFeedback(attempt.id)).toMatchObject([{ signalId, decision: "revise" }]);
+      } else {
+        const [card] = fresh;
+        expect((await post(api + "/human-actions/" + card.id + "/answer", {
+          claim_token: card.claimToken, answer: { action: "select", value: "USD" },
+        })).status).toBe(200);
+        expect(await store.getOperatorQuestionAnswers(attempt.id, 1)).toMatchObject([{ signalId, answer: "USD" }]);
+      }
+      expect(await store.getUnitRun(run.id, attempt.id)).toMatchObject({ attempt: 1, status: "queued" });
+      expect(await store.getActionReceipt("action:" + signalId)).toMatchObject({ outcome: capability ? "applied" : "returned" });
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
+});
 
 for (const mode of ["sync", "async"] as const) {
   test(`${mode} continues a failed Foreman session from the conversation`, async () => {

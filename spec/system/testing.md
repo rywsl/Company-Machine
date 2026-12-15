@@ -140,7 +140,7 @@
 | `backend/tests/foreman-action-context.test.ts` | 同步和异步存储按项目、运行、工位引用解析等待请求、信号和回执，包括旧版等待记录 |
 | `backend/tests/foreman-plan-turn.test.ts` | 厂长计划正文、澄清回复、原生审核和只读业务邮箱 |
 | `backend/tests/foreman-talk-source.test.ts` | 同步及异步对话历史和 SSE 按项目范围投影触发消息，恢复在最近窗口之外有回复或正在运行的轮次来源 |
-| `backend/tests/foreman-cancelled.test.ts` | 同步及异步服务按取消时间和可见范围分页读取最近 24 小时的取消轮次，验证队尾重试、重复请求和原业务状态 |
+| `backend/tests/foreman-cancelled.test.ts` | 同步及异步服务按取消时间和可见范围分页读取最近 24 小时的取消轮次，验证队尾重试、重复请求、问题与权限办理、旧卡失效和原业务状态 |
 | `backend/tests/foreman-plan-acp.test.ts` | 从人工对话、ACP 审阅到执行回执和业务写入的完整链路 |
 | `backend/tests/foreman-research.test.ts` | 外部研究请求的公开 HTTPS、SSRF、重定向、超时、请求方法、搜索结果和临时工作区边界 |
 | `backend/tests/research-browser.test.ts` | Foreman/Operator 共享浏览器工作台的账号 profile、动态导航和公开地址解析边界 |
