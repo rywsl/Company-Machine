@@ -1,3 +1,4 @@
+import { localProfileOverride } from "./platform-settings";
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { claimedCapability, policyChangeCard, pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits, currentPermission, resumePermissionWait } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
@@ -5262,6 +5263,7 @@ export class AsyncBusinessStore {
 
   async listHarnessProfiles(db = this.db): Promise<AsyncHarnessProfile[]> {
     if (this.harnessDirectory) return this.harnessDirectory.profiles();
+    const local = localProfileOverride((await this.getPlatformRecord("platform_settings", db))?.value);
     const active = (await this.getPlatformRecord(activeForemanProfileKey, db))?.value.id;
     const rows = await db.query("SELECT * FROM async_harness_profiles ORDER BY role,CASE WHEN id=? THEN 0 ELSE 1 END,runtime,id").all(active ?? null);
     return rows.map((row: any) => {
@@ -5272,7 +5274,8 @@ export class AsyncBusinessStore {
       delete settings.session_timeout_s; delete settings.sessionTimeoutSeconds;
       delete settings.max_attempts; delete settings.maxAttempts;
       delete settings.backoff_s; delete settings.backoffSeconds;
-      return { id: row.id, runtime: row.runtime, role: row.role, interface_type: row.interface_type === "anthropic" || row.interface_type === "gemini" ? row.interface_type : "openai", base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...settings, image_origin: row.image_origin === "managed" || row.image_origin === "pinned" ? row.image_origin : undefined, updated_at: row.updated_at };
+      return { id: row.id, runtime: row.runtime, role: row.role, interface_type: row.interface_type === "anthropic" || row.interface_type === "gemini" ? row.interface_type : "openai", base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, harness_access: row.harness_access === "full_container" ? "full_container" : "standard", api_key_configured: Boolean(row.secret_ref), ...settings, image_origin: row.image_origin === "managed" || row.image_origin === "pinned" ? row.image_origin : undefined, updated_at: row.updated_at,
+        ...(local && { execution_mode: "native_host", image: undefined, image_origin: undefined, network: undefined, harness_access: "standard" as const }) };
     });
   }
 

@@ -13,11 +13,7 @@ export function spawnLoggedProcess(argv: string[], logs: LogPaths, options: { cw
     const stderr = openSync(logs.stderr, "w");
     try {
       const { stdin, ...spawnOptions } = options;
-      const child = bun.spawn(argv, { ...spawnOptions, ...(stdin ? { stdin: "pipe" } : {}), stdout, stderr });
-      if (stdin && (child as any).stdin) {
-        void (child as any).stdin.write(stdin).then(() => (child as any).stdin.end());
-      }
-      return child;
+      return bun.spawn(argv, { ...spawnOptions, stdin: stdin ? Buffer.from(stdin) : "ignore", stdout, stderr });
     } finally {
       closeSync(stderr);
     }

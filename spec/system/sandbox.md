@@ -1,4 +1,4 @@
-# 容器引擎与角色沙箱
+# 本机运行、容器引擎与角色沙箱
 
 ## 1. 目的与范围
 
@@ -6,6 +6,11 @@
 
 ## 2. 依赖
 
+- 实现：`tools/start.ts#prepareFactory`
+- 实现：`backend/src/platform-settings.ts#defaultPlatformSettings`
+- 实现：`backend/runtime/local-mode.ts#isLocalRuntime`
+- 实现：`backend/src/script-operator-container.ts#runOperatorScript`
+- 实现：`backend/src/objective-discovery.ts#isLocalObjectiveProfile`
 - 实现：`backend/runtime/selected.ts#selectedContainerClient`
 - 实现：`backend/runtime/selected.ts#selectedContainerProvider`
 - 实现：`backend/runtime/podman.ts#PodmanProvider`
@@ -19,13 +24,14 @@
 
 ## 3. 接口
 
-`selectedContainerClient` 读取运行时设置并确定命令与连接，`selectedContainerProvider` 构造 Podman 或 Kiri 提供方。Registry 通过 `open、exec、close` 管理沙箱，可对已运行的实例调用 `attach`。官方 Harness 通过独立的启动参数与授权检查运行。`LocalProvider` 仅在测试中映射路径并启动宿主进程。
+`selectedContainerClient` 读取运行时设置并确定命令与连接，`selectedContainerProvider` 构造本机、Podman 或 Kiri 提供方。Registry 通过 `open、exec、close` 管理沙箱，可对已运行的实例调用 `attach`。官方 Harness 通过独立的启动参数与授权检查运行。`LocalProvider` 映射挂载、工作目录、环境和标准输入，按参数数组启动宿主子进程。
 
 ## 4. 数据格式
 
 | 路径 | 用户与写入 | 网络 |
 |---|---|---|
-| Registry 工位 | 默认 `10001:10001`，移除全部能力，根文件系统只读，写入指定挂载与临时目录 | `none` 或有策略的 `egress` |
+| 本机脚本与 Machine | 当前系统用户，独立临时工作区和受限继承环境 | 宿主网络。显式出网计划可使用回环代理，无法强制拦截绕过代理的程序。 |
+| Registry 容器工位 | 默认 `10001:10001`，移除全部能力，根文件系统只读，写入指定挂载与临时目录 | `none` 或有策略的 `egress` |
 | Operator 容器 | 默认 `10001:10001`，移除全部能力，启用禁止提权，授权可改变指定选项 | 未设置时配置解析默认 `bridge`，明确 `none` 可禁网，`egress` 需要受管转发 |
 | 可信厂长容器 | 容器内 `0:0`，独立 `/root` 与 `/workspace`，不授予宿主容器引擎 | 有镜像时 `foremanContainerNetwork` 固定返回 `bridge` |
 
@@ -33,11 +39,14 @@
 
 ## 5. 行为
 
-1. 平台默认选 Podman。Kiri 在 Linux 支持通过兼容客户端连接绝对 Unix 套接字，也有 Kiri CLI 和命名上下文模式。只为已识别的本机服务套接字尝试托管启动，自定义端点由其管理者启动。镜像检查、启动和挂载能力判断使用同一客户端。
+1. 新工厂默认选 `local`。`bun start` 缺少依赖时按锁文件安装，优先使用预构建 Web，缺失时通过 Bun 构建。本机就绪检查读取状态库和 Bun 运行状态，不探测容器。显式容器配置失败时保留错误。Kiri 在 Linux 支持通过兼容客户端连接绝对 Unix 套接字，也有 Kiri CLI 和命名上下文模式。只为已识别的本机服务套接字尝试托管启动，自定义端点由其管理者启动。镜像检查、启动和挂载能力判断使用同一客户端。
 2. Registry 启动前校验固定摘要、路径和资源，拒绝引擎套接字或不支持的出网条件。挂载使用 `--mount`。受限出网须验证隔离的转发进程。详见 [启动与出网隔离](hardening.md)。
 3. Operator 的容器授权要求固定镜像。可写挂载必须与批准的数量、顺序、目标和读写模式一致，源路径必须存在且已规范化。禁止根目录目标及引擎套接字。项目来源默认只读，工具授权须有平台契约挂载。输入物料只读，指定输出目录可写。带 `materialFiles` 时启动代码不追加 `--read-only`，不能将默认只读描述为所有路径的保证。
 4. Operator 的 `bridge` 需要角色配置允许或显式网络授权。`egress` 要求本地 Linux 引擎、可用转发镜像和精确的端点主机列表。固定端点模式仅允许指定 HTTPS 主机。启动环境不满足要求时需报告并走授权处理，不能自行放宽。
 5. 可信厂长独立使用经验证的镜像和工作区，不接受 Operator 沙箱授权。邮箱的请求目录可写，应答目录只读。容器内的高权限不代表获得业务系统的登记、绑定或执行授权。
+
+6. 本机运行在同步和异步控制面使用相同的运行时选择，脚本 Operator、Machine 与 Web 服务使用本机执行。运行时选择持久化，切换时丢弃旧探测结果，保留容器配置。对本机覆盖下的 Harness 做连通性验证也不得擦除镜像。容器专属授权不能在宿主进程里伪装成已生效。
+7. 连续目标任务可选本机厂长，规划、Worker、评估分别使用独立临时目录。配置摘要区分本机与固定镜像。仅容器请求发送镜像拉取策略。原有目标授权、预算、来源和幂等约束继续生效。宿主执行不保证断网。
 
 ## 6. 错误
 
@@ -45,6 +54,10 @@
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/local-runtime.test.ts#fresh factories use local Bun and retain the selected provider across restarts on both stores`
+- 验收：`backend/tests/local-runtime.test.ts#local execution isolates scratch paths, maps stdin and rejects traversal or use after close`
+- 验收：`backend/tests/local-business-matrix.test.ts#local business runs a script Operator and a Bun Machine with real receipts and product validation on both stores`
+- 验收：`backend/tests/objective-worker.test.ts#local objective planning, Worker execution and evaluation use private host workspaces`
 - 验收：`backend/runtime/kiri.test.ts#routes Linux sandbox and Harness commands to the official Unix socket`
 - 验收：`backend/runtime/kiri.test.ts#reports systemd failures and leaves custom sockets to their supervisor`
 - 验收：`backend/runtime/kiri.test.ts#rejects invalid endpoints and the host network`

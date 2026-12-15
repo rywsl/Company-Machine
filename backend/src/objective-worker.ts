@@ -7,7 +7,7 @@ import { HarnessTurn } from "./harness-turn";
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson, randomUuid } from "./legacy/foundation";
 import type { Snapshot } from "./legacy/snapshot";
-import { isOfflineObjectiveProfile } from "./objective-discovery";
+import { isLocalObjectiveProfile, isOfflineObjectiveProfile } from "./objective-discovery";
 import { ObjectiveTaskDispatchStore, type ObjectiveWorkerBinding } from "./objective-dispatch";
 import { objectiveWorkerMcpFormat, openObjectiveWorkerMcp } from "./objective-worker-mcp";
 import type { BlobProvider } from "./providers";
@@ -15,17 +15,17 @@ import type { BlobProvider } from "./providers";
 const leaseSeconds = 610;
 const concurrency = 4;
 
-export function offlineObjectiveWorkerProfile(snapshot: Snapshot, { agent_key, runtime_key }: ObjectiveWorkerBinding): AsyncHarnessProfile {
+export function offlineObjectiveWorkerProfile(snapshot: Snapshot, { agent_key, runtime_key }: ObjectiveWorkerBinding, local = false): AsyncHarnessProfile {
   const agent = snapshot.doc(agent_key);
   const runtime = snapshot.doc(runtime_key);
   const definition = resolveOfficialHarness(runtime.metadata.name);
   const image = runtime.spec.inject?.volume;
   const allowed = runtime.spec.models_allowed as string[];
   const model = agent.spec.model ?? (allowed?.length === 1 ? allowed[0] : undefined);
-  if (!definition || !isOfflineObjectiveProfile({ image, network: "none" }) || !model || !allowed?.includes(model)) {
+  if (!definition || (!local && !isOfflineObjectiveProfile({ image, network: "none" })) || !model || !allowed?.includes(model)) {
     throw new FactoryError("OBJECTIVE_FORBIDDEN", "目标 Worker 缺少固定的离线 Harness", { id: agent_key, reason: "offline-worker-unavailable" });
   }
-  return { id: agent_key, runtime: definition.id, role: "worker", model, image, network: "none" };
+  return { id: agent_key, runtime: definition.id, role: "worker", model, ...(local ? { execution_mode: "native_host" } : { image }), network: "none" };
 }
 
 export class OfflineObjectiveWorkers {
@@ -64,7 +64,8 @@ export class OfflineObjectiveWorkers {
       const { assignment } = claim;
       const turn = entry.turn = new HarnessTurn();
       try {
-        const profile = offlineObjectiveWorkerProfile(snapshot, assignment.worker);
+        const planner = (await store.listHarnessProfiles()).find(item => item.role === "foreman");
+        const profile = offlineObjectiveWorkerProfile(snapshot, assignment.worker, isLocalObjectiveProfile(planner));
         const task = canonicalJson({
           task: assignment.task, plan_asset: assignment.plan_asset, cycle_id: assignment.cycle_id,
           agent: assignment.worker.agent_key, charter: snapshot.doc(assignment.worker.agent_key).spec.charter,

@@ -1,0 +1,87 @@
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { strict as assert } from "node:assert";
+
+const root = resolve(import.meta.dir, "..");
+const temp = mkdtempSync(join(tmpdir(), "mao local acceptance "));
+const bin = join(temp, "bin");
+const bun = join(bin, process.platform === "win32" ? "bun.exe" : "bun");
+const home = join(temp, "home");
+const factory = join(temp, "factory");
+const checkout = join(temp, "checkout");
+const env = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(systemroot|windir|comspec|pathext|lang|lc_all|bun_config_registry|https?_proxy|no_proxy|ssl_cert_file)$/i.test(key))),
+  HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, XDG_CACHE_HOME: home,
+  TMP: temp, TEMP: temp, TMPDIR: temp, PATH: bin, BUN_INSTALL_CACHE_DIR: join(temp, "cache"),
+  FACTORY_ROOT: factory, HOST: "127.0.0.1", PORT: "0",
+};
+async function run(...args: string[]) {
+  const child = Bun.spawn([bun, ...args], { cwd: root, env, stdout: "inherit", stderr: "inherit" });
+  assert.equal(await child.exited, 0, args.join(" "));
+}
+
+async function startup(asyncSql: boolean) {
+  const child = Bun.spawn([bun, "--no-install", "tools/start.ts"], {
+    cwd: checkout, env: { ...env, MAO_ASYNC_SQL: asyncSql ? "1" : "0", FACTORY_ROOT: factory + (asyncSql ? "-async" : "") },
+    stdout: "pipe", stderr: "inherit", timeout: 180_000,
+  });
+  try {
+    let log = "";
+    const decoder = new TextDecoder();
+    for await (const bytes of child.stdout) {
+      log += decoder.decode(bytes, { stream: true });
+      const url = /MAO (http:\/\/127\.0\.0\.1:\d+\/)/.exec(log)?.[1];
+      if (!url) continue;
+      const get = async (path: string) => {
+        const response = await fetch(new URL(path, url), { signal: AbortSignal.timeout(10_000) });
+        assert.equal(response.status, 200, path);
+        return response;
+      };
+      await get("/");
+      await get("/healthz");
+      await get("/readyz");
+      const boot = await (await get("/api/web/bootstrap")).json() as any;
+      assert.equal(boot.platform_settings.runtime.provider, "local");
+      assert.equal(boot.dependencies.local.state, "online");
+      assert.equal(boot.dependencies.podman.state, "inactive");
+      assert.equal(boot.dependencies.kiri.state, "inactive");
+      assert.equal(boot.harnesses.find((item: any) => item.id === "codex").execution_scope, "local");
+      assert(existsSync(join(env.FACTORY_ROOT + (asyncSql ? "-async" : ""), "factory.db")));
+      console.log(`Bun ${Bun.version} ${process.platform}/${process.arch} ${asyncSql ? "async" : "sync"} startup OK`);
+      return;
+    }
+    throw new Error("Startup failed: " + log.slice(-1024));
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+}
+
+try {
+  for (const dir of [home, bin, checkout]) mkdirSync(dir, { recursive: true });
+  copyFileSync(process.execPath, bun);
+  await run("--no-env-file", "-e", 'for (const name of ["node","npm","git","podman","docker","kiri","unzip","tar"]) if (Bun.which(name)) throw Error(name + " visible in isolated PATH")');
+  if (process.argv.includes("--install")) {
+    for (const file of ["package.json", "bun.lock", "frontend/package.json", "frontend/dist", "backend/src", "backend/runtime",
+      "backend/mrl", "deploy/harness", "spec/mrl", "tools/start.ts"]) {
+      const dest = join(checkout, file);
+      mkdirSync(dirname(dest), { recursive: true });
+      cpSync(join(root, file), dest, { recursive: true, filter: path => !/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(path) });
+    }
+    await startup(false);
+    await startup(true);
+  }
+  await run("test", "--no-env-file", "./backend/tests/local-runtime.test.ts", "./backend/tests/local-business-matrix.test.ts",
+    "./backend/tests/legacy-sandbox.test.ts", "./backend/tests/machine-development.test.ts", "./backend/tests/authored-machine.test.ts",
+    "./backend/tests/machine-web-runtime.test.ts", "./backend/tests/managed-browser.test.ts", "./backend/tests/harness.test.ts",
+    "--test-name-pattern", [
+      "fresh factories use local", "local execution isolates", "local business runs", "Bun M1 local sandbox",
+      "local Bun Machine", "local Web Machines", "published local Bun revisions", "Bun-only Machine Git",
+      "Chrome installs from a verified ZIP", "reuses a host ACP program", "keeps pinned ACP adapters",
+      "confines native Operator permission", "inherits the current local ACP model", "starts the native Objective Worker MCP",
+    ].join("|"));
+} finally {
+  rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}

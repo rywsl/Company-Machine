@@ -60,7 +60,7 @@ import { ResearchBrowserRuntime } from "./research-browser";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { runAcceptanceFailure, type FactoryRunContinuation } from "./factory-run";
 import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
-import { ObjectiveDiscovery, isOfflineObjectiveProfile } from "./objective-discovery";
+import { ObjectiveDiscovery, isLocalObjectiveProfile, isOfflineObjectiveProfile } from "./objective-discovery";
 import { OfflineObjectiveCloseout } from "./objective-closeout";
 import { ObjectiveTaskDispatchStore } from "./objective-dispatch";
 import { ObjectiveRuleStore } from "./objective-rules";
@@ -96,7 +96,7 @@ import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
-import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
+import { harnessScope, defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
@@ -336,7 +336,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     || (env.MAO_CONTAINER_RUNTIME?.toLowerCase() ?? "podman") !== "podman")) {
     throw new Error("DeepSeek checkpoint handoff requires Linux Podman, remote SQL, S3 and OpenBao Transit");
   }
-  let runtime = options.runtime ?? selectedContainerProvider(options.env?.MAO_CONTAINER_RUNTIME?.toLowerCase());
+  let runtime = options.runtime ?? selectedContainerProvider(defaultPlatformSettings(env).runtime.provider);
   let imageResolver = new ManagedHarnessImageResolver(runtime);
   let runtimeClock: Clock | undefined;
   const runtimeNow = () => runtimeClock?.monotonic() ?? 0;
@@ -344,7 +344,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let runtimeHealthPromise: Promise<RuntimeHealth> | undefined;
   const refreshRuntimeFromSettings = () => {
     if (options.runtime) return;
-    runtime = selectedContainerProvider();
+    runtime = selectedContainerProvider(getActivePlatformSettings(env).runtime.provider);
     imageResolver = new ManagedHarnessImageResolver(runtime);
     runtimeCache = undefined;
     runtimeHealthPromise = undefined;
@@ -354,7 +354,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (!refresh && runtimeCache && now - runtimeCache.at < 5) return runtimeCache.health;
     const previous = runtimeCache;
     const pending = runtimeHealthPromise ?? (runtimeHealthPromise = (async () => {
-      const health = await runtime.health();
+      const checked = runtime;
+      const health = await checked.health();
+      if (runtime !== checked) return runtimeHealth();
       // A readiness probe can finish while an earlier passive probe is still running.
       if (runtimeCache && runtimeCache !== previous) return runtimeCache.health;
       runtimeCache = { at: runtimeNow(), health };
@@ -367,11 +369,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
   };
   const ensureRuntime = options.ensureRuntime ?? (async () => {
-    const health = await runtime.ensureReady();
+    const checked = runtime;
+    const health = await checked.ensureReady();
+    if (checked !== runtime) throw new Error("runtime changed during readiness check");
     runtimeCache = { at: runtimeNow(), health };
     if (!health.available) throw new Error(health.reason ?? "container runtime unavailable");
   });
-  if (process.env.NODE_ENV !== "test") void runtimeHealth().catch(() => undefined);
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });
@@ -383,6 +386,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider, harnessDirectory }).then(async store => {
     const saved = await store.getPlatformRecord("platform_settings");
     setActivePlatformSettingsOverride(stripRemovedPlatformSettings(saved?.value));
+    refreshRuntimeFromSettings();
+    if (process.env.NODE_ENV !== "test") void runtimeHealth().catch(() => undefined);
     if (process.env.NODE_ENV !== "test") {
       await store.reconcileForemanUnavailableCards();
     }
@@ -439,7 +444,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   }));
   const legacyPromise = kernelPromise.then((kernel) => kernel.legacy);
   const prepareSources: PrepareProjectSources = (project, settings) => {
-    if (process.platform === "win32" && settings?.cloneRepositories !== false
+    if (process.platform === "win32" && !settings?.native && settings?.cloneRepositories !== false
       && !project.sources.some((source) => source.metadata.format === authoredProjectSourceFormat)) return Promise.resolve(undefined);
     return prepareProjectSources(project, async (digest) => {
     const info = await storage.blob.head(digest);
@@ -534,8 +539,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     commitObjectivePlan: async (claim, input, foremanProfileDigest) => {
       if (!await objectiveEnabled()) throw new FactoryError("CONTINUITY_CONFIG_INVALID", "目标规划未启用");
       await rejectKnownAssetSecrets(store.db, storage.secret, JSON.stringify(input));
+      const local = isLocalObjectiveProfile((await store.listHarnessProfiles()).find(item => item.role === "foreman"));
       return withActiveAssetSnapshot(store.db, storage.blob, asyncRoot, (snapshot) => commitObjectivePlan(store, snapshot, claim, input,
-        objectiveCloseout ? 0 : null, objectiveCloseout ? offlineObjectiveWorkerProfile : undefined, foremanProfileDigest));
+        objectiveCloseout ? 0 : null, objectiveCloseout ? (source, worker) => offlineObjectiveWorkerProfile(source, worker, local) : undefined, foremanProfileDigest));
     },
     materialStage: () => createMaterialFileStage(storage.blob),
     scriptProvider: () => runtime,
@@ -712,7 +718,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn });
           objectiveCloseout ??= await OfflineObjectiveCloseout.open({ store: business, selectEvidence: async (_snapshot, request, signal) => {
             const currentProfile = (await business.listHarnessProfiles()).find((item) => item.role === "foreman");
-            if (!currentProfile || !isOfflineObjectiveProfile(currentProfile) || offlineObjectiveProfileDigest(currentProfile) !== request.foreman_profile_digest
+            if (!currentProfile || !(isOfflineObjectiveProfile(currentProfile) || isLocalObjectiveProfile(currentProfile)) || offlineObjectiveProfileDigest(currentProfile) !== request.foreman_profile_digest
               || !await objectiveEnabled()) throw new FactoryError("ASSET_CONTEXT_STALE", "目标收尾的 Foreman 配置已变化", { id: request.cycle_id });
             const turn = new HarnessTurn();
             const cancel = () => { void turn.close(); };
@@ -753,7 +759,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           }
         }
         const profile = (await business.listHarnessProfiles()).find((item) => item.role === "foreman");
-        if (isOfflineObjectiveProfile(profile)) await business.deliverObjectiveCycleInboxes();
+        if (isOfflineObjectiveProfile(profile) || isLocalObjectiveProfile(profile)) await business.deliverObjectiveCycleInboxes();
       }
     } catch (error) {
       await business.appendEvent("objective.discovery.failed", { code: error instanceof FactoryError ? error.code : "OBJECTIVE_DISCOVERY_FAILED" });
@@ -989,6 +995,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const conflict = /(?:_PENDING|_CONFLICT|_RETRYABLE|_PLANNED|_REQUIRED|_APPLIED)$/.test(error.message);
         return response({ code: error.message, message: error.message }, conflict ? 409 : 400);
       };
+      if (method === "GET" && url.pathname === "/api/async/runtime") {
+        const denied = roleDenied();
+        if (denied) return denied;
+        const health = await runtimeHealth();
+        return response({ provider: runtime.name, health, dependency: { provider: runtime.name, state: health.available ? "online" : "offline" } });
+      }
       if (method === "POST" && url.pathname === "/api/async/runtime/ensure-ready") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -1360,7 +1372,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
               recent_change: activeConstitution.updatedAt ? { kind: "constitution.updated", at: activeConstitution.updatedAt, digest: activeConstitution.digest } : null }
           : asyncConstitutionProjection(asyncRoot);
         const storedPlatform = await business.getPlatformRecord("platform_settings");
-        const platformSettings = mergePlatformSettings(defaultPlatformSettings(), stripRemovedPlatformSettings(storedPlatform?.value), storedPlatform?.updatedAt);
+        const platformSettings = mergePlatformSettings(defaultPlatformSettings(env), stripRemovedPlatformSettings(storedPlatform?.value), storedPlatform?.updatedAt);
         const runs = runGroups.flat();
         const runStatus = Object.fromEntries(runs.reduce((counts, run) => counts.set(run.status, (counts.get(run.status) ?? 0) + 1), new Map<string, number>()));
         const webSecrets = secrets.map(secret => ({
@@ -1402,9 +1414,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           harnesses: harnessCatalog(profiles, platformSettings),
           harness_profiles: projectedProfiles, dependencies: {
             harnesses: harnessCatalog(profiles, platformSettings),
-            podman: { name: "podman", state: runtime.name === "podman" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "podman" ? undefined : "当前使用 Kiri" },
-            kiri: { name: "kiri", state: runtime.name === "kiri" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "kiri" ? undefined : "当前使用 Podman" },
-            [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" },
+            podman: { name: "podman", state: runtime.name === "podman" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "podman" ? undefined : runtime.name === "local" ? "当前使用本机" : "当前使用 Kiri" },
+            kiri: { name: "kiri", state: runtime.name === "kiri" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "kiri" ? undefined : runtime.name === "local" ? "当前使用本机" : "当前使用 Podman" },
+            [runtime.name]: { name: runtime.name, provider: runtime.name, state: providerHealth ? "online" : "offline", ...(runtime.name === "local" && { version: Bun.version, message: providerHealth ? "本机运行时在线" : "本机运行时不可用" }) },
             storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() },
           },
           foreman: { planMode: await business.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: String(foremanProfile?.runtime ?? "") || null, model: String(foremanProfile?.model ?? "") || null, mode: String(foremanProfile?.mode ?? "") || null, runtime_provider: runtime.name, profile: foremanProfile ?? null }, secrets: webSecrets, platform_settings: platformSettings, trusted_foreman_image: trustedForemanImageProjection(), constitution, operator_signals: signals,
@@ -1651,7 +1663,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const profileId = harnessConfigurationProfileId(input.role, definition.id, input.profile_id);
         if (!profileId) return response({ error: "invalid profile_id for role and runtime" }, 400);
         const requestedImage = typeof input.image === "string" ? input.image.trim() : "";
-        const defaultScope = getActivePlatformSettings().acp.scope[definition.id];
+        const defaultScope = harnessScope(definition.id, requestedImage || (input.role === "foreman" ? defaultTrustedForemanImage(env) : undefined), getActivePlatformSettings(env));
         const executionMode = input.execution_mode === "native_host" || (!input.execution_mode && defaultScope === "local") ? "native_host" : "trusted_container";
         if (input.role === "operator" && executionMode === "trusted_container" && input.network != null
           && input.network !== "none" && input.network !== "egress" && input.network !== "bridge") {
@@ -1794,7 +1806,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (mailboxTransaction) mailboxTransaction.afterCommit.push(resume);
         else await resume();
         const affectedUnits = operatorProfileImpact(units, before, profiles, profileId);
-        return response({ profile, affectedUnits, compatibilityChanges, faultInboxIds: tasks.map(({ id }) => id), foreman: { planMode: await business.getForemanPlanMode(), configured: profile.role === "foreman", setup_required: profile.role !== "foreman" } });
+        const foreman = profiles.find(item => item.role === "foreman");
+        const project = (item: Record<string, unknown>) => projectAsyncHarnessProfile(item, business, ref => storage.secret.get(ref));
+        return response({ profile: await project(profile), affectedUnits, compatibilityChanges, faultInboxIds: tasks.map(({ id }) => id),
+          foreman: { planMode: await business.getForemanPlanMode(), configured: Boolean(foreman), setup_required: !foreman,
+            runtime: foreman?.runtime, model: foreman?.model, mode: foreman?.mode, runtime_provider: runtime.name,
+            profile: foreman && await project(foreman) } });
       }
       if (url.pathname === "/api/web/harnesses/verify" && method === "POST") {
         const input = await body();
@@ -3537,8 +3554,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const { affectedUnits, mergedPatch } = impact(stripRemovedPlatformSettings(existing));
           for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
             const mode = scope === "local" ? "native_host" : "trusted_container";
-            await db.query("UPDATE async_harness_profiles SET network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=?, updated_at=? WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
-              .run(mode, mode, mode === "native_host" ? null : "managed", business.timestamp(), id, mode, mode);
+            await db.query("UPDATE async_harness_profiles SET harness_access=CASE WHEN ?='native_host' THEN 'standard' ELSE harness_access END, network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=?, updated_at=? WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
+              .run(mode, mode, mode, mode === "native_host" ? null : "managed", business.timestamp(), id, mode, mode);
           }
           const saved = await business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>, db);
           const tasks = await business.enqueueOperatorConfigurationTasks(operatorConfigurationTasks(affectedUnits), db);
@@ -3548,6 +3565,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const applySettings = async () => {
           setActivePlatformSettingsOverride(mergedPatch);
           refreshRuntimeFromSettings();
+          (await kernelPromise).setProvider(runtime);
           const committed = await storePromise;
           for (const task of tasks) dispatch("foreman", task.id, committed, dispatchers);
         };
@@ -3636,7 +3654,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const model = typeof input.model === "string" && input.model.trim() ? input.model.trim() : "default";
         const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
         const profile = await business.saveHarnessProfile({
-          execution_mode: getActivePlatformSettings().acp.scope[definition.id] === "local" ? "native_host" : "trusted_container",
+          execution_mode: harnessScope(definition.id, undefined, getActivePlatformSettings(env)) === "local" ? "native_host" : "trusted_container",
           ...(await business.listHarnessProfiles()).find(item => item.role === role && item.runtime === definition.id),
           runtime: definition.id, role, interface_type: harnessInterfaceForRuntime(definition.id), base_url: baseUrl, model, secret_ref: vaultRef, api_key_configured: true,
 
