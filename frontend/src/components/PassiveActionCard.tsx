@@ -583,11 +583,14 @@ export function PassiveSecretRequestCard({
   secret,
   onSaved,
   onAskForeman,
+  onValidateAndSave,
 }: {
   secret: SecretRecord;
-  onSaved: () => Promise<void>;
   onAskForeman?: (ref: ContextReference) => void;
-}): ReactElement {
+} & (
+  | { onSaved: () => Promise<void>; onValidateAndSave?: never }
+  | { onSaved?: never; onValidateAndSave: (value: string) => Promise<void> }
+)): ReactElement {
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
@@ -600,10 +603,14 @@ export function PassiveSecretRequestCard({
     setSaving(true);
     setMessage("");
     try {
-      await putProjectSecret(requestId, value.trim());
+      if (onValidateAndSave) {
+        await onValidateAndSave(value);
+      } else {
+        await putProjectSecret(requestId, value.trim());
+        setMessage("已写入项目保险箱并自动恢复等待工位。");
+      }
       setValue("");
-      setMessage("已写入项目保险箱并自动恢复等待工位。");
-      await onSaved();
+      await onSaved?.();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "密钥写入或验证失败");
     } finally {
@@ -618,7 +625,7 @@ export function PassiveSecretRequestCard({
     try {
       await markProjectResourceReady(requestId);
       setMessage("来源工具已标记就绪，关联运行将自动恢复。");
-      await onSaved();
+      await onSaved?.();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "状态更新失败");
     } finally {
@@ -652,7 +659,9 @@ export function PassiveSecretRequestCard({
           </strong>
         </div>
       </div>
-      {secret.request?.purpose && <p className="passive-card-summary">{secret.request.purpose}</p>}
+      {secret.request?.purpose && (onValidateAndSave
+        ? <p className="context-note" role="note">{secret.request.purpose}</p>
+        : <p className="passive-card-summary">{secret.request.purpose}</p>)}
       {secret.agent_generated_checks && secret.agent_generated_checks.length > 0 && (
         <details className="detail-collapse">
           <summary>Agent 生成的验证检查项（{secret.agent_generated_checks.length} 项）</summary>
@@ -677,16 +686,18 @@ export function PassiveSecretRequestCard({
               type="password"
               name="project-secret-value"
               value={value}
+              autoFocus={Boolean(onValidateAndSave)}
               autoComplete="new-password"
               data-form-type="other"
               data-lpignore="true"
               data-1p-ignore="true"
               data-bwignore="true"
-              placeholder={`输入 ${secret.key} 的值（直写本地保险箱）`}
+              aria-label={`输入 ${secret.key}`}
+              placeholder={`输入 ${secret.key} 的值（写入本地保险箱）`}
               onChange={(e) => setValue(e.target.value)}
             />
             <button type="submit" className="primary-button" disabled={!value.trim() || saving}>
-              {saving ? "验证中…" : "存入保险箱"}
+              {saving ? "验证中…" : onValidateAndSave ? "验证并继续" : "存入保险箱"}
             </button>
           </div>
         </form>

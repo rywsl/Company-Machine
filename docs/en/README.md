@@ -12,6 +12,7 @@ These guides explain how to use and work on Machine Agent Org. The normative sou
 | [Concepts](concepts.md) | understand beans, types, machines, stations, lines, contracts, epochs and the verification layers |
 | [Runtime](runtime.md) | see what happens at run time: processes, job lifecycle, sandboxes, storage, observability, known gaps |
 | [CLI reference](cli.md) | look up a `factory` or `mrl` command |
+| [Orchestration archives](business-archives.md) | export a ZIP or TAR, verify target credentials, and restore business data |
 | [Development](development.md) | contribute: harness workflow, milestones, protected files, tests |
 
 ## Suggested reading order

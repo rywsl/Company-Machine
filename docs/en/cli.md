@@ -47,6 +47,11 @@ The Web API can run in the foreground with `bun run factory serve`.
 Business records are JSON at the API boundary. The Web App presents them as
 graphs, timelines and material lineage views.
 
+The CLI sharing commands and platform backups keep their own archive rules.
+Use [Web orchestration archives](business-archives.md) to preserve original
+orchestration data and enter vault credentials that need to be written back
+into business content during import.
+
 ## `mrl`
 
 The Bun MRL CLI accepts JSON mappings inline or from `@FILE` references.

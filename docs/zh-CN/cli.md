@@ -46,6 +46,8 @@ bun run mrl --help
 
 业务记录在 API 边界使用 JSON。Web App 将其展示为图表、时间线和物料血缘。
 
+上述 CLI 分享包与平台备份保留各自的归档规则。若要保留原始编排数据，并在导入时填写需要回填到业务内容的保险箱凭据，请使用 [Web 编排归档](business-archives.md)。
+
 ## `mrl`
 
 Bun MRL CLI 接受内联 JSON 映射，也接受 `@FILE` 文件引用。

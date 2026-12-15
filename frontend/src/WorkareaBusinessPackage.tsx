@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
+  ApiError,
   acceptBusinessBundle,
   acceptBusinessPackage,
   downloadBusinessBundle,
   downloadBusinessPackage,
   getGraph,
-  importBusinessBundle,
-  importBusinessPackage,
+  importBusinessArchive,
   rollbackBusinessBundle,
+  submitArchiveCredential,
+  type BundleAcceptanceBindings,
 } from "./api";
 import { BusinessRunParameters, readBusinessRunParameters } from "./components/BusinessRunParameters";
-import type { AssetRecord, BusinessBundleExportSummary, BusinessBundleInstallation, BusinessBundleTarget, BusinessRunParameter } from "./types";
+import { PassiveSecretRequestCard } from "./components/PassiveActionCard";
+import type { AssetRecord, BusinessBundleExportSummary, BusinessBundleInstallation, BusinessBundleTarget, BusinessRunParameter, PendingArchiveCredentials } from "./types";
 import { t, type Locale } from "./i18n";
 
 type PackagePanelProps = {
@@ -47,14 +50,19 @@ export function BusinessPackagePanel({
   const [message, setMessage] = useState("");
   const [upload, setUpload] = useState<{ offset: number; size: number }>();
   const [installation, setInstallation] = useState<BusinessBundleInstallation | null>(null);
+  const [pendingCredentials, setPendingCredentials] = useState<PendingArchiveCredentials>();
+  const [credentialsExpired, setCredentialsExpired] = useState(false);
   const [bundleRegistry, setBundleRegistry] = useState<Record<string, string>>({});
   const [bundleInputs, setBundleInputs] = useState<Record<string, string>>({});
   const [bundleRefs, setBundleRefs] = useState<Record<string, string>>({});
+  const [bundleAcceptance, setBundleAcceptance] = useState<BundleAcceptanceBindings>();
   const [parameterFields, setParameterFields] = useState<Record<string, BusinessRunParameter[]>>({});
   const [parameterValues, setParameterValues] = useState<Record<string, Record<string, string>>>({});
   const [parameterError, setParameterError] = useState("");
   const [parameterReload, setParameterReload] = useState(0);
   const importing = action === "import";
+  const credential = pendingCredentials?.credentials[0];
+  const bundleFinished = installation?.state === "accepted" || installation?.state === "rolled_back";
   const members = installation?.members;
   const parameterSystemIds = useMemo(() => {
     if (importing) return members?.map(({ id }) => id) ?? [];
@@ -98,29 +106,44 @@ export function BusinessPackagePanel({
     failed: "验收运行失败",
     cancelled: "验收运行已取消",
   };
+  function showImportResult(result: Awaited<ReturnType<typeof submitArchiveCredential>>) {
+    if ("pendingCredentials" in result) {
+      if (!result.credentials.length) throw new Error("未收到需要填写的密钥，请重新导入业务包");
+      setPendingCredentials(result);
+      setMessage("");
+      return;
+    }
+    setPendingCredentials(undefined);
+    if ("system" in result) {
+      const single: BusinessBundleInstallation = {
+        installationId: "",
+        state: "needs_acceptance",
+        members: [{ id: result.system.id, name: result.system.name, state: "needs_acceptance" }],
+      };
+      setInstallation(single);
+      onImported(single);
+      setMessage("业务包已导入，请完成买方配置");
+    } else {
+      setInstallation(result);
+      onImported(result);
+      setMessage(`已导入 ${result.members.length} 个生产单元，请完成买方配置`);
+    }
+  }
+  async function saveCredential(archive: File, installationId: string, credentialId: string, value: string) {
+    try {
+      showImportResult(await submitArchiveCredential(archive, installationId, credentialId, value));
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 410) setCredentialsExpired(true);
+      throw error;
+    }
+  }
   const submit = async (start: boolean) => {
     setMessage("");
     setBusy(true);
     try {
       if (importing && file && !installation) {
-        const isZip = file.name.toLowerCase().endsWith(".zip") || file.type === "application/zip";
         const progress = (offset: number, size: number) => setUpload({ offset, size });
-        if (isZip) {
-          const result = await importBusinessBundle(file, progress);
-          setInstallation(result);
-          onImported(result);
-          setMessage(`已导入 ${result.members.length} 个生产单元，请完成买方配置`);
-        } else {
-          const result = await importBusinessPackage(file, progress);
-          const single: BusinessBundleInstallation = {
-            installationId: "",
-            state: "needs_acceptance",
-            members: [{ id: result.system.id, name: result.system.name, state: "needs_acceptance" }],
-          };
-          setInstallation(single);
-          onImported(single);
-          setMessage("业务包已导入，请完成买方配置");
-        }
+        showImportResult(await importBusinessArchive(file, progress));
       } else if (!importing && systemId) {
         let kernelInputs: unknown;
         if (inputs.trim()) {
@@ -157,15 +180,19 @@ export function BusinessPackagePanel({
       setBusy(false);
     }
   };
-  const submitBundle = async (start: boolean) => {
-    if (!installation?.installationId) return;
-    setMessage("");
-    setBusy(true);
-    try {
-      const members = Object.fromEntries(installation.members.map((member) => {
+  function buildBundleBindings(installation: BusinessBundleInstallation): BundleAcceptanceBindings {
+    return {
+      run_key: crypto.randomUUID(),
+      members: Object.fromEntries(installation.members.map((member) => {
         let kernelInputs: unknown;
         const rawInputs = bundleInputs[member.id]?.trim();
-        if (rawInputs) kernelInputs = JSON.parse(rawInputs);
+        if (rawInputs) {
+          try {
+            kernelInputs = JSON.parse(rawInputs);
+          } catch {
+            throw new Error(`${member.name} 的端口物料须为有效的 JSON 对象`);
+          }
+        }
         const refs = (bundleRefs[member.id] ?? "").split("\n").map((ref) => ref.trim()).filter(Boolean);
         const parameters = acceptanceParameters(member.id, refs);
         return [member.id, {
@@ -174,12 +201,18 @@ export function BusinessPackagePanel({
           ...(refs.length ? { inputs: refs } : {}),
           ...(parameters && { parameters }),
         }];
-      }));
-      if (!start) {
-        setMessage("配置已暂存，请点击整包验收运行");
-        return;
-      }
-      const result = await acceptBusinessBundle(installation.installationId, { run_key: crypto.randomUUID(), members });
+      })),
+    };
+  }
+  const submitBundle = async (start: boolean) => {
+    if (!installation?.installationId || bundleFinished) return;
+    setMessage("");
+    setBusy(true);
+    try {
+      const bindings = start ? buildBundleBindings(installation) : bundleAcceptance;
+      if (!bindings) return;
+      if (start) setBundleAcceptance(bindings);
+      const result = await acceptBusinessBundle(installation.installationId, bindings);
       setInstallation(result);
       setMessage(result.state === "accepted" ? "整包验收通过，所有生产单元已开放运行" : result.message ?? "整包验收已提交");
       if (result.state === "accepted") onAccepted();
@@ -216,7 +249,30 @@ export function BusinessPackagePanel({
       </button>
       <span className="eyebrow">{importing ? "TURNKEY PACKAGE IMPORT" : "BUYER ACCEPTANCE WIZARD"}</span>
       <h2>{title}</h2>
-      <form className="intake-form" onSubmit={onSubmit}>
+      {pendingCredentials && credential && file ? (
+        <>
+          <PassiveSecretRequestCard key={credential.id}
+            secret={{
+              id: credential.id,
+              key: credential.name,
+              configured: false,
+              request: {
+                id: credential.id,
+                project_name: credential.projectName,
+                purpose: "请仅为可信来源的业务包填写密钥。验证通过后，密钥会存入保险箱。若业务包含有该密钥的占位符，系统也会将密钥明文写回对应的正文、附件或数据库。能访问这些数据的人也可能看到密钥。",
+              },
+            }}
+            onValidateAndSave={(value) => saveCredential(file, pendingCredentials.installationId, credential.id, value)}
+          />
+          {credentialsExpired && <button type="button" className="secondary-button" onClick={() => {
+            setPendingCredentials(undefined);
+            setCredentialsExpired(false);
+            setFile(undefined);
+            setUpload(undefined);
+          }}>重新选择业务包</button>}
+          {pendingCredentials.credentials.length > 1 && <small>还有 {pendingCredentials.credentials.length} 项密钥待填写</small>}
+        </>
+      ) : <form className="intake-form" onSubmit={onSubmit}>
         {parametersPending && (parameterError ? (
           <div className="context-note" role="alert">
             {parameterError} <button type="button" className="text-button" onClick={() => setParameterReload((version) => version + 1)}>重试</button>
@@ -228,6 +284,7 @@ export function BusinessPackagePanel({
               <div><strong>业务包 ZIP / TAR</strong>{file && <small>{file.name} · {(file.size / 1024 / 1024).toFixed(1)} MiB</small>}</div>
               <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" disabled={busy} accept=".zip,.tar,application/zip,application/x-tar" onChange={(event) => { setFile(event.target.files?.[0]); setUpload(undefined); setMessage(""); }} required /></label>
             </div>
+            <small className="field-hint">重新选择同一业务包可继续未完成的导入。</small>
             {upload && <div role="status">
               <progress aria-label="归档上传进度" value={upload.offset} max={upload.size} />
               <span>{upload.offset === upload.size ? (busy ? "正在校验并导入…" : "上传完成") : ` 已上传 ${Math.floor(upload.offset / upload.size * 100)}%`}</span>
@@ -329,18 +386,18 @@ export function BusinessPackagePanel({
             </details>
           </>
         )}
-        <button className="primary-button" type="submit" disabled={busy || parametersPending || (importing && !installation && !file)}>
+        <button className="primary-button" type="submit" disabled={busy || parametersPending || bundleFinished || (importing && !installation && !file)}>
           {busy ? "处理中…" : importing && installation ? "启动整包验收运行" : importing ? title : "启动验收运行"}
         </button>
         {importing && installation && (
-          <button type="button" className="secondary-button" disabled={busy || parametersPending} onClick={() => void submitBundle(false)}>保存配置检查</button>
+          <button type="button" className="secondary-button" disabled={busy || bundleFinished || !bundleAcceptance} onClick={() => void submitBundle(false)}>检查验收结果</button>
         )}
         {!importing && (
           <button type="button" className="secondary-button" disabled={busy} onClick={() => void submit(false)}>
             检查验收结果
           </button>
         )}
-      </form>
+      </form>}
       {message && (
         <div className="context-note" role="status">
           {message}

@@ -645,8 +645,13 @@ export interface BusinessBundleExportSummary {
   units: number;
   records: number;
   files: number;
-  redacted: number;
   omitted: number;
+}
+
+export interface PendingArchiveCredentials {
+  pendingCredentials: true;
+  installationId: string;
+  credentials: Array<{ id: string; name: string; projectName?: string }>;
 }
 
 export interface BusinessBundleMember {
