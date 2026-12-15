@@ -155,7 +155,8 @@ async function main(): Promise<number> {
     return verifyParity(spec, caseCount, json);
   }
   if (command === "verify") {
-    run("代码策略回归", [process.execPath, "test", "tools/registry-policy.test.ts", "tools/module-policy.test.ts", "tools/sql-policy.test.ts", "tools/documentation-policy.test.ts"]);
+    // A bare test path is a name filter and may also match old release copies.
+    run("工具与代码策略回归", [process.execPath, "test", "./tools/"]);
     const { mrl, unwitnessedRules } = verifyMrl(spec);
     reportProblems([
       ...mrl.failures.map(({ name, reason }) => name + " " + reason),

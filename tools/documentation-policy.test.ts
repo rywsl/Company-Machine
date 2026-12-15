@@ -95,6 +95,8 @@ test("checks CLI tables, obsolete toolchains and shell examples against active c
   write(files[1], "| `business conversion ID` | invalid |\n```bash\nuv sync\nbun run old-script\n```");
   const result = inspectPages(root, files, [], scripts).join("\n");
   for (const issue of ["business conversion", "uv sync", "old-script"]) expect(result).toContain(issue);
+  expect(exampleProblem(root, "bun test " + suite, scripts)).toContain("副本");
+  expect(exampleProblem(root, "bun test ./" + suite, scripts)).toBeUndefined();
   for (const command of ["factory console", "factory serve --once --json", "bun run factory business artifact PROJECT",
     "bun run factory runtime qualify", "bun run mrl eval EXPR --yaml", "bun run mrl conformance", "bun test ./gone.test.ts"]) {
     expect(exampleProblem(root, command, scripts)).toBeDefined();
