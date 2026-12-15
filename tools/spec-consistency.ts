@@ -4,14 +4,11 @@ import { listFiles } from "../backend/mrl/factory/paths";
 import { standardFunctions } from "../backend/mrl/evaluator";
 import { modulePolicyProblems } from "./module-policy";
 import { registryFixtureNames, registryLiteralProblems } from "./registry-policy";
+import { documentationProblems, inspectComponents, markdown } from "./documentation-policy";
 import { sqlPolicyProblems } from "./sql-policy";
 
 export const acceptanceRoots = ["backend/tests", "backend/runtime", "backend/mrl", "tests/fakes"];
 const testingSpec = "spec/system/testing.md";
-const chapters = [
-  "目的与范围", "依赖", "接口", "数据格式", "行为", "错误",
-  "验收测试", "错误示范与正确示范", "风险与注意事项",
-];
 
 export interface AcceptanceCase {
   file: string;
@@ -35,22 +32,6 @@ export function inspectSpecifications(root: string) {
   const problems: string[] = [];
   const files = readdirSync(join(root, "spec/system"))
     .filter((file) => file.endsWith(".md") && file !== "README.md").sort();
-  for (const file of files) {
-    const path = `spec/system/${file}`;
-    const source = read(root, path);
-    let previous = -1;
-    for (const [index, title] of chapters.entries()) {
-      const number = index + 1;
-      const headings = [...source.matchAll(new RegExp(`^##[ \\t]+${number}[.、]?[ \\t]+([^\\r\\n]+)`, "gm"))];
-      if (headings.length !== 1 || !headings[0][1].startsWith(title)) {
-        problems.push(`${path}: 第 ${number} 章必须恰好有一个「${title}」标题`);
-      } else {
-        if (headings[0].index <= previous) problems.push(`${path}: 第 ${number} 章顺序错误`);
-        previous = headings[0].index;
-      }
-    }
-
-  }
   if (files.length === 0) problems.push("spec/system 缺少组件规范");
 
   const normative = read(root, "spec/mrl/mrl-1.0.md");
@@ -89,8 +70,13 @@ export function inspectSpecifications(root: string) {
 
   const expectedFiles = new Set(acceptanceRoots.flatMap((path) => listFiles(join(root, path)))
     .filter((path) => path.endsWith(".test.ts")).map((path) => relativePath(root, path)));
-  const activeSection = read(root, testingSpec).split(/^### 7\.2\b/m)[0].split(/^### 7\.1\b/m)[1] ?? "";
-  const mappedFiles = codeWords(activeSection, /^\|\s*`([^\s`]+\.test\.ts)`\s*\|/gm);
+  const testing = markdown(read(root, testingSpec)).prose;
+  const activeSection = testing.match(/^### 7\.1\s+活动 Bun 验收\s*\n([\s\S]*?)^### 7\.2\b/m)?.[1] ?? "";
+  const mappedFiles = new Set<string>();
+  for (const [, file] of activeSection.matchAll(/^\|\s*`([^\s`]+\.test\.ts)`\s*\|/gm)) {
+    if (mappedFiles.has(file)) problems.push(`${testingSpec}: 活动验收重复映射 ${file}`);
+    mappedFiles.add(file);
+  }
   for (const file of mappedFiles) {
     if (!expectedFiles.has(file)) problems.push(`${testingSpec}: 活动验收文件不存在或不在验收目录 ${file}`);
   }
@@ -102,8 +88,11 @@ export function inspectSpecifications(root: string) {
     }
   }
 
+  const bindings = inspectComponents(root, files, mappedFiles);
+  problems.push(...bindings.problems, ...documentationProblems(root, files));
   return {
     problems,
+    bindings,
     mappedFiles,
     kernelCodes,
     diagnosticRules,
@@ -174,7 +163,7 @@ export function parseAcceptanceReport(root: string, source: string): AcceptanceC
   return cases;
 }
 
-export function acceptanceProblems(spec: ReturnType<typeof inspectSpecifications>, cases: AcceptanceCase[]): string[] {
+export function acceptanceProblems(spec: { mappedFiles: Set<string>; bindings: Pick<ReturnType<typeof inspectComponents>, "cases"> }, cases: AcceptanceCase[]): string[] {
   const failures = cases.filter((item) => !item.passed).map(({ file, name }) => `${file}::${name} 失败或跳过`);
   const results = new Map<string, Map<string, number>>();
   for (const { file, name, passed } of cases) {
@@ -184,6 +173,9 @@ export function acceptanceProblems(spec: ReturnType<typeof inspectSpecifications
       results.set(file, fileResults);
     }
     if (passed) fileResults.set(name, (fileResults.get(name) ?? 0) + 1);
+  }
+  for (const { spec: document, file, name } of spec.bindings.cases) {
+    if (!results.get(file)?.has(name)) failures.push(document + ": 绑定用例未通过或未执行 " + file + "#" + name);
   }
   for (const file of spec.mappedFiles) {
     if (!results.has(file)) failures.push(`${file} 没有执行任何验收用例`);

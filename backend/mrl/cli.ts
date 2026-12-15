@@ -12,7 +12,7 @@ import { mrlJsonReplacer, parseNumericScalar } from "./numbers";
 
 type JsonMap = Record<string, MrlValue>;
 
-const usage = `mrl (Bun/TypeScript)
+export const mrlUsage = `mrl (Bun/TypeScript)
 
   eval EXPR [--env JSON|@FILE] [--types JSON|@FILE] [--budget N] [--json]
   template TEXT [--env JSON|@FILE] [--types JSON|@FILE] [--budget N] [--json]
@@ -151,13 +151,13 @@ async function ruleCommand(command: "check" | "run", args: string[]): Promise<nu
 export async function main(argv = Bun.argv.slice(2)): Promise<number> {
   const [command, ...args] = argv;
   if (!command || command === "help" || command === "--help") {
-    console.log(usage);
+    console.log(mrlUsage);
     return 0;
   }
   if (command === "eval" || command === "template") return expressionCommand(command, args);
   if (command === "check" || command === "run") return ruleCommand(command, args);
   console.error(`unknown mrl command: ${command}`);
-  console.error(usage);
+  console.error(mrlUsage);
   return 2;
 }
 
