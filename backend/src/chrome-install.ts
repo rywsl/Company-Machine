@@ -166,7 +166,7 @@ async function extractChrome(archive: string, target: string, platform: string, 
         // Keep links as regular files until all writes finish, so no archive path can traverse a link.
         if (!size || size > 4096) throw invalid();
         await extract(path);
-        const to = await readFile(path, "utf8");
+        const to: string = await readFile(path, "utf8");
         if (/[\\:\x00-\x1f]/.test(to) || to.split("/").some(part => !part || part === ".." || part === ".")) throw invalid();
         links.push({ path, to });
         return;

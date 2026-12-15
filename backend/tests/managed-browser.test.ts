@@ -111,7 +111,7 @@ test("Chrome installs from a verified ZIP with Bun alone and rejects paths outsi
   let zip: Uint8Array = compressedChromeZip(binary, bytes);
   const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     if (new URL(request.url).pathname !== `/${version}/${platform}/chrome-${platform}.zip`) return new Response(null, {status:404});
-    return new Response(zip, { headers: { "content-md5": createHash("md5").update(zip).digest("base64") } });
+    return new Response(new Uint8Array(zip), { headers: { "content-md5": createHash("md5").update(zip).digest("base64") } });
   } });
   try {
     process.env.PATH = root;
