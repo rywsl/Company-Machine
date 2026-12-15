@@ -10,6 +10,7 @@
 - 实现：`backend/src/chrome-locate.ts#locateChrome`
 - 实现：`backend/src/chrome-install.ts#resolveChrome`
 - 实现：`backend/src/chrome-install.ts#installChrome`
+- 实现：`backend/src/chrome-session.ts#ChromeSession`
 - 实现：`backend/src/managed-browser.ts#ManagedBrowser`
 - 实现：`backend/src/operator-print.ts#operatorPrintChrome`
 - 实现：`backend/src/browser-machine.ts#BrowserMachineRuntime`
@@ -66,7 +67,7 @@
 ### 5.3 本机浏览器
 
 - 工作台、研究会话和打印共用浏览器查找顺序。先检查显式指定的程序或 `MAO_CHROME_EXECUTABLE`，再查找系统安装的 Chrome、Chromium 和 MAO 已缓存的 Chrome for Testing。指定的路径无效时直接报告错误。启动使用 Bun 和独立档案，保留个人浏览器的窗口与登录数据。
-- 默认通过无头探针读取浏览器实际版本，账号会话使用本次探测到的主版本。设置 `MAO_CHROME_MAJOR` 时严格核验主版本。设置 `MAO_CHROME_CFT_VERSION` 只约束托管安装包及缓存。打印使用临时档案，渲染页面时禁止联网。
+- 默认通过无头探针读取浏览器实际版本，账号会话使用本次探测到的主版本。设置 `MAO_CHROME_MAJOR` 时严格核验主版本。设置 `MAO_CHROME_CFT_VERSION` 只约束托管安装包及缓存。打印使用临时档案，渲染页面时禁止联网。启动握手失败时，先通知浏览器宿主取消未完成的启动，等待宿主退出并释放档案。
 - 无可用程序时，启用浏览器或执行打印会按需下载当前平台的 Chrome for Testing，校验后由 Bun 流式解压至用户缓存。解压限定包内路径、文件类型、条目数量和展开大小，校验 CRC，保留可执行位，最后才创建受限相对链接。平台需提供匹配的安装包和浏览器所需的系统库与沙箱能力。
 
 ## 6. 错误
@@ -84,7 +85,9 @@
 - 验收：`backend/tests/research-browser.test.ts#research browser opens an anonymous profile when no account is selected`
 - 验收：`backend/tests/managed-browser.test.ts#host Chrome uses its reported version unless a major is explicitly pinned`
 - 验收：`backend/tests/managed-browser.test.ts#Chrome installs from a verified ZIP with Bun alone and rejects paths outside its package`
-- 验收：`backend/tests/managed-browser.test.ts#real local Chrome probes its version, enforces a pin and prints with separate profiles`
+- 验收：`backend/tests/managed-browser.test.ts#an existing Chrome installation can be reused offline without reporting download progress`
+
+三系统本机验收额外执行 `bun run verify:local --install --chrome`，要求真实用例 `real local Chrome probes its version, enforces a pin and prints with separate profiles` 通过。该用例需启动实际浏览器，单独记录结果。
 
 核对原页恢复、待确认动作保护、流程提升、跨系统授权、控件单次消费和匿名研究档案。`browser-machine.test.ts` 中的真实 Chrome 用例仅在设置 `MAO_TEST_CHROME_EXECUTABLE` 时注册，`managed-browser.test.ts` 的真实本机探测与打印用例使用 `MAO_TEST_CHROME` 指定浏览器程序，应与普通回归分开报告。
 

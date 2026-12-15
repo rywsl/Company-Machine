@@ -132,7 +132,12 @@ export class ChromeSession {
       return browser;
     } catch (error) {
       socket?.close();
-      child.kill();
+      // The host owns Chrome. Let it abort a pending launch and release the
+      // profile before terminating the host itself, including on Windows.
+      try { child.stdin?.end(); } catch {}
+      await Promise.race([child.exited, pause(1_800)]);
+      if (child.exitCode === null) child.kill();
+      await child.exited;
       throw error;
     }
   }

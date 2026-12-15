@@ -2,6 +2,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { strict as assert } from "node:assert";
+import { resolveChrome } from "../backend/src/chrome-install";
 
 const root = resolve(import.meta.dir, "..");
 const temp = mkdtempSync(join(tmpdir(), "mao local acceptance "));
@@ -13,7 +14,10 @@ const checkout = join(temp, "checkout");
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(systemroot|windir|comspec|pathext|lang|lc_all|bun_config_registry|https?_proxy|no_proxy|ssl_cert_file)$/i.test(key))),
-  HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, XDG_CACHE_HOME: home,
+  HOME: home, USERPROFILE: home, XDG_CACHE_HOME: home,
+  // Chrome on Windows must resolve the standard AppData folders even when
+  // its private profile is supplied explicitly.
+  APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local"),
   TMP: temp, TEMP: temp, TMPDIR: temp, PATH: bin, BUN_INSTALL_CACHE_DIR: join(temp, "cache"),
   FACTORY_ROOT: factory, HOST: "127.0.0.1", PORT: "0",
 };
@@ -60,12 +64,12 @@ async function startup(asyncSql: boolean) {
 }
 
 try {
-  for (const dir of [home, bin, checkout]) mkdirSync(dir, { recursive: true });
+  for (const dir of [home, env.APPDATA, env.LOCALAPPDATA, bin, checkout]) mkdirSync(dir, { recursive: true });
   copyFileSync(process.execPath, bun);
   await run("--no-env-file", "-e", 'for (const name of ["node","npm","git","podman","docker","kiri","unzip","tar"]) if (Bun.which(name)) throw Error(name + " visible in isolated PATH")');
   if (process.argv.includes("--install")) {
     for (const file of ["package.json", "bun.lock", "frontend/package.json", "frontend/dist", "backend/src", "backend/runtime",
-      "backend/mrl", "deploy/harness", "spec/mrl", "tools/start.ts"]) {
+      "backend/mrl", "backend/tests/managed-browser.test.ts", "deploy/harness", "spec/mrl", "tools/start.ts"]) {
       const dest = join(checkout, file);
       mkdirSync(dirname(dest), { recursive: true });
       cpSync(join(root, file), dest, { recursive: true, filter: path => !/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(path) });
@@ -73,13 +77,26 @@ try {
     await startup(false);
     await startup(true);
   }
+  if (process.argv.includes("--chrome")) {
+    const { executable } = await resolveChrome({ chromeExecutable: process.env.MAO_TEST_CHROME }, {
+      signal: AbortSignal.timeout(300_000), progress() {},
+    });
+    assert(existsSync(executable), "Chrome unavailable");
+    const cwd = process.argv.includes("--install") ? checkout : root;
+    const live = Bun.spawn([bun, "test", "--no-env-file", "./backend/tests/managed-browser.test.ts",
+      "--test-name-pattern", "real local Chrome probes its version"], {
+      cwd, env: { ...env, MAO_TEST_CHROME: executable }, stdout: "inherit", stderr: "inherit",
+    });
+    assert.equal(await live.exited, 0, "real Chrome smoke test");
+  }
   await run("test", "--no-env-file", "./backend/tests/local-runtime.test.ts", "./backend/tests/local-business-matrix.test.ts",
     "./backend/tests/legacy-sandbox.test.ts", "./backend/tests/machine-development.test.ts", "./backend/tests/authored-machine.test.ts",
     "./backend/tests/machine-web-runtime.test.ts", "./backend/tests/managed-browser.test.ts", "./backend/tests/harness.test.ts",
     "--test-name-pattern", [
       "fresh factories use local", "local CLI login", "local execution isolates", "local business runs", "Bun M1 local sandbox",
       "local Bun Machine", "local Web Machines", "published local Bun revisions", "Bun-only Machine Git",
-      "Chrome installs from a verified ZIP", "reuses a host ACP program", "keeps pinned ACP adapters",
+      "Chrome installs from a verified ZIP", "an existing Chrome installation", "host Chrome uses its reported version",
+      "reuses a host ACP program", "keeps pinned ACP adapters",
       "confines native Operator permission", "inherits the current local ACP model", "starts the native Objective Worker MCP",
     ].join("|"));
 } finally {
