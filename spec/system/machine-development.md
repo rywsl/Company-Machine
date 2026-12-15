@@ -1,73 +1,62 @@
-# Machine development and publication
-
-## Code ownership and private revisions
-
-Machine is the implementation asset of one business production unit: a cohesive group of BunJS tools, shared state, contracts and resource bindings. A business system may contain many production units, each with its own primary Machine and Operator. Its manifest may declare tool entries and explicit path ownership. Unmatched paths default to Foreman ownership.
-
-The production unit is selected by the value carried by its materials and artifacts, not by how many Operators happen to exist. A generated value with archival, phase, reuse or branching value—including a different result on a later run through the same downstream branch—is an explicit artifact and a unit boundary. Machine-internal steps must have no independent material/artifact, retry or replacement value. Minimize AI Operators: reuse an existing script/program first, then create the smallest deterministic implementation for the value boundary; use an AI agent only for unresolved reasoning, external interaction or exceptions. Every Machine must keep the unit input/output, acceptance and lineage contract stable, declare a script/program replacement target, and make the first successful run usable business rather than a framework or MVP.
-
-Foreman can edit all Machine code and configuration, change ownership, approve code-change requests, publish shared revisions and roll back releases. An Operator can edit and run only paths assigned to that Operator. Those commits form private revisions bound to the current UnitRun. A commit touching a Foreman-owned path remains a draft and creates a code-change request. It cannot enter the shared active revision until Foreman approves and merges it.
-
-Machine calls may select a validated private revision. The control plane records the revision and ownership digest in the call receipt and every Machine-produced business record.
+# Machine 源码、私有修订与共享发布
 
 ## 1. 目的与范围
 
-Foreman creates a Web Machine in a business system and may attach it to a project. A developer Operator can create a Web Machine in the same system or request access to one Foreman created. The control plane validates the business, project, role, and lease on each agent operation. Browser Machines cannot be adopted or published through this interface.
+每个 Machine 通过独立 Git 仓库和 CAS 管理源码，厂长维护共享代码、权限与发布。开发型 Operator 可以在授权范围内修改源码、申请变更和试用自己的私有修订。浏览器 Machine 有独立的流程版本机制。
 
 ## 2. 依赖
 
-The control plane stores approval and release records in the business state database. Each Machine uses Git and CAS for versioned source. The Foreman and developer Operator mailboxes pass their verified subject and workspace to the same development service.
+- 实现：`backend/src/machine-development.ts#MachineDevelopment`
+- 实现：`backend/src/machine-development-types.ts#parseMachineScope`
+- 实现：`backend/src/machine-development-types.ts#machinePathOwner`
+- 实现：`backend/src/operator-machines.ts#operatorMachines`
+- 实现：`backend/src/machine-development-archive.ts#restoreMachineDevelopmentArchive`
 
 ## 3. 接口
 
-Foreman uses its own mailbox. Developer Operators use `machine.mjs` in the Operator contract and `MAO_MACHINE_WORKSPACE` for checkout and edits. Calls target `systemId` and `machineId`, with the following fields.
+厂长使用受信邮箱，开发型 Operator 通过 `machine.mjs` 和 `MAO_MACHINE_WORKSPACE` 工作。操作使用 `machine.dev.` 前缀，按 `systemId` 和目标 `machineId` 定位。
 
-| Operation | Additional inputs |
+| 操作 | 参数或结果 |
 |---|---|
-| `machine.dev.list` | `systemId` only |
-| `machine.dev.create` | `name`, optional `projectId`. Foreman can pass an existing authored `machineId` to adopt its pinned source. |
-| `machine.dev.invite` | `operatorId`, Foreman only |
-| `machine.dev.status` | Current pending request, approval, release, release history, and last error |
-| `machine.dev.checkout` | `ref` as a branch or 40-character commit, `workspaceDir` as a new workspace child directory |
-| `machine.dev.commit` | `workspaceDir`, `branch` defaulting to `main`, `expectedHead`, `message` |
-| `machine.dev.branch` | `branch`, `from` defaulting to `main` |
-| `machine.dev.history` | `ref` defaulting to `main` |
-| `machine.dev.diff` | `from`, `to` |
-| `machine.dev.request` | `scope`, `reason` |
-| `machine.dev.decide` | Scope request uses `requestId`, `decision` as `approve`, `reject`, or `revoke`, and `reason`. Code request uses `codeRequestId`, `decision` as `approve` or `reject`, and `reason`. Foreman only. |
-| `machine.dev.publish` | `commit` defaulting to `main` |
-| `machine.dev.rollback` | `releaseId` |
+| `list`、`status` | 列出可见应用，查看申请、批准、发布历史和错误 |
+| `create`、`invite` | 提供 `name` 和可选 `projectId`，厂长可接管已固定源码的 Bun Machine 或通过 `operatorId` 邀请开发者 |
+| `checkout`、`commit` | 选择分支或提交 `ref` 和相对 `workspaceDir`，提交时提供 `branch`、`expectedHead`、`message` |
+| `branch`、`history`、`diff` | 按 `branch` 和 `from` 建分支，按 `ref` 查历史，以 `from` 和 `to` 比较差异 |
+| `request`、`decide` | 请求含 `scope`、`reason`。厂长按 `requestId` 批准、拒绝或撤销范围，按 `codeRequestId` 批准或拒绝代码，记录原因 |
+| `publish`、`rollback` | 厂长指定 `commit` 发布，默认 `main`，按 `releaseId` 回滚 |
 
 ## 4. 数据格式
 
-The requested scope contains the optional application `path`, the `onManagementPort` flag, optional `onSharedPort` and independent `port`, `access` as `machine` or `token`, the authorized Operator IDs in `publishers`, and optional `postgres` with `mode` as `managed` or `binding` and a logical `resourceId`. A dedicated port can serve the application at its root with the path omitted and both path mounts off. An existing scope with a path and no explicit `onSharedPort` mounts that path on the configured shared listener.
-
-Foreman reads the shared listener, visible applications and their effective `mappingAddresses.path` and `mappingAddresses.port` through `machine.gateway.settings.get`. A factory-wide execution turn uses `machine.gateway.settings.configure` with `sharedPort` from 1 to 65535, or null to close the shared listener. Application changes use the request and decision operations above. Plan turns may inspect the mappings.
-
-`machine.web.json` declares `internalPort`, optional `healthPath`, optional command argv, and an optional `entrypoint`, `containerfile`, or digest-pinned OCI `image`. A repository without a manifest uses `Containerfile` when present, or `main.ts` with the default Bun image. When PostgreSQL-backed application versions declare `databaseSchema`, changing `version` requires both versions to list each other in `reads` for cutover and rollback. Rollback switches code and retains business data.
+- `machine.web.json` 描述 `internalPort`、可选 `healthPath`、启动参数、`entrypoint`、`containerfile` 或固定摘要的 `image`，可声明 `tools`、`ownership` 和 `databaseSchema`。没有清单时优先 `Containerfile`，否则按默认 Bun 镜像和 `main.ts` 处理。
+- `scope` 包括应用 `path`、`onManagementPort`、可选 `onSharedPort` 与独立 `port`、`access=machine|token`、`publishers` 及可选 `postgres{mode,resourceId}`。数据库模式为 `managed` 或 `binding`。仅用独立端口时可省略路径。已有路径未声明共享开关时沿用共享路径映射。
+- 厂长通过 `machine.gateway.settings.get` 读取 `mappingAddresses.path` 和 `mappingAddresses.port`。工厂范围执行轮可用 `machine.gateway.settings.configure` 指定 1 到 65535 的 `sharedPort` 或用 `null` 关闭共享监听。
 
 ## 5. 行为
 
-The platform keeps a separate bare Git repository for each Machine. Checkout copies a branch or commit into a new managed workspace directory. Commit captures regular portable files and advances the selected branch only if its current HEAD equals `expectedHead`. A competing commit remains available by its returned hash. Foreman can initialize an existing authored Bun Machine from its pinned CAS source.
-
-Approvals bind the exact scope. A publisher can change the running commit under that approval. Replacing the scope requires a new decision. The platform records the requesting and deciding subjects, time, and reasons. It prepares a candidate before replacing the live scope and drops a candidate whose approval or lease changed during preparation.
-
-Machine source ownership is declared by the manifest. Unmatched paths belong to Foreman. An Operator commit that changes only paths assigned to that Operator becomes a private revision. A commit that touches a Foreman-owned path remains a draft and creates a code change request containing the base commit, target commit, changed paths, ownership digest and reason. Foreman approval fast-forwards the shared `main` branch only when its head still equals the recorded base commit. Rejection leaves the draft and records the decision. Every code request decision is audited with the requesting and deciding subjects.
-
-Full business packages selected with `platform/continuity` or `*` can include Git history and active release pins. The archive stores committed Git objects, the source reference, and the image digest. Target installations create an independent repository under the remapped Machine ID. The release is visible as a restore candidate and must receive local scope approval. Operator grants and Git workspaces stay with their source factory. Target runtimes fetch pinned images or rebuild from the included versioned source.
+1. 检查业务范围、项目、角色和领取权，检出到全新工作目录。提交只捕获可移植普通文件，按预期分支头推进。竞争提交保留其哈希，调用者须检查是否推进成功。
+2. Operator 提交到 `main` 时转入其草稿分支。未匹配的路径归厂长。仅涉及本人负责路径的提交产生私有 `revisionId`，`machine.call` 按工位身份和有效尝试核实所有者，收货带上修订与归属摘要。
+3. 涉及厂长路径时保留草稿，并登记基线、目标提交、变更路径、归属摘要和原因。批准时只有共享 `main` 仍在登记基线才可快进。拒绝保留草稿，决定记录双方主体。
+4. 共享发布和回滚均需厂长身份及有效范围批准。范围改变需重新批准。先准备候选，再核对授权和版本后切换。若数据库版本变化，双方 `reads` 均须声明可读对方版本。回滚切换代码，保留业务数据。
+5. 包含平台连续性内容的归档可携带 Git 历史、来源引用和镜像摘要。目标按新 Machine 标识建立独立仓库，历史发布成为待恢复候选，目标本地重新授权。原工作区和开发者授权不迁移。
 
 ## 6. 错误
 
-Invalid arguments, scopes, and manifests return `MACHINE_DEVELOPMENT_INVALID`, `MACHINE_SCOPE_INVALID`, or `MACHINE_MANIFEST_INVALID`. A changed approval or release record returns `MACHINE_DEVELOPMENT_CONFLICT`. A publisher outside the approved scope receives `MACHINE_PUBLISH_APPROVAL`. An incompatible database version returns `MACHINE_DATABASE_SCHEMA_INCOMPATIBLE`.
+无效请求、范围和清单分别报 `MACHINE_DEVELOPMENT_INVALID`、`MACHINE_SCOPE_INVALID`、`MACHINE_MANIFEST_INVALID`。共享头或审批变化报 `MACHINE_DEVELOPMENT_CONFLICT`，无权发布报 `MACHINE_PUBLISH_APPROVAL`，数据库不兼容报 `MACHINE_DATABASE_SCHEMA_INCOMPATIBLE`。
 
 ## 7. 验收测试
 
-`backend/tests/machine-development.test.ts` verifies competing commits, valid and invalid publisher actions, release rollback, imported Git history, and database version compatibility.
+- 验收：`backend/tests/machine-development.test.ts#Machine Git preserves competing commits, portable branches, history and immutable releases`
+- 验收：`backend/tests/machine-development.test.ts#Operator edits to Foreman-owned paths create a request that Foreman can merge`
+- 验收：`backend/tests/machine-development.test.ts#published PostgreSQL schema changes require bidirectional compatibility`
+- 验收：`backend/tests/machine-development.test.ts#business archive remaps Machine Git and release pins and reinstates no approval`
+- 验收：`backend/tests/machine-development.test.ts#Foreman and Developer mailboxes share the approval while fencing the workspace and attempt`
+
+覆盖并发提交、厂长代码审批、跨版本数据兼容、迁移后重新批准和工作区范围。
 
 ## 8. 错误示范与正确示范
 
-A caller starting a new branch uses `expectedHead: null`. A caller committing a modified checkout uses its returned commit as `expectedHead` and checks whether the result records a conflict before assuming the branch advanced.
+错误做法是看到分支已有提交就宣布应用发布。正确做法是检查提交结果和批准范围，由厂长发布并核对活动版本。
 
 ## 9. 风险与注意事项
 
-Use an immutable container image digest when rebuilding a release must be avoided. An archive with editable source and a digest depends on that image or the dependencies required to rebuild it at the target.
+`publishers` 列表可影响开发访问，单凭列名不能推断 Operator 获得共享发布权。归档恢复还依赖目标能取得固定镜像或具备源码重建所需环境。

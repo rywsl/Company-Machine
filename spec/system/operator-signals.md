@@ -1,63 +1,52 @@
-# Operator 到 Foreman 的消息契约
-
-Operator 运行期间遇到能力边界、缺少资源、权限请求、失败或产生可交付物时，平台把消息持久化为 `operator_foreman_signals`，同时写入业务 talk 并排入 Foreman inbox。该路径只唤醒 Foreman，不向人发起审批或高风险通知。
-
-## 消息字段
-
-每条消息包含 `runId`、`unitRunId`、`unitId`、`businessSystemId`、面向人的 `summary`，可选的 `detail`、`requiredResource`、`requestedAction` 和文件或物料 `refs`。`kind` 支持 `permission_request`、`secret_request`、`resource_request`、`blocked`、`failed`、`artifact_produced`、`completed` 和 `question`。`severity` 支持 `info`、`warning`、`blocking` 和 `error`。`permission_request` 可以增加结构化 `permissionRequest`，字段包括 `runAs`、`uid`、`gid`、`linuxCapabilities`、`noNewPrivileges`、`readOnly`、`writableMounts`、`sourceWrite`、`mcpTools`、`services` 和 `network`。`question` 还要求 `options` 为非空的 `{value,label}` 数组，可选 `allow_custom` 布尔值。未提供 `allow_custom` 时人工问题卡保留第四行自由文本输入，传入 `false` 时只接受预置选项。自由文本与预置选项都沿用原 Foreman `inboxId` 追加回答，长度上限为 4000 个字符。
-
-Harness 可以通过 `mao.operator_signal` 事件发送消息。脚本 Operator 使用同一平台消息端口，平台写入 `MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md` 和按需读取的 `contract/` 文件，项目自身的 `AGENTS.md` 与文档仍属于项目输入。
-
-官方 Harness 的 `mao.secret_request` 会按工位运行收集去重后的密钥名称，生成一条阻塞的 `secret_request` 消息。Foreman 通过 `factory.resources` 检索工厂中可调度的业务资源，并通过 `business.resource.resolve` 逐项处理。只有 Foreman 选择 `request_human` 时才会为密钥补充创建人工待办。
-
-资源绑定默认长期有效，按工位和用途名称保存。Foreman 通过 `business.resource.bind` 预先配置绑定，也可以通过 `business.resource.revoke` 撤销。绑定使用资源 ID，密钥仍由 Vault 在执行阶段读取。所有本轮申请项就绪后，平台写入处理回执并重新排队。Foreman 的文本回复和无关业务操作不会解除资源等待。已存在的项目密钥和人工卡按原流程处理。
-
-可信容器中的 Foreman 负责仓库和工具准备。控制面可以挂载 local folder 或 uploaded file，repository URL 由 Foreman 在 `/workspace` 内安装工具后自行获取。Foreman 完成本轮并实际执行工具或业务写操作后，平台自动重试因能力边界暂停的原 Run。Foreman 只有文字回复时，原 Run 保持等待，等待下一次资源或运行时动作。
-
-Legacy/script Operator 使用同一条恢复语义。`factoryctl ask` 返回前，Legacy Job 暂停为 `AWAITING_FOREMAN`。Foreman 的实际动作释放该轮等待回调，Job 回到 `RUNNING` 后继续当前尝试并进入后续验收。控制面关闭时释放未完成等待，避免服务关闭卡住。
-
-## 生命周期
-
-平台按 `unitRunId + kind + resource/ref/summary` 去重。消息入队后状态为 `queued`，Foreman claim 后为 `acknowledged`，Foreman 轮次完成后为 `resolved`，取消轮次为 `cancelled`。重复发送返回原消息和原 inbox，不创建重复轮次。
-
-## 安全边界
-
-消息、事件和数据库只保存资源名称、引用和摘要，不保存密钥值。Foreman 是业务系统的最高执行权主体。平台记录操作和失败，能力边界由 Operator 向 Foreman 报告并由 Foreman 决策恢复、重试、修改 Machine 或 Operator。
-
-厂长确认权限请求时直接执行 `factory business permission-grant <system-id> --target-id <operator-id> --grant-file <path> [--scope queued|running|future]`。该命令原子创建并激活 Operator revision、应用 runtime control、记录 grant digest，并恢复关联的等待 UnitRun。没有固定容器镜像的 Operator 保持等待并记录 `SANDBOX_GRANT_UNSUPPORTED`。
+# Operator 信号与厂长处置
 
 ## 1. 目的与范围
 
-本文规定活动 Bun Operator 到 Foreman 的持久化消息、唤醒、去重和状态生命周期。
+Operator 将权限、资源、故障和执行结果报告给厂长。信号进入持久对话，需要动作时才唤醒厂长。是否需要真人补充材料由对应的处理流程决定。
 
 ## 2. 依赖
 
-依赖 SqliteStore、业务事件流、Foreman inbox、官方 Harness/ACP 事件解码和 factoryctl 文件邮箱。
+- 实现：`backend/src/models.ts#OperatorSignal`
+- 实现：`backend/src/db.ts#enqueueOperatorSignal`
+- 实现：`backend/src/operator-permission-feedback.ts#readOperatorPermissionFeedback`
+- 实现：`backend/src/foreman-mailbox.ts#foremanQuestionFromSignal`
+- 实现：`backend/src/human-action-cards.ts#validateHumanActionAnswer`
 
 ## 3. 接口
 
-Harness 使用 operator.signal 或 mao.operator_signal。脚本使用 factoryctl ask --summary，两者都生成同一类平台消息。
+官方 Harness 可发送 `mao.operator_signal`，脚本与 Harness 共用 `operator.signal` 邮箱。厂长用 `factory.resources` 查询资源，通过 `business.resource.resolve`、`business.resource.bind` 和 `business.resource.revoke` 处理绑定。权限处置使用 `business.permission.grant` 或 `business.permission.respond`。
 
 ## 4. 数据格式
 
-消息包含 UnitRun、业务系统、面向人的摘要、可选资源、动作和引用，不包含密钥值。
+- 信号关联 `businessSystemId`、可选 `projectId`、`runId`、`unitRunId` 和 `unitId`，携带 `summary`、`refs`、`source`、`requiresAction`、`dedupeKey`，可附 `detail`、`requiredResource` 和 `requestedAction`。
+- `kind` 支持 `permission_request`、`secret_request`、`resource_request`、`blocked`、`failed`、`artifact_produced`、`completed`、`question`。`severity` 支持 `info`、`warning`、`blocking`、`error`。
+- `permissionRequest` 描述身份、Linux 能力、挂载、源码写权限、MCP、服务和网络。厂长向真人发出的 `question` 需含非空 `options[{value,label}]`，默认允许自定义回答，`allow_custom=false` 时只能选择预置值。回答去除首尾空白后最长 4000 字符。
 
 ## 5. 行为
 
-相同 UnitRun 的同类资源或引用只创建一条信号。需要动作的信号唤醒 Foreman，并让当前 Operator 轮次结束为可重试状态。Foreman 产生实际工具或业务写操作后恢复原 Run，完成和产物信号保留为对话上下文。
+1. 按 `dedupeKey` 复用已存在的信号、消息和厂长轮次。`requiresAction=true` 时创建对应动作并排队，纯信息信号仅保留对话与已结束的轮次。
+2. 信号可从 `queued` 进入 `acknowledged`，按处置进入 `resolved`、`denied`、`expired` 或 `cancelled`。厂长只有文字回复或执行了无关操作时，不能据此解除资源或权限等待。
+3. `mao.secret_request` 按工位收集去重后的名称。资源绑定保存资源标识和用途，执行时从专用存储读取密钥。厂长选择 `request_human` 时创建人工待办，所需项目资源全部就绪后才恢复。
+4. 批准时在同一事务内应用授权、修订、运行时控制与等待恢复。退回或拒绝时按 `systemId`、`runId`、`unitRunId`、`signalId` 指向原申请，提供 `decision=revise|denied`、`reason` 和 `nextStep`。工位再次执行时读取 `permissionFeedback`。
 
 ## 6. 错误
 
-邮箱参数不合法、信号无法持久化或 Foreman 轮次不存在时返回明确错误并保留事件原因。
+只有 `permission_request` 可附结构化授权请求。缺少固定镜像时授权预检可报 `SANDBOX_GRANT_UNSUPPORTED`。问题选项无效或回答超长时拒绝提交。
 
 ## 7. 验收测试
 
-backend/tests/operator-signals.test.ts 覆盖信号去重、Harness 事件解码和统一消息链路。
+- 验收：`backend/tests/operator-signals.test.ts#persists a Foreman message once and deduplicates retries`
+- 验收：`backend/tests/operator-signals.test.ts#supports an optional free-form answer for structured Foreman questions`
+- 验收：`backend/tests/operator-signals.test.ts#keeps a text-only Foreman reply open for a later action`
+- 验收：`backend/tests/operator-signals.test.ts#returns the Foreman reason to the exact permission wait even when another operation applied`
+- 验收：`backend/tests/async-foreman-control.test.ts#an approved Operator permission request commits a revision and resumes the blocked UnitRun atomically`
+
+检查重复发送、问题回答约束、仅回复时保留等待、处置意见准确回传，以及异步授权与恢复的原子性。
 
 ## 8. 错误示范与正确示范
 
-错误做法是让 Operator 直接通知人或把完成消息重复唤醒 Foreman。正确做法是只对需要动作的边界消息自动唤醒 Foreman。
+错误做法是看到厂长回复就恢复同一运行的全部工位。正确做法是核对信号、动作回执和原工位，按实际生效的授权继续。
 
 ## 9. 风险与注意事项
 
-平台在入库前脱敏凭据，风险动作由 Foreman 决策并审计，不自动创建人工审批。
+信号只传递摘要、名称和受控引用。不得将密钥写进问题、选项、日志或回执。结构化人机问题的提交与重放见 [inbox.md](inbox.md)。
