@@ -7,6 +7,14 @@ function file(path: string) {
   return statSync(path, { throwIfNoEntry: false })?.isFile() === true;
 }
 
+/** Windows CreateProcess can report ENOENT for a real program past MAX_PATH. */
+export function windowsProcessPath(path: string) {
+  if (process.platform !== "win32" || path.length < 260 || !/\.exe$/i.test(path) || !isAbsolute(path)) return path;
+  const absolute = resolve(path);
+  if (absolute.startsWith("\\\\?\\")) return absolute;
+  return absolute.startsWith("\\\\") ? "\\\\?\\UNC\\" + absolute.slice(2) : "\\\\?\\" + absolute;
+}
+
 /** An app started from the desktop can have a shorter PATH than a login shell. */
 export function findHostExecutable(name: string): string | undefined {
   const command = Bun.which(name);
@@ -105,8 +113,8 @@ export function hostHarness(definition: HarnessDefinition) {
     : definition.acpExecutable ? first([definition.acpExecutable, ...(definition.acpAliases ?? [])]) : cli;
   const bindings: Record<string, string> = {};
   if (cli) {
-    if (definition.id === "codex") bindings.CODEX_PATH = nativeCodexExecutable(cli);
-    if (definition.id === "claude-code") bindings.CLAUDE_CODE_EXECUTABLE = claudeBinding(cli);
+    if (definition.id === "codex") bindings.CODEX_PATH = windowsProcessPath(nativeCodexExecutable(cli));
+    if (definition.id === "claude-code") bindings.CLAUDE_CODE_EXECUTABLE = windowsProcessPath(claudeBinding(cli));
     if (definition.id === "zcode") bindings.ZCODE_BIN = cli;
     if (definition.id === "pi") {
       const directory = piPackage(cli);
@@ -114,4 +122,17 @@ export function hostHarness(definition: HarnessDefinition) {
     }
   }
   return { cli, adapter, bindings, explicit, customAdapter: override?.acpExecutable };
+}
+
+export function managedWindowsExecutable(root: string, runtime: string) {
+  if (process.platform !== "win32") return;
+  if (runtime === "codex") {
+    const entry = join(root, "node_modules", "@openai", "codex", "bin", "codex.js");
+    const path = nativeCodexExecutable(entry);
+    if (path !== entry && path.length >= 260) return windowsProcessPath(path);
+  }
+  if (runtime === "claude-code") {
+    const path = join(root, "node_modules", "@anthropic-ai", "claude-agent-sdk-win32-" + process.arch, "claude.exe");
+    if (path.length >= 260 && file(path)) return windowsProcessPath(path);
+  }
 }

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, harnessPrompt, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine, defaultAcpSpawn } from "../src/acp";
-import { hostHarness } from "../src/harness-local";
+import { hostHarness, managedWindowsExecutable, windowsProcessPath } from "../src/harness-local";
 import { adapterOnlyRelease, releaseDirectory } from "../src/harness-adapters";
 import { openObjectiveWorkerMcp, objectiveWorkerMcpBridge } from "../src/objective-worker-mcp";
 import { operatorAcpPermission } from "../src/operator-acp-permission";
@@ -99,6 +99,28 @@ test("keeps pinned ACP adapters without downloading a second host CLI", () => {
     expect(lock.packages["node-linux-arm64"]).toBeDefined();
     expect(lock.packages["node-bin-darwin-arm64"]).toBeDefined();
   }
+});
+
+test("uses extended Windows paths for long managed executable names", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao long path "));
+  try {
+    const release = join(root, "harness releases", "codex", "a".repeat(90), "b".repeat(90));
+    const cpu = process.arch === "arm64" ? "aarch64" : "x86_64";
+    const modules = join(release, "node_modules");
+    const wrapper = join(modules, "@openai", "codex", "bin");
+    const codex = join(modules, "@openai", "codex-win32-" + process.arch, "vendor", cpu + "-pc-windows-msvc", "bin");
+    const claude = join(modules, "@anthropic-ai", "claude-agent-sdk-win32-" + process.arch);
+    const binaries = { codex: join(codex, "codex.exe"), "claude-code": join(claude, "claude.exe") };
+    for (const dir of [wrapper, codex, claude]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(wrapper, "codex.js"), "");
+    for (const [runtime, path] of Object.entries(binaries)) {
+      writeFileSync(path, "");
+      const expected = process.platform === "win32" && path.length >= 260 ? "\\\\?\\" + path : undefined;
+      expect(managedWindowsExecutable(release, runtime)).toBe(expected);
+      expect(windowsProcessPath(expected ?? path)).toBe(expected ?? path);
+    }
+    expect(binaries.codex.length).toBeGreaterThanOrEqual(260);
+  } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test("confines native Operator permission to a single mailbox call and assigned files", async () => {
