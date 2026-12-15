@@ -1,5 +1,9 @@
 # Web Machine 网关部署
 
+[指南目录](README.md) · [管理端访问与认证](runtime.md) · [网关实现](../../backend/src/machine-web-gateway.ts)
+
+## 配置入口
+
 在 **设置 → Machine 应用网关** 选择映射方式。选择 **端口映射**，可以为每个应用分配独立端口，通过该端口的根路径访问。选择 **路径映射**，可以设置共享应用端口，并为每个应用填写子路径，选择挂载到共享端口、管理端口或两者。列表按当前选项显示各应用的访问地址。两种映射可以同时使用，切换选项只切换设置视图。
 
 编辑应用入口后提交申请，由厂长或管理员批准。已发布应用在候选配置准备就绪后切换。厂长可在执行轮通过 `machine.dev.request` 和 `machine.dev.decide` 管理应用映射，在工厂级执行轮通过 `machine.gateway.settings.configure` 修改共享端口，再用 `machine.gateway.settings.get` 读回有效地址和运行状态。
@@ -27,7 +31,7 @@ MAO_MACHINE_APPS_ORIGIN=https://apps.example.net
 MAO_MACHINE_ORIGIN_TEMPLATE=https://{machine}.apps.example.net
 ~~~
 
-在 Nginx 的 http 块中配置如下，将两个 server 的上游端口设为 Bun 管理端口。Bun 根据保留的 Host 和已批准的范围分流。关闭共享端口后，共享域的路径及依赖共享入口的 Machine 浏览器来源停止服务，已挂载到管理端口的 Machine 浏览器来源仍可访问。通过 Nginx 暴露独立端口时，沿用应用 server 的域名、TLS、Host 和代理设置，在对外 IP 上监听已批准的端口并访问同端口的 Bun 回环监听。管理站的认证配置由控制面维护。
+在 Nginx 的 `http` 块中按下例配置，将两个 server 的上游端口设为 Bun 管理端口。Bun 根据保留的 Host 和已批准的范围分流。关闭共享端口后，共享域的路径及依赖共享入口的 Machine 浏览器来源停止服务，已挂载到管理端口的 Machine 浏览器来源仍可访问。通过 Nginx 暴露独立端口时，沿用应用 server 的域名、TLS、Host 和代理设置，在对外 IP 上监听已批准的端口并访问同端口的 Bun 回环监听。管理站的认证配置由控制面维护。开放代理前先设置管理端认证。下例中的域名、证书、密钥路径和监听地址需按部署环境替换。
 
 ~~~nginx
 map $http_upgrade $machine_connection {

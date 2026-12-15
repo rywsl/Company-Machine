@@ -1,66 +1,50 @@
-[English](../en/cli.md) | **简体中文**
+[English](../en/cli.md) · **简体中文** · [日本語](../ja/cli.md) · [한국어](../ko/cli.md) · [Français](../fr/cli.md) · [Deutsch](../de/cli.md) · [Español](../es/cli.md) · [Português (BR)](../pt-BR/cli.md) · [Русский](../ru/cli.md)
 
-# 命令行参考
+# 命令行速查
 
-活动命令行运行在 Bun 上。工厂控制面入口是 `factory`，MRL 工具入口是
-`mrl`。旧命令实现可通过 Git 历史查看。
-
-## 安装和入口
+在仓库根目录运行。表中命令均接在 `bun run factory` 后面。将大写占位符替换为实际标识或路径，例如 `SYSTEM` 是业务系统 ID，`RUN` 是运行 ID。可用以下命令查看参数。
 
 ```bash
-bun install
 bun run factory --help
-bun run mrl --help
+bun run factory project --help
+bun run factory business --help
+bun run factory runtime --help
+bun run factory storage --help
+bun run factory archive --help
 ```
 
-`bun run factory serve` 会在 `127.0.0.1:3000` 启动 Bun Web API 和 Web App。
-
-## `factory`
+## 本地工厂
 
 | 命令 | 用途 |
-|---|---|
-| `status` | 输出本地业务系统和厂长队列摘要。 |
-| `serve` | 启动 Bun Web API 和 Web App。 |
-| `runtime status` | 读取当前 Podman 或 Kiri 运行时健康状态。 |
-| `runtime ensure-ready` | 请求当前运行时就绪。仍不可用时退出码为 `4`。 |
-| `project intake --name NAME --repo URL` | 从仓库链接创建项目。 |
-| `project intake --name NAME --folder PATH` | 从本地文件夹引用创建项目。 |
-| `project intake --name NAME --file-ref REF` | 从上传文件引用创建项目。 |
-| `business units ID` | 查看业务系统的 Operator 和 Machine 基础单元。 |
-| `business run ID [--input REF]` | 创建业务运行并返回单元运行状态。 |
-| `business runs ID` | 列出业务运行及单元状态。 |
-| `business export ID` | 导出可移植的业务系统文档。 |
-| `business export ID --package DEST [--include-sensitive PATH]` | 导出带资源树和 CAS 文件的单业务目录包，默认生成可分享的脱敏副本。 |
-| `archive reviewer ID --operator UNIT` | 指定当前业务的审查 Operator。传 `--clear` 清除设置。 |
-| `archive export DEST ID... [--include-sensitive PATH]` | 导出一个或多个业务。目标可为目录、ZIP 或 TAR。 |
-| `archive inspect SOURCE` / `archive verify SOURCE` | 离线查看资源树和审查结果，或仅验证归档。 |
-| `archive import SOURCE --root ROOT` | 恢复归档到目标工厂，等待验收。 |
-| `archive rebind SYSTEM --root ROOT` | 提供目标资源绑定后，重新恢复尚未绑定的资源。 |
-| `business graph ID --file PATH` | 写入厂长维护的产线文档。 |
-| `business artifact PROJECT_ID --file PATH` | 写入面向人和其他 Harness 的产物或物料。 |
-| `business conversion ID --kind KIND --summary TEXT` | 记录产物到物料的转换。 |
-| `foreman inbox [--limit N]` | 查看待处理的厂长消息。 |
-| `foreman claim ID` / `foreman done ID` | 领取或完成厂长消息。 |
-| `talk send TEXT` | 将人的消息放入已配置的官方 Harness 队列。 |
-| `talk reply TEXT --turn-id ID` | 向对话线程追加厂长回复。 |
+| --- | --- |
+| `serve` / `web` | 启动常驻服务，两种模式均默认端口 3000。前者读取监听配置，后者固定回环地址。先构建 Web。 |
+| `status` | 查看本地状态。先核对当前目录及 `FACTORY_ROOT`。 |
+| `runtime status` | 检查容器运行时。 |
+| `runtime ensure-ready` / `runtime doctor` | 尝试就绪并诊断。后者可用 `--image` 测试按 SHA-256 摘要固定的镜像。 |
+| `project intake --name NAME --folder PATH` | 接入本地项目。也可改用 `--repo URL` 指向实际仓库。 |
+| `business graph SYSTEM` / `business units SYSTEM` | 查看业务图和工位。 |
+| `business bind SYSTEM UNIT --harness ID` | 修改 Operator 绑定，按需增加 `--model ID`。 |
+| `business links` | 查看生产单元间的链接。 |
+| `business run SYSTEM --mode debug` | 创建当前单元的调试运行。可加 `--input REF` 指定物料。选择 `--mode start` 会在成功后触发下游。 |
+| `business runs SYSTEM` / `business run-show SYSTEM RUN` | 查询运行及诊断。 |
+| `foreman inbox` | 检查厂长收件箱。 |
 
-业务记录在 API 边界使用 JSON。Web App 将其展示为图表、时间线和物料血缘。
+常用的本地命令在当前进程内打开工厂，后台执行依赖常驻服务。生产 PostgreSQL 或 MySQL 的常规控制操作请使用异步 HTTP 服务。启用 HTTP 认证后也应使用带凭据的客户端。业务产物和转换记录由 Machine 工具生成，见[核心概念](concepts.md)。
 
-上述 CLI 分享包与平台备份保留各自的归档规则。若要保留原始编排数据，并在导入时填写需要回填到业务内容的保险箱凭据，请使用 [Web 编排归档](business-archives.md)。
-
-## `mrl`
-
-Bun MRL CLI 接受内联 JSON 映射，也接受 `@FILE` 文件引用。
+## 存储、归档和恢复
 
 | 命令 | 用途 |
-|---|---|
-| `mrl eval EXPR [--env JSON|@FILE] [--types JSON|@FILE] [--budget N] [--json]` | 静态检查并求值表达式。 |
-| `mrl template TEXT [--env JSON|@FILE] [--types JSON|@FILE] [--budget N] [--json]` | 渲染经过检查的模板。 |
-| `mrl check FILE... [--json]` | 解析并检查 MRL 规则模块。 |
-| `mrl run FILE... [--facts JSON|@FILE] [--rel NAME]... [--json]` | 使用输入事实求值规则模块。 |
+| --- | --- |
+| `storage status` / `storage verify` | 检查配置及存储状态，可加 `--json`。 |
+| `storage migrate --dry-run` | 预演迁移。先对照源、目标和提供方，确认备份可恢复后再决定是否写入。 |
+| `archive inspect SOURCE` / `archive verify SOURCE` | 离线检查归档内容及完整性。 |
+| `archive export DEST ID...` | 导出选定业务。按需重复 `--include-sensitive PATH`，仅授权交付时选取原始范围。 |
+| `business export SYSTEM --package DEST` | 导出单业务审查副本。 |
+| `business import PACKAGE --root NEW_ROOT` | 导入指定目标。含外部资源或 Registry 绑定时核对异步模式要求。 |
+| `business accept SYSTEM` | 买方验收，需要 `MAO_ASYNC_SQL=1`，可加 `--bindings FILE`。 |
+| `platform backup create DEST` / `platform backup verify DEST` | 创建及检查平台备份。 |
+| `platform backup restore DEST --root NEW_ROOT` | 在独立目标恢复，核对资源与运行环境后再切换。 |
 
-退出码为 `0` 成功、`2` 用法错误、`3` MRL 静态错误、`4` 求值或规则运行时错误。
+需要回填凭据的 Web 归档请按[导入流程](business-archives.md)处理。Registry 的 `backup` 管理另一类备份。使用 `registry check PATH` 检查 Registry 定义，`bean help` 和 `job help` 列出该执行体系中的操作。
 
-## 历史参考
-
-旧命令实现可通过 Git 历史查看。Bun 控制面使用 `bun run verify:bun`。
+[指南目录](README.md) · [运行与维护](runtime.md) · [命令分派源码](../../backend/src/cli.ts)

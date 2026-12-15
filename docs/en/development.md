@@ -1,30 +1,42 @@
-# Development
+**English** · [简体中文](../zh-CN/development.md) · [日本語](../ja/development.md) · [한국어](../ko/development.md) · [Français](../fr/development.md) · [Deutsch](../de/development.md) · [Español](../es/development.md) · [Português (BR)](../pt-BR/development.md) · [Русский](../ru/development.md)
 
-The active product is Bun and TypeScript. Earlier implementations can be inspected through Git history.
+# Development and verification
 
-## Verify before submitting
+Read the [contribution instructions](../../AGENTS.md), [architecture map](../architecture.md) and [specification index](../../spec/README.md). Run `bun install` at the repository root. Update behavior, specifications, acceptance cases and affected user guides together. Check commands and configuration against the [project scripts](../../package.json) and corresponding entry points.
 
-Run the Bun-native verifier before committing or pushing.
+## Routine checks
+
+Choose targeted checks for the change. The example uses Foreman plan regression tests. Preserve unrelated work, test each stage and commit locally. Run the last command after all changes and push together after it passes. Rerun full verification if the deliverable changes.
 
 ```bash
+bun run docs:check
+bun test backend/tests/foreman-plan-turn.test.ts
+bun run check:web
+bun run acceptance:bun
 bun run verify:bun
 ```
 
-The command runs the Bun business control plane, MRL, Podman and Kiri runtime tests. The full acceptance entry point is `bun run acceptance:bun`.
+Documentation checks help detect drift between references and implementation. The [verification entry point](../../tools/harness.ts) organizes active acceptance tests from the specification mapping. Full verification also covers policy regressions, MRL, backend and Web type checks, Web tests and the release build. Follow repository rules on dependencies, test integrity and credential handling. Route model calls through Harnesses.
 
-Use `bun run verify:official-harness` on a host with installed official CLIs to record executable versions and negotiate ACP `initialize` without sending a model prompt.
+## Optional live checks
 
-## Runtime selection
-
-Podman is the default runtime. Set `MAO_PODMAN_EXECUTABLE` when a desktop process has an older PATH snapshot.
+With [Podman or Kiri](runtime.md) ready, build the test images and verify the station and Foreman mailbox separately. Building images uses the network. The default base supports region-based mirror selection. Configure `MAO_GEOIP_COUNTRY`, `MAO_GEOIP_URL` or `MAO_DOCKERHUB_MIRRORS`, or specify an image with `--base`.
 
 ```bash
-podman machine init --now podman-machine-default
-bun run backend/src/index.ts
+bun run build:test-images
+bun run tools/verify-runtime.ts
+bun run tools/verify-runtime.ts --foreman
 ```
 
-For headless Linux deployments, use the official `kiri.service` and its Unix socket. The setup and optional endpoint settings are in the [getting started guide](getting-started.md#use-headless-kiri-on-linux).
+If Kiri builds time out, run `bun run build:test-images --save-to /tmp/mao-test-images` on a Podman host of the same architecture. Transfer the directory to the Kiri host, set `MAO_CONTAINER_RUNTIME=kiri` and run `bun run build:test-images --load-from /tmp/mao-test-images`.
 
-## Engineering rules
+On a host with official Harnesses installed, the following commands check versions and perform the ACP `initialize` handshake where supported. The default probe sends no model prompt.
 
-Do not add dependencies, call an LLM API from the control plane, use shell concatenation, or weaken tests to make verification pass. Keep credentials out of logs, commits, and replies. Preserve unrelated changes. Commit and push only when explicitly requested.
+```bash
+bun run verify:official-harness
+bun run verify:official-harness --runtime kimi-code
+```
+
+Real sessions need a working model, account and budget. The [verification script](../../tools/verify-official-harness.ts) flags `--prompt-witness`, `--acp-witness`, `--cli-witness` and `--foreman-witness` trigger real requests and may incur charges. Record protocol, model, Foreman receipt and failures separately. A successful handshake proves only protocol connectivity.
+
+[Guides](README.md) · [Runtime](runtime.md)

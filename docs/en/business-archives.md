@@ -12,12 +12,14 @@ Vault credentials are removed from the archive. The archive keeps credential req
 
 ## Import
 
-1. Upload the ZIP or TAR in the target factory's Web App. It verifies the complete file set, checksums, and archive structure.
+1. Upload the ZIP or TAR in the target factory's Web App. It verifies the complete file set, checksums, and archive structure. The Web client computes a SHA-256 digest of the entire file. During a chunked upload the server verifies the chunks and checks the assembled file against that digest.
 2. If restoring content requires credentials, import pauses and displays the existing credential notification card. Enter target credentials only for packages from a trusted source. If validation fails, retry in the same card.
 3. After validation and a confirmed write to the target vault, the installer writes the buyer's credentials back to the corresponding locations in business content, files, or database records. The uploaded archive stays unchanged. Required credentials used only at run time can also be supplied through the existing notification card after installation.
 4. Complete resource rebinding, runtime configuration, and buyer acceptance. Every member of a multi-business ZIP must pass acceptance before the bundle can run.
 
 When a member only contains a copy of another member's credential in its content or files, the installer records a link to the same vault entry in a separate credentials project. This lets the member be exported independently without granting an Operator access to that entry.
+
+If a replacement creates duplicate keys in the package body or a JSON attachment, the installer reopens the affected credential card. Change the conflicting value and retry. Other saved credentials are retained.
 
 If upload or installation is interrupted, select the same file again to resume an import that is still active. If the import has expired, upload the file and enter the credentials again.
 
@@ -30,4 +32,6 @@ If upload or installation is interrupted, select the same file again to resume a
 
 ## CLI and platform backups
 
-The [CLI archive commands](cli.md) still produce reviewed sharing copies and support `--include-sensitive` to select original data. Platform backups keep their own migration and isolation rules. You can inspect and verify archives offline with the CLI. Use the Web App to import a Web archive that needs credentials filled in.
+The [CLI archive commands](cli.md) still produce reviewed sharing copies and support `--include-sensitive PATH` to select original data. Platform backups keep their own migration and isolation rules. You can inspect and verify archives offline with the CLI. Use the Web App to import a Web archive that needs credentials filled in.
+
+[Guides](README.md) · [Runtime](runtime.md) · [Upload and credential handling](../../backend/src/archive-transfer.ts)

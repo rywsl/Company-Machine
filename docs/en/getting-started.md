@@ -1,96 +1,58 @@
-# Getting Started
+**English** · [简体中文](../zh-CN/getting-started.md) · [日本語](../ja/getting-started.md) · [한국어](../ko/getting-started.md) · [Français](../fr/getting-started.md) · [Deutsch](../de/getting-started.md) · [Español](../es/getting-started.md) · [Português (BR)](../pt-BR/getting-started.md) · [Русский](../ru/getting-started.md)
 
-The active project is a Bun + TypeScript business control plane.
+# From an empty factory to a first delivery
 
-## Prerequisites
+Choose a small project you may use and a sample with no sensitive data. For example, take a script that groups CSV rows by category. Use three rows so you can check the totals by hand. Test the workflow before connecting it to downstream systems.
 
-- Bun 1.4.5 (validated with this project. The Registry and fixtures use `Bun.YAML`.)
-- Podman 6 or Kiri 0.2+
-- An official Harness such as Claude Code, Codex, Pi, Qwen Code, DeepSeek Harness, Kimi Code or ZCode, when real operator sessions are needed
+## 1. Start and check the local factory
 
-## Install and verify
+Use Bun 1.4.5 as specified in the [manifest](../../package.json). Run these commands at the repository root.
 
 ```bash
 bun install
-bun run verify:bun
-bun run check:web
 bun run build:web
+bun run backend:dev
 ```
 
-## Start the local factory
+Keep the server running and open [the Web App](http://127.0.0.1:3000/). In another terminal, check the default local factory from the same directory with the same environment.
 
 ```bash
-bun run backend/src/index.ts
-```
-
-The service listens on `127.0.0.1:3000` and serves the Web App from `frontend/dist`.
-
-## Prepare Podman
-
-```bash
-podman machine init --now podman-machine-default
 bun run factory status
+bun run factory runtime status
 ```
 
-Set `MAO_PODMAN_EXECUTABLE` when the desktop process has an old PATH snapshot.
+- If the page does not load, check the address printed by the server and the build in `frontend/dist`. Rebuild after editing the frontend.
+- Check [service health](http://127.0.0.1:3000/healthz). If [readiness](http://127.0.0.1:3000/readyz) returns 503, use the [runtime guide](runtime.md) to check Podman or Kiri and then check state storage.
+- If you have a trusted package, [import the archive](business-archives.md), complete acceptance and proceed to step 4.
 
-When `bun run build:test-images` builds its default `oven/bun` base, MAO checks the configured GeoIP endpoint. Mainland-China hosts probe the configured Docker Hub mirrors concurrently and use the fastest mirror that serves the requested manifest. Pass `--base` to select an exact base explicitly. Set `MAO_GEOIP_COUNTRY`, `MAO_GEOIP_URL` or `MAO_DOCKERHUB_MIRRORS` for a deployment-specific region, endpoint or mirror list.
+## 2. Configure Foreman and add a project
 
-## Use headless Kiri on Linux
+1. Open the Foreman panel and configure its Harness. A local Harness uses the service account’s existing setup. Other profiles let you choose an interface, endpoint, credential source and model. Reuse a saved credential or enter a key in the vault. Supply connection details before syncing the model list. Save and check connectivity. Model calls may incur charges.
+2. Import a project from the factory or add one inside an existing production unit. Supply one source, choosing a repository URL, project files or a local folder. Check the source and the destination unit.
+3. Reference the project in the conversation. Specify the input, output and acceptance criteria. For example, “Read the sample CSV, group by category and sum each group. Write summary.csv, keep the original and hold external delivery.” Use project resource cards for secrets. Keep them out of chat and source control.
 
-Download the official `kiri-lite` package for your Linux distribution and CPU architecture, and install a Docker-compatible CLI. On Debian or Ubuntu, use `sudo apt install ./KIRI_PACKAGE.deb`. On Fedora, use `sudo dnf install ./KIRI_PACKAGE.rpm`. Substitute the downloaded filename, then grant access to the account that runs MAO. [Kiri releases](https://runkiri.com/releases/)
+## 3. Review the plan and graph
 
-```bash
-sudo systemctl enable --now kiri.service
-sudo kiri host-access "$USER"
-# If host-access reports unavailable filesystem ACLs, sign in again first.
-export FACTORY_ROOT="$HOME/.local/share/mao"
-MAO_CONTAINER_RUNTIME=kiri bun run factory runtime ensure-ready
-MAO_CONTAINER_RUNTIME=kiri bun run backend/src/index.ts
-```
+For review before execution, select **Plan mode** before sending the request. Wait for the draft to become ready. Check which files may change, which Machines will run and which external services are needed. Choose **Suggest changes** or **Execute plan**. Follow the execution request in the same conversation.
 
-MAO normally connects through `/run/kiri/docker.sock`. The headless Kiri distribution is also discovered when its socket is at `/var/lib/kiri-daemon/.kiri/run/docker.sock`. Set `MAO_KIRI_SOCKET` for a custom deployment and `MAO_DOCKER_EXECUTABLE` to select the CLI. On WSL or hosts where ports 80 and 443 are already occupied, set `KIRI_HTTP_PORT=18080` and `KIRI_HTTPS_PORT=18443` in the Kiri systemd service environment. Run `MAO_CONTAINER_RUNTIME=kiri bun run factory runtime doctor` before starting the service. The official Linux path uses the Unix socket directly and works without a desktop session.
+Open the production unit and inspect the project, Operator, callable Machines, dependencies and delivery criteria. If the Operator has a missing or mismatched Harness, configure its own profile and model. Reference the affected node when asking Foreman to fix a binding. See [concepts](concepts.md) for the distinction between a scheduled step and a tool.
 
-For station jobs inside WSL, point `FACTORY_ROOT` to a Linux filesystem such as `$HOME/.local/share/mao`. The mailbox uses Linux directory permissions to protect host responses.
+## 4. Debug before starting downstream work
 
-For a shared deployment, set `MAO_AUTH_TOKEN` and `MAO_CSRF_TOKEN`. Add `MAO_AUTH_SCOPES_JSON` to issue scoped Bearer credentials. Its keys are Bearer tokens and each value can declare `role`, `business_systems`, and `projects`. Scoped credentials are required even on loopback and cannot read or mutate resources outside their declared scope.
+Expand the business run console. Fill in parameters and review the selected input materials and upstream products. **Debug** runs only the current production unit. It performs real work, so use test destinations for external actions. Keep the run ID and open its details to inspect each step.
 
-Build the fixture images and verify a station job and the Foreman mailbox using Kiri.
+| What you see | What to do |
+| --- | --- |
+| Queued | Check the runtime and bindings. Dispatch the queued run if needed. |
+| Waiting for resources or blocked | Inspect requests, permissions and errors. Supply a project secret through its card, or mark a source tool ready after installing it. Check the original run for recovery. |
+| Paused | Continue the session on that record. Foreman conversations and business runs have separate pause controls. |
+| Failed | Reference the failing step when asking Foreman to investigate. Confirm the repair and check previous external effects before retrying. |
+| Need to stop | Cancel a queued, running or paused run. Check any data already sent separately. |
 
-```bash
-export MAO_CONTAINER_RUNTIME=kiri
-bun run build:test-images
-bun run tools/verify-runtime.ts
-bun run tools/verify-runtime.ts --foreman
-```
+## 5. Accept and deliver
 
-Probe installed official Harness executables without sending a model prompt. The probe checks CLI versions and, for ACP Harnesses, performs only the protocol `initialize` handshake.
+Open the output in assets and check its contents, project, inputs and production record. For the sample, compare group subtotals and the grand total. Check all parallel steps and the final run status. To include downstream units, inspect the factory links and choose **Start**. Connected units are triggered after the current unit succeeds.
 
-```bash
-bun run tools/verify-official-harness.ts
-bun run tools/verify-official-harness.ts --runtime kimi-code
+For external integration, open the inbound and delivery panel to configure an ingress route or delivery subscription. Check the destination, events, authentication and signing secret reference. Inspect recent deliveries for status, attempts and response codes, and confirm receipt with the destination. If only delivery failed, check for prior processing before fixing and retrying that delivery.
 
-# Verify Kimi ACP and official CLI fallback independently
-bun run tools/verify-official-harness.ts --runtime kimi-code --prompt-witness --acp-witness --cli-witness --model kimi-k3.1-pro
-
-# DeepSeek Harness official ACP entry (deepseek-harness or dsh-acp)
-bun run tools/verify-official-harness.ts --runtime deepseek-harness --prompt-witness --acp-witness --model deepseek-official::deepseek-flash
-
-# Real ForemanCoordinator to official Harness to Talk receipt
-bun run tools/verify-official-harness.ts --runtime deepseek-harness --foreman-witness --model deepseek-official::deepseek-flash
-```
-
-If Kiri's image build request times out, run `bun run build:test-images --save-to /tmp/mao-test-images` on a Podman host with the same CPU architecture. Copy the directory to the Kiri host, run `MAO_CONTAINER_RUNTIME=kiri bun run build:test-images --load-from /tmp/mao-test-images`, then run the same station verification command.
-
-For a containerized Foreman, configure an image pinned by digest that contains the selected official Harness. The default `bridge` network gives the trusted Foreman freedom to fetch repositories and project tools inside its container. It never uses host networking or a host engine socket. Choose `none` when the Foreman must be offline. Operator containers can select `egress` when their model traffic needs the fixed allowlist relay. Set `MAO_EGRESS_RELAY_IMAGE` to a trusted, digest-pinned local image with Bun. The relay allows the configured provider host and any additional hosts listed in `MAO_HARNESS_EGRESS_HOSTS`.
-
-Set the selected provider's deployment credential as `MAO_FOREMAN_ANTHROPIC_API_KEY` or `MAO_FOREMAN_CODEX_API_KEY`. For a custom endpoint, set the matching `MAO_FOREMAN_ANTHROPIC_BASE_URL` or `MAO_FOREMAN_CODEX_BASE_URL` and save the same URL in the Foreman profile. Users enter project credentials through the corresponding resource requests.
-
-## Hand a project to Foreman
-
-```bash
-bun run factory project intake --name "Video production" --repo https://example.test/repo.git
-bun run factory status
-```
-
-The Web App offers the same intake flow, Foreman conversation, DAG view, material lineage, resource requests and runtime settings. `bun run acceptance:bun` runs the active Bun acceptance suites.
+[Guides](README.md) · [Runtime](runtime.md) · [CLI](cli.md)
