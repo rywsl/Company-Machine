@@ -9,10 +9,10 @@ Choose a small project you may use and a sample with no sensitive data. For exam
 Use Bun 1.4.5 as specified in the [manifest](../../package.json). Run these commands at the repository root.
 
 ```bash
-bun install
-bun run build:web
-bun run backend:dev
+bun start
 ```
+
+The first launch installs missing runtime packages over the network. If the bundled Web build is missing, Bun installs build dependencies and compiles it too. Use a writable directory. New factories default to local execution without a container engine.
 
 Keep the server running and open [the Web App](http://127.0.0.1:3000/). In another terminal, check the default local factory from the same directory with the same environment.
 
@@ -22,12 +22,12 @@ bun run factory runtime status
 ```
 
 - If the page does not load, check the address printed by the server and the build in `frontend/dist`. Rebuild after editing the frontend.
-- Check [service health](http://127.0.0.1:3000/healthz). If [readiness](http://127.0.0.1:3000/readyz) returns 503, use the [runtime guide](runtime.md) to check Podman or Kiri and then check state storage.
+- Check [service health](http://127.0.0.1:3000/healthz). If [readiness](http://127.0.0.1:3000/readyz) returns 503, use the [runtime guide](runtime.md) to check local state storage and the selected runtime.
 - If you have a trusted package, [import the archive](business-archives.md), complete acceptance and proceed to step 4.
 
 ## 2. Configure Foreman and add a project
 
-1. Open the Foreman panel and configure its Harness. A local Harness uses the service account’s existing setup. Other profiles let you choose an interface, endpoint, credential source and model. Reuse a saved credential or enter a key in the vault. Supply connection details before syncing the model list. Save and check connectivity. Model calls may incur charges.
+1. Open the Foreman panel and configure its Harness. Codex is enabled initially. Enable Claude Code or another Harness in Settings before use. Select the service account’s local login or configure an API key. The local model value `default` uses the current session model. Other profiles let you choose an interface, endpoint, credential source and model. Reuse a saved credential or enter a key in the vault. Supply connection details before syncing the model list. Save and check connectivity. Model calls may incur charges.
 2. On the dashboard select **Import project** (导入项目), or open an existing production unit and select **Add project** (添加项目). Supply a repository URL, project files or a local folder. Confirm the source and destination before handing the project to Foreman (交给 Foreman 搭建). This queues a setup request immediately. Switching to plan mode afterward affects future requests.
 3. Reference the project in the conversation. Specify the input, output and acceptance criteria. For example, “Read the sample CSV, group by category and sum each group. Write summary.csv, keep the original and hold external delivery.” Use project resource cards for secrets. Keep them out of chat and source control.
 

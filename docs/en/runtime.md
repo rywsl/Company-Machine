@@ -7,11 +7,19 @@
 Build and start the service at the repository root using [the first-run guide](getting-started.md). `bun run backend:dev` defaults to `127.0.0.1:3000` and uses port `8787` by default with `MAO_ASYNC_SQL=1`. Both `bun run factory serve` and `bun run factory web` default to port `3000` in either mode. Set `PORT` to override the port. Set `HOST` for the listening address, except that `factory web` always binds to `127.0.0.1`. Run administration commands with the same account, `FACTORY_ROOT` and storage configuration as the service. Restart after changing process settings.
 
 - `GET /healthz` checks process and release health.
-- `GET /readyz` checks the database and container runtime. Look for `ok` in default mode or `ready` in asynchronous mode. Use HTTP 200 as the readiness signal. On 503, keep the service up for diagnosis. Both modes check the database on each request and cache container runtime health for five seconds using a monotonic clock. Verify models, blob storage, credentials and a real workflow separately.
+- `GET /readyz` checks the database and the selected runtime. Look for `ok` in default mode or `ready` in asynchronous mode. Use HTTP 200 as the readiness signal. On 503, keep the service up for diagnosis. Both modes check the database on each request and cache runtime health for five seconds using a monotonic clock. Verify models, blob storage, credentials and a real workflow separately.
 
 ## Container runtimes
 
-Podman is the default. Use these commands to create the first default VM on Windows or macOS. Start an existing VM with `podman machine start` when needed. On Linux check rootless Podman directly. Set `MAO_PODMAN_EXECUTABLE` if the service cannot find the executable.
+New factories default to local Bun execution. Run `bun start` in a writable checkout. It installs missing locked runtime packages and initializes local storage. Set `BUN_CONFIG_REGISTRY` before launch to select a package mirror. In Settings, save Local, Podman or Kiri as the runtime. This setting takes precedence over the initial `MAO_CONTAINER_RUNTIME` value of `local`, `podman` or `kiri`. Existing local Harness profiles can be configured individually when containers are enabled.
+
+Local jobs run with the OS account's permissions. Separate work directories, temporary files, mailbox authorization and scoped credentials help prevent accidental sharing. Use trusted code. Use a suitable container when you require enforced filesystem, network or resource isolation. Web Machines bind to loopback. Image-only workloads require a native entry point. Platform-specific executables and external services remain workload prerequisites.
+
+MAO reuses local Codex and Claude executables and installed ACP adapters. It fetches missing adapters, runtime support or a managed Harness as needed. Supply a login or API key. Machine revision history works without Git. A native Foreman can fetch a registered public GitHub archive without Git. Private repositories, other Git hosts and Registry operations may need Git.
+
+Enabling the browser reuses local Chrome or Chromium with isolated profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. Otherwise MAO can install Chrome for Testing independently. `MAO_CHROME_CFT_VERSION` selects the download version. Check package availability, OS libraries and sandbox support on Linux.
+
+For Podman, use these commands to create the first default VM on Windows or macOS. Start an existing VM with `podman machine start` when needed. On Linux check rootless Podman directly. Set `MAO_PODMAN_EXECUTABLE` if the service cannot find the executable.
 
 ```bash
 podman machine init --now podman-machine-default

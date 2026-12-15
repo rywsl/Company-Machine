@@ -9,12 +9,10 @@ Turn a project into a repeatable workflow. Describe the result to **Foreman**, r
 From the repository root, use Bun (the [manifest](package.json) pins 1.4.5).
 
 ```bash
-bun install
-bun run build:web
-bun run backend:dev
+bun start
 ```
 
-Leave the server running and open [the Web App](http://127.0.0.1:3000/). The default factory lives in `.factory`. The first page can open before a container runtime or Harness is ready. For real work, configure a supported Harness and prepare Podman or Kiri for container tasks. Provider usage may incur charges.
+Leave the server running and open [the Web App](http://127.0.0.1:3000/). The default factory lives in `.factory`. New factories run locally. Startup installs the locked dependencies and initializes local storage. Use trusted projects because tasks run with your OS account permissions. Choose a Harness and sign in or supply an API key. To use containers, choose Podman or Kiri under Settings. Provider usage may incur charges.
 
 1. [Complete a first run](docs/en/getting-started.md) from an empty factory, or [import an orchestration archive](docs/en/business-archives.md).
 2. [Review the workflow](docs/en/concepts.md) and [operate the runtime](docs/en/runtime.md), including credentials, networking and recovery.

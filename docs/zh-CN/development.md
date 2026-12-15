@@ -18,6 +18,10 @@ bun run verify:bun
 
 文档检查用于发现引用与实现的偏差。活动验收由[校验入口](../../tools/harness.ts)按规格关联的测试组织。完整校验还涵盖策略回归、MRL、后端及 Web 类型检查、Web 回归和发布构建。遵守仓库约束，保持现有依赖、测试强度与密钥隔离，模型调用通过 Harness 完成。
 
+## 本机验收
+
+运行 `bun run verify:local`。脚本复制运行中的 Bun，使用临时账号目录和仅含 Bun 的 PATH。检查双控制面、切换和重启、真实脚本与 Machine、Web 服务、浏览器安装包及 ACP 边界。加 `--install` 后还会在没有依赖和缓存的临时发布副本中联网安装，分别请求两套服务的首页、健康、就绪和引导接口。三系统工作流使用 `bun run verify:local --install`。该矩阵里的协议和 ZIP 夹具不能证明外部模型、登录状态和真实浏览器兼容性。
+
 ## Harness 离线验收
 
 在根目录运行 `bun run test:harness-matrix`。可以只调试一种 Harness 或其中一组，例如 `bun run ./backend/tests/harness-matrix/run.ts kimi-code operator`。省略组名可检查该 Harness 的全部 40 项。正式验收仍运行整个矩阵。

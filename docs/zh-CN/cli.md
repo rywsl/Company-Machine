@@ -19,8 +19,8 @@ bun run factory archive --help
 | --- | --- |
 | `serve` / `web` | 启动常驻服务，两种模式均默认端口 3000。前者读取监听配置，后者固定回环地址。先构建 Web。 |
 | `status` | 查看本地状态。先核对当前目录及 `FACTORY_ROOT`。 |
-| `runtime status` | 检查容器运行时。 |
-| `runtime ensure-ready` / `runtime doctor` | 尝试就绪并诊断。后者可用 `--image` 测试按 SHA-256 摘要固定的镜像。 |
+| `runtime status` | 检查所选运行时。本机模式直接检查 Bun。 |
+| `runtime ensure-ready` / `runtime doctor` | 尝试就绪并诊断。容器模式下，后者可用 `--image` 测试按 SHA-256 摘要固定的镜像。 |
 | `project intake --name NAME --folder PATH` | 接入本地项目。也可改用 `--repo URL` 指向实际仓库。 |
 | `business graph SYSTEM` / `business units SYSTEM` | 查看业务图和工位。 |
 | `business bind SYSTEM UNIT --harness ID` | 修改 Operator 绑定，按需增加 `--model ID`。 |
