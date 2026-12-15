@@ -19,15 +19,15 @@ type Json = Record<string, unknown>;
 type GraphValidator = (graph: unknown) => string | undefined;
 type LegacyImport = (source: string, root: string) => Promise<unknown>;
 
-export const archiveCliUsage = [
-  "factory archive commands",
-  "  inspect SOURCE",
-  "  verify SOURCE",
-  "  export DEST ID... [--include-sensitive PATH]... [--root ROOT]",
-  "  import SOURCE --root ROOT",
-  "  rebind SYSTEM --root ROOT",
-  "  reviewer SYSTEM [--operator UNIT | --clear] [--root ROOT]",
-].join("\n");
+export const archiveCommands = [
+  "inspect SOURCE",
+  "verify SOURCE",
+  "export DEST ID... [--include-sensitive PATH]... [--root ROOT]",
+  "import SOURCE --root ROOT",
+  "rebind SYSTEM --root ROOT",
+  "reviewer SYSTEM [--operator UNIT | --clear] [--root ROOT]",
+];
+export const archiveCliUsage = "factory archive commands\n  " + archiveCommands.join("\n  ");
 
 export function parseArchiveCliFlags(args: readonly string[], allowedValueFlags: readonly string[], allowedSwitches: readonly string[] = []) {
   const positional: string[] = [];
