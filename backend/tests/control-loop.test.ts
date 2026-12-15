@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createApp } from "../src/server";
+import { MachineExecutor } from "../src/machine-executor";
 import type { OfficialProcess } from "../src/harness";
 
 function completedProcess(): OfficialProcess {
@@ -51,9 +52,19 @@ test("cancelling a running unit stops its Harness and retry starts one fresh att
     expect(kills).toBe(1);
 
     const retried = await app.fetch(new Request(`http://localhost/api/v1/runs/${run.id}/retry`, { method: "POST" }));
-    app.store.listReadyUnitRuns(run.id);
-    await app.operator.dispatch(run.id);
     expect(retried.status).toBe(200);
+    // This fixture disables automatic dispatch. Run the source Machine before
+    // dispatching its dependent Operator, as the production scheduler does.
+    expect(app.store.listReadyUnitRuns(run.id)).toEqual([]);
+    const [source] = app.store.listReadySourceMachineRuns(run.id);
+    expect(source).toMatchObject({ unitId: project.id + ":machine", status: "running", attempt: 2 });
+    const machine = new MachineExecutor({ store: app.store, events: app.events });
+    await machine.dispatch(run.id, source.id);
+    expect(app.store.getUnitRun(run.id, source.id)?.status).toBe("completed");
+    expect(app.store.getBusinessRun(run.id)?.status).toBe("running");
+    const [operator] = app.store.listReadyUnitRuns(run.id);
+    expect(operator).toMatchObject({ unitId: project.id + ":operator", status: "queued", attempt: 2 });
+    await app.operator.dispatch(run.id, operator.id);
     for (let attempt = 0; attempt < 50 && app.store.getBusinessRun(run.id)?.status !== "completed"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
     expect(launches).toBe(2);
     expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
