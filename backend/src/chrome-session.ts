@@ -134,7 +134,9 @@ export class ChromeSession {
       socket?.close();
       // The host owns Chrome. Let it abort a pending launch and release the
       // profile before terminating the host itself, including on Windows.
-      try { child.stdin?.end(); } catch {}
+      try { child.stdin?.end(); } catch {
+        // A failed launch can close the control pipe before the parent sees its error.
+      }
       await Promise.race([child.exited, pause(1_800)]);
       if (child.exitCode === null) child.kill();
       await child.exited;
