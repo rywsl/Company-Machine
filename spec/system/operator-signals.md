@@ -9,6 +9,7 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 - 实现：`backend/src/models.ts#OperatorSignal`
 - 实现：`backend/src/db.ts#enqueueOperatorSignal`
 - 实现：`backend/src/operator-permission-feedback.ts#readOperatorPermissionFeedback`
+- 实现：`backend/src/permission-wait.ts#retirePermissionWork`
 - 实现：`backend/src/foreman-mailbox.ts#foremanQuestionFromSignal`
 - 实现：`backend/src/human-action-cards.ts#validateHumanActionAnswer`
 
@@ -31,9 +32,14 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 
 ## 6. 错误
 
+授权与能力预检共同核对运行、工位、尝试、信号、待办和当前等待。历史信号缺少尝试号时须精确匹配当前收件箱。取消或替换尝试时撤销未处理申请、关联卡片和领取权。过期申请返回 `PERMISSION_GRANT_SIGNAL_INVALID`。重复批准已生效申请只返回原回执，不能再次派发。未来授权仅用于当前未暂停的工位，不能用于解除等待。
+
 只有 `permission_request` 可附结构化授权请求。缺少固定镜像时授权预检可报 `SANDBOX_GRANT_UNSUPPORTED`。问题选项无效或回答超长时拒绝提交。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-signals.test.ts#cancels a claimed permission wait and rejects its late capability preflight after retry`
+- 验收：`backend/tests/async-foreman-control.test.ts#late grants cannot release a new attempt and parallel approvals dispatch once`
 
 - 验收：`backend/tests/operator-signals.test.ts#persists a Foreman message once and deduplicates retries`
 - 验收：`backend/tests/operator-signals.test.ts#supports an optional free-form answer for structured Foreman questions`

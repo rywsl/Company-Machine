@@ -77,6 +77,7 @@ export const pendingPermissionResponse = (availableGrants = true) => `
     AND action.run_id=run.id AND action.unit_run_id=unit.id AND action.source='operator_signal'
   WHERE signal.business_system_id=? AND signal.run_id=? AND signal.unit_run_id=? AND signal.id=? AND signal.foreman_inbox_id=?
     AND signal.kind='permission_request' AND signal.requires_action=1 AND signal.status IN ('queued','acknowledged')
+    AND (unit.attempt=signal.attempt OR (signal.attempt IS NULL AND unit.waiting_foreman_id=inbox.id))
     AND run.status IN ('queued','running','failed') AND inbox.status='claimed' AND action.status='open'
     ${availableGrants ? "AND NOT EXISTS (SELECT 1 FROM runtime_permission_grants AS grant_row WHERE grant_row.signal_id=signal.id)" : ""}
     AND (unit.status='running' OR (unit.status='waiting_resources' AND unit.error='waiting-foreman-action'))
@@ -120,6 +121,7 @@ export const operatorPermissionFeedbackQuery = (grantColumn: "grant" | "grant_js
     AND action.foreman_inbox_id=signal.foreman_inbox_id AND action.source='operator_signal' AND action.source_id=signal.id
   LEFT JOIN action_receipts AS receipt ON receipt.action_id=action.id
   ${availableGrants ? "LEFT JOIN runtime_permission_grants AS grant_row ON grant_row.signal_id=signal.id AND grant_row.unit_run_id=signal.unit_run_id" : ""}
+  JOIN unit_runs current_unit ON current_unit.id=signal.unit_run_id AND current_unit.attempt=signal.attempt
   WHERE signal.unit_run_id=? AND signal.kind='permission_request'
     AND (${availableGrants ? "grant_row.id IS NOT NULL OR " : ""}receipt.outcome IN ('returned','no_change'))
   ORDER BY signal.created_at DESC,signal.id DESC LIMIT 20`;

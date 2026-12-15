@@ -62,7 +62,7 @@ import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAutho
 import { foremanCredentialAsync } from "./foreman-credentials";
 import { activeForemanProfileKey, verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
-import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
+import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
 import { modelCredentialEndpoint, operatorCredentialChange, operatorCredentialKey } from "./operator-credential-delegation";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
 import { handleOperatorSkillManagement, OperatorSkills, readOperatorSkillHistory } from "./operator-skills";
@@ -1946,13 +1946,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       let requestedGrant;
       try { requestedGrant = validateOperatorSandboxGrant(body.grant); }
       catch (error) { return response({ error: redactText(error instanceof Error ? error.message : "invalid permission grant") }, 400); }
-      const binding = resolveOperatorBinding(target, store.listHarnessProfiles());
-      const signal = store.listOperatorSignals(systemId, 500).reverse().find((item) => item.kind === "permission_request" && item.unitId === target.id && (!body.signal_id || item.id === body.signal_id));
-      if (!("reason" in binding) && Object.keys(requestedGrant).length > 0 && !binding.profile.image && signal) {
-        const card = store.prepareCapabilityResolution({ businessSystemId: systemId, targetId: target.id, unitRunId: typeof body.unit_run_id === "string" ? body.unit_run_id : signal.unitRunId,
-          signalId: signal.id, profileId: binding.profile.id, projectId: target.projectId, grant: requestedGrant });
-        if (card) return response({ state: "needs_human", card, action_request_id: card.payload.source_action_id }, 202);
-      }
       const service = runtimeRevisions as unknown as { grantOperatorPermission?: (input: Record<string, unknown>) => unknown; grantRuntimePermissions?: (input: Record<string, unknown>) => unknown };
       const grantRuntimePermissions = service.grantOperatorPermission ?? service.grantRuntimePermissions;
       if (!grantRuntimePermissions) return response({ error: "runtime permission grants are unavailable" }, 501);
@@ -1964,6 +1957,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           patchSummary: redactText(typeof body.patch_summary === "string" && body.patch_summary.trim() ? body.patch_summary : "Operator permission grant"),
           createdBy: principal?.role ?? "foreman",
         });
+        if (result && typeof result === "object" && "card" in result && "actionRequestId" in result) return response({ state: "needs_human", card: result.card, action_request_id: result.actionRequestId }, 202);
         const effects = result && typeof result === "object" ? result as { dispatchRunIds?: string[]; interrupted?: Array<{ runId: string; unitRunId: string; sessionId: string }> } : {};
         if (effects.interrupted?.length) await operator.restartUnit(body.target_id);
         for (const runId of new Set(effects.dispatchRunIds ?? [])) dispatchOperatorRun(runId);

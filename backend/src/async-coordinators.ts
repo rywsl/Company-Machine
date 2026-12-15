@@ -1192,7 +1192,7 @@ export class AsyncOperatorCoordinator {
       if (sandboxGrant && !profile.image) {
         const waiting = await store.completeUnitRun(claimed.id, "waiting_resources", [], "SANDBOX_GRANT_UNSUPPORTED", claimId);
         if (!waiting) return;
-        await store.prepareCapabilityResolution({ businessSystemId: unit.businessSystemId, targetId: unit.id, unitRunId: claimed.id, projectId, profileId: profile.id, grant: sandboxGrant });
+        await store.prepareCapabilityResolution({ sessionId: claimed.sessionId, businessSystemId: unit.businessSystemId, targetId: unit.id, unitRunId: claimed.id, projectId, profileId: profile.id, grant: sandboxGrant });
         return;
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, sources, sourceMounts);
