@@ -7,7 +7,7 @@ import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
-import { machineDevelopmentOperations, machineOwnershipDigest, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
+import { machineDevelopmentOperations, machineOwnershipDigest, privateMachineTrial, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { ResearchBrowserRuntime } from "./research-browser";
 import { browserCapabilityOperations, sessionBrowserActions, machineBrowserActions } from "./browser-capabilities";
 import { evaluateDelivery, frozenProduction, productionInputs, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow } from "./production-delivery";
@@ -184,6 +184,9 @@ export function operatorMachines(
     const machine = await store.getBusinessUnit(machineId);
     const grant = () => hasBusinessResourceGrant(store.db, caller.unitId, "machine", machineId);
     const browser = machine?.status === "ready" && runtime.browser && browserMachineDefinition(machine);
+    if (revisionId && (op !== "machine.call" || browser)) {
+      throw new FactoryError("MACHINE_REVISION_FORBIDDEN", "私有修订仅支持通过 machine.call 试运行自编 Machine");
+    }
     if (machine && browser && runtime.browser) {
       const allowed = async () => {
         if (!await active()) return false;
@@ -258,16 +261,10 @@ export function operatorMachines(
     }
     await log("operator.machine.call.started", detail);
     try {
-      let sourceRef: string | undefined;
-      let ownershipDigest: string | undefined;
       const developmentRecord = development && await development.service.get(machine.id);
-      if (developmentRecord?.state.active?.runtime) ownershipDigest = machineOwnershipDigest(developmentRecord.state.active.runtime);
-      if (revisionId) {
-        const revision = developmentRecord?.state.privateRevisions?.find((item) => item.id === revisionId && item.owner === unit.id);
-        if (!revision?.sourceRef) throw new FactoryError("MACHINE_REVISION_FORBIDDEN", "当前 Operator 无法使用此 Machine revision");
-        sourceRef = revision.sourceRef;
-        ownershipDigest = revision.ownershipDigest;
-      }
+      const trial = revisionId ? privateMachineTrial(developmentRecord?.state, unit.id, revisionId, machine.machineRef) : undefined;
+      const ownershipDigest = trial?.ownershipDigest ?? (developmentRecord?.state.active?.runtime
+        ? machineOwnershipDigest(developmentRecord.state.active.runtime) : undefined);
       const definition = authoredMachineForCaller(machine, caller.businessSystemId, accessGranted)!;
       const sharedTool = definition.tools?.find(item => item.name === tool);
       if (machine.businessSystemId !== caller.businessSystemId) {
@@ -285,9 +282,9 @@ export function operatorMachines(
       const productionContract = (await store.db.query<FrozenRow>(selectFrozen).get(attempt.id))?.production_contract;
       const result = await runtime.invokeWithReceipt({ machine, project,
         caller: { ...caller, ownerToken, revisionId, attempt: attempt.attempt, productionContract, unitInputs: attempt.inputs }, requestId, input, tool,
-        sourceRef, ownershipDigest,
+        sourceRef: trial?.sourceRef, ownershipDigest, trial,
         revisionId, accessGranted, active: accessGranted ? async () => await active() && await grant() : active });
-      if (result.products.length && recordProducts) {
+      if (!trial && result.products.length && recordProducts) {
         if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "工位已失效，请在重试时使用原请求编号补办登记");
         try { await recordProducts({ machine, caller, requestId, result, products: result.products }); }
         catch (error) {
@@ -296,6 +293,8 @@ export function operatorMachines(
         }
       }
       await log("operator.machine.call.finished", { ...detail, status: "completed", ...(result.ownershipDigest && { ownershipDigest: result.ownershipDigest }) });
+      if (trial) return { output: result.output, trial: true, revisionId, ownershipDigest,
+        sourceRef: trial.sourceRef, publishedSourceRef: trial.publishedSourceRef };
       return { output: result.output, ...(result.products.length && { callId: result.callId, requestId, replayed: result.replayed === true,
         originalAttempt: result.originalAttempt ?? attempt.attempt }) };
     } catch (error) {

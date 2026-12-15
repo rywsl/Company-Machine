@@ -69,6 +69,12 @@ An Operator question waits for the Foreman by default. Use `requires_action=fals
 
 The Foreman may use `business.question.answer` with `signalId` and `value` when the user has already confirmed the decision. Otherwise the Foreman can ask via `operator.signal` with the original `signalId`, options and custom input rule. Only a linked answer resumes the Operator. Its next input includes `questionAnswers` and `previousOutputs`. Give each new user question a fresh `requestId`. Retrying an answered request returns the original answer without pausing.
 
+## Testing private Machine revisions
+
+A Developer Operator can pass the `revisionId` from `machine.dev.commit` to `machine.call`. A receipt with `trial=true` uses isolated test state. Trial products cannot count toward production acceptance. The trial cannot connect to the published PostgreSQL database. The Foreman still controls publication.
+
+For `MACHINE_REVISION_STALE`, use `machine.dev.checkout` to check out the current baseline, merge the changes and commit a new revision. For `MACHINE_REVISION_FORBIDDEN`, check that the calling Operator owns the revision and still has development access.
+
 ## Delivery failures
 
 Check subscribed events, destination, project scope and attempts in the integration panel. A missing secret consumes an attempt. Reconcile by `x-mao-event-id` to avoid processing duplicates. For HMAC, use the shared secret to compute HMAC-SHA256 over the value of `x-mao-timestamp`, a literal period and the raw body, in that order. Compare the hex digest with the value after `sha256=` in `x-mao-signature`. For Bearer authentication check the authorization header.

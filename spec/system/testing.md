@@ -123,6 +123,7 @@
 | `backend/tests/machine-postgres.test.ts` | 拒绝越界 PostgreSQL 连接，覆盖封存与撤销。设置 `MAO_TEST_MACHINE_POSTGRES_DSN` 后另验真实 PostgreSQL 事务、Git 与数据库跨工厂归档、迁移后写入及再次迁移。 |
 | `backend/tests/postgres-native-credentials.test.ts` | 原生 PostgreSQL TAR 的 COPY 字段替换、其他字节保留与不受支持区段拒绝。设置 `MAO_TEST_POSTGRES_NATIVE_DSN` 后另验真实 PostgreSQL 的源库保护、HMAC 与摘要固定校验、缺少凭据时阻断和目标数据恢复。 |
 | `backend/tests/archive-review.test.ts` | 业务指定 Operator 的审查配置、与输入摘要绑定的脱敏、CAS 附件闭包、不可审查内容排除和篡改校验 |
+| `backend/tests/machine-development-trial.test.ts` | 双控制面 Git 私有修订、试运行状态与回执隔离、开发授权撤销及发布基线变动 |
 | `backend/tests/machine-development.test.ts` | Machine Git 分支、签出、并发提交保留、发布与回滚审批、PostgreSQL 版本兼容声明、跨工厂业务包恢复及授权重置 |
 | `backend/tests/authored-machine.test.ts` | Bun Machine 固定源码快照、共享状态并发写入、防止过期工位提交、调用回执幂等和 Bundle 导入后两个无项目 Operator 通过邮箱客户端共享状态。设置 `MAO_TEST_AUTHORED_MACHINE_PODMAN=1` 让导入回归使用真实 Podman 容器执行 TS 入口 |
 | `backend/tests/browser-machine.test.ts` | 网页 Machine 同页交接、验证码暂停与原页恢复、pre/post dispatch pending 与回执、原 UnitRun/input、Agent 验证码动作边界、Session 验证码、回退与幂等。设置 `MAO_TEST_CHROME_EXECUTABLE` 时用真实 Chrome 走验证提示/点选解题/原调用恰好一次、入口第一步暂停、轮播不暂停和选择器变化回归 |

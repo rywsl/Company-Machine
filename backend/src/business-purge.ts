@@ -140,6 +140,7 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["business_conversions", system],
     ["business_resource_grants", unitOwned],
     ["authored_machine_state", unitOwned],
+    ["authored_machine_trial_state", unitOwned],
     ["browser_machine_heads", through("machine_id", units)],
     ["browser_machine_recipes", through("machine_id", units)],
     ["machine_development", system],

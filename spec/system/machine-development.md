@@ -9,6 +9,9 @@
 - 实现：`backend/src/machine-development.ts#MachineDevelopment`
 - 实现：`backend/src/machine-development-types.ts#parseMachineScope`
 - 实现：`backend/src/machine-development-types.ts#machinePathOwner`
+- 实现：`backend/src/machine-development-types.ts#privateMachineTrial`
+- 实现：`backend/src/authored-machine-state.ts#syncAuthoredMachineState`
+- 实现：`backend/src/authored-machine-state.ts#asyncAuthoredMachineState`
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
 - 实现：`backend/src/machine-development-archive.ts#restoreMachineDevelopmentArchive`
 
@@ -34,17 +37,21 @@
 ## 5. 行为
 
 1. 检查业务范围、项目、角色和领取权，检出到全新工作目录。提交只捕获可移植普通文件，按预期分支头推进。竞争提交保留其哈希，调用者须检查是否推进成功。
-2. Operator 提交到 `main` 时转入其草稿分支。未匹配的路径归厂长。仅涉及本人负责路径的提交产生私有 `revisionId`，`machine.call` 按工位身份和有效尝试核实所有者，收货带上修订与归属摘要。
+2. Operator 提交到 `main` 时转入其草稿分支。未匹配的路径归厂长。仅涉及本人负责路径的提交产生私有 `revisionId`，对已发布的自编 Machine，按已发布源码核对全部差异和路径归属。私有修订分别保存执行源码、已发布源码、发布版本与归属摘要。
 3. 涉及厂长路径时保留草稿，并登记基线、目标提交、变更路径、归属摘要和原因。批准时只有共享 `main` 仍在登记基线才可快进。拒绝保留草稿，决定记录双方主体。
 4. 共享发布和回滚均需厂长身份及有效范围批准。范围改变需重新批准。先准备候选，再核对授权和版本后切换。若数据库版本变化，双方 `reads` 均须声明可读对方版本。回滚切换代码，保留业务数据。
 5. 包含平台连续性内容的归档可携带 Git 历史、来源引用和镜像摘要。目标按新 Machine 标识建立独立仓库，历史发布成为待恢复候选，目标本地重新授权。原工作区和开发者授权不迁移。
+6. `machine.call` 指定私有 `revisionId` 时，在执行前、读取回执和提交时核对当前开发者身份、工位领取权、编辑授权、修订所有者、归属与发布基线。试运行的状态按 Machine、所有者和修订隔离。回执带有 `trial=true`、`revisionId`、`ownershipDigest`、`sourceRef` 和 `publishedSourceRef`。试运行不能连接生产数据库或登记正式产物。相同请求复用试运行回执，授权、版本和提交异常不得自动重跑。
 
 ## 6. 错误
+
+无权试运行返回 `MACHINE_REVISION_FORBIDDEN`。发布基线或归属变化以及缺少基线的历史修订返回 `MACHINE_REVISION_STALE`，需重新检出、合并并提交。依赖已发布数据库的修订返回 `MACHINE_TRIAL_DATABASE_UNAVAILABLE`。
 
 无效请求、范围和清单分别报 `MACHINE_DEVELOPMENT_INVALID`、`MACHINE_SCOPE_INVALID`、`MACHINE_MANIFEST_INVALID`。共享头或审批变化报 `MACHINE_DEVELOPMENT_CONFLICT`，无权发布报 `MACHINE_PUBLISH_APPROVAL`，数据库不兼容报 `MACHINE_DATABASE_SCHEMA_INCOMPATIBLE`。
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/machine-development-trial.test.ts#private Machine revisions pin the published baseline and isolate trial state and products`
 - 验收：`backend/tests/machine-development.test.ts#Machine Git preserves competing commits, portable branches, history and immutable releases`
 - 验收：`backend/tests/machine-development.test.ts#Operator edits to Foreman-owned paths create a request that Foreman can merge`
 - 验收：`backend/tests/machine-development.test.ts#published PostgreSQL schema changes require bidirectional compatibility`

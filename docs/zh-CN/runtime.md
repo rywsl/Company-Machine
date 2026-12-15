@@ -80,6 +80,12 @@ bun run factory storage status --json
 bun run factory storage verify --json
 ```
 
+## 试运行私有 Machine 修订
+
+开发型 Operator 修改自己负责的文件后，使用 `machine.dev.commit` 返回的 `revisionId` 调用 `machine.call`。回执中的 `trial=true` 表示本次使用独立测试状态，不能计入生产验收。试运行不会连接已发布 Machine 的 PostgreSQL 数据库。通过验证后仍需走厂长发布流程。
+
+若收到 `MACHINE_REVISION_STALE`，请用 `machine.dev.checkout` 重新检出最新基线，合并改动后提交新修订。若收到 `MACHINE_REVISION_FORBIDDEN`，请检查当前工位是否为修订所有者并仍有开发权限。
+
 ## 工位等待处理
 
 Operator 的 `question` 默认等待厂长处理。仅通知时请显式设置 `requires_action=false`。脚本可输出单行 `{"type":"mao.signal","kind":"question","summary":"请选择币种","requestId":"invoice-currency"}`。同一尝试重发同一问题时沿用原请求标识。缺少摘要或信号字段冲突时，按回执中的字段名修正请求。

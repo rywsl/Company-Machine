@@ -1,10 +1,10 @@
 import type { AsyncBusinessStore } from "./async-db";
 import { authoredMachineDefinition } from "./authored-machine";
-import { AuthoredProjectSourceError } from "./authored-project-source";
+import { AuthoredProjectSourceError, readAuthoredProjectSourceArchive } from "./authored-project-source";
 import { isDeveloperOperator } from "./operator-binding";
 import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
-import { randomUuid } from "./legacy/foundation";
+import { digestBytes, randomUuid } from "./legacy/foundation";
 import {
   machineFailure, machineIdentifier, machineOwnershipDigest, machinePathOwner, parseMachineManifest, parseMachineScope,
   type MachineActor, type MachineCodeChangeRequest, type MachineDecision, type MachineDevelopmentState, type MachinePublishCandidate,
@@ -210,15 +210,30 @@ export class MachineDevelopment {
       const { files, sourceRef } = await git.snapshot(committed.commit);
       const runtime = manifestFor(files);
       const ownershipDigest = machineOwnershipDigest(runtime);
-      const restricted = actor.role === "operator"
-        ? changedPaths.filter(path => machinePathOwner(runtime, path, actor.id) !== "operator")
-        : [];
       if (actor.role !== "operator") return { ...committed, private: false, changedPaths, ownershipDigest };
+      const publishedSourceRef = authoredMachineDefinition(unit)?.sourceRef;
+      let ownership = state.active?.runtime ?? runtime;
+      let changedFromBaseline = changedPaths;
+      if (publishedSourceRef) {
+        const bytes = await this.options.blob.get(publishedSourceRef.slice("cas://".length));
+        if ("cas://" + digestBytes(bytes) !== publishedSourceRef) machineFailure("MACHINE_REVISION_STALE", "请核对已发布源码并重新检出");
+        const published = await readAuthoredProjectSourceArchive(bytes);
+        ownership = manifestFor(published);
+        // A draft may include an earlier restricted change. Check the complete delta against the published tree.
+        changedFromBaseline = [...new Set([...published.keys(), ...files.keys()])].filter(path => {
+          const before = published.get(path), after = files.get(path);
+          return !before || !after || !Buffer.from(before).equals(after);
+        });
+      }
+      const publishedOwnershipDigest = machineOwnershipDigest(ownership);
+      const restricted = changedFromBaseline.filter(path => machinePathOwner(ownership, path, actor.id) !== "operator"
+        || machinePathOwner(runtime, path, actor.id) !== "operator");
+      if (publishedOwnershipDigest !== ownershipDigest) restricted.push("machine.web.json");
       const createdAt = this.store.timestamp();
       if (restricted.length) {
         const request: MachineCodeChangeRequest = {
           id: `mcr-${randomUuid()}`, requestedBy: actor.id, requestedAt: createdAt, baseCommit: commitExpected,
-          targetCommit: committed.commit, changedPaths, ownershipDigest, reason: message, status: "pending",
+          targetCommit: committed.commit, changedPaths: [...new Set([...changedPaths, ...restricted])], ownershipDigest, reason: message, status: "pending",
         };
         state.codeChangeRequests = [...(state.codeChangeRequests ?? []), request].slice(-128);
         await this.update(machineId, row, state, actor, unit.projectId);
@@ -228,7 +243,8 @@ export class MachineDevelopment {
         }, actor);
         return { ...committed, private: false, draft: true, changedPaths, ownershipDigest, changeRequest: request };
       }
-      const privateRevision = { id: `mrev-${randomUuid()}`, commit: committed.commit, sourceRef, owner: actor.id, ownershipDigest, createdAt };
+      const privateRevision = { id: `mrev-${randomUuid()}`, commit: committed.commit, sourceRef, publishedSourceRef,
+        publishedReleaseId: state.active?.id ?? null, publishedOwnershipDigest, owner: actor.id, ownershipDigest, createdAt };
       state.privateRevisions = [...(state.privateRevisions ?? []), privateRevision].slice(-128);
       await this.update(machineId, row, state, actor, unit.projectId);
       return { ...committed, private: true, revisionId: privateRevision.id, changedPaths, ownershipDigest };

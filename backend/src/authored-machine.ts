@@ -1,4 +1,5 @@
 import { bindingDifference, callBinding, sharedOutputScope } from "./machine-call-receipt";
+import type { MachineTrial } from "./machine-development-types";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,6 +51,8 @@ export type AuthoredMachineTool = {
 };
 export type MachineProductDraft = Record<string, unknown>;
 export type AuthoredMachineResult = {
+  trial?: true;
+  publishedSourceRef?: string;
   output: unknown;
   products: MachineProductDraft[];
   state: unknown;
@@ -86,6 +89,7 @@ export type AuthoredMachineCaller = {
   unitId: string; runId: string; unitRunId: string; businessSystemId: string; projectId?: string; ownerToken?: string; revisionId?: string;
 };
 export type AuthoredMachineInvocation = {
+  trial?: MachineTrial;
   machine: BusinessUnit;
   project: Project;
   caller: AuthoredMachineCaller;
@@ -289,12 +293,22 @@ export class AuthoredMachineRuntime {
     }
   }
 
-  private async run({ machine, project, caller, requestId, input, tool, revisionId, sourceRef, ownershipDigest, active, accessGranted }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
+  private async run({ machine, project, caller, requestId, input, tool, revisionId, sourceRef, ownershipDigest, trial, active, accessGranted }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
     const definition = authoredMachineForCaller(machine, caller.businessSystemId, accessGranted);
     if (!definition || machine.projectId !== project.id || machine.businessSystemId !== project.businessSystemId) {
       throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
     }
     const selectedSourceRef = sourceRef ?? definition.sourceRef;
+    if (trial ? (trial.owner !== caller.unitId || trial.revisionId !== revisionId || trial.ownershipDigest !== ownershipDigest
+      || trial.publishedSourceRef !== definition.sourceRef || trial.sourceRef !== selectedSourceRef || !this.options.state.assertTrial)
+      : (revisionId || caller.revisionId || selectedSourceRef !== definition.sourceRef)) {
+      throw new FactoryError("MACHINE_REVISION_FORBIDDEN", "私有修订需要核对当前开发授权与已发布基线");
+    }
+    if (trial && definition.usesPostgres) throw new FactoryError("MACHINE_TRIAL_DATABASE_UNAVAILABLE", "私有试运行不能连接已发布 Machine 的数据库，请使用隔离的测试数据");
+    const trialReceipt = trial ? { trial: true as const, publishedSourceRef: definition.sourceRef } : {};
+    const invocation = { machineId: machine.id, sourceRef: selectedSourceRef, machineUpdatedAt: machine.updatedAt,
+      runId: caller.runId, unitRunId: caller.unitRunId, unitId: caller.unitId, businessSystemId: caller.businessSystemId, ownerToken: caller.ownerToken,
+      ...(trial && { trial }) };
     const source = project.sources.find((value) => authoredSource(value, selectedSourceRef)) ?? (sourceRef ? {
       id: `machine-revision:${revisionId ?? sourceRef.slice(-32)}`, projectId: project.id, kind: "uploaded_file" as const,
       fileRef: sourceRef, metadata: { format: authoredProjectSourceFormat }, createdAt: project.updatedAt,
@@ -310,9 +324,12 @@ export class AuthoredMachineRuntime {
     const bytes = canonicalBytes(input ?? null);
     if (bytes.byteLength > maxInputBytes) throw new FactoryError("AUTHORED_MACHINE_INPUT", "Machine 输入过大");
     const digest = digestBytes(bytes);
-    const callId = digestBytes(canonicalBytes([machine.id, caller.unitRunId, requestId, tool ?? "", revisionId ?? caller.revisionId ?? ""]));
+    const callId = trial
+      ? digestBytes(canonicalBytes(["trial", machine.id, trial.key, trial.sourceRef, trial.publishedSourceRef, caller.unitRunId, requestId, tool ?? ""]))
+      : digestBytes(canonicalBytes([machine.id, caller.unitRunId, requestId, tool ?? "", revisionId ?? caller.revisionId ?? ""]));
     const checkActive = async () => {
       if (active && !await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或重新启动");
+      if (trial) await this.options.state.assertTrial!(invocation);
     };
     const state = this.options.state;
     const conflict = () => new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "请为不同的 Machine 输入使用新的请求 ID");
@@ -338,7 +355,7 @@ export class AuthoredMachineRuntime {
         if (difference) throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "原调用绑定已变化，请核对回执后使用新的请求 ID。字段 " + difference);
         if (object(saved) && saved.__maoMachineResult === true) return {
           replayed: true, originalAttempt: Number(saved.attempt),
-          output: saved.output,
+          ...trialReceipt, output: saved.output,
           products: Array.isArray(saved.products) ? saved.products as MachineProductDraft[] : [],
           state: saved.state,
           callId,
@@ -347,12 +364,12 @@ export class AuthoredMachineRuntime {
           ...(ownershipDigest && { ownershipDigest }),
           sourceRef: selectedSourceRef,
         };
-        return { output: saved, products: [], state: undefined, callId,
+        return { ...trialReceipt, output: saved, products: [], state: undefined, callId,
           ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), sourceRef: selectedSourceRef };
       }
       const previousClaim = await state.databaseClaim(callId);
       if (previousClaim) throw previousClaim.digest === digest ? uncertain() : conflict();
-      const current = await state.read(machine.id);
+      const current = await state.read(machine.id, trial);
       const connection = pg ? await capability!.service.connect({ businessSystemId: machine.businessSystemId, machineId: machine.id }, pg) : undefined;
       let started = false;
       try {
@@ -363,7 +380,7 @@ export class AuthoredMachineRuntime {
             const previous = await state.claimDatabaseCall(callId, digest);
             if (previous !== null) throw previous === digest ? uncertain() : conflict();
             started = true;
-          } : undefined);
+          } : trial ? checkActive : undefined);
         validateToolSchema(result.output, selectedTool?.outputSchema, "AUTHORED_MACHINE_OUTPUT_SCHEMA", "Machine 工具输出不符合契约");
         if (sharedScope === "output-only" && result.products.length) {
           throw new FactoryError("MACHINE_SHARED_OUTPUT_UNAUTHORIZED", "共享查询不能生成业务产物，请声明生产工具和 productKinds");
@@ -377,11 +394,12 @@ export class AuthoredMachineRuntime {
         await checkActive();
         await checkGrant();
         if (await state.commit({
-          machineId: machine.id, sourceRef: selectedSourceRef, machineUpdatedAt: machine.updatedAt,
-          runId: caller.runId, unitRunId: caller.unitRunId, unitId: caller.unitId, businessSystemId: caller.businessSystemId, ownerToken: caller.ownerToken,
+          ...invocation,
           callId, digest, revision: Number(current?.revision ?? 0), state: JSON.stringify(result.state),
-          output: JSON.stringify({ __maoMachineResult: true, binding, attempt: caller.attempt ?? 1, output: result.output, products: result.products, state: result.state }),
-        })) return { ...result, callId, ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), sourceRef: selectedSourceRef };
+          output: JSON.stringify({ __maoMachineResult: true, binding, attempt: caller.attempt ?? 1, ...trialReceipt, ...(trial && { revisionId, ownershipDigest, sourceRef: selectedSourceRef }),
+            output: result.output, products: result.products, state: result.state }),
+        })) return { ...result, ...trialReceipt, callId, ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), sourceRef: selectedSourceRef };
+        if (trial) throw new FactoryError("MACHINE_TRIAL_STATE_CHANGED", "试运行状态发生变化，请核对原请求回执后继续");
         if (started) throw uncertain();
         // A lost claim or a changed publication is deterministic. Only a concurrent state write can be replayed.
         if (!await state.replay(callId) && Number((await state.read(machine.id))?.revision ?? 0) === Number(current?.revision ?? 0)) break;
