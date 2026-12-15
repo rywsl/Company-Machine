@@ -17,6 +17,8 @@
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxRunSystems`
 - 实现：`backend/src/foreman-skill.ts#writeForemanSkill`
 - 实现：`backend/src/foreman-sources.ts#ForemanSources`
+- 实现：`backend/src/project-source-mounts.ts#prepareProjectSources`
+- 实现：`backend/src/source-fetcher.ts#SourceFetcher`
 
 ## 3. 接口
 
@@ -36,6 +38,10 @@
 6. 两个控制面都按项目列明脱敏仓库和可用的只读来源。计划轮不指示下载。容器会话只获得挂载路径，异步接入按来源和上传摘要核对文件，无法核对时仅报告来源不可用。退出和取消时释放临时目录。
 7. 单独取消厂长轮次时，撤销原领取权、未决卡片和专属会话，保留待处理的工位等待。取消结果和最近取消列表均返回 `retryAvailable`。可重试时通过 `POST` 请求 `retryPath`，否则读取 `retryReason`。重试再次核验身份、原运行、工位尝试和等待，沿用同一信号与动作并关联新收件箱。重复提交复用新轮次。业务暂停期间仍可重试绑定原工位的等待并办理答复，办理成功的信号立即结清，工位等业务继续后才能派发。已经执行成功的业务操作回执保留，已作废卡片的待处理回执不再复用。
 
+本机厂长执行时，可为当前项目登记的公开 HTTPS GitHub 仓库准备源码。先复用已缓存的来源。仅在缺少 Git 和本地缓存时，读取 GitHub 默认分支并下载 ZIP。计划轮、容器轮、其他仓库和仅检查来源可用性的调用不触发此下载。下载随轮次取消，失败时在来源事实中报告原因，仍允许厂长协调其他来源。
+
+Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万个条目。拒绝跨目录、重复路径、链接、特殊文件、Git 内部目录和平台缓存元数据。只有解压和校验成功后才发布缓存。归档来源以 `archive:sha256:` 标记版本，本机账号可用实际目录，容器只获得挂载位置。
+
 ## 6. 错误
 
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
@@ -49,6 +55,9 @@
 - 验收：`backend/tests/foreman-plan-turn.test.ts#native approval unlocks mailbox writes while preserving reads during planning`
 - 验收：`backend/tests/foreman-sources.test.ts#async intake supplies scoped repository facts and only mounts authenticated uploads`
 - 验收：`backend/tests/foreman-sources.test.ts#Foreman source preparation redacts credentials and releases mounts even after cancellation`
+- 验收：`backend/tests/source-fetcher.test.ts#source fetcher uses a persistent GitHub archive cache when Git is unavailable`
+- 验收：`backend/tests/source-fetcher.test.ts#GitHub ZIP rejects links, reserved paths and oversized downloads or expansions before publishing`
+- 验收：`backend/tests/source-fetcher.test.ts#only native Foreman execution without Git fetches a declared GitHub archive and exposes the cached checkout`
 
 验证请求与回执关联、接入轮次的目标范围以及计划审批前后的读写权限。
 

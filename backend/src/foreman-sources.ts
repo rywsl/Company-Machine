@@ -8,6 +8,7 @@ import { redactForemanText } from "./foreman-credentials";
 /** Owns both normal cleanup and completion of a source lookup after cancellation. */
 export class ForemanSources {
   private prepared?: PreparedProjectSources;
+  private readonly loading = new AbortController();
   private closed = false;
   get mounts() { return this.container ? this.prepared?.mounts : undefined; }
   private container = false;
@@ -16,8 +17,10 @@ export class ForemanSources {
     prepare: PrepareProjectSources | undefined, locale: PlatformLocale, credential?: string): Promise<string> {
     if (this.closed || !project || !project.sources.length) return "";
     if (typeof systemId === "string" && systemId !== project.businessSystemId) throw new Error("project-source-out-of-scope");
-    // Repositories may use a verified cached checkout. Otherwise only the executing Foreman prepares them.
-    const prepared = await prepare?.(project, { cloneRepositories: false, native: !container });
+    const prepared = await prepare?.(project, {
+      cloneRepositories: false, native: !container,
+      ...(!container && !plan && project.businessSystemId ? { githubArchiveSignal: this.loading.signal } : {}),
+    });
     if (this.closed) { prepared?.close(); return ""; }
     this.container = container;
     this.prepared = prepared;
@@ -38,6 +41,7 @@ export class ForemanSources {
 
   close() {
     this.closed = true;
+    this.loading.abort();
     this.prepared?.close();
     this.prepared = undefined;
   }
