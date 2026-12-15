@@ -38,15 +38,24 @@ export function replay(runtime: OfficialHarnessName, handle: Handler) {
   const launches: Launch[] = [];
   const calls: Rpc[] = [];
   const failures: unknown[] = [];
+  const verifyClosed: Array<(interrupted: boolean) => void> = [];
   const acpSpawn: AcpSpawn = (argv, options) => {
     let out!: ReadableStreamDefaultController<Uint8Array>;
     let ended = false;
     let initialized = false;
     let opened = false;
+    let writing = 0;
     let prompt: Rpc["id"] | undefined;
     const pending = new Set<Rpc["id"]>();
+    const requests = new Map<Rpc["id"], string>();
     const launch: Launch = { argv, options, index: launches.length, sessionId: "session-" + (launches.length + 1), killed: false };
     launches.push(launch);
+    verifyClosed.push(interrupted => {
+      assert(launch.killed, "unclosed ACP process");
+      assert.equal(writing, 0, "ACP handler is still running");
+      assert.equal(pending.size, 0, "unanswered agent request");
+      assert.deepEqual([...requests.values()], interrupted ? ["session/prompt"] : [], "unexpected unfinished ACP requests");
+    });
     const end = () => {
       if (ended) return;
       ended = true;
@@ -54,8 +63,16 @@ export function replay(runtime: OfficialHarnessName, handle: Handler) {
     };
     const send = (frame: object) => {
       const msg = frame as Rpc;
-      if (msg.method && msg.id !== undefined) pending.add(msg.id);
-      if (!msg.method && msg.id !== undefined && msg.id === prompt) prompt = undefined;
+      if (msg.method && msg.id !== undefined) {
+        assert(!pending.has(msg.id), "duplicate agent request");
+        pending.add(msg.id);
+      } else if (!msg.method && msg.id !== undefined) {
+        const method = requests.get(msg.id);
+        assert(method, "unsolicited agent response");
+        requests.delete(msg.id);
+        if (msg.id === prompt) prompt = undefined;
+        if (!msg.error && ["session/new", "session/resume", "session/load"].includes(method)) opened = true;
+      }
       out.enqueue(encode.encode(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n"));
     };
     const text = (value: string) => send({ method: "session/update", params: {
@@ -66,12 +83,19 @@ export function replay(runtime: OfficialHarnessName, handle: Handler) {
       send({ id: prompt, result: { stopReason } });
     };
     async function write(data: Uint8Array) {
+      writing++;
       try {
+        assert(!ended, "write to closed ACP process");
         const msg: Rpc & { jsonrpc: string } = JSON.parse(decode.decode(data));
         calls.push(msg);
         assert.equal(options.runtimeId, runtime);
         assert.equal(msg.jsonrpc, "2.0");
         const { method, id, params } = msg;
+        assert(typeof id === "number" || typeof id === "string", "missing RPC id");
+        if (method) {
+          assert(!requests.has(id), "duplicate client request");
+          requests.set(id, method);
+        }
         const reply = (result: object) => send({ id, result });
         if (!method) {
           assert(pending.delete(id), "unsolicited response to agent");
@@ -81,13 +105,13 @@ export function replay(runtime: OfficialHarnessName, handle: Handler) {
           initialized = true;
         } else {
           assert(initialized, "initialize must precede session setup");
-          if (method === "session/new") {
+          if (method === "session/new" || method === "session/load" || method === "session/resume") {
+            assert(!opened, "second session on a single ACP launch");
             assert.equal(params.cwd, options.containerImage ? "/tmp" : options.cwd);
-            opened = true;
-          } else if (method === "session/load" || method === "session/resume") {
-            assert(params.sessionId);
-            launch.sessionId = params.sessionId;
-            opened = true;
+            if (method !== "session/new") {
+              assert(params.sessionId);
+              launch.sessionId = params.sessionId;
+            }
           } else {
             assert(opened, "session must precede " + method);
             assert.equal(params.sessionId, launch.sessionId);
@@ -113,8 +137,11 @@ export function replay(runtime: OfficialHarnessName, handle: Handler) {
         // Coordinators turn transport exceptions into business failures. Never let a
         // broken transcript accidentally satisfy a negative business test.
         failures.push(error);
+        ended = true;
         out.error(error);
         throw error;
+      } finally {
+        writing--;
       }
     }
     return {
@@ -122,9 +149,10 @@ export function replay(runtime: OfficialHarnessName, handle: Handler) {
       stdin: { write }, kill() { launch.killed = true; end(); },
     };
   };
-  return { acpSpawn, launches, calls, check() {
+  return { acpSpawn, launches, calls, check(interrupted = false) {
     if (failures.length) throw failures[0];
     assert(launches.length > 0, "ACP fixture was never opened");
+    for (const check of verifyClosed) check(interrupted);
   } };
 }
 

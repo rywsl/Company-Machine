@@ -35,6 +35,7 @@
 ## 7. 验收测试
 
 - 验收：`backend/tests/harness-matrix.test.ts#covers every official Harness and role with unique offline ACP scenarios`
+- 验收：`backend/tests/harness-matrix.test.ts#rejects incomplete or inconsistent static ACP dialogues`
 
 - 验收：`backend/mrl/checker.test.ts#applies the evaluation budget separately to each template interpolation`
 - 验收：`backend/mrl/rules.test.ts#counts derived bindings against the rule budget independently of input row count`

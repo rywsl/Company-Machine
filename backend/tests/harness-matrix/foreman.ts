@@ -187,9 +187,14 @@ export async function runForeman(runtime: OfficialHarnessName, scenario: string)
       }
       case "configure": {
         const profileId = "operator:" + runtime;
-        await mailbox(channel, "platform.harness.configure", { role: "operator", runtime, model: "fixture", executionMode: "native_host" });
+        const saved = await mailbox(channel, "platform.harness.configure", { role: "operator", runtime, model: "fixture", executionMode: "native_host" });
+        assert.deepEqual(saved.faultInboxIds, []);
         const binding = await mailbox(channel, "business.bind", { systemId, unitId: "reporter", harness: runtime, profileId });
         assert.equal(binding.operatorBinding.profileId, profileId);
+        const preview = await mailbox(channel, "platform.settings.preview", { acp: { enabled: { [runtime]: false } } });
+        assert.equal(preview.affectedUnits.length, 1);
+        assert.equal(preview.affectedUnits[0].unitId, "reporter");
+        assert.equal(preview.affectedUnits[0].current.reason, "operator-adapter-disabled");
         ctx.text("Profile bound.");
         break;
       }
@@ -221,6 +226,13 @@ export async function runForeman(runtime: OfficialHarnessName, scenario: string)
   });
   try {
     const store = await app.store;
+    // Injecting acpSpawn bypasses launch discovery, but the database still uses
+    // the configured adapter set when checking newly bound workstations.
+    const enabled = await app.fetch(new Request("http://localhost/api/v1/platform/settings", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ acp: { enabled: { [runtime]: true } } }),
+    }));
+    assert.equal(enabled.status, 200);
     await store.saveHarnessProfile({ role: "foreman", runtime, model: "fixture", execution_mode: "native_host" });
     if (plan) return await plan.verify(store, () => app.recoverQueuedWork(), sim);
     if (scenario === "research") {
@@ -303,6 +315,8 @@ export async function runForeman(runtime: OfficialHarnessName, scenario: string)
           break;
         }
         case "configure": {
+          assert.equal(sim.launches.length, 1);
+          assert.deepEqual(await store.listForemanInbox(), []);
           const operator = (await store.listHarnessProfiles()).find(p => p.role === "operator");
           assert.equal(operator?.model, "fixture");
           assert.equal(operator?.runtime, runtime);
