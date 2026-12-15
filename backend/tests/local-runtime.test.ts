@@ -2,13 +2,17 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, normalize, resolve } from "node:path";
+import { foremanCredential } from "../src/foreman-credentials";
 import { selectedContainerProvider } from "../runtime/selected";
 import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
-import { defaultPlatformSettings, setActivePlatformSettingsOverride } from "../src/platform-settings";
+import { defaultPlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch } from "../src/platform-settings";
 
 test("fresh factories use local Bun and retain the selected provider across restarts on both stores", { timeout: 30_000 }, async () => {
   expect(defaultPlatformSettings({}).runtime.provider).toBe("local");
+  expect(() => defaultPlatformSettings({ MAO_CONTAINER_RUNTIME: "podamn" })).toThrow("MAO_CONTAINER_RUNTIME");
+  const path = "C:/Program Files (x86)/工具/codex.exe";
+  expect(validatePlatformSettingsPatch({ acp: { overrides: { codex: { executable: path } } } }).acp?.overrides?.codex?.executable).toBe(path);
   for (const provider of ["local", "podman", "kiri"]) {
     expect(defaultPlatformSettings({ MAO_CONTAINER_RUNTIME: provider }).runtime.provider).toBe(provider);
   }
@@ -69,6 +73,20 @@ test("fresh factories use local Bun and retain the selected provider across rest
       setActivePlatformSettingsOverride({});
       rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     }
+  }
+});
+
+test("local CLI login does not inject a separate deployment key", () => {
+  const key = "MAO_FOREMAN_ANTHROPIC_API_KEY";
+  const previous = process.env[key];
+  try {
+    process.env[key] = "deployment-test-key";
+    const native = { runtime: "claude-code", role: "foreman", baseUrl: "", executionMode: "native_host" as const };
+    expect(foremanCredential(native)).toBeUndefined();
+    expect(foremanCredential({ ...native, secretRef: "vault://configured" }, () => "profile-test-key")?.value).toBe("profile-test-key");
+  } finally {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
   }
 });
 

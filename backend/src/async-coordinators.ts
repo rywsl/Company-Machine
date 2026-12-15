@@ -455,7 +455,7 @@ export class AsyncForemanCoordinator {
       const profile = execution.profile;
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
       const useAcp = transport instanceof AcpTransport;
-      credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", secretRef: execution.credentialRef }, this.options.readSecret);
+      credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", executionMode: profile.execution_mode === "native_host" ? "native_host" : undefined, secretRef: execution.credentialRef }, this.options.readSecret);
       const redactor = new ForemanReplyRedactor(credential?.value);
       const plan = new ForemanPlanTurn(turn, store.clock, {
         get: () => store.getForemanPlan(id),

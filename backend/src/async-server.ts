@@ -133,6 +133,7 @@ function asyncConstitutionProjection(root: string): { available: boolean; status
   const registry = typeof configuration.governance?.registry === "string" ? resolve(root, configuration.governance.registry) : undefined;
   if (!registry) return { available: false, status: "unconfigured", epoch: null, version: null, recent_change: null };
   if (!existsSync(registry)) return { available: false, status: "unavailable", epoch: null, version: null, recent_change: null };
+  if (!Bun.which("git")) return { available: false, status: "unavailable", epoch: null, version: null, recent_change: null };
   const git = Bun.spawnSync(["git", "-C", registry, "rev-parse", "HEAD"], { stdout: "pipe", stderr: "pipe" });
   const version = git.exitCode === 0 ? new TextDecoder().decode(git.stdout).trim() : null;
   return version

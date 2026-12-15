@@ -142,6 +142,9 @@ function boundedInt(value: unknown, fallback: number, min: number, max: number, 
 
 export function defaultPlatformSettings(env: NodeJS.ProcessEnv = process.env): PlatformSettings {
   const rawProvider = env.MAO_CONTAINER_RUNTIME?.trim().toLowerCase();
+  if (rawProvider && rawProvider !== "local" && rawProvider !== "podman" && rawProvider !== "kiri") {
+    throw new Error("MAO_CONTAINER_RUNTIME must be local, podman or kiri");
+  }
   const provider: PlatformContainerRuntime = rawProvider === "kiri" || rawProvider === "podman" ? rawProvider : "local";
   const rawKiriMode = env.MAO_KIRI_MODE?.trim().toLowerCase();
   const kiriMode: PlatformKiriMode = rawKiriMode === "linux-socket" || rawKiriMode === "wsl" ? rawKiriMode : "auto";
