@@ -378,7 +378,7 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 - Operator 遇到 `operator-harness-mismatch` 时，默认控制面将单元运行置为 `blocked`，并在 `operator.run.blocked` 记录运行关联和当次匹配诊断。配置匹配的 profile 或更新单元绑定后，可以重试该运行。Promise-only 控制面将单元运行保留在 `waiting_resources`，保存匹配的 profile 或修正该工位绑定后重新派发。编排页标出 Harness 不匹配的运行单元，日志详情显示关联运行，并在事件提供运行时 ID 时显示当次诊断。
 - 创建业务运行默认同时记录派发授权。请求使用 `dispatch: false` 时保留待派发状态，直到调用显式派发接口。历史运行缺少派发记录且没有已完成的 Operator 时，继续通过显式接口派发。
 - 业务运行按 产线 前置边决定就绪状态。每个未归档的 Operator 和 Machine 都在运行快照中拥有一个 `unit_run`。普通 Machine 在满足前置条件后由控制面执行确定性的项目来源激活，状态从 `queued` 进入 `running`，并持久化 `machine_attempts` 的 attempt、session 和终态。来源激活会验证本地文件夹与上传文件的可用性，仓库 URL 只作为已登记来源事实保留，实际项目操作仍由官方 Operator Harness 负责。控制面重启后按 `machine:<unit-run-id>` session 恢复未完成的 Machine，失败会写入 `machine.run.failed` 并通过业务运行的 retry 重新建立下一次 attempt。kernel `inputs` 绑定的 Machine 则进入 `running`，由 legacy `LineRunner` 驱动真实 Job、Gate 和 Bean 输出，完成或失败后再推进同一份业务 产线。Operator 成功完成后，控制面通过该次运行的依赖边索引检查其直接后继。后继在全部前置基础单元完成后才能领用，输入先保留原有物料，再按依赖快照中的边顺序合并产物引用并去重。首次派发、启动恢复、资源恢复和失败会按完整运行重新核对就绪状态。
-- 普通 Machine 来源激活成功后登记一份 `project.source` Material，作为 Operator 的稳定输入引用。重复恢复和重试复用同一项目来源 Material。取消运行会等待 Machine 来源准备和 Operator Harness 清理完成后再写入终态。
+- 普通 Machine 来源激活成功后登记一份 `project.source` Material，作为 Operator 的稳定输入引用。重复恢复和重试复用同一项目来源 Material。并行执行的 Machine 独立提交结果。Operator 完成时，仍在运行的 Machine 保留执行权和状态，只有所有工位完成后才可判定整次运行成功。取消运行会等待 Machine 来源准备和 Operator Harness 清理完成后再写入终态。
 - 前置 Operator 失败或被阻塞时，所有受影响的后继 Operator 必须进入 `blocked`，业务运行进入 `failed`，不能因没有新的可调度单元而永久停留在 `running`
 - `GET/POST /api/v1/projects/<id>/artifacts` 读写带摘要、用途、文件引用、输入输出和 lineage 的物料 JSON
 - Promise-only production API 创建 BusinessRun 时可提供业务系统范围内的 `external_id` 和 `idempotency_key`。相同标识会返回原运行并标记 `idempotent_replay`，不会再次调用 Operator dispatcher。外部标识冲突返回 409。

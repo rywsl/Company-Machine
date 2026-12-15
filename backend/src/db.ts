@@ -2442,27 +2442,7 @@ export class SqliteStore {
     const unit = this.unitRunFromRow(row);
     const definition = this.getBusinessUnit(unit.unitId);
     if (definition && current.status === "running" && status !== "running") this.appendUnitActivityChanged(definition.businessSystemId, definition.projectId);
-    if (status === "completed" && definition?.kind === "operator") {
-      const sourceMachines = this.db.query<{ id: string }>(
-        "SELECT id FROM unit_runs WHERE run_id=? AND status='running' AND session_id LIKE 'machine:%' AND id<>?",
-      ).all(unit.runId, id);
-      for (const sourceMachine of sourceMachines) {
-        this.db.query("UPDATE unit_runs SET status='completed',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='running'")
-          .run(timestamp, sourceMachine.id);
-      }
-      if (sourceMachines.length) {
-        const placeholders = sourceMachines.map(() => "?").join(",");
-        const machineUnits = this.db.query<{ unit_id: string }>(
-          `SELECT unit_id FROM unit_runs WHERE id IN (${placeholders})`,
-        ).all(...sourceMachines.map(({ id }) => id));
-        for (const { unit_id } of machineUnits) {
-          this.db.query("UPDATE business_units SET status='ready', updated_at=? WHERE id=?")
-            .run(timestamp, unit_id);
-          const machine = this.getBusinessUnit(unit_id);
-          if (machine) this.appendUnitActivityChanged(machine.businessSystemId, machine.projectId);
-        }
-      }
-    }
+    // Parallel Machine attempts own their outcomes, even when the Operator finishes first.
     this.db.query(`
       UPDATE business_runs SET status = CASE
         WHEN EXISTS (SELECT 1 FROM unit_runs WHERE run_id = ? AND status IN ('failed', 'blocked')) THEN 'failed'
