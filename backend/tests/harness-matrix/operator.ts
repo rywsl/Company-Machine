@@ -5,7 +5,7 @@ import { AsyncOperatorCoordinator } from "../../src/async-coordinators";
 import { AsyncBusinessStore } from "../../src/async-db";
 import { AuthoredMachineRuntime, asyncAuthoredMachineState } from "../../src/authored-machine";
 import { authoredProjectSourceFormat } from "../../src/authored-project-source";
-import type { OfficialHarnessName } from "../../src/harness";
+import { harnessProcessCommand, supportsContainerMounts, type OfficialHarnessName } from "../../src/harness";
 import { createMaterialFileStage, materialInputRoot } from "../../src/material-files";
 import { validateBusinessArchitecture, type BusinessArchitecture, type ProductionUnitContract } from "../../src/production-architecture";
 import { prepareProjectSources, projectSourceRoot, type PrepareProjectSources } from "../../src/project-source-mounts";
@@ -111,8 +111,25 @@ async function exercise(runtime: OfficialHarnessName, flow: Flow) {
         required_resource: "inventory", summary: "Provide inventory data", unitRunId: "wrong-attempt" }) + "\n");
     } else if (flow !== "retry" || ctx.index > 0) {
       const listing = await mailbox(ctl, "machine.list");
-      const source = task.operatorId === "extract" ? task.inputs[0]
-        : await Bun.file(ctx.options.materialFiles!.inputs[0].source).text();
+      const inputs = ctx.options.materialFiles?.inputs ?? [];
+      let source: string;
+      if (task.operatorId === "extract") {
+        assert.equal(inputs.length, 0);
+        source = task.inputs[0];
+      } else {
+        // Resolve the exact file visible to the guest. A correct host file at the
+        // wrong mount index must not satisfy the downstream delivery.
+        assert.equal(inputs.length, 1);
+        assert.equal(task.files.length, 1);
+        const path = task.files[0].containerPath;
+        const mount = inputs.find(item => materialInputRoot + "/" + item.index === path);
+        assert(mount, "task file was not mounted at its advertised path");
+        if (supportsContainerMounts()) {
+          const { command } = harnessProcessCommand(ctx.argv, ctx.options);
+          assert(command.includes("type=bind,source=" + mount.source + ",target=" + path + ",readonly"));
+        }
+        source = await Bun.file(mount.source).text();
+      }
       const call = { machineId: task.primaryMachineId, requestId: "produce", tool: "produce", input: { source } };
       const result = await mailbox(ctl, "machine.call", call);
       const duplicate = await mailbox(ctl, "machine.call", call);
