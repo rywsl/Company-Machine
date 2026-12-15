@@ -362,7 +362,6 @@ export class ForemanCoordinator {
           answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
           idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify({ options: question.options, allowCustomInput: question.allowCustomInput !== false, decisionKey: question.decisionKey ?? null })}`,
         });
-        if (question.decisionKey) this.options.store.saveForemanDecision(foremanPlanScope({ business_system_id: referencedSystemId, project_id: projectId }), question.decisionKey, undefined, id, "pending");
         this.options.events.publish("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
       };
       if (this.options.fetchBusiness) {
@@ -393,7 +392,8 @@ export class ForemanCoordinator {
           traceRedact: (text) => credential?.value ? text.replaceAll(credential.value, "[REDACTED]") : text,
           traceNow: () => this.options.store.timestamp(),
           canWrite: () => !resultNotification && plan.canWrite,
-          ownsClaim: () => !stopped() && Boolean(this.options.store.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(id, claimToken)),
+          ownsClaim: () => !stopped() && this.options.store.ownsForemanClaim(id, claimToken,
+            executingPlan ? String(message.foreman_plan_source) : plan.isExecuting ? id : undefined),
           diagnostics: () => {
             if (stopped()) return;
             const args = [envelope.createdAt, id, id];

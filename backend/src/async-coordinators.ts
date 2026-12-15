@@ -457,7 +457,6 @@ export class AsyncForemanCoordinator {
           answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
           idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify({ options: question.options, allowCustomInput: question.allowCustomInput !== false, decisionKey: question.decisionKey ?? null })}`,
         });
-        if (question.decisionKey) await store.saveForemanDecision(foremanPlanScope({ business_system_id: systemId, project_id: projectId }), question.decisionKey, undefined, id, "pending");
         await store.appendEvent("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
       };
       if (this.options.foremanFetch) {
@@ -498,7 +497,8 @@ export class AsyncForemanCoordinator {
             research: this.options.research,
             mutate: this.options.foremanMutation?.bind(undefined, id, claimToken),
             canWrite: () => plan.canWrite,
-            ownsClaim: () => store.ownsForemanClaim(id, claimToken),
+            ownsClaim: () => store.ownsForemanClaim(id, claimToken,
+              executingPlan ? String(metadata.foreman_plan_source) : plan.isExecuting ? id : undefined),
             onOperation: async record => { await store.appendEvent("foreman.mailbox.op", record); },
             diagnostics: async () => {
               if (!await store.ownsForemanClaim(id, claimToken)) return;

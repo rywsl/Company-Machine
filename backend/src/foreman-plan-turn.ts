@@ -53,6 +53,7 @@ export class ForemanPlanTurn {
     if (!this.planning) return;
     const old = await this.access.get();
     if (old?.status === "executing") {
+      if (old.executionInboxId && old.executionInboxId !== old.inboxId || !await this.access.ownsClaim()) return;
       // Approval may have been persisted immediately before pause, process
       // shutdown, or a transport interruption. Resume the approved turn as a
       // writable execution instead of treating it as a stale review.

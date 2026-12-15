@@ -26,7 +26,7 @@ import { repositoryReference, repositorySourcesToRemove } from "./project-source
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
-import { foremanPlanModeKey, foremanPlanScope, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
+import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { archivePublicationSchema } from "./archive-publications";
 import { archiveInstallationSchema } from "./archive-installation-schema";
 import { authoredMachineStateSchema } from "./authored-machine-state";
@@ -792,10 +792,10 @@ export class AsyncBusinessStore {
     });
   }
 
-  async saveForemanDecision(scopeKey: string, decisionKey: string, value: unknown, sourceTurnId: string | undefined, status: ForemanDecisionStatus = "confirmed"): Promise<ForemanDecision> {
+  async saveForemanDecision(scopeKey: string, decisionKey: string, value: unknown, sourceTurnId: string | undefined, status: ForemanDecisionStatus = "confirmed", db = this.db): Promise<ForemanDecision> {
     const at = this.timestamp();
-    const serialized = value === undefined ? null : json(redactStoredValue(value));
-    await this.db.query(upsert(this.dbDialect, "foreman_decisions", ["scope_key", "decision_key", "value", "source_turn_id", "confirmed_at", "status"], ["scope_key", "decision_key"], ["value", "source_turn_id", "confirmed_at", "status"]))
+    const serialized = value === undefined ? null : JSON.stringify(redactStoredValue(value));
+    await db.query(upsert(this.dbDialect, "foreman_decisions", ["scope_key", "decision_key", "value", "source_turn_id", "confirmed_at", "status"], ["scope_key", "decision_key"], ["value", "source_turn_id", "confirmed_at", "status"]))
       .run(scopeKey, decisionKey, serialized, sourceTurnId ?? null, status === "confirmed" ? at : null, status);
     return { scopeKey, decisionKey, ...(value === undefined ? {} : { value }), ...(sourceTurnId ? { sourceTurnId } : {}), ...(status === "confirmed" ? { confirmedAt: at } : {}), status };
   }
@@ -803,7 +803,7 @@ export class AsyncBusinessStore {
   async listForemanDecisions(scopeKey: string): Promise<ForemanDecision[]> {
     const rows = await this.db.query("SELECT * FROM foreman_decisions WHERE scope_key=? ORDER BY decision_key").all(scopeKey);
     return rows.map((row: any) => ({
-      scopeKey: row.scope_key, decisionKey: row.decision_key, ...(row.value === null ? {} : { value: parseJson(row.value) }),
+      scopeKey: row.scope_key, decisionKey: row.decision_key, ...(row.value === null ? {} : { value: parseForemanDecision(row.value) }),
       ...(row.source_turn_id ? { sourceTurnId: row.source_turn_id } : {}), ...(row.confirmed_at ? { confirmedAt: row.confirmed_at } : {}), status: row.status,
     }));
   }
@@ -2496,6 +2496,9 @@ export class AsyncBusinessStore {
       payload: input.payload ?? {}, answerSchema: input.answerSchema ?? {}, idempotencyKey: input.idempotencyKey, expiresAt, createdAt: at, updatedAt: at };
     await db.query("INSERT INTO human_action_cards(id,correlation_id,kind,status,business_system_id,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,expires_at,claim_expires_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(value.id, value.correlationId, value.kind, value.status, value.businessSystemId ?? null, value.projectId ?? null, value.sourceRef ?? null, value.title, value.summary, value.detail ?? null, json(value.payload), json(value.answerSchema), value.idempotencyKey, value.expiresAt ?? null, null, at, at);
+    if (value.kind === "foreman_question" && typeof value.payload.decisionKey === "string") {
+      await this.saveForemanDecision(foremanQuestionScope(value), value.payload.decisionKey, undefined, value.sourceRef, "pending", db);
+    }
     return value;
   }
 
@@ -2607,6 +2610,44 @@ export class AsyncBusinessStore {
     if (!changed.changes) return undefined;
     const row = await this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
+  }
+
+  async answerForemanQuestion(id: string, token: string, answer: Record<string, unknown>, by: string) {
+    return this.atomic(async (db) => {
+      const lock = this.dbDialect === "sqlite" ? "" : " FOR UPDATE";
+      const row = await db.query(`SELECT * FROM human_action_cards WHERE id=? AND kind='foreman_question' AND claim_token=? AND ${visibleActionCard}${lock}`).get(id, token);
+      if (!row || typeof answer.value !== "string") return undefined;
+      const card = this.humanActionCardFromRow(row);
+      if (card.status === "answered") return { card, events: [] as Event[], dispatchId: undefined };
+      if (card.status !== "claimed" || !card.sourceRef) return undefined;
+
+      // A question references an inbox, not a talk message. Match the effective
+      // project scope used when the coordinator created the card.
+      const owner = await db.query(planOwnerQuery + lock).get(card.sourceRef);
+      if (!owner || !["paused", "queued", "done", "failed"].includes(owner.status)) return undefined;
+      const metadata = parseJson(owner.metadata);
+      if (metadata.business_system_id == null && card.projectId) {
+        const project = await db.query<{ business_system_id: string | null }>("SELECT business_system_id FROM projects WHERE id=?").get(card.projectId);
+        metadata.business_system_id = project?.business_system_id;
+      }
+      const scope = foremanPlanScope(metadata);
+      const now = this.timestamp();
+      if (scope !== foremanQuestionScope(card) || card.expiresAt && card.expiresAt <= now || card.claimExpiresAt && card.claimExpiresAt <= now) return undefined;
+
+      const scoped = new AsyncBusinessStore(db, { clock: this.clock, uuid: this.uuid, graphShadowProvider: this.graphShadowProvider });
+      scoped.transactionEvents.set(db, this.transactionEvents.get(db)!);
+      const answered = await scoped.answerHumanActionCard(id, token, answer, by);
+      if (!answered) return undefined;
+      const appended = await scoped.appendForemanConversation(card.sourceRef, answer.value, { foreman_question_id: id });
+      if (!appended) throw new Error("FOREMAN_QUESTION_INBOX_CHANGED");
+      if (typeof card.payload.decisionKey === "string") {
+        await scoped.saveForemanDecision(scope, card.payload.decisionKey, answer.value, card.sourceRef);
+      }
+      const updated = await this.appendEventWith(db, "human-action.updated", {
+        id, kind: card.kind, status: answered.status, businessSystemId: card.businessSystemId, projectId: card.projectId,
+      });
+      return { card: answered, events: [...appended.events, updated], dispatchId: appended.envelope.id };
+    });
   }
 
   async answerHumanActionCard(id: string, claimToken: string, answer: Record<string, unknown>, by: string): Promise<HumanActionCard | undefined> {
@@ -3460,6 +3501,7 @@ export class AsyncBusinessStore {
       const result = await db.query(`UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress'
         WHERE id=? AND status='queued' AND ${availableForemanTurn(this.dbDialect)}`).run(claimToken, at, at, at, id);
       if (!result.changes) return undefined;
+      await db.query(clearNativeReview).run(id, id);
       const value = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       await this.appendEventWith(db, "foreman.message.claimed", { id: value.id, messageId: value.messageId, status: value.status, claimedAt: value.claimedAt });
       return value;
@@ -3523,13 +3565,17 @@ export class AsyncBusinessStore {
       const updated = await db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress' WHERE id=? AND status='queued'")
         .run(claimToken, at, at, at, id);
       if (!updated.changes) throw new Error("foreman-execution-claim-lost");
+      await db.query(clearNativeReview).run(id, id);
       const envelope = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       await this.appendEventWith(db, "foreman.message.claimed", { id: envelope.id, messageId: envelope.messageId, status: envelope.status, claimedAt: envelope.claimedAt });
       return { envelope, execution };
     });
   }
 
-  async ownsForemanClaim(id: string, claimToken: string): Promise<boolean> {
+  async ownsForemanClaim(id: string, claimToken: string, executionPlanId?: string): Promise<boolean> {
+    if (executionPlanId !== undefined) return Boolean(await this.db.query(`SELECT t.id FROM foreman_outbox t
+      JOIN foreman_plans p ON p.execution_id=t.id WHERE t.id=? AND t.status='claimed' AND t.claim_token=?
+      AND p.id=? AND p.status='executing'`).get(id, claimToken, executionPlanId));
     return Boolean(await this.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(id, claimToken));
   }
 
@@ -3669,6 +3715,7 @@ export class AsyncBusinessStore {
       const changed = await db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status=?,business_reason='paused',elapsed_ms=? WHERE id=? AND status=?")
         .run(at, row.status === "queued" ? "not_started" : "in_progress", elapsedMs, id, row.status);
       if (!changed.changes) return this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      await db.query(clearNativeReview).run(id, id);
       if (execution) await this.releaseForemanExecution(db, id, execution.resumeId);
       const value = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       const { text: _text, ...state } = value;
@@ -3681,7 +3728,8 @@ export class AsyncBusinessStore {
   async resumeForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
     return this.atomic(async (db) => {
       const at = this.timestamp();
-      const changed = await db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='not_started',business_reason='resumed' WHERE id=? AND status='paused'").run(at, id);
+      const changed = await db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='not_started',business_reason='resumed' WHERE id=? AND status='paused' AND NOT EXISTS (SELECT 1 FROM foreman_plans WHERE id=? AND status='executing' AND execution_id<>?)").run(at, id, id, id);
+      if (changed.changes) await db.query(clearNativeReview).run(id, id);
       const row = await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id);
       if (!row) return undefined;
       const value = this.envelopeFromRow(row);
@@ -5130,7 +5178,7 @@ export class AsyncBusinessStore {
     // An approval persisted before the ACP process acknowledged it can still be delivered.
     const orphaned = await this.db.query<{id: string; version: number}>(`SELECT p.id,p.version FROM foreman_plans p
       JOIN foreman_outbox t ON t.id=p.id WHERE p.status='executing' AND p.review_token IS NOT NULL
-      AND t.status<>'cancelled' AND (t.status<>'claimed' OR t.claim_token IS NULL OR t.claim_token<>p.review_token)`).all();
+      AND t.status NOT IN ('cancelled','paused','claimed','processing') AND p.execution_id=p.id`).all();
     for (const row of orphaned) {
       await this.executeForemanPlan(row.id, Number(row.version));
     }
@@ -5145,11 +5193,22 @@ export class AsyncBusinessStore {
       if (version !== plan.version || (plan.status !== "ready" && plan.status !== "executing")) return { code: 409 as const };
       const replay = plan.status === "executing";
       const live = Boolean(row.review_token && row.review_token === owner.claim_token && owner.status === "claimed");
-      if (replay && (!row.review_token || live || owner.status === "cancelled")) {
+      if (!replay && (owner.status === "paused" || owner.status === "cancelled")) return { code: 409 as const };
+      if (replay && (!row.review_token || row.execution_id !== inboxId || ["cancelled", "paused", "claimed", "processing"].includes(owner.status))) {
         return { code: 200 as const, plan, events: [] as Event[], enabled: await this.getForemanPlanMode(db) };
       }
       const metadata = parseJson(owner.metadata);
       const queued = live ? undefined : await this.insertForemanTalk(db, planExecutionInput(plan, metadata));
+      const retired: Event[] = [];
+      if (queued && owner.status === "queued") {
+        // The replacement owns execution. A disconnected source must leave the dispatch queue atomically.
+        const at = this.timestamp();
+        await db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status='no_change',business_reason='plan_transferred',claim_token=NULL,claimed_at=NULL WHERE id=? AND status='queued'")
+          .run(at, at, inboxId);
+        await this.releaseForemanExecution(db, inboxId);
+        const { text: _text, ...source } = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(inboxId));
+        retired.push(await this.appendEventWith(db, "foreman.message.completed", { ...source, inboxId, businessSystemId: metadata.business_system_id, projectId: metadata.project_id }));
+      }
       plan.status = "executing";
       plan.nativeReview = false;
       plan.executionInboxId = queued?.envelope.id ?? inboxId;
@@ -5157,7 +5216,7 @@ export class AsyncBusinessStore {
         .run(live ? row.review_token : null, queued?.envelope.id ?? inboxId, inboxId);
       const enabled = replay && await this.getForemanPlanMode(db);
       if (!replay) await this.setPlatformRecord(foremanPlanModeKey, { enabled: false }, db);
-      const events = [...(queued?.events ?? []), await this.appendEventWith(db, "foreman.plan-mode.updated", { enabled }),
+      const events = [...(queued?.events ?? []), ...retired, await this.appendEventWith(db, "foreman.plan-mode.updated", { enabled }),
         await this.appendEventWith(db, "foreman.plan.updated", { inboxId, plan, businessSystemId: metadata.business_system_id, projectId: metadata.project_id })];
       return { code: 200 as const, plan, enabled, queued, events };
     });

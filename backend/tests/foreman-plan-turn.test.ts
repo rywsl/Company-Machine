@@ -330,6 +330,14 @@ test("resumes an approved planning turn as writable execution after interruption
   expect(recovered.plan.reply("The change is applied.")).toContain("Approved plan");
 });
 
+test("recovering the original planning turn cannot execute a transferred approval", async () => {
+  const { plan } = fixture({ inboxId: "inbox", executionInboxId: "replacement", version: 1,
+    body: "Transferred plan", entries: [], status: "executing", nativeReview: false });
+  await plan.recover();
+  expect(plan.isExecuting).toBe(false);
+  expect(plan.canWrite).toBe(false);
+});
+
 test("stale native reviewers cannot execute an approval already assigned elsewhere", async () => {
   const { plan, reviewPublished, update } = fixture(undefined, () => false);
   const review = plan.review("Candidate plan");
