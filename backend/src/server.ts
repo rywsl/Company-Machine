@@ -1833,8 +1833,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         const retried = store.retryBusinessRun(targetRun.id);
         if (retried) { events.publish("business-run.retried", { ...retried, improvement_id: current.id }); dispatchOperatorRun(retried.id); targetRun = retried; }
       } else if (decision === "new_run" || decision === "combined") {
-        const created = store.createBusinessRun(systemId, "improvement", { improvement_id: current.id, feedback: current.feedback }, current.materialRefs, true);
-        if (created) { events.publish("business-run.created", { ...created, improvement_id: current.id }); if (created.status === "queued") dispatchOperatorRun(created.id); targetRun = created; }
+        const createdEvents: Event[] = [];
+        const created = store.createBusinessRun(systemId, "improvement", { improvement_id: current.id, feedback: current.feedback },
+          current.materialRefs, true, {}, undefined, { createdEvents, creationDetails: { improvement_id: current.id } });
+        for (const event of createdEvents) events.notifyCommitted(event);
+        if (created) { if (created.status === "queued") dispatchOperatorRun(created.id); targetRun = created; }
       }
       if (patchDecision) {
         const revision = runtimeRevisions.createRevision({
@@ -2238,6 +2241,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (admission) return response(admission, 409);
       const externalId = typeof body.external_id === "string" && body.external_id.trim() ? body.external_id.trim() : undefined;
       const idempotencyKey = typeof body.idempotency_key === "string" && body.idempotency_key.trim() ? body.idempotency_key.trim() : undefined;
+      if (body.trigger === "package-acceptance") {
+        return response({ code: "BUSINESS_IDEMPOTENCY_RESERVED", message: "该触发方式由业务包验收保留" }, 400);
+      }
       if (idempotencyKey?.toLowerCase().startsWith("foreman:") && !foremanMailboxRequests.has(request)) {
         return response({ code: "BUSINESS_IDEMPOTENCY_RESERVED", message: "该幂等键前缀由厂长邮箱保留" }, 400);
       }
@@ -2251,9 +2257,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const dispatch = body.dispatch !== false;
       const metadata = { ...(body.metadata && typeof body.metadata === "object" ? body.metadata : {}), ...(typeof body.source_request_id === "string" ? { source_request_id: body.source_request_id } : {}), ...(kernel ? kernelRunMetadata(kernel) : {}) };
       let run;
+      const createdEvents: Event[] = [];
       try {
         run = store.createBusinessRun(systemId, typeof body.trigger === "string" ? body.trigger : "manual", metadata, materialInputs, dispatch, { externalId, idempotencyKey },
-          mode ? { mode, canStartTarget } : undefined, { parameters: body.parameters, rawInputs: rawRefs,
+          mode ? { mode, canStartTarget } : undefined, { createdEvents, parameters: body.parameters, rawInputs: rawRefs,
             verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
             canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
           } });
@@ -2273,7 +2280,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         throw error;
       }
       if (!run) return response({ error: "business system was not found" }, 404);
-      if (!existing) events.publish("business-run.created", { ...run, units: store.listUnitRuns(run.id) });
+      for (const event of createdEvents) events.notifyCommitted(event);
       if (kernel && !existing) events.publish("business-run.kernel.bound", { runId: run.id, ...kernelRunMetadata(kernel).kernel });
       if (run.status === "queued" && dispatch && !existing) dispatchOperatorRun(run.id);
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun), duplicate: Boolean(existing) }, existing ? 200 : 201);

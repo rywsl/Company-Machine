@@ -43,6 +43,174 @@ async function awaitDelivery(manager: AsyncDeliveryWebhookManager, subscriptionI
   throw new Error("Expected delivery state did not appear");
 }
 
+const runEvents = ["run.created", "run.started", "run.completed", "run.failed"];
+
+test("full HTTP dispatch sends a single business result after both serial Machines finish", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: true });
+  app.deliveries.close();
+  const seen: Array<Record<string, unknown>> = [];
+  const manager = new DeliveryWebhookManager(app.store, app.events, secret, async (_, init) => {
+    seen.push(JSON.parse(String(init?.body)));
+    return new Response("ok");
+  });
+  try {
+    const system = app.store.createBusinessSystem({ name: "serial" });
+    const project = app.store.createIntake({ name: "pipeline", business_system_id: system.id, skip_default_units: true });
+    for (const id of ["first", "last"]) app.store.createBusinessUnit({ id, name: id, businessSystemId: system.id,
+      projectId: project.id, kind: "machine", status: "ready", metadata: {} });
+    app.store.updateBusinessSystemMetadata(system.id, { graph: { nodes: [{ id: "first" }, { id: "last" }], edges: [{ source: "first", target: "last" }] } });
+    manager.create({ businessSystemId: system.id, targetUrl: "https://receiver.example/hook", eventTypes: runEvents, secretRef: "secret://fixture" });
+    const start = async (body = {}) => app.fetch(new Request("http://localhost/api/v1/business-systems/" + system.id + "/runs",
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+    expect((await start({ trigger: "package-acceptance" })).status).toBe(400);
+    const response = await start();
+    expect(response.status).toBe(201);
+    const run = await response.json() as { id: string };
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !seen.some(item => item.event_type === "run.completed")) await delay(10);
+    expect(app.store.eventsAfter().filter(e => e.type === "machine.run.completed")).toHaveLength(2);
+    expect(seen.map(item => [item.event_type, item.run_id, item.status])).toEqual([
+      ["run.created", run.id, "queued"], ["run.started", run.id, "running"], ["run.completed", run.id, "completed"],
+    ]);
+    const empty = app.store.createBusinessSystem({ name: "empty HTTP" });
+    manager.create({ businessSystemId: empty.id, targetUrl: "https://receiver.example/hook", eventTypes: runEvents, secretRef: "secret://fixture" });
+    const failed = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + empty.id + "/runs", { method: "POST", body: "{}" }));
+    const { id } = await failed.json() as { id: string };
+    await delay(10);
+    expect(app.store.eventsAfter().filter(event => (event.data as { runId?: string })?.runId === id).map(event => event.type))
+      .toEqual(["business-run.created", "run.failed"]);
+    expect(seen.slice(3).map(item => [item.event_type, item.run_id])).toEqual([["run.created", id], ["run.failed", id]]);
+  } finally { manager.close(); await app.shutdown(); }
+});
+
+test("full project subscriptions disambiguate references and limit results after filtering", async () => {
+  const store = new SqliteStore(":memory:");
+  const events = new EventBus(store);
+  const manager = new DeliveryWebhookManager(store, events, secret, async () => new Response("ok"));
+  try {
+    const system = store.createBusinessSystem({ name: "scoped outputs" });
+    const [a, b, c] = ["a", "b", "unrelated"].map(name => store.createIntake({ name, business_system_id: system.id, skip_default_units: true }));
+    for (const project of [a, b]) store.createBusinessUnit({ id: project.id, name: project.id, projectId: project.id,
+      businessSystemId: system.id, kind: "operator", status: "ready", metadata: {} });
+    const [first, second, unrelated] = [a, b, c].map(project => manager.create({ businessSystemId: system.id, projectId: project.id,
+      targetUrl: "https://receiver.example/hook", eventTypes: ["run.completed"], secretRef: "secret://fixture" }));
+    const run = store.createBusinessRun(system.id)!;
+    const one = store.claimUnitRun(run.id, a.id, "a")!, two = store.claimUnitRun(run.id, b.id, "b")!;
+    const shared = "artifact://same-name";
+    const privateRef = "material://other-project";
+    store.addArtifact({ projectId: a.id, kind: "report", recordType: "artifact", ref: shared, metadata: {},
+      files: [{ ref: "cas://a" }], lineage: [privateRef] });
+    store.addArtifact({ projectId: c.id, kind: "report", recordType: "artifact", ref: shared, metadata: {}, files: [{ ref: "cas://c" }] });
+    store.addArtifact({ projectId: c.id, kind: "source", recordType: "material", ref: privateRef, metadata: {} });
+    const refs = Array.from({ length: 101 }, (_, i) => store.addArtifact({ projectId: a.id, kind: "report", recordType: "artifact",
+      ref: "artifact://a-" + i, metadata: {} }).ref);
+    const own = store.addArtifact({ projectId: b.id, kind: "report", recordType: "artifact", ref: "artifact://b", metadata: {} });
+    store.completeUnitRun(one.id, "completed", [shared, ...refs]);
+    store.completeUnitRun(two.id, "completed", [own.ref]);
+    const payload = manager.listDeliveries(first.id)[0].payload;
+    expect(payload.artifact_refs).toHaveLength(100);
+    expect(payload.artifact_refs).toContain(shared);
+    expect(payload.file_refs).toEqual(["cas://a"]);
+    expect(payload.lineage).toEqual([]);
+    expect(manager.listDeliveries(second.id)[0].payload.artifact_refs).toEqual([own.ref]);
+    expect(manager.listDeliveries(unrelated.id)).toEqual([]);
+  } finally { manager.close(); store.close(); }
+});
+
+test("full terminal events survive restart, roll back with the run and respect project outputs", async () => {
+  const store = new SqliteStore(":memory:");
+  const events = new EventBus(store);
+  const live: string[] = [], sends: string[] = [];
+  events.subscribe(event => live.push(event.type));
+  const start = () => new DeliveryWebhookManager(store, events, secret, async (_, init) => {
+    sends.push(JSON.parse(String(init?.body)).event_id);
+    return new Response("ok");
+  });
+  let manager = start();
+  try {
+    const system = store.createBusinessSystem({ name: "parallel" });
+    const add = (projectId?: string) => manager.create({ projectId, businessSystemId: system.id, targetUrl: "https://receiver.example/hook",
+      eventTypes: ["run.completed", "run.failed"], secretRef: "secret://fixture" });
+    const sub = add();
+    const projects = ["a", "b"].map(id => {
+      const project = store.createIntake({ name: id, business_system_id: system.id, skip_default_units: true });
+      store.createBusinessUnit({ id, name: id, businessSystemId: system.id, projectId: project.id, kind: "operator", status: "ready", metadata: {} });
+      return project;
+    });
+    const scoped = add(projects[0].id);
+    const material = store.addArtifact({ projectId: projects[0].id, kind: "source", recordType: "material", ref: "material://fixture/a", metadata: {} });
+    const artifact = store.addArtifact({ projectId: projects[1].id, kind: "report", recordType: "artifact", ref: "artifact://fixture/b",
+      files: [{ ref: "cas://report" }], metadata: {} });
+    const run = store.createBusinessRun(system.id)!;
+    const first = store.claimUnitRun(run.id, "a", "a")!, last = store.claimUnitRun(run.id, "b", "b")!;
+    store.completeUnitRun(first.id, "completed", [material.ref]);
+    expect(manager.listDeliveries()).toHaveLength(0);
+    expect(() => store.db.transaction(() => {
+      store.completeUnitRun(last.id, "completed", [artifact.ref]);
+      expect(manager.listDeliveries(sub.id)).toHaveLength(1);
+      throw new Error("fixture rollback");
+    }).immediate()).toThrow("fixture rollback");
+    await delay(10);
+    expect(live).toEqual(["run.started"]);
+    expect(sends).toEqual([]);
+    expect(manager.listDeliveries()).toHaveLength(0);
+    store.completeUnitRun(last.id, "completed", [artifact.ref]);
+    store.listReadyUnitRuns(run.id);
+    manager.close(); manager = start();
+    await delay(10);
+    expect(manager.listDeliveries(sub.id)).toHaveLength(1);
+    expect(manager.listDeliveries(sub.id)[0].payload).toMatchObject({ run_id: run.id, status: "completed",
+      material_refs: [material.ref], artifact_refs: [artifact.ref], file_refs: ["cas://report"] });
+    expect(manager.listDeliveries(scoped.id)[0].payload).toMatchObject({ project_id: projects[0].id,
+      material_refs: [material.ref], artifact_refs: [], file_refs: [] });
+    expect(store.eventsAfter().filter(event => event.type === "run.completed")).toHaveLength(1);
+    expect(sends).toHaveLength(2);
+  } finally { manager.close(); store.close(); }
+});
+
+test("full downstream failure produces one failed result and a successful retry produces its own result", async () => {
+  const store = new SqliteStore(":memory:");
+  const events = new EventBus(store);
+  const seen: Array<Record<string, unknown>> = [];
+  const manager = new DeliveryWebhookManager(store, events, secret, async (_, init) => {
+    seen.push(JSON.parse(String(init?.body)));
+    return new Response("ok");
+  });
+  try {
+    const system = store.createBusinessSystem({ name: "downstream" });
+    const project = store.createIntake({ name: "line", business_system_id: system.id });
+    const machine = project.id + ":machine", operator = project.id + ":operator";
+    store.updateBusinessSystemMetadata(system.id, { graph: { nodes: [{ id: machine }, { id: operator }], edges: [{ source: machine, target: operator }] } });
+    manager.create({ businessSystemId: system.id, targetUrl: "https://receiver.example/hook", eventTypes: runEvents, secretRef: "secret://fixture" });
+    const run = store.createBusinessRun(system.id)!;
+    store.listReadyUnitRuns(run.id);
+    const [source] = store.listReadySourceMachineRuns(run.id);
+    store.completeUnitRun(source.id, "completed");
+    events.publish("machine.run.completed", { runId: run.id, unitRunId: source.id });
+    store.listReadyUnitRuns(run.id);
+    const downstream = store.claimUnitRun(run.id, operator, "work")!;
+    store.completeUnitRun(downstream.id, "failed", [], "fixture downstream failure");
+    store.listReadyUnitRuns(run.id);
+    events.publish("machine.run.failed", { runId: run.id, unitRunId: source.id });
+    await delay(10);
+    expect(seen.map(item => item.event_type)).toEqual(["run.started", "run.failed"]);
+    const retry = store.retryBusinessRun(run.id)!;
+    events.publish("business-run.retried", retry);
+    const second = store.claimUnitRun(run.id, operator, "retry")!;
+    store.completeUnitRun(second.id, "completed");
+    await delay(10);
+    expect(seen.map(item => item.event_type)).toEqual(["run.started", "run.failed", "run.created", "run.started", "run.completed"]);
+    expect(seen.every(item => item.run_id === run.id)).toBe(true);
+    expect(store.eventsAfter().filter(event => event.type === "run.failed")).toHaveLength(1);
+    const empty = store.createBusinessSystem({ name: "empty" });
+    manager.create({ businessSystemId: empty.id, targetUrl: "https://receiver.example/hook", eventTypes: runEvents, secretRef: "secret://fixture" });
+    const failed = store.createBusinessRun(empty.id)!;
+    store.createBusinessRun(empty.id, "package-acceptance");
+    await delay(10);
+    expect(seen.slice(5)).toMatchObject([{ event_type: "run.failed", run_id: failed.id, status: "failed" }]);
+  } finally { manager.close(); store.close(); }
+});
+
 describe("delivery webhook manager", () => {
   test("full cancellation during secret lookup prevents sending, including cancellation by another worker", async () => {
     const store = new SqliteStore(":memory:");

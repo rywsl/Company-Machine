@@ -200,6 +200,7 @@ export class SqliteStore {
   readonly db: StateDatabase;
   readonly legacy?: StateDatabase;
   private readonly bridgeLegacy: boolean;
+  private readonly runEventWriters = new Set<(event: Event) => void>();
 
   readonly clock: Clock;
   readonly uuid: () => string;
@@ -1345,7 +1346,43 @@ export class SqliteStore {
     return row ? this.businessRunFromRow(row) : undefined;
   }
 
-  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}, factory?: FactoryRunRequest, options?: { factoryRootRunId?: string; parameters?: unknown; upstream?: FactoryInputSelection; rawInputs?: string[]; verificationFor?: OperatorFaultVerification }): BusinessRun | undefined {
+  /** Writers stage durable outbox records in the same transaction as the transition. */
+  onRunTransition(write: (event: Event) => void) {
+    this.runEventWriters.add(write);
+    return () => this.runEventWriters.delete(write);
+  }
+
+  hasCommittedEvent(event: Event): boolean {
+    return Boolean(this.db.query("SELECT 1 FROM business_events WHERE seq=? AND id=?").get(event.seq, event.id));
+  }
+
+  private stageRunEvent(type: string, data: Record<string, unknown>) {
+    const event = this.appendEvent(type, { ...data, deliveryStaged: this.runEventWriters.size > 0 });
+    for (const write of this.runEventWriters) write(event);
+    return event;
+  }
+
+  private recordRunTransition(runId: string, status: "running" | "completed" | "failed") {
+    const run = this.getBusinessRun(runId);
+    if (!run) return;
+    const outputs = status === "running" ? undefined : [...new Set(this.listUnitRuns(runId).flatMap(unit => unit.outputs))];
+    this.stageRunEvent(status === "running" ? "run.started" : "run." + status,
+      { runId, businessSystemId: run.businessSystemId, status, outputs });
+  }
+
+  private startBusinessRun(runId: string, at: string) {
+    const changed = this.db.query("UPDATE business_runs SET status='running', updated_at=? WHERE id=? AND status='queued'").run(at, runId);
+    if (changed.changes) this.recordRunTransition(runId, "running");
+  }
+
+  private updateRunProgress(runId: string, status: "queued" | "running" | "completed" | "failed", at: string) {
+    const changed = this.db.query("UPDATE business_runs SET status=?,updated_at=? WHERE id=? AND status<>? AND status NOT IN ('completed','cancelled','paused')")
+      .run(status, at, runId, status);
+    if (changed.changes && status !== "queued") this.recordRunTransition(runId, status);
+    else if (!changed.changes) this.db.query("UPDATE business_runs SET updated_at=? WHERE id=? AND status=?").run(at, runId, status);
+  }
+
+  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}, factory?: FactoryRunRequest, options?: { factoryRootRunId?: string; parameters?: unknown; upstream?: FactoryInputSelection; rawInputs?: string[]; verificationFor?: OperatorFaultVerification; createdEvents?: Event[]; creationDetails?: Record<string, unknown> }): BusinessRun | undefined {
     const externalId = identity.externalId?.trim() || undefined;
     const idempotencyKey = identity.idempotencyKey?.trim() || undefined;
     const existing = this.findBusinessRun({ businessSystemId, externalId, idempotencyKey });
@@ -1401,6 +1438,13 @@ export class SqliteStore {
         this.db.query(insertOperatorFaultVerification).run(run.id, source.unitRunId, source.attempt, unit.id, contract);
       }
       if (factory?.mode === "start" && run.status === "queued") this.planFactoryRunContinuations(run, options?.factoryRootRunId, factory.canStartTarget);
+      if (options?.createdEvents) {
+        const details = trigger === "ingress" ? { ...options.creationDetails, run_id: run.id }
+          : { ...run, ...options.creationDetails, units: this.listUnitRuns(run.id) };
+        options.createdEvents.push(this.stageRunEvent("business-run.created",
+          { ...details, runId: run.id, businessSystemId, trigger, status: run.status }));
+      }
+      if (run.status === "failed") this.recordRunTransition(run.id, "failed");
       return run;
       }).immediate();
     } catch (error) {
@@ -1445,14 +1489,13 @@ export class SqliteStore {
       if (!row) return undefined;
       const system = this.getBusinessSystem(targetSystemId);
       const unavailable = factoryTargetUnavailable(system) ?? (system && this.businessRunAcceptanceFailure(system)?.code);
+      const events: Event[] = [];
       const run = "metadata" in result && !unavailable
-        ? this.createBusinessRun(targetSystemId, "factory-line", result.metadata, [], true, {}, { mode: "start" }, { factoryRootRunId: row.root_run_id }) : undefined;
+        ? this.createBusinessRun(targetSystemId, "factory-line", result.metadata, [], true, {}, { mode: "start" }, { factoryRootRunId: row.root_run_id, createdEvents: events }) : undefined;
       const reason = unavailable ?? ("reason" in result ? result.reason : !run ? "BUSINESS_SYSTEM_NOT_FOUND" : run.status === "failed" ? "NO_EXECUTABLE_WORKSTATIONS" : undefined);
       const status = reason ? "failed" : "started";
       this.db.query(updateFactoryRunContinuation).run(status, run?.id ?? null, reason ?? null, sourceRunId, targetSystemId);
-      const events = [];
       if (run) {
-        events.push(this.appendEvent("business-run.created", { ...run, units: this.listUnitRuns(run.id) }));
         if (run.metadata.kernel && typeof run.metadata.kernel === "object") {
           events.push(this.appendEvent("business-run.kernel.bound", { runId: run.id, ...run.metadata.kernel }));
         }
@@ -2090,7 +2133,7 @@ export class SqliteStore {
       item.updatedAt = timestamp;
     }
     if (unitRuns.some((item) => item.status === "running" || item.status === "completed" || item.status === "blocked")) {
-      this.db.query("UPDATE business_runs SET status='running', updated_at=? WHERE id=? AND status='queued'").run(timestamp, run.id);
+      this.startBusinessRun(run.id, timestamp);
     }
     if (unitRuns.some((item) => item.status === "completed" || item.status === "blocked")) {
       this.db.query("UPDATE business_runs SET updated_at=? WHERE id=?").run(timestamp, run.id);
@@ -2153,7 +2196,7 @@ export class SqliteStore {
         : finalStatuses.some((status) => status === "running" || status === "completed" || status === "waiting_resources")
           ? "running"
           : finalStatuses.length ? "queued" : "failed";
-    if (nextStatus !== run.status) this.db.query("UPDATE business_runs SET status=?, updated_at=? WHERE id=?").run(nextStatus, timestamp, run.id);
+    if (nextStatus !== run.status) this.updateRunProgress(run.id, nextStatus, timestamp);
   }
 
   private runEdges(run: BusinessRun): BusinessRunEdge[] {
@@ -2180,7 +2223,7 @@ export class SqliteStore {
           .run(row.id, owner.token, owner.scope, owner.pid);
       }
       this.db.query("UPDATE business_units SET status='running', updated_at=? WHERE id=?").run(timestamp, unitId);
-      this.db.query("UPDATE business_runs SET status='running', updated_at=? WHERE id=? AND status='queued'").run(timestamp, runId);
+      this.startBusinessRun(runId, timestamp);
       const unit = this.getBusinessUnit(unitId);
       if (unit) this.appendUnitActivityChanged(unit.businessSystemId, unit.projectId);
       return this.unitRunFromRow(row);
@@ -2438,7 +2481,7 @@ export class SqliteStore {
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(id);
       const unit = this.unitRunFromRow(row);
       this.db.query("UPDATE business_units SET status='ready', updated_at=? WHERE id=?").run(timestamp, unit.unitId);
-      this.db.query("UPDATE business_runs SET status='running', updated_at=? WHERE id=? AND status!='completed'").run(timestamp, unit.runId);
+      this.startBusinessRun(unit.runId, timestamp);
       const definition = this.getBusinessUnit(unit.unitId);
       if (definition) this.appendUnitActivityChanged(definition.businessSystemId, definition.projectId);
       if (secretOwnerToken) this.appendEvent("run.unit.restarted", { runId: unit.runId, businessSystemId: definition?.businessSystemId, unitRunId: id, reason: "project-secret-updated" });
@@ -2470,13 +2513,14 @@ export class SqliteStore {
     const definition = this.getBusinessUnit(unit.unitId);
     if (definition && current.status === "running" && status !== "running") this.appendUnitActivityChanged(definition.businessSystemId, definition.projectId);
     // Parallel Machine attempts own their outcomes, even when the Operator finishes first.
-    this.db.query(`
-      UPDATE business_runs SET status = CASE
+    const result = this.db.query<{ status: "running" | "completed" | "failed" }>(`
+      SELECT CASE
         WHEN EXISTS (SELECT 1 FROM unit_runs WHERE run_id = ? AND status IN ('failed', 'blocked')) THEN 'failed'
         WHEN EXISTS (SELECT 1 FROM unit_runs WHERE run_id = ? AND status != 'completed') THEN 'running'
         ELSE 'completed'
-      END, updated_at = ? WHERE id = ?
-    `).run(unit.runId, unit.runId, timestamp, unit.runId);
+      END AS status
+    `).get(unit.runId, unit.runId)!;
+    this.updateRunProgress(unit.runId, result.status, timestamp);
     this.db.query("UPDATE business_units SET status=?, updated_at=? WHERE id=?")
       .run(status === "completed" ? "ready" : status, timestamp, unit.unitId);
     if (status === "completed") {
@@ -2893,6 +2937,36 @@ export class SqliteStore {
     return rows.map((row: any) => this.artifactFromRow(row));
   }
 
+  resolveRunDeliveryOutputs(businessSystemId: string, runId: string) {
+    const units = this.db.query<{ id: string; project_id: string | null; outputs: string }>(`
+      SELECT u.id, b.project_id, u.outputs FROM unit_runs u JOIN business_units b ON b.id=u.unit_id
+      JOIN business_runs r ON r.id=u.run_id WHERE r.business_system_id=? AND r.id=? ORDER BY u.created_at,u.id
+    `).all(businessSystemId, runId);
+    const candidates = this.db.query(`
+      SELECT a.* FROM artifacts a JOIN projects p ON p.id=a.project_id
+      WHERE p.business_system_id=? AND (a.id=? OR a.ref=?) ORDER BY a.created_at DESC,a.id DESC
+    `);
+    const records = new Map<string, { ref: string; record: Artifact }>();
+    for (const unit of units) {
+      for (const ref of parseList(unit.outputs)) {
+        const id = ref.replace(/^(?:artifact|record|material):\/\//, "");
+        const matches = candidates.all(businessSystemId, id, ref).map(row => this.artifactFromRow(row));
+        // A callable Machine can belong to another project. Its producer proof
+        // identifies the output even when two projects used the same text ref.
+        const record = matches.find(item => item.producer?.runId === runId && item.producer.unitRunId === unit.id)
+          ?? matches.find(item => item.id === id)
+          ?? matches.find(item => item.projectId === unit.project_id);
+        if (record) records.set(record.id, { ref, record });
+      }
+    }
+    return [...records.values()];
+  }
+
+  projectDeliveryLineage(projectId: string, refs: string[]) {
+    const local = this.db.query("SELECT 1 FROM artifacts WHERE project_id=? AND (id=? OR ref=?)");
+    return refs.filter(ref => Boolean(local.get(projectId, ref.replace(/^(?:artifact|record|material):\/\//, ""), ref)));
+  }
+
   resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[]): Array<{ ref: string; record?: Artifact }> {
     const byId = this.db.query(`
       SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id = artifact.project_id
@@ -3107,7 +3181,7 @@ export class SqliteStore {
       if (action === "deny_and_adapt_operator") {
         this.db.query("UPDATE unit_runs SET status='blocked',error='CAPABILITY_DENIED_ADAPT_OPERATOR',updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
         this.db.query("UPDATE business_units SET status='blocked',updated_at=? WHERE id=?").run(at, row.unit_id);
-        this.db.query("UPDATE business_runs SET status='failed',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, row.run_id);
+        this.updateRunProgress(row.run_id, "failed", at);
         this.appendEvent("run.unit.blocked", { runId: row.run_id, unitRunId, businessSystemId: row.business_system_id, error: "CAPABILITY_DENIED_ADAPT_OPERATOR" });
         if (actionId) this.recordActionReceiptInTransaction(actionId, "applied", { action, unitRunId, result: "blocked" }, undefined, at);
         return [];

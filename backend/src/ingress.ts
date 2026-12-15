@@ -172,12 +172,12 @@ export class IngressService {
         const previous = prior && store.findBusinessRun({ businessSystemId: prior.businessSystemId,
           externalId: prior.externalId, idempotencyKey: prior.idempotencyKey });
         const run = previous?.metadata.source_request_id === record.id ? previous : store.createBusinessRun(route.businessSystemId,
-          "ingress", { source_request_id: record.id, ingress_route: route.route }, [materialRef], true, runIdentity(record));
+          "ingress", { source_request_id: record.id, ingress_route: route.route }, [materialRef], true, runIdentity(record), undefined,
+          { createdEvents: events, creationDetails: { business_system_id: route.businessSystemId, project_id: route.projectId,
+            source_request_id: record.id, material_refs: [materialRef] } });
         if (!run || run.metadata.source_request_id !== record.id) throw new Error("ingress-run-conflict");
         const updated = store.updateIngressRequest(record.id, { status: ingressStatus(run), materialRef, runId: run.id, error: undefined });
         if (!updated) throw new Error("ingress-request-missing");
-        if (run !== previous) events.push(store.appendEvent("business-run.created", { run_id: run.id, business_system_id: route.businessSystemId,
-          project_id: route.projectId, trigger: "ingress", source_request_id: record.id, material_refs: [materialRef], status: run.status }));
         events.push(store.appendEvent("ingress.queued", { request_id: record.id, material_ref: materialRef, run_id: run.id }));
         return { response: this.acceptedResponse(updated, false), request: updated };
       }).immediate();

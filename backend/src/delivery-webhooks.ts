@@ -55,7 +55,7 @@ const allowed = new Set<string>(DELIVERY_EVENT_TYPES);
 const redact = (value: string) => value.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, "$1=[REDACTED]");
 
 export class DeliveryWebhookManager {
-  private readonly unsubscribe: () => boolean;
+  private readonly unsubscribe: () => void;
   private readonly inFlight = new Map<string, AbortController>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private closed = false;
@@ -69,7 +69,23 @@ export class DeliveryWebhookManager {
   ) {
     this.clock = clock;
     this.ensureSchema();
-    this.unsubscribe = events.subscribe((event) => { void this.enqueueEvent(event); });
+    const prepared = new WeakMap<Event, string[]>();
+    const removeWriter = store.onRunTransition(event => {
+      // The run, event and delivery rows commit together. A synchronous outer
+      // transaction may still roll back, so do not call listeners or HTTP yet.
+      prepared.set(event, this.enqueueEvent(event));
+      if (event.type === "business-run.created") return; // The caller publishes the committed creation batch in order.
+      queueMicrotask(() => {
+        if (!this.closed && store.hasCommittedEvent(event)) events.notifyCommitted(event);
+      });
+    });
+    const removeListener = events.subscribe(event => {
+      for (const id of prepared.get(event) ?? this.enqueueEvent(event)) {
+        const row = this.store.getDelivery(id);
+        if (row) this.schedule(row);
+      }
+    });
+    this.unsubscribe = () => { removeWriter(); removeListener(); };
     for (const row of this.store.listRecoverableDeliveries()) this.schedule(row);
   }
 
@@ -217,7 +233,8 @@ export class DeliveryWebhookManager {
   private payloadFor(event: Event): Record<string, unknown> {
     const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
     const refs = (key: string) => Array.isArray(data[key]) ? data[key].filter((v): v is string => typeof v === "string").slice(0, 100) : [];
-    const runId = typeof data.runId === "string" ? data.runId : typeof data.run_id === "string" ? data.run_id : undefined;
+    const runId = typeof data.runId === "string" ? data.runId : typeof data.run_id === "string" ? data.run_id
+      : event.type.startsWith("business-run.") && typeof data.id === "string" ? data.id : undefined;
     const run = runId ? this.store.getBusinessRun(runId) : undefined;
     const projectId = typeof data.projectId === "string" ? data.projectId : typeof data.project_id === "string" ? data.project_id : undefined;
     const artifactId = typeof data.artifactId === "string" ? data.artifactId : typeof data.id === "string" && (event.type === "artifact.created" || event.type === "material.created") ? data.id : undefined;
@@ -239,8 +256,8 @@ export class DeliveryWebhookManager {
   private normalizeEventType(type: string, data: Record<string, unknown>): DeliveryEventType | string {
     if (allowed.has(type)) return type;
     if (type === "business-run.created" || type === "business-run.retried") return "run.created";
-    if (type === "machine.run.completed" || type === "business-run.completed") return "run.completed";
-    if (type === "machine.run.failed" || type === "business-run.failed") return "run.failed";
+    if (type === "business-run.completed") return "run.completed";
+    if (type === "business-run.failed") return "run.failed";
     if (type === "business-conversion.created" && data.status === "completed") return "conversion.completed";
     if (type === "improvement.planned" || type === "improvement.requested") return "improvement.created";
     if (type === "human-action.updated") {
@@ -253,22 +270,37 @@ export class DeliveryWebhookManager {
     return type;
   }
 
-  private async enqueueEvent(event: Event): Promise<void> {
-    if (this.closed) return;
-    if (event.type === "delivery.completed" || event.type === "delivery.failed") return;
-    const eventType = this.normalizeEventType(event.type, event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {});
-    if (!allowed.has(eventType)) return;
+  private enqueueEvent(event: Event): string[] {
+    if (this.closed || event.type === "delivery.completed" || event.type === "delivery.failed") return [];
+    const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+    const eventType = this.normalizeEventType(event.type, data);
+    if (!allowed.has(eventType)) return [];
     const payload = this.payloadFor(event);
     const systemId = payload.business_system_id;
-    if (typeof systemId !== "string") return;
-    const normalizedEventType = eventType as DeliveryEventType;
-    for (const subscription of this.list(systemId).filter((item) => item.enabled && item.eventTypes.includes(normalizedEventType)
-      && (!item.projectId || item.projectId === payload.project_id))) {
+    if (typeof systemId !== "string") return [];
+    const subscriptions = this.list(systemId).filter(item => item.enabled && item.eventTypes.includes(eventType as DeliveryEventType));
+    if (!subscriptions.length) return [];
+    if (typeof payload.run_id === "string" && this.store.getBusinessRun(payload.run_id)?.trigger === "package-acceptance") return [];
+    const result = eventType === "run.completed" || eventType === "run.failed";
+    const resolved = result && typeof payload.run_id === "string"
+      ? this.store.resolveRunDeliveryOutputs(systemId, payload.run_id) : [];
+    const ids: string[] = [];
+    for (const subscription of subscriptions) {
+      const records = subscription.projectId ? resolved.filter(({ record }) => record.projectId === subscription.projectId) : resolved;
+      if (subscription.projectId && subscription.projectId !== payload.project_id && (payload.project_id !== undefined || !records.length)) continue;
       const id = this.store.uuid(); const now = this.store.timestamp();
-      const deliveryPayload = { ...payload, delivery_id: id };
+      const refs = (key: string, more: string[]) => [...new Set([...(payload[key] as string[]), ...more])].slice(0, 100);
+      const lineage = records.flatMap(({ record }) => record.lineage ?? []);
+      const deliveryPayload = { ...payload, delivery_id: id, project_id: payload.project_id ?? subscription.projectId,
+        artifact_refs: refs("artifact_refs", records.filter(({ record }) => record.recordType === "artifact").map(({ ref }) => ref)),
+        material_refs: refs("material_refs", records.filter(({ record }) => record.recordType === "material").map(({ ref }) => ref)),
+        file_refs: refs("file_refs", records.flatMap(({ record }) => record.files?.map(({ ref }) => ref) ?? [])),
+        lineage: refs("lineage", subscription.projectId ? this.store.projectDeliveryLineage(subscription.projectId, lineage) : lineage),
+      };
       if (!this.store.createDelivery({ id, subscriptionId: subscription.id, eventId: event.id, eventType, payload: json(deliveryPayload), createdAt: now, updatedAt: now })) continue;
-      const record = this.getDelivery(id); if (record) void this.deliver(record);
+      ids.push(id);
     }
+    return ids;
   }
 
   private async deliver(record: DeliveryRecord): Promise<void> {
@@ -489,13 +521,16 @@ export class AsyncDeliveryWebhookManager {
 
   private async enqueue(event: Event): Promise<void> {
     const aliases: Record<string, DeliveryEventType> = {
-      "business-run.created": "run.created", "business.run.retried": "run.created",
+      "business-run.created": "run.created", "business-run.retried": "run.created", "business.run.retried": "run.created",
       "business-run.completed": "run.completed", "business-run.failed": "run.failed",
       "business.improvement.created": "improvement.created", "improvement.planned": "improvement.created",
       "foreman.session.failed": "foreman.failed", "foreman.runtime.blocked": "foreman.failed",
       "constitution.updated": "constitution.applied",
     };
     const rawData = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+    // A full-mode store may share its SQLite database with the archive service.
+    // The transactional writer has already selected the eligible subscriptions.
+    if (rawData.deliveryStaged === true && ["business-run.created", "run.started", "run.completed", "run.failed"].includes(event.type)) return;
     const type = event.type === "human-action.updated"
       ? (["answered", "validated", "applied", "cancelled", "expired", "rejected"].includes(String(rawData.status)) ? "human-action.resolved" : "human-action.created")
       : aliases[event.type] ?? event.type;
@@ -506,7 +541,7 @@ export class AsyncDeliveryWebhookManager {
     const subscriptions = (await this.store.listEventDeliveryWebhooks(systemId, event)).map((row) => this.subscription(row))
       .filter(({ eventTypes }) => eventTypes.includes(type as DeliveryEventType));
     if (!subscriptions.length) return;
-    const runId = data.runId ?? data.run_id;
+    const runId = data.runId ?? data.run_id ?? (event.type.startsWith("business-run.") ? data.id : undefined);
     const projectId = data.projectId ?? data.project_id;
     const refs = (key: string) => Array.isArray(data[key]) ? data[key].filter((ref): ref is string => typeof ref === "string").slice(0, 100) : [];
     const isRunResult = type === "run.completed" || type === "run.failed";
