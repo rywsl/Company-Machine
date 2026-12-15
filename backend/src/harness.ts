@@ -140,6 +140,7 @@ export interface HarnessSessionRequest {
   onOfficialSession?: (sessionId: string) => Promise<void>;
   /** Forward the official Harness tool surface for this Foreman turn. */
   nativeToolPassthrough?: boolean;
+  operatorPermissionActive?: () => boolean | Promise<boolean>;
   foremanMode?: "plan" | "default";
   /** Enables full external research actions during a trusted Foreman plan turn. */
   foremanResearch?: boolean;

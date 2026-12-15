@@ -751,6 +751,7 @@ export class OperatorCoordinator {
         operatorHarnessAccess: profile.harnessAccess === "full_container" ? "full_container" : "standard",
         projectSources: profile.image ? sourceMounts?.mounts : undefined,
         operatorSandboxGrant: sandboxGrant,
+        operatorPermissionActive: () => this.options.store.ownsRunningUnitRun(unitRun.id, owner.token),
         operatorSandboxMounts: sandboxMounts,
         platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,
         operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,

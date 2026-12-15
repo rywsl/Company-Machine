@@ -45,6 +45,8 @@ Kiri 可发现 `/run/kiri/docker.sock` 或 `/var/lib/kiri-daemon/.kiri/run/docke
 
 ## 处理外部等待与浏览器操作
 
+Operator 的原生工具只能对当前领取且已有权限的操作申请单次允许。修改只读项目来源会转交厂长审核。收到 `operator-permission-unverified` 时，改用已授权的工位邮箱，或提交具体的沙箱权限申请。看到重复调用提示时，先核对第一次调用的回执。
+
 故障需要等待外部条件时，厂长可在当前故障轮通过 `management.help` 查询 `business.run.wait_external`，填写依赖、唤醒时间与证据变化条件，并核对返回的等待记录。
 
 Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查询 `browser.session.capabilities`。网页 Machine 则用 `machineId` 查询 `machine.browser.capabilities`。按 `actions` 中的完整操作名和 `required` 调用。恢复暂停的 Machine 时请沿用原请求编号和输入。

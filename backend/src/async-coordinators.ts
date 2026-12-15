@@ -1310,6 +1310,7 @@ export class AsyncOperatorCoordinator {
         },
         projectSources: profile.image ? sourceMounts?.mounts : undefined,
         operatorSandboxGrant: sandboxGrant,
+        operatorPermissionActive: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
         operatorSandboxMounts: sandboxMounts,
         materialFiles: profile.image && stage ? { inputs: mounted?.mounts ?? [] } : undefined,
         ...(definition.id === "deepseek-harness" && profile.image && this.options.deepSeekCheckpointRoot ? {
