@@ -651,6 +651,8 @@ export interface BusinessBundleExportSummary {
 export interface PendingArchiveCredentials {
   pendingCredentials: true;
   installationId: string;
+  code?: "ARCHIVE_CREDENTIAL_KEY_CONFLICT";
+  message?: string;
   credentials: Array<{ id: string; name: string; projectName?: string }>;
 }
 

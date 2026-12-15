@@ -7,9 +7,10 @@ import { ManagedDatabase } from "./sqlite";
 import { consumeFileChunks } from "./file-chunks";
 import type { SecretProvider } from "./providers";
 import { runProjectSecretValidator } from "./secret-validator";
+import { ArchiveCredentialKeyConflict } from "./archive-json-strings";
 
 type ArchiveType = "zip" | "tar";
-type Upload = { type: ArchiveType; size: number; token: string };
+type Upload = { type: ArchiveType; size: number; token: string; sha256?: string };
 type ArchiveCredential = { id: string; name: string; projectName?: string };
 type PendingCredential = ArchiveCredential & { sourceId: string; vaultRef: string; ready: boolean };
 type CredentialStage = {
@@ -18,6 +19,7 @@ type CredentialStage = {
   credentials: PendingCredential[];
   installAttempted?: boolean;
   retryCredentialId?: string;
+  keyConflict?: ArchiveCredentialKeyConflict["scope"];
   completed?: { status: number; body: unknown; credentialIds: string[] };
 };
 type CredentialInstall = (path: string, type: ArchiveType, installationId: string, credentials: ReadonlyMap<string, { value: string; vaultRef: string; verificationDigest?: string }>) => Promise<Response>;
@@ -194,6 +196,12 @@ function pendingCredentials(id: string, stage: CredentialStage): Response {
   return json({
     pendingCredentials: true,
     installationId: id,
+    ...(stage.keyConflict && {
+      code: "ARCHIVE_CREDENTIAL_KEY_CONFLICT",
+      message: stage.keyConflict === "attachment"
+        ? "这项密钥会导致 JSON 附件中的字段重名，请更换后重试。"
+        : "这项密钥会导致业务包正文中的字段重名，请更换后重试。",
+    }),
     credentials: [...remaining, ...retry].map(({ id, name, projectName }) => ({ id, name, projectName })),
   }, 202);
 }
@@ -318,6 +326,9 @@ export async function handleArchiveCredentials(
     const item = stage.credentials.find(entry => entry.id === input.id);
     if (!item) return failed(404, "ARCHIVE_CREDENTIALS_NOT_FOUND", "找不到此归档凭据申请");
     const installed = stage.installAttempted && await isInstalled(installationId);
+    if (!installed && stage.keyConflict && item.ready && item.id !== stage.retryCredentialId) {
+      return pendingCredentials(installationId, stage);
+    }
     if (!installed && (!item.ready || item.id === stage.retryCredentialId)) {
       const structure = await runProjectSecretValidator({ name: item.name, readSecret: async () => input.value });
       if (!structure.ok) return json({ code: "SECRET_VALIDATION_FAILED", reason: structure.code, message: "凭据验证失败，请检查输入后重试" }, 422);
@@ -327,10 +338,11 @@ export async function handleArchiveCredentials(
         await vault.put(item.vaultRef, input.value);
         validation = await runProjectSecretValidator({ name: item.name, value: input.value, readSecret: () => vault.get(item.vaultRef) });
         if (validation.ok) {
-          const updated = { ...stage, credentials: stage.credentials.map(entry => entry === item ? { ...entry, ready: true } : entry) };
+          const updated = { ...stage, keyConflict: undefined, credentials: stage.credentials.map(entry => entry === item ? { ...entry, ready: true } : entry) };
           if (updated.credentials.every(entry => entry.ready)) updated.retryCredentialId = item.id;
           await writeCredentialStage(directory, updated);
           item.ready = true;
+          stage.keyConflict = undefined;
           stage.retryCredentialId = updated.retryCredentialId;
         }
       } catch { validation = undefined; }
@@ -370,7 +382,20 @@ export async function handleArchiveCredentials(
       await writeCredentialStage(directory, stage);
     }
     const file = join(directory, "payload");
-    const result = await install(file, stage.type, installationId, values);
+    let result: Response;
+    try {
+      result = await install(file, stage.type, installationId, values);
+    } catch (error) {
+      if (installed || !(error instanceof ArchiveCredentialKeyConflict)) throw error;
+      const implicated = stage.credentials.filter(entry => error.sourceIds.has(entry.sourceId));
+      if (!implicated.length) return failed(400, "ARCHIVE_CREDENTIAL_KEY_CONFLICT", "业务包存在重名字段，无法安装");
+      // If two filled keys collide, either can be corrected. Cycle only the
+      // implicated cards if the conflict persists, keeping other Vault values.
+      stage.retryCredentialId = implicated[(implicated.indexOf(item) + 1) % implicated.length].id;
+      stage.keyConflict = error.scope;
+      await writeCredentialStage(directory, stage);
+      return pendingCredentials(installationId, stage);
+    }
     if (result.ok && result.status !== 202) {
       const receipt: CredentialStage = { type: stage.type, expiresAt: stage.expiresAt, credentials: [], completed: {
         status: result.status, body: await result.clone().json(), credentialIds: stage.credentials.map(entry => entry.id),
@@ -394,7 +419,10 @@ export async function handleArchiveUpload(request: Request, root: string, segmen
   if (!id && request.method === "POST") {
     const raw = await request.json().catch(() => undefined) as Partial<Upload> | undefined;
     if (!raw || (raw.type !== "zip" && raw.type !== "tar") || typeof raw.size !== "number"
-      || !Number.isSafeInteger(raw.size) || raw.size <= 0) return failed(400, "ARCHIVE_UPLOAD_INVALID", "归档格式或文件大小无效");
+      || !Number.isSafeInteger(raw.size) || raw.size <= 0
+      || (raw.sha256 !== undefined && (typeof raw.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.sha256)))) {
+      return failed(400, "ARCHIVE_UPLOAD_INVALID", "归档格式、文件大小或摘要无效");
+    }
     await trim(parent, clock, true);
     if (credentials) await trimCredentials(root, credentials.vault, clock, credentials.isInstalled);
     const uploadId = randomUuid();
@@ -403,7 +431,7 @@ export async function handleArchiveUpload(request: Request, root: string, segmen
     const token = randomUuid();
     try {
       await writeFile(join(directory, "payload"), "", { flag: "wx", encoding: "utf8", mode: 0o600 });
-      await writeFile(join(directory, "upload.json"), JSON.stringify({ size: raw.size, type: raw.type, token: tokenHash(token) }), { flag: "wx", encoding: "utf8", mode: 0o600 });
+      await writeFile(join(directory, "upload.json"), JSON.stringify({ size: raw.size, type: raw.type, token: tokenHash(token), sha256: raw.sha256 }), { flag: "wx", encoding: "utf8", mode: 0o600 });
       await writeFile(join(directory, "offset"), "0", { flag: "wx", encoding: "utf8", mode: 0o600 });
     } catch (error) {
       await removeStage(parent, uploadId).catch(() => undefined);
@@ -416,7 +444,12 @@ export async function handleArchiveUpload(request: Request, root: string, segmen
   const payload = join(directory, "payload");
   const metadata = await Bun.file(join(directory, "upload.json")).json().catch(() => undefined) as Upload | undefined;
   const token = request.headers.get("x-mao-upload-token");
-  if (!metadata || !token || metadata.token !== tokenHash(token)) return failed(404, "ARCHIVE_UPLOAD_NOT_FOUND", "上传记录不存在");
+  // Bind the ticket before returning an offset, pending card, or cached receipt.
+  // Legacy clients may omit the digest only for their own unbound uploads.
+  if (!metadata || !token || metadata.token !== tokenHash(token)
+    || (request.headers.get("x-mao-upload-sha256") ?? undefined) !== metadata.sha256) {
+    return failed(404, "ARCHIVE_UPLOAD_NOT_FOUND", "上传记录不存在");
+  }
   const release = claimUpload(directory);
   if (!release) return failed(409, "ARCHIVE_UPLOAD_BUSY", "归档正在处理，请稍后重试");
   try {
@@ -460,6 +493,11 @@ export async function handleArchiveUpload(request: Request, root: string, segmen
     }
     if (operation === "complete" && request.method === "POST") {
       if (offset !== metadata.size || received !== offset) return json({ code: "ARCHIVE_UPLOAD_INCOMPLETE", message: "归档尚未上传完成", offset }, 409);
+      if (metadata.sha256) {
+        const hash = createHash("sha256");
+        await consumeFileChunks(payload, bytes => { hash.update(bytes); });
+        if (hash.digest("hex") !== metadata.sha256) return failed(400, "ARCHIVE_UPLOAD_MISMATCH", "归档内容已变化，请重新选择文件");
+      }
       const result = await install(payload, metadata.type, id);
       if (result.ok) {
         const receipt = join(directory, "result.part");

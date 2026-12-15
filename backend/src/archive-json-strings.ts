@@ -18,16 +18,68 @@ function invalidString(): Error {
   return new Error("invalid JSON string in archive");
 }
 
+// Field names may include secrets. Only carry the marker IDs needed to reopen
+// the corresponding local cards, never a key or the resulting value.
+export class ArchiveCredentialKeyConflict extends Error {
+  readonly sourceIds = new Set<string>();
+  constructor(readonly scope: "document" | "attachment", originals: string[]) {
+    super("conflicting linked archive keys");
+    for (const key of originals) {
+      for (const match of key.matchAll(/__MAO_(?:value|ref)_([a-f0-9-]{36})__/g)) this.sourceIds.add(match[1]);
+    }
+  }
+}
+
+export class ArchiveObjectKeys {
+  private readonly sources = new Map<string, string>();
+  constructor(private readonly scope: "document" | "attachment") {}
+
+  record(original: string, replacement: string) {
+    const prior = this.sources.get(replacement);
+    if (prior !== undefined && prior !== original) throw new ArchiveCredentialKeyConflict(this.scope, [prior, original]);
+    this.sources.set(replacement, original);
+  }
+}
+
 /** Changes decoded JSON strings, including keys, without parsing or reformatting surrounding records. */
 export class ArchiveJsonStrings {
   private tokenParts: Uint8Array[] = [];
   private tokenLength = 0;
   private escaped = false;
   private didChange = false;
+  private readonly containers: Array<ArchiveObjectKeys | null> = [];
+  private expectKey = false;
 
   constructor(private readonly replace: (text: string) => string) {}
 
   get changed(): boolean { return this.didChange; }
+
+  // Track only structure outside string tokens. Closing an object releases
+  // its keys immediately, including between records in a JSONL stream.
+  private structure(bytes: Uint8Array) {
+    for (const byte of bytes) {
+      switch (byte) {
+        case 0x7b: // {
+          this.containers.push(new ArchiveObjectKeys("attachment"));
+          this.expectKey = true;
+          break;
+        case 0x5b: // [
+          this.containers.push(null);
+          this.expectKey = false;
+          break;
+        case 0x7d: // }
+        case 0x5d: // ]
+          this.containers.pop();
+          this.expectKey = false;
+          break;
+        case 0x2c: // ,
+          this.expectKey = !!this.containers.at(-1);
+          break;
+        case 0x3a: // :
+          this.expectKey = false;
+      }
+    }
+  }
 
   push(bytes: Uint8Array, final = false): Uint8Array {
     const parts: Uint8Array[] = [];
@@ -43,11 +95,10 @@ export class ArchiveJsonStrings {
       let start = offset;
       if (!this.tokenLength) {
         start = bytes.indexOf(quote, offset);
-        if (start < 0) {
-          append(bytes.subarray(offset));
-          break;
-        }
-        append(bytes.subarray(offset, start));
+        const outside = bytes.subarray(offset, start < 0 ? bytes.length : start);
+        this.structure(outside);
+        append(outside);
+        if (start < 0) break;
         offset = start + 1;
       }
 
@@ -84,6 +135,8 @@ export class ArchiveJsonStrings {
         throw invalidString();
       }
       const replacement = this.replace(original);
+      if (this.expectKey) this.containers.at(-1)?.record(original, replacement);
+      this.expectKey = false;
       if (replacement === original) append(token);
       else {
         append(encoder.encode(JSON.stringify(replacement)));

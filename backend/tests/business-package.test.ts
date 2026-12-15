@@ -34,9 +34,9 @@ function factory(root: string) {
     vault: new VaultStore(join(root, "vault.json"), join(root, "vault.key")) });
 }
 
-async function startWebBundleUpload(buyer: ReturnType<typeof createAsyncApp>, base: string, archive: ArrayBuffer) {
+async function startWebBundleUpload(buyer: ReturnType<typeof createAsyncApp>, base: string, archive: ArrayBuffer, type: "zip" | "tar" = "zip") {
   const started = await buyer.fetch(new Request(base + "/uploads", {
-    method: "POST", body: JSON.stringify({ type: "zip", size: archive.byteLength }),
+    method: "POST", body: JSON.stringify({ type, size: archive.byteLength }),
   }));
   expect(started.status).toBe(201);
   const { id, token } = await started.json() as { id: string; token: string };
@@ -204,6 +204,95 @@ async function expectOriginalWebArchive(format: "tar" | "zip") {
 
 test("Web TAR archives preserve business data and replace occurrences of Vault values without starting a reviewer", () => expectOriginalWebArchive("tar"));
 test("Web ZIP archives preserve business data and replace occurrences of Vault values without starting a reviewer", () => expectOriginalWebArchive("zip"));
+
+for (const format of ["tar", "zip"] as const) {
+  const attachment = format === "zip";
+  test("Web " + format + " reopens only the earlier credential that causes a key collision in " + (attachment ? "a JSON file" : "metadata"), { timeout: 30_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-web-key-conflict-"));
+    const seller = createAsyncApp({ root: join(root, "seller"), dispatchers: {} });
+    const buyer = createAsyncApp({ root: join(root, "buyer"), dispatchers: {} });
+    const base = "http://localhost/api/v1/business-bundles";
+    const old = "seller-first-fixture";
+    const other = "seller-second-fixture";
+    const collision = "buyer-existing-field";
+    const corrected = "buyer-corrected-first";
+    const retained = "buyer-retained-second";
+    const fields = { [old]: "first record", [collision]: "second record" };
+    try {
+      const source = await seller.store;
+      const system = await source.createBusinessSystem({
+        name: "Key conflicts", metadata: { note: other, ...(!attachment && { fields }) },
+      });
+      const project = await source.createProject({ businessSystemId: system.id, name: "Fixture" });
+      if (attachment) {
+        const digest = await seller.storage.blob.put(new TextEncoder().encode(JSON.stringify(fields)));
+        await source.createArtifact({
+          projectId: project.id, recordType: "artifact", kind: "binary", ref: "artifact://json", summary: "Field fixture", status: "sealed",
+          files: [{ ref: "cas://" + digest, digest, path: "fixture.json", mediaType: "application/json" }], metadata: {},
+        });
+      }
+      for (const [name, value] of [["FIRST", old], ["SECOND", other]]) {
+        const request = await source.createSecretRequest({ projectId: project.id, name, vaultRef: "vault://secret/" + source.uuid() });
+        await seller.storage.secret.put(request.vaultRef, value);
+        await source.markSecretAvailable(request.id);
+      }
+      const exported = await seller.fetch(format === "zip"
+        ? new Request(base + "/export", { method: "POST", body: JSON.stringify({ targets: [{ id: system.id }] }) })
+        : new Request("http://localhost/api/v1/business-systems/" + system.id + "/package"));
+      expect(exported.status).toBe(200);
+      const upload = await startWebBundleUpload(buyer, base, await exported.arrayBuffer(), format);
+      const staged = await upload.complete();
+      expect(staged.status).toBe(202);
+      const { credentials } = await staged.json() as { credentials: Array<{ name: string; id: string }> };
+      expect(credentials).toHaveLength(2);
+      const first = credentials.find(entry => entry.name === "FIRST")!;
+      const second = credentials.find(entry => entry.name === "SECOND")!;
+      const provide = (id: string, value: string) => buyer.fetch(new Request(base + "/" + upload.id + "/credentials", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, value }),
+      }));
+      expect((await provide(first.id, collision)).status).toBe(202);
+      const conflict = await provide(second.id, retained);
+      expect(conflict.status).toBe(202);
+      const retry = await conflict.json() as { message: string; credentials: unknown[] };
+      expect(retry).toMatchObject({ pendingCredentials: true, installationId: upload.id, code: "ARCHIVE_CREDENTIAL_KEY_CONFLICT" });
+      expect(retry.message).toContain(attachment ? "JSON 附件" : "正文");
+      expect(retry.credentials).toEqual([first]);
+      const stage = await Bun.file(join(root, "buyer", "archive-transfers", "pending-credentials", upload.id, "stage.json")).text();
+      for (const secret of [collision, retained]) {
+        expect(JSON.stringify(retry)).not.toContain(secret);
+        expect(stage).not.toContain(secret);
+      }
+      const target = await buyer.store;
+      expect(await target.listBusinessSystems()).toEqual([]);
+      expect(await (await upload.complete()).json()).toEqual(retry);
+      expect(await (await provide(second.id, "ignored")).json()).toEqual(retry);
+      expect((await provide(first.id, "invalid\u0000value")).status).toBe(422);
+      expect(await (await upload.complete()).json()).toEqual(retry);
+      const installed = await provide(first.id, corrected);
+      expect(installed.status).toBe(201);
+      expect(await (await upload.complete()).json()).toEqual(await installed.json());
+      const [restored] = await target.listBusinessSystems();
+      expect(restored.metadata.note).toBe(retained);
+      const expected = { [corrected]: "first record", [collision]: "second record" };
+      if (attachment) {
+        const artifact = (await target.listBusinessSystemArtifacts(restored.id)).find(entry => entry.summary === "Field fixture")!;
+        const digest = artifact.files?.[0]?.digest;
+        if (!digest) throw new Error("missing imported JSON attachment digest");
+        const file = await buyer.storage.blob.get(digest);
+        expect(JSON.parse(new TextDecoder().decode(file))).toEqual(expected);
+      } else expect(restored.metadata.fields).toEqual(expected);
+      const [imported] = await target.listProjects(restored.id);
+      const requests = await target.listSecretRequests(imported.id);
+      expect(requests).toHaveLength(2);
+      for (const request of requests) {
+        expect(await buyer.storage.secret.get(request.vaultRef)).toBe(request.name === "FIRST" ? corrected : retained);
+      }
+    } finally {
+      await Promise.all([seller.shutdown(), buyer.shutdown()]);
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+}
 
 test("Web ZIP import labels and validates same-name Vault credential cards per business and project", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-web-project-credential-cards-"));

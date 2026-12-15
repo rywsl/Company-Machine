@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +10,49 @@ import { FakeClock, randomUuid } from "../src/legacy/foundation";
 import type { SecretProvider } from "../src/providers";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+
+test("archive tickets check the full digest before resuming, installing and replaying a receipt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-archive-identity-"));
+  let installs = 0;
+  try {
+    const payload = "archive-a";
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const other = createHash("sha256").update("archive-b").digest("hex");
+    const upload = (segments: string[], init: RequestInit) => handleArchiveUpload(
+      new Request("http://localhost/upload", init), root, segments, async () => {
+        installs++;
+        return Response.json({ installed: true }, { status: 201 });
+      });
+    const start = (digest: string) => upload([], { method: "POST", body: JSON.stringify({ type: "tar", size: payload.length, sha256: digest }) });
+    expect((await start("wrong")).status).toBe(400);
+    for (const data of ["archive-b", payload]) {
+      const { id, token } = await (await start(sha256)).json() as { id: string; token: string };
+      const headers = { "x-mao-upload-token": token, "x-mao-upload-sha256": sha256 };
+      const wrong = { ...headers, "x-mao-upload-sha256": other };
+      expect((await upload([id], { headers: wrong })).status).toBe(404);
+      expect((await upload([id], { headers: { "x-mao-upload-token": token } })).status).toBe(404);
+      for (const offset of [0, 3]) {
+        const part = data.slice(offset, offset ? data.length : 3);
+        expect(await (await upload([id], { headers })).json()).toMatchObject({ offset });
+        const sent = await upload([id], { method: "PUT", body: part, headers: { ...headers,
+          "x-mao-upload-offset": String(offset), "x-mao-chunk-size": String(part.length),
+          "x-mao-chunk-sha256": createHash("sha256").update(part).digest("hex"),
+        } });
+        expect(sent.status).toBe(200);
+      }
+      const complete = () => upload([id, "complete"], { method: "POST", headers });
+      if (data !== payload) {
+        expect(await (await complete()).json()).toMatchObject({ code: "ARCHIVE_UPLOAD_MISMATCH" });
+        expect(installs).toBe(0);
+      } else {
+        expect((await complete()).status).toBe(201);
+        expect((await upload([id, "complete"], { method: "POST", headers: wrong })).status).toBe(404);
+        expect((await complete()).status).toBe(201);
+        expect(installs).toBe(1);
+      }
+    }
+  } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+});
 
 function testVault() {
   const values = new Map<string, string>();

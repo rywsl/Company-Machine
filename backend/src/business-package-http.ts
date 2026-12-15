@@ -16,6 +16,7 @@ import { extractBusinessTar, writeArchiveStream, writeBusinessTar } from "./busi
 import { publishArchiveDownload, stageArchiveCredentials } from "./archive-transfer";
 import { findBusinessArchiveInstallation } from "./archive-import-receipt";
 import { CompositionCredentials, linkedCredentials, restoreLinkedCredentials, type ArchiveCredentials } from "./archive-linked-credentials";
+import { ArchiveCredentialKeyConflict } from "./archive-json-strings";
 import { scopeArchiveLinks } from "./archive-continuity";
 import { prepareArchiveDocument, installWithArchiveResources, withArchiveCuts } from "./archive-workflow";
 import type { ArchiveReviewContext } from "./archive-review";
@@ -142,7 +143,8 @@ export async function installBusinessPackageResponse(file: string, options: Impo
       });
     });
     return json({ system, acceptance: "needs_acceptance" }, 201);
-  } catch {
+  } catch (error) {
+    if (credentials && error instanceof ArchiveCredentialKeyConflict) throw error;
     return failure(400, "PACKAGE_IMPORT_FAILED", "业务包校验或安装失败");
   } finally {
     if (temp) await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined);

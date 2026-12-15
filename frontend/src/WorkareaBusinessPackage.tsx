@@ -110,7 +110,7 @@ export function BusinessPackagePanel({
     if ("pendingCredentials" in result) {
       if (!result.credentials.length) throw new Error("未收到需要填写的密钥，请重新导入业务包");
       setPendingCredentials(result);
-      setMessage("");
+      setMessage(result.message ?? "");
       return;
     }
     setPendingCredentials(undefined);
