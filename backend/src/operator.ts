@@ -129,6 +129,7 @@ function sandboxMountsForGrant(
 export class OperatorCoordinator {
   private readonly active = new Map<string, Promise<void>>();
   private readonly turns = new Map<string, HarnessTurn>();
+  private readonly scriptProcesses = new Map<string, ReturnType<typeof Bun.spawn>>();
   private readonly awaitingRuntime = new Map<string, string>();
   private readonly cancelledRuns = new Set<string>();
   private closed = false;
@@ -264,11 +265,17 @@ export class OperatorCoordinator {
     this.closed = true;
     this.awaitingRuntime.clear();
     for (const turn of this.turns.values()) void turn.close();
+    for (const child of this.scriptProcesses.values()) {
+      try { child.kill("SIGKILL"); } catch { /* process already exited */ }
+    }
   }
 
   async cancelRun(runId: string): Promise<void> {
     this.cancelledRuns.add(runId);
     const unitRuns = this.options.store.listUnitRuns(runId);
+    for (const unitRun of unitRuns) {
+      try { this.scriptProcesses.get(unitRun.id)?.kill("SIGKILL"); } catch { /* process already exited */ }
+    }
     await Promise.all(unitRuns.map((unitRun) => this.turns.get(unitRun.id)?.close()));
     await Promise.allSettled(unitRuns.map((unitRun) => this.active.get(unitRun.id)).filter((work): work is Promise<void> => Boolean(work)));
   }
@@ -336,10 +343,10 @@ export class OperatorCoordinator {
     let mailbox: OperatorMailbox | undefined;
     let inputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     try {
-      const upstreamIds = resolvedMaterials.flatMap(({ record, upstream }) => upstream && record ? [record.id] : []);
-      const grants = this.options.store.artifactFileGrants(null, upstreamIds);
+      const grants = resolvedMaterials.flatMap(({ upstreamFiles }) => upstreamFiles ?? []);
       inputStage = grants.length ? this.options.materialStage?.("native") : undefined;
       const staged = await inputStage?.prepareInputs(grants, { native: true });
+      if (this.closed || this.cancelledRuns.has(runId)) return;
       const paths = new Map(staged?.files.map(({ artifactId, position, localPath }) => [`${artifactId}:${position}`, localPath]));
       const materials = resolvedMaterials.map(({ ref, record }) => ({
         ref,
@@ -388,6 +395,7 @@ export class OperatorCoordinator {
         stdout: "pipe",
         stderr: "ignore",
       });
+      this.scriptProcesses.set(unitRun.id, child);
       const scriptOutput: Array<Record<string, unknown>> = [];
       const logSessionId = randomUuid();
       for await (const line of scriptLines(child.stdout)) {
@@ -407,6 +415,7 @@ export class OperatorCoordinator {
         } else scriptOutput.push(record);
       }
       const exitCode = await child.exited;
+      if (this.closed || this.cancelledRuns.has(runId)) return;
       if (exitCode !== 0) throw new Error(`脚本退出码 ${exitCode}`);
       let waitingForForeman = false;
       for (const value of scriptOutput) {
@@ -453,6 +462,7 @@ export class OperatorCoordinator {
       }
       return null;
     } finally {
+      this.scriptProcesses.delete(unitRun.id);
       try { child?.kill(); } catch { /* process already exited */ }
       try { await mailbox?.stop(); } finally { mailbox?.remove(); }
       try { inputStage?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
@@ -639,8 +649,11 @@ export class OperatorCoordinator {
       const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
       materialStage = profile.image && (ownProject || developer) ? this.options.materialStage?.()
         : ownProject && !developer ? this.options.materialStage?.("native") : undefined;
-      const artifactIds = materials.flatMap(({ record, upstream }) => record && (materialStage || upstream) ? [record.id] : []);
-      const grants = this.options.store.artifactFileGrants(null, artifactIds);
+      const localArtifactIds = materials.flatMap(({ record, upstream }) => record && materialStage && !upstream ? [record.id] : []);
+      const grants = [
+        ...this.options.store.artifactFileGrants(unit.businessSystemId, localArtifactIds),
+        ...materials.flatMap(({ upstreamFiles }) => upstreamFiles ?? []),
+      ];
       if (!profile.image && grants.length && !materialStage) nativeInputStage = this.options.materialStage?.("native");
       const inputStage = materialStage ?? nativeInputStage;
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: !profile.image })) : undefined;

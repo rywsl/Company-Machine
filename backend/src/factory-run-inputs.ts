@@ -6,11 +6,21 @@ export const factoryRunInputSchema = `
     run_id VARCHAR(255) NOT NULL, artifact_id VARCHAR(255) NOT NULL, ref VARCHAR(512) NOT NULL,
     PRIMARY KEY (run_id, artifact_id)
   );
+  CREATE INDEX IF NOT EXISTS business_run_upstream_artifact ON business_run_upstream_inputs(artifact_id,run_id);
+  CREATE TABLE IF NOT EXISTS business_upstream_artifact_snapshots (
+    id VARCHAR(255) PRIMARY KEY, project_id TEXT NOT NULL, source_id TEXT, kind TEXT NOT NULL,
+    ref TEXT NOT NULL, metadata TEXT NOT NULL, created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS business_upstream_artifact_files (
+    artifact_id VARCHAR(255) NOT NULL, position INTEGER NOT NULL, digest VARCHAR(255) NOT NULL, size BIGINT NOT NULL,
+    PRIMARY KEY (artifact_id, position)
+  );
 `;
 
 export type FactoryInputAccess = (sourceSystemId: string, projectId: string) => boolean;
 export type FactoryInputSelection = { refs: string[]; canRead: FactoryInputAccess };
-export type RunMaterialReference = { ref: string; record?: Artifact; upstream?: true };
+export type RunInputFileGrant = { artifactId: string; position: number; digest: string; size: number };
+export type RunMaterialReference = { ref: string; record?: Artifact; upstream?: true; upstreamFiles?: RunInputFileGrant[] };
 export type FactoryInputAssetRow = {
   source_system_id: string; source_system_name: string; source_metadata: string; target_metadata: string;
   project_id: string; id: string; ref: string; kind: string; source_id: string | null; created_at: string; metadata: string;
@@ -44,7 +54,9 @@ export function factoryInputAssetsQuery(targetId: string, refs?: string[], lock 
       JOIN business_systems AS target ON target.id=link.target_system_id AND target.status='active'
       JOIN projects AS project ON project.business_system_id=source.id
       JOIN artifacts AS artifact ON artifact.project_id=project.id
-      WHERE link.target_system_id=? AND link.source_system_id<>link.target_system_id`
+      WHERE link.target_system_id=? AND link.source_system_id<>link.target_system_id
+        AND NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle
+          WHERE recycle.business_system_id IN (link.source_system_id,link.target_system_id))`
       + (filter ? ` AND artifact.id IN (${filter.sql})` : "")
       + " ORDER BY artifact.created_at DESC,artifact.id DESC" + (lock ? " FOR UPDATE" : ""),
     params: [targetId, ...(filter?.params ?? [])],
@@ -55,23 +67,52 @@ export const selectFactoryInputOutputs = `SELECT run.business_system_id AS sourc
   FROM factory_links AS link JOIN business_runs AS run ON run.business_system_id=link.source_system_id
   JOIN unit_runs AS execution ON execution.run_id=run.id AND execution.status='completed'
   JOIN business_units AS unit ON unit.id=execution.unit_id AND unit.business_system_id=run.business_system_id
-  WHERE link.target_system_id=? AND link.source_system_id<>link.target_system_id`;
+  WHERE link.target_system_id=? AND link.source_system_id<>link.target_system_id
+    AND NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle
+      WHERE recycle.business_system_id IN (link.source_system_id,link.target_system_id))`;
 
 export const selectLocalInputAssets = `SELECT artifact.*, system.id AS source_system_id, system.name AS source_system_name,
   system.metadata AS source_metadata, system.metadata AS target_metadata
   FROM business_systems AS system JOIN projects AS project ON project.business_system_id=system.id
   JOIN artifacts AS artifact ON artifact.project_id=project.id
-  WHERE system.id=? ORDER BY artifact.created_at DESC,artifact.id DESC`;
+  WHERE system.id=? AND NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle
+    WHERE recycle.business_system_id=system.id) ORDER BY artifact.created_at DESC,artifact.id DESC`;
 
 export const selectLocalInputOutputs = `SELECT run.business_system_id AS source_system_id, unit.project_id, execution.outputs
   FROM business_runs AS run JOIN unit_runs AS execution ON execution.run_id=run.id AND execution.status='completed'
   JOIN business_units AS unit ON unit.id=execution.unit_id AND unit.business_system_id=run.business_system_id
-  WHERE run.business_system_id=?`;
+  WHERE run.business_system_id=? AND NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle
+    WHERE recycle.business_system_id=run.business_system_id)`;
 
-export const selectRunUpstreamInput = `SELECT artifact.* FROM business_run_upstream_inputs AS grant_input
+const authorizedRunInput = `WITH selected_input AS (
+  SELECT grant_input.artifact_id FROM business_run_upstream_inputs AS grant_input
   JOIN business_runs AS run ON run.id=grant_input.run_id
-  JOIN artifacts AS artifact ON artifact.id=grant_input.artifact_id
-  WHERE grant_input.run_id=? AND run.business_system_id=? AND grant_input.ref=?`;
+  WHERE grant_input.run_id=? AND run.business_system_id=? AND grant_input.ref=?
+    AND NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=run.business_system_id)
+)`;
+
+// The recorded grant survives source retirement. The snapshot is reachable
+// only here, and never participates in current artifact or input selection.
+export const selectRunUpstreamInput = `${authorizedRunInput}
+  SELECT snapshot.* FROM selected_input JOIN business_upstream_artifact_snapshots AS snapshot ON snapshot.id=selected_input.artifact_id
+  UNION ALL
+  SELECT artifact.id,artifact.project_id,artifact.source_id,artifact.kind,artifact.ref,artifact.metadata,artifact.created_at
+  FROM selected_input JOIN artifacts AS artifact ON artifact.id=selected_input.artifact_id
+  WHERE NOT EXISTS (SELECT 1 FROM business_upstream_artifact_snapshots AS snapshot WHERE snapshot.id=artifact.id)`;
+
+export const selectRunUpstreamInputFiles = `${authorizedRunInput}
+  SELECT file_grant.artifact_id,file_grant.position,file_grant.digest,file_grant.size
+  FROM selected_input JOIN business_upstream_artifact_files AS file_grant ON file_grant.artifact_id=selected_input.artifact_id
+  UNION ALL
+  SELECT file_grant.artifact_id,file_grant.position,file_grant.digest,file_grant.size
+  FROM selected_input JOIN artifact_file_grants AS file_grant ON file_grant.artifact_id=selected_input.artifact_id
+  WHERE NOT EXISTS (SELECT 1 FROM business_upstream_artifact_snapshots AS snapshot WHERE snapshot.id=file_grant.artifact_id)
+  ORDER BY position`;
+
+export type RunInputFileRow = { artifact_id: string; position: number | bigint; digest: string; size: number | bigint };
+export function runInputFileFromRow(row: RunInputFileRow): RunInputFileGrant {
+  return { artifactId: row.artifact_id, position: Number(row.position), digest: row.digest, size: Number(row.size) };
+}
 
 export const insertRunUpstreamInput = "INSERT INTO business_run_upstream_inputs(run_id,artifact_id,ref) VALUES (?,?,?)";
 

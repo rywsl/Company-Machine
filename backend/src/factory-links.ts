@@ -18,9 +18,11 @@ export const factoryLinksSchema = `CREATE TABLE IF NOT EXISTS factory_links (
 );`;
 
 export function factoryLinksQuery(sourceSystemId?: string) {
-  const filter = sourceSystemId === undefined ? "" : " WHERE source_system_id=?";
+  const filter = sourceSystemId === undefined ? "" : " AND source_system_id=?";
   return {
-    sql: "SELECT source_system_id,target_system_id FROM factory_links" + filter + " ORDER BY source_system_id,target_system_id",
+    sql: `SELECT source_system_id,target_system_id FROM factory_links WHERE NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id IN (factory_links.source_system_id,factory_links.target_system_id)
+    )` + filter + " ORDER BY source_system_id,target_system_id",
     params: sourceSystemId === undefined ? [] : [sourceSystemId],
   };
 }

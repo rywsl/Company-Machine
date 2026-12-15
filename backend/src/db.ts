@@ -1,6 +1,8 @@
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanSource, excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
+import { businessRecycleSchema } from "./business-recycle";
+import { FactoryError } from "./legacy/errors";
 import { cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
 import { constants } from "bun:sqlite";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
@@ -35,7 +37,7 @@ import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinks
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { architectureGraph, architectureInputGraph, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
-import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunMaterialReference } from "./factory-run-inputs";
+import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, runInputFileFromRow, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, selectRunUpstreamInputFiles, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunInputFileRow, type RunMaterialReference } from "./factory-run-inputs";
 import { foremanExperienceSchema } from "./foreman-experience";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { assertIdentifier, insertIgnore, upsert } from "./sql";
@@ -179,6 +181,18 @@ export type AssetCursor = BusinessAssetCursor | LegacyAssetCursor;
 type LegacyAssetRow = { id: string; document: string; created_at: string; by_actor: string; row_id: string };
 type LegacyBridgeRow = { seq: number; id: string; kind: string; at: string; data: string; job_id?: string | null; run_id?: string | null };
 
+const visibleActionCard = `NOT EXISTS (
+  SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=human_action_cards.business_system_id
+) AND NOT EXISTS (
+  SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+  WHERE project.id=human_action_cards.project_id
+)`;
+
+const visibleDelivery = `NOT EXISTS (
+  SELECT 1 FROM delivery_webhooks AS webhook JOIN business_recycle_bin AS recycle ON recycle.business_system_id=webhook.business_system_id
+  WHERE webhook.id=deliveries.subscription_id
+)`;
+
 export class SqliteStore {
   readonly db: StateDatabase;
   readonly legacy?: StateDatabase;
@@ -222,6 +236,7 @@ export class SqliteStore {
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       ${factoryLinksSchema}
+      ${businessRecycleSchema}
       ${foremanPlansSchema}
       ${browserAuthorizationSchema}
       ${businessResourceGrantSchema}
@@ -592,8 +607,10 @@ export class SqliteStore {
     return Number(row.value);
   }
 
-  listBusinessSystems(): BusinessSystem[] {
-    return this.db.query("SELECT * FROM business_systems ORDER BY created_at").all().map((row) => this.businessSystemFromRow(row));
+  listBusinessSystems(includeRecycled = false): BusinessSystem[] {
+    return this.db.query(`SELECT * FROM business_systems WHERE (?=1 OR NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id))
+      ORDER BY created_at`).all(Number(includeRecycled)).map((row) => this.businessSystemFromRow(row));
   }
 
   listFactoryLinks(sourceSystemId?: string): FactoryLink[] {
@@ -659,11 +676,14 @@ export class SqliteStore {
   }
 
   listDeliveryWebhooks(businessSystemId: string): Array<Record<string, unknown>> {
-    return this.db.query("SELECT * FROM delivery_webhooks WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+    return this.db.query(`SELECT * FROM delivery_webhooks WHERE business_system_id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=delivery_webhooks.business_system_id)
+      ORDER BY created_at,id`).all(businessSystemId);
   }
 
   getDeliveryWebhook(id: string): Record<string, unknown> | undefined {
-    return this.db.query("SELECT * FROM delivery_webhooks WHERE id=?").get(id) as Record<string, unknown> | undefined;
+    return this.db.query(`SELECT * FROM delivery_webhooks WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=delivery_webhooks.business_system_id)`).get(id) as Record<string, unknown> | undefined;
   }
 
   updateDeliveryWebhook(id: string, input: Record<string, unknown>): void {
@@ -676,17 +696,17 @@ export class SqliteStore {
   }
 
   listDeliveries(subscriptionId?: string): Array<Record<string, unknown>> {
-    return subscriptionId
-      ? this.db.query("SELECT * FROM deliveries WHERE subscription_id=? ORDER BY created_at,id").all(subscriptionId)
-      : this.db.query("SELECT * FROM deliveries ORDER BY created_at,id").all();
+    const scope = subscriptionId === undefined ? "" : " AND subscription_id=?";
+    return this.db.query(`SELECT * FROM deliveries WHERE ${visibleDelivery}${scope} ORDER BY created_at,id`)
+      .all(...(subscriptionId === undefined ? [] : [subscriptionId]));
   }
 
   listRecoverableDeliveries(): Array<Record<string, unknown>> {
-    return this.db.query("SELECT * FROM deliveries WHERE status IN ('queued','delivering') ORDER BY created_at,id").all();
+    return this.db.query(`SELECT * FROM deliveries WHERE status IN ('queued','delivering') AND ${visibleDelivery} ORDER BY created_at,id`).all();
   }
 
   getDelivery(id: string): Record<string, unknown> | undefined {
-    return this.db.query("SELECT * FROM deliveries WHERE id=?").get(id) as Record<string, unknown> | undefined;
+    return this.db.query(`SELECT * FROM deliveries WHERE id=? AND ${visibleDelivery}`).get(id) as Record<string, unknown> | undefined;
   }
 
   createDelivery(input: Record<string, unknown>): boolean {
@@ -701,7 +721,7 @@ export class SqliteStore {
   }
 
   updateDelivery(id: string, input: Record<string, unknown>): void {
-    this.db.query("UPDATE deliveries SET status=?,next_attempt_at=?,last_error=?,response_status=?,response_summary=?,updated_at=? WHERE id=?")
+    this.db.query(`UPDATE deliveries SET status=?,next_attempt_at=?,last_error=?,response_status=?,response_summary=?,updated_at=? WHERE id=? AND ${visibleDelivery}`)
       .run(String(input.status), input.nextAttemptAt ?? null, input.lastError ?? null, input.responseStatus ?? null, input.responseSummary ?? null, String(input.updatedAt), id);
   }
 
@@ -721,25 +741,30 @@ export class SqliteStore {
     type Summary = Pick<BusinessSystem, "id" | "name" | "status">;
     if (!includeControls) {
       const rows = this.db.query<Summary & { description: string | null }>(
-        "SELECT id, name, description, status FROM business_systems ORDER BY created_at",
+        `SELECT id, name, description, status FROM business_systems WHERE NOT EXISTS (
+          SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id) ORDER BY created_at`,
       ).all();
       return rows.map(({ description, ...summary }) => ({ ...summary, description: description ?? undefined }));
     }
     const rows = this.db.query<Summary & { description: string | null; metadata: string }>(
-      "SELECT id, name, description, status, metadata FROM business_systems ORDER BY created_at",
+      `SELECT id, name, description, status, metadata FROM business_systems WHERE NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id) ORDER BY created_at`,
     ).all();
     return rows.map(({ description, metadata, ...summary }) => ({ ...summary, description: description ?? undefined, hidden: businessSystemHidden({ status: summary.status, metadata: parseJson(metadata) }) }));
   }
 
   getBusinessSystem(id: string): BusinessSystem | undefined {
-    const row = this.db.query("SELECT * FROM business_systems WHERE id = ?").get(id);
+    const row = this.db.query(`SELECT * FROM business_systems WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id)`).get(id);
     return row ? this.businessSystemFromRow(row) : undefined;
   }
 
   countProjectsByBusinessSystem(): Map<string, number> {
     const rows = this.db.query<{ id: string; count: number }>(`
       SELECT business_system_id AS id, COUNT(*) AS count FROM projects
-      WHERE business_system_id IS NOT NULL GROUP BY business_system_id
+      WHERE business_system_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id
+      ) GROUP BY business_system_id
     `).all();
     return new Map(rows.map(({ id, count }) => [id, count]));
   }
@@ -760,9 +785,10 @@ export class SqliteStore {
 
   listProjects(businessSystemId?: string): Project[] {
     const db = this.db;
-    const rows = businessSystemId === undefined
-      ? db.query("SELECT * FROM projects ORDER BY created_at, id").all()
-      : db.query("SELECT * FROM projects WHERE business_system_id = ? ORDER BY created_at, id").all(businessSystemId);
+    const scope = businessSystemId === undefined ? "" : " AND business_system_id=?";
+    const rows = db.query(`SELECT * FROM projects
+      WHERE NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id)
+      ${scope} ORDER BY created_at,id`).all(...(businessSystemId === undefined ? [] : [businessSystemId]));
     const sourceRows = businessSystemId === undefined
       ? db.query("SELECT * FROM project_sources ORDER BY created_at, id").all()
       : db.query(`SELECT source.* FROM projects AS project JOIN project_sources AS source ON source.project_id = project.id
@@ -787,7 +813,8 @@ export class SqliteStore {
   }
 
   getProject(id: string): Project | undefined {
-    const row = this.db.query("SELECT * FROM projects WHERE id = ?").get(id) as any;
+    const row = this.db.query(`SELECT * FROM projects WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id)`).get(id) as any;
     return row ? this.projectFromRow(row) : undefined;
   }
 
@@ -884,12 +911,12 @@ export class SqliteStore {
   }
 
   updateBusinessSystemMetadata(id: string, metadata: Record<string, unknown>): BusinessSystem | undefined {
-    const current = this.db.query("SELECT * FROM business_systems WHERE id = ?").get(id) as any;
+    const current = this.getBusinessSystem(id);
     if (!current) return undefined;
-    const merged = redactStoredValue({ ...parseJson(current.metadata), ...metadata }) as Record<string, unknown>;
+    const merged = redactStoredValue({ ...current.metadata, ...metadata }) as Record<string, unknown>;
     const updatedAt = this.timestamp();
     this.db.query("UPDATE business_systems SET metadata = ?, updated_at = ? WHERE id = ?").run(json(merged), updatedAt, id);
-    return { id: current.id, name: current.name, description: current.description ?? undefined, status: current.status, metadata: merged, createdAt: current.created_at, updatedAt };
+    return { ...current, metadata: merged, updatedAt };
   }
 
   updateBusinessSystemControl(id: string, input: { status?: BusinessSystem["status"]; hidden?: boolean }): BusinessSystem | undefined {
@@ -908,6 +935,7 @@ export class SqliteStore {
 
   updateBusinessUnitMetadata(businessSystemId: string, id: string, metadata: Record<string, unknown>): BusinessUnit | undefined {
     return this.db.transaction(() => {
+      if (!this.getBusinessSystem(businessSystemId)) return undefined;
       const current = this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=?").get(id, businessSystemId) as any;
       if (!current) return undefined;
       const merged = redactStoredValue({ ...parseJson(current.metadata), ...metadata }) as Record<string, unknown>;
@@ -1165,6 +1193,15 @@ export class SqliteStore {
   }
 
   createIntake(input: IntakeInput, identity?: { projectId: string; sourceIds: readonly string[] }): Project {
+    return this.db.transaction(() => {
+      if (input.business_system_id && !this.getBusinessSystem(input.business_system_id)) {
+        throw new FactoryError("BUSINESS_SYSTEM_NOT_FOUND", "business system was not found");
+      }
+      return this.insertIntake(input, identity);
+    }).immediate();
+  }
+
+  private insertIntake(input: IntakeInput, identity?: { projectId: string; sourceIds: readonly string[] }): Project {
     const timestamp = this.timestamp();
     const projectMetadata = redactStoredValue({
       ...(input.metadata ?? {}),
@@ -1214,36 +1251,47 @@ export class SqliteStore {
   }
 
   listBusinessUnits(businessSystemId: string): BusinessUnit[] {
-    return this.db.query("SELECT * FROM business_units WHERE business_system_id = ? ORDER BY kind, created_at, id").all(businessSystemId).map((row: any) => this.businessUnitFromRow(row));
+    return this.db.query(`SELECT * FROM business_units WHERE business_system_id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_units.business_system_id)
+      ORDER BY kind,created_at,id`).all(businessSystemId).map((row) => this.businessUnitFromRow(row));
   }
 
   createBusinessUnit(input: Omit<BusinessUnit, "createdAt" | "updatedAt">): BusinessUnit {
-    const timestamp = this.timestamp();
-    const metadata = redactStoredValue(input.metadata ?? {}) as Record<string, unknown>;
-    this.db.query("INSERT INTO business_units (id,business_system_id,project_id,kind,name,harness_runtime,profile_id,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
-      .run(input.id, input.businessSystemId, input.projectId ?? null, input.kind, input.name, input.harnessRuntime ?? null,
-        input.profileId ?? null, input.model ?? null, input.machineRef ?? null, input.status, json(metadata), timestamp, timestamp);
-    return { ...input, metadata, createdAt: timestamp, updatedAt: timestamp };
+    return this.db.transaction(() => {
+      if (!this.getBusinessSystem(input.businessSystemId)) {
+        throw new FactoryError("BUSINESS_SYSTEM_NOT_FOUND", "business system was not found");
+      }
+      const timestamp = this.timestamp();
+      const metadata = redactStoredValue(input.metadata ?? {}) as Record<string, unknown>;
+      this.db.query("INSERT INTO business_units (id,business_system_id,project_id,kind,name,harness_runtime,profile_id,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(input.id, input.businessSystemId, input.projectId ?? null, input.kind, input.name, input.harnessRuntime ?? null,
+          input.profileId ?? null, input.model ?? null, input.machineRef ?? null, input.status, json(metadata), timestamp, timestamp);
+      return { ...input, metadata, createdAt: timestamp, updatedAt: timestamp };
+    }).immediate();
   }
 
   getBusinessUnit(id: string): BusinessUnit | undefined {
-    const row = this.db.query("SELECT * FROM business_units WHERE id = ?").get(id) as any;
+    const row = this.db.query(`SELECT * FROM business_units WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_units.business_system_id)`).get(id);
     return row ? this.businessUnitFromRow(row) : undefined;
   }
 
   updateOperatorBinding(businessSystemId: string, id: string, binding: OperatorBinding): BusinessUnit | undefined {
-    const timestamp = this.timestamp();
-    const current = this.db.query("SELECT metadata,profile_id FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string; profile_id: string | null } | undefined;
-    if (!current) return undefined;
-    const metadata = { ...parseJson(current.metadata), operator_mode: "harness" };
-    this.db.query("UPDATE business_units SET harness_runtime=?, profile_id=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
-      .run(binding.harnessRuntime, binding.profileId === undefined ? current.profile_id : binding.profileId, binding.model ?? null, json(metadata), timestamp, id, businessSystemId);
-    const row = this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId);
-    return row ? this.businessUnitFromRow(row) : undefined;
+    return this.db.transaction(() => {
+      if (!this.getBusinessSystem(businessSystemId)) return undefined;
+      const timestamp = this.timestamp();
+      const current = this.db.query("SELECT metadata,profile_id FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string; profile_id: string | null } | undefined;
+      if (!current) return undefined;
+      const metadata = { ...parseJson(current.metadata), operator_mode: "harness" };
+      this.db.query("UPDATE business_units SET harness_runtime=?, profile_id=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+        .run(binding.harnessRuntime, binding.profileId === undefined ? current.profile_id : binding.profileId, binding.model ?? null, json(metadata), timestamp, id, businessSystemId);
+      return this.getBusinessUnit(id);
+    }).immediate();
   }
 
   updateBusinessUnitScript(businessSystemId: string, id: string, source: string, updatedBy = "foreman"): BusinessUnit | undefined {
     return this.db.transaction(() => {
+      if (!this.getBusinessSystem(businessSystemId)) return undefined;
       const current = this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as any;
       if (!current) return undefined;
       const timestamp = this.timestamp();
@@ -1260,9 +1308,11 @@ export class SqliteStore {
 
   findBusinessRun(input: { businessSystemId: string; externalId?: string; idempotencyKey?: string }): BusinessRun | undefined {
     const row = input.idempotencyKey
-      ? this.db.query("SELECT * FROM business_runs WHERE business_system_id=? AND idempotency_key=?").get(input.businessSystemId, input.idempotencyKey)
+      ? this.db.query(`SELECT * FROM business_runs WHERE business_system_id=? AND idempotency_key=? AND NOT EXISTS (
+          SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)`).get(input.businessSystemId, input.idempotencyKey)
       : input.externalId
-      ? this.db.query("SELECT * FROM business_runs WHERE business_system_id=? AND external_id=?").get(input.businessSystemId, input.externalId)
+      ? this.db.query(`SELECT * FROM business_runs WHERE business_system_id=? AND external_id=? AND NOT EXISTS (
+          SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)`).get(input.businessSystemId, input.externalId)
       : undefined;
     return row ? this.businessRunFromRow(row) : undefined;
   }
@@ -1335,7 +1385,7 @@ export class SqliteStore {
   }
 
   businessRunAcceptanceFailure(system: BusinessSystem) {
-    return runAcceptanceFailure(system, typeof system.metadata.bundleInstallationId === "string" ? this.listBusinessSystems() : []);
+    return runAcceptanceFailure(system, typeof system.metadata.bundleInstallationId === "string" ? this.listBusinessSystems(true) : []);
   }
 
   private planFactoryRunContinuations(run: BusinessRun, rootRunId = run.id, canStartTarget?: FactoryRunRequest["canStartTarget"]): void {
@@ -1415,9 +1465,13 @@ export class SqliteStore {
 
   resolveBusinessRunMaterialRefs(businessSystemId: string, runId: string, refs: readonly string[]): RunMaterialReference[] {
     const upstream = this.db.query(selectRunUpstreamInput);
+    const files = this.db.query<RunInputFileRow>(selectRunUpstreamInputFiles);
     return this.resolveBusinessMaterialRefs(businessSystemId, refs).map(({ ref, record }) => {
       const granted = upstream.get(runId, businessSystemId, ref);
-      return granted ? { ref, record: this.artifactFromRow(granted), upstream: true } : { ref, record };
+      if (!granted) return { ref, record };
+      const artifact = this.artifactFromRow(granted);
+      const upstreamFiles = artifact.files?.length ? files.all(runId, businessSystemId, ref).map(runInputFileFromRow) : [];
+      return { ref, record: artifact, upstream: true, upstreamFiles };
     });
   }
 
@@ -1427,19 +1481,22 @@ export class SqliteStore {
   }
 
   authorizeBusinessRunDispatch(runId: string): void {
-    this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_run_dispatch (run_id) SELECT id FROM business_runs WHERE id=? AND status IN ('queued','running','failed')")).run(runId);
+    this.db.query(this.ignoreInsert(`INSERT OR IGNORE INTO business_run_dispatch (run_id)
+      SELECT id FROM business_runs WHERE id=? AND status IN ('queued','running','failed') AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)`)).run(runId);
   }
 
   cancelBusinessRun(runId: string): BusinessRun | undefined {
     return this.db.transaction(() => {
       const run = this.getBusinessRun(runId);
       if (!run || ["completed", "cancelled"].includes(run.status)) return run;
-      if (run.status === "failed" && !this.db.query(operatorFaultSignals).get(runId)
+      if (run.status === "failed" && !this.db.query("SELECT 1 FROM unit_runs WHERE run_id=? AND status IN ('queued','running','paused','waiting_resources') LIMIT 1").get(runId)
+        && !this.db.query(operatorFaultSignals).get(runId)
         && !this.db.query(`${recoverableOperatorFaults} AND unit.run_id=?`).get(...recoverableOperatorFaultParams, runId)) return run;
       const timestamp = this.timestamp();
       const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("UPDATE business_runs SET status='cancelled', updated_at=? WHERE id=?").run(timestamp, runId);
-      this.db.query("UPDATE unit_runs SET status='cancelled', error='run-cancelled', updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(timestamp, runId);
+      this.db.query("UPDATE unit_runs SET status='cancelled', error='run-cancelled', updated_at=? WHERE run_id=? AND status IN ('queued','running','paused','waiting_resources')").run(timestamp, runId);
       this.db.query(`
         UPDATE action_requests SET status='cancelled',updated_at=?
         WHERE run_id=? AND status IN ('open','waiting_human','failed') AND source_id IN (
@@ -1645,7 +1702,9 @@ export class SqliteStore {
   }
 
   listBusinessRuns(businessSystemId: string): BusinessRun[] {
-    return this.db.query("SELECT * FROM business_runs WHERE business_system_id = ? ORDER BY created_at, id").all(businessSystemId).map((row: any) => this.businessRunFromRow(row));
+    return this.db.query(`SELECT * FROM business_runs WHERE business_system_id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)
+      ORDER BY created_at,id`).all(businessSystemId).map((row) => this.businessRunFromRow(row));
   }
 
   createIngressRoute(input: Omit<IngressRoute, "id" | "createdAt" | "updatedAt">): IngressRoute {
@@ -1657,17 +1716,23 @@ export class SqliteStore {
   }
 
   listIngressRoutes(businessSystemId?: string): IngressRoute[] {
-    const rows = businessSystemId ? this.db.query("SELECT * FROM ingress_routes WHERE business_system_id=? ORDER BY route,id").all(businessSystemId) : this.db.query("SELECT * FROM ingress_routes ORDER BY business_system_id,route,id").all();
+    const scope = businessSystemId === undefined ? "" : " AND business_system_id=?";
+    const rows = this.db.query(`SELECT * FROM ingress_routes WHERE NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_routes.business_system_id)
+      ${scope} ORDER BY business_system_id,route,id`).all(...(businessSystemId === undefined ? [] : [businessSystemId]));
     return rows.map((row: any) => this.ingressRouteFromRow(row));
   }
 
   getIngressRoute(id: string): IngressRoute | undefined {
-    const row = this.db.query("SELECT * FROM ingress_routes WHERE id=?").get(id) as any;
+    const row = this.db.query(`SELECT * FROM ingress_routes WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_routes.business_system_id)`).get(id);
     return row ? this.ingressRouteFromRow(row) : undefined;
   }
 
   getIngressRouteByPath(route: string): IngressRoute | undefined {
-    const row = this.db.query("SELECT * FROM ingress_routes WHERE route=? ORDER BY id LIMIT 1").get(route) as any;
+    const row = this.db.query(`SELECT * FROM ingress_routes WHERE route=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_routes.business_system_id)
+      ORDER BY id LIMIT 1`).get(route);
     return row ? this.ingressRouteFromRow(row) : undefined;
   }
 
@@ -1711,12 +1776,16 @@ export class SqliteStore {
   }
 
   getIngressRequest(id: string): IngressRequest | undefined {
-    const row = this.db.query("SELECT * FROM ingress_requests WHERE id=?").get(id) as any;
+    const row = this.db.query(`SELECT * FROM ingress_requests WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_requests.business_system_id)`).get(id);
     return row ? this.ingressRequestFromRow(row) : undefined;
   }
 
   listIngressRequests(businessSystemId?: string, limit = 100): IngressRequest[] {
-    const rows = businessSystemId ? this.db.query("SELECT * FROM ingress_requests WHERE business_system_id=? ORDER BY received_at DESC,id DESC LIMIT ?").all(businessSystemId, limit) : this.db.query("SELECT * FROM ingress_requests ORDER BY received_at DESC,id DESC LIMIT ?").all(limit);
+    const scope = businessSystemId === undefined ? "" : " AND business_system_id=?";
+    const rows = this.db.query(`SELECT * FROM ingress_requests WHERE NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=ingress_requests.business_system_id)
+      ${scope} ORDER BY received_at DESC,id DESC LIMIT ?`).all(...(businessSystemId === undefined ? [] : [businessSystemId]), limit);
     return rows.map((row: any) => this.ingressRequestFromRow(row));
   }
 
@@ -1747,7 +1816,8 @@ export class SqliteStore {
   }
 
   getBusinessRun(id: string): BusinessRun | undefined {
-    const row = this.db.query("SELECT * FROM business_runs WHERE id = ?").get(id) as any;
+    const row = this.db.query(`SELECT * FROM business_runs WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)`).get(id);
     return row ? this.businessRunFromRow(row) : undefined;
   }
 
@@ -2071,6 +2141,7 @@ export class SqliteStore {
   claimUnitRun(runId: string, unitId: string, sessionId: string, owner?: UnitRunOwner, expectedAttempt?: number): UnitRun | undefined {
     const timestamp = this.timestamp();
     return this.db.transaction(() => {
+      if (!this.getBusinessRun(runId)) return undefined;
       const current = this.db.query<{ id: string; attempt: number }>("SELECT id,attempt FROM unit_runs WHERE run_id=? AND unit_id=? AND status='queued'").get(runId, unitId);
       if (!current || (expectedAttempt !== undefined && Number(current.attempt) !== expectedAttempt)) return undefined;
       this.db.query("UPDATE unit_runs SET status='running',session_id=?,updated_at=? WHERE id=? AND status='queued'").run(sessionId, timestamp, current.id);
@@ -2210,7 +2281,8 @@ export class SqliteStore {
         const payload = parseJson(fault.action_payload);
         const wait = payload.externalWait as FaultExternalWait | undefined;
         if (wait?.cancelledAt) continue;
-        const unit = this.getBusinessUnit(fault.unit_id)!;
+        const unit = this.getBusinessUnit(fault.unit_id);
+        if (!unit) continue;
         const grant = unit.profileId ? this.getPlatformRecord(operatorCredentialKey(unit.profileId))?.value : undefined;
         const evidence = followupEvidence(unit, this.listHarnessProfiles(), grant, fault.last_card_change);
         const at = this.timestamp();
@@ -2704,17 +2776,23 @@ export class SqliteStore {
   }
 
   listArtifacts(projectId: string): Artifact[] {
-    return this.db.query("SELECT * FROM artifacts WHERE project_id = ? ORDER BY created_at, id").all(projectId).map((row: any) => this.artifactFromRow(row));
+    return this.db.query(`SELECT * FROM artifacts WHERE project_id=? AND NOT EXISTS (
+      SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+      WHERE project.id=artifacts.project_id) ORDER BY created_at,id`).all(projectId).map((row) => this.artifactFromRow(row));
   }
 
   getArtifact(id: string): Artifact | undefined {
-    const row = this.db.query("SELECT * FROM artifacts WHERE id=?").get(id) as any;
+    const row = this.db.query(`SELECT * FROM artifacts WHERE id=? AND NOT EXISTS (
+      SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+      WHERE project.id=artifacts.project_id)`).get(id);
     return row ? this.artifactFromRow(row) : undefined;
   }
 
   updateArtifactMetadata(id: string, patch: Record<string, unknown>): Artifact | undefined {
     return this.db.transaction(() => {
-      const row = this.db.query("SELECT * FROM artifacts WHERE id=?").get(id) as any;
+      const row = this.db.query<{ metadata: string }>(`SELECT * FROM artifacts WHERE id=? AND NOT EXISTS (
+        SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+        WHERE project.id=artifacts.project_id)`).get(id);
       if (!row) return undefined;
       const metadata = redactStoredValue({ ...parseJson(row.metadata), ...patch }) as Record<string, unknown>;
       this.db.query("UPDATE artifacts SET metadata=? WHERE id=?").run(json(metadata), id);
@@ -2737,6 +2815,7 @@ export class SqliteStore {
       JOIN projects AS project ON project.id=artifact.project_id
       WHERE grant.artifact_id IN (${placeholders})
       ${businessSystemId === null ? "" : "AND project.business_system_id=?"}
+      AND NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
       ORDER BY grant.artifact_id, grant.position
     `).all(...artifactIds, ...(businessSystemId === null ? [] : [businessSystemId]));
   }
@@ -2747,6 +2826,8 @@ export class SqliteStore {
       FROM artifact_file_grants AS grant
       JOIN artifacts AS artifact ON artifact.id=grant.artifact_id
       WHERE artifact.project_id=? AND grant.artifact_id=? AND grant.digest=?
+      AND NOT EXISTS (SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+        WHERE project.id=artifact.project_id)
       ORDER BY grant.position LIMIT 1
     `).get(projectId, artifactId, digest);
     if (!row) return undefined;
@@ -2760,14 +2841,16 @@ export class SqliteStore {
   }
 
   listAllArtifacts(limit?: number, older?: AssetCursor): Artifact[] {
+    const visible = `NOT EXISTS (SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+      WHERE project.id=artifacts.project_id)`;
     const rows = older
       ? this.db.query(`
-        SELECT * FROM artifacts WHERE ${older.source === "business" ? "(created_at, id) < (?, ?)" : "created_at < ?"}
+        SELECT * FROM artifacts WHERE ${visible} AND ${older.source === "business" ? "(created_at, id) < (?, ?)" : "created_at < ?"}
         ORDER BY created_at DESC, id DESC LIMIT ?
       `).all(older.createdAt, ...(older.source === "business" ? [older.id] : []), limit ?? -1).reverse()
       : limit === undefined
-      ? this.db.query("SELECT * FROM artifacts ORDER BY created_at, id").all()
-      : this.db.query("SELECT * FROM artifacts ORDER BY created_at DESC, id DESC LIMIT ?").all(limit).reverse();
+      ? this.db.query(`SELECT * FROM artifacts WHERE ${visible} ORDER BY created_at,id`).all()
+      : this.db.query(`SELECT * FROM artifacts WHERE ${visible} ORDER BY created_at DESC,id DESC LIMIT ?`).all(limit).reverse();
     return rows.map((row) => this.artifactFromRow(row));
   }
 
@@ -2775,7 +2858,9 @@ export class SqliteStore {
     const source = this.legacyAssetSource();
     const business = this.listAllArtifacts(limit + 1, older);
     const legacy = source ? this.legacyAssetRows(source, limit + 1, older) : [];
-    const total = this.db.query<{ count: number }>("SELECT COUNT(*) AS count FROM artifacts").get()!.count
+    const total = this.db.query<{ count: number }>(`SELECT COUNT(*) AS count FROM artifacts WHERE NOT EXISTS (
+      SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+      WHERE project.id=artifacts.project_id)`).get()!.count
       + (source?.query<{ count: number }>("SELECT COUNT(*) AS count FROM asset_records").get()?.count ?? 0);
     // Sources are oldest-first. A stable merge puts business records first on equal
     // timestamps after reversing, while preserving each source's cursor order.
@@ -2793,18 +2878,24 @@ export class SqliteStore {
   }
 
   listBusinessSystemArtifacts(businessSystemId: string): Artifact[] {
-    const rows = this.db.query("SELECT artifacts.* FROM artifacts JOIN projects ON projects.id = artifacts.project_id WHERE projects.business_system_id = ? ORDER BY artifacts.created_at, artifacts.id").all(businessSystemId);
+    const rows = this.db.query(`SELECT artifacts.* FROM artifacts JOIN projects ON projects.id=artifacts.project_id
+      WHERE projects.business_system_id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id)
+      ORDER BY artifacts.created_at,artifacts.id`).all(businessSystemId);
     return rows.map((row: any) => this.artifactFromRow(row));
   }
 
   resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[]): Array<{ ref: string; record?: Artifact }> {
     const byId = this.db.query(`
       SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id = artifact.project_id
-      WHERE artifact.id = ? AND project.business_system_id = ?
+      WHERE artifact.id=? AND project.business_system_id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
     `);
     const byRef = this.db.query(`
       SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id = artifact.project_id
-      WHERE artifact.ref = ? AND project.business_system_id = ? ORDER BY artifact.created_at DESC, artifact.id DESC LIMIT 1
+      WHERE artifact.ref=? AND project.business_system_id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
+      ORDER BY artifact.created_at DESC,artifact.id DESC LIMIT 1
     `);
     return [...new Set(refs)].map((ref) => {
       const row = byId.get(ref.replace(/^(?:artifact|record|material):\/\//, ""), businessSystemId) ?? byRef.get(ref, businessSystemId);
@@ -3856,17 +3947,19 @@ export class SqliteStore {
 
   listWorkbenchCards() {
     const rows = this.db.query(`SELECT * FROM human_action_cards
-      WHERE ${activeActionSql} OR id IN (SELECT id FROM
-        (SELECT id FROM human_action_cards ORDER BY created_at DESC,id DESC LIMIT 100) AS recent)
+      WHERE ${visibleActionCard} AND (${activeActionSql} OR id IN (SELECT id FROM
+        (SELECT id FROM human_action_cards WHERE ${visibleActionCard} ORDER BY created_at DESC,id DESC LIMIT 100) AS recent))
       ORDER BY created_at DESC,id DESC`).all();
     return rows.map((row: any) => this.humanActionCardFromRow(row));
   }
 
   listHumanActionCards(limit = 100, businessSystemId?: string, projectId?: string): HumanActionCard[] {
     const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
-    const rows = businessSystemId || projectId
-      ? this.db.query("SELECT * FROM human_action_cards WHERE (? IS NULL OR business_system_id=?) AND (? IS NULL OR project_id=?) ORDER BY created_at DESC,id DESC LIMIT ?").all(businessSystemId ?? null, businessSystemId ?? null, projectId ?? null, projectId ?? null, bounded)
-      : this.db.query("SELECT * FROM human_action_cards ORDER BY created_at DESC,id DESC LIMIT ?").all(bounded);
+    const bySystem = businessSystemId === undefined ? "" : " AND business_system_id=?";
+    const byProject = projectId === undefined ? "" : " AND project_id=?";
+    const rows = this.db.query(`SELECT * FROM human_action_cards WHERE ${visibleActionCard}${bySystem}${byProject}
+      ORDER BY created_at DESC,id DESC LIMIT ?`).all(...(businessSystemId === undefined ? [] : [businessSystemId]),
+        ...(projectId === undefined ? [] : [projectId]), bounded);
     return rows.map((row: any) => this.humanActionCardFromRow(row));
   }
 
@@ -3896,7 +3989,7 @@ export class SqliteStore {
     this.expireHumanActionCards(at);
     const lease = humanActionClaimTimeoutSeconds();
     const claimExpiresAt = lease > 0 ? new Date(Date.parse(at) + lease * 1_000).toISOString() : null;
-    const changed = this.db.query("UPDATE human_action_cards SET status='claimed',claim_token=?,claimed_by=?,claim_expires_at=?,updated_at=? WHERE id=? AND status='open'").run(token, by, claimExpiresAt, at, id);
+    const changed = this.db.query(`UPDATE human_action_cards SET status='claimed',claim_token=?,claimed_by=?,claim_expires_at=?,updated_at=? WHERE id=? AND status='open' AND ${visibleActionCard}`).run(token, by, claimExpiresAt, at, id);
     if (!changed.changes) return undefined;
     const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
@@ -3904,11 +3997,11 @@ export class SqliteStore {
 
   answerHumanActionCard(id: string, claimToken: string, answer: Record<string, unknown>, by: string): HumanActionCard | undefined {
     const at = this.timestamp();
-    const existing = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
+    const existing = this.db.query(`SELECT * FROM human_action_cards WHERE id=? AND ${visibleActionCard}`).get(id) as any;
     if (existing?.status === "answered" || existing?.status === "validated" || existing?.status === "applied") {
       return existing.claim_token === claimToken ? this.humanActionCardFromRow(existing) : undefined;
     }
-    const changed = this.db.query("UPDATE human_action_cards SET status='answered',answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?")
+    const changed = this.db.query(`UPDATE human_action_cards SET status='answered',answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=? AND ${visibleActionCard}`)
       .run(json(answer), by, at, id, claimToken);
     if (!changed.changes) return undefined;
     this.db.query("INSERT OR IGNORE INTO human_action_answers(id,card_id,claim_token,answer,answered_by,created_at) VALUES (?,?,?,?,?,?)")
@@ -3919,7 +4012,7 @@ export class SqliteStore {
 
   cancelHumanActionCard(id: string, by: string): HumanActionCard | undefined {
     const at = this.timestamp();
-    const changed = this.db.query("UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status IN ('open','claimed')").run(json({ action: "cancel" }), by, at, id);
+    const changed = this.db.query(`UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status IN ('open','claimed') AND ${visibleActionCard}`).run(json({ action: "cancel" }), by, at, id);
     if (!changed.changes) return undefined;
     const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
@@ -3944,7 +4037,7 @@ export class SqliteStore {
 
   deferHumanActionCard(id: string, claimToken: string, by: string): HumanActionCard | undefined {
     const at = this.timestamp();
-    const changed = this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?")
+    const changed = this.db.query(`UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=? AND ${visibleActionCard}`)
       .run(json({ action: "defer" }), by, at, id, claimToken);
     if (!changed.changes) return undefined;
     const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
@@ -4006,14 +4099,18 @@ export class SqliteStore {
 
   listSecretRequests(): Array<SecretRequest & { projectName?: string }> {
     return this.db.query(`SELECT request.*, project.name AS project_name FROM secret_requests AS request
-      LEFT JOIN projects AS project ON project.id = request.project_id ORDER BY request.created_at, request.id`).all().map((row: any) => ({
+      LEFT JOIN projects AS project ON project.id=request.project_id
+      WHERE NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
+      ORDER BY request.created_at,request.id`).all().map((row: any) => ({
       id: row.id, projectId: row.project_id, name: row.name, vaultRef: row.vault_ref, status: row.status,
       projectName: row.project_name ?? undefined, metadata: redactStoredValue(parseJson(row.metadata)) as Record<string, unknown>, createdAt: row.created_at, updatedAt: row.updated_at,
     }));
   }
 
   getSecretRequest(id: string): SecretRequest | undefined {
-    const row = this.db.query("SELECT * FROM secret_requests WHERE id = ?").get(id) as any;
+    const row = this.db.query(`SELECT request.* FROM secret_requests AS request
+      LEFT JOIN projects AS project ON project.id=request.project_id WHERE request.id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)`).get(id) as any;
     if (!row) return undefined;
     return {
       id: row.id,

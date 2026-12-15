@@ -188,6 +188,10 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/machine-exec.test.ts` | Machine 原生终端的 argv、cwd、stdin、原始输出和退出回执 |
 | `backend/tests/machine-output-evidence.test.ts` | Machine 通用输出保留来源 URL、采集时间、授权状态、置信度和原始命令等证据字段 |
 | `backend/tests/factory-run.test.ts` | 工厂级调试和启动模式、跨生产单元成功派发、冻结连线、重启恢复、重复完成和下游准入失败 |
+| `backend/tests/business-recycle.test.ts` | 生产单元删除范围、二次确认、取消运行、授权隔离、恢复与 24 小时到期边界 |
+| `backend/tests/async-business-recycle.test.ts` | 异步生产单元回收站、执行器停止、恢复授权及服务重启后的清理 |
+| `backend/tests/business-purge.test.ts` | 同步与异步永久清除、外键顺序、共享记录与其他生产单元保护 |
+| `backend/tests/recycle-executions.test.ts` | 删除正在运行的生产单元时中止脚本和 Registry 沙箱，恢复后保持旧运行已取消 |
 | `backend/tests/business-graph-shadow.test.ts` | 同步和异步发布回放已封存物料，校验输入变化、未覆盖工位、预期改线与拒绝时的生效版本 |
 | `backend/tests/production-architecture.test.ts` | 以物料/产物价值边界划分生产单元、隐含多阶段与多价值产物警告、空输入契约、AI bootstrap 的 script/program 替换目标、同步架构投影及产物 supersedes 血缘 |
 | `backend/tests/business-graph-harness-shadow.test.ts` | 同步和异步发布的离线 Harness 样本、固定启动配置、输出摘要、重复执行、绑定变化后的证据失效及异步外部合成样本的授权和凭据隔离 |

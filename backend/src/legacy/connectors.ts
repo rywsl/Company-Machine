@@ -259,9 +259,9 @@ export function renderReceiptPayload(template: Pick<ReceiptPayload, "target" | "
   return { target: render(template.target, env), locator: Object.fromEntries(Object.entries(template.locator).map(([key, value]) => [key, render(value, env)])) };
 }
 
-export async function verifyReceipt(context: Context, snapshot: Snapshot, provider: ContainerProvider, receipt: Receipt): Promise<Verification> {
+export async function verifyReceipt(context: Context, snapshot: Snapshot, provider: ContainerProvider, receipt: Receipt, signal?: AbortSignal): Promise<Verification> {
   const jobs = new JobStore(context.db, context.clock, context.ids);
-  return verifyStationReceipt(context.root, context.warehouse, (id) => jobs.get(id), snapshot, provider, receipt);
+  return verifyStationReceipt(context.root, context.warehouse, (id) => jobs.get(id), snapshot, provider, receipt, signal);
 }
 
 export async function verifyStationReceipt(

@@ -1,4 +1,5 @@
 import type { BusinessSystem } from "./models";
+import { factoryLinksQuery } from "./factory-links";
 
 export type FactoryRunMode = "debug" | "start";
 export type FactoryRunRequest = { mode: FactoryRunMode; canStartTarget?: (systemId: string) => boolean };
@@ -50,13 +51,14 @@ export const factoryRunSchema = `
   CREATE INDEX IF NOT EXISTS factory_run_continuations_status ON factory_run_continuations(status,source_run_id);
 `;
 
-export const selectFactoryRunEdges = "SELECT source_system_id,target_system_id FROM factory_links ORDER BY source_system_id,target_system_id";
+export const selectFactoryRunEdges = factoryLinksQuery().sql;
 
 export const selectPendingFactoryRunContinuations = `
   SELECT continuation.source_run_id, source.business_system_id AS source_system_id,
     continuation.target_system_id, continuation.root_run_id
   FROM factory_run_continuations AS continuation JOIN business_runs AS source ON source.id=continuation.source_run_id
-  WHERE continuation.status='pending' AND source.status='completed'
+  WHERE continuation.status='pending' AND source.status='completed' AND NOT EXISTS (
+    SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=source.business_system_id)
 `;
 
 export const selectFactoryRunContinuation = `

@@ -387,13 +387,14 @@ describe("Bun business backend", () => {
       expect(await projected.json()).toEqual({
         scope: "factory", id: "factory", title: "工厂",
         nodes: [
-          { id: authored.id, type: "workarea", group: "factory", label: "Authored DAG", position: { x: 180, y: 160 }, status: "ready", metadata: { description: "Factory summary", project_count: 2, active: 0 } },
-          { id: empty.id, type: "workarea", group: "factory", label: "Empty system", position: { x: 480, y: 160 }, status: "ready", metadata: { project_count: 0, active: 0 } },
+          { id: authored.id, type: "workarea", group: "factory", label: "Authored DAG", position: { x: 180, y: 160 }, status: "ready", metadata: { description: "Factory summary", project_count: 2, active: 0, can_delete: true } },
+          { id: empty.id, type: "workarea", group: "factory", label: "Empty system", position: { x: 480, y: 160 }, status: "ready", metadata: { project_count: 0, active: 0, can_delete: true } },
         ],
         edges: [],
       });
       expect(queries.filter((sql) => /FROM business_systems/i.test(sql))).toEqual([
-        "SELECT id, name, description, status, metadata FROM business_systems ORDER BY created_at",
+        `SELECT id, name, description, status, metadata FROM business_systems WHERE NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id) ORDER BY created_at`,
       ]);
       const full = await app.fetch(new Request("http://localhost/api/v1/business-systems"));
       expect(full.status).toBe(200);

@@ -639,7 +639,7 @@ export class AsyncBusinessKernel {
     const records = (await this.options.store.listBusinessSystemArtifacts(businessSystemId)).filter((record) => record.projectId === projectId);
     const upstream = runId
       ? (await this.options.store.resolveBusinessRunMaterialRefs(businessSystemId, runId, Object.values(references).flat()))
-        .flatMap(({ ref, record, upstream }) => upstream && record ? [[ref, record] as const] : [])
+        .flatMap(({ ref, record, upstream, upstreamFiles }) => upstream && record ? [[ref, { record, files: upstreamFiles ?? [] }] as const] : [])
       : [];
     const upstreamByRef = new Map(upstream);
     const inputs: Record<string, string[]> = {};
@@ -649,10 +649,11 @@ export class AsyncBusinessKernel {
       inputs[port] = [];
       for (const ref of Array.isArray(refs) ? refs : [refs]) {
         signal?.throwIfAborted();
-        const material = upstreamByRef.get(ref)
+        const upstreamInput = upstreamByRef.get(ref);
+        const material = upstreamInput?.record
           ?? records.find((item) => item.ref === ref || [item.id, `material://${item.id}`, `artifact://${item.id}`, `record://${item.id}`].includes(ref));
         if (!material) throw new FactoryError("RUN_INPUT_INVALID", "业务物料没有当前项目授权", { port });
-        const bean = await this.admitMaterial(snapshot, material, expected);
+        const bean = await this.admitMaterial(snapshot, material, expected, upstreamInput?.files);
         for (const name of plan.inputRequires[port] ?? []) {
           const expression = snapshot.properties(nominalTypeId(bean.type))[name];
           if (typeof expression !== "string" || compileExpr(expression, { environment: { bean: DYN }, expect: BOOL })
@@ -666,9 +667,10 @@ export class AsyncBusinessKernel {
     return inputs;
   }
 
-  private async admitMaterial(snapshot: Snapshot, material: Artifact, expected: string) {
+  private async admitMaterial(snapshot: Snapshot, material: Artifact, expected: string,
+    upstreamFiles?: readonly { position: number; digest: string; size: number }[]) {
     if (material.status === "partial") throw new FactoryError("RUN_INPUT_INVALID", "归档物料只保留部分文件，需要完整物料才能运行");
-    const bindings = await this.options.store.artifactFileGrants([material.id]);
+    const bindings = upstreamFiles ?? await this.options.store.artifactFileGrants([material.id]);
     const type = typeof material.metadata.legacy_type === "string" ? material.metadata.legacy_type : material.kind;
     const declared = /^[\w.-]+@\d+\.\d+$/.test(type) ? type : snapshot.docs[snapshot.typeKey(expected)]?.metadata?.version;
     const version = typeof declared === "string" && /^\d+\.\d+$/.test(declared) ? `${expected.split("@")[0]}@${declared}` : declared;
