@@ -4,7 +4,9 @@
 
 业务系统可以登记 `delivery_webhooks` 订阅，将 `run.*`、`artifact.created`、`material.created`、`conversion.completed`、`delivery.*` 和 `improvement.created` 事件投递到外部 HTTP(S) 系统。订阅只保存 `secret_ref`，密钥由活动 `SecretProvider` 在投递时读取。请求体是 `mao.delivery-event/1` 业务 JSON，包含事件标识、业务系统与项目范围、运行和 artifact/material/file 引用以及 lineage 摘要，不包含密钥、签名、完整请求体或本地路径。
 
-同步控制面提供 `POST/GET /api/v1/business-systems/{id}/delivery-webhooks`、`PATCH/DELETE /api/v1/delivery-webhooks/{id}`、`GET /api/v1/deliveries/{id}` 和 `POST /api/v1/deliveries/{id}/retry|cancel`。投递使用 `x-mao-event-id`、`x-mao-timestamp` 与 `x-mao-signature: sha256=<HMAC-SHA256(timestamp.body)>`，也支持 Bearer。每个订阅按事件 ID 幂等，失败按指数退避并在超过 `max_attempts` 后进入 `failed`，响应状态与截断后的响应摘要持久化。删除或停用订阅不会删除历史投递记录。
+同步控制面提供 `POST/GET /api/v1/business-systems/{id}/delivery-webhooks`、`PATCH/DELETE /api/v1/delivery-webhooks/{id}`、`GET /api/v1/deliveries/{id}` 和 `POST /api/v1/deliveries/{id}/retry|cancel`。投递使用 `x-mao-event-id`、`x-mao-timestamp` 与 `x-mao-signature: sha256=<HMAC-SHA256(timestamp.body)>`，也支持 Bearer。每个订阅按事件 ID 幂等，失败按指数退避并在达到 `max_attempts` 后进入 `failed`，响应状态与截断后的响应摘要持久化。删除或停用订阅不会删除历史投递记录。
+
+同步控制面的 `run.created`、`run.started`、`run.completed` 与 `run.failed` 均携带业务运行 ID。单个工位完成或失败只保留工位事件。业务运行首次进入运行中或结果状态时，在该事务内写入对应事件和投递记录，提交后才通知订阅者并发送。失败后重试可产生新的结果事件。终态记录汇总各工位产物，项目订阅仅包含本项目引用。业务包验收使用保留的 `package-acceptance` 触发方式，不对外投递。
 
 同步订阅的 PATCH 只修改请求中明确提供的配置项，字段类型错误时整次修改失败。单独提交 `{"enabled":false}` 保留地址、签名方式、凭据引用、事件范围与重试参数，停用期间的新事件不生成投递。
 
