@@ -282,17 +282,19 @@ test("recovers only authorized resource waiters with fully available project req
     }
     const requested = seed.createSecretRequest({ projectId: project.id, name: "SECOND_API_KEY", vaultRef: "vault://fixture/pending" });
     vault.put(requested.vaultRef, "submitted-without-sqlite-commit");
-    function waiter(requestIds: string[], authorized = true) {
+    function waiter(requestIds: string[], authorized = true, reason = "previous-error") {
       const run = seed.createBusinessRun(system.id, "test", {}, [], authorized)!;
       const unit = seed.claimUnitRun(run.id, `${project.id}:operator`, "previous-session")!;
       for (const requestId of requestIds) seed.linkUnitSecret(unit.id, requestId);
-      seed.completeUnitRun(unit.id, "waiting_resources", ["material://previous-output"], "previous-error");
+      seed.completeUnitRun(unit.id, "waiting_resources", ["material://previous-output"], reason);
       return { runId: run.id, unitId: unit.id };
     }
     const ready = waiter([available.id]);
     const stillWaiting = [
       waiter([]), waiter([available.id, requested.id]), waiter([available.id, "missing-request"]),
       waiter([available.id, unrelated.id]), waiter([available.id], false),
+      waiter([available.id], true, "waiting-foreman-action"), waiter([available.id], true, "SANDBOX_GRANT_UNSUPPORTED"),
+      waiter([available.id], true, "operator-harness-not-configured"),
     ];
     seed.close();
 
