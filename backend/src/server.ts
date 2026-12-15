@@ -1169,12 +1169,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     secret: storage.secret,
     blob: storage.blob,
     clock: store.clock,
-    createRun: (businessSystemId, trigger, metadata, refs, identity) => {
-      const existing = identity ? store.findBusinessRun({ businessSystemId, externalId: identity.externalId, idempotencyKey: identity.idempotencyKey }) : undefined;
-      const run = store.createBusinessRun(businessSystemId, trigger, metadata, refs, true, identity);
-      if (run?.status === "queued" && !existing) dispatchOperatorRun(run.id);
-      return run ? { id: run.id } : undefined;
-    },
+    dispatchRun: dispatchOperatorRun,
+    stopRun: async id => { await Promise.all([operator.cancelRun(id), machineExecutor.cancelRun(id), stopKernelRun(id)]); },
   });
   const recoverQueuedWork = () => {
     if (stopped || options.dispatchWork === false) return;
@@ -1473,8 +1469,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const item = ingress.get(decodeURIComponent(ingressRequestAction[1]));
       if (!item) return response({ error: "ingress request was not found" }, 404);
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以控制入站请求" }, 403);
-      const updated = ingressRequestAction[2] === "retry" ? ingress.retry(item.id) : ingress.cancel(item.id);
-      if (updated?.runId && ingressRequestAction[2] === "retry") dispatchOperatorRun(updated.runId);
+      const updated = ingressRequestAction[2] === "retry" ? ingress.retry(item.id) : await ingress.cancel(item.id);
+      if (!updated) return response({ code: "INGRESS_REQUEST_NOT_RETRYABLE", request_id: item.id }, 409);
       events.publish(`ingress.${ingressRequestAction[2]}`, { request_id: item.id, status: updated?.status });
       return response(updated);
     }
