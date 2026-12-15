@@ -36,7 +36,7 @@ function BrowserSettingControl({connection}:{connection:ReturnType<typeof useWor
     <div><strong>内置浏览器</strong><small>{status?.state === "ready" ? "Chrome 已就绪" + (status.version ? " · " + status.version : "") :
       status?.state === "starting" ? "正在启动 Chrome…" :
       status?.state === "installing" ? "正在安装 Chrome" + (status.progress != null ? " · " + Math.round(status.progress) + "%" : "") :
-      status?.state === "failed" ? (status.error || "Chrome 启动失败") : "启用后优先使用已安装的固定版本 Google Chrome；缺少时按原流程下载。"}</small>
+      status?.state === "failed" ? (status.error || "Chrome 启动失败") : "优先使用本机 Chrome 或 Chromium，未找到时会单独下载 Chrome。"}</small>
       {(error || network) && <small role="alert">{error || network}</small>}</div>
     {status?.state === "failed" && <button onClick={() => void update("retry")}>重试</button>}
     <button className="browser-switch" type="button" role="switch" aria-label="启用内置浏览器" aria-checked={!!status?.enabled} disabled={!status || saving}

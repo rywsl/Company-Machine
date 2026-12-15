@@ -834,7 +834,7 @@ export function ForemanCopilotDock({
       )}
 
       {foreman.setup_required && !runtimeState && (
-        <div className="context-note foreman-setup-state" role="status">厂长运行环境暂不可用，请检查本机 Harness 或项目资源。</div>
+        <div className="context-note foreman-setup-state" role="status">请先选择厂长使用的 Harness 和模型。</div>
       )}
 
       {firstRequest && (
@@ -1115,7 +1115,7 @@ export function ForemanCopilotDock({
               disabled={!chatReady}
               onChange={(event) => handleTextChange(event.target.value)}
               onKeyDown={handleInputKeyDown}
-              placeholder={chatReady ? (appendToInboxId ? "补充当前会话的信息" : "和 Foreman 一起工作") : "先配置 Foreman 的接口密钥"}
+              placeholder={chatReady ? (appendToInboxId ? "补充当前会话的信息" : "和 Foreman 一起工作") : "先配置厂长 Harness"}
               rows={3}
             />
             {mentionQuery !== null && <MentionPicker query={mentionQuery} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => setMentionQuery(null)} />}
@@ -1144,12 +1144,12 @@ export function ForemanCopilotDock({
               }}
             />
             <div className="composer-setting">
-              <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "permission" ? null : "permission")} disabled={inlineSaving}>
+              <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "permission" ? null : "permission")} disabled={inlineSaving || foreman.runtime_provider === "local"}>
                 {permissionLabel}
               </button>
               {composerMenu === "permission" && (
                 <div className="composer-settings-menu permission-menu">
-                  <button type="button" className={executionMode === "trusted_container" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "trusted_container" })}>可信容器</button>
+                  {foreman.runtime_provider !== "local" && <button type="button" className={executionMode === "trusted_container" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "trusted_container" })}>可信容器</button>}
                   <button type="button" className={executionMode === "native_host" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "native_host" })}>本机 Harness</button>
                 </div>
               )}
