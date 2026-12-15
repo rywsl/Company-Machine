@@ -14,6 +14,13 @@ type Data = Record<string, unknown>;
 type Issue = { kind: "configuration" | "resource"; code: string; cell?: number; subject?: string };
 type CellResources = { cell: number; epoch: string; manifest_digest: string; runtime: string; machines: string[]; qualification_reference_digests: string[] };
 
+const requiredMatrixProducts = [
+  "Machine:openmontage@1",
+  "Machine:minimax-h3@1",
+  "Machine:minimax-dance@1",
+  "Machine:grok-dance@1",
+] as const;
+
 class InputIssue extends Error {
   constructor(readonly issue: Issue) { super(issue.code); }
 }
@@ -193,8 +200,7 @@ export async function inspectM17LiveResources(path: string, scope: Scope) {
       }
       const products = new Set(report.cells.flatMap(({ machines }) => machines));
       if (scope === "matrix") {
-        const closure = Bun.YAML.parse(readFileSync(join(import.meta.dir, "../plan/evidence/m17/closure.yaml"), "utf8")) as { required_live_products: Array<{ machine_key: string }> };
-        for (const { machine_key } of closure.required_live_products) products.add(machine_key);
+        for (const product of requiredMatrixProducts) products.add(product);
       }
       for (const product of [...products].sort()) {
         try {

@@ -10,6 +10,8 @@
 - 实现：`backend/src/objective-evaluation.ts#evaluateObjectiveContract`
 - 实现：`backend/src/objective-source-closure.ts#inspectObjectiveSourceClosure`
 - 实现：`backend/src/objective-source-release.ts#releaseObjectiveSource`
+- 实现：`tools/m17-live-resources.ts#inspectM17LiveResources`
+- 实现：`tools/m17-witness.ts#runM17ProtocolWitness`
 
 ## 3. 接口
 
@@ -24,7 +26,8 @@
 1. 按本周期事件水位、派工、运行、工位、最终尝试和输入输出核验证据。不能把缓存命中、旧运行或调用者声明的成功当作本轮执行。
 2. 任务失败可在选择证据前确定失败。Job 成功仍需满足契约断言。有效结算同时更新周期和预算预留。失效的结算领取可以回收，最多尝试 3 次。
 3. 迁移检查沿历史证据核对冻结内容并报告未解析的资源提供方。来源释放与目的端接纳独立记录，恢复按代次核对接受者。
-4. `tools/m17-witness.ts` 的协议见证检查当前异步入口产生的新观测与事件，绑定源码和运行身份。预检通过仅表示所选资源具备启动条件。
+4. `bun run tools/m17-live-resources.ts c10 CONFIG` 按固定的 Registry 提交核对单格产线依赖及资源引用。将 `c10` 换成 `matrix` 后，还会检查四个独立的部署根、领域与运行时的交叉组合，以及四项必需产品。返回 `resources_resolved` 只表示引用可解析，工具不校验授权或产品资格，也不调用供应商。
+5. `bun run tools/m17-witness.ts preflight protocol CONFIG` 检查启动条件。`bun run tools/m17-witness.ts protocol DESTINATION CONFIG` 执行协议见证，检查当前异步入口产生的新观测与事件，绑定源码和运行身份。
 
 ## 6. 错误
 
@@ -37,6 +40,7 @@
 - 验收：`backend/tests/objective-source-closure.test.ts#Objective closure follows historical evidence, verifies frozen bytes, and reports unresolved providers`
 - 验收：`backend/tests/objective-authority.test.ts#remote Objective restore acceptance fences resume and records one actor per generation`
 - 验收：`backend/tests/m17-witness.test.ts#M17 protocol witness starts the current Async entry and verifies a fresh governed observation and event`
+- 验收：`backend/tests/m17-live-resources.test.ts#formal resource inventory pins Git and checks only the product and auth references consumed by one C10 selection`
 
 核对证据可信度、结算与预算的一致性、冻结内容和恢复接纳。协议见证必须拒绝旧运行标识和没有新增事件的报告。
 
