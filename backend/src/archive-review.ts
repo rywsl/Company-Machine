@@ -493,7 +493,7 @@ async function reviewPortableBlob(
   }
 }
 
-export type ArchiveDocumentOptions = { includeSensitive?: readonly string[]; requireDefinitions?: boolean; signal?: AbortSignal };
+export type ArchiveDocumentOptions = { mode?: "composition"; includeSensitive?: readonly string[]; requireDefinitions?: boolean; signal?: AbortSignal };
 
 export class ArchiveDefinitionError extends Error {
   constructor(readonly resource: string, readonly reason: ArchiveReviewReason) {

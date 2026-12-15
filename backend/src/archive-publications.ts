@@ -10,7 +10,7 @@ export const archivePublicationSchema = `CREATE TABLE IF NOT EXISTS archive_publ
 );`;
 
 // Ownership follows the persisted Registry run binding, never a station name shared by several businesses.
-export async function capturePublications(db: AsyncStateDatabase, systemId: string, secrets: readonly string[]) {
+export async function capturePublications(db: AsyncStateDatabase, systemId: string, secrets: readonly string[] | null) {
   const archived = await db.query<{receipt: string}>("SELECT receipt FROM archive_publication_receipts WHERE business_system_id=? ORDER BY identity_digest").all(systemId);
   const result = archived.map(row => JSON.parse(row.receipt) as Receipt);
   if ((await asyncTableColumns(db, "async_business_registry_runs")).size && (await asyncTableColumns(db, "receipts")).size) {
@@ -22,7 +22,7 @@ export async function capturePublications(db: AsyncStateDatabase, systemId: stri
       result.push({ ...receipt, inputs: JSON.parse(row.inputs), locator: JSON.parse(row.locator), items: JSON.parse(row.items) } as Receipt);
     }
   }
-  return sanitizePortableValue(result, secrets);
+  return secrets === null ? result : sanitizePortableValue(result, secrets);
 }
 
 export async function restorePublications(db: AsyncStateDatabase, id: string, value: unknown) {

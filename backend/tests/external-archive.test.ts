@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
@@ -9,7 +9,77 @@ import { openAsyncBusinessStore } from "../src/async-db";
 import { digestBytes } from "../src/legacy/foundation";
 import type { ExternalResourceAdapter, ResourceObject } from "../src/external-resource-types";
 import { wikibaseResource } from "../src/wikibase-resource";
-import { importBusinessBundleDirectory, writeBusinessBundleDirectory } from "../src/business-bundle";
+import { importBusinessBundleDirectory, readBusinessBundleFile, writeBusinessBundleDirectory } from "../src/business-bundle";
+import { createAsyncApp } from "../src/async-server";
+
+test("Web bundle replaces Vault values in an external file restored through the target binding", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-external-archive-"));
+  const sourceConfig = join(root, "source-resources.json");
+  const targetConfig = join(root, "target-resources.json");
+  const seller = createAsyncApp({ root: join(root, "source"), env: { MAO_BUSINESS_RESOURCE_CONFIG: sourceConfig }, dispatchers: {} });
+  const buyer = createAsyncApp({ root: join(root, "target"), env: { MAO_BUSINESS_RESOURCE_CONFIG: targetConfig }, dispatchers: {} });
+  const base = "http://localhost/api/v1/business-bundles";
+  try {
+    const source = await seller.store;
+    const system = await source.createBusinessSystem({
+      name: "External file production",
+      metadata: { businessResources: [{ id: "data", adapter: "files" }] },
+    });
+    const project = await source.createProject({ name: "External data", businessSystemId: system.id });
+    const vaultRef = "vault://secret/external-file-fixture";
+    const vaultValue = "external-file-seller-credential";
+    const secret = await source.createSecretRequest({ projectId: project.id, name: "REGISTER_KEY", vaultRef });
+    await seller.storage.secret.put(vaultRef, vaultValue);
+    await source.markSecretAvailable(secret.id);
+    const key = "register.txt";
+    const localFile = join(root, "seller-register.txt");
+    const target = join(root, "target-files");
+    const contents = (value: string) => "Customer name: Example Person\r\nDemo URL: https://example.invalid/?token=column-label\r\nLicense: " + value + "\r\n";
+    const original = contents(vaultValue);
+    await Bun.write(localFile, original);
+    await Bun.write(sourceConfig, JSON.stringify({
+      format: "mao.business-resource-config/1",
+      bindings: { [system.id]: { data: { adapter: "files", source: { files: [{ key, path: localFile, text: true }] } } } },
+    }));
+    await Bun.write(targetConfig, JSON.stringify({
+      format: "mao.business-resource-config/1",
+      bindings: { [system.id]: { data: { adapter: "files", target: { directory: target, files: [key], textFiles: [key] } } } },
+    }));
+    const exported = await seller.fetch(new Request(base + "/export", {
+      method: "POST", body: JSON.stringify({ targets: [{ id: system.id }] }),
+    }));
+    expect(exported.status).toBe(200);
+    const archive = await exported.arrayBuffer();
+    expect(new TextDecoder().decode(archive)).not.toContain(vaultValue);
+    expect(new TextDecoder().decode(archive)).not.toContain(vaultRef);
+    const archivePath = join(root, "external.zip");
+    await Bun.write(archivePath, archive);
+    const verified = await readBusinessBundleFile(archivePath);
+    expect(verified.manifest.blobs.map(({ digest }) => digest)).not.toContain(digestBytes(new TextEncoder().encode(original)));
+    expect(validateExternalResources(verified.documents[0].externalResources)).toMatchObject([{ id: "data", status: "included" }]);
+    const imported = await buyer.fetch(new Request(base + "/import", {
+      method: "POST", headers: { "content-type": "application/zip" }, body: archive,
+    }));
+    expect(imported.status).toBe(202);
+    const pending = await imported.json() as { pendingCredentials: boolean; installationId: string; credentials: Array<{ id: string; name: string }> };
+    expect(pending.pendingCredentials).toBe(true);
+    expect(pending.credentials).toHaveLength(1);
+    const [credential] = pending.credentials;
+    expect(credential.name).toBe(secret.name);
+    expect(existsSync(join(target, key))).toBe(false);
+    const targetValue = "buyer-register-key";
+    const installed = await buyer.fetch(new Request(base + "/" + pending.installationId + "/credentials", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: credential.id, value: targetValue }),
+    }));
+    expect(installed.status).toBe(201);
+    expect(await Bun.file(join(target, key)).text()).toBe(contents(targetValue));
+    const bytes = new TextEncoder().encode(contents(targetValue));
+    expect(await buyer.storage.blob.get(digestBytes(bytes))).toEqual(bytes);
+  } finally {
+    await Promise.all([seller.shutdown(), buyer.shutdown()]);
+    if (root.startsWith(join(tmpdir(), "mao-web-external-archive-"))) await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
 
 test("external archive uses pinned Registry declarations, binds AI review to CAS bytes, and can rebind missing resources", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-external-archive-test-"));

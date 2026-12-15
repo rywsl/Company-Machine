@@ -8,20 +8,25 @@ import { missingArchiveReviewResources, reviewPortableArchiveDocument, selectedA
 import { canonicalJson } from "./legacy/foundation";
 import { MachineDevelopment, machineIdentifier, machineObject } from "./machine-development";
 import { validateMachineDevelopmentArchive } from "./machine-development-archive";
+import type { Substitution } from "./archive-linked-credentials";
+import { pendingNativeCredentialReferences, readArchiveResourceResults, resumeNativeCredentialSubstitutions, storeNativeCredentialReferences, type NativeCredentialReferences } from "./archive-native-credential-rebind";
 
 type Json = Record<string, unknown>;
-type Capture = ArchiveReviewContext & { blob: BlobProvider };
-type Restore = { env?: NodeJS.ProcessEnv; beforeManagedCreate?: import("./machine-postgres").BeforeMachinePostgresCreate; store: AsyncBusinessStore; root: string; blob: BlobProvider; secret?: SecretProvider };
+type Capture = ArchiveReviewContext & { blob: BlobProvider; substitutions?: readonly Substitution[] };
+type Restore = { env?: NodeJS.ProcessEnv; substitutions?: readonly Substitution[]; beforeManagedCreate?: import("./machine-postgres").BeforeMachinePostgresCreate; store: AsyncBusinessStore; root: string; blob: BlobProvider; secret?: SecretProvider };
 type InstallationRow = { installation_id: string; source_system_id: string; resources: string; results: string };
 
 export type ArchiveInstallation = {
   installationId: string; sourceSystemId: string; resources: ReturnType<typeof validateExternalResources>; results: ResourceRestoreResult[];
   reviewOmissions: string[];
+  nativeCredentialRefs?: NativeCredentialReferences;
 };
 
 export type ArchiveCaptureCut = { cutSystemId?: string; machineCut?: ReadonlySet<string> };
 
-function archiveSelection(systemId: string, selection: ArchiveDocumentOptions["includeSensitive"]) {
+function archiveSelection(systemId: string, options: ArchiveDocumentOptions) {
+  if (options.mode === "composition") return ["*"];
+  const selection = options.includeSensitive;
   const scope = "system/" + encodeURIComponent(systemId);
   const prefix = scope + "/";
   return selection?.flatMap(item => {
@@ -39,7 +44,7 @@ export async function withArchiveCuts<T>(
   const plans = await Promise.all(members.map(async systemId => {
     const row = await archiveInstallationRow(context.store, systemId);
     const installed = row && installedResourceBindings(row);
-    return planMachinePostgresArchive(context, systemId, archiveSelection(systemId, options.includeSensitive), installed ?? undefined);
+    return planMachinePostgresArchive(context, systemId, archiveSelection(systemId, options), installed ?? undefined);
   }));
   const cuts = new Map<string, ArchiveCaptureCut>();
   const next = (index: number): Promise<T> => index === members.length ? work(cuts)
@@ -55,7 +60,7 @@ export async function prepareArchiveDocument(document: Json, context: Capture, o
   delete source.archiveReview;
   delete source.externalResources;
   const systemId = String((source.system as Json)?.id);
-  const selection = { ...options, includeSensitive: archiveSelection(systemId, options.includeSensitive) };
+  const selection = { ...options, includeSensitive: archiveSelection(systemId, options) };
   if (options.requireDefinitions || selectedArchiveResource(selection.includeSensitive, "platform/continuity", systemId)) {
     const development = new MachineDevelopment(context);
     const records = await development.list(systemId);
@@ -69,6 +74,10 @@ export async function prepareArchiveDocument(document: Json, context: Capture, o
   const row = await archiveInstallationRow(context.store, systemId);
   const installation = row ? installedResourceBindings(row) : undefined;
   await captureExternalResources(source, { ...context, ...selection, installation });
+  if (options.mode === "composition") {
+    validateArchivePayload(source);
+    return source;
+  }
   const reviewed = await reviewPortableArchiveDocument(source, context, selection);
   if (source.externalResources !== undefined) reviewed.externalResources = validateExternalResources(source.externalResources);
   validateArchivePayload(reviewed);
@@ -93,7 +102,9 @@ export async function prepareArchiveRestore(documents: readonly Json[], context:
   for (const doc of documents) {
     const resources = validateExternalResources(doc.externalResources);
     const results = resources.length ? await restoreExternalResources(doc, { ...context, installationId }) : [];
-    installations.push({ installationId, sourceSystemId: String((doc.system as Json).id), resources, results, reviewOmissions: missingArchiveReviewResources(doc) });
+    const nativeCredentialRefs = await pendingNativeCredentialReferences(resources, results, context.blob, context.substitutions);
+    installations.push({ installationId, sourceSystemId: String((doc.system as Json).id), resources, results, reviewOmissions: missingArchiveReviewResources(doc),
+      ...(nativeCredentialRefs.size && { nativeCredentialRefs }) });
   }
   return installations;
 }
@@ -110,7 +121,8 @@ export async function installWithArchiveResources<T>(documents: readonly Json[],
 export async function recordArchiveInstallation(db: AsyncStateDatabase, id: string, installation?: ArchiveInstallation) {
   if (!installation?.resources.length) return;
   await db.query("INSERT INTO archive_resource_installations(business_system_id,installation_id,source_system_id,resources,results) VALUES (?,?,?,?,?)")
-    .run(id, installation.installationId, installation.sourceSystemId, canonicalJson(installation.resources), canonicalJson(installation.results));
+    .run(id, installation.installationId, installation.sourceSystemId, canonicalJson(installation.resources),
+      canonicalJson(storeNativeCredentialReferences(installation.results, installation.nativeCredentialRefs)));
   await commitAllocations(db, installation.installationId, installation.results);
 }
 
@@ -132,7 +144,7 @@ export async function missingArchiveBindings(store: AsyncBusinessStore, id: stri
   ]);
   const omitted = system?.metadata.archiveReviewMissing;
   const missing = Array.isArray(omitted) ? omitted.filter((resource): resource is string => typeof resource === "string") : [];
-  const external = row ? (JSON.parse(row.results) as ResourceRestoreResult[]).filter(item => item.required && item.status === "needs_binding").map(item => item.id) : [];
+  const external = row ? readArchiveResourceResults(row.results).results.filter(item => item.required && item.status === "needs_binding").map(item => item.id) : [];
   return [...missing, ...external];
 }
 
@@ -144,10 +156,12 @@ export async function rebindArchiveResources(id: string, context: Restore) {
   const restore = async (beforeManagedCreate?: Restore["beforeManagedCreate"]) => {
     const current = await archiveInstallationRow(context.store, id);
     if (!current || current.installation_id !== row.installation_id) throw new Error("archive installation changed");
-    const results = await resumeExternalBindings(doc, { ...context, beforeManagedCreate, installationId: row.installation_id, priorResults: installedResourceBindings(current).results });
+    const { results: priorResults, references } = readArchiveResourceResults(current.results);
+    const substitutions = await resumeNativeCredentialSubstitutions(references, context.secret);
+    const results = await resumeExternalBindings(doc, { ...context, substitutions, beforeManagedCreate, installationId: row.installation_id, priorResults });
     await context.store.transaction(async db => {
       await db.query("UPDATE archive_resource_installations SET results=? WHERE business_system_id=? AND installation_id=?")
-        .run(canonicalJson(results), id, row.installation_id);
+        .run(canonicalJson(storeNativeCredentialReferences(results, references)), id, row.installation_id);
       await commitAllocations(db, row.installation_id, results);
     });
     return results;
@@ -166,6 +180,6 @@ function installedResourceBindings(row: InstallationRow): InstalledResourceBindi
     installationId: row.installation_id,
     sourceSystemId: row.source_system_id,
     resources: validateExternalResources(JSON.parse(row.resources)),
-    results: JSON.parse(row.results) as ResourceRestoreResult[],
+    results: readArchiveResourceResults(row.results).results,
   };
 }

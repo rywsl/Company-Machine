@@ -1,7 +1,7 @@
+import { ArchiveCredentialInputRequired, type ArchiveCredentials } from "./archive-linked-credentials";
 import { isRecycled } from "./business-recycle";
-import { FactoryError } from "./legacy/errors";
 import { importBusinessBundleFile, writeBusinessBundleDirectory, writeBusinessBundleFile, type BusinessBundleManifest, type BusinessBundleTarget, type BundleContext } from "./business-bundle";
-import { publishArchiveDownload } from "./archive-transfer";
+import { publishArchiveDownload, stageArchiveCredentials } from "./archive-transfer";
 import { missingArchiveBindings } from "./archive-workflow";
 import { writeArchiveStream } from "./business-archive-files";
 import { ArchiveDefinitionError } from "./archive-review";
@@ -15,18 +15,14 @@ const json = (body: unknown, status = 200) => Response.json(body, { status, head
 const failure = (status: number, code: string, message: string) => json({ code, message }, status);
 
 async function exportSummary(directory: string, manifest: BusinessBundleManifest) {
-  const counts = { systems: manifest.systems.length, units: 0, records: 0, files: manifest.blobs.length, redacted: 0, omitted: 0 };
+  const counts = { systems: manifest.systems.length, units: 0, records: 0, files: manifest.blobs.length, omitted: 0 };
   for (const entry of manifest.systems) {
     const doc = await Bun.file(join(directory, entry.path)).json() as {
-      units?: unknown[]; records?: unknown[]; archiveReview?: { receipts: Array<{ decision: string }> };
+      units?: unknown[]; records?: unknown[];
       externalResources?: Array<{ status: string }>;
     };
     counts.units += doc.units?.length ?? 0;
     counts.records += doc.records?.length ?? 0;
-    for (const receipt of doc.archiveReview?.receipts ?? []) {
-      if (receipt.decision === "redact") counts.redacted++;
-      if (receipt.decision === "omit") counts.omitted++;
-    }
     for (const resource of doc.externalResources ?? []) if (resource.status === "omitted") counts.omitted++;
   }
   return counts;
@@ -51,29 +47,16 @@ export async function exportBusinessBundleResponse(request: Request, options: Op
     const body = request.body ? await request.json() as Record<string, unknown> : {};
     const selected = targets(body.targets);
     if (!selected) return failure(400, "BUNDLE_TARGETS_INVALID", "导出目标必须是非空生产单元列表");
-    const includeSensitive = body.includeSensitive;
-    if (includeSensitive !== undefined && (!Array.isArray(includeSensitive)
-      || !includeSensitive.every((item) => typeof item === "string" && item.length > 0))) return failure(400, "BUNDLE_RESOURCES_INVALID", "敏感资源标识格式无效");
     temp = mkdtempSync(join(tmpdir(), "mao-bundle-http-export-"));
     const directory = join(temp, "bundle");
     const file = join(temp, "business.zip");
-    const manifest = await writeBusinessBundleDirectory(options, selected, directory, { includeSensitive, requireDefinitions: true, signal: request.signal });
+    const manifest = await writeBusinessBundleDirectory(options, selected, directory, { mode: "composition", signal: request.signal });
     await writeBusinessBundleFile(file, directory, manifest);
     const summary = request.headers.get("accept")?.includes("application/json") ? await exportSummary(directory, manifest) : undefined;
     const download = await publishArchiveDownload(request, options.root, "zip", file, options.store.clock);
     if (!summary || !download.ok) return download;
     return Response.json({ ...await download.json(), summary }, { status: download.status, headers: download.headers });
-  } catch (error) {
-    if (error instanceof ArchiveDefinitionError) {
-      const reasons = {
-        unconfigured: "缺少可用的归档审查 Agent", unavailable: "审查 Agent 或依赖资源不可用",
-        invalid_decision: "Agent 未返回有效的审查回执", sensitive: "Agent 无法生成可披露的副本或资源含凭据",
-        uninspectable: "资源格式或大小超出审查能力", dependency_omitted: "依赖未通过审查",
-      };
-      return failure(409, "ARCHIVE_DEFINITION_INCOMPLETE", `生产单元的运行定义未能导出（${error.resource}）：${reasons[error.reason]}`);
-    }
-    if (error instanceof FactoryError && error.code === "ASSET_SECRET") return failure(409, "ASSET_SECRET", "业务包包含需要移除的凭据");
-    if (error instanceof Error && /archive review|archive reviewer/i.test(error.message)) return failure(409, "ARCHIVE_REVIEW_REQUIRED", "请检查归档审查配置和审查结果");
+  } catch {
     return failure(400, "BUNDLE_EXPORT_FAILED", "业务 bundle 导出失败");
   } finally {
     if (temp) await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -96,7 +79,7 @@ export async function importBusinessBundleResponse(request: Request, options: Op
   }
 }
 
-export async function installBusinessBundleResponse(file: string, options: Options, installationId?: string): Promise<Response> {
+export async function installBusinessBundleResponse(file: string, options: Options, installationId = options.store.uuid(), credentials?: ArchiveCredentials): Promise<Response> {
   try {
     const previous = installationId ? (await options.store.listBusinessSystems(true)).filter((system) => system.metadata.bundleInstallationId === installationId) : [];
     for (const system of previous) {
@@ -107,7 +90,7 @@ export async function installBusinessBundleResponse(file: string, options: Optio
     const imported = previous.length ? {
       installationId,
       systems: previous.map(({ id, name, metadata }) => ({ id, name, kind: metadata.bundleMemberKind, sourceId: metadata.bundleSourceId })),
-    } : await importBusinessBundleFile(options, file, options.validateGraph, installationId);
+    } : await importBusinessBundleFile(options, file, options.validateGraph, installationId, credentials);
     const members = await Promise.all(imported.systems.map(async ({ id, name, sourceId, kind }) => ({
       id, name, sourceId, sourceKind: kind, state: "needs_acceptance", missing: await missingArchiveBindings(options.store, id),
     })));
@@ -119,6 +102,7 @@ export async function installBusinessBundleResponse(file: string, options: Optio
       members,
     }, 201);
   } catch (error) {
+    if (error instanceof ArchiveCredentialInputRequired) return stageArchiveCredentials(options.root, file, "zip", installationId, error.credentials, options.secret, options.store.clock);
     if (error instanceof ArchiveDefinitionError) return failure(409, "ARCHIVE_DEFINITION_INCOMPLETE",
       `此 ZIP 缺少运行定义（${error.resource}），请从原工厂重新导出生产单元`);
     return failure(400, "BUNDLE_IMPORT_FAILED", "业务 bundle 校验或安装失败");

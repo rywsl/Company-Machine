@@ -23,6 +23,9 @@ import { DELIVERY_EVENT_TYPES } from "./delivery-webhooks";
 import type { BusinessRun, BusinessSystem } from "./models";
 import type { SecretProvider } from "./providers";
 import { portableUri, sanitizePortableValue, sensitiveKey } from "./portable-sanitizer";
+import { createImportedCredentialCards, requiredPackageCredential } from "./package-credentials";
+import { captureArchiveCredentialBindings, restoreArchiveCredentialBindings, validateArchiveCredentialBindings } from "./archive-credential-bindings";
+import type { ArchiveCredentials, CompositionCredentials } from "./archive-linked-credentials";
 
 type Json = Record<string, unknown>;
 const schema = "mao.business-system/1";
@@ -36,10 +39,11 @@ function scrub(value: unknown, secrets: readonly string[], key = ""): unknown {
   return sanitizePortableValue(value, secrets, key);
 }
 
-function portableUrl(value: unknown): string | undefined {
+function portableUrl(value: unknown, original = false): string | undefined {
   if (typeof value !== "string") return undefined;
   try {
     const url = new URL(value);
+    if (original) return /^https?:$/.test(url.protocol) ? value : undefined;
     if (!/^https?:$/.test(url.protocol) || url.username || url.password
       || [...url.searchParams.keys()].some((key) => sensitiveKey(key) || /^key$/i.test(key))) return undefined;
     return portableUri(value);
@@ -126,11 +130,18 @@ export function validatePortableBusinessDocument(document: Json, validateGraph?:
   const graph = document.graph ?? object(source.metadata)?.graph;
   const error = graph === undefined ? undefined : validateGraph?.(graph);
   if (error) throw new Error("business system graph is invalid: " + error);
+  if (document.credentialBindings !== undefined) {
+    if (object(document.composition)?.version !== 1) throw new Error("unsupported archive credential bindings");
+    const ids = (items: Json[]) => new Set(items.flatMap(item => typeof item.id === "string" ? [item.id] : []));
+    validateArchiveCredentialBindings(document.credentialBindings, ids(rows(document.units, "units")),
+      ids(rows(document.projects, "projects").flatMap(project => rows(project.secretRequests, "secret requests"))));
+  }
   portableRegistryEntries(document.registry);
 }
 
 async function importPortableConnectors(
   db: AsyncStateDatabase, store: AsyncBusinessStore, document: Json, systemId: string, projectIds: ReadonlyMap<string, string>, at: string,
+  credentials?: ArchiveCredentials,
 ): Promise<void> {
   const ingress = rows(document.ingress, "ingress routes");
   const deliveries = rows(document.deliveryWebhooks, "delivery webhooks");
@@ -146,12 +157,13 @@ async function importPortableConnectors(
     await db.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
       .run(defaultProject, systemId, "Connection resources", "{}", at, at);
   }
-  const bind = async (projectId: string, kind: "ingress" | "delivery", connectorId: string, enabled: boolean) => {
+  const bind = async (projectId: string, kind: "ingress" | "delivery", connectorId: string, row: Json) => {
     const requestId = store.uuid();
-    const ref = "vault://secret/" + requestId;
+    const linked = credentials?.get(String(row.credentialId));
+    const ref = linked?.vaultRef ?? "vault://secret/" + requestId;
     const name = kind.toUpperCase() + "_" + connectorId.replace(/[^a-z0-9]/gi, "").slice(0, 40).toUpperCase();
     await db.query("INSERT INTO secret_requests(id,project_id,name,vault_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
-      .run(requestId, projectId, name, ref, "requested", JSON.stringify({ connector: { kind, id: connectorId, enabled } }), at, at);
+      .run(requestId, projectId, name, ref, linked ? "available" : "requested", JSON.stringify({ connector: { kind, id: connectorId, enabled: row.enabled === true } }), at, at);
     return ref;
   };
   const integer = (value: unknown, min: number, max: number) => {
@@ -168,7 +180,7 @@ async function importPortableConnectors(
       || typeof route.sourceKind !== "string" || !route.sourceKind) throw new Error("invalid portable ingress route");
     const routeId = store.uuid();
     if (typeof route.id === "string") routes.set(route.id, { id: routeId, project: projectId, originalProject: String(route.projectId) });
-    const ref = await bind(projectId, "ingress", routeId, route.enabled === true);
+    const ref = await bind(projectId, "ingress", routeId, route);
     await db.query("INSERT INTO ingress_routes(id,business_system_id,project_id,route,source_kind,target_line,input_port,auth_kind,secret_ref,auth_header,body_limit,rate_limit,replay_window_s,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(routeId, systemId, projectId, route.route, route.sourceKind,
         typeof route.targetLine === "string" ? route.targetLine : null,
@@ -180,13 +192,13 @@ async function importPortableConnectors(
   for (const delivery of deliveries) {
     const projectId = typeof delivery.projectId === "string" ? projectIds.get(delivery.projectId) : undefined;
     if (delivery.projectId !== undefined && !projectId) throw new Error("invalid portable delivery project");
-    const targetUrl = portableUrl(delivery.targetUrl);
+    const targetUrl = portableUrl(delivery.targetUrl, object(document.composition)?.version === 1);
     const events = Array.isArray(delivery.eventTypes) ? delivery.eventTypes : [];
     if (!targetUrl || !events.length || events.some((item) => !(DELIVERY_EVENT_TYPES as readonly unknown[]).includes(item))) {
       throw new Error("invalid portable delivery webhook");
     }
     const deliveryId = store.uuid();
-    const ref = await bind(projectId ?? defaultProject, "delivery", deliveryId, delivery.enabled === true);
+    const ref = await bind(projectId ?? defaultProject, "delivery", deliveryId, delivery);
     const sequence = await db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='business_events'").get();
     await db.query("INSERT INTO delivery_webhooks(id,business_system_id,project_id,target_url,event_types,secret_ref,auth_kind,enabled,max_attempts,backoff_seconds,timeout_seconds,created_at,updated_at,after_event_seq) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(deliveryId, systemId, projectId ?? null, targetUrl, JSON.stringify(events), ref, auth(delivery.authKind), 0,
@@ -234,6 +246,7 @@ export async function exportAsyncBusinessSystem(
   onSecret?: (value: string) => void,
   includeContinuity = false,
   harnessAccess?: Pick<ArchiveReviewContext, "archiveHarnessProfiles" | "archiveHarnessSecretRef">,
+  composition?: CompositionCredentials,
 ): Promise<Json | undefined> {
   const system = await store.getBusinessSystem(businessSystemId);
   if (!system) return undefined;
@@ -245,11 +258,13 @@ export async function exportAsyncBusinessSystem(
     ...deliveries.flatMap(({ secret_ref: ref }) => typeof ref === "string" ? [ref] : []),
   ]);
   const secrets: string[] = [];
+  const projectValue = (value: unknown) => composition ? value : scrub(value, secrets);
+  const vaultValues = new Map<string, string>();
   const units = await store.listBusinessUnits(businessSystemId);
   const profiles = await (harnessAccess?.archiveHarnessProfiles?.() ?? store.listHarnessProfiles());
   const bindings = units.map(unit => portableOperatorBinding(unit, profiles));
   const projectStates = await Promise.all(projects.map(async (project) => ({
-    project, sources: await store.listProjectSources(project.id), requests: await store.listSecretRequests(project.id),
+    project, sources: await store.listProjectSources(project.id), requests: await store.listSecretRequests(project.id, composition ? "composition" : "display"),
   })));
   const refs = new Set([
     ...projectStates.flatMap(({ requests }) => requests.filter(({ status }) => status === "available").map(({ vaultRef }) => vaultRef)),
@@ -262,22 +277,27 @@ export async function exportAsyncBusinessSystem(
   }
   for (const ref of refs) {
     const value = await readSecret(ref);
-    if (value) { secrets.push(value); onSecret?.(value); }
+    if (value) {
+      vaultValues.set(ref, value);
+      if (!composition) { secrets.push(value); onSecret?.(value); }
+    }
+    if (composition) composition.register(ref, value, "HARNESS_API_KEY", system.name, false);
   }
   const pendingAcceptance = object(system.metadata.portability)?.state === "needs_acceptance";
   const pendingConnectors = new Set(projectStates.flatMap(({ requests }) => requests.flatMap((request) =>
     object(request.metadata.connector)?.enabled === true ? [request.vaultRef] : [])));
   const projectDocuments = projectStates.map(({ project, sources, requests }) => ({
-      id: project.id, name: scrub(project.name, secrets), metadata: scrub(project.metadata, secrets),
+      id: project.id, name: projectValue(project.name), metadata: projectValue(project.metadata),
       sources: sources.map((source) => ({
         id: source.id, kind: source.kind,
-        ref: scrub(source.kind === "repo_url" ? portableUrl(source.repoUrl) : source.kind === "uploaded_file" ? source.fileRef : `intake://${project.id}`, secrets),
-        metadata: scrub(source.metadata, secrets),
+        ref: projectValue(source.kind === "repo_url" ? (composition ? source.repoUrl : portableUrl(source.repoUrl)) : source.kind === "uploaded_file" ? source.fileRef : `intake://${project.id}`),
+        metadata: projectValue(source.metadata),
       })),
-      secretRequests: [...new Map(requests.filter((request) => !connectorRefs.has(request.vaultRef)
+      secretRequests: [...new Map(requests.filter((request) => (composition || !connectorRefs.has(request.vaultRef))
         && !object(request.metadata.connector) && (request.status === "requested" || request.status === "available"))
         .map((request) => [request.name, request])).values()].map((request) => ({
-        id: request.id, name: request.name, status: "requested", metadata: scrub(request.metadata, secrets),
+        id: request.id, name: request.name, status: "requested", metadata: projectValue(request.metadata),
+        ...(composition && { credentialId: composition.register(request.vaultRef, vaultValues.get(request.vaultRef), request.name, system.name + " / " + project.name) }),
       })),
   }));
   const artifacts = await store.listBusinessSystemArtifacts(businessSystemId);
@@ -285,29 +305,46 @@ export async function exportAsyncBusinessSystem(
   const runs = [];
   for (const run of await store.listBusinessRuns(businessSystemId)) runs.push({ ...run, units: await store.listUnitRuns(run.id) });
   const { graph, portability: _portability, ...metadata } = system.metadata;
+  const credentialBindings = composition && await captureArchiveCredentialBindings(store.db, businessSystemId,
+    new Set(projectDocuments.flatMap(project => project.secretRequests.map(request => request.id))), async (ref, name) => {
+      const value = vaultValues.get(ref) ?? await readSecret(ref);
+      if (value) vaultValues.set(ref, value);
+      return composition.register(ref, value, name, system.name);
+    });
+  if (composition) {
+    for (const key of ["archiveReview", "archiveReviewMissing", "bundleInstallationId", "bundleMemberKind", "bundleSourceId", "packageInstallationId"]) delete metadata[key];
+    if (object(metadata.kernel)) {
+      const { registry_root, factory_root, ...kernel } = metadata.kernel as Json;
+      metadata.kernel = kernel;
+    }
+  }
   return {
     schema,
     exportedAt: store.timestamp(),
-    system: scrub({ ...system, metadata }, secrets),
-    ...(includeContinuity ? { continuity: await captureArchiveContinuity(store.db, businessSystemId, secrets) } : {}),
+    system: projectValue({ ...system, metadata }),
+    ...(credentialBindings?.length && { credentialBindings }),
+    ...(includeContinuity ? { continuity: await captureArchiveContinuity(store.db, businessSystemId, composition ? null : secrets) } : {}),
     graphMode: graph === undefined ? "default" : "explicit",
-    graph: scrub(graph ?? fallbackGraph, secrets),
-    units: units.map(({ profileId: _localProfileId, ...unit }, index) => scrub({
+    graph: projectValue(graph ?? fallbackGraph),
+    units: units.map(({ profileId: _localProfileId, ...unit }, index) => projectValue({
       ...unit, model: bindings[index]?.model ?? unit.model,
       harnessRuntime: bindings[index]?.definition.id ?? unit.harnessRuntime,
-    }, secrets)),
+    })),
     projects: projectDocuments,
-    records: artifacts.map((artifact) => ({ ...(object(scrub(artifact, secrets)) ?? {}), id: artifact.id, projectId: artifact.projectId, sourceId: artifact.sourceId })),
-    conversions: conversions.map((conversion) => scrub(conversion, secrets)),
-    runs: scrub(runs, secrets),
-    ingress: ingress.map(({ secretRef, ...route }) => scrub({ ...route, enabled: route.enabled || (pendingAcceptance && pendingConnectors.has(secretRef)) }, secrets)),
+    records: artifacts.map((artifact) => ({ ...(object(projectValue(artifact)) ?? {}), id: artifact.id, projectId: artifact.projectId, sourceId: artifact.sourceId })),
+    conversions: conversions.map((conversion) => projectValue(conversion)),
+    runs: projectValue(runs),
+    ingress: ingress.map(({ secretRef, ...route }) => projectValue({ ...route, enabled: route.enabled || (pendingAcceptance && pendingConnectors.has(secretRef)),
+      ...(composition && { credentialId: composition.register(secretRef, vaultValues.get(secretRef), "INGRESS_" + route.route, system.name) }),
+    })),
     deliveryWebhooks: deliveries.map((item) => {
       const raw = typeof item.event_types === "string" ? JSON.parse(item.event_types) as unknown : item.event_types;
-      return scrub({
-        id: item.id, projectId: item.project_id ?? undefined, targetUrl: portableUrl(item.target_url),
+      return projectValue({
+        id: item.id, projectId: item.project_id ?? undefined, targetUrl: portableUrl(item.target_url, Boolean(composition)),
+        ...(composition && { credentialId: composition.register(String(item.secret_ref), vaultValues.get(String(item.secret_ref)), "DELIVERY_WEBHOOK", system.name) }),
         eventTypes: raw, authKind: item.auth_kind, enabled: Boolean(Number(item.enabled)) || (pendingAcceptance && pendingConnectors.has(String(item.secret_ref))),
         maxAttempts: Number(item.max_attempts), backoffSeconds: Number(item.backoff_seconds), timeoutSeconds: Number(item.timeout_seconds),
-      }, secrets);
+      });
     }),
   };
 }
@@ -317,12 +354,15 @@ export async function importAsyncBusinessSystem(
   store: AsyncBusinessStore,
   document: Json,
   options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateDatabase; appendEvent?: boolean; registryRoot?: string; requireAcceptance?: boolean; archiveInstallation?: ArchiveInstallation;
-    reservedRecordIds?: ReadonlyMap<string, string>; upstreamRecordIds?: ReadonlyMap<string, string> } = {},
+    reservedRecordIds?: ReadonlyMap<string, string>; upstreamRecordIds?: ReadonlyMap<string, string>; credentials?: ArchiveCredentials } = {},
 ): Promise<{ id: string; name: string }> {
   validatePortableBusinessDocument(document, options.validateGraph);
   const source = object(document.system);
   if (document.schema !== schema || typeof source?.name !== "string" || !source.name.trim()) throw new Error("business system document schema or name is invalid");
   const projects = rows(document.projects, "projects");
+  const composition = object(document.composition)?.version === 1 && options.requireAcceptance === true;
+  if (document.credentialLinks !== undefined && !options.credentials) throw new Error("archive requires credential input");
+  const importValue = (value: unknown) => composition ? value : scrub(value, []);
   const units = rows(document.units, "units");
   const records = rows(document.records, "records");
   const conversions = rows(document.conversions, "conversions");
@@ -342,6 +382,8 @@ export async function importAsyncBusinessSystem(
     return newId;
   };
   const projectIds = new Map<string, string>();
+  const requestIds = new Map<string, string>();
+  const validatedRequestIds = new Set<string>();
   const sourceIds = new Map<string, { projectId: string; sourceId: string }>();
   const legacySourceIds = new Map<string, string>();
   if (Array.isArray(document.externalResources) && document.externalResources.length && !options.archiveInstallation) throw new Error("restore external archive resources before installing the business system");
@@ -353,6 +395,9 @@ export async function importAsyncBusinessSystem(
   const projectRows = projects.map((project) => {
     const id = allocate(project.id);
     if (typeof project.id === "string") projectIds.set(project.id, id);
+    for (const request of rows(project.secretRequests, "secret requests")) {
+      if (typeof request.id === "string") requestIds.set(request.id, allocate(request.id));
+    }
     const sources = rows(project.sources, "sources").map((sourceValue) => {
       const sourceId = allocate(sourceValue.id);
       if (typeof sourceValue.id === "string") sourceIds.set(sourceValue.id, { projectId: id, sourceId });
@@ -403,14 +448,19 @@ export async function importAsyncBusinessSystem(
   const importRows = async (database: AsyncStateDatabase) => {
     const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, portability: _oldPortability,
       archiveReviewMissing: _oldReviewMissing, kernel, ...restMetadata } = sourceMetadata;
-    const portableKernel = object(scrub(kernel, []));
+    const kernelFields = object(importValue(kernel));
+    const portableKernel = kernelFields && { ...kernelFields };
+    if (portableKernel) {
+      delete portableKernel.registry_root;
+      delete portableKernel.factory_root;
+    }
     const rewrittenKernel = object(rewrite(portableKernel, ids));
     if (rewrittenKernel?.inputs !== undefined && lineageIds !== ids) rewrittenKernel.inputs = rewrite(portableKernel?.inputs, lineageIds);
     const registryRequired = Boolean(portableKernel && !options.registryRoot);
     const needsAcceptance = options.requireAcceptance || registryRequired || reviewOmissions.length > 0;
     await database.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : source.status === "disabled" ? "disabled" : "active", JSON.stringify({
-        ...(rewrite(scrub(restMetadata, []), ids) as Json),
+        ...(rewrite(importValue(restMetadata), ids) as Json),
         ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }),
         ...(rewrittenKernel && options.registryRoot ? { kernel: { ...rewrittenKernel, registry_root: options.registryRoot } } : {}),
         ...(registryRequired ? { portable_registry_binding: rewrittenKernel } : {}),
@@ -427,12 +477,15 @@ export async function importAsyncBusinessSystem(
         const kind = sourceValue.kind;
         const ref = importedReference(sourceValue.ref, ids);
         await database.query("INSERT INTO project_sources(id,project_id,kind,repo_url,file_ref,local_folder,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)")
-          .run(sourceId, projectId, kind, kind === "repo_url" ? portableUrl(ref) ?? null : null, kind === "uploaded_file" ? ref ?? null : null, null, JSON.stringify(rewrite(scrub(object(sourceValue.metadata) ?? {}, []), ids)), now);
+          .run(sourceId, projectId, kind, kind === "repo_url" ? portableUrl(ref, composition) ?? null : null, kind === "uploaded_file" ? ref ?? null : null, null, JSON.stringify(rewrite(importValue(object(sourceValue.metadata) ?? {}), ids)), now);
       }
       for (const request of rows(project.secretRequests, "secret requests")) {
         if (!projectCredentialName(request.name)) throw new Error("invalid project credential name");
+        const linked = options.credentials?.get(String(request.credentialId));
+        const requestId = requestIds.get(String(request.id)) ?? store.uuid();
+        if (linked) validatedRequestIds.add(requestId);
         await database.query("INSERT INTO secret_requests(id,project_id,name,vault_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
-          .run(store.uuid(), projectId, request.name, `vault://secret/${store.uuid()}`, "requested", JSON.stringify(rewrite(object(request.metadata) ?? {}, ids)), now, now);
+          .run(requestId, projectId, request.name, linked?.vaultRef ?? `vault://secret/${store.uuid()}`, linked ? "available" : "requested", JSON.stringify(rewrite(object(request.metadata) ?? {}, ids)), now, now);
       }
     }
     for (const { unit, id } of unitRows) {
@@ -488,7 +541,22 @@ export async function importAsyncBusinessSystem(
     const authored = unitRows.filter(({ unit }) => unit.kind === "machine" && !Object.hasOwn(object(unit.metadata) ?? {}, "browserMachine"));
     await restoreMachineDevelopmentArchive(database, systemId, validateMachineDevelopmentArchive(object(document.continuity)?.machineDevelopment,
       authored.map(({ unit }) => ({ id: String(unit.id), projectId: typeof unit.projectId === "string" ? unit.projectId : undefined }))), machines, projectIds);
-    await importPortableConnectors(database, store, document, systemId, projectIds, now);
+    await importPortableConnectors(database, store, document, systemId, projectIds, now, options.credentials);
+    if (composition) await restoreArchiveCredentialBindings(database, document.credentialBindings, {
+      systemId, unitIds, requestIds, validatedRequestIds, credentials: options.credentials, timestamp: now, uuid: store.uuid,
+    });
+    if (options.credentials?.size) {
+      const validated = new Map([...options.credentials.values()].map(item => [item.vaultRef, item.verificationDigest]));
+      const imported = await database.query<{ id: string; vault_ref: string }>(
+        "SELECT r.id,r.vault_ref FROM secret_requests r JOIN projects p ON p.id=r.project_id WHERE p.business_system_id=? AND r.status='available'",
+      ).all(systemId);
+      for (const request of imported) {
+        const digest = validated.get(request.vault_ref);
+        if (digest) await database.query("INSERT INTO validator_runs(id,validator_id,request_id,status,verification_digest,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
+          .run(store.uuid(), "project-secret-structure@1", request.id, "passed", digest, now, now);
+      }
+    }
+    if (options.requireAcceptance) await createImportedCredentialCards(database, systemId, now, store.uuid);
     await restorePublications(database, systemId, object(document.continuity)?.publications);
     await recordArchiveInstallation(database, systemId, options.archiveInstallation);
     if (options.appendEvent !== false) await store.appendEventInTransaction(database, "business.system.imported", { businessSystemId: systemId, sourceSchema: schema });
@@ -553,10 +621,7 @@ export async function acceptAsyncBusinessSystem(
   const projects = await store.listProjects(id);
   const sources = (await Promise.all(projects.map(({ id }) => store.listProjectSources(id))))
     .flat().sort((left, right) => left.id.localeCompare(right.id));
-  const requests = (await Promise.all(projects.map(({ id }) => store.listSecretRequests(id)))).flat().filter((request) => {
-    const connector = object(request.metadata.connector);
-    return connector ? connector.enabled === true : request.status === "requested" || request.status === "available";
-  });
+  const requests = (await Promise.all(projects.map(({ id }) => store.listSecretRequests(id)))).flat().filter(requiredPackageCredential);
   const missing = [];
   for (const request of requests) {
     if (request.status !== "available" || !await secrets.has(request.vaultRef)) missing.push(request.name);

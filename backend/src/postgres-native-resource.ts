@@ -1,14 +1,32 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { open } from "node:fs/promises";
-import { join } from "node:path";
+import { open, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type { Substitution } from "./archive-linked-credentials";
 import { inspectPortableFile } from "./business-package";
 import { inlineResourceConnection, resourceObject, resourceSetting, type ResourceObject, type ResourcePart, type ReviewRecord } from "./external-resource-types";
 import { BunPostgresStateProvider } from "./storage-bun-sql";
 import { canonicalJson } from "./legacy/foundation";
+import { nativePostgresCredentialCommitment, readNativePostgresCredentialCommitment, rewriteNativePostgresTar } from "./postgres-tar-credentials";
 
 type Scope = "native-database" | "native-schema";
 type ToolProcess = { stdout: ReadableStream<Uint8Array>; exited: Promise<number>; kill(): void };
-type NativeManifest = { format: "mao.postgresql-native/1"; scope: Scope; schema: string | null; entries: string[] };
+type NativeManifest = {
+  format: "mao.postgresql-native/1"; scope: Scope; schema: string | null; entries: string[];
+  credentialPlaceholders?: string[];
+};
+
+export class MissingNativePostgresCredentials extends Error {
+  constructor() { super("PostgreSQL native archive credentials must be configured before restore"); }
+}
+
+export function resolveNativePostgresCredentials(manifest: NativeManifest, substitutions: readonly Substitution[]): Substitution[] {
+  const available = new Map(substitutions.map(item => [item.from, item]));
+  return (manifest.credentialPlaceholders ?? []).map(placeholder => {
+    const item = available.get(placeholder);
+    if (!item) throw new MissingNativePostgresCredentials();
+    return item;
+  });
+}
 
 export function nativePostgresScope(config: ResourceObject): Scope | undefined {
   if (config.mode === undefined || config.mode === "rows") return;
@@ -96,6 +114,7 @@ function nativeSigningKey(config: ResourceObject): string | undefined {
 
 export async function captureNativePostgres(
   config: ResourceObject, scope: Scope, stage: string, review: ReviewRecord, includeSensitive: boolean,
+  substitutions: readonly Substitution[] = [],
 ): Promise<ResourcePart[] | undefined> {
   // Client tools can include stored executable definitions and bytea values.
   // Only the explicit original-data path may capture a native dump.
@@ -105,11 +124,22 @@ export async function captureNativePostgres(
     const catalog = await db.query<{ entry: string }>(statisticsSql, [schema ?? null, schema ?? null]);
     const entries = catalog.map(({ entry }) => entry);
     const manifest: NativeManifest = { format: "mao.postgresql-native/1", scope, schema: schema ?? null, entries };
+    if (substitutions.some(item => entries.some(entry => entry.includes(item.from)) || schema?.includes(item.from))) {
+      throw new Error("a vault credential appears in a PostgreSQL catalog name");
+    }
     if (await review(manifest, () => false) === undefined) return;
     const args = command(config.dumpCommand, "pg_dump");
     const path = join(stage, "postgresql.dump");
-    await copyOutput(run([...args, "--format=custom", "--no-owner", "--no-acl", "--no-tablespaces", "--no-security-labels", "--exclude-schema=mao_archive_control",
-      ...(schema ? ["--schema=" + schema] : [])], { env }), path);
+    const original = substitutions.length ? join(stage, ".postgresql-original.dump") : path;
+    await copyOutput(run([...args, substitutions.length ? "--format=tar" : "--format=custom",
+      ...(substitutions.length ? ["--encoding=UTF8"] : []),
+      "--no-owner", "--no-acl", "--no-tablespaces", "--no-security-labels", "--exclude-schema=mao_archive_control",
+      ...(schema ? ["--schema=" + schema] : [])], { env }), original);
+    if (substitutions.length) {
+      const matched = await rewriteNativePostgresTar(original, path, substitutions, true);
+      await unlink(original);
+      if (matched.length) manifest.credentialPlaceholders = matched;
+    }
     const description = join(stage, "postgresql-native.json");
     const signingKey = nativeSigningKey(config);
     const signature = signingKey && sign(manifest, (await inspectPortableFile(path)).digest, signingKey);
@@ -129,7 +159,11 @@ export async function verifyNativePostgresArchive(
   const raw = resourceObject(JSON.parse(await Bun.file(description).text()));
   if (raw?.format !== "mao.postgresql-native/1" || raw.scope !== scope || raw.schema !== schema
     || !Array.isArray(raw.entries) || !raw.entries.every((entry) => typeof entry === "string")) throw new Error("PostgreSQL native archive scope differs from target");
-  const manifest: NativeManifest = { format: raw.format, scope, schema, entries: raw.entries };
+  const placeholders = raw.credentialPlaceholders;
+  if (placeholders !== undefined && (!Array.isArray(placeholders) || !placeholders.length
+    || placeholders.some(value => typeof value !== "string" || !value || value.includes("\0"))
+    || new Set(placeholders).size !== placeholders.length)) throw new Error("invalid PostgreSQL native archive credential placeholders");
+  const manifest: NativeManifest = { format: raw.format, scope, schema, entries: raw.entries, ...(placeholders && { credentialPlaceholders: placeholders }) };
   // Native archives contain executable DDL and require a local trust pin or authenticated receipt.
   const signingKey = nativeSigningKey(config);
   const authorized = config.trustedDumpDigest === actual || (
@@ -137,16 +171,28 @@ export async function verifyNativePostgresArchive(
     && timingSafeEqual(Buffer.from(raw.signature, "hex"), Buffer.from(sign(manifest, actual, signingKey), "hex"))
   );
   if (!authorized) throw new Error("PostgreSQL native archive trust binding is missing");
+  const commitment = await readNativePostgresCredentialCommitment(path);
+  if (commitment !== (placeholders && nativePostgresCredentialCommitment(placeholders))) {
+    throw new Error("PostgreSQL native archive credential binding does not match its dump");
+  }
   return manifest;
 }
 
 export async function restoreNativePostgres(
   config: ResourceObject, scope: Scope, files: ReadonlyMap<string, string>, restoreKey: string,
+  substitutions: readonly Substitution[] = [],
 ): Promise<void> {
   const manifest = await verifyNativePostgresArchive(config, scope, files);
-  const path = files.get("postgresql.dump")!;
+  const required = resolveNativePostgresCredentials(manifest, substitutions);
+  const original = files.get("postgresql.dump")!;
+  const path = required.length ? join(dirname(original), ".postgresql-credentials.dump") : original;
   const { db, env, schema } = nativeSettings(config, scope);
   try {
+    if (required.length) {
+      const matched = new Set<string>();
+      await rewriteNativePostgresTar(original, path, required.map(item => ({ ...item, onMatch() { matched.add(item.from); item.onMatch?.(); } })));
+      if (matched.size !== required.length) throw new Error("PostgreSQL native archive credential placeholders do not match its COPY data");
+    }
     const lock = schema ?? "database";
     const scopeArgs = [schema ?? null, schema ?? null];
     const keyArgs = [lock, restoreKey];
@@ -180,7 +226,10 @@ export async function restoreNativePostgres(
       if (JSON.stringify(catalog.map(({ entry }) => entry)) !== JSON.stringify(manifest.entries)) throw new Error("restored PostgreSQL catalog does not match the native snapshot");
       await tx.execute("UPDATE mao_archive_control.native_restores SET state='complete' WHERE scope=? AND restore_key=?", keyArgs);
     });
-  } finally { await db.close(); }
+  } finally {
+    try { await db.close(); }
+    finally { if (required.length) await unlink(path).catch(() => undefined); }
+  }
 }
 
 export async function verifyNativePostgres(config: ResourceObject, scope: Scope): Promise<void> {

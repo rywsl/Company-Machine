@@ -13,6 +13,23 @@ export async function importedArchive<T>(database: AsyncStateDatabase, installat
   return JSON.parse(row.result) as T;
 }
 
+/** Installation recovery must also recognize systems hidden from the normal listing. */
+export async function findBusinessArchiveInstallation(database: AsyncStateDatabase, installation: string,
+  kind?: "packageInstallationId" | "bundleInstallationId",
+): Promise<{ id: string; name: string } | undefined> {
+  const rows = await database.query<{ id: string; name: string; metadata: string }>(
+    "SELECT id,name,metadata FROM business_systems WHERE metadata LIKE ?",
+  ).all(`%${installation}%`);
+  for (const { id, name, metadata } of rows) {
+    try {
+      const fields = JSON.parse(metadata);
+      const matches = kind ? fields?.[kind] === installation
+        : fields?.bundleInstallationId === installation || fields?.packageInstallationId === installation;
+      if (matches) return { id, name };
+    } catch { /* Metadata from an unrelated row does not identify this installation. */ }
+  }
+}
+
 /** Commit the result and installation identity with all imported system records. */
 export async function installArchiveOnce<T>(transaction: AsyncStateDatabase, installation: string, digest: string, install: () => Promise<T>): Promise<T> {
   const claimed = await transaction.query(insertIgnore(transaction.dialect ?? "sqlite", "archive_import_receipts", ["installation_id","manifest_digest","result"], ["installation_id"]))

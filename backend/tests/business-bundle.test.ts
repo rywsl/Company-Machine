@@ -38,7 +38,7 @@ test("Web archive downloads and resumes uploads above the former total-size limi
     const exported = await seller.fetch(new Request(url("/api/v1/business-bundles/export"), {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ targets: [{ id: system.id }], includeSensitive: ["platform"] }),
+      body: JSON.stringify({ targets: [{ id: system.id }] }),
     }));
     expect(exported.status).toBe(201);
     const link = await exported.json() as { download: string; size: number };

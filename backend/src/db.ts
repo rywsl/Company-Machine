@@ -3,6 +3,7 @@ import { excludeCancelledForemanSource, excludeCancelledForemanTalk } from "./fo
 import { activeActionSql } from "./pending-actions";
 import { businessRecycleSchema } from "./business-recycle";
 import { FactoryError } from "./legacy/errors";
+import { projectSecretConnectorUpdate } from "./project-secret-update";
 import { cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
 import { constants } from "bun:sqlite";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
@@ -2990,9 +2991,10 @@ export class SqliteStore {
     };
   }
 
-  createSecretRequest(input: { projectId: string; name: string; vaultRef: string; status?: SecretRequest["status"]; metadata?: Record<string, unknown> }): SecretRequest {
+  createSecretRequest(input: { projectId: string; name: string; vaultRef: string; status?: SecretRequest["status"]; metadata?: Record<string, unknown> },
+    { reuseExisting = true }: { reuseExisting?: boolean } = {}): SecretRequest {
     return this.db.transaction(() => {
-      const existing = this.db.query<{ id: string }>("SELECT id FROM secret_requests WHERE project_id=? AND name=? AND status IN ('requested','available') ORDER BY status='available' DESC, created_at DESC, id DESC LIMIT 1")
+      const existing = reuseExisting && this.db.query<{ id: string }>("SELECT id FROM secret_requests WHERE project_id=? AND name=? AND status IN ('requested','available') ORDER BY status='available' DESC, created_at DESC, id DESC LIMIT 1")
         .get(input.projectId, input.name);
       if (existing) return this.getSecretRequest(existing.id)!;
       const timestamp = this.timestamp();
@@ -4135,9 +4137,14 @@ export class SqliteStore {
 
   replaceAvailableSecret(request: SecretRequest, stagedRef: string) {
     return this.db.transaction(() => {
+      const now = this.timestamp();
       const updated = this.db.query("UPDATE secret_requests SET vault_ref=?,updated_at=? WHERE id=? AND status='available' AND vault_ref=?")
-        .run(stagedRef, this.timestamp(), request.id, request.vaultRef);
+        .run(stagedRef, now, request.id, request.vaultRef);
       if (!updated.changes) return;
+      const connector = projectSecretConnectorUpdate(request, stagedRef, now);
+      if (connector && !this.db.query(connector.sql).run(...connector.values).changes) {
+        throw new FactoryError("SECRET_CONNECTOR_CHANGED", "project secret connector binding changed");
+      }
       const restarted = this.db.query<{ id: string; ownerToken: string }>(`
         SELECT unit.id,owner.token AS ownerToken FROM unit_runs AS unit
         JOIN business_units AS binding ON binding.id=unit.unit_id JOIN business_runs AS run ON run.id=unit.run_id
@@ -4157,8 +4164,8 @@ export class SqliteStore {
     }).immediate();
   }
 
-  hasProjectSecretReference(ref: string): boolean {
-    return Boolean(this.db.query("SELECT 1 FROM secret_requests WHERE vault_ref=?").get(ref));
+  hasProjectSecretReference(ref: string, exceptRequestId = ""): boolean {
+    return Boolean(this.db.query("SELECT 1 FROM secret_requests WHERE vault_ref=? AND id<>? AND status IN ('requested','available') LIMIT 1").get(ref, exceptRequestId));
   }
 
   recordSecretValidatorRun(input: { requestId: string; cardId?: string; validatorId: string; status: "passed" | "failed" | "inconclusive"; verificationDigest?: string; reason?: string }): { id: string; requestId: string; cardId?: string; validatorId: string; status: string; verificationDigest?: string; reason?: string; createdAt: string; updatedAt: string } {
@@ -4176,6 +4183,23 @@ export class SqliteStore {
     this.db.query("UPDATE secret_requests SET status=?, updated_at=? WHERE id=?").run(status, timestamp, id);
     this.recordSecretAudit(id, status, actor, undefined, detail);
     return this.getSecretRequest(id);
+  }
+
+  revokeProjectSecret(request: SecretRequest, rotate = false): SecretRequest | undefined {
+    if (request.status === "revoked") return rotate ? undefined : request;
+    return this.db.transaction(() => {
+      const at = this.timestamp();
+      const revoked = this.db.query("UPDATE secret_requests SET status='revoked',updated_at=? WHERE id=? AND vault_ref=? AND status=?")
+        .run(at, request.id, request.vaultRef, request.status);
+      if (!revoked.changes) return;
+      const replacement = `vault://secret/${this.uuid()}`;
+      const connector = projectSecretConnectorUpdate(request, replacement, at);
+      if (connector) this.db.query(connector.sql).run(...connector.values);
+      this.recordSecretAudit(request.id, "revoked", "user", undefined, rotate ? { reason: "rotation" } : {});
+      return rotate ? this.createSecretRequest({ projectId: request.projectId, name: request.name, vaultRef: replacement,
+        metadata: { ...request.metadata, rotated_from: request.id } }, { reuseExisting: false })
+        : { ...request, status: "revoked" as const, updatedAt: at };
+    }).immediate();
   }
 
   recordSecretAudit(requestId: string, action: string, actor: string, unitRunId?: string, detail: Record<string, unknown> = {}): void {

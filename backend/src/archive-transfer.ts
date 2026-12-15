@@ -5,9 +5,23 @@ import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { writeArchiveStream } from "./business-archive-files";
 import { ManagedDatabase } from "./sqlite";
 import { consumeFileChunks } from "./file-chunks";
+import type { SecretProvider } from "./providers";
+import { runProjectSecretValidator } from "./secret-validator";
 
 type ArchiveType = "zip" | "tar";
 type Upload = { type: ArchiveType; size: number; token: string };
+type ArchiveCredential = { id: string; name: string; projectName?: string };
+type PendingCredential = ArchiveCredential & { sourceId: string; vaultRef: string; ready: boolean };
+type CredentialStage = {
+  type: ArchiveType;
+  expiresAt: number;
+  credentials: PendingCredential[];
+  installAttempted?: boolean;
+  retryCredentialId?: string;
+  completed?: { status: number; body: unknown; credentialIds: string[] };
+};
+type CredentialInstall = (path: string, type: ArchiveType, installationId: string, credentials: ReadonlyMap<string, { value: string; vaultRef: string; verificationDigest?: string }>) => Promise<Response>;
+type IsArchiveInstalled = (installationId: string) => Promise<boolean>;
 const chunkLimit = 8 * 1024 * 1024;
 const retentionMs = 24 * 60 * 60 * 1000;
 const idPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -15,6 +29,7 @@ const lastTrim = new Map<string, number>();
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
 const failed = (status: number, code: string, message: string) => json({ code, message }, status);
 const transferRoot = (root: string) => resolve(root, "archive-transfers");
+const credentialRoot = (root: string) => join(transferRoot(root), "pending-credentials");
 const archiveNames = { zip: "mao-business-bundle.mao.zip", tar: "business.mao.tar" };
 const media = { zip: "application/zip", tar: "application/x-tar" };
 const productionClock = new SystemClock();
@@ -172,7 +187,208 @@ function claimUpload(directory: string): (() => void) | undefined {
   }
 }
 
-export async function handleArchiveUpload(request: Request, root: string, segments: string[], install: (path: string, type: ArchiveType, installationId: string) => Promise<Response>, clock: Clock = productionClock): Promise<Response> {
+function pendingCredentials(id: string, stage: CredentialStage): Response {
+  if (stage.completed) return json(stage.completed.body, stage.completed.status);
+  const remaining = stage.credentials.filter(item => !item.ready);
+  const retry = remaining.length ? [] : stage.credentials.filter(item => item.id === stage.retryCredentialId);
+  return json({
+    pendingCredentials: true,
+    installationId: id,
+    credentials: [...remaining, ...retry].map(({ id, name, projectName }) => ({ id, name, projectName })),
+  }, 202);
+}
+
+function expiredCredentials(): Response {
+  return failed(410, "ARCHIVE_CREDENTIALS_EXPIRED", "凭据填写已过期，请重新导入业务包");
+}
+
+async function readCredentialStage(directory: string): Promise<CredentialStage | undefined> {
+  return Bun.file(join(directory, "stage.json")).json().catch(() => undefined) as Promise<CredentialStage | undefined>;
+}
+
+async function writeCredentialStage(directory: string, stage: CredentialStage): Promise<void> {
+  const part = join(directory, "stage.part");
+  await writeFile(part, JSON.stringify(stage), { encoding: "utf8", mode: 0o600 });
+  await rename(part, join(directory, "stage.json"));
+}
+
+async function trimCredentials(root: string, vault: SecretProvider, clock: Clock, isInstalled?: IsArchiveInstalled): Promise<void> {
+  const parent = credentialRoot(root);
+  const now = clock.now().getTime();
+  if (now - (lastTrim.get(parent) ?? 0) < 60_000) return;
+  lastTrim.set(parent, now);
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  for (const entry of await readdir(parent, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !idPattern.test(entry.name)) continue;
+    const directory = join(parent, entry.name);
+    const stage = await readCredentialStage(directory);
+    const expiresAt = stage?.expiresAt ?? ((await stat(directory).catch(() => undefined))?.mtimeMs ?? now) + retentionMs;
+    if (now < expiresAt || (stage?.installAttempted && !isInstalled)) continue;
+    const release = claimUpload(directory);
+    if (!release) continue;
+    let expired = false;
+    try {
+      const current = await readCredentialStage(directory);
+      if (current && now < current.expiresAt) continue;
+      if (current && !current.completed && (!current.installAttempted || isInstalled && !await isInstalled(entry.name))) {
+        for (const item of current.credentials) await vault.delete(item.vaultRef);
+      } else if (current?.installAttempted && !current.completed && !isInstalled) continue;
+      await writeFile(join(directory, "expired"), "", { encoding: "utf8", mode: 0o600 });
+      expired = true;
+    } catch {
+      // Retry cleanup after a transient Vault or state database error.
+    } finally {
+      release();
+    }
+    if (expired) await removeStage(parent, entry.name).catch(() => undefined);
+  }
+}
+
+export async function stageArchiveCredentials(root: string, file: string, type: ArchiveType, installationId: string, credentials: ArchiveCredential[], secret: SecretProvider, clock: Clock = productionClock): Promise<Response> {
+  if (!idPattern.test(installationId) || !credentials.length || new Set(credentials.map(item => item.id)).size !== credentials.length) {
+    throw new Error("archive credential request is invalid");
+  }
+  await trimCredentials(root, secret, clock);
+  const parent = credentialRoot(root);
+  const directory = join(parent, installationId);
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  try { await mkdir(directory, { mode: 0o700 }); }
+  catch (error) { if ((error as { code?: string }).code !== "EEXIST") throw error; }
+  const release = claimUpload(directory);
+  if (!release) return failed(409, "ARCHIVE_CREDENTIALS_BUSY", "归档凭据正在处理，请稍后重试");
+  try {
+    const previous = await readCredentialStage(directory);
+    const now = clock.now().getTime();
+    if (previous) return now < previous.expiresAt ? pendingCredentials(installationId, previous) : expiredCredentials();
+    const destination = join(directory, "payload");
+    await copyFile(file, destination);
+    const stage: CredentialStage = {
+      type,
+      expiresAt: now + retentionMs,
+      credentials: credentials.map(item => ({
+        id: randomUuid(), name: item.name, projectName: item.projectName, sourceId: item.id,
+        vaultRef: "vault://secret/" + randomUuid(), ready: false,
+      })),
+    };
+    await writeCredentialStage(directory, stage);
+    return pendingCredentials(installationId, stage);
+  } finally {
+    release();
+  }
+}
+
+async function credentialSubmission(request: Request): Promise<{ id: string; value: string } | undefined> {
+  if (!request.body) return;
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 128 * 1024) { await reader.cancel(); return; }
+      chunks.push(value);
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: unknown; value?: unknown } | null;
+    if (typeof body?.id === "string" && idPattern.test(body.id) && typeof body.value === "string") return { id: body.id, value: body.value };
+  } catch { return; }
+  finally { reader.releaseLock(); }
+}
+
+export async function handleArchiveCredentials(
+  request: Request, root: string, installationId: string, vault: SecretProvider, install: CredentialInstall,
+  isInstalled: IsArchiveInstalled, clock: Clock = productionClock,
+): Promise<Response> {
+  if (!idPattern.test(installationId)) return failed(404, "ARCHIVE_CREDENTIALS_NOT_FOUND", "找不到此归档凭据申请");
+  const input = await credentialSubmission(request);
+  if (!input) return failed(400, "ARCHIVE_CREDENTIALS_INVALID", "凭据申请或输入格式无效");
+  await trimCredentials(root, vault, clock, isInstalled);
+  const directory = join(credentialRoot(root), installationId);
+  if (!await readCredentialStage(directory)) return expiredCredentials();
+  const release = claimUpload(directory);
+  if (!release) return failed(409, "ARCHIVE_CREDENTIALS_BUSY", "归档凭据正在处理，请稍后重试");
+  try {
+    const stage = await readCredentialStage(directory);
+    if (!stage || clock.now().getTime() >= stage.expiresAt) return expiredCredentials();
+    if (stage.completed) {
+      return stage.completed.credentialIds.includes(input.id) ? pendingCredentials(installationId, stage)
+        : failed(404, "ARCHIVE_CREDENTIALS_NOT_FOUND", "找不到此归档凭据申请");
+    }
+    const item = stage.credentials.find(entry => entry.id === input.id);
+    if (!item) return failed(404, "ARCHIVE_CREDENTIALS_NOT_FOUND", "找不到此归档凭据申请");
+    const installed = stage.installAttempted && await isInstalled(installationId);
+    if (!installed && (!item.ready || item.id === stage.retryCredentialId)) {
+      const structure = await runProjectSecretValidator({ name: item.name, readSecret: async () => input.value });
+      if (!structure.ok) return json({ code: "SECRET_VALIDATION_FAILED", reason: structure.code, message: "凭据验证失败，请检查输入后重试" }, 422);
+      const previous = item.ready ? await vault.get(item.vaultRef) : undefined;
+      let validation: Awaited<ReturnType<typeof runProjectSecretValidator>> | undefined;
+      try {
+        await vault.put(item.vaultRef, input.value);
+        validation = await runProjectSecretValidator({ name: item.name, value: input.value, readSecret: () => vault.get(item.vaultRef) });
+        if (validation.ok) {
+          const updated = { ...stage, credentials: stage.credentials.map(entry => entry === item ? { ...entry, ready: true } : entry) };
+          if (updated.credentials.every(entry => entry.ready)) updated.retryCredentialId = item.id;
+          await writeCredentialStage(directory, updated);
+          item.ready = true;
+          stage.retryCredentialId = updated.retryCredentialId;
+        }
+      } catch { validation = undefined; }
+      if (!validation?.ok) {
+        let restored = false;
+        if (previous !== undefined) {
+          try {
+            await vault.put(item.vaultRef, previous);
+            restored = await vault.get(item.vaultRef) === previous;
+          } catch { /* Mark the credential pending when the prior value cannot be restored. */ }
+        }
+        if (!restored) {
+          await vault.delete(item.vaultRef).catch(() => undefined);
+          if (item.ready) {
+            item.ready = false;
+            await writeCredentialStage(directory, stage);
+          }
+        }
+        if (validation) return json({ code: "SECRET_VALIDATION_FAILED", reason: validation.code, message: "凭据写入校验失败，请重试" }, 422);
+        return failed(503, "ARCHIVE_CREDENTIALS_UNAVAILABLE", "暂时无法保存归档凭据，请重试");
+      }
+    }
+    const values = new Map<string, { value: string; vaultRef: string; verificationDigest?: string }>();
+    if (!installed) {
+      if (stage.credentials.some(entry => !entry.ready)) return pendingCredentials(installationId, stage);
+      for (const entry of stage.credentials) {
+        const value = await vault.get(entry.vaultRef);
+        const validation = await runProjectSecretValidator({ name: entry.name, readSecret: async () => value });
+        if (!validation.ok || value === undefined) entry.ready = false;
+        else values.set(entry.sourceId, { value, vaultRef: entry.vaultRef, verificationDigest: validation.verificationDigest });
+      }
+      if (stage.credentials.some(entry => !entry.ready)) {
+        await writeCredentialStage(directory, stage);
+        return pendingCredentials(installationId, stage);
+      }
+      stage.installAttempted = true;
+      await writeCredentialStage(directory, stage);
+    }
+    const file = join(directory, "payload");
+    const result = await install(file, stage.type, installationId, values);
+    if (result.ok && result.status !== 202) {
+      const receipt: CredentialStage = { type: stage.type, expiresAt: stage.expiresAt, credentials: [], completed: {
+        status: result.status, body: await result.clone().json(), credentialIds: stage.credentials.map(entry => entry.id),
+      } };
+      await writeCredentialStage(directory, receipt);
+      await rm(file, { force: true });
+    }
+    return result;
+  } catch {
+    return failed(503, "ARCHIVE_CREDENTIALS_UNAVAILABLE", "暂时无法处理归档凭据，请重试");
+  } finally {
+    release();
+  }
+}
+
+export async function handleArchiveUpload(request: Request, root: string, segments: string[], install: (path: string, type: ArchiveType, installationId: string) => Promise<Response>, clock: Clock = productionClock,
+  credentials?: { vault: SecretProvider; isInstalled: IsArchiveInstalled },
+): Promise<Response> {
   const parent = join(transferRoot(root), "uploads");
   const [id, operation] = segments;
   if (!id && request.method === "POST") {
@@ -180,6 +396,7 @@ export async function handleArchiveUpload(request: Request, root: string, segmen
     if (!raw || (raw.type !== "zip" && raw.type !== "tar") || typeof raw.size !== "number"
       || !Number.isSafeInteger(raw.size) || raw.size <= 0) return failed(400, "ARCHIVE_UPLOAD_INVALID", "归档格式或文件大小无效");
     await trim(parent, clock, true);
+    if (credentials) await trimCredentials(root, credentials.vault, clock, credentials.isInstalled);
     const uploadId = randomUuid();
     const directory = join(parent, uploadId);
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -204,9 +421,13 @@ export async function handleArchiveUpload(request: Request, root: string, segmen
   if (!release) return failed(409, "ARCHIVE_UPLOAD_BUSY", "归档正在处理，请稍后重试");
   try {
     if (await stat(join(directory, "expired")).then(() => true).catch(() => false)) return failed(404, "ARCHIVE_UPLOAD_NOT_FOUND", "上传记录不存在");
-    const previous = await Bun.file(join(directory, "result.json")).json().catch(() => undefined);
+    const previous = await Bun.file(join(directory, "result.json")).json().catch(() => undefined) as { pendingCredentials?: boolean } | undefined;
     if (previous !== undefined) {
-      if (operation === "complete" && request.method === "POST") return json(previous, 201);
+      if (operation === "complete" && request.method === "POST") {
+        if (!previous.pendingCredentials) return json(previous, 201);
+        const stage = await readCredentialStage(join(credentialRoot(root), id));
+        return stage && clock.now().getTime() < stage.expiresAt ? pendingCredentials(id, stage) : expiredCredentials();
+      }
       if (!operation && request.method === "GET") return json({ id, offset: metadata.size, chunkSize: chunkLimit });
       return failed(409, "ARCHIVE_UPLOAD_COMPLETE", "业务包已导入");
     }
@@ -242,7 +463,9 @@ export async function handleArchiveUpload(request: Request, root: string, segmen
       const result = await install(payload, metadata.type, id);
       if (result.ok) {
         const receipt = join(directory, "result.part");
-        await writeFile(receipt, JSON.stringify(await result.clone().json()), { encoding: "utf8", mode: 0o600 });
+        const outcome = await result.clone().json() as { pendingCredentials?: boolean };
+        const stored = result.status === 202 && outcome.pendingCredentials ? { pendingCredentials: true } : outcome;
+        await writeFile(receipt, JSON.stringify(stored), { encoding: "utf8", mode: 0o600 });
         await rename(receipt, join(directory, "result.json"));
         await rm(payload, { force: true });
       }
