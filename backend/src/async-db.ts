@@ -1,3 +1,4 @@
+import { currentPermissionWait, retirePermissionWork, currentPermission, resumePermissionWait } from "./permission-wait";
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
@@ -486,6 +487,7 @@ export class AsyncBusinessStore {
         grant_json ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"} NOT NULL, grant_digest TEXT NOT NULL, reason TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS operator_foreman_signals (
+        attempt INTEGER,
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_run_id TEXT NOT NULL, unit_id TEXT NOT NULL,
         business_system_id TEXT NOT NULL, project_id TEXT, kind TEXT NOT NULL, severity TEXT NOT NULL,
         summary TEXT NOT NULL, detail TEXT, required_resource TEXT, requested_action TEXT,
@@ -570,6 +572,7 @@ export class AsyncBusinessStore {
       "ALTER TABLE async_unit_execution ADD COLUMN checkpoint_engine VARCHAR(64)",
       `ALTER TABLE business_runs ADD COLUMN external_id ${legacyColumnType}`,
       `ALTER TABLE business_runs ADD COLUMN idempotency_key ${legacyColumnType}`,
+      "ALTER TABLE operator_foreman_signals ADD COLUMN attempt INTEGER",
       `ALTER TABLE operator_foreman_signals ADD COLUMN dedupe_key ${legacyColumnType}`,
       `ALTER TABLE operator_foreman_signals ADD COLUMN foreman_inbox_id ${legacyColumnType}`,
       `ALTER TABLE operator_foreman_signals ADD COLUMN permission_request ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
@@ -2583,40 +2586,44 @@ export class AsyncBusinessStore {
 
   /** Pause a sandbox-incompatible UnitRun before any permission revision is activated. */
   async prepareCapabilityResolution(input: {
-    businessSystemId: string; targetId: string; unitRunId: string; grant: unknown; signalId?: string; profileId?: string; projectId?: string;
-  }): Promise<HumanActionCard | undefined> {
+    businessSystemId: string; targetId: string; unitRunId: string; grant: unknown; sessionId?: string; signalId?: string; profileId?: string; projectId?: string;
+  }, db?: AsyncStateDatabase): Promise<HumanActionCard | undefined> {
     const validated = validateOperatorSandboxGrant(input.grant);
-    const signal = input.signalId
-      ? await this.db.query<any>("SELECT id,unit_run_id,run_id,project_id,status FROM operator_foreman_signals WHERE id=? AND business_system_id=? AND unit_id=? AND kind='permission_request' AND requires_action=1").get(input.signalId, input.businessSystemId, input.targetId)
-      : await this.db.query<any>("SELECT id,unit_run_id,run_id,project_id,status FROM operator_foreman_signals WHERE business_system_id=? AND unit_id=? AND unit_run_id=? AND kind='permission_request' AND requires_action=1 ORDER BY created_at DESC,id DESC LIMIT 1").get(input.businessSystemId, input.targetId, input.unitRunId);
-    if (input.signalId && !signal || signal && ["denied", "cancelled", "expired"].includes(signal.status)) return undefined;
-    const signalId = signal?.id as string | undefined;
-    const actionId = signalId ? `action:${signalId}` : undefined;
-    const changed = await this.atomic(async (transaction) => {
+    const prepare = async (transaction: AsyncStateDatabase) => {
       await this.lockRuntimeSystem(transaction, input.businessSystemId);
-      if (signal && !await transaction.query("SELECT 1 FROM operator_foreman_signals WHERE id=? AND status NOT IN ('denied','cancelled','expired')").get(signal.id)) return false;
-      const row = await transaction.query<any>("SELECT status,run_id,unit_id FROM unit_runs WHERE id=?").get(input.unitRunId);
-      if (!row || ["completed", "cancelled"].includes(row.status) || signal && row.run_id !== signal.run_id) return false;
-      const at = this.timestamp();
-      await transaction.query("UPDATE unit_runs SET status='waiting_resources',error='SANDBOX_GRANT_UNSUPPORTED',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, input.unitRunId);
-      if (row.status === "running") await this.appendUnitActivityByDefinition(transaction, row.unit_id);
-      if (actionId) await this.recordActionReceiptIn(transaction, actionId, "no_change", { reason: "SANDBOX_GRANT_UNSUPPORTED" }, "capability-resolution-required", at);
-      await this.appendEventWith(transaction, "capability.resolution.requested", { businessSystemId: input.businessSystemId, targetId: input.targetId, unitRunId: input.unitRunId, signalId, reason: "SANDBOX_GRANT_UNSUPPORTED" });
-      return true;
-    });
-    if (!changed) return (await this.listHumanActionCards(500)).find((card) => card.idempotencyKey === `capability-resolution:${input.unitRunId}:sandbox-grant`);
-    const unit = await this.getBusinessUnit(input.targetId);
-    return this.createHumanActionCard({
-      kind: "capability_resolution", title: "Operator 沙箱能力需要处理",
-      summary: "当前 Operator 没有固定容器镜像，已批准的沙箱权限无法安全执行。",
-      detail: "请选择可信镜像、缩小权限、改写 Operator、提交策略变更或暂缓处理。系统不会在未满足能力条件时继续执行。",
-      businessSystemId: input.businessSystemId, projectId: input.projectId ?? signal?.project_id ?? unit?.projectId,
-      sourceRef: input.unitRunId,
-      payload: { unit_run_id: input.unitRunId, unit_id: input.targetId, profile_id: input.profileId, grant: validated, reason: "SANDBOX_GRANT_UNSUPPORTED", source_action_id: actionId,
-        options: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] },
-      answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] } } },
-      idempotencyKey: `capability-resolution:${input.unitRunId}:sandbox-grant`,
-    });
+      const owner = await transaction.query<{run_id:string}>("SELECT run_id FROM unit_runs WHERE id=?").get(input.unitRunId);
+      if (!owner || !await this.lockBusinessRun(transaction, owner.run_id)) return;
+      const signalId = input.signalId;
+      const signal = signalId && await transaction.query<any>(currentPermissionWait).get(input.businessSystemId, input.targetId, signalId, input.unitRunId);
+      if (signalId && !signal) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+      const row = await transaction.query<any>(`SELECT u.*,b.project_id FROM unit_runs u JOIN business_runs r ON r.id=u.run_id
+        JOIN business_units b ON b.id=u.unit_id AND b.business_system_id=r.business_system_id
+        WHERE u.id=? AND u.unit_id=? AND r.business_system_id=? AND r.status IN ('running','queued','failed')`).get(input.unitRunId, input.targetId, input.businessSystemId);
+      if (!row || (!signal && !(row.status === "running" && input.sessionId && input.sessionId === row.session_id)
+        && !(row.status === "waiting_resources" && row.error === "SANDBOX_GRANT_UNSUPPORTED" && !row.waiting_foreman_id))) return;
+      const actionId = signalId ? `action:${signalId}` : undefined;
+      if (row.error !== "SANDBOX_GRANT_UNSUPPORTED") {
+        const at = this.timestamp();
+        const changed = await transaction.query("UPDATE unit_runs SET status='waiting_resources',error='SANDBOX_GRANT_UNSUPPORTED',updated_at=? WHERE id=? AND attempt=? AND status=?")
+          .run(at, input.unitRunId, row.attempt, row.status);
+        if (!changed.changes) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+        if (row.status === "running") await this.appendUnitActivityByDefinition(transaction, row.unit_id);
+        if (actionId) await this.recordActionReceiptIn(transaction, actionId, "no_change", { reason: "SANDBOX_GRANT_UNSUPPORTED" }, "capability-resolution-required", at);
+        await this.appendEventWith(transaction, "capability.resolution.requested", { businessSystemId: input.businessSystemId, targetId: input.targetId, unitRunId: input.unitRunId, signalId, reason: "SANDBOX_GRANT_UNSUPPORTED" });
+      }
+      return this.insertHumanActionCard(transaction, {
+        kind: "capability_resolution", title: "Operator 沙箱能力需要处理",
+        summary: "当前 Operator 没有固定容器镜像，已批准的沙箱权限无法安全执行。",
+        detail: "请选择可信镜像、缩小权限、改写 Operator、提交策略变更或暂缓处理。系统不会在未满足能力条件时继续执行。",
+        businessSystemId: input.businessSystemId, projectId: input.projectId ?? signal?.project_id ?? row.project_id,
+        sourceRef: input.unitRunId,
+        payload: { attempt: row.attempt, signal_id: signalId, unit_run_id: input.unitRunId, unit_id: input.targetId, profile_id: input.profileId, grant: validated, reason: "SANDBOX_GRANT_UNSUPPORTED", source_action_id: actionId,
+          options: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] },
+        answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] } } },
+        idempotencyKey: `capability-resolution:${input.unitRunId}:sandbox-grant:${row.attempt}:${signalId ?? "runtime"}`,
+      });
+    };
+    return db ? prepare(db) : this.atomic(prepare);
   }
 
   async reconcileCapabilityResolutionCards(): Promise<void> {
@@ -2626,6 +2633,8 @@ export class AsyncBusinessStore {
         SELECT run.business_system_id,unit.unit_id,unit.id AS unit_run_id,binding.project_id,COALESCE(signal.permission_request,revision.configuration) AS grant,signal.id AS signal_id
         FROM unit_runs unit JOIN business_runs run ON run.id=unit.run_id JOIN business_units binding ON binding.id=unit.unit_id
         LEFT JOIN operator_foreman_signals signal ON signal.unit_run_id=unit.id AND signal.kind='permission_request' AND signal.requires_action=1
+          AND signal.status IN ('queued','acknowledged') AND (signal.attempt=unit.attempt OR signal.foreman_inbox_id=unit.waiting_foreman_id)
+          AND (unit.waiting_foreman_id IS NULL OR signal.foreman_inbox_id=unit.waiting_foreman_id)
         LEFT JOIN runtime_revisions revision ON revision.business_system_id=run.business_system_id AND revision.target_kind='operator' AND revision.target_id=unit.unit_id AND revision.status='active'
         WHERE unit.status='waiting_resources' AND unit.error='SANDBOX_GRANT_UNSUPPORTED' ORDER BY unit.id`).all();
     } catch { return; }
@@ -3460,6 +3469,7 @@ export class AsyncBusinessStore {
           .run(this.timestamp(), row.id, ...operatorHarnessWaitClause.params);
         if (result.changes) {
           await this.resetOperatorExecution(transaction, row.id, unit);
+          for (const sql of retirePermissionWork(false, true)) await transaction.query(sql).run(this.timestamp(), row.run_id);
           await this.retireOperatorFaultEnvelopes(transaction, row.run_id, this.timestamp());
           runIds.add(row.run_id);
         }
@@ -3953,6 +3963,7 @@ export class AsyncBusinessStore {
     if (run.status === "failed" && !updated.changes && !await transaction.query(operatorFaultSignals).get(id)
       && !await transaction.query(`${recoverableOperatorFaults} AND unit.run_id=?`).get(...recoverableOperatorFaultParams, id)) return false;
     await transaction.query("UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=?").run(at, id);
+    for (const sql of retirePermissionWork(true, true)) await transaction.query(sql).run(at, id);
     await this.releaseLegacyRunOwners(transaction, id, at, "run-cancelled");
     await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=0 WHERE run_id=?").run(id);
     await transaction.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='run-cancelled',completed_at=?
@@ -4037,6 +4048,7 @@ export class AsyncBusinessStore {
       if (!fault) return;
       const at = this.timestamp();
       await db.query(retryFaultedUnit).run(at, run.id, source.unitRunId);
+      for (const sql of retirePermissionWork(false, true)) await db.query(sql).run(at, run.id);
       const unit = await this.getExecutionUnit(db, fault.unit_id);
       if (unit?.kind === "operator") await this.resetOperatorExecution(db, source.unitRunId, unit);
       await db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='failed'").run(at, run.id);
@@ -4068,6 +4080,7 @@ export class AsyncBusinessStore {
       const unit = await this.getExecutionUnit(transaction, row.unit_id);
       if (unit?.kind === "operator") await this.resetOperatorExecution(transaction, row.id, unit);
     }
+    for (const sql of retirePermissionWork(false, true)) await transaction.query(sql).run(at, run.id);
     await this.retireOperatorFaultEnvelopes(transaction, run.id, at);
     if (run.status !== "running") await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, run.id);
     await this.updateLinkedImprovements(transaction, run, "planned", at);
@@ -4397,8 +4410,8 @@ export class AsyncBusinessStore {
         refs: Array.isArray(input.refs) ? input.refs.filter((item): item is string => typeof item === "string") : [], source: String(input.source ?? "harness"), requiresAction: input.requiresAction !== false && input.requires_action !== false,
         dedupeKey, status: "queued", createdAt: this.timestamp(), updatedAt: this.timestamp(),
       };
-      if (!repairSignal) await transaction.query("INSERT INTO operator_foreman_signals(id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,permission_request,refs,source,requires_action,dedupe_key,status,foreman_inbox_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-        .run(value.id, value.runId, value.unitRunId, value.unitId, value.businessSystemId, value.projectId ?? null, value.kind, value.severity, value.summary, value.detail ?? null, value.requiredResource ?? null, value.requestedAction ?? null, normalizedPermissionRequest ? json(normalizedPermissionRequest) : null, json(value.refs), value.source, value.requiresAction ? 1 : 0, value.dedupeKey, value.status, null, value.createdAt, value.updatedAt);
+      if (!repairSignal) await transaction.query("INSERT INTO operator_foreman_signals(id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,permission_request,refs,source,requires_action,dedupe_key,status,foreman_inbox_id,created_at,updated_at,attempt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT attempt FROM unit_runs WHERE id=? AND run_id=?))")
+        .run(value.id, value.runId, value.unitRunId, value.unitId, value.businessSystemId, value.projectId ?? null, value.kind, value.severity, value.summary, value.detail ?? null, value.requiredResource ?? null, value.requestedAction ?? null, normalizedPermissionRequest ? json(normalizedPermissionRequest) : null, json(value.refs), value.source, value.requiresAction ? 1 : 0, value.dedupeKey, value.status, null, value.createdAt, value.updatedAt, value.unitRunId, value.runId);
       if (!value.requiresAction) {
         await this.appendEventWith(transaction, "operator.signal.created", value);
         return { signal: value, duplicate: false };
@@ -4702,47 +4715,28 @@ export class AsyncBusinessStore {
   }
 
   async grantOperatorPermission(input: Record<string, unknown>): Promise<RuntimeControlRequest & RuntimeControlEffects & { revision: RuntimeRevision; permissionGrant: RuntimePermissionGrant }> {
-    const businessSystemId = String(input.businessSystemId ?? input.business_system_id);
-    const targetId = String(input.targetId ?? input.target_id);
-    const target = await this.getBusinessUnit(targetId);
-    const grant = validateOperatorSandboxGrant(input.grant ?? input.permissionRequest ?? input.permission_request);
-    if (target && target.businessSystemId === businessSystemId && target.kind === "operator" && Object.keys(grant).length > 0) {
-      const binding = resolveOperatorBinding(target, await this.listHarnessProfiles());
-      const profile = "reason" in binding ? undefined : binding.profile;
-      if (profile && !profile.image) {
-        const signalId = runtimeField(input, "signalId", "signal_id");
-        const signals = await this.listOperatorSignals(businessSystemId);
-        const signal = signalId
-          ? signals.find((item) => item.id === signalId)
-          : [...signals].reverse().find((item) => item.kind === "permission_request" && item.unitId === targetId);
-        const unitRunId = runtimeField(input, "unitRunId", "unit_run_id") ?? (typeof signal?.unitRunId === "string" ? signal.unitRunId : undefined);
-        if (unitRunId) {
-          const card = await this.prepareCapabilityResolution({ businessSystemId, targetId, unitRunId, signalId: typeof signal?.id === "string" ? signal.id : undefined, profileId: profile.id, projectId: target.projectId, grant });
-          if (card) return { needsHuman: true, state: "needs_human", cardId: card.id, actionRequestId: typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined } as any;
-        }
-      }
-    }
+    const target = await this.getBusinessUnit(String(input.targetId ?? input.target_id));
+    const binding = target && resolveOperatorBinding(target, await this.listHarnessProfiles());
+    const profile = binding && !("reason" in binding) ? binding.profile : undefined;
     return this.atomic(async (db) => {
       const businessSystemId = String(input.businessSystemId ?? input.business_system_id);
       const targetId = String(input.targetId ?? input.target_id);
       await this.lockRuntimeSystem(db, businessSystemId);
+      if (!target || target.kind !== "operator" || target.businessSystemId !== businessSystemId) throw new Error("PERMISSION_GRANT_TARGET_INVALID");
       let signalId = runtimeField(input, "signalId", "signal_id");
       if (!signalId) {
-        const candidate = await db.query<{ id: string }>(
-          "SELECT id FROM operator_foreman_signals WHERE business_system_id=? AND unit_id=? AND kind='permission_request' AND status IN ('queued','acknowledged') ORDER BY created_at DESC,id DESC LIMIT 1",
-        ).get(businessSystemId, targetId);
-        signalId = candidate?.id;
+        const pending = await db.query<{ id: string }>(currentPermission + " LIMIT 2").all(businessSystemId, targetId);
+        if (pending.length !== 1) throw new Error("PERMISSION_GRANT_SIGNAL_REQUIRED");
+        signalId = pending[0]!.id;
       }
-      if (!signalId) throw new Error("PERMISSION_GRANT_SIGNAL_REQUIRED");
-      const signal = await db.query<{ id: string; run_id: string; unit_run_id: string; unit_id: string; kind: string; source: string; required_resource: string | null; foreman_inbox_id: string | null; status: string; requires_action: number }>(
-        "SELECT id,run_id,unit_run_id,unit_id,kind,source,required_resource,foreman_inbox_id,status,requires_action FROM operator_foreman_signals WHERE id=? AND business_system_id=?",
+      const signal = await db.query<{ id: string; run_id: string; unit_run_id: string; unit_id: string; kind: string; requires_action: number; source: string; required_resource: string | null; foreman_inbox_id: string | null }>(
+        "SELECT * FROM operator_foreman_signals WHERE id=? AND business_system_id=?",
       ).get(signalId, businessSystemId);
+      if (!signal || signal.kind !== "permission_request" || !Number(signal.requires_action) || signal.unit_id !== targetId) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+      const unitRunId = typeof (input.unitRunId ?? input.unit_run_id) === "string" ? String(input.unitRunId ?? input.unit_run_id) : signal.unit_run_id;
+      if (unitRunId !== signal.unit_run_id) throw new Error("PERMISSION_GRANT_UNIT_RUN_INVALID");
+      await this.lockBusinessRun(db, signal.run_id);
       const existing = await db.query<any>("SELECT * FROM runtime_permission_grants WHERE signal_id=?").get(signalId);
-      const paused = signal && await db.query<{ status: string; error: string | null }>("SELECT status,error FROM unit_runs WHERE id=? AND run_id=(SELECT run_id FROM operator_foreman_signals WHERE id=?)").get(signal.unit_run_id, signalId);
-      if (!signal || signal.kind !== "permission_request" || !booleanValue(signal.requires_action) || signal.status === "cancelled" || signal.status === "denied" || (signal.status === "resolved" && !existing && !(paused?.status === "waiting_resources" && paused.error === "waiting-foreman-action"))) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
-      if (signal.unit_id !== targetId) throw new Error("PERMISSION_GRANT_TARGET_INVALID");
-      const requestedUnitRunId = runtimeField(input, "unitRunId", "unit_run_id");
-      if (requestedUnitRunId && requestedUnitRunId !== signal.unit_run_id) throw new Error("PERMISSION_GRANT_UNIT_RUN_INVALID");
       if (existing) {
         const revisionRow = await db.query<any>("SELECT * FROM runtime_revisions WHERE id=?").get(existing.revision_id);
         const controlRow = await db.query<any>("SELECT * FROM runtime_control_requests WHERE id=?").get(existing.control_id);
@@ -4751,7 +4745,16 @@ export class AsyncBusinessStore {
         const permissionGrant: RuntimePermissionGrant = { id: existing.id, signalId: existing.signal_id, revisionId: existing.revision_id, controlId: existing.control_id, businessSystemId: existing.business_system_id, targetId: existing.target_id, unitRunId: existing.unit_run_id, grant: validateOperatorSandboxGrant(parseJson(existing[this.permissionGrantColumn])), grantDigest: existing.grant_digest, reason: existing.reason, createdBy: existing.created_by, createdAt: existing.created_at };
         return { ...this.controlRow(controlRow), dispatchRunIds: [], interrupted: [], revision, permissionGrant };
       }
+      const paused = await db.query<{ waiting_foreman_id: string | null; error: string | null; unit_status: string }>(
+        input.scope === "future" ? currentPermission + " AND signal.id=? AND unit.id=? AND unit.status IN ('queued','running')" : currentPermissionWait,
+      ).get(businessSystemId, targetId, signalId, unitRunId);
+      if (!paused) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
       const grant = validateOperatorSandboxGrant(input.grant ?? input.permissionRequest ?? input.permission_request);
+      if (profile && !profile.image && Object.keys(grant).length) {
+        const card = await this.prepareCapabilityResolution({ businessSystemId, targetId, unitRunId, signalId, profileId: profile.id, projectId: target.projectId, grant }, db);
+        if (!card) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+        return { needsHuman: true, state: "needs_human", card, cardId: card.id, actionRequestId: card.payload.source_action_id } as any;
+      }
       const networkRequest = signal.source === "platform" && signal.required_resource === "sandbox-network";
       let networkRevision: UnitExecution["revision"];
       if (networkRequest) {
@@ -4792,7 +4795,8 @@ export class AsyncBusinessStore {
         : "INSERT INTO runtime_permission_grants(id,signal_id,revision_id,control_id,business_system_id,target_id,unit_run_id,grant_json,grant_digest,reason,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)";
       await db.query(insertGrant)
         .run(permissionGrant.id, permissionGrant.signalId, permissionGrant.revisionId, permissionGrant.controlId, permissionGrant.businessSystemId, permissionGrant.targetId, permissionGrant.unitRunId, json(permissionGrant.grant), permissionGrant.grantDigest, permissionGrant.reason, permissionGrant.createdBy, permissionGrant.createdAt);
-      const applied = await this.applyControlIn(db, control, networkRequest ? signal.unit_run_id : undefined);
+      const applied = await this.applyControlIn(db, control, signal.unit_run_id);
+      if (control.scope !== "future" && applied.dispatchRunIds.length !== 1) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
       await this.recordActionReceiptIn(db, `action:${signalId}`, "applied", {
         permissionGrantId: permissionGrant.id, revisionId: revision.id, unitRunId: signal.unit_run_id,
       }, reason);
@@ -4863,11 +4867,11 @@ export class AsyncBusinessStore {
         const unit = this.unitRunFromRow(row);
         if (affectedUnitRunId && unit.id !== affectedUnitRunId) continue;
         if (unit.status === "completed" || unit.status === "cancelled" || (unit.status === "running" && control.scope !== "running")) continue;
-        const waitingPermission = Boolean(permissionGrant && permissionGrant.unit_run_id === unit.id && unit.status === "waiting_resources" && unit.error === "waiting-foreman-action");
+        const waitingPermission = Boolean(permissionGrant && permissionGrant.unit_run_id === unit.id && unit.status === "waiting_resources" && (unit.error === "waiting-foreman-action" || unit.error === "SANDBOX_GRANT_UNSUPPORTED"));
         const restart = unit.status === "running" || (control.kind === "restart" && unit.status === "failed");
         if (control.revisionId || restart) await this.refreshUnitRuntimeBinding(db, unit.id, control.revisionId);
         if (permissionGrant && waitingPermission && (control.scope === "queued" || control.scope === "running")) {
-          await db.query("UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='waiting-foreman-action'").run(now, unit.id);
+          if (!(await db.query(resumePermissionWait).run(now, unit.id, permissionGrant.signal_id)).changes) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
           await db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status<>'queued'").run(now, runId);
           await db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND status IN ('queued','acknowledged')").run(now, permissionGrant.signal_id);
           await this.appendEventWith(db, "run.unit.resumed", { runId, unitRunId: unit.id, businessSystemId: run.businessSystemId, permissionGrantId: permissionGrant.control_id });

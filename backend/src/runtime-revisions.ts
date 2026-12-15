@@ -1,3 +1,4 @@
+import { currentPermission, currentPermissionWait, resumePermissionWait } from "./permission-wait";
 import { createHash } from "node:crypto";
 import type { SqliteStore } from "./db";
 import { randomUuid } from "./legacy/foundation";
@@ -311,24 +312,6 @@ export class RuntimeRevisionStore {
     dispatchRunIds: string[];
     interrupted: Array<{ runId: string; unitRunId: string; sessionId: string }>;
   } {
-    const businessSystemId = String(input.businessSystemId ?? input.business_system_id ?? "");
-    const targetId = String(input.targetId ?? input.target_id ?? "");
-    const target = this.store.getBusinessUnit(targetId);
-    const grant = validateOperatorSandboxGrant(input.grant ?? input.permissionRequest ?? input.permission_request);
-    if (target && target.businessSystemId === businessSystemId && target.kind === "operator" && Object.keys(grant).length > 0) {
-      const profile = operatorProfileWithoutImage(this.store, target);
-      if (profile && !profile.image) {
-        const signalId = typeof (input.signalId ?? input.signal_id) === "string" ? String(input.signalId ?? input.signal_id) : undefined;
-        const signal = signalId
-          ? this.store.listOperatorSignals(businessSystemId, 500).find((item) => item.id === signalId)
-          : this.store.listOperatorSignals(businessSystemId, 500).reverse().find((item) => item.kind === "permission_request" && item.unitId === targetId);
-        const unitRunId = typeof (input.unitRunId ?? input.unit_run_id) === "string" ? String(input.unitRunId ?? input.unit_run_id) : signal?.unitRunId;
-        if (unitRunId) {
-          const card = this.store.prepareCapabilityResolution({ businessSystemId, targetId, unitRunId, signalId: signal?.id, profileId: profile.id, projectId: target.projectId, grant });
-          if (card) return { needsHuman: true, state: "needs_human", cardId: card.id, actionRequestId: typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined } as any;
-        }
-      }
-    }
     return this.store.db.transaction(() => {
       const businessSystemId = String(input.businessSystemId ?? input.business_system_id ?? "");
       const targetId = String(input.targetId ?? input.target_id ?? "");
@@ -337,21 +320,17 @@ export class RuntimeRevisionStore {
       const target = this.store.getBusinessUnit(targetId);
       if (!target || target.businessSystemId !== businessSystemId || target.kind !== "operator") throw new Error("PERMISSION_GRANT_TARGET_INVALID");
       if (!signalId) {
-        signalId = this.store.db.query<{ id: string }>(
-          "SELECT id FROM operator_foreman_signals WHERE business_system_id=? AND unit_id=? AND kind='permission_request' AND status IN ('queued','acknowledged') ORDER BY created_at DESC,id DESC LIMIT 1",
-        ).get(businessSystemId, targetId)?.id ?? "";
+        const pending = this.store.db.query<{ id: string }>(currentPermission + " LIMIT 2").all(businessSystemId, targetId);
+        if (pending.length !== 1) throw new Error("PERMISSION_GRANT_SIGNAL_REQUIRED");
+        signalId = pending[0]!.id;
       }
-      if (!signalId) throw new Error("PERMISSION_GRANT_SIGNAL_REQUIRED");
-      const signal = this.store.db.query<{ id: string; unit_run_id: string; unit_id: string; kind: string; requires_action: number; status: string; source: string; required_resource: string | null; foreman_inbox_id: string | null }>(
-        "SELECT id,unit_run_id,unit_id,kind,requires_action,status,source,required_resource,foreman_inbox_id FROM operator_foreman_signals WHERE id=? AND business_system_id=?",
+      const signal = this.store.db.query<{ id: string; run_id: string; unit_run_id: string; unit_id: string; kind: string; requires_action: number; source: string; required_resource: string | null; foreman_inbox_id: string | null }>(
+        "SELECT * FROM operator_foreman_signals WHERE id=? AND business_system_id=?",
       ).get(signalId, businessSystemId);
-      const existing = this.store.db.query<any>("SELECT * FROM runtime_permission_grants WHERE signal_id=? ORDER BY created_at DESC,id DESC LIMIT 1").get(signalId);
-      const paused = signal && this.store.db.query<{ status: string; error: string | null; waiting_foreman_id: string | null }>("SELECT status,error,waiting_foreman_id FROM unit_runs WHERE id=?").get(signal.unit_run_id);
-      if (!signal || signal.kind !== "permission_request" || !signal.requires_action || signal.status === "cancelled" || signal.status === "denied" || (signal.status === "resolved" && !existing && !(paused?.status === "waiting_resources" && paused.error === "waiting-foreman-action")) || signal.unit_id !== targetId) {
-        throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
-      }
+      if (!signal || signal.kind !== "permission_request" || !Number(signal.requires_action) || signal.unit_id !== targetId) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
       const unitRunId = typeof (input.unitRunId ?? input.unit_run_id) === "string" ? String(input.unitRunId ?? input.unit_run_id) : signal.unit_run_id;
       if (unitRunId !== signal.unit_run_id) throw new Error("PERMISSION_GRANT_UNIT_RUN_INVALID");
+      const existing = this.store.db.query<any>("SELECT * FROM runtime_permission_grants WHERE signal_id=? ORDER BY created_at DESC,id DESC LIMIT 1").get(signalId);
       if (existing) {
         const revisionRow = this.store.db.query<any>("SELECT * FROM runtime_revisions WHERE id=?").get(existing.revision_id);
         const controlRow = this.store.db.query<any>("SELECT * FROM runtime_control_requests WHERE id=?").get(existing.control_id);
@@ -368,13 +347,20 @@ export class RuntimeRevisionStore {
           dispatchRunIds: [], interrupted: [],
         };
       }
+      const paused = this.store.db.query<{ waiting_foreman_id: string | null; error: string | null; unit_status: string }>(
+        input.scope === "future" ? currentPermission + " AND signal.id=? AND unit.id=? AND unit.status IN ('queued','running')" : currentPermissionWait,
+      ).get(businessSystemId, targetId, signalId, unitRunId);
+      if (!paused) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+      const profile = operatorProfileWithoutImage(this.store, target);
       const grant = validateOperatorSandboxGrant(input.grant ?? input.permissionRequest ?? input.permission_request);
-      const startupNetwork = signal.source === "platform" && signal.required_resource === "sandbox-network";
-      if (paused?.status === "waiting_resources" && paused.waiting_foreman_id && paused.waiting_foreman_id !== signal.foreman_inbox_id) {
-        throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+      if (profile && !profile.image && Object.keys(grant).length) {
+        const card = this.store.prepareCapabilityResolution({ businessSystemId, targetId, unitRunId, signalId, profileId: profile.id, projectId: target.projectId, grant });
+        if (!card) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+        return { needsHuman: true, state: "needs_human", card, cardId: card.id, actionRequestId: card.payload.source_action_id } as any;
       }
+      const startupNetwork = signal.source === "platform" && signal.required_resource === "sandbox-network";
       if (startupNetwork && (
-        paused?.status !== "waiting_resources" || paused.error !== "waiting-foreman-action" || paused.waiting_foreman_id !== signal.foreman_inbox_id
+        paused.unit_status !== "waiting_resources" || paused.error !== "waiting-foreman-action" || paused.waiting_foreman_id !== signal.foreman_inbox_id
         || !signal.foreman_inbox_id || grant.network !== "bridge" || Object.keys(grant).length !== 1 || (input.scope !== undefined && input.scope !== "queued")
       )) throw new Error("PERMISSION_GRANT_STARTUP_SCOPE_INVALID");
       const reason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : "Foreman approved Operator permission request";
@@ -417,24 +403,11 @@ export class RuntimeRevisionStore {
       this.store.db.query("UPDATE runtime_revisions SET status='active',activated_at=? WHERE id=?").run(now, revision.id);
       const effects: { dispatchRunIds: string[]; interrupted: Array<{ runId: string; unitRunId: string; sessionId: string }> } = { dispatchRunIds: [], interrupted: [] };
       if (scope !== "future") {
-        const rows = this.store.db.query<{ run_id: string; unit_run_id: string; status: string; session_id: string | null }>(
-          "SELECT unit.run_id,unit.id AS unit_run_id,unit.status,unit.session_id FROM unit_runs AS unit JOIN business_runs AS run ON run.id=unit.run_id WHERE run.business_system_id=? AND unit.unit_id=? AND run.status IN ('queued','running','failed') AND (? IS NULL OR unit.id=?)",
-        ).all(businessSystemId, targetId, startupNetwork ? unitRunId : null, startupNetwork ? unitRunId : null);
-        for (const row of rows) {
-          const waiting = row.unit_run_id === unitRunId && row.status === "waiting_resources";
-          const running = row.status === "running" && scope === "running";
-          const queued = row.status === "queued" && scope === "queued";
-          if (!waiting && !running && !queued) continue;
-          if (running && row.session_id) effects.interrupted.push({ runId: row.run_id, unitRunId: row.unit_run_id, sessionId: row.session_id });
-          if (waiting || running) {
-            this.store.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=?").run(now, row.unit_run_id);
-            this.store.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(row.unit_run_id);
-            if (running) this.store.appendUnitActivityChanged(businessSystemId, this.store.getBusinessUnit(targetId)?.projectId);
-          }
-          this.store.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status<>'completed'").run(now, row.run_id);
-          this.store.authorizeBusinessRunDispatch(row.run_id);
-          effects.dispatchRunIds.push(row.run_id);
-        }
+        if (!this.store.db.query(resumePermissionWait).run(now, unitRunId, signalId).changes) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+        this.store.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(unitRunId);
+        this.store.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(now, signal.run_id);
+        this.store.authorizeBusinessRunDispatch(signal.run_id);
+        effects.dispatchRunIds.push(signal.run_id);
         this.store.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND status IN ('queued','acknowledged')").run(now, signalId);
       }
       this.store.recordActionReceipt(`action:${signalId}`, "applied", { permissionGrantId: permissionGrant.id, unitRunId, dispatchRunIds: effects.dispatchRunIds }, reason);

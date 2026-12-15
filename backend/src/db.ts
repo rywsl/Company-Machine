@@ -1,3 +1,4 @@
+import { currentPermissionWait, retirePermissionWork } from "./permission-wait";
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanSource, excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
@@ -330,6 +331,7 @@ export class SqliteStore {
         business_status TEXT NOT NULL DEFAULT 'not_started', business_reason TEXT, queue_seq INTEGER
       );
       CREATE TABLE IF NOT EXISTS operator_foreman_signals (
+        attempt INTEGER,
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_run_id TEXT NOT NULL, unit_id TEXT NOT NULL,
         business_system_id TEXT NOT NULL, project_id TEXT, kind TEXT NOT NULL, severity TEXT NOT NULL,
         summary TEXT NOT NULL, detail TEXT, required_resource TEXT, requested_action TEXT,
@@ -552,6 +554,7 @@ export class SqliteStore {
     this.addColumnIfMissing("human_action_cards", "claim_expires_at", "TEXT");
     this.addColumnIfMissing("action_requests", "correlation_id", "TEXT");
     this.addColumnIfMissing("action_receipts", "correlation_id", "TEXT");
+    this.addColumnIfMissing("operator_foreman_signals", "attempt", "INTEGER");
     this.addColumnIfMissing("operator_foreman_signals", "permission_request", "TEXT");
     this.backfillForemanQueueSequence();
     const queueMax = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(queue_seq),0) AS value FROM foreman_outbox").get()?.value ?? 0);
@@ -1568,18 +1571,7 @@ export class SqliteStore {
       const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("UPDATE business_runs SET status='cancelled', updated_at=? WHERE id=?").run(timestamp, runId);
       this.db.query("UPDATE unit_runs SET status='cancelled', error='run-cancelled', updated_at=? WHERE run_id=? AND status IN ('queued','running','paused','waiting_resources')").run(timestamp, runId);
-      this.db.query(`
-        UPDATE action_requests SET status='cancelled',updated_at=?
-        WHERE run_id=? AND status IN ('open','waiting_human','failed') AND source_id IN (
-          SELECT id FROM operator_foreman_signals
-          WHERE run_id=? AND kind='permission_request' AND source='platform' AND required_resource='sandbox-network'
-        )
-      `).run(timestamp, runId, runId);
-      this.db.query(`
-        UPDATE operator_foreman_signals SET status='cancelled',updated_at=?
-        WHERE run_id=? AND status IN ('queued','acknowledged') AND kind='permission_request'
-          AND source='platform' AND required_resource='sandbox-network'
-      `).run(timestamp, runId);
+      for (const sql of retirePermissionWork(true, false)) this.db.query(sql).run(timestamp, runId);
       this.db.query("UPDATE machine_attempts SET status='failed', error='run-cancelled', finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("DELETE FROM business_run_dispatch WHERE run_id=?").run(runId);
@@ -1644,6 +1636,7 @@ export class SqliteStore {
           )
         )
       `).run(timestamp, runId);
+      for (const sql of retirePermissionWork(false, false)) this.db.query(sql).run(timestamp, runId);
       this.db.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='operator-attempt-retried',completed_at=?
         WHERE status='queued' AND id IN (${operatorFaultEnvelopes} AND fault.attempt<unit.attempt)`).run(timestamp, runId);
       this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
@@ -1664,6 +1657,7 @@ export class SqliteStore {
       this.db.query("UPDATE machine_attempts SET status='failed',error='run-retried',finished_at=? WHERE unit_run_id=? AND status='running'")
         .run(at, source.unitRunId);
       this.db.query(retryFaultedUnit).run(at, source.runId, source.unitRunId);
+      for (const sql of retirePermissionWork(false, false)) this.db.query(sql).run(at, source.runId);
       this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='failed'").run(at, source.runId);
       this.authorizeBusinessRunDispatch(source.runId);
       return this.getBusinessRun(source.runId);
@@ -3385,12 +3379,12 @@ export class SqliteStore {
       const signal: OperatorSignal = existing ? this.operatorSignalFromRow(existing)
         : { ...input, ...(permissionRequest ? { permissionRequest } : {}), id: faultSignalId ?? this.uuid(), status: "queued", createdAt };
       if (!existing) this.db.query(`INSERT INTO operator_foreman_signals
-        (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,permission_request,refs,source,requires_action,dedupe_key,status,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,permission_request,refs,source,requires_action,dedupe_key,status,created_at,updated_at,attempt)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT attempt FROM unit_runs WHERE id=? AND run_id=?))`)
         .run(signal.id, signal.runId, signal.unitRunId, signal.unitId, signal.businessSystemId, signal.projectId ?? null,
           signal.kind, signal.severity, signal.summary, signal.detail ?? null, signal.requiredResource ?? null,
           signal.requestedAction ?? null, permissionRequest ? json(permissionRequest) : null, json(signal.refs), signal.source, signal.requiresAction ? 1 : 0,
-          signal.dedupeKey, signal.status, createdAt, createdAt);
+          signal.dedupeKey, signal.status, createdAt, createdAt, signal.unitRunId, signal.runId);
       const message = this.addTalkMessage({ role: "operator", body: signal.summary, metadata: {
         source: "operator", signal_id: signal.id, signal_kind: signal.kind, severity: signal.severity,
         run_id: signal.runId, unit_run_id: signal.unitRunId, unit_id: signal.unitId,
@@ -3986,39 +3980,40 @@ export class SqliteStore {
    * SANDBOX_GRANT_UNSUPPORTED wait for startup reconciliation.
    */
   prepareCapabilityResolution(input: {
-    businessSystemId: string; targetId: string; unitRunId: string; grant: unknown; signalId?: string; profileId?: string; projectId?: string;
+    businessSystemId: string; targetId: string; unitRunId: string; grant: unknown; sessionId?: string; signalId?: string; profileId?: string; projectId?: string;
   }): HumanActionCard | undefined {
     const validated = validateOperatorSandboxGrant(input.grant);
-    const signal = input.signalId
-      ? this.db.query<any>("SELECT id,unit_run_id,run_id,project_id,status FROM operator_foreman_signals WHERE id=? AND business_system_id=? AND unit_id=? AND kind='permission_request' AND requires_action=1").get(input.signalId, input.businessSystemId, input.targetId)
-      : this.db.query<any>("SELECT id,unit_run_id,run_id,project_id,status FROM operator_foreman_signals WHERE business_system_id=? AND unit_id=? AND unit_run_id=? AND kind='permission_request' AND requires_action=1 ORDER BY created_at DESC,id DESC LIMIT 1").get(input.businessSystemId, input.targetId, input.unitRunId);
-    if (input.signalId && !signal || signal && ["denied", "cancelled", "expired"].includes(signal.status)) return undefined;
-    const signalId = signal?.id as string | undefined;
-    if (signal && signal.unit_run_id !== input.unitRunId) return undefined;
-    const actionId = signalId ? `action:${signalId}` : undefined;
-    const changed = this.db.transaction(() => {
-      const row = this.db.query<any>("SELECT status,run_id FROM unit_runs WHERE id=?").get(input.unitRunId);
-      if (signal && row?.run_id !== signal.run_id) return false;
-      if (!row || ["completed", "cancelled"].includes(row.status)) return false;
-      const at = this.timestamp();
-      this.db.query("UPDATE unit_runs SET status='waiting_resources',error='SANDBOX_GRANT_UNSUPPORTED',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, input.unitRunId);
-      if (row.status === "running") this.appendUnitActivityChanged(input.businessSystemId, this.getBusinessUnit(input.targetId)?.projectId);
-      if (actionId) this.recordActionReceiptInTransaction(actionId, "no_change", { reason: "SANDBOX_GRANT_UNSUPPORTED" }, "capability-resolution-required", at);
-      this.appendEvent("capability.resolution.requested", { businessSystemId: input.businessSystemId, targetId: input.targetId, unitRunId: input.unitRunId, signalId, reason: "SANDBOX_GRANT_UNSUPPORTED" });
-      return true;
+    return this.db.transaction(() => {
+      const signalId = input.signalId;
+      const signal = signalId && this.db.query<any>(currentPermissionWait).get(input.businessSystemId, input.targetId, signalId, input.unitRunId);
+      if (signalId && !signal) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+      const row = this.db.query<any>(`SELECT u.*,b.project_id FROM unit_runs u JOIN business_runs r ON r.id=u.run_id
+        JOIN business_units b ON b.id=u.unit_id AND b.business_system_id=r.business_system_id
+        WHERE u.id=? AND u.unit_id=? AND r.business_system_id=? AND r.status IN ('running','queued','failed')`).get(input.unitRunId, input.targetId, input.businessSystemId);
+      if (!row || (!signal && !(row.status === "running" && input.sessionId && input.sessionId === row.session_id)
+        && !(row.status === "waiting_resources" && row.error === "SANDBOX_GRANT_UNSUPPORTED" && !row.waiting_foreman_id))) return;
+      const actionId = signalId ? `action:${signalId}` : undefined;
+      if (row.error !== "SANDBOX_GRANT_UNSUPPORTED") {
+        const at = this.timestamp();
+        const changed = this.db.query("UPDATE unit_runs SET status='waiting_resources',error='SANDBOX_GRANT_UNSUPPORTED',updated_at=? WHERE id=? AND attempt=? AND status=?")
+          .run(at, input.unitRunId, row.attempt, row.status);
+        if (!changed.changes) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+        if (row.status === "running") this.appendUnitActivityChanged(input.businessSystemId, row.project_id);
+        if (actionId) this.recordActionReceiptInTransaction(actionId, "no_change", { reason: "SANDBOX_GRANT_UNSUPPORTED" }, "capability-resolution-required", at);
+        this.appendEvent("capability.resolution.requested", { businessSystemId: input.businessSystemId, targetId: input.targetId, unitRunId: input.unitRunId, signalId, reason: "SANDBOX_GRANT_UNSUPPORTED" });
+      }
+      return this.createHumanActionCard({
+        kind: "capability_resolution", title: "Operator 沙箱能力需要处理",
+        summary: "当前 Operator 没有固定容器镜像，已批准的沙箱权限无法安全执行。",
+        detail: "请选择可信镜像、缩小权限、改写 Operator、提交策略变更或暂缓处理。系统不会在未满足能力条件时继续执行。",
+        businessSystemId: input.businessSystemId, projectId: input.projectId ?? signal?.project_id ?? row.project_id,
+        sourceRef: input.unitRunId,
+        payload: { attempt: row.attempt, signal_id: signalId, unit_run_id: input.unitRunId, unit_id: input.targetId, profile_id: input.profileId, grant: validated, reason: "SANDBOX_GRANT_UNSUPPORTED", source_action_id: actionId,
+          options: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] },
+        answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] } } },
+        idempotencyKey: `capability-resolution:${input.unitRunId}:sandbox-grant:${row.attempt}:${signalId ?? "runtime"}`,
+      });
     }).immediate();
-    if (!changed) return this.listHumanActionCards(500).find((card) => card.idempotencyKey === `capability-resolution:${input.unitRunId}:sandbox-grant`);
-    return this.createHumanActionCard({
-      kind: "capability_resolution", title: "Operator 沙箱能力需要处理",
-      summary: "当前 Operator 没有固定容器镜像，已批准的沙箱权限无法安全执行。",
-      detail: "请选择可信镜像、缩小权限、改写 Operator、提交策略变更或暂缓处理。系统不会在未满足能力条件时继续执行。",
-      businessSystemId: input.businessSystemId, projectId: input.projectId ?? signal?.project_id ?? this.getBusinessUnit(input.targetId)?.projectId,
-      sourceRef: input.unitRunId,
-      payload: { unit_run_id: input.unitRunId, unit_id: input.targetId, profile_id: input.profileId, grant: validated, reason: "SANDBOX_GRANT_UNSUPPORTED", source_action_id: actionId,
-        options: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] },
-      answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] } } },
-      idempotencyKey: `capability-resolution:${input.unitRunId}:sandbox-grant`,
-    });
   }
 
   reconcileCapabilityResolutionCards(): void {
@@ -4028,6 +4023,8 @@ export class SqliteStore {
         SELECT run.business_system_id,unit.unit_id,unit.id AS unit_run_id,binding.project_id,COALESCE(signal.permission_request,revision.configuration) AS grant,signal.id AS signal_id
         FROM unit_runs unit JOIN business_runs run ON run.id=unit.run_id JOIN business_units binding ON binding.id=unit.unit_id
         LEFT JOIN operator_foreman_signals signal ON signal.unit_run_id=unit.id AND signal.kind='permission_request' AND signal.requires_action=1
+          AND signal.status IN ('queued','acknowledged') AND (signal.attempt=unit.attempt OR signal.foreman_inbox_id=unit.waiting_foreman_id)
+          AND (unit.waiting_foreman_id IS NULL OR signal.foreman_inbox_id=unit.waiting_foreman_id)
         LEFT JOIN runtime_revisions revision ON revision.business_system_id=run.business_system_id AND revision.target_kind='operator' AND revision.target_id=unit.unit_id AND revision.status='active'
         WHERE unit.status='waiting_resources' AND unit.error='SANDBOX_GRANT_UNSUPPORTED'
         ORDER BY unit.id`).all() as any;

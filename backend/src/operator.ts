@@ -714,7 +714,7 @@ export class OperatorCoordinator {
       if (sandboxGrant && !profile.image) {
         const waiting = this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "SANDBOX_GRANT_UNSUPPORTED", owner.token);
         if (!waiting) return null;
-        this.options.store.prepareCapabilityResolution({ businessSystemId: unit.businessSystemId, targetId: unit.id, unitRunId: claimed.id, projectId: unit.projectId, profileId: profile.id, grant: sandboxGrant });
+        this.options.store.prepareCapabilityResolution({ sessionId: claimed.sessionId, businessSystemId: unit.businessSystemId, targetId: unit.id, unitRunId: claimed.id, projectId: unit.projectId, profileId: profile.id, grant: sandboxGrant });
         return null;
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, ownProject?.sources ?? [], sourceMounts);

@@ -177,6 +177,39 @@ test("a runtime revision preserves the target identity and restarts only its old
   } finally { await store.close(); }
 });
 
+test("late grants cannot release a new attempt and parallel approvals dispatch once", async () => {
+  const { store, system, project } = await factory();
+  try {
+    const operator = await store.createBusinessUnit({ id: "retry-permission", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Retry", status: "ready", metadata: {} });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    async function request(token: string) {
+      const claimed = (await store.claimUnitRun(run.id, operator.id, token))!;
+      return store.recordOperatorSignalAndWake({
+        runId: run.id, unitRunId: claimed.id, unitId: operator.id, businessSystemId: system.id, projectId: project.id,
+        kind: "permission_request", severity: "blocking", summary: token, source: "harness", requiresAction: true,
+        permission_request: token === "write" ? { sourceWrite: true } : { network: "egress" },
+      }, token, "waiting-foreman-action");
+    }
+    const a = await request("write");
+    await store.claimForemanMessage(a.envelope!.id, "old");
+    await store.cancelBusinessRun(run.id);
+    expect(await store.ownsForemanClaim(a.envelope!.id, "old")).toBe(false);
+    expect((await store.getActionRequest("action:" + a.signal.id))?.status).toBe("cancelled");
+    await store.retryBusinessRun(run.id);
+    const b = await request("network");
+    const input = { businessSystemId: system.id, targetId: operator.id, signalId: String(a.signal.id), unitRunId: String(a.signal.unitRunId), grant: { sourceWrite: true } };
+    await expect(store.grantOperatorPermission(input)).rejects.toThrow("PERMISSION_GRANT_SIGNAL_INVALID");
+    await expect(store.prepareCapabilityResolution(input)).rejects.toThrow("PERMISSION_GRANT_SIGNAL_INVALID");
+    expect(await store.db.query("SELECT waiting_foreman_id,attempt FROM unit_runs WHERE id=?").get(input.unitRunId))
+      .toEqual({ waiting_foreman_id: b.envelope!.id, attempt: 2 });
+    expect(await store.db.query("SELECT id FROM runtime_revisions").all()).toHaveLength(0);
+    const approve = () => store.grantOperatorPermission({ ...input, signalId: b.signal.id, grant: { network: "egress" } });
+    const approvals = await Promise.all([approve(), approve()]);
+    expect(approvals.flatMap(item => item.dispatchRunIds)).toEqual([run.id]);
+    expect(approvals[0]!.permissionGrant.id).toBe(approvals[1]!.permissionGrant.id);
+  } finally { await store.close(); }
+});
+
 test("an approved Operator permission request commits a revision and resumes the blocked UnitRun atomically", async () => {
   const { store, system, project } = await factory();
   const operator = await store.createBusinessUnit({ id: "permission-operator", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Permission Operator", status: "ready", metadata: {} });

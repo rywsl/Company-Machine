@@ -2817,19 +2817,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         let requestedGrant;
         try { requestedGrant = validateOperatorSandboxGrant(input.grant); }
         catch (error) { return response({ error: redactError(error instanceof Error ? error.message : "invalid permission grant") }, 400); }
-        const profiles = await business.listHarnessProfiles();
-        const normalizedRuntime = target.harnessRuntime?.trim().replace(/^OperatorRuntime:/i, "").replace(/@[0-9]+$/, "").toLowerCase();
-        const profile = normalizedRuntime
-          ? profiles.find((item) => item.role === "operator" && (item.id === `operator:${normalizedRuntime}` || item.runtime.toLowerCase() === normalizedRuntime))
-          : profiles.filter((item) => item.role === "operator").length === 1 ? profiles.find((item) => item.role === "operator") : undefined;
-        const signals = await business.listOperatorSignals(systemId);
-        const signal = [...signals].reverse().find((item) => item.kind === "permission_request" && item.unitId === target.id && (!input.signal_id || item.id === input.signal_id));
-        const signalUnitRunId = typeof signal?.unitRunId === "string" ? signal.unitRunId : undefined;
-        if (Object.keys(requestedGrant).length > 0 && profile && !profile.image && signal && signalUnitRunId) {
-          const card = await business.prepareCapabilityResolution({ businessSystemId: systemId, targetId: target.id, unitRunId: typeof input.unit_run_id === "string" ? input.unit_run_id : signalUnitRunId,
-            signalId: typeof signal.id === "string" ? signal.id : undefined, profileId: profile.id, projectId: target.projectId, grant: requestedGrant });
-          if (card) return response({ state: "needs_human", card, action_request_id: card.payload.source_action_id }, 202);
-        }
         const service = business as unknown as { grantOperatorPermission?: (input: Record<string, unknown>) => Promise<unknown>; grantRuntimePermissions?: (input: Record<string, unknown>) => Promise<unknown> };
         const grantRuntimePermissions = service.grantOperatorPermission ?? service.grantRuntimePermissions;
         if (!grantRuntimePermissions) return response({ error: "runtime permission grants are unavailable" }, 501);
@@ -2841,6 +2828,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             patchSummary: typeof input.patch_summary === "string" && input.patch_summary.trim() ? input.patch_summary.trim() : "Operator permission grant",
             createdBy: principal?.role ?? "foreman",
           });
+          if (result && typeof result === "object" && "card" in result && "actionRequestId" in result) return response({ state: "needs_human", card: result.card, action_request_id: result.actionRequestId }, 202);
           if (result && typeof result === "object") {
             const effects = result as { interrupted?: RuntimeControlEffects["interrupted"]; dispatchRunIds?: string[] };
             await dispatchControlEffects({ interrupted: effects.interrupted ?? [], dispatchRunIds: effects.dispatchRunIds ?? [] });

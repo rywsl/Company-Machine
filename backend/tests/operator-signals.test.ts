@@ -6,6 +6,38 @@ import { foremanQuestionFromSignal } from "../src/foreman-mailbox";
 import { validateHumanActionAnswer } from "../src/human-action-cards";
 
 describe("Operator signals", () => {
+  test("cancels a claimed permission wait and rejects its late capability preflight after retry", () => {
+    const store = new SqliteStore(":memory:");
+    try {
+      const system = store.createBusinessSystem({ name: "Retry" });
+      const unit = store.createBusinessUnit({ id: "permission-op", businessSystemId: system.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+      const run = store.createBusinessRun(system.id, "manual", {}, [], true)!;
+      function request(token: string) {
+        const claimed = store.claimUnitRun(run.id, unit.id, token, { token, scope: "test", pid: process.pid })!;
+        return store.waitForOperatorPermission({
+          runId: run.id, unitRunId: claimed.id, unitId: unit.id, businessSystemId: system.id, kind: "permission_request",
+          severity: "blocking", summary: token, refs: [], source: "harness", requiresAction: true, dedupeKey: token,
+        }, [], token)!;
+      }
+      const a = request("write");
+      store.claimForemanMessage(a.envelope.id, "old");
+      const input = { businessSystemId: system.id, targetId: unit.id, unitRunId: a.signal.unitRunId, signalId: a.signal.id, grant: { sourceWrite: true } };
+      const card = store.prepareCapabilityResolution(input)!;
+      store.cancelBusinessRun(run.id);
+      expect(store.ownsForemanClaim(a.envelope.id, "old")).toBe(false);
+      expect(store.getActionRequest("action:" + a.signal.id)?.status).toBe("cancelled");
+      expect(store.db.query("SELECT status FROM human_action_cards WHERE id=?").get(card.id)).toMatchObject({ status: "cancelled" });
+      store.retryBusinessRun(run.id);
+      const b = request("network");
+      expect(() => store.prepareCapabilityResolution(input)).toThrow("PERMISSION_GRANT_SIGNAL_INVALID");
+      const revisions = new RuntimeRevisionStore(store);
+      expect(() => revisions.grantOperatorPermission(input)).toThrow("PERMISSION_GRANT_SIGNAL_INVALID");
+      expect(store.db.query("SELECT waiting_foreman_id,attempt FROM unit_runs WHERE id=?").get(input.unitRunId))
+        .toEqual({ waiting_foreman_id: b.envelope.id, attempt: 2 });
+      expect(revisions.grantOperatorPermission({ ...input, signalId: b.signal.id, grant: { network: "bridge" } }).dispatchRunIds).toEqual([run.id]);
+    } finally { store.close(); }
+  });
+
   test("persists a Foreman message once and deduplicates retries", () => {
     const store = new SqliteStore(":memory:");
     const input = {
