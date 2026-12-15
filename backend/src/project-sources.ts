@@ -49,6 +49,7 @@ export function projectSourceFacts(project: Project, localAccess: boolean): Arra
   source_digest?: string;
   source_tool?: "git" | "github-archive";
   checkout?: string;
+  unavailable?: string;
 }> {
   return project.sources.map((source) => {
     const digest = typeof source.metadata.digest === "string" && /^sha256:[0-9a-f]{64}$/.test(source.metadata.digest)

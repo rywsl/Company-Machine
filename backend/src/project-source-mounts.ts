@@ -59,6 +59,8 @@ export interface PrepareProjectSourcesOptions {
   sourceCacheRoot?: string;
   /** Injected source provider for tests or a deployment-specific fetcher. */
   sourceFetcher?: SourceFetcher;
+  /** Permission scoped to a native Foreman execution. Never passed by planning or verification. */
+  githubArchiveSignal?: AbortSignal;
 }
 
 export async function prepareProjectSources(
@@ -147,7 +149,17 @@ export async function prepareProjectSources(
         }
       } else if (source.kind === "repo_url" && source.repoUrl && !cloneRepositories) {
         if (!repositoryReference(source.repoUrl, "intake") && strict) throw new Error("project-repository-invalid");
-        const cached = sourceFetcher?.cached(source.repoUrl);
+        let cached = sourceFetcher?.cached(source.repoUrl);
+        if (!cached && options.native && options.githubArchiveSignal && source.projectId === project.id && sourceFetcher) {
+          try {
+            cached = await sourceFetcher.fetchMissingGithubArchive(source.repoUrl, options.githubArchiveSignal);
+          } catch (error) {
+            options.githubArchiveSignal.throwIfAborted();
+            const reason = error instanceof Error && /^source repository (metadata|archive) unavailable \(\d+\)$/.test(error.message)
+              ? error.message : "GitHub archive unavailable. Check network access, repository permissions and archive safety limits.";
+            facts[offset] = { ...facts[offset], unavailable: reason };
+          }
+        }
         if (cached) {
           facts[offset] = {
             ...facts[offset],
@@ -173,7 +185,8 @@ export async function prepareProjectSources(
         const path = mounted.get(offset + 1);
         if (!path) return fact;
         if (!options.native) return { ...fact, containerPath: projectSourceRoot + "/" + (offset + 1) };
-        return project.sources[offset].metadata.format === authoredProjectSourceFormat ? { ...fact, folder: path } : fact;
+        return fact.kind === "repo_url" || project.sources[offset].metadata.format === authoredProjectSourceFormat
+          ? { ...fact, folder: path } : fact;
       }),
     };
   } catch (error) {

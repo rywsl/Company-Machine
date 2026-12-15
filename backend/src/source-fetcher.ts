@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { chmod, mkdir, unlink } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { visitZipFiles, writeArchiveStream } from "./business-archive-files";
 import { runCommand, type CommandRunner } from "../runtime/podman";
 import { resolveGitExecutable } from "../runtime/git";
 import { repositoryReference } from "./project-sources";
@@ -35,7 +37,7 @@ export class SourceToolUnavailableError extends Error {
 
 type CachedSource = SourceFetchResult & { url: string };
 const DEFAULT_ARCHIVE_LIMIT = 512 * 1024 * 1024;
-const SAFE_ARCHIVE_ENTRY = /^(?!\/)(?![A-Za-z]:[\\/])(?!.*(?:^|\/)\.\.(?:\/|$))[\w.][^\u0000]*$/;
+const archiveTooLarge = () => new Error("source repository archive exceeds the configured limit");
 
 function digest(bytes: Uint8Array): string {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
@@ -48,11 +50,11 @@ function cacheKey(url: string): string {
 function githubRepository(url: string): { owner: string; repository: string } | undefined {
   try {
     const parsed = new URL(url);
-    if (parsed.hostname.toLowerCase() !== "github.com") return undefined;
+    if (parsed.origin !== "https://github.com" || parsed.username || parsed.password || parsed.search || parsed.hash) return undefined;
     const parts = parsed.pathname.split("/").filter(Boolean).map((part) => decodeURIComponent(part));
     if (parts.length !== 2) return undefined;
     const repository = parts[1].replace(/\.git$/i, "");
-    if (!/^[A-Za-z0-9_.-]+$/.test(parts[0]) || !/^[A-Za-z0-9_.-]+$/.test(repository)) return undefined;
+    if (![parts[0], repository].every(name => /^[A-Za-z0-9_.-]+$/.test(name) && name !== "." && name !== "..")) return undefined;
     return { owner: parts[0], repository };
   } catch {
     return undefined;
@@ -77,10 +79,37 @@ function readCache(path: string, url: string): SourceFetchResult | undefined {
   }
 }
 
-function validateArchiveListing(listing: string): void {
-  for (const entry of listing.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
-    if (!SAFE_ARCHIVE_ENTRY.test(entry)) throw new Error("source archive contains an unsafe path");
+async function extractRepository(archive: string, checkout: string, limit: number, signal: AbortSignal) {
+  let prefix: string | undefined;
+  let count = 0;
+  let files = 0;
+  try {
+    await visitZipFiles(archive, async ({ name, mode, size, extract }) => {
+      signal.throwIfAborted();
+      if (++count > 100_000 || size > limit) throw archiveTooLarge();
+      limit -= size;
+      const separator = name.indexOf("/");
+      prefix ??= name.slice(0, separator + 1);
+      const relative = name.slice(separator + 1);
+      const type = mode & 0xf000;
+      if (!prefix || !name.startsWith(prefix) || /(^|\/)\.git(\/|$)/i.test(relative)
+        || /^\.mao-source\.json(\/|$)/i.test(relative)) throw new Error("source archive contains an unsafe path");
+      const target = join(checkout, relative);
+      if (name.endsWith("/")) {
+        if (size || (type && type !== 0x4000)) throw new Error("invalid source archive directory");
+        await mkdir(target, { recursive: true });
+        return;
+      }
+      if (type && type !== 0x8000) throw new Error("source archive contains a link or special file");
+      await extract(target);
+      if (process.platform !== "win32" && (mode & 0o111)) await chmod(target, 0o755);
+      files++;
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === "unsafe business archive path") throw new Error("source archive contains an unsafe path");
+    throw error;
   }
+  if (!files) throw new Error("source archive contains no files");
 }
 
 export class SourceFetcher {
@@ -93,6 +122,7 @@ export class SourceFetcher {
     this.runner = options.runner ?? runCommand;
     this.fetcher = options.fetcher ?? fetch;
     this.archiveLimitBytes = options.archiveLimitBytes ?? DEFAULT_ARCHIVE_LIMIT;
+    if (!Number.isSafeInteger(this.archiveLimitBytes) || this.archiveLimitBytes < 1) throw new Error("invalid source archive size limit");
     mkdirSync(resolve(options.cacheRoot), { recursive: true });
   }
 
@@ -106,6 +136,15 @@ export class SourceFetcher {
     });
     this.inFlight.set(reference, pending);
     return pending;
+  }
+
+  /** Native Foreman execution may hydrate a declared GitHub source, never clone an arbitrary URL. */
+  async fetchMissingGithubArchive(url: string, signal: AbortSignal): Promise<SourceFetchResult | undefined> {
+    const reference = repositoryReference(url, "intake");
+    const github = reference && githubRepository(reference);
+    if (!reference || !github || this.git()) return;
+    const root = join(resolve(this.options.cacheRoot), cacheKey(reference));
+    return this.cached(reference) ?? this.githubArchive(reference, github.owner, github.repository, root, join(root, "checkout"), signal);
   }
 
   /**
@@ -155,14 +194,18 @@ export class SourceFetcher {
     }
   }
 
+  private git() {
+    return this.options.gitExecutable !== undefined
+      ? this.options.gitExecutable || undefined
+      : Bun.which("git") ? resolveGitExecutable() : undefined;
+  }
+
   private async fetchInternal(url: string): Promise<SourceFetchResult> {
     const root = join(resolve(this.options.cacheRoot), cacheKey(url));
     const checkout = join(root, "checkout");
     const cached = readCache(checkout, url);
     if (cached) return cached;
-    const git = this.options.gitExecutable !== undefined
-      ? this.options.gitExecutable || undefined
-      : Bun.which("git") ? resolveGitExecutable() : undefined;
+    const git = this.git();
     if (git) return this.clone(url, root, checkout, git);
     const github = githubRepository(url);
     if (!github) throw new SourceToolUnavailableError("git", url);
@@ -192,28 +235,47 @@ export class SourceFetcher {
     }
   }
 
-  private async githubArchive(url: string, owner: string, repository: string, root: string, checkout: string): Promise<SourceFetchResult> {
+  private async githubArchive(url: string, owner: string, repository: string, root: string, checkout: string, cancellation?: AbortSignal): Promise<SourceFetchResult> {
+    const deadline = AbortSignal.timeout(180_000);
+    const signal = cancellation ? AbortSignal.any([deadline, cancellation]) : deadline;
+    signal.throwIfAborted();
     const apiUrl = `https://api.github.com/repos/${owner}/${repository}`;
-    const metadata = await this.fetcher(apiUrl, { headers: { accept: "application/vnd.github+json", "user-agent": "mao-source-fetcher" } });
-    if (!metadata.ok) throw new Error(`source repository metadata unavailable (${metadata.status})`);
-    const data = await metadata.json() as { default_branch?: unknown };
-    const branch = typeof data.default_branch === "string" && /^[A-Za-z0-9._/-]+$/.test(data.default_branch) ? data.default_branch : "main";
-    const archiveResponse = await this.fetcher(`https://codeload.github.com/${owner}/${repository}/tar.gz/refs/heads/${encodeURIComponent(branch)}`, { headers: { accept: "application/octet-stream", "user-agent": "mao-source-fetcher" } });
-    if (!archiveResponse.ok) throw new Error(`source repository archive unavailable (${archiveResponse.status})`);
-    const bytes = new Uint8Array(await archiveResponse.arrayBuffer());
-    if (bytes.byteLength > this.archiveLimitBytes) throw new Error("source repository archive exceeds the configured limit");
+    const metadata = await this.fetcher(apiUrl, { signal, redirect: "error", headers: { accept: "application/vnd.github+json", "user-agent": "mao-source-fetcher" } });
+    if (!metadata.ok || !metadata.body) throw new Error(`source repository metadata unavailable (${metadata.status})`);
+    let metadataBudget = 1024 * 1024;
+    const limited = metadata.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        metadataBudget -= chunk.byteLength;
+        if (metadataBudget < 0) throw new Error("source repository metadata exceeds the configured limit");
+        controller.enqueue(chunk);
+      },
+    }));
+    const data = await new Response(limited).json() as { default_branch?: unknown };
+    const branch = data.default_branch;
+    if (typeof branch !== "string" || branch.split("/").some(part => !part || part === "." || part === "..")) throw new Error("source repository branch unavailable");
+    const archiveResponse = await this.fetcher(`https://codeload.github.com/${owner}/${repository}/zip/refs/heads/${encodeURIComponent(branch)}`, { signal, redirect: "error", headers: { accept: "application/octet-stream", "user-agent": "mao-source-fetcher" } });
+    if (!archiveResponse.ok || !archiveResponse.body) throw new Error(`source repository archive unavailable (${archiveResponse.status})`);
+    if (Number(archiveResponse.headers.get("content-length")) > this.archiveLimitBytes) {
+      await archiveResponse.body.cancel();
+      throw archiveTooLarge();
+    }
     const temporary = mkdtempSync(join(resolve(this.options.cacheRoot), ".source-fetch-"));
-    const archive = join(temporary, "source.tar.gz");
+    const archive = join(temporary, "source.zip");
     try {
-      await Bun.write(archive, bytes);
-      const listing = await this.runner(["tar", "-tzf", archive], { timeoutMs: 30_000 });
-      if (listing.exitCode !== 0) throw new Error("source archive listing failed");
-      validateArchiveListing(new TextDecoder().decode(listing.stdout));
+      const hash = createHash("sha256");
+      let remaining = this.archiveLimitBytes;
+      await writeArchiveStream(archive, archiveResponse.body, undefined, chunk => {
+        signal.throwIfAborted();
+        remaining -= chunk.length;
+        if (remaining < 0) throw archiveTooLarge();
+        hash.update(chunk);
+      });
       const temporaryCheckout = join(temporary, "checkout");
       mkdirSync(temporaryCheckout, { recursive: true });
-      const extracted = await this.runner(["tar", "-xzf", archive, "-C", temporaryCheckout, "--strip-components", "1", "--no-same-owner", "--no-same-permissions"], { timeoutMs: 180_000 });
-      if (extracted.exitCode !== 0) throw new Error("source archive extraction failed");
-      const sourceDigest = digest(bytes);
+      await extractRepository(archive, temporaryCheckout, this.archiveLimitBytes, signal);
+      await unlink(archive);
+      signal.throwIfAborted();
+      const sourceDigest = "sha256:" + hash.digest("hex");
       const result: SourceFetchResult = { checkout, revision: `archive:${sourceDigest}`, digest: sourceDigest, tool: "github-archive" };
       this.commitCache(temporary, root, temporaryCheckout, result, url);
       return result;
