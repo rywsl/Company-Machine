@@ -51,7 +51,13 @@ test("cancelling a Foreman wait revokes old claims and retries the same question
         }, system.id, undefined, { profileId: "foreman", sessionId: "old-session" });
         const cards = (await store.listHumanActionCards()).filter(card => card.status === "open");
         expect(cards).toHaveLength(permission ? 2 : 1);
-        return Promise.all(cards.map(async card => (await store.claimHumanActionCard(card.id, "tester"))!));
+        const [claimed, queued] = await Promise.all([
+          Promise.all(cards.map(async card => (await store.claimHumanActionCard(card.id, "tester"))!)),
+          store.listQueuedForemanMessageIds(),
+        ]);
+        expect(queued).not.toContain(inboxId);
+        expect(claimed.every(card => card?.status === "claimed")).toBe(true);
+        return claimed;
       };
       const cancelAndRetry = async (inboxId: string) => {
         const cancel = await post(api + "/foreman/inbox/" + inboxId + "/cancel");
