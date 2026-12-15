@@ -1,155 +1,72 @@
-**English** | [日本語](../ja/runtime.md) | [한국어](../ko/runtime.md) | [Français](../fr/runtime.md) | [Deutsch](../de/runtime.md) | [Español](../es/runtime.md) | [Português (BR)](../pt-BR/runtime.md) | [Русский](../ru/runtime.md) | [简体中文](../zh-CN/runtime.md)
+**English** · [简体中文](../zh-CN/runtime.md) · [日本語](../ja/runtime.md) · [한국어](../ko/runtime.md) · [Français](../fr/runtime.md) · [Deutsch](../de/runtime.md) · [Español](../es/runtime.md) · [Português (BR)](../pt-BR/runtime.md) · [Русский](../ru/runtime.md)
 
-# Runtime
+# Runtime and operations
 
-This page describes what actually runs: the processes, the job and run lifecycles, how a station is isolated, where state lives, and how to watch it all. It ends with the gaps found while preparing this documentation (2026-11-13).
+## Service and readiness
 
-<p align="center"><img src="../assets/station.svg" alt="Anatomy of a station" width="100%"></p>
+Build and start the service at the repository root using [the first-run guide](getting-started.md). `bun run backend:dev` defaults to `127.0.0.1:3000` and uses port `8787` by default with `MAO_ASYNC_SQL=1`. Both `bun run factory serve` and `bun run factory web` default to port `3000` in either mode. Set `PORT` to override the port. Set `HOST` for the listening address, except that `factory web` always binds to `127.0.0.1`. Run administration commands with the same account, `FACTORY_ROOT` and storage configuration as the service. Restart after changing process settings.
 
-## 1. Processes
+- `GET /healthz` checks process and release health.
+- `GET /readyz` checks the database and container runtime. Look for `ok` in default mode or `ready` in asynchronous mode. Use HTTP 200 as the readiness signal. On 503, keep the service up for diagnosis. Both modes check the database on each request and cache container runtime health for five seconds using a monotonic clock. Verify models, blob storage, credentials and a real workflow separately.
 
-```mermaid
-flowchart TB
-    subgraph host["Host"]
-        cli["factory CLI<br/>(one-shot commands)"]
-        serve["factory serve<br/>(daemon, one owner)"]
-        console["factory console<br/>127.0.0.1:8090, read-only"]
-        mcp["factory mcp --role foreman|reviewer<br/>(stdio)"]
-        proxies["egress proxy · model proxy<br/>(owned by serve)"]
-        db[("$FACTORY_ROOT<br/>factory.db · cas/ · jobs/")]
-    end
-    subgraph docker["Docker (or LocalProvider)"]
-        sb1["station sandbox<br/>machine + operator + factoryctl"]
-        sb2["foreman / reviewer session<br/>agent CLI in a sandbox"]
-    end
-    cli --> db
-    serve --> db
-    console --> db
-    mcp --> db
-    serve -- provisions --> sb1
-    serve -- supervises --> sb2
-    sb1 -- "factoryctl via /factory/ctl mailbox" --> serve
-    sb1 -- HTTP(S) --> proxies
-    sb2 -- MCP over factoryctl --> mcp
+## Container runtimes
+
+Podman is the default. Use these commands to create the first default VM on Windows or macOS. Start an existing VM with `podman machine start` when needed. On Linux check rootless Podman directly. Set `MAO_PODMAN_EXECUTABLE` if the service cannot find the executable.
+
+```bash
+podman machine init --now podman-machine-default
+bun run factory runtime doctor
 ```
 
-- **`factory` CLI.** Each command opens a `Context` on `$FACTORY_ROOT`, loads a registry snapshot, does its work and exits. `job run` and `line run` execute inline, which is how the [getting-started](getting-started.md) demo works without a daemon.
-- **`factory serve`.** The long-running owner of the factory. It holds a lease (heartbeat in `$FACTORY_ROOT/serve.json`), starts the proxies it owns, and ticks. It needs a `serve` section in `$FACTORY_ROOT/factory.json` and refuses to start without one (`SERVE_CONFIG_MISSING`):
+For headless Linux install [Kiri Lite](https://runkiri.com/releases/) for the OS and CPU plus a Docker-compatible CLI. Use the account that runs the factory. If host access reports unavailable filesystem ACLs, sign in again before continuing. On WSL use a Linux filesystem for the factory root so mailbox directory permissions work.
 
-  ```json
-  {"serve": {"tick_s": 2.0, "max_parallel_jobs": 4, "audit_every_s": 600,
-             "canary_every_s": 86400, "docker_timeout_s": 60, "supervise": true}}
-  ```
-
-- **`factory console`.** A local, read-only web UI with token authentication, bound only to `127.0.0.1`.
-- **`factory mcp`.** The foreman's and reviewer's operating surface, served over stdio only.
-
-### One `serve` tick
-
-Each tick is reported as a `TickReport` and runs these phases in order:
-
-| Phase | What happens |
-|---|---|
-| `epochs` | refresh the live epochs (active and canary) |
-| `recovered` | take over jobs whose lease expired, e.g. after a crash (`mao.durable`) |
-| `triggered` | fire line triggers: bean arrivals, `cron`, `every` |
-| `advanced` | tick every running line run (`LineRunner.tick`): expand dynamic constructs, submit ready nodes |
-| `dispatched` / `finished` | hand jobs to the scheduler within `max_parallel_jobs`, collect results |
-| `governance` | advance ChangeSets: verify → shadow → canary → active, and evaluate safe mode |
-| `audited` | run the invariant audit every `audit_every_s` |
-| `canaries` | run V4 canaries every `canary_every_s` |
-| `wakes` | turn signals into wake tickets; with `supervise: true`, start foreman sessions for them |
-
-## 2. Job lifecycle
-
-```mermaid
-stateDiagram-v2
-    [*] --> PENDING
-    PENDING --> PROVISIONING
-    PENDING --> SEALED: sink receipt already verified
-    PROVISIONING --> RUNNING
-    RUNNING --> AWAITING_APPROVAL
-    AWAITING_APPROVAL --> RUNNING: approved
-    RUNNING --> GATING
-    GATING --> SEALED: pass
-    GATING --> REJECTED: gate fails
-    REJECTED --> PENDING: retry with feedback
-    PROVISIONING --> FAILED
-    RUNNING --> FAILED
-    GATING --> FAILED
-    AWAITING_APPROVAL --> FAILED
-    FAILED --> PENDING: retry (fresh / resume)
-    REJECTED --> DEAD
-    FAILED --> DEAD
-    PENDING --> DEAD
-    PROVISIONING --> DEAD
-    RUNNING --> DEAD
-    SEALED --> [*]
-    DEAD --> [*]
+```bash
+sudo systemctl enable --now kiri.service
+sudo kiri host-access "$USER"
+export FACTORY_ROOT="$HOME/.local/share/mao"
+export MAO_CONTAINER_RUNTIME=kiri
+bun run factory runtime ensure-ready
+bun run factory runtime doctor
+bun run backend:dev
 ```
 
-These edges are exactly `mao.jobs.EDGES`. `SEALED` and `DEAD` are terminal. Retry limits come from the station's `limits.retries`, and a dead job lands in the dead-letter queue (`factory schedule dlq`). A bean that repeatedly makes downstream jobs fail can be quarantined (`factory schedule quarantine`).
+Kiri can discover `/run/kiri/docker.sock` or `/var/lib/kiri-daemon/.kiri/run/docker.sock`. Override with `MAO_KIRI_SOCKET` and `MAO_DOCKER_EXECUTABLE`. If ports 80 or 443 are occupied, set `KIRI_HTTP_PORT=18080` and `KIRI_HTTPS_PORT=18443` in the Kiri service environment, restart Kiri and check again. Configure persistent services with the same environment. See [deployment](../../deploy/README.md).
 
-**Line runs** move through `PENDING → RUNNING → SUCCEEDED`. A failure drains through `FAILING → FAILED`, and a cancellation through `CANCELLING → CANCELLED`. Each node is `WAITING → SUBMITTED → DONE`, `FAILED` or `SKIPPED`. Control nodes (`map`, `switch`, `until`, `subline`, `plan`) never submit jobs themselves. They create child nodes instead; a plan's steps, for example, appear as `<planner>/<step>`, such as `plan/shout`.
+## Harnesses and networking
 
-## 3. Inside a station
+- `native_host` executes with host process permissions. Reserve this for trusted projects. Manage project and model credentials separately. The Web form can reuse an existing credential or write a key into the vault. For deployment credentials, set the corresponding API key and matching base URL according to [Foreman credential resolution](../../backend/src/foreman-credentials.ts).
+- A `trusted_container` Foreman uses a digest-pinned image containing the official Harness. Supply a default with `MAO_TRUSTED_FOREMAN_IMAGE`. **With an image configured, Foreman uses `bridge` even when the UI selects `none`.** It uses neither host networking nor the host engine socket. If offline operation is required, enforce and verify network restrictions externally.
+- Ordinary Operator containers default to `bridge` when the network is unspecified. Choose `none` to disable container networking or `egress` for restricted relay access. The relay requires a local Linux runtime and a trusted, digest-pinned `MAO_EGRESS_RELAY_IMAGE` containing Bun. Check the provider endpoint, extra hosts in `MAO_HARNESS_EGRESS_HOSTS`, effective grants and launch record.
 
-1. **Intake check:** type match, then `requires` evaluated on the real input beans.
-2. **Provision:**
-   - Inputs are materialised read-only under `/factory/in/<port>/`.
-   - The job gets a writable workspace, kept on failure so the job can resume.
-   - The sandbox runs non-root with `cap-drop ALL`, CPU and memory limits, and no `docker.sock`.
-3. **Brief:** the operator receives a Station Brief made of the factory contract, the task template, the output contract, the budget and approval policy, and any feedback from the previous rejection.
-4. **Operate:**
-   - The operator CLI runs headlessly. Its only channel to the host is `factoryctl` (`inputs`, `contract`, `check`, `submit`, `approval`, `budget`, `log`, `fail`, `harvest`, `mcp`), which writes to the `/factory/ctl` mailbox.
-   - Service machines (form B) are driven by the host's `ServiceGateway`: *submit → poll → fetch*.
-5. **Harvest and gate:**
-   - Outputs are collected by harvest rules or explicit `submit`.
-   - The gate checks structure → validators → acceptance expressions (MRL) → optional judge, then seals or rejects.
-6. **Seal:** the payload goes into the CAS, and the bean, its lineage and the gate report into `factory.db`.
+## Shared access
 
-**Network.** Stations have no network by default. A policy can grant an egress tier: `providers`, `web_read`, `publish` (sinks only) or `ingress` (sources only). Traffic goes through the factory's egress proxy, which allows or denies each request by domain and method. Model calls go through the model proxy, which injects the key; model keys never enter a sandbox.
+The default is for trusted local use. With authentication unset, requests using a loopback hostname can receive administrator privileges. Before exposing a service or proxy, enable TLS and authentication and restrict the management port.
 
-**Sinks** are two-phase (*propose*, then *execute*) and idempotent. A sink claims a receipt keyed by its `idempotency_key` before doing anything external.
+1. Set `MAO_AUTH_TOKEN` and a separate `MAO_CSRF_TOKEN` for management APIs. Send `Authorization: Bearer …` for reads. Writes also require `x-mao-csrf` and must pass origin checks. The [Web client](../../frontend/src/api.ts) can read runtime variables `__MAO_AUTH_TOKEN__` and `__MAO_CSRF_TOKEN__`. Supply credentials securely per user and keep shared secrets out of public builds.
+2. For multiple users, set `MAO_AUTH_SCOPES_JSON` to a map keyed by token, with `role`, `business_systems` and `projects` in each value. This map takes precedence even on loopback. Keep CSRF configured. Roles are `admin`, `foreman`, `operator` and `viewer`. Administrators have cross-scope access.
+3. Grant only necessary production units or projects. Managing an entire system requires system authority. Check the role and target system for ingress route changes, request controls and Webhook configuration. See the [Machine gateway guide in Chinese](../zh-CN/machine-web-gateway.md) for application access and credentials.
 
-## 4. State and storage
+## State, files and credentials
 
-```
-$FACTORY_ROOT/
-├── factory.json        operator config: serve, retention, governance registry …
-├── factory.db          SQLite: jobs, runs, run_nodes, events, receipts, job_keys, epochs, changesets, wakes …
-├── cas/sha256/…        content-addressed blobs
-├── jobs/<job-id>/      job workspaces
-├── tmp/                sandboxes, gate scratch
-├── tools/factory/bin/  factoryctl (mounted read-only into sandboxes)
-├── serve.json          serve heartbeat (owner, tick, running jobs)
-└── console.token       console access token
+`FACTORY_ROOT` defaults to `.factory`. Local state lives in `factory.db`, blobs in `cas/` and vault data in `vault.json` and `vault.key`. Restrict access to the directory and backups. Keep them out of version control. A database copy alone omits files and credentials.
+
+| Setting | Local default | Default with `MAO_STORAGE_MODE=production` |
+| --- | --- | --- |
+| `MAO_STATE_PROVIDER` | `sqlite` | `postgres`, with `mysql` also available |
+| `MAO_BLOB_PROVIDER` | `local` | `s3` |
+| `MAO_SECRET_PROVIDER` | `local` | `openbao` |
+
+`MAO_ASYNC_SQL=1` selects the asynchronous control plane and Bun.SQL. Production PostgreSQL and MySQL require it and the corresponding `MAO_POSTGRES_DSN` or `MAO_MYSQL_DSN`. Configure [S3](../../backend/src/storage-s3.ts) endpoint, bucket and credentials and [OpenBao](../../backend/src/storage-openbao.ts) address, authentication and mounts as needed. Back up and rehearse recovery in an isolated target before switching. Use [storage commands](cli.md) to check the current environment.
+
+```bash
+bun run factory storage status --json
+bun run factory storage verify --json
 ```
 
-| Backend | Default | Production | Switch |
-|---|---|---|---|
-| Blobs (CAS) | local filesystem | S3 / MinIO with SigV4 signing | `factory backend migrate`, recorded in `backend-active.json`; every command reads that pointer |
-| State | SQLite | PostgreSQL, driven through `psql` (no driver dependency) | same; `factory backend verify` checks the copy |
+## Delivery failures
 
-Data hygiene is handled by `factory gc [--dry-run]`, which applies retention, tombstones and blob sweeping, and by `factory backup {create,verify,restore}`.
+Check subscribed events, destination, project scope and attempts in the integration panel. A missing secret consumes an attempt. Reconcile by `x-mao-event-id` to avoid processing duplicates. For HMAC, use the shared secret to compute HMAC-SHA256 over the value of `x-mao-timestamp`, a literal period and the raw body, in that order. Compare the hex digest with the value after `sha256=` in `x-mao-signature`. For Bearer authentication check the authorization header.
 
-## 5. Observability
+Subscriptions to `delivery.completed` and `delivery.failed` forward a single level of results for original deliveries. Delivery of the outcome notification does not trigger another notification.
 
-| Tool | Gives you |
-|---|---|
-| `factory status` | jobs and runs by state, pending approvals, spend today, alerts, `serve` and supervisor health, safe mode |
-| `factory metrics` | Prometheus text exposition |
-| `factory events [--since] [--kind] [--limit]` | the append-only event log (`job.state`, `run.node`, `run.budget`, `sink.claimed`, `run.plan`, …) |
-| `factory console` | the same data as a local web page |
-| `factory bean lineage` / `factory cache explain` | why a bean exists; why a job was or was not reused |
-
-## 6. Historical walkthrough gaps
-
-The 2026-11-13 walkthrough recorded the four items below. The current Bun implementation and regression suite cover these paths.
-
-| # | Gap | Effect you will see |
-|---|---|---|
-| 1 | Resolved in the current Bun baseline. Sink receipt publication, verification, idempotency and re-audit are wired through Runner. | Sink completion records a verified receipt and repeated keys are handled as duplicates. |
-| 2 | Resolved in the current Bun baseline. Station and line execution paths use JobCache. | Cache hits are persisted and exposed by cache commands and run output. |
-| 3 | Resolved in the current Bun baseline. Production Runner construction installs ServiceGateway. | Service stations execute submit, poll and fetch through the gateway. |
-| 4 | Resolved in the current Bun baseline. Connector CLI provides receipt listing, inspection, verification, voiding and Source execution. | Operators can re-verify or void receipts and run Source stations from the CLI. |
+[Guides](README.md) · [Archives and backups](business-archives.md) · [Business data resources in Chinese](../zh-CN/business-data-resources.md)

@@ -1,100 +1,58 @@
-# 快速开始
+[English](../en/getting-started.md) · **简体中文** · [日本語](../ja/getting-started.md) · [한국어](../ko/getting-started.md) · [Français](../fr/getting-started.md) · [Deutsch](../de/getting-started.md) · [Español](../es/getting-started.md) · [Português (BR)](../pt-BR/getting-started.md) · [Русский](../ru/getting-started.md)
 
-活动项目是 Bun + TypeScript 业务控制面。
+# 从空工厂到首次交付
 
-## 前置条件
+准备一个有权使用的小项目和一组无敏感信息的样本。例如，选一个能按类别汇总 CSV 的脚本，目标是从三行样本得到一份可以手算复核的报表。先用测试数据调试，再接入下游。
 
-- Bun 1.4.5（本项目验收版本，Registry 和夹具使用 `Bun.YAML`）
-- Podman 6 或 Kiri 0.2+
-- 需要真实 Operator 会话时使用 Claude Code、Codex、Pi、Qwen Code、DeepSeek Harness、Kimi Code 或 ZCode 等官方 Harness
+## 1. 启动并检查本地环境
 
-## 安装和验证
+按[项目清单](../../package.json)准备 Bun 1.4.5。在仓库根目录运行以下命令。
 
 ```bash
 bun install
-bun run verify:bun
-bun run check:web
 bun run build:web
+bun run backend:dev
 ```
 
-## 启动本地工厂
+保持终端运行，打开 [Web 工厂](http://127.0.0.1:3000/)。另开终端，从同一目录、同一环境检查默认本地工厂。
 
 ```bash
-bun run backend/src/index.ts
-```
-
-服务监听 `127.0.0.1:3000`，Web App 静态资源位于 `frontend/dist`。
-
-完整生产部署使用同一用户的 Bun systemd user service 和 rootless Podman/Kiri，参见 `deploy/mao-control-plane.service`。控制面与运行时共享宿主路径命名空间，项目来源、物料文件和厂长邮箱才能继续使用本地挂载。`deploy/mao-control-plane.Containerfile` 可用于构建便携 Web 镜像，容器化控制面需要额外的宿主路径映射设计。`/healthz` 是进程存活检查，`/readyz` 会检查 SQLite 和当前 Podman/Kiri 运行时。
-
-## 准备 Podman
-
-```bash
-podman machine init --now podman-machine-default
 bun run factory status
+bun run factory runtime status
 ```
 
-桌面进程继承旧 PATH 时设置 `MAO_PODMAN_EXECUTABLE`。
+- 页面打不开时，核对服务输出的地址和 `frontend/dist` 是否构建成功。更改前端源码后重新构建。
+- [存活检查](http://127.0.0.1:3000/healthz)用于检查服务。[就绪检查](http://127.0.0.1:3000/readyz)返回 503 时，先按[运行指南](runtime.md)检查 Podman 或 Kiri，再检查状态存储。
+- 已有可信业务包时，可从[编排归档](business-archives.md)导入并完成验收，然后跳到第 4 步。
 
-`bun run build:test-images` 使用默认 `oven/bun` 基础镜像时会先读取配置的 GeoIP 端点。中国大陆网络会并行探测配置的 Docker Hub 镜像，并选择能返回目标 manifest 且下载速度最快的镜像。GeoIP 支持按顺序配置多个端点，单个端点超时或返回异常时继续尝试后续端点。使用 `--base` 可以明确指定基础镜像。部署环境可以通过 `MAO_GEOIP_COUNTRY`、`MAO_GEOIP_URL`、`MAO_GEOIP_URLS` 或 `MAO_DOCKERHUB_MIRRORS` 指定区域、GeoIP 端点和镜像清单。
+## 2. 配置厂长和项目
 
-## 在 Linux 上使用 headless Kiri
+1. 在厂长对话面板选择「配置厂长」。本机 Harness 使用运行服务账号的本机配置。其他配置可选择接口类型、服务地址、密钥来源和模型。可以复用已有凭据或写入保险箱。需要同步可用模型时先填齐连接信息。保存后验证连通性，实际调用模型可能产生费用。
+2. 从工厂导入项目，或进入已有生产单元点「添加项目」。提供仓库链接、项目文件、本地文件夹中的一项。核对项目来源和目标生产单元。
+3. 在厂长对话中引用项目，说明输入、产物和验收标准，例如「读取样本 CSV，按分类求和，输出 summary.csv。保留原文件，先不要外发」。密钥通过项目资源请求填写，避免发到聊天或写进仓库。
 
-从官方发布页下载与 Linux 发行版和 CPU 架构对应的 `kiri-lite` 包，并安装 Docker 兼容 CLI。Debian 和 Ubuntu 使用 `sudo apt install ./KIRI_PACKAGE.deb`，Fedora 使用 `sudo dnf install ./KIRI_PACKAGE.rpm`。将示例文件名替换为下载的文件名，再给运行 MAO 的账户授予访问权限。 [Kiri 官方发布页](https://runkiri.com/releases/)
+## 3. 审查计划和业务图
 
-```bash
-sudo systemctl enable --now kiri.service
-sudo kiri host-access "$USER"
-# 如 host-access 提示文件系统不支持 ACL，重新登录后继续
-export FACTORY_ROOT="$HOME/.local/share/mao"
-MAO_CONTAINER_RUNTIME=kiri bun run factory runtime ensure-ready
-MAO_CONTAINER_RUNTIME=kiri bun run backend/src/index.ts
-```
+需要先审查时，在提交需求前切到「计划模式」。草稿阶段等待厂长整理步骤。计划就绪后核对会修改哪些文件、调用哪些 Machine、是否需要外部服务。选择「提出修改意见」或「执行计划」。执行请求发出后，继续在原会话中查看结果。
 
-MAO 默认通过 `/run/kiri/docker.sock` 连接。headless Kiri 发行版如果把套接字放在 `/var/lib/kiri-daemon/.kiri/run/docker.sock`，控制面会自动发现该路径。自定义部署可以设置 `MAO_KIRI_SOCKET` 和 `MAO_DOCKER_EXECUTABLE` 指定套接字和客户端。在 WSL 或 80、443 已被占用的主机上，将 `KIRI_HTTP_PORT=18080` 和 `KIRI_HTTPS_PORT=18443` 写入 Kiri systemd 服务环境。安装后先运行 `MAO_CONTAINER_RUNTIME=kiri bun run factory runtime doctor`，再启动服务。官方 Linux 路径直接使用 Unix 套接字，无需桌面会话。
+进入生产单元查看业务图。核对项目、Operator、可调用的 Machine、工位依赖和交付判断。若 Operator 缺少 Harness 或绑定不匹配，先配置对应的 Operator 并确认模型。引用具体节点请厂长修正缺失的绑定。有关工位与工具的区别见[核心概念](concepts.md)。
 
-在 WSL 中运行工位时，保留示例的 Linux 数据目录。文件邮箱使用 Linux 目录权限保护宿主响应。MAO 由系统服务启动时，对该服务的运行账户授权，并给服务配置相同的环境变量。
+## 4. 先调试，再启动
 
-共享部署时设置 `MAO_AUTH_TOKEN` 和 `MAO_CSRF_TOKEN`。需要多主体范围控制时再设置 `MAO_AUTH_SCOPES_JSON`，对象键是 Bearer token，值可以声明 `role`、`business_systems` 和 `projects`。启用范围控制后，即使来自回环地址也必须提供匹配的 Bearer token，范围凭据不能访问或修改声明范围之外的资源。
+展开「业务运行」控制台，填入参数，按需选择输入物料和上游产物。检查已经勾选的项。点「调试」只运行当前生产单元。调试会真实执行，涉及外部操作时使用测试目标。记录运行标识，打开「详情」逐个查看工位。
 
-可以用项目自带验证命令构建夹具镜像，并在 Kiri 中验证工位和厂长邮箱。
+| 看到的状态 | 下一步 |
+| --- | --- |
+| 排队中 | 检查运行时与绑定，必要时点「派发」。 |
+| 等待资源或被阻塞 | 在详情里找资源请求、权限或错误。按卡片写入项目密钥，或在实际安装好来源工具后标记可用。返回原运行查看恢复结果。 |
+| 已暂停 | 在对应记录上点「继续会话」。厂长会话和业务运行各有自己的暂停入口。 |
+| 已失败 | 引用失败工位让厂长排查。确认修复并核对已发生的外部操作后，再点「重试」。 |
+| 需要终止 | 在排队中、运行中或已暂停的记录上点「取消」，另行核查已经送出的数据。 |
 
-```bash
-export MAO_CONTAINER_RUNTIME=kiri
-bun run build:test-images
-bun run tools/verify-runtime.ts
-bun run tools/verify-runtime.ts --foreman
-```
+## 5. 验收和交付
 
-可以探测本机安装的官方 Harness，而不发送模型提示词。该命令检查 CLI 版本，ACP Harness 只执行协议 `initialize` 握手。
+在资产中打开产物，核对内容、来源项目、输入和生产记录。示例中要检查各分类小计及总和。确认所有并行工位的结果和整条运行的终态。需要联动下游时，在工厂图检查连线，再选择「启动」。当前生产单元成功后才会触发已连接的下游。
 
-```bash
-bun run tools/verify-official-harness.ts
-bun run tools/verify-official-harness.ts --runtime kimi-code
+需要外部集成时，在「入站与交付」配置入站路由或出站订阅。外发前确认目标地址、事件、认证方式和签名密钥引用。查看「最近投递记录」中的状态、尝试次数和响应码，向接收方核对结果。若仅投递失败，先检查接收方是否已处理，修好后重试相应的投递。
 
-# Kimi 同时验证 ACP 与官方 CLI fallback
-bun run tools/verify-official-harness.ts --runtime kimi-code --prompt-witness --acp-witness --cli-witness --model kimi-k3.1-pro
-
-# DeepSeek Harness 官方 ACP 入口（deepseek-harness 或 dsh-acp）
-bun run tools/verify-official-harness.ts --runtime deepseek-harness --prompt-witness --acp-witness --model deepseek-official::deepseek-flash
-
-# 真实 ForemanCoordinator → 官方 Harness → Talk 回执
-bun run tools/verify-official-harness.ts --runtime deepseek-harness --foreman-witness --model deepseek-official::deepseek-flash
-```
-
-若 Kiri 的镜像构建请求超时，可在同 CPU 架构的 Podman 主机上运行 `bun run build:test-images --save-to /tmp/mao-test-images`。将目录复制到 Kiri 主机，执行 `MAO_CONTAINER_RUNTIME=kiri bun run build:test-images --load-from /tmp/mao-test-images`，再运行同一条工位验收命令。
-
-Registry 工位声明出网策略时，在 Linux 宿主设置 `MAO_EGRESS_RELAY_IMAGE`，指向当前引擎中已导入且含 Bun 的可信固定镜像。工位通过策略允许的地址出网。无需出网的工位可直接运行。
-
-在 Web App 厂长配置中填写含所选官方 Harness 的固定镜像摘要。可信厂长默认使用 `bridge` 网络，可以在容器内自由下载仓库和项目工具，但不会使用宿主网络或宿主引擎套接字。需要离线运行时选择 `none`。Operator 容器需要固定白名单出网时选择 `egress`，并配置 `MAO_EGRESS_RELAY_IMAGE` 和 `MAO_HARNESS_EGRESS_HOSTS`。
-
-在 MAO 服务的部署环境中配置所选 Harness 对应的 `MAO_FOREMAN_ANTHROPIC_API_KEY` 或 `MAO_FOREMAN_CODEX_API_KEY`。使用自定义模型入口时，同时配置对应的 `MAO_FOREMAN_ANTHROPIC_BASE_URL` 或 `MAO_FOREMAN_CODEX_BASE_URL`，并在 Web App 中保存匹配的地址。页面只显示凭证状态，业务项目所需密钥通过各自的资源请求配置。
-
-## 交给厂长
-
-```bash
-bun run factory project intake --name "视频生产系统" --repo https://example.test/repo.git
-bun run factory status
-```
-
-Web App 提供同样的 Intake、厂长对话、产线、物料血缘、项目资源请求和运行时设置。`bun run acceptance:bun` 运行活动 Bun 验收套件。
+[指南目录](README.md) · [运行与维护](runtime.md) · [命令行](cli.md)

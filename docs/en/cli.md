@@ -1,71 +1,50 @@
-**English** | [简体中文](../zh-CN/cli.md)
+**English** · [简体中文](../zh-CN/cli.md) · [日本語](../ja/cli.md) · [한국어](../ko/cli.md) · [Français](../fr/cli.md) · [Deutsch](../de/cli.md) · [Español](../es/cli.md) · [Português (BR)](../pt-BR/cli.md) · [Русский](../ru/cli.md)
 
 # CLI reference
 
-The active command-line tools run on Bun. The control-plane CLI is `factory`
-and the MRL toolkit is `mrl`.
-
-## Install and entry points
+Run from the repository root. Prefix the commands in each table with `bun run factory`. Replace uppercase placeholders with actual IDs or paths. For example, `SYSTEM` identifies a business system and `RUN` identifies a run. Check the available options with these commands.
 
 ```bash
-bun install
 bun run factory --help
-bun run mrl --help
+bun run factory project --help
+bun run factory business --help
+bun run factory runtime --help
+bun run factory storage --help
+bun run factory archive --help
 ```
 
-The Web API can run in the foreground with `bun run factory serve`.
-
-## `factory`
+## Local factory
 
 | Command | Purpose |
-|---|---|
-| `status` | Print the local business-system and Foreman queue summary. |
-| `serve` | Start the Bun Web API and Web App on `127.0.0.1:3000`. |
-| `runtime status` | Read the selected Podman or Kiri health state. |
-| `runtime ensure-ready` | Ask the selected runtime to become ready. Exit `4` when it remains unavailable. |
-| `project intake --name NAME --repo URL` | Create a project from a repository URL. |
-| `project intake --name NAME --folder PATH` | Create a project from a local folder reference. |
-| `project intake --name NAME --file-ref REF` | Create a project from an uploaded file reference. |
-| `business units ID` | List the business-system Operator and Machine units. |
-| `business run ID [--input REF]` | Queue a business run and return its unit runs. |
-| `business runs ID` | List business runs and unit-run status. |
-| `business export ID` | Export the portable business-system document. |
-| `business export ID --package DEST [--include-sensitive PATH]` | Export one business as a directory with a resource tree and its files. Defaults to a reviewed sharing copy. |
-| `archive reviewer ID --operator UNIT` | Set the review Operator for the business. Pass `--clear` to remove the setting. |
-| `archive export DEST ID... [--include-sensitive PATH]` | Export selected businesses to a directory, ZIP, or TAR. |
-| `archive inspect SOURCE` / `archive verify SOURCE` | Inspect the resource tree and review results offline, or verify the archive. |
-| `archive import SOURCE --root ROOT` | Restore an archive and leave the imported businesses pending acceptance. |
-| `archive rebind SYSTEM --root ROOT` | Retry resources pending a target binding once you supply the binding. |
-| `business graph ID --file PATH` | Submit a Foreman-maintained DAG document. |
-| `business artifact PROJECT_ID --file PATH` | Record a human-readable artifact or material document. |
-| `business conversion ID --kind KIND --summary TEXT` | Record an artifact-to-material conversion. |
-| `foreman inbox [--limit N]` | List queued Foreman messages. |
-| `foreman claim ID` / `foreman done ID` | Claim or complete a Foreman message. |
-| `talk send TEXT` | Queue a human message for the configured official Harness. |
-| `talk reply TEXT --turn-id ID` | Append a Foreman reply to a talk thread. |
+| --- | --- |
+| `serve` / `web` | Start a persistent server on port 3000 by default in either mode. The former reads the listening configuration and the latter binds to loopback. Build the Web App first. |
+| `status` | Inspect local state. Check the working directory and `FACTORY_ROOT` first. |
+| `runtime status` | Check the container runtime. |
+| `runtime ensure-ready` / `runtime doctor` | Attempt readiness and diagnose problems. The latter accepts `--image` to test a SHA-256 digest-pinned image. |
+| `project intake --name NAME --folder PATH` | Add a local project. Use `--repo URL` for a real repository instead. |
+| `business graph SYSTEM` / `business units SYSTEM` | Inspect the graph and its steps. |
+| `business bind SYSTEM UNIT --harness ID` | Change an Operator binding. Optionally specify `--model ID`. |
+| `business links` | Inspect links between production units. |
+| `business run SYSTEM --mode debug` | Create a run for the current unit. Add `--input REF` for material. Use `--mode start` to trigger downstream units on success. |
+| `business runs SYSTEM` / `business run-show SYSTEM RUN` | List runs or inspect diagnostics. |
+| `foreman inbox` | Inspect the Foreman inbox. |
 
-Business records are JSON at the API boundary. The Web App presents them as
-graphs, timelines and material lineage views.
+Common local commands open a factory in the current process. Keep the service running for background work. For ordinary control operations with production PostgreSQL or MySQL, use the asynchronous HTTP service. When HTTP authentication is enabled use a client that supplies the credentials. Machine tools produce business artifacts and conversion records. See [concepts](concepts.md).
 
-The CLI sharing commands and platform backups keep their own archive rules.
-Use [Web orchestration archives](business-archives.md) to preserve original
-orchestration data and enter vault credentials that need to be written back
-into business content during import.
-
-## `mrl`
-
-The Bun MRL CLI accepts JSON mappings inline or from `@FILE` references.
+## Storage, archives and recovery
 
 | Command | Purpose |
-|---|---|
-| `mrl eval EXPR [--env JSON|@FILE] [--types JSON|@FILE] [--budget N] [--json]` | Statically check and evaluate an expression. |
-| `mrl template TEXT [--env JSON|@FILE] [--types JSON|@FILE] [--budget N] [--json]` | Render a checked template. |
-| `mrl check FILE... [--json]` | Parse and validate MRL rule modules. |
-| `mrl run FILE... [--facts JSON|@FILE] [--rel NAME]... [--json]` | Evaluate rule modules against input facts. |
+| --- | --- |
+| `storage status` / `storage verify` | Check configuration and storage status. Add `--json` for structured output. |
+| `storage migrate --dry-run` | Preview migration. Check source, destination, providers and backup recovery before choosing to write. |
+| `archive inspect SOURCE` / `archive verify SOURCE` | Inspect contents and verify integrity offline. |
+| `archive export DEST ID...` | Export selected businesses. Repeat `--include-sensitive PATH` only for original data authorized for release. |
+| `business export SYSTEM --package DEST` | Export a reviewed copy of a single business. |
+| `business import PACKAGE --root NEW_ROOT` | Install in the chosen target. Check asynchronous mode requirements for resources and Registry bindings. |
+| `business accept SYSTEM` | Run buyer acceptance with `MAO_ASYNC_SQL=1`. Optionally add `--bindings FILE`. |
+| `platform backup create DEST` / `platform backup verify DEST` | Create or verify a platform backup. |
+| `platform backup restore DEST --root NEW_ROOT` | Restore into an isolated target. Check resources and runtime before switching. |
 
-Exit codes are `0` for success, `2` for usage errors, `3` for static MRL
-errors, and `4` for evaluation or rule-runtime errors.
+Follow [Web import](business-archives.md) for archives requiring credential replacement. Registry `backup` handles a separate backup type. Use `registry check PATH` for Registry definitions, and `bean help` or `job help` for operations in that execution model.
 
-## Historical reference
-
-Earlier command implementations can be inspected through Git history.
+[Guides](README.md) · [Runtime](runtime.md) · [Command dispatcher](../../backend/src/cli.ts)
