@@ -3,7 +3,7 @@ import { currentPermissionWait, retirePermissionWork, currentPermission, resumeP
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
-import { planSetup, reservationKey, type Reservation, type SetupRequest } from "./production-setup";
+import { insertSetupReview, planSetup, requireProjectRunScope, reservationKey, setupReviewOrigin, setupReviewQueued, setupReviewReceipt, setupReviewTask, type Reservation, type SetupRequest } from "./production-setup";
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
@@ -323,6 +323,10 @@ export class AsyncBusinessStore {
       CREATE TABLE IF NOT EXISTS project_sources (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL,
         repo_url TEXT, file_ref TEXT, local_folder TEXT, metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS production_operator_reviews (
+        id TEXT PRIMARY KEY,business_system_id TEXT NOT NULL,project_id TEXT NOT NULL,stage_key TEXT NOT NULL,
+        origin_id TEXT NOT NULL,review_id TEXT NOT NULL,returned_at TEXT
       );
       CREATE TABLE IF NOT EXISTS production_operator_reservations (
         id TEXT PRIMARY KEY,business_system_id TEXT NOT NULL,stage_key TEXT NOT NULL,
@@ -796,6 +800,17 @@ export class AsyncBusinessStore {
       const units = rows.map((row: any) => this.businessUnitFromRow(row));
       const reservations = await db.query("SELECT * FROM production_operator_reservations WHERE business_system_id=?").all(systemId) as Reservation[];
       const plan = planSetup(request, system, units, reservations);
+      if (plan.review) {
+        const { id, stageKey, projectId, origin } = plan.review;
+        const source = await db.query<{ metadata: string }>(setupReviewOrigin).get(origin);
+        const metadata = parseJson(source?.metadata);
+        if (metadata.project_id !== projectId || metadata.business_system_id !== systemId) return { ...plan, event: undefined };
+        const prior = await db.query<{ review_id: string }>("SELECT review_id FROM production_operator_reviews WHERE id=?").get(id);
+        if (prior) return setupReviewQueued(prior.review_id, true);
+        const task = await this.insertForemanTalk(db, setupReviewTask(systemId, stageKey, projectId));
+        await db.query(insertSetupReview).run(id, systemId, projectId, stageKey, origin, task.envelope.id);
+        return setupReviewQueued(task.envelope.id, false);
+      }
       const r = plan.reservation;
       if (r) {
         await db.query("INSERT INTO production_operator_reservations(id,business_system_id,stage_key,unit_id,project_id,name) VALUES(?,?,?,?,?,?)")
@@ -2129,7 +2144,7 @@ export class AsyncBusinessStore {
     return run?.trigger === "foreman" && run.idempotencyKey === idempotencyKey ? run : undefined;
   }
 
-  async createBusinessRunResult(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[]; parameters?: unknown; dispatch?: boolean; factory?: FactoryRunRequest; upstream?: FactoryInputSelection; rawInputs?: string[]; verificationFor?: OperatorFaultVerification }, foremanInboxId?: string): Promise<{ run: BusinessRun; duplicate: boolean }> {
+  async createBusinessRunResult(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[]; parameters?: unknown; dispatch?: boolean; factory?: FactoryRunRequest; upstream?: FactoryInputSelection; rawInputs?: string[]; mailboxProjectId?: string; verificationFor?: OperatorFaultVerification }, foremanInboxId?: string): Promise<{ run: BusinessRun; duplicate: boolean }> {
     if (input.trigger === packageAcceptanceTrigger) throw new Error("BUSINESS_IDEMPOTENCY_RESERVED");
     if (foremanInboxId) {
       return this.atomic(async (transaction) => {
@@ -2264,6 +2279,12 @@ export class AsyncBusinessStore {
     const runInputs = [...new Set(businessRunInputs(inputGraph, [...(input.inputs ?? []), ...(input.rawInputs ?? []), ...(input.upstream?.refs ?? [])], input.parameters))];
     const graph = businessGraph(metadata);
     const executionUnits = await this.businessExecutionUnits(transaction, input.businessSystemId, graph.nodes);
+    if (input.mailboxProjectId) {
+      const visible = await transaction.query<{ id: string }>("SELECT id FROM business_units WHERE business_system_id=? AND project_id=? AND status<>'archived'")
+        .all(input.businessSystemId, input.mailboxProjectId);
+      requireProjectRunScope(input.mailboxProjectId, visible, executionUnits, architecture,
+        await this.resolveBusinessMaterialRefs(input.businessSystemId, input.inputs ?? [], transaction));
+    }
     const unitIds = new Set(executionUnits.map(({ id }) => id));
     const verification = input.verificationFor;
     let verifiedUnit: { id: string; contract: string } | undefined;
@@ -3675,7 +3696,22 @@ export class AsyncBusinessStore {
     return row ? this.envelopeFromRow(row) : undefined;
   }
 
-  async appendForemanConversation(id: string, body: string, metadata: Record<string, unknown> = {}): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined> {
+  async setupReviewOriginId(reviewId: string) {
+    return (await this.db.query<{ origin_id: string }>("SELECT origin_id FROM production_operator_reviews WHERE review_id=? AND returned_at IS NOT NULL").get(reviewId))?.origin_id;
+  }
+
+  private async returnSetupReview(db: AsyncStateDatabase, reviewId: string, outcome: string) {
+    const link = await db.query<{ stage_key: string; origin_id: string }>(
+      "SELECT stage_key,origin_id FROM production_operator_reviews WHERE review_id=? AND returned_at IS NULL").get(reviewId);
+    if (!link) return;
+    const changed = await db.query("UPDATE production_operator_reviews SET returned_at=? WHERE review_id=? AND returned_at IS NULL")
+      .run(this.timestamp(), reviewId);
+    if (!changed.changes) return;
+    const scoped = new AsyncBusinessStore(db, { clock: this.clock, uuid: this.uuid, graphShadowProvider: this.graphShadowProvider });
+    await scoped.appendForemanConversation(link.origin_id, setupReviewReceipt(link.stage_key, outcome), { setup_review_id: reviewId }, "system");
+  }
+
+  async appendForemanConversation(id: string, body: string, metadata: Record<string, unknown> = {}, role: "user" | "system" = "user"): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined> {
     return this.atomic(async (db) => {
       const current = await db.query<{ id: string; message_id: string; text: string; status: ForemanEnvelope["status"] }>(
         "SELECT id,message_id,text,status FROM foreman_outbox WHERE id=?",
@@ -3684,7 +3720,7 @@ export class AsyncBusinessStore {
       const original = await db.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const sourceMetadata = parseJson(original?.metadata);
       const message: TalkMessage = {
-        id: this.uuid(), role: "user", body,
+        id: this.uuid(), role, body,
         metadata: { ...sourceMetadata, ...metadata, inbox_id: id, append_to_inbox_id: id },
         createdAt: this.timestamp(),
       };
@@ -3916,6 +3952,7 @@ export class AsyncBusinessStore {
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
       const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
       const reason = permissionReason ?? (businessStatus === "blocked_input" ? "project-source-unavailable" : null);
+      if (!appended && scope.source === "production-stage-review") await this.returnSetupReview(transaction, id, businessStatus);
       const displayed = faultTurnOutcome(linkedSignals.find(signal => signal.fault_status)?.fault_status, businessStatus) ?? businessStatus;
       const params = claimToken
         ? [appended ? "queued" : "done", appended ? null : at, at, elapsedMs, appended ? "not_started" : displayed, appended ? "appended" : reason, id, claimToken]
@@ -4513,6 +4550,7 @@ export class AsyncBusinessStore {
       const failed = this.envelopeFromRow(await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const metadata = parseJson(original?.metadata);
+      if (metadata.source === "production-stage-review") await this.returnSetupReview(transaction, id, "failed");
       if (!(recoverable || /stream disconnected|servers are currently overloaded/i.test(safeReason))) await this.insertHumanActionCard(transaction, {
         kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理", detail: safeReason,
         businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,

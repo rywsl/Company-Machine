@@ -57,6 +57,8 @@
 
 项目厂长执行轮用 `business.operator.ensure` 按业务系统和 `stageKey` 预留普通工位，复用已有匹配工位。预留不创建开发角色、不复制其他工位授权、不参加默认图运行。`business.architecture.validate` 在计划轮也可预检，`valid` 表示架构是否有效，`errors`、`fields` 和 `nextAction` 指导纠正。预检和幂等重放不计业务变更。
 
+阶段键发生跨项目冲突时，默认返回范围错误和可选办理入口。只有当前系统、项目和活动领取记录一致，且项目执行轮显式设置 `requestSystemReview=true`，才可创建同一业务系统的厂长协调轮。每个原轮的同一阶段仅投递一次。系统轮结束后只把处理状态和复核指引回送原轮，保留原项目权限，不传递系统轮的对话或其他项目资源。项目调试在运行创建事务内复核所有执行工位、架构绑定和关联物料的项目归属。
+
 将互相依赖的单元、端口和转换一起提交 `business.graph`。更新现有架构须以预检或读取返回的 `baseRevision` 填写 `expectedRevision`。项目权限只覆盖同项目 Operator 与 Machine 组成的单元，其他项目的单元、共享端口和跨项目连线保留。预留转正、架构、工位映射和事件同一事务完成。单项声明沿用同一逻辑，登记架构转换须有 `materialKind`，不产生运行流转记录。材料引用可用 `material://source/1`，禁止本机路径和秘密引用。`business.artifact.record` 还须指定 `unitId`，不能代替运行验收。
 
 ## 6. 错误

@@ -8,6 +8,7 @@ import {
 } from "./production-architecture";
 
 export type SetupRequest = {
+  inboxId?: string;
   action: "ensure" | "validate" | "declare" | "graph" | "conversion";
   systemId: string;
   projectId?: string;
@@ -18,6 +19,7 @@ export type SetupPlan = {
   status: number;
   body: Record<string, unknown>;
   reservation?: Reservation;
+  review?: { id: string; stageKey: string; origin: string; projectId: string };
   architecture?: BusinessArchitecture;
   version?: string;
   newUnits?: BusinessUnit[];
@@ -131,7 +133,13 @@ function ensureOperator(req: SetupRequest, current: BusinessArchitecture, visibl
   const eligible = visible.filter(u => u.kind === "operator" && u.status !== "archived");
   const operator = id ? eligible.find(u => u.id === id) : eligible.find(u => u.metadata.source === "intake"
     && !current.units.some(c => c.primaryOperatorId === u.id) && !reservations.some(r => r.unit_id === u.id));
-  if ((existing && !operator) || (prior && prior.project_id !== projectId)) return forbidden();
+  if ((existing && !operator) || (prior && prior.project_id !== projectId)) {
+    if (input.requestSystemReview === true && req.inboxId) return {
+      ...forbidden(), review: { id: digest([systemId, projectId, stageKey, req.inboxId]), origin: req.inboxId, projectId, stageKey },
+    };
+    return { ...forbidden(), body: { ...forbidden().body, nextAction: "business.operator.ensure",
+      hint: "请换用独立 stageKey。确需协调时可显式设置 requestSystemReview=true，交由本业务系统厂长审核。" } };
+  }
   const unitId = id ?? operator?.id ?? randomUUID();
   const reservation = id ? undefined : { stage_key: stageKey, project_id: projectId, unit_id: unitId, name: input.name as string };
   const ready = operator?.status === "ready";
@@ -215,4 +223,30 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
       productionUnitIds: contracts.length ? contracts.map(c => c.unitId) : undefined } }];
   });
   return { status: action === "graph" ? 200 : 201, body, architecture: merged, mappings, newUnits, version };
+}
+
+export const setupReviewOrigin = "SELECT m.metadata FROM foreman_outbox AS o JOIN business_talk_messages AS m ON o.message_id=m.id WHERE o.id=? AND o.status='claimed'";
+export const insertSetupReview = "INSERT INTO production_operator_reviews(id,business_system_id,project_id,stage_key,origin_id,review_id) VALUES(?,?,?,?,?,?)";
+export function setupReviewTask(systemId: string, stageKey: string, projectId: string) {
+  return {
+    role: "system" as const,
+    body: "项目生产阶段键与范围外资源冲突。请独立核对当前业务系统中的工位和价值边界，确认是否可协调。保留现有归属和授权，不自动改派或启动运行。平台会通知原项目重新检查。项目 ID " + projectId + "，阶段键 " + stageKey,
+    metadata: { source: "production-stage-review", business_system_id: systemId },
+  };
+}
+export function setupReviewQueued(reviewId: string, idempotent: boolean) {
+  return { status: 202, event: undefined, body: { status: "pending_review", reviewId, idempotent, nextAction: "waitForSystemReview" } as Record<string, unknown> };
+}
+export function setupReviewReceipt(stageKey: string, outcome: string) {
+  return "系统级厂长已结束阶段 " + stageKey + " 的协调，处理状态 " + outcome + "。请重新读取 business.architecture 和 business.units，核对该阶段是否可用。仍有冲突时使用独立 stageKey，不要重复发起同一请求。";
+}
+
+export function requireProjectRunScope(projectId: string, available: { id: string }[], execution: { id: string }[],
+  architecture: BusinessArchitecture | undefined, materials: { record?: { projectId: string } }[]) {
+  const ids = new Set(available.map(u => u.id));
+  if (execution.some(u => !ids.has(u.id))
+    || architecture?.units.some(u => !ids.has(u.primaryOperatorId) || !ids.has(u.primaryMachineId))
+    || materials.some(({ record }) => record && record.projectId !== projectId)) {
+    throw new Error("FACTORY_LINE_SCOPE_REQUIRED");
+  }
 }

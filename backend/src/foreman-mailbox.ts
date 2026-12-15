@@ -1,7 +1,7 @@
 import { productionArgumentError, productionId } from "./production-arguments";
 
 const setupOperations = new Set(["business.architecture", "business.architecture.validate", "business.operator.ensure",
-  "business.unit.declare", "business.graph", "business.conversion.register", "business.artifact.record", "business.material.register"]);
+  "business.unit.declare", "business.graph", "business.conversion", "business.conversion.register", "business.artifact.record", "business.material.register"]);
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,7 +36,7 @@ export const foremanMailboxRunVerification = (request: Request) => runVerificati
 const harnessConfigurer = new WeakMap<Request, string>();
 export const foremanMailboxHarnessConfigurer = (request: Request) => harnessConfigurer.get(request);
 const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
-const bindingScopes = new WeakMap<Request, { projectId?: string; foremanProfileId?: string }>();
+const bindingScopes = new WeakMap<Request, { projectId?: string; foremanProfileId?: string; inboxId?: string }>();
 const configurationTargets = new WeakMap<Request, ReadonlySet<string>>();
 export const foremanMailboxConfigurationTargets = (request: Request) => configurationTargets.get(request);
 const configurationFaultWrites = new Set(["business.bind", "business.credential.delegate", "business.credential.revoke", "platform.harness.configure"]);
@@ -61,7 +61,7 @@ export function foremanMailboxPermissionGrantScope(request: Request): { projectI
   return permissionGrantScopes.get(request);
 }
 
-export function foremanMailboxBindingScope(request: Request): { projectId?: string; foremanProfileId?: string } | undefined {
+export function foremanMailboxBindingScope(request: Request): { projectId?: string; foremanProfileId?: string; inboxId?: string } | undefined {
   return bindingScopes.get(request);
 }
 
@@ -370,7 +370,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     const path = "/api/v1/business-systems/" + encodeURIComponent(effectiveSystemId);
     if (op === "business.operator.ensure") {
       if (!scope.projectId || scope.projectSystem(scope.projectId) !== effectiveSystemId || (projectId && scope.projectId !== projectId)) return;
-      return { method: "POST", path: path + "/operators/ensure", body: { stageKey: args.stageKey, name: args.name } };
+      return { method: "POST", path: path + "/operators/ensure", body: { stageKey: args.stageKey, name: args.name, requestSystemReview: args.requestSystemReview } };
     }
     if (op === "business.unit.declare") {
       const unit = object(args.unit) ? args.unit : args;
@@ -624,10 +624,10 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
 
 function reported(op: string, value: unknown, scope: Scope): unknown {
   if (setupOperations.has(op) && object(value) && (value.architecture || op === "business.operator.ensure")) {
-    const { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration,
+    const { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, status, reviewId,
       baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
       nextAction, hint, idempotent, unit, conversion, graph } = value;
-    return { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration,
+    return { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, status, reviewId,
       baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
       nextAction, hint, idempotent, unit, conversion, graph };
   }
@@ -669,6 +669,10 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
     if (!Array.isArray(items)) return [];
     return items.map((item) => {
       if (!object(item)) return null;
+      if (scope.projectId && ["business.artifacts", "business.materials", "business.conversions"].includes(op)) {
+        const metadata = object(item.metadata) ? item.metadata : {};
+        if ((item.projectId ?? item.project_id ?? metadata.project_id ?? metadata.projectId) !== scope.projectId) return null;
+      }
       const { id, status, trigger, ref, kind, summary, record_type: recordType, recordType: camelRecordType, units, inputs, outputs } = item;
       if (op === "business.improvements") return {
         ...(typeof id === "string" ? { id } : {}),
@@ -1273,8 +1277,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             runVerifications.set(businessRequest, { runId, unitRunId, attempt, inboxId: scope.inboxId });
           }
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
-          if (setupOperations.has(op) || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update") {
-            bindingScopes.set(businessRequest, { projectId: scope.projectId, foremanProfileId: scope.foremanProfileId });
+          if (setupOperations.has(op) || op === "business.run" || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update") {
+            bindingScopes.set(businessRequest, { inboxId: scope.inboxId, projectId: scope.projectId, foremanProfileId: scope.foremanProfileId });
           }
           if (scope.configurationTargetIds && (op === "platform.harness.configure" || op === "platform.harness.preview")) {
             configurationTargets.set(businessRequest, scope.configurationTargetIds);

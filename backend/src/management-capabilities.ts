@@ -80,8 +80,8 @@ const entries: Capability[] = [
   capability("business.credential.delegate", "write", "unit", "systemId unitId profileId", "", "business.units business.run.show"),
   capability("business.credential.revoke", "write", "unit", "systemId unitId profileId"),
   {
-    ...capability("business.operator.ensure", "write", "project", "systemId stageKey name", "", "business.units business.architecture"),
-    description: "当前项目执行轮复用或预留普通生产工位，返回 primaryOperatorId。提交架构后使用 business.script.update 或 business.bind 配置。",
+    ...capability("business.operator.ensure", "write", "project", "systemId stageKey name", "requestSystemReview", "business.units business.architecture"),
+    description: "当前项目执行轮复用或预留普通生产工位，返回 primaryOperatorId。提交架构后使用 business.script.update 或 business.bind 配置。阶段键跨项目冲突时可显式指定 requestSystemReview=true，请本业务系统厂长独立审核。",
     examples: [productionArguments["business.operator.ensure"]],
   },
   capability("business.operator.create", "write", "system", "systemId name", "requirements harness model", "business.units"),

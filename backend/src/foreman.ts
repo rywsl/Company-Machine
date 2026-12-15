@@ -685,6 +685,10 @@ export class ForemanCoordinator {
           this.turns.delete(id);
           if (persistentProfile) this.activeProfiles.delete(profile.id);
           sources.close();
+          if (!this.closed && message.source === "production-stage-review") {
+            const origin = this.options.store.setupReviewOriginId(id);
+            if (origin && this.options.store.getForemanMessage(origin)?.status === "queued") void this.dispatchRetry(origin);
+          }
         }
       }
     }

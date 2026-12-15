@@ -731,6 +731,10 @@ export class AsyncForemanCoordinator {
       this.turns.delete(id);
       await Promise.allSettled([turn.close(), mailbox?.stop()]);
       try { mailbox?.remove(); } finally { sources.close(); }
+      if (!this.closed && message?.metadata.source === "production-stage-review") {
+        const origin = await this.options.store.setupReviewOriginId(id);
+        if (origin && (await this.options.store.getForemanMessage(origin))?.status === "queued") void this.dispatchRetry(origin);
+      }
     }
   }
 
