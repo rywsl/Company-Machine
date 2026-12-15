@@ -108,8 +108,15 @@ export function questionCardInput(inboxId: string, question: ForemanQuestion, hi
     idempotencyKey: "foreman-question:" + key } };
 }
 
-export const recoverMissingQuestionCards = `UPDATE foreman_outbox SET status='queued',business_status='not_started',
-  business_reason='question-card-missing',queued_at=?,last_event_at=?
-  WHERE status='paused' AND business_reason='waiting-question' AND NOT EXISTS (
-    SELECT 1 FROM human_action_cards c WHERE c.source_ref=foreman_outbox.id AND c.kind='foreman_question'
-      AND c.status IN ('open','claimed') AND (c.expires_at IS NULL OR c.expires_at>?))`;
+const waitingQuestion = "status='paused' AND business_reason='waiting-question'";
+const liveQuestion = "c.kind='foreman_question' AND c.status IN ('open','claimed') AND (c.expires_at IS NULL OR c.expires_at>?)";
+const missingQuestion = `${waitingQuestion} AND NOT EXISTS (
+    SELECT 1 FROM human_action_cards c WHERE c.source_ref=foreman_outbox.id AND ${liveQuestion})`;
+const requeueQuestion = `UPDATE foreman_outbox SET status='queued',business_status='not_started',
+  business_reason='question-card-missing',queued_at=?,last_event_at=?`;
+
+export const recoverMissingQuestionCards = `${requeueQuestion} WHERE ${missingQuestion}`;
+export const missingQuestionInboxes = `SELECT id FROM foreman_outbox WHERE ${missingQuestion}`;
+export const waitingQuestionInbox = `SELECT id FROM foreman_outbox WHERE id=? AND ${waitingQuestion}`;
+export const liveQuestionCard = `SELECT 1 FROM human_action_cards c WHERE c.source_ref=? AND ${liveQuestion} LIMIT 1`;
+export const recoverQuestionInbox = `${requeueQuestion} WHERE id=? AND ${waitingQuestion}`;

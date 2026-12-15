@@ -123,6 +123,21 @@ async function schemaCounts(provider: AsyncStateProvider): Promise<{ tables: num
   return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: String(version[0]?.version ?? "unknown") };
 }
 
+async function verifyQuestionRecovery(store: AsyncBusinessStore): Promise<void> {
+  const { envelope } = await store.enqueueForemanTalk({ role: "user", body: "Compatibility question" });
+  const claim = store.uuid();
+  if (!await store.claimForemanMessage(envelope.id, claim)) throw new Error("question claim failed");
+  await store.pauseForForemanQuestion(envelope.id, claim, { summary: "Currency?",
+    options: [{ label: "Dollar", value: "USD" }, { label: "Euro", value: "EUR" }], allowCustomInput: false });
+  const card = (await store.listHumanActionCards()).find(item => item.sourceRef === envelope.id && item.kind === "foreman_question");
+  if (!card) throw new Error("question card missing");
+  const [owned, queued] = await Promise.all([store.claimHumanActionCard(card.id, "compatibility"), store.listQueuedForemanMessageIds()]);
+  if (!owned || queued.includes(envelope.id)) throw new Error("question claim conflicted with recovery");
+  await store.cancelHumanActionCard(card.id, "compatibility");
+  if (!(await store.listQueuedForemanMessageIds()).includes(envelope.id)) throw new Error("lost question was not recovered");
+  await store.cancelForemanMessage(envelope.id);
+}
+
 async function verifyPausedPermission(store: AsyncBusinessStore): Promise<void> {
   const system = await store.createBusinessSystem({ name: "sql-compatibility-permission" });
   const unit = await store.createBusinessUnit({ id: store.uuid(), name: "SQL Operator", kind: "operator",
@@ -251,7 +266,8 @@ async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise
       throw new Error("async business import path failed");
     }
     await verifyPausedPermission(store);
-    return 14;
+    await verifyQuestionRecovery(store);
+    return 15;
   } finally { /* provider lifecycle is owned by the harness */ }
 }
 

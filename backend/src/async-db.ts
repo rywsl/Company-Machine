@@ -1,7 +1,7 @@
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { claimedCapability, policyChangeCard, pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits, currentPermission, resumePermissionWait } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
-  recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
+  liveQuestionCard, missingQuestionInboxes, recoverQuestionInbox, waitingQuestionInbox, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
 import { insertSetupReview, planSetup, requireProjectRunScope, reservationKey, setupReviewOrigin, setupReviewQueued, setupReviewReceipt, setupReviewTask, type Reservation, type SetupRequest } from "./production-setup";
 import { savedThinkingEffort } from "./thinking-capabilities";
@@ -3713,7 +3713,16 @@ export class AsyncBusinessStore {
 
   async listQueuedForemanMessageIds(): Promise<string[]> {
     const now = this.timestamp();
-    await this.db.query(recoverMissingQuestionCards).run(now, now, now);
+    // InnoDB locks the card status index during UPDATE ... NOT EXISTS, conflicting with concurrent claims.
+    // Poll without write locks. Only lock an affected inbox and recheck its card after obtaining the lock.
+    const missing = await this.db.query<{ id: string }>(missingQuestionInboxes).all(now);
+    for (const { id } of missing) {
+      await this.atomic(async (db) => {
+        const waiting = await db.query(waitingQuestionInbox + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id);
+        if (!waiting || await db.query(liveQuestionCard).get(id, now)) return;
+        await db.query(recoverQuestionInbox).run(now, now, id);
+      });
+    }
     const rows = await this.db.query<{ id: string }>(`SELECT id FROM foreman_outbox WHERE status='queued'
       AND ${availableForemanTurn(this.dbDialect)} ORDER BY queue_seq,id`).all();
     return rows.map(({ id }) => id);
