@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
-import { mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
 import type { BlobProvider } from "./providers";
+import { gitBundle, loose, readGitBundle, sha1 as objectDigest, type GitObjects } from "./machine-git-pack";
 
 const sha1 = /^[a-f0-9]{40}$/;
 const branchPrefix = "refs/heads/";
@@ -138,17 +139,20 @@ Promise<{ digest: string; size: number; commits: Map<string, string> } | undefin
     const original = join(root, "original.bundle");
     const replacement = join(root, "replacement.bundle");
     await blob.getFile(digest, original);
-    await git.init();
+    const local = Bun.which("git") ? undefined : readGitBundle(await readFile(original));
+    if (!local) await git.init();
     const refs = new Map<string, string>();
-    const heads = (await git.git(["bundle", "list-heads", original])).trim();
+    const heads = local ? [...local.refs].map(([ref,id]) => id+" "+ref).join("\n")
+      : (await git.git(["bundle", "list-heads", original])).trim();
     for (const row of heads.split("\n")) {
       const [id, ref, ...extra] = row.trimEnd().split(" ");
       if (!sha1.test(id) || !machineRef.test(ref) || extra.length || refs.has(ref)) invalid();
       if (ref.startsWith(branchPrefix)) checkMetadata(Buffer.from(ref.slice(branchPrefix.length)));
       refs.set(ref, id);
     }
-    await git.git(["bundle", "unbundle", original]);
-    const reader = git.objects();
+    if (!local) await git.git(["bundle", "unbundle", original]);
+    const reader = local ? undefined : git.objects();
+    const rewritten: GitObjects = new Map();
     const mappings: Record<GitObject, Map<string, string>> = { blob: new Map(), tree: new Map(), commit: new Map() };
     // The same Git blob can be referenced by ordinary, structured, and symlink entries.
     const jsonBlobs = new Map<string, string>();
@@ -160,7 +164,9 @@ Promise<{ digest: string; size: number; commits: Map<string, string> } | undefin
       if (cached) return cached;
       if (active.has(id)) invalid();
       active.add(id);
-      const raw = await reader.read(id, type);
+      const object = local?.objects.get(id);
+      if (local && object?.kind !== type) invalid();
+      const raw = object ? Buffer.from(object.body) : await reader!.read(id, type);
       let updated: Uint8Array = raw;
       if (type === "blob") {
         updated = (structured || replace)(raw);
@@ -201,7 +207,8 @@ Promise<{ digest: string; size: number; commits: Map<string, string> } | undefin
         // Latin-1 provides a one-to-one byte mapping for headers with a non-UTF-8 author name.
         updated = Buffer.concat([Buffer.from(lines.join("\n") + "\n\n", "latin1"), replace(raw.subarray(boundary + 2))]);
       }
-      const next = await git.write(type, id, updated);
+      const next = local ? objectDigest(loose({kind:type,body:updated})) : await git.write(type, id, updated);
+      if (local) rewritten.set(next, {kind:type,body:updated});
       mapping.set(id, next);
       active.delete(id);
       return next;
@@ -217,8 +224,12 @@ Promise<{ digest: string; size: number; commits: Map<string, string> } | undefin
         updatedRefs.set(updatedRef, next);
         changed ||= id !== next;
       }
-    } finally { await reader.close(); }
+    } finally { await reader?.close(); }
     if (!changed) return undefined;
+    if (local) {
+      const bytes = gitBundle(updatedRefs,rewritten);
+      return {digest: await blob.put(bytes), size: bytes.byteLength, commits:mappings.commit};
+    }
     await git.git(["update-ref", "--stdin"], [...updatedRefs].map(([ref, id]) => `create ${ref} ${id}\n`).join(""));
     await git.git(["bundle", "create", replacement, "--branches", "--glob=" + draftPrefix + "*"]);
     const { size } = await stat(replacement);

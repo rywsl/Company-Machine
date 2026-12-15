@@ -1,0 +1,232 @@
+import { existsSync } from "node:fs";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { inflateSync } from "node:zlib";
+import { SystemClock, randomUuid } from "./legacy/foundation";
+import { machineFailure } from "./machine-development-types";
+import { deflate, gitBundle, invalidGit, loose, readGitBundle, sha1, unpackGit, validRef, type GitObject, type GitObjects } from "./machine-git-pack";
+
+const oid = /^[a-f0-9]{40}$/;
+function commitData(body: Buffer) {
+  const raw = body.toString("utf8") as string;
+  const end = raw.indexOf("\n\n");
+  const headers = raw.slice(0,end);
+  const tree = /^tree ([a-f0-9]{40})\n/.exec(headers)?.[1];
+  const author = /^author (.+) <[^>]*> (\d+) [+-]\d{4}$/m.exec(headers);
+  if (!author || !tree || end < 0) invalidGit();
+  const parents = Array.from(headers.matchAll(/^parent (.*)$/gm), m => m[1]);
+  if (parents.some(id => !oid.test(id))) invalidGit();
+  return { tree, parents, author: author[1], date: new Date(Number(author[2])*1000).toISOString(), message: raw.slice(end+2).split("\n")[0] };
+}
+
+function treeEntries(bytes: Buffer) {
+  const entries = new Map<string,{kind:"tree"|"blob";id:string}>();
+  for (let at = 0; at < bytes.length;) {
+    const space = bytes.indexOf(32,at);
+    const end = bytes.indexOf(0,at);
+    if (space <= at || end <= space+1 || end+21 > bytes.length) invalidGit();
+    const mode = bytes.toString("ascii",at,space);
+    const name = bytes.toString("utf8",space+1,end);
+    if (!["40000","100644","100755"].includes(mode) || /[\\/\0]/.test(name)
+      || [".","..",".git"].includes(name.toLowerCase()) || entries.has(name)) invalidGit();
+    entries.set(name,{kind:mode === "40000" ? "tree" : "blob",id:bytes.toString("hex",end+1,end+21)});
+    at = end+21;
+  }
+  return entries;
+}
+
+/** Bare SHA-1 repositories shared with Git. This implementation handles the
+ * ordinary file trees and local branch updates used by Machine development. */
+export class LocalMachineGit {
+  private packed?: GitObjects;
+  constructor(private readonly root: string) {}
+
+  async init(bundle?: Uint8Array) {
+    for (const dir of ["objects", "refs/heads"]) await mkdir(join(this.root, dir), {recursive:true});
+    await writeFile(join(this.root,"HEAD"),"ref: refs/heads/main\n","utf8");
+    await writeFile(join(this.root,"config"),"[core]\n\tbare = true\n\trepositoryformatversion = 0\n","utf8");
+    if (bundle) {
+      const { refs, objects } = readGitBundle(bundle);
+      const validated = await this.reachable(refs, objects);
+      for (const obj of validated.values()) await this.write(obj);
+      for (const [ref,id] of refs) if (!await this.update(ref,id,null)) invalidGit();
+    }
+  }
+
+  async refs() {
+    const result = new Map<string,string>();
+    const packed = join(this.root,"packed-refs");
+    if (existsSync(packed)) {
+      for (const line of (await readFile(packed,"utf8")).split("\n")) {
+        const [id,ref] = line.split(" ");
+        if (oid.test(id) && ref && validRef(ref)) result.set(ref,id);
+      }
+    }
+    const visit = async (parent:string) => {
+      for (const item of await readdir(join(this.root,parent),{withFileTypes:true})) {
+        const ref = parent + "/" + item.name;
+        if (item.isDirectory()) await visit(ref);
+        if (item.isFile() && validRef(ref)) {
+          const id = (await readFile(join(this.root,ref),"utf8")).trim();
+          if (!oid.test(id)) invalidGit();
+          result.set(ref,id);
+        }
+      }
+    };
+    await visit("refs");
+    return result;
+  }
+
+  async update(ref:string, id:string, expected:string|null) {
+    if (!validRef(ref) || !oid.test(id)) invalidGit();
+    const path = join(this.root,ref);
+    const lock = path + ".lock";
+    await mkdir(dirname(path),{recursive:true});
+    try { await writeFile(lock,id+"\n",{flag:"wx",encoding:"utf8"}); }
+    catch (error) { if ((error as {code?:string}).code === "EEXIST") return false; throw error; }
+    let moved = false;
+    try {
+      if (((await this.refs()).get(ref) ?? null) !== expected) return false;
+      await rename(lock,path);
+      moved = true;
+      return true;
+    } finally { if (!moved) await rm(lock,{force:true}); }
+  }
+
+  private async write(object: GitObject) {
+    const raw = loose(object);
+    const id = sha1(raw);
+    const path = join(this.root,"objects",id.slice(0,2),id.slice(2));
+    if (!existsSync(path)) {
+      await mkdir(dirname(path), {recursive:true});
+      const temp = path + "." + randomUuid();
+      await writeFile(temp,deflate(raw),{mode:0o600});
+      try { await rename(temp,path); }
+      finally { await rm(temp,{force:true}); }
+    }
+    return id;
+  }
+
+  async object(id:string, kind:GitObject["kind"]) {
+    if (!oid.test(id)) invalidGit();
+    const path = join(this.root,"objects",id.slice(0,2),id.slice(2));
+    if (existsSync(path)) {
+      const raw = inflateSync(await readFile(path),{maxOutputLength:512*1024*1024});
+      const at = raw.indexOf(0);
+      const body = raw.subarray(at+1);
+      if (at < 0 || raw.toString("ascii",0,at) !== kind + " " + body.length || sha1(raw) !== id) invalidGit();
+      return body;
+    }
+    if (!this.packed) {
+      const pack = join(this.root,"objects/pack");
+      this.packed = new Map();
+      if (existsSync(pack)) for (const file of await readdir(pack)) {
+        if (!/^pack-[0-9a-f]{40}\.pack$/.test(file)) continue;
+        for (const [hash,obj] of unpackGit(await readFile(join(pack,file)))) this.packed.set(hash,obj);
+      }
+    }
+    const obj = this.packed.get(id);
+    if (obj?.kind !== kind) invalidGit();
+    return obj.body;
+  }
+
+  async commit(files: Map<string,Uint8Array>, parent:string|null, message:string, actor:string) {
+    type Tree = Map<string,Tree|Uint8Array>;
+    const root:Tree = new Map();
+    for (const [path,bytes] of files) {
+      let tree = root;
+      const parts = path.split("/");
+      for (const part of parts.slice(0,-1)) {
+        if (!tree.has(part)) tree.set(part,new Map());
+        tree = tree.get(part) as Tree;
+      }
+      tree.set(parts.at(-1)!,bytes);
+    }
+    const writeTree = async (tree:Tree):Promise<string> => {
+      const sorted = [...tree].map(([name,value])=>({name,value,key:Buffer.from(name+(value instanceof Map ? "/" : ""))}))
+        .sort((a,b)=>a.key.compare(b.key));
+      const chunks:Buffer[] = [];
+      for (const {name,value} of sorted) {
+        const dir = value instanceof Map;
+        const id = dir ? await writeTree(value) : await this.write({kind:"blob",body:Buffer.from(value)});
+        chunks.push(Buffer.from((dir ? "40000 " : "100644 ")+name+"\0"),Buffer.from(id,"hex"));
+      }
+      return this.write({kind:"tree",body:Buffer.concat(chunks)});
+    };
+    const tree = await writeTree(root);
+    const stamp = Math.floor(new SystemClock().now().getTime()/1000);
+    const author = actor.replace(/[<>\r\n\0]/g,"") + " <machine@factory.invalid> " + stamp + " +0000";
+    const body = ["tree "+tree,...(parent ? ["parent "+parent] : []),"author "+author,"committer "+author,"",message,""].join("\n");
+    return this.write({kind:"commit",body:Buffer.from(body)});
+  }
+
+  async files(commit:string) {
+    const files = new Map<string,Uint8Array>();
+    const visit = async (tree:string, prefix:string, depth:number) => {
+      if (depth > 64) invalidGit();
+      for (const [name,{kind,id}] of treeEntries(await this.object(tree,"tree"))) {
+        if (kind === "tree") await visit(id,prefix+name+"/",depth+1);
+        else files.set(prefix+name,await this.object(id,"blob"));
+      }
+    };
+    await visit(commitData(await this.object(commit,"commit")).tree,"",0);
+    return files;
+  }
+
+  async history(head:string,limit:number) {
+    const queue = [head], seen = new Set<string>();
+    const rows = [];
+    while (queue.length && rows.length < limit) {
+      const commit = queue.shift()!;
+      if (seen.has(commit)) continue;
+      seen.add(commit);
+      const {parents,author,date,message} = commitData(await this.object(commit,"commit"));
+      rows.push({commit,parents,author,date,message});
+      queue.push(...parents);
+    }
+    return rows;
+  }
+
+  async changes(before:string|undefined,after:string) {
+    const a = before ? await this.files(before) : new Map<string,Uint8Array>();
+    const b = await this.files(after);
+    const paths = [...new Set([...a.keys(),...b.keys()])].sort()
+      .filter(path=> !a.has(path) || !b.has(path) || !Buffer.from(a.get(path)!).equals(b.get(path)!));
+    const lines = (files:Map<string,Uint8Array>,path:string) => files.has(path) ? new TextDecoder().decode(files.get(path)).split("\n") : [];
+    return {paths, diff:()=>paths.map(path=>{
+      const left = lines(a,path), right = lines(b,path);
+      return ["--- "+(a.has(path)?"a/"+path:"/dev/null"), "+++ "+(b.has(path)?"b/"+path:"/dev/null"),
+        "@@ -1,"+left.length+" +1,"+right.length+" @@",...left.map(line=>"-"+line),...right.map(line=>"+"+line)].join("\n");
+    }).join("\n")};
+  }
+
+  async reachable(refs:Map<string,string>, source?:GitObjects) {
+    const pending:Array<{id:string;kind:GitObject["kind"]}> = [...refs.values()].map(id=>({id,kind:"commit"}));
+    const objects:GitObjects = new Map();
+    while (pending.length) {
+      const {id,kind} = pending.pop()!;
+      if (objects.get(id)?.kind === kind) continue;
+      if (source && source.get(id)?.kind !== kind) invalidGit();
+      const body = source ? source.get(id)!.body : await this.object(id,kind);
+      objects.set(id,{kind,body});
+      if (kind === "commit") {
+        const {tree,parents} = commitData(body);
+        pending.push({id:tree,kind:"tree"});
+        for (const parent of parents) pending.push({id:parent,kind:"commit"});
+      } else if (kind === "tree") {
+        for (const entry of treeEntries(body).values()) pending.push(entry);
+      }
+    }
+    return objects;
+  }
+
+  async bundle(secrets:readonly string[]) {
+    const refs = await this.refs();
+    if (!refs.size) return;
+    const objects = await this.reachable(refs);
+    for (const {body} of objects.values()) {
+      if (secrets.some(value=>value && body.includes(value))) machineFailure("MACHINE_GIT_SECRET","Machine Git 历史包含已登记的密钥，无法导出");
+    }
+    return gitBundle(refs,objects);
+  }
+}

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { SqliteStore } from "../src/db";
 import { assertDatabaseCompatibility, MachineDevelopment, machinePathOwner, parseMachineManifest, type MachineActor, type MachineDevelopmentRecord, type MachineScope } from "../src/machine-development";
 import { MachineGit } from "../src/machine-git";
+import { rewriteLinkedGitBundle } from "../src/archive-linked-git";
 import { LocalBlobProvider, type SecretProvider } from "../src/providers";
 import { AsyncBusinessStore } from "../src/async-db";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
@@ -17,6 +18,56 @@ import { request as mailboxRequest } from "../src/legacy/factoryctl";
 import { operatorMachines } from "../src/operator-machines";
 import { openOperatorMailbox } from "../src/platform-contract";
 import type { UnitRun } from "../src/models";
+
+test("Bun-only Machine Git preserves history, conflicting drafts and interoperable bundles without git", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(),"mao-git-bun-"));
+  const workspace = { root, container: false };
+  const blob = new LocalBlobProvider(join(root,"cas"));
+  const local = new MachineGit(root,"machine",blob,false);
+  try {
+    await local.ensure();
+    await mkdir(join(root,"src","sub"), {recursive:true});
+    const file = join(root,"src","sub","main.ts");
+    await writeFile(file,"export const number = 1;\n" + "// test\n".repeat(300));
+    await writeFile(join(root,"src","空白.txt"),"");
+    const first = await local.commit(workspace,"src","main",null,"First","dev");
+    await local.branch("changes",first.commit);
+    await writeFile(file,"export const number = 2;\n" + "// test\n".repeat(300));
+    const second = await local.commit(workspace,"src","changes",first.commit,"Next","dev");
+    await local.fastForward("main",second.commit,first.commit);
+    const draft = await local.commit(workspace,"src","main",first.commit,"Draft","dev");
+    expect(draft).toMatchObject({ status:"conflict",head:second.commit });
+    expect(await local.changedPaths(first.commit,second.commit)).toEqual(["sub/main.ts"]);
+    expect((await local.diff(first.commit,second.commit)).diff).toContain("+export const number = 2;");
+    expect((await local.history("main",5)).map(({message})=>message)).toEqual(["Next","First"]);
+    expect(await local.listBranches()).toContainEqual({branch:"changes",commit:second.commit});
+    await expect(local.bundle(["number = 1"])).rejects.toHaveProperty("code","MACHINE_GIT_SECRET");
+    const bundle = await local.bundle();
+    expect(bundle).toMatch(/^cas:\/\/sha256:/);
+    const restored = new MachineGit(root,"restored",blob,false);
+    await restored.ensure(bundle);
+    expect(await restored.resolve(draft.commit)).toBe(draft.commit);
+    await restored.checkout("main",workspace,"restored");
+    expect(await readFile(join(root,"restored","sub","main.ts"),"utf8")).toContain("number = 2;");
+    const cleaned = await rewriteLinkedGitBundle(blob,bundle!.slice(6),bytes =>
+      Buffer.from(Buffer.from(bytes).toString().replace("number = 1","number = 3")));
+    const rewritten = new MachineGit(root,"rewritten",blob,false);
+    await rewritten.ensure("cas://" + cleaned!.digest);
+    const old = await rewritten.snapshot(cleaned!.commits.get(first.commit)!);
+    expect(new TextDecoder().decode(old.files.get("sub/main.ts"))).toContain("number = 3;");
+    if (Bun.which("git")) {
+      const external = new MachineGit(root,"external",blob);
+      await external.ensure(bundle);
+      expect(await external.head()).toBe(second.commit);
+      const roundTrip = new MachineGit(root,"round-trip",blob,false);
+      await roundTrip.ensure(await external.bundle());
+      expect((await roundTrip.snapshot(second.commit)).sourceRef).toBe((await local.snapshot(second.commit)).sourceRef);
+    }
+    const broken = Buffer.from(await blob.get(bundle!.slice(6)));
+    broken[broken.length-1] ^= 1;
+    await expect(new MachineGit(root,"invalid",blob,false).ensure("cas://" + await blob.put(broken))).rejects.toHaveProperty("code","MACHINE_GIT_TREE");
+  } finally { await rm(root,{recursive:true,force:true,maxRetries:5}); }
+});
 
 test("Machine Git preserves competing commits, portable branches, history and immutable releases", { timeout: 45_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-machine-dev-test-"));
