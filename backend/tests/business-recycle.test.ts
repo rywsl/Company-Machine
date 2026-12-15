@@ -42,6 +42,9 @@ for (const scope of ["unit_only", "unit_and_projects"]) {
       const running = store.createBusinessRun(system.id)!;
       const paused = store.createBusinessRun(system.id)!;
       const queued = store.createBusinessRun(system.id)!;
+      const turn = store.enqueueForemanTalk({ body: "Project", metadata: { project_id: first.id } }).envelope;
+      const claimed = store.enqueueForemanTalk({ body: "System", metadata: { business_system_id: system.id } }).envelope;
+      expect(store.claimForemanMessage(claimed.id, "owner")?.status).toBe("claimed");
       expect(store.claimUnitRun(running.id, first.id + ":operator", "running")?.status).toBe("running");
       expect(store.pauseBusinessRun(paused.id)?.status).toBe("paused");
       const path = systemPath(system.id);
@@ -54,6 +57,12 @@ for (const scope of ["unit_only", "unit_and_projects"]) {
       const results = await Promise.all([request(app, path, "DELETE", deletion), request(app, path, "DELETE", deletion)]);
       expect(results.map(r => r.status).sort()).toEqual([200, 404]);
       expect(store.getBusinessRun(unrelated.id)?.status).toBe("queued");
+      expect(store.getForemanMessage(claimed.id)?.status).toBe("cancelled");
+      expect(store.getForemanMessage(turn.id)?.status).toBe(scope === "unit_only" ? "queued" : "cancelled");
+      const late = store.enqueueForemanTalk({ body: "Delayed", metadata: { business_system_id: system.id } }).envelope;
+      expect(store.listQueuedForemanMessageIds()).not.toContain(late.id);
+      expect(store.listForemanInbox().some(item => item.id === late.id)).toBe(false);
+      expect(store.claimForemanMessage(late.id)).toBeUndefined();
       expect(store.listFactoryLinks()).toEqual([]);
       expect(store.getBusinessSystem(system.id)).toBeUndefined();
       expect(store.createBusinessRun(system.id)).toBeUndefined();
@@ -75,6 +84,7 @@ for (const scope of ["unit_only", "unit_and_projects"]) {
         deletedAt: "2026-01-01T00:00:00.000Z", expiresAt: "2026-01-02T00:00:00.000Z" }]);
       const restored = await Promise.all([request(app, path + "/restore", "POST"), request(app, path + "/restore", "POST")]);
       expect(restored.map(r => r.status).sort()).toEqual([200, 404]);
+      expect(store.getForemanMessage(late.id)?.status).toBe("cancelled");
       expect(store.listProjects(system.id).map(p => p.id).sort()).toEqual([first.id, other.id].sort());
       expect(store.listArtifacts(first.id).map(a => a.id)).toEqual([asset.id]);
       expect(store.listFactoryLinks()).toEqual([link]);

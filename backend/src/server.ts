@@ -1280,6 +1280,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         store, response, canManage: !trustedMailbox && canMutate(principal, "foreman"),
         allowed: id => canAccessSystem(principal, id),
         notify: event => events.notifyCommitted(event),
+        stopTurn: id => foreman.stopCancelledTurn(id),
         stopRun: async id => { await Promise.all([operator.cancelRun(id), machineExecutor.cancelRun(id), stopKernelRun(id)]); },
         reconcile: () => machineWeb.reconcile(),
       });

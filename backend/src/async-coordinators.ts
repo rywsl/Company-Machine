@@ -779,7 +779,9 @@ export class AsyncOperatorCoordinator {
   }
 
   async cancelRun(runId: string): Promise<void> {
-    for (const claim of this.claims.get(runId)?.values() ?? []) claim.controller.abort();
+    const claims = [...this.claims.get(runId)?.values() ?? []];
+    for (const claim of claims) claim.controller.abort();
+    await Promise.all(claims.map(claim => claim.done));
   }
 
   async cancelUnitRun({ runId, unitRunId, sessionId }: { runId: string; unitRunId: string; sessionId: string }): Promise<void> {
@@ -791,7 +793,7 @@ export class AsyncOperatorCoordinator {
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const runId of this.claims.keys()) await this.cancelRun(runId);
+    await Promise.all([...this.claims.keys()].map(runId => this.cancelRun(runId)));
     await Promise.allSettled(this.active.values());
   }
 
@@ -920,9 +922,13 @@ export class AsyncOperatorCoordinator {
       try {
         await store.requeueAfterSecretUpdate(claimed.id, claimId);
       } finally {
-        active.delete(claimId);
-        if (!active.size) this.claims.delete(claimed.runId);
-        finish();
+        try {
+          await store.db.query("DELETE FROM business_recycle_claims WHERE run_id=? AND session_id=?").run(claimed.runId, claimId);
+        } finally {
+          active.delete(claimId);
+          if (!active.size) this.claims.delete(claimed.runId);
+          finish();
+        }
       }
     }
   }

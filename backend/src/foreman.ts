@@ -120,18 +120,23 @@ export class ForemanCoordinator {
       cancellable: status === "queued" || (status === "claimed" && Boolean(owner && this.options.store.ownsForemanClaim(id, owner.claimToken))) };
   }
 
+  stopCancelledTurn(id: string) {
+    const owner = this.turns.get(id);
+    if (owner) {
+      owner.cancelled = true;
+      void owner.stopMailbox?.().catch(() => {});
+      void owner.turn.close();
+    }
+    this.replies.delete(id);
+  }
+
   cancel(id: string): { cancelled: boolean; foremanTurn?: ForemanTurnState } {
     const current = this.options.store.getForemanMessage(id);
     const owner = this.turns.get(id);
     if (current?.status === "queued" || current?.status === "paused" || (current?.status === "claimed" && owner)) {
       const committed = this.options.store.cancelForemanTurn(id, current.status, owner?.claimToken, owner?.resume);
       if (committed) {
-        if (owner) {
-          owner.cancelled = true;
-          void owner.stopMailbox?.().catch(() => {});
-          void owner.turn.close();
-        }
-        this.replies.delete(id);
+        this.stopCancelledTurn(id);
         this.options.events.notifyCommitted(committed.event);
         return { cancelled: true, foremanTurn: this.turnState(committed.foremanTurn) };
       }

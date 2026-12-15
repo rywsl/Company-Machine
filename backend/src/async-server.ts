@@ -102,7 +102,7 @@ import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitu
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { defaultTrustedForemanImage, HarnessImagePreparation, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
-import { handleRecycleRequest, isRecycled, purgeExpiredAsyncBusinessSystems } from "./business-recycle";
+import { handleRecycleRequest, isRecycled, purgeExpiredAsyncBusinessSystems, recoverRecycleStops } from "./business-recycle";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
 import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
@@ -673,6 +673,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const recoverQueuedWork = () => recovery ??= (async () => {
     if (stopped) return;
     const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
+    await recoverRecycleStops(business, cancelRun);
     await recoverManagedArchiveInstallations({ store: business, env }).catch(() => {
       console.error("Pending Machine PostgreSQL installation cleanup will be retried");
     });
@@ -896,6 +897,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const result = await handleRecycleRequest(request, url.pathname, {
           store: business, response, canManage: !mailboxRequest && roleAllowed("foreman"),
           allowed: hasWholeSystemScope, stopRun: cancelRun, reconcile: async () => (await machineWeb).reconcile(),
+          trackClaims: !options.dispatchers?.cancelRun, stopTurn: id => dispatchers.cancelForeman?.(id),
         });
         if (result) return result;
       }

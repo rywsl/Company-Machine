@@ -1,7 +1,7 @@
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanSource, excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
-import { businessRecycleSchema } from "./business-recycle";
+import { availableForemanTurn, businessRecycleSchema } from "./business-recycle";
 import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
 import { cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
@@ -3601,7 +3601,8 @@ export class SqliteStore {
 
   listForemanInbox(limit = 50): ForemanEnvelope[] {
     const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
-    return this.db.query("SELECT * FROM foreman_outbox WHERE status IN ('queued','claimed','processing') ORDER BY queue_seq, id LIMIT ?").all(bounded).map((row: any) => this.foremanEnvelopeFromRow(row));
+    return this.db.query(`SELECT * FROM foreman_outbox WHERE status IN ('queued','claimed','processing')
+      AND ${availableForemanTurn(this.db.dialect)} ORDER BY queue_seq, id LIMIT ?`).all(bounded).map((row: any) => this.foremanEnvelopeFromRow(row));
   }
 
   retryCancelledForemanTurn(id: string) {
@@ -3643,7 +3644,7 @@ export class SqliteStore {
 
   listQueuedForemanMessageIds(): string[] {
     return this.db.query<{ id: string }>(
-      "SELECT id FROM foreman_outbox WHERE status='queued' ORDER BY queue_seq, id",
+      `SELECT id FROM foreman_outbox WHERE status='queued' AND ${availableForemanTurn(this.db.dialect)} ORDER BY queue_seq, id`,
     ).all().map(({ id }) => id);
   }
 
@@ -3669,7 +3670,8 @@ export class SqliteStore {
         if (source && isForemanPatrolKind(parseJson(source.metadata).kind)) return;
       }
       const claimedAt = this.timestamp();
-      const changed = this.db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress',business_reason=NULL WHERE id=? AND status='queued'")
+      const changed = this.db.query(`UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress',business_reason=NULL
+        WHERE id=? AND status='queued' AND ${availableForemanTurn(this.db.dialect)}`)
         .run(claimToken, claimedAt, claimedAt, claimedAt, id);
       if (!changed.changes) return undefined;
       this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(claimedAt, id);
