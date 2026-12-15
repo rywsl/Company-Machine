@@ -1,4 +1,5 @@
 import type { WebLogCategory } from "../../backend/src/web-log-category";
+import { archiveSha256 } from "./archive-sha256";
 import type {
   RunWorkLogPage,
   AssetPageData,
@@ -466,21 +467,11 @@ type ArchiveUpload = ArchiveUploadTicket & { offset: number; chunkSize: number }
 type ArchiveType = "zip" | "tar";
 const archiveUploads = "/api/v1/business-bundles/uploads";
 
-async function archiveFingerprint(file: File): Promise<string> {
-  const sampleSize = 64 * 1024;
-  const samples = await Promise.all([
-    file.slice(0, sampleSize).arrayBuffer(),
-    file.slice(Math.max(0, file.size - sampleSize)).arrayBuffer(),
-  ]);
-  let hash = 2166136261;
-  for (const sample of samples) for (const byte of new Uint8Array(sample)) hash = Math.imul(hash ^ byte, 16777619);
-  return [file.size, file.lastModified, hash >>> 0].join("-");
-}
-
 const archiveFileType = (file: File): ArchiveType =>
   file.name.toLowerCase().endsWith(".zip") || file.type === "application/zip" ? "zip" : "tar";
-const archiveUploadKey = async (file: File, type = archiveFileType(file)) =>
-  "mao-archive-" + type + "-" + await archiveFingerprint(file);
+const archiveUploadKey = (type: ArchiveType, sha256: string) => "mao-archive-" + type + "-sha256-" + sha256;
+// A File is an immutable snapshot. Reuse its digest across credential cards only.
+const pendingArchiveKeys = new WeakMap<File, string>();
 
 function readArchiveUpload(key: string): ArchiveUploadTicket | undefined {
   try {
@@ -502,13 +493,16 @@ function clearArchiveUpload(key: string, installationId: string) {
 async function uploadArchive<T extends PendingArchiveCredentials | ImportedZip | ImportedTar>(
   file: File, type: ArchiveType, progress?: (offset: number, size: number) => void,
 ): Promise<T> {
-  const key = await archiveUploadKey(file, type);
+  const sha256 = await archiveSha256(file);
+  const key = archiveUploadKey(type, sha256);
   const saved = readArchiveUpload(key);
   let upload: ArchiveUpload | undefined;
   if (saved) {
     try {
       const { id, token } = saved;
-      upload = { ...await api<ArchiveUpload>(archiveUploads + "/" + encodeURIComponent(id), { headers: { "x-mao-upload-token": token } }), token };
+      upload = { ...await api<ArchiveUpload>(archiveUploads + "/" + encodeURIComponent(id), {
+        headers: { "x-mao-upload-token": token, "x-mao-upload-sha256": sha256 },
+      }), token };
     } catch (error) {
       if (!(error instanceof ApiError) || error.status !== 404) throw error;
       clearArchiveUpload(key, saved.id);
@@ -516,7 +510,7 @@ async function uploadArchive<T extends PendingArchiveCredentials | ImportedZip |
   }
   if (!upload) {
     upload = await api<ArchiveUpload>(archiveUploads, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, size: file.size }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, size: file.size, sha256 }),
     });
     try {
       window.localStorage.setItem(key, JSON.stringify({ id: upload.id, token: upload.token }));
@@ -525,14 +519,12 @@ async function uploadArchive<T extends PendingArchiveCredentials | ImportedZip |
     }
   }
   const endpoint = archiveUploads + "/" + encodeURIComponent(upload.id);
-  const tokenHeader = { "x-mao-upload-token": upload.token };
+  const tokenHeader = { "x-mao-upload-token": upload.token, "x-mao-upload-sha256": sha256 };
   let offset = upload.offset;
   progress?.(offset, file.size);
   while (offset < file.size) {
     const chunk = file.slice(offset, offset + upload.chunkSize);
-    const checksum = globalThis.crypto?.subtle
-      ? Array.from(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", await chunk.arrayBuffer())), (byte) => byte.toString(16).padStart(2, "0")).join("")
-      : undefined;
+    const checksum = chunk.size === file.size ? sha256 : await archiveSha256(chunk);
     try {
       const result = await api<{ offset: number }>(endpoint, {
         method: "PUT",
@@ -541,7 +533,7 @@ async function uploadArchive<T extends PendingArchiveCredentials | ImportedZip |
           "Content-Type": "application/octet-stream",
           "x-mao-upload-offset": String(offset),
           "x-mao-chunk-size": String(chunk.size),
-          ...(checksum ? { "x-mao-chunk-sha256": checksum } : {}),
+          "x-mao-chunk-sha256": checksum,
         },
         body: chunk,
       });
@@ -557,7 +549,8 @@ async function uploadArchive<T extends PendingArchiveCredentials | ImportedZip |
   }
   try {
     const result = await api<T>(endpoint + "/complete", { method: "POST", headers: tokenHeader });
-    if (!("pendingCredentials" in result)) clearArchiveUpload(key, upload.id);
+    if ("pendingCredentials" in result) pendingArchiveKeys.set(file, key);
+    else clearArchiveUpload(key, upload.id);
     return result;
   } catch (error) {
     if (error instanceof ApiError && [400, 404, 410].includes(error.status)) clearArchiveUpload(key, upload.id);
@@ -639,7 +632,7 @@ export const importBusinessArchive = (file: File, progress?: (offset: number, si
     ? uploadArchive<PendingArchiveCredentials | ImportedZip>(file, "zip", progress).then(normalizeBundleImport)
     : uploadArchive<PendingArchiveCredentials | ImportedTar>(file, "tar", progress);
 export const submitArchiveCredential = async (file: File, installationId: string, id: string, value: string) => {
-  const key = await archiveUploadKey(file);
+  const key = pendingArchiveKeys.get(file) ?? archiveUploadKey(archiveFileType(file), await archiveSha256(file));
   try {
     const result = await api<PendingArchiveCredentials | ImportedTar | ImportedZip>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/credentials`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, value }),

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ArchiveJsonStrings } from "../src/archive-json-strings";
+import { ArchiveCredentialKeyConflict, ArchiveJsonStrings } from "../src/archive-json-strings";
 
 function oneByteAtATime(source: string, transform: ArchiveJsonStrings): Buffer {
   const parts: Uint8Array[] = [];
@@ -33,6 +33,33 @@ test("archive JSON strings preserve unchanged bytes and skip non-string literals
   expect(oneByteAtATime(input, transform)).toEqual(Buffer.from(input));
   expect(seen).toEqual(["a", "\\", "b", "", "c", "d", "e", "f"]);
   expect(transform.changed).toBe(false);
+});
+
+test("archive JSON strings reject key collisions within an object in both orders even across escaped tokens", () => {
+  const first = "12345678-1234-1234-1234-123456789abc";
+  const second = "12345678-1234-1234-1234-123456789def";
+  const marker = "__MAO_value_" + first + "__";
+  const other = "__MAO_value_" + second + "__";
+  const replace = (key: string) => key.replace(marker, "private").replace(other, "private");
+  for (const keys of [[marker, "pr\\u0069vate"], ["private", marker], [marker, other]]) {
+    const input = '{"outer":[{"' + keys[0] + '":{"nested":1},"' + keys[1] + '":2}]}';
+    expect(() => oneByteAtATime(input, new ArchiveJsonStrings(replace))).toThrow(ArchiveCredentialKeyConflict);
+    try {
+      new ArchiveJsonStrings(replace).push(Buffer.from(input), true);
+      throw new Error("expected key collision");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ArchiveCredentialKeyConflict);
+      expect(String(error)).not.toContain("private");
+      expect((error as ArchiveCredentialKeyConflict).sourceIds).toEqual(new Set(keys.includes(other) ? [first, second] : [first]));
+    }
+  }
+});
+
+test("archive JSON strings isolate nested objects, adjacent records, array items and non-key values", () => {
+  const source = '{"old":{"new":1},"list":[{"new":2},{"old":"new"},"new","old","},:{"]}\n'
+    + '{"new":"old","same":1,"s\\u0061me":2}\n';
+  const transform = new ArchiveJsonStrings(text => text === "old" ? "new" : text);
+  expect(oneByteAtATime(source, transform).toString()).toBe(source.replaceAll("old", "new"));
 });
 
 test("archive JSON strings retain incomplete bytes when the caller reuses the input buffer", () => {

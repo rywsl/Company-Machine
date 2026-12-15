@@ -10,7 +10,7 @@ import { createZip } from "./zip";
 import { repairLinkedResources } from "./archive-linked-resources";
 import { rewriteLinkedGitBundle } from "./archive-linked-git";
 import { validateExternalResources } from "./external-archive";
-import { ArchiveJsonStrings } from "./archive-json-strings";
+import { ArchiveJsonStrings, ArchiveObjectKeys } from "./archive-json-strings";
 
 type Json = Record<string, unknown>;
 type Requirement = { id: string; name: string; projectName?: string };
@@ -310,10 +310,11 @@ async function transformDocuments(documents: Json[], blob: BlobProvider, substit
     if (!obj) return item;
     const file = typeof obj.ref === "string" && obj.ref.startsWith("cas://") ? replacements.get(obj.ref.slice(6)) : undefined;
     const rewriteKeys = data || dataObjects.has(field);
+    const keys = rewriteKeys ? new ArchiveObjectKeys("document") : undefined;
     const result: Json = Object.create(null);
     for (const [key, value] of Object.entries(obj)) {
       const name = rewriteKeys ? replace.text(key) : key;
-      if (Object.hasOwn(result, name)) throw new Error("conflicting linked archive keys");
+      keys?.record(key, name);
       result[name] = update(value, key, rewriteKeys);
     }
     if (file && typeof obj.size === "number") result.size = file.size;

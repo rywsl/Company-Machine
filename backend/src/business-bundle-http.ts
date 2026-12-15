@@ -1,4 +1,5 @@
 import { ArchiveCredentialInputRequired, type ArchiveCredentials } from "./archive-linked-credentials";
+import { ArchiveCredentialKeyConflict } from "./archive-json-strings";
 import { isRecycled } from "./business-recycle";
 import { importBusinessBundleFile, writeBusinessBundleDirectory, writeBusinessBundleFile, type BusinessBundleManifest, type BusinessBundleTarget, type BundleContext } from "./business-bundle";
 import { publishArchiveDownload, stageArchiveCredentials } from "./archive-transfer";
@@ -102,6 +103,7 @@ export async function installBusinessBundleResponse(file: string, options: Optio
       members,
     }, 201);
   } catch (error) {
+    if (credentials && error instanceof ArchiveCredentialKeyConflict) throw error;
     if (error instanceof ArchiveCredentialInputRequired) return stageArchiveCredentials(options.root, file, "zip", installationId, error.credentials, options.secret, options.store.clock);
     if (error instanceof ArchiveDefinitionError) return failure(409, "ARCHIVE_DEFINITION_INCOMPLETE",
       `此 ZIP 缺少运行定义（${error.resource}），请从原工厂重新导出生产单元`);
