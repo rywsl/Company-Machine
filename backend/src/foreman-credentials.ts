@@ -53,17 +53,18 @@ function explicitCredentials(): Record<string, ExplicitCredential> {
 }
 
 export function foremanCredential(
-  profile: Pick<HarnessProfile, "role" | "runtime" | "baseUrl" | "secretRef">,
+  profile: Pick<HarnessProfile, "role" | "runtime" | "baseUrl" | "secretRef" | "executionMode">,
   readSecret?: (ref: string) => string | undefined,
 ): { variable: string; value: string; baseUrl: string } | undefined {
   return resolveCredential(profile, profile.secretRef ? readSecret?.(profile.secretRef) : undefined);
 }
 
 function resolveCredential(
-  profile: Pick<HarnessProfile, "role" | "runtime" | "baseUrl" | "secretRef">,
+  profile: Pick<HarnessProfile, "role" | "runtime" | "baseUrl" | "secretRef" | "executionMode">,
   secretValue?: string,
 ): { variable: string; value: string; baseUrl: string } | undefined {
   if (profile.role !== "foreman") return;
+  if (profile.executionMode === "native_host" && !profile.baseUrl && !profile.secretRef) return;
   const definition = resolveOfficialHarness(profile.runtime);
   const id = definition?.id;
   const explicit = id ? explicitCredentials()[id] : undefined;
@@ -111,7 +112,7 @@ function resolveCredential(
 }
 
 export async function foremanCredentialAsync(
-  profile: Pick<HarnessProfile, "role" | "runtime" | "baseUrl" | "secretRef">,
+  profile: Pick<HarnessProfile, "role" | "runtime" | "baseUrl" | "secretRef" | "executionMode">,
   readSecret?: (ref: string) => Promise<string | undefined>,
 ): Promise<{ variable: string; value: string; baseUrl: string } | undefined> {
   const secretValue = profile.secretRef && readSecret ? await readSecret(profile.secretRef) : undefined;

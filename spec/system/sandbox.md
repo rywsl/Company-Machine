@@ -55,6 +55,7 @@
 ## 7. 验收测试
 
 - 验收：`backend/tests/local-runtime.test.ts#fresh factories use local Bun and retain the selected provider across restarts on both stores`
+- 验收：`backend/tests/local-runtime.test.ts#local CLI login does not inject a separate deployment key`
 - 验收：`backend/tests/local-runtime.test.ts#local execution isolates scratch paths, maps stdin and rejects traversal or use after close`
 - 验收：`backend/tests/local-business-matrix.test.ts#local business runs a script Operator and a Bun Machine with real receipts and product validation on both stores`
 - 验收：`backend/tests/objective-worker.test.ts#local objective planning, Worker execution and evaluation use private host workspaces`
