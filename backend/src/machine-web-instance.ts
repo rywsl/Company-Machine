@@ -9,6 +9,8 @@ import { machineBasePath, type MachinePublishCandidate } from "./machine-develop
 import type { MachinePostgres } from "./machine-postgres";
 import type { BlobProvider } from "./providers";
 import { allocateWebInstance } from "./machine-web-ownership";
+import { localMachineDatabase } from "./machine-local";
+import { startLocalWebMachine } from "./machine-web-local";
 
 export type WebInstance = { upstreamPort: number; imageDigest: string; alive(): Promise<boolean>; close(): Promise<void> };
 export type StartWebInstance = (candidate: MachinePublishCandidate) => Promise<WebInstance>;
@@ -27,23 +29,42 @@ export function startMachineWebInstance(options: {
   return async candidate => {
     const provider = options.provider();
     const { sourceRef, runtime, machineId, businessSystemId, scope } = candidate;
-    if (!provider.supportsTcpForward?.()) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE", "当前容器运行时无法提供隔离的应用端口");
+    const local = provider.name === "local";
+    if (!local && !provider.supportsTcpForward?.()) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE", "当前容器运行时无法提供隔离的应用端口");
     const bytes = await options.blob.get(sourceRef.slice(6));
     if ("cas://" + digestBytes(bytes) !== sourceRef) throw new FactoryError("MACHINE_SOURCE_INVALID", "Machine 源码快照摘要不一致");
     const files = await readAuthoredProjectSourceArchive(bytes);
     const {directory,name} = allocateWebInstance(options.root,provider);
     const source = join(directory, "source");
     let database: Awaited<ReturnType<MachinePostgres["connect"]>> | undefined;
-    let sandbox: Sandbox | undefined;
+    let sandbox: Pick<Sandbox, "close" | "alive" | "upstreamPort"> | undefined;
     let stopping: Promise<void> | undefined;
     const close = () => stopping ??= (async () => {
       try { await sandbox?.close(); } finally {
         try { await database?.close(); } finally { await rm(directory, {recursive:true, force:true, maxRetries:4}); }
       }
     })();
+    const waitForHealth = async (instance: NonNullable<typeof sandbox>, imageDigest: string) => {
+      const upstreamPort = instance.upstreamPort;
+      if (!upstreamPort) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE", "运行时没有提供本地应用端口");
+      const health = "http://127.0.0.1:" + upstreamPort + runtime.healthPath;
+      const alive = async () => (!local || await instance.alive?.() === true) && await healthy(health);
+      for (let attempt = 0; attempt < 50; attempt++) {
+        if (await alive()) return { upstreamPort, imageDigest, close, alive };
+        if (attempt % 5 === 0 && instance.alive && !await instance.alive()) break;
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+      throw new FactoryError("MACHINE_HEALTH_FAILED", "候选 Machine 未通过健康检查");
+    };
     try {
       await mkdir(source);
       await extractAuthoredProjectSource(files, source);
+      if (local) {
+        if (scope.postgres) database = await options.postgres.connect({ businessSystemId, machineId }, scope.postgres);
+        const worker = await startLocalWebMachine(candidate, directory, source, files, database && localMachineDatabase(database));
+        sandbox = worker;
+        return await waitForHealth(worker, worker.imageDigest);
+      }
       const tag = "localhost/mao-managed/web-" + sourceRef.slice(13, 53);
       let image: string = runtime.image ?? machineBaseImage;
       if (runtime.containerfile) {
@@ -68,15 +89,7 @@ export function startMachineWebInstance(options: {
         tcpForward:database?.tcpForward,
         command:runtime.command ?? (hasImageEntry ? undefined : ["bun", "--no-env-file", "run", runtime.entrypoint ?? "main.ts"]),
       });
-      const upstreamPort = sandbox.upstreamPort;
-      if (!upstreamPort) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE", "容器没有提供本地应用端口");
-      const health = "http://127.0.0.1:" + upstreamPort + runtime.healthPath;
-      for (let attempt = 0; attempt < 50; attempt++) {
-        if (await healthy(health)) return { upstreamPort, imageDigest, close, alive:() => healthy(health) };
-        if (attempt % 5 === 0 && sandbox.alive && !await sandbox.alive()) break;
-        await new Promise(resolve => setTimeout(resolve, 200));
-      }
-      throw new FactoryError("MACHINE_HEALTH_FAILED", "候选 Machine 未通过健康检查");
+      return await waitForHealth(sandbox, imageDigest);
     } catch (error) {
       await close();
       throw error;

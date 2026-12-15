@@ -11,6 +11,54 @@ import type { MachineDevelopmentRecord, MachineScope } from "../src/machine-deve
 import { MachineWebPlatform } from "../src/machine-web-platform";
 import { LocalBlobProvider } from "../src/providers";
 import { createApp, startServer } from "../src/server";
+import { LocalProvider } from "../src/legacy/sandbox";
+import { startMachineWebInstance } from "../src/machine-web-instance";
+import { MachinePostgres } from "../src/machine-postgres";
+import { createZip } from "../src/zip";
+
+test("local Web Machines serve pinned Bun and Node sources on distinct loopback ports and stop on close", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-local-"));
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const start = startMachineWebInstance({ root, blob, provider: () => new LocalProvider(), postgres: new MachinePostgres({ root }) });
+  const files = new Map([
+    ["main.ts", Buffer.from(`
+      const server = Bun.serve({hostname:"0.0.0.0",port:3000,fetch:()=>Response.json({
+        host:server.hostname, base:process.env.MACHINE_BASE_PATH, secret:process.env.MAO_WEB_TEST_SECRET,
+      })});
+    `)],
+    ["node.js", Buffer.from(`
+      import {createServer} from "node:http";
+      const server = createServer((_,res)=>res.end("node app")).listen(3000, "0.0.0.0");
+    `)],
+  ]);
+  const previous = process.env.MAO_WEB_TEST_SECRET;
+  const running: Awaited<ReturnType<typeof start>>[] = [];
+  try {
+    process.env.MAO_WEB_TEST_SECRET = "private";
+    const sourceRef = "cas://" + await blob.put(await createZip(files));
+    const candidate = { sourceRef, machineId: "app", businessSystemId: "company", commit: "1".repeat(40),
+      scope: { path: "/app", onManagementPort: true, access: "machine" as const, publishers: [] },
+      runtime: { internalPort: 3000, healthPath: "/", entrypoint: "main.ts" } };
+    const first = await start(candidate);
+    running.push(first);
+    const url = "http://127.0.0.1:" + first.upstreamPort;
+    expect(await fetch(url).then(response => response.json())).toEqual({ host: "127.0.0.1", base: "/app/" });
+    const second = await start({ ...candidate, runtime: { ...candidate.runtime, command: ["node", "node.js"] } });
+    running.push(second);
+    expect(second.upstreamPort).not.toBe(first.upstreamPort);
+    expect(await fetch("http://127.0.0.1:" + second.upstreamPort).then(response => response.text())).toBe("node app");
+    await expect(start({ ...candidate, expectedImageDigest: second.imageDigest })).rejects.toHaveProperty("code", "MACHINE_IMAGE_MISMATCH");
+    await expect(start({ ...candidate, runtime: { ...candidate.runtime, image: machineBaseImage } })).rejects.toHaveProperty("code", "MACHINE_LOCAL_ENTRY_REQUIRED");
+    await first.close();
+    expect(await first.alive()).toBe(false);
+    expect(await second.alive()).toBe(true);
+  } finally {
+    if (previous === undefined) delete process.env.MAO_WEB_TEST_SECRET;
+    else process.env.MAO_WEB_TEST_SECRET = previous;
+    await Promise.all(running.map(worker => worker.close()));
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
 
 test("management settings and development requests use the same scoped control plane for both stores", {timeout:30_000}, async () => {
   const root = mkdtempSync(join(tmpdir(),"mao-web-management-"));

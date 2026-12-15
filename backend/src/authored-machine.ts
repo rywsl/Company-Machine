@@ -3,6 +3,8 @@ import type { MachineTrial } from "./machine-development-types";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { localMachineDatabase, prepareLocalMachine } from "./machine-local";
 import type { ContainerProvider, Sandbox } from "../runtime/podman";
 import { authoredProjectSourceFormat } from "./authored-project-source";
 import { type AuthoredMachineState } from "./authored-machine-state";
@@ -195,8 +197,8 @@ export async function prepareAuthoredMachinePublication(
     ...(usesPostgres ? { usesPostgres: true } : {}), ...(input.tools ? { tools: input.tools } : {}) };
 }
 
-const handler = `
-const { entrypoint, input, state, caller, tool } = await Bun.file("${runnerPath}/request.json").json();
+const handler = (requestFile: string, outputFile: string) => `
+const { entrypoint, input, state, caller, tool } = await Bun.file(${JSON.stringify(requestFile)}).json();
 const { default: run } = await import(entrypoint);
 if (typeof run !== "function") throw new Error("Machine entrypoint must have a default function export");
 const result = await run({ input, state, caller, tool });
@@ -208,7 +210,7 @@ if (result.products !== undefined && (!Array.isArray(result.products) || result.
 }
 const payload = JSON.stringify({ output: result.output, products: result.products ?? [], state: result.state === undefined ? state : result.state });
 if (Buffer.byteLength(payload) > ${maxResultBytes}) throw new Error("Machine result exceeds the size limit");
-await Bun.write("${resultPath}", payload);
+await Bun.write(${JSON.stringify(outputFile)}, payload);
 `;
 
 export class AuthoredMachineRuntime {
@@ -249,8 +251,8 @@ export class AuthoredMachineRuntime {
     const source = request.project.sources.find((value) => authoredSource(value, selectedSourceRef));
     if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
     const provider = this.options.provider();
-    if (!provider || provider.name === "local" || typeof provider.open !== "function") {
-      throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 需要可用的容器运行时");
+    if (!provider || typeof provider.open !== "function") {
+      throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 运行时不可用");
     }
     const timeoutMs = request.timeoutMs ?? 120_000;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30 * 60_000) {
@@ -261,31 +263,40 @@ export class AuthoredMachineRuntime {
     let sandbox: Sandbox | undefined;
     try {
       if (request.active && !await request.active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Machine 调用已结束或重新启动");
-      const containerfile = ["Containerfile", "Dockerfile"].find((candidate) => existsSync(join(prepared.directory, candidate)));
+      const local = provider.name === "local";
+      if (local && request.cwd && (request.cwd.includes(":") || request.cwd.split(/[\\/]/).some(part => !part || part === "..")
+        || !lstatSync(join(prepared.directory, request.cwd), { throwIfNoEntry: false })?.isDirectory())) {
+        throw new FactoryError("AUTHORED_MACHINE_INPUT", "Machine 终端目录必须位于项目源码内");
+      }
+      const env = local ? await prepareLocalMachine(root, prepared.directory) : undefined;
+      const containerfile = !local && ["Containerfile", "Dockerfile"].find((candidate) => existsSync(join(prepared.directory, candidate)));
       let terminalImage = image;
       let sourceMount: { source: string; target: string; readonly: boolean }[] = [{ source: prepared.directory, target: codePath, readonly: true }];
       if (containerfile && provider.buildImage) {
         const tag = "localhost/mao-managed/machine-terminal-" + selectedSourceRef.slice(13, 45);
         terminalImage = await provider.buildImage(prepared.directory, tag, { SOURCE_DATE_EPOCH: "0" }, join(prepared.directory, containerfile));
         sourceMount = [];
-      } else await provider.ensureImage?.(terminalImage);
+      } else if (!local) await provider.ensureImage?.(terminalImage);
       sandbox = await provider.open({
         name: "mao-terminal-" + randomUuid(), image: terminalImage, network: "none", workdir: sourceMount.length ? codePath : "/workspace",
-        cpus: 1, memoryMb: 512, pids: 128, tmpMb: 64, command: ["sleep", "180"],
+        cpus: 1, memoryMb: 512, pids: 128, tmpMb: 64, ...(local ? { env } : { command: ["sleep", "180"] }),
         mounts: sourceMount,
       });
       const stdoutPath = join(root, "stdout");
       const stderrPath = join(root, "stderr");
-      const execution = await sandbox.exec(request.argv, {
+      if (local && request.active && !await request.active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Machine 调用已结束或重新启动");
+      const command = local && (request.argv[0] === "bun" || request.argv[0] === "node" && !Bun.which("node"))
+        ? [process.execPath, "--no-env-file", ...request.argv.slice(1)] : request.argv;
+      const execution = await sandbox.exec(command, {
         timeoutMs, stdout: stdoutPath, stderr: stderrPath,
         ...(request.cwd ? { workdir: sourceMount.length ? codePath + "/" + request.cwd : request.cwd } : {}),
         ...(request.stdin ? { stdin: request.stdin } : {}), ...(request.env ? { env: request.env } : {}),
       });
-      const stdout = await Bun.file(stdoutPath).text();
-      const stderr = await Bun.file(stderrPath).text();
-      if (stdout.length > maxResultBytes || stderr.length > maxResultBytes) {
+      if (Bun.file(stdoutPath).size > maxResultBytes || Bun.file(stderrPath).size > maxResultBytes) {
         throw new FactoryError("AUTHORED_MACHINE_RESULT", "Machine 终端输出过大");
       }
+      const stdout = await Bun.file(stdoutPath).text();
+      const stderr = await Bun.file(stderrPath).text();
       return { exitCode: execution.timedOut ? null : execution.exitCode, timedOut: execution.timedOut, durationMs: execution.durationMs, stdout, stderr };
     } finally {
       try { await sandbox?.close(); }
@@ -414,31 +425,37 @@ export class AuthoredMachineRuntime {
   private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, sourceRef: string, entrypoint: string, tool: string | undefined, caller: AuthoredMachineCaller, input: unknown,
     state: unknown, connection?: Awaited<ReturnType<MachinePostgres["connect"]>>, beforeExecute?: () => Promise<void>) {
     const provider = this.options.provider();
-    if (!provider || provider.name === "local" || typeof provider.open !== "function") {
-      throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 需要可用的容器运行时");
+    if (!provider || typeof provider.open !== "function") {
+      throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 运行时不可用");
     }
     const prepared = await prepareEntrypoint(this.options.prepareSources, project, source, sourceRef, entrypoint);
     let root: string | undefined;
     let sandbox: Sandbox | undefined;
     try {
       root = mkdtempSync(join(tmpdir(), "mao-machine-"));
-      chmodSync(root, 0o755);
+      const local = provider.name === "local";
+      const env = local ? await prepareLocalMachine(root, prepared.directory) : undefined;
+      if (!local) chmodSync(root, 0o755);
       const request = join(root, "request.json");
       const runner = join(root, "run.ts");
+      const output = join(root, "result.json");
       // Only the public caller identity is passed to the guest.
       const { unitId, runId, unitRunId, businessSystemId, projectId } = caller;
-      await Bun.write(request, JSON.stringify({ entrypoint: codePath + "/" + entrypoint, input, state, tool, caller: {
+      await Bun.write(request, JSON.stringify({ entrypoint: local ? pathToFileURL(join(prepared.directory, entrypoint)).href : codePath + "/" + entrypoint, input, state, tool, caller: {
         unitId, runId, unitRunId, businessSystemId, projectId,
       } }));
-      await Bun.write(runner, handler);
-      chmodSync(request, 0o644);
-      chmodSync(runner, 0o644);
-      if (connection && !provider.supportsTcpForward?.()) throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "容器运行时无法连接受控 PostgreSQL 资源");
-      await provider.ensureImage?.(image);
+      await Bun.write(runner, handler(local ? request : runnerPath + "/request.json", local ? output : resultPath));
+      if (!local) {
+        chmodSync(request, 0o644);
+        chmodSync(runner, 0o644);
+        if (connection && !provider.supportsTcpForward?.()) throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "容器运行时无法连接受控 PostgreSQL 资源");
+        await provider.ensureImage?.(image);
+      }
       sandbox = await provider.open({
         name: "mao-authored-" + randomUuid(), image, network: "none", workdir: codePath,
-        ...(connection ? { env: connection.env, tcpForward: connection.tcpForward } : {}),
-        cpus: 1, memoryMb: 256, pids: 32, tmpMb: 16, command: ["sleep", "180"],
+        ...(local ? { env: { ...env, ...(connection && localMachineDatabase(connection)) } }
+          : { command: ["sleep", "180"], ...(connection ? { env: connection.env, tcpForward: connection.tcpForward } : {}) }),
+        cpus: 1, memoryMb: 256, pids: 32, tmpMb: 16,
         mounts: [
           { source: prepared.directory, target: codePath, readonly: true },
           { source: root, target: runnerPath, readonly: true },
@@ -447,14 +464,14 @@ export class AuthoredMachineRuntime {
       const stdout = join(root, "stdout");
       const stderr = join(root, "stderr");
       await beforeExecute?.();
-      const execution = await sandbox.exec([
+      const execution = await sandbox.exec(local ? [process.execPath, "--no-env-file", "run", runner] : [
         "/bin/sh", "-c", 'exec bun --no-env-file run /mao/machine-input/run.ts >/tmp/mao-machine-stdout 2>/tmp/mao-machine-stderr',
       ], { timeoutMs: 30_000, stdout, stderr });
       if (execution.timedOut) throw new FactoryError("AUTHORED_MACHINE_TIMEOUT", "Machine 执行超时");
       if (execution.exitCode !== 0) throw new FactoryError("AUTHORED_MACHINE_FAILED", "Machine 执行失败，请检查入口文件和返回值");
-      const read = await sandbox.exec(["head", "-c", String(maxResultBytes + 1), resultPath], { timeoutMs: 5_000, stdout, stderr });
-      const data = Bun.file(stdout);
-      if (read.timedOut || read.exitCode !== 0 || data.size > maxResultBytes) {
+      const read = local ? undefined : await sandbox.exec(["head", "-c", String(maxResultBytes + 1), resultPath], { timeoutMs: 5_000, stdout, stderr });
+      const data = Bun.file(local ? output : stdout);
+      if (read && (read.timedOut || read.exitCode !== 0) || data.size > maxResultBytes || local && !lstatSync(output, { throwIfNoEntry: false })?.isFile()) {
         throw new FactoryError("AUTHORED_MACHINE_RESULT", "Machine 返回的数据无效或过大");
       }
       const result = await data.text().then((payload) => object(JSON.parse(payload))).catch(() => undefined);

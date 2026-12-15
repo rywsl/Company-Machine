@@ -7,6 +7,9 @@
 ## 2. 依赖
 
 - 实现：`backend/src/machine-development.ts#MachineDevelopment`
+- 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
+- 实现：`backend/src/machine-local.ts#prepareLocalMachine`
+- 实现：`backend/src/machine-web-local.ts#startLocalWebMachine`
 - 实现：`backend/src/machine-development-types.ts#parseMachineScope`
 - 实现：`backend/src/machine-development-types.ts#machinePathOwner`
 - 实现：`backend/src/machine-development-types.ts#privateMachineTrial`
@@ -42,6 +45,8 @@
 4. 共享发布和回滚均需厂长身份及有效范围批准。范围改变需重新批准。先准备候选，再核对授权和版本后切换。若数据库版本变化，双方 `reads` 均须声明可读对方版本。回滚切换代码，保留业务数据。
 5. 包含平台连续性内容的归档可携带 Git 历史、来源引用和镜像摘要。目标按新 Machine 标识建立独立仓库，历史发布成为待恢复候选，目标本地重新授权。原工作区和开发者授权不迁移。
 6. `machine.call` 指定私有 `revisionId` 时，在执行前、读取回执和提交时核对当前开发者身份、工位领取权、编辑授权、修订所有者、归属与发布基线。试运行的状态按 Machine、所有者和修订隔离。回执带有 `trial=true`、`revisionId`、`ownershipDigest`、`sourceRef` 和 `publishedSourceRef`。试运行不能连接生产数据库或登记正式产物。相同请求复用试运行回执，授权、版本和提交异常不得自动重跑。
+7. 本机模式使用 Bun 子进程执行可信 Machine。每次调用使用单独的临时目录和用户目录，运行依赖安装在解包后的源码内，禁用安装脚本，有 Bun 锁文件时冻结版本。执行前仍需核验来源、调用者、授权和共享范围。终端工作目录限定在源码内。已批准的数据库连接沿用平台分配的本机回环中继。
+8. 本机 Web Machine 使用发布源码中的 Bun 或兼容 JavaScript 入口，分配独立回环端口，按 `healthPath` 验证并由原网关控制入口。发布摘要绑定源码和运行配置。关闭实例或控制面退出时回收服务进程。仅有容器镜像、依赖容器构建且缺少本机入口的服务返回 `MACHINE_LOCAL_ENTRY_REQUIRED`。
 
 ## 6. 错误
 
@@ -51,6 +56,8 @@
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs real tools and terminals with isolated state, stdin and a private environment`
+- 验收：`backend/tests/machine-web-runtime.test.ts#local Web Machines serve pinned Bun and Node sources on distinct loopback ports and stop on close`
 - 验收：`backend/tests/machine-development-trial.test.ts#private Machine revisions pin the published baseline and isolate trial state and products`
 - 验收：`backend/tests/machine-development.test.ts#Machine Git preserves competing commits, portable branches, history and immutable releases`
 - 验收：`backend/tests/machine-development.test.ts#Operator edits to Foreman-owned paths create a request that Foreman can merge`
@@ -67,3 +74,5 @@
 ## 9. 风险与注意事项
 
 `publishers` 列表可影响开发访问，单凭列名不能推断 Operator 获得共享发布权。归档恢复还依赖目标能取得固定镜像或具备源码重建所需环境。
+
+本机子进程拥有当前系统用户权限，临时目录和环境变量筛选无法提供容器级文件、网络与资源隔离。只在本机执行可信源码和命令。依赖容器的应用请使用对应容器运行环境。
