@@ -3,7 +3,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import ts from "../frontend/node_modules/typescript/lib/typescript.js";
 import { listFiles } from "../backend/mrl/factory/paths";
 import { factoryCommands } from "../backend/src/cli";
-import { isStationScope } from "../backend/src/station-cli";
+import { isStationFlag, isStationScope } from "../backend/src/station-cli";
 import { mrlUsage } from "../backend/mrl/cli";
 
 const read = (root: string, path: string) => readFileSync(join(root, path), "utf8");
@@ -119,8 +119,7 @@ function factoryProblem(args: string[]) {
     return words.length ? words.every((word, i) => rest[i] === word) : /^\[?--/.test(rest[0]);
   });
   if (!candidates.length) return "不存在的 factory 子命令";
-  const stationFlags = ["--root", "--registry", "--provider", "--local-commands", "--epoch", "--json"];
-  const used = flags(rest.join(" ")).filter(arg => !isStationScope(scope) || !stationFlags.includes(arg));
+  const used = flags(rest.join(" ")).filter(arg => !isStationScope(scope) || !isStationFlag(arg));
   if (!candidates.some(candidate => used.every(arg => flags(candidate).includes(arg)))) return "未声明的 factory 参数";
 }
 
@@ -139,7 +138,7 @@ export function exampleProblem(root: string, line: string, scripts: Set<string>)
   }
 }
 
-export function inspectPages(root: string, documents: string[], components: string[], scripts: Set<string>) {
+export function inspectPages(root: string, documents: string[], components: string[], scripts: Set<string>, packageManager?: string) {
   const problems: string[] = [];
   const references = new Map<string, Set<string>>();
   const index = "spec/system/README.md";
@@ -151,6 +150,14 @@ export function inspectPages(root: string, documents: string[], components: stri
     if (unclosed) problems.push(path + ": 代码块未关闭");
     const retired = source.match(/(?:\buv\s+(?:sync|run)\b|\bpytest\b|\b(?:tests\/acceptance|src\/mao|src\/mrl)\/|[\w/-]+\.py\b)/);
     if (retired) problems.push(path + ": 失效入口 " + retired[0]);
+    for (const [, file] of prose.matchAll(/`((?:backend|frontend|tests|tools|spec|deploy|docs|skills)\/[\w/.\-]+\.(?:tsx?|mrl|md|yaml|json|sh|mjs))`/g)) {
+      if (!existsSync(join(root, file))) problems.push(path + ": 引用文件不存在 " + file);
+    }
+    if (packageManager && /^(?:README.*|deploy\/README|docs\/[^/]+\/getting-started)\.md$/.test(path)) {
+      for (const [, version] of prose.matchAll(/\bBun (\d+\.\d+\.\d+)\b/g)) {
+        if ("bun@" + version !== packageManager) problems.push(path + ": Bun 版本与 package.json 不符 " + version);
+      }
+    }
     const visible = prose.replace(/`[^`\n]+`/g, "");
     for (const match of visible.matchAll(/\]\(\s*<?([^)\s>]+)|<(?:img|a)\s+[^>]*?(?:src|href)=["']([^"']+)/gi)) {
       let target = (match[1] ?? match[2]).split(/[?#]/)[0];
@@ -191,7 +198,8 @@ export function documentationProblems(root: string, components: string[]) {
     ...["docs", "spec", "skills", "tests/fixtures"].flatMap(dir => listFiles(join(root, dir)).filter(file => file.endsWith(".md")).map(file => local(root, file))),
     "backend/README.md", "deploy/README.md", "plan/README.md", "AGENTS.md",
   ];
-  const scripts = new Set(Object.keys(JSON.parse(read(root, "package.json")).scripts));
+  const manifest = JSON.parse(read(root, "package.json"));
+  const scripts = new Set(Object.keys(manifest.scripts));
   return [...expected.filter(path => !documents.includes(path)).map(path => "缺少指南 " + path),
-    ...inspectPages(root, documents, components, scripts)];
+    ...inspectPages(root, documents, components, scripts, manifest.packageManager)];
 }
