@@ -12,6 +12,7 @@
 | [核心概念](concepts.md) | 理解 Bean、类型、机器、工位、产线、契约、epoch 和各层验证 |
 | [运行时](runtime.md) | 了解运行期发生了什么：进程、job 生命周期、沙箱、存储、可观测性、已知缺口 |
 | [命令行参考](cli.md) | 查找 `factory` 或 `mrl` 的某条命令 |
+| [编排归档](business-archives.md) | 导出 ZIP 或 TAR、填写并验证目标凭据、恢复业务数据 |
 | [开发流程](development.md) | 参与开发：harness 工作流、里程碑、受保护文件、测试 |
 
 ## 建议阅读顺序

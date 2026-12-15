@@ -35,6 +35,7 @@ import type {
   ModelCatalog,
   MentionNode,
   OperatorBindingView,
+  PendingArchiveCredentials,
   PlatformSettings,
   ProjectSourceDetails,
   RecycledWorkarea,
@@ -460,7 +461,9 @@ async function downloadArchive(path: string, init: RequestInit = {}): Promise<Bu
   return summary;
 }
 
-type ArchiveUpload = { id: string; token: string; offset: number; chunkSize: number };
+type ArchiveUploadTicket = { id: string; token: string };
+type ArchiveUpload = ArchiveUploadTicket & { offset: number; chunkSize: number };
+type ArchiveType = "zip" | "tar";
 const archiveUploads = "/api/v1/business-bundles/uploads";
 
 async function archiveFingerprint(file: File): Promise<string> {
@@ -474,24 +477,52 @@ async function archiveFingerprint(file: File): Promise<string> {
   return [file.size, file.lastModified, hash >>> 0].join("-");
 }
 
-async function uploadArchive<T>(file: File, type: "zip" | "tar", progress?: (offset: number, size: number) => void): Promise<T> {
-  const key = "mao-archive-" + type + "-" + await archiveFingerprint(file);
-  const saved = window.localStorage.getItem(key);
+const archiveFileType = (file: File): ArchiveType =>
+  file.name.toLowerCase().endsWith(".zip") || file.type === "application/zip" ? "zip" : "tar";
+const archiveUploadKey = async (file: File, type = archiveFileType(file)) =>
+  "mao-archive-" + type + "-" + await archiveFingerprint(file);
+
+function readArchiveUpload(key: string): ArchiveUploadTicket | undefined {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(key) ?? "null") as Partial<ArchiveUploadTicket> | null;
+    if (typeof saved?.id === "string" && typeof saved.token === "string") return { id: saved.id, token: saved.token };
+  } catch {
+    // An unavailable or invalid local cache must not prevent uploading a file.
+  }
+}
+
+function clearArchiveUpload(key: string, installationId: string) {
+  try {
+    if (readArchiveUpload(key)?.id === installationId) window.localStorage.removeItem(key);
+  } catch {
+    // The server can reissue the completion result if the cache is still present.
+  }
+}
+
+async function uploadArchive<T extends PendingArchiveCredentials | ImportedZip | ImportedTar>(
+  file: File, type: ArchiveType, progress?: (offset: number, size: number) => void,
+): Promise<T> {
+  const key = await archiveUploadKey(file, type);
+  const saved = readArchiveUpload(key);
   let upload: ArchiveUpload | undefined;
   if (saved) {
     try {
-      const { id, token } = JSON.parse(saved) as ArchiveUpload;
+      const { id, token } = saved;
       upload = { ...await api<ArchiveUpload>(archiveUploads + "/" + encodeURIComponent(id), { headers: { "x-mao-upload-token": token } }), token };
     } catch (error) {
       if (!(error instanceof ApiError) || error.status !== 404) throw error;
-      window.localStorage.removeItem(key);
+      clearArchiveUpload(key, saved.id);
     }
   }
   if (!upload) {
     upload = await api<ArchiveUpload>(archiveUploads, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, size: file.size }),
     });
-    window.localStorage.setItem(key, JSON.stringify({ id: upload.id, token: upload.token }));
+    try {
+      window.localStorage.setItem(key, JSON.stringify({ id: upload.id, token: upload.token }));
+    } catch {
+      // Continue this import even when the browser cannot keep a resume ticket.
+    }
   }
   const endpoint = archiveUploads + "/" + encodeURIComponent(upload.id);
   const tokenHeader = { "x-mao-upload-token": upload.token };
@@ -526,10 +557,10 @@ async function uploadArchive<T>(file: File, type: "zip" | "tar", progress?: (off
   }
   try {
     const result = await api<T>(endpoint + "/complete", { method: "POST", headers: tokenHeader });
-    window.localStorage.removeItem(key);
+    if (!("pendingCredentials" in result)) clearArchiveUpload(key, upload.id);
     return result;
   } catch (error) {
-    if (error instanceof ApiError && error.status === 400) window.localStorage.removeItem(key);
+    if (error instanceof ApiError && [400, 404, 410].includes(error.status)) clearArchiveUpload(key, upload.id);
     throw error;
   }
 }
@@ -585,16 +616,44 @@ export const downloadBusinessBundle = (targets: BusinessBundleTarget[]) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ targets }),
   });
-export const importBusinessBundle = (file: File, progress?: (offset: number, size: number) => void) =>
-  uploadArchive<{ installationId: string; acceptance?: string; state?: BusinessBundleInstallation["state"]; rollbackAvailable?: boolean; members?: BusinessBundleInstallation["members"]; systems?: Array<{ id: string; name: string; sourceId?: string; kind?: string }> }>(file, "zip", progress).then((result) => ({
+type ImportedTar = { system: { id: string; name: string }; acceptance: "needs_acceptance" };
+type ImportedZip = Omit<BusinessBundleInstallation, "members" | "state"> & {
+  state?: BusinessBundleInstallation["state"];
+  members?: BusinessBundleInstallation["members"];
+  systems?: Array<{ id: string; name: string; sourceId?: string; kind?: string }>;
+};
+
+function normalizeBundleImport(result: PendingArchiveCredentials | ImportedZip): PendingArchiveCredentials | BusinessBundleInstallation {
+  if ("pendingCredentials" in result) return result;
+  return {
     installationId: result.installationId,
     state: result.state ?? "needs_acceptance",
     members: result.members ?? (result.systems ?? []).map((system) => ({ id: system.id, name: system.name, sourceId: system.sourceId, sourceKind: system.kind, state: "needs_acceptance" })),
     rollbackAvailable: result.rollbackAvailable ?? true,
-  }));
+    message: result.message,
+  };
+}
+
+export const importBusinessArchive = (file: File, progress?: (offset: number, size: number) => void) =>
+  archiveFileType(file) === "zip"
+    ? uploadArchive<PendingArchiveCredentials | ImportedZip>(file, "zip", progress).then(normalizeBundleImport)
+    : uploadArchive<PendingArchiveCredentials | ImportedTar>(file, "tar", progress);
+export const submitArchiveCredential = async (file: File, installationId: string, id: string, value: string) => {
+  const key = await archiveUploadKey(file);
+  try {
+    const result = await api<PendingArchiveCredentials | ImportedTar | ImportedZip>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/credentials`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, value }),
+    });
+    if (!("pendingCredentials" in result)) clearArchiveUpload(key, installationId);
+    return "system" in result ? result : normalizeBundleImport(result);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 410) clearArchiveUpload(key, installationId);
+    throw error;
+  }
+};
 export const getBusinessBundleInstallation = (installationId: string, signal?: AbortSignal) =>
   api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}`, { signal });
-export const acceptBusinessBundle = (installationId: string, bindings: {
+export type BundleAcceptanceBindings = {
   run_key: string;
   members: Record<string, {
     registry_root?: string;
@@ -602,13 +661,13 @@ export const acceptBusinessBundle = (installationId: string, bindings: {
     inputs?: string[];
     parameters?: Record<string, BusinessRunParameterValue>;
   }>;
-}) => api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/accept`, {
+};
+export const acceptBusinessBundle = (installationId: string, bindings: BundleAcceptanceBindings) =>
+  api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/accept`, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bindings),
 });
 export const rollbackBusinessBundle = (installationId: string) =>
   api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/rollback`, { method: "POST" });
-export const importBusinessPackage = (file: File, progress?: (offset: number, size: number) => void) =>
-  uploadArchive<{ system: { id: string; name: string }; acceptance: "needs_acceptance" }>(file, "tar", progress);
 export const acceptBusinessPackage = (systemId: string, bindings: {
   registry_root?: string;
   kernel_inputs?: unknown;
