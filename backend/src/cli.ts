@@ -16,7 +16,7 @@ import { exportBusinessSystemAsync, importBusinessSystem } from "./business-port
 import { parseRepositoryRegistration } from "./project-registration";
 import { projectCredentialName } from "./operator";
 import { VaultStore } from "./vault";
-import { CliUsageError, isStationScope, runStationCli, stationErrorExit, stationUsage } from "./station-cli";
+import { CliUsageError, isStationScope, runStationCli, stationCommands, stationErrorExit, stationUsage } from "./station-cli";
 import { selectedContainerProvider } from "../runtime/selected";
 import { createStorageProviders, probeStorageStatus, storageStatus } from "./storage-factory";
 import { ProviderError, migrateStorage, resolveStorageProviderConfig } from "./storage";
@@ -28,7 +28,7 @@ import { AsyncBusinessStore, openAsyncBusinessStore } from "./async-db";
 import { acceptAsyncBusinessSystem, createAsyncBusinessPackage, exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, packageAcceptanceBindings, validatePortableBusinessDocument } from "./async-portability";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
-import { archiveCliUsage, parseArchiveCliFlags, runArchiveCli, withArchiveStore } from "./archive-cli";
+import { archiveCommands, parseArchiveCliFlags, runArchiveCli, withArchiveStore } from "./archive-cli";
 import { prepareArchiveDocument, installWithArchiveResources, withArchiveCuts } from "./archive-workflow";
 import { scopeArchiveLinks } from "./archive-continuity";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
@@ -45,18 +45,91 @@ function values(args: string[], name: string): string[] {
   return args.flatMap((item, index) => item === name && args[index + 1] ? [args[index + 1]] : []);
 }
 
+export const factoryCommands = {
+  web: [""],
+  serve: [""],
+  project: [
+    "register (--repo URL | --requirements TEXT) [--name NAME] [--system ID]",
+    "intake [--name NAME] (--repo URL | --folder PATH | --file PATH | --file-ref REF)",
+    "fetch PROJECT SHA256 --output PATH",
+    "secret request PROJECT --name KEY --purpose PURPOSE",
+  ],
+  business: [
+    "units ID",
+    "bind ID UNIT --harness ID [--model ID]",
+    "links",
+    "link SOURCE_SYSTEM TARGET_SYSTEM",
+    "unlink SOURCE_SYSTEM TARGET_SYSTEM",
+    "run ID [--input REF] [--mode debug|start]",
+    "runs ID",
+    "run-show SYSTEM RUN",
+    "action-retry SYSTEM RUN UNIT_RUN ACTION",
+    "improvements ID",
+    "improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined",
+    "revisions ID",
+    "controls ID",
+    "permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]",
+    "revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT",
+    "control-request ID --target-kind machine|operator --target-id ID --kind patch|restart",
+    "control-apply ID --control-id ID",
+    "export ID [--package DEST]",
+    "verify PACKAGE",
+    "import PACKAGE --root NEW_ROOT",
+    "accept ID [--bindings FILE]",
+    "graph ID [--file PATH]",
+  ],
+  foreman: [
+    "inbox [--limit N]",
+    "claim ID",
+    "done ID",
+    "conversion ls [--status open|in_progress|resolved] [--root PATH] [--json]",
+  ],
+  runtime: [
+    "status",
+    "ensure-ready",
+    "doctor [--image REPOSITORY@sha256:DIGEST]",
+  ],
+  storage: [
+    "status [--json]",
+    "verify [--json]",
+    "migrate [--dry-run] [--json] [--root PATH]",
+    "migrate --source postgres|mysql --dry-run [--source-closure] [--json]",
+  ],
+  platform: [
+    "backup create DEST [--root ROOT]",
+    "backup verify DEST",
+    "backup restore DEST --root ROOT",
+  ],
+  registry: ["check PATH [--json] [--strict]"],
+  talk: ["send TEXT", "reply TEXT --turn-id ID"],
+  management: ["discover [--prefix PREFIX]", "help OP"],
+  maintenance: [
+    "enroll",
+    "serve",
+    "launch",
+    "resources",
+    "jobs",
+    "repair RESOURCE REQUEST_ID",
+    "releases",
+    "release REVISION EXPECTED REQUEST_ID",
+    "rollback REVISION EXPECTED REQUEST_ID",
+  ],
+  archive: archiveCommands,
+  ...stationCommands,
+};
+
 export function usage(scope?: string): string {
-  if (scope === "management") return "factory management discover [--prefix PREFIX]\nfactory management help OP";
   if (scope && isStationScope(scope)) return stationUsage(scope);
-  if (scope === "archive") return archiveCliUsage;
-  if (scope === "project") return `factory project commands\n  register (--repo URL | --requirements TEXT) [--name NAME] [--system ID]\n  intake --name NAME [--repo URL | --folder PATH | --file PATH | --file-ref REF]\n  fetch PROJECT SHA256 --output PATH\n  secret request PROJECT --name KEY --purpose PURPOSE`;
-  if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  links\n  link SOURCE_SYSTEM TARGET_SYSTEM\n  unlink SOURCE_SYSTEM TARGET_SYSTEM\n  run ID [--input REF] [--mode debug|start]\n  runs ID\n  run-show SYSTEM RUN\n  action-retry SYSTEM RUN UNIT_RUN ACTION\n  improvements ID\n  improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  revisions ID\n  controls ID\n  permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  control-apply ID --control-id ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  accept ID [--bindings FILE]\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
-  if (scope === "foreman") return `factory foreman commands\n  inbox [--limit N]\n  claim ID\n  done ID\n  conversion ls [--status open|in_progress|resolved] [--root PATH]`;
-  if (scope === "runtime") return `factory runtime commands\n  status\n  ensure-ready\n  doctor [--image DIGEST]`;
-  if (scope === "storage") return `factory storage commands\n  status [--json]\n  verify [--json]\n  migrate [--dry-run] [--json] [--root PATH]\n  migrate --source postgres|mysql --dry-run [--source-closure] [--json]`;
-  if (scope === "platform") return `factory platform commands\n  backup create DEST [--root ROOT]\n  backup verify DEST\n  backup restore DEST --root ROOT`;
-  if (scope === "registry") return "factory registry check PATH [--json] [--strict]";
-  return `factory-bun commands\n  web\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register (--repo URL | --requirements TEXT) [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business links\n  business link SOURCE_SYSTEM TARGET_SYSTEM\n  business unlink SOURCE_SYSTEM TARGET_SYSTEM\n  business run ID [--input REF] [--mode debug|start]\n  business runs ID\n  business run-show SYSTEM RUN\n  business action-retry SYSTEM RUN UNIT_RUN ACTION\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID [--package DEST]\n  business verify PACKAGE\n  business import PACKAGE --root NEW_ROOT\n  business accept ID [--bindings FILE]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  platform backup create DEST [--root ROOT]\n  platform backup verify DEST\n  platform backup restore DEST --root ROOT\n  business graph ID [--file PATH]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
+  if (scope && Object.hasOwn(factoryCommands, scope)) {
+    const lines = factoryCommands[scope as keyof typeof factoryCommands];
+    if (scope === "management" || lines.length === 1) {
+      return lines.map(line => ("factory " + scope + " " + line).trimEnd()).join("\n");
+    }
+    return "factory " + scope + " commands\n  " + lines.join("\n  ");
+  }
+  const commands = Object.entries(factoryCommands).flatMap(([name, lines]) =>
+    lines.map(line => ("  " + name + " " + line).trimEnd()));
+  return ["factory-bun commands", ...commands].join("\n");
 }
 
 function requireValue(args: string[], name: string): string {
@@ -207,10 +280,6 @@ function rejectSynchronousRemoteCliControl(): void {
 
 function runRegistryCli(args: string[]): number {
   const [operation, root, ...options] = args;
-  if (args.length === 1 && (operation === "help" || operation === "--help")) {
-    console.log(usage("registry"));
-    return 0;
-  }
   if (operation !== "check" || !root || root.startsWith("--")
     || new Set(options).size !== options.length || options.some((option) => option !== "--json" && option !== "--strict")) {
     throw new CliUsageError("registry expects check PATH [--json] [--strict]");
@@ -236,6 +305,10 @@ function runRegistryCli(args: string[]): number {
 
 async function runCommand(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
+  if (args.length === 1 && (args[0] === "--help" || args[0] === "help") && Object.hasOwn(factoryCommands, command)) {
+    console.log(usage(command));
+    return 0;
+  }
   if (command === "management") {
     const [action, value, prefix] = args;
     if (!action || action === "--help" || (action === "help" && args.length === 1)) {
@@ -307,10 +380,6 @@ async function runCommand(argv: string[]): Promise<number> {
   }
   if (!command || command === "help" || command === "--help") {
     console.log(usage());
-    return 0;
-  }
-  if (["project", "business", "foreman", "runtime"].includes(command) && (args[0] === "help" || args[0] === "--help")) {
-    console.log(usage(command));
     return 0;
   }
   if (command === "serve" || command === "web") {

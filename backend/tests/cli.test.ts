@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runCommand } from "../runtime/podman";
-import { main } from "../src/cli";
+import { factoryCommands, main } from "../src/cli";
 import { SqliteStore } from "../src/db";
 import { Context } from "../src/legacy/context";
 import { tailEvents } from "../src/legacy/events";
@@ -194,9 +194,46 @@ describe("Bun factory CLI", () => {
     const runtime = await capture(() => main(["runtime", "help"]));
     expect(project.code).toBe(0);
     expect(project.output.join("\n")).toContain("intake");
-    expect(business.output.join("\n")).toContain("conversion");
+    expect(business.output.join("\n")).toContain("graph ID");
+    expect(business.output.join("\n")).not.toMatch(/artifact|conversion/);
+    expect(foreman.output.join("\n")).toContain("conversion ls");
     expect(foreman.output.join("\n")).toContain("inbox");
     expect(runtime.output.join("\n")).toContain("ensure-ready");
+  });
+
+  test("all factory help scopes share active commands and never start services", async () => {
+    const general = await capture(() => main(["--help"]));
+    expect(general.code).toBe(0);
+    const help = general.output.join("\n");
+    expect(help).not.toMatch(/business (artifact|conversion)\b/);
+    for (const [scope, commands] of Object.entries(factoryCommands)) {
+      const scoped = await capture(() => main([scope, "--help"]));
+      expect(scoped.code).toBe(0);
+      expect(scoped.output[0]).toStartWith("factory " + scope);
+      for (const command of commands) {
+        expect(help.split("\n")).toContain(("  " + scope + " " + command).trimEnd());
+        expect(scoped.output[0]).toContain(command || scope);
+      }
+    }
+  });
+
+  test("Machine-only production stays rejected while Foreman can list conversions", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-help-"));
+    const previous = process.env.FACTORY_ROOT;
+    process.env.FACTORY_ROOT = root;
+    try {
+      for (const command of ["artifact", "conversion"]) {
+        const rejected = await capture(() => main(["business", command, "fixture"]));
+        expect(rejected.code).toBe(2);
+        expect(rejected.errors[0]).toContain("produced by Machine tools");
+      }
+      expect(await capture(() => main(["foreman", "conversion", "ls", "--root", root])))
+        .toEqual({ code: 0, output: ["[]"], errors: [] });
+    } finally {
+      if (previous === undefined) delete process.env.FACTORY_ROOT;
+      else process.env.FACTORY_ROOT = previous;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("returns stable usage errors instead of exiting during import", async () => {
