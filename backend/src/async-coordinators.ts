@@ -597,6 +597,7 @@ export class AsyncForemanCoordinator {
         nativeToolPassthrough: true,
         resumeId: attemptResumeId,
         requireSessionResume: requireResume || Boolean(recovering && attemptResumeId),
+        continueTruncatedText: !planning && !readOnlyResult,
         ...(persistentSession ? { onOfficialSession: recordOfficialSession } : {}),
         ...(useAcp && (planMode || metadata.foreman_mode === "default" || executingPlan || typeof priorMode === "string") ? {
           foremanMode: planMode ? "plan" : "default",
@@ -1290,6 +1291,7 @@ export class AsyncOperatorCoordinator {
         model,
         resumeId: definition.supportsResume ? execution.resumeId : undefined,
         requireSessionResume: resuming,
+        continueTruncatedText: true,
         requireModelSelection: explicitModel,
         thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,
         contextTokens: profileNumber(profile, "context_tokens", 256000),

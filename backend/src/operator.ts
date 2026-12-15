@@ -739,6 +739,7 @@ export class OperatorCoordinator {
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
         requireModelSelection: explicitModel,
+        continueTruncatedText: true,
         env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
         cwd: this.cwd,
         containerImage: profile.image,
@@ -828,7 +829,7 @@ export class OperatorCoordinator {
       const error = failed ? failureReason ?? "official-harness-failed" : undefined;
       const completed = this.options.store.completeUnitRun(unitRun.id, failed ? "failed" : "completed", [...outputIds], error, owner.token);
       if (completed) {
-        this.options.events.publish("operator.run.completed", completed);
+        this.options.events.publish(completed.status === "completed" ? "operator.run.completed" : "operator.run.failed", completed);
         this.signal(unit, unitRun, completed.status === "completed" ? "completed" : "failed",
           completed.status === "completed" ? "info" : "error",
           completed.status === "completed" ? "Operator 已完成本轮工作" : "Operator 本轮工作失败", {

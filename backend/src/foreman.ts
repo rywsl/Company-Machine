@@ -489,6 +489,7 @@ export class ForemanCoordinator {
         },
         cwd: this.cwd,
         resumeId: attemptResumeId,
+        continueTruncatedText: !planning && !resultNotification,
         nativeToolPassthrough: true,
         containerImage: profile.image,
         network: foremanContainerNetwork(profile.image, profile.network),

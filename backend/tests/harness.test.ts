@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, harnessPrompt, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
+import { harnessEventOfficialFailure, harnessEventTerminal } from "../src/harness";
 import type { HarnessEvent, HarnessSession, HarnessSessionRequest } from "../src/harness";
 import { writePlatformContract } from "../src/platform-contract";
 import { setActivePlatformSettingsOverride } from "../src/platform-settings";
@@ -1364,6 +1365,39 @@ describe("official Harness boundary", () => {
       [1, "initialize"], [2, "session/load"], [4, "session/new"], [3, "session/prompt"],
     ]);
     expect(await collectPrompt(session)).toMatchObject([{ type: "raw", sessionId: "new-session", metadata: { terminal: true } }]);
+  });
+
+  test("only accepts ACP end_turn and never continues after tool activity", async () => {
+    for (const stopReason of ["cancelled", "max_tokens", "refusal", "future-stop", undefined, "end_turn"]) {
+      const { transport, writes } = terminalFixture([
+        frame({ id: 1, result: { protocolVersion: 1 } }), frame({ id: 2, result: { sessionId: "s" } }),
+        frame({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { text: "Starting" } } } }),
+        frame({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "tool_call", toolCallId: "tool" } } }),
+        frame({ id: 3, result: { stopReason } }),
+      ], true);
+      const result = await collectPrompt(await transport.start({ ...acpRequest, continueTruncatedText: true }));
+      expect(writes.filter(w => w.method === "session/prompt")).toHaveLength(1);
+      expect(harnessEventTerminal(result.at(-1)!)).toBe(true);
+      expect(harnessEventOfficialFailure(result.at(-1)!)).toBe(stopReason !== "end_turn");
+      if (stopReason !== "end_turn") expect(harnessFailureReason(result.at(-1)!)).toContain(stopReason ?? "missing");
+    }
+  });
+
+  test("continues truncated prose once in the same ACP session without replaying the task", async () => {
+    for (const stopReason of ["max_tokens", "end_turn"]) {
+      const { transport, writes } = terminalFixture([
+        frame({ id: 1, result: { protocolVersion: 1 } }), frame({ id: 2, result: { sessionId: "s" } }),
+        frame({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { text: "Part one" } } } }),
+        frame({ id: 3, result: { stopReason: "max_tokens" } }),
+        frame({ id: "continue-text", result: { stopReason } }),
+      ], true);
+      const result = await collectPrompt(await transport.start({ ...acpRequest, continueTruncatedText: true }));
+      expect(writes.filter(w => w.method === "session/prompt")).toHaveLength(2);
+      expect(writes.at(-1)?.params?.sessionId).toBe("s");
+      expect(JSON.stringify(writes.at(-1)?.params)).not.toContain(acpRequest.task);
+      expect(result.filter(harnessEventTerminal)).toHaveLength(1);
+      expect(harnessEventOfficialFailure(result.at(-1)!)).toBe(stopReason === "max_tokens");
+    }
   });
 
   test("reports prompt errors and premature EOF as terminal failures", async () => {
