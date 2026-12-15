@@ -916,13 +916,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         path: file.path,
         mediaType: file.mediaType,
         digest: file.digest,
+        size: file.size,
       }));
       for (const file of bean.payload) {
         await context.warehouse.ensureLocal(file.digest);
         await uploads().ensureLocal(file.digest);
       }
       signal.throwIfAborted();
-      const artifact = store.addArtifact({
+      const artifact = store.addWorkerArtifact({
         projectId: unit.projectId,
         recordType: "material",
         kind: bean.type,
@@ -1093,7 +1094,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const ref = `material://project-source/${project.id}`;
       const existing = store.listArtifacts(project.id).find((artifact) => artifact.ref === ref);
       if (existing) return [existing.ref];
-      const artifact = store.addArtifact({
+      const artifact = store.addWorkerArtifact({
         projectId: project.id,
         recordType: "material",
         kind: "project.source",

@@ -13,6 +13,12 @@
 | 业务运行与工位运行 | 一条 `BusinessRun` 记录整体结果。`UnitRun` 记录具体工位的尝试、会话、输入、输出和错误。 |
 | 物料与产物 | 物料是可引用的输入。业务产物带有生产来源，可在后续运行中选用。 |
 
+## 为什么 Operator 回答完成后，下游还没有启动
+
+先查看运行中的缺失端口、产物类型和文件要求。声明了生产单元的业务需要指定的主 Machine 交付产物。Operator 可在当前任务中运行 `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.task.get` 核对输入、主 Machine、已收到的产物和缺项。主 Machine 不可用时，按返回的申请说明联系厂长。
+
+同一类型对应多个端口时，由 Machine 在每个产品上指定 `portId`。厂长修复后重试原工位，由主 Machine 重新生产。下游只收到对应连接上的合格产物。业务成功后，系统按新生产证明核销匹配的故障。
+
 ## 为什么图上有 Machine，却没有单独的工位运行
 
 按[领域模型](../../backend/src/models.ts)，声明 `authoredMachine` 或 `browserMachine` 的 Machine 供 Operator 调用。检查工具调用、生产证明和产物。图中独立调度的 Machine 则有自己的工位运行。并行时要等所有必需工位完成，单个 Operator 完成只代表该工位的进度。

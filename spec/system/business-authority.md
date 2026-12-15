@@ -11,6 +11,9 @@
 - 实现：`backend/src/db.ts#applyProductionSetup`
 - 实现：`backend/src/async-db.ts#applyProductionSetup`
 - 实现：`backend/src/db.ts#completeUnitRun`
+- 实现：`backend/src/async-db.ts#completeUnitRun`
+- 实现：`backend/src/production-delivery.ts#freezeProduction`
+- 实现：`backend/src/production-delivery.ts#productionInputs`
 - 实现：`backend/src/business-graph-shadow.ts#runBusinessGraphShadow`
 - 实现：`backend/src/business-graph-harness-shadow.ts#readGraphShadowCases`
 - 实现：`backend/src/business-graph-harness-shadow.ts#graphShadowFixtureDigest`
@@ -25,6 +28,8 @@
 ## 4. 数据格式
 
 - 当前业务图表示 Machine、Operator 与物料流，内部安装、调用次序和工具切换由单元负责。独立有归档、分叉、重试或替换价值的产物应形成单元边界。运行固定可执行工位、依赖边、版本和输入。`UnitRun` 独立记录状态、尝试、领取凭据和输出。
+- 运行创建时，已声明的生产架构按工位保存至 `production_contract`，包含输入来源、上下游端口、主 Machine 和输出验收条件。`required` 与 `acceptance.required` 同时存在时须一致。默认必交，连接必填输入的产物也必须交付。无架构的历史任务沿用原有调度语义。
+- `unit_machine_products` 记录工位、尝试、产物、来源证明、端口和复用标志。完成事务生成 `production_receipt`，成功的上游只向对应连接交付验收通过的引用。领取时按冻结映射重新计算输入。
 - 计划接受的物料变化用 `expectedInputChanges[{runId,unitId,inputDigests}]` 表示。合成样本最多 10 项，每个 Operator 只能声明一次，指定 `unitId`、`profileId`、`runtime`、`model`、固定摘要 `image`、可选 `baseUrl`、`task` 和 1 至 50 项 `outputDigests`。
 - 记录摘要取 `{kind,recordType,summary}` 规范 JSON 的 SHA-256。样本摘要包含工位、配置、运行时、模型、镜像、端点、任务与排序后的 `expected`，外部样本另含 `network=egress`。
 
@@ -62,6 +67,8 @@
 
 - 验收：`backend/tests/production-setup.test.ts#sync Foreman reserves and commits dependent stages atomically`
 - 验收：`backend/tests/production-setup.test.ts#async Foreman reserves and commits dependent stages atomically`
+- 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`
+- 验收：`backend/tests/production-delivery.test.ts#architecture rejects conflicting required flags and malformed file criteria before publication`
 - 验收：`backend/tests/business-runtime.test.ts#a parallel Machine retains its claim and can still fail after its Operator finishes`
 - 验收：`backend/tests/business-runtime.test.ts#dispatches a join once all predecessors complete in a historical frozen graph`
 - 验收：`backend/tests/business-graph-shadow.test.ts#async graph publishing records coverage and keeps replay out of the production queue`

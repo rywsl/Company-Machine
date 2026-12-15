@@ -2240,7 +2240,10 @@ export class SqliteStore {
       }
     }
     const finalStatuses = unitRuns.map(({ status }) => status);
-    const nextStatus: BusinessRun["status"] = finalStatuses.some((status) => status === "failed" || status === "blocked")
+    const unfinishedProduction = blocked.length > 0 && finalStatuses.some(status => status === "running" || status === "queued" || status === "waiting_resources")
+      && this.db.query("SELECT 1 FROM unit_runs WHERE run_id=? AND production_contract IS NOT NULL LIMIT 1").get(run.id);
+    const nextStatus: BusinessRun["status"] = unfinishedProduction ? "running"
+      : finalStatuses.some((status) => status === "failed" || status === "blocked")
       ? "failed"
       : finalStatuses.length > 0 && finalStatuses.every((status) => status === "completed")
         ? "completed"
@@ -2591,11 +2594,12 @@ export class SqliteStore {
     // Parallel Machine attempts own their outcomes, even when the Operator finishes first.
     const result = this.db.query<{ status: "running" | "completed" | "failed" }>(`
       SELECT CASE
+        WHEN EXISTS (SELECT 1 FROM unit_runs WHERE run_id = ? AND production_contract IS NOT NULL AND status IN ('queued','running','waiting_resources')) THEN 'running'
         WHEN EXISTS (SELECT 1 FROM unit_runs WHERE run_id = ? AND status IN ('failed', 'blocked')) THEN 'failed'
         WHEN EXISTS (SELECT 1 FROM unit_runs WHERE run_id = ? AND status != 'completed') THEN 'running'
         ELSE 'completed'
       END AS status
-    `).get(unit.runId, unit.runId)!;
+    `).get(unit.runId, unit.runId, unit.runId)!;
     this.updateRunProgress(unit.runId, result.status, timestamp);
     this.db.query("UPDATE business_units SET status=?, updated_at=? WHERE id=?")
       .run(status === "completed" ? "ready" : status, timestamp, unit.unitId);
@@ -2725,6 +2729,21 @@ export class SqliteStore {
       sources,
       secretRequests,
     };
+  }
+
+  /** Private execution path for independently scheduled Machine workers. Externally supplied records use addArtifact. */
+  addWorkerArtifact(input: Omit<Artifact, "id" | "createdAt">): Artifact {
+    return this.db.transaction(() => {
+      const proof = input.producer;
+      if (!isMachineProducerProof(proof) || proof.operator) throw new Error("MACHINE_PRODUCER_REQUIRED");
+      const attempt = this.getUnitRun(proof.runId, proof.unitRunId);
+      if (!attempt || attempt.unitId !== proof.machine || attempt.status !== "running" || attempt.attempt !== proof.attempt) {
+        throw new Error("MACHINE_OUTPUT_CONTEXT_INVALID");
+      }
+      const artifact = this.addArtifact(input);
+      this.db.query(productReceiptInsert(this.db.dialect)).run(...productReceiptValues(attempt.id, attempt.attempt, artifact.id, proof));
+      return artifact;
+    }).immediate();
   }
 
   addArtifact(input: Omit<Artifact, "id" | "createdAt">, id = this.uuid()): Artifact {

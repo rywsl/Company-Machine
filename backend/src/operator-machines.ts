@@ -63,7 +63,10 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
   const caller = { unitId: unit.id, businessSystemId: unit.businessSystemId };
   const machine = runtime && primaryMachineId ? (await listMachines(runtime, store, caller, { machineId: primaryMachineId }, primaryMachineId)).items[0] : undefined;
   const assigned = primaryMachineId && !machine ? await store.getBusinessUnit(primaryMachineId) : undefined;
-  const problem = !primaryMachineId || machine ? undefined : !runtime ? "Machine 调用服务不可用"
+  const unsupported = machine?.tools?.length && machine.tools.every(tool => Array.isArray(tool.productKinds) && tool.productKinds.length)
+    ? contract?.outputs.filter(port => port.required && !machine.tools!.some(tool => (tool.productKinds as string[]).includes(port.artifactKind!))) : undefined;
+  const problem = unsupported?.length ? "主 Machine 缺少可生产以下产物的工具 " + unsupported.map(port => port.artifactKind).join(", ")
+    : !primaryMachineId || machine ? undefined : !runtime ? "Machine 调用服务不可用"
     : !assigned?.machineRef || assigned.status !== "ready" ? "主 Machine 尚未发布或未就绪" : "主 Machine 或其依赖账号未授权或不可用";
   const bindings = contract && productionInputs(contract, await store.db.query<SourceRow>(selectSources).all(attempt.runId))?.bindings;
   const products = await store.db.query<ProductRow & { metadata: string; kind: string; ref: string }>(selectProducts).all(attempt.id, attempt.attempt);
@@ -76,6 +79,9 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
   const faults = await store.db.query<{ reason: string; attempt: number }>(
     "SELECT reason,attempt FROM operator_faults WHERE unit_run_id=? AND status IN ('open','waiting_human') ORDER BY attempt DESC LIMIT 10",
   ).all(attempt.id);
+  const previous = attempt.attempt > 1 ? await store.db.query<{ attempt: number; artifact_id: string; port_id: string | null; producer: string }>(
+    "SELECT attempt,artifact_id,port_id,producer FROM unit_machine_products WHERE unit_run_id=? AND attempt<? ORDER BY attempt DESC,artifact_id LIMIT 50",
+  ).all(attempt.id, attempt.attempt) : [];
   const summary = problem && `${problem}，请检查 ${primaryMachineId} 的发布和授权。`;
   return {
     runId: attempt.runId, unitRunId: attempt.id, attempt: attempt.attempt, operatorId: unit.id,
@@ -88,6 +94,7 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
     ...(summary && { problem, request: { op: context.script ? "mao.signal" : "operator.signal",
       args: { kind: "resource_request", summary, required_resource: primaryMachineId, requires_action: true } } }),
     receipts: receipt.accepted, outstanding: receipt.error, faults,
+    previousProducts: previous.map(row => ({ attempt: Number(row.attempt), artifactId: row.artifact_id, portId: row.port_id, callId: JSON.parse(row.producer).callId })),
   };
 }
 
