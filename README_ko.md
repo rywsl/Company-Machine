@@ -6,16 +6,16 @@
 
 ## 첫 실행
 
-저장소 루트에서 Bun 1.4.5로 다음 명령을 실행합니다.
+Windows, macOS 또는 Linux에서 Bun 1.4.5를 설치한 뒤 저장소 루트에서 다음 명령을 실행합니다. 처음 시작할 때 MAO가 누락된 패키지를 다운로드하고 필요한 경우 웹 앱을 빌드합니다.
 
 ```bash
-bun install
-bun run build:web
-bun run backend:dev
+bun start
 ```
 
 서버를 실행한 상태로 [웹 앱](http://127.0.0.1:3000/)을 엽니다. 로컬 데이터의 기본 경로는 `.factory`입니다.
 
-실행 전에 Foreman의 Harness와 모델을 설정합니다. 컨테이너 작업에는 Podman 또는 Kiri가 필요합니다. 모델 사용료가 발생할 수 있습니다.
+새로 설치하면 기본적으로 컨테이너 없이 현재 사용자 계정의 권한으로 실행됩니다. 신뢰하는 프로젝트만 실행하세요. 컨테이너가 필요하면 설정에서 Podman 또는 Kiri를 선택합니다.
+
+Foreman의 Harness와 모델을 설정합니다. MAO는 이미 설치된 Codex CLI 또는 Claude Code를 사용하고 필요한 경우 ACP 어댑터를 다운로드합니다. MAO를 실행하는 것과 같은 OS 계정으로 해당 CLI에 로그인하세요. 모델 사용료가 발생할 수 있습니다.
 
 [첫 실행](docs/ko/getting-started.md) · [공장 안내서](docs/ko/README.md) · [운영과 복구](docs/ko/runtime.md)

@@ -6,16 +6,16 @@ Transforme um projeto em um fluxo de trabalho repetível. Descreva o objetivo ao
 
 ## Primeira execução
 
-Na raiz do repositório, execute os comandos a seguir com o Bun 1.4.5.
+No Windows, macOS ou Linux, execute este comando com o Bun 1.4.5 na raiz do repositório. Na primeira inicialização, o MAO baixa as dependências ausentes e compila o aplicativo web se necessário.
 
 ```bash
-bun install
-bun run build:web
-bun run backend:dev
+bun start
 ```
 
 Mantenha o servidor em execução e abra o [aplicativo web](http://127.0.0.1:3000/). Os dados locais ficam em `.factory` por padrão.
 
-Configure o Harness e o modelo do Foreman. Prepare o Podman ou o Kiri para as tarefas em contêineres. O uso do modelo pode gerar cobranças.
+Por padrão, instalações novas executam as tarefas localmente, sem contêineres, com as permissões da sua conta. Execute apenas projetos confiáveis. Para usar contêineres, selecione o Podman ou o Kiri nas configurações.
+
+Configure o Harness e o modelo do Foreman. O MAO reutiliza o Codex CLI ou o Claude Code já instalado e baixa o adaptador ACP quando necessário. Faça login na CLI com a mesma conta do sistema. O uso do modelo pode gerar cobranças.
 
 [Primeira execução](docs/pt-BR/getting-started.md) · [Guia da fábrica](docs/pt-BR/README.md) · [Operação e recuperação](docs/pt-BR/runtime.md)
