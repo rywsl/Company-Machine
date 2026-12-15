@@ -1,3 +1,4 @@
+import { browserCapabilityOperations, sessionBrowserActions, machineBrowserActions } from "./browser-capabilities";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -48,7 +49,9 @@ const CONTRACTS: Record<string, string> = {
     "Use browser.session.captcha with the same action shape when a verified Operator session shows a CAPTCHA. It only acts on the visible challenge area and does not change the login authorization card path.",
     "Steps include {\"type\":\"click\",\"selector\":\"#submit\",\"receipt\":{\"origin\":\"https://service.example\",\"selector\":\"#receipt\"}}, {\"type\":\"fill\",\"selector\":\"#name\",\"input\":\"name\"}, {\"type\":\"press\",\"key\":\"Enter\",\"selector\":\"#name\"}, {\"type\":\"navigate\",\"url\":\"https://service.example/form\"}, and {\"type\":\"waitFor\",\"selector\":\"#ready\"}. A fill step reads the named field from the original input. A verification condition contains origin, selector, and optional pathPrefix and text. Use a business receipt for side effects.",
     'After Foreman fulfills a browser account request, run the same client with browser.session.list. Use browser.session.observe with {"sessionId":"<returned id>"} to inspect the verified tab. Use browser.session.step with sessionId and an action to navigate within the approved site, click, fill with text, press a key, wait for a selector, or read visible text. The browser session is usable as soon as login authorization is applied.',
-    "For browser capability work, call browser.capabilities to discover the Chrome and CDP surface. Use browser.cdp.send and browser.cdp.subscribe for methods and events that do not have a typed helper. browser.script.evaluate supports isolated and main worlds with bounded timeout and result size. browser.target.*, browser.file.*, browser.clipboard.* and browser.permission.* use the same authorized session and tab lease.",
+    "Call browser.session.capabilities with sessionId from browser.session.list, or machine.browser.capabilities with machineId. Follow the returned actions and required fields. For a paused Machine keep requestId and input from machine.call.",
+    "Session operations: " + [...sessionBrowserActions].join(", "),
+    "Machine operations: " + [...machineBrowserActions].join(", "),
     "For research, call browser.research.open with a public HTTPS url and optionally accountId from factory.resources when a logged-in workbench account is required. Use the returned sessionId with browser.research.observe, browser.research.step and browser.research.screenshot. Supported steps include the common actions plus CDP and script commands within the public origin scope. Close the session with browser.research.close when finished. Research reuses the Browser Workbench Chrome instance and selected account profile, while its tab remains protected by an Operator lease.",
     "For a native-resolution image, pass screenshot:true to browser.session.observe or machine.browser.observe. Read attachment.path relative to MAO_OPERATOR_MAILBOX. Images are private to this attempt. The response also includes coordinateSpace for full-viewport screenshots.",
     "Import mountVisualWatcher from machine.mjs in your sandbox. Pass {sessionId} or {machineId,requestId,input}, and your own async handler. The handler receives {screenshot,notify,request,watchId,sequence}. It may load code from a mounted version of a project, retain state, inspect the image, or call a granted Machine. screenshot() returns a local PNG path. notify(message) writes a private notice for the Operator. Use watch.notices({signal}) to receive notifications and await watch.close() to detach.",
@@ -205,9 +208,8 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
       if (active && machines && (machineDevelopmentOperations.has(op) || ["machine.list", "machine.call", "machine.exec", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
         "machine.browser.watch", "machine.browser.captcha", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
         "browser.research.open", "browser.research.observe", "browser.research.step", "browser.research.screenshot", "browser.research.close",
-        "browser.capabilities", "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op)
-        || /^browser\.session\.(capabilities|cdp\.|script\.|target\.|file\.|clipboard\.|permission\.)/.test(op)
-        || /^machine\.browser\.(capabilities|cdp\.|script\.|target\.|file\.|clipboard\.|permission\.)/.test(op))) {
+        "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op)
+        || browserCapabilityOperations.has(op) || sessionBrowserActions.has(op) || machineBrowserActions.has(op))) {
         try {
           return { id, ok: true, result: await machines(op, args, id, vision), error: null };
         } catch (error) {

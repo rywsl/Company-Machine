@@ -43,6 +43,12 @@ Kiri 可发现 `/run/kiri/docker.sock` 或 `/var/lib/kiri-daemon/.kiri/run/docke
 - 工位取消或重试后，旧权限申请及其待办失效。遇到 `PERMISSION_GRANT_SIGNAL_INVALID` 时，重新打开当前工位的等待，核对本次申请的权限和信号编号，再由厂长处理。重复提交已生效的批准不会再次启动工位。
 - 普通 Operator 容器未指定网络时使用 `bridge`。可选择 `none` 关闭容器网络，或选择 `egress` 经受限中继连接。中继需要本机 Linux 运行时和包含 Bun 的可信固定摘要镜像 `MAO_EGRESS_RELAY_IMAGE`。核对服务地址及 `MAO_HARNESS_EGRESS_HOSTS` 中的额外主机。检查实际授权和启动记录。
 
+## 处理外部等待与浏览器操作
+
+故障需要等待外部条件时，厂长可在当前故障轮通过 `management.help` 查询 `business.run.wait_external`，填写依赖、唤醒时间与证据变化条件，并核对返回的等待记录。
+
+Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查询 `browser.session.capabilities`。网页 Machine 则用 `machineId` 查询 `machine.browser.capabilities`。按 `actions` 中的完整操作名和 `required` 调用。恢复暂停的 Machine 时请沿用原请求编号和输入。
+
 ## 共享访问
 
 默认仅用于受信本机。未配置认证时，回环主机请求可获得管理员权限。对外开放或设置反向代理前启用 TLS 与认证，并限制管理端口。

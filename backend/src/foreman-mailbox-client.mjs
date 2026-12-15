@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const requestIdPattern = /^r-[0-9a-f]{32}$/;
-const operationPattern = /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$/;
+export const operationPattern = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/;
 const defaultTimeoutMs = 60_000;
 const defaultPollIntervalMs = 50;
 

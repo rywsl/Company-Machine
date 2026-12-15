@@ -69,21 +69,46 @@ function scriptAction(args: Record<string, unknown>): BrowserAction {
 }
 
 function targetAction(op: string, args: Record<string, unknown>): BrowserAction {
+  if (op === "browser.target.list") return cdpAction("Target.getTargets", {}, "target");
   const targetId = args.targetId;
   if (!boundedText(targetId, 256)) throw invalid("目标标识无效");
   if (op === "browser.target.close") return cdpAction("Target.closeTarget", { targetId }, "target");
   if (op === "browser.target.activate") return cdpAction("Target.activateTarget", { targetId }, "target");
-  if (op === "browser.target.list") return cdpAction("Target.getTargets", {}, "target");
   throw invalid("目标操作无效");
 }
 
-export function browserCapabilities(browser: ManagedBrowser) {
+type BrowserScope = "browser" | "browser.session" | "machine.browser";
+export const scopedBrowserActions = (scope: BrowserScope) =>
+  [...browserCapabilityOperations].map(op => scope + op.slice("browser".length)).sort();
+export const sessionBrowserActions = new Set(scopedBrowserActions("browser.session"));
+export const machineBrowserActions = new Set(scopedBrowserActions("machine.browser"));
+
+const requiredFields: Record<string, string[]> = {
+  "browser.cdp.send": ["method"], "browser.script.evaluate": ["expression"],
+  "browser.target.activate": ["targetId"], "browser.target.close": ["targetId"],
+  "browser.clipboard.write": ["text"], "browser.permission.get": ["name"],
+  "browser.file.upload": ["files or fileHandle"],
+  "browser.file.stage": ["base64 or phase"],
+};
+
+export function browserCapabilities(browser: ManagedBrowser, scope: BrowserScope = "browser") {
+  const actions = scopedBrowserActions(scope).filter(op => scope === "browser"
+    || !(op.endsWith(".cdp.subscribe") && typeof browser.cdpSubscribe !== "function"
+      || op.endsWith(".file.stage") && typeof browser.fileStage !== "function"
+      || op.endsWith(".file.download") && typeof browser.fileDownload !== "function"));
+  const required = Object.fromEntries(actions.map(op => {
+    const key = "browser" + op.slice(scope.length);
+    const target = scope === "browser.session" ? ["sessionId"]
+      : scope === "machine.browser" ? key === "browser.capabilities" ? ["machineId"] : ["machineId", "requestId"] : [];
+    return [op, [...target, ...(requiredFields[key] ?? [])]];
+  }));
   const status = browser.status();
   return {
     version: "mao.browser.v2",
     chrome: status.version ?? null,
     state: status.state,
-    actions: [...browserCapabilityOperations].sort(),
+    actions, required,
+    ...(scope === "machine.browser" && { context: "Use the same requestId and input as the paused machine.call." }),
     cdp: { send: true, subscribe: typeof (browser as unknown as { cdpSubscribe?: unknown }).cdpSubscribe === "function" },
     script: { isolatedWorld: true, mainWorld: true },
     input: { mouse: true, keyboard: true, touch: true, pointer: true, composition: true, clipboard: true, dragDrop: true },
