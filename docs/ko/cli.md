@@ -1,9 +1,14 @@
 # 명령어
 
+`bun start`로 MAO를 시작합니다. 새로 설치할 때 `MAO_CONTAINER_RUNTIME`을 `local`(기본값), `podman` 또는 `kiri`로 설정할 수 있습니다. `runtime doctor`로 선택한 실행 환경을 확인합니다. `--image`는 컨테이너 전용입니다.
+
+브라우저 실행 파일 경로는 `MAO_CHROME_EXECUTABLE`로 지정합니다. 주 버전을 고정할 때만 `MAO_CHROME_MAJOR`를 설정하세요.
+
 같은 작업 디렉터리와 `FACTORY_ROOT`를 사용합니다. 아래 명령으로 로컬 공장 상태와 옵션을 확인합니다.
 
 ```bash
 bun run factory status
+bun run factory runtime doctor
 bun run factory --help
 bun run factory storage --help
 ```

@@ -6,16 +6,16 @@
 
 ## 初回の実行
 
-リポジトリのルートで Bun 1.4.5 を使って次のコマンドを実行します。
+Windows、macOS、Linux で Bun 1.4.5 を用意し、リポジトリのルートで次のコマンドを実行します。初回起動時に不足している依存パッケージをダウンロードし、必要に応じて Web 画面をビルドします。
 
 ```bash
-bun install
-bun run build:web
-bun run backend:dev
+bun start
 ```
 
 サーバーを起動したまま [Web 画面](http://127.0.0.1:3000/) を開きます。ローカルデータは既定で `.factory` に保存されます。
 
-実行前に Foreman の Harness とモデルを設定します。コンテナを使う場合は Podman または Kiri を用意します。モデルの利用には料金が発生する場合があります。
+新規インストール時はコンテナを使わず、現在の OS ユーザーの権限で実行します。信頼できるプロジェクトだけを実行してください。コンテナを使う場合は設定で Podman または Kiri を選びます。
+
+Foreman の Harness とモデルを設定します。インストール済みの Codex CLI または Claude Code を再利用し、不足している ACP アダプターを必要に応じて取得します。MAO と同じ OS ユーザーで各 CLI にログインしてください。モデルの利用には料金が発生する場合があります。
 
 [初回の実行](docs/ja/getting-started.md) · [工場ガイド](docs/ja/README.md) · [運用と復旧](docs/ja/runtime.md)

@@ -1,6 +1,12 @@
 # Operación y recuperación
 
-`/healthz` indica el estado del servicio y `/readyz` comprueba la base de datos y el motor de contenedores. Reanuda una sesión en pausa desde su registro original. Antes de reintentar, revisa el fallo y los efectos externos. El contenedor de Foreman utiliza `bridge` incluso al seleccionar `none`.
+En los ajustes de «运行模式», elige «本机» para ejecutar en local, «容器 · Podman» o «容器 · Kiri» y guarda el cambio. En local, los procesos tienen los permisos de tu cuenta sobre los archivos y la red. Ejecuta solo código de confianza.
+
+Si no has configurado un endpoint personalizado, MAO puede usar la sesión local de Codex CLI o Claude Code. Si falta el adaptador ACP, descarga el adaptador y sus dependencias cuando los necesita.
+
+MAO detecta la versión instalada de Chrome o Chromium y usa perfiles propios. Si falta el navegador, descarga Chrome for Testing cuando se necesita y hay un paquete compatible. En Linux, el sistema debe proporcionar las bibliotecas necesarias y admitir el aislamiento de seguridad del navegador.
+
+`/healthz` indica el estado del servicio y `/readyz` comprueba la base de datos y el entorno de ejecución seleccionado. Reanuda una sesión en pausa desde su registro original. Antes de reintentar, revisa el fallo y los efectos externos. El contenedor de Foreman utiliza `bridge` incluso al seleccionar `none`.
 
 ## Guías detalladas
 

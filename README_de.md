@@ -6,16 +6,16 @@ Machen Sie aus einem Projekt einen wiederholbaren Ablauf. Beschreiben Sie Forema
 
 ## Erster Lauf
 
-Führen Sie die folgenden Befehle mit Bun 1.4.5 im Stammverzeichnis des Repositorys aus.
+Führen Sie im Stammverzeichnis des Repositorys unter Windows, macOS oder Linux mit Bun 1.4.5 diesen Befehl aus. Beim ersten Start lädt MAO fehlende Abhängigkeiten herunter und erstellt bei Bedarf die Webanwendung.
 
 ```bash
-bun install
-bun run build:web
-bun run backend:dev
+bun start
 ```
 
 Lassen Sie den Server laufen und öffnen Sie die [Webanwendung](http://127.0.0.1:3000/). Lokale Daten liegen standardmäßig in `.factory`.
 
-Richten Sie Harness und Modell für Foreman ein. Für Containeraufgaben benötigen Sie Podman oder Kiri. Modellaufrufe können Kosten verursachen.
+Neue Installationen starten lokal ohne Container. Führen Sie nur vertrauenswürdige Projekte aus, da die Prozesse mit Ihren Benutzerrechten laufen. Für Container können Sie in den Einstellungen Podman oder Kiri auswählen.
+
+Wählen Sie für Foreman ein Harness und ein Modell. MAO verwendet ein vorhandenes Codex CLI oder Claude Code und installiert bei Bedarf den ACP-Adapter. Melden Sie sich im jeweiligen CLI mit demselben Systemkonto an. Modellaufrufe können Kosten verursachen.
 
 [Erster Lauf](docs/de/getting-started.md) · [Fabrikhandbuch](docs/de/README.md) · [Betrieb und Wiederaufnahme](docs/de/runtime.md)
