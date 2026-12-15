@@ -32,6 +32,13 @@ test("fences Operator outcomes and official session updates to the active claim"
 });
 
 test("startup settles only Operator claims whose local owner has exited", async () => {
+  await checkStartupRecovery(false);
+  // On Linux, also verify the recovered branch cannot bypass Machine delivery
+  // by embedding a product in an otherwise successful Harness response.
+  if (unitRunProcessScope) await checkStartupRecovery(true);
+});
+
+async function checkStartupRecovery(directProduct: boolean) {
   const root = mkdtempSync(join(tmpdir(), "mao-operator-recovery-"));
   const dbPath = join(root, "factory.db");
   const seed = new SqliteStore(dbPath, dbPath);
@@ -62,7 +69,7 @@ test("startup settles only Operator claims whose local owner has exited", async 
       operator: { spawn: (argv) => {
         launches.push(argv.at(-1) ?? "");
         const body = new TextEncoder().encode([
-          { type: "mao.record", record_type: "material", kind: "build.report", ref: "material://recovered-output", title: "Recovery report", summary: "Queued branch completed" },
+          ...(directProduct ? [{ type: "mao.record", record_type: "material", kind: "build.report", ref: "material://recovered-output", title: "Recovery report", summary: "Queued branch completed" }] : []),
           { type: "result", text: "Queued branch completed" },
         ].map(record => JSON.stringify(record)).join("\n") + "\n");
         return { stdout: new ReadableStream({ start(controller) { controller.enqueue(body); controller.close(); } }), kill() {} };
@@ -75,22 +82,30 @@ test("startup settles only Operator claims whose local owner has exited", async 
       return;
     }
     const deadline = Date.now() + 2000;
-    while (store.listUnitRuns(run.id).find(({ unitId }) => unitId === independentId)?.status !== "completed" && Date.now() < deadline) {
+    const terminal = directProduct ? "failed" : "completed";
+    while (store.listUnitRuns(run.id).find(({ unitId }) => unitId === independentId)?.status !== terminal && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     expect(launches).toHaveLength(1);
     const statuses = new Map(store.listUnitRuns(run.id).map((unit) => [unit.unitId, unit]));
     expect(statuses.get(sourceId)).toMatchObject({ status: "failed", error: "CONTROL_PLANE_RESTART", sessionId: "session-dead", outputs: ["material://retained"] });
     expect(statuses.get(targetId)).toMatchObject({ status: "blocked", error: "predecessor-failed" });
-    expect(statuses.get(independentId)?.status).toBe("completed");
+    const branch = statuses.get(independentId)!;
+    expect(branch.status).toBe(terminal);
+    expect(branch.outputs).toEqual([]);
+    expect(store.listArtifacts(independent.id)).toEqual([]);
+    if (directProduct) expect(branch.error).toBe("operator-direct-product-forbidden");
     expect(store.getBusinessRun(run.id)?.status).toBe("failed");
     for (const id of retained) expect(store.db.query("SELECT status FROM unit_runs WHERE id=?").get(id)).toEqual({ status: "running" });
     app.operator.reconcileInterruptedRuns();
     const failures = app.events.after().filter(({ type }) => type === "operator.run.failed");
-    expect(failures.map(({ data }) => data)).toMatchObject([{ id: interrupted.id, error: "CONTROL_PLANE_RESTART" }]);
+    expect(failures.map(({ data }) => data)).toMatchObject([
+      { id: interrupted.id, error: "CONTROL_PLANE_RESTART" },
+      ...(directProduct ? [{ id: branch.id, error: "operator-direct-product-forbidden" }] : []),
+    ]);
   } finally {
     if (app) { await app.operator.close(); app.stop(); }
     seed.close();
     await rm(root, { recursive: true, force: true });
   }
-});
+}

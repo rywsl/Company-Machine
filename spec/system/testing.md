@@ -7,6 +7,7 @@
 ## 2. 依赖
 
 - 实现：`tools/harness.ts#acceptance`
+- 实现：`tools/acceptance-git-fixture.ts#prepareAcceptanceGitFixture`
 - 实现：`tools/spec-consistency.ts#inspectSpecifications`
 - 实现：`tools/spec-consistency.ts#acceptanceProblems`
 - 实现：`tools/documentation-policy.ts#inspectComponents`
@@ -28,6 +29,7 @@
 4. 异步业务迁移检查引用重映射、文件授权、失败回滚、凭据重新配置与历史运行隔离。真实 SQL 环境另见[兼容性验收](sql-compatibility.md)。
 5. `bun run test:harness-matrix` 执行离线 ACP 矩阵。标准验收按 `ACP/运行时/角色/组/场景` 核对 JUnit，每个组合须恰好成功一次。清单和运行时注册表不匹配、缺项、重复或跳过均阻止通过。
 6. 两工位交付用例按下游任务声明的容器路径匹配暂存文件，核对实际字节。在支持本地挂载的环境还检查启动命令将同一文件只读挂到该路径。
+7. 验收入口把测试项目的占位 Git 地址定向到临时仓库。直接交付拦截用例的 `https://example.test/producer` 没有 `.git` 后缀，也需要单独映射，确保能走到产物校验。
 
 ## 6. 错误
 
@@ -37,6 +39,7 @@
 
 - 验收：`backend/tests/harness-matrix.test.ts#covers every official Harness and role with unique offline ACP scenarios`
 - 验收：`backend/tests/harness-matrix.test.ts#rejects incomplete or inconsistent static ACP dialogues`
+- 验收：`backend/tests/business-runtime.test.ts#rejects direct staged Operator products before downstream dispatch`
 
 - 验收：`backend/mrl/checker.test.ts#applies the evaluation budget separately to each template interpolation`
 - 验收：`backend/mrl/rules.test.ts#counts derived bindings against the rule budget independently of input row count`
