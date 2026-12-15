@@ -10,6 +10,10 @@
 - 实现：`backend/src/production-arguments.ts#productionArgumentError`
 - 实现：`backend/src/db.ts#applyProductionSetup`
 - 实现：`backend/src/async-db.ts#applyProductionSetup`
+- 实现：`backend/src/db.ts#pauseBusinessRun`
+- 实现：`backend/src/async-db.ts#pauseBusinessRun`
+- 实现：`backend/src/permission-wait.ts#resumePausedUnits`
+- 实现：`backend/src/permission-wait.ts#readyAfterWait`
 - 实现：`backend/src/db.ts#completeUnitRun`
 - 实现：`backend/src/async-db.ts#completeUnitRun`
 - 实现：`backend/src/production-delivery.ts#freezeProduction`
@@ -37,6 +41,8 @@
 - 记录摘要取 `{kind,recordType,summary}` 规范 JSON 的 SHA-256。样本摘要包含工位、配置、运行时、模型、镜像、端点、任务与排序后的 `expected`，外部样本另含 `network=egress`。
 
 ## 5. 行为
+
+暂停业务只暂停排队和执行中的工位，并保留会话检查点。已处于 `waiting_resources` 的工位保留等待原因、原 Inbox、尝试、会话和产物。暂停期间收到用户或厂长的有效答复、授权或资源后，办理结果落库，工位转为 `paused`，不派发。继续运行只放行已具备执行条件的工位。旧版暂停记录仍持有待处理 Inbox 时，继续运行会还原原来的等待。取消后重试使用新尝试，过期答复无权唤醒新工位。
 
 新库直接建好交付字段。旧库升级时先检查是否存在可恢复的运行，空库无需启动恢复事务。首次升级交付契约时，只有本次运行固定的同系统已发布版本包含完整架构，且工位、连线、输入与冻结记录一致时，才为未完成运行恢复契约。已有工位完成或取消、原版本不可证明、执行快照冲突时不回填。现行架构不参与历史推断。调用 `inspectDeliveryHistory(store, systemId)` 获取只读疑点清单，按 `needs_review` 人工核对，报告省略输入内容和凭据。对已完成业务不改结果、不自动重跑，没有历史声明迹象的普通任务沿用原有语义。
 
@@ -71,6 +77,10 @@
 未确认的输入变化返回 `GRAPH_SHADOW_FAILED`。试图直接更新已声明样本的图时返回 `GRAPH_OFFLINE_SHADOW_REQUIRED`。同一邮箱请求编号改换参数时应报告冲突。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-handoff.test.ts#business pause preserves unresolved waits and holds accepted answers until an explicit resume`
+- 验收：`backend/tests/operator-handoff.test.ts#a permission grant during business pause settles the exact wait without dispatching`
+- 验收：`backend/tests/operator-handoff.test.ts#secret and capability resolutions stay paused while active sessions still resume from their checkpoint`
 
 - 验收：`backend/tests/production-setup.test.ts#project intake only reports a business change after the architecture commits`
 - 验收：`backend/tests/production-setup.test.ts#sync Foreman reserves and commits dependent stages atomically`

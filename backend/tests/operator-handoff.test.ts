@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { RuntimeRevisionStore } from "../src/runtime-revisions";
 import { SqliteStore } from "../src/db";
 import { AsyncBusinessStore } from "../src/async-db";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
@@ -235,6 +236,144 @@ for (const mode of ["sync", "async"] as const) {
     } finally { await f.close(); }
   });
 }
+
+test("business pause preserves unresolved waits and holds accepted answers until an explicit resume", { timeout: 20_000 }, async () => {
+  for (const mode of ["sync", "async"] as const) {
+    for (const source of ["human", "foreman", "cancel"] as const) {
+      const prompts: string[] = [];
+      const f = await fixture(mode, (argv, opts) => {
+        prompts.push(JSON.stringify([argv, opts.stdin]));
+        return prompts.length === 1 ? output(question, done) : output(done);
+      });
+      try {
+        await f.dispatch();
+        const [{ foreman_inbox_id: inbox, source_id: signalId }] = await f.actions();
+        const snapshot = () => f.store.db.query("SELECT status,attempt,error,waiting_foreman_id,session_id,outputs FROM unit_runs WHERE id=?").get(f.id);
+        await f.store.db.query("UPDATE unit_runs SET outputs=? WHERE id=?").run('["artifact-1"]', f.id);
+        const waiting = await snapshot();
+        expect(waiting).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action", waiting_foreman_id: inbox });
+        await f.store.pauseBusinessRun(f.run.id);
+        expect(await snapshot()).toEqual(waiting);
+        if (source === "cancel") {
+          // A database paused by a previous release still has the original waiting inbox.
+          await f.store.db.query("UPDATE unit_runs SET status='paused',error='run-paused' WHERE id=?").run(f.id);
+        }
+        await f.store.resumeBusinessRun(f.run.id);
+        await f.dispatch();
+        expect(await snapshot()).toEqual(waiting);
+        expect(prompts).toHaveLength(1);
+        await f.store.pauseBusinessRun(f.run.id);
+        expect(await f.store.claimForemanMessage(inbox, "answer")).toBeDefined();
+        if (source === "cancel") {
+          await f.store.cancelBusinessRun(f.run.id);
+          await f.store.retryBusinessRun(f.run.id);
+          expect(await f.row()).toMatchObject({ status: "queued", attempt: 2 });
+          expect(await f.store.getActionRequest("action:" + signalId)).toMatchObject({ status: "cancelled" });
+          await expect((async () => f.store.answerOperatorQuestion(inbox, "answer", signalId, "EUR"))()).rejects.toThrow("OPERATOR_QUESTION_STALE");
+          expect(await f.store.getOperatorQuestionAnswers(f.id, 2)).toEqual([]);
+          continue;
+        }
+        if (source === "human") {
+          const result = await f.store.pauseForForemanQuestion(inbox, "answer", { ...question, signalId, allowCustomInput: false }, f.system.id, f.project.id);
+          expect(result.paused).toBe(true);
+          const card = (await f.store.listHumanActionCards()).find(card => card.sourceRef === inbox)!;
+          const claimed = (await f.store.claimHumanActionCard(card.id, "tester"))!;
+          const answered = await f.store.answerForemanQuestion(card.id, claimed.claimToken!, { action: "select", value: "EUR" }, "tester");
+          expect(answered?.dispatchId).toBe(inbox);
+          expect(answered?.operatorRunId).toBeUndefined();
+        } else {
+          expect(await f.store.answerOperatorQuestion(inbox, "answer", signalId, "EUR")).toMatchObject({ resumed: false });
+        }
+        await f.store.recoverAppliedForemanActions();
+        await f.store.retryBusinessRun(f.run.id);
+        expect((await f.store.getBusinessRun(f.run.id))?.status).toBe("paused");
+        expect(await snapshot()).toMatchObject({ status: "paused", attempt: 1, waiting_foreman_id: null, outputs: '["artifact-1"]' });
+        expect(await f.store.getOperatorQuestionAnswers(f.id, 1)).toMatchObject([{ signalId, answer: "EUR", source }]);
+        expect(await f.store.listRecoverableBusinessRunIds()).not.toContain(f.run.id);
+        expect(await f.store.claimUnitRun(f.run.id, f.unit.id, "premature")).toBeUndefined();
+        await f.dispatch();
+        expect(prompts).toHaveLength(1);
+        await f.store.resumeBusinessRun(f.run.id);
+        await f.dispatch();
+        expect(prompts).toHaveLength(2);
+        expect(prompts[1]).toContain("EUR");
+        expect(prompts[1]).toContain("artifact-1");
+      } finally { await f.close(); }
+    }
+  }
+});
+
+test("a permission grant during business pause settles the exact wait without dispatching", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    let starts = 0;
+    const f = await fixture(mode, () => ++starts === 1 ? output({
+      type: "mao.operator_signal", kind: "permission_request", summary: "Allow tool", required_resource: "source-write",
+    }, done) : output(done));
+    try {
+      await f.dispatch();
+      const [{ foreman_inbox_id: inbox, source_id: signalId }] = await f.actions();
+      await f.store.pauseBusinessRun(f.run.id);
+      await f.store.resumeBusinessRun(f.run.id);
+      expect(await f.row()).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action" });
+      expect(await f.store.resumeForemanAction(f.run.id, f.id, inbox)).toBeUndefined();
+      await f.store.pauseBusinessRun(f.run.id);
+      const grant = { targetId: f.unit.id, unitRunId: f.id, signalId, businessSystemId: f.system.id, grant: { sourceWrite: true } };
+      const result = f.sync ? new RuntimeRevisionStore(f.sync).grantOperatorPermission(grant)
+        : await f.asyncStore!.grantOperatorPermission(grant);
+      expect(result.dispatchRunIds).toEqual([]);
+      expect(await f.row()).toMatchObject({ status: "paused", attempt: 1 });
+      expect((await f.store.getBusinessRun(f.run.id))?.status).toBe("paused");
+      expect((await f.store.getActionReceipt("action:" + signalId))?.outcome).toBe("applied");
+      await f.dispatch();
+      expect(starts).toBe(1);
+      await f.store.resumeBusinessRun(f.run.id);
+      expect(await f.row()).toMatchObject({ status: "queued", attempt: 1 });
+      await f.dispatch();
+      expect(starts).toBe(2);
+    } finally { await f.close(); }
+  }
+});
+
+test("secret and capability resolutions stay paused while active sessions still resume from their checkpoint", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    for (const reason of ["waiting-project-secrets", "SANDBOX_GRANT_UNSUPPORTED", "active"] as const) {
+      const f = await fixture(mode, () => output(done));
+      try {
+        const claimed = (await f.store.claimUnitRun(f.run.id, f.unit.id, "checkpoint"))!;
+        let requestId: string | undefined;
+        if (reason === "waiting-project-secrets") {
+          if (f.sync) {
+            const secret = f.sync.createSecretRequest({ projectId: f.project.id, name: "BILLING_KEY", vaultRef: "vault://test/secret" });
+            f.sync.linkUnitSecret(claimed.id, secret.id);
+            requestId = secret.id;
+          } else requestId = (await f.asyncStore!.requestUnitSecret(claimed, f.project.id, "BILLING_KEY", {}))!.id;
+        }
+        if (reason !== "active") {
+          await f.store.completeUnitRun(f.id, "waiting_resources", [], reason, f.sync ? undefined : "checkpoint");
+          await f.store.pauseBusinessRun(f.run.id);
+          await f.store.resumeBusinessRun(f.run.id);
+          expect(await f.row()).toMatchObject({ status: "waiting_resources", error: reason, attempt: 1, sessionId: "checkpoint" });
+        }
+        await f.store.pauseBusinessRun(f.run.id);
+        if (requestId) {
+          await f.store.markSecretAvailable(requestId);
+          expect(await f.store.resumeResourceRuns(requestId)).toEqual([]);
+        } else if (reason === "SANDBOX_GRANT_UNSUPPORTED") {
+          if (f.sync) new RuntimeRevisionStore(f.sync);
+          expect(await f.store.resolveCapabilityRun(f.id, "narrow_grant", {})).toEqual([]);
+        } else {
+          expect(await f.row()).toMatchObject({ status: "paused", error: "run-paused", sessionId: "checkpoint" });
+        }
+        expect((await f.store.getBusinessRun(f.run.id))?.status).toBe("paused");
+        expect((await f.row())?.status).toBe("paused");
+        expect(await f.store.claimUnitRun(f.run.id, f.unit.id, "too-early")).toBeUndefined();
+        await f.store.resumeBusinessRun(f.run.id);
+        expect(await f.row()).toMatchObject({ status: "queued", attempt: 1 });
+        if (reason === "active") expect((await f.row())?.sessionId).toBe("checkpoint");
+      } finally { await f.close(); }
+    }
+  }
+});
 
 test("run cancellation and retry retire pending questions, clarification cards and obsolete sessions", { timeout: 30_000 }, async () => {
   for (const mode of ["sync", "async"] as const) {

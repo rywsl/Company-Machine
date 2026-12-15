@@ -1,3 +1,23 @@
+// Finishing a wait clears only that wait. An independent business pause still owns dispatch.
+export function readyAfterWait(run: { status: string }) {
+  return run.status === "paused" ? "paused" : "queued";
+}
+
+export const pauseActiveUnits = `UPDATE unit_runs SET status='paused',error='run-paused',updated_at=?
+  WHERE run_id=? AND status IN ('queued','running')`;
+
+// Older versions replaced the wait error with run-paused but retained the inbox identity.
+export const resumePausedUnits = `UPDATE unit_runs SET
+  status=CASE WHEN waiting_foreman_id IS NULL THEN 'queued' ELSE 'waiting_resources' END,
+  error=CASE WHEN waiting_foreman_id IS NULL THEN NULL ELSE 'waiting-foreman-action' END,updated_at=?
+  WHERE run_id=? AND status='paused'`;
+
+export const resumePausedRun = `UPDATE business_runs SET status=CASE
+  WHEN EXISTS (SELECT 1 FROM unit_runs u WHERE u.run_id=business_runs.id AND u.status='queued') THEN 'queued'
+  WHEN EXISTS (SELECT 1 FROM unit_runs u WHERE u.run_id=business_runs.id AND u.status='waiting_resources') THEN 'running'
+  WHEN EXISTS (SELECT 1 FROM unit_runs u WHERE u.run_id=business_runs.id AND u.status IN ('failed','blocked')) THEN 'failed'
+  ELSE 'queued' END,updated_at=? WHERE id=? AND status='paused'`;
+
 // Keep request identity, liveness and the wait predicate identical across both stores.
 export const currentPermission = `
   SELECT signal.*,unit.status AS unit_status,unit.error,unit.attempt AS current_attempt,unit.waiting_foreman_id
@@ -10,7 +30,7 @@ export const currentPermission = `
   WHERE signal.business_system_id=? AND signal.unit_id=? AND signal.kind='permission_request'
     AND signal.requires_action=1 AND signal.status IN ('queued','acknowledged')
     AND request.status IN ('open','waiting_human') AND inbox.status<>'cancelled'
-    AND run.status IN ('queued','running','failed')
+    AND run.status IN ('queued','running','failed','paused')
     AND (unit.attempt=signal.attempt OR (signal.attempt IS NULL AND unit.waiting_foreman_id=inbox.id))
     AND (unit.waiting_foreman_id=inbox.id OR (unit.waiting_foreman_id IS NULL AND NOT EXISTS (
       SELECT 1 FROM operator_foreman_signals other WHERE other.unit_run_id=unit.id AND other.id<>signal.id
@@ -20,7 +40,7 @@ export const currentPermissionWait = currentPermission + `
   AND signal.id=? AND unit.id=? AND unit.status='waiting_resources'
   AND unit.error IN ('waiting-foreman-action','SANDBOX_GRANT_UNSUPPORTED')`;
 
-export const resumePermissionWait = `UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
+export const resumePermissionWait = `UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
   WHERE id=? AND status='waiting_resources' AND error IN ('waiting-foreman-action','SANDBOX_GRANT_UNSUPPORTED')
     AND EXISTS (SELECT 1 FROM operator_foreman_signals signal WHERE signal.id=?
       AND signal.run_id=unit_runs.run_id AND signal.unit_run_id=unit_runs.id AND signal.unit_id=unit_runs.unit_id

@@ -1,5 +1,5 @@
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
-import { currentPermissionWait, retireOperatorWaits } from "./permission-wait";
+import { pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
@@ -1669,9 +1669,9 @@ export class SqliteStore {
       const timestamp = this.timestamp();
       const activeProjects = this.db.query<{ project_id: string | null }>(runningUnitActivityProjects).all(runId);
       this.db.query("UPDATE business_runs SET status='paused', updated_at=? WHERE id=? AND status IN ('queued','running')").run(timestamp, runId);
-      this.db.query("UPDATE unit_runs SET status='paused', error='run-paused', updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(timestamp, runId);
-      this.db.query("UPDATE machine_attempts SET status='failed', error='run-paused', finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
-      this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
+      this.db.query(pauseActiveUnits).run(timestamp, runId);
+      this.db.query("UPDATE machine_attempts SET status='failed', error='run-paused', finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=? AND status='paused') AND status='running'").run(timestamp, runId);
+      this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=? AND status='paused')").run(runId);
       this.db.query("DELETE FROM business_run_dispatch WHERE run_id=?").run(runId);
       for (const { project_id } of activeProjects) this.appendUnitActivityChanged(run.businessSystemId, project_id);
       this.appendEvent("business.run.paused", { runId, businessSystemId: run.businessSystemId });
@@ -1685,8 +1685,8 @@ export class SqliteStore {
       const run = this.getBusinessRun(runId);
       if (!run || run.status !== "paused") return run;
       const timestamp = this.timestamp();
-      this.db.query("UPDATE unit_runs SET status='queued', error=NULL, updated_at=? WHERE run_id=? AND status='paused'").run(timestamp, runId);
-      this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=? AND status='paused'").run(timestamp, runId);
+      this.db.query(resumePausedUnits).run(timestamp, runId);
+      this.db.query(resumePausedRun).run(timestamp, runId);
       this.authorizeBusinessRunDispatch(runId);
       this.appendEvent("business.run.resumed", { runId, businessSystemId: run.businessSystemId });
       return this.getBusinessRun(runId);
@@ -1781,12 +1781,14 @@ export class SqliteStore {
         if (parseJson(receipt?.result).projectSourceReady !== true) return undefined;
       }
       const timestamp = this.timestamp();
-      this.db.query("UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, waiting_foreman_id=NULL, updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources'").run(timestamp, unitRunId, runId);
-      this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
+      this.db.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
+        WHERE id=? AND run_id=? AND status='waiting_resources'`).run(readyAfterWait(run), timestamp, unitRunId, runId);
       if (foremanInboxId) {
         this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE run_id=? AND unit_run_id=? AND foreman_inbox_id=? AND status IN ('queued','acknowledged')")
           .run(timestamp, runId, unitRunId, foremanInboxId);
       }
+      if (run.status === "paused") return;
+      this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
       this.authorizeBusinessRunDispatch(runId);
       return this.getBusinessRun(runId);
     }).immediate();
@@ -2001,7 +2003,7 @@ export class SqliteStore {
   listReadyUnitRuns(runId: string, completedUnitRunId?: string): UnitRun[] {
     return this.db.transaction(() => {
       const run = this.getBusinessRun(runId);
-      if (!run || run.status === "cancelled") return [];
+      if (!run || run.status === "cancelled" || run.status === "paused") return [];
       if (completedUnitRunId && run.status === "completed") return [];
       if (completedUnitRunId && run.status === "running") {
         const completed = this.getUnitRun(runId, completedUnitRunId);
@@ -2290,7 +2292,8 @@ export class SqliteStore {
   claimUnitRun(runId: string, unitId: string, sessionId: string, owner?: UnitRunOwner, expectedAttempt?: number): UnitRun | undefined {
     const timestamp = this.timestamp();
     return this.db.transaction(() => {
-      if (!this.getBusinessRun(runId)) return undefined;
+      const run = this.getBusinessRun(runId);
+      if (!run || run.status === "paused") return undefined;
       const current = this.db.query<FrozenRow & { id: string; attempt: number }>("SELECT id,attempt,production_contract FROM unit_runs WHERE run_id=? AND unit_id=? AND status='queued'").get(runId, unitId);
       if (!current || (expectedAttempt !== undefined && Number(current.attempt) !== expectedAttempt)) return undefined;
       const contract = frozenProduction(current);
@@ -2532,15 +2535,16 @@ export class SqliteStore {
   completeBusinessResourceWait(wait: BusinessResourceWait, bindings: BusinessResourceBinding[]): boolean {
     return this.db.transaction(() => {
       const run = this.getBusinessRun(wait.run_id);
-      if (!run || !["queued", "running", "failed"].includes(run.status)) return false;
+      if (!run || !["queued", "running", "failed", "paused"].includes(run.status)) return false;
       const at = this.timestamp();
       const ready = this.db.query<{ count: number }>(resourceWaitReady(bindings.length)).get(wait.id, wait.unit_id, ...bindings.map(({ name }) => name));
       if (Number(ready?.count) !== bindings.length) return false;
-      const changed = this.db.query(`UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
-        WHERE id=? AND status='waiting_resources' AND waiting_foreman_id=?`).run(at, wait.unit_run_id, wait.foreman_inbox_id);
+      const changed = this.db.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
+        WHERE id=? AND status='waiting_resources' AND waiting_foreman_id=?`).run(readyAfterWait(run), at, wait.unit_run_id, wait.foreman_inbox_id);
       if (!changed.changes) return false;
       this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, wait.id);
       this.recordActionReceiptInTransaction(`action:${wait.id}`, "applied", { bindings }, undefined, at);
+      if (run.status === "paused") return false;
       this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, wait.run_id);
       this.authorizeBusinessRunDispatch(wait.run_id);
       this.appendEvent("run.unit.resumed", { runId: wait.run_id, unitRunId: wait.unit_run_id, businessSystemId: wait.business_system_id, reason: "resource-granted" });
@@ -3285,8 +3289,14 @@ export class SqliteStore {
     const timestamp = this.timestamp();
     const resumed = new Set<string>();
     for (const row of rows) {
-      const result = this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND waiting_foreman_id IS NULL").run(timestamp, row.id);
-      if (result.changes) resumed.add(row.run_id);
+      this.db.transaction(() => {
+        const run = this.getBusinessRun(row.run_id);
+        if (!run) return;
+        const result = this.db.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,updated_at=?
+          WHERE id=? AND status='waiting_resources' AND waiting_foreman_id IS NULL AND (error IS NULL OR error='waiting-project-secrets')`)
+          .run(readyAfterWait(run), timestamp, row.id);
+        if (result.changes && run.status !== "paused") resumed.add(row.run_id);
+      }).immediate();
     }
     return [...resumed];
   }
@@ -3295,12 +3305,17 @@ export class SqliteStore {
     return this.db.transaction(() => {
       const row = this.db.query<{ run_id: string }>("SELECT run_id FROM unit_runs WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").get(unitRunId);
       if (!row) return [];
+      const run = this.getBusinessRun(row.run_id);
+      if (!run || run.status === "cancelled" || run.status === "completed") return [];
       const at = this.timestamp();
-      this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
-      this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status IN ('running','failed')").run(at, row.run_id);
-      this.appendEvent("run.unit.resumed", { runId: row.run_id, unitRunId, reason: "human-capability-resolution" });
-      if (actionId) this.recordActionReceiptInTransaction(actionId, "applied", { action: "provision_trusted_image", unitRunId, dispatchRunIds: [row.run_id] }, undefined, at);
-      return [row.run_id];
+      this.db.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'`).run(readyAfterWait(run), at, unitRunId);
+      const dispatchRunIds = run.status === "paused" ? [] : [row.run_id];
+      if (dispatchRunIds.length) {
+        this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status IN ('running','failed')").run(at, row.run_id);
+        this.appendEvent("run.unit.resumed", { runId: row.run_id, unitRunId, reason: "human-capability-resolution" });
+      }
+      if (actionId) this.recordActionReceiptInTransaction(actionId, "applied", { action: "provision_trusted_image", unitRunId, dispatchRunIds }, undefined, at);
+      return dispatchRunIds;
     }).immediate();
   }
 
@@ -3311,6 +3326,8 @@ export class SqliteStore {
         "SELECT unit.run_id,run.business_system_id,unit.unit_id FROM unit_runs AS unit JOIN business_runs AS run ON run.id=unit.run_id WHERE unit.id=? AND unit.status='waiting_resources' AND unit.error='SANDBOX_GRANT_UNSUPPORTED'",
       ).get(unitRunId);
       if (!row) return [];
+      const run = this.getBusinessRun(row.run_id);
+      if (!run || run.status === "cancelled" || run.status === "completed") return [];
       const at = this.timestamp();
       if (action === "deny_and_adapt_operator") {
         this.db.query("UPDATE unit_runs SET status='blocked',error='CAPABILITY_DENIED_ADAPT_OPERATOR',updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
@@ -3337,13 +3354,16 @@ export class SqliteStore {
       this.db.query("UPDATE runtime_revisions SET status='superseded' WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' AND id<>?").run(row.business_system_id, row.unit_id, revisionId);
       this.db.query("INSERT INTO runtime_control_requests(id,business_system_id,target_kind,target_id,revision_id,kind,scope,reason,status,created_by,created_at,applied_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(controlId, row.business_system_id, "operator", row.unit_id, revisionId, "patch", "queued", summary, "applied", "human:capability-card", at, at);
-      this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
-      this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, row.run_id);
-      this.authorizeBusinessRunDispatch(row.run_id);
-      this.appendEvent("runtime.control.applied", { id: controlId, businessSystemId: row.business_system_id, targetId: row.unit_id, revisionId, reason: summary, createdBy: "human:capability-card", dispatchRunIds: [row.run_id] });
-      this.appendEvent("run.unit.resumed", { runId: row.run_id, unitRunId, businessSystemId: row.business_system_id, reason: "human-capability-narrow-grant", revisionId });
-      if (actionId) this.recordActionReceiptInTransaction(actionId, "applied", { action, unitRunId, revisionId, dispatchRunIds: [row.run_id] }, undefined, at);
-      return [row.run_id];
+      this.db.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'`).run(readyAfterWait(run), at, unitRunId);
+      const dispatchRunIds = run.status === "paused" ? [] : [row.run_id];
+      if (run.status !== "paused") {
+        this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status IN ('running','failed')").run(at, row.run_id);
+        this.authorizeBusinessRunDispatch(row.run_id);
+        this.appendEvent("run.unit.resumed", { runId: row.run_id, unitRunId, businessSystemId: row.business_system_id, reason: "human-capability-narrow-grant", revisionId });
+      }
+      this.appendEvent("runtime.control.applied", { id: controlId, businessSystemId: row.business_system_id, targetId: row.unit_id, revisionId, reason: summary, createdBy: "human:capability-card", dispatchRunIds });
+      if (actionId) this.recordActionReceiptInTransaction(actionId, "applied", { action, unitRunId, revisionId, dispatchRunIds }, undefined, at);
+      return dispatchRunIds;
     }).immediate();
   }
 
@@ -4152,7 +4172,7 @@ export class SqliteStore {
       if (signalId && !signal) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
       const row = this.db.query<any>(`SELECT u.*,b.project_id FROM unit_runs u JOIN business_runs r ON r.id=u.run_id
         JOIN business_units b ON b.id=u.unit_id AND b.business_system_id=r.business_system_id
-        WHERE u.id=? AND u.unit_id=? AND r.business_system_id=? AND r.status IN ('running','queued','failed')`).get(input.unitRunId, input.targetId, input.businessSystemId);
+        WHERE u.id=? AND u.unit_id=? AND r.business_system_id=? AND (r.status IN ('running','queued','failed') OR (r.status='paused' AND u.status='waiting_resources'))`).get(input.unitRunId, input.targetId, input.businessSystemId);
       if (!row || (!signal && !(row.status === "running" && input.sessionId && input.sessionId === row.session_id)
         && !(row.status === "waiting_resources" && row.error === "SANDBOX_GRANT_UNSUPPORTED" && !row.waiting_foreman_id))) return;
       const actionId = signalId ? `action:${signalId}` : undefined;
@@ -4262,12 +4282,15 @@ export class SqliteStore {
     const { run_id: runId, unit_run_id: unitRunId, business_system_id: businessSystemId } = row;
     if (replay) return { answer, runId, unitRunId, events: [] as Event[], resumed: false };
     const at = this.timestamp();
-    const updated = this.db.query(resumeQuestion).run(at, unitRunId, runId, answer.attempt, inboxId);
+    const run = this.getBusinessRun(runId);
+    if (!run) throw new Error("OPERATOR_QUESTION_STALE");
+    const updated = this.db.query(resumeQuestion).run(readyAfterWait(run), at, unitRunId, runId, answer.attempt, inboxId);
     if (!updated.changes) throw new Error("OPERATOR_QUESTION_STALE");
     const settled = this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND foreman_inbox_id=? AND status IN ('queued','acknowledged')")
       .run(at, answer.signalId, inboxId);
     if (!settled.changes) throw new Error("OPERATOR_QUESTION_STALE");
     this.recordActionReceiptInTransaction(`action:${answer.signalId}`, "returned", answer, "operator-question-answered", at);
+    if (run.status === "paused") return { answer, runId, unitRunId, events: [] as Event[], resumed: false };
     this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, runId);
     this.authorizeBusinessRunDispatch(runId);
     const event = this.appendEvent("run.unit.resumed", { runId, unitRunId, businessSystemId, signalId: answer.signalId });

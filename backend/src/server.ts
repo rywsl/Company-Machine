@@ -2341,6 +2341,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal?.scoped && !canMutate(principal, "operator")) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有派发业务运行权限" }, 403);
       const run = store.getBusinessRun(dispatchRunMatch[1]);
       if (!run) return response({ error: "business run was not found" }, 404);
+      if (run.status === "paused") return response({ code: "RUN_NOT_DISPATCHABLE", message: "业务运行已暂停，请先继续运行" }, 409);
       const system = store.getBusinessSystem(run.businessSystemId);
       if (system && businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能派发业务运行" }, 409);
       store.authorizeBusinessRunDispatch(run.id);
@@ -2367,7 +2368,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       if (!run) return response({ error: "business run was not found" }, 404);
       events.publish(cancelRunMatch[2] === "cancel" ? "business-run.cancelled" : cancelRunMatch[2] === "pause" ? "business-run.paused" : cancelRunMatch[2] === "resume" ? "business-run.resumed" : "business-run.retried", { ...run, units: store.listUnitRuns(run.id) });
-      if (cancelRunMatch[2] === "retry" || cancelRunMatch[2] === "resume") dispatchOperatorRun(run.id);
+      if ((cancelRunMatch[2] === "retry" || cancelRunMatch[2] === "resume") && run.status !== "paused") dispatchOperatorRun(run.id);
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun) }, 200);
     }
     const deliveryWebhookCollection = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/delivery-webhooks$/);

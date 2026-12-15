@@ -15,7 +15,7 @@ export const questionByInbox = `
     receipt.result AS receipt_result,receipt.outcome AS receipt_outcome,
     CASE WHEN u.status='waiting_resources' AND u.error='waiting-foreman-action' AND u.waiting_foreman_id=s.foreman_inbox_id
       AND s.status IN ('queued','acknowledged') AND a.status IN ('open','waiting_human')
-      AND r.status IN ('running','queued','failed') AND sysrow.status='active' THEN 1 ELSE 0 END AS waiting
+      AND r.status IN ('running','queued','failed','paused') AND sysrow.status='active' THEN 1 ELSE 0 END AS waiting
   FROM operator_foreman_signals s
   JOIN action_requests a ON a.source='operator_signal' AND a.source_id=s.id AND a.foreman_inbox_id=s.foreman_inbox_id
     AND a.kind='question' AND a.run_id=s.run_id AND a.unit_run_id=s.unit_run_id
@@ -60,7 +60,7 @@ export function questionPrompt(question: ReturnType<typeof pendingQuestion>) {
     "with kind=question, the same signalId, summary, options and allowCustomInput. Only this explicit link returns the choice to the Operator." : "";
 }
 
-export const resumeQuestion = `UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
+export const resumeQuestion = `UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
   WHERE id=? AND run_id=? AND attempt=? AND status='waiting_resources' AND error='waiting-foreman-action' AND waiting_foreman_id=?`;
 
 export function questionAnswer(row: QuestionRow | null | undefined, value: string, source: QuestionAnswer["source"]) {
