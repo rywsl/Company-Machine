@@ -1545,8 +1545,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const setupScope = foremanMailboxBindingScope(request);
     const applySetup = (action: SetupRequest["action"], systemId: string, input: Record<string, unknown>) => {
-      const plan = store.applyProductionSetup({ action, systemId, input, projectId: setupScope?.projectId });
+      const plan = store.applyProductionSetup({ action, systemId, input, projectId: setupScope?.projectId, inboxId: setupScope?.inboxId });
       if (plan.event) events.notifyCommitted(plan.event);
+      if (plan.status === 202 && typeof plan.body.reviewId === "string" && !plan.body.idempotent) dispatchForemanIfConfigured(plan.body.reviewId);
       return response(plan.body, plan.status);
     };
     const ensureOperator = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/operators\/ensure$/);
@@ -2203,7 +2204,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       try {
         run = store.createBusinessRun(systemId, typeof body.trigger === "string" ? body.trigger : "manual", metadata, materialInputs, dispatch, { externalId, idempotencyKey },
           mode ? { mode, canStartTarget } : undefined, { createdEvents, parameters: body.parameters, rawInputs: rawRefs,
-            verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
+            mailboxProjectId: setupScope?.projectId, verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
             canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
           } });
       } catch (error) {

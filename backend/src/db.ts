@@ -3,7 +3,7 @@ import { currentPermissionWait, retirePermissionWork } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
-import { planSetup, reservationKey, type Reservation, type SetupRequest } from "./production-setup";
+import { insertSetupReview, planSetup, requireProjectRunScope, reservationKey, setupReviewOrigin, setupReviewQueued, setupReviewReceipt, setupReviewTask, type Reservation, type SetupRequest } from "./production-setup";
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanSource, excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
@@ -366,6 +366,10 @@ export class SqliteStore {
         unit_run_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (unit_run_id, request_id)
       );
       CREATE INDEX IF NOT EXISTS unit_secret_by_request ON unit_secret_requests(request_id);
+      CREATE TABLE IF NOT EXISTS production_operator_reviews (
+        id TEXT PRIMARY KEY,business_system_id TEXT NOT NULL,project_id TEXT NOT NULL,stage_key TEXT NOT NULL,
+        origin_id TEXT NOT NULL,review_id TEXT NOT NULL,returned_at TEXT
+      );
       CREATE TABLE IF NOT EXISTS production_operator_reservations (
         id TEXT PRIMARY KEY,business_system_id TEXT NOT NULL,stage_key TEXT NOT NULL,
         unit_id TEXT NOT NULL,project_id TEXT NOT NULL,name TEXT NOT NULL
@@ -964,6 +968,17 @@ export class SqliteStore {
       const units = rows.map((row: any) => this.businessUnitFromRow(row));
       const reservations = db.query("SELECT * FROM production_operator_reservations WHERE business_system_id=?").all(systemId) as Reservation[];
       const plan = planSetup(request, system, units, reservations);
+      if (plan.review) {
+        const { id, stageKey, projectId, origin } = plan.review;
+        const source = db.query<{ metadata: string }>(setupReviewOrigin).get(origin);
+        const metadata = parseJson(source?.metadata);
+        if (metadata.project_id !== projectId || metadata.business_system_id !== systemId) return { ...plan, event: undefined };
+        const prior = db.query<{ review_id: string }>("SELECT review_id FROM production_operator_reviews WHERE id=?").get(id);
+        if (prior) return setupReviewQueued(prior.review_id, true);
+        const task = this.enqueueForemanTalk(setupReviewTask(systemId, stageKey, projectId));
+        db.query(insertSetupReview).run(id, systemId, projectId, stageKey, origin, task.envelope.id);
+        return setupReviewQueued(task.envelope.id, false);
+      }
       const r = plan.reservation;
       if (r) {
         db.query("INSERT INTO production_operator_reservations(id,business_system_id,stage_key,unit_id,project_id,name) VALUES(?,?,?,?,?,?)")
@@ -1434,7 +1449,7 @@ export class SqliteStore {
     else if (!changed.changes) this.db.query("UPDATE business_runs SET updated_at=? WHERE id=? AND status=?").run(at, runId, status);
   }
 
-  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}, factory?: FactoryRunRequest, options?: { factoryRootRunId?: string; parameters?: unknown; upstream?: FactoryInputSelection; rawInputs?: string[]; verificationFor?: OperatorFaultVerification; createdEvents?: Event[]; creationDetails?: Record<string, unknown> }): BusinessRun | undefined {
+  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}, factory?: FactoryRunRequest, options?: { factoryRootRunId?: string; parameters?: unknown; upstream?: FactoryInputSelection; rawInputs?: string[]; mailboxProjectId?: string; verificationFor?: OperatorFaultVerification; createdEvents?: Event[]; creationDetails?: Record<string, unknown> }): BusinessRun | undefined {
     const externalId = identity.externalId?.trim() || undefined;
     const idempotencyKey = identity.idempotencyKey?.trim() || undefined;
     const existing = this.findBusinessRun({ businessSystemId, externalId, idempotencyKey });
@@ -1462,6 +1477,10 @@ export class SqliteStore {
       const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived" && !callableMachineUnit(unit));
       const graph = this.businessGraph(businessSystemId);
       const executionUnits = graph.nodes ? units.filter((unit) => graph.nodes!.has(unit.id)) : units;
+      if (options?.mailboxProjectId) {
+        const visible = this.listBusinessUnits(businessSystemId).filter(u => u.projectId === options.mailboxProjectId && u.status !== "archived");
+        requireProjectRunScope(options.mailboxProjectId, visible, executionUnits, architecture, this.resolveBusinessMaterialRefs(businessSystemId, inputs));
+      }
       const timestamp = this.timestamp();
       const { graphReleaseId: _requestedRelease, factoryMode: _suppliedMode, ...runMetadata } = metadata;
       const releaseId = system.metadata.graphReleaseId;
@@ -3559,7 +3578,21 @@ export class SqliteStore {
    * A live claim finishes its current prompt first, then is requeued for the
    * appended input. Queued and paused turns can be dispatched immediately.
    */
-  appendForemanConversation(id: string, body: string, metadata: Record<string, unknown> = {}): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined {
+  setupReviewOriginId(reviewId: string) {
+    return (this.db.query<{ origin_id: string }>("SELECT origin_id FROM production_operator_reviews WHERE review_id=? AND returned_at IS NOT NULL").get(reviewId))?.origin_id;
+  }
+
+  private returnSetupReview(reviewId: string, outcome: string) {
+    const link = this.db.query<{ stage_key: string; origin_id: string }>(
+      "SELECT stage_key,origin_id FROM production_operator_reviews WHERE review_id=? AND returned_at IS NULL").get(reviewId);
+    if (!link) return;
+    const changed = this.db.query("UPDATE production_operator_reviews SET returned_at=? WHERE review_id=? AND returned_at IS NULL")
+      .run(this.timestamp(), reviewId);
+    if (!changed.changes) return;
+    this.appendForemanConversation(link.origin_id, setupReviewReceipt(link.stage_key, outcome), { setup_review_id: reviewId }, "system");
+  }
+
+  appendForemanConversation(id: string, body: string, metadata: Record<string, unknown> = {}, role: "user" | "system" = "user"): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined {
     return this.db.transaction(() => {
       const current = this.db.query<{ id: string; message_id: string; text: string; status: ForemanEnvelope["status"] }>(
         "SELECT id,message_id,text,status FROM foreman_outbox WHERE id=?",
@@ -3568,7 +3601,7 @@ export class SqliteStore {
       const original = this.db.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const sourceMetadata = parseJson(original?.metadata);
       const message: TalkMessage = {
-        id: this.uuid(), role: "user", body,
+        id: this.uuid(), role, body,
         metadata: { ...sourceMetadata, ...metadata, inbox_id: id, append_to_inbox_id: id },
         createdAt: this.timestamp(),
       };
@@ -3579,7 +3612,7 @@ export class SqliteStore {
       if (current.status === "claimed" || current.status === "processing") {
         this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json({ ...sourceMetadata, append_pending: true }), current.message_id);
       }
-      if (current.status === "paused" || current.status === "done" || current.status === "failed") {
+      if ((current.status === "paused" && role === "user") || current.status === "done" || current.status === "failed") {
         this.db.query("UPDATE foreman_outbox SET text=?,status='queued',claim_token=NULL,claimed_at=NULL,completed_at=NULL,last_event_at=?,business_status='not_started',business_reason='appended' WHERE id=?")
           .run(text, message.createdAt, id);
       } else {
@@ -3923,6 +3956,7 @@ export class SqliteStore {
           appended ? "not_started" : faultOutcome ?? businessStatus ?? "no_change", appended ? "appended" : businessReason ?? null,
           id, result.claimToken ?? null, result.claimToken ?? null);
       if (!completed.changes) return [];
+      if (!appended && sourceMetadata.source === "production-stage-review") this.returnSetupReview(id, businessStatus ?? "no_change");
       if (appended) this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json({ ...sourceMetadata, append_pending: false }), current.message_id);
       const events: Event[] = [];
       if (pending.length || linkedSignals.some(signal => signal.source === operatorFaultSource || signal.kind === "question" && parseJson(signal.action_payload).question) || Object.hasOwn(result, "businessStatus")) {
@@ -4384,6 +4418,7 @@ export class SqliteStore {
         ? this.db.query("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='failed', business_reason=? WHERE id=? AND status='claimed' AND claim_token=?")
         : this.db.query("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='failed', business_reason=? WHERE id=? AND status='claimed'");
       update.run(...(claimToken ? [completedAt, completedAt, elapsedMs, safeReason, id, claimToken] : [completedAt, completedAt, elapsedMs, safeReason, id]));
+      if (this.talkMessageMetadata(current.message_id).source === "production-stage-review") this.returnSetupReview(id, "failed");
       const row = { message_id: current.message_id };
       const safeFailure = {
         sessionId: failure?.sessionId ?? `${id}:unknown`,

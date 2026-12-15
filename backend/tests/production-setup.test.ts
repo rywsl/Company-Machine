@@ -42,8 +42,11 @@ async function scenario(mode: "sync" | "async") {
     : (await (await asyncApp!.store).onboardProject({ name, businessSystemId: systemId }, false))!.project;
   const project = await intake("local");
   const other = await intake("other");
+  const { envelope: origin } = await store.enqueueForemanTalk({ role: "system", body: "set up project",
+    metadata: { business_system_id: systemId, project_id: project.id } });
+  await store.claimForemanMessage(origin.id, "setup-claim");
   let writable = false;
-  const mailbox = openForemanMailbox({ projectId: project.id, systems: new Set([systemId]), inboxId: "test",
+  const mailbox = openForemanMailbox({ projectId: project.id, systems: new Set([systemId]), inboxId: origin.id,
     projectSystem: id => id === project.id ? systemId : undefined, canWrite: () => writable, ownsClaim: () => true },
     async request => app.fetch(request));
   const ask = client(mailbox.root);
@@ -70,17 +73,28 @@ async function scenario(mode: "sync" | "async") {
     writable = true;
     expect((await post("production-units", foreign)).status).toBe(201);
     expect(await reserve("outside")).toMatchObject({ ok: false, error: { code: "FORBIDDEN_SCOPE" } });
+    const review = () => ask("business.operator.ensure", { systemId, stageKey: "outside", name: "Do not forward", requestSystemReview: true });
+    const requested = await review();
+    expect(requested).toMatchObject({ ok: true, result: { status: "pending_review", idempotent: false } });
+    const reviewId = requested.result.reviewId;
+    expect(await review()).toMatchObject({ ok: true, result: { reviewId, idempotent: true } });
+    expect((await store.getForemanMessage(reviewId))?.text).not.toContain("Do not forward");
+    await store.claimForemanMessage(reviewId, "review-claim");
+    if (sync) sync.store.finishForemanTurn(reviewId, { businessStatus: "no_change", claimToken: "review-claim" });
+    else await (await asyncApp!.store).replyForemanMessage(reviewId, "private review", {}, "review-claim", "no_change");
+    expect((await store.getForemanMessage(origin.id))?.text).toContain("no_change");
+    expect((await store.getForemanMessage(origin.id))?.text).not.toContain("private review");
     expect(await reserve("collect")).toMatchObject({ ok: true, result: { unitId: operator.id } });
     const reservations = await Promise.all([reserve("review"), reserve("review")]);
     expect(reservations[0]).toMatchObject({ ok: true, result: { reserved: true, missing: ["architecture", "scriptOrHarness"] } });
-    const reviewId = reservations[0].result.unitId;
-    expect(reservations[1].result.unitId).toBe(reviewId);
-    expect(await store.getBusinessUnit(reviewId)).toBeUndefined();
-    const second = { ...unit("review", reviewId, machine.id), inputs: [{ portId: "source", materialKind: "captured", schema: {}, required: true }] };
+    const reviewOperatorId = reservations[0].result.unitId;
+    expect(reservations[1].result.unitId).toBe(reviewOperatorId);
+    expect(await store.getBusinessUnit(reviewOperatorId)).toBeUndefined();
+    const second = { ...unit("review", reviewOperatorId, machine.id), inputs: [{ portId: "source", materialKind: "captured", schema: {}, required: true }] };
     expect(await ask("business.unit.declare", { systemId, ...second })).toMatchObject({
       ok: false, error: { detail: { nextAction: "business.graph", missingInputs: [{ targetPortId: "source" }] } },
     });
-    expect(await store.getBusinessUnit(reviewId)).toBeUndefined();
+    expect(await store.getBusinessUnit(reviewOperatorId)).toBeUndefined();
     const edge = productionArguments["business.conversion.register"];
     const { systemId: _unused, ...conversion } = edge;
     const architecture = { ...basic, units: [first, second], conversions: [conversion] };
@@ -89,9 +103,21 @@ async function scenario(mode: "sync" | "async") {
     const commit = (expectedRevision: string) => ask("business.graph", { systemId, architecture, expectedRevision });
     expect(await commit("stale")).toMatchObject({ ok: false, error: { code: "BUSINESS_ARCHITECTURE_REVISION_CONFLICT" } });
     expect(mailbox.operationCount).toBe(0);
+    await store.db.query("CREATE TRIGGER block_architecture BEFORE UPDATE OF metadata ON business_systems BEGIN SELECT RAISE(ABORT, 'setup rollback'); END").run();
+    try {
+      await store.applyProductionSetup({ action: "graph", systemId, projectId: project.id,
+        input: { architecture, expectedRevision: check.result.baseRevision } });
+      throw new Error("expected rollback");
+    } catch (error) {
+      expect(sync ? String(error) : (error as { detail: { reason: string } }).detail.reason).toContain("setup rollback");
+    } finally {
+      await store.db.query("DROP TRIGGER block_architecture").run();
+    }
+    expect(await store.getBusinessUnit(reviewOperatorId)).toBeUndefined();
+    expect((await store.getBusinessUnit(operator.id))?.metadata.productionUnitId).toBeUndefined();
     const result = await commit(check.result.baseRevision);
     expect(result).toMatchObject({ ok: true, result: { idempotent: false } });
-    expect((await store.getBusinessUnit(reviewId))?.metadata).toMatchObject({ source: "production", productionUnitId: "unit:review" });
+    expect((await store.getBusinessUnit(reviewOperatorId))?.metadata).toMatchObject({ source: "production", productionUnitId: "unit:review" });
     const read = await ask("business.architecture", { systemId });
     expect(read.result.baseRevision).toBe(result.result.baseRevision);
     expect(read.result.architecture.units.length).toBe(2);
@@ -102,8 +128,17 @@ async function scenario(mode: "sync" | "async") {
     expect(await ask("business.conversion.register", { ...edge, systemId })).toMatchObject({ ok: true, result: { idempotent: true } });
     expect(await store.listBusinessConversions(systemId)).toHaveLength(0);
     expect(mailbox.operationCount).toBe(1);
-    expect(await ask("business.script.update", { systemId, unitId: reviewId, source: "console.log('review')" })).toMatchObject({ ok: true });
+    const debug = async () => sync
+      ? sync.store.createBusinessRun(systemId, "foreman", {}, [], false, {}, { mode: "debug" }, { mailboxProjectId: project.id })
+      : (await asyncApp!.store).createBusinessRun({ businessSystemId: systemId, trigger: "foreman", factory: { mode: "debug" }, mailboxProjectId: project.id });
+    await expect(debug()).rejects.toThrow("FACTORY_LINE_SCOPE_REQUIRED");
+    expect(await store.listBusinessRuns(systemId)).toHaveLength(0);
+    expect(await ask("business.script.update", { systemId, unitId: reviewOperatorId, source: "console.log('review')" })).toMatchObject({ ok: true });
     const material = { ...productionArguments["business.material.register"], projectId: project.id };
+    const outside = await post("materials", { ...material, projectId: other.id, ref: "material://outside" });
+    expect(outside.status).toBe(201);
+    expect(await ask("business.material.register", { ...material, inputs: ["material://outside"] })).toMatchObject({ ok: false, error: { code: "FORBIDDEN_SCOPE" } });
+    expect(JSON.stringify(await ask("business.materials", { systemId }))).not.toContain("material://outside");
     expect(await ask("business.material.register", material)).toMatchObject({ ok: true, result: { ref: material.ref } });
     expect((await post("materials", material)).status).toBe(201);
     for (const ref of ["C:\\local\\file", "../data", "/root/x", "file:///secret", 1]) {
@@ -115,6 +150,24 @@ async function scenario(mode: "sync" | "async") {
     expect(await ask("business.artifact.record", { ...productionArguments["business.artifact.record"], projectId: project.id })).toMatchObject({ ok: true });
     expect(await ask("business.conversion.register", { ...edge, systemId, materialKind: null })).toMatchObject({ ok: false, error: { detail: { field: "materialKind" } } });
     expect((await post("conversions", { architecture: { ...conversion, materialKind: null } })).status).toBe(400);
+    const cross = { ...architecture, units: [foreign, first, second],
+      conversions: [conversion, { ...conversion, sourceUnitId: foreign.unitId }] };
+    const full = await post("graph", { architecture: cross, expectedRevision: read.result.baseRevision });
+    expect(full.status).toBe(200);
+    const projected = await ask("business.architecture", { systemId });
+    expect(JSON.stringify(projected)).not.toContain("outside");
+    const changed = { ...architecture, units: [{ ...first, name: "renamed" }, second] };
+    expect(await ask("business.graph", { systemId, architecture: changed, expectedRevision: projected.result.baseRevision })).toMatchObject({ ok: true });
+    const stored = readBusinessArchitecture((await store.getBusinessSystem(systemId))!)!;
+    expect(stored.conversions).toHaveLength(2);
+    expect(stored.units.find(u => u.stageKey === "outside")?.primaryOperatorId).toBe(foreign.primaryOperatorId);
+    const latest = await ask("business.architecture", { systemId });
+    expect(await ask("business.graph", { systemId, architecture: basic, expectedRevision: latest.result.baseRevision }))
+      .toMatchObject({ ok: false, error: { code: "FORBIDDEN_SCOPE" } });
+    expect((await post("graph", { architecture, expectedRevision: latest.result.baseRevision })).status).toBe(200);
+    expect(await ask("business.script.update", { systemId, unitId: operator.id, source: "console.log('collect')" })).toMatchObject({ ok: true });
+    const run = await debug();
+    expect((await store.listUnitRuns(run!.id)).map(u => u.unitId).sort()).toEqual([operator.id, reviewOperatorId].sort());
   } finally {
     await mailbox.stop();
     mailbox.remove();

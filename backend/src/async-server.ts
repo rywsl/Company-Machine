@@ -2190,7 +2190,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       }
       const setupScope = foremanMailboxBindingScope(request);
       const applySetup = async (action: SetupRequest["action"], systemId: string, input: Record<string, unknown>) => {
-        const plan = await business.applyProductionSetup({ action, systemId, input, projectId: setupScope?.projectId });
+        const plan = await business.applyProductionSetup({ action, systemId, input, projectId: setupScope?.projectId, inboxId: setupScope?.inboxId });
+        if (plan.status === 202 && typeof plan.body.reviewId === "string" && !plan.body.idempotent) {
+          const reviewId = plan.body.reviewId;
+          const start = () => dispatch("foreman", reviewId, baseStore, dispatchers);
+          if (mailboxTransaction) mailboxTransaction.afterCommit.push(start);
+          else start();
+        }
         return response(plan.body, plan.status);
       };
       const ensureOperator = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/operators\/ensure$/);
@@ -3207,7 +3213,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            }
            result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs: materialInputs, parameters: input.parameters, dispatch: input.dispatch !== false,
              factory: mode ? { mode, canStartTarget } : undefined, rawInputs: rawRefs,
-             verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
+             mailboxProjectId: setupScope?.projectId, verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
                canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
              } }, mailboxTransaction?.inboxId);
         } catch (error) {
