@@ -275,6 +275,8 @@ JSON 正文仅保存在物料的 `metadata.payload`。持久事件与实时通�
 
 同步入口按关联运行查询进度。取消会取消实际运行并等待执行器收尾。重试复用原运行的输入和工位，仅可重试有可执行工位的失败或已取消运行。没有可重放输入、仍在收尾或不可重试时返回 409，保持原记录。
 
+同步控制面仅允许管理员或获得所属业务系统授权的厂长创建、修改入站路由及取消、重试入站请求。创建时按目标业务系统校验，后续操作以已保存路由或请求的业务系统为准。仅有项目授权不能控制整个业务系统。权限不足返回 403，保持原状态。
+
 Promise-only Bun.SQL 控制面提供同等的 `/api/async/in/{route}`、`/api/async/business-systems/{id}/ingress`、`/api/async/business-systems/{id}/ingress/requests`、`/api/async/ingress/{request_id}` 及其 `retry`、`cancel` 路径。异步入口只使用 `AsyncBusinessStore` 和活动 BlobProvider，不回退到同步 SQLite。
 
 Registry 路由可用 `target_line` 指定产线，并用 `input_port` 指定接收物料的输入端口。只有一个未绑定端口时可省略 `input_port`。登记时固定 Registry epoch、产线及输入映射，重试沿用该绑定。Registry 目标的 JSON 请求同时保留解析后的业务物料和 CAS 中的原始字节，工位使用带摘要的文件输入。

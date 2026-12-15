@@ -1417,6 +1417,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const artifacts = store.listBusinessSystemArtifacts(system.id);
       return response({ ...publicBusinessSystem(system), projects: projects.map(publicProject), artifacts: artifacts.map(publicArtifact), materials: artifacts.filter((item) => item.recordType === "material").map(publicArtifact) });
     }
+    const integrationWriteDenied = (systemId: string, role: "foreman" | "operator", message: string) => {
+      if (!principal?.scoped) return;
+      if (!canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if (!canMutate(principal, role)) return response({ code: "FORBIDDEN_ROLE", message }, 403);
+    };
     const ingressSystemMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/ingress$/);
     if (ingressSystemMatch && request.method === "GET") {
       if (principal?.scoped && !canAccessBusinessSystem(principal, store, ingressSystemMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
@@ -1424,7 +1429,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response(ingress.listRoutes(ingressSystemMatch[1]));
     }
     if (ingressSystemMatch && request.method === "POST") {
-      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以配置入站路由" }, 403);
+      const denied = integrationWriteDenied(ingressSystemMatch[1], "foreman", "只有厂长或管理员可以配置入站路由");
+      if (denied) return denied;
       const body = await readJson(request);
       const project = typeof body.project_id === "string" ? store.getProject(body.project_id) : undefined;
       if (!project || project.businessSystemId !== ingressSystemMatch[1]) return response({ error: "project_id must belong to the business system" }, 400);
@@ -1442,9 +1448,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const ingressRouteAction = url.pathname.match(/^\/api\/v1\/ingress\/routes\/([^/]+)$/);
     if (ingressRouteAction && request.method === "PATCH") {
-      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以修改入站路由" }, 403);
       const route = ingress.getRoute(decodeURIComponent(ingressRouteAction[1]));
       if (!route) return response({ error: "ingress route was not found" }, 404);
+      const denied = integrationWriteDenied(route.businessSystemId, "foreman", "只有厂长或管理员可以修改入站路由");
+      if (denied) return denied;
       const body = await readJson(request);
       const updated = ingress.updateRoute(route.id, {
         ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
@@ -1468,7 +1475,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (ingressRequestAction && request.method === "POST") {
       const item = ingress.get(decodeURIComponent(ingressRequestAction[1]));
       if (!item) return response({ error: "ingress request was not found" }, 404);
-      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以控制入站请求" }, 403);
+      const denied = integrationWriteDenied(item.businessSystemId, "foreman", "只有厂长或管理员可以控制入站请求");
+      if (denied) return denied;
       const updated = ingressRequestAction[2] === "retry" ? ingress.retry(item.id) : await ingress.cancel(item.id);
       if (!updated) return response({ code: "INGRESS_REQUEST_NOT_RETRYABLE", request_id: item.id }, 409);
       events.publish(`ingress.${ingressRequestAction[2]}`, { request_id: item.id, status: updated?.status });
@@ -2422,7 +2430,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (deliveryWebhookCollection && request.method === "POST") {
       const systemId = decodeURIComponent(deliveryWebhookCollection[1]);
       if (!systemId || !store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
-      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以配置交付回调" }, 403);
+      const denied = integrationWriteDenied(systemId, "foreman", "只有厂长或管理员可以配置交付回调");
+      if (denied) return denied;
       const body = await readJson(request);
       const eventTypes = Array.isArray(body.event_types) ? body.event_types.filter((item: unknown): item is string => typeof item === "string") : [];
       if (body.project_id !== undefined) {
@@ -2440,7 +2449,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (deliveryWebhookMatch && (request.method === "PATCH" || request.method === "DELETE")) {
       const id = decodeURIComponent(deliveryWebhookMatch[1]); const existing = deliveries.get(id);
       if (!existing) return response({ error: "delivery webhook was not found" }, 404);
-      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以修改交付回调" }, 403);
+      const denied = integrationWriteDenied(existing.businessSystemId, "foreman", "只有厂长或管理员可以修改交付回调");
+      if (denied) return denied;
       if (request.method === "DELETE") { deliveries.delete(id); events.publish("delivery-webhook.deleted", { id, businessSystemId: existing.businessSystemId }); return response({ deleted: true, id }); }
       try {
         const body = await readJson(request);
@@ -2479,10 +2489,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!record) return response({ error: "delivery was not found" }, 404);
       const subscription = deliveries.get(record.subscriptionId);
       if (!subscription) return response({ error: "delivery subscription was not found" }, 404);
-      if (principal?.scoped && !canAccessBusinessSystem(principal, store, subscription.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
-      if (request.method === "GET" && !deliveryMatch[2]) return response(record);
-      if (request.method === "POST" && deliveryMatch[2] === "retry") return response(await deliveries.retry(id), 202);
-      if (request.method === "POST" && deliveryMatch[2] === "cancel") return response(deliveries.cancel(id));
+      if (request.method === "GET" && !deliveryMatch[2]) {
+        if (principal?.scoped && !canAccessBusinessSystem(principal, store, subscription.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+        return response(record);
+      }
+      if (request.method === "POST" && deliveryMatch[2]) {
+        const denied = integrationWriteDenied(subscription.businessSystemId, "operator", "当前凭据没有控制交付投递的权限");
+        if (denied) return denied;
+        return deliveryMatch[2] === "retry" ? response(await deliveries.retry(id), 202) : response(deliveries.cancel(id));
+      }
     }
     if (url.pathname === "/api/v1/projects" && request.method === "GET") return response(store.listProjects().map(publicProject));
     const projectMatch = url.pathname.match(/^\/api\/v1\/projects\/([^/]+)$/);

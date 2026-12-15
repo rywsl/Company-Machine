@@ -106,6 +106,110 @@ test("scoped credentials cannot cross business systems or mutate global control"
   }
 });
 
+test("local ingress and Webhook writes require the owning system and the appropriate role", async () => {
+  const previous = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, vault: {
+    put() {}, delete() { return false; }, has() { return false; }, refs() { return []; },
+    get(ref) { return ref === "vault://fixture/ingress" ? "scope-fixture" : undefined; },
+  } });
+  try {
+    const { store } = app;
+    const owner = store.createBusinessSystem({ name: "Owned" });
+    const other = store.createBusinessSystem({ name: "Other" });
+    const project = store.createIntake({ business_system_id: owner.id, name: "Orders", skip_default_units: true });
+    store.createBusinessUnit({ id: "intake", businessSystemId: owner.id, projectId: project.id, kind: "operator", name: "Intake", status: "ready", metadata: {} });
+    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+      foreman: { role: "foreman", business_systems: [owner.id] },
+      operator: { role: "operator", business_systems: [owner.id] },
+      viewer: { role: "viewer", business_systems: [owner.id] },
+      foreign: { role: "foreman", business_systems: [other.id] },
+      projectOnly: { role: "foreman", projects: [project.id] },
+      admin: { role: "admin" },
+    });
+    process.env.MAO_CSRF_TOKEN = "local-scope-csrf";
+    const call = async (token: string, method: string, path: string, body?: object) =>
+      app.fetch(new Request("http://localhost/api/v1/" + path, {
+        method, headers: { authorization: "Bearer " + token, "x-mao-csrf": "local-scope-csrf", "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }));
+    const checkDenied = async (method: string, path: string, body?: object, allowOperator = false) => {
+      const count = store.eventsAfter().length;
+      for (const token of ["foreign", "projectOnly", "viewer", ...(allowOperator ? [] : ["operator"])]) {
+        const response = await call(token, method, path, body);
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ code: token === "foreign" || token === "projectOnly" ? "FORBIDDEN_SCOPE" : "FORBIDDEN_ROLE" });
+      }
+      expect(store.eventsAfter()).toHaveLength(count);
+    };
+    const base = "business-systems/" + owner.id;
+    const routeInput = { project_id: project.id, route: "orders", secret_ref: "vault://fixture/ingress" };
+    await checkDenied("POST", base + "/ingress", routeInput);
+    expect(app.ingress.listRoutes(owner.id)).toHaveLength(0);
+    const created = await call("foreman", "POST", base + "/ingress", routeInput);
+    expect(created.status).toBe(201);
+    const route = await created.json() as { id: string };
+    const intake = await app.fetch(new Request("http://localhost/api/v1/in/orders", {
+      method: "POST", headers: { authorization: "Bearer scope-fixture", "content-type": "application/json", "content-length": "2" }, body: "{}",
+    }));
+    expect(intake.status).toBe(202);
+    const receipt = await intake.json() as { request_id: string; run_id: string };
+    const routePath = "ingress/routes/" + route.id;
+    await checkDenied("PATCH", routePath, { enabled: false, business_system_id: other.id });
+    expect(app.ingress.getRoute(route.id)?.enabled).toBe(true);
+    expect((await call("foreman", "PATCH", routePath, { enabled: false })).status).toBe(200);
+    expect(app.ingress.getRoute(route.id)?.enabled).toBe(false);
+
+    const run = store.getBusinessRun(receipt.run_id)!;
+    const inbox = "ingress/" + receipt.request_id;
+    await checkDenied("POST", inbox + "/cancel");
+    expect(store.getBusinessRun(run.id)?.status).toBe("queued");
+    expect((await call("foreman", "POST", inbox + "/cancel")).status).toBe(200);
+    expect(store.getBusinessRun(run.id)?.status).toBe("cancelled");
+    await checkDenied("POST", inbox + "/retry");
+    expect(store.getBusinessRun(run.id)?.status).toBe("cancelled");
+    expect((await call("foreman", "POST", inbox + "/retry")).status).toBe(200);
+    expect(store.getBusinessRun(run.id)?.status).toBe("queued");
+
+    const hookInput = { project_id: project.id, target_url: "https://local.invalid/notify",
+      event_types: ["run.created"], secret_ref: "vault://fixture/delivery", enabled: false };
+    await checkDenied("POST", base + "/delivery-webhooks", hookInput);
+    expect(app.deliveries.list(owner.id)).toHaveLength(0);
+    const hook = await call("foreman", "POST", base + "/delivery-webhooks", hookInput);
+    expect(hook.status).toBe(201);
+    const { id } = await hook.json() as { id: string };
+    const subscription = "delivery-webhooks/" + id;
+    await checkDenied("PATCH", subscription, { max_attempts: 7, business_system_id: other.id });
+    expect(app.deliveries.get(id)?.maxAttempts).toBe(5);
+    expect((await call("foreman", "PATCH", subscription, { max_attempts: 7 })).status).toBe(200);
+    expect(app.deliveries.get(id)?.maxAttempts).toBe(7);
+
+    // Keep the subscription disabled throughout. No HTTP request can leave this fixture.
+    const event = store.appendEvent("business-run.created", { businessSystemId: owner.id, runId: run.id });
+    const delivery = store.uuid();
+    expect(store.createDelivery({ id: delivery, subscriptionId: id, eventId: event.id,
+      eventType: "run.created", payload: "{}", createdAt: event.createdAt, updatedAt: event.createdAt })).toBe(true);
+    store.db.query("UPDATE deliveries SET status='failed' WHERE id=?").run(delivery);
+    const path = "deliveries/" + delivery;
+    expect((await call("viewer", "GET", path)).status).toBe(200);
+    await checkDenied("POST", path + "/retry", undefined, true);
+    expect(app.deliveries.getDelivery(delivery)?.status).toBe("failed");
+    expect((await call("operator", "POST", path + "/retry")).status).toBe(202);
+    expect(app.deliveries.getDelivery(delivery)?.status).toBe("queued");
+    await checkDenied("POST", path + "/cancel", undefined, true);
+    expect(app.deliveries.getDelivery(delivery)?.status).toBe("queued");
+    expect((await call("foreman", "POST", path + "/cancel")).status).toBe(200);
+    expect(app.deliveries.getDelivery(delivery)?.status).toBe("cancelled");
+    await checkDenied("DELETE", subscription);
+    expect(app.deliveries.get(id)).toBeDefined();
+    expect((await call("admin", "DELETE", subscription)).status).toBe(200);
+    expect(app.deliveries.get(id)).toBeUndefined();
+  } finally {
+    if (previous.scopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = previous.scopes;
+    if (previous.csrf === undefined) delete process.env.MAO_CSRF_TOKEN; else process.env.MAO_CSRF_TOKEN = previous.csrf;
+    await app.shutdown();
+  }
+});
+
 test("scoped SSE filters foreign events and redacts event payloads", async () => {
   const previous = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };
   process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ viewer: { role: "viewer", business_systems: ["allowed"] } });
