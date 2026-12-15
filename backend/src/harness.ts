@@ -135,6 +135,8 @@ export interface HarnessSessionRequest {
   env?: Record<string, string>;
   resumeId?: string;
   requireSessionResume?: boolean;
+  /** Permit a single in-session continuation of truncated prose, before any tool or business event. */
+  continueTruncatedText?: boolean;
   onOfficialSession?: (sessionId: string) => Promise<void>;
   /** Forward the official Harness tool surface for this Foreman turn. */
   nativeToolPassthrough?: boolean;

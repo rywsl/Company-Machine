@@ -10,6 +10,7 @@
 - 实现：`backend/src/harness.ts#useAcpProcess`
 - 实现：`backend/src/harness.ts#harnessEndpointEnv`
 - 实现：`backend/src/acp.ts#AcpTransport`
+- 实现：`backend/src/acp.ts#acpStopOutcome`
 - 实现：`backend/src/acp.ts#defaultAcpSpawn`
 - 实现：`backend/src/harness-adapters.ts#ensureHarnessAdapter`
 - 实现：`backend/src/harness-verification.ts#verifyHarness`
@@ -49,9 +50,14 @@ Base URL 只接受 HTTP(S)，禁止用户信息、片段及携带凭据的查询
 
 ## 6. 错误
 
+ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺失或未知终态均保留异常原因。普通新业务会话只产生文本且没有工具、请求、未完成记录或传输异常时，首次 `max_tokens` 可在原会话接写一次。再次截断、已发生操作或其他不确定情形交由故障流程核对回执，不重放原任务。验证会话禁用接写。
+
 未启用适配器、无法确认指定模型或要求的会话模式、启动超时及供应方拒绝都应保留失败。验证区分 `RUNTIME_UNAVAILABLE、SESSION_FAILED、TEXT_ONLY_REQUIRED、TIMEOUT` 等原因。Registry 调用可报告 `MODEL_NOT_ALLOWED、TIMEOUT_NOT_INTEGRAL、TRANSCRIPT_FORMAT、TRANSCRIPT_MISSING`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/harness.test.ts#only accepts ACP end_turn and never continues after tool activity`
+- 验收：`backend/tests/harness.test.ts#continues truncated prose once in the same ACP session without replaying the task`
 
 - 验收：`backend/tests/foreman.test.ts#preserves a failed Kimi ACP startup without launching a CLI`
 - 验收：`backend/tests/business-runtime.test.ts#uses ACP from a configured Operator image without host ACP discovery`

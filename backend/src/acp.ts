@@ -27,6 +27,15 @@ export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cw
 
 const PROMPT_ID = 3;
 
+/** Only an explicit normal turn end can be considered for business acceptance. */
+export function acpStopOutcome(stopReason: unknown) {
+  if (stopReason === "end_turn") return "complete";
+  if (stopReason === "max_tokens") return "truncated";
+  if (stopReason === "cancelled") return "interrupted";
+  if (stopReason === "refusal") return "refused";
+  return "invalid";
+}
+
 type ExecutionParameter = "thinkingEffort" | "contextTokens" | "maxTurns";
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -442,6 +451,7 @@ class AcpSession implements HarnessSession {
   private previousMode?: string;
   private promptStarted = false;
   private nativeToolPassthrough = false;
+  private mayContinueText = false;
   private foremanMode?: HarnessSessionRequest["foremanMode"];
 
   get promptSubmitted(): boolean { return this.promptStarted; }
@@ -600,6 +610,7 @@ class AcpSession implements HarnessSession {
     this.receivedConfiguration.clear();
     this.workerMcp?.bind(this.id);
     this.promptStarted = true;
+    this.mayContinueText = request.continueTruncatedText === true && !request.resumeId && !this.workerMcp;
     await this.write({ jsonrpc: "2.0", id: PROMPT_ID, method: "session/prompt", params: {
       sessionId: this.id,
       prompt: [{ type: "text", text: harnessPrompt(request.contract, request.task) }],
@@ -716,6 +727,7 @@ class AcpSession implements HarnessSession {
       const message = decodeLine(line);
       if (!message) throw new AcpParseError("Invalid ACP JSON-RPC message", line);
       if (typeof message.method === "string" && (typeof message.id === "number" || typeof message.id === "string")) {
+        this.mayContinueText = false;
         const review = this.promptStarted ? this.foremanPlanPermission(message) : undefined;
         if (review && this.reviewPlan) {
           const callback = this.reviewPlan;
@@ -844,10 +856,13 @@ class AcpSession implements HarnessSession {
   async *events(): AsyncIterable<HarnessEvent> {
     const records = new AcpTextRecords();
     let transportFailure: string | undefined;
+    let promptId: number | string = PROMPT_ID;
+    let receivedText = false;
     try {
       for (const event of this.queued.splice(0)) {
         if (this.closed) return;
         if (event.type !== "session.finished" && event.type !== "session.failed" && (!event.sessionId || event.sessionId === this.id)) {
+          if (event.raw) this.mayContinueText = false;
           const failure = acpTransportFailureReason(event);
           if (failure) transportFailure = failure;
           else if (transportFailure && event.type !== "raw" && !isTransportFailureText(event.text)) transportFailure = undefined;
@@ -861,20 +876,34 @@ class AcpSession implements HarnessSession {
           if (this.closed) return;
           throw new Error("ACP closed before session/prompt response");
         }
-        if (message.id === PROMPT_ID) {
+        if (message.id === promptId) {
           const result = object(message.result);
           const rpcError = object(message.error);
           const stopReason = result?.stopReason;
           const reason = typeof rpcError?.message === "string" ? rpcError.message : rpcError ? "ACP session/prompt returned a JSON-RPC error" : undefined;
           const terminalFailure = reason ?? transportFailure;
-          const tail = records.finish(this.id, !terminalFailure);
+          const outcome = acpStopOutcome(stopReason);
+          const tail = records.finish(this.id, !terminalFailure && outcome === "complete");
           if (tail) yield tail;
+          if (this.mayContinueText && receivedText && !tail && !terminalFailure && outcome === "truncated") {
+            // Stay in the confirmed session. Never submit the original task again.
+            this.mayContinueText = false;
+            yield { type: "raw", sessionId: this.id, metadata: { stopReason, continuation: true }, raw: message };
+            if (this.closed) return;
+            promptId = "continue-text";
+            await this.write({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: {
+              sessionId: this.id, prompt: [{ type: "text", text: "Continue your interrupted response from where it stopped. Preserve completed work. Check receipts and do not repeat external actions." }],
+            } });
+            continue;
+          }
           yield {
             type: "raw", sessionId: this.id,
             metadata: {
               terminal: true,
               ...(terminalFailure ? { transportError: terminalFailure, reason: terminalFailure } : {}),
-              ...(stopReason === "refusal" ? { officialFailure: true } : {}),
+              ...(!terminalFailure && outcome !== "complete" ? { officialFailure: true, outcome,
+                ...(outcome === "invalid" ? { reason: "ACP invalid stop reason: " + (typeof stopReason === "string" ? stopReason.slice(0, 128) : "missing") } : {}),
+              } : {}),
               ...(stopReason !== undefined ? { stopReason } : {}),
             },
             raw: message,
@@ -887,6 +916,7 @@ class AcpSession implements HarnessSession {
         }
         const event = decodeAcpEvent(message);
         if (!event || (event.sessionId && event.sessionId !== this.id)) continue;
+        if (event.type !== "text.delta") this.mayContinueText = false;
         const terminal = event.type === "session.finished" || event.type === "session.failed";
         if (terminal && message.jsonrpc === "2.0") continue;
         const failure = acpTransportFailureReason(event);
@@ -901,7 +931,11 @@ class AcpSession implements HarnessSession {
             return;
           }
         }
-        yield* records.write({ ...event, sessionId: this.id });
+        for (const item of records.write({ ...event, sessionId: this.id })) {
+          if (item.type !== "text.delta") this.mayContinueText = false;
+          else if (item.text?.trim()) receivedText = true;
+          yield item;
+        }
         if (terminal) return;
       }
     } catch (error) {
