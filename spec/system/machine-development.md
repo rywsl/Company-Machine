@@ -10,6 +10,8 @@
 - 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
 - 实现：`backend/src/machine-local.ts#prepareLocalMachine`
 - 实现：`backend/src/machine-web-local.ts#startLocalWebMachine`
+- 实现：`backend/src/machine-git-local.ts#LocalMachineGit`
+- 实现：`backend/src/machine-git-pack.ts#readGitBundle`
 - 实现：`backend/src/machine-development-types.ts#parseMachineScope`
 - 实现：`backend/src/machine-development-types.ts#machinePathOwner`
 - 实现：`backend/src/machine-development-types.ts#privateMachineTrial`
@@ -47,6 +49,7 @@
 6. `machine.call` 指定私有 `revisionId` 时，在执行前、读取回执和提交时核对当前开发者身份、工位领取权、编辑授权、修订所有者、归属与发布基线。试运行的状态按 Machine、所有者和修订隔离。回执带有 `trial=true`、`revisionId`、`ownershipDigest`、`sourceRef` 和 `publishedSourceRef`。试运行不能连接生产数据库或登记正式产物。相同请求复用试运行回执，授权、版本和提交异常不得自动重跑。
 7. 本机模式使用 Bun 子进程执行可信 Machine。每次调用使用单独的临时目录和用户目录，运行依赖安装在解包后的源码内，禁用安装脚本，有 Bun 锁文件时冻结版本。执行前仍需核验来源、调用者、授权和共享范围。终端工作目录限定在源码内。已批准的数据库连接沿用平台分配的本机回环中继。
 8. 本机 Web Machine 使用发布源码中的 Bun 或兼容 JavaScript 入口，分配独立回环端口，按 `healthPath` 验证并由原网关控制入口。发布摘要绑定源码和运行配置。关闭实例或控制面退出时回收服务进程。仅有容器镜像、依赖容器构建且缺少本机入口的服务返回 `MACHINE_LOCAL_ENTRY_REQUIRED`。
+9. 检测到 Git 时使用已有可执行文件。缺少 Git 时由 Bun 读写 Machine 的 SHA-1 裸仓库，支持普通文件的检出、提交、分支、冲突草稿、历史、差异与归档恢复。归档仍使用 Git bundle，恢复核对摘要、引用和对象关系。内置读取器支持自包含的 SHA-1 包，单包展开数据与增量累计上限为 512 MiB。外部仓库的克隆、远程推送等不属于该本机仓库实现。
 
 ## 6. 错误
 
@@ -58,6 +61,8 @@
 
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs real tools and terminals with isolated state, stdin and a private environment`
 - 验收：`backend/tests/machine-web-runtime.test.ts#local Web Machines serve pinned Bun and Node sources on distinct loopback ports and stop on close`
+- 验收：`backend/tests/machine-web-runtime.test.ts#published local Bun revisions install dependencies and survive remapping, restart and rollback`
+- 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git preserves history, conflicting drafts and interoperable bundles without git`
 - 验收：`backend/tests/machine-development-trial.test.ts#private Machine revisions pin the published baseline and isolate trial state and products`
 - 验收：`backend/tests/machine-development.test.ts#Machine Git preserves competing commits, portable branches, history and immutable releases`
 - 验收：`backend/tests/machine-development.test.ts#Operator edits to Foreman-owned paths create a request that Foreman can merge`

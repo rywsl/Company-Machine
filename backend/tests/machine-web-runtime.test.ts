@@ -12,6 +12,7 @@ import { MachineWebPlatform } from "../src/machine-web-platform";
 import { LocalBlobProvider } from "../src/providers";
 import { createApp, startServer } from "../src/server";
 import { LocalProvider } from "../src/legacy/sandbox";
+import { selectedContainerProvider } from "../runtime/selected";
 import { startMachineWebInstance } from "../src/machine-web-instance";
 import { MachinePostgres } from "../src/machine-postgres";
 import { createZip } from "../src/zip";
@@ -215,11 +216,18 @@ test("recovery discards a candidate when its final state read fails and retries 
   }
 });
 
-if (process.env.MAO_TEST_WEB_RUNTIME === "1") test("published OCI revisions preserve their data plane through remapping, restart and rollback", {timeout:240_000}, async () => {
+test("published local Bun revisions install dependencies and survive remapping, restart and rollback", { timeout: 90_000 },
+  async () => verifyPublishedWebMachine(true));
+
+if (process.env.MAO_TEST_WEB_RUNTIME === "1") test("published OCI revisions preserve their data plane through remapping, restart and rollback", {timeout:240_000},
+  async () => verifyPublishedWebMachine(false));
+
+async function verifyPublishedWebMachine(local: boolean) {
   const root = mkdtempSync(join(tmpdir(),"mao-web-release-"));
   const workspace = {root:join(root,"workspace"),container:false};
   const source = join(workspace.root,"orders");
-  const options = {storageRoot:root,dbPath:join(root,"business.db"),legacyPath:join(root,"legacy.db"),port:0,dispatchWork:false};
+  const options = {storageRoot:root,dbPath:join(root,"business.db"),legacyPath:join(root,"legacy.db"),port:0,dispatchWork:false,
+    runtime:local ? new LocalProvider() : selectedContainerProvider(process.env.MAO_CONTAINER_RUNTIME === "kiri" ? "kiri" : "podman")};
   let app = startServer(options);
   try {
     const systemId = app.store.createBusinessSystem({name:"Local OCI verification"}).id;
@@ -231,11 +239,18 @@ if (process.env.MAO_TEST_WEB_RUNTIME === "1") test("published OCI revisions pres
     const ask = await dispatch("request",{scope,reason:"Open the local orders app"}) as MachineDevelopmentRecord;
     await dispatch("decide",{requestId:ask.state.pending!.id,decision:"approve",reason:"Approved for the orders app"});
     await mkdir(source,{recursive:true});
-    await writeFile(join(source,"Containerfile"),"FROM " + machineBaseImage + "\nWORKDIR /service\nCOPY app.ts /service/app.ts\nCMD [\"bun\",\"run\",\"app.ts\"]\n");
-    await writeFile(join(source,"machine.web.json"),JSON.stringify({internalPort:3444,healthPath:"/ready",containerfile:"Containerfile"}));
+    if (local) {
+      await mkdir(join(source,"library"));
+      await writeFile(join(source,"library","package.json"),JSON.stringify({name:"orders-lib",version:"1.0.0",main:"index.ts"}));
+      await writeFile(join(source,"library","index.ts"),"export const ok = 200;");
+      await writeFile(join(source,"package.json"),JSON.stringify({ dependencies:{"orders-lib":"file:./library"},scripts:{postinstall:"exit 1"} }));
+    } else await writeFile(join(source,"Containerfile"),"FROM " + machineBaseImage + "\nWORKDIR /service\nCOPY app.ts /service/app.ts\nCMD [\"bun\",\"run\",\"app.ts\"]\n");
+    await writeFile(join(source,"machine.web.json"),JSON.stringify({internalPort:3444,healthPath:"/ready",
+      ...(local ? {entrypoint:"app.ts"} : {containerfile:"Containerfile"})}));
     const commit = async (label:string, expectedHead:string|null, healthy = true) => {
-      await writeFile(join(source,"app.ts"), 'Bun.serve({port:Number(process.env.PORT),fetch:r=>new URL(r.url).pathname==="/ready"?new Response(null,{status:'
-        + (healthy ? 200 : 503) + '}):Response.json({version:' + JSON.stringify(label) + ', basePath:process.env.MACHINE_BASE_PATH})});');
+      await writeFile(join(source,"app.ts"), (local ? 'import {ok} from "orders-lib";' : 'const ok = 200;')
+        + 'Bun.serve({port:Number(process.env.PORT),fetch:r=>new URL(r.url).pathname==="/ready"?new Response(null,{status:'
+        + (healthy ? "ok" : 503) + '}):Response.json({version:' + JSON.stringify(label) + ', basePath:process.env.MACHINE_BASE_PATH})});');
       const result = await dispatch("commit",{workspaceDir:"orders",expectedHead,branch:"main",message:label}) as {commit:string};
       return result.commit;
     };
@@ -284,4 +299,4 @@ if (process.env.MAO_TEST_WEB_RUNTIME === "1") test("published OCI revisions pres
     await app.shutdown();
     await rm(root,{recursive:true,force:true,maxRetries:5});
   }
-});
+}
