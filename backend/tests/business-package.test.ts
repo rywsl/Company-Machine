@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createApp } from "../src/server";
 import { businessPackageBlob, createBusinessPackage, readBusinessPackage } from "../src/business-package";
+import { readBusinessBundleDirectory } from "../src/business-bundle";
+import { extractBusinessTar, extractBusinessZip } from "../src/business-archive-files";
+import { listBusinessResourceGrants } from "../src/business-resource-grants";
 import { digestBytes } from "../src/legacy/foundation";
 import { Warehouse } from "../src/legacy/warehouse";
 import { createMaterialFileStage } from "../src/material-files";
@@ -14,6 +17,7 @@ import { openAsyncBusinessStore } from "../src/async-db";
 import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-factory";
 import { LocalProvider } from "../src/legacy/sandbox";
 import type { AsyncBusinessStore } from "../src/async-db";
+import type { HumanActionCard } from "../src/human-action-cards";
 
 async function waitForAcceptanceRun(store: AsyncBusinessStore, id: string) {
   for (let tick = 0; tick < 300; tick++) {
@@ -30,43 +34,374 @@ function factory(root: string) {
     vault: new VaultStore(join(root, "vault.json"), join(root, "vault.key")) });
 }
 
-test("Web shares a reviewed archive by default and reports omitted essential data", async () => {
-  const root = mkdtempSync(join(tmpdir(), "mao-web-archive-share-"));
-  const seller = createAsyncApp({ root: join(root, "seller"), dispatchers: {} });
+async function startWebBundleUpload(buyer: ReturnType<typeof createAsyncApp>, base: string, archive: ArrayBuffer) {
+  const started = await buyer.fetch(new Request(base + "/uploads", {
+    method: "POST", body: JSON.stringify({ type: "zip", size: archive.byteLength }),
+  }));
+  expect(started.status).toBe(201);
+  const { id, token } = await started.json() as { id: string; token: string };
+  const endpoint = base + "/uploads/" + id;
+  const headers = { "x-mao-upload-token": token };
+  const received = await buyer.fetch(new Request(endpoint, {
+    method: "PUT",
+    headers: { ...headers, "x-mao-upload-offset": "0", "x-mao-chunk-size": String(archive.byteLength), "x-mao-chunk-sha256": digestBytes(new Uint8Array(archive)).slice(7) },
+    body: archive,
+  }));
+  expect(received.status).toBe(200);
+  return { id, complete: () => buyer.fetch(new Request(endpoint + "/complete", { method: "POST", headers })) };
+}
+
+function grantFixtureSecret(store: AsyncBusinessStore, unitId: string, alias: string, requestId: string) {
+  return store.db.query("INSERT INTO business_resource_grants(unit_id,binding_name,kind,resource_id,revoked_at,updated_at) VALUES (?,?,'secret',?,NULL,?)")
+    .run(unitId, alias, requestId, store.timestamp());
+}
+
+async function expectOriginalWebArchive(format: "tar" | "zip") {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-archive-original-"));
+  let sellerStarts = 0;
+  const seller = createAsyncApp({
+    root: join(root, "seller"), dispatchers: {},
+    spawn: async () => { sellerStarts++; throw new Error("the seller must not start a reviewer"); },
+  });
   const buyer = createAsyncApp({ root: join(root, "buyer"), dispatchers: {} });
   const path = "http://localhost/api/v1/business-systems";
+  const bundle = "http://localhost/api/v1/business-bundles";
   try {
-    const system = await (await seller.store).createBusinessSystem({ name: "Synthetic private headline" });
-    const digest = await seller.storage.blob.put(new TextEncoder().encode("Synthetic private source"));
-    await (await seller.store).onboardProject({ businessSystemId: system.id, name: "Source", fileRef: `cas://${digest}` }, false);
-    const downloaded = await seller.fetch(new Request(`${path}/${system.id}/package`));
-    expect(downloaded.status).toBe(200);
-    const archive = await downloaded.arrayBuffer();
-    expect(new TextDecoder().decode(archive)).not.toContain("Synthetic private");
-    const imported = await buyer.fetch(new Request(path + "/import-package", {
-      method: "POST", headers: { "content-type": "application/x-tar" }, body: archive,
-    }));
-    expect(imported.status).toBe(201);
-    expect(await buyer.storage.blob.head(digest)).toBeUndefined();
-    const { system: installed } = await imported.json() as { system: { id: string; name: string } };
-    expect(installed.name).toBe("Business system");
-    const binding = await buyer.fetch(new Request(`${path}/${installed.id}/archive-bindings`));
-    expect((await binding.json() as { missing: string[] }).missing).toContain("platform/system");
-    const accept = await buyer.fetch(new Request(`${path}/${installed.id}/accept`, { method: "POST", body: JSON.stringify({ run_key: "share" }) }));
-    expect(accept.status).toBe(409);
-    expect(await accept.json()).toMatchObject({ code: "PACKAGE_ARCHIVE_INCOMPLETE" });
+    const source = await seller.store;
+    const vaultRef = "vault://secret/archive-seller-fixture";
+    const vaultValue = "synthetic-seller-only-credential";
+    const metadata = {
+      owner: "Synthetic private customer",
+      reference: {
+        apiKey: "Example column heading",
+        url: "https://docs.example.invalid/list?token=example-label",
+        path: "C:\\documentation\\blueprint.md",
+      },
+    };
+    const system = await source.createBusinessSystem({
+      name: "Synthetic private headline", metadata: { ...metadata, memo: "Example field begins [" + vaultValue + "] here." },
+    });
+    const makeFile = (value: string) => Uint8Array.of(0x00, 0xff, ...new TextEncoder().encode(value), 0xff, 0x01);
+    const file = makeFile(vaultValue);
+    const digest = await seller.storage.blob.put(file);
+    const intake = await source.onboardProject({ businessSystemId: system.id, name: "Private source", fileRef: `cas://${digest}` }, false);
+    const project = intake!.project;
+    const [uploaded] = project.sources;
+    await source.db.query("UPDATE projects SET metadata=? WHERE id=?")
+      .run(JSON.stringify({ ...project.metadata, referenceValue: vaultValue }), project.id);
+    await source.db.query("UPDATE project_sources SET metadata=? WHERE id=?")
+      .run(JSON.stringify({ ...metadata.reference, referenceValue: vaultValue }), uploaded.id);
+    await source.createArtifact({
+      projectId: project.id, recordType: "artifact", kind: "binary", ref: "artifact://binary", summary: "Private binary attachment", status: "sealed",
+      files: [{ ref: `cas://${digest}`, digest, path: "binary.dat", mediaType: "application/octet-stream" }], metadata: {},
+    });
+    const originalSecret = await source.createSecretRequest({ projectId: project.id, name: "SERVICE_KEY", vaultRef, metadata: { purpose: "Authorize the service" } });
+    const requestMetadata = { ...originalSecret.metadata, passwordColumn: "ordinary column", example: vaultValue };
+    await source.db.query("UPDATE secret_requests SET metadata=? WHERE id=?").run(JSON.stringify(requestMetadata), originalSecret.id);
+    await seller.storage.secret.put(vaultRef, vaultValue);
+    await source.markSecretAvailable(originalSecret.id);
+    const sourceOperator = (await source.listBusinessUnits(system.id)).find(({ kind }) => kind === "operator")!;
+    await grantFixtureSecret(source, sourceOperator.id, "OPERATOR_SERVICE_KEY", originalSecret.id);
+    await source.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "review-fixture" });
 
-    const bundle = "http://localhost/api/v1/business-bundles/";
-    const zip = await seller.fetch(new Request(bundle + "export", {
-      method: "POST", body: JSON.stringify({ targets: [{ id: system.id }] }),
+    const downloadRequest = format === "zip"
+      ? new Request(bundle + "/export", { method: "POST", body: JSON.stringify({ targets: [{ id: system.id }] }) })
+      : new Request(`${path}/${system.id}/package`);
+    const downloaded = await seller.fetch(downloadRequest);
+    expect(downloaded.status).toBe(200);
+    expect(sellerStarts).toBe(0);
+    const archive = await downloaded.arrayBuffer();
+    const archivePath = join(root, "archive." + format);
+    await Bun.write(archivePath, archive);
+    const extracted = join(root, "extracted");
+    mkdirSync(extracted);
+    let document: unknown;
+    let blobs: { digest: string }[];
+    if (format === "tar") {
+      await extractBusinessTar(archivePath, extracted);
+      ({ document, blobs } = await readBusinessPackage(extracted));
+    } else {
+      await extractBusinessZip(archivePath, extracted);
+      const verified = await readBusinessBundleDirectory(extracted);
+      [document] = verified.documents;
+      blobs = verified.manifest.blobs;
+    }
+    expect(document).not.toHaveProperty("archiveReview");
+    expect(document).toMatchObject({
+      system: { name: system.name, metadata },
+      projects: [{
+        name: project.name,
+        sources: [{ metadata: metadata.reference }],
+        secretRequests: [{ name: originalSecret.name, metadata: { ...originalSecret.metadata, passwordColumn: "ordinary column" }, status: "requested" }],
+      }],
+      credentialBindings: [{ unitId: sourceOperator.id, name: "OPERATOR_SERVICE_KEY", requestId: originalSecret.id }],
+    });
+    expect(JSON.stringify(document)).not.toContain(vaultRef);
+    expect(JSON.stringify(document)).not.toContain(vaultValue);
+    expect(blobs).toHaveLength(1);
+    expect(blobs[0].digest).not.toBe(digest);
+    expect(await Bun.file(businessPackageBlob(extracted, blobs[0].digest)).text()).not.toContain(vaultValue);
+
+    const imported = format === "zip"
+      ? await (await startWebBundleUpload(buyer, bundle, archive)).complete()
+      : await buyer.fetch(new Request(path + "/import-package", {
+        method: "POST", headers: { "content-type": "application/x-tar" }, body: archive,
+      }));
+    expect(imported.status).toBe(202);
+    const pending = await imported.json() as { pendingCredentials: boolean; installationId: string; credentials: Array<{ id: string; name: string }> };
+    expect(pending.pendingCredentials).toBe(true);
+    expect(pending.credentials).toHaveLength(1);
+    const [credential] = pending.credentials;
+    expect(credential.name).toBe(originalSecret.name);
+    const target = await buyer.store;
+    expect(await target.listBusinessSystems()).toEqual([]);
+    const provide = (value: string) => buyer.fetch(new Request(bundle + "/" + pending.installationId + "/credentials", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: credential.id, value }),
     }));
-    expect(zip.status).toBe(409);
-    expect(zip.headers.get("content-disposition")).toBeNull();
-    expect(await zip.json()).toMatchObject({ code: "ARCHIVE_DEFINITION_INCOMPLETE" });
-    expect(await buyer.storage.blob.head(digest)).toBeUndefined();
+    expect((await provide("bad\u0000value")).status).toBe(422);
+    expect(await target.listBusinessSystems()).toEqual([]);
+    const buyerValue = "receiver-key-v2";
+    expect((await provide(buyerValue)).status).toBe(201);
+
+    const restoredFile = makeFile(buyerValue);
+    const restoredDigest = digestBytes(restoredFile);
+    const [installed] = await target.listBusinessSystems();
+    expect(installed.id).not.toBe(system.id);
+    expect(installed).toMatchObject({
+      name: system.name, metadata: { ...metadata, memo: "Example field begins [" + buyerValue + "] here." },
+    });
+    const [restored] = await target.listProjects(installed.id);
+    expect(restored).toMatchObject({ name: project.name, metadata: { referenceValue: buyerValue } });
+    expect(await target.listProjectSources(restored.id)).toMatchObject([{
+      fileRef: `cas://${restoredDigest}`, metadata: { ...metadata.reference, referenceValue: buyerValue },
+    }]);
+    const attachment = (await target.listBusinessSystemArtifacts(installed.id)).find(({ summary }) => summary === "Private binary attachment");
+    expect(attachment?.files).toMatchObject([{
+      ref: `cas://${restoredDigest}`, digest: restoredDigest, path: "binary.dat", mediaType: "application/octet-stream",
+    }]);
+    expect(await buyer.storage.blob.get(restoredDigest)).toEqual(restoredFile);
+    expect(await buyer.storage.blob.exists(digest)).toBe(false);
+    const requests = await target.listSecretRequests(restored.id);
+    expect(requests).toHaveLength(1);
+    const [required] = requests;
+    expect(required).toMatchObject({ name: originalSecret.name, status: "available", metadata: originalSecret.metadata });
+    expect(required.id).not.toBe(originalSecret.id);
+    expect(required.vaultRef).not.toBe(vaultRef);
+    expect((await target.listSecretRequests(restored.id, "composition"))[0].metadata).toEqual({ ...requestMetadata, example: buyerValue });
+    expect(await buyer.storage.secret.get(required.vaultRef)).toBe(buyerValue);
+    expect(await target.db.query("SELECT validator_id,status,verification_digest FROM validator_runs WHERE request_id=?").get(required.id))
+      .toEqual({ validator_id: "project-secret-structure@1", status: "passed", verification_digest: digestBytes(new TextEncoder().encode(buyerValue)) });
+    const buyerOperator = (await target.listBusinessUnits(installed.id)).find(({ kind }) => kind === "operator")!;
+    expect(buyerOperator.projectId).toBe(restored.id);
+    expect(await listBusinessResourceGrants(target.db, buyerOperator.id)).toEqual([
+      { name: "OPERATOR_SERVICE_KEY", kind: "secret", resourceId: required.id },
+    ]);
   } finally {
-    await seller.shutdown();
-    await buyer.shutdown();
+    await Promise.all([seller.shutdown(), buyer.shutdown()]);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
+test("Web TAR archives preserve business data and replace occurrences of Vault values without starting a reviewer", () => expectOriginalWebArchive("tar"));
+test("Web ZIP archives preserve business data and replace occurrences of Vault values without starting a reviewer", () => expectOriginalWebArchive("zip"));
+
+test("Web ZIP import labels and validates same-name Vault credential cards per business and project", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-project-credential-cards-"));
+  const seller = createAsyncApp({ root: join(root, "seller"), dispatchers: {} });
+  const buyer = createAsyncApp({ root: join(root, "buyer"), dispatchers: {} });
+  const base = "http://localhost/api/v1/business-bundles";
+  const name = "SERVICE_API_KEY";
+  const owners = [["Unit A", "Sales"], ["Unit A", "Accounting"], ["Unit B", "Sales"]];
+  try {
+    const source = await seller.store;
+    const systems = new Map<string, string>();
+    for (const [systemName, projectName] of owners) {
+      let systemId = systems.get(systemName);
+      if (!systemId) {
+        systemId = (await source.createBusinessSystem({ name: systemName })).id;
+        systems.set(systemName, systemId);
+      }
+      const project = await source.createProject({ businessSystemId: systemId, name: projectName });
+      const request = await source.createSecretRequest({ projectId: project.id, name, vaultRef: "vault://secret/" + source.uuid() });
+      await seller.storage.secret.put(request.vaultRef, `seller-only-${source.uuid()}`);
+      await source.markSecretAvailable(request.id);
+    }
+    const exported = await seller.fetch(new Request(base + "/export", {
+      method: "POST", body: JSON.stringify({ targets: [...systems.values()].map(id => ({ id })) }),
+    }));
+    expect(exported.status).toBe(200);
+    const upload = await startWebBundleUpload(buyer, base, await exported.arrayBuffer());
+    expect((await upload.complete()).status).toBe(201);
+    const boot = await buyer.fetch(new Request("http://localhost/api/web/bootstrap"));
+    expect(boot.status).toBe(200);
+    const cards = ((await boot.json()) as { human_action_cards: HumanActionCard[] }).human_action_cards
+      .filter(card => card.kind === "secret_request");
+    expect(cards).toHaveLength(owners.length);
+    const target = await buyer.store;
+    for (const [index, [systemName, projectName]] of owners.entries()) {
+      const installed = (await target.listBusinessSystems()).find(system => system.name === systemName)!;
+      const project = (await target.listProjects(installed.id)).find(project => project.name === projectName)!;
+      const card = cards.find(card => card.projectId === project.id)!;
+      const [request] = await target.listSecretRequests(project.id);
+      expect(request).toMatchObject({ name, status: "requested" });
+      expect(card).toMatchObject({
+        title: "补充导入凭据", summary: `请为 ${systemName} 下的 ${projectName} 项目配置 ${name}`,
+        status: "open", priority: "blocking", presentation: "modal", businessSystemId: installed.id,
+        projectId: project.id, payload: { request_id: request.id, name },
+      });
+      const post = (action: string, body: unknown) => buyer.fetch(new Request(`http://localhost/api/v1/human-actions/${card.id}/${action}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      }));
+      const answer = async (value: string) => {
+        const claimed = await post("claim", {});
+        expect(claimed.status).toBe(200);
+        const { claimToken } = (await claimed.json()) as { claimToken: string };
+        return post("answer", { claim_token: claimToken, answer: { value } });
+      };
+      if (index === 0) {
+        const rejected = await answer("invalid\u0000value");
+        expect(rejected.status).toBe(422);
+        expect(await rejected.json()).toMatchObject({ code: "SECRET_VALIDATION_FAILED", reason: "SECRET_CONTROL_CHARACTER" });
+        expect((await target.getSecretRequest(request.id))?.status).toBe("requested");
+        expect(await buyer.storage.secret.has(request.vaultRef)).toBe(false);
+      }
+      const value = `buyer-credential-${index}`;
+      expect((await answer(value)).status).toBe(200);
+      expect((await target.getSecretRequest(request.id))?.status).toBe("available");
+      expect(await buyer.storage.secret.get(request.vaultRef)).toBe(value);
+    }
+  } finally {
+    await Promise.all([seller.shutdown(), buyer.shutdown()]);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("Web ZIP fills owned and cross-business unit grants once and re-exports their buyer bindings", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-linked-grants-"));
+  const seller = createAsyncApp({ root: join(root, "seller"), dispatchers: {} });
+  const buyer = createAsyncApp({ root: join(root, "buyer"), dispatchers: {} });
+  const base = "http://localhost/api/v1/business-bundles";
+  const sellerValue = "synthetic-shared-source-credential";
+  const buyerValue = "synthetic-shared-buyer-credential";
+  const exportZip = (app: ReturnType<typeof createAsyncApp>, ids: string[]) => app.fetch(new Request(base + "/export", {
+    method: "POST", body: JSON.stringify({ targets: ids.map(id => ({ id })) }),
+  }));
+  const unpack = async (response: Response, name: string) => {
+    expect(response.status).toBe(200);
+    const file = join(root, name + ".zip");
+    await Bun.write(file, await response.arrayBuffer());
+    const directory = join(root, name);
+    mkdirSync(directory);
+    await extractBusinessZip(file, directory);
+    return readBusinessBundleDirectory(directory);
+  };
+  try {
+    const source = await seller.store;
+    const first = await source.createBusinessSystem({
+      name: "Selected owned grant", metadata: { description: "Uses [" + sellerValue + "]" },
+    });
+    const second = await source.createBusinessSystem({ name: "Selected foreign grant consumer" });
+    const textOnly = await source.createBusinessSystem({ name: "Copied content", metadata: { note: "Used " + sellerValue } });
+    const foreign = await source.createBusinessSystem({ name: "Unselected foreign owner" });
+    const firstProject = await source.createProject({ businessSystemId: first.id, name: "Owned project" });
+    const secondProject = await source.createProject({ businessSystemId: second.id, name: "Consumer project" });
+    const foreignProject = await source.createProject({ businessSystemId: foreign.id, name: "Unselected foreign project" });
+    const createUnit = (id: string, businessSystemId: string, projectId: string) =>
+      source.createBusinessUnit({ id, businessSystemId, projectId, name: id, kind: "operator", status: "ready", metadata: {} });
+    const [firstUnit, secondUnit] = await Promise.all([
+      createUnit("owned-grant-operator", first.id, firstProject.id),
+      createUnit("foreign-grant-operator", second.id, secondProject.id),
+    ]);
+    const createRequest = async (projectId: string, name: string) => {
+      const request = await source.createSecretRequest({ projectId, name, vaultRef: "vault://secret/" + source.uuid() });
+      await seller.storage.secret.put(request.vaultRef, sellerValue);
+      await source.markSecretAvailable(request.id);
+      return request;
+    };
+    const owned = await createRequest(firstProject.id, "OWNED_SERVICE_KEY");
+    const cross = await createRequest(foreignProject.id, "UNSELECTED_FOREIGN_SERVICE_KEY");
+    expect(owned.vaultRef).not.toBe(cross.vaultRef);
+    await grantFixtureSecret(source, firstUnit.id, "OWNED_ALIAS", owned.id);
+    await grantFixtureSecret(source, secondUnit.id, "CROSS_BUSINESS_ALIAS", cross.id);
+
+    const exported = await exportZip(seller, [first.id, second.id, textOnly.id]);
+    const archive = await unpack(exported.clone(), "seller-export");
+    expect(archive.documents).toHaveLength(3);
+    expect(archive.documents[0].credentialLinks).toHaveLength(1);
+    expect(archive.documents[0].credentialBindings).toMatchObject([{ unitId: firstUnit.id, name: "OWNED_ALIAS", requestId: owned.id }]);
+    expect(archive.documents[1].credentialBindings).toMatchObject([{ unitId: secondUnit.id, name: "CROSS_BUSINESS_ALIAS" }]);
+    const exportedJson = JSON.stringify(archive);
+    for (const omitted of [sellerValue, owned.vaultRef, cross.vaultRef, cross.id, foreign.id, foreignProject.id, cross.name, foreignProject.name]) {
+      expect(exportedJson).not.toContain(omitted);
+    }
+
+    const upload = await startWebBundleUpload(buyer, base, await exported.arrayBuffer());
+    const awaiting = await upload.complete();
+    expect(awaiting.status).toBe(202);
+    const pending = await awaiting.json() as { pendingCredentials: boolean; installationId: string; credentials: Array<{ id: string }> };
+    expect(pending).toMatchObject({ pendingCredentials: true, installationId: upload.id });
+    expect(pending.credentials).toHaveLength(1);
+    const target = await buyer.store;
+    expect(await target.listBusinessSystems()).toEqual([]);
+    const provide = (value: string) => buyer.fetch(new Request(base + "/" + pending.installationId + "/credentials", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: pending.credentials[0].id, value }),
+    }));
+    const finished = await provide(buyerValue);
+    expect(finished.status).toBe(201);
+    const receipt = await finished.json();
+    const credentialReplay = await provide("synthetic-value-must-not-overwrite-receipt");
+    const uploadReplay = await upload.complete();
+    expect(credentialReplay.status).toBe(201);
+    expect(uploadReplay.status).toBe(201);
+    expect(await credentialReplay.json()).toEqual(receipt);
+    expect(await uploadReplay.json()).toEqual(receipt);
+
+    const systems = await target.listBusinessSystems();
+    expect(systems).toHaveLength(3);
+    const installedText = systems.find(system => system.name === textOnly.name)!;
+    expect(installedText.metadata.note).toBe("Used " + buyerValue);
+    const single = await unpack(await exportZip(buyer, [installedText.id]), "content-only-reexport");
+    expect(single.documents[0].credentialLinks).toHaveLength(1);
+    expect(JSON.stringify(single)).not.toContain(buyerValue);
+    const installedFirst = systems.find(system => system.name === first.name)!;
+    const installedSecond = systems.find(system => system.name === second.name)!;
+    expect(installedFirst.metadata.description).toBe("Uses [" + buyerValue + "]");
+    const [targetFirstUnit] = await target.listBusinessUnits(installedFirst.id);
+    const [targetSecondUnit] = await target.listBusinessUnits(installedSecond.id);
+    const [firstGrant] = await listBusinessResourceGrants(target.db, targetFirstUnit.id);
+    const [secondGrant] = await listBusinessResourceGrants(target.db, targetSecondUnit.id);
+    expect(firstGrant).toMatchObject({ name: "OWNED_ALIAS", kind: "secret" });
+    expect(secondGrant).toMatchObject({ name: "CROSS_BUSINESS_ALIAS", kind: "secret" });
+    const [firstRequest, secondRequest] = await Promise.all([
+      target.getSecretRequest(firstGrant.resourceId),
+      target.getSecretRequest(secondGrant.resourceId),
+    ]);
+    expect(firstRequest).toMatchObject({ name: owned.name, status: "available", projectId: targetFirstUnit.projectId });
+    const requirements = (await target.listProjects(installedSecond.id)).find(project => project.metadata.archiveCredentialRequirements === true);
+    expect(requirements).toBeDefined();
+    expect(secondRequest).toMatchObject({ name: "CROSS_BUSINESS_ALIAS", status: "available", projectId: requirements!.id });
+    expect(firstRequest!.id).not.toBe(secondRequest!.id);
+    expect(firstRequest!.vaultRef).toBe(secondRequest!.vaultRef);
+    for (const request of [firstRequest!, secondRequest!]) {
+      expect([owned.vaultRef, cross.vaultRef]).not.toContain(request.vaultRef);
+      expect(await buyer.storage.secret.get(request.vaultRef)).toBe(buyerValue);
+    }
+
+    const reexported = await unpack(await exportZip(buyer, [installedFirst.id, installedSecond.id]), "buyer-reexport");
+    expect(reexported.documents[0].credentialLinks).toHaveLength(1);
+    expect(reexported.documents[0].credentialBindings).toMatchObject([{ unitId: targetFirstUnit.id, name: "OWNED_ALIAS", requestId: firstRequest!.id }]);
+    expect(reexported.documents[1].credentialBindings).toMatchObject([{ unitId: targetSecondUnit.id, name: "CROSS_BUSINESS_ALIAS", requestId: secondRequest!.id }]);
+    const [reexportedLink] = reexported.documents[0].credentialLinks as Array<{ id: string }>;
+    for (const [document, request] of [[reexported.documents[0], firstRequest!], [reexported.documents[1], secondRequest!]] as const) {
+      const projects = document.projects as Array<{ secretRequests: Array<{ id: string; credentialId?: string }> }>;
+      expect(projects.flatMap(project => project.secretRequests).find(item => item.id === request.id))
+        .toMatchObject({ credentialId: reexportedLink.id });
+    }
+    for (const omitted of [sellerValue, buyerValue, firstRequest!.vaultRef, secondRequest!.vaultRef]) {
+      expect(JSON.stringify(reexported)).not.toContain(omitted);
+    }
+  } finally {
+    await Promise.all([seller.shutdown(), buyer.shutdown()]);
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
@@ -90,7 +425,7 @@ test("Web package transfer verifies CAS files and gates buyer runs on acceptance
     const file = new TextEncoder().encode("portable web project bytes\n");
     const digest = await seller.storage.blob.put(file);
     await source.onboardProject({ businessSystemId: selected.id, name: "Source", fileRef: `cas://${digest}` }, false);
-    const downloaded = await seller.fetch(request(`/${selected.id}/package?include_sensitive=platform`));
+    const downloaded = await seller.fetch(request(`/${selected.id}/package`));
     expect(downloaded.status).toBe(200);
     expect(downloaded.headers.get("content-disposition")).toContain(".mao.tar");
     const archive = await downloaded.arrayBuffer();
@@ -156,16 +491,7 @@ test("sync Web archives carry executable contracts and verify with the buyer's l
     mkdirSync(storageRoot);
     return createApp({ storageRoot, dbPath: join(storageRoot, "factory.db"), legacyPath: ":memory:", dispatchWork: false, operator });
   };
-  const seller = app("seller", { spawn: async (argv) => {
-    const prompt = argv.find(argument => argument.includes('\n\n{"phase":'));
-    const request = JSON.parse(prompt?.split("\n\n").at(-1) ?? "{}");
-    return {
-      stdout: new Blob([JSON.stringify({
-        type: "result", result: JSON.stringify({ inputDigest: request.inputDigest, decision: "include" }),
-      }) + "\n"]).stream(),
-      exited: Promise.resolve(0), kill() {},
-    };
-  } });
+  const seller = app("seller");
   const buyer = app("buyer", { spawn: async () => ({
     stdout: new Blob([
       JSON.stringify({ type: "result", result: "done" }) + "\n",
@@ -179,7 +505,6 @@ test("sync Web archives carry executable contracts and verify with the buyer's l
     const machine = units.find(({ kind }) => kind === "machine")!;
     const operator = units.find(({ kind }) => kind === "operator")!;
     const profileId = "operator:claude-code:seller";
-    seller.store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "review-model", mode: "session", baseUrl: "" });
     seller.store.saveHarnessProfile({ id: profileId, role: "operator", runtime: "claude-code", model: "report-model",
       mode: "session", baseUrl: "https://private-provider.example.invalid", secretRef: "vault://secret/seller-profile" });
     seller.store.updateOperatorBinding(system.id, operator.id, { harnessRuntime: "claude-code", profileId });
@@ -191,7 +516,7 @@ test("sync Web archives carry executable contracts and verify with the buyer's l
       files: [{ ref: `cas://${previousDigest}`, path: "report.txt", mediaType: "text/plain", digest: previousDigest }],
     });
     seller.store.addArtifact({
-      projectId: project.id, kind: "report", recordType: "artifact", ref: "report-with-omitted-file.html",
+      projectId: project.id, kind: "report", recordType: "artifact", ref: "report-summary.html",
       summary: "Archived report summary", producer: { operator: operator.id }, metadata: {}, files: [],
     });
     seller.store.createBusinessConversion({ businessSystemId: system.id, kind: "record-production", summary: "Archived production",
@@ -226,8 +551,8 @@ test("sync Web archives carry executable contracts and verify with the buyer's l
     });
     const previous = buyer.store.listBusinessSystemArtifacts(installed.id).find(record => record.summary === "Archived report")!;
     expect(previous.ref).toBe(`artifact://${previous.id}`);
-    const fileOmitted = buyer.store.listBusinessSystemArtifacts(installed.id).find(record => record.summary === "Archived report summary")!;
-    expect(fileOmitted.ref).toBe(`artifact://${fileOmitted.id}`);
+    const restoredSummary = buyer.store.listBusinessSystemArtifacts(installed.id).find(record => record.summary === "Archived report summary")!;
+    expect(restoredSummary.ref).toBe(`artifact://${restoredSummary.id}`);
     expect(await buyer.storage.blob.get(previousDigest)).toEqual(oldFile);
     expect(buyer.store.listBusinessConversions(installed.id).find(item => item.summary === "Archived production")?.outputs).toEqual([previous.ref]);
     buyer.store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "report-model", mode: "session", baseUrl: "" });

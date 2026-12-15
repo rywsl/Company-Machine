@@ -117,9 +117,10 @@ declare module "node:path" {
 declare module "node:fs/promises" {
   export const lstat: (path: string) => Promise<ReturnType<typeof import("node:fs").lstatSync>>;
   export const realpath: (path: string) => Promise<string>;
-  export const open: (path: string, flags: string | number) => Promise<{
+  export const open: (path: string, flags: string | number, mode?: number) => Promise<{
     read(buffer: Uint8Array, offset: number, length: number, position: number | null): Promise<{ bytesRead: number }>;
     write(buffer: Uint8Array, offset: number, length: number, position: number | null): Promise<{ bytesWritten: number }>;
+    writeFile(data: string | Uint8Array): Promise<void>;
     truncate(length: number): Promise<void>;
     sync(): Promise<void>;
     stat(): Promise<ReturnType<typeof import("node:fs").lstatSync>>;
@@ -128,6 +129,7 @@ declare module "node:fs/promises" {
   }>;
   export const copyFile: (source: string, target: string, mode?: number) => Promise<void>;
   export const mkdir: (...args: any[]) => Promise<void>;
+  export const mkdtemp: (prefix: string) => Promise<string>;
   export const rm: (...args: any[]) => Promise<void>;
   export const unlink: (path: string) => Promise<void>;
   export const readdir: (...args: any[]) => Promise<any[]>;

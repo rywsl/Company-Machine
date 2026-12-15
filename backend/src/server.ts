@@ -3073,17 +3073,18 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (namespaceDenied) return namespaceDenied;
       if (secretActionMatch[2] === "rotate") {
         if (record.status === "revoked") return response({ error: "secret request is already revoked" }, 409);
-        store.setSecretStatus(record.id, "revoked", "user", { reason: "rotation" });
-        await storage.secret.delete(record.vaultRef);
-        const rotated = store.createSecretRequest({ projectId: record.projectId, name: record.name, vaultRef: `vault://secret/${store.uuid()}`, metadata: { ...record.metadata, rotated_from: record.id } });
+        const rotated = store.revokeProjectSecret(record, true);
+        if (!rotated) return response({ error: "secret request changed while rotating" }, 409);
+        if (!store.hasProjectSecretReference(record.vaultRef, record.id)) await storage.secret.delete(record.vaultRef);
         events.publish("secret.rotated", { id: rotated.id, projectId: rotated.projectId, name: rotated.name, status: rotated.status });
         return response({ request_id: rotated.id, state: rotated.status }, 201);
       }
       const status = secretActionMatch[2] === "deny" ? "denied" : "revoked";
-      const updated = store.setSecretStatus(record.id, status, "user");
-      if (status === "revoked") await storage.secret.delete(record.vaultRef);
-      events.publish(`secret.${status}`, { id: record.id, projectId: record.projectId, name: record.name, status: updated?.status ?? status });
-      return response({ request_id: record.id, state: updated?.status ?? status }, 200);
+      const updated = status === "revoked" ? store.revokeProjectSecret(record) : store.setSecretStatus(record.id, status, "user");
+      if (!updated) return response({ error: "secret request changed while updating its status" }, 409);
+      if (status === "revoked" && !store.hasProjectSecretReference(record.vaultRef, record.id)) await storage.secret.delete(record.vaultRef);
+      events.publish(`secret.${status}`, { id: record.id, projectId: record.projectId, name: record.name, status: updated.status });
+      return response({ request_id: record.id, state: updated.status }, 200);
     }
     const secretValueMatch = url.pathname.match(/^\/api\/v1\/secrets\/requests\/([^/]+)\/value$/);
     if (secretValueMatch && request.method === "PUT") {

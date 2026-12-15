@@ -189,9 +189,9 @@ export const postgresResource: ExternalResourceAdapter = {
       });
     } finally { await db.close(); }
   },
-  async capture(config, directory, review, includeSensitive) {
+  async capture(config, directory, review, includeSensitive, substitutions) {
     const native = nativePostgresScope(config);
-    if (native) return captureNativePostgres(config, native, directory, review, includeSensitive);
+    if (native) return captureNativePostgres(config, native, directory, review, includeSensitive, substitutions);
     const { schema, tables, db } = postgresSettings(config);
     const manifest: SnapshotTable[] = [];
     const parts: ResourcePart[] = [];
@@ -243,9 +243,9 @@ export const postgresResource: ExternalResourceAdapter = {
       throw error;
     } finally { await db.close(); }
   },
-  async restore(config, files, restoreKey) {
+  async restore(config, files, restoreKey, substitutions) {
     const native = nativePostgresScope(config);
-    if (native) return restoreNativePostgres(config, native, files, restoreKey);
+    if (native) return restoreNativePostgres(config, native, files, restoreKey, substitutions);
     const manifestPath = files.get("postgresql.json");
     if (!manifestPath) throw new Error("PostgreSQL resource manifest missing");
     const manifest = versionedManifest(JSON.parse(await Bun.file(manifestPath).text()));

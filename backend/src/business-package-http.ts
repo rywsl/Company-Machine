@@ -13,7 +13,9 @@ import { FactoryError } from "./legacy/errors";
 import type { BlobProvider, SecretProvider } from "./providers";
 import type { BusinessSystem } from "./models";
 import { extractBusinessTar, writeArchiveStream, writeBusinessTar } from "./business-archive-files";
-import { publishArchiveDownload } from "./archive-transfer";
+import { publishArchiveDownload, stageArchiveCredentials } from "./archive-transfer";
+import { findBusinessArchiveInstallation } from "./archive-import-receipt";
+import { CompositionCredentials, linkedCredentials, restoreLinkedCredentials, type ArchiveCredentials } from "./archive-linked-credentials";
 import { scopeArchiveLinks } from "./archive-continuity";
 import { prepareArchiveDocument, installWithArchiveResources, withArchiveCuts } from "./archive-workflow";
 import type { ArchiveReviewContext } from "./archive-review";
@@ -60,23 +62,25 @@ async function readBounded(request: Request, limit: number): Promise<Uint8Array>
 export async function exportBusinessPackageResponse(systemId: string, options: PackageOptions, request = new Request("http://localhost/package")): Promise<Response> {
   let temp: string | undefined;
   try {
-    const secrets: string[] = [];
-    const includeSensitive = new URL(request.url).searchParams.getAll("include_sensitive");
-    const document = await withArchiveCuts([systemId], options, { includeSensitive }, async cuts => {
+    const composition = new CompositionCredentials();
+    const document = await withArchiveCuts([systemId], options, { mode: "composition" }, async cuts => {
       const source = await options.store.transaction(tx => {
         const snapshot = new AsyncBusinessStore(tx, {clock: options.store.clock, uuid: options.store.uuid});
-        return exportAsyncBusinessSystem(snapshot, systemId, ref => options.secret.get(ref), undefined, value => secrets.push(value), true, options);
+        return exportAsyncBusinessSystem(snapshot, systemId, ref => options.secret.get(ref), undefined, undefined, true, options, composition);
       });
       if (!source) return;
       const registry = await exportPortableRegistry(options.store, systemId, options.root, options.blob);
       if (registry) source.registry = registry;
       scopeArchiveLinks([source]);
-      return prepareArchiveDocument(source, { ...options, knownSecrets: secrets }, { includeSensitive, ...cuts.get(systemId), signal: request.signal });
+      const documents = [await prepareArchiveDocument(source, { ...options, substitutions: composition.substitutions },
+        { mode: "composition", ...cuts.get(systemId), signal: request.signal })];
+      await composition.detach(documents, options.blob);
+      return documents[0];
     });
     if (!document) return missingSystem();
     temp = mkdtempSync(join(tmpdir(), "mao-package-export-"));
     const path = join(temp, "package");
-    const manifest = await createAsyncBusinessPackage(path, document, options.root, secrets, options.blob);
+    const manifest = await createAsyncBusinessPackage(path, document, options.root, [], options.blob);
     const paths = new Map([
       ["manifest.json", join(path, "manifest.json")],
       ["business.json", join(path, "business.json")],
@@ -85,8 +89,7 @@ export async function exportBusinessPackageResponse(systemId: string, options: P
     const archive = join(temp, "business.tar");
     await writeBusinessTar(archive, paths);
     return await publishArchiveDownload(request, options.root, "tar", archive, options.store.clock);
-  } catch (error) {
-    if (error instanceof FactoryError && error.code === "ASSET_SECRET") return failure(409, error.code, "业务包包含需要移除的凭据");
+  } catch {
     return failure(500, "PACKAGE_EXPORT_FAILED", "业务包导出失败");
   } finally {
     if (temp) await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined);
@@ -110,26 +113,31 @@ export async function importBusinessPackageRequest(request: Request, options: Im
   }
 }
 
-export async function installBusinessPackageResponse(file: string, options: ImportOptions, installationId = options.store.uuid()): Promise<Response> {
+export async function installBusinessPackageResponse(file: string, options: ImportOptions, installationId = options.store.uuid(), credentials?: ArchiveCredentials): Promise<Response> {
   const temp = mkdtempSync(join(tmpdir(), "mao-package-unpack-"));
   try {
-    const installed = (await options.store.listBusinessSystems()).find((system) => system.metadata.packageInstallationId === installationId);
+    const installed = await findBusinessArchiveInstallation(options.store.db, installationId, "packageInstallationId");
     if (installed) return json({ system: { id: installed.id, name: installed.name }, acceptance: "needs_acceptance" }, 201);
     await extractBusinessTar(file, temp);
     const verified = await readBusinessPackage(temp);
-    const document = verified.document as Record<string, unknown>;
-    validatePortableBusinessDocument(document, options.validateGraph);
+    const documents = [verified.document as Record<string, unknown>];
+    validatePortableBusinessDocument(documents[0], options.validateGraph);
+    const required = linkedCredentials(documents);
+    if (required.length && !credentials) return await stageArchiveCredentials(options.root, file, "tar", installationId, required, options.secret, options.store.clock);
     for (const blob of verified.blobs) {
       await installPortableBlob(options.blob, businessPackageBlob(verified.root, blob.digest), blob);
     }
+    const { replacements, substitutions } = await restoreLinkedCredentials(documents, options.blob, credentials);
+    const [document] = documents;
+    validatePortableBusinessDocument(document, options.validateGraph);
     const registryRoot = await installPortableRegistry(document, options.root, options.blob);
-    const system = await installWithArchiveResources([document], options, installationId, async ([archiveInstallation]) => {
-      const alreadyInstalled = (await options.store.listBusinessSystems()).find(item => item.metadata.packageInstallationId === installationId);
+    const system = await installWithArchiveResources(documents, { ...options, substitutions }, installationId, async ([archiveInstallation]) => {
+      const alreadyInstalled = await findBusinessArchiveInstallation(options.store.db, installationId, "packageInstallationId");
       if (alreadyInstalled) return { id: alreadyInstalled.id, name: alreadyInstalled.name };
       const source = document.system as Record<string, unknown>;
       source.metadata = { ...source.metadata as Record<string, unknown>, packageInstallationId: installationId };
       return importAsyncBusinessSystem(options.store, document, {
-        blobSizes: new Map(verified.blobs.map(({ digest, size }) => [digest, size])),
+        blobSizes: new Map([...verified.blobs, ...replacements.values()].map(({ digest, size }) => [digest, size])), credentials,
         validateGraph: options.validateGraph, registryRoot, requireAcceptance: true, archiveInstallation,
       });
     });

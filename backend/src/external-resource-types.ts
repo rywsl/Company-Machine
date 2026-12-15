@@ -1,4 +1,5 @@
 import type { ArchiveReviewReason } from "./archive-review";
+import type { Substitution } from "./archive-linked-credentials";
 
 export type ResourceObject = Record<string, unknown>;
 
@@ -43,8 +44,8 @@ export type ReviewRecord = (record: unknown, canRedact?: (path: readonly string[
 
 export interface ExternalResourceAdapter {
   readonly version: string;
-  capture(config: ResourceObject, directory: string, review: ReviewRecord, includeSensitive: boolean): Promise<ResourcePart[] | undefined>;
-  restore(config: ResourceObject, files: ReadonlyMap<string, string>, restoreKey: string): Promise<void>;
+  capture(config: ResourceObject, directory: string, review: ReviewRecord, includeSensitive: boolean, substitutions?: readonly Substitution[]): Promise<ResourcePart[] | undefined>;
+  restore(config: ResourceObject, files: ReadonlyMap<string, string>, restoreKey: string, substitutions?: readonly Substitution[]): Promise<void>;
   verifyBinding?(config: ResourceObject): Promise<void>;
   captureBinding?(config: ResourceObject): ResourceObject;
 }

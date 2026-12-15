@@ -51,7 +51,8 @@ import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
 import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest, installBusinessPackageResponse } from "./business-package-http";
 import { exportBusinessBundleResponse, importBusinessBundleResponse, installBusinessBundleResponse } from "./business-bundle-http";
-import { archiveDownloadResponse, handleArchiveUpload } from "./archive-transfer";
+import { archiveDownloadResponse, handleArchiveCredentials, handleArchiveUpload } from "./archive-transfer";
+import { findBusinessArchiveInstallation } from "./archive-import-receipt";
 import { createAsyncDispatchers, executeAsyncMachine, offlineObjectiveProfileDigest, runOfflineObjectiveHarness, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { createForemanResearchGateway } from "./foreman-research";
 import { ResearchBrowserRuntime } from "./research-browser";
@@ -915,11 +916,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response(payload, status);
       }
       const uploadPath = /^\/api\/async\/business-bundles\/uploads(?:\/([^/]+)(?:\/([^/]+))?)?$/.exec(url.pathname);
-      if (uploadPath) {
+      const archiveCredentials = request.method === "POST" && /^\/api\/async\/business-bundles\/([^/]+)\/credentials$/.exec(url.pathname);
+      if (uploadPath || archiveCredentials) {
         if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以上传业务包" }, 403);
         const options = { store: business, root: asyncRoot, env, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph };
-        return handleArchiveUpload(request, asyncRoot, uploadPath.slice(1).filter(Boolean), (file, type, id) =>
-          type === "zip" ? installBusinessBundleResponse(file, options, id) : installBusinessPackageResponse(file, options, id), business.clock);
+        const installed = async (installationId: string) => Boolean(await findBusinessArchiveInstallation(business.db, installationId));
+        const install = (file: string, type: "zip" | "tar", id: string, credentials?: ReadonlyMap<string, { value: string; vaultRef: string }>) =>
+          type === "zip" ? installBusinessBundleResponse(file, options, id, credentials) : installBusinessPackageResponse(file, options, id, credentials);
+        if (archiveCredentials) return handleArchiveCredentials(request, asyncRoot, archiveCredentials[1], storage.secret, install, installed, business.clock);
+        return handleArchiveUpload(request, asyncRoot, uploadPath!.slice(1).filter(Boolean), install, business.clock, { vault: storage.secret, isInstalled: installed });
       }
       if (url.pathname === "/api/async/business-bundles/import" && method === "POST") {
         if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以导入业务 bundle" }, 403);
@@ -3796,14 +3801,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const namespaceDenied = deploymentSecretDenied(record.vaultRef);
         if (namespaceDenied) return namespaceDenied;
         if (secretAction[2] === "rotate") {
-          await storage.secret.delete(record.vaultRef);
-          const rotated = await business.createSecretRequest({ projectId: record.projectId, name: record.name, vaultRef: `vault://secret/${business.uuid()}`, metadata: { ...record.metadata, rotated_from: record.id } });
-          await business.setSecretStatus(record.id, "revoked");
+          if (record.status === "revoked") return response({ error: "secret request is already revoked" }, 409);
+          const rotated = await business.revokeProjectSecret(record, true);
+          if (!rotated) return response({ error: "secret request changed while rotating" }, 409);
+          if (!await business.hasProjectSecretReference(record.vaultRef, record.id)) await storage.secret.delete(record.vaultRef);
           return response(rotated, 201);
         }
-        if (secretAction[2] === "revoke") await storage.secret.delete(record.vaultRef);
         const status = secretAction[2] === "deny" ? "denied" : "revoked";
-        return response(await business.setSecretStatus(record.id, status));
+        const updated = status === "revoked" ? await business.revokeProjectSecret(record) : await business.setSecretStatus(record.id, status);
+        if (!updated) return response({ error: "secret request changed while updating its status" }, 409);
+        if (status === "revoked" && !await business.hasProjectSecretReference(record.vaultRef, record.id)) await storage.secret.delete(record.vaultRef);
+        return response(updated);
       }
       const secretReady = url.pathname.match(/^\/api\/async\/secrets\/requests\/([^/]+)\/ready$/);
       if (secretReady && method === "POST") {

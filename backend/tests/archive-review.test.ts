@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,9 +13,88 @@ import { openAsyncBusinessStore } from "../src/async-db";
 import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-factory";
 import { authoredProjectSourceFormat } from "../src/authored-project-source";
 import { createZip } from "../src/zip";
+import { repairLinkedResources } from "../src/archive-linked-resources";
+import { validateExternalResources } from "../src/external-archive";
+import type { ExternalResource } from "../src/external-resource-types";
+import { fileResource } from "../src/file-resource";
+import { canonicalJson, digestBytes } from "../src/legacy/foundation";
 
 const fixtureContext = (reviewArchive: ArchiveReviewRunner) => ({ reviewArchive } as ArchiveReviewContext);
 const request = { systemId: "factory", resourceId: "resource" };
+
+test("linked resources repair the internal file and row digests after credentials are replaced", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-archive-linked-test-"));
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const bytes = (value: string) => new TextEncoder().encode(value);
+  const json = (value: unknown) => bytes(JSON.stringify(value));
+  const store = async (key: string, body: Uint8Array) => ({
+    key, sensitivity: "sensitive" as const, size: body.byteLength, ref: "cas://" + await blob.put(body),
+  });
+  const resource = (adapter: string, files: ExternalResource["files"]): ExternalResource => {
+    const content = { id: adapter, adapter, required: true, dependsOn: [], version: "1", snapshotAt: "2026-01-01T00:00:00.000Z",
+      status: "included" as const, sensitivity: "sensitive" as const, files };
+    const decision = { policyVersion: "mao.composition/1", records: 1, redacted: 0, decisionDigest: digestBytes(bytes(adapter)) };
+    return { ...content, review: { ...decision, digest: digestBytes(bytes(canonicalJson({ content, decision }))) } };
+  };
+  try {
+    const before = await store("note.txt", bytes("source value"));
+    const after = await store("note.txt", bytes("replacement value"));
+    const same = await store("same.txt", bytes("unchanged"));
+    const files = await store("files.json", json({
+      format: "mao.files-resource/1", files: [before, same].map(({ key, ref, size }) => ({ key, size, digest: ref.slice(6) })),
+    }));
+    const oldRows = await store("records.ndjson", bytes(JSON.stringify({ value: "source value" }) + "\n"));
+    const newRows = await store("records.ndjson", bytes(JSON.stringify({ value: 'replacement "value"' }) + "\n"));
+    const postgres = await store("postgresql.json", json({
+      format: "mao.postgresql-resource/1", sequences: [],
+      tables: [{ name: "records", rows: 1, digest: oldRows.ref.slice(13), columns: [{ name: "value", type: "text" }] }],
+    }));
+    const sha1 = (bytes: Uint8Array) => createHash("sha1").update(bytes).digest("hex");
+    const mediaBefore = Uint8Array.of(0, 1, 2);
+    const mediaAfter = Uint8Array.of(0, 3, 6, 12);
+    const oldMedia = await store("media-1", mediaBefore);
+    const newMedia = await store("media-1", mediaAfter);
+    const wikibase = await store("wikibase.json", json({
+      format: "mao.wikibase-resource/1", entities: ["Q1"],
+      media: [{ key: "media-1", name: "fixture.bin", sha1: sha1(mediaBefore) }],
+    }));
+    const entity = await store("Q1.json", json({ id: "Q1", revisions: [] }));
+    const input = validateExternalResources([resource("files", [files, before, same]),
+      resource("postgresql", [postgres, oldRows]), resource("wikibase", [wikibase, entity, oldMedia])]);
+    const replacements = new Map([[before, after], [oldRows, newRows], [oldMedia, newMedia]].map(([from, to]) =>
+      [from.ref.slice(6), { digest: to.ref.slice(6), size: to.size }]));
+    const [repairedFiles, repairedPostgres, repairedWiki] = (await repairLinkedResources(input, blob, replacements))!;
+    expect(validateExternalResources([repairedFiles, repairedPostgres, repairedWiki])).toHaveLength(3);
+    expect(repairedFiles.files[1]).toEqual(after);
+    expect(repairedFiles.files[2]).toEqual(same);
+    expect(repairedFiles.review?.digest).not.toBe(input[0].review?.digest);
+    const paths = new Map<string, string>();
+    for (const { key, ref } of repairedFiles.files) {
+      const path = join(root, key);
+      await blob.getFile(ref.slice(6), path);
+      paths.set(key, path);
+    }
+    const destination = join(root, "restored");
+    await fileResource.restore({ directory: destination, files: ["note.txt", "same.txt"] }, paths, "test-installation");
+    expect(await Bun.file(join(destination, "note.txt")).text()).toBe("replacement value");
+    expect(await Bun.file(join(destination, "same.txt")).text()).toBe("unchanged");
+    const readManifest = async (resource: ExternalResource) => JSON.parse(new TextDecoder().decode(await blob.get(resource.files[0].ref.slice(6))));
+    expect(await readManifest(repairedPostgres)).toMatchObject({ tables: [{ rows: 1, digest: newRows.ref.slice(13) }] });
+    expect(await readManifest(repairedWiki)).toMatchObject({ media: [{ key: "media-1", sha1: sha1(mediaAfter) }] });
+    expect(repairedWiki.files[1]).toEqual(entity);
+    expect(await repairLinkedResources(input, blob, new Map())).toEqual(input);
+    expect(await repairLinkedResources(undefined, blob, replacements)).toBeUndefined();
+
+    const dump = await store("postgresql.dump", bytes("postgres custom dump"));
+    const native = await store("postgresql-native.json", json({ format: "mao.postgresql-native/1" }));
+    const nativeResource = validateExternalResources([resource("postgresql", [native, dump])]);
+    await expect(repairLinkedResources(nativeResource, blob,
+      new Map([[dump.ref.slice(6), { digest: newRows.ref.slice(6), size: newRows.size }]]))).rejects.toThrow("trust binding");
+    expect(await repairLinkedResources(nativeResource, blob, new Map())).toEqual(nativeResource);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
 
 test("archive review accepts only digest-bound typed edits and verifies the copy", async () => {
   const phases: unknown[] = [];

@@ -6,6 +6,8 @@ import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
 import { runProjectSecretValidator } from "../src/secret-validator";
 import { validateHumanActionAnswer } from "../src/human-action-cards";
+import { importAsyncBusinessSystem } from "../src/async-portability";
+import { requiredPackageCredential } from "../src/package-credentials";
 
 test("human action answers are limited to the card's declared options", () => {
   expect(() => validateHumanActionAnswer({ kind: "foreman_failed", payload: {} }, { action: "configure" })).toThrow("HUMAN_ACTION_OPTION_INVALID");
@@ -117,3 +119,169 @@ test("async human secret card validates before making the request available", as
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });
+
+for (const mode of ["async", "sync"] as const) {
+  test(`${mode} rotating or revoking a shared Vault reference rebinds only the affected connector`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-shared-credential-"));
+    const asyncApp = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } }) : undefined;
+    const syncApp = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false }) : undefined;
+    try {
+      const app = asyncApp ?? syncApp!;
+      const asyncStore = await asyncApp?.store;
+      const store = asyncStore ?? syncApp!.store;
+      const system = await store.createBusinessSystem({ name: "Shared credentials" });
+      const project = asyncStore ? await asyncStore.createProject({ name: "Shared credentials", businessSystemId: system.id })
+        : syncApp!.store.createIntake({ name: "Shared credentials", business_system_id: system.id });
+      const vaultRef = `vault://secret/${store.uuid()}`;
+      const ingress = (route: string) => store.createIngressRoute({ businessSystemId: system.id, projectId: project.id, route,
+        sourceKind: "external.material", authKind: "bearer", secretRef: vaultRef, bodyLimit: 1024, rateLimit: 10, replayWindowSeconds: 60, enabled: true });
+      const rotating = await ingress("rotating");
+      const unchanged = await ingress("other-consumer");
+      const deliveryId = store.uuid();
+      const at = new Date().toISOString();
+      await store.createDeliveryWebhook({ id: deliveryId, businessSystemId: system.id, targetUrl: "https://example.invalid/delivery",
+        eventTypes: "[]", authKind: "hmac-sha256", secretRef: vaultRef, enabled: true, maxAttempts: 3, backoffSeconds: 1,
+        timeoutSeconds: 3, createdAt: at, updatedAt: at });
+      const make = (name: string, connector?: { kind: string; id: string; enabled: boolean }) => store.createSecretRequest({
+        projectId: project.id, name, vaultRef, metadata: connector ? { connector } : undefined,
+      });
+      const rotate = await make("FIRST_KEY", { kind: "ingress", id: rotating.id, enabled: true });
+      const revoke = await make("SECOND_KEY", { kind: "delivery", id: deliveryId, enabled: true });
+      const pending = await make("PENDING_KEY", { kind: "ingress", id: unchanged.id, enabled: true });
+      const denied = await make("DENIED_KEY");
+      await store.setSecretStatus(denied.id, "denied");
+      await app.storage.secret.put(vaultRef, "shared-fixture-value");
+      await store.markSecretAvailable(rotate.id);
+      await store.markSecretAvailable(revoke.id);
+
+      const request = (id: string, action: "rotate" | "revoke") => app.fetch(new Request(
+        `http://localhost/api/v1/secrets/requests/${id}/${action}`, { method: "POST" },
+      ));
+      const rotated = await request(rotate.id, "rotate");
+      expect(rotated.status).toBe(201);
+      const result = await rotated.json() as { id?: string; request_id?: string };
+      const replacement = await store.getSecretRequest(result.id ?? result.request_id!);
+      expect(replacement).toMatchObject({ status: "requested", name: rotate.name, metadata: { rotated_from: rotate.id } });
+      expect(replacement?.vaultRef).not.toBe(vaultRef);
+      const retired = (await store.getSecretRequest(rotate.id))!;
+      expect(retired.status).toBe("revoked");
+      expect(requiredPackageCredential(retired)).toBe(false);
+      expect(requiredPackageCredential(replacement!)).toBe(true);
+      expect((await store.getIngressRoute(rotating.id))?.secretRef).toBe(replacement?.vaultRef);
+      expect(await app.storage.secret.get(replacement!.vaultRef)).toBeUndefined();
+      expect((await store.getIngressRoute(unchanged.id))?.secretRef).toBe(vaultRef);
+      expect((await store.getSecretRequest(revoke.id))?.status).toBe("available");
+      expect((await store.getDeliveryWebhook(deliveryId))?.secret_ref).toBe(vaultRef);
+      expect(await app.storage.secret.get(vaultRef)).toBe("shared-fixture-value");
+
+      const card = (await store.listHumanActionCards()).find(entry => entry.payload.request_id === replacement!.id)!;
+      const cardPath = `http://localhost/api/v1/human-actions/${card.id}`;
+      const claim = await app.fetch(new Request(cardPath + "/claim", { method: "POST", body: "{}" }));
+      expect(claim.status).toBe(200);
+      const { claimToken } = await claim.json() as { claimToken: string };
+      const answered = await app.fetch(new Request(cardPath + "/answer", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ claim_token: claimToken, answer: { value: "rotated-fixture-value" } }),
+      }));
+      expect(answered.status).toBe(200);
+      expect((await store.getSecretRequest(replacement!.id))?.status).toBe("available");
+      expect(await app.storage.secret.get((await store.getIngressRoute(rotating.id))!.secretRef)).toBe("rotated-fixture-value");
+
+      expect((await request(revoke.id, "revoke")).status).toBe(200);
+      const detached = (await store.getDeliveryWebhook(deliveryId))?.secret_ref as string;
+      expect(detached).not.toBe(vaultRef);
+      expect(await app.storage.secret.get(detached)).toBeUndefined();
+      expect((await store.getIngressRoute(unchanged.id))?.secretRef).toBe(vaultRef);
+      expect(requiredPackageCredential((await store.getSecretRequest(revoke.id))!)).toBe(false);
+      expect(await store.hasProjectSecretReference(vaultRef)).toBe(true);
+      expect(await store.hasProjectSecretReference(vaultRef, pending.id)).toBe(false);
+      expect(await app.storage.secret.get(vaultRef)).toBe("shared-fixture-value");
+
+      expect((await request(pending.id, "revoke")).status).toBe(200);
+      expect((await store.getIngressRoute(unchanged.id))?.secretRef).not.toBe(vaultRef);
+      expect(await store.hasProjectSecretReference(vaultRef)).toBe(false);
+      expect(await app.storage.secret.get(vaultRef)).toBeUndefined();
+    } finally {
+      syncApp?.stop();
+      await asyncApp?.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  test(`imported credentials use the existing ${mode} notice cards and Vault validator`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-imported-credential-card-"));
+    const dbPath = join(root, "factory.db");
+    const installer = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://" + dbPath } });
+    let syncApp: ReturnType<typeof createApp> | undefined;
+    try {
+      const store = await installer.store;
+      const imported = await importAsyncBusinessSystem(store, {
+        schema: "mao.business-system/1",
+        system: { id: "source-system", name: "Imported package" },
+        projects: [{ id: "source-project", name: "Imported project", secretRequests: [{ name: "PROJECT_API_KEY" }] }],
+        ingress: [
+          { route: "incoming-order", projectId: "source-project", sourceKind: "external.material", authKind: "bearer", bodyLimit: 1024, rateLimit: 10, replayWindowSeconds: 60, enabled: true },
+          { route: "disabled-route", projectId: "source-project", sourceKind: "external.material", authKind: "bearer", bodyLimit: 1024, rateLimit: 10, replayWindowSeconds: 60, enabled: false },
+        ],
+        deliveryWebhooks: [{
+          targetUrl: "https://fixture.example:8443/private-delivery-path", eventTypes: ["run.completed"],
+          authKind: "hmac-sha256", enabled: true, maxAttempts: 3, backoffSeconds: 1, timeoutSeconds: 3,
+        }],
+      }, { requireAcceptance: true });
+      const [project] = await store.listProjects(imported.id);
+      const cards = (await store.listHumanActionCards()).filter(card => card.kind === "secret_request");
+      expect(cards).toHaveLength(3);
+      expect(cards.every(card => card.businessSystemId === imported.id && card.projectId === project.id)).toBe(true);
+      expect(cards.map(card => card.summary).sort()).toEqual([
+        "请为 Imported package 下的 Imported project 项目配置 PROJECT_API_KEY",
+        "请配置 Webhook fixture.example:8443",
+        "请配置 入站路由 incoming-order",
+      ]);
+      expect(JSON.stringify(cards)).not.toContain("private-delivery-path");
+      expect(JSON.stringify(cards)).not.toContain("vault://");
+      if (mode === "sync") {
+        await installer.shutdown();
+        syncApp = createApp({ dbPath, legacyPath: dbPath, storageRoot: root, dispatchWork: false });
+      }
+      const app = syncApp ?? installer;
+      const card = cards.find(item => item.summary.includes("incoming-order"))!;
+      const requestId = String(card.payload.request_id);
+      const actionPath = `http://localhost/api/v1/human-actions/${card.id}`;
+      const post = (path: string, body: unknown) => app.fetch(new Request(path, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      }));
+      const claim = async () => {
+        const response = await post(actionPath + "/claim", {});
+        expect(response.status).toBe(200);
+        return (await response.json() as { claimToken: string }).claimToken;
+      };
+      const rejected = await post(actionPath + "/answer", { claim_token: await claim(), answer: { value: "invalid\u0000value" } });
+      expect(rejected.status).toBe(422);
+      expect(await rejected.json()).toMatchObject({ code: "SECRET_VALIDATION_FAILED", reason: "SECRET_CONTROL_CHARACTER" });
+      const current = async () => syncApp ? syncApp.store.getSecretRequest(requestId) : store.getSecretRequest(requestId);
+      const pending = await current();
+      expect(pending?.status).toBe("requested");
+      expect(await app.storage.secret.has(pending!.vaultRef)).toBe(false);
+      const accepted = await post(actionPath + "/answer", { claim_token: await claim(), answer: { value: "initial-fixture-value" } });
+      expect(accepted.status).toBe(200);
+      expect((await accepted.json()).answer).toMatchObject({ state: "available", request_id: requestId });
+      const configured = await current();
+      expect(configured?.status).toBe("available");
+      expect(await app.storage.secret.has(configured!.vaultRef)).toBe(true);
+
+      await app.storage.secret.delete(configured!.vaultRef);
+      const replacement = await app.fetch(new Request(`http://localhost/api/v1/secrets/requests/${requestId}/value`, {
+        method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ value: "replacement-fixture-value" }),
+      }));
+      expect(replacement.status).toBe(200);
+      const replaced = (await current())?.vaultRef;
+      expect(replaced).not.toBe(configured?.vaultRef);
+      const routes = syncApp ? syncApp.store.listIngressRoutes(imported.id) : await store.listIngressRoutes(imported.id);
+      expect(routes.find(route => route.route === "incoming-order")?.secretRef).toBe(replaced);
+    } finally {
+      await syncApp?.shutdown();
+      await installer.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+}

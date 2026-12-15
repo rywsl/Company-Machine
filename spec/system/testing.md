@@ -200,8 +200,13 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/status.test.ts` | 工厂状态、按告警确定退出码、费用口径、Prometheus 文本及按活跃工位查询持久 Run 指标 |
 | `backend/tests/business-package.test.ts` | 业务包 CLI 跨目录移交、平台隔离清单、字节闭包校验、生产导入失败后的 blob 回滚、未来保护 envelope 拒绝和已知密钥拒绝 |
 | `backend/tests/business-bundle.test.ts` | 多生产单元选择性 ZIP bundle、共享 CAS 去重、成员文档闭包校验和跨主机 ID 重映射 |
+| `backend/tests/archive-transfer.test.ts` | Web 分块上传回执、暂存凭据的验证和重试、安装前输入阻断、ZIP/TAR 安装结果恢复与幂等、过期清理保护已提交的凭据 |
+| `backend/tests/archive-linked-git.test.ts` | Machine Git 历史中的已知凭据替换、未改内容保持原对象、提交和合并关系重写、分支与草稿引用及 Git 完整性校验 |
+| `backend/tests/archive-json-strings.test.ts` | 分块处理 JSON 和 JSONL 字符串，保留未修改字节并处理跨块转义和无效输入 |
+| `backend/tests/archive-linked-credentials.test.ts` | 编排数据与文件中保险箱关联值的去重、跨块替换、回填转义、正文键名、冲突和标签保护 |
 | `backend/tests/external-archive.test.ts` | 使用冻结 Registry 声明的外部资源、脱敏与 CAS 摘要绑定、恢复与目标资源重绑 |
 | `backend/tests/machine-postgres.test.ts` | 拒绝越界 PostgreSQL 连接，覆盖封存与撤销。设置 `MAO_TEST_MACHINE_POSTGRES_DSN` 后另验真实 PostgreSQL 事务、Git 与数据库跨工厂归档、迁移后写入及再次迁移。 |
+| `backend/tests/postgres-native-credentials.test.ts` | 原生 PostgreSQL TAR 的 COPY 字段替换、其他字节保留与不受支持区段拒绝。设置 `MAO_TEST_POSTGRES_NATIVE_DSN` 后另验真实 PostgreSQL 的源库保护、HMAC 与摘要固定校验、缺少凭据时阻断和目标数据恢复。 |
 | `backend/tests/archive-review.test.ts` | 业务指定 Operator 的审查配置、与输入摘要绑定的脱敏、CAS 附件闭包、不可审查内容排除和篡改校验 |
 | `backend/tests/machine-development.test.ts` | Machine Git 分支、签出、并发提交保留、发布与回滚审批、PostgreSQL 版本兼容声明、跨工厂业务包恢复及授权重置 |
 | `backend/tests/authored-machine.test.ts` | Bun Machine 固定源码快照、共享状态并发写入、防止过期工位提交、调用回执幂等和 Bundle 导入后两个无项目 Operator 通过邮箱客户端共享状态。设置 `MAO_TEST_AUTHORED_MACHINE_PODMAN=1` 让导入回归使用真实 Podman 容器执行 TS 入口 |
@@ -212,7 +217,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/machine-web-runtime.test.ts` | 同步和异步管理入口、申请所属业务隔离。设置 `MAO_TEST_WEB_RUNTIME=1` 后以真实 OCI Containerfile 验证健康切换、失败保留旧服务、进程重启与 Git 版本回滚。 |
 | `backend/tests/browser-captcha.test.ts` | 验证码模式与轮播排除、推荐策略、扫描脱敏、截图坐标空间与局部 CAPTCHA 附件绑定 |
 | `backend/tests/browser-authorization.test.ts` | 浏览器验证页与可见登录标识、登录弹窗和后台恢复、OAuth PKCE 状态和授权码幂等、设备码退避及 Vault 凭据边界；配置 `MAO_TEST_CHROME` 后用真实 Chrome 验证整页登录跳转后延迟账号标记仍自动确认授权 |
-| `backend/tests/portable-sanitizer.test.ts` | 业务包提示词、嵌套配置、本地路径、URL 凭据和跨读取边界密钥的统一脱敏 |
+| `backend/tests/portable-sanitizer.test.ts` | CLI 分享包及其他继续调用通用脱敏规则的路径，覆盖提示词、嵌套配置、本地路径、URL 凭据和跨读取边界密钥 |
 | `backend/tests/changesets.test.ts` | ChangeSet 受理、Git 候选、MRL 风险、合同验证和影子运行 |
 | `backend/tests/foreman.test.ts` | 厂长队列、跨重开状态库的队列序号、运行中取消、官方 Harness 回复与完成事务、容器邮箱的业务持久化、生产单元登记、单个项目密钥请求、项目来源交接和暂存文件清理 |
 | `backend/tests/foreman-action-context.test.ts` | 同步和异步存储按项目、运行、工位引用解析等待请求、信号和回执，包括旧版等待记录 |

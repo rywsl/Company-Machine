@@ -13,22 +13,23 @@ const ingressHistory = `SELECT i.route_id,i.project_id,i.external_id,i.idempoten
   WHERE i.business_system_id=? AND (i.status='completed' OR r.status='completed')
   AND (i.external_id IS NOT NULL OR i.idempotency_key IS NOT NULL) ORDER BY i.route_id,i.id`;
 
-function portableStates(rows: StateRow[], secrets: readonly string[]) {
-  return rows.map(row => ({
-    unitId: row.unit_id, revision: Number(row.revision),
-    value: sanitizePortableValue(JSON.parse(row.value), secrets) ?? null,
-  }));
+function portableStates(rows: StateRow[], secrets: readonly string[] | null) {
+  return rows.map(row => {
+    const value = JSON.parse(row.value);
+    return { unitId: row.unit_id, revision: Number(row.revision), value: secrets === null ? value : sanitizePortableValue(value, secrets) ?? null };
+  });
 }
 
 export function localArchiveStates(db: StateDatabase, systemId: string, secrets: readonly string[]) {
   return portableStates(db.query<StateRow>(machineStates).all(systemId), secrets);
 }
 
-export async function captureArchiveContinuity(db: AsyncStateDatabase, systemId: string, secrets: readonly string[]) {
+export async function captureArchiveContinuity(db: AsyncStateDatabase, systemId: string, secrets: readonly string[] | null) {
   const states = await db.query<StateRow>(machineStates).all(systemId);
   const ingressReceipts = await db.query(ingressHistory).all(systemId);
   const links = await db.query<{target_system_id: string}>("SELECT target_system_id FROM factory_links WHERE source_system_id=? ORDER BY target_system_id").all(systemId);
-  return { publications: await capturePublications(db, systemId, secrets), machineStates: portableStates(states, secrets), ingressReceipts: sanitizePortableValue(ingressReceipts, secrets), linkedSystems: links.map(row => row.target_system_id) };
+  return { publications: await capturePublications(db, systemId, secrets), machineStates: portableStates(states, secrets),
+    ingressReceipts: secrets === null ? ingressReceipts : sanitizePortableValue(ingressReceipts, secrets), linkedSystems: links.map(row => row.target_system_id) };
 }
 
 function rows(value: unknown): Json[] {

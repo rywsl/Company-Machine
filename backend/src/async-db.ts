@@ -10,6 +10,7 @@ import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermi
 import { browserAuthorizationSchema } from "./browser-authorization";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { FactoryError } from "./legacy/errors";
+import { projectSecretConnectorUpdate } from "./project-secret-update";
 import { verifyRegistryRunRoute } from "./registry-run-route";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { businessSystemDisabled, callableMachineUnit, type ActionReceipt, type ActionReceiptOutcome, type ActionRequest, type ActionRequestStatus, type Artifact, type BusinessConversion, type BusinessRun, type BusinessSystem, type BusinessUnit, type Event, type ForemanEnvelope, type Project, type ProjectSource, type ProjectUpdate, type SecretRequest, type SecretRequestStatus, type TalkMessage, type UnitRun } from "./models";
@@ -2452,31 +2453,36 @@ export class AsyncBusinessStore {
   }
 
   async createSecretRequest(input: { projectId: string; name: string; vaultRef: string; metadata?: Record<string, unknown> }): Promise<SecretRequest> {
-    return this.atomic(async (transaction) => {
-      const timestamp = this.timestamp();
-      const metadata = redactStoredValue(input.metadata ?? {}) as Record<string, unknown>;
-      const value: SecretRequest = { id: this.uuid(), projectId: input.projectId, name: input.name, vaultRef: input.vaultRef,
-        status: "requested", metadata, createdAt: timestamp, updatedAt: timestamp };
-      await transaction.query("INSERT INTO secret_requests(id,project_id,name,vault_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
-        .run(value.id, value.projectId, value.name, value.vaultRef, value.status, json(value.metadata), timestamp, timestamp);
-      await this.insertHumanActionCard(transaction, {
-        kind: "secret_request", title: "项目资源待配置", summary: `项目需要配置 ${value.name}`,
-        detail: typeof value.metadata.purpose === "string" ? value.metadata.purpose : undefined,
-        projectId: value.projectId, sourceRef: value.id, payload: { request_id: value.id, name: value.name, scope: value.metadata.scope },
-        answerSchema: { type: "object", required: ["value"], properties: { value: { type: "secret" } } }, idempotencyKey: `secret-request:${value.id}`,
-      });
-      return value;
-    });
+    return this.atomic(transaction => this.insertProjectSecretRequest(transaction, input));
   }
 
-  async listSecretRequests(projectId?: string): Promise<SecretRequest[]> {
+  private async insertProjectSecretRequest(transaction: AsyncStateDatabase,
+    input: { projectId: string; name: string; vaultRef: string; metadata?: Record<string, unknown> },
+  ): Promise<SecretRequest> {
+    const timestamp = this.timestamp();
+    const metadata = redactStoredValue(input.metadata ?? {}) as Record<string, unknown>;
+    const value: SecretRequest = { id: this.uuid(), projectId: input.projectId, name: input.name, vaultRef: input.vaultRef,
+      status: "requested", metadata, createdAt: timestamp, updatedAt: timestamp };
+    await transaction.query("INSERT INTO secret_requests(id,project_id,name,vault_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run(value.id, value.projectId, value.name, value.vaultRef, value.status, json(value.metadata), timestamp, timestamp);
+    await this.insertHumanActionCard(transaction, {
+      kind: "secret_request", title: "项目资源待配置", summary: `项目需要配置 ${value.name}`,
+      detail: typeof value.metadata.purpose === "string" ? value.metadata.purpose : undefined,
+      projectId: value.projectId, sourceRef: value.id, payload: { request_id: value.id, name: value.name, scope: value.metadata.scope },
+      answerSchema: { type: "object", required: ["value"], properties: { value: { type: "secret" } } }, idempotencyKey: `secret-request:${value.id}`,
+    });
+    return value;
+  }
+
+  async listSecretRequests(projectId?: string, projection: "display" | "composition" = "display"): Promise<SecretRequest[]> {
     const scope = projectId === undefined ? "" : " AND request.project_id=?";
     const rows = await this.db.query(`SELECT request.* FROM secret_requests AS request
       LEFT JOIN projects AS project ON project.id=request.project_id
       WHERE NOT EXISTS (SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
       ${scope} ORDER BY request.created_at,request.id`).all(...(projectId === undefined ? [] : [projectId]));
     return rows.map((row: any) => ({ id: row.id, projectId: row.project_id, name: row.name, vaultRef: row.vault_ref,
-      status: row.status, metadata: redactStoredValue(parseJson(row.metadata)) as Record<string, unknown>, createdAt: row.created_at, updatedAt: row.updated_at }));
+      status: row.status, metadata: projection === "composition" ? parseJson(row.metadata) : redactStoredValue(parseJson(row.metadata)) as Record<string, unknown>,
+      createdAt: row.created_at, updatedAt: row.updated_at }));
   }
 
   private async insertHumanActionCard(db: AsyncStateDatabase, input: { kind: HumanActionCardKind; title: string; summary: string; detail?: string; businessSystemId?: string; projectId?: string; sourceRef?: string; payload?: Record<string, unknown>; answerSchema?: Record<string, unknown>; idempotencyKey: string; expiresAt?: string | null }): Promise<HumanActionCard> {
@@ -2873,6 +2879,10 @@ export class AsyncBusinessStore {
       const updated = await transaction.query("UPDATE secret_requests SET vault_ref=?,updated_at=? WHERE id=? AND status='available' AND vault_ref=?")
         .run(stagedRef, now, request.id, request.vaultRef);
       if (!updated.changes) return;
+      const connector = projectSecretConnectorUpdate(request, stagedRef, now);
+      if (connector && !(await transaction.query(connector.sql).run(...connector.values)).changes) {
+        throw new FactoryError("SECRET_CONNECTOR_CHANGED", "project secret connector binding changed");
+      }
       const linked = await transaction.query<{ id: string; run_id: string; session_id: string }>(`
         SELECT unit.id,unit.run_id,unit.session_id FROM unit_runs AS unit
         JOIN business_units AS binding ON binding.id=unit.unit_id JOIN business_runs AS run ON run.id=unit.run_id
@@ -2898,8 +2908,8 @@ export class AsyncBusinessStore {
     });
   }
 
-  async hasProjectSecretReference(ref: string): Promise<boolean> {
-    return Boolean(await this.db.query("SELECT 1 FROM secret_requests WHERE vault_ref=?").get(ref));
+  async hasProjectSecretReference(ref: string, exceptRequestId = ""): Promise<boolean> {
+    return Boolean(await this.db.query("SELECT 1 FROM secret_requests WHERE vault_ref=? AND id<>? AND status IN ('requested','available') LIMIT 1").get(ref, exceptRequestId));
   }
 
   async recordSecretValidatorRun(input: { requestId: string; cardId?: string; validatorId: string; status: "passed" | "failed" | "inconclusive"; verificationDigest?: string; reason?: string }): Promise<{ id: string; requestId: string; cardId?: string; validatorId: string; status: string; verificationDigest?: string; reason?: string; createdAt: string; updatedAt: string }> {
@@ -2916,6 +2926,23 @@ export class AsyncBusinessStore {
     const result = await this.getSecretRequest(id);
     if (result) await this.appendEvent(`secret.${status}`, { id: result.id, projectId: result.projectId, name: result.name, status: result.status });
     return result;
+  }
+
+  async revokeProjectSecret(request: SecretRequest, rotate = false): Promise<SecretRequest | undefined> {
+    if (request.status === "revoked") return rotate ? undefined : request;
+    return this.atomic(async (transaction) => {
+      const at = this.timestamp();
+      const revoked = await transaction.query("UPDATE secret_requests SET status='revoked',updated_at=? WHERE id=? AND vault_ref=? AND status=?")
+        .run(at, request.id, request.vaultRef, request.status);
+      if (!revoked.changes) return;
+      const replacement = `vault://secret/${this.uuid()}`;
+      const connector = projectSecretConnectorUpdate(request, replacement, at);
+      if (connector) await transaction.query(connector.sql).run(...connector.values);
+      await this.appendEventWith(transaction, "secret.revoked", { id: request.id, projectId: request.projectId, name: request.name, status: "revoked" });
+      return rotate ? this.insertProjectSecretRequest(transaction, { projectId: request.projectId, name: request.name, vaultRef: replacement,
+        metadata: { ...request.metadata, rotated_from: request.id } })
+        : { ...request, status: "revoked" as const, updatedAt: at };
+    });
   }
 
   async addTalkMessage(input: { role?: string; body: string; metadata?: Record<string, unknown> }): Promise<TalkMessage> {

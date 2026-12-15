@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AsyncBusinessStore } from "./async-db";
+import type { Substitution } from "./archive-linked-credentials";
 import { reviewArchiveValue, selectedArchiveResource, type ArchiveReviewReason, type ArchiveReviewRunner } from "./archive-review";
 import { inspectPortableFile } from "./business-package";
 import {
@@ -14,7 +15,7 @@ import {
 import { canonicalJson, digestBytes } from "./legacy/foundation";
 import { postgresResource } from "./postgres-resource";
 import { adoptedMachinePostgresSettings, drainMachinePostgres, drainPreboundMachinePostgres, machinePostgresDeclarations, managedMachinePostgresAdapter, managedMachinePostgresDigest, managedMachinePostgresSettings, verifyMachinePostgresRuntime, withMachinePostgresCut, type MachinePostgresCreateIntent } from "./machine-postgres";
-import { nativePostgresScope, verifyNativePostgres, verifyNativePostgresArchive } from "./postgres-native-resource";
+import { MissingNativePostgresCredentials, nativePostgresScope, resolveNativePostgresCredentials, verifyNativePostgres, verifyNativePostgresArchive } from "./postgres-native-resource";
 import { fileResource } from "./file-resource";
 import type { BlobProvider, SecretProvider } from "./providers";
 import { wikibaseResource } from "./wikibase-resource";
@@ -28,12 +29,14 @@ type ResourceContext = {
 type ResourceCaptureContext = ResourceContext & {
   store: AsyncBusinessStore;
   secret: SecretProvider;
+  mode?: "composition";
   includeSensitive?: boolean | readonly string[];
   reviewArchive?: ArchiveReviewRunner;
   signal?: AbortSignal;
   cutSystemId?: string;
   machineCut?: ReadonlySet<string>;
   installation?: InstalledResourceBindings;
+  substitutions?: readonly Substitution[];
 };
 type ResourceRestoreContext = ResourceContext & {
   installationId: string;
@@ -42,6 +45,7 @@ type ResourceRestoreContext = ResourceContext & {
   allowExisting?: boolean;
   priorResults?: readonly ResourceRestoreResult[];
   beforeManagedCreate?: (intent: MachinePostgresCreateIntent) => Promise<void>;
+  substitutions?: readonly Substitution[];
 };
 export type ResourceRestoreResult = { id: string; status: "restored" | "needs_binding"; required: boolean; binding?: string; bindingDigest?: string; adopted?: boolean };
 export type InstalledResourceBindings = {
@@ -352,7 +356,8 @@ export async function captureExternalResources(document: ResourceObject, context
   const resources: ExternalResource[] = [];
   const included = new Set<string>();
   const businessCredentials = new Set<string>();
-  for (const project of await context.store.listProjects(systemId)) {
+  const originalData = context.mode === "composition";
+  for (const project of originalData ? [] : await context.store.listProjects(systemId)) {
     for (const request of await context.store.listSecretRequests(project.id)) {
       if (request.status !== "available") continue;
       const value = await context.secret.get(request.vaultRef);
@@ -362,13 +367,19 @@ export async function captureExternalResources(document: ResourceObject, context
   for (const { spec, adapter, source, managed, adopted, includeSensitive } of boundResources) {
     context.signal?.throwIfAborted();
     const id = "external/" + spec.id;
-    const secrets = [...businessCredentials, ...(source ? credentialValues(source, context.env ?? process.env) : [])];
+    const secrets = originalData ? [] : [...businessCredentials, ...(source ? credentialValues(source, context.env ?? process.env) : [])];
     const reviewHash = createHash("sha256");
     let records = 0;
     let redacted = 0;
-    let policyVersion = "mao.archive-review/1";
+    let policyVersion = originalData ? "mao.composition/1" : "mao.archive-review/1";
     let reason: ArchiveReviewReason | undefined;
     const review: ReviewRecord = async (record, canRedact) => {
+      if (originalData) {
+        context.signal?.throwIfAborted();
+        records++;
+        reviewHash.update("included\n");
+        return record;
+      }
       const serialized = canonicalJson(record);
       if (secrets.some((secret) => serialized.includes(secret) || serialized.includes(JSON.stringify(secret).slice(1, -1)))) {
         reason = "sensitive";
@@ -399,7 +410,7 @@ export async function captureExternalResources(document: ResourceObject, context
           }
           if (!managed && runtimeResourceIds.has(spec.id)) await drainPreboundMachinePostgres(context, systemId, spec.id);
           if (spec.description && await review({ description: spec.description }, () => false) === undefined) return undefined;
-          const parts = await adapter.capture(source, directory, review, includeSensitive);
+          const parts = await adapter.capture(source, directory, review, includeSensitive, adapter === postgresResource ? context.substitutions : undefined);
           if (!parts?.length || (!includeSensitive && records === 0)) { reason ??= "uninspectable"; return undefined; }
           const sensitivity: ResourceSensitivity = includeSensitive ? "sensitive" : "non-sensitive";
           const keys = new Set<string>();
@@ -536,12 +547,19 @@ export async function restoreExternalResources(document: ResourceObject, context
     })));
     const bindingDigest = await withResourceDirectory(async directory => {
       const files = await stageResourceFiles(resource, context.blob, directory);
-      if (managed) await verifyMachinePostgresResources(files, resource, env.MAO_MACHINE_POSTGRES_ARCHIVE_KEY!);
+      if (managed) {
+        const manifest = await verifyMachinePostgresResources(files, resource, env.MAO_MACHINE_POSTGRES_ARCHIVE_KEY!);
+        try { resolveNativePostgresCredentials(manifest, context.substitutions ?? []); }
+        catch (error) { if (error instanceof MissingNativePostgresCredentials) return; throw error; }
+      }
       const settings = managed ? await managedMachinePostgresSettings(context, systemId, resource.id, context.installationId,
         { beforeCreate: context.beforeManagedCreate }) : target;
       if (!settings) return;
-      try { await adapter.restore(settings, files, restoreKey); }
-      catch (error) { throw new Error("business data resource restore failed for " + resource.id, { cause: error }); }
+      try { await adapter.restore(settings, files, restoreKey, adapter === postgresResource ? context.substitutions : undefined); }
+      catch (error) {
+        if (error instanceof MissingNativePostgresCredentials) return;
+        throw new Error("business data resource restore failed for " + resource.id, { cause: error });
+      }
       return managed ? managedMachinePostgresDigest(settings) : hash(settings);
     });
     if (bindingDigest) markRestored(bindingDigest);

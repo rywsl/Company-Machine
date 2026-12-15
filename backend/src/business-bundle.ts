@@ -15,6 +15,7 @@ import type { AsyncBusinessStore } from "./async-db";
 import type { BlobProvider, SecretProvider } from "./providers";
 import { exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, validatePortableBusinessDocument } from "./async-portability";
 import { portableAuthoredSourceDigests, verifyPortableAuthoredSourceFile } from "./portable-authored-sources";
+import { ArchiveCredentialInputRequired, CompositionCredentials, linkedCredentials, restoreLinkedCredentials, type ArchiveCredentials } from "./archive-linked-credentials";
 
 export const BUSINESS_BUNDLE_FORMAT = "mao.business-bundle/1" as const;
 const digestPattern = /^sha256:[a-f0-9]{64}$/;
@@ -153,6 +154,7 @@ async function buildBusinessBundleDirectory(context: BundleContext, targets: rea
   const documents: Array<{ target: BusinessBundleTarget; document: Json }> = [];
   let links: FactoryLink[] = [];
   const secretValues: string[] = [];
+  const composition = options?.mode === "composition" ? new CompositionCredentials() : undefined;
   const sourceSystems = await context.store.listBusinessSystems();
   const members = unique.map((target) => {
     const source = target.kind === "registry_line"
@@ -173,7 +175,7 @@ async function buildBusinessBundleDirectory(context: BundleContext, targets: rea
       links = (await snapshot.listFactoryLinks()).filter(({ sourceSystemId, targetSystemId }) =>
         memberIds.has(sourceSystemId) && memberIds.has(targetSystemId));
       for (const { target, sourceId } of members) {
-        const document = await exportAsyncBusinessSystem(snapshot, sourceId, (ref) => context.secret.get(ref), undefined, (value) => secretValues.push(value), Boolean(options), context);
+        const document = await exportAsyncBusinessSystem(snapshot, sourceId, (ref) => context.secret.get(ref), undefined, (value) => secretValues.push(value), Boolean(options), context, composition);
         if (!document) throw new Error("business system was not found");
         documents.push({ target, document });
       }
@@ -188,10 +190,14 @@ async function buildBusinessBundleDirectory(context: BundleContext, targets: rea
       const original = documents.map(({ document }) => document);
       for (const [index, member] of documents.entries()) {
         const sourceId = members[index].sourceId;
-        member.document = await prepareArchiveDocument(member.document, { ...context, knownSecrets: secretValues },
+        member.document = await prepareArchiveDocument(member.document, { ...context, knownSecrets: secretValues, substitutions: composition?.substitutions },
           { ...options, ...cuts.get(sourceId) });
       }
-      closeReviewedBundleLineage(original, documents.map(({ document }) => document), links);
+      const prepared = documents.map(({ document }) => document);
+      if (composition) {
+        await composition.detach(prepared, context.blob);
+        for (const [index, document] of prepared.entries()) documents[index].document = document;
+      } else closeReviewedBundleLineage(original, prepared, links);
     }
   };
   if (options) await withArchiveCuts(members.map(({ sourceId }) => sourceId), context, options, capture);
@@ -275,20 +281,25 @@ async function withBundleDirectory<T>(file: string, action: (directory: string) 
 export const readBusinessBundleFile = (file: string, validateGraph?: (graph: unknown) => string | undefined) =>
   withBundleDirectory(file, (directory) => readBusinessBundleDirectory(directory, validateGraph));
 
-export const importBusinessBundleFile = (context: BundleContext, file: string, validateGraph?: (graph: unknown) => string | undefined, installationId?: string) =>
-  withBundleDirectory(file, (directory) => importBusinessBundleDirectory(context, directory, validateGraph, installationId));
+export const importBusinessBundleFile = (context: BundleContext, file: string, validateGraph?: (graph: unknown) => string | undefined, installationId?: string, credentials?: ArchiveCredentials) =>
+  withBundleDirectory(file, (directory) => importBusinessBundleDirectory(context, directory, validateGraph, installationId, credentials));
 
-export async function importBusinessBundleDirectory(context: BundleContext, directory: string, validateGraph?: (graph: unknown) => string | undefined, installationId = context.store.uuid()) {
+export async function importBusinessBundleDirectory(context: BundleContext, directory: string, validateGraph?: (graph: unknown) => string | undefined, installationId = context.store.uuid(), credentials?: ArchiveCredentials) {
   const { manifest, documents } = await readBusinessBundleDirectory(directory, validateGraph);
   const digest = archiveIdentity(manifest);
   type Member = { id: string; name: string; sourceId: string; kind: string };
   const prior = await importedArchive<Member[]>(context.store.db, installationId, digest);
   if (prior) return { installationId, systems: prior, manifest };
   for (const document of documents) assertArchiveDefinitions(document);
+  const required = linkedCredentials(documents);
+  if (required.length && !credentials) throw new ArchiveCredentialInputRequired(required);
   const blobSizes = new Map(manifest.blobs.map(({ digest, size }) => [digest, size]));
   for (const blob of manifest.blobs) await installPortableBlob(context.blob, join(directory, blob.path), blob);
+  const { replacements, substitutions } = await restoreLinkedCredentials(documents, context.blob, credentials);
+  for (const { digest, size } of replacements.values()) blobSizes.set(digest, size);
+  for (const document of documents) validatePortableBusinessDocument(document, validateGraph);
   const registries = await Promise.all(documents.map((document) => installPortableRegistry(document, context.root, context.blob)));
-  const imported = await installWithArchiveResources(documents, context, installationId, installations =>
+  const imported = await installWithArchiveResources(documents, { ...context, substitutions }, installationId, installations =>
     context.store.transaction(transaction => installArchiveOnce(transaction, installationId, digest, async () => {
       const snapshot = new (context.store.constructor as typeof AsyncBusinessStore)(transaction, { clock: context.store.clock, uuid: context.store.uuid });
       const results: Array<{ id: string; name: string; sourceId: string; kind: string }> = [];
@@ -317,7 +328,7 @@ export async function importBusinessBundleDirectory(context: BundleContext, dire
         if (source) source.metadata = { ...object(source.metadata), bundleInstallationId: installationId, bundleMemberKind: manifest.systems[index].kind, bundleSourceId: manifest.systems[index].sourceId };
         const system = await importAsyncBusinessSystem(snapshot, document, {
           blobSizes, validateGraph, registryRoot: registries[index], requireAcceptance: true,
-          transaction, appendEvent: false, archiveInstallation: installations[index],
+          transaction, appendEvent: false, archiveInstallation: installations[index], credentials,
           reservedRecordIds: recordsByMember.get(sourceId), upstreamRecordIds,
         });
         const member = manifest.systems[index];

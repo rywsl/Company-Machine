@@ -152,7 +152,7 @@ Promise-only 入站和交付路径使用 `/api/async/in/{route}`、`/api/async/i
 
 `Warehouse` 可以注入 `BlobProvider`。写入、物化和校验都通过注入的对象 provider 执行，`ensureLocal` 在 Harness 或物料挂载前把对象物化到平台管理的本地缓存。未注入时继续使用当前 `${FACTORY_ROOT}/cas` 布局。
 
-业务包导出使用 `exportBusinessSystemAsync` 读取异步 `SecretProvider`，Harness 配置投影和业务导出不能绕过 provider 直接读取本地 Vault。导出只把可用密钥短暂留在内存中用于载荷扫描，文档仍只保留待配置申请和脱敏引用。
+业务包导出使用 `exportBusinessSystemAsync` 读取异步 `SecretProvider`。Harness 配置投影和业务导出不能绕过 provider 直接读取本地 Vault。CLI 分享包与平台备份保留既有规则。Web 编排归档短暂读取可用密钥以识别保险箱依赖。归档记录随机占位标识和凭据申请，不发布源端保险箱引用或密钥值。
 
 ## 3. 接口
 
@@ -307,13 +307,13 @@ bun run build:web
 
 `MAO_ASYNC_SQL=1` 时，业务包的生产入口必须使用 Promise-only provider。`factory business export` 和 `factory business import` 通过 `exportBusinessSystemAsync`、`importBusinessSystemAsync` 与 `AsyncBusinessStore` 读取和写入状态，不能在同一进程中创建 `SqliteStore` 或调用同步数据库接口。Blob 和 Secret 访问同样从当前 provider registry 获取。
 
-异步导出包含所选业务系统的项目、Source、基础单元、产线、Artifact、Material、Conversion、历史运行摘要和被授权的文件引用。导出前重写引用清单，文件内容通过活动 BlobProvider 读取并按摘要校验。密钥只导出待配置申请和脱敏引用，永不导出明文值。运行队列、Foreman session、Operator session、主机路径和原平台标识不属于可执行迁移闭包。
+异步导出包含所选业务系统的项目、Source、基础单元、产线、Artifact、Material、Conversion、历史运行摘要和被授权的文件引用。导出前重写引用清单，文件内容通过活动 BlobProvider 读取并按摘要校验。运行队列、Foreman session、Operator session、宿主连接和原平台的活动身份不随迁移启用。Web 编排归档保留业务内容中的普通字段和值，并继续校验可执行路径和引用。专用于本机的目录来源保留待接入状态。
 
 异步导入在目标状态事务中生成新的业务、项目、基础单元、Artifact、Material 和 Conversion 标识，并重写 graph、lineage、inputs、outputs、source refs 与文件授权。导入的运行只作为历史摘要保存，不进入新的运行队列。文件授权与业务记录在同一事务中提交，重复授权必须幂等。导入失败时回滚全部状态写入，并通过 BlobProvider 删除本次导入新写入且此前不存在的对象，不能删除共享对象或源平台对象。
 
-异步导入会拒绝未知项目来源类型、无效项目或基础单元名称、非法项目密钥名称和宿主机绑定的文件、Vault、Secret 或路径引用。源引用在写入目标 provider 前完成校验，不能借业务包重新引入本地工作区路径。
+异步导入会拒绝未知项目来源类型、无效项目或基础单元名称、非法项目密钥名称以及不允许的执行路径和宿主绑定引用。源引用在写入目标 provider 前完成校验，不能借业务包重新引入本地工作区路径。用于恢复明文业务内容的凭据占位值，只能通过 Web 安装流程解析到通过验证的目标保险箱值或引用。
 
-导入完成后，目标平台重新创建项目密钥申请，运行状态从空队列开始，用户需要在目标平台重新配置官方 Harness。未来的公钥加密通过业务包 `protection.envelope` 扩展，未知保护模式必须在导入前拒绝。生产迁移使用该业务包与 BlobProvider 协议，不能把 SQLite 文件备份复制到 PostgreSQL 或 MySQL。
+导入完成后，未在安装时配置的必需项目密钥进入待填写状态，由现有通知卡验证。运行状态从空队列开始，用户需要在目标平台重新配置官方 Harness。当前支持明文业务包，未知保护模式必须在导入前拒绝。生产迁移使用该业务包与 BlobProvider 协议，不能把 SQLite 文件备份直接复制到 PostgreSQL 或 MySQL。
 
 同步 Legacy provider 的 SQL 模板在参数绑定前完成方言转换，避免 MySQL 规则修改 JSON 和长文本参数。MySQL 索引文本列由固定 allowlist 转为 `VARCHAR(128)`，业务 JSON、计划和回执字段保留为 `LONGTEXT`。长 Sink 幂等键通过 `idempotency_digest` 建立唯一索引，并保留完整键值进行精确校验。
 
