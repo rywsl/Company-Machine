@@ -271,6 +271,8 @@ M13 起，`routes` 在工位之后再扫描 active 快照里每个 Agent 的 `sp
 
 本地同步入口按路由区分外部事件和幂等键，运行沿用同一范围。成功重发只在响应中标记重复，保留实际处理结果。已有内容摘要与重发字节冲突时返回 409。同一无效 JSON 的重发保持原请求 ID 和 422。二进制文件先写入 CAS，再在同一事务中登记 nonce、请求、物料、文件授权、运行和事件，提交后才通知订阅者并派发。存储失败时允许原样重发。旧版中断的登记可通过相同身份和内容摘要恢复。
 
+JSON 正文仅保存在物料的 `metadata.payload`。持久事件与实时通知使用相同的 `material.created` 字段清单，只传递所属业务系统和项目、请求与物料标识、类型、状态、摘要及物料和文件引用，禁止复制完整物料元数据。
+
 同步入口按关联运行查询进度。取消会取消实际运行并等待执行器收尾。重试复用原运行的输入和工位，仅可重试有可执行工位的失败或已取消运行。没有可重放输入、仍在收尾或不可重试时返回 409，保持原记录。
 
 Promise-only Bun.SQL 控制面提供同等的 `/api/async/in/{route}`、`/api/async/business-systems/{id}/ingress`、`/api/async/business-systems/{id}/ingress/requests`、`/api/async/ingress/{request_id}` 及其 `retry`、`cancel` 路径。异步入口只使用 `AsyncBusinessStore` 和活动 BlobProvider，不回退到同步 SQLite。

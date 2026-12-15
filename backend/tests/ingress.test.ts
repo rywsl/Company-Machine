@@ -40,6 +40,26 @@ async function withLocalIngress(check: (fixture: {
 
 type Receipt = { request_id: string; material_ref: string; run_id: string };
 
+test("local ingress keeps JSON in the material and out of persisted and live event data", () =>
+  withLocalIngress(async ({ app, systemId, projectId, send }) => {
+    const marker = "private-order-note-4301";
+    const received: unknown[] = [];
+    const unsubscribe = app.events.subscribe(event => received.push(event));
+    const response = await send("first", "order", JSON.stringify({ note: marker }));
+    unsubscribe();
+    expect(response.status).toBe(202);
+    const receipt = await response.json() as Receipt;
+    const [material] = app.store.listBusinessSystemArtifacts(systemId);
+    expect(material.metadata.payload).toEqual({ note: marker });
+    const events = app.store.eventsAfter();
+    expect(events.find(event => event.type === "material.created")?.data).toMatchObject({
+      artifactId: material.id, businessSystemId: systemId, projectId, ingress_request_id: receipt.request_id,
+      material_refs: [receipt.material_ref], file_refs: [],
+    });
+    expect(JSON.stringify(received)).toContain(receipt.material_ref);
+    for (const items of [events, received, receipt]) expect(JSON.stringify(items)).not.toContain(marker);
+  }));
+
 test("local ingress scopes run and event identity to the route and preserves actual status on duplicate", () =>
   withLocalIngress(async ({ app, systemId, send }) => {
     for (const route of ["first", "second"]) {

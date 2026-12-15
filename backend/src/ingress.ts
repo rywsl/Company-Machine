@@ -163,7 +163,11 @@ export class IngressService {
         }
         if (!saved) {
           events.push(store.appendEvent("ingress.validated", { request_id: record.id, material_ref: materialRef, validation: material.metadata.validation }));
-          events.push(store.appendEvent("material.created", { ...material, ingress_request_id: record.id }));
+          events.push(store.appendEvent("material.created", {
+            id: material.id, artifactId: material.id, businessSystemId: route.businessSystemId, projectId: route.projectId,
+            recordType: material.recordType, kind: material.kind, ref: material.ref, status: material.status, summary: material.summary,
+            ingress_request_id: record.id, material_refs: [materialRef], file_refs: material.files?.map(file => file.ref) ?? [],
+          }));
         }
         const previous = prior && store.findBusinessRun({ businessSystemId: prior.businessSystemId,
           externalId: prior.externalId, idempotencyKey: prior.idempotencyKey });
