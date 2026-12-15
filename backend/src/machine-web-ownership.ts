@@ -36,8 +36,11 @@ export async function reapWebInstances(root: string, provider: () => ContainerPr
     try { owner = JSON.parse(readFileSync(record,"utf8")); }
     catch { continue; }
     const engine = provider();
-    if (!owner || owner.host !== hostname() || owner.provider !== engine.name || !engine.removeWebInstance) continue;
-    await engine.removeWebInstance(nameFor(directory));
+    if (!owner || owner.host !== hostname() || owner.provider !== engine.name) continue;
+    if (engine.name !== "local") {
+      if (!engine.removeWebInstance) continue;
+      await engine.removeWebInstance(nameFor(directory));
+    }
     await rm(directory,{recursive:true,force:true,maxRetries:4});
   }
 }

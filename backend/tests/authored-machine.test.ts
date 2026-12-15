@@ -20,6 +20,7 @@ import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from
 import { inlineResourceConnection } from "../src/external-resource-types";
 import { MachinePostgres, managedMachinePostgresSettings } from "../src/machine-postgres";
 import { randomBytes } from "node:crypto";
+import { LocalProvider } from "../src/legacy/sandbox";
 
 const now = "2026-01-02T00:00:00.000Z";
 const ref = "cas://sha256:" + "a".repeat(64);
@@ -83,6 +84,39 @@ const expected = (entries: Array<{ note: string; by: string }>) => ({ board: "ex
 const note = { note: "lessons from tests", by: "operator-a" };
 const invoke = (runtime: AuthoredMachineRuntime, id: string, requestId: string, input: unknown) =>
   runtime.invoke({ machine, project, caller: caller(id), requestId, input });
+
+test("local Bun Machine runs real tools and terminals with isolated state, stdin and a private environment", { timeout: 15_000 }, async () => {
+  const files = await sourceDirectory();
+  const store = new SqliteStore(":memory:", ":memory:");
+  const provider = new LocalProvider();
+  const runtime = new AuthoredMachineRuntime({ provider: () => provider, prepareSources: files.prepare, state: syncAuthoredMachineState(store.db) });
+  const terminal = { machine, project, caller: caller("a"), requestId: "terminal", argv: ["bun", "-e", `
+    console.log(JSON.stringify({ text:await Bun.stdin.text(), custom:process.env.SAMPLE, secret:process.env.MAO_TEST_MACHINE_SECRET,
+      hasEntry:await Bun.file("entry.ts").exists() }));
+    console.error("native stderr");
+  `], env: { SAMPLE: "allowed" }, stdin: new TextEncoder().encode("local input") };
+  const previous = process.env.MAO_TEST_MACHINE_SECRET;
+  try {
+    process.env.MAO_TEST_MACHINE_SECRET = "private";
+    await seed(store.db);
+    expect(await invoke(runtime, "a", "local", { note: note.note })).toEqual(expected([note]));
+    expect(await invoke(runtime, "a", "local", { note: note.note })).toEqual(expected([note]));
+    expect(await invoke(runtime, "b", "shared", {})).toEqual(expected([note]));
+    const result = await runtime.execTerminal(terminal);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ text: "local input", custom: "allowed", hasEntry: true });
+    expect(result.stderr.trim()).toBe("native stderr");
+    await expect(runtime.execTerminal({ ...terminal, cwd: "../other" })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_INPUT");
+    await expect(runtime.execTerminal({ ...terminal, active: () => false })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_ENDED");
+    const timed = await runtime.execTerminal({ ...terminal, stdin: undefined, argv: ["bun", "-e", "await Bun.sleep(10000)"], timeoutMs: 100 });
+    expect(timed).toMatchObject({ exitCode: null, timedOut: true });
+  } finally {
+    if (previous === undefined) delete process.env.MAO_TEST_MACHINE_SECRET;
+    else process.env.MAO_TEST_MACHINE_SECRET = previous;
+    store.close();
+    files.close();
+  }
+});
 
 function fixtureProvider(onFirstExec?: () => Promise<void>): ContainerProvider {
   return {
