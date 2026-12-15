@@ -401,7 +401,7 @@ export class SqliteStore {
       CREATE TABLE IF NOT EXISTS unit_runs (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_id TEXT NOT NULL,
         status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1, session_id TEXT, inputs TEXT NOT NULL DEFAULT '[]',
-        outputs TEXT NOT NULL DEFAULT '[]', error TEXT, created_at TEXT NOT NULL,
+        outputs TEXT NOT NULL DEFAULT '[]', error TEXT, production_contract TEXT, production_receipt TEXT, created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL, UNIQUE(run_id, unit_id)
       );
       CREATE TABLE IF NOT EXISTS machine_attempts (

@@ -56,9 +56,9 @@ async function trial(mode: "sync" | "async") {
     expect(() => privateMachineTrial(record.state, "other", revision.revisionId, snapshot.ref)).toThrow();
     expect(() => privateMachineTrial(record.state, operator.id, revision.revisionId, binding.sourceRef)).toThrow();
     const now = store.timestamp();
-    await db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,created_at,updated_at) VALUES (?,?,'running','manual',?,?)")
+    await db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,metadata,created_at,updated_at) VALUES (?,?,'running','manual','{}',?,?)")
       .run("run", system.id, now, now);
-    await db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,created_at,updated_at) VALUES (?,?,?,'running',?,?,?)")
+    await db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,created_at,updated_at) VALUES (?,?,?,'running',?,'[]','[]',?,?)")
       .run("attempt", "run", operator.id, "claim", now, now);
     if (sync) await db.query("INSERT INTO unit_run_owners(unit_run_id,token,pid) VALUES (?,?,1)").run("attempt", "claim");
     await db.query("INSERT INTO authored_machine_state(unit_id,revision,value) VALUES (?,1,?)").run(machine.id, "42");
