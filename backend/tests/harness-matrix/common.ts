@@ -28,14 +28,14 @@ const adapters: Record<OfficialHarnessName, { command: string[]; credential: str
   "antigravity-cli": { command: ["agy", "acp"], credential: "GEMINI_API_KEY", endpoint: "GOOGLE_GEMINI_BASE_URL" },
 };
 
-function checkLaunch(sim: Replay, runtime: OfficialHarnessName, role: Role, methods: string[]) {
-  sim.check();
+function checkLaunch(sim: Replay, runtime: OfficialHarnessName, role: Role, methods: string[], interrupted = false, container = true) {
+  sim.check(interrupted);
   assert.equal(sim.launches.length, 1);
   const { argv, options, killed } = sim.launches[0];
   assert.equal(killed, true);
   assert.equal(options.runtimeId, runtime);
-  assert.equal(options.trustedForeman, role === "foreman");
-  assert.equal(options.containerImage, image);
+  assert.equal(options.trustedForeman, role === "foreman" && container);
+  assert.equal(options.containerImage, container ? image : undefined);
   assert.equal(options.zcodeModel, runtime === "zcode" ? "fixture" : undefined);
   const command = [...adapters[runtime].command];
   if (runtime === "kimi-code") command.push("--model", "fixture", ...(role === "foreman" ? ["--auto"] : []), "acp");
@@ -48,6 +48,8 @@ function select(id: string, currentValue: string, choices: string[]) {
 }
 
 async function credentials(runtime: OfficialHarnessName, role: Role) {
+  // Pi's private provider file cannot be bind-mounted by the macOS client.
+  const container = runtime !== "pi" || process.platform === "win32" || process.platform === "linux";
   const fakeKey = "matrix-only-" + runtime + "-" + role;
   const secretRef = "vault://fixture/" + role;
   for (const response of ["text", "record", "error"]) {
@@ -70,14 +72,15 @@ async function credentials(runtime: OfficialHarnessName, role: Role) {
       }
     });
     const result = await verifyHarness({
-      id: role + ":" + runtime, runtime, role, model: "fixture", mode: "session", image, executionMode: "trusted_container",
+      id: role + ":" + runtime, runtime, role, model: "fixture", mode: "session",
+      image: container ? image : undefined, executionMode: container ? "trusted_container" : "native_host",
       baseUrl, secretRef, updatedAt: "2026-01-01T00:00:00Z",
     }, {
       acpSpawn: sim.acpSpawn, spawn: () => { throw new Error("Unexpected CLI launch"); },
       ensureRuntime: async () => {}, signal: new AbortController().signal,
       readSecret: async ref => { assert.equal(ref, secretRef); return fakeKey; },
     });
-    checkLaunch(sim, runtime, role, basicMethods);
+    checkLaunch(sim, runtime, role, basicMethods, false, container);
     const { argv, options: { env } } = sim.launches[0];
     assert.equal(env[adapters[runtime].credential], fakeKey);
     assert.equal(env[adapters[runtime].endpoint], baseUrl);
@@ -102,7 +105,8 @@ export async function runCommon(runtime: OfficialHarnessName, role: Role, scenar
     containerImage: image, network: "none", trustedForeman: role === "foreman",
     ...(role === "foreman" ? { nativeToolPassthrough: true } : { operatorPermissionActive: () => true }),
   };
-  const check = (sim: Replay, methods = basicMethods) => checkLaunch(sim, runtime, role, methods);
+  const check = (sim: Replay, methods = basicMethods) =>
+    checkLaunch(sim, runtime, role, methods, scenario === "disconnect" || scenario === "cancel");
   async function run(handler: Handler, patch: Partial<HarnessSessionRequest> = {}, methods = basicMethods) {
     const sim = replay(runtime, handler);
     const session = await new AcpTransport(definition, sim.acpSpawn).start({ ...request, ...patch });

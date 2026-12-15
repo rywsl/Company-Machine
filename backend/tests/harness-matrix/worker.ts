@@ -17,19 +17,30 @@ function forbid(target: object, names: string[]) {
   for (const name of names) {
     if (!(name in target)) continue;
     Object.defineProperty(target, name, { configurable: false, writable: false, value: function () {
+      process.exitCode = 1;
       violations.push(name);
       throw new Error("external operation in static matrix: " + name);
     } });
   }
 }
 forbid(globalThis, ["fetch", "WebSocket", "EventSource"]);
-forbid(Bun, ["spawn", "spawnSync", "connect", "listen", "serve"]);
+forbid(Bun, ["spawn", "spawnSync", "connect", "listen", "serve", "udpSocket", "$"]);
+const dns = Reflect.get(Bun, "dns");
+if (dns) forbid(dns, Object.keys(dns).filter(key => /^(lookup|resolve|reverse|prefetch)/.test(key)));
+// Also intercept Node compatibility APIs before loading any application code.
+for (const [module, methods] of Object.entries({
+  "node:child_process": ["exec", "execFile", "spawn", "fork", "spawnSync", "execSync", "execFileSync"],
+  "node:http": ["request", "get"], "node:https": ["request", "get"],
+  "node:net": ["createConnection", "connect"], "node:tls": ["connect"],
+  "node:dns/promises": ["lookup", "resolve"],
+})) forbid((await import(module)).default, methods);
 const { officialHarnesses } = await import("../../src/harness");
 assert.deepEqual(officialHarnesses().map(def => def.id).sort(), [...runtimes].sort(), "uncovered Harness");
 const outcomes: Outcome[] = [];
 for (const cell of cells) {
   if (scope && cell.scope !== scope) continue;
   const name = cellName(runtime, cell);
+  process.stderr.write(name + "\n");
   try {
     switch (cell.scope) {
       case "common": await (await import("./common")).runCommon(runtime, cell.role, cell.scenario); break;
