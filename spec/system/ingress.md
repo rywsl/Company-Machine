@@ -48,6 +48,7 @@
 - 验收：`backend/tests/ingress.test.ts#async ingress retries the frozen Registry binding and grants the original JSON bytes`
 - 验收：`backend/tests/ingress.test.ts#async ingress accepts an identical resend after blob publication fails`
 - 验收：`backend/tests/security-boundary.test.ts#local ingress and Webhook writes require the owning system and the appropriate role`
+- 验收：`backend/tests/async-security.test.ts#project-only async principals cannot cross system resources`
 
 ## 8. 错误示范与正确示范
 

@@ -16,7 +16,7 @@ import { exportBusinessSystemAsync, importBusinessSystem } from "./business-port
 import { parseRepositoryRegistration } from "./project-registration";
 import { projectCredentialName } from "./operator";
 import { VaultStore } from "./vault";
-import { CliUsageError, isStationScope, runStationCli, stationCommands, stationErrorExit, stationUsage } from "./station-cli";
+import { CliUsageError, isStationFlag, isStationScope, runStationCli, stationCommands, stationErrorExit, stationUsage } from "./station-cli";
 import { selectedContainerProvider } from "../runtime/selected";
 import { createStorageProviders, probeStorageStatus, storageStatus } from "./storage-factory";
 import { ProviderError, migrateStorage, resolveStorageProviderConfig } from "./storage";
@@ -370,7 +370,7 @@ async function runCommand(argv: string[]): Promise<number> {
     return 0;
   }
   if (command === "business" && args[0] === "accept") return runBusinessAcceptance(args.slice(1));
-  if (isStationScope(command) || ["--root", "--registry", "--provider", "--local-commands", "--epoch", "--json"].includes(command)) {
+  if (isStationScope(command) || isStationFlag(command)) {
     return runStationCli(argv);
   }
   if (command === "business" && args[0] === "export" && args.length > 2) return runReviewedBusinessExport(args.slice(1));

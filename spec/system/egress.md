@@ -49,6 +49,7 @@
 - 验收：`backend/tests/delivery-webhooks.test.ts#async delivery separates same-name outputs before limiting each project's references`
 - 验收：`backend/tests/delivery-webhooks.test.ts#async replay after retry keeps the failed attempt's output owners, including a called Machine`
 - 验收：`backend/tests/security-boundary.test.ts#local ingress and Webhook writes require the owning system and the appropriate role`
+- 验收：`backend/tests/async-security.test.ts#project-only async principals cannot cross system resources`
 - 验收：`backend/tests/legacy-egress-forwarder.test.ts#rejects a CONNECT if the HTTPS method is opaque or a monitor must authorize it`
 
 ## 8. 错误示范与正确示范

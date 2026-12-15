@@ -82,8 +82,13 @@ export function stationUsage(scope: keyof typeof stationCommands): string {
   return `factory ${scope} commands\n  ${stationCommands[scope].join("\n  ")}`;
 }
 
+const flags = { "--root": "root", "--registry": "registry", "--provider": "provider", "--local-commands": "localCommands", "--epoch": "epoch" } as const;
+
+export function isStationFlag(token: string): boolean {
+  return token === "--json" || Object.hasOwn(flags, token);
+}
+
 function parse(argv: string[]): { options: Options; args: string[] } {
-  const flags = { "--root": "root", "--registry": "registry", "--provider": "provider", "--local-commands": "localCommands", "--epoch": "epoch" } as const;
   const options: Options = { json: false };
   const args: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {

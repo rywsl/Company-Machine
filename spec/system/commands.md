@@ -14,7 +14,7 @@ Bun CLI 统一分派业务系统操作和 Registry 工位命令。业务图用�
 
 ## 3. 接口
 
-在仓库根目录用 `bun backend/src/cli.ts` 作为命令入口，安装后使用 `factory`。以下命令分别用于不同工作流。
+在仓库根目录运行 `bun run factory --help`。下文以 `factory` 简写 `bun run factory`，例如 `factory status` 对应 `bun run factory status`。仓库没有注册全局命令。
 
 - `factory business graph ID` 读业务图，`factory business run ID` 启动业务运行，`factory business run-show SYSTEM RUN` 查看结果。
 - `factory registry check PATH --json` 校验 Registry。`factory line plan LINE` 查看计划，`factory line run LINE` 运行产线，`factory job run STATION` 执行单个工位。

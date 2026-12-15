@@ -105,3 +105,13 @@ test("checks CLI tables, obsolete toolchains and shell examples against active c
     expect(exampleProblem(root, command, scripts)).toBeUndefined();
   }
 });
+
+test("checks plain source paths and the package manager version in setup instructions", () => {
+  const { root, write } = fixture();
+  const check = () => inspectPages(root, ["README.md"], [], scripts, "bun@1.2.3");
+  write("README.md", "Run Bun 1.2.3 with `backend/src/work.ts`.");
+  expect(check()).toEqual([]);
+  write("README.md", "Run Bun 1.2.0 with `backend/src/removed.ts`.");
+  expect(check().join()).toContain("backend/src/removed.ts");
+  expect(check().join()).toContain("Bun 版本与 package.json 不符");
+});
