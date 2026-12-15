@@ -20,7 +20,7 @@ import { readRunWorkLog, workLogBefore } from "./run-work-log";
 import { EventBus } from "./event-bus";
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
-import { cancelledForemanMessage, cancelledForemanPage, cancelledRetryKey, cancelledSource, readCancelledCursor, type CancelledSourceRow } from "./foreman-cancelled";
+import { cancelledForemanMessage, cancelledForemanPage, cancelledRetryInfo, cancelledRetryKey, cancelledSource, readCancelledCursor, type CancelledSourceRow } from "./foreman-cancelled";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, unitActivityChangedEvent, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
@@ -2788,6 +2788,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           }
           return response(card);
         }
+        if (card.kind === "capability_resolution" && (card.status !== "claimed" || card.claimToken !== token
+          || card.expiresAt && card.expiresAt <= store.timestamp() || card.claimExpiresAt && card.claimExpiresAt <= store.timestamp())) {
+          return response({ error: "capability card claim is invalid or expired" }, 409);
+        }
         let safeAnswer: Record<string, unknown>;
         try { safeAnswer = validateHumanActionAnswer(card, input.answer); }
         catch (error) { return response({ code: error instanceof Error ? error.message : "HUMAN_ACTION_ANSWER_INVALID", message: "人工事项回答格式无效" }, 400); }
@@ -2836,24 +2840,17 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             for (const runId of await recoverBusinessResourceWaits(store)) dispatchOperatorRun(runId);
           }
         }
-        if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
-          const profileId = typeof card.payload.profile_id === "string" ? card.payload.profile_id : "";
-          const profile = store.listHarnessProfiles().find((item) => item.id === profileId && item.role === "operator");
-          if (!profile) return response({ error: "operator harness profile is no longer available" }, 409);
-          store.saveHarnessProfile({ ...profile, image: String(safeAnswer.image), imageOrigin: "pinned", verification: { state: "unverified", reason: "image supplied by capability resolution", checkedAt: store.timestamp() } });
-        }
-        if (card.kind === "capability_resolution" && ["narrow_grant", "deny_and_adapt_operator", "human_policy_change"].includes(String(safeAnswer.action))) {
-          const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
-          if (!unitRunId) return response({ error: "capability card is missing its UnitRun" }, 409);
-          try { store.resolveCapabilityRun(unitRunId, String(safeAnswer.action), safeAnswer.grant, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined); }
-          catch (error) { return response({ code: error instanceof Error ? error.message : "CAPABILITY_RESOLUTION_FAILED", message: "能力处理未应用" }, 409); }
-          if (safeAnswer.action === "human_policy_change") store.createHumanActionCard({
-            kind: "constitution_request", title: "沙箱策略变更申请", summary: "当前 Operator 需要人工调整能力策略",
-            detail: "请在治理事项中审查该 Operator 的沙箱权限边界。", businessSystemId: card.businessSystemId, projectId: card.projectId,
-            sourceRef: card.sourceRef, payload: { option: "change_policy", unit_run_id: unitRunId, source_card_id: card.id },
-            answerSchema: { type: "object", required: ["action", "option"], properties: { action: { enum: ["submit"] }, option: { enum: ["change_policy"] }, comment: { type: "string", maxLength: 2000 } } },
-            idempotencyKey: `capability-policy:${unitRunId}`,
-          });
+        if (card.kind === "capability_resolution") {
+          try {
+            const result = store.answerCapabilityCard(card.id, token, safeAnswer, by);
+            if (!result) return response({ error: "capability card claim is invalid or expired" }, 409);
+            for (const runId of result.runIds) dispatchOperatorRun(runId);
+            const answered = result.card;
+            events.publish("human-action.updated", { id: answered.id, kind: answered.kind, status: answered.status, businessSystemId: answered.businessSystemId, projectId: answered.projectId });
+            return response(answered);
+          } catch (error) {
+            return response({ code: error instanceof Error ? error.message : "CAPABILITY_RESOLUTION_FAILED", message: "能力处理未应用" }, 409);
+          }
         }
         if (card.kind === "harness_credential" && safeAnswer.action === "set_credential") {
           const role = card.payload.role === "foreman" ? "foreman" : "operator";
@@ -2901,10 +2898,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         if (card.kind === "harness_credential" && safeAnswer.action === "set_credential") {
           recoverQueuedWork();
           if (card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
-        }
-        if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
-          const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
-          if (unitRunId) for (const runId of store.resumeCapabilityRun(unitRunId, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined)) dispatchOperatorRun(runId);
         }
         if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
         if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session") && card.sourceRef) runInBackground(foreman.dispatchRetry(card.sourceRef));
@@ -3021,7 +3014,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal?.scoped && !talkEnvelopeVisible(principal, store, current)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该厂长轮次权限" }, 403);
       const { cancelled, foremanTurn } = foreman.cancel(foremanCancel[1]);
       if (!foremanTurn) return response({ error: "厂长轮次不存在" }, 404);
-      if (cancelled) return response({ foremanTurn });
+      if (cancelled) {
+        const source = cancelledSource(store.db.query<CancelledSourceRow>(cancelledForemanMessage).get(current.messageId));
+        const retry = source ? await cancelledRetryInfo(store.db, current.id, source,
+          id => Boolean(store.getPlatformRecord(cancelledRetryKey(id))?.value.inboxId), !principal?.scoped || canMutate(principal, "foreman"),
+          readPlatformSettings().autonomy.foremanPatrolEnabled) : { retryAvailable: false, retryReason: "找不到原厂长消息" };
+        return response({ foremanTurn, ...retry });
+      }
       const error = foremanTurn.status === "claimed" && !foremanTurn.cancellable ? "厂长轮次由另一个进程领取" : "厂长轮次状态已改变";
       return response({ error, foremanTurn }, 409);
     }

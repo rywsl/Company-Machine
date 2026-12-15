@@ -203,6 +203,11 @@ for (const mode of ["sync", "async"] as const) {
       else await f.asyncStore!.replyForemanMessage(inbox, "Use USD", {}, "turn", "applied");
       expect(await f.store.resumeForemanAction(f.run.id, f.id, inbox)).toBeUndefined();
       expect((await f.row())?.status).toBe("waiting_resources");
+      await f.store.pauseBusinessRun(f.run.id);
+      expect(await f.store.retryWaitingForemanAction(f.run.id, f.id, "action:" + signalId)).toMatchObject({ id: inbox, status: "queued" });
+      expect((await f.store.getBusinessRun(f.run.id))?.status).toBe("paused");
+      await f.store.resumeBusinessRun(f.run.id);
+      expect((await f.row())?.status).toBe("waiting_resources");
       expect(await f.store.retryWaitingForemanAction(f.run.id, f.id, "action:" + signalId)).toMatchObject({ id: inbox, status: "queued" });
     } finally { await f.close(); }
   });

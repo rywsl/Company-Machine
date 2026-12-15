@@ -1,5 +1,5 @@
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
-import { pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits } from "./permission-wait";
+import { claimedCapability, policyChangeCard, pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
@@ -10,7 +10,7 @@ import { activeActionSql } from "./pending-actions";
 import { availableForemanTurn, businessRecycleSchema } from "./business-recycle";
 import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
-import { cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
+import { cancelInboxCards, clearCancelledDisposition, cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
 import { constants } from "bun:sqlite";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
 import { cancelForemanActions, cancelForemanFaults, cancelForemanSignals, waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
@@ -3301,6 +3301,42 @@ export class SqliteStore {
     return [...resumed];
   }
 
+  answerCapabilityCard(id: string, token: string, answer: Record<string, unknown>, by: string) {
+    return this.db.transaction(() => {
+      const at = this.timestamp();
+      const row = this.db.query(claimedCapability).get(id, token, at, at);
+      if (!row) return;
+      const card = this.humanActionCardFromRow(row);
+      const unitRunId = card.sourceRef;
+      if (!unitRunId || unitRunId !== card.payload.unit_run_id
+        || card.payload.attempt !== undefined && Number(card.payload.attempt) !== Number(row.current_attempt)
+        || card.payload.foreman_inbox_id && card.payload.foreman_inbox_id !== row.current_inbox) return;
+      const actionId = typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined;
+      const signalId = card.payload.signal_id;
+      if (typeof signalId === "string" && !this.db.query(currentPermissionWait)
+        .get(card.businessSystemId, card.payload.unit_id, signalId, unitRunId)) return;
+      const action = String(answer.action);
+      const answered = this.answerHumanActionCard(id, token, answer, by);
+      if (!answered) return;
+      let runIds: string[];
+      if (action === "provision_trusted_image") {
+        const profile = (this.listHarnessProfiles()).find(item => item.id === card.payload.profile_id && item.role === "operator");
+        if (!profile) throw new Error("OPERATOR_HARNESS_PROFILE_UNAVAILABLE");
+        this.saveHarnessProfile({ ...profile, image: String(answer.image), imageOrigin: "pinned",
+          verification: { state: "unverified", reason: "image supplied by capability resolution", checkedAt: at } });
+        runIds = this.resumeCapabilityRun(unitRunId, actionId);
+      } else {
+        runIds = this.resolveCapabilityRun(unitRunId, action, answer.grant, actionId);
+        if (action === "human_policy_change") this.createHumanActionCard(policyChangeCard(card, unitRunId));
+      }
+      // Settling the capability also resolves the signal when dispatch is deferred by a pause.
+      if ((action === "narrow_grant" || action === "provision_trusted_image") && typeof signalId === "string") {
+        this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND foreman_inbox_id=?").run(at, signalId, row.current_inbox);
+      }
+      return { card: answered, runIds };
+    }).immediate();
+  }
+
   resumeCapabilityRun(unitRunId: string, actionId?: string): string[] {
     return this.db.transaction(() => {
       const row = this.db.query<{ run_id: string }>("SELECT run_id FROM unit_runs WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").get(unitRunId);
@@ -3879,6 +3915,9 @@ export class SqliteStore {
         this.db.query(retryCancelledAction).run(next, at, signal.signalId, id);
         this.db.query(retryCancelledFault).run(at, signal.signalId);
         this.db.query(retryCancelledWait).run(next, signal.unitRunId, id);
+        if (context && context.fault_attempt == null && Number(context.requires_action)) {
+          this.db.query(clearCancelledDisposition).run(`action:${signal.signalId}`);
+        }
       }
       this.setPlatformRecord(cancelledRetryKey(id), { inboxId: queued.envelope.id });
       return { ...queued, duplicate: false };
@@ -4035,11 +4074,13 @@ export class SqliteStore {
       ).get(id);
       if (!current || current.status !== expected || (expected === "claimed" && (!claimToken || !this.ownsForemanClaim(id, claimToken)))) return undefined;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
-      this.db.query("UPDATE foreman_outbox SET status='cancelled', claim_token=NULL, completed_at=?, last_event_at=?, business_status='failed', business_reason='cancelled', elapsed_ms=? WHERE id=? AND status=?")
+      this.db.query("UPDATE foreman_outbox SET status='cancelled', claim_token=NULL, claimed_at=NULL, completed_at=?, last_event_at=?, business_status='failed', business_reason='cancelled', elapsed_ms=? WHERE id=? AND status=?")
         .run(completedAt, completedAt, elapsedMs, id, expected);
+      this.db.query(cancelInboxCards).run(completedAt, id, id);
       this.db.query(cancelForemanFaults).run(completedAt, id);
       this.db.query(cancelForemanActions).run(completedAt, id);
       this.db.query(cancelForemanSignals).run(completedAt, id);
+      this.db.query("DELETE FROM business_foreman_sessions WHERE source_inbox_id=?").run(id);
       if (resume) this.db.query("DELETE FROM business_foreman_sessions WHERE profile_id=? AND session_id=?").run(resume.profileId, resume.sessionId);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       const { text: _text, ...state } = envelope;
@@ -4185,16 +4226,22 @@ export class SqliteStore {
         if (actionId) this.recordActionReceiptInTransaction(actionId, "no_change", { reason: "SANDBOX_GRANT_UNSUPPORTED" }, "capability-resolution-required", at);
         this.appendEvent("capability.resolution.requested", { businessSystemId: input.businessSystemId, targetId: input.targetId, unitRunId: input.unitRunId, signalId, reason: "SANDBOX_GRANT_UNSUPPORTED" });
       }
+      const legacyKey = `capability-resolution:${input.unitRunId}:sandbox-grant:${row.attempt}:${signalId ?? "runtime"}`;
+      if (signal?.foreman_inbox_id) {
+        const legacy = this.db.query("SELECT * FROM human_action_cards WHERE idempotency_key=? AND status IN ('open','claimed')").get(legacyKey);
+        if (legacy) return this.humanActionCardFromRow(legacy);
+      }
       return this.createHumanActionCard({
         kind: "capability_resolution", title: "Operator 沙箱能力需要处理",
         summary: "当前 Operator 没有固定容器镜像，已批准的沙箱权限无法安全执行。",
         detail: "请选择可信镜像、缩小权限、改写 Operator、提交策略变更或暂缓处理。系统不会在未满足能力条件时继续执行。",
         businessSystemId: input.businessSystemId, projectId: input.projectId ?? signal?.project_id ?? row.project_id,
         sourceRef: input.unitRunId,
-        payload: { attempt: row.attempt, signal_id: signalId, unit_run_id: input.unitRunId, unit_id: input.targetId, profile_id: input.profileId, grant: validated, reason: "SANDBOX_GRANT_UNSUPPORTED", source_action_id: actionId,
+        payload: { attempt: row.attempt, signal_id: signalId, foreman_inbox_id: signal?.foreman_inbox_id, unit_run_id: input.unitRunId, unit_id: input.targetId, profile_id: input.profileId, grant: validated, reason: "SANDBOX_GRANT_UNSUPPORTED", source_action_id: actionId,
           options: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] },
         answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] } } },
-        idempotencyKey: `capability-resolution:${input.unitRunId}:sandbox-grant:${row.attempt}:${signalId ?? "runtime"}`,
+        idempotencyKey: signal?.foreman_inbox_id ? `capability-resolution:inbox:${signal.foreman_inbox_id}`
+          : legacyKey,
       });
     }).immediate();
   }

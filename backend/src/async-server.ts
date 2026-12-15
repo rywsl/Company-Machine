@@ -28,7 +28,7 @@ import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture,
   productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
-import { cancelledForemanPage, cancelledRetryKey, readCancelledCursor } from "./foreman-cancelled";
+import { cancelledForemanPage, cancelledRetryInfo, cancelledRetryKey, readCancelledCursor } from "./foreman-cancelled";
 import { foremanPatrolEnabled } from "./operator-experience-review";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
@@ -2699,7 +2699,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (current?.status !== "cancelled") return response({ code: "FOREMAN_TURN_NOT_CANCELLABLE", error: "该厂长轮次已结束，无法取消" }, 409);
         await dispatchers.cancelForeman?.(inboxId);
         const { text: _text, ...state } = current;
-        return response({ foremanTurn: { ...state, cancellable: false } });
+        const source = await business.getTalkMessage(current.messageId);
+        const retry = source ? await cancelledRetryInfo(business.db, inboxId, source,
+          async id => Boolean((await business.getPlatformRecord(cancelledRetryKey(id)))?.value.inboxId), true,
+          foremanPatrolEnabled((await business.getPlatformRecord("platform_settings"))?.value))
+          : { retryAvailable: false, retryReason: "找不到原厂长消息" };
+        return response({ foremanTurn: { ...state, cancellable: false }, ...retry });
       }
       const foremanPause = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/(pause|resume)$/);
       if (foremanPause && method === "POST") {
@@ -2998,6 +3003,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            }
            return response(card);
          }
+         if (card.kind === "capability_resolution" && (card.status !== "claimed" || card.claimToken !== token
+           || card.expiresAt && card.expiresAt <= business.timestamp() || card.claimExpiresAt && card.claimExpiresAt <= business.timestamp())) {
+           return response({ error: "capability card claim is invalid or expired" }, 409);
+         }
          let safeAnswer: Record<string, unknown>;
          try { safeAnswer = validateHumanActionAnswer(card, input.answer); }
          catch (error) { return response({ code: error instanceof Error ? error.message : "HUMAN_ACTION_ANSWER_INVALID", message: "人工事项回答格式无效" }, 400); }
@@ -3048,24 +3057,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
              for (const runId of await recoverBusinessResourceWaits(business)) dispatch("operator", runId, business, dispatchers);
            }
          }
-         if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
-           const profileId = typeof card.payload.profile_id === "string" ? card.payload.profile_id : "";
-           const profile = (await business.listHarnessProfiles()).find((item) => item.id === profileId && item.role === "operator");
-           if (!profile) return response({ error: "operator harness profile is no longer available" }, 409);
-           await business.saveHarnessProfile({ ...profile, image: String(safeAnswer.image), verification: { state: "unverified", reason: "image supplied by capability resolution", checked_at: business.timestamp() } });
-         }
-         if (card.kind === "capability_resolution" && ["narrow_grant", "deny_and_adapt_operator", "human_policy_change"].includes(String(safeAnswer.action))) {
-           const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
-           if (!unitRunId) return response({ error: "capability card is missing its UnitRun" }, 409);
-           try { await business.resolveCapabilityRun(unitRunId, String(safeAnswer.action), safeAnswer.grant, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined); }
-           catch (error) { return response({ code: error instanceof Error ? error.message : "CAPABILITY_RESOLUTION_FAILED", message: "能力处理未应用" }, 409); }
-           if (safeAnswer.action === "human_policy_change") await business.createHumanActionCard({
-             kind: "constitution_request", title: "沙箱策略变更申请", summary: "当前 Operator 需要人工调整能力策略",
-             detail: "请在治理事项中审查该 Operator 的沙箱权限边界。", businessSystemId: card.businessSystemId, projectId: card.projectId,
-             sourceRef: card.sourceRef, payload: { option: "change_policy", unit_run_id: unitRunId, source_card_id: card.id },
-             answerSchema: { type: "object", required: ["action", "option"], properties: { action: { enum: ["submit"] }, option: { enum: ["change_policy"] }, comment: { type: "string", maxLength: 2000 } } },
-             idempotencyKey: `capability-policy:${unitRunId}`,
-           });
+         if (card.kind === "capability_resolution") {
+           try {
+             const result = await business.answerCapabilityCard(card.id, token, safeAnswer, by);
+             if (!result) return response({ error: "capability card claim is invalid or expired" }, 409);
+             for (const runId of result.runIds) dispatch("operator", runId, business, dispatchers);
+             const answered = result.card;
+             await business.appendEvent("human-action.updated", { id: answered.id, kind: answered.kind, status: answered.status, businessSystemId: answered.businessSystemId, projectId: answered.projectId });
+             return response(answered);
+           } catch (error) {
+             return response({ code: error instanceof Error ? error.message : "CAPABILITY_RESOLUTION_FAILED", message: "能力处理未应用" }, 409);
+           }
          }
          if (card.kind === "harness_credential" && safeAnswer.action === "set_credential") {
            const role = card.payload.role === "foreman" ? "foreman" : "operator";
@@ -3093,10 +3095,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (card.kind === "secret_request") {
            const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
            if (requestId) await business.resumeResourceRuns(requestId);
-         }
-         if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
-           const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
-           if (unitRunId) for (const runId of await business.resumeCapabilityRun(unitRunId, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined)) dispatch("operator", runId, business, dispatchers);
          }
          if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) dispatch("foreman", card.sourceRef, business, dispatchers);
          if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session") && card.sourceRef) {

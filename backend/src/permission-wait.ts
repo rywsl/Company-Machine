@@ -1,3 +1,22 @@
+import type { HumanActionCard } from "./human-action-cards";
+
+export const claimedCapability = `SELECT card.*,u.waiting_foreman_id AS current_inbox,u.attempt AS current_attempt
+  FROM human_action_cards card JOIN unit_runs u ON u.id=card.source_ref
+  JOIN business_runs r ON r.id=u.run_id AND r.business_system_id=card.business_system_id
+  WHERE card.id=? AND card.kind='capability_resolution' AND card.status='claimed' AND card.claim_token=?
+    AND (card.expires_at IS NULL OR card.expires_at>?) AND (card.claim_expires_at IS NULL OR card.claim_expires_at>?)
+    AND r.status IN ('running','queued','failed','paused') AND u.status='waiting_resources' AND u.error='SANDBOX_GRANT_UNSUPPORTED'`;
+
+export function policyChangeCard(card: HumanActionCard, unitRunId: string) {
+  return {
+    kind: "constitution_request" as const, title: "沙箱策略变更申请", summary: "当前 Operator 需要人工调整能力策略",
+    detail: "请在治理事项中审查该 Operator 的沙箱权限边界。", businessSystemId: card.businessSystemId, projectId: card.projectId,
+    sourceRef: card.sourceRef, payload: { option: "change_policy", unit_run_id: unitRunId, source_card_id: card.id },
+    answerSchema: { type: "object", required: ["action", "option"], properties: { action: { enum: ["submit"] }, option: { enum: ["change_policy"] }, comment: { type: "string", maxLength: 2000 } } },
+    idempotencyKey: `capability-policy:${unitRunId}`,
+  };
+}
+
 // Finishing a wait clears only that wait. An independent business pause still owns dispatch.
 export function readyAfterWait(run: { status: string }) {
   return run.status === "paused" ? "paused" : "queued";

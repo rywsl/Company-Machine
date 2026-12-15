@@ -6,6 +6,9 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/foreman-cancelled.ts#cancelledRetryInfo`
+- 实现：`backend/src/db.ts#retryCancelledForemanTurn`
+- 实现：`backend/src/async-db.ts#retryCancelledForemanTurn`
 - 实现：`backend/src/operator-question.ts#questionCardInput`
 - 实现：`backend/src/db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/async-db.ts#pauseForForemanQuestion`
@@ -30,6 +33,7 @@
 4. 通过 `foreman.experience.list` 查询经验，执行轮可用 `foreman.experience.save` 保存已验证的方法。需要真人提供材料、登录或签批时说明办理入口和恢复条件，完成后继续验证。修宪由真人发起和签批。
 5. 结构化提问将卡片与原收件箱暂停一并提交。对同一收件箱按已持久化的卡片序列分配轮次。同一 `requestId` 重试读取已有答案，每道新题使用独立标识。未指定标识时按轮次、摘要、详情、选项、自定义规则和原信号识别。业务决定键 `decisionKey` 不承担提问去重。扫描发现等待提问的轮次缺少可答卡时重新排队，手动暂停保持不变。
 6. 两个控制面都按项目列明脱敏仓库和可用的只读来源。计划轮不指示下载。容器会话只获得挂载路径，异步接入按来源和上传摘要核对文件，无法核对时仅报告来源不可用。退出和取消时释放临时目录。
+7. 单独取消厂长轮次时，撤销原领取权、未决卡片和专属会话，保留待处理的工位等待。取消结果和最近取消列表均返回 `retryAvailable`。可重试时通过 `POST` 请求 `retryPath`，否则读取 `retryReason`。重试再次核验身份、原运行、工位尝试和等待，沿用同一信号与动作并关联新收件箱。重复提交复用新轮次。业务暂停期间仍可重试绑定原工位的等待并办理答复，办理成功的信号立即结清，工位等业务继续后才能派发。已经执行成功的业务操作回执保留，已作废卡片的待处理回执不再复用。
 
 ## 6. 错误
 
@@ -37,6 +41,7 @@
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/foreman-cancelled.test.ts#cancelling a Foreman wait revokes old claims and retries the same question or permission in a new inbox`
 - 验收：`backend/tests/operator-handoff.test.ts#question cards separate identical text across rounds and replay the same named request`
 - 验收：`backend/tests/foreman-skill.test.ts#the Foreman mailbox helper uses the exact id/op protocol and reads its receipt`
 - 验收：`backend/tests/foreman.test.ts#applies a container Foreman mailbox request within its intake scope`

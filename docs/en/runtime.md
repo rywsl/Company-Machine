@@ -71,6 +71,8 @@ The Foreman may use `business.question.answer` with `signalId` and `value` when 
 
 Cancelling a run or replacing an attempt also cancels its pending questions and clarification cards. If you see an outdated card, refresh the task list and answer only the current request.
 
+If you cancel only the Foreman turn, the Operator stays on the original wait. Reopen the cancelled turn and retry it. The cancellation response includes `retryAvailable` and either a `retryPath` for a `POST` request or a `retryReason`. Use the replacement card to answer the question or handle the permission request.
+
 ## Testing private Machine revisions
 
 A Developer Operator can pass the `revisionId` from `machine.dev.commit` to `machine.call`. A receipt with `trial=true` uses isolated test state. Trial products cannot count toward production acceptance. The trial cannot connect to the published PostgreSQL database. The Foreman still controls publication.

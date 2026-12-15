@@ -8,7 +8,7 @@ export const waitingActionInbox = `
   JOIN business_runs r ON r.id=u.run_id AND r.business_system_id=s.business_system_id
   JOIN foreman_outbox f ON f.id=a.foreman_inbox_id
   JOIN action_receipts receipt ON receipt.action_id=a.id
-  WHERE a.id=? AND r.id=? AND u.id=? AND r.status='running'
+  WHERE a.id=? AND r.id=? AND u.id=? AND r.status IN ('running','queued','failed','paused')
     AND a.source='operator_signal' AND (
       (a.status='failed' AND f.status='failed' AND receipt.outcome='failed')
       OR (a.status='waiting_human' AND f.status='done' AND f.business_status='blocked_input'
@@ -20,7 +20,7 @@ export const waitingActionInbox = `
       OR (a.status='open' AND f.status IN ('queued','claimed') AND receipt.outcome IN ('failed','no_change')))
     AND s.run_id=r.id AND s.unit_run_id=u.id AND (s.attempt IS NULL OR s.attempt=u.attempt) AND s.requires_action=1 AND s.status IN ('queued','acknowledged')
     AND u.status='waiting_resources' AND u.error='waiting-foreman-action'
-    AND (u.waiting_foreman_id=f.id OR (u.waiting_foreman_id IS NULL AND NOT EXISTS (
+    AND (u.waiting_foreman_id=f.id OR (r.status='running' AND u.waiting_foreman_id IS NULL AND NOT EXISTS (
       SELECT 1 FROM operator_foreman_signals other WHERE other.unit_run_id=u.id AND other.requires_action=1
         AND other.id<>s.id AND other.created_at>=s.created_at)))`;
 

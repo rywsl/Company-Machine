@@ -10,7 +10,7 @@ type CancelledRow = CancelledCursor & { message_id: string };
 type RetryCheck = { code: string; error: string };
 
 export type CancelledRetrySource = {
-  signal_inbox: string | null; signal_status: string; run_status: string; unit_status: string;
+  signal_inbox: string | null; signal_kind: string; signal_status: string; run_status: string; unit_status: string;
   unit_attempt: number; unit_error: string | null; waiting_inbox: string | null; requires_action: number;
   action_inbox: string | null; action_status: string | null; fault_attempt: number | null;
   fault_status: string | null; business_status: string; archived_unit: string; newer_action: number | string | null;
@@ -28,7 +28,7 @@ export function cancelledSource(row: CancelledSourceRow | null | undefined): Tal
 }
 
 export const cancelledRetryContext = `
-  SELECT signal.foreman_inbox_id AS signal_inbox,signal.status AS signal_status,run.status AS run_status,
+  SELECT signal.foreman_inbox_id AS signal_inbox,signal.kind AS signal_kind,signal.status AS signal_status,run.status AS run_status,
     unit.status AS unit_status,unit.attempt AS unit_attempt,unit.error AS unit_error,unit.waiting_foreman_id AS waiting_inbox,
     signal.requires_action,action.foreman_inbox_id AS action_inbox,action.status AS action_status,
     fault.attempt AS fault_attempt,fault.status AS fault_status,business.status AS business_status,definition.status AS archived_unit,
@@ -80,7 +80,10 @@ export function cancelledRetryFailure(inboxId: string, message: TalkMessage, con
     return;
   }
   if (!context || context.business_status !== "active" || context.archived_unit === "archived"
-    || !["failed", "running", "queued"].includes(context.run_status) || !unfinished.has(context.unit_status)) return inactive;
+    || !unfinished.has(context.unit_status)) return inactive;
+  const waitingAction = Number(context.requires_action) && context.fault_attempt == null;
+  if (!["failed", "running", "queued"].includes(context.run_status)
+    && !(context.run_status === "paused" && waitingAction)) return inactive;
   if (context.signal_inbox !== inboxId || (context.action_inbox && context.action_inbox !== inboxId)
     || (context.waiting_inbox && context.waiting_inbox !== inboxId) || context.newer_action) return replaced;
   if (!["cancelled", "queued", "acknowledged"].includes(context.signal_status)) return inactive;
@@ -88,15 +91,29 @@ export function cancelledRetryFailure(inboxId: string, message: TalkMessage, con
     || !["open", "waiting_human", "cancelled"].includes(context.fault_status ?? ""))) return inactive;
   if (Number(context.requires_action)) {
     if (!["cancelled", "open", "waiting_human", "failed"].includes(context.action_status ?? "")) return inactive;
-    if (context.fault_attempt == null && (context.run_status !== "running"
-      || context.unit_status !== "waiting_resources" || context.unit_error !== "waiting-foreman-action")) return inactive;
+    const capability = context.signal_kind === "permission_request" && context.unit_error === "SANDBOX_GRANT_UNSUPPORTED";
+    if (waitingAction && (context.unit_status !== "waiting_resources"
+      || (context.unit_error !== "waiting-foreman-action" && !capability) || !context.action_inbox || context.waiting_inbox !== inboxId)) return inactive;
   }
 }
 
+export const cancelInboxCards = `UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claim_expires_at=NULL,
+  claimed_by=NULL,updated_at=? WHERE status IN ('open','claimed') AND (
+    (kind IN ('foreman_question','foreman_unavailable','foreman_failed') AND source_ref=?) OR
+    (kind='capability_resolution' AND source_ref IN (
+      SELECT u.id FROM unit_runs u JOIN operator_foreman_signals s ON s.unit_run_id=u.id AND s.run_id=u.run_id
+      WHERE s.foreman_inbox_id=? AND u.waiting_foreman_id=s.foreman_inbox_id AND s.kind='permission_request'
+        AND u.status='waiting_resources' AND u.error='SANDBOX_GRANT_UNSUPPORTED'
+        AND (s.attempt IS NULL OR s.attempt=u.attempt) AND s.status IN ('queued','acknowledged'))))`;
+
+// A failed/no-change disposition belongs to the cancelled inbox. Never discard a successful business receipt.
+export const clearCancelledDisposition = "DELETE FROM action_receipts WHERE action_id=? AND outcome IN ('failed','no_change')";
 export const retryCancelledSignal = "UPDATE operator_foreman_signals SET foreman_inbox_id=?,status='queued',updated_at=? WHERE id=? AND foreman_inbox_id=? AND status IN ('cancelled','queued','acknowledged')";
 export const retryCancelledAction = "UPDATE action_requests SET foreman_inbox_id=?,status='open',updated_at=? WHERE source='operator_signal' AND source_id=? AND foreman_inbox_id=? AND status IN ('cancelled','open','waiting_human','failed')";
 export const retryCancelledFault = "UPDATE operator_faults SET status='open',updated_at=? WHERE signal_id=? AND status IN ('cancelled','open','waiting_human')";
-export const retryCancelledWait = "UPDATE unit_runs SET waiting_foreman_id=? WHERE id=? AND status='waiting_resources' AND waiting_foreman_id=?";
+export const retryCancelledWait = `UPDATE unit_runs SET waiting_foreman_id=?,
+  error=CASE WHEN error='SANDBOX_GRANT_UNSUPPORTED' THEN 'waiting-foreman-action' ELSE error END
+  WHERE id=? AND status='waiting_resources' AND waiting_foreman_id=?`;
 
 export function retryCancelledInput(message: TalkMessage, inboxId: string) {
   const { inbox_id: _inbox, turn_id: _turn, ...metadata } = message.metadata;
@@ -112,6 +129,20 @@ export function readCancelledCursor(value: string | null): CancelledCursor | nul
       && typeof id === "string" && /^[a-z0-9_.:-]{1,191}$/i.test(id)) return { at, id };
   } catch { /* Invalid client cursor. */ }
   return null;
+}
+
+export async function cancelledRetryInfo(db: Database, inboxId: string, message: TalkMessage,
+  wasRetried: (id: string) => boolean | Promise<boolean>, mayRetry: boolean, patrolEnabled: boolean) {
+  const signal = cancelledRetrySignal(message);
+  const run = foremanResultRun(message.metadata);
+  const context = signal && await db.query<CancelledRetrySource>(cancelledRetryContext)
+    .get(signal.signalId, signal.runId, signal.unitRunId, signal.systemId);
+  const failure = !mayRetry ? { error: "当前凭据没有厂长重试权限" }
+    : !patrolEnabled && message.role === "system" && isForemanPatrolKind(message.metadata.kind) ? patrolTurnPaused
+    : await wasRetried(inboxId) ? { error: "已重新提交" }
+    : cancelledRetryFailure(inboxId, message, context, run && await db.query<RetryResultContext>(retryResultContext).get(run.id));
+  return failure ? { retryAvailable: false, retryReason: failure.error }
+    : { retryAvailable: true, retryPath: "/api/web/foreman/cancelled/" + encodeURIComponent(inboxId) + "/retry" };
 }
 
 export async function cancelledForemanPage(db: Database, now: Date, limit: number, cursor: CancelledCursor | undefined,
@@ -144,17 +175,9 @@ export async function cancelledForemanPage(db: Database, now: Date, limit: numbe
   const messages = await projectForemanTalkSources(db, page.map(({ message }) => message));
   const items = await Promise.all(page.map(async ({ row, turn }, index) => {
     const message = messages[index];
-    const signal = cancelledRetrySignal(message);
-    const run = foremanResultRun(message.metadata);
-    const context = signal && await db.query<CancelledRetrySource>(cancelledRetryContext)
-      .get(signal.signalId, signal.runId, signal.unitRunId, signal.systemId);
-    const failure = !mayRetry ? { error: "当前凭据没有厂长重试权限" }
-      : !patrolEnabled && message.role === "system" && isForemanPatrolKind(message.metadata.kind) ? patrolTurnPaused
-      : await wasRetried(row.id) ? { error: "已重新提交" }
-      : cancelledRetryFailure(row.id, message, context, run && await db.query<RetryResultContext>(retryResultContext).get(run.id));
     const { text: _text, ...state } = turn;
-    return { foremanTurn: { ...state, cancellable: false }, message, retryAvailable: !failure,
-      ...(failure && { retryReason: failure.error }) };
+    return { foremanTurn: { ...state, cancellable: false }, message,
+      ...await cancelledRetryInfo(db, row.id, message, wasRetried, mayRetry, patrolEnabled) };
   }));
   const last = page.at(-1)?.row;
   return { items, nextCursor: rows.length > count && last ? Buffer.from(JSON.stringify([last.at, last.id])).toString("base64url") : null };
