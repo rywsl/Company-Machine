@@ -51,6 +51,10 @@ Operator 的原生工具只能对当前领取且已有权限的操作申请单�
 
 Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查询 `browser.session.capabilities`。网页 Machine 则用 `machineId` 查询 `machine.browser.capabilities`。按 `actions` 中的完整操作名和 `required` 调用。恢复暂停的 Machine 时请沿用原请求编号和输入。
 
+## 重试 Machine 调用
+
+若执行后登记中断，请用原 `machineId`、`tool`、`requestId` 和输入重试。核对回执中的 `originalAttempt` 与 `replayed`。输入、版本或权限发生变化时，应先查原业务记录，确认需要重新生产后再使用新请求编号。共享工具的 `productScope=caller-project` 表示产物归当前工位项目，`output-only` 只提供普通返回值。
+
 ## 共享访问
 
 默认仅用于受信本机。未配置认证时，回环主机请求可获得管理员权限。对外开放或设置反向代理前启用 TLS 与认证，并限制管理端口。

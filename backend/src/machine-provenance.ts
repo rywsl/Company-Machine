@@ -15,6 +15,9 @@ export type MachineProducerProof = {
   callId: string;
   revisionId?: string;
   ownershipDigest?: string;
+  sourceSystemId?: string;
+  sourceRef?: string;
+  tool?: string;
 };
 
 const identifier = (value: unknown): value is string =>
@@ -30,6 +33,9 @@ export function isMachineProducerProof(value: unknown): value is MachineProducer
     && Number.isSafeInteger(proof.attempt)
     && (proof.attempt as number) >= 1
     && (proof.operator === undefined || identifier(proof.operator))
+    && (proof.tool === undefined || identifier(proof.tool))
+    && (proof.sourceSystemId === undefined || identifier(proof.sourceSystemId))
+    && (proof.sourceRef === undefined || /^cas:\/\/sha256:[0-9a-f]{64}$/.test(String(proof.sourceRef)))
     && (proof.harness === undefined || identifier(proof.harness))
     && (proof.revisionId === undefined || identifier(proof.revisionId))
     && (proof.ownershipDigest === undefined || /^sha256:[0-9a-f]{64}$/.test(String(proof.ownershipDigest)));
@@ -53,6 +59,7 @@ export function sameMachineProducerProof(left: unknown, right: MachineProducerPr
     && candidate.attempt === right.attempt
     && candidate.callId === right.callId
     && candidate.operator === right.operator
+    && candidate.sourceSystemId === right.sourceSystemId && candidate.sourceRef === right.sourceRef && candidate.tool === right.tool
     && candidate.revisionId === right.revisionId
     && candidate.ownershipDigest === right.ownershipDigest;
 }

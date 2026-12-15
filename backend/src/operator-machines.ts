@@ -1,3 +1,4 @@
+import { sharedOutputScope } from "./machine-call-receipt";
 import { authoredMachineForCaller, type AuthoredMachineCaller, type AuthoredMachineResult, type AuthoredMachineRuntime, type MachineProductDraft } from "./authored-machine";
 import { browserMachineDefinition } from "./browser-machine";
 import { hasBusinessResourceGrant } from "./business-resource-grants";
@@ -45,9 +46,11 @@ async function listMachines(runtime: AuthoredMachineRuntime, store: OperatorStor
     if (!machine) return [];
     const browser = runtime.browser && browserMachineDefinition(machine);
     const definition = browser ?? authoredMachineForCaller(machine, caller.businessSystemId, true);
-    const tools = definition && "tools" in definition && Array.isArray(definition.tools) ? definition.tools as Array<{ name: string; inputSchema?: unknown; outputSchema?: unknown; effects?: unknown; productKinds?: unknown }> : [];
+    const tools = definition && "tools" in definition && Array.isArray(definition.tools) ? definition.tools as Array<{ name: string; inputSchema?: unknown; outputSchema?: unknown; effects?: string[]; productKinds?: string[]; entrypoint: string }> : [];
     return definition ? [{ id: machine.id, name: machine.name, ...(machine.id === primaryMachineId && { primary: true }), systemId: machine.businessSystemId, access: definition.access, usage: definition.usage,
-      ...(tools.length ? { tools: tools.map(({ name, inputSchema, outputSchema, effects, productKinds }) => ({ name, inputSchema, outputSchema, effects, productKinds })) } : {}),
+      ...(tools.length ? { tools: tools.map(tool => ({ name: tool.name, inputSchema: tool.inputSchema,
+        outputSchema: tool.outputSchema, effects: tool.effects, productKinds: tool.productKinds,
+        ...(machine.businessSystemId !== caller.businessSystemId && { productScope: sharedOutputScope(tool) }) })) } : {}),
       ...(browser && { kind: "browser" }) }] : [];
   });
   return { items, nextCursor: ids.length > 50 ? ids[49].id : null };
@@ -258,12 +261,36 @@ export function operatorMachines(
         sourceRef = revision.sourceRef;
         ownershipDigest = revision.ownershipDigest;
       }
-      const result = await runtime.invokeWithReceipt({ machine, project, caller: { ...caller, ownerToken, revisionId }, requestId, input, tool,
+      const definition = authoredMachineForCaller(machine, caller.businessSystemId, accessGranted)!;
+      const sharedTool = definition.tools?.find(item => item.name === tool);
+      if (machine.businessSystemId !== caller.businessSystemId) {
+        const scope = sharedOutputScope(sharedTool);
+        if (scope === "declaration-required" || (!tool && definition.tools?.some(item => item.productKinds?.length || item.effects?.length)))
+          throw new FactoryError("MACHINE_SHARED_OUTPUT_UNAUTHORIZED", "请选择有明确产物类型或只读声明的共享工具");
+        if (scope === "caller-project") {
+          const current = await store.getBusinessUnit(unit.id);
+          const target = current?.projectId && await store.getProject(current.projectId);
+          if (!recordProducts || !target || target.businessSystemId !== caller.businessSystemId || target.id !== caller.projectId
+            || current?.kind !== "operator" || current.status === "archived" || (await store.getBusinessSystem(caller.businessSystemId))?.status !== "active")
+            throw new FactoryError("MACHINE_SHARED_OUTPUT_UNAUTHORIZED", "共享产物需要当前工位绑定可写的本项目，请联系厂长确认归属");
+        }
+      }
+      const productionContract = (await store.db.query<FrozenRow>(selectFrozen).get(attempt.id))?.production_contract;
+      const result = await runtime.invokeWithReceipt({ machine, project,
+        caller: { ...caller, ownerToken, revisionId, attempt: attempt.attempt, productionContract, unitInputs: attempt.inputs }, requestId, input, tool,
         sourceRef, ownershipDigest,
         revisionId, accessGranted, active: accessGranted ? async () => await active() && await grant() : active });
-      if (result.products.length) await recordProducts?.({ machine, caller, requestId, result, products: result.products });
+      if (result.products.length && recordProducts) {
+        if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "工位已失效，请在重试时使用原请求编号补办登记");
+        try { await recordProducts({ machine, caller, requestId, result, products: result.products }); }
+        catch (error) {
+          const code = error instanceof Error && /^MACHINE_[A-Z_]+/.test(error.message) ? error.message.split(":")[0] : "MACHINE_OUTPUT_REGISTRATION_PENDING";
+          throw new FactoryError(code, "Machine 已执行。请核对授权和产物，使用原 requestId 和输入补办登记。");
+        }
+      }
       await log("operator.machine.call.finished", { ...detail, status: "completed", ...(result.ownershipDigest && { ownershipDigest: result.ownershipDigest }) });
-      return { output: result.output };
+      return { output: result.output, ...(result.products.length && { callId: result.callId, requestId, replayed: result.replayed === true,
+        originalAttempt: result.originalAttempt ?? attempt.attempt }) };
     } catch (error) {
       await log("operator.machine.call.finished", { ...detail, status: "failed", error: error instanceof FactoryError ? error.code : "AUTHORED_MACHINE_FAILED" });
       throw error;
