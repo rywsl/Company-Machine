@@ -343,7 +343,6 @@ export class BrowserMachineRuntime {
       if (!await active()) throw unavailable();
       return { items, nextCursor: rows.length > 50 ? rows[49].id : null };
     }
-    if (op === "browser.capabilities" || op === "browser.session.capabilities") return browserCapabilities(this.browser as ManagedBrowser);
     const { sessionId } = args;
     if (typeof sessionId !== "string" || !identifier.test(sessionId) || sessionId.length > 96) throw invalid();
     const find = async () => this.db.query<SessionRow>(sql + " AND ticket.id=?").get(...parameters, sessionId);
@@ -362,6 +361,7 @@ export class BrowserMachineRuntime {
         Number(current.manually_confirmed) !== Number(row.manually_confirmed)) throw unavailable();
     };
     await check();
+    if (op === "browser.session.capabilities" || op === "browser.capabilities") return browserCapabilities(this.browser as ManagedBrowser, "browser.session");
     let onGrantedOrigin = false;
     try {
       const tab = await this.browser.openTab(accountId,undefined,tabId,true);
@@ -458,7 +458,7 @@ export class BrowserMachineRuntime {
     const definition = browserMachineDefinition(machine);
     if (!definition || !this.browser.hasAccount(definition.accountId)) throw failed("BROWSER_MACHINE_ACCOUNT_REQUIRED", "网页 Machine 需要可用的浏览器账号");
     if (!await context.active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
-    if (op === "machine.browser.capabilities") return browserCapabilities(this.browser as ManagedBrowser);
+    if (op === "machine.browser.capabilities") return browserCapabilities(this.browser as ManagedBrowser, "machine.browser");
     const callId = digest({ machine: machine.id, caller: caller.unitRunId, requestId });
     if (this.running.has(callId)) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 正在处理这次调用");
     this.running.add(callId);

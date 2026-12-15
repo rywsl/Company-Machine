@@ -8,12 +8,10 @@ import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
 import { machineDevelopmentOperations, machineOwnershipDigest, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { ResearchBrowserRuntime } from "./research-browser";
-import { browserCapabilityOperations } from "./browser-capabilities";
+import { browserCapabilityOperations, sessionBrowserActions, machineBrowserActions } from "./browser-capabilities";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
   && typeof (value as { type?: unknown }).type === "string" ? String((value as { type: string }).type).slice(0, 32) : "";
-const browserSessionCapabilityOperations = new Set([...browserCapabilityOperations].map((op) => op.replace(/^browser\./, "browser.session.")));
-const browserMachineCapabilityOperations = new Set([...browserCapabilityOperations].map((op) => op.replace(/^browser\./, "machine.browser.")));
 
 /** Capabilities of a single claimed Operator attempt. The guest supplies only the target and input. */
 export function operatorMachines(
@@ -28,6 +26,19 @@ export function operatorMachines(
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+    if (browserCapabilityOperations.has(op)) {
+      const session = args.sessionId !== undefined;
+      const machine = args.machineId !== undefined;
+      const suffix = op.slice("browser.".length);
+      if (session === machine) throw new FactoryError("CTL_REQUEST_INVALID",
+        `请指定唯一目标。browser.session.${suffix} 需要 sessionId，machine.browser.${suffix} 需要 machineId 与原调用的 requestId、input`);
+      op = (session ? "browser.session." : "machine.browser.") + suffix;
+    }
+    if (sessionBrowserActions.has(op) && (typeof args.sessionId !== "string" || !args.sessionId.trim() || args.machineId !== undefined))
+      throw new FactoryError("CTL_REQUEST_INVALID", "请用 browser.session.list 选择 sessionId");
+    if (machineBrowserActions.has(op) && (typeof args.machineId !== "string" || !args.machineId.trim() || args.sessionId !== undefined
+      || op !== "machine.browser.capabilities" && !args.requestId))
+      throw new FactoryError("CTL_REQUEST_INVALID", "请提供 machineId，继续时沿用 machine.call 的 requestId 和 input");
     if (machineDevelopmentOperations.has(op)) {
       if (!development) throw new FactoryError("MACHINE_DEVELOPMENT_FORBIDDEN", "此工位没有 Machine 开发工作区");
       return development.service.execute(op, args, { role: "operator", id: unit.id,
@@ -53,7 +64,7 @@ export function operatorMachines(
     if (!runtime) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 没有可用的 Machine 调用服务");
     if (["browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op) && vision) return vision.command(op,args);
     if (["browser.session.list", "browser.session.observe", "browser.session.step", "browser.session.watch", "browser.session.captcha"].includes(op)
-      || browserSessionCapabilityOperations.has(op)) {
+      || sessionBrowserActions.has(op)) {
       if (!runtime.browser) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器会话");
       const result = await runtime.browser.operatorSession(op, args, caller, async () => await active(),vision);
       if (op === "browser.session.captcha") {
@@ -97,7 +108,7 @@ export function operatorMachines(
     }
     const requestId = args.requestId ?? envelopeId;
     if (!["machine.call", "machine.exec", "machine.browser.observe","machine.browser.watch", "machine.browser.step", "machine.browser.repair", "machine.browser.captcha"].includes(op)
-      && !browserMachineCapabilityOperations.has(op)
+      && !machineBrowserActions.has(op)
       || typeof machineId !== "string" || machineId.length > 192 || typeof requestId !== "string" || !/^[\w.:-]{1,128}$/.test(requestId)) {
       throw new FactoryError("CTL_REQUEST_INVALID", "Machine 调用需要 machineId 和有效的请求标识");
     }

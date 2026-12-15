@@ -1,3 +1,4 @@
+import { request as mailboxRequest } from "../src/legacy/factoryctl";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { openOperatorMailbox, writePlatformContract } from "../src/platform-contract";
@@ -348,6 +349,7 @@ test("async Operator mailbox lists and calls a cross-system browser Machine only
     const machine = await store.createBusinessUnit({ ...machineFixture(origin), businessSystemId: system.id, projectId: project.id });
     const unit = await store.createBusinessUnit({ id: "shipping", businessSystemId: client.id, kind: "operator", name: "Shipping", status: "ready", metadata: {} });
     const page = pageFixture();
+    Object.assign(page.browser, { status: () => ({ state: "ready" }) });
     const browser = new BrowserMachineRuntime(store.db, page.browser);
     const runtime = new AuthoredMachineRuntime({ provider: () => { throw Error("The browser path does not launch Bun inside a container"); },
       prepareSources: async () => undefined, state: asyncAuthoredMachineState(store.db), browser });
@@ -361,7 +363,18 @@ test("async Operator mailbox lists and calls a cross-system browser Machine only
     await bind(unit.id, "machine", machine.id);
     expect(await call("machine.list", {}, "list-with-grants")).toMatchObject({ items: [{ id: machine.id, kind: "browser" }] });
     expect(await call("machine.call", { machineId: machine.id, requestId: "shipment" }, "call-with-grants")).toMatchObject({ status: "needs_agent" });
+    const mailbox = openOperatorMailbox(undefined, call);
+    try {
+      const args = { machineId: machine.id, requestId: "shipment" };
+      const invoke = (op: string, extra = {}) => mailboxRequest(op, { ...args, ...extra }, { ctl: mailbox.root });
+      const catalog = (await invoke("machine.browser.capabilities")).result as { actions: string[] };
+      expect(catalog.actions.every(op => op.startsWith("machine.browser."))).toBe(true);
+      const name = catalog.actions.find(op => op.endsWith("cdp.send"))!;
+      expect(await invoke(name, { method: "Page.getFrameTree" })).toMatchObject({ ok: true, result: { status: "needs_agent" } });
+      expect(await invoke("browser.capabilities", { sessionId: "ambiguous" })).toMatchObject({ ok: false, error: { code: "CTL_REQUEST_INVALID" } });
+    } finally { await mailbox.stop(); mailbox.remove(); }
     await store.db.query("UPDATE business_resource_grants SET revoked_at=? WHERE unit_id=? AND kind='browser_account'").run(unit.updatedAt, machine.id);
+    await expect(call("machine.browser.capabilities", { machineId: machine.id }, "expired")).rejects.toHaveProperty("code", "BROWSER_MACHINE_ACCESS_ENDED");
     await expect(call("machine.browser.observe", { machineId: machine.id, requestId: "shipment" }, "revoked-while-waiting"))
       .rejects.toHaveProperty("code", "BROWSER_MACHINE_ACCESS_ENDED");
   } finally {
@@ -404,7 +417,19 @@ test("Operator resumes the exact verified tab and loses that session after revoc
     store.db.query(`INSERT INTO business_resource_grants (unit_id,binding_name,kind,resource_id,updated_at) VALUES (?,'SHIPMENTS','browser_account','profile',?)`)
       .run(unit.id, unit.updatedAt);
     expect(await call("browser.session.list", {}, "after-grant")).toMatchObject({ items: [{ id: "approved", name: "SHIPMENTS", origin }] });
+    Object.assign(page.browser, { status: () => ({ state: "ready" }) });
+    const mailbox = openOperatorMailbox(undefined, call);
+    try {
+      const invoke = (op: string, extra = {}) => mailboxRequest(op, { sessionId: "approved", ...extra }, { ctl: mailbox.root });
+      const catalog = (await invoke("browser.session.capabilities")).result as { actions: string[] };
+      expect(catalog.actions.every(op => op.startsWith("browser.session."))).toBe(true);
+      const name = catalog.actions.find(op => op.endsWith("cdp.send"))!;
+      expect(catalog).toMatchObject({ required: { [name]: ["sessionId", "method"] } });
+      expect(await invoke(name, { method: "Page.getFrameTree" })).toMatchObject({ ok: true });
+      expect(await invoke("browser.cdp.send", { method: "Page.getFrameTree" })).toMatchObject({ ok: true });
+    } finally { await mailbox.stop(); mailbox.remove(); }
     for (const id of ["unverified", "belongs-to-other"]) {
+      await expect(call("browser.session.capabilities", { sessionId: id }, "not-granted")).rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
       await expect(call("browser.session.observe", { sessionId: id }, "wrong-ticket")).rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
     }
     expect(await call("browser.session.observe", { sessionId: "approved", accountId: "profile", tabId: "unrelated-tab" }, "observe"))

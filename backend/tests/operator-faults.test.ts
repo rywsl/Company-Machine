@@ -1,3 +1,6 @@
+import { pathToFileURL } from "node:url";
+import { writeForemanSkill } from "../src/foreman-skill";
+import { managementCapabilities } from "../src/management-capabilities";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -40,6 +43,20 @@ test("the mailbox accepts a concrete external dependency without delegating faul
       ok: true, result: { status: "waiting_external", wait },
     });
     expect(calls).toBe(1);
+    const directory = mkdtempSync(join(tmpdir(), "mao-mounted-client-"));
+    try {
+      const helper = join(writeForemanSkill(directory), "foreman-mailbox.mjs");
+      const { operationPattern } = await import(pathToFileURL(helper).href);
+      for (const op of managementCapabilities.keys()) expect(operationPattern.test(op)).toBe(true);
+      expect(operationPattern.test("business..wait_external")).toBe(false);
+      const child = Bun.spawn([process.execPath, helper, "business.run.wait_external", JSON.stringify(args)], {
+        env: { ...process.env, MAO_FOREMAN_MAILBOX: mailbox.root }, stdout: "pipe", stderr: "pipe",
+      });
+      const result = await new Response(child.stdout).json();
+      expect(await child.exited).toBe(0);
+      expect(result).toMatchObject({ ok: true, result: { status: "waiting_external", wait } });
+      expect(calls).toBe(2);
+    } finally { rmSync(directory, { recursive: true, force: true }); }
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 

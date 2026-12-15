@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/browser-capabilities.ts#scopedBrowserActions`
+
 - 实现：`backend/src/browser-machine.ts#BrowserMachineRuntime`
 - 实现：`backend/src/browser-machine.ts#parseBrowserMachinePublication`
 - 实现：`backend/src/browser-vision.ts#AttemptBrowserVision`
@@ -14,6 +16,8 @@
 - 实现：`backend/src/research-browser.ts#ResearchBrowserRuntime`
 
 ## 3. 接口
+
+会话目录 `browser.session.capabilities` 核验 sessionId 和当前授权。Machine 目录 `machine.browser.capabilities` 核验 machineId 和账号。返回的 actions 使用各自的操作前缀，required 列出各项参数。继续暂停的 Machine 需沿用原 requestId 和 input。旧名称只在目标唯一时转交相同的授权检查。
 
 | 入口 | 范围与用途 |
 |---|---|
