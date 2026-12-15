@@ -62,6 +62,8 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/harness-matrix.test.ts#covers every official Harness and role with unique offline ACP scenarios`
+
 - 验收：`backend/tests/harness-verification.test.ts#uses the saved Qwen Foreman credential without borrowing a Codex deployment key`
 - 验收：`backend/tests/harness-verification.test.ts#excludes only local permission metadata from the Codex Foreman text probe`
 
@@ -80,6 +82,8 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 - 验收：`backend/tests/legacy-operator.test.ts#parses Codex completion and failure transcripts`
 
 验收覆盖容器内启动、禁止隐式改用 CLI、模型确认、历史回放、端点设置、正常结束以及过时验证结果。另核对 Registry 转录的终态判定。
+
+离线矩阵在 `AcpSpawn` 边界注入双向协议帧，模拟 Machine 容器、外部搜索和密钥，实际执行协调器、邮箱、状态库与产物验收。每种运行时和角色各有十项通用及十项业务检查。Qwen Code 未声明续会能力，恢复测试应拒绝用新会话替代丢失的检查点。对没有提供原生计划控制的样本，要求计划失败、禁止审批和业务写入。各项明细及实测样本的处理见[开发指南](../../docs/zh-CN/development.md)。
 
 ## 8. 错误示范与正确示范
 

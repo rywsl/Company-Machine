@@ -6,6 +6,7 @@ import { modulePolicyProblems } from "./module-policy";
 import { registryFixtureNames, registryLiteralProblems } from "./registry-policy";
 import { documentationProblems, inspectComponents, markdown } from "./documentation-policy";
 import { sqlPolicyProblems } from "./sql-policy";
+import { expected as harnessMatrix } from "../backend/tests/harness-matrix/catalog";
 
 export const acceptanceRoots = ["backend/tests", "backend/runtime", "backend/mrl", "tests/fakes"];
 const testingSpec = "spec/system/testing.md";
@@ -182,6 +183,15 @@ export function acceptanceProblems(spec: { mappedFiles: Set<string>; bindings: P
   }
   for (const file of results.keys()) {
     if (!spec.mappedFiles.has(file)) failures.push(`${file} 缺少活动验收映射`);
+  }
+  // The spec binds a literal suite check. Also require the full set of generated
+  // runtime/role/scenario names in JUnit, not just a non-empty test file.
+  const matrixFile = "backend/tests/harness-matrix.test.ts";
+  if (spec.mappedFiles.has(matrixFile)) {
+    const counts = results.get(matrixFile);
+    for (const name of harnessMatrix) {
+      if (counts?.get(name) !== 1) failures.push(matrixFile + " 缺少唯一成功结果 " + name);
+    }
   }
   return failures;
 }
