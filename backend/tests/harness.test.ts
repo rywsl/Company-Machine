@@ -43,11 +43,41 @@ test("reuses a host ACP program and the selected CLI without installing packages
         expect(JSON.parse(await new Response(child.stdout).text())).toEqual({ cli: process.execPath });
       } finally { await child.kill(); }
       expect(existsSync(join(root, "harness"))).toBe(false);
+      setActivePlatformSettingsOverride({ acp: { enabled: { [runtime]: false } } });
+      await expect(defaultAcpSpawn(officialAcpExecutable(definition), {
+        cwd: root, env: {}, stdout: "pipe", stdin: "pipe", runtimeId: runtime,
+      })).rejects.toThrow("尚未启用");
+      expect(existsSync(join(root, "harness"))).toBe(false);
     }
   } finally {
     setActivePlatformSettingsOverride({});
     if (previous === undefined) delete process.env.FACTORY_ROOT; else process.env.FACTORY_ROOT = previous;
     if (marker === undefined) delete process.env.MAO_HARNESS_UNRELATED_SECRET; else process.env.MAO_HARNESS_UNRELATED_SECRET = marker;
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("resolves npm shims in paths with spaces and prefers the installed Claude native executable", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao npm shims "));
+  try {
+    for (const prefix of [root, join(root, "project", "node_modules", ".bin")]) {
+      const pkg = join(prefix, prefix === root ? "node_modules" : "..", "@anthropic-ai", "claude-code");
+      mkdirSync(prefix, { recursive: true });
+      mkdirSync(join(pkg, "bin"), { recursive: true });
+      const cli = join(prefix, "claude.cmd");
+      const script = join(pkg, "cli.js");
+      const native = join(pkg, "bin", "claude.exe");
+      writeFileSync(cli, "fixture", { mode: 0o755 });
+      writeFileSync(script, "fixture");
+      setActivePlatformSettingsOverride({ acp: { overrides: { "claude-code": { executable: cli, acpExecutable: process.execPath } } } });
+      const selected = () => hostHarness(officialHarness("claude-code")!);
+      expect(selected().adapter).toBe(process.execPath);
+      expect(selected().bindings.CLAUDE_CODE_EXECUTABLE).toBe(script);
+      writeFileSync(native, "fixture");
+      expect(selected().bindings.CLAUDE_CODE_EXECUTABLE).toBe(native);
+    }
+  } finally {
+    setActivePlatformSettingsOverride({});
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });

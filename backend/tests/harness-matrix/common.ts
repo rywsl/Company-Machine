@@ -142,7 +142,7 @@ export async function runCommon(runtime: OfficialHarnessName, role: Role, scenar
       assert.equal(init.params.protocolVersion, 1);
       assert.deepEqual(init.params.clientCapabilities, runtime === "antigravity-cli" ? {}
         : runtime === "claude-code" ? { subagents: {}, session: { cursors: {}, promptSuggestions: {} } } : { subagents: {} });
-      assert.deepEqual(create.params, { cwd: "/tmp", ...(runtime === "codex" ? { mcpServers: [] } : {}) });
+      assert.deepEqual(create.params, { cwd: "/tmp", mcpServers: [] });
       assert.equal(prompt.params.sessionId, sim.launches[0].sessionId);
       assert.ok(prompt.params.prompt[0].text.endsWith(request.contract + "\n\n" + request.task));
       assert.equal(terminal.metadata?.stopReason, "end_turn");
