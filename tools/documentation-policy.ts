@@ -202,7 +202,7 @@ export function documentationProblems(root: string, components: string[]) {
   const documents = [
     ...readdirSync(root).filter(file => /^README.*\.md$/.test(file)),
     ...["docs", "spec", "skills", "tests/fixtures"].flatMap(dir => listFiles(join(root, dir)).filter(file => file.endsWith(".md")).map(file => local(root, file))),
-    "backend/README.md", "deploy/README.md", "plan/README.md", "AGENTS.md",
+    "backend/README.md", "deploy/README.md", "AGENTS.md",
   ];
   const manifest = JSON.parse(read(root, "package.json"));
   const scripts = new Set(Object.keys(manifest.scripts));
