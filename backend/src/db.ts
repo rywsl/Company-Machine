@@ -38,6 +38,7 @@ import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
+import { evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
 import { architectureGraph, architectureInputGraph, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, runInputFileFromRow, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, selectRunUpstreamInputFiles, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunInputFileRow, type RunMaterialReference } from "./factory-run-inputs";
 import { foremanExperienceSchema } from "./foreman-experience";
@@ -395,6 +396,7 @@ export class SqliteStore {
         started_at TEXT NOT NULL, finished_at TEXT
       );
       ${operatorFaultSchema}
+      ${productionDeliverySchema}
       ${operatorSkillSchema}
       ${foremanPatrolSchema}
       CREATE TABLE IF NOT EXISTS operator_binding_snapshots (
@@ -540,6 +542,8 @@ export class SqliteStore {
     this.addColumnIfMissing("unit_runs", "waiting_foreman_id", "TEXT");
     this.addColumnIfMissing("unit_runs", "attempt", "INTEGER NOT NULL DEFAULT 1");
     this.addColumnIfMissing("unit_runs", "accepted_output_contract", "TEXT");
+    this.addColumnIfMissing("unit_runs", "production_contract", "TEXT");
+    this.addColumnIfMissing("unit_runs", "production_receipt", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "started_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queued_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "last_event_at", "TEXT");
@@ -1426,16 +1430,19 @@ export class SqliteStore {
       this.db.query("INSERT INTO business_run_graphs (run_id, edges, nodes) VALUES (?,?,?)")
         .run(run.id, json(edges), graph.nodes ? json([...graph.nodes]) : null);
       this.indexRunEdges(run.id, edges);
-      const insert = this.db.query("INSERT INTO unit_runs (id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?)");
-      const serializedInputs = json(runInputs);
-      for (const unit of executionUnits) insert.run(this.uuid(), run.id, unit.id, serializedInputs, timestamp, timestamp);
+      const contracts = freezeProduction(architecture, architecture ? this.resolveBusinessRunMaterialRefs(businessSystemId, run.id, runInputs) : []);
+      const insert = this.db.query("INSERT INTO unit_runs (id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at,production_contract) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?,?)");
+      for (const unit of executionUnits) {
+        const contract = contracts.get(unit.id);
+        insert.run(this.uuid(), run.id, unit.id, json(contract ? externalInputs(contract) : runInputs), timestamp, timestamp, contract ? json(contract) : null);
+      }
       if (options?.verificationFor) {
         const source = options.verificationFor;
         const fault = this.db.query<{ details: string; unit_id: string }>(operatorFaultVerificationSource)
           .get(businessSystemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
         const unit = executionUnits.find(({ id }) => id === fault?.unit_id);
         const contract = fault && (JSON.parse(fault.details) as OperatorFaultDetails).outputContract;
-        if (factory?.mode !== "debug" || !unit || contract === undefined || operatorFaultContract(unit) !== contract) {
+        if (factory?.mode !== "debug" || !unit || contract === undefined || (contracts.get(unit.id)?.digest ?? operatorFaultContract(unit)) !== contract) {
           throw new Error(operatorFaultVerificationUnavailable);
         }
         this.db.query(insertOperatorFaultVerification).run(run.id, source.unitRunId, source.attempt, unit.id, contract);
@@ -1626,7 +1633,7 @@ export class SqliteStore {
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("UPDATE machine_attempts SET status='failed', error=coalesce(error,'run-retried'), finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
       this.db.query(`
-        UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, waiting_foreman_id=NULL, accepted_output_contract=NULL, updated_at=?,
+        UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, waiting_foreman_id=NULL, accepted_output_contract=NULL,production_receipt=NULL, updated_at=?,
           attempt=attempt+1
         WHERE run_id=? AND status!='completed' AND NOT (
           status='waiting_resources' AND EXISTS (
@@ -2161,7 +2168,10 @@ export class SqliteStore {
   }
 
   private mergeUnitRunInputs(unit: UnitRun, outputs: string[]): void {
-    const inputs = mergeBusinessGraphInputs(unit.inputs, outputs);
+    const contract = frozenProduction(this.db.query<FrozenRow>(selectFrozen).get(unit.id));
+    const inputs = contract ? productionInputs(contract, this.db.query<SourceRow>(selectSources).all(unit.runId))?.inputs
+      : mergeBusinessGraphInputs(unit.inputs, outputs);
+    if (!inputs) return;
     if (inputs.length === unit.inputs.length && inputs.every((value, index) => value === unit.inputs[index])) return;
     this.db.query("UPDATE unit_runs SET inputs=?, updated_at=? WHERE id=? AND status='queued'").run(json(inputs), this.timestamp(), unit.id);
     unit.inputs = inputs;
@@ -2207,8 +2217,14 @@ export class SqliteStore {
     const timestamp = this.timestamp();
     return this.db.transaction(() => {
       if (!this.getBusinessRun(runId)) return undefined;
-      const current = this.db.query<{ id: string; attempt: number }>("SELECT id,attempt FROM unit_runs WHERE run_id=? AND unit_id=? AND status='queued'").get(runId, unitId);
+      const current = this.db.query<FrozenRow & { id: string; attempt: number }>("SELECT id,attempt,production_contract FROM unit_runs WHERE run_id=? AND unit_id=? AND status='queued'").get(runId, unitId);
       if (!current || (expectedAttempt !== undefined && Number(current.attempt) !== expectedAttempt)) return undefined;
+      const contract = frozenProduction(current);
+      if (contract) {
+        const mapped = productionInputs(contract, this.db.query<SourceRow>(selectSources).all(runId));
+        if (!mapped) return;
+        this.db.query("UPDATE unit_runs SET inputs=? WHERE id=?").run(json(mapped.inputs), current.id);
+      }
       this.db.query("UPDATE unit_runs SET status='running',session_id=?,updated_at=? WHERE id=? AND status='queued'").run(sessionId, timestamp, current.id);
       const row = this.db.query("SELECT * FROM unit_runs WHERE id=?").get(current.id) as any;
       if (!row) return undefined;
@@ -2301,6 +2317,8 @@ export class SqliteStore {
     const fault = this.db.query<{ details: string; signal_id: string }>(
       "SELECT details,signal_id FROM operator_faults WHERE unit_run_id=? AND attempt=?",
     ).get(run.id, run.attempt);
+    const contract = frozenProduction(this.db.query<FrozenRow>(selectFrozen).get(run.id));
+    if (contract) details = { ...details, outputContract: contract.digest };
     const input = operatorFaultSignal(unit, run, fault ? JSON.parse(fault.details) as OperatorFaultDetails : details);
     const queued = this.enqueueOperatorSignal(input, fault?.signal_id);
     const at = this.timestamp();
@@ -2499,12 +2517,25 @@ export class SqliteStore {
       )
     `).get(id, token ?? null, token ?? null) as any;
     if (!current || (!interrupted && current.error === "project-secret-updated")) return undefined;
-    this.db.query("UPDATE unit_runs SET status=?,outputs=coalesce(?,outputs),error=?,waiting_foreman_id=NULL,updated_at=? WHERE id=?")
-      .run(status, outputs === undefined ? null : json(outputs), error ?? null, timestamp, id);
+    const definition = this.getBusinessUnit(current.unit_id);
+    let receipt: ProductionReceipt | undefined;
+    if (status === "completed" && definition) {
+      const attempt = this.unitRunFromRow(current);
+      const contract = frozenProduction(current);
+      const products = this.db.query<ProductRow>(selectProducts).all(id, attempt.attempt);
+      receipt = evaluateDelivery({ ...attempt, outputs: outputs ?? attempt.outputs }, definition, contract, products, row => this.artifactFromRow(row));
+      if (receipt.error) { status = "failed"; error = receipt.error; }
+      if (!contract && definition.kind === "operator" && receipt.outputContract) {
+        const snapshot = this.db.query<{ binding: string }>("SELECT binding FROM operator_binding_snapshots WHERE unit_run_id=? AND attempt=?")
+          .get(id, attempt.attempt);
+        if (!snapshot || parseJson(snapshot.binding).outputContract !== receipt.outputContract) delete receipt.outputContract;
+      }
+    }
+    this.db.query("UPDATE unit_runs SET status=?,outputs=coalesce(?,outputs),error=?,waiting_foreman_id=NULL,updated_at=?,production_receipt=?,accepted_output_contract=? WHERE id=?")
+      .run(status, outputs === undefined ? null : json(outputs), error ?? null, timestamp, receipt ? json(receipt) : null, receipt?.outputContract ?? null, id);
     const row = this.db.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
     this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(id);
     const unit = this.unitRunFromRow(row);
-    const definition = this.getBusinessUnit(unit.unitId);
     if (definition && current.status === "running" && status !== "running") this.appendUnitActivityChanged(definition.businessSystemId, definition.projectId);
     // Parallel Machine attempts own their outcomes, even when the Operator finishes first.
     const result = this.db.query<{ status: "running" | "completed" | "failed" }>(`
@@ -2518,17 +2549,7 @@ export class SqliteStore {
     this.db.query("UPDATE business_units SET status=?, updated_at=? WHERE id=?")
       .run(status === "completed" ? "ready" : status, timestamp, unit.unitId);
     if (status === "completed") {
-      if (unit.outputs.length && definition?.kind === "machine") {
-        this.db.query("UPDATE unit_runs SET accepted_output_contract='machine' WHERE id=?").run(unit.id);
-      } else if (unit.outputs.length && definition?.kind === "operator") {
-        const snapshot = this.db.query<{ binding: string }>("SELECT binding FROM operator_binding_snapshots WHERE unit_run_id=? AND attempt=?")
-          .get(unit.id, unit.attempt);
-        const contract = snapshot && parseJson(snapshot.binding).outputContract;
-        if (typeof contract === "string") {
-          this.db.query("UPDATE unit_runs SET accepted_output_contract=? WHERE id=?").run(contract, unit.id);
-          this.db.query(markOperatorFaultVerification).run(unit.runId, unit.unitId, contract);
-        }
-      }
+      if (receipt?.outputContract) this.db.query(markOperatorFaultVerification).run(unit.runId, unit.unitId, receipt.outputContract);
       this.verifyOperatorFaults(unit.runId, timestamp);
     } else if (definition && !operatorBindingFaultReasons.some((reason) => reason === unit.error)) {
       const details = unitFaultDetails(definition, unit);
@@ -2782,6 +2803,7 @@ export class SqliteStore {
             machine_output: true,
             ...(product.evidence && typeof product.evidence === "object" && !Array.isArray(product.evidence) ? { evidence: product.evidence } : {}),
             ...(product.metadata && typeof product.metadata === "object" ? product.metadata as Record<string, unknown> : {}),
+            ...(productPortId(product) && { portId: productPortId(product) }),
           },
         });
         if (!isMachineProducerProof(artifact.producer)) throw new Error("MACHINE_PRODUCER_REQUIRED");
@@ -2815,6 +2837,8 @@ export class SqliteStore {
             });
           }
         }
+        if (!existing) this.db.query(productReceiptInsert(this.db.dialect))
+          .run(...productReceiptValues(unitRun.id, unitRun.attempt, artifact.id, proof, productPortId(product)));
         outputs.push(`${artifact.recordType ?? recordType}://${artifact.id}`);
       }
       return outputs;

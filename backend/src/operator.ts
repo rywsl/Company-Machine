@@ -16,7 +16,7 @@ import { SourceToolUnavailableError } from "./source-fetcher";
 import { join } from "node:path";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { operatorMachines } from "./operator-machines";
+import { operatorMachines, operatorTask, type OperatorTaskContext } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceEnv, machineWorkspaceTarget, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import { openOperatorMailbox, operatorMachineContract, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
@@ -309,7 +309,7 @@ export class OperatorCoordinator {
     await Promise.allSettled(this.active.values());
   }
 
-  private machineCalls(unit: BusinessUnit, attempt: UnitRun, ownerToken: string, workspace?: MachineWorkspace, onProducts?: (refs: readonly string[]) => void) {
+  private machineCalls(unit: BusinessUnit, attempt: UnitRun, ownerToken: string, task: OperatorTaskContext, workspace?: MachineWorkspace, onProducts?: (refs: readonly string[]) => void) {
     const store = this.options.store;
     const active = () => !this.closed && !this.cancelledRuns.has(attempt.runId) && store.getUnitRunOwnerToken(attempt.id) === ownerToken
       && store.getUnitRun(attempt.runId, attempt.id)?.status === "running" && !store.unitSecretRestartPending(attempt.id, ownerToken);
@@ -322,7 +322,7 @@ export class OperatorCoordinator {
           products,
         });
         onProducts?.(refs);
-      }, this.options.researchBrowser);
+      }, this.options.researchBrowser, task);
   }
 
   private async runScript(runId: string, unitRun: UnitRun, unit: BusinessUnit, script: ScriptOperator): Promise<string | null | undefined> {
@@ -343,9 +343,15 @@ export class OperatorCoordinator {
     let mailbox: OperatorMailbox | undefined;
     let inputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     try {
-      const grants = resolvedMaterials.flatMap(({ upstreamFiles }) => upstreamFiles ?? []);
+      if (resolvedMaterials.some(({ ref, record }) => !record && /^(?:artifact|record|material):\/\//.test(ref))) throw new Error("business-run-input-ref-unavailable");
+      const grants = [
+        ...this.options.store.artifactFileGrants(unit.businessSystemId, resolvedMaterials.flatMap(({ record, upstream }) => record && !upstream ? [record.id] : [])),
+        ...resolvedMaterials.flatMap(({ upstreamFiles }) => upstreamFiles ?? []),
+      ];
       inputStage = grants.length ? this.options.materialStage?.("native") : undefined;
+      if (grants.length && !inputStage) throw new Error("operator-material-stage-unavailable");
       const staged = await inputStage?.prepareInputs(grants, { native: true });
+      const taskContext = { files: staged?.files, script: true };
       if (this.closed || this.cancelledRuns.has(runId)) return;
       const paths = new Map(staged?.files.map(({ artifactId, position, localPath }) => [`${artifactId}:${position}`, localPath]));
       const materials = resolvedMaterials.map(({ ref, record }) => ({
@@ -371,6 +377,7 @@ export class OperatorCoordinator {
         project: project ? { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources } : undefined,
         ...(projectId ? {} : { requirements: unit.metadata.requirements }),
         inputs: claimed.inputs,
+        productionTask: await operatorTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext),
         materials,
         machines,
         ...(permissionFeedback.length ? { permissionFeedback } : {}),
@@ -379,7 +386,7 @@ export class OperatorCoordinator {
       writeFileSync(inputPath, input, { encoding: "utf8", mode: 0o600 });
       const workspace = isDeveloperOperator(unit) && this.options.machineDevelopment ? join(root, "machine-workspace") : undefined;
       if (workspace) mkdirSync(workspace);
-      const calls = this.machineCalls(unit, claimed, owner.token, workspace ? { root: workspace, container: false } : undefined,
+      const calls = this.machineCalls(unit, claimed, owner.token, taskContext, workspace ? { root: workspace, container: false } : undefined,
         (refs) => refs.forEach((ref) => outputIds.add(ref)));
       if (calls) mailbox = openOperatorMailbox(undefined, calls);
       child = Bun.spawn([process.execPath, scriptPath], {
@@ -448,6 +455,11 @@ export class OperatorCoordinator {
       }
       const completed = this.options.store.completeUnitRun(unitRun.id, "completed", [...outputIds], undefined, owner.token);
       if (completed) {
+        if (completed.status !== "completed") {
+          this.options.events.publish("operator.run.failed", completed);
+          this.signal(unit, unitRun, "failed", "error", "脚本 Operator 未通过交付验收", { detail: completed.error, source: "script" });
+          return null;
+        }
         this.options.events.publish("operator.run.completed", completed);
         this.signal(unit, unitRun, "completed", "info", "脚本 Operator 已完成本轮工作", { refs: completed.outputs, requiresAction: false, source: "script" });
         return completed.id;
@@ -609,6 +621,7 @@ export class OperatorCoordinator {
         machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
         if (profile.image) chmodSync(machineWorkspace, 0o777);
       }
+      const taskContext: OperatorTaskContext = {};
       if (!this.options.operatorMailbox) {
         operatorMailbox = openOperatorMailbox(async (args) => {
           const visible = redactCredentialValues(args, Object.values(credentials)) as Record<string, unknown>;
@@ -636,7 +649,7 @@ export class OperatorCoordinator {
             foremanActionRequested = true;
             void turn.close();
           }
-        }, this.machineCalls(unit, claimed, owner.token, machineWorkspace ? {
+        }, this.machineCalls(unit, claimed, owner.token, taskContext, machineWorkspace ? {
           root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined,
          } : undefined, (refs) => refs.forEach((ref) => outputIds.add(ref))), tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, async () => {
            if (!this.options.store.ownsRunningUnitRun(unitRun.id, owner.token)) throw new Error("OPERATOR_SKILL_CLAIM_LOST");
@@ -646,6 +659,7 @@ export class OperatorCoordinator {
         platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", getActivePlatformSettings().promptLocale);
       }
       const materials = this.options.store.resolveBusinessRunMaterialRefs(unit.businessSystemId, runId, claimed.inputs);
+      if (materials.some(({ ref, record }) => !record && /^(?:artifact|record|material):\/\//.test(ref))) throw new Error("business-run-input-ref-unavailable");
       const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
       materialStage = profile.image && (ownProject || developer) ? this.options.materialStage?.()
         : ownProject && !developer ? this.options.materialStage?.("native") : undefined;
@@ -657,6 +671,8 @@ export class OperatorCoordinator {
       if (!profile.image && grants.length && !materialStage) nativeInputStage = this.options.materialStage?.("native");
       const inputStage = materialStage ?? nativeInputStage;
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: !profile.image })) : undefined;
+      taskContext.files = materialInputs?.files;
+      const productionTask = await operatorTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext);
       const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
       const credentialName = harnessCredentialVariable(definition);
       delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.baseUrl, Boolean(profile.image), {
@@ -727,7 +743,7 @@ export class OperatorCoordinator {
       }
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
       const session = await turn.start(transport, {
-        task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], permissionFeedback, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
+        task: this.taskFor(unit, runId, productionTask, sources, materials, materialInputs?.files ?? [], permissionFeedback, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
           + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
           + (operatorMailbox ? " " + operatorToolsContract : "")
@@ -916,7 +932,7 @@ export class OperatorCoordinator {
     }
   }
 
-  private taskFor(unit: BusinessUnit, runId: string, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
+  private taskFor(unit: BusinessUnit, runId: string, productionTask: Awaited<ReturnType<typeof operatorTask>>, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
     const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
     const projectRequirements = requirements ?? (typeof project?.metadata.requirements === "string" ? project.metadata.requirements.trim() : "");
     const positions = new Map(mounted.map((file) => [`${file.artifactId}:${file.position}`, file]));
@@ -940,8 +956,8 @@ export class OperatorCoordinator {
     let machineRevision: { id: string; patch_summary: string; capabilities: string; configuration: string } | undefined;
     if (unit.projectId) try {
       machineRevision = this.options.store.db.query<{ id: string; patch_summary: string; capabilities: string; configuration: string }>(
-        "SELECT revision.id,revision.patch_summary,revision.capabilities,revision.configuration FROM runtime_revisions AS revision JOIN business_units AS machine ON machine.id=revision.target_id WHERE revision.business_system_id=? AND revision.target_kind='machine' AND machine.project_id=? AND machine.kind='machine' AND revision.status='active' ORDER BY revision.created_at DESC,revision.id DESC LIMIT 1",
-      ).get(unit.businessSystemId, unit.projectId) ?? undefined;
+        "SELECT revision.id,revision.patch_summary,revision.capabilities,revision.configuration FROM runtime_revisions AS revision JOIN business_units AS machine ON machine.id=revision.target_id WHERE revision.business_system_id=? AND revision.target_kind='machine' AND machine.project_id=? AND machine.kind='machine' AND revision.status='active' AND (?='' OR machine.id=?) ORDER BY revision.created_at DESC,revision.id DESC LIMIT 1",
+      ).get(unit.businessSystemId, unit.projectId, productionTask.primaryMachineId ?? "", productionTask.primaryMachineId ?? "") ?? undefined;
     } catch { /* Older standalone Operator stores do not have runtime revision tables. */ }
     const runtimeRevision = revision ? {
       id: revision.id,
@@ -964,7 +980,7 @@ export class OperatorCoordinator {
         return kernel && typeof kernel === "object" ? promptText(locale, "operator.kernelBound", { kernel: JSON.stringify(kernel) }) : promptText(locale, "operator.kernelUnbound");
       })(),
       promptText(locale, "operator.inputs"),
-      JSON.stringify({ projectSources: sources, materials: inputs, runtimeRevision, machineRevision: activeMachineRevision,
+      JSON.stringify({ projectSources: sources, materials: inputs, productionTask, runtimeRevision, machineRevision: activeMachineRevision,
         ...(resourceBindings.length ? { resourceBindings } : {}),
         ...(permissionFeedback.length ? { permissionFeedback } : {}) }),
       promptText(locale, "operator.complete"),

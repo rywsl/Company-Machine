@@ -361,7 +361,21 @@ export function rootInputKey(unitId: string, portId: string): string {
   return `${unitId}:${portId}`;
 }
 
-function systemInputMatches(input: ProductionPort, unitId: string, portId: string): boolean {
+function validateAcceptance(port: ProductionPort, location: string, errors: string[]) {
+  const rules = port.acceptance;
+  if (!rules || typeof rules !== "object" || Array.isArray(rules)) return;
+  const { required, requiredFiles, required_files } = rules as Record<string, unknown>;
+  if (required !== undefined && (typeof required !== "boolean" || port.required !== undefined && required !== port.required)) {
+    errors.push(`acceptance.required must be boolean and match required: ${location}`);
+  }
+  const files = requiredFiles ?? required_files;
+  if ((requiredFiles !== undefined && required_files !== undefined) || (files !== undefined &&
+    (!Array.isArray(files) || files.some(path => typeof path !== "string" || !path.trim()) || new Set(files).size !== files.length))) {
+    errors.push(`acceptance.requiredFiles must specify unique file paths: ${location}`);
+  }
+}
+
+export function systemInputMatches(input: ProductionPort, unitId: string, portId: string): boolean {
   return input.portId === portId || input.portId === rootInputKey(unitId, portId)
     || input.targetUnitId === unitId && (input.targetPortId === undefined || input.targetPortId === portId);
 }
@@ -399,6 +413,7 @@ export function validateBusinessArchitecture(
     }
     const outputIds = new Set<string>();
     for (const output of item.outputs) {
+      validateAcceptance(output, `${item.unitId}.${output.portId}`, errors);
       if (!output.artifactKind) errors.push(`output port requires artifactKind: ${item.unitId}.${output.portId}`);
       if (!output.phaseKey) errors.push(`output port requires phaseKey: ${item.unitId}.${output.portId}`);
       if (output.schema === undefined) errors.push(`output port requires schema: ${item.unitId}.${output.portId}`);
@@ -419,6 +434,7 @@ export function validateBusinessArchitecture(
   }
   const outputIds = new Set<string>();
   for (const output of architecture.systemOutputs) {
+    validateAcceptance(output, output.portId, errors);
     if (!output.artifactKind) errors.push(`system output requires artifactKind: ${output.portId}`);
     if (!output.phaseKey) errors.push(`system output requires phaseKey: ${output.portId}`);
     if (output.schema === undefined) errors.push(`system output requires schema: ${output.portId}`);

@@ -2,7 +2,7 @@ import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessP
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, defaultAcpSpawn } from "./acp";
 import { HarnessTurn } from "./harness-turn";
-import { operatorMachines } from "./operator-machines";
+import { operatorMachines, operatorTask } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceTarget, type MachineDevelopment } from "./machine-development";
 import { openOperatorMailbox, operatorMachineContract, operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
@@ -1007,7 +1007,7 @@ export class AsyncOperatorCoordinator {
           const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,
             unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, products });
           refs.forEach((ref) => machineOutputs.add(ref));
-        }, this.options.researchBrowser);
+        }, this.options.researchBrowser, { files: mounted?.files });
       mailbox = openOperatorMailbox((args) => report(args, args.requires_action !== false), calls, tools);
       const contractRoot = writePlatformContract(join(mailbox.root, "platform"), "script");
       const mounts: Mount[] = [
@@ -1023,6 +1023,7 @@ export class AsyncOperatorCoordinator {
         version: 1, runId, unit: { id: unitId, name: unit.name, projectId, businessSystemId },
         ...(project ? { project: { id: project.id, name: project.name, requirements: project.metadata.requirements,
           sources: prepared?.facts ?? projectSourceFacts({ ...project, sources }, false) } } : { requirements: unit.metadata.requirements }),
+        productionTask: await operatorTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
         inputs: claimed.inputs, machines, ...(permissionFeedback.length ? { permissionFeedback } : {}),
         materials: materials.map(({ ref, record }) => ({ ref, record: record && {
           id: record.id, kind: record.kind, record_type: record.recordType, title: record.title,
@@ -1246,7 +1247,7 @@ export class AsyncOperatorCoordinator {
             const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,
               unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, products });
             refs.forEach((ref) => machineOutputs.add(ref));
-          }, this.options.researchBrowser);
+          }, this.options.researchBrowser, { files: mounted?.files });
         mailbox = openOperatorMailbox(async (args) => {
           await verifyOwnership();
           const safe = redactCredentialValues(args, environment) as Record<string, unknown>;
@@ -1276,6 +1277,7 @@ export class AsyncOperatorCoordinator {
             ? "\n" + promptText(getActivePlatformSettings().promptLocale, "operator.requirements", { requirements: requirements.trim() }) : "") + "\n" + JSON.stringify({
           projectSources: sourceMounts?.facts ?? (project ? projectSourceFacts({ ...project, sources }, !profile.image) : []),
           materials: context,
+          productionTask: await operatorTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
           runtimeRevision: revision,
           ...(permissionFeedback.length ? { permissionFeedback } : {}),
           ...(resourceBindings.length ? { resourceBindings } : {}),
