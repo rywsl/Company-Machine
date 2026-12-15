@@ -80,7 +80,8 @@ const CONTRACTS: Record<string, string> = {
     "",
     "Use the platform mailbox to report a capability boundary, missing resource, permission request, failure or completed result.",
     "Use `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]` when the factoryctl command is available.",
-    "Scripts and official Harness sessions use the same message shape. A script may emit a message through the platform adapter without implementing a second protocol.",
+    'Call operator.signal with {"kind":"question","summary":"Choose a currency","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]}. Use a unique requestId per logical request and reuse it on transport retries. Stop after the waiting request is accepted.',
+    "Scripts may emit mao.signal and Harness sessions may emit mao.operator_signal with the same fields. A question blocks by default. Use requires_action:false for an informational notice.",
     "The Foreman receives the message as a durable business event and decides whether to retry, reconfigure or restart the unit.",
     "Use permissionFeedback in the task or script input to inspect permission decisions for this unit run. Follow nextStep and revise the request only when existing permissions are insufficient.",
     "Keep summaries human-readable. Use references for files and records. Never include secret values.",
@@ -182,7 +183,7 @@ export interface OperatorMailbox {
 /** Creates the per-attempt mailbox shared by script and official Harness Operators. */
 export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) => void | Promise<void>,
   machines?: (op: string, args: Record<string, unknown>, id: string, vision?:AttemptBrowserVision) => Promise<unknown>,
-  tools?: OperatorTools, skills?: OperatorSkillMailbox): OperatorMailbox {
+  tools?: OperatorTools, skills?: OperatorSkillMailbox, afterSignal?: () => void): OperatorMailbox {
   const root = mkdtempSync(join(tmpdir(), "mao-operator-"));
   mkdirSync(join(root, "requests"), { recursive: true, mode: 0o1777 });
   chmodSync(join(root, "requests"), 0o1777);
@@ -220,13 +221,21 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
         }
       }
       if (!active || op !== "operator.signal" || !onSignal) return { id, ok: false, result: null, error: { code: "OPERATOR_MAILBOX_INVALID", message: "工位不支持此操作" } };
-      if (typeof args.summary !== "string" || !args.summary.trim() || args.summary.length > 4000) {
-        return { id, ok: false, result: null, error: { code: "CTL_REQUEST_INVALID", message: "消息摘要无效" } };
+      try {
+        await onSignal(args);
+      } catch (error) {
+        if (error instanceof FactoryError) return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
+        const code = error instanceof Error && /^(operator-signal-claim-lost|permission-request-already-answered|operator-signal-already-answered|foreman-action-cancelled)$/.test(error.message)
+          ? error.message : "OPERATOR_SIGNAL_UNCOMMITTED";
+        return { id, ok: false, result: null, error: { code, message: code === "OPERATOR_SIGNAL_UNCOMMITTED" ? "Signal not committed. Retry with the same requestId." : code } };
       }
-      await onSignal(args);
       return { id, ok: true, result: { accepted: true, signal_id: id }, error: null };
     },
-  }, { responseMode: 0o644, waitOperations:["browser.watch.next","browser.watch.nextNotice"] });
+  }, { responseMode: 0o644, waitOperations:["browser.watch.next","browser.watch.nextNotice"],
+    afterResponse: (command, response) => {
+      if (command.op === "operator.signal" && response.ok) afterSignal?.();
+    },
+  });
   server.start();
   return {
     root,

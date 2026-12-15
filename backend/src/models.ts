@@ -256,6 +256,7 @@ export type OperatorSignalSeverity = "info" | "warning" | "blocking" | "error";
 export type OperatorSignalStatus = "queued" | "acknowledged" | "resolved" | "denied" | "expired" | "cancelled";
 
 export interface OperatorSignal {
+  question?: import("./operator-signal").OperatorQuestion;
   id: string;
   runId: string;
   unitRunId: string;

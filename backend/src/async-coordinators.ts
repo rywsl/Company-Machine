@@ -1,3 +1,4 @@
+import { operatorSignalForTurn } from "./operator-signal";
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile } from "./async-db";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, defaultAcpSpawn } from "./acp";
@@ -934,6 +935,24 @@ export class AsyncOperatorCoordinator {
     }
   }
 
+  private async reportSignal(unit: BusinessUnit, claimed: UnitRun, data: Record<string, unknown>,
+    source: "harness" | "script", claimId: string, outputs: Set<string>): Promise<boolean> {
+    const input = operatorSignalForTurn(unit, claimed, source, data);
+    const outcome = await this.options.store.recordOperatorSignalAndWake({ ...input }, claimId,
+      input.requiresAction ? "waiting-foreman-action" : undefined, [...outputs]);
+    if (!outcome.signal.id) throw new Error("operator-signal-claim-lost");
+    if (!input.requiresAction) return false;
+    if (outcome.duplicate) {
+      if (outcome.envelope?.status === "cancelled" || outcome.signal.status === "cancelled") throw new Error("foreman-action-cancelled");
+      if (outcome.signal.status === "denied" || outcome.signal.status === "resolved") {
+        throw new Error(input.kind === "permission_request" ? "permission-request-already-answered" : "operator-signal-already-answered");
+      }
+    }
+    if (!outcome.envelope) throw new Error("operator-signal-missing-inbox");
+    if (!outcome.duplicate && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
+    return true;
+  }
+
   private async executeScript(claimed: UnitRun, unit: BusinessUnit, claimId: string, signal: AbortSignal, verifyOwnership: () => Promise<void>) {
     const { store } = this.options;
     const script = unit.metadata.script as { source?: unknown } | undefined;
@@ -965,20 +984,6 @@ export class AsyncOperatorCoordinator {
     });
     const stop = () => tools.close();
     signal.addEventListener("abort", stop, { once: true });
-    const report = async (value: Record<string, unknown>, requiresAction: boolean) => {
-      await verifyOwnership();
-      const outcome = await store.recordOperatorSignalAndWake({
-        kind: value.kind, summary: value.summary, severity: value.severity, detail: value.detail, requiresAction,
-        requiredResource: value.required_resource, requestedAction: value.requested_action, permissionRequest: value.permission_request, refs: value.refs,
-        dedupeKey: digestBytes(canonicalBytes([unitRunId, claimed.attempt, value.kind ?? "question", value.summary ?? "", value.permission_request ?? null])),
-        runId, unitRunId, unitId, businessSystemId, projectId, source: "script",
-      }, claimId, requiresAction ? "waiting-foreman-action" : undefined);
-      if (requiresAction && outcome.duplicate && await store.ownsUnitRunClaim(unitRunId, claimId)) {
-        throw new Error(outcome.envelope?.status === "cancelled" || outcome.signal.status === "cancelled"
-          ? "foreman-action-cancelled" : "operator-script-signal-already-answered");
-      }
-      if (requiresAction && !outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
-    };
     try {
       if (project && sources.length) {
         prepared = await this.options.prepareSources?.({ ...project, sources }, { strict: true, cloneRepositories: false });
@@ -1008,7 +1013,10 @@ export class AsyncOperatorCoordinator {
             unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, products });
           refs.forEach((ref) => machineOutputs.add(ref));
         }, this.options.researchBrowser, { files: mounted?.files });
-      mailbox = openOperatorMailbox((args) => report(args, args.requires_action !== false), calls, tools);
+      mailbox = openOperatorMailbox(async (args) => {
+        await verifyOwnership();
+        await this.reportSignal(unit, claimed, args, "script", claimId, machineOutputs);
+      }, calls, tools);
       const contractRoot = writePlatformContract(join(mailbox.root, "platform"), "script");
       const mounts: Mount[] = [
         { source: join(mailbox.root, "requests"), target: operatorMailboxTarget + "/requests", readonly: false },
@@ -1058,11 +1066,8 @@ export class AsyncOperatorCoordinator {
           }
           continue;
         }
-        if (value.type === "mao.signal") {
-          if (typeof value.summary !== "string" || !value.summary.trim()) continue;
-          const requiresAction = value.requires_action !== false;
-          await report(value, requiresAction);
-          if (requiresAction) return;
+        if (value.type === "mao.signal" || value.type === "mao.operator_signal" || value.type === "operator.signal") {
+          if (await this.reportSignal(unit, claimed, value, "script", claimId, machineOutputs)) return;
           continue;
         }
         if (value.type === "mao.record") throw new Error("operator-direct-product-forbidden");
@@ -1088,6 +1093,7 @@ export class AsyncOperatorCoordinator {
     const developer = isDeveloperOperator(unit);
     const credentials: Record<string, string> = Object.create(null);
     const requested = new Map<string, string | undefined>();
+    let signalWaiting = false;
     const waitForResources = async () => {
       const request = businessResourceSignal(unit, claimed, requested);
       const pending = await store.recordOperatorSignalAndWake({ ...request, dedupeKey: `${claimed.id}:resource:${claimId}` }, claimId, "waiting-foreman-action");
@@ -1251,19 +1257,10 @@ export class AsyncOperatorCoordinator {
         mailbox = openOperatorMailbox(async (args) => {
           await verifyOwnership();
           const safe = redactCredentialValues(args, environment) as Record<string, unknown>;
-          const requiresAction = safe.requires_action !== false;
-          const outcome = await store.recordOperatorSignalAndWake({
-            kind: safe.kind, summary: safe.summary, severity: safe.severity, detail: safe.detail, requiresAction,
-            requiredResource: safe.required_resource, requestedAction: safe.requested_action, permissionRequest: safe.permission_request,
-            runId: claimed.runId, unitRunId: claimed.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId, source: "harness",
-          }, claimId, requiresAction ? "waiting-foreman-action" : undefined);
-          if (requiresAction && outcome.duplicate && (outcome.envelope?.status === "cancelled" || outcome.signal.status === "cancelled")) {
-            await store.completeUnitRun(claimed.id, "failed", [], "foreman-action-cancelled", claimId);
-          }
-          if (requiresAction && !outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
-          if (requiresAction) void turn.close();
+          signalWaiting = await this.reportSignal(unit, claimed, safe, "harness", claimId, machineOutputs);
         }, calls, tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, verifyOwnership,
-          (value) => redactCredentialValues(value, environment) as string)));
+          (value) => redactCredentialValues(value, environment) as string)),
+          () => { if (signalWaiting) void turn.close(); });
       }
       const requirements = developer ? unit.metadata.requirements : project?.metadata.requirements;
       const platformContractRoot = mailbox && writePlatformContract(join(mailbox.root, "platform"), "operator");
@@ -1341,7 +1338,7 @@ export class AsyncOperatorCoordinator {
         }, claimId, "waiting-foreman-action");
         if (!outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
       });
-      if (!session) return;
+      if (!session || signalWaiting) return;
       if (session.officialSessionId) await store.appendEvent("operator.harness.opened", { runId: claimed.runId,
         unitRunId: claimed.id, attempt: claimed.attempt, transport: transport instanceof AcpTransport ? "acp" : "official-cli", officialSessionId: session.officialSessionId });
       if (definition.supportsResume && session.officialSessionId) {
@@ -1383,26 +1380,10 @@ export class AsyncOperatorCoordinator {
           if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) failure = "official-harness-secret-request-invalid";
           else if (requested.size < 32) requested.set(name, typeof metadata.purpose === "string" ? metadata.purpose : undefined);
         }
-        if (event.type === "operator.signal") {
-          const metadata = event.metadata ?? {};
-          const severity = typeof metadata.severity === "string" ? metadata.severity : "blocking";
-          const requiresAction = typeof metadata.requires_action === "boolean" ? metadata.requires_action
-            : typeof metadata.requiresAction === "boolean" ? metadata.requiresAction : severity === "blocking" || severity === "error";
-          const outcome = await store.recordOperatorSignalAndWake({ ...metadata, severity, requiresAction, runId: claimed.runId, unitRunId: claimed.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId, source: "harness" }, claimId, requiresAction ? "waiting-foreman-action" : undefined);
-          if (requiresAction && outcome.duplicate && (outcome.envelope?.status === "cancelled" || outcome.signal.status === "cancelled")) {
-            failure = "foreman-action-cancelled";
-            break;
-          }
-          if (requiresAction && outcome.duplicate && outcome.signal.kind === "permission_request"
-            && (outcome.signal.status === "denied" || outcome.signal.status === "resolved")) {
-            failure = "permission-request-already-answered";
-            break;
-          }
-          if (requiresAction) {
-            await turn.close();
-            if (!outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
-            return;
-          }
+        if (event.type === "operator.signal"
+          && await this.reportSignal(unit, claimed, { text: event.text, ...event.metadata }, "harness", claimId, machineOutputs)) {
+          await turn.close();
+          return;
         }
         if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
           failure = harnessFailurePayload(event);
@@ -1438,6 +1419,7 @@ export class AsyncOperatorCoordinator {
       signal.removeEventListener("abort", stop);
       await skills?.finish(skillScope).catch(() => undefined);
       delegation?.close();
+      if (signalWaiting) await turn.closeForRestart();
       try { await mailbox?.stop(); } finally {
         mailbox?.remove();
         if (machineWorkspace) rmSync(machineWorkspace, { recursive: true, force: true, maxRetries: 3 });

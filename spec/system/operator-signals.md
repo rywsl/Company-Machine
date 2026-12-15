@@ -7,6 +7,7 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 ## 2. 依赖
 
 - 实现：`backend/src/models.ts#OperatorSignal`
+- 实现：`backend/src/operator-signal.ts#operatorSignalForTurn`
 - 实现：`backend/src/db.ts#enqueueOperatorSignal`
 - 实现：`backend/src/operator-permission-feedback.ts#readOperatorPermissionFeedback`
 - 实现：`backend/src/permission-wait.ts#retirePermissionWork`
@@ -23,6 +24,8 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 - `kind` 支持 `permission_request`、`secret_request`、`resource_request`、`blocked`、`failed`、`artifact_produced`、`completed`、`question`。`severity` 支持 `info`、`warning`、`blocking`、`error`。
 - `permissionRequest` 描述身份、Linux 能力、挂载、源码写权限、MCP、服务和网络。厂长向真人发出的 `question` 需含非空 `options[{value,label}]`，默认允许自定义回答，`allow_custom=false` 时只能选择预置值。回答去除首尾空白后最长 4000 字符。
 
+- 官方事件、邮箱及脚本均支持 `requires_action` 和 `requiresAction`。普通问题默认阻塞，完成及产出通知默认仅记录。显式指定的严重级别与阻塞意图必须一致。传入 `requestId` 可识别同一尝试中的逻辑请求，通知升级为阻塞会单独建立待办。
+
 ## 5. 行为
 
 1. 按 `dedupeKey` 复用已存在的信号、消息和厂长轮次。`requiresAction=true` 时创建对应动作并排队，纯信息信号仅保留对话与已结束的轮次。
@@ -30,16 +33,19 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 3. `mao.secret_request` 按工位收集去重后的名称。资源绑定保存资源标识和用途，执行时从专用存储读取密钥。厂长选择 `request_human` 时创建人工待办，所需项目资源全部就绪后才恢复。
 4. 批准时在同一事务内应用授权、修订、运行时控制与等待恢复。退回或拒绝时按 `systemId`、`runId`、`unitRunId`、`signalId` 指向原申请，提供 `decision=revise|denied`、`reason` 和 `nextStep`。工位再次执行时读取 `permissionFeedback`。
 
+5. 写入阻塞信号、动作、厂长收件箱和工位等待关联必须在同一事务中成功。保留已生成的产物引用。请求身份绑定工位和尝试，未提供请求标识时比较规范化摘要、详情、资源、引用、选项与阻塞意图。
+
 ## 6. 错误
 
 授权与能力预检共同核对运行、工位、尝试、信号、待办和当前等待。历史信号缺少尝试号时须精确匹配当前收件箱。取消或替换尝试时撤销未处理申请、关联卡片和领取权。过期申请返回 `PERMISSION_GRANT_SIGNAL_INVALID`。重复批准已生效申请只返回原回执，不能再次派发。未来授权仅用于当前未暂停的工位，不能用于解除等待。
 
-只有 `permission_request` 可附结构化授权请求。缺少固定镜像时授权预检可报 `SANDBOX_GRANT_UNSUPPORTED`。问题选项无效或回答超长时拒绝提交。
+`OPERATOR_SIGNAL_INVALID` 指出非法字段和最小示例。邮箱可提交修正后的请求，官方事件和脚本的非法信号会使该尝试明确失败。只有 `permission_request` 可附结构化授权请求。缺少固定镜像时授权预检可报 `SANDBOX_GRANT_UNSUPPORTED`。问题选项无效或回答超长时拒绝提交。
 
 ## 7. 验收测试
 
 - 验收：`backend/tests/operator-signals.test.ts#cancels a claimed permission wait and rejects its late capability preflight after retry`
 - 验收：`backend/tests/async-foreman-control.test.ts#late grants cannot release a new attempt and parallel approvals dispatch once`
+- 验收：`backend/tests/operator-handoff.test.ts#signal normalization separates attempts, notifications, resources and question rounds`
 
 - 验收：`backend/tests/operator-signals.test.ts#persists a Foreman message once and deduplicates retries`
 - 验收：`backend/tests/operator-signals.test.ts#supports an optional free-form answer for structured Foreman questions`

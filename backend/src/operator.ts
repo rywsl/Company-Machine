@@ -1,3 +1,4 @@
+import { operatorSignalForTurn } from "./operator-signal";
 import type { EventBus } from "./event-bus";
 import type { ArtifactFileGrant, SqliteStore } from "./db";
 import type { BusinessUnit, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
@@ -139,9 +140,9 @@ export class OperatorCoordinator {
     this.cwd = options.cwd ?? harnessControlPlaneRoot;
   }
 
-  private signal(unit: BusinessUnit, unitRun: UnitRun, kind: OperatorSignalKind, severity: OperatorSignalSeverity, summary: string, options: Partial<Pick<OperatorSignalInput, "detail" | "requiredResource" | "requestedAction" | "permissionRequest" | "refs" | "requiresAction" | "source">> = {}, execution?: { ownerToken: string; outputs: string[] }): void {
+  private signal(unit: BusinessUnit, unitRun: UnitRun, kind: OperatorSignalKind, severity: OperatorSignalSeverity, summary: string, options: Partial<Pick<OperatorSignalInput, "detail" | "requiredResource" | "requestedAction" | "permissionRequest" | "refs" | "requiresAction" | "source">> = {}): void {
     try {
-      if (!execution && (kind === "blocked" || kind === "failed")) {
+      if (kind === "blocked" || kind === "failed") {
         const faultInbox = this.options.store.pendingUnitFaultInbox(unitRun.id, unitRun.attempt);
         if (faultInbox) {
           this.options.onForemanWait?.(faultInbox);
@@ -155,21 +156,6 @@ export class OperatorCoordinator {
         requiresAction: options.requiresAction ?? (severity === "blocking" || severity === "error"),
         dedupeKey: `${unitRun.id}:${kind}:${options.requiredResource ?? options.refs?.join(",") ?? summary}`,
       };
-      if (kind === "permission_request" && input.requiresAction && execution) {
-        input.dedupeKey += ":" + JSON.stringify([input.permissionRequest, input.summary, input.detail, input.requestedAction]);
-        const queued = this.options.store.waitForOperatorPermission(input, execution.outputs, execution.ownerToken);
-        if (!queued) return;
-        for (const event of queued.events) this.options.events.notifyCommitted(event);
-        const requestCancelled = queued.envelope.status === "cancelled" || queued.signal.status === "cancelled";
-        if (queued.duplicate && (requestCancelled || queued.signal.status === "denied" || queued.signal.status === "resolved")) {
-          const failed = this.options.store.completeUnitRun(unitRun.id, "failed", execution.outputs,
-            requestCancelled ? "foreman-action-cancelled" : "permission-request-already-answered", execution.ownerToken);
-          if (failed) this.options.events.publish("operator.run.failed", failed);
-        } else if (!queued.duplicate) {
-          this.options.onForemanWait?.(queued.envelope.id);
-        }
-        return;
-      }
       if (this.options.onForemanSignal) this.options.onForemanSignal(input);
       else {
         const queued = this.options.store.enqueueOperatorSignal(input);
@@ -182,37 +168,22 @@ export class OperatorCoordinator {
     }
   }
 
-  private signalFromEvent(unit: BusinessUnit, unitRun: UnitRun, event: HarnessEvent, execution: { ownerToken: string; outputs: string[] }): boolean {
-    const metadata = event.metadata ?? {};
-    const kind = metadata.kind;
-    const severity = metadata.severity;
-    const summary = metadata.summary ?? metadata.message ?? event.text;
-    if (!this.isSignalKind(kind) || !this.isSignalSeverity(severity) || typeof summary !== "string" || !summary.trim()) return false;
-    const refs = Array.isArray(metadata.refs) ? metadata.refs.filter((item): item is string => typeof item === "string") : [];
-    const requiresAction = typeof metadata.requires_action === "boolean" ? metadata.requires_action
-      : typeof metadata.requiresAction === "boolean" ? metadata.requiresAction : severity === "blocking" || severity === "error";
-    this.signal(unit, unitRun, kind, severity, summary.trim(), {
-      detail: typeof metadata.detail === "string" ? metadata.detail : undefined,
-      requiredResource: typeof metadata.required_resource === "string" ? metadata.required_resource
-        : typeof metadata.requiredResource === "string" ? metadata.requiredResource : undefined,
-      requestedAction: typeof metadata.requested_action === "string" ? metadata.requested_action
-        : typeof metadata.requestedAction === "string" ? metadata.requestedAction : undefined,
-      permissionRequest: metadata.permission_request === undefined && metadata.permissionRequest === undefined
-        ? undefined : validateOperatorSandboxGrant(metadata.permission_request ?? metadata.permissionRequest),
-      refs,
-      requiresAction,
-      source: "harness",
-    }, execution);
-    return requiresAction;
-  }
-
-  private isSignalKind(value: unknown): value is OperatorSignalKind {
-    return value === "permission_request" || value === "secret_request" || value === "resource_request"
-      || value === "blocked" || value === "failed" || value === "artifact_produced" || value === "completed" || value === "question";
-  }
-
-  private isSignalSeverity(value: unknown): value is OperatorSignalSeverity {
-    return value === "info" || value === "warning" || value === "blocking" || value === "error";
+  private reportSignal(unit: BusinessUnit, claimed: UnitRun, data: Record<string, unknown>,
+    source: "harness" | "script", token: string, outputs: Set<string>): boolean {
+    const input = operatorSignalForTurn(unit, claimed, source, data);
+    const queued = input.requiresAction
+      ? this.options.store.waitForOperatorPermission(input, [...outputs], token)
+      : this.options.store.ownsRunningUnitRun(claimed.id, token) && this.options.store.enqueueOperatorSignal(input);
+    if (!queued) throw new Error("operator-signal-claim-lost");
+    if (queued.duplicate && input.requiresAction) {
+      if (queued.envelope.status === "cancelled" || queued.signal.status === "cancelled") throw new Error("foreman-action-cancelled");
+      if (queued.signal.status === "denied" || queued.signal.status === "resolved") {
+        throw new Error(input.kind === "permission_request" ? "permission-request-already-answered" : "operator-signal-already-answered");
+      }
+    }
+    for (const event of queued.events) this.options.events.notifyCommitted(event);
+    if (input.requiresAction && !queued.duplicate) this.options.onForemanWait?.(queued.envelope.id);
+    return input.requiresAction;
   }
 
   dispatch(runId: string, unitRunId?: string): Promise<void> {
@@ -388,7 +359,10 @@ export class OperatorCoordinator {
       if (workspace) mkdirSync(workspace);
       const calls = this.machineCalls(unit, claimed, owner.token, taskContext, workspace ? { root: workspace, container: false } : undefined,
         (refs) => refs.forEach((ref) => outputIds.add(ref)));
-      if (calls) mailbox = openOperatorMailbox(undefined, calls);
+      let waitingForForeman = false;
+      mailbox = openOperatorMailbox((value) => {
+        waitingForForeman = this.reportSignal(unit, claimed, value, "script", owner.token, outputIds);
+      }, calls);
       child = Bun.spawn([process.execPath, scriptPath], {
         cwd: this.cwd,
         env: {
@@ -423,35 +397,14 @@ export class OperatorCoordinator {
       }
       const exitCode = await child.exited;
       if (this.closed || this.cancelledRuns.has(runId)) return;
+      if (waitingForForeman) return null;
       if (exitCode !== 0) throw new Error(`脚本退出码 ${exitCode}`);
-      let waitingForForeman = false;
       for (const value of scriptOutput) {
-        if (value.type === "mao.signal") {
-          const signal = value;
-          const summary = typeof signal.summary === "string" ? signal.summary.trim() : "";
-          if (!summary) continue;
-          const kind = this.isSignalKind(signal.kind) ? signal.kind : "question";
-          const severity = this.isSignalSeverity(signal.severity) ? signal.severity : "blocking";
-          const requiresAction = signal.requires_action !== false;
-          this.signal(unit, unitRun, kind, severity, summary, {
-            detail: typeof signal.detail === "string" ? signal.detail : undefined,
-            requiredResource: typeof signal.required_resource === "string" ? signal.required_resource : undefined,
-            requestedAction: typeof signal.requested_action === "string" ? signal.requested_action : undefined,
-            permissionRequest: kind === "permission_request" && (signal.permission_request !== undefined || signal.permissionRequest !== undefined)
-              ? validateOperatorSandboxGrant(signal.permission_request ?? signal.permissionRequest) : undefined,
-            requiresAction,
-            source: "script",
-          }, { ownerToken: owner.token, outputs: [] });
-          if (requiresAction && kind === "permission_request") return;
-          waitingForForeman ||= requiresAction;
+        if (value.type === "mao.signal" || value.type === "mao.operator_signal" || value.type === "operator.signal") {
+          if (this.reportSignal(unit, claimed, value, "script", owner.token, outputIds)) return null;
           continue;
         }
         if (value.type === "mao.record") throw new Error("operator-direct-product-forbidden");
-      }
-      if (waitingForForeman) {
-        const waiting = this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-foreman-action", owner.token);
-        if (waiting) this.options.events.publish("operator.run.waiting_foreman", waiting);
-        return null;
       }
       const completed = this.options.store.completeUnitRun(unitRun.id, "completed", [...outputIds], undefined, owner.token);
       if (completed) {
@@ -625,35 +578,13 @@ export class OperatorCoordinator {
       if (!this.options.operatorMailbox) {
         operatorMailbox = openOperatorMailbox(async (args) => {
           const visible = redactCredentialValues(args, Object.values(credentials)) as Record<string, unknown>;
-          const summary = typeof visible.summary === "string" ? visible.summary.trim() : "";
-          if (!summary) return;
-          const requestedKind = typeof visible.kind === "string" ? visible.kind : "question";
-          const kind: OperatorSignalKind = requestedKind === "permission_request" || requestedKind === "secret_request"
-            || requestedKind === "resource_request" || requestedKind === "blocked" || requestedKind === "failed"
-            || requestedKind === "artifact_produced" || requestedKind === "completed" || requestedKind === "question"
-            ? requestedKind : "question";
-          const requestedSeverity = visible.severity;
-          const severity: OperatorSignalSeverity = requestedSeverity === "info" || requestedSeverity === "warning"
-            || requestedSeverity === "blocking" || requestedSeverity === "error"
-            ? requestedSeverity : visible.requires_action === false ? "info" : "blocking";
-          this.signal(unit, unitRun, kind, severity, summary, {
-            detail: typeof visible.detail === "string" ? visible.detail : undefined,
-            requestedAction: typeof visible.requested_action === "string" ? visible.requested_action : undefined,
-            requiredResource: typeof visible.required_resource === "string" ? visible.required_resource : undefined,
-            permissionRequest: visible.permission_request === undefined && visible.permissionRequest === undefined
-              ? undefined : validateOperatorSandboxGrant(visible.permission_request ?? visible.permissionRequest),
-            requiresAction: visible.requires_action !== false,
-            source: "script",
-          }, { ownerToken: owner.token, outputs: [...outputIds] });
-          if (visible.requires_action !== false) {
-            foremanActionRequested = true;
-            void turn.close();
-          }
+          foremanActionRequested = this.reportSignal(unit, claimed!, visible, "harness", owner.token, outputIds);
         }, this.machineCalls(unit, claimed, owner.token, taskContext, machineWorkspace ? {
           root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined,
          } : undefined, (refs) => refs.forEach((ref) => outputIds.add(ref))), tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, async () => {
            if (!this.options.store.ownsRunningUnitRun(unitRun.id, owner.token)) throw new Error("OPERATOR_SKILL_CLAIM_LOST");
-         }, (value) => redactCredentialValues(value, Object.values(credentials)) as string)));
+         }, (value) => redactCredentialValues(value, Object.values(credentials)) as string)),
+          () => { if (foremanActionRequested) void turn.close(); });
       }
       if (!this.options.platformContractRoot && operatorMailbox) {
         platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", getActivePlatformSettings().promptLocale);
@@ -775,7 +706,7 @@ export class OperatorCoordinator {
         materialFiles: profile.image && materialStage ? { inputs: materialInputs?.mounts ?? [] } : undefined,
       });
       startup = undefined;
-      if (this.closed || this.cancelledRuns.has(runId)) return;
+      if (foremanActionRequested || this.closed || this.cancelledRuns.has(runId)) return;
       if (useAcp) {
         this.options.events.publish("operator.harness.opened", { runId, unitRunId, attempt: unitRun.attempt ?? 1,
           transport: "acp", officialSessionId: session.officialSessionId ?? session.id });
@@ -813,7 +744,7 @@ export class OperatorCoordinator {
             if (developer) failureReason = "developer-operator-secret-requires-project";
           }
         }
-        if (event.type === "operator.signal" && this.signalFromEvent(unit, unitRun, event, { ownerToken: owner.token, outputs: [...outputIds] })) {
+        if (event.type === "operator.signal" && this.reportSignal(unit, claimed, { text: event.text, ...event.metadata }, "harness", owner.token, outputIds)) {
           foremanActionRequested = true;
           await turn.wait(session.close());
           break;
@@ -828,13 +759,7 @@ export class OperatorCoordinator {
         if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
       }
       if (this.closed || this.cancelledRuns.has(runId)) return;
-      if (foremanActionRequested) {
-        const waiting = this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [...outputIds], "waiting-foreman-action", owner.token);
-        if (waiting) {
-          this.options.events.publish("operator.run.waiting_foreman", waiting);
-        }
-        return;
-      }
+      if (foremanActionRequested) return;
       if (requested.size) {
         waitForResources();
         return;
@@ -911,7 +836,7 @@ export class OperatorCoordinator {
       finishing = true;
       await skills?.finish(skillScope).catch(() => undefined);
       delegation?.close();
-      try { await turn.close(); }
+      try { await (foremanActionRequested ? turn.closeForRestart() : turn.close()); }
       finally {
         if (secretRestartTimer !== undefined) clearInterval(secretRestartTimer);
         this.turns.delete(unitRun.id);
