@@ -12,7 +12,8 @@ import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { operatorMachines, operatorTask } from "../src/operator-machines";
 import type { AuthoredMachineRuntime } from "../src/authored-machine";
-import { validateBusinessArchitecture, type BusinessArchitecture, type ProductionPort, type ProductionUnitContract } from "../src/production-architecture";
+import { inspectDeliveryHistory } from "../src/production-history";
+import { architectureGraph, validateBusinessArchitecture, type BusinessArchitecture, type ProductionPort, type ProductionUnitContract } from "../src/production-architecture";
 import { productReceiptInsert, productReceiptValues } from "../src/production-delivery";
 import type { UnitRun } from "../src/models";
 
@@ -255,4 +256,53 @@ test("architecture rejects conflicting required flags and malformed file criteri
   const errors = validateBusinessArchitecture(arch, []).errors.join(", ");
   expect(errors).toContain("acceptance.required must be boolean and match required");
   expect(errors).toContain("acceptance.requiredFiles must specify unique file paths");
+});
+
+test("upgrade restores only a matching frozen release and lists historical doubts without changing completed or undeclared runs", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-production-history-"));
+    const path = join(root, "state.db");
+    const open = async () => mode === "sync" ? new SqliteStore(path, join(root, "legacy.db"))
+      : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://" + path })));
+    let store = await open();
+    try {
+      const { system, arch, start, publish } = await fixture(mode, store);
+      await store.appendEvent("business.architecture.updated", { businessSystemId: system.id, revisionId: "v1" });
+      const unverifiable = await start({ source: "secret-input" });
+      const completed = await start({ source: "historical-input" });
+      await store.db.query("UPDATE unit_runs SET status='completed',outputs='[]' WHERE run_id=?").run(completed.id);
+      await store.db.query("UPDATE business_runs SET status='completed' WHERE id=?").run(completed.id);
+      const before = await store.listUnitRuns(completed.id);
+      const plain = await store.createBusinessSystem({ name: "Legacy" });
+      await store.createBusinessUnit({ id: "legacy", businessSystemId: plain.id, kind: "operator", name: "legacy", metadata: {}, status: "ready" });
+      const old = store instanceof SqliteStore ? store.createBusinessRun(plain.id)! : await store.createBusinessRun({ businessSystemId: plain.id });
+      const graph = { ...architectureGraph(arch), productionArchitecture: arch };
+      const release = store instanceof SqliteStore ? store.changeGraphRelease(system.id, { kind: "apply", graph, updatedBy: "foreman", publicGraph: graph })
+        : await store.changeGraphRelease(system.id, { kind: "apply", graph });
+      expect(release.release?.id).toBeDefined();
+      const pending = await start({ source: "parameter" });
+      arch.revisionId = "v2";
+      arch.units[0].primaryMachineId = "mach-parallel";
+      await publish();
+      await store.db.exec("ALTER TABLE unit_runs DROP COLUMN production_contract");
+      await store.db.exec("ALTER TABLE unit_runs DROP COLUMN production_receipt");
+      await store.close();
+      store = await open();
+      const row = await store.db.query<{ production_contract: string }>("SELECT production_contract FROM unit_runs WHERE run_id=? AND unit_id=?").get(pending.id, "extract");
+      expect(JSON.parse(row!.production_contract)).toMatchObject({ primaryMachineId: "mach-extract", revisionId: "v1" });
+      const findings = await inspectDeliveryHistory(store, system.id);
+      expect(findings).toHaveLength(2);
+      expect(findings.find(item => item.runId === completed.id)).toMatchObject({ status: "needs_review", reason: "historical-receipts-unverified" });
+      expect(findings.find(item => item.runId === unverifiable.id)).toMatchObject({ status: "needs_review", reason: "original-architecture-unproven" });
+      expect(JSON.stringify(findings)).not.toContain("secret-input");
+      expect(await inspectDeliveryHistory(store, system.id)).toEqual(findings);
+      expect(await store.listUnitRuns(completed.id)).toEqual(before);
+      expect(await inspectDeliveryHistory(store, plain.id)).toEqual([]);
+      const legacy = (await store.listUnitRuns(old.id))[0];
+      expect((await store.completeUnitRun(legacy.id, "completed", []))?.status).toBe("completed");
+    } finally {
+      await store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 });

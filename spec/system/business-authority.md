@@ -14,6 +14,9 @@
 - 实现：`backend/src/async-db.ts#completeUnitRun`
 - 实现：`backend/src/production-delivery.ts#freezeProduction`
 - 实现：`backend/src/production-delivery.ts#productionInputs`
+- 实现：`backend/src/production-history.ts#inspectDeliveryHistory`
+- 实现：`backend/src/production-history.ts#restoreDeliveryHistory`
+- 实现：`backend/src/production-history.ts#restoreAsyncDeliveryHistory`
 - 实现：`backend/src/business-graph-shadow.ts#runBusinessGraphShadow`
 - 实现：`backend/src/business-graph-harness-shadow.ts#readGraphShadowCases`
 - 实现：`backend/src/business-graph-harness-shadow.ts#graphShadowFixtureDigest`
@@ -34,6 +37,8 @@
 - 记录摘要取 `{kind,recordType,summary}` 规范 JSON 的 SHA-256。样本摘要包含工位、配置、运行时、模型、镜像、端点、任务与排序后的 `expected`，外部样本另含 `network=egress`。
 
 ## 5. 行为
+
+首次升级交付契约时，只有本次运行固定的同系统已发布版本包含完整架构，且工位、连线、输入与冻结记录一致时，才为未完成运行恢复契约。已有工位完成或取消、原版本不可证明、执行快照冲突时不回填。现行架构不参与历史推断。调用 `inspectDeliveryHistory(store, systemId)` 获取只读疑点清单，按 `needs_review` 人工核对，报告省略输入内容和凭据。对已完成业务不改结果、不自动重跑，没有历史声明迹象的普通任务沿用原有语义。
 
 ### 5.1 发布与回滚
 
@@ -71,6 +76,7 @@
 - 验收：`backend/tests/production-setup.test.ts#async Foreman reserves and commits dependent stages atomically`
 - 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`
 - 验收：`backend/tests/production-delivery.test.ts#architecture rejects conflicting required flags and malformed file criteria before publication`
+- 验收：`backend/tests/production-delivery.test.ts#upgrade restores only a matching frozen release and lists historical doubts without changing completed or undeclared runs`
 - 验收：`backend/tests/business-runtime.test.ts#a parallel Machine retains its claim and can still fail after its Operator finishes`
 - 验收：`backend/tests/business-runtime.test.ts#dispatches a join once all predecessors complete in a historical frozen graph`
 - 验收：`backend/tests/business-graph-shadow.test.ts#async graph publishing records coverage and keeps replay out of the production queue`

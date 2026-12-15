@@ -27,6 +27,7 @@ import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema,
 import { foremanExperienceSchema } from "./foreman-experience";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
+import { restoreAsyncDeliveryHistory } from "./production-history";
 import { evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
 import { architectureGraph, architectureInputGraph, parseBusinessArchitecture, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
@@ -578,6 +579,7 @@ export class AsyncBusinessStore {
         if (this.dbDialect !== "mysql" || !/^CREATE INDEX /i.test(statement) || !/duplicate|already exists/i.test(message)) throw error;
       }
     }
+    const upgradingDelivery = !(await asyncTableColumns(this.db, "unit_runs")).has("production_contract");
     const legacyColumnType = this.dbDialect === "mysql" ? "VARCHAR(128)" : "TEXT";
     for (const statement of [
       "ALTER TABLE business_graph_releases ADD COLUMN shadow_report TEXT",
@@ -680,6 +682,7 @@ export class AsyncBusinessStore {
       this.permissionGrantColumn = "grant";
     }
     await this.ensureDeliverySchema();
+    if (upgradingDelivery) await restoreAsyncDeliveryHistory(this.db);
   }
 
   private businessSystemFromRow(row: any): BusinessSystem {

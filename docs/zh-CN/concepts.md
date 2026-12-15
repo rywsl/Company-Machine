@@ -19,6 +19,10 @@
 
 同一类型对应多个端口时，由 Machine 在每个产品上指定 `portId`。厂长修复后重试原工位，由主 Machine 重新生产。下游只收到对应连接上的合格产物。业务成功后，系统按新生产证明核销匹配的故障。
 
+## 升级后如何核对旧运行
+
+旧运行的原始发布版本和工位快照足以证明交付约定时，升级会为尚未完成的工位恢复契约。已有工位完成、取消或证据不足时，管理员可调用 `backend/src/production-history.ts` 的 `inspectDeliveryHistory(store, systemId)`，按返回的运行编号、工位编号和空产出记录核对。该检查只读，不会重跑已完成业务。
+
 ## 为什么图上有 Machine，却没有单独的工位运行
 
 按[领域模型](../../backend/src/models.ts)，声明 `authoredMachine` 或 `browserMachine` 的 Machine 供 Operator 调用。检查工具调用、生产证明和产物。图中独立调度的 Machine 则有自己的工位运行。并行时要等所有必需工位完成，单个 Operator 完成只代表该工位的进度。
