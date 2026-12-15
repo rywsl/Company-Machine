@@ -19,6 +19,10 @@ Check the run for missing ports, product types and files. For a declared product
 
 When multiple ports share one product type, the Machine must specify `portId` on each product. After the Foreman repairs the issue, retry the original stage. Downstream stages receive only accepted products on their own connections. A successful run with fresh production evidence closes the matching fault.
 
+## Reviewing older runs after an upgrade
+
+The upgrade restores a pending contract only when the original published snapshot, units, links and inputs agree. An administrator can call `inspectDeliveryHistory(store, systemId)` in `backend/src/production-history.ts` to review historical runs with incomplete evidence. The report lists run IDs, unit run IDs and empty deliveries. It never changes results or restarts completed work.
+
 ## Why a Machine may have no separate unit run
 
 Under the [domain model](../../backend/src/models.ts), Machines declaring `authoredMachine` or `browserMachine` are callable by Operators. Look for tool calls, production evidence and products. An independently scheduled Machine has its own unit run. Parallel work must finish all required steps. Completion of one Operator tells you only that step’s progress.

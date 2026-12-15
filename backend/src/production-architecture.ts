@@ -382,7 +382,7 @@ export function systemInputMatches(input: ProductionPort, unitId: string, portId
 
 export function validateBusinessArchitecture(
   architecture: BusinessArchitecture,
-  businessUnits: readonly BusinessUnit[],
+  businessUnits: readonly (BusinessUnit | Pick<BusinessUnit, "id" | "kind" | "businessSystemId">)[],
 ): ArchitectureValidation {
   const errors: string[] = [];
   const warnings: string[] = [];

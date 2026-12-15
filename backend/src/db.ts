@@ -43,6 +43,7 @@ import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
+import { restoreDeliveryHistory } from "./production-history";
 import { evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
 import { architectureGraph, architectureInputGraph, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, runInputFileFromRow, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, selectRunUpstreamInputFiles, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunInputFileRow, type RunMaterialReference } from "./factory-run-inputs";
@@ -555,8 +556,10 @@ export class SqliteStore {
     this.addColumnIfMissing("unit_runs", "waiting_foreman_id", "TEXT");
     this.addColumnIfMissing("unit_runs", "attempt", "INTEGER NOT NULL DEFAULT 1");
     this.addColumnIfMissing("unit_runs", "accepted_output_contract", "TEXT");
+    const upgradingDelivery = !tableColumns(this.db, "unit_runs").has("production_contract");
     this.addColumnIfMissing("unit_runs", "production_contract", "TEXT");
     this.addColumnIfMissing("unit_runs", "production_receipt", "TEXT");
+    if (upgradingDelivery) restoreDeliveryHistory(this.db);
     this.addColumnIfMissing("foreman_outbox", "started_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queued_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "last_event_at", "TEXT");
