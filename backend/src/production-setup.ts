@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
+import { randomUuid } from "./legacy/foundation";
 import type { BusinessSystem, BusinessUnit } from "./models";
 import { productionArgumentError } from "./production-arguments";
 import type { operatorConfigurationState } from "./operator-binding";
@@ -152,7 +153,7 @@ function ensureOperator(req: SetupRequest, current: BusinessArchitecture, visibl
     return { ...forbidden(), body: { ...forbidden().body, nextAction: "business.operator.ensure",
       hint: "请换用独立 stageKey。确需协调时可显式设置 requestSystemReview=true，交由本业务系统厂长审核。" } };
   }
-  const unitId = id ?? operator?.id ?? randomUUID();
+  const unitId = id ?? operator?.id ?? randomUuid();
   const reservation = id ? undefined : { stage_key: stageKey, project_id: projectId, unit_id: unitId, name: input.name as string };
   const missing = [...(!existing ? ["architecture"] : []), "scriptOrHarness"];
   return { status: reservation ? 201 : 200, reservation, body: {
@@ -226,7 +227,7 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
   if (action === "validate") return { status: 200, body: { baseRevision, valid: !validation.errors.length, ...validation, architecture: candidate, ...detail } };
   if (validation.errors.length) return fail("BUSINESS_ARCHITECTURE_INVALID", "架构校验失败", 400, { ...validation, ...detail });
   const idempotent = same(before, candidate);
-  const version = randomUUID();
+  const version = randomUuid();
   const revision = idempotent ? baseRevision : setupRevision({ ...system, metadata: { productionArchitecture: merged, productionSetupVersion: version } });
   const body = { id: systemId, systemId, baseRevision: revision, idempotent, unit, conversion, architecture: candidate, validation, graph: architectureGraph(candidate) };
   if (idempotent) return { status: 200, body };
