@@ -38,6 +38,8 @@ Kiri 可发现 `/run/kiri/docker.sock` 或 `/var/lib/kiri-daemon/.kiri/run/docke
 
 ## Harness 与网络边界
 
+Qwen Code 厂长可使用本配置保存的 API Key。默认通过 `OPENAI_API_KEY` 传给 Qwen，不会使用 Codex 的部署密钥。Codex 厂长验证会忽略平台记录的权限模式。模型必须只回复 `MAO-OK` 并正常结束会话，工具和业务操作需要单独验收。
+
 - 本机执行 `native_host` 使用宿主进程的权限。仅向可信项目开放。项目凭据与模型凭据分别管理。Web 表单可选已有密钥来源或写入保险箱。使用部署凭据时，按[厂长凭据解析规则](../../backend/src/foreman-credentials.ts)设置相应的 API Key 和匹配的 Base URL。
 - 厂长可信容器 `trusted_container` 使用带官方 Harness、按摘要固定的镜像。可用 `MAO_TRUSTED_FOREMAN_IMAGE` 提供默认镜像。**配置镜像后网络固定为 `bridge`，即使界面选择 `none` 也会联网。** 容器不使用宿主网络或宿主引擎套接字。要求离线时需另行实施并验证外部网络限制。
 - 工位取消或重试后，旧权限申请及其待办失效。遇到 `PERMISSION_GRANT_SIGNAL_INVALID` 时，重新打开当前工位的等待，核对本次申请的权限和信号编号，再由厂长处理。重复提交已生效的批准不会再次启动工位。

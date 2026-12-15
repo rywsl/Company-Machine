@@ -15,6 +15,7 @@
 - 实现：`backend/src/acp.ts#defaultAcpSpawn`
 - 实现：`backend/src/harness-adapters.ts#ensureHarnessAdapter`
 - 实现：`backend/src/harness-verification.ts#verifyHarness`
+- 实现：`backend/src/foreman-credentials.ts#resolveCredential`
 - 实现：`backend/src/legacy/operator.ts#buildInvocation`
 - 实现：`backend/src/legacy/operator.ts#parseTranscript`
 
@@ -46,8 +47,10 @@ Base URL 只接受 HTTP(S)，禁止用户信息、片段及携带凭据的查询
 1. 先核对配置和启用状态。原生路径找不到 ACP 入口时按需准备受管适配器。已指定容器镜像时使用镜像中的程序，不依赖宿主 ACP 安装情况。
 2. ACP 使用标准输入输出传递 JSON-RPC。初始化后建立或按已声明能力恢复会话，校验模型、思考选项与所需模式，再发送提示。默认系统指令由 Harness 提供，平台上下文追加到任务中。恢复时历史回放不得冒充本轮输出。
 3. 按协议识别完成、失败和异常断流。收到有效的 ACP 本轮终态无需等待进程关闭。CLI 诊断路径按各自的原生格式解析，保留有界、脱敏的失败信息。恢复游标被拒绝时不得假称原会话已恢复。
-4. 验证要求会话正常结束且去除首尾空白后只返回 `MAO-OK`。工具调用、结构化记录、密钥申请和 Operator 信号不能算验证成功。相同验证可合并，配置更新后旧结果不得覆盖新状态。
+4. 验证要求会话正常结束且去除首尾空白后只返回 `MAO-OK`。忽略平台在握手时自行生成的权限模式诊断。来自 Harness 的同名记录、工具调用、结构化记录、密钥申请和 Operator 信号仍须判为验证失败。相同验证可合并，配置更新后旧结果不得覆盖新状态。
 5. Registry 的 `stream-json` 读取最后一条类型为 `result` 的记录，提取费用、轮次、输入用量及会话标识。`codex-jsonl` 至少需要一次 `turn.completed`，出现 `turn.failed` 或 `error` 时按错误处理。
+
+Qwen Code 厂长使用当前配置保存在保险箱的密钥，默认传入 `OPENAI_API_KEY`，不会借用 Codex 的部署密钥。平台显式凭据映射优先。
 
 ## 6. 错误
 
@@ -58,6 +61,9 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 未启用适配器、无法确认指定模型或要求的会话模式、启动超时及供应方拒绝都应保留失败。验证区分 `RUNTIME_UNAVAILABLE、SESSION_FAILED、TEXT_ONLY_REQUIRED、TIMEOUT` 等原因。Registry 调用可报告 `MODEL_NOT_ALLOWED、TIMEOUT_NOT_INTEGRAL、TRANSCRIPT_FORMAT、TRANSCRIPT_MISSING`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/harness-verification.test.ts#uses the saved Qwen Foreman credential without borrowing a Codex deployment key`
+- 验收：`backend/tests/harness-verification.test.ts#excludes only local permission metadata from the Codex Foreman text probe`
 
 - 验收：`backend/tests/harness.test.ts#limits Operator ACP permissions to one covered call and escalates an unexecuted source edit`
 
