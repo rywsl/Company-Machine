@@ -18,6 +18,7 @@ import { projectCredentialName } from "./operator";
 import { isDeveloperOperator, operatorContainerNetwork, operatorModelSelection } from "./operator-binding";
 import { operatorCredentialKey, operatorCredentialSourceMatches, prepareOperatorCredentialDelegation } from "./operator-credential-delegation";
 import { projectSourceFacts } from "./project-sources";
+import { ForemanSources } from "./foreman-sources";
 import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialInputRoot, type createMaterialFileStage } from "./material-files";
 import { operatorScriptInputPath, runOperatorScript } from "./script-operator-container";
@@ -422,6 +423,7 @@ export class AsyncForemanCoordinator {
         .catch(() => turn.close());
     }, 30_000);
     let mailbox: ReturnType<typeof openForemanMailbox> | undefined;
+    const sources = new ForemanSources();
     let credential: Awaited<ReturnType<typeof foremanCredentialAsync>>;
     let persistentSession = false;
     let resumeId: string | undefined;
@@ -447,6 +449,10 @@ export class AsyncForemanCoordinator {
       // shutdown, or a transport interruption. Continue an approved plan in
       // ordinary execution mode instead of reopening a stale plan review.
       const planMode = planning && !plan.isExecuting;
+      const sourceProject = !readOnlyResult && projectId ? projects.find(project => project.id === projectId) : undefined;
+      const sourceTask = await turn.wait(sources.prepare(
+        sourceProject && { ...sourceProject, sources: await store.listForemanSources(sourceProject.id) }, systemId,
+        Boolean(profile.image), planMode, this.options.prepareSources, getActivePlatformSettings().promptLocale, credential?.value));
       const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
       const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
@@ -567,7 +573,7 @@ export class AsyncForemanCoordinator {
       const appendedContext = appendedSession
         ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
         : "";
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}${context}${decisionPrompt}${questionPrompt(originalQuestion)}`;
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}${context}${sourceTask}${decisionPrompt}${questionPrompt(originalQuestion)}`;
       if (!await store.ownsForemanClaim(id, claimToken)) return;
       const recordOfficialSession = async (sessionId: string) => {
         if (recovering && resumeId && sessionId !== resumeId) throw new Error("foreman-session-resume-mismatch");
@@ -600,6 +606,7 @@ export class AsyncForemanCoordinator {
         foremanResearch: planMode && Boolean(profile.image),
         ...(planMode ? { foremanMode: "plan" } : {}),
         foremanWorkspace: !readOnlyResult && profile.image ? workspace : undefined,
+        projectSources: sources.mounts,
         foremanHome,
         env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase),
           ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}) },
@@ -723,7 +730,7 @@ export class AsyncForemanCoordinator {
       clearInterval(lease);
       this.turns.delete(id);
       await Promise.allSettled([turn.close(), mailbox?.stop()]);
-      mailbox?.remove();
+      try { mailbox?.remove(); } finally { sources.close(); }
     }
   }
 

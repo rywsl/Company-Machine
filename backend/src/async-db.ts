@@ -144,7 +144,7 @@ type UnitExecution = {
   resumeId?: string;
   checkpointEngine?: string;
 };
-type ProjectIntakeInput = { name: string; businessSystemId?: string; requirements?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[]; authoredSource?: AuthoredProjectSnapshot };
+type ProjectIntakeInput = { name: string; businessSystemId?: string; requirements?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[]; uploaded?: ReadonlyMap<string, string>; authoredSource?: AuthoredProjectSnapshot };
 const dueDelivery = "((status='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))";
 
 function businessGraph(value: unknown) {
@@ -314,6 +314,9 @@ export class AsyncBusinessStore {
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY, business_system_id TEXT, name TEXT NOT NULL,
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS foreman_source_grants (
+        source_id VARCHAR(191) PRIMARY KEY, project_id VARCHAR(191) NOT NULL, digest VARCHAR(80) NOT NULL
       );
       CREATE TABLE IF NOT EXISTS project_sources (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -1051,6 +1054,16 @@ export class AsyncBusinessStore {
     return rows.map((row) => this.projectFromRow(row));
   }
 
+  async listForemanSources(projectId: string): Promise<ProjectSource[]> {
+    const sources = await this.listProjectSources(projectId);
+    if (!sources.some(source => source.kind === "uploaded_file")) return sources;
+    const grants = await this.db.query<{ source_id: string; digest: string }>(
+      "SELECT source_id,digest FROM foreman_source_grants WHERE project_id=?").all(projectId);
+    const bound = new Map(grants.map(row => [row.source_id, "cas://" + row.digest]));
+    return sources.map(source => source.kind === "uploaded_file" && bound.get(source.id) !== source.fileRef
+      ? { ...source, fileRef: undefined, metadata: {} } : source);
+  }
+
   async listProjectSources(projectId: string): Promise<ProjectSource[]> {
     const rows = await this.db.query(`SELECT * FROM project_sources WHERE project_id=? AND NOT EXISTS (
       SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
@@ -1107,6 +1120,9 @@ export class AsyncBusinessStore {
           .run(sourceId, project.id, snapshot.kind, snapshot.ref, json(metadata), timestamp);
       }
       await transaction.query("UPDATE projects SET updated_at=? WHERE id=?").run(timestamp, project.id);
+      await transaction.query("DELETE FROM foreman_source_grants WHERE source_id=?").run(sourceId);
+      await transaction.query("INSERT INTO foreman_source_grants(source_id,project_id,digest) VALUES(?,?,?)")
+        .run(sourceId, project.id, snapshot.metadata.digest);
       const result = { projectId: project.id, systemId: project.businessSystemId, sourceId, sourceDigest: snapshot.metadata.digest };
       await this.appendEventWith(transaction, "project.source.published", result);
       return result;
@@ -1366,11 +1382,18 @@ export class AsyncBusinessStore {
     else if (input.repoUrl) sources.push({ kind: "repo_url", repoUrl: input.repoUrl });
     if (input.localFolder) sources.push({ kind: "local_folder", localFolder: input.localFolder });
     const files = new Set([...(input.fileRefs ?? []), ...(input.fileRef ? [input.fileRef] : [])]);
-    for (const fileRef of files) sources.push({ kind: "uploaded_file", fileRef });
+    for (const fileRef of files) {
+      const name = input.uploaded?.get(fileRef);
+      sources.push({ kind: "uploaded_file", fileRef, ...(name && { metadata: { name, digest: fileRef.slice(6) } }) });
+    }
     for (const source of sources) {
       const row = { ...source, id: this.uuid(), projectId: project.id, metadata: source.metadata ?? {}, createdAt: timestamp };
       await transaction.query("INSERT INTO project_sources(id,project_id,kind,repo_url,file_ref,local_folder,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)")
         .run(row.id, row.projectId, row.kind, row.repoUrl ?? null, row.fileRef ?? null, row.localFolder ?? null, json(row.metadata), timestamp);
+      if (row.kind === "uploaded_file" && row.fileRef && (input.uploaded?.has(row.fileRef) || row.fileRef === input.authoredSource?.ref)) {
+        await transaction.query("INSERT INTO foreman_source_grants(source_id,project_id,digest) VALUES(?,?,?)")
+          .run(row.id, project.id, row.fileRef.slice(6));
+      }
       project.sources.push(row);
     }
     return project;
