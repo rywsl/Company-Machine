@@ -6,6 +6,10 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/production-setup.ts#planSetup`
+- 实现：`backend/src/production-arguments.ts#productionArgumentError`
+- 实现：`backend/src/db.ts#applyProductionSetup`
+- 实现：`backend/src/async-db.ts#applyProductionSetup`
 - 实现：`backend/src/db.ts#completeUnitRun`
 - 实现：`backend/src/business-graph-shadow.ts#runBusinessGraphShadow`
 - 实现：`backend/src/business-graph-harness-shadow.ts#readGraphShadowCases`
@@ -44,12 +48,20 @@
 
 计划审批后暂停仍保留执行归属。巡检或重复批准不能自动唤醒暂停轮次。转交未消费的审批时同步移除原排队工作。结构化问题关联原 Inbox，答复、同范围决策、继续派发和事件按[人工待办规则](inbox.md)一起提交，决策读回保持 JSON 类型。
 
+### 5.4 生产架构变更
+
+项目厂长执行轮用 `business.operator.ensure` 按业务系统和 `stageKey` 预留普通工位，复用已有匹配工位。预留不创建开发角色、不复制其他工位授权、不参加默认图运行。`business.architecture.validate` 在计划轮也可预检，`valid` 表示架构是否有效，`errors`、`fields` 和 `nextAction` 指导纠正。预检和幂等重放不计业务变更。
+
+将互相依赖的单元、端口和转换一起提交 `business.graph`。更新现有架构须以预检或读取返回的 `baseRevision` 填写 `expectedRevision`。项目权限只覆盖同项目 Operator 与 Machine 组成的单元，其他项目的单元、共享端口和跨项目连线保留。预留转正、架构、工位映射和事件同一事务完成。单项声明沿用同一逻辑，登记架构转换须有 `materialKind`，不产生运行流转记录。材料引用可用 `material://source/1`，禁止本机路径和秘密引用。`business.artifact.record` 还须指定 `unitId`，不能代替运行验收。
+
 ## 6. 错误
 
 未确认的输入变化返回 `GRAPH_SHADOW_FAILED`。试图直接更新已声明样本的图时返回 `GRAPH_OFFLINE_SHADOW_REQUIRED`。同一邮箱请求编号改换参数时应报告冲突。
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/production-setup.test.ts#sync Foreman reserves and commits dependent stages atomically`
+- 验收：`backend/tests/production-setup.test.ts#async Foreman reserves and commits dependent stages atomically`
 - 验收：`backend/tests/business-runtime.test.ts#a parallel Machine retains its claim and can still fail after its Operator finishes`
 - 验收：`backend/tests/business-runtime.test.ts#dispatches a join once all predecessors complete in a historical frozen graph`
 - 验收：`backend/tests/business-graph-shadow.test.ts#async graph publishing records coverage and keeps replay out of the production queue`

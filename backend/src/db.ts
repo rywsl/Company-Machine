@@ -2,6 +2,7 @@ import { currentPermissionWait, retirePermissionWork } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
+import { planSetup, reservationKey, type Reservation, type SetupRequest } from "./production-setup";
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanSource, excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
@@ -364,6 +365,10 @@ export class SqliteStore {
         unit_run_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (unit_run_id, request_id)
       );
       CREATE INDEX IF NOT EXISTS unit_secret_by_request ON unit_secret_requests(request_id);
+      CREATE TABLE IF NOT EXISTS production_operator_reservations (
+        id TEXT PRIMARY KEY,business_system_id TEXT NOT NULL,stage_key TEXT NOT NULL,
+        unit_id TEXT NOT NULL,project_id TEXT NOT NULL,name TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS business_units (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT,
         kind TEXT NOT NULL, name TEXT NOT NULL, harness_runtime TEXT, profile_id TEXT, model TEXT,
@@ -947,6 +952,42 @@ export class SqliteStore {
     this.db.query("INSERT INTO business_systems (id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run(value.id, value.name, value.description ?? null, value.status, json(value.metadata), timestamp, timestamp);
     return value;
+  }
+
+  applyProductionSetup(request: SetupRequest) {
+    return this.db.transaction(() => {
+      const db = this.db;
+      const { systemId } = request;
+      const system = this.getBusinessSystem(systemId);
+      const rows = db.query("SELECT * FROM business_units WHERE business_system_id=? ORDER BY kind,created_at,id").all(systemId);
+      const units = rows.map((row: any) => this.businessUnitFromRow(row));
+      const reservations = db.query("SELECT * FROM production_operator_reservations WHERE business_system_id=?").all(systemId) as Reservation[];
+      const plan = planSetup(request, system, units, reservations);
+      const r = plan.reservation;
+      if (r) {
+        db.query("INSERT INTO production_operator_reservations(id,business_system_id,stage_key,unit_id,project_id,name) VALUES(?,?,?,?,?,?)")
+          .run(reservationKey(systemId, r.stage_key), systemId, r.stage_key, r.unit_id, r.project_id, r.name);
+      }
+      const architecture = plan.architecture;
+      if (!system || !architecture) return { ...plan, event: undefined };
+      for (const item of plan.newUnits ?? []) units.push(this.createBusinessUnit(item));
+      const now = this.timestamp();
+      for (const patch of plan.mappings ?? []) {
+        const unit = units.find(item => item.id === patch.id)!;
+        const metadata = redactStoredValue({ ...unit.metadata, ...patch.metadata });
+        db.query("UPDATE business_units SET metadata=?,updated_at=? WHERE id=? AND business_system_id=?")
+          .run(json(metadata), now, patch.id, systemId);
+      }
+      for (const contract of architecture.units) {
+        db.query("DELETE FROM production_operator_reservations WHERE id=? AND unit_id=?")
+          .run(reservationKey(systemId, contract.stageKey), contract.primaryOperatorId);
+      }
+      const metadata = { ...system.metadata, productionArchitecture: architecture, productionArchitectureMode: "value-boundary-v1",
+        productionArchitectureRevisionId: architecture.revisionId, productionSetupVersion: plan.version };
+      db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(metadata), now, systemId);
+      const event = this.appendEvent("business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, source: request.action });
+      return { ...plan, event };
+    }).immediate();
   }
 
   updateBusinessSystemMetadata(id: string, metadata: Record<string, unknown>): BusinessSystem | undefined {
