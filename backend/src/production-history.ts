@@ -114,6 +114,8 @@ export function restoreDeliveryHistory(db: StateDatabase) {
 }
 
 export async function restoreAsyncDeliveryHistory(db: AsyncStateDatabase) {
+  // Most upgrades have no recoverable execution. Do not start a transaction for an empty scan.
+  if (!await db.query(historicalUnits(true) + " LIMIT 1").get()) return;
   await db.transaction(async tx => {
     const rows = await tx.query<HistoricalUnit>(historicalUnits(true)).all();
     if (!rows.length) return;

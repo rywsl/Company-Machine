@@ -388,7 +388,7 @@ export class AsyncBusinessStore {
       CREATE TABLE IF NOT EXISTS unit_runs (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_id TEXT NOT NULL, status TEXT NOT NULL,
         attempt INTEGER NOT NULL DEFAULT 1, session_id TEXT, inputs TEXT NOT NULL DEFAULT '[]', outputs TEXT NOT NULL DEFAULT '[]', error TEXT,
-        coordination_id TEXT, context_ref TEXT,
+        coordination_id TEXT, context_ref TEXT, production_contract TEXT, production_receipt TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, unit_id)
       );
       CREATE INDEX IF NOT EXISTS unit_runs_activity ON unit_runs(status,run_id,unit_id);
