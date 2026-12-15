@@ -543,33 +543,25 @@ export class AsyncDeliveryWebhookManager {
     if (!subscriptions.length) return;
     const runId = data.runId ?? data.run_id ?? (event.type.startsWith("business-run.") ? data.id : undefined);
     const projectId = data.projectId ?? data.project_id;
-    const refs = (key: string) => Array.isArray(data[key]) ? data[key].filter((ref): ref is string => typeof ref === "string").slice(0, 100) : [];
+    const refs = (key: string) => Array.isArray(data[key]) ? data[key].filter((ref): ref is string => typeof ref === "string") : [];
     const isRunResult = type === "run.completed" || type === "run.failed";
-    const outputs = new Set(isRunResult ? refs("outputs") : []);
-    if (type === "run.completed" && typeof runId === "string" && outputs.size < 100) {
-      // Before terminal events carried all outputs, they held the final unit's outputs only.
-      const run = await this.store.getBusinessRun(runId);
-      if (run?.businessSystemId === systemId && run.status === "completed") {
-        for (const unit of await this.store.listUnitRuns(runId)) {
-          for (const ref of unit.outputs) outputs.add(ref);
-        }
-      }
-    }
-    const resolved = (await this.store.resolveBusinessMaterialRefs(systemId, [...outputs].slice(0, 100)))
-      .flatMap(({ ref, record }) => record ? [{ ref, record }] : []);
+    const resolved = isRunResult && typeof runId === "string"
+      ? await this.store.resolveRunDeliveryOutputs(systemId, runId, data.unitOutputs) : [];
 
     for (const subscription of subscriptions) {
       const records = subscription.projectId ? resolved.filter(({ record }) => record.projectId === subscription.projectId) : resolved;
       if (subscription.projectId && subscription.projectId !== projectId && (projectId !== undefined || !records.length)) continue;
       const id = this.store.uuid();
       const unique = (values: string[]) => [...new Set(values)].slice(0, 100);
+      const direct = (key: string) => subscription.projectId && projectId === undefined ? [] : refs(key);
+      const lineage = [...refs("lineage"), ...records.flatMap(({ record }) => record.lineage ?? [])];
       const payload = {
         schema: "mao.delivery-event/1", event_id: event.id, event_type: type, occurred_at: event.createdAt,
         business_system_id: systemId, project_id: projectId ?? subscription.projectId, run_id: runId, status: data.status, delivery_id: id,
-        artifact_refs: unique([...refs("artifact_refs"), ...records.filter(({ record }) => record.recordType === "artifact").map(({ ref }) => ref)]),
-        material_refs: unique([...refs("material_refs"), ...records.filter(({ record }) => record.recordType === "material").map(({ ref }) => ref)]),
-        file_refs: unique([...refs("file_refs"), ...records.flatMap(({ record }) => record.files?.map(({ ref }) => ref) ?? [])]),
-        lineage: unique([...refs("lineage"), ...records.flatMap(({ record }) => record.lineage ?? [])]),
+        artifact_refs: unique([...direct("artifact_refs"), ...records.filter(({ record }) => record.recordType === "artifact").map(({ ref }) => ref)]),
+        material_refs: unique([...direct("material_refs"), ...records.filter(({ record }) => record.recordType === "material").map(({ ref }) => ref)]),
+        file_refs: unique([...direct("file_refs"), ...records.flatMap(({ record }) => record.files?.map(({ ref }) => ref) ?? [])]),
+        lineage: subscription.projectId ? await this.store.projectDeliveryLineage(subscription.projectId, lineage) : unique(lineage),
       };
       const now = this.store.timestamp();
       await this.store.createDelivery({ id, subscriptionId: subscription.id, eventId: event.id, eventType: type, payload: JSON.stringify(payload), createdAt: now, updatedAt: now });
