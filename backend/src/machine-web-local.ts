@@ -4,12 +4,49 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { machineBasePath, type MachinePublishCandidate } from "./machine-development-types";
 import { prepareLocalMachine } from "./machine-local";
+import { vaultRandomBytes } from "./vault";
 
 // The child owns the socket. Let the OS allocate its port atomically and
 // report it only after listen succeeds. The parent owns the stdin pipe.
 const preload = `
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Server } from "node:http";
+const proof = process.env.MAO_INSTANCE_PROOF;
+delete process.env.MAO_INSTANCE_PROOF;
+if (!proof) throw new Error("Missing Web Machine proof");
+const protect = handler => function(request, ...args) {
+  if (request.headers.get("x-mao-instance") !== proof) return new Response(null, { status: 403 });
+  request.headers.delete("x-mao-instance");
+  return typeof handler === "function" ? handler.call(this, request, ...args) : handler.clone();
+};
+const protectRoutes = routes => Object.fromEntries(Object.entries(routes).map(([path, handler]) => {
+  if (handler === false) return [path, false];
+  if (typeof handler === "function" || handler instanceof Response) return [path, protect(handler)];
+  const methods = Object.entries(handler);
+  if (!methods.length || methods.some(([, fn]) => typeof fn !== "function" && !(fn instanceof Response))) {
+    throw new Error("Unsupported Machine Web route");
+  }
+  return [path, Object.fromEntries(methods.map(([method, fn]) => [method, protect(fn)]))];
+}));
+// Bun's node:http uses the native request callback instead of options.fetch.
+const emit = Server.prototype.emit;
+Server.prototype.emit = function(event, ...args) {
+  if (["request", "checkContinue", "checkExpectation", "upgrade", "connect"].includes(event)) {
+    const [request, response] = args;
+    if (request.headers["x-mao-instance"] !== proof) {
+      if (event === "upgrade" || event === "connect") response.destroy();
+      else { response.writeHead(403); response.end(); }
+      return true;
+    }
+    delete request.headers["x-mao-instance"];
+    const raw = request.rawHeaders;
+    for (let i = raw.length - 2; i >= 0; i -= 2) {
+      if (raw[i].toLowerCase() === "x-mao-instance") raw.splice(i, 2);
+    }
+  }
+  return emit.call(this, event, ...args);
+};
 const report = port => {
   process.env.PORT = String(port);
   writeFileSync(join(import.meta.dir, "port"), String(port), { flag: "wx", mode: 0o600 });
@@ -17,7 +54,12 @@ const report = port => {
 const serve = Bun.serve;
 Bun.serve = options => {
   if (options.unix) throw new Error("Machine Web requires an HTTP listener");
-  const server = serve({ ...options, hostname: "127.0.0.1", port: 0 });
+  const {fetch, routes, static: assets, ...rest} = options;
+  const server = serve({ ...rest, hostname: "127.0.0.1", port: 0, development: false,
+    ...(fetch && {fetch: protect(fetch)}),
+    ...(routes && {routes: protectRoutes(routes)}),
+    ...(assets && {static: protectRoutes(assets)}),
+  });
   report(server.port);
   return server;
 };
@@ -47,23 +89,33 @@ export async function startLocalWebMachine(candidate: MachinePublishCandidate, d
     throw new FactoryError("MACHINE_IMAGE_MISMATCH", "本机源码和启动配置与发布记录不符");
   }
   const env = await prepareLocalMachine(directory, source);
+  const proof = vaultRandomBytes(32).toString("base64url");
   const startup = join(directory, "local-start.mjs");
   const portFile = join(directory, "port");
   await writeFile(startup, preload, { encoding: "utf8", mode: 0o600 });
   const child = Bun.spawn([process.execPath, "run", "--no-env-file", "--preload=" + startup, ...command], {
     cwd: source, stdin: "pipe", stdout: "ignore", stderr: "ignore",
-    env: { ...env, ...database, HOST: "127.0.0.1", HOSTNAME: "127.0.0.1", PORT: "0", MACHINE_BASE_PATH: machineBasePath(candidate.scope) },
+    env: { ...env, ...database, HOST: "127.0.0.1", HOSTNAME: "127.0.0.1", PORT: "0", MACHINE_BASE_PATH: machineBasePath(candidate.scope), MAO_INSTANCE_PROOF: proof },
   });
-  const alive = () => child.exitCode === null;
+  let active = true;
+  void child.exited.then(() => { active = false; });
+  const alive = () => active && child.exitCode === null;
+  const authorizeUpstream = (headers: Headers) => {
+    if (!alive()) return false;
+    headers.set("x-mao-instance", proof);
+    return true;
+  };
   const close = async () => {
-    child.stdin?.end();
-    if (alive()) child.kill(9);
+    if (alive()) {
+      active = false;
+      try { child.stdin?.end(); } finally { child.kill(9); }
+    }
     await child.exited;
   };
   try {
     for (let attempt = 0; attempt < 100 && alive(); attempt++) {
       const port = Number(await Bun.file(portFile).text().catch(() => ""));
-      if (Number.isInteger(port) && port > 0 && port <= 65535) return { imageDigest, upstreamPort: port, alive, close };
+      if (Number.isInteger(port) && port > 0 && port <= 65535) return { imageDigest, upstreamPort: port, alive, close, authorizeUpstream };
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     throw new FactoryError("MACHINE_HEALTH_FAILED", "本机 Machine 未能建立环回 HTTP 监听");

@@ -12,6 +12,7 @@ export type MachineGatewayRoute = {
   port?: number;
   access: "machine" | "token";
   upstreamPort?: number;
+  authorizeUpstream?: (headers: Headers) => boolean;
   tokenDigest?: string;
 };
 
@@ -361,7 +362,8 @@ export class MachineWebGateway {
       const old = this.routes.get(route.machineId);
       const same = old && old.path === path && old.onManagementPort === route.onManagementPort
         && old.onSharedPort === onSharedPort
-        && old.port === route.port && old.upstreamPort === route.upstreamPort && old.access === route.access && old.tokenDigest === route.tokenDigest;
+        && old.port === route.port && old.upstreamPort === route.upstreamPort && old.authorizeUpstream === route.authorizeUpstream
+        && old.access === route.access && old.tokenDigest === route.tokenDigest;
       const active = { ...route, path, onSharedPort, browserLabel: machineBrowserLabel(route.machineId), retired: same ? old.retired : new AbortController() };
       nextRoutes.set(route.machineId, active);
       nextLabels.set(active.browserLabel, active);
@@ -603,6 +605,7 @@ export class MachineWebGateway {
     target.pathname = path;
     target.search = new URL(request.url).search;
     const headers = requestHeaders(request, origin, prefix, isolated, route.access);
+    if (route.authorizeUpstream && !route.authorizeUpstream(headers)) return new Response("Machine 服务尚未就绪", {status:503});
     if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
       const browserOrigin = request.headers.get("origin");
       if (!isolated && browserOrigin && browserOrigin !== origin.origin) return new Response(null, { status: 403 });

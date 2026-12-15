@@ -1,23 +1,54 @@
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
-import type { MachineDatabasePort } from "../runtime/machine-service-ports";
+import { copyFile, lstat, mkdir, readdir } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAllocatedMachineDatabasePort, type MachineDatabasePort } from "../runtime/machine-service-ports";
 import { FactoryError } from "./legacy/errors";
 
 /** Only the per-grant relay is reachable through the issued connection string.
  * A local worker uses its actual loopback port instead of a guest-side tunnel. */
 export function localMachineDatabase(connection: { env: { DATABASE_URL: string }; tcpForward: MachineDatabasePort }) {
-  const url = new URL(connection.env.DATABASE_URL);
+  const url = URL.canParse(connection.env.DATABASE_URL) ? new URL(connection.env.DATABASE_URL) : undefined;
   const { host, hostPort, guestPort } = connection.tcpForward;
-  if (host !== "127.0.0.1" || url.hostname !== host || Number(url.port) !== guestPort || !Number.isInteger(hostPort) || hostPort < 1 || hostPort > 65535) {
+  if (!isAllocatedMachineDatabasePort(connection.tcpForward) || !url || !["postgres:", "postgresql:"].includes(url.protocol)
+    || url.hostname !== host || Number(url.port) !== guestPort) {
     throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE", "Machine 数据库中继配置无效");
   }
   url.port = String(hostPort);
   return { DATABASE_URL: url.toString() };
 }
 
-/** Materialized sources are disposable. Never install into the control plane
- * or run package lifecycle scripts with the user's credentials. */
+/** The preparation hook may lend a shared snapshot. Commands and installation
+ * must never write to that snapshot, even for direct native terminal calls. */
+export async function copyMachineSource(directory: string, original: string) {
+  const target = join(directory, "source");
+  async function copy(from: string, to: string) {
+    if (!(await lstat(from)).isDirectory()) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "Machine 源码目录无效");
+    await mkdir(to, { mode: 0o700 });
+    for (const name of await readdir(from)) {
+      if (/^(?:\.git|node_modules|\.npmrc|\.netrc)$/i.test(name)
+        || /^\.env(?:\..*)?$/i.test(name) && !/\.(example|sample|template)$/i.test(name)) continue;
+      const file = join(from, name);
+      const info = await lstat(file);
+      if (info.isDirectory()) await copy(file,join(to,name));
+      else if (info.isFile() && info.nlink === 1) await copyFile(file,join(to,name));
+      else throw new FactoryError("AUTHORED_MACHINE_SOURCE", "Machine 源码只能包含普通文件和目录");
+    }
+  }
+  await copy(original,target);
+  return target;
+}
+
+function checkLocalPackage(source:string, value:unknown) {
+  if (typeof value !== "string" || !/^(?:file:|link:|[./\\]|[A-Za-z]:)/i.test(value)) return;
+  const path = value.replace(/^(?:file|link):/i,"").replaceAll("\\","/");
+  const location = relative(source,resolve(source,path));
+  if (path.startsWith("/") || /^[A-Za-z]:/.test(path) || isAbsolute(location) || location === ".." || location.startsWith(".."+sep)) {
+    throw new FactoryError("MACHINE_DEPENDENCIES_FAILED", "Machine 本地依赖应位于快照内");
+  }
+}
+
+/** Never install into the control plane or run package lifecycle scripts
+ * with the user's credentials. */
 export async function prepareLocalMachine(directory: string, source: string) {
   const home = join(directory, "home");
   await mkdir(home, { mode: 0o700 });
@@ -31,7 +62,9 @@ export async function prepareLocalMachine(directory: string, source: string) {
   const manifest = join(source, "package.json");
   if (existsSync(manifest)) {
     const data = await Bun.file(manifest).json() as Record<string, unknown>;
-    if (["dependencies", "optionalDependencies", "peerDependencies"].some(key => Object.keys(data[key] ?? {}).length)) {
+    const dependencies = ["dependencies", "optionalDependencies", "peerDependencies"].flatMap(key => Object.values(data[key] ?? {}));
+    for (const value of dependencies) checkLocalPackage(source,value);
+    if (dependencies.length) {
       const frozen = ["bun.lock", "bun.lockb"].some(file => existsSync(join(source, file)));
       const child = Bun.spawn([process.execPath, "--no-env-file", "install", "--production", "--ignore-scripts",
         ...(frozen ? ["--frozen-lockfile"] : [])], { cwd: source, env, stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 120_000 });

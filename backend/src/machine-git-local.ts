@@ -223,6 +223,11 @@ export class LocalMachineGit {
   async bundle(secrets:readonly string[]) {
     const refs = await this.refs();
     if (!refs.size) return;
+    for (const ref of refs.keys()) {
+      if (ref.startsWith("refs/heads/") && secrets.some(value=>value && ref.slice("refs/heads/".length).includes(value))) {
+        machineFailure("MACHINE_GIT_SECRET","Machine Git 分支名称包含已登记的密钥，无法导出");
+      }
+    }
     const objects = await this.reachable(refs);
     for (const {body} of objects.values()) {
       if (secrets.some(value=>value && body.includes(value))) machineFailure("MACHINE_GIT_SECRET","Machine Git 历史包含已登记的密钥，无法导出");

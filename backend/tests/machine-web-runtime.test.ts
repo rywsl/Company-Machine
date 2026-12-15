@@ -23,19 +23,24 @@ test("local Web Machines serve pinned Bun and Node sources on distinct loopback 
   const start = startMachineWebInstance({ root, blob, provider: () => new LocalProvider(), postgres: new MachinePostgres({ root }) });
   const files = new Map([
     ["main.ts", Buffer.from(`
-      const server = Bun.serve({hostname:"0.0.0.0",port:3000,fetch:()=>Response.json({
+      if (await Bun.file("../../../factory-marker").exists()) throw new Error("Machine is nested under the factory");
+      const server = Bun.serve({hostname:"0.0.0.0",port:3000,routes:{"/static":new Response("static")},fetch:r=>Response.json({
         host:server.hostname, base:process.env.MACHINE_BASE_PATH, secret:process.env.MAO_WEB_TEST_SECRET,
+        leaked:process.env.MAO_INSTANCE_PROOF || r.headers.get("x-mao-instance") || undefined,
       })});
     `)],
     ["node.js", Buffer.from(`
       import {createServer} from "node:http";
-      const server = createServer((_,res)=>res.end("node app")).listen(3000, "0.0.0.0");
+      const server = createServer((req,res)=>res.end(
+        req.headers["x-mao-instance"] || req.rawHeaders.some(h=>h.toLowerCase()==="x-mao-instance") ? "internal header" : "node app"
+      )).listen(3000, "0.0.0.0");
     `)],
   ]);
   const previous = process.env.MAO_WEB_TEST_SECRET;
   const running: Awaited<ReturnType<typeof start>>[] = [];
   try {
     process.env.MAO_WEB_TEST_SECRET = "private";
+    await writeFile(join(root,"factory-marker"),"private");
     const sourceRef = "cas://" + await blob.put(await createZip(files));
     const candidate = { sourceRef, machineId: "app", businessSystemId: "company", commit: "1".repeat(40),
       scope: { path: "/app", onManagementPort: true, access: "machine" as const, publishers: [] },
@@ -43,14 +48,23 @@ test("local Web Machines serve pinned Bun and Node sources on distinct loopback 
     const first = await start(candidate);
     running.push(first);
     const url = "http://127.0.0.1:" + first.upstreamPort;
-    expect(await fetch(url).then(response => response.json())).toEqual({ host: "127.0.0.1", base: "/app/" });
+    expect((await fetch(url)).status).toBe(403);
+    expect((await fetch(url + "/static")).status).toBe(403);
+    const headers = new Headers();
+    expect(first.authorizeUpstream?.(headers)).toBe(true);
+    expect(await fetch(url,{headers}).then(response => response.json())).toEqual({ host: "127.0.0.1", base: "/app/" });
+    expect(await fetch(url + "/static",{headers}).then(response => response.text())).toBe("static");
     const second = await start({ ...candidate, runtime: { ...candidate.runtime, command: ["node", "node.js"] } });
     running.push(second);
     expect(second.upstreamPort).not.toBe(first.upstreamPort);
-    expect(await fetch("http://127.0.0.1:" + second.upstreamPort).then(response => response.text())).toBe("node app");
+    const secondUrl = "http://127.0.0.1:" + second.upstreamPort;
+    expect((await fetch(secondUrl,{headers})).status).toBe(403);
+    expect(second.authorizeUpstream?.(headers)).toBe(true);
+    expect(await fetch(secondUrl,{headers}).then(response => response.text())).toBe("node app");
     await expect(start({ ...candidate, expectedImageDigest: second.imageDigest })).rejects.toHaveProperty("code", "MACHINE_IMAGE_MISMATCH");
     await expect(start({ ...candidate, runtime: { ...candidate.runtime, image: machineBaseImage } })).rejects.toHaveProperty("code", "MACHINE_LOCAL_ENTRY_REQUIRED");
     await first.close();
+    expect(first.authorizeUpstream?.(headers)).toBe(false);
     expect(await first.alive()).toBe(false);
     expect(await second.alive()).toBe(true);
   } finally {

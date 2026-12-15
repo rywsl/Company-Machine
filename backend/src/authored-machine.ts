@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { localMachineDatabase, prepareLocalMachine } from "./machine-local";
+import { copyMachineSource, localMachineDatabase, prepareLocalMachine } from "./machine-local";
 import type { ContainerProvider, Sandbox } from "../runtime/podman";
 import { authoredProjectSourceFormat } from "./authored-project-source";
 import { type AuthoredMachineState } from "./authored-machine-state";
@@ -264,14 +264,15 @@ export class AuthoredMachineRuntime {
     try {
       if (request.active && !await request.active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Machine 调用已结束或重新启动");
       const local = provider.name === "local";
+      const directory = local ? await copyMachineSource(root,prepared.directory) : prepared.directory;
       if (local && request.cwd && (request.cwd.includes(":") || request.cwd.split(/[\\/]/).some(part => !part || part === "..")
-        || !lstatSync(join(prepared.directory, request.cwd), { throwIfNoEntry: false })?.isDirectory())) {
+        || !lstatSync(join(directory, request.cwd), { throwIfNoEntry: false })?.isDirectory())) {
         throw new FactoryError("AUTHORED_MACHINE_INPUT", "Machine 终端目录必须位于项目源码内");
       }
-      const env = local ? await prepareLocalMachine(root, prepared.directory) : undefined;
+      const env = local ? await prepareLocalMachine(root, directory) : undefined;
       const containerfile = !local && ["Containerfile", "Dockerfile"].find((candidate) => existsSync(join(prepared.directory, candidate)));
       let terminalImage = image;
-      let sourceMount: { source: string; target: string; readonly: boolean }[] = [{ source: prepared.directory, target: codePath, readonly: true }];
+      let sourceMount: { source: string; target: string; readonly: boolean }[] = [{ source: directory, target: codePath, readonly: true }];
       if (containerfile && provider.buildImage) {
         const tag = "localhost/mao-managed/machine-terminal-" + selectedSourceRef.slice(13, 45);
         terminalImage = await provider.buildImage(prepared.directory, tag, { SOURCE_DATE_EPOCH: "0" }, join(prepared.directory, containerfile));
@@ -434,14 +435,15 @@ export class AuthoredMachineRuntime {
     try {
       root = mkdtempSync(join(tmpdir(), "mao-machine-"));
       const local = provider.name === "local";
-      const env = local ? await prepareLocalMachine(root, prepared.directory) : undefined;
+      const directory = local ? await copyMachineSource(root,prepared.directory) : prepared.directory;
+      const env = local ? await prepareLocalMachine(root, directory) : undefined;
       if (!local) chmodSync(root, 0o755);
       const request = join(root, "request.json");
       const runner = join(root, "run.ts");
       const output = join(root, "result.json");
       // Only the public caller identity is passed to the guest.
       const { unitId, runId, unitRunId, businessSystemId, projectId } = caller;
-      await Bun.write(request, JSON.stringify({ entrypoint: local ? pathToFileURL(join(prepared.directory, entrypoint)).href : codePath + "/" + entrypoint, input, state, tool, caller: {
+      await Bun.write(request, JSON.stringify({ entrypoint: local ? pathToFileURL(join(directory, entrypoint)).href : codePath + "/" + entrypoint, input, state, tool, caller: {
         unitId, runId, unitRunId, businessSystemId, projectId,
       } }));
       await Bun.write(runner, handler(local ? request : runnerPath + "/request.json", local ? output : resultPath));
@@ -457,7 +459,7 @@ export class AuthoredMachineRuntime {
           : { command: ["sleep", "180"], ...(connection ? { env: connection.env, tcpForward: connection.tcpForward } : {}) }),
         cpus: 1, memoryMb: 256, pids: 32, tmpMb: 16,
         mounts: [
-          { source: prepared.directory, target: codePath, readonly: true },
+          { source: directory, target: codePath, readonly: true },
           { source: root, target: runnerPath, readonly: true },
         ],
       });
