@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AsyncBusinessStore } from "../src/async-db";
+import { AsyncIngressService } from "../src/ingress";
 import { createAsyncApp, startAsyncServer, type AsyncBusinessApp } from "../src/async-server";
 
 type Scope = "unit_only" | "unit_and_projects";
@@ -49,6 +50,44 @@ async function registerUnit(store: AsyncBusinessStore, name: string) {
 }
 
 for (const scope of ["unit_only", "unit_and_projects"] as const) {
+  test(`async recycling ${scope} fences scoped Foreman work and retires delayed turns before restore`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-recycle-turns-"));
+    const interrupted: string[] = [];
+    const app = createAsyncApp({ root, env: environment(root), dispatchers: { cancelForeman: id => { interrupted.push(id); } } });
+    try {
+      const store = await app.store;
+      const { system, project } = await registerUnit(store, "Owner");
+      const other = await registerUnit(store, "Other");
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture" });
+      const profile = (await store.listHarnessProfiles()).find(row => row.role === "foreman")!;
+      const enqueue = async (metadata: Record<string, string>) => (await store.enqueueForemanTalk({ body: "Work", metadata })).envelope.id;
+      const claimed = await enqueue({ business_system_id: system.id, project_id: project.id });
+      expect(await store.claimForemanExecution(claimed, "live", { systemId: system.id, projectId: project.id }, profile)).toBeDefined();
+      const queued = await enqueue({ project_id: project.id });
+      const unrelated = await enqueue({ project_id: other.project.id });
+      const global = await enqueue({});
+      const path = systemPath(system.id);
+      await expectStatus(await request(app, path, "DELETE", { confirmation: "Confirm delete Owner", scope }), 200);
+      expect(interrupted).toContain(claimed);
+      expect(await store.ownsForemanClaim(claimed, "live")).toBe(false);
+      expect((await store.getForemanMessage(claimed))?.status).toBe("cancelled");
+      const survivors = [unrelated, global];
+      if (scope === "unit_only") survivors.unshift(queued);
+      else expect((await store.getForemanMessage(queued))?.status).toBe("cancelled");
+      const late = await enqueue(scope === "unit_only" ? { business_system_id: system.id } : { project_id: project.id });
+      expect(await store.listQueuedForemanMessageIds()).toEqual(survivors);
+      expect((await store.listForemanInbox()).map(turn => turn.id)).toEqual(survivors);
+      expect(await store.claimForemanExecution(late, "hidden", {}, profile)).toBeUndefined();
+      expect(await store.claimForemanMessage(late)).toBeUndefined();
+      await expectStatus(await request(app, path + "/restore", "POST"), 200);
+      expect((await store.getForemanMessage(late))?.status).toBe("cancelled");
+      expect(await store.listQueuedForemanMessageIds()).toEqual(survivors);
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test(`async HTTP moves ${scope} to the recycle bin and restores the unit without rerunning it`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-async-recycle-"));
     const cancelled: string[] = [];
@@ -128,7 +167,7 @@ test("an unavailable executor is retried and a pending stop is reported after co
   const root = mkdtempSync(join(tmpdir(), "mao-recycle-stop-"));
   const attempts: string[] = [];
   const app = createAsyncApp({ root, env: environment(root), dispatchers: {
-    cancelRun: async id => { attempts.push(id); throw new Error("executor offline"); },
+    cancelRun: async id => { attempts.push(id); if (attempts.length <= 2) throw new Error("executor offline"); },
   } });
   try {
     const store = await app.store;
@@ -139,8 +178,125 @@ test("an unavailable executor is retried and a pending stop is reported after co
     expect(result.status).toBe(200);
     expect(await result.json()).toMatchObject({ stoppedRuns: 0, warning: "RECYCLE_STOP_PENDING" });
     expect(attempts).toEqual([run.id, run.id]);
+    await app.recoverQueuedWork();
+    await app.recoverQueuedWork();
+    expect(attempts).toEqual([run.id, run.id, run.id]);
     expect((await request(app, path + "/restore", "POST")).status).toBe(200);
     expect((await store.getBusinessRun(run.id))?.status).toBe("cancelled");
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a slow stop remains pending and a late failure cannot cancel a manually retried run", { timeout: 10_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-recycle-retry-"));
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const calls: string[] = [];
+  const app = createAsyncApp({ root, env: environment(root), dispatchers: {
+    cancelRun: async id => {
+      calls.push(id);
+      await waiting;
+      throw new Error("old executor disconnected");
+    },
+  } });
+  try {
+    const store = await app.store;
+    const { system } = await registerUnit(store, "Delayed");
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const path = systemPath(system.id);
+    const removed = await request(app, path, "DELETE", { confirmation: "Confirm delete Delayed", scope: "unit_only" });
+    expect(await removed.json()).toMatchObject({ stoppedRuns: 0, warning: "RECYCLE_STOP_PENDING" });
+    await expectStatus(await request(app, path + "/restore", "POST"), 200);
+    expect((await store.retryBusinessRun(run.id))?.status).toBe("queued");
+    release();
+    await app.recoverQueuedWork();
+    expect(calls).toEqual([run.id]);
+    expect(await store.db.query("SELECT run_id FROM business_recycle_stops WHERE run_id=?").get(run.id)).toBeNull();
+  } finally {
+    release();
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const remote of [false, true]) {
+  test(`async recycling counts only acknowledged stops for a ${remote ? "remote" : "local"} worker`, { timeout: 15_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-recycle-worker-"));
+    const options = { root, env: environment(root) };
+    let begin!: () => void, signalSeen!: () => void, finish!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    const interrupted = new Promise<void>(resolve => { signalSeen = resolve; });
+    const release = new Promise<void>(resolve => { finish = resolve; });
+    const owner = createAsyncApp({ ...options, machine: async (_runId, _unitId, _store, _claim, signal) => {
+      signal!.addEventListener("abort", signalSeen, { once: true });
+      begin();
+      await release;
+    } });
+    let app = owner;
+    try {
+      const store = await owner.store;
+      const system = await store.createBusinessSystem({ name: "Worker" });
+      const project = await store.createProject({ businessSystemId: system.id, name: "Worker project" });
+      await store.createBusinessUnit({ id: "busy", businessSystemId: system.id, projectId: project.id,
+        kind: "machine", name: "Busy", status: "ready", metadata: {} });
+      const path = systemPath(system.id);
+      const run = await store.createBusinessRun({ businessSystemId: system.id, dispatch: true });
+      await owner.recoverQueuedWork();
+      await started;
+      if (remote) app = createAsyncApp(options);
+      const observer = await app.store;
+      let returned = false;
+      const response = request(app, path, "DELETE", { confirmation: "Confirm delete Worker", scope: "unit_only" })
+        .then(value => { returned = true; return value; });
+      await interrupted;
+      const pending = observer.db.query("SELECT run_id FROM business_recycle_stops WHERE run_id=?");
+      expect(await pending.get(run.id)).toBeTruthy();
+      if (remote) expect(await (await response).json()).toMatchObject({ stoppedRuns: 0, warning: "RECYCLE_STOP_PENDING" });
+      else expect(returned).toBe(false);
+      finish();
+      if (remote) {
+        await owner.shutdown();
+        await app.recoverQueuedWork();
+      } else expect(await (await response).json()).toMatchObject({ stoppedRuns: 1 });
+      expect(await pending.get(run.id)).toBeNull();
+    } finally {
+      finish();
+      await owner.shutdown();
+      if (remote) await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("recycling preserves projected terminal ingress history and cancels only unfinished work", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-recycle-ingress-"));
+  const app = createAsyncApp({ root, env: environment(root), dispatchers: {} });
+  try {
+    const store = await app.store;
+    const ingress = new AsyncIngressService(store, app.storage.secret, app.storage.blob);
+    const { system, project, unit } = await registerUnit(store, "History");
+    const enqueue = (runId?: string) => store.createIngressRequest({ routeId: "route", businessSystemId: system.id,
+      projectId: project.id, status: "queued", bodySize: 1, runId });
+    const records = [];
+    for (const status of ["completed", "failed", "queued"] as const) {
+      const run = await store.createBusinessRun({ businessSystemId: system.id });
+      const record = await enqueue(run.id);
+      if (status !== "queued") {
+        const claimed = await store.claimUnitRun(run.id, unit.id, "worker-" + status);
+        await store.completeUnitRun(claimed!.id, status, [], status === "failed" ? "predecessor-failed" : undefined, claimed!.sessionId);
+      }
+      expect((await store.getIngressRequest(record.id))?.status).toBe("queued");
+      expect((await ingress.get(record.id))?.status).toBe(status);
+      records.push(record.id);
+    }
+    records.push((await enqueue()).id);
+    const path = systemPath(system.id);
+    await expectStatus(await request(app, path, "DELETE", { confirmation: "Confirm delete History", scope: "unit_and_projects" }), 200);
+    await expectStatus(await request(app, path + "/restore", "POST"), 200);
+    expect(await Promise.all(records.map(async id => (await ingress.get(id))?.status)))
+      .toEqual(["completed", "failed", "cancelled", "cancelled"]);
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });

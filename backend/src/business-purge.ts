@@ -52,7 +52,7 @@ function systemOrProject(systemField: string, projectField: string): Filter {
   return either(exact(systemField), also(through(projectField, projects), `${systemField} IS NULL`));
 }
 
-function jsonField(dialect: SqlDialect | undefined, property: "business_system_id" | "project_id" | "projectId"): string {
+export function jsonField(dialect: SqlDialect | undefined, property: "business_system_id" | "project_id" | "projectId"): string {
   const column = property === "projectId" ? "config" : "metadata";
   if (dialect === "postgres") return `(CAST(${column} AS jsonb)->>'${property}')`;
   if (dialect === "mysql") return `(CASE WHEN JSON_VALID(${column}) THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(${column},'$.${property}')),'null') END)`;
@@ -102,6 +102,8 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["unit_secret_requests", either(unitRunOwned, through("request_id", secrets))],
     ["async_business_registry_runs", through("business_run_id", runs)],
     ["async_business_run_plans", runOwned],
+    ["business_recycle_claims", runOwned],
+    ["business_recycle_stops", runOwned],
     ["business_run_dispatch", runOwned],
     ["business_run_edges", runOwned],
     ["business_run_graphs", runOwned],

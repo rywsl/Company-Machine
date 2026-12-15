@@ -1,7 +1,7 @@
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
-import { businessRecycleSchema } from "./business-recycle";
+import { availableForemanTurn, businessRecycleSchema } from "./business-recycle";
 import { cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
 import { createHash } from "node:crypto";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
@@ -3304,7 +3304,8 @@ export class AsyncBusinessStore {
 
   async listForemanInbox(limit = 50): Promise<ForemanEnvelope[]> {
     const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
-    const rows = await this.db.query("SELECT * FROM foreman_outbox WHERE status IN ('queued','claimed','processing') ORDER BY queue_seq,id LIMIT ?").all(bounded);
+    const rows = await this.db.query(`SELECT * FROM foreman_outbox WHERE status IN ('queued','claimed','processing')
+      AND ${availableForemanTurn(this.dbDialect)} ORDER BY queue_seq,id LIMIT ?`).all(bounded);
     return rows.map((row) => this.envelopeFromRow(row));
   }
 
@@ -3316,7 +3317,8 @@ export class AsyncBusinessStore {
   }
 
   async listQueuedForemanMessageIds(): Promise<string[]> {
-    const rows = await this.db.query<{ id: string }>("SELECT id FROM foreman_outbox WHERE status='queued' ORDER BY queue_seq,id").all();
+    const rows = await this.db.query<{ id: string }>(`SELECT id FROM foreman_outbox WHERE status='queued'
+      AND ${availableForemanTurn(this.dbDialect)} ORDER BY queue_seq,id`).all();
     return rows.map(({ id }) => id);
   }
 
@@ -3455,7 +3457,8 @@ export class AsyncBusinessStore {
     return this.atomic(async (db) => {
       if (await this.cancelPausedForemanPatrol(db, id)) return;
       const at = this.timestamp();
-      const result = await db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress' WHERE id=? AND status='queued'").run(claimToken, at, at, at, id);
+      const result = await db.query(`UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress'
+        WHERE id=? AND status='queued' AND ${availableForemanTurn(this.dbDialect)}`).run(claimToken, at, at, at, id);
       if (!result.changes) return undefined;
       const value = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       await this.appendEventWith(db, "foreman.message.claimed", { id: value.id, messageId: value.messageId, status: value.status, claimedAt: value.claimedAt });
@@ -3489,7 +3492,8 @@ export class AsyncBusinessStore {
     return this.atomic(async (db) => {
       if (await this.cancelPausedForemanPatrol(db, id)) return;
       if (this.dbDialect === "sqlite") await db.query("UPDATE foreman_outbox SET status=status WHERE id=? AND status='queued'").run(id);
-      const queued = await db.query<{ status: string }>("SELECT status FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id);
+      const queued = await db.query<{ status: string }>(`SELECT status FROM foreman_outbox WHERE id=? AND ${availableForemanTurn(this.dbDialect)}`
+        + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id);
       if (queued?.status !== "queued") return;
       const prior = await this.getForemanExecution(id, db);
       if (prior && prior.scopeKey !== scopeKey) throw new Error("foreman-execution-scope-changed");
@@ -3689,7 +3693,7 @@ export class AsyncBusinessStore {
     });
   }
 
-  private async cancelForemanMessageWith(db: AsyncStateDatabase, id: string, queuedOnly = false): Promise<ForemanEnvelope | undefined> {
+  async cancelForemanMessageWith(db: AsyncStateDatabase, id: string, queuedOnly = false): Promise<ForemanEnvelope | undefined> {
     const at = this.timestamp();
     const changed = await db.query("UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,completed_at=?,last_event_at=?,business_status='failed',business_reason='cancelled' WHERE id=? AND status IN ('queued','paused',?)")
       .run(at, at, id, queuedOnly ? "queued" : "claimed");
@@ -3813,14 +3817,18 @@ export class AsyncBusinessStore {
     return this.getBusinessRun(id);
   }
 
-  async cancelBusinessRunIn(transaction: AsyncStateDatabase, id: string): Promise<void> {
+  async cancelBusinessRunIn(transaction: AsyncStateDatabase, id: string, trackRecycleClaims = false): Promise<boolean> {
     const at = this.timestamp();
     const run = await this.lockBusinessRun(transaction, id);
-    if (!run || run.status === "completed" || run.status === "cancelled") return;
+    if (!run || run.status === "completed" || run.status === "cancelled") return false;
+    if (trackRecycleClaims) {
+      await transaction.query(`INSERT INTO business_recycle_claims(run_id,session_id)
+        SELECT DISTINCT run_id,session_id FROM unit_runs WHERE run_id=? AND status='running' AND session_id IS NOT NULL`).run(id);
+    }
     const activeProjects = await transaction.query<{ project_id: string | null }>(runningUnitActivityProjects).all(id);
     const updated = await transaction.query("UPDATE unit_runs SET status='cancelled',session_id=NULL,error='run-cancelled',updated_at=? WHERE run_id=? AND status IN ('queued','running','paused','waiting_resources')").run(at, id);
     if (run.status === "failed" && !updated.changes && !await transaction.query(operatorFaultSignals).get(id)
-      && !await transaction.query(`${recoverableOperatorFaults} AND unit.run_id=?`).get(...recoverableOperatorFaultParams, id)) return;
+      && !await transaction.query(`${recoverableOperatorFaults} AND unit.run_id=?`).get(...recoverableOperatorFaultParams, id)) return false;
     await transaction.query("UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=?").run(at, id);
     await this.releaseLegacyRunOwners(transaction, id, at, "run-cancelled");
     await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=0 WHERE run_id=?").run(id);
@@ -3833,6 +3841,7 @@ export class AsyncBusinessStore {
     for (const { project_id } of activeProjects) await this.appendUnitActivityChanged(transaction, run.businessSystemId, project_id);
     const event = await this.appendEventWith(transaction, "business.run.cancelled", { runId: id, businessSystemId: run.businessSystemId });
     await this.recordForemanRunResult(transaction, id, "cancelled", event.seq);
+    return true;
   }
 
   // Only SQLite databases previously opened by the full control plane have
@@ -3928,6 +3937,7 @@ export class AsyncBusinessStore {
     const params = [run.id, ...(run.status === "running" ? operatorHarnessWaitClause.params : [])];
     const units = await transaction.query<{ id: string; unit_id: string }>(`SELECT id,unit_id FROM unit_runs WHERE run_id=? AND ${predicate}`).all(...params);
     if (!units.length) return false;
+    await transaction.query("DELETE FROM business_recycle_stops WHERE run_id=?").run(run.id);
     await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,waiting_foreman_id=NULL,accepted_output_contract=NULL,updated_at=?,
       attempt=attempt+1
       WHERE run_id=? AND ${predicate}`).run(at, ...params);
