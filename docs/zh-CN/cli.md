@@ -33,9 +33,11 @@ bun run factory archive --help
 
 ## 存储、归档和恢复
 
+**导入或恢复前先隔离目标环境。** `--root` 只指定工厂根目录。`BUSINESS_DB_PATH`、`FACTORY_DB_PATH`、`MAO_SQLITE_DSN` 以及远程数据库、对象存储和保险箱配置仍可指向源环境。单独准备目标进程的环境，移除或替换源端覆盖项，核对实际库、桶或前缀以及密钥存储后再执行。参阅[存储选择逻辑](../../backend/src/storage-factory.ts)。
+
 | 命令 | 用途 |
 | --- | --- |
-| `storage status` / `storage verify` | 检查配置及存储状态，可加 `--json`。 |
+| `storage status` / `storage verify` | 前者探测提供方，后者校验状态库和对象，可加 `--json`。 |
 | `storage migrate --dry-run` | 预演迁移。先对照源、目标和提供方，确认备份可恢复后再决定是否写入。 |
 | `archive inspect SOURCE` / `archive verify SOURCE` | 离线检查归档内容及完整性。 |
 | `archive export DEST ID...` | 导出选定业务。按需重复 `--include-sensitive PATH`，仅授权交付时选取原始范围。 |
@@ -44,6 +46,8 @@ bun run factory archive --help
 | `business accept SYSTEM` | 买方验收，需要 `MAO_ASYNC_SQL=1`，可加 `--bindings FILE`。 |
 | `platform backup create DEST` / `platform backup verify DEST` | 创建及检查平台备份。 |
 | `platform backup restore DEST --root NEW_ROOT` | 在独立目标恢复，核对资源与运行环境后再切换。 |
+
+`storage status` 和 `storage verify` 使用[同步 SQL 提供方](../../backend/src/storage-sql.ts)。即使 HTTP 服务使用 Bun.SQL，诊断远程 PostgreSQL 或 MySQL 时仍需在命令行环境提供 `psql` 或 `mysql`。自定义路径可用 `MAO_POSTGRES_COMMAND` 或 `MAO_MYSQL_COMMAND` 指定。
 
 需要回填凭据的 Web 归档请按[导入流程](business-archives.md)处理。Registry 的 `backup` 管理另一类备份。使用 `registry check PATH` 检查 Registry 定义，`bean help` 和 `job help` 列出该执行体系中的操作。
 

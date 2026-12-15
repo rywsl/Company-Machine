@@ -12,9 +12,12 @@ Set `MAO_TRUSTED_FOREMAN_IMAGE` to the platform-owned digest-pinned Foreman imag
 podman build -f deploy/mao-control-plane.Containerfile -t localhost/mao-control-plane:latest .
 ```
 
-Install Bun 1.4.5 and the repository under `~/mao`, then enable the user service. The service keeps SQLite, CAS and the encrypted vault under `~/.local/share/mao`. Runtime readiness is checked by the Bun control plane, so the same unit supports either rootless Podman or headless Kiri.
+For the user service, install Bun 1.4.5 and check out the repository under `~/mao`. The service runs the host checkout and uses its Web build. By default SQLite, CAS and the encrypted vault live under `~/.local/share/mao`. The same unit supports rootless Podman and headless Kiri.
 
 ```bash
+cd ~/mao
+bun install --frozen-lockfile
+bun run build:web
 mkdir -p ~/.config/systemd/user
 cp deploy/mao-control-plane.service ~/.config/systemd/user/
 systemctl --user daemon-reload
@@ -37,8 +40,7 @@ For Linux headless Kiri, create `~/.config/mao/control-plane.env` with `MAO_CONT
 
 ```bash
 mkdir -p ~/.config/mao
-cat ~/.config/mao/control-plane.env
-# Ensure the file contains: MAO_CONTAINER_RUNTIME=kiri
+grep -qx 'MAO_CONTAINER_RUNTIME=kiri' ~/.config/mao/control-plane.env
 systemctl --user daemon-reload
 systemctl --user restart mao-control-plane.service
 curl --fail http://127.0.0.1:3000/readyz

@@ -33,9 +33,11 @@ Common local commands open a factory in the current process. Keep the service ru
 
 ## Storage, archives and recovery
 
+**Isolate the destination before importing or restoring.** `--root` sets only the factory root. `BUSINESS_DB_PATH`, `FACTORY_DB_PATH`, `MAO_SQLITE_DSN` and settings for remote databases, object storage and vaults can still point to the source. Prepare a separate environment for the target process, remove or replace source overrides and verify the actual database, bucket or prefix and secret store before proceeding. See [storage selection](../../backend/src/storage-factory.ts).
+
 | Command | Purpose |
 | --- | --- |
-| `storage status` / `storage verify` | Check configuration and storage status. Add `--json` for structured output. |
+| `storage status` / `storage verify` | Probe configured providers or verify the state database and objects. Add `--json` for structured output. |
 | `storage migrate --dry-run` | Preview migration. Check source, destination, providers and backup recovery before choosing to write. |
 | `archive inspect SOURCE` / `archive verify SOURCE` | Inspect contents and verify integrity offline. |
 | `archive export DEST ID...` | Export selected businesses. Repeat `--include-sensitive PATH` only for original data authorized for release. |
@@ -44,6 +46,8 @@ Common local commands open a factory in the current process. Keep the service ru
 | `business accept SYSTEM` | Run buyer acceptance with `MAO_ASYNC_SQL=1`. Optionally add `--bindings FILE`. |
 | `platform backup create DEST` / `platform backup verify DEST` | Create or verify a platform backup. |
 | `platform backup restore DEST --root NEW_ROOT` | Restore into an isolated target. Check resources and runtime before switching. |
+
+`storage status` and `storage verify` use [synchronous SQL providers](../../backend/src/storage-sql.ts). Even when the HTTP service uses Bun.SQL, remote PostgreSQL or MySQL diagnostics require `psql` or `mysql` in the CLI environment. Set `MAO_POSTGRES_COMMAND` or `MAO_MYSQL_COMMAND` for a custom executable path.
 
 Follow [Web import](business-archives.md) for archives requiring credential replacement. Registry `backup` handles a separate backup type. Use `registry check PATH` for Registry definitions, and `bean help` or `job help` for operations in that execution model.
 

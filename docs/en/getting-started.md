@@ -28,7 +28,7 @@ bun run factory runtime status
 ## 2. Configure Foreman and add a project
 
 1. Open the Foreman panel and configure its Harness. A local Harness uses the service account’s existing setup. Other profiles let you choose an interface, endpoint, credential source and model. Reuse a saved credential or enter a key in the vault. Supply connection details before syncing the model list. Save and check connectivity. Model calls may incur charges.
-2. Import a project from the factory or add one inside an existing production unit. Supply one source, choosing a repository URL, project files or a local folder. Check the source and the destination unit.
+2. On the dashboard select **Import project** (导入项目), or open an existing production unit and select **Add project** (添加项目). Supply a repository URL, project files or a local folder. Confirm the source and destination before handing the project to Foreman (交给 Foreman 搭建). This queues a setup request immediately. Switching to plan mode afterward affects future requests.
 3. Reference the project in the conversation. Specify the input, output and acceptance criteria. For example, “Read the sample CSV, group by category and sum each group. Write summary.csv, keep the original and hold external delivery.” Use project resource cards for secrets. Keep them out of chat and source control.
 
 ## 3. Review the plan and graph

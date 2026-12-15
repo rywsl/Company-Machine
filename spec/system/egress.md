@@ -20,6 +20,7 @@
 - `GET|POST /business-systems/{id}/delivery-webhooks` 列表或登记，`PATCH|DELETE /delivery-webhooks/{id}` 修改或删除。仅保存 `secret_ref`，发送时向 SecretProvider 取值。
 - `GET /deliveries/{id}` 查询投递，`POST /deliveries/{id}/retry` 或 `/cancel` 控制单次投递。
 - 默认模式中，管理员或拥有该业务系统权限的厂长能改订阅，获该系统授权的 Operator 也能控制单次投递。已有记录按持久化订阅归属检查。只有项目权限或只读权限不足以写入。PATCH 只改提供的字段，类型错误整次拒绝。
+- 异步模式下，管理员或获授权的 Operator 可管理订阅及单次投递。仅有项目范围时，订阅必须显式属于可访问的项目。修改或取消前按持久化订阅核对归属。
 
 ## 4. 数据格式
 
