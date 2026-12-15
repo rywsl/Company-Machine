@@ -2,7 +2,7 @@ import { rememberThinkingOptions } from "./thinking-capabilities";
 import { operatorAcpPermission } from "./operator-acp-permission";
 import { delimiter, dirname, join } from "node:path";
 import { bundledNode, ensureHarnessAdapter, releaseEntry } from "./harness-adapters";
-import { findHostExecutable, hostHarness } from "./harness-local";
+import { findHostExecutable, hostHarness, managedWindowsExecutable } from "./harness-local";
 import { isLocalRuntime } from "../runtime/local-mode";
 import { officialHarness } from "./harness";
 import { getActivePlatformSettings } from "./platform-settings";
@@ -1065,6 +1065,11 @@ export async function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpa
       ? [join(root, process.platform === "win32" ? "agy.exe" : "agy")]
       : [node, releaseEntry(root, definition)];
     env.PATH = [dirname(node), dirname(process.execPath), join(root, "node_modules", ".bin"), process.env.PATH].filter(Boolean).join(delimiter);
+    if (!host.cli) {
+      const program = managedWindowsExecutable(root, definition.id);
+      if (program && definition.id === "codex") env.CODEX_PATH = program;
+      if (program && definition.id === "claude-code") env.CLAUDE_CODE_EXECUTABLE = program;
+    }
     if (definition.id === "pi") env.PI_ACP_PI_PACKAGE_DIR ??= join(root, "node_modules", "@earendil-works/pi-coding-agent");
     if (definition.id === "zcode") env.ZCODE_BIN ??= join(root, "glm/zcode.cjs");
     return spawnOfficialProcess(argv, { ...options, env, localLaunch: launch });
