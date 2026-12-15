@@ -1,7 +1,7 @@
 // 治理（L0）：ChangeSet 的风险等级、复核条数与变更治理上限（架构文档 11.3、10.5、11.4）。
 //
-// 本文件是控制面的一部分，受 plan/protected.lock 保护，只有人能修改。厂长与实现者都不能改；
-// 厂长因此无法改变“自己的变更如何被评级”。
+// 本文件是控制面的一部分，仅允许人工修改。厂长与实现者都不能修改这些规则，
+// 以免厂长自行改变对自身变更的评级方式。
 //
 // 宿主 mao.governance 按 spec/system/governance.md 第 4.4 节从“基线 epoch → 候选 commit”的 diff
 // 抽取下面的 @input 关系，再读取输出关系 risk、tier_of、unscored、reviews、needs_stage、limit。
