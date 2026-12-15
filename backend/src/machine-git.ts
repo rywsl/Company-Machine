@@ -289,6 +289,11 @@ export class MachineGit {
     const refs = await this.call(["for-each-ref", "--format=%(refname)"]);
     if (!refs!.byteLength) return;
     if (knownSecrets.some(Boolean)) {
+      for (const ref of text.decode(refs).split("\n")) {
+        if (ref.startsWith("refs/heads/") && knownSecrets.some(value=>value && ref.slice("refs/heads/".length).includes(value))) {
+          machineFailure("MACHINE_GIT_SECRET","Machine Git 分支名称包含已登记的密钥，无法导出");
+        }
+      }
       const input = await this.call(["rev-list", "--objects", "--all", "--no-object-names"]);
       const objects = await this.call(["cat-file", "--batch"], { input: input!.toString() });
       if (knownSecrets.some(value => value && objects!.includes(value))) {

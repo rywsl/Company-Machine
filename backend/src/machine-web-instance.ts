@@ -12,12 +12,14 @@ import { allocateWebInstance } from "./machine-web-ownership";
 import { localMachineDatabase } from "./machine-local";
 import { startLocalWebMachine } from "./machine-web-local";
 
-export type WebInstance = { upstreamPort: number; imageDigest: string; alive(): Promise<boolean>; close(): Promise<void> };
+export type WebInstance = { upstreamPort: number; imageDigest: string; authorizeUpstream?: (headers: Headers) => boolean; alive(): Promise<boolean>; close(): Promise<void> };
 export type StartWebInstance = (candidate: MachinePublishCandidate) => Promise<WebInstance>;
 
-async function healthy(url: string): Promise<boolean> {
+async function healthy(url: string, authorize?: WebInstance["authorizeUpstream"]): Promise<boolean> {
   try {
-    const response = await fetch(url,{redirect:"manual",signal:AbortSignal.timeout(1500),proxy:""} as RequestInit);
+    const headers = new Headers();
+    if (authorize && !authorize(headers)) return false;
+    const response = await fetch(url,{headers,redirect:"manual",signal:AbortSignal.timeout(1500),proxy:""} as RequestInit);
     await response.body?.cancel();
     return response.ok;
   } catch { return false; }
@@ -34,23 +36,26 @@ export function startMachineWebInstance(options: {
     const bytes = await options.blob.get(sourceRef.slice(6));
     if ("cas://" + digestBytes(bytes) !== sourceRef) throw new FactoryError("MACHINE_SOURCE_INVALID", "Machine 源码快照摘要不一致");
     const files = await readAuthoredProjectSourceArchive(bytes);
-    const {directory,name} = allocateWebInstance(options.root,provider);
-    const source = join(directory, "source");
+    const {directory,workspace,name} = allocateWebInstance(options.root,provider);
+    const source = join(workspace, "source");
     let database: Awaited<ReturnType<MachinePostgres["connect"]>> | undefined;
     let sandbox: Pick<Sandbox, "close" | "alive" | "upstreamPort"> | undefined;
     let stopping: Promise<void> | undefined;
     const close = () => stopping ??= (async () => {
       try { await sandbox?.close(); } finally {
-        try { await database?.close(); } finally { await rm(directory, {recursive:true, force:true, maxRetries:4}); }
+        try { await database?.close(); } finally {
+          if (workspace !== directory) await rm(workspace, {recursive:true, force:true, maxRetries:4});
+          await rm(directory, {recursive:true, force:true, maxRetries:4});
+        }
       }
     })();
-    const waitForHealth = async (instance: NonNullable<typeof sandbox>, imageDigest: string) => {
+    const waitForHealth = async (instance: NonNullable<typeof sandbox>, imageDigest: string, authorizeUpstream?: WebInstance["authorizeUpstream"]) => {
       const upstreamPort = instance.upstreamPort;
       if (!upstreamPort) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE", "运行时没有提供本地应用端口");
       const health = "http://127.0.0.1:" + upstreamPort + runtime.healthPath;
-      const alive = async () => (!local || await instance.alive?.() === true) && await healthy(health);
+      const alive = async () => (!local || await instance.alive?.() === true) && await healthy(health, authorizeUpstream);
       for (let attempt = 0; attempt < 50; attempt++) {
-        if (await alive()) return { upstreamPort, imageDigest, close, alive };
+        if (await alive()) return { upstreamPort, imageDigest, close, alive, authorizeUpstream };
         if (attempt % 5 === 0 && instance.alive && !await instance.alive()) break;
         await new Promise(resolve => setTimeout(resolve, 200));
       }
@@ -61,9 +66,9 @@ export function startMachineWebInstance(options: {
       await extractAuthoredProjectSource(files, source);
       if (local) {
         if (scope.postgres) database = await options.postgres.connect({ businessSystemId, machineId }, scope.postgres);
-        const worker = await startLocalWebMachine(candidate, directory, source, files, database && localMachineDatabase(database));
+        const worker = await startLocalWebMachine(candidate, workspace, source, files, database && localMachineDatabase(database));
         sandbox = worker;
-        return await waitForHealth(worker, worker.imageDigest);
+        return await waitForHealth(worker, worker.imageDigest, worker.authorizeUpstream);
       }
       const tag = "localhost/mao-managed/web-" + sourceRef.slice(13, 53);
       let image: string = runtime.image ?? machineBaseImage;

@@ -42,6 +42,7 @@ test("Bun-only Machine Git preserves history, conflicting drafts and interoperab
     expect((await local.history("main",5)).map(({message})=>message)).toEqual(["Next","First"]);
     expect(await local.listBranches()).toContainEqual({branch:"changes",commit:second.commit});
     await expect(local.bundle(["number = 1"])).rejects.toHaveProperty("code","MACHINE_GIT_SECRET");
+    await expect(local.bundle(["changes"])).rejects.toHaveProperty("code","MACHINE_GIT_SECRET");
     const bundle = await local.bundle();
     expect(bundle).toMatch(/^cas:\/\/sha256:/);
     const restored = new MachineGit(root,"restored",blob,false);
@@ -59,6 +60,7 @@ test("Bun-only Machine Git preserves history, conflicting drafts and interoperab
       const external = new MachineGit(root,"external",blob);
       await external.ensure(bundle);
       expect(await external.head()).toBe(second.commit);
+      await expect(external.bundle(["changes"])).rejects.toHaveProperty("code","MACHINE_GIT_SECRET");
       const roundTrip = new MachineGit(root,"round-trip",blob,false);
       await roundTrip.ensure(await external.bundle());
       expect((await roundTrip.snapshot(second.commit)).sourceRef).toBe((await local.snapshot(second.commit)).sourceRef);

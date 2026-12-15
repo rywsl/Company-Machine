@@ -103,6 +103,7 @@ export class MachineWebPlatform {
       if (this.running.get(id) !== old) throw new FactoryError("MACHINE_DEVELOPMENT_CONFLICT","Machine 运行状态已变更");
       const tokenDigest = (await this.options.store.getPlatformRecord(tokenKey(id)))?.value.digest;
       const route: MachineGatewayRoute = {machineId:id, name:record.name, ...scope, upstreamPort:instance?.upstreamPort,
+        authorizeUpstream:instance?.authorizeUpstream,
         tokenDigest:typeof tokenDigest === "string" ? tokenDigest : undefined };
       const prepared = this.prepareListeners(this.routeConfig(id, route));
       let complete = false;

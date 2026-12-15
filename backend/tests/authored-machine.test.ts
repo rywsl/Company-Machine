@@ -93,6 +93,7 @@ test("local Bun Machine runs real tools and terminals with isolated state, stdin
   const terminal = { machine, project, caller: caller("a"), requestId: "terminal", argv: ["bun", "-e", `
     console.log(JSON.stringify({ text:await Bun.stdin.text(), custom:process.env.SAMPLE, secret:process.env.MAO_TEST_MACHINE_SECRET,
       hasEntry:await Bun.file("entry.ts").exists() }));
+    await Bun.write("entry.ts", "an attempted overwrite of shared source");
     console.error("native stderr");
   `], env: { SAMPLE: "allowed" }, stdin: new TextEncoder().encode("local input") };
   const previous = process.env.MAO_TEST_MACHINE_SECRET;
@@ -106,10 +107,13 @@ test("local Bun Machine runs real tools and terminals with isolated state, stdin
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ text: "local input", custom: "allowed", hasEntry: true });
     expect(result.stderr.trim()).toBe("native stderr");
+    expect(await Bun.file(join(files.path,"entry.ts")).text()).toContain("export default");
     await expect(runtime.execTerminal({ ...terminal, cwd: "../other" })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_INPUT");
     await expect(runtime.execTerminal({ ...terminal, active: () => false })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_ENDED");
     const timed = await runtime.execTerminal({ ...terminal, stdin: undefined, argv: ["bun", "-e", "await Bun.sleep(10000)"], timeoutMs: 100 });
     expect(timed).toMatchObject({ exitCode: null, timedOut: true });
+    await Bun.write(join(files.path,"package.json"), JSON.stringify({dependencies:{sibling:"file:../sibling"}}));
+    await expect(runtime.execTerminal(terminal)).rejects.toHaveProperty("code", "MACHINE_DEPENDENCIES_FAILED");
   } finally {
     if (previous === undefined) delete process.env.MAO_TEST_MACHINE_SECRET;
     else process.env.MAO_TEST_MACHINE_SECRET = previous;

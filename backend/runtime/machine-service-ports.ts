@@ -13,6 +13,10 @@ function allocatedLocalServicePort(guestPort: number, hostPort: number): LocalSe
   return target;
 }
 export const allocatedDatabasePort = allocatedLocalServicePort;
+const validPort = (value: number) => Number.isInteger(value) && value > 0 && value <= 65535;
+export function isAllocatedMachineDatabasePort(port: MachineDatabasePort): boolean {
+  return allocated.has(port) && port.host === "127.0.0.1" && validPort(port.hostPort) && validPort(port.guestPort);
+}
 export type MachineServicePorts = ContainerEgress & { upstreamPort?: number };
 
 function serviceNames(name: string) {
@@ -75,9 +79,8 @@ export async function openMachineServicePorts(options: {
   command: (...args: string[]) => string[]; run: CommandRunner;
 }): Promise<MachineServicePorts> {
   const { command, run, web, database } = options;
-  const port = (value: number) => Number.isInteger(value) && value > 0 && value <= 65535;
-  if (web !== undefined && !port(web) || database && (!allocated.has(database) || database.host !== "127.0.0.1" || !port(database.hostPort)
-    || !port(database.guestPort) || web === database.guestPort)) throw new Error("Machine 服务端口无效");
+  if (web !== undefined && !validPort(web) || database && (!isAllocatedMachineDatabasePort(database)
+    || web === database.guestPort)) throw new Error("Machine 服务端口无效");
   const {inner,outer,volume} = serviceNames(options.name);
   const engine = async (...args: string[]) => {
     const result = await run(command(...args), { timeoutMs: 30_000 });
@@ -109,7 +112,7 @@ export async function openMachineServicePorts(options: {
       "--", owner);
     if (proof !== nonce) throw new Error("Machine 服务需要能访问控制面的本地容器引擎");
     const upstreamPort = web ? Number(await engine("exec", outer, "cat", "/channels/port")) : undefined;
-    if (web && (!upstreamPort || !port(upstreamPort))) throw new Error("Machine 未绑定本地服务端口");
+    if (web && (!upstreamPort || !validPort(upstreamPort))) throw new Error("Machine 未绑定本地服务端口");
     return { network: "container:" + namespace, upstreamPort, env: environment => environment, close };
   } catch (error) {
     await close();

@@ -15,6 +15,7 @@ import { inlineResourceConnection } from "../src/external-resource-types";
 import { MachineDevelopment, type MachineDevelopmentRecord } from "../src/machine-development";
 import { machinePostgresDeclarations, MachinePostgres, managedMachinePostgresSettings } from "../src/machine-postgres";
 import { openMachinePostgresRelay } from "../src/machine-postgres-relay";
+import { localMachineDatabase } from "../src/machine-local";
 import { createAsyncStorageProviders } from "../src/storage-factory";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -94,6 +95,10 @@ test("Machine PostgreSQL rejects an unapproved database and stops accepting conn
   let gated = false;
   const relay = await openMachinePostgresRelay("postgres://machine:fixture@127.0.0.1:1/orders?sslmode=disable", 15432, () => gated);
   try {
+    const local = localMachineDatabase(relay);
+    expect(new URL(local.DATABASE_URL).port).toBe(String(relay.tcpForward.hostPort));
+    expect(() => localMachineDatabase({...relay,tcpForward:{...relay.tcpForward}})).toThrow();
+    expect(() => localMachineDatabase({...relay,env:{DATABASE_URL:"postgres://example.org:15432/orders"}})).toThrow();
     expect(await probe(relay.tcpForward.hostPort, startup("machine", "other"))).toContain("28000");
     expect(await probe(relay.tcpForward.hostPort, startup("another", "orders"))).toContain("28000");
     gated = true;
