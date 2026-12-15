@@ -1,4 +1,4 @@
-import { resolveOfficialHarness } from "./harness";
+import { harnessCredentialVariable, resolveOfficialHarness } from "./harness";
 import type { HarnessProfile } from "./models";
 
 type ExplicitCredential = { variable: string; source?: string; base_url?: string };
@@ -64,7 +64,8 @@ function resolveCredential(
   secretValue?: string,
 ): { variable: string; value: string; baseUrl: string } | undefined {
   if (profile.role !== "foreman") return;
-  const id = resolveOfficialHarness(profile.runtime)?.id;
+  const definition = resolveOfficialHarness(profile.runtime);
+  const id = definition?.id;
   const explicit = id ? explicitCredentials()[id] : undefined;
   if (explicit) {
     const value = profile.secretRef ? secretValue : explicit.source ? process.env[explicit.source] : undefined;
@@ -72,6 +73,12 @@ function resolveCredential(
     const baseUrl = profile.baseUrl || explicit.base_url || "";
     if (baseUrl && !url(baseUrl)) return;
     return { variable: explicit.variable, value, baseUrl };
+  }
+  if (definition?.id === "qwen-code") {
+    // Qwen uses the OpenAI wire format, but it must never borrow Codex's deployment key.
+    const variable = harnessCredentialVariable(definition);
+    if (!variable || !profile.secretRef || !secretValue?.trim() || (profile.baseUrl && !url(profile.baseUrl))) return;
+    return { variable, value: secretValue, baseUrl: profile.baseUrl };
   }
   if (id === "kimi-code") {
     const value = (profile.secretRef ? secretValue : undefined) ?? process.env.MAO_FOREMAN_KIMI_API_KEY;

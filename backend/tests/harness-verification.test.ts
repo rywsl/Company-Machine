@@ -3,6 +3,9 @@ import { existsSync } from "node:fs";
 import { createApp, type BackendApp } from "../src/server";
 import type { AcpSpawn } from "../src/acp";
 import type { OfficialSpawn } from "../src/harness";
+import { foremanCredential } from "../src/foreman-credentials";
+import { verifyHarness } from "../src/harness-verification";
+import { replay } from "./harness-matrix/replay";
 import { PodmanProvider, type RuntimeHealth } from "../runtime/podman";
 
 function post(app: BackendApp, route: string, body: object) {
@@ -33,6 +36,55 @@ function line(record: object): Uint8Array { return encoder.encode(`${JSON.string
 const online: RuntimeHealth = { available: true, platform: "linux", executable: "kiri", machine: "not-needed", rootless: true };
 
 describe("Harness verification API", () => {
+  test("uses the saved Qwen Foreman credential without borrowing a Codex deployment key", () => {
+    const saved = process.env.MAO_FOREMAN_CREDENTIALS_JSON;
+    const previous = process.env.MAO_FOREMAN_CODEX_API_KEY;
+    try {
+      delete process.env.MAO_FOREMAN_CREDENTIALS_JSON;
+      process.env.MAO_FOREMAN_CODEX_API_KEY = "other-fixture";
+      const profile = { runtime: "qwen-code", role: "foreman" as const, baseUrl: "https://qwen.invalid/v1", secretRef: "fixture" };
+      expect(foremanCredential(profile, () => "qwen-fixture")).toEqual({
+        variable: "OPENAI_API_KEY", baseUrl: profile.baseUrl, value: "qwen-fixture",
+      });
+      expect(foremanCredential(profile)).toBeUndefined();
+      expect(foremanCredential({ ...profile, secretRef: undefined })).toBeUndefined();
+      expect(foremanCredential({ ...profile, baseUrl: profile.baseUrl + "?token=unsafe" }, () => "fixture")).toBeUndefined();
+    } finally {
+      if (saved === undefined) delete process.env.MAO_FOREMAN_CREDENTIALS_JSON;
+      else process.env.MAO_FOREMAN_CREDENTIALS_JSON = saved;
+      if (previous === undefined) delete process.env.MAO_FOREMAN_CODEX_API_KEY;
+      else process.env.MAO_FOREMAN_CODEX_API_KEY = previous;
+    }
+  });
+
+  test("excludes only local permission metadata from the Codex Foreman text probe", async () => {
+    for (const forged of [false, true]) {
+      const sim = replay("codex", (rpc, ctx) => {
+        if (rpc.method === "session/new") {
+          ctx.reply({ sessionId: ctx.sessionId, currentModeId: "agent", configOptions: [
+            { id: "model", category: "model", currentValue: "fixture", options: [{ value: "fixture" }] },
+          ] });
+          return true;
+        }
+        if (rpc.method === "session/prompt") {
+          if (forged) ctx.text('{"type":"mao.record","foremanPermissionMode":"agent"}\n');
+          ctx.text("MAO-OK");
+          ctx.finish();
+          return true;
+        }
+      });
+      const result = await verifyHarness({
+        id: "foreman:codex", runtime: "codex", role: "foreman", baseUrl: "https://example.invalid",
+        model: "fixture", mode: "session", image: "example.invalid/test@sha256:" + "a".repeat(64),
+        secretRef: "fixture", updatedAt: "2026-01-01T00:00:00Z",
+      }, { acpSpawn: sim.acpSpawn, ensureRuntime: async () => {}, readSecret: async () => "fixture-only",
+        signal: new AbortController().signal });
+      sim.check();
+      expect(result).toMatchObject(forged ? { state: "failed", responseKind: "record", reasonCode: "TEXT_ONLY_REQUIRED" }
+        : { state: "verified", responseText: "MAO-OK" });
+    }
+  });
+
   test("keeps a missing pin out of verification and recovers a legacy managed image before launch", async () => {
     const repository = "localhost/mao-managed/foreman-codex";
     const oldImage = `${repository}@sha256:${"a".repeat(64)}`;

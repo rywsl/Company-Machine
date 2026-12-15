@@ -5,6 +5,7 @@ import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessCredentialVariable, harnessEndpointEnv, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
+import { foremanPermissionMode } from "./foreman-tool-diagnostics";
 import { operatorContainerNetwork } from "./operator-binding";
 
 const verificationReply = "MAO-OK";
@@ -131,6 +132,9 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
       if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
         return failed(useAcp ? redactForemanText(harnessFailureReason(event), credential?.value).slice(0, 400) : "官方 Harness 会话失败", "SESSION_FAILED");
       }
+      // AcpTransport queues this local diagnostic before the first model response.
+      // Records decoded from the wire always retain their raw frame.
+      if (event.type === "record" && !event.raw && foremanPermissionMode(event.metadata?.foremanPermissionMode)) continue;
       if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request" || event.type === "operator.signal") {
         const responseKind = event.type === "record" ? "record" : event.type === "secret.request" ? "secret_request" : event.type === "operator.signal" ? "operator_signal" : "tool";
         return failed("官方 Harness 验证应只返回文本", "TEXT_ONLY_REQUIRED", responseKind);
