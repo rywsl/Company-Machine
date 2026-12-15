@@ -38,6 +38,7 @@ function workerCount(): number {
 
 function estimatedTestWeight(file: string): number {
   const name = file.replaceAll("\\", "/");
+  if (name.endsWith("/harness-matrix.test.ts")) return 100;
   if (name.endsWith("/backup.test.ts")) return 80;
   if (name.endsWith("/m17-witness.test.ts")) return 45;
   if (name.endsWith("/objective-authority.test.ts")) return 35;

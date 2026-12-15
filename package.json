@@ -16,6 +16,7 @@
     "backend:bench": "bun run backend/bench.ts",
     "runtime:doctor": "bun run backend/src/cli.ts runtime doctor",
     "verify:official-harness": "bun run tools/verify-official-harness.ts",
+    "test:harness-matrix": "bun test --no-env-file ./backend/tests/harness-matrix.test.ts",
     "backend:test": "bun test ./backend/tests/",
     "docs:check": "bun run tools/harness.ts docs",
     "acceptance:bun": "bun run tools/harness.ts acceptance",

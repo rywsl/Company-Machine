@@ -4,11 +4,22 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chapters, exampleProblem, inspectComponents, inspectPages } from "./documentation-policy";
 import { acceptanceProblems, parseAcceptanceReport } from "./spec-consistency";
+import { expected as harnessMatrix } from "../backend/tests/harness-matrix/catalog";
 
 const roots: string[] = [];
 const doc = "spec/system/demo.md";
 const impl = "backend/src/work.ts";
 const suite = "backend/tests/work.test.ts";
+
+test("requires one JUnit success per Harness cell even when sibling cases pass", () => {
+  const file = "backend/tests/harness-matrix.test.ts";
+  const spec = { mappedFiles: new Set([file]), bindings: { cases: [] } };
+  const rows = harnessMatrix.map(name => ({ file, name, passed: true }));
+  expect(acceptanceProblems(spec, rows)).toEqual([]);
+  expect(acceptanceProblems(spec, rows.slice(1)).join()).toContain(rows[0].name);
+  expect(acceptanceProblems(spec, [...rows, rows[0]]).join()).toContain(rows[0].name);
+  expect(acceptanceProblems(spec, [{ ...rows[0], passed: false }, ...rows.slice(1)]).join()).toContain(rows[0].name);
+});
 const sourceBinding = "- 实现：`" + impl + "#finish`";
 const testBinding = "- 验收：`" + suite + "#settles a & b`";
 const scripts = new Set(["factory", "mrl", "build:web"]);
