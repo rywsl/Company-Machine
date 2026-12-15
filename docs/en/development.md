@@ -20,7 +20,7 @@ Documentation checks help detect drift between references and implementation. Th
 
 ## Local acceptance
 
-Run `bun run verify:local` with an isolated home and a Bun-only PATH. Add `--install` to include cold dependency installation and real HTTP checks for both control planes. The Windows, macOS and Linux workflow uses this option. The protocol and ZIP fixtures do not test external model credentials or real browser compatibility.
+Run `bun run verify:local` with an isolated home and a Bun-only PATH. Add `--install` to include cold dependency installation and real HTTP checks for both control planes. The Windows, macOS and Linux workflow uses `bun run verify:local --install --chrome`. This also requires a real browser to pass profile isolation, version and print checks. It downloads Chrome if needed. Verify the external model and login separately.
 
 ## Optional live checks
 

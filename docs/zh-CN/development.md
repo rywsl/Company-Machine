@@ -20,7 +20,7 @@ bun run verify:bun
 
 ## 本机验收
 
-运行 `bun run verify:local`。脚本复制运行中的 Bun，使用临时账号目录和仅含 Bun 的 PATH。检查双控制面、切换和重启、真实脚本与 Machine、Web 服务、浏览器安装包及 ACP 边界。加 `--install` 后还会在没有依赖和缓存的临时发布副本中联网安装，分别请求两套服务的首页、健康、就绪和引导接口。三系统工作流使用 `bun run verify:local --install`。该矩阵里的协议和 ZIP 夹具不能证明外部模型、登录状态和真实浏览器兼容性。
+运行 `bun run verify:local`。脚本复制运行中的 Bun，使用临时账号目录和仅含 Bun 的 PATH。检查双控制面、切换和重启、真实脚本与 Machine、Web 服务、浏览器安装包及 ACP 边界。加 `--install` 后还会在没有依赖和缓存的临时发布副本中联网安装，分别请求两套服务的首页、健康、就绪和引导接口。三系统工作流使用 `bun run verify:local --install --chrome`，额外用真实 Chrome 核对版本、独立档案、打印及主版本拒绝。未发现可用 Chrome 时会联网安装。模型协议夹具不能证明外部模型和登录状态。
 
 ## Harness 离线验收
 

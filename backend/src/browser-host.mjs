@@ -31,10 +31,29 @@ if (!process.versions?.bun) {
   fail("浏览器宿主必须由 Bun 运行");
 }
 
+// Register before launch. The parent can time out before Puppeteer has a
+// WebSocket and a Browser instance to close.
+const launch = new AbortController();
 let browser;
+let stopping = false;
+const shutdown = async () => {
+  if (stopping) return;
+  stopping = true;
+  if (!browser) {
+    launch.abort();
+    return;
+  }
+  try { await browser.close(); } catch {}
+  process.exit(0);
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+process.stdin.on("end", shutdown);
+process.stdin.resume();
 try {
   browser = await puppeteer.launch({
     executablePath: executable,
+    signal: launch.signal,
     userDataDir: profile,
     headless: headless ? true : false,
     defaultViewport: null,
@@ -66,16 +85,5 @@ try {
   fail(message);
 }
 
-let stopping = false;
-const shutdown = async () => {
-  if (stopping) return;
-  stopping = true;
-  try { await browser?.close(); } catch {}
-  process.exit(0);
-};
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
-process.stdin.resume();
-process.stdin.on("end", shutdown);
 browser.on("disconnected", () => { if (!stopping) process.exit(0); });
 setInterval(() => {}, 1 << 30);

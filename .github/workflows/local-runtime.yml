@@ -24,4 +24,4 @@ jobs:
         with:
           bun-version: 1.4.5
       - name: Boot a clean factory and exercise local workflows
-        run: bun run verify:local --install
+        run: bun run verify:local --install --chrome
