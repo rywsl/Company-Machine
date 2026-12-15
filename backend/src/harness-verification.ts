@@ -45,6 +45,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   }
   const piNeedsBaseUrlMount = definition.id === "pi" && Boolean(env.MAO_PI_BASE_URL);
   const useAcp = useAcpProcess(options.spawn, options.acpSpawn);
+  const claudeAcp = useAcp && definition.id === "claude-code";
 
   let stopped = false;
   let workspace: string | undefined;
@@ -71,11 +72,22 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   const abort = () => interrupt("官方 Harness 验证已取消", "CANCELLED");
   if (options.signal.aborted) abort();
   options.signal.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(() => interrupt("官方 Harness 验证超时", "TIMEOUT"), options.timeoutMs ?? (definition.id === "deepseek-harness" ? 180_000 : 45_000));
   const acpSpawn = options.acpSpawn ?? (profile.role === "operator" ? options.spawn : undefined) ?? defaultAcpSpawn;
+  // Native provisioning has its own bounded download attempts. A cold install
+  // must not consume the default time allowed for an actual ACP session.
+  const timeoutMs = options.timeoutMs ?? (definition.id === "deepseek-harness" ? 180_000 : 45_000);
+  const armTimer = () => setTimeout(() => interrupt("官方 Harness 验证超时", "TIMEOUT"), timeoutMs);
+  const deferred = useAcp && acpSpawn === defaultAcpSpawn && options.timeoutMs === undefined
+    && !profile.image && !options.prepareHarnessImage;
+  let timer = deferred ? undefined : armTimer();
   const cli = new OfficialCliTransport(definition, options.spawn);
   const transport = useAcp
-    ? new AcpTransport(definition, async (...args) => trackProcess(await acpSpawn(...args)))
+    ? new AcpTransport(definition, async (...args) => {
+      const child = trackProcess(await acpSpawn(...args));
+      if (stopped) throw new Error("官方 Harness 验证已取消");
+      timer ??= armTimer();
+      return child;
+    })
     : cli;
 
   async function probe(): Promise<Outcome> {
@@ -139,7 +151,15 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
         const responseKind = event.type === "record" ? "record" : event.type === "secret.request" ? "secret_request" : event.type === "operator.signal" ? "operator_signal" : "tool";
         return failed("官方 Harness 验证应只返回文本", "TEXT_ONLY_REQUIRED", responseKind);
       }
-      if (event.type === "text.delta" && event.text) reply += event.text;
+      if (event.type === "text.delta" && event.text) {
+        // Claude ACP sends its own gateway/billing notices as separately tagged
+        // chunks after the assistant response. Keep the business stream intact.
+        const update = event.metadata?.update as { sessionUpdate?: string; _meta?: { claudeCode?: { kind?: string; level?: string } } } | undefined;
+        const notice = update?._meta?.claudeCode;
+        if (claudeAcp && event.raw?.method === "session/update"
+          && update?.sessionUpdate === "agent_message_chunk" && notice?.kind === "informational" && notice.level === "warning") continue;
+        reply += event.text;
+      }
       if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) {
         finished = true;
         if (!reply && event.text) reply = event.text;

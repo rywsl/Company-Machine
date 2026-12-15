@@ -56,7 +56,9 @@ Qwen Code 厂长使用当前配置保存在保险箱的密钥，默认传入 `OP
 
 本机已提供 ACP 入口时直接启动。若只有 Codex、Claude Code、Pi 或 ZCode，平台使用相应的 `CODEX_PATH`、`CLAUDE_CODE_EXECUTABLE`、`PI_ACP_PI_PACKAGE_DIR` 或 `ZCODE_BIN` 绑定本机程序。可复用已缓存的受管适配器，首次安装时按仓库锁文件保留协议桥及其依赖，跳过已有 CLI 的包和原生二进制。仅有 Bun 时，按所选 Harness 的固定版本准备完整受管包及所需的 Node，分别缓存完整包和精简包。适配器安装使用 `--frozen-lockfile --ignore-scripts`。Antigravity 的 Windows ZIP 由平台解包，ZCode 的 XZ 原生发行包仍需能解 XZ 的系统 tar。
 
-本机模型选择为 `default` 时继续使用会话当前模型。显式模型仍须确认。未指定外部端点时，本机 Codex 和 Claude Code 可沿用各自的配置目录。授权登录由对应 Harness 处理。已发现可执行文件、已安装协议桥、已完成 ACP 初始化和真实模型验证成功分别是不同状态。
+本机模型选择为 `default` 时继续使用会话当前模型。显式模型仍须确认。未指定外部端点时，本机 Codex 和 Claude Code 可沿用各自的配置目录。授权登录由对应 Harness 处理。Windows 的 Claude npm 包优先使用原生程序，旧版 JS 包复用自己的 `cli.js`。已发现可执行文件、已安装协议桥、已完成 ACP 初始化和真实模型验证成功分别是不同状态。
+
+新建和恢复会话都传 `mcpServers` 数组，没有客户端 MCP 时传空数组。本机按需下载有独立时限。默认连通性检查在进程启动后计时，调用方指定的超时仍覆盖准备阶段。Claude ACP 会额外推送带有 `_meta.claudeCode.kind=informational` 和 `level=warning` 的诊断消息。仅在连通性检查中将该独立消息与助手答复分开，普通文本仍须完整匹配，业务会话仍可见原始通知。
 
 本机使用实际工作目录及单独的请求目录。Codex 会话可写入本轮邮箱请求。Operator 可以单次获准通过平台提供的 `machine.mjs` 访问本轮邮箱、读取契约和编辑分配给它的 Machine 工作区。邮箱继续检查调用身份与操作授权。本机 Objective Worker 用 Bun 和本轮邮箱路径启动 MCP 桥。容器继续使用固定的挂载目标和容器内 Node。本机执行以当前操作系统账户权限运行，平台的调用检查无法提供容器级网络或文件隔离。
 
@@ -71,6 +73,8 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 ## 7. 验收测试
 
 - 验收：`backend/tests/harness.test.ts#reuses a host ACP program and the selected CLI without installing packages or passing unrelated credentials`
+- 验收：`backend/tests/harness.test.ts#resolves npm shims in paths with spaces and prefers the installed Claude native executable`
+- 验收：`backend/tests/harness-verification.test.ts#checks the exact Claude reply separately from ACP gateway warnings`
 - 验收：`backend/tests/harness.test.ts#keeps pinned ACP adapters without downloading a second host CLI`
 - 验收：`backend/tests/harness.test.ts#inherits the current local ACP model without sending a literal default model`
 - 验收：`backend/tests/harness.test.ts#confines native Operator permission to a single mailbox call and assigned files`

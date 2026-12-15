@@ -36,6 +36,32 @@ function line(record: object): Uint8Array { return encoder.encode(`${JSON.string
 const online: RuntimeHealth = { available: true, platform: "linux", executable: "kiri", machine: "not-needed", rootless: true };
 
 describe("Harness verification API", () => {
+  test("checks the exact Claude reply separately from ACP gateway warnings", async () => {
+    for (const mode of ["warning", "extra-text", "only-warning", "tool", "wrong-runtime"]) {
+      const runtime = mode === "wrong-runtime" ? "codex" : "claude-code";
+      const sim = replay(runtime, (rpc, ctx) => {
+        if (rpc.method === "session/new") expect(rpc.params.mcpServers).toEqual([]);
+        if (rpc.method !== "session/prompt") return;
+        if (mode !== "only-warning") ctx.text("MAO-OK");
+        ctx.send({ method: "session/update", params: { sessionId: ctx.sessionId, update: {
+          sessionUpdate: mode === "tool" ? "tool_call" : "agent_message_chunk",
+          content: { type: "text", text: "Gateway classifier billing warning" },
+          ...(mode !== "extra-text" && { _meta: { claudeCode: { kind: "informational", level: "warning" } } }),
+        } } });
+        ctx.finish();
+        return true;
+      });
+      const result = await verifyHarness({
+        id: "native", runtime, role: "operator", baseUrl: "http://127.0.0.1:1337",
+        model: "default", mode: "session", executionMode: "native_host", secretRef: "fixture", updatedAt: "2026-01-01T00:00:00Z",
+      }, { acpSpawn: sim.acpSpawn, ensureRuntime: async () => { throw new Error("unexpected container"); },
+        readSecret: async () => "local-test-only", signal: new AbortController().signal });
+      sim.check();
+      expect(result).toMatchObject(mode === "warning" ? { state: "verified", responseText: "MAO-OK" }
+        : { state: "failed", reasonCode: mode === "tool" ? "TEXT_ONLY_REQUIRED" : "TEXT_MISMATCH" });
+    }
+  });
+
   test("uses the saved Qwen Foreman credential without borrowing a Codex deployment key", () => {
     const saved = process.env.MAO_FOREMAN_CREDENTIALS_JSON;
     const previous = process.env.MAO_FOREMAN_CODEX_API_KEY;

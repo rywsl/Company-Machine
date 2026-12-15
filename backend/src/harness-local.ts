@@ -28,8 +28,26 @@ export function windowsClaudeExecutable(launcher: string | null): string | undef
   if (!launcher) return;
   if (/\.exe$/i.test(launcher)) return launcher;
   if (basename(launcher).toLowerCase() !== "claude.cmd") return;
-  const executable = join(dirname(launcher), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+  const pkg = windowsNpmPackage(launcher, "@anthropic-ai/claude-code");
+  const executable = join(pkg, "bin", "claude.exe");
   return file(executable) ? executable : undefined;
+}
+
+function windowsNpmPackage(launcher: string, name: string) {
+  const directory = dirname(launcher);
+  return join(directory, basename(directory) === ".bin" ? ".." : "node_modules", name);
+}
+
+function claudeBinding(launcher: string) {
+  const native = windowsClaudeExecutable(launcher);
+  if (native) return native;
+  if (/\.cmd$/i.test(launcher)) {
+    // Claude Agent SDK treats a .cmd path as a native executable and fails
+    // to spawn it. Its JS entry is started by the adapter's Node runtime.
+    const entry = join(windowsNpmPackage(launcher, "@anthropic-ai/claude-code"), "cli.js");
+    if (file(entry)) return entry;
+  }
+  return launcher;
 }
 
 /** Resolve npm's native binary, including installations without Node on the service PATH. */
@@ -39,7 +57,7 @@ export function nativeCodexExecutable(launcher: string): string {
   const platform = process.platform === "win32" ? "pc-windows-msvc" : process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl";
   const location = realpathSync(launcher);
   const pkg = /\.cmd$/i.test(location)
-    ? join(dirname(location), "node_modules", "@openai", "codex") : resolve(dirname(location), "..");
+    ? windowsNpmPackage(location, "@openai/codex") : resolve(dirname(location), "..");
   if (!file(join(pkg, "bin", "codex.js"))) return launcher;
   const native = "codex-" + process.platform + "-" + process.arch;
   for (const directory of [join(pkg, "node_modules", "@openai", native), join(dirname(pkg), native), pkg]) {
@@ -88,7 +106,7 @@ export function hostHarness(definition: HarnessDefinition) {
   const bindings: Record<string, string> = {};
   if (cli) {
     if (definition.id === "codex") bindings.CODEX_PATH = nativeCodexExecutable(cli);
-    if (definition.id === "claude-code") bindings.CLAUDE_CODE_EXECUTABLE = windowsClaudeExecutable(cli) ?? cli;
+    if (definition.id === "claude-code") bindings.CLAUDE_CODE_EXECUTABLE = claudeBinding(cli);
     if (definition.id === "zcode") bindings.ZCODE_BIN = cli;
     if (definition.id === "pi") {
       const directory = piPackage(cli);
