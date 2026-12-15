@@ -6,6 +6,7 @@ import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncDeliveryWebhookManager, DeliveryWebhookManager, type DeliveryRecord } from "../src/delivery-webhooks";
 import { EventBus } from "../src/event-bus";
 import { SqliteStore } from "../src/db";
+import { createApp } from "../src/server";
 import { FakeClock } from "../src/legacy/foundation";
 import type { SecretProvider } from "../src/providers";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -43,6 +44,26 @@ async function awaitDelivery(manager: AsyncDeliveryWebhookManager, subscriptionI
 }
 
 describe("delivery webhook manager", () => {
+  test("full PATCH changes only supplied settings and stops new deliveries while disabled", async () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    try {
+      const system = app.store.createBusinessSystem({ name: "partial update" });
+      const sub = app.deliveries.create({ businessSystemId: system.id, targetUrl: "https://receiver.example/hook",
+        eventTypes: ["run.completed"], secretRef: "secret://fixture", authKind: "bearer", maxAttempts: 3, backoffSeconds: 2, timeoutSeconds: 7 });
+      const patch = async (body: object) => app.fetch(new Request("http://localhost/api/v1/delivery-webhooks/" + sub.id,
+        { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+      expect((await patch({ enabled: false })).status).toBe(200);
+      const disabled = app.deliveries.get(sub.id)!;
+      expect(disabled).toEqual({ ...sub, updatedAt: disabled.updatedAt, enabled: false });
+      app.events.publish("run.completed", { business_system_id: system.id, run_id: "disabled" });
+      expect(app.deliveries.listDeliveries(sub.id)).toEqual([]);
+      expect((await patch({ max_attempts: 4 })).status).toBe(200);
+      expect(app.deliveries.get(sub.id)).toMatchObject({ enabled: false, maxAttempts: 4 });
+      expect((await patch({ enabled: "false", max_attempts: 2 })).status).toBe(400);
+      expect(app.deliveries.get(sub.id)?.maxAttempts).toBe(4);
+    } finally { await app.shutdown(); }
+  });
+
   test("AsyncDeliveryWebhookManager uses AsyncBusinessStore Repository methods", async () => {
     const source = await Bun.file(join(import.meta.dir, "..", "src", "delivery-webhooks.ts")).text();
     expect(source).toContain("export class AsyncDeliveryWebhookManager");

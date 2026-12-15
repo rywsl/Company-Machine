@@ -6,6 +6,8 @@
 
 同步控制面提供 `POST/GET /api/v1/business-systems/{id}/delivery-webhooks`、`PATCH/DELETE /api/v1/delivery-webhooks/{id}`、`GET /api/v1/deliveries/{id}` 和 `POST /api/v1/deliveries/{id}/retry|cancel`。投递使用 `x-mao-event-id`、`x-mao-timestamp` 与 `x-mao-signature: sha256=<HMAC-SHA256(timestamp.body)>`，也支持 Bearer。每个订阅按事件 ID 幂等，失败按指数退避并在超过 `max_attempts` 后进入 `failed`，响应状态与截断后的响应摘要持久化。删除或停用订阅不会删除历史投递记录。
 
+同步订阅的 PATCH 只修改请求中明确提供的配置项，字段类型错误时整次修改失败。单独提交 `{"enabled":false}` 保留地址、签名方式、凭据引用、事件范围与重试参数，停用期间的新事件不生成投递。
+
 Promise-only Bun.SQL 控制面提供 `/api/async/business-systems/{id}/delivery-webhooks`、`/api/async/delivery-webhooks/{id}`、`/api/async/deliveries/{id}` 和对应的 `retry`、`cancel` 路径。异步投递使用同一业务 payload、SecretProvider、签名头和幂等事件 ID，状态保存在异步状态 provider 中。
 
 Delivery Webhook 的订阅、投递状态和重试记录通过 Repository 参数绑定写入。URL、事件类型、项目范围和重试参数不会拼入 SQL，兼容性 Harness 覆盖重复事件、失败队列和业务系统隔离。
