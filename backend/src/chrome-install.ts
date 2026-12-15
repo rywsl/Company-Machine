@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { detectGeoIpCountry } from "../runtime/dockerhub-mirror";
+import { visitZipFiles } from "./business-archive-files";
+import { chromeFullVersion, locateChrome, pinnedChromeMajor } from "./chrome-locate";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid } from "./legacy/foundation";
 
@@ -62,6 +64,10 @@ const chromeVersion = (value: unknown): value is string => typeof value === "str
 export async function installedChrome(root: string): Promise<ChromeInstall | undefined> {
   const installation = await readFile(join(root, "current.json"), "utf8").then((raw: string) => JSON.parse(raw)).catch(() => undefined);
   if (!chromeVersion(installation?.version)) return;
+  const pinned = process.env.MAO_CHROME_CFT_VERSION?.trim();
+  if (pinned && pinned !== installation.version) return;
+  const major = pinnedChromeMajor();
+  if (major !== undefined && Number.parseInt(installation.version, 10) !== major) return;
   const { platform, executable } = chromePackage();
   if (installation.platform !== platform) return;
   const path = join(root, installation.version, executable);
@@ -89,6 +95,7 @@ async function resolvePackage(signal: AbortSignal): Promise<ChromePackage & { ur
   if (catalogDownloads && !catalogDownloads.some((entry: any) => entry?.platform === target.platform)) {
     throw new FactoryError("BROWSER_PLATFORM_UNSUPPORTED", "当前宿主平台没有可用的 Chrome for Testing");
   }
+  chromeFullVersion("Chrome/" + version);
   const base = await chromeDownloadBase();
   return { ...target, version, url: chromeArchiveUrl(base, version, target.platform) };
 }
@@ -138,14 +145,46 @@ async function downloadChrome(url: string, path: string, signal: AbortSignal, pr
   }
 }
 
-async function extractChrome(archive: string, target: string) {
-  const commands = process.platform === "win32" ? ["tar", "-xf", archive, "-C", target]
-    : process.platform === "darwin" ? ["ditto", "-x", "-k", archive, target]
-      : ["unzip", "-q", archive, "-d", target];
-  const executable = Bun.which(commands[0]);
-  if (!executable) throw new FactoryError("BROWSER_EXTRACTOR_UNAVAILABLE", "宿主缺少 Chrome 安装所需的解压工具");
-  const child = Bun.spawn([executable, ...commands.slice(1)], { stdout: "ignore", stderr: "ignore", timeout: 120_000 });
-  if (await child.exited !== 0) throw new FactoryError("BROWSER_EXTRACT_FAILED", "解压 Chrome 安装文件失败");
+async function extractChrome(archive: string, target: string, platform: string, signal: AbortSignal) {
+  const links: { path: string; to: string }[] = [];
+  let remaining = 2 * 1024 * 1024 * 1024;
+  let count = 0;
+  const invalid = () => new FactoryError("BROWSER_EXTRACT_FAILED", "Chrome 安装包目录、类型或解压大小无效");
+  try {
+    await visitZipFiles(archive, async ({ name, size, mode, extract }) => {
+      signal.throwIfAborted();
+      if (++count > 50_000 || size > remaining || !name.startsWith("chrome-" + platform + "/")) throw invalid();
+      remaining -= size;
+      const path = join(target, name);
+      const type = mode & 0xf000;
+      if (name.endsWith("/")) {
+        if (size || (type && type !== 0x4000)) throw invalid();
+        await mkdir(path, { recursive: true });
+        return;
+      }
+      if (type === 0xa000 && process.platform !== "win32") {
+        // Keep links as regular files until all writes finish, so no archive path can traverse a link.
+        if (!size || size > 4096) throw invalid();
+        await extract(path);
+        const to = await readFile(path, "utf8");
+        if (/[\\:\x00-\x1f]/.test(to) || to.split("/").some(part => !part || part === ".." || part === ".")) throw invalid();
+        links.push({ path, to });
+        return;
+      }
+      if (type && type !== 0x8000) throw invalid();
+      await extract(path);
+      if (process.platform !== "win32" && (mode & 0o111)) await chmod(path, 0o755);
+    });
+    for (const { path, to } of links) {
+      signal.throwIfAborted();
+      await unlink(path);
+      await symlink(to, path);
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof FactoryError) throw error;
+    throw new FactoryError("BROWSER_EXTRACT_FAILED", "无法解压 Chrome 安装包，请检查文件完整性、磁盘空间和写入权限");
+  }
 }
 
 export async function installChrome(root: string, signal: AbortSignal, progress: (value: number) => void): Promise<ChromeInstall> {
@@ -160,7 +199,7 @@ export async function installChrome(root: string, signal: AbortSignal, progress:
   await mkdir(files, { recursive: true, mode: 0o700 });
   try {
     await downloadChrome(target.url, zip, signal, progress);
-    await extractChrome(zip, files);
+    await extractChrome(zip, files, target.platform, signal);
     signal.throwIfAborted();
     if (!(await stat(join(files, target.executable)).catch(() => undefined))?.isFile()) {
       throw new FactoryError("BROWSER_BINARY_MISSING", "Chrome 安装文件缺少可执行程序");
@@ -178,5 +217,22 @@ export async function installChrome(root: string, signal: AbortSignal, progress:
     return { version: target.version, executable: join(final, target.executable) };
   } finally {
     await rm(staging, { force: true, recursive: true }).catch(() => undefined);
+  }
+}
+
+/** Browser workbench, research and offline printing share one executable selection policy. */
+export async function resolveChrome(settings: { chromeExecutable?: string; chromeRoot?: string },
+  install?: { signal: AbortSignal; progress: (value: number) => void }) {
+  const configured = settings.chromeExecutable ?? process.env.MAO_CHROME_EXECUTABLE;
+  const major = pinnedChromeMajor();
+  try {
+    return { executable: locateChrome(configured), major };
+  } catch (error) {
+    if (configured || !(error instanceof FactoryError) || error.code !== "BROWSER_CHROME_MISSING") throw error;
+    const cache = chromeCacheDirectory();
+    const installed = (settings.chromeRoot && await installedChrome(settings.chromeRoot))
+      || (install ? await installChrome(cache, install.signal, install.progress) : await installedChrome(cache));
+    if (!installed) throw error;
+    return { executable: installed.executable, major: Number.parseInt(installed.version, 10) };
   }
 }

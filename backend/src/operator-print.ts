@@ -4,8 +4,7 @@ import { lstat, open, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateSync } from "node:zlib";
-import { chromeCacheDirectory, installedChrome } from "./chrome-install";
-import { locateChrome, pinnedChromeMajor } from "./chrome-locate";
+import { resolveChrome } from "./chrome-install";
 import { ChromeSession } from "./chrome-session";
 import { FactoryError } from "./legacy/errors";
 import type { Clock } from "./legacy/foundation";
@@ -71,14 +70,7 @@ async function readStaged(directory: string, file: string, maxSize: number) {
 }
 
 export async function operatorPrintChrome(settings: Pick<PrintSettings, "chromeRoot" | "chromeExecutable">) {
-  const configured = settings.chromeExecutable ?? process.env.MAO_CHROME_EXECUTABLE;
-  if (configured) return { executable: locateChrome(configured), major: pinnedChromeMajor() };
-  const roots = [...(settings.chromeRoot ? [settings.chromeRoot] : []), chromeCacheDirectory()];
-  for (const root of roots) {
-    const installed = await installedChrome(root);
-    if (installed) return { executable: installed.executable, major: Number.parseInt(installed.version, 10) };
-  }
-  return { executable: locateChrome(), major: pinnedChromeMajor() };
+  return resolveChrome(settings);
 }
 
 function verifyPrintLayout(checks: TextCheck[]): number {
@@ -163,7 +155,8 @@ function verifyPdfGlyphs(pdf: Buffer, checks: readonly TextCheck[]) {
 async function printHtml(html: Buffer, checks: TextCheck[], settings: PrintSettings, signal: AbortSignal) {
   let text: string;
   try { text = decoder.decode(html); } catch { throw invalidPrintInput(); }
-  const chrome = await operatorPrintChrome(settings);
+  const chrome = await resolveChrome(settings, { signal, progress: () => {} });
+  signal.throwIfAborted();
   const profile = mkdtempSync(join(tmpdir(), "mao-operator-print-"));
   const createBrowser = ChromeSession.start(chrome.executable, profile, settings.clock, { native: false, offline: true, pinnedMajor: chrome.major });
   const close = () => { void createBrowser.then(browser => browser.close()).catch(() => undefined); };

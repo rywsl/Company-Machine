@@ -211,6 +211,16 @@ function zipSizes(header: Buffer, extra: Buffer): [number, number, number] {
 }
 
 export async function extractBusinessZip(path: string, destination: string): Promise<void> {
+  return visitZipFiles(path, async ({ name, mode, extract }) => {
+    if ((mode & 0xf000) !== 0 && (mode & 0xf000) !== 0x8000) throw new Error("ZIP entry is not a regular file");
+    await extract(join(destination, safeArchivePath(name)));
+  });
+}
+
+/** Shared streaming decoder. Callers decide which entry types to accept and where to write them. */
+export async function visitZipFiles(path: string, visit: (entry: {
+  name: string; mode: number; size: number; extract: (destination: string) => Promise<void>;
+}) => Promise<void>): Promise<void> {
   const file = await open(path, "r");
   try {
     const reader = new ArchiveReader(file, (await file.stat()).size);
@@ -225,12 +235,11 @@ export async function extractBusinessZip(path: string, destination: string): Pro
       const raw = await reader.read(cursor + 46, nameLength + extraLength);
       cursor += 46 + raw.length + header.readUInt16LE(32);
       if (cursor > directory.start + directory.size) throw new Error("ZIP entry is outside the central directory");
-      const name = safeArchivePath(decoder.decode(raw.subarray(0, nameLength)));
-      const key = name.toLowerCase();
+      const name = decoder.decode(raw.subarray(0, nameLength));
+      const key = safeArchivePath(name.replace(/\/$/, "")).toLowerCase();
       if (names.has(key)) throw new Error("duplicate archive path");
       names.add(key);
       const mode = header.readUInt32LE(38) >>> 16;
-      if ((mode & 0xf000) !== 0 && (mode & 0xf000) !== 0x8000) throw new Error("ZIP entry is not a regular file");
       const flags = header.readUInt16LE(8);
       const method = header.readUInt16LE(10);
       if ((flags & ~(utf8 | entryDataDescriptor | 6)) || ![0, 8].includes(method)) throw new Error("unsupported ZIP entry");
@@ -242,7 +251,8 @@ export async function extractBusinessZip(path: string, destination: string): Pro
       if (!(await reader.read(offset + 30, nameLength)).equals(raw.subarray(0, nameLength))) throw new Error("ZIP filenames disagree");
       const start = offset + 30 + nameLength + local.readUInt16LE(28);
       if (!Number.isSafeInteger(start + compressed) || start + compressed > directory.start) throw new Error("ZIP file data overlaps its directory");
-      await extractZipEntry(reader, join(destination, name), start, compressed, size, method, header.readUInt32LE(16));
+      await visit({ name, mode, size, extract: destination =>
+        extractZipEntry(reader, destination, start, compressed, size, method, header.readUInt32LE(16)) });
     }
     if (cursor !== directory.start + directory.size) throw new Error("unexpected ZIP directory entries");
   } finally {
