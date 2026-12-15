@@ -114,6 +114,9 @@ export type MachineDevelopmentState = {
     id: string;
     commit: string;
     sourceRef?: string;
+    publishedSourceRef?: string;
+    publishedReleaseId?: string | null;
+    publishedOwnershipDigest?: string;
     owner: string;
     ownershipDigest: string;
     createdAt: string;
@@ -252,6 +255,28 @@ export function machineOwnership(manifest: MachineRuntimeManifest): MachineOwner
 
 export function machineOwnershipDigest(manifest: MachineRuntimeManifest): string {
   return digestBytes(canonicalBytes(machineOwnership(manifest)));
+}
+
+export type MachineTrial = {
+  revisionId: string; owner: string; sourceRef: string; publishedSourceRef: string; ownershipDigest: string; key: string;
+};
+
+export function privateMachineTrial(state: MachineDevelopmentState | undefined, owner: string, revisionId: string,
+  publishedSourceRef?: string): MachineTrial {
+  const revision = state?.privateRevisions?.find(item => item.id === revisionId && item.owner === owner);
+  if (!state || !revision || !(state.editors?.includes(owner) || state.approval?.scope.publishers.includes(owner))) {
+    machineFailure("MACHINE_REVISION_FORBIDDEN", "私有修订仅供仍获开发授权的所有者试运行。请通过 machine.dev.status 核对授权和修订");
+  }
+  if (!publishedSourceRef || revision.publishedSourceRef !== publishedSourceRef
+    || revision.publishedOwnershipDigest !== revision.ownershipDigest
+    || revision.publishedReleaseId !== (state.active?.id ?? null)
+    || !revision.sourceRef || !/^cas:\/\/sha256:[a-f0-9]{64}$/.test(revision.sourceRef)
+    || !/^sha256:[a-f0-9]{64}$/.test(revision.ownershipDigest)
+    || state.active && revision.ownershipDigest !== machineOwnershipDigest(state.active.runtime)) {
+    machineFailure("MACHINE_REVISION_STALE", "发布基线或归属已变更，请用 machine.dev.checkout 重新检出，合并后提交新修订");
+  }
+  return { revisionId, owner, sourceRef: revision.sourceRef, publishedSourceRef, ownershipDigest: revision.ownershipDigest,
+    key: digestBytes(canonicalBytes([owner, revisionId])) };
 }
 
 export function machinePathOwner(manifest: MachineRuntimeManifest, path: string, operatorId?: string): "foreman" | "operator" {
