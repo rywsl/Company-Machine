@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, harnessPrompt, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
-import { AcpTransport, decodeAcpLine } from "../src/acp";
+import { AcpTransport, decodeAcpLine, defaultAcpSpawn } from "../src/acp";
+import { hostHarness } from "../src/harness-local";
+import { adapterOnlyRelease, releaseDirectory } from "../src/harness-adapters";
+import { openObjectiveWorkerMcp, objectiveWorkerMcpBridge } from "../src/objective-worker-mcp";
+import { operatorAcpPermission } from "../src/operator-acp-permission";
 import { harnessEventOfficialFailure, harnessEventTerminal } from "../src/harness";
 import type { HarnessEvent, HarnessSession, HarnessSessionRequest } from "../src/harness";
 import { writePlatformContract } from "../src/platform-contract";
@@ -15,6 +19,80 @@ import { installArchiveFiles } from "../../deploy/harness/native-release";
 const acpRequest = { task: "构建项目", contract: "你是厂长", model: "kimi", cwd: "/workspace" };
 const acpDefinition = officialHarness("kimi-code")!;
 const encoder = new TextEncoder();
+
+test("reuses a host ACP program and the selected CLI without installing packages or passing unrelated credentials", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao native acp "));
+  const previous = process.env.FACTORY_ROOT;
+  const marker = process.env.MAO_HARNESS_UNRELATED_SECRET;
+  try {
+    process.env.FACTORY_ROOT = root;
+    process.env.MAO_HARNESS_UNRELATED_SECRET = "do-not-forward";
+    for (const runtime of ["codex", "claude-code"] as const) {
+      const key = runtime === "codex" ? "CODEX_PATH" : "CLAUDE_CODE_EXECUTABLE";
+      const inspect = "console.log(JSON.stringify({cli:process.env." + key + ",other:process.env.MAO_HARNESS_UNRELATED_SECRET}))";
+      setActivePlatformSettingsOverride({ runtime: { provider: "local" }, acp: {
+        enabled: { [runtime]: true }, overrides: { [runtime]: { executable: process.execPath, acpExecutable: process.execPath, acpArgs: ["-e", inspect] } },
+      } });
+      const definition = officialHarness(runtime)!;
+      expect(hostHarness(definition).bindings[key]).toBe(process.execPath);
+      expect(officialAcpExecutable(definition, "container")).toEqual([definition.acpExecutable]);
+      const child = await defaultAcpSpawn(officialAcpExecutable(definition), {
+        cwd: root, env: {}, stdout: "pipe", stdin: "pipe", runtimeId: runtime,
+      });
+      try {
+        expect(JSON.parse(await new Response(child.stdout).text())).toEqual({ cli: process.execPath });
+      } finally { await child.kill(); }
+      expect(existsSync(join(root, "harness"))).toBe(false);
+    }
+  } finally {
+    setActivePlatformSettingsOverride({});
+    if (previous === undefined) delete process.env.FACTORY_ROOT; else process.env.FACTORY_ROOT = previous;
+    if (marker === undefined) delete process.env.MAO_HARNESS_UNRELATED_SECRET; else process.env.MAO_HARNESS_UNRELATED_SECRET = marker;
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("keeps pinned ACP adapters without downloading a second host CLI", () => {
+  for (const [runtime, adapter, omitted] of [
+    ["codex", "@agentclientprotocol/codex-acp", "@openai/codex"],
+    ["claude-code", "@agentclientprotocol/claude-agent-acp", "@anthropic-ai/claude-agent-sdk-"],
+    ["pi", "@openma/pi-acp", "@earendil-works/pi-coding-agent"],
+  ]) {
+    const source = readFileSync(join(releaseDirectory, runtime, "bun.lock"), "utf8");
+    const { lock, manifest } = adapterOnlyRelease(runtime, source);
+    expect(source).toContain(omitted);
+    expect(JSON.stringify(lock)).not.toContain(omitted);
+    expect(Object.keys(manifest.dependencies ?? {})).toEqual([adapter]);
+    expect(lock.packages[adapter][3]).toMatch(/^sha512-/);
+    expect(source).toContain(lock.packages[adapter][3]);
+    expect(lock.packages["node-win-x64"]).toBeDefined();
+    expect(lock.packages["node-linux-arm64"]).toBeDefined();
+    expect(lock.packages["node-bin-darwin-arm64"]).toBeDefined();
+  }
+});
+
+test("confines native Operator permission to a single mailbox call and assigned files", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-native-grants-"));
+  try {
+    const platform = writePlatformContract(join(root, "platform"), "operator");
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    const permission = operatorAcpPermission({ ...acpRequest, operatorPermissionActive: () => true, operatorMailbox: root,
+      machineWorkspace: workspace, platformContractRoot: platform });
+    const ask = async (id: string, kind: string, rawInput: object) => (await permission({
+      sessionId: "s", toolCall: { toolCallId: id, kind, rawInput },
+      options: [{ kind: "allow_once", optionId: "yes" }, { kind: "reject_once", optionId: "no" }],
+    }, "s")).optionId;
+    const call = { command: ["bun", join(platform, "machine.mjs"), "machine.call", '{"machineId":"test"}'] };
+    expect(await ask("1", "execute", call)).toBe("yes");
+    expect(await ask("1", "execute", call)).toBe("no");
+    expect(await ask("2", "execute", { command: ["bun", "unknown.mjs", "machine.call"] })).toBe("no");
+    expect(await ask("3", "read", { path: join(platform, "machine.mjs") })).toBe("yes");
+    expect(await ask("4", "edit", { path: join(platform, "machine.mjs") })).toBe("no");
+    expect(await ask("5", "edit", { path: join(workspace, "code.ts") })).toBe("yes");
+    expect(await ask("6", "edit", { path: join(root, "other.ts") })).toBe("no");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("extracts the selected Harness file from an XZ release or Windows ZIP regardless of the URL suffix", { timeout: 30_000 }, async () => {
   const xz = "/Td6WFoAAATm1rRGAgAhARYAAAB0L+Wj4Cf/AJJdADecCtoz3oJoblcRyq9vx22Yrm7IEWCtwD8kZesg/7t7yhyzEsFGcVfB030YyccZJP7Mrvzwe705bWlzfkfqi3GSfc4Ygthqz1UhQMlWK0CISZZmRjGsY/3XaQe2O3xnrimYCdKNolP7XyDGjX/G9M88bf+1A/0FJgdqi74CYCus2gISU6X/F7hqS0CrGegArWEAAAAABy9QxKudXUYAAa4BgFAAAHgVxlyxxGf7AgAAAAAEWVo=";
@@ -506,6 +584,48 @@ async function collectPrompt(session: HarnessSession): Promise<HarnessEvent[]> {
 }
 
 describe("official Harness boundary", () => {
+  test("inherits the current local ACP model without sending a literal default model", async () => {
+    for (const runtime of ["codex", "claude-code", "kimi-code"]) {
+      const fixture = terminalFixture([
+        frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+        frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "native", configOptions: runtime === "claude-code" ? [] : [
+          { id: "model", category: "model", currentValue: "installed", options: [{ value: "installed" }] },
+        ] } }),
+        frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+      ], false, officialHarness(runtime)!);
+      await collectPrompt(await fixture.transport.start({ ...acpRequest, model: "default", requireModelSelection: true,
+        foremanMailbox: "session-mailbox" }));
+      expect(fixture.writes.map(message => message.method)).toEqual(["initialize", "session/new", "session/prompt"]);
+      if (runtime === "codex") expect(fixture.writes[1].params?.additionalDirectories).toEqual([join("session-mailbox", "requests")]);
+    }
+  });
+
+  test("starts the native Objective Worker MCP bridge with Bun and a private mailbox", { timeout: 15_000 }, async () => {
+    setActivePlatformSettingsOverride({ runtime: { provider: "local" } });
+    const mcp = openObjectiveWorkerMcp(async () => "run", async () => null);
+    try {
+      const fixture = terminalFixture([
+        frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+        frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "native" } }),
+        frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+      ]);
+      await collectPrompt(await fixture.transport.start({ ...acpRequest, objectiveWorkerMcp: mcp, network: "none" }));
+      expect(fixture.writes[1].params?.mcpServers).toEqual([{ name: "factory", command: process.execPath,
+        args: [objectiveWorkerMcpBridge, mcp.root], env: [] }]);
+      const child = Bun.spawn([process.execPath, objectiveWorkerMcpBridge, mcp.root], {
+        cwd: mcp.root, stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout: 10_000,
+      });
+      child.stdin!.write(frame({ jsonrpc: "2.0", id: 1, method: "initialize" }));
+      child.stdin!.end();
+      const result = await new Response(child.stdout).text();
+      expect(await child.exited).toBe(0);
+      expect(JSON.parse(result)).toMatchObject({ id: 1, result: { serverInfo: { name: "factory" } } });
+    } finally {
+      setActivePlatformSettingsOverride({});
+      await mcp.close();
+    }
+  });
+
   test("lists the supported official Harnesses and prefers ACP where declared", () => {
     const definitions = officialHarnesses();
     expect(definitions.map((item) => item.id)).toEqual([

@@ -38,7 +38,20 @@ export async function installArchiveFiles(bytes: Uint8Array, root: string, selec
   };
   const signature = Buffer.from(bytes.subarray(0, 6)).toString("hex");
   // Windows Antigravity ships ZIP. ZCode's x64 release is XZ despite its URL suffix.
-  if (signature.startsWith("504b0304") || signature === "fd377a585a00") {
+  if (signature.startsWith("504b0304")) {
+    // The Windows host uses MAO's streaming ZIP reader. Linux image builds only use tar releases.
+    const { visitZipFiles } = await import("../../backend/src/business-archive-files");
+    const staging = mkdtempSync(join(tmpdir(), "mao-harness-zip-"));
+    try {
+      const archive = join(staging, "release.zip");
+      await Bun.write(archive, bytes);
+      await visitZipFiles(archive, async ({ name, mode, extract }) => {
+        if (name.endsWith("/") || (mode & 0xf000) !== 0 && (mode & 0xf000) !== 0x8000) return;
+        const target = select(name);
+        if (target) await write(target, extract);
+      });
+    } finally { rmSync(staging, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
+  } else if (signature === "fd377a585a00") {
     const staging = mkdtempSync(join(tmpdir(), "mao-harness-archive-"));
     try {
       const archive = join(staging, "release.archive");

@@ -2,12 +2,14 @@ import { rememberThinkingOptions } from "./thinking-capabilities";
 import { operatorAcpPermission } from "./operator-acp-permission";
 import { delimiter, dirname, join } from "node:path";
 import { bundledNode, ensureHarnessAdapter, releaseEntry } from "./harness-adapters";
+import { findHostExecutable, hostHarness } from "./harness-local";
+import { isLocalRuntime } from "../runtime/local-mode";
 import { officialHarness } from "./harness";
 import { getActivePlatformSettings } from "./platform-settings";
 import type { HarnessDefinition, HarnessEvent, HarnessPlanEntry, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
 import { decodeOfficialLine, harnessPrompt, officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
-import { objectiveWorkerToolFromTitle, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
+import { objectiveWorkerToolFromTitle, objectiveWorkerMcpBridge, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { materialOutputRoot } from "./material-files";
 import { operatorMailboxTarget } from "./platform-contract";
 import { machineWorkspaceTarget } from "./machine-development-types";
@@ -27,6 +29,10 @@ export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cw
   & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string; runtimeId?: string; zcodeModel?: string }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
+
+function inheritModel(request: HarnessSessionRequest) {
+  return !request.containerImage && (!request.model || request.model === "default");
+}
 
 /** Only an explicit normal turn end can be considered for business acceptance. */
 export function acpStopOutcome(stopReason: unknown) {
@@ -483,12 +489,14 @@ class AcpSession implements HarnessSession {
     const additionalDirectories = [
       ...(request.containerImage && request.operatorWritableWorkspace && request.materialFiles ? [materialOutputRoot] : []),
       ...(request.operatorMailbox ? [request.containerImage ? operatorMailboxTarget + "/requests" : join(request.operatorMailbox, "requests")] : []),
+      ...(!request.containerImage && request.foremanMailbox ? [join(request.foremanMailbox, "requests")] : []),
       ...(request.machineWorkspace ? [request.containerImage ? machineWorkspaceTarget : request.machineWorkspace] : []),
     ];
     const mcpServers = [
       ...(request.mcpServers ?? []),
       ...(this.workerMcp ? [{
-        name: "factory", command: objectiveWorkerMcpNode, args: [objectiveWorkerMcpTarget + "/bridge.mjs"], env: [],
+        name: "factory", command: request.containerImage ? objectiveWorkerMcpNode : process.execPath,
+        args: request.containerImage ? [objectiveWorkerMcpTarget + "/bridge.mjs"] : [objectiveWorkerMcpBridge, this.workerMcp.root], env: [],
       }] : []),
     ];
     const workspace = {
@@ -530,11 +538,14 @@ class AcpSession implements HarnessSession {
     }
     const configuredModel = modelOption(sessionState);
     const option = configuredModel ?? legacyModelOption(sessionState);
-    if (!option && request.requireModelSelection && !nativeModel) {
+    const inherit = inheritModel(request);
+    if (!inherit && !option && request.requireModelSelection && !nativeModel) {
       throw new Error("此官方 Harness 未提供 ACP 模型选择");
     }
-    const selectedModel = option ? resolveRequestedModel(option, request.model, request.thinkingEffort) : undefined;
-    if (option && ((option.currentValue ?? option.current_value) !== selectedModel || selectedModel === undefined)) {
+    const current = option?.currentValue ?? option?.current_value;
+    const selectedModel = inherit ? (typeof current === "string" ? current : undefined)
+      : option ? resolveRequestedModel(option, request.model, request.thinkingEffort) : undefined;
+    if (!inherit && option && (current !== selectedModel || selectedModel === undefined)) {
       if (!selectedModel || (configuredModel && typeof option.id !== "string")) {
         const available = optionValues(option.options).slice(0, 12).join(",");
         throw new Error(`此官方 Harness 未提供配置的模型${available ? `（可选: ${available}）` : ""}`);
@@ -555,10 +566,11 @@ class AcpSession implements HarnessSession {
       }
     }
     const effortOption = optionFor(sessionState, "thinkingEffort");
-    const variants = optionValues(option?.options).filter(id => modelKey(id) === modelKey(request.model));
+    const effectiveModel = inherit && selectedModel ? selectedModel : request.model;
+    const variants = optionValues(option?.options).filter(id => modelKey(id) === modelKey(effectiveModel));
     const variantLevels = variants.flatMap(id => id.match(/\[([a-z]+)\]$/)?.[1] ?? []);
     if (selectedModel || nativeModel) {
-      rememberThinkingOptions({ runtime: definition.id, model: request.model, base_url: request.egressBaseUrl,
+      rememberThinkingOptions({ runtime: definition.id, model: effectiveModel, base_url: request.egressBaseUrl,
         execution_mode: request.containerImage ? "trusted_container" : "native_host", image: request.containerImage },
         effortOption ? optionValues(effortOption.options) : variantLevels);
     }
@@ -994,13 +1006,16 @@ export class AcpTransport implements HarnessTransport {
 
   async start(request: HarnessSessionRequest, signal?: AbortSignal): Promise<HarnessSession> {
     const nativeModel = !this.argvSuffix.length && this.definition.id === "kimi-code";
-    if (request.objectiveWorkerMcp && (!nativeModel || !request.containerImage || request.network !== "none" || request.trustedForeman || request.resumeId)) {
+    if (request.objectiveWorkerMcp && (!nativeModel || (!request.containerImage && !isLocalRuntime()) || request.network !== "none" || request.trustedForeman || request.resumeId)) {
       throw new Error("Objective Worker MCP requires a new offline Kimi Code ACP session");
     }
     const args = this.argvSuffix.length ? this.argvSuffix
-      : nativeModel ? ["--model", request.model, ...(request.trustedForeman ? ["--auto"] : []), "acp"] : [];
+      : nativeModel ? [...(inheritModel(request) ? [] : ["--model", request.model]), ...(request.trustedForeman ? ["--auto"] : []), "acp"] : [];
     const command = this.argvSuffix.length ? [this.definition.executable, ...this.argvSuffix] : [...officialAcpExecutable(this.definition, request.containerImage), ...args];
     const launchEnv = { ...request.env };
+    if (!request.containerImage && this.definition.id === "pi" && launchEnv.MAO_PI_BASE_URL && !inheritModel(request)) {
+      launchEnv.PI_ACP_MODEL = request.model;
+    }
     if (this.definition.id === "codex" && unattendedCodexForeman(request)) launchEnv.INITIAL_AGENT_MODE = "agent-full-access";
     if (this.definition.id === "codex" && launchEnv.OPENAI_BASE_URL) {
       launchEnv.MODEL_PROVIDER = "mao_openai";
@@ -1034,15 +1049,25 @@ export async function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpa
   const definition = officialHarness(options.runtimeId ?? "");
   if (!definition) throw new Error("Harness 未配置");
   if (!getActivePlatformSettings().acp.enabled[definition.id]) throw new Error(definition.displayName + " 尚未启用");
-  if (!options.containerImage && !Bun.which(argv[0])) {
-    const root = await ensureHarnessAdapter(definition);
+  if (!options.containerImage) {
+    const host = hostHarness(definition);
+    const root = await ensureHarnessAdapter(definition, undefined, host);
+    const env: Record<string, string> = { ...options.env, ...host.bindings };
+    const configHome = definition.id === "codex" ? "CODEX_HOME" : definition.id === "claude-code" ? "CLAUDE_CONFIG_DIR" : undefined;
+    if (configHome && !options.egressBaseUrl && process.env[configHome]) env[configHome] ??= process.env[configHome]!;
+    if (!root) {
+      if (!host.adapter) throw new Error("本机 ACP 程序不存在");
+      const node = findHostExecutable("node");
+      env.PATH = [dirname(process.execPath), ...(node ? [dirname(node)] : []), process.env.PATH].filter(Boolean).join(delimiter);
+      return spawnOfficialProcess([host.adapter, ...argv.slice(1)], { ...options, env });
+    }
     const node = bundledNode(root);
     const launch = definition.id === "antigravity-cli"
       ? [join(root, process.platform === "win32" ? "agy.exe" : "agy")]
       : [node, releaseEntry(root, definition)];
-    const env = { ...options.env, PATH: [dirname(node), join(root, "node_modules", ".bin"), process.env.PATH].join(delimiter) };
-    if (definition.id === "pi") Object.assign(env, { PI_ACP_PI_PACKAGE_DIR: join(root, "node_modules", "@earendil-works/pi-coding-agent") });
-    if (definition.id === "zcode") Object.assign(env, { ZCODE_BIN: join(root, "glm/zcode.cjs") });
+    env.PATH = [dirname(node), dirname(process.execPath), join(root, "node_modules", ".bin"), process.env.PATH].filter(Boolean).join(delimiter);
+    if (definition.id === "pi") env.PI_ACP_PI_PACKAGE_DIR ??= join(root, "node_modules", "@earendil-works/pi-coding-agent");
+    if (definition.id === "zcode") env.ZCODE_BIN ??= join(root, "glm/zcode.cjs");
     return spawnOfficialProcess(argv, { ...options, env, localLaunch: launch });
   }
   return spawnOfficialProcess(argv, options);
