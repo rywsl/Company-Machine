@@ -10,6 +10,8 @@
 
 Promise-only Bun.SQL 控制面提供 `/api/async/business-systems/{id}/delivery-webhooks`、`/api/async/delivery-webhooks/{id}`、`/api/async/deliveries/{id}` 和对应的 `retry`、`cancel` 路径。异步投递使用同一业务 payload、SecretProvider、签名头和幂等事件 ID，状态保存在异步状态 provider 中。
 
+读取密钥后，发送者须在数据库原子领取已到期、仍启用的投递。密钥不存在或读取失败也消耗一次尝试，到达 `max_attempts` 即停止自动重试。重启遵守已保存的重试时间与在途租约。只有当前领取者可以结算并写入成功或失败事件。取消排队中的请求后不得发出请求，取消在途请求会尝试中止本地 HTTP 操作，无法撤回接收方已收到的数据。迟到结果与手动重试均不能重新激活已取消或已成功的投递。
+
 Delivery Webhook 的订阅、投递状态和重试记录通过 Repository 参数绑定写入。URL、事件类型、项目范围和重试参数不会拼入 SQL，兼容性 Harness 覆盖重复事件、失败队列和业务系统隔离。
 
 > 规范性文档，M2。模块：`mao.egress`。

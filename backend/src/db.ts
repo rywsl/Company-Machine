@@ -193,6 +193,8 @@ const visibleDelivery = `NOT EXISTS (
   SELECT 1 FROM delivery_webhooks AS webhook JOIN business_recycle_bin AS recycle ON recycle.business_system_id=webhook.business_system_id
   WHERE webhook.id=deliveries.subscription_id
 )`;
+const dueDelivery = `((status='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?))
+  OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))`;
 
 export class SqliteStore {
   readonly db: StateDatabase;
@@ -669,6 +671,8 @@ export class SqliteStore {
       );
       CREATE INDEX IF NOT EXISTS deliveries_subscription ON deliveries(subscription_id, created_at);
     `);
+    this.addColumnIfMissing("deliveries", "claim_token", "TEXT");
+    this.addColumnIfMissing("deliveries", "claim_until", "TEXT");
   }
 
   createDeliveryWebhook(input: Record<string, unknown>): void {
@@ -721,21 +725,44 @@ export class SqliteStore {
     }
   }
 
-  updateDelivery(id: string, input: Record<string, unknown>): void {
-    this.db.query(`UPDATE deliveries SET status=?,next_attempt_at=?,last_error=?,response_status=?,response_summary=?,updated_at=? WHERE id=? AND ${visibleDelivery}`)
-      .run(String(input.status), input.nextAttemptAt ?? null, input.lastError ?? null, input.responseStatus ?? null, input.responseSummary ?? null, String(input.updatedAt), id);
+  retryDelivery(id: string): boolean {
+    return Boolean(this.db.query(`UPDATE deliveries SET attempts=CASE WHEN status='failed' THEN 0 ELSE attempts END,
+      status='queued',next_attempt_at=NULL,last_error=NULL,response_status=NULL,response_summary=NULL,updated_at=?
+      WHERE id=? AND status IN ('queued','failed') AND ${visibleDelivery}`).run(this.timestamp(), id).changes);
   }
 
-  markDeliveryQueued(id: string, updatedAt: string): void {
-    this.db.query("UPDATE deliveries SET status='queued',updated_at=? WHERE id=?").run(updatedAt, id);
+  cancelDelivery(id: string): boolean {
+    return Boolean(this.db.query(`UPDATE deliveries SET status='cancelled',next_attempt_at=NULL,claim_token=NULL,claim_until=NULL,updated_at=?
+      WHERE id=? AND status IN ('queued','delivering') AND ${visibleDelivery}`).run(this.timestamp(), id).changes);
   }
 
-  markDeliveryDelivering(id: string, updatedAt: string): void {
-    this.db.query("UPDATE deliveries SET status='delivering',attempts=attempts+1,updated_at=? WHERE id=?").run(updatedAt, id);
+  claimDelivery(id: string, token: string, now: string, until: string): number | undefined {
+    return this.db.transaction(() => {
+      const changed = this.db.query(`UPDATE deliveries SET status='delivering',attempts=attempts+1,next_attempt_at=NULL,
+        claim_token=?,claim_until=?,updated_at=? WHERE id=? AND ${dueDelivery} AND ${visibleDelivery}
+        AND EXISTS (SELECT 1 FROM delivery_webhooks WHERE id=deliveries.subscription_id AND enabled=1 AND max_attempts>deliveries.attempts)`)
+        .run(token, until, now, id, now, now);
+      if (!changed.changes) return;
+      return this.db.query<{ attempts: number }>("SELECT attempts FROM deliveries WHERE id=? AND claim_token=?").get(id, token)?.attempts;
+    }).immediate();
   }
 
-  markDeliveryDelivered(id: string, status: number, summary: string, updatedAt: string): void {
-    this.db.query("UPDATE deliveries SET status='delivered',response_status=?,response_summary=?,updated_at=? WHERE id=?").run(status, summary, updatedAt, id);
+  settleDelivery(id: string, token: string | undefined, now: string,
+    outcome: { status: "delivered" | "failed" | "queued"; nextAttemptAt?: string; error?: string; responseStatus?: number; summary?: string },
+    eventData: Record<string, unknown>): Event | undefined {
+    return this.db.transaction(() => {
+      // A crashed worker's last attempt can expire without a surviving token holder.
+      const condition = token ? "status='delivering' AND claim_token=?"
+        : `${dueDelivery} AND EXISTS (SELECT 1 FROM delivery_webhooks WHERE id=deliveries.subscription_id AND enabled=1 AND max_attempts<=deliveries.attempts)`;
+      if (!token && outcome.status !== "failed") throw new Error("A delivery claim is required");
+      const changed = this.db.query(`UPDATE deliveries SET status=?,next_attempt_at=?,last_error=?,response_status=?,response_summary=?,
+        claim_token=NULL,claim_until=NULL,updated_at=? WHERE id=? AND ${visibleDelivery} AND ${condition}`)
+        .run(outcome.status, outcome.nextAttemptAt ?? null, outcome.error ?? null, outcome.responseStatus ?? null, outcome.summary ?? null,
+          now, id, ...(token ? [token] : [now, now]));
+      if (changed.changes && outcome.status !== "queued") {
+        return this.appendEvent(outcome.status === "delivered" ? "delivery.completed" : "delivery.failed", { ...eventData, status: outcome.status });
+      }
+    }).immediate();
   }
 
   listBusinessSystemSummaries(includeControls = false): Array<Pick<BusinessSystem, "id" | "name" | "status"> & { description?: string; hidden?: boolean }> {
