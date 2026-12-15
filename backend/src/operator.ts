@@ -366,9 +366,10 @@ export class OperatorCoordinator {
       mailbox = openOperatorMailbox((value) => {
         waitingForForeman = this.reportSignal(unit, claimed, value, "script", owner.token, outputIds);
       }, calls);
-      child = Bun.spawn([process.execPath, scriptPath], {
-        cwd: this.cwd,
+      child = Bun.spawn([process.execPath, "--no-env-file", scriptPath], {
+        cwd: root,
         env: {
+          HOME: root, USERPROFILE: root, TEMP: root, TMP: root, TMPDIR: root,
           MAO_OPERATOR_MODE: "script",
           MAO_BUSINESS_SYSTEM_ID: unit.businessSystemId,
           ...(projectId ? { MAO_PROJECT_ID: projectId } : {}),
@@ -566,7 +567,7 @@ export class OperatorCoordinator {
       // path. Repository cloning is explicitly deferred to the container.
       const needsHostMounts = ownProject?.sources.some((source) => source.kind !== "repo_url") === true;
       if (ownProject && this.options.prepareSources && (!profile.image || needsHostMounts)) {
-        const sourceOptions = profile.image ? { cloneRepositories: false } : { native: true };
+        const sourceOptions = { cloneRepositories: false, native: !profile.image };
         await turn.wait(this.options.prepareSources(ownProject, sourceOptions).then((result) => {
           if (finishing) result?.close();
           else sourceMounts = result;
@@ -692,7 +693,7 @@ export class OperatorCoordinator {
         requireModelSelection: explicitModel,
         continueTruncatedText: true,
         env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
-        cwd: this.cwd,
+        cwd: !profile.image && operatorMailbox ? machineWorkspace ?? operatorMailbox.root : this.cwd,
         containerImage: profile.image,
         network: startup.network,
         allowOperatorBridge: startup.network === "bridge",

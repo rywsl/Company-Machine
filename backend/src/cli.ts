@@ -420,6 +420,7 @@ async function runCommand(argv: string[]): Promise<number> {
         const result: Record<string, unknown> = { provider: provider.name, health };
         if (image) {
           try {
+            if (provider.name === "local") throw new Error("本机模式不运行容器镜像");
             const resolved = provider.ensureImage ? await provider.ensureImage(image) : await provider.resolveImage(image);
             result.image = { requested: image, resolved, state: "ready" };
           } catch (error) {

@@ -26,7 +26,7 @@ import type { ContainerProvider, Mount } from "../runtime/podman";
 import { configurationFaultTargets, foremanQuestionFromSignal, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
-import { isOfflineObjectiveProfile } from "./objective-discovery";
+import { isLocalObjectiveProfile, isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
 import { foremanActionContext } from "./foreman-action-context";
@@ -210,7 +210,7 @@ export async function executeAsyncMachine(runId: string, unitRunId: string, stor
   if (sources.length && !prepared) {
     signal?.throwIfAborted();
     const foreman = (await store.listHarnessProfiles()).find(({ role }) => role === "foreman");
-    if (foreman?.execution_mode === "trusted_container" && foreman.image && sources.some(({ kind }) => kind === "repo_url")) {
+    if ((foreman?.execution_mode === "native_host" || foreman?.execution_mode === "trusted_container" && foreman.image) && sources.some(({ kind }) => kind === "repo_url")) {
       signal?.throwIfAborted();
       const pending = await store.recordOperatorSignalAndWake({
         runId, unitRunId, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: project.id,
@@ -268,7 +268,10 @@ function foremanTurn(): HarnessTurn {
 }
 
 export function offlineObjectiveProfileDigest(profile: Profile): string {
-  return digestBytes(canonicalBytes({ runtime: profile.runtime, model: profile.model ?? "", image: profile.image, network: profile.network }));
+  const binding = isLocalObjectiveProfile(profile)
+    ? { execution_mode: "native_host", id: profile.id, base_url: profile.base_url ?? "", network: profile.network ?? null }
+    : { image: profile.image, network: profile.network };
+  return digestBytes(canonicalBytes({ runtime: profile.runtime, model: profile.model ?? "", ...binding }));
 }
 
 export async function runOfflineObjectiveHarness(
@@ -276,10 +279,27 @@ export async function runOfflineObjectiveHarness(
   options: Pick<AsyncCoordinatorOptions, "cwd" | "spawn" | "acpSpawn">,
   objectiveWorkerMcp?: ObjectiveWorkerMcp,
 ): Promise<unknown> {
+  const local = isLocalObjectiveProfile(profile);
+  const root = local ? mkdtempSync(join(tmpdir(), "mao-objective-")) : undefined;
+  try {
+    return await runObjectiveSession(turn, profile, task, contract, options, root, objectiveWorkerMcp);
+  } finally {
+    if (root) {
+      await turn.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+}
+
+async function runObjectiveSession(
+  turn: HarnessTurn, profile: Profile, task: string, contract: string,
+  options: Pick<AsyncCoordinatorOptions, "cwd" | "spawn" | "acpSpawn">, workspace?: string,
+  objectiveWorkerMcp?: ObjectiveWorkerMcp,
+) {
   const { transport } = transportFor(profile, options.spawn, options.acpSpawn, turn);
   const session = await turn.start(transport, {
     task, contract, model: profileText(profile, "model", ""), containerImage: profile.image,
-    cwd: options.cwd ?? harnessControlPlaneRoot, network: "none", pullPolicy: "never", env: {},
+    cwd: workspace ?? options.cwd ?? harnessControlPlaneRoot, network: "none", ...(workspace ? {} : { pullPolicy: "never" as const }), env: {},
     ...(objectiveWorkerMcp && { objectiveWorkerMcp }),
   });
   let output = "";
@@ -404,7 +424,7 @@ export class AsyncForemanCoordinator {
     if (!profile || this.closed || (pinned && profile.image !== pinned.profile.image)) return;
     if (profile.execution_mode === "trusted_container" && !profile.image && !this.options.spawn && !this.options.acpSpawn) return;
     const readOnlyResult = await store.isForemanRunResult(id);
-    if (readOnlyResult && (!profile.image || !this.options.foremanFetch)) {
+    if (readOnlyResult && !this.options.foremanFetch) {
       const token = randomUuid();
       if (await store.claimForemanMessage(id, token)) await store.completeForemanMessage(id, token);
       return;
@@ -597,7 +617,7 @@ export class AsyncForemanCoordinator {
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,
         contextTokens: profileNumber(profile, "context_tokens", 500000),
-        cwd: this.options.cwd ?? harnessControlPlaneRoot,
+        cwd: !profile.image && workspace ? workspace : this.options.cwd ?? harnessControlPlaneRoot,
         containerImage: typeof profile.image === "string" ? profile.image : undefined,
         network: foremanContainerNetwork(profile.image, profile.network),
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
@@ -700,7 +720,7 @@ export class AsyncForemanCoordinator {
         const project = await store.getProject(projectId);
         if (project && project.businessSystemId === systemId) {
           const declared = { ...project, sources: await store.listProjectSources(project.id) };
-          if (profile.image && workspace && this.options.factoryRoot) {
+          if (workspace && this.options.factoryRoot) {
             for (const source of adoptForemanCheckouts(declared, workspace, this.options.factoryRoot)) {
               await store.appendEvent("foreman.source.adopted", source);
             }
@@ -749,7 +769,7 @@ export class AsyncForemanCoordinator {
       } else await store.cancelForemanMessage(id);
       return;
     }
-    if (!commitObjectivePlan || !profile || !isOfflineObjectiveProfile(profile) || !await this.options.objectivePlanningEnabled?.()) return;
+    if (!commitObjectivePlan || !profile || !(isOfflineObjectiveProfile(profile) || isLocalObjectiveProfile(profile)) || !await this.options.objectivePlanningEnabled?.()) return;
     if (this.options.prepareHarnessImage && !await this.options.prepareHarnessImage(profile, { frozen: true })) return;
     if (!await store.claimForemanMessage(id, claimToken)) return;
     const turn = turnFor(profile);
@@ -764,7 +784,7 @@ export class AsyncForemanCoordinator {
         ? "disposition 为 work 时，候选 id 和选中的 id 必须匹配。任务包含 id、candidate、agent、line、inputs。从冻结的 worker_lines 选择 Agent 和产线，从 available_inputs 选择已封存 Bean。"
         : "disposition 使用 idle 或 blocked，candidates、selected 和 tasks 均为空数组。";
       const plan = await runOfflineObjectiveHarness(turn, profile, objective.context,
-        `你在离线环境下为目标 ${objective.objectiveId} 审阅冻结的运行记录，周期为 ${objective.cycleId}。只输出一个 JSON 对象，顶层字段为 key、kind（objective_plan）、summary、scope（subject 为 factory）、requires（目标资产和观察资产）。data 内包含 cycle_id、observations（asset_id 和 note）、candidates、selected、tasks、disposition、review_after_s 和 reason。idle 和 blocked 的 selected 与 tasks 均为空。${work}review_after_s 须在任务给出的 review_every_s 和 86400 之间。`, this.options);
+        `你在${isLocalObjectiveProfile(profile) ? "本机工作区" : "离线环境"}为目标 ${objective.objectiveId} 审阅冻结的运行记录，周期为 ${objective.cycleId}。只输出一个 JSON 对象，顶层字段为 key、kind（objective_plan）、summary、scope（subject 为 factory）、requires（目标资产和观察资产）。data 内包含 cycle_id、observations（asset_id 和 note）、candidates、selected、tasks、disposition、review_after_s 和 reason。idle 和 blocked 的 selected 与 tasks 均为空。${work}review_after_s 须在任务给出的 review_every_s 和 86400 之间。`, this.options);
       const result = await commitObjectivePlan({ inboxId: id, cycleId: objective.cycleId, claimToken }, plan, offlineObjectiveProfileDigest(profile));
       await store.replyForemanMessage(id, `目标计划已保存，周期状态为 ${result.state}。`, { plan_asset: result.plan_asset }, claimToken, "applied");
     } catch {
@@ -978,7 +998,8 @@ export class AsyncOperatorCoordinator {
     const script = unit.metadata.script as { source?: unknown } | undefined;
     if (typeof script?.source !== "string" || !script.source.trim()) throw new Error("operator-script-not-configured");
     const provider = this.options.scriptProvider?.();
-    if (!provider || provider.name === "local") throw new Error("operator-script-runtime-unavailable");
+    if (!provider) throw new Error("operator-script-runtime-unavailable");
+    const local = provider.name === "local";
     try { await this.options.ensureRuntime?.(); }
     catch { throw new Error("operator-script-runtime-unavailable"); }
     const { runId, id: unitRunId } = claimed;
@@ -998,7 +1019,7 @@ export class AsyncOperatorCoordinator {
     let mailbox: OperatorMailbox | undefined;
     let machineWorkspace: string | undefined;
     const tools = createOperatorTools({
-      clock: store.clock, ...this.options.chrome, container: true, managedImage: true,
+      clock: store.clock, ...this.options.chrome, container: !local, managedImage: !local,
       outputDirectory: () => undefined, verify: verifyOwnership,
       printed: (receipt) => store.appendEvent("operator.tool.html.printed", { runId, unitRunId, ...receipt }),
     });
@@ -1006,12 +1027,12 @@ export class AsyncOperatorCoordinator {
     signal.addEventListener("abort", stop, { once: true });
     try {
       if (project && sources.length) {
-        prepared = await this.options.prepareSources?.({ ...project, sources }, { strict: true, cloneRepositories: false });
+        prepared = await this.options.prepareSources?.({ ...project, sources }, { strict: true, cloneRepositories: false, native: local });
         if (!prepared) throw new Error("project-source-unavailable");
       }
       if (grants.length && !stage) throw new Error("operator-material-stage-unavailable");
-      const mounted = await stage?.prepareInputs(grants);
-      const positions = new Map(mounted?.files.map(({ artifactId, position, containerPath }) => [artifactId + ":" + position, containerPath]));
+      const mounted = await stage?.prepareInputs(grants, { native: local });
+      const positions = new Map(mounted?.files.map(({ artifactId, position, containerPath, localPath }) => [artifactId + ":" + position, local ? localPath : containerPath]));
       const machines = (await Promise.all((await store.listUnitRuns(runId)).map(async ({ unitId, id }) => {
         const machine = await store.getBusinessUnit(unitId);
         return projectId && machine?.kind === "machine" && machine.projectId === projectId
@@ -1020,19 +1041,19 @@ export class AsyncOperatorCoordinator {
       const machineIds = new Set(machines.map(({ id }) => id));
       if (developer && this.options.machineDevelopment) {
         machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
-        chmodSync(machineWorkspace, 0o777);
+        if (!local) chmodSync(machineWorkspace, 0o777);
       }
       const machineOutputs = new Set(claimed.outputs);
       const calls = operatorMachines(this.options.authoredMachines, store, unit, claimed, claimId,
         async () => !signal.aborted && await store.ownsUnitRunClaim(unitRunId, claimId),
         (event, data) => store.appendEvent(event, data), this.options.machineDevelopment && machineWorkspace ? {
-          service: this.options.machineDevelopment, workspace: { root: machineWorkspace, container: true, target: machineWorkspaceTarget },
+          service: this.options.machineDevelopment, workspace: { root: machineWorkspace, container: !local, target: local ? undefined : machineWorkspaceTarget },
         } : undefined,
         async ({ machine, caller, result, products }) => {
           const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,
             unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, products });
           refs.forEach((ref) => machineOutputs.add(ref));
-        }, this.options.researchBrowser, { files: mounted?.files });
+        }, this.options.researchBrowser, { files: mounted?.files, script: true });
       mailbox = openOperatorMailbox(async (args) => {
         await verifyOwnership();
         await this.reportSignal(unit, claimed, args, "script", claimId, machineOutputs);
@@ -1059,7 +1080,7 @@ export class AsyncOperatorCoordinator {
           id: record.id, kind: record.kind, record_type: record.recordType, title: record.title,
           description: record.description, summary: record.summary, purpose: record.purpose,
           files: record.files?.map(({ ref, path, mediaType, digest }, index) => ({
-            ref, path, mediaType, digest, containerPath: positions.get(record.id + ":" + index),
+            ref, path, mediaType, digest, [local ? "localPath" : "containerPath"]: positions.get(record.id + ":" + index),
           })),
         } })),
       };
@@ -1067,7 +1088,7 @@ export class AsyncOperatorCoordinator {
       const output = await runOperatorScript(provider, script.source, input, {
         MAO_OPERATOR_MODE: "script", MAO_BUSINESS_SYSTEM_ID: businessSystemId,
         MAO_SCRIPT_INPUT_FILE: operatorScriptInputPath,
-        [operatorMailboxEnv]: operatorMailboxTarget, [platformContractEnv]: platformContractTarget,
+        [operatorMailboxEnv]: local ? mailbox.root : operatorMailboxTarget, [platformContractEnv]: local ? contractRoot : platformContractTarget,
         ...(projectId ? { MAO_PROJECT_ID: projectId } : {}),
         ...(machineWorkspace ? { MAO_MACHINE_WORKSPACE: machineWorkspaceTarget } : {}),
       }, mounts, signal);
@@ -1213,7 +1234,7 @@ export class AsyncOperatorCoordinator {
         }
       }
       const sources = projectId ? await store.listProjectSources(projectId) : [];
-      if (project && (profile.image ? sources.length : sources.some((source) => source.metadata.format === authoredProjectSourceFormat))) {
+      if (project && sources.length && this.options.prepareSources) {
         sourceMounts = await this.options.prepareSources?.({ ...project, sources }, { strict: Boolean(profile.image), cloneRepositories: false, native: !profile.image });
         if (!sourceMounts) throw new Error("project-source-unavailable");
       }
@@ -1318,7 +1339,7 @@ export class AsyncOperatorCoordinator {
         requireModelSelection: explicitModel,
         thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,
         contextTokens: profileNumber(profile, "context_tokens", 256000),
-        cwd: this.options.cwd ?? harnessControlPlaneRoot,
+        cwd: !profile.image && mailbox ? machineWorkspace ?? mailbox.root : this.options.cwd ?? harnessControlPlaneRoot,
         containerImage: typeof profile.image === "string" ? profile.image : undefined,
         network,
         allowOperatorBridge: network === "bridge",

@@ -1,6 +1,6 @@
 import { officialHarness, type HarnessTransportKind, type OfficialHarnessName } from "./harness";
 
-export type PlatformContainerRuntime = "podman" | "kiri";
+export type PlatformContainerRuntime = "local" | "podman" | "kiri";
 export type PlatformKiriMode = "auto" | "linux-socket" | "wsl";
 export type PlatformAutonomyMode = "standard" | "bypass";
 export type PlatformSignoffMode = "auto" | "review" | "human";
@@ -93,7 +93,7 @@ function validateExecutablePath(value: unknown, field: string): string | undefin
   if (value === null || value === "") return undefined;
   const cleaned = cleanString(value);
   if (!cleaned) return undefined;
-  if (cleaned.length > 512 || !safePathPattern.test(cleaned) || cleaned.split(/[\\/]/).includes("..")) {
+  if (cleaned.length > 512 || !/^[\p{L}\p{M}\p{N}_./:\\ ()@+-]+$/u.test(cleaned) || cleaned.split(/[\\/]/).includes("..")) {
     throw new Error(`${field} contains invalid path characters`);
   }
   return cleaned;
@@ -142,7 +142,7 @@ function boundedInt(value: unknown, fallback: number, min: number, max: number, 
 
 export function defaultPlatformSettings(env: NodeJS.ProcessEnv = process.env): PlatformSettings {
   const rawProvider = env.MAO_CONTAINER_RUNTIME?.trim().toLowerCase();
-  const provider: PlatformContainerRuntime = rawProvider === "kiri" ? "kiri" : "podman";
+  const provider: PlatformContainerRuntime = rawProvider === "kiri" || rawProvider === "podman" ? rawProvider : "local";
   const rawKiriMode = env.MAO_KIRI_MODE?.trim().toLowerCase();
   const kiriMode: PlatformKiriMode = rawKiriMode === "linux-socket" || rawKiriMode === "wsl" ? rawKiriMode : "auto";
   const envHosts = (env.MAO_HARNESS_EGRESS_HOSTS ?? "")
@@ -204,7 +204,7 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
     const rt = source.runtime as Record<string, unknown>;
     const runtimePatch: Partial<PlatformSettings["runtime"]> = {};
     if (rt.provider !== undefined) {
-      if (rt.provider !== "podman" && rt.provider !== "kiri") throw new Error("runtime.provider must be podman or kiri");
+      if (rt.provider !== "local" && rt.provider !== "podman" && rt.provider !== "kiri") throw new Error("runtime.provider must be local, podman or kiri");
       runtimePatch.provider = rt.provider;
     }
     if ("podmanExecutable" in rt || "podman_executable" in rt) {
@@ -384,6 +384,12 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
   return patch;
 }
 
+/** Explicit image bindings and deployment settings retain their existing trust boundary. */
+export function harnessScope(runtime: OfficialHarnessName, image?: string, settings = getActivePlatformSettings()) {
+  if (settings.runtime.provider === "local" && !image) return "local";
+  return settings.acp.scope[runtime] ?? "container";
+}
+
 export function mergePlatformSettings(base: PlatformSettings, patch?: PlatformSettingsPatch, updatedAt?: string): PlatformSettings {
   if (!patch) return base;
   const overrides: Partial<Record<OfficialHarnessName, HarnessRuntimeOverride>> = { ...base.acp.overrides };
@@ -479,6 +485,13 @@ export function stripRemovedPlatformSettings(value: unknown): PlatformSettingsPa
     }
   }
   return next;
+}
+
+/** An administrator selecting local in Settings can temporarily run existing
+ * profiles locally. Keep their pinned images intact for a later switch back. */
+export function localProfileOverride(settings?: Record<string, unknown>) {
+  const saved = settings?.runtime as PlatformSettingsPatch["runtime"];
+  return (saved?.provider ?? process.env.MAO_CONTAINER_RUNTIME?.trim().toLowerCase()) === "local";
 }
 
 export function setActivePlatformSettingsOverride(patch: PlatformSettingsPatch): void {

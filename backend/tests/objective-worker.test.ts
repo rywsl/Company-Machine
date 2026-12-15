@@ -8,7 +8,10 @@ import { LocalProvider } from "../src/legacy/sandbox";
 import { ObjectiveContractAuthority } from "../src/objective-authority";
 import { ObjectiveGrantStore } from "../src/objective-grants";
 
-test("async recovery drives an objective from discovery through Worker submission and Foreman evaluation", { timeout: 60_000 }, async () => {
+test("async recovery drives an objective from discovery through Worker submission and Foreman evaluation", { timeout: 60_000 }, () => exerciseObjective(false));
+test("local objective planning, Worker execution and evaluation use private host workspaces", { timeout: 60_000 }, () => exerciseObjective(true));
+
+async function exerciseObjective(local: boolean) {
   const root = mkdtempSync(join(tmpdir(), "mao-offline-work-"));
   const registry = join(root, "registry");
   const dbFile = join(root, "factory.db");
@@ -34,18 +37,22 @@ test("async recovery drives an objective from discovery through Worker submissio
   const create = () => {
     const app = createAsyncApp({ root, env, runtime: provider, spawn: (argv, options) => {
       expect(options.network).toBe("none");
-      expect(options.pullPolicy).toBe("never");
+      if (local) {
+        expect(options.pullPolicy).toBeUndefined();
+        expect(options.containerImage).toBeUndefined();
+        expect(options.cwd).toContain("mao-objective-");
+      } else expect(options.pullPolicy).toBe("never");
       expect(options.env).toEqual({});
       const prompt = argv.at(-1)!;
       const data = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n") + 2));
       let response: unknown;
-      if (options.containerImage === workerImage) {
+      if (local ? data.agent === "Agent:text-worker@1" : options.containerImage === workerImage) {
         phases.push("worker");
         expect(data).toMatchObject({ agent: "Agent:text-worker@1", task: { line } });
         response = { action: "run_start" };
       } else if (Array.isArray(data.cases)) {
         phases.push("closeout");
-        expect(options.containerImage).toBe(plannerImage);
+        expect(options.containerImage).toBe(local ? undefined : plannerImage);
         const candidate = data.candidates.find((item: { subject: string }) => item.subject === "station:upper@1");
         expect(candidate?.id).toBeTruthy();
         expect(data.task_results).toMatchObject([{
@@ -57,7 +64,7 @@ test("async recovery drives an objective from discovery through Worker submissio
         response = { uppercase: { kind: "job", id: candidate.id } };
       } else {
         phases.push("discovery");
-        expect(options.containerImage).toBe(plannerImage);
+        expect(options.containerImage).toBe(local ? undefined : plannerImage);
         expect(data.worker_lines).toEqual({ "text-worker": [line] });
         const input = data.available_inputs[0];
         response = { key: "work/plan", kind: "objective_plan", summary: "Review observed notes", scope: { subject: "factory" },
@@ -117,7 +124,7 @@ test("async recovery drives an objective from discovery through Worker submissio
     const started = await grants.get(target.id);
     cycleId = started.active_cycle ?? undefined;
     if (!cycleId) throw new Error(JSON.stringify({ started, events: await store.db.query("SELECT type,data FROM business_events WHERE type LIKE 'objective.%'").all() }));
-    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "offline", image: plannerImage, network: "none" });
+    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "offline", ...(local ? { execution_mode: "native_host" } : { image: plannerImage, network: "none" }) });
     const second = create();
     await second.legacy;
     let cycle: { state: string; checks: string; evidence: string } | undefined;
@@ -144,4 +151,4 @@ test("async recovery drives an objective from discovery through Worker submissio
     for (const app of apps.reverse()) await app.shutdown();
     rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 60 });
   }
-});
+}

@@ -2087,7 +2087,7 @@ describe("Foreman official Harness dispatch", () => {
     try {
       const configured = await app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ runtime: "codex", role: "foreman", model: "fixture" }),
+        body: JSON.stringify({ runtime: "codex", role: "foreman", model: "fixture", execution_mode: "trusted_container" }),
       }));
       expect(configured.status).toBe(200);
       const response = await app.fetch(new Request("http://localhost/api/web/talk", {

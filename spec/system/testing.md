@@ -201,6 +201,8 @@
 | `backend/tests/legacy-sandbox.test.ts` | 本地夹具执行、超时和文件邮箱 |
 | `backend/tests/legacy-scheduler.test.ts` | 任务准入、资源与隔舱配额、熔断探针、自动隔离、死信和审批到期 |
 | `backend/tests/legacy-triggers.test.ts` | 事件去重、游标恢复、并发准入和定时触发 |
+| `backend/tests/local-business-matrix.test.ts` | 本机双控制面通过脚本 Operator 调用真实 Bun Machine，核验产物、回执和失败状态。 |
+| `backend/tests/local-runtime.test.ts` | 新工厂默认本机、两套控制面切换和重启、就绪探测、子进程环境与目录隔离。 |
 | `backend/tests/runtime.test.ts` | 运行时状态缓存、就绪去重与失败诊断 |
 | `backend/tests/harness-interfaces.test.ts` | OpenAI、Anthropic、Gemini 模型目录解析，New API 兼容响应和模型到官方 Harness 的确定性匹配 |
 | `backend/runtime/kiri.test.ts` | Linux 套接字、标准和 headless 私有 socket 的服务就绪与受限容器参数 |

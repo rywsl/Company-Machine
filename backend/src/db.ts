@@ -1,3 +1,4 @@
+import { localProfileOverride } from "./platform-settings";
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { claimedCapability, policyChangeCard, pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
@@ -1230,6 +1231,7 @@ export class SqliteStore {
   }
 
   listHarnessProfiles(): HarnessProfile[] {
+    const local = localProfileOverride(this.getPlatformRecord("platform_settings")?.value);
     const active = this.getPlatformRecord(activeForemanProfileKey)?.value.id;
     return this.db.query("SELECT * FROM harness_profiles ORDER BY role, CASE WHEN id=? THEN 0 ELSE 1 END, runtime").all(active ?? null).map((row: any) => ({
       id: row.id,
@@ -1250,6 +1252,7 @@ export class SqliteStore {
       secretRef: row.secret_ref ?? undefined,
       verification: parseJson(row.verification) as HarnessProfile["verification"],
       updatedAt: row.updated_at,
+      ...(local && { executionMode: "native_host" as const, network: undefined, image: undefined, imageOrigin: undefined, harnessAccess: "standard" as const }),
     }));
   }
 
@@ -1290,7 +1293,12 @@ export class SqliteStore {
   markHarnessVerification(id: string, state: string, reason?: string, details?: { reasonCode?: string; responseKind?: string; responseText?: string }, imageOrigin?: HarnessProfile["imageOrigin"]): HarnessProfile | undefined {
     const current = this.listHarnessProfiles().find((profile) => profile.id === id);
     if (!current) return undefined;
-    return this.saveHarnessProfile({ ...current, imageOrigin: current.imageOrigin ?? imageOrigin, verification: { state, reason, ...details, checkedAt: this.timestamp() } });
+    // A temporary local projection omits container fields. A connectivity
+    // check must never overwrite the stored image or its access policy.
+    const checkedAt = this.timestamp();
+    this.db.query("UPDATE harness_profiles SET verification=?,updated_at=?,image_origin=COALESCE(image_origin,?) WHERE id=?")
+      .run(json({ state, reason, ...details, checkedAt }), checkedAt, imageOrigin ?? null, id);
+    return this.listHarnessProfiles().find(item => item.id === id);
   }
 
   createIntake(input: IntakeInput, identity?: { projectId: string; sourceIds: readonly string[] }): Project {

@@ -250,7 +250,7 @@ export class ForemanCoordinator {
         return;
       }
     }
-    if (resultNotification && (!profile.image || !this.options.fetchBusiness)) {
+    if (resultNotification && !this.options.fetchBusiness) {
       const claimToken = randomUuid();
       if (this.options.store.claimForemanMessage(id, claimToken)) {
         this.options.store.completeForemanMessage(id, claimToken);
@@ -487,7 +487,7 @@ export class ForemanCoordinator {
           MAO_FOREMAN_TURN_ID: id,
           ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}),
         },
-        cwd: this.cwd,
+        cwd: !profile.image && workspace ? workspace : this.cwd,
         resumeId: attemptResumeId,
         continueTruncatedText: !planning && !resultNotification,
         nativeToolPassthrough: true,
@@ -643,7 +643,7 @@ export class ForemanCoordinator {
       await plan.complete(result.reply);
       const latestProject = project && this.options.store.getProject(project.id);
       const factoryRoot = this.options.factoryEnv?.FACTORY_ROOT;
-      const adopted = !resultNotification && plan.canWrite && latestProject && profile.image && workspace && factoryRoot ? adoptForemanCheckouts(latestProject, workspace, factoryRoot) : [];
+      const adopted = !resultNotification && plan.canWrite && latestProject && workspace && factoryRoot ? adoptForemanCheckouts(latestProject, workspace, factoryRoot) : [];
       for (const source of adopted) this.options.events.publish("foreman.source.adopted", source);
       const projectSourceReady = Boolean(plan.canWrite && sourceWait && latestProject && this.options.prepareSources
         && await verifyForemanProjectSources(latestProject, this.options.prepareSources));

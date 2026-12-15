@@ -90,7 +90,7 @@ import { runProjectSecretValidator } from "./secret-validator";
 import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
 import { ownedProjectSecretRef, replaceProjectSecret } from "./project-secret-update";
-import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
+import { harnessScope, defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
@@ -415,11 +415,11 @@ function runtimeProvider(runtime: RuntimeProbe): string {
 }
 
 function runtimeDependency(health: RuntimeHealth, provider = "podman", checking = false) {
-  const label = provider === "kiri" ? "Kiri" : "Podman";
+  const label = provider === "local" ? "本机" : provider === "kiri" ? "Kiri" : "Podman";
   return {
     state: checking ? "unknown" : health.available ? "online" : "offline",
-    version: !checking && health.available ? "available" : null,
-    message: checking ? `正在探测 ${label} 运行时` : health.available ? `${label} 运行时在线` : `${label} 运行时不可用：${health.reason ?? "unknown"}`,
+    version: !checking && health.available ? provider === "local" ? Bun.version : "available" : null,
+    message: checking ? `正在探测 ${label} 运行时` : health.available ? provider === "local" ? "本机运行时在线" : `${label} 运行时在线` : `${label} 运行时不可用：${health.reason ?? "unknown"}`,
     provider,
     machine: health.machine,
     rootless: health.rootless,
@@ -503,7 +503,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   let provider = runtimeProvider(runtime);
   if (process.env.NODE_ENV !== "test") {
     for (const profile of store.listHarnessProfiles()) {
-      if (!profile.image && !profile.imageOrigin && needsManagedImageUpgrade(profile.runtime, profile.image, profile.verification)) {
+      if (provider !== "local" && !profile.image && !profile.imageOrigin && needsManagedImageUpgrade(profile.runtime, profile.image, profile.verification)) {
         store.saveHarnessProfile({ ...profile, imageOrigin: "managed", executionMode: "trusted_container", network: profile.role === "foreman" ? "bridge" : profile.network, verification: { state: "pending", checkedAt: store.timestamp() } });
       }
     }
@@ -513,15 +513,20 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (options.runtime) return;
     runtime = selectedContainerProvider();
     provider = runtimeProvider(runtime);
+    runtimeHealthPromise = undefined;
+    runtimeReadyPromise = undefined;
+    runtimeProbeNotification = undefined;
   };
   let runtimeCache: { at: number; health: RuntimeHealth } | undefined;
   let runtimeHealthPromise: Promise<RuntimeHealth> | undefined;
   let runtimeProbeNotification: Promise<void> | undefined;
-  const runtimeHealth = async (refresh = false) => {
+  const runtimeHealth = async (refresh = false): Promise<RuntimeHealth> => {
     if (!refresh && runtimeCache && store.clock.monotonic() - runtimeCache.at < 5) return runtimeCache.health;
     const previous = runtimeCache;
     const pending = runtimeHealthPromise ?? (runtimeHealthPromise = (async () => {
-      const health = await runtime.health();
+      const checked = runtime;
+      const health = await checked.health();
+      if (checked !== runtime) return runtimeHealth();
       // A readiness request can finish while an earlier passive probe is still running.
       if (runtimeCache && runtimeCache !== previous) return runtimeCache.health;
       runtimeCache = { at: store.clock.monotonic(), health };
@@ -546,7 +551,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const ensureRuntimeHealth = async (): Promise<RuntimeHealth> => {
     if (!runtime.ensureReady) return runtimeHealth(true);
     const pending = runtimeReadyPromise ?? (runtimeReadyPromise = (async () => {
-      const health = await runtime.ensureReady!();
+      const checked = runtime;
+      const health = await checked.ensureReady!();
+      if (checked !== runtime) return runtimeHealth();
       runtimeCache = { at: store.clock.monotonic(), health };
       return health;
     })());
@@ -660,7 +667,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     // Native Windows Harnesses keep repository preparation inside the official
     // process. Container sessions explicitly pass cloneRepositories=false and
     // use the desktop engine's host-path sharing capability.
-    if (process.platform === "win32" && sourceOptions?.cloneRepositories !== false) {
+    if (process.platform === "win32" && sourceOptions?.cloneRepositories !== false && !sourceOptions?.native) {
       if (!project.sources.some((source) => source.metadata.format === authoredProjectSourceFormat)) return Promise.resolve(undefined);
       sourceOptions = { ...sourceOptions, cloneRepositories: false };
     }
@@ -741,7 +748,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     researchBrowser,
     prepareHarnessImage: imagePreparation(options.operator),
     prepareSources: options.operator?.prepareSources ?? ((project, sourceOptions) =>
-      supportsContainerMounts() || sourceOptions?.native && project.sources.some((source) => source.metadata.format === authoredProjectSourceFormat)
+      sourceOptions?.native || supportsContainerMounts()
         ? prepareSources(project, sourceOptions) : Promise.resolve(undefined)),
     onForemanWait: (inboxId) => dispatchForemanIfConfigured(inboxId),
     onForemanSignal: (signal) => {
@@ -1074,7 +1081,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     runtimeRevision: (businessSystemId, machineId) => runtimeRevisions.getActive(businessSystemId, "machine", machineId),
     onSourceUnavailable: ({ runId, unitRunId, unitId, businessSystemId, projectId, reason, attempt }) => {
       const foremanProfile = store.listHarnessProfiles().find((profile) => profile.role === "foreman");
-      if (!foremanProfile || foremanProfile.executionMode !== "trusted_container" || !foremanProfile.image) return false;
+      if (!foremanProfile || (foremanProfile.executionMode !== "native_host" && !foremanProfile.image)) return false;
       const queued = store.waitForMachineSource({
         runId, unitRunId, unitId, businessSystemId, projectId,
         kind: "resource_request", severity: "blocking", summary: "Machine 等待 Foreman 准备项目来源",
@@ -2877,7 +2884,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             baseUrl: requestedBaseUrl,
             model: requestedModel,
             mode: existingProfile?.mode ?? "session",
-            executionMode: existingProfile?.executionMode ?? (getActivePlatformSettings().acp.scope[definition.id] === "local" ? "native_host" : "trusted_container"),
+            executionMode: existingProfile?.executionMode ?? (harnessScope(definition.id) === "local" ? "native_host" : "trusted_container"),
             thinkingEffort: existingProfile?.thinkingEffort,
             contextTokens: existingProfile?.contextTokens,
             maxTurns: existingProfile?.maxTurns,
@@ -3336,7 +3343,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       } catch (error) {
         return response({ code: "PLATFORM_SETTINGS_INVALID", message: error instanceof Error ? error.message : "平台配置格式无效" }, 400);
       }
-      const existing = stripRemovedPlatformSettings(store.getPlatformRecord("platform_settings")?.value);
       const preview = url.searchParams.get("preview") === "1";
       const { tasks, patrolEvents, affectedUnits } = store.db.transaction(() => {
         const existing = stripRemovedPlatformSettings(store.getPlatformRecord("platform_settings")?.value);
@@ -3349,8 +3355,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         if (preview) return { affectedUnits, tasks: [], patrolEvents: [] };
         for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
           const mode = scope === "local" ? "native_host" : "trusted_container";
-          store.db.query("UPDATE harness_profiles SET network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=CASE WHEN ?='native_host' THEN NULL ELSE 'managed' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
-            .run(mode, mode, mode, id, mode, mode);
+          store.db.query("UPDATE harness_profiles SET harness_access=CASE WHEN ?='native_host' THEN 'standard' ELSE harness_access END, network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=CASE WHEN ?='native_host' THEN NULL ELSE 'managed' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
+            .run(mode, mode, mode, mode, id, mode, mode);
         }
         store.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>);
         const patrolEvents = store.applyForemanPatrolSetting(before.autonomy.foremanPatrolEnabled, after.autonomy.foremanPatrolEnabled);
@@ -3413,7 +3419,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         baseUrl,
         model,
         mode: existing?.mode ?? "session",
-        executionMode: existing?.executionMode ?? (getActivePlatformSettings().acp.scope[definition.id] === "local" ? "native_host" : "trusted_container"),
+        executionMode: existing?.executionMode ?? (harnessScope(definition.id) === "local" ? "native_host" : "trusted_container"),
         thinkingEffort: existing?.thinkingEffort,
         contextTokens: existing?.contextTokens,
         maxTurns: existing?.maxTurns,
@@ -3540,7 +3546,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       try { harnessEndpointEnv(definition, baseUrl); }
       catch { return response({ error: "invalid Harness base URL" }, 400); }
       const requestedImage = typeof body.image === "string" ? body.image.trim() : "";
-      const defaultScope = getActivePlatformSettings().acp.scope[definition.id];
+      const defaultScope = harnessScope(definition.id, requestedImage || (body.role === "foreman" ? defaultTrustedForemanImage() : undefined));
       const executionMode = body.execution_mode === "native_host" || (!body.execution_mode && defaultScope === "local") ? "native_host" : "trusted_container";
       if (body.role === "operator" && executionMode === "trusted_container" && body.network != null
         && body.network !== "none" && body.network !== "egress" && body.network !== "bridge") {
@@ -3670,7 +3676,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const foremanPublic = await publicProfileAsync(foremanProfile, (ref) => storage.secret.get(ref));
       const profilePublic = await publicProfileAsync(persistedProfile, (ref) => storage.secret.get(ref));
       const affectedUnits = operatorProfileImpact(units, before, profiles, profileId);
-      return response({ profile: profilePublic, affectedUnits, compatibilityChanges, faultInboxIds: tasks.map(({ envelope }) => envelope.id), foreman: { planMode: store.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: foremanProfile?.runtime, model: foremanProfile?.model, mode: foremanProfile?.mode, runtime_state: foremanPublic?.foreman_runtime?.state, runtime_reason: foremanPublic?.foreman_runtime?.reason, profile: foremanPublic } }, 200);
+      return response({ profile: profilePublic, affectedUnits, compatibilityChanges, faultInboxIds: tasks.map(({ envelope }) => envelope.id), foreman: { planMode: store.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime_provider: provider, runtime: foremanProfile?.runtime, model: foremanProfile?.model, mode: foremanProfile?.mode, runtime_state: foremanPublic?.foreman_runtime?.state, runtime_reason: foremanPublic?.foreman_runtime?.reason, profile: foremanPublic } }, 200);
     }
     if (url.pathname === "/api/web/harnesses/verify" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员凭据可以验证 Harness" }, 403);
@@ -3793,8 +3799,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const assetLimit = url.searchParams.get("assetLimit");
       const limit = assetLimit === null ? undefined : assetPageLimit(assetLimit);
       if (assetLimit !== null && limit === undefined) return response({ error: "invalid asset page limit" }, 400);
-      const cachedHealth = runtimeCache?.health;
-      const runtimeChecking = !runtimeCache || store.clock.monotonic() - runtimeCache.at >= 5;
+      const cachedHealth = provider === "local" ? await runtimeHealth() : runtimeCache?.health;
+      const runtimeChecking = provider !== "local" && (!runtimeCache || store.clock.monotonic() - runtimeCache.at >= 5);
       const health = cachedHealth ?? { available: false, platform: "unknown", executable: provider, machine: null, rootless: null };
       if (runtimeChecking) setTimeout(() => { void warmRuntime(); }, 0);
       const eventCursor = store.latestEventSequence();
@@ -3866,7 +3872,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
          assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls, operator_signals: operatorSignals, human_action_cards: humanActionCards,
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
-        dependencies: { [provider]: runtimeDependency(health, provider, runtimeChecking), podman: provider === "podman" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: harnessCatalog(allProfiles), storage: await probeStorageStatus(storage) },
+        dependencies: { [provider]: runtimeDependency(health, provider, runtimeChecking), podman: provider === "podman" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "podman", message: provider === "local" ? "当前使用本机" : "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "kiri", message: provider === "local" ? "当前使用本机" : "当前使用 Podman" }, harnesses: harnessCatalog(allProfiles), storage: await probeStorageStatus(storage) },
         foreman: { planMode: store.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: systems ? null : foremanProfile?.runtime ?? null, model: systems ? null : foremanProfile?.model ?? null, mode: systems ? null : foremanProfile?.mode ?? null, runtime_state: projectedForeman?.foreman_runtime?.state, runtime_reason: projectedForeman?.foreman_runtime?.reason, runtime_provider: provider, profile: projectedForeman },
         platform_settings: systems ? undefined : readPlatformSettings(),
         trusted_foreman_image: systems ? undefined : trustedForemanImageProjection(),

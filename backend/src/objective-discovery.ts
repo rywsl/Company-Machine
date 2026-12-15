@@ -184,6 +184,10 @@ export class ObjectiveDiscovery {
   }
 }
 
+export function isLocalObjectiveProfile(profile: { execution_mode?: unknown; image?: unknown; network?: unknown } | undefined) {
+  return profile?.execution_mode === "native_host" && !profile.image && (!profile.network || profile.network === "none");
+}
+
 export function isOfflineObjectiveProfile(profile: { image?: unknown; network?: unknown } | undefined): boolean {
   return profile?.network === "none" && typeof profile.image === "string" && /^[^\s@]+@sha256:[0-9a-f]{64}$/.test(profile.image);
 }

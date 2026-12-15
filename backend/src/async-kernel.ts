@@ -80,7 +80,23 @@ async function schedulerConfig(root: string): Promise<SchedulerConfig> {
 /** Same-provider business binding and durable worker for Registry Runs. */
 export class AsyncBusinessKernel {
   private readonly active = new Map<string, { controller: AbortController; work: Promise<Run> }>();
-  private readonly provider: ContainerProvider;
+  private provider: ContainerProvider;
+  private readonly retiring = new Set<Promise<void>>();
+
+  setProvider(provider: ContainerProvider) {
+    if (this.provider === provider) return;
+    const previous = this.runner;
+    this.provider = provider;
+    this.readyUntil = -Infinity;
+    this.runtimeCheck = undefined;
+    this.runner = undefined;
+    if (previous) {
+      const done = Promise.allSettled([...this.active.values()].map(item => item.work))
+        .then(() => previous.close()).finally(() => this.retiring.delete(done));
+      this.retiring.add(done);
+      void done.catch(() => { /* A stopped runner is no longer reused. */ });
+    }
+  }
   readonly legacy: AsyncLegacyRuntime;
   private runner?: AsyncRunner;
   private runtimeCheck?: Promise<boolean>;
@@ -400,6 +416,7 @@ export class AsyncBusinessKernel {
     for (const { controller } of this.active.values()) controller.abort(new Error("Registry worker closed"));
     await Promise.allSettled([...this.active.values()].map(({ work }) => work));
     await this.runner?.close();
+    await Promise.allSettled(this.retiring);
   }
 
   private lineRunner(snapshot: Snapshot): AsyncLineRunner {
@@ -482,10 +499,12 @@ export class AsyncBusinessKernel {
 
   private runtimeReady(): Promise<boolean> {
     if (this.runs.clock.monotonic() < this.readyUntil) return Promise.resolve(true);
-    return this.runtimeCheck ??= this.provider.ensureReady().then(({ available }) => {
+    const provider = this.provider;
+    return this.runtimeCheck ??= provider.ensureReady().then(({ available }) => {
+      if (this.provider !== provider) return false;
       if (available) this.readyUntil = this.runs.clock.monotonic() + 1;
       return available;
-    }).finally(() => { this.runtimeCheck = undefined; });
+    }).finally(() => { if (this.provider === provider) this.runtimeCheck = undefined; });
   }
 
   private async waitForRuntime(signal?: AbortSignal): Promise<void> {
