@@ -48,7 +48,6 @@ import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foreman
 import { createForemanResearchGateway } from "./foreman-research";
 import { ResearchBrowserRuntime } from "./research-browser";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
-import { foremanPlanScope } from "./foreman-plans";
 import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
 import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienceReview, readScheduledTasks,
@@ -2820,14 +2819,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           return response(deferred);
         }
         if (card.kind === "foreman_question") {
-          if (!card.sourceRef || typeof safeAnswer.value !== "string") return response({ error: "厂长问题缺少会话引用" }, 409);
-          const decisionKey = typeof card.payload.decisionKey === "string" ? card.payload.decisionKey : undefined;
-          if (decisionKey) {
-            const metadata = store.talkMessageMetadata(card.sourceRef);
-            store.saveForemanDecision(foremanPlanScope(metadata), decisionKey, safeAnswer.value, card.id, "confirmed");
-          }
-          const appended = foreman.append(card.sourceRef, safeAnswer.value, { foreman_question_id: card.id });
-          if (!appended) return response({ error: "原厂长会话当前无法继续" }, 409);
+          const result = store.answerForemanQuestion(card.id, token, safeAnswer, by);
+          if (!result) return response({ error: "问题领取已失效或原厂长会话当前无法继续" }, 409);
+          for (const event of result.events) events.notifyCommitted(event);
+          if (result.dispatchId && options.dispatchWork !== false) runInBackground(foreman.dispatchRetry(result.dispatchId));
+          return response(result.card);
         }
         if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session")) {
           if (!card.sourceRef) return response({ error: "Foreman 轮次缺少可重试引用" }, 409);

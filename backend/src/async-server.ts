@@ -38,7 +38,6 @@ import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, h
 import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
 import { modelCredentialEndpoint, operatorCredentialChange, operatorCredentialKey } from "./operator-credential-delegation";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
-import { foremanPlanScope } from "./foreman-plans";
 import { handleOperatorSkillManagement, OperatorSkills, readOperatorSkillHistory } from "./operator-skills";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { missingArchiveBindings, rebindArchiveResources } from "./archive-workflow";
@@ -3009,15 +3008,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            return response(deferred);
          }
          if (card.kind === "foreman_question") {
-           if (!card.sourceRef || typeof safeAnswer.value !== "string") return response({ error: "厂长问题缺少会话引用" }, 409);
-           const decisionKey = typeof card.payload.decisionKey === "string" ? card.payload.decisionKey : undefined;
-           if (decisionKey) {
-             const source = await business.getTalkMessage(card.sourceRef);
-             await business.saveForemanDecision(foremanPlanScope(source?.metadata ?? {}), decisionKey, safeAnswer.value, card.id, "confirmed");
+           const result = await business.answerForemanQuestion(card.id, token, safeAnswer, by);
+           if (!result) return response({ error: "问题领取已失效或原厂长会话当前无法继续" }, 409);
+           if (result.dispatchId) {
+             const inboxId = result.dispatchId;
+             const retry = dispatchers.retryForeman;
+             if (retry) void Promise.resolve().then(() => retry(inboxId, business)).catch(() => undefined);
+             else dispatch("foreman", inboxId, business, dispatchers, true);
            }
-           const append = (await dispatchersPromise).appendForeman;
-           const appended = append ? await append(card.sourceRef, safeAnswer.value, { foreman_question_id: card.id }, business) : undefined;
-           if (!appended) return response({ error: "原厂长会话当前无法继续" }, 409);
+           return response(result.card);
          }
         if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session")) {
            if (!card.sourceRef) return response({ error: "Foreman 轮次缺少可重试引用" }, 409);

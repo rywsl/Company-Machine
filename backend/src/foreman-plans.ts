@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { HumanActionCard } from "./human-action-cards";
 
 export interface ForemanPlanEntry {
   content: string;
@@ -53,8 +54,22 @@ export interface ForemanPlanRow {
 export const planOwnerQuery = `SELECT t.claim_token,t.status,t.queue_seq,m.metadata
   FROM foreman_outbox t JOIN business_talk_messages m ON t.message_id=m.id WHERE t.id=?`;
 
+// Once paused or reclaimed, the original turn resumes from the approved plan
+// directly. Its former native reviewer must no longer trigger a handoff.
+export const clearNativeReview = `UPDATE foreman_plans SET review_token=NULL
+  WHERE id=? AND execution_id=? AND status='executing' AND review_token IS NOT NULL`;
+
 export function foremanPlanScope(metadata: Record<string, unknown>): string {
   return createHash("sha256").update(JSON.stringify([metadata.business_system_id ?? null, metadata.project_id ?? null])).digest("hex");
+}
+
+export function foremanQuestionScope(card: HumanActionCard): string {
+  return foremanPlanScope({ business_system_id: card.businessSystemId, project_id: card.projectId });
+}
+
+export function parseForemanDecision(value: string): unknown {
+  try { return JSON.parse(value); }
+  catch { return undefined; }
 }
 
 export function foremanDecisionContext(decisions: readonly ForemanDecision[]) {
