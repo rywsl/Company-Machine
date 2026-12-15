@@ -446,7 +446,7 @@ export interface PlatformSettings {
   uiLocale: "zh-CN" | "en-US";
   promptLocale: "zh-CN" | "en-US";
   runtime: {
-    provider: "podman" | "kiri";
+    provider: "local" | "podman" | "kiri";
     podmanExecutable?: string;
     kiriMode?: "auto" | "linux-socket" | "wsl";
     kiriSocket?: string;
@@ -741,6 +741,7 @@ export interface Bootstrap {
   harness_profiles?: HarnessProfile[];
   dependencies?: {
     harnesses: DependencyStatus[];
+    local?: DependencyStatus;
     podman?: DependencyStatus;
     kiri?: DependencyStatus;
     docker?: DependencyStatus;

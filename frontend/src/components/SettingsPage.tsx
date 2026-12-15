@@ -160,11 +160,12 @@ export function SettingsPage({
   const sandboxDraft = platform && { ...platform.sandbox, ...sandboxEdits };
   const egressHostsText = egressHostsEdit ?? platform?.sandbox.egressAllowedHosts.join(", ") ?? "";
   const enabledHarnesses = harnessStatuses.filter(item => platform?.acp.enabled[item.id] ?? item.enabled);
-  const selectedProvider = bootstrap.platform_settings?.runtime.provider;
-  const runtime = (selectedProvider === "kiri" ? dependencies.kiri : selectedProvider === "podman" ? dependencies.podman : undefined)
-    ?? [dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive")
+  const selectedProvider = platform?.runtime.provider;
+  const local = selectedProvider === "local";
+  const runtime = (local ? dependencies.local : selectedProvider === "kiri" ? dependencies.kiri : selectedProvider === "podman" ? dependencies.podman : undefined)
+    ?? [dependencies.local, dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive")
     ?? { state: "unknown", message: "尚未读取" };
-  const runtimeLabel = selectedProvider === "kiri" || runtime.provider === "kiri" ? "Kiri" : "Podman";
+  const runtimeLabel = local ? "本机" : selectedProvider === "kiri" || runtime.provider === "kiri" ? "Kiri" : "Podman";
   const [checkingRuntime, setCheckingRuntime] = useState(false);
   const [runtimeMessage, setRuntimeMessage] = useState("");
 
@@ -233,7 +234,7 @@ export function SettingsPage({
     try {
       await ensureRuntime();
       await onRuntimeReady();
-      setRuntimeMessage(`${runtimeLabel} 已就绪`);
+      setRuntimeMessage(local ? "本机已就绪" : `${runtimeLabel} 已就绪`);
     } catch (error) {
       setRuntimeMessage(error instanceof Error ? error.message : `${runtimeLabel} 尚未就绪`);
     } finally {
@@ -264,7 +265,7 @@ export function SettingsPage({
       ...sandboxEdits,
       egressAllowedHosts: egressHostsEdit.split(",").map((host) => host.trim()).filter(Boolean),
     };
-    if (!await handleSavePlatform("runtime", { runtime: runtimeEdits, sandbox }, "容器与沙箱配置已保存")) return;
+    if (!await handleSavePlatform("runtime", { runtime: runtimeEdits, sandbox }, "运行环境已保存")) return;
     setRuntimeEdits((current) => current === runtimeEdits ? {} : current);
     setSandboxEdits((current) => current === sandboxEdits ? {} : current);
     setEgressHostsEdit((current) => current === egressHostsEdit ? undefined : current);
@@ -342,8 +343,8 @@ export function SettingsPage({
           ["Operator 效果", "模型默认"],
           ["Operator 上下文窗口", 256000],
         ]),
-    ["厂长运行位置", foremanProfile?.execution_mode === "native_host" ? "本机" : "容器"],
-    ["网络权限", foremanProfile?.network || "bridge"],
+    ["厂长运行位置", foremanProfile ? foremanProfile.execution_mode === "native_host" ? "本机" : "容器" : "未配置"],
+    ["网络权限", local || foremanProfile?.execution_mode === "native_host" ? "本机网络" : foremanProfile?.network || "bridge"],
     ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
   ];
   const storage = dependencies.storage;
@@ -445,12 +446,12 @@ export function SettingsPage({
         <section className="panel dependency-card">
           <div className="panel-head">
             <div>
-              <span className="eyebrow">容器运行时</span>
+              <span className="eyebrow">运行环境</span>
               <div className="inline-reference-title">
                 <AskForemanButton
                   compact
-                  title="引用容器运行时配置"
-                  reference={{ kind: "setting", id: "platform:runtime", label: `${runtimeLabel} 容器运行时`, summary: runtime.message || statusLabel(runtime.state) }}
+                  title="引用运行环境配置"
+                  reference={{ kind: "setting", id: "platform:runtime", label: `${runtimeLabel} 运行环境`, summary: runtime.message || statusLabel(runtime.state) }}
                   onAsk={onAskForeman}
                 />
                 <h2>{runtimeLabel}</h2>
@@ -470,20 +471,28 @@ export function SettingsPage({
           </div>
           {runtimeDraft && (
             <label className="config-field runtime-choice-field">
-              <span title="切换后会重新探测并让后续任务使用所选运行时。">当前容器引擎</span>
+              <span>运行模式</span>
               <select
                 value={runtimeDraft.provider}
-                onChange={(event) => setRuntimeEdits({ ...runtimeEdits, provider: event.target.value as "podman" | "kiri" })}
+                onChange={(event) => setRuntimeEdits({ ...runtimeEdits, provider: event.target.value as PlatformSettings["runtime"]["provider"] })}
               >
-                <option value="podman">Podman</option>
-                <option value="kiri">Kiri</option>
+                <option value="local">本机</option>
+                <option value="podman">容器 · Podman</option>
+                <option value="kiri">容器 · Kiri</option>
               </select>
-              <small className="field-hint">切换后点击下方保存，状态和实际启动路径会一起更新。</small>
+              {runtimeDraft.provider === "local" && <small className="field-hint">任务使用当前系统账号运行，请仅执行可信项目。</small>}
             </label>
           )}
-          <button className="secondary-button" onClick={() => void startRuntime()} disabled={checkingRuntime}>
-            {checkingRuntime ? "检查中…" : `尝试启动 ${runtimeLabel}`}
-          </button>
+          {runtimeDraft?.provider !== selectedProvider ? (
+            <button type="button" className="primary-button" disabled={Boolean(savingSection)} onClick={() => void handleSaveRuntimeSettings()}>
+              {savingSection === "runtime" ? "保存中…" : "保存运行模式"}
+            </button>
+          ) : (
+            <button className="secondary-button" onClick={() => void startRuntime()} disabled={checkingRuntime}>
+              {checkingRuntime ? "检查中…" : local ? "检查本机环境" : `尝试启动 ${runtimeLabel}`}
+            </button>
+          )}
+          <SaveStatus message={saveMessages.runtime} />
           <SaveStatus message={runtimeMessage} />
         </section>
 
@@ -515,7 +524,7 @@ export function SettingsPage({
                   <tr key={item.id}>
                     <th scope="row">{item.name}</th>
                     <td>
-                      <select aria-label={item.name + " 默认运行位置"} value={scope} disabled={!platform || Boolean(savingSection)}
+                      <select aria-label={item.name + " 默认运行位置"} value={local ? "local" : scope} disabled={local || !platform || Boolean(savingSection)}
                         onChange={event => void handleSavePlatform("harness", { acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置")}>
                         <option value="container">容器</option>
                         <option value="local">本机</option>
@@ -684,7 +693,7 @@ export function SettingsPage({
       </section>
 
       {/* Layer 2 & Layer 3: Container Sandbox / Egress Floor */}
-      {runtimeDraft && sandboxDraft && (
+      {runtimeDraft && runtimeDraft.provider !== "local" && sandboxDraft && (
         <section className="panel shared-settings-card">
           <div className="panel-head">
             <div>
@@ -705,22 +714,12 @@ export function SettingsPage({
             </div>
           </div>
           <p className="settings-help">
-            当宿主工具、容器套接字或出网代理导致流程阻塞时，可以在这里切换 Podman/Kiri、调整镜像源和补充出网白名单。
+            配置容器引擎、镜像源和出网白名单。
           </p>
 
           <details className="detail-collapse" open={initialSection === "runtime"}>
             <summary>容器运行时与沙箱出网白名单（Podman / Kiri / Egress Relay）</summary>
             <div className="config-grid">
-              <label className="config-field">
-                <span title="选择承载沙箱的容器引擎">容器引擎</span>
-                <select
-                  value={runtimeDraft.provider}
-                  onChange={(event) => setRuntimeEdits({ ...runtimeEdits, provider: event.target.value as "podman" | "kiri" })}
-                >
-                  <option value="podman">Podman (Rootless)</option>
-                  <option value="kiri">Kiri (Headless / WSL)</option>
-                </select>
-              </label>
               <label className="config-field">
                 <span>Podman 可执行文件路径覆盖</span>
                 <input

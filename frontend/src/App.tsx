@@ -1073,7 +1073,7 @@ function emptyHarnessForm(
     runtime: profile?.runtime ?? runtime,
     interface_type: profile?.interface_type === "anthropic" || profile?.interface_type === "gemini"
       ? profile.interface_type
-      : profile?.runtime === "claude-code" ? "anthropic" : profile?.runtime === "antigravity-cli" ? "gemini" : "openai",
+      : (profile?.runtime ?? runtime) === "claude-code" ? "anthropic" : (profile?.runtime ?? runtime) === "antigravity-cli" ? "gemini" : "openai",
     base_url: profile?.base_url || (runtime === "kimi-code" ? "https://api.kimi.com/coding/v1" : ""),
     model: profile?.model ?? "",
     api_key: "",
@@ -1107,18 +1107,19 @@ function HarnessConfigPanel({
     bootstrap.harnesses.some(h => h.id === item.runtime && h.enabled) && (item.role === role || role === "operator") && (item.api_key_configured || Boolean(item.base_url) || item.local_configured || item.execution_mode === "native_host"),
   );
   const runtimes = bootstrap.harnesses.filter(item => item.enabled && item.roles?.includes(role));
-  const localRuntimes = runtimes.filter(item => item.execution_scope === "local");
-  const initialRuntimeId = initialRuntime ?? profiles[0]?.runtime ?? runtimes[0]?.id ?? "";
+  const localRuntime = bootstrap.platform_settings?.runtime.provider === "local";
+  const usesLogin = (profile?: HarnessProfile) => Boolean(profile && (localRuntime || profile.execution_mode === "native_host") && !profile.base_url && !profile.api_key_configured);
+  const initialRuntimeId = runtimes.find(item => item.id === initialRuntime)?.id || profiles[0]?.runtime || runtimes[0]?.id || "";
   const initialProfile = profiles.find((item) => item.runtime === initialRuntimeId);
   const [selectedProfile, setSelectedProfile] = useState(initialProfile?.id ?? "");
   const [profileName, setProfileName] = useState(initialProfile?.id.split(":")[2] ?? "");
   const [selectedPresetId, setSelectedPresetId] = useState(initialProfile?.id ?? "");
   const [localMode, setLocalMode] = useState(() => initialProfile
-    ? initialProfile.execution_mode === "native_host"
-    : runtimes.find((item) => item.id === initialRuntimeId)?.execution_scope === "local");
+    ? usesLogin(initialProfile)
+    : localRuntime || runtimes.find((item) => item.id === initialRuntimeId)?.execution_scope === "local");
   const [form, setForm] = useState<HarnessForm>(() => {
     const next = emptyHarnessForm(role, initialRuntimeId, initialProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
-    return localMode ? { ...next, execution_mode: "native_host", image: "", model: next.model || "default" } : next;
+    return localMode || localRuntime ? { ...next, execution_mode: "native_host", image: "", model: next.model || "default", harness_access: "standard" } : next;
   });
   const thinkingOptions = useThinkingOptions(form);
   const effort = thinkingOptions?.includes(form.thinking_effort) ? form.thinking_effort : "";
@@ -1157,11 +1158,11 @@ function HarnessConfigPanel({
   const selectHarness = (runtime: string) => {
     const harness = runtimes.find((item) => item.id === runtime);
     if (!harness) return;
-    if (harness.execution_scope === "local") {
+    const profile = profiles.find((item) => item.runtime === runtime);
+    if ((localRuntime || harness.execution_scope === "local") && (!profile || usesLogin(profile))) {
       loadLocalHarness(runtime);
       return;
     }
-    const profile = profiles.find((item) => item.runtime === runtime);
     setLocalMode(false);
     setSelectedProfile(profile?.id ?? "");
     setSelectedPresetId(profile?.id ?? "");
@@ -1180,7 +1181,7 @@ function HarnessConfigPanel({
     setProfileName(profile?.id.split(":")[2] ?? "");
     setSelectedPresetId(id);
     setSavedProfile(profile ?? null);
-    setLocalMode(Boolean(profile?.local_configured || profile?.execution_mode === "native_host" && !profile.base_url && !profile.api_key_configured));
+    setLocalMode(usesLogin(profile));
     setApiKeySource(profile?.api_key_configured ? profile.id : "");
     setCatalog(null);
     setModelPickerOpen(false);
@@ -1202,13 +1203,13 @@ function HarnessConfigPanel({
     }
     const next = emptyHarnessForm(role, profile.runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined);
     setForm(next);
-    setLocalMode(Boolean(profile.local_configured || profile.execution_mode === "native_host" && !profile.base_url && !profile.api_key_configured));
+    setLocalMode(usesLogin(profile));
     setApiKeySource(profile.role === role && profile.api_key_configured ? profile.id : "");
   };
   const loadLocalHarness = (runtime: string) => {
     if (!runtime) {
       setLocalMode(false);
-      update("execution_mode", "trusted_container");
+      update("execution_mode", localRuntime ? "native_host" : "trusted_container");
       return;
     }
     const profile = profiles.find((item) => item.runtime === runtime);
@@ -1236,8 +1237,9 @@ function HarnessConfigPanel({
         role,
         profile_id: role === "operator" && profileName ? `operator:${form.runtime}:${profileName}` : undefined,
         base_url: localMode ? "" : form.base_url,
-        execution_mode: localMode ? "native_host" : form.execution_mode,
-        harness_access: role === "operator" ? form.harness_access : undefined,
+        execution_mode: localRuntime || localMode ? "native_host" : form.execution_mode,
+        image: localRuntime || localMode ? "" : form.image,
+        harness_access: role === "operator" ? localRuntime || localMode ? "standard" : form.harness_access : undefined,
         api_key: localMode ? undefined : newVaultKey.trim() || undefined,
         api_key_profile_id: localMode ? undefined : selectedCredential?.id,
         context: Number(form.context),
@@ -1245,7 +1247,7 @@ function HarnessConfigPanel({
       setSavedProfile(result.profile);
       setSelectedProfile(result.profile.id);
       setNewVaultKey("");
-      setMessage("配置已保存。可以验证连通性 harness 和模型连通性。");
+      setMessage("配置已保存，可以验证模型连通性。");
       onSaved(result.profile, result.foreman);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "配置保存失败");
@@ -1377,7 +1379,24 @@ function HarnessConfigPanel({
           </select>
           <small className="field-hint">先选择 Harness，再从该 Harness 可用的模型中选择。</small>
         </label>
-        {localMode && <div className="context-note">当前使用本机 {runtimes.find((item) => item.id === form.runtime)?.name ?? form.runtime}，配置由本机 Harness 管理。</div>}
+        {(localRuntime || form.execution_mode === "native_host") && (
+          <label className="config-field">
+            <span>凭据来源</span>
+            <select value={localMode ? "login" : "key"} onChange={event => {
+              const login = event.target.value === "login";
+              setLocalMode(login);
+              setNewVaultKey("");
+              setCatalog(null);
+              setModelQuery("");
+              setForm(current => ({ ...current, execution_mode: "native_host", image: "", harness_access: "standard",
+                model: login ? "default" : current.model === "default" ? "" : current.model }));
+            }}>
+              <option value="login">使用本机登录</option>
+              <option value="key">配置 API Key</option>
+            </select>
+          </label>
+        )}
+        {localMode && <div className="context-note">使用 {runtimes.find((item) => item.id === form.runtime)?.name ?? form.runtime} 的本机登录信息。</div>}
         {!localMode && (
           <label className="config-field">
             <span>接口类型</span>
@@ -1498,7 +1517,7 @@ function HarnessConfigPanel({
           <summary>
             高级运行参数 <span>只有底层 Harness 支持的参数才会生效</span>
           </summary>
-          {role === "foreman" && (
+          {role === "foreman" && !localRuntime && (
             <label className="config-field">
               <span>Foreman 执行环境</span>
               <select value={form.execution_mode} onChange={(event) => { update("execution_mode", event.target.value); if (event.target.value !== "native_host") setLocalMode(false); }}>
@@ -1507,7 +1526,7 @@ function HarnessConfigPanel({
               </select>
             </label>
           )}
-          {role === "operator" && form.execution_mode === "trusted_container" && (
+          {role === "operator" && !localRuntime && form.execution_mode === "trusted_container" && (
             <label className="config-field">
               <span>Harness 能力</span>
               <select value={form.harness_access} onChange={(event) => update("harness_access", event.target.value as HarnessForm["harness_access"])}>
