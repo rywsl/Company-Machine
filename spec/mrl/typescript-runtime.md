@@ -1,38 +1,56 @@
-# Bun/TypeScript MRL 运行时边界
+# Bun / TypeScript MRL 运行时
 
-本文记录 Bun 控制面逐步接管 MRL 表达式执行时的兼容边界。MRL 1.0 的语言语义仍以 [`mrl-1.0.md`](mrl-1.0.md) 为规范来源，TypeScript 实现不得为业务系统引入第二套表达式语言。
+[MRL 1.0](mrl-1.0.md) 定义语言语义，[Factory Profile](factory-profile.md) 定义工厂的输入事实、约束和诊断。本文说明宿主调用方式、检查结果和资源预算。
 
 ## 运行时入口
 
-`backend/mrl/index.ts` 导出词法分析、表达式解析、静态检查、求值、模板、MRL-R 规则程序和关系查询。业务侧通过 `compileExpr(source, options)` 编译一次，再调用返回对象的 `evaluate(environment)` 重复求值。需要一次性求值时使用 `evaluate(source, environment, options)`。模板使用 `compileTemplate(text, options)`，插值只允许 string、数值、bool 或 dyn。规则程序通过 `buildRuleProgram([{name, source}])` 构建，再用 `evaluate(facts)` 固定点求值并从 `RuleModel.rowsOf(name)` 查询关系。`backend/mrl/cli.ts` 提供 `bun run mrl eval|template|check|run`，CLI 的映射输入使用 JSON 或 `@FILE` 引用。
+`backend/mrl/index.ts` 导出以下接口。调用示例和命令参数见 [MRL 1.0 第 10 章](mrl-1.0.md)。
 
-环境值只能是 JSON 可表示的 MRL 值，包括 `null`、布尔、有限数字、字符串、数组和字符串键对象。未绑定的名字产生 `MRL-UNDEFINED`。求值预算通过 `EvaluateOptions.budget` 注入，超过预算产生 `MRL-COST`，避免不受控的宏展开阻塞 Bun 事件循环。
+| 任务 | 实现 | 宿主用法 |
+|---|---|---|
+| 词法和解析 | `lexer.ts`、`parser.ts` | `tokenize`、`parseExpression` 接收表达式文本 |
+| 类型与静态检查 | `types.ts`、`checker.ts` | `parseType` 解析类型，`checkExpression` 校验环境、期望类型、可选字段和宏，并收集警告与访问路径 |
+| 编译与求值 | `evaluator.ts` | `compileExpr` 后按相同类型环境多次调用 `evaluate`。直接调用顶层 `evaluate` 时不经过静态检查 |
+| 模板 | `template.ts` | `compileTemplate` 后调用 `render`。插值的静态类型须为字符串、数字、布尔或 dyn |
+| 规则 | `rules.ts` | `buildRuleProgram` 装配模块，`RuleProgram.evaluate` 分层计算固定点，`RuleModel.rowsOf` 返回有序行副本 |
+| 关系行过滤 | `query.ts` | `queryRelation` 将行字段绑定到根名字。同名字段覆盖外部环境，只保留谓词严格返回 true 的行 |
 
-## 当前兼容集合
+数值辅助函数由 `backend/mrl/numbers.ts` 单独提供。安全整数使用 `number`，超出安全精度的 int64 可用 `bigint`，数值恰好是整数的浮点数用 `IntegralFloat` 保留类型。CLI 用 `mrlJsonReplacer` 序列化这些值。直接经普通 JSON 解析或序列化可能丢失精度或数值身份。
 
-实现覆盖 MRL-E 的基础表达式、短路逻辑、条件表达式、列表与记录、成员和下标访问、算术与比较、`in`、标准字符串和数值函数，以及 `all`、`exists`、`exists_one`、`map`、`filter` 宏。静态 checker 支持根环境类型、记录可选字段、`has()` 定义性保护、期望类型、宏变量遮蔽、函数元数和稳定诊断码。关系查询适配器 `queryRelation` 将关系行字段绑定为表达式根名字。模板支持文本与 `{{ expression }}` 插值，并在编译期拒绝列表、map、record 和 null 插值。
+## Registry 检查路径
 
-解析和运行时错误保留 MRL 错误码。调用方应向用户展示可读的错误消息和字段路径，不应把 AST 或原始 JSON 直接作为 UI 内容。
+`backend/mrl/factory/check.ts` 的 `checkRegistry` 接受目录或已加载 Registry。检查不会启动 Job，也不要求先创建工厂数据库。
 
-## Factory Registry 运行时
+1. `paths.ts` 定位规范目录，`registry.ts` 识别 Spec 与宪法文件，`yamlio.ts` 在 Bun YAML 解析前检查重复键。按文档序号处理多文档输入。布局错误或未通过 `schema.ts` 校验的文档不进入事实抽取。
+2. `references.ts` 的 `ReferenceFactsBuilder` 抽取关系与定位信息，排除类型表达式无效的文档并重建事实。宿主诊断通过 `host_diag` 提交给内核。
+3. 检查器静态导入 `spec/mrl/kernel/` 内的 `schema.mrl`、`refs.mrl`、`codes.mrl`、`types.mrl`、`stations.mrl`、`lines.mrl` 和 `host.mrl`。`resolve.ts` 为程序提供 `resolve`、`resolveVia` 的签名与实现。设置 `MRL_SPEC_DIR` 不会替换这些静态导入。
+4. 宪法可用时与内核共同求值。缺失、无法装配或求值失败时报告 `E-CONSTITUTION`，保留内核诊断。内核自身异常继续向调用方传播。
+5. `sites.ts` 根据第一轮关系检查嵌入表达式与模板。若产生新诊断，回填 `host_diag` 并再次求值。已编译位置存入 `compiledSites`，可序列化的位置描述存入 `expressionSites`。
+6. 宿主读取 `diagnostics`、`stats`、`typeRelations` 和逐边的 `resolutions`。CLI 只投影根目录、通过标记、计数、统计与诊断。严格模式下警告影响退出码，不改变原始 `ok`。
 
-Registry 的活动结构检查位于 `backend/mrl/factory/`。`paths.ts` 解析 `MRL_SPEC_DIR` 或仓库内的 `spec/`，`yamlio.ts` 使用 Bun 原生 YAML 解析器处理多文档输入，`registry.ts` 按工厂 profile 的目录布局读取普通文件，`schema.ts` 读取 `spec/schemas/` 并检查包括嵌套引用、动态属性和互斥分支在内的结构约束，`check.ts` 输出布局、YAML、schema、重复 Spec 键和宪法缺失诊断。YAML 映射中重复键和非字符串键的拒绝校验仍待与工厂 profile 对齐。
+## 从检查到执行
 
-M1 的基础值、快照和本地仓库边界位于 `backend/src/legacy/`。`foundation.ts` 提供规范 JSON、摘要、时钟和 ID，`snapshot.ts` 读取已检查 Registry 并提供 Spec/type/facts/always 查询，`warehouse.ts` 提供 CAS、Bean、封存、物化和血缘，`context.ts` 负责工厂目录与 Bun SQLite 装配。`business-kernel-bridge.ts` 允许 BusinessSystem 通过 `metadata.kernel` 固定 Registry Snapshot 的 epoch、Line、Station 和 Machine 引用，运行前拒绝失效绑定。BusinessSystem 的业务运行快照通过 unit_run 保存基础单元生命周期，legacy Runner/Gate 的完整作业结果仍需沿同一运行事实接入，不能把桥接校验误报成 Runner/Gate 已执行。
+`backend/src/legacy/snapshot.ts` 保存通过校验的 Registry 版本和编译所需数据。业务系统可在 `metadata.kernel` 绑定 Registry 产线。同步适配器 `backend/src/business-kernel-bridge.ts` 的 `createBusinessKernelExecution` 在有按 Line 端口分组的输入时通过 `Runner` 与 `LineRunner` 启动执行，恢复时使用原运行标识。仅有快照绑定不足以证明工位已执行或产物已封存。
 
-Linux headless Kiri 由 `backend/runtime/kiri.ts` 通过官方 Docker API 兼容 Unix 套接字调用。解析器优先使用在线 `/run/kiri/docker.sock`，服务停止时读取已安装 `kiri.service` 的 `Environment=KIRI_SOCKET=...`，再在 WSL/Kiri 发行版中发现 `/var/lib/kiri-daemon/.kiri/run/docker.sock`。部署可通过 `MAO_KIRI_SOCKET` 覆盖。自定义套接字由其 supervisor 管理，控制面不会静默切回 Podman。
+异步路径由 `backend/src/async-kernel.ts` 管理，`backend/tests/async-kernel.test.ts` 覆盖冻结版本的恢复、审批取消、运行与入站执行和封存文件读取。生产交付应核对运行终态、工位记录及实际文件授权。
 
-命令行入口是 `bun run factory registry check <registry>`，加上 `--json` 输出稳定的机器可读诊断。`backend/mrl/factory.test.ts` 使用 `tests/fixtures/registry-m1` 和 `tests/fixtures/registry-m2` 锁定 YAML、布局和 schema 阶段。内核事实抽取、宪法求值、表达式位置类型环境、转换解析和完整诊断排序仍需在后续阶段接入同一个 Registry 结果，不得恢复 Python 入口。
+## 资源计数与诊断
 
-旧 MRL 和 factory profile 实现已从工作树移除。表达式静态检查、模板 API、MRL-R 规则和 Registry 结构检查由 TypeScript 测试锁定边界。
+| 入口 | 计量和输出 |
+|---|---|
+| `lexer.ts`、`template.ts` | 表达式源最多 1,048,576 个 UTF-16 码元。每个插值去掉首尾空白后独立解析，求值预算也独立，默认 100,000 步。 |
+| `rules.ts` | 规则文件整体不受表达式源长度限制。一次规则求值按规则体产出的绑定计步，默认 100,000 步，各层和固定点迭代共用。输入事实不计步，没有独立元组总量限制。 |
+| `factory/yamlio.ts` | 解析前检查重复键。数字键可能转为字符串，读取器不单独拒绝此类键。 |
+| `factory/references.ts`、`factory/registry.ts` | Registry 每次规则求值传入 1,000,000 步。单独报告的宪法错误在前，随后按 `diag` 关系的规范行序返回。宿主位置优先，其余诊断按完整主体查找登记位置，可能只有文档起始位置或缺少坐标。 |
 
-## 性能与安全约束
-
-解析结果可以缓存，但缓存键必须包含完整源文本和实现版本。求值不得调用宿主 `eval`、`Function` 或任意外部进程。宏和标准函数必须在受预算限制的 evaluator 内执行，错误对象不得包含密钥值或其他访问凭据。
+步数预算无法限制整个文件、关系、模板输出或中间值的大小。宿主应限制输入与输出规模，保护敏感信息，禁止通过动态执行宿主代码或外部命令解释 MRL 表达式。
 
 ## 验证
 
-TypeScript 单元测试位于 `backend/mrl/mrl.test.ts`、`backend/mrl/checker.test.ts`、`backend/mrl/rules.test.ts` 和 `backend/mrl/factory.test.ts`。CLI 可用 `bun run mrl --help`、`bun run mrl eval`、`bun run mrl template`、`bun run mrl check`、`bun run mrl run` 和 `bun run factory registry check tests/fixtures/registry-m1` 验证。每次变更应运行 `bun test backend/mrl`，活动提交前运行 `bun run verify:bun`。
+```sh
+bun test ./backend/mrl/
+bun run factory registry check spec/examples/registry --strict --json
+bun run verify:bun
+```
 
-
-`createBusinessKernelExecution` 将提供按 Line 端口分组的 `metadata.kernel.inputs` 直接交给既有 `Runner`、`Gate` 和 `LineRunner`。服务将 legacy Run 的终态与 BusinessRun 的 Machine `unit_run` 收口。缺少 `inputs` 时只做快照校验，不能把校验误报为 Runner/Gate 已执行。
+`backend/mrl/checker.test.ts` 验证每个插值独立计步，`backend/mrl/rules.test.ts` 验证输入行与派生绑定的计数，`backend/mrl/factory.test.ts` 验证嵌套重复键的行列号。示例命令检查一套完整工厂配置。全量校验另执行 `spec/mrl/conformance/` 下的套件，其中 `expr/limits.yaml` 覆盖表达式预算和嵌套深度。

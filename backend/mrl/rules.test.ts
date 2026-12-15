@@ -16,6 +16,16 @@ describe("TypeScript MRL rule programs", () => {
     expect(model.rowsOf("high")).toEqual([["a"]]);
   });
 
+  test("counts derived bindings against the rule budget independently of input row count", () => {
+    const program = buildRuleProgram([{ name: "demo", source: `module demo.
+      @input rel item(name: string).
+      rel selected(name: string).
+      selected(N) :- item(N), N == "match".` }]);
+    const input = [["a"], ["b"], ["c"]];
+    expect(program.evaluate({ item: input }, 1).rowsOf("item")).toEqual(input);
+    expect(() => program.evaluate({ item: [["match"]] }, 0)).toThrow(/rule budget/);
+  });
+
   test("supports facts and detects unknown relations", () => {
     const program = buildRuleProgram([{ name: "demo", source: `module demo.\nrel flag(name: string).\nflag("ready").` }]);
     expect(program.evaluate().rowsOf("flag")).toEqual([["ready"]]);
