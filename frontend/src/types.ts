@@ -678,6 +678,17 @@ export interface HiddenWorkarea {
   hidden: boolean;
 }
 
+export type WorkareaDeletionScope = "unit_only" | "unit_and_projects";
+
+export interface RecycledWorkarea {
+  id: string;
+  name: string;
+  scope: WorkareaDeletionScope;
+  deletedAt: string;
+  expiresAt: string;
+  projectCount: number;
+}
+
 export interface Bootstrap {
   version: string;
   businessPackages?: {

@@ -37,11 +37,13 @@ import type {
   OperatorBindingView,
   PlatformSettings,
   ProjectSourceDetails,
+  RecycledWorkarea,
   RunInputCandidate,
   ScheduledTask,
   SecretRecord,
   StreamEvent,
   TalkMessage,
+  WorkareaDeletionScope,
 } from "./types";
 
 export type WebScope = { business_system_id?: string; project_id?: string };
@@ -127,6 +129,16 @@ export const updateBusinessSystemControl = (systemId: string, patch: { status?: 
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
   });
+export const getRecycledWorkareas = (signal?: AbortSignal) =>
+  api<{ items: RecycledWorkarea[]; serverTime: string }>("/api/v1/recycle-bin", { signal });
+export const recycleWorkarea = (systemId: string, confirmation: string, scope: WorkareaDeletionScope) =>
+  api<{ stoppedRuns: number; warning?: "RECYCLE_STOP_PENDING" }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirmation, scope }),
+  });
+export const restoreRecycledWorkarea = (systemId: string) =>
+  api<unknown>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/restore`, { method: "POST" });
 export const getTalk = (scope?: WebScope, signal?: AbortSignal) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`, { signal });
 
 export function getForemanTimeline(inboxIds: string[], after: number, signal: AbortSignal) {

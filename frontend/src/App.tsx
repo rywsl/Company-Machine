@@ -48,6 +48,7 @@ import {
   markProjectResourceReady,
   pauseBusinessRun,
   putProjectSecret,
+  recycleWorkarea,
   retryBusinessRun,
   resumeBusinessRun,
   resetForemanSessions,
@@ -76,6 +77,7 @@ import { BrowserNavigation, BrowserPreferences, ChromeWorkbench, MonitorIcon, us
 import { SettingsPage } from "./components/SettingsPage";
 import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
 import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
+import { WorkareaDelete } from "./components/WorkareaRecycle";
 import { LoadingIndicator } from "./components/LoadingIndicator";
 import { RunWorkLog } from "./components/RunWorkLog";
 import { BusinessRunParameters, readBusinessRunParameters } from "./components/BusinessRunParameters";
@@ -111,6 +113,7 @@ import type {
   SecretRecord,
   TalkMessage,
   ThemeMode,
+  WorkareaDeletionScope,
 } from "./types";
 import { t, translateDom, type Locale, type TranslationKey } from "./i18n";
 import catBrand from "./assets/cat-brand.png";
@@ -2619,21 +2622,25 @@ function NodeDetail({
   node,
   graph,
   bootstrap,
+  locale,
   onOpenAsset,
   onConfigureOperator,
   onBindingSaved,
   onAskForeman,
   onUpdateWorkarea,
+  onDeleteWorkarea,
   onClose,
 }: {
   node: GraphNode;
   graph: Graph;
   bootstrap: Bootstrap;
+  locale: Locale;
   onOpenAsset: (asset: AssetRecord) => void;
   onConfigureOperator: (runtime?: string) => void;
   onBindingSaved: (unitId: string, binding: OperatorBindingView) => void;
   onAskForeman: (ref: ContextReference) => void;
   onUpdateWorkarea: (systemId: string, patch: { status?: "active" | "disabled" | "archived"; hidden?: boolean }) => Promise<void>;
+  onDeleteWorkarea: (systemId: string, confirmation: string, deleteScope: WorkareaDeletionScope) => Promise<void>;
   onClose: () => void;
 }): ReactElement {
   const metadata = node.metadata ?? {};
@@ -2881,6 +2888,15 @@ function NodeDetail({
           ))}
         </div>
       </details>
+      {node.type === "workarea" && graph.scope === "factory" && metadata.can_delete === true && (
+        <WorkareaDelete
+          key={`${node.id}:${locale}:${metadata.project_count}`}
+          name={node.label}
+          projectCount={typeof metadata.project_count === "number" ? metadata.project_count : 0}
+          locale={locale}
+          onDelete={(confirmation, deleteScope) => onDeleteWorkarea(node.id, confirmation, deleteScope)}
+        />
+      )}
     </aside>
   );
 }
@@ -2913,6 +2929,7 @@ function ComposePage({
   onConfigureOperator,
   onBindingSaved,
   onUpdateWorkarea,
+  onDeleteWorkarea,
   onCloseHarnessConfig,
   onHarnessProfileSaved,
   onOpenAsset,
@@ -2950,6 +2967,7 @@ function ComposePage({
   onConfigureOperator: (runtime?: string) => void;
   onBindingSaved: (unitId: string, binding: OperatorBindingView) => void;
   onUpdateWorkarea: (systemId: string, patch: { status?: "active" | "disabled" | "archived"; hidden?: boolean }) => Promise<void>;
+  onDeleteWorkarea: (systemId: string, confirmation: string, deleteScope: WorkareaDeletionScope) => Promise<void>;
   onCloseHarnessConfig: () => void;
   onHarnessProfileSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void;
   onOpenAsset: (asset: AssetRecord) => void;
@@ -2983,10 +3001,12 @@ function ComposePage({
       node={selected}
       graph={graph}
       bootstrap={bootstrap}
+      locale={locale}
       onOpenAsset={onOpenAsset}
       onConfigureOperator={onConfigureOperator}
       onBindingSaved={onBindingSaved}
       onUpdateWorkarea={onUpdateWorkarea}
+      onDeleteWorkarea={onDeleteWorkarea}
       onAskForeman={onAskForeman}
       onClose={() => onSelect(null)}
     />
@@ -4598,6 +4618,8 @@ export function App(): ReactElement {
   const [factoryGraphRevision, setFactoryGraphRevision] = useState(0);
   const [runRevision, setRunRevision] = useState(0);
   const [scheduledTaskRevision, setScheduledTaskRevision] = useState(0);
+  const [recycleRevision, setRecycleRevision] = useState(0);
+  const [stopPending, setStopPending] = useState(false);
   const [upstreamRevision, setUpstreamRevision] = useState(0);
   const [conversionRevision, setConversionRevision] = useState(0);
   const [assetRevision, setAssetRevision] = useState(0);
@@ -4761,6 +4783,21 @@ export function App(): ReactElement {
     async (signal: AbortSignal, eventType: string, eventData?: Record<string, unknown>) => {
       if (signal.aborted) return;
       const type = typeof eventData?.type === "string" ? eventData.type : eventType;
+      if (type === "business-system.deleted" || type === "business-system.restored") {
+        setRecycleRevision((revision) => revision + 1);
+        if (type === "business-system.deleted" && typeof eventData?.id === "string") {
+          setSelected((current) => current?.id === eventData.id ? null : current);
+          setSelectedFactoryNodeIds((current) => current.filter((id) => id !== eventData.id));
+          if (activeWorkarea.current === eventData.id) {
+            setScope("factory");
+            setWorkarea(null);
+            setWorkareaGraph(null);
+            setSelected(null);
+            setWorkareaLoadError("");
+            return;
+          }
+        }
+      }
       if (type.startsWith("foreman.patrol.")) {
         setScheduledTaskRevision((revision) => revision + 1);
         return;
@@ -5068,6 +5105,7 @@ export function App(): ReactElement {
       () => {
         setConnection("connected");
         setScheduledTaskRevision((revision) => revision + 1);
+        setRecycleRevision((revision) => revision + 1);
       },
     );
     return () => {
@@ -5304,6 +5342,24 @@ export function App(): ReactElement {
     setSelected(null);
   };
 
+  const deleteWorkarea = async (systemId: string, confirmation: string, deleteScope: WorkareaDeletionScope) => {
+    const result = await recycleWorkarea(systemId, confirmation, deleteScope);
+    setStopPending(result.warning === "RECYCLE_STOP_PENDING");
+    setSelected((current) => current?.id === systemId ? null : current);
+    setSelectedFactoryNodeIds((current) => current.filter((id) => id !== systemId));
+    setBootstrap((current) => {
+      if (!current) return current;
+      const factory = current.graph.factory;
+      return { ...current, graph: { ...current.graph, factory: {
+        ...factory,
+        nodes: factory.nodes.filter((node) => node.id !== systemId),
+        edges: factory.edges.filter((edge) => edge.source !== systemId && edge.target !== systemId),
+      } } };
+    });
+    setRecycleRevision((revision) => revision + 1);
+    void retry();
+  };
+
   const updateForemanInline = async (patch: { runtime?: string; model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
     const current = bootstrap?.foreman.profile;
     if (!current) throw new Error("厂长尚未完成配置");
@@ -5426,6 +5482,7 @@ export function App(): ReactElement {
   return (
     <BrowserPreferences.Provider value={browserPreferences}><BrowserNavigation.Provider value={openBrowser}><div className={`app-shell dock-${sidebarDock} theme-${theme} ${sidebarOpen ? "sidebar-open" : ""}`}>
       {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
+      {stopPending && <ErrorBanner message={t(locale, "recycleStopPending")} onDismiss={() => setStopPending(false)} />}
       <Sidebar
         open={sidebarOpen}
         docking={sidebarDocking}
@@ -5542,6 +5599,7 @@ export function App(): ReactElement {
             onConfigureOperator={openOperatorConfig}
             onBindingSaved={updateOperatorNode}
             onUpdateWorkarea={updateWorkareaControl}
+            onDeleteWorkarea={deleteWorkarea}
             onCloseHarnessConfig={closeHarnessConfig}
             onHarnessProfileSaved={updateHarnessProfile}
             onOpenAsset={setActiveAsset}
@@ -5574,6 +5632,7 @@ export function App(): ReactElement {
               onShowCatBackgroundChange={(show) => setLayout({ ...layout, showCatBackground: show })}
               initialSection={settingsSection}
               scheduledTaskRevision={scheduledTaskRevision}
+              recycleRevision={recycleRevision}
               onOpenRun={setForemanRun}
               onRuntimeReady={retry}
               onConfigureForeman={openForemanConfig}

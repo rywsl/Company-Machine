@@ -3241,6 +3241,89 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   font-size: 11px;
   font-weight: 600;
 }
+.recycle-delete > summary,
+.recycle-error {
+  color: var(--status-bad);
+}
+.recycle-delete > p {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.recycle-delete-scopes {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+.recycle-delete-scopes legend {
+  padding: 0 0 7px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.recycle-delete-scopes label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.recycle-delete-scopes label:has(:checked) {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-subtle);
+}
+.recycle-delete-scopes input {
+  flex: 0 0 auto;
+  margin: 2px 0 0;
+  accent-color: var(--accent-primary);
+}
+.recycle-delete-scopes strong,
+.recycle-delete-scopes small {
+  display: block;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.recycle-delete-scopes small {
+  margin-top: 3px;
+  color: var(--muted);
+}
+.secondary-button.recycle-danger-button {
+  color: var(--status-bad);
+  border-color: var(--status-bad-border);
+  background: var(--status-bad-bg);
+}
+.secondary-button.recycle-danger-button:hover:not(:disabled) {
+  border-color: var(--status-bad);
+}
+.recycle-confirmation {
+  width: min(460px, calc(100% - 32px));
+  color: var(--ink);
+}
+.recycle-confirmation::backdrop {
+  background: rgba(13, 24, 36, 0.5);
+}
+.recycle-confirmation-phrase {
+  display: block;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-code);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.recycle-confirmation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
 .project-source-editor {
   display: grid;
   gap: 10px;
@@ -4328,6 +4411,37 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
 .shared-settings-card {
   margin-top: 18px;
   padding: 22px 24px;
+}
+.recycle-bin .panel-head h2 {
+  margin: 0;
+}
+.recycle-bin-list {
+  display: grid;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.recycle-bin-row,
+.recycle-bin-load-error {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 16px;
+}
+.recycle-bin-row {
+  padding: 12px 0;
+  border-top: 1px solid var(--line-soft);
+}
+.recycle-bin-row > div {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.recycle-bin-row small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
 }
 .scheduled-tasks { container-type: inline-size; }
 .scheduled-tasks .panel-head h2 { margin: 0; }

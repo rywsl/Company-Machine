@@ -22,6 +22,7 @@ import { AskForemanButton } from "./ReferenceChipBar";
 import { BrowserSettings } from "./BrowserWorkbench";
 import { MachineGatewaySettings } from "./MachineGatewaySettings";
 import { ScheduledTasks } from "./ScheduledTasks";
+import { WorkareaRecycleBin } from "./WorkareaRecycle";
 import { t, type Locale } from "../i18n";
 
 const STATUS_LABELS: Record<string, string> = {
@@ -114,6 +115,7 @@ export function SettingsPage({
   bootstrap,
   initialSection,
   scheduledTaskRevision,
+  recycleRevision,
   onOpenRun,
   onRuntimeReady,
   onConfigureForeman,
@@ -127,6 +129,7 @@ export function SettingsPage({
   bootstrap: Bootstrap;
   initialSection?: string;
   scheduledTaskRevision: number;
+  recycleRevision: number;
   onOpenRun: (target: { systemId: string; runId: string; unitRunId: string }) => void;
   onRuntimeReady: () => Promise<void>;
   onConfigureForeman: () => void;
@@ -368,6 +371,7 @@ export function SettingsPage({
         </div>
         <div className="compose-actions" />
       </div>
+      <WorkareaRecycleBin locale={locale} revision={recycleRevision} onRestored={() => { void onRuntimeReady(); }} />
       <ScheduledTasks locale={locale} revision={scheduledTaskRevision} patrolEnabled={patrolEnabled} onOpenRun={onOpenRun}>
         <div className="patrol-schedule-settings">
           <div className="patrol-schedule-heading">
