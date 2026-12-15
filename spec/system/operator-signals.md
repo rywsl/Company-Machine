@@ -13,7 +13,7 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 - 实现：`backend/src/async-db.ts#answerOperatorQuestion`
 - 实现：`backend/src/db.ts#enqueueOperatorSignal`
 - 实现：`backend/src/operator-permission-feedback.ts#readOperatorPermissionFeedback`
-- 实现：`backend/src/permission-wait.ts#retirePermissionWork`
+- 实现：`backend/src/permission-wait.ts#retireOperatorWaits`
 - 实现：`backend/src/foreman-mailbox.ts#foremanQuestionFromSignal`
 - 实现：`backend/src/human-action-cards.ts#validateHumanActionAnswer`
 
@@ -38,6 +38,7 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 5. 写入阻塞信号、动作、厂长收件箱和工位等待关联必须在同一事务中成功。保留已生成的产物引用。请求身份绑定工位和尝试，未提供请求标识时比较规范化摘要、详情、资源、引用、选项与阻塞意图。
 6. 厂长仅依据已确认决定用 `business.question.answer` 提交本轮 `signalId` 和 `value`。转交真人时通过 `operator.signal` 明确携带原 `signalId`、选项及自定义规则。普通澄清卡、文字回复和无关操作不会代答。仍未作答的轮次可重试。
 7. 在同一事务核对原信号、工位尝试、等待、收件箱及领取权，保存唯一 `returned` 回执，关闭问题并恢复原工位。人工答复还会追加至原对话。同值重放不重复派发，冲突答案拒绝覆盖。原尝试再次领取时通过 `questionAnswers` 获取问题、答案和来源，通过 `previousOutputs` 获取先前产物引用。
+8. 取消业务运行或重试替换尝试时，同一事务作废该尝试的未决阻塞信号、动作、收件箱、领取权，以及关联的提问、澄清和故障提示卡。已保存的会话仅在来源收件箱匹配时清理。迟到答复不能重新唤醒旧轮次或新尝试。纯通知和独立的工位故障核验保留原有生命周期。
 
 ## 6. 错误
 
@@ -47,6 +48,7 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/operator-handoff.test.ts#run cancellation and retry retire pending questions, clarification cards and obsolete sessions`
 - 验收：`backend/tests/operator-signals.test.ts#cancels a claimed permission wait and rejects its late capability preflight after retry`
 - 验收：`backend/tests/async-foreman-control.test.ts#late grants cannot release a new attempt and parallel approvals dispatch once`
 - 验收：`backend/tests/operator-handoff.test.ts#question cards separate identical text across rounds and replay the same named request`

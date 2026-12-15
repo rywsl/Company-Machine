@@ -18,7 +18,7 @@ export const waitingActionInbox = `
       OR (a.status='waiting_human' AND f.status='done' AND s.kind='question'
         AND receipt.outcome='no_change' AND receipt.reason='operator-question-answer-required')
       OR (a.status='open' AND f.status IN ('queued','claimed') AND receipt.outcome IN ('failed','no_change')))
-    AND s.run_id=r.id AND s.unit_run_id=u.id AND s.requires_action=1 AND s.status IN ('queued','acknowledged')
+    AND s.run_id=r.id AND s.unit_run_id=u.id AND (s.attempt IS NULL OR s.attempt=u.attempt) AND s.requires_action=1 AND s.status IN ('queued','acknowledged')
     AND u.status='waiting_resources' AND u.error='waiting-foreman-action'
     AND (u.waiting_foreman_id=f.id OR (u.waiting_foreman_id IS NULL AND NOT EXISTS (
       SELECT 1 FROM operator_foreman_signals other WHERE other.unit_run_id=u.id AND other.requires_action=1

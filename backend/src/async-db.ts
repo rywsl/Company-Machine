@@ -1,5 +1,5 @@
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
-import { currentPermissionWait, retirePermissionWork, currentPermission, resumePermissionWait } from "./permission-wait";
+import { currentPermissionWait, retireOperatorWaits, currentPermission, resumePermissionWait } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
@@ -474,7 +474,7 @@ export class AsyncBusinessStore {
         binding TEXT NOT NULL, official_session_id TEXT
       );
       CREATE TABLE IF NOT EXISTS async_foreman_sessions (
-        scope_key VARCHAR(64) PRIMARY KEY, inbox_id VARCHAR(128), profile_key VARCHAR(64), official_session_id TEXT
+        scope_key VARCHAR(64) PRIMARY KEY, inbox_id VARCHAR(128), profile_key VARCHAR(64), official_session_id TEXT, source_inbox_id VARCHAR(128)
       );
       CREATE TABLE IF NOT EXISTS business_events (
         seq BIGINT PRIMARY KEY, id TEXT NOT NULL UNIQUE,
@@ -594,6 +594,7 @@ export class AsyncBusinessStore {
       "ALTER TABLE async_unit_execution ADD COLUMN checkpoint_engine VARCHAR(64)",
       `ALTER TABLE business_runs ADD COLUMN external_id ${legacyColumnType}`,
       `ALTER TABLE business_runs ADD COLUMN idempotency_key ${legacyColumnType}`,
+      "ALTER TABLE async_foreman_sessions ADD COLUMN source_inbox_id VARCHAR(128)",
       "ALTER TABLE operator_foreman_signals ADD COLUMN attempt INTEGER",
       `ALTER TABLE operator_foreman_signals ADD COLUMN dedupe_key ${legacyColumnType}`,
       `ALTER TABLE operator_foreman_signals ADD COLUMN foreman_inbox_id ${legacyColumnType}`,
@@ -2853,8 +2854,18 @@ export class AsyncBusinessStore {
     return { answer, runId, unitRunId, events: [event], resumed: true };
   }
 
+  // Cancellation and retry lock the run first. Follow that order for direct and transferred answers.
+  private async lockQuestionRun(db: AsyncStateDatabase, id: string, byCard = false) {
+    if (this.dbDialect === "sqlite") return;
+    const inbox = byCard ? "(SELECT source_ref FROM human_action_cards WHERE id=? AND kind='foreman_question')" : "?";
+    await db.query(`SELECT id FROM business_runs WHERE id IN (
+      SELECT run_id FROM operator_foreman_signals WHERE foreman_inbox_id=${inbox} AND requires_action=1
+    ) FOR UPDATE`).all(id);
+  }
+
   async answerOperatorQuestion(inboxId: string, claimToken: string, signalId: string, value: string) {
     return this.atomic(async (db) => {
+      await this.lockQuestionRun(db, inboxId);
       const owned = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId, claimToken);
       if (!owned) throw new Error("OPERATOR_QUESTION_STALE");
       const row = await db.query<QuestionRow>(questionByInbox).get(inboxId, signalId);
@@ -2866,6 +2877,7 @@ export class AsyncBusinessStore {
   async pauseForForemanQuestion(inboxId: string, claimToken: string, question: ForemanQuestion,
     businessSystemId?: string, projectId?: string) {
     return this.atomic(async (db) => {
+      await this.lockQuestionRun(db, inboxId);
       const owned = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId, claimToken);
       if (!owned) throw new Error("FOREMAN_QUESTION_CLAIM_LOST");
       const row = question.signalId ? await db.query<QuestionRow>(questionByInbox).get(inboxId, question.signalId) : undefined;
@@ -2884,6 +2896,7 @@ export class AsyncBusinessStore {
 
   async answerForemanQuestion(id: string, token: string, answer: Record<string, unknown>, by: string) {
     return this.atomic(async (db) => {
+      await this.lockQuestionRun(db, id, true);
       const lock = this.dbDialect === "sqlite" ? "" : " FOR UPDATE";
       const row = await db.query(`SELECT * FROM human_action_cards WHERE id=? AND kind='foreman_question' AND claim_token=? AND ${visibleActionCard}${lock}`).get(id, token);
       if (!row || typeof answer.value !== "string") return undefined;
@@ -3667,7 +3680,7 @@ export class AsyncBusinessStore {
           .run(this.timestamp(), row.id, ...operatorHarnessWaitClause.params);
         if (result.changes) {
           await this.resetOperatorExecution(transaction, row.id, unit);
-          for (const sql of retirePermissionWork(false, true)) await transaction.query(sql).run(this.timestamp(), row.run_id);
+          for (const [sql, ...params] of retireOperatorWaits(false, true, this.timestamp(), row.run_id)) await transaction.query(sql).run(...params);
           await this.retireOperatorFaultEnvelopes(transaction, row.run_id, this.timestamp());
           runIds.add(row.run_id);
         }
@@ -3857,7 +3870,7 @@ export class AsyncBusinessStore {
       }
       // Transfer the saved cursor to this turn. A failed turn may already
       // have changed the native session, so it cannot remain the scope head.
-      await db.query("UPDATE async_foreman_sessions SET inbox_id=?,profile_key=NULL,official_session_id=NULL WHERE scope_key=?")
+      await db.query("UPDATE async_foreman_sessions SET inbox_id=?,source_inbox_id=NULL,profile_key=NULL,official_session_id=NULL WHERE scope_key=?")
         .run(id, scopeKey);
       const at = this.timestamp();
       const updated = await db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress' WHERE id=? AND status='queued'")
@@ -4071,8 +4084,8 @@ export class AsyncBusinessStore {
     const execution = await this.getForemanExecution(id, db);
     if (!execution) return;
     const reusable = sessionId && execution.resumeId === sessionId;
-    await db.query("UPDATE async_foreman_sessions SET inbox_id=NULL,profile_key=?,official_session_id=? WHERE scope_key=? AND inbox_id=?")
-      .run(reusable ? execution.profileKey : null, reusable ? sessionId : null, execution.scopeKey, id);
+    await db.query("UPDATE async_foreman_sessions SET inbox_id=NULL,source_inbox_id=?,profile_key=?,official_session_id=? WHERE scope_key=? AND inbox_id=?")
+      .run(reusable ? id : null, reusable ? execution.profileKey : null, reusable ? sessionId : null, execution.scopeKey, id);
   }
 
   async retryCancelledForemanTurn(id: string) {
@@ -4184,7 +4197,7 @@ export class AsyncBusinessStore {
     if (run.status === "failed" && !updated.changes && !await transaction.query(operatorFaultSignals).get(id)
       && !await transaction.query(`${recoverableOperatorFaults} AND unit.run_id=?`).get(...recoverableOperatorFaultParams, id)) return false;
     await transaction.query("UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=?").run(at, id);
-    for (const sql of retirePermissionWork(true, true)) await transaction.query(sql).run(at, id);
+    for (const [sql, ...params] of retireOperatorWaits(true, true, at, id)) await transaction.query(sql).run(...params);
     await this.releaseLegacyRunOwners(transaction, id, at, "run-cancelled");
     await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=0 WHERE run_id=?").run(id);
     await transaction.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='run-cancelled',completed_at=?
@@ -4269,7 +4282,7 @@ export class AsyncBusinessStore {
       if (!fault) return;
       const at = this.timestamp();
       await db.query(retryFaultedUnit).run(at, run.id, source.unitRunId);
-      for (const sql of retirePermissionWork(false, true)) await db.query(sql).run(at, run.id);
+      for (const [sql, ...params] of retireOperatorWaits(false, true, at, run.id)) await db.query(sql).run(...params);
       const unit = await this.getExecutionUnit(db, fault.unit_id);
       if (unit?.kind === "operator") await this.resetOperatorExecution(db, source.unitRunId, unit);
       await db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='failed'").run(at, run.id);
@@ -4301,7 +4314,7 @@ export class AsyncBusinessStore {
       const unit = await this.getExecutionUnit(transaction, row.unit_id);
       if (unit?.kind === "operator") await this.resetOperatorExecution(transaction, row.id, unit);
     }
-    for (const sql of retirePermissionWork(false, true)) await transaction.query(sql).run(at, run.id);
+    for (const [sql, ...params] of retireOperatorWaits(false, true, at, run.id)) await transaction.query(sql).run(...params);
     await this.retireOperatorFaultEnvelopes(transaction, run.id, at);
     if (run.status !== "running") await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, run.id);
     await this.updateLinkedImprovements(transaction, run, "planned", at);

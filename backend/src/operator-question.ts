@@ -25,7 +25,8 @@ export const questionByInbox = `
   JOIN business_runs r ON r.id=s.run_id AND r.business_system_id=s.business_system_id
   JOIN business_systems sysrow ON sysrow.id=r.business_system_id
   LEFT JOIN action_receipts receipt ON receipt.action_id=a.id
-  WHERE s.foreman_inbox_id=? AND s.id=? AND s.kind='question' AND s.requires_action=1`;
+  WHERE s.foreman_inbox_id=? AND s.id=? AND s.kind='question' AND s.requires_action=1
+    AND (s.attempt IS NULL OR s.attempt=u.attempt)`;
 
 export const questionPayload = `SELECT payload FROM action_requests WHERE run_id=? AND unit_run_id=?
   AND foreman_inbox_id=? AND kind='question' AND source='operator_signal'`;

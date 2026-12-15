@@ -1,5 +1,5 @@
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
-import { currentPermissionWait, retirePermissionWork } from "./permission-wait";
+import { currentPermissionWait, retireOperatorWaits } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
@@ -361,7 +361,7 @@ export class SqliteStore {
       -- different schema. Keep that table available to the legacy status and
       -- retention readers and store Bun Foreman resume cursors separately.
       CREATE TABLE IF NOT EXISTS business_foreman_sessions (
-        profile_id TEXT PRIMARY KEY, session_id TEXT NOT NULL
+        profile_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_inbox_id TEXT
       );
       CREATE TABLE IF NOT EXISTS unit_secret_requests (
         unit_run_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (unit_run_id, request_id)
@@ -559,6 +559,7 @@ export class SqliteStore {
     const upgradingDelivery = !tableColumns(this.db, "unit_runs").has("production_contract");
     this.addColumnIfMissing("unit_runs", "production_contract", "TEXT");
     this.addColumnIfMissing("unit_runs", "production_receipt", "TEXT");
+    this.addColumnIfMissing("business_foreman_sessions", "source_inbox_id", "TEXT");
     if (upgradingDelivery) restoreDeliveryHistory(this.db);
     this.addColumnIfMissing("foreman_outbox", "started_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queued_at", "TEXT");
@@ -1646,7 +1647,7 @@ export class SqliteStore {
       const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("UPDATE business_runs SET status='cancelled', updated_at=? WHERE id=?").run(timestamp, runId);
       this.db.query("UPDATE unit_runs SET status='cancelled', error='run-cancelled', updated_at=? WHERE run_id=? AND status IN ('queued','running','paused','waiting_resources')").run(timestamp, runId);
-      for (const sql of retirePermissionWork(true, false)) this.db.query(sql).run(timestamp, runId);
+      for (const [sql, ...params] of retireOperatorWaits(true, false, timestamp, runId)) this.db.query(sql).run(...params);
       this.db.query("UPDATE machine_attempts SET status='failed', error='run-cancelled', finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("DELETE FROM business_run_dispatch WHERE run_id=?").run(runId);
@@ -1711,7 +1712,7 @@ export class SqliteStore {
           )
         )
       `).run(timestamp, runId);
-      for (const sql of retirePermissionWork(false, false)) this.db.query(sql).run(timestamp, runId);
+      for (const [sql, ...params] of retireOperatorWaits(false, false, timestamp, runId)) this.db.query(sql).run(...params);
       this.db.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='operator-attempt-retried',completed_at=?
         WHERE status='queued' AND id IN (${operatorFaultEnvelopes} AND fault.attempt<unit.attempt)`).run(timestamp, runId);
       this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
@@ -1732,7 +1733,7 @@ export class SqliteStore {
       this.db.query("UPDATE machine_attempts SET status='failed',error='run-retried',finished_at=? WHERE unit_run_id=? AND status='running'")
         .run(at, source.unitRunId);
       this.db.query(retryFaultedUnit).run(at, source.runId, source.unitRunId);
-      for (const sql of retirePermissionWork(false, false)) this.db.query(sql).run(at, source.runId);
+      for (const [sql, ...params] of retireOperatorWaits(false, false, at, source.runId)) this.db.query(sql).run(...params);
       this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='failed'").run(at, source.runId);
       this.authorizeBusinessRunDispatch(source.runId);
       return this.getBusinessRun(source.runId);
@@ -3923,11 +3924,11 @@ export class SqliteStore {
     return this.db.query<{ session_id: string }>("SELECT session_id FROM business_foreman_sessions WHERE profile_id=?").get(profileId)?.session_id;
   }
 
-  saveForemanSession(profileId: string, sessionId: string): void {
-    const updated = this.db.query("UPDATE business_foreman_sessions SET session_id=? WHERE profile_id=?")
-      .run(sessionId, profileId);
-    if (!updated.changes) this.db.query("INSERT INTO business_foreman_sessions (profile_id,session_id) VALUES (?,?)")
-      .run(profileId, sessionId);
+  saveForemanSession(profileId: string, sessionId: string, sourceInboxId?: string): void {
+    const updated = this.db.query("UPDATE business_foreman_sessions SET session_id=?,source_inbox_id=? WHERE profile_id=?")
+      .run(sessionId, sourceInboxId ?? null, profileId);
+    if (!updated.changes) this.db.query("INSERT INTO business_foreman_sessions (profile_id,session_id,source_inbox_id) VALUES (?,?,?)")
+      .run(profileId, sessionId, sourceInboxId ?? null);
   }
 
   clearForemanSession(profileId: string, sessionId?: string): void {
@@ -3990,7 +3991,7 @@ export class SqliteStore {
       } else {
         this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND source<>? AND status IN ('queued','acknowledged')").run(completedAt, id, businessResourceSource);
       }
-      if (result.session) this.saveForemanSession(result.session.profileId, result.session.sessionId);
+      if (result.session) this.saveForemanSession(result.session.profileId, result.session.sessionId, id);
       if (result.reply) {
         const { business_system_id, project_id } = this.talkMessageMetadata(current.message_id);
         const message = this.addTalkMessage({ role: "foreman", body: result.reply.body, metadata: {
@@ -4039,7 +4040,7 @@ export class SqliteStore {
       const changed = this.db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status=?,business_reason=?,elapsed_ms=? WHERE id=? AND status=?").run(at, expected === "queued" ? "not_started" : "in_progress", reason, elapsedMs, id, expected);
       if (!changed.changes) return undefined;
       this.db.query(clearNativeReview).run(id, id);
-      if (resume) this.saveForemanSession(resume.profileId, resume.sessionId);
+      if (resume) this.saveForemanSession(resume.profileId, resume.sessionId, id);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       const { text: _text, ...state } = envelope;
       const event = this.appendEvent("foreman.message.paused", { ...state, inboxId: id, cancellable: false });

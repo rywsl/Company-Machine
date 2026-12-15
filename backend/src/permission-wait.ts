@@ -28,25 +28,39 @@ export const resumePermissionWait = `UPDATE unit_runs SET status='queued',sessio
       AND (unit_runs.waiting_foreman_id IS NULL OR signal.foreman_inbox_id=unit_runs.waiting_foreman_id)
       AND signal.status IN ('queued','acknowledged'))`;
 
-// Retire only work belonging to the replaced attempt. Fault verification has its own lifecycle.
-export function retirePermissionWork(cancel: boolean, asyncStore: boolean) {
-  const predicate = `run_id=? AND kind='permission_request' AND requires_action=1
+// Ordinary requests, project preparation and resource dispatch share the same wait.
+// Operator fault verification has a separate lifecycle and may outlive this attempt.
+export function retireOperatorWaits(cancel: boolean, asyncStore: boolean, at: string, runId: string) {
+  const predicate = `run_id=? AND source IN ('harness','script','platform','resource_dispatch') AND requires_action=1
     AND status IN ('queued','acknowledged')` + (cancel ? "" : `
-    AND EXISTS (SELECT 1 FROM unit_runs u WHERE u.id=operator_foreman_signals.unit_run_id
-      AND (u.attempt>operator_foreman_signals.attempt OR (operator_foreman_signals.attempt IS NULL AND u.waiting_foreman_id IS NULL)))`);
+    AND EXISTS (SELECT 1 FROM unit_runs u WHERE u.id=operator_foreman_signals.unit_run_id AND u.run_id=operator_foreman_signals.run_id
+      AND (u.attempt>operator_foreman_signals.attempt OR (operator_foreman_signals.attempt IS NULL
+        AND u.status='queued' AND u.attempt>1 AND u.waiting_foreman_id IS NULL)))`);
   const inboxes = `SELECT foreman_inbox_id FROM operator_foreman_signals WHERE ${predicate}`;
-  return [
-    `UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claim_expires_at=NULL,claimed_by=NULL,updated_at=?
-      WHERE status IN ('open','claimed') AND kind IN ('foreman_question','foreman_failed','foreman_unavailable') AND source_ref IN (${inboxes})`,
-    `UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claim_expires_at=NULL,claimed_by=NULL,updated_at=?
-      WHERE status IN ('open','claimed') AND kind='capability_resolution' AND source_ref IN (
-        SELECT id FROM unit_runs WHERE run_id=? AND ${cancel ? "status='cancelled'" : "status='queued' AND attempt>1"})`,
-    ...(asyncStore ? [`UPDATE async_foreman_sessions SET inbox_id=NULL WHERE CAST(? AS CHAR(40)) IS NOT NULL AND inbox_id IN (${inboxes})`] : []),
-    `UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,business_status='no_change',completed_at=?,
+  const work: [string, ...string[]][] = [
+    // Fence new card creation before cancelling the outstanding claims.
+    [`UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,claimed_at=NULL,business_status='no_change',completed_at=?,
       business_reason='${cancel ? "run-cancelled" : "operator-attempt-retried"}'
-      WHERE status IN ('queued','claimed','paused') AND id IN (${inboxes})`,
-    `UPDATE action_requests SET status='cancelled',updated_at=? WHERE source='operator_signal' AND status IN ('open','waiting_human','failed')
-      AND source_id IN (SELECT id FROM operator_foreman_signals WHERE ${predicate})`,
-    `UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE ${predicate}`,
+      WHERE status IN ('queued','claimed','paused','failed') AND id IN (${inboxes})`, at, runId],
+    [`UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claim_expires_at=NULL,claimed_by=NULL,updated_at=?
+      WHERE status IN ('open','claimed') AND kind IN ('foreman_question','foreman_failed','foreman_unavailable') AND source_ref IN (${inboxes})`, at, runId],
+    [`UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claim_expires_at=NULL,claimed_by=NULL,updated_at=?
+      WHERE status IN ('open','claimed') AND kind='capability_resolution' AND source_ref IN (
+        SELECT id FROM unit_runs WHERE run_id=? AND ${cancel ? "status='cancelled'" : "status='queued' AND attempt>1"})`, at, runId],
   ];
+  if (asyncStore) {
+    work.push(
+      [`UPDATE async_foreman_sessions SET inbox_id=NULL,source_inbox_id=NULL,profile_key=NULL,official_session_id=NULL
+        WHERE inbox_id IN (${inboxes}) OR (inbox_id IS NULL AND source_inbox_id IN (${inboxes}))`, runId, runId],
+      [`UPDATE async_foreman_execution SET official_session_id=NULL WHERE inbox_id IN (${inboxes})`, runId],
+    );
+  } else {
+    work.push([`DELETE FROM business_foreman_sessions WHERE source_inbox_id IN (${inboxes})`, runId]);
+  }
+  work.push(
+    [`UPDATE action_requests SET status='cancelled',updated_at=? WHERE source='operator_signal' AND status IN ('open','waiting_human','failed')
+      AND source_id IN (SELECT id FROM operator_foreman_signals WHERE ${predicate})`, at, runId],
+    [`UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE ${predicate}`, at, runId],
+  );
+  return work;
 }
