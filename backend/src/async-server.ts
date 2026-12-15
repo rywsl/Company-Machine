@@ -1,4 +1,4 @@
-import { setupRead, setupRevision, type SetupRequest } from "./production-setup";
+import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
@@ -2197,6 +2197,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (mailboxTransaction) mailboxTransaction.afterCommit.push(start);
           else start();
         }
+        if (action === "ensure" && typeof plan.body.unitId === "string") {
+          const unit = await business.getBusinessUnit(plan.body.unitId);
+          if (unit && unit.projectId === setupScope?.projectId) {
+            const configuration = operatorConfigurationState(unit, bindingProfiles(await business.listHarnessProfiles()), getActivePlatformSettings(env).acp.enabled);
+            return response(setupReadiness(plan.body, configuration), plan.status);
+          }
+        }
         return response(plan.body, plan.status);
       };
       const ensureOperator = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/operators\/ensure$/);
@@ -3137,7 +3144,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         const system = await business.getBusinessSystem(systemId);
         if (!system) return response({ error: "business system was not found" }, 404);
-        if (input.architecture !== undefined) return applySetup("conversion", systemId, input);
+        if (input.architecture !== undefined || input.sourceUnitId !== undefined || input.targetUnitId !== undefined) return applySetup("conversion", systemId, input);
         if (typeof input.kind !== "string" || typeof input.summary !== "string") return response({ error: "kind and summary are required" }, 400);
         const producer = input.producer && typeof input.producer === "object" ? input.producer as BusinessConversion["producer"] : undefined;
         if (!isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);

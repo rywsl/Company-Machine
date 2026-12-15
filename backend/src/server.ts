@@ -1,4 +1,4 @@
-import { setupRead, setupRevision, type SetupRequest } from "./production-setup";
+import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { foremanMailboxOperation } from "./foreman-mailbox";
@@ -1548,6 +1548,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const plan = store.applyProductionSetup({ action, systemId, input, projectId: setupScope?.projectId, inboxId: setupScope?.inboxId });
       if (plan.event) events.notifyCommitted(plan.event);
       if (plan.status === 202 && typeof plan.body.reviewId === "string" && !plan.body.idempotent) dispatchForemanIfConfigured(plan.body.reviewId);
+      if (action === "ensure" && typeof plan.body.unitId === "string") {
+        const unit = store.getBusinessUnit(plan.body.unitId);
+        if (unit && unit.projectId === setupScope?.projectId) {
+          const configuration = operatorConfigurationState(unit, store.listHarnessProfiles(), getActivePlatformSettings().acp.enabled);
+          return response(setupReadiness(plan.body, configuration), plan.status);
+        }
+      }
       return response(plan.body, plan.status);
     };
     const ensureOperator = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/operators\/ensure$/);
@@ -1733,7 +1740,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const systemId = decodeURIComponent(conversionMatch[1]);
       const system = store.getBusinessSystem(systemId);
       if (!system) return response({ error: "business system was not found" }, 404);
-      if (body.architecture !== undefined) {
+      if (body.architecture !== undefined || body.sourceUnitId !== undefined || body.targetUnitId !== undefined) {
         if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE" }, 403);
         return applySetup("conversion", systemId, body);
       }

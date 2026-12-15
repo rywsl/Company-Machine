@@ -33,6 +33,8 @@ export function productionArgumentError(op: string, input: Record<string, unknow
     const values = input[key];
     if (values !== undefined && (!Array.isArray(values) || !values.every(productionReference))) fields.push(key);
   }
+  if (op === "business.operator.ensure" && input.requestSystemReview !== undefined && typeof input.requestSystemReview !== "boolean") fields.push("requestSystemReview");
+  if (input.supersedes !== undefined && !productionReference(input.supersedes)) fields.push("supersedes");
   if (!fields.length) return;
   const code = op === "business.conversion.register" ? "BUSINESS_CONVERSION_SCHEMA_INVALID"
     : op === "business.operator.ensure" ? "BUSINESS_OPERATOR_SCHEMA_INVALID"

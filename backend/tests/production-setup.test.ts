@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
+import type { OfficialSpawn } from "../src/harness";
 import { createAsyncApp } from "../src/async-server";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { productionArguments } from "../src/production-arguments";
@@ -84,6 +85,7 @@ async function scenario(mode: "sync" | "async") {
     else await (await asyncApp!.store).replyForemanMessage(reviewId, "private review", {}, "review-claim", "no_change");
     expect((await store.getForemanMessage(origin.id))?.text).toContain("no_change");
     expect((await store.getForemanMessage(origin.id))?.text).not.toContain("private review");
+    expect(await review()).toMatchObject({ ok: true, result: { reviewId, status: "review_completed", idempotent: true } });
     expect(await reserve("collect")).toMatchObject({ ok: true, result: { unitId: operator.id } });
     const reservations = await Promise.all([reserve("review"), reserve("review")]);
     expect(reservations[0]).toMatchObject({ ok: true, result: { reserved: true, missing: ["architecture", "scriptOrHarness"] } });
@@ -134,6 +136,8 @@ async function scenario(mode: "sync" | "async") {
     await expect(debug()).rejects.toThrow("FACTORY_LINE_SCOPE_REQUIRED");
     expect(await store.listBusinessRuns(systemId)).toHaveLength(0);
     expect(await ask("business.script.update", { systemId, unitId: reviewOperatorId, source: "console.log('review')" })).toMatchObject({ ok: true });
+    expect(await reserve("review")).toMatchObject({ ok: true, result: { ready: true, missing: [], unitId: reviewOperatorId } });
+    expect((await post("conversions", { ...edge, systemId })).status).toBe(200);
     const material = { ...productionArguments["business.material.register"], projectId: project.id };
     const outside = await post("materials", { ...material, projectId: other.id, ref: "material://outside" });
     expect(outside.status).toBe(201);
@@ -176,3 +180,79 @@ async function scenario(mode: "sync" | "async") {
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+test("project intake only reports a business change after the architecture commits", { timeout: 30000 }, async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-intake-architecture-"));
+    const receipts: any[] = [];
+    let systemId = "";
+    let commit = false;
+    const spawn: OfficialSpawn = async (_args, options) => {
+      const ask = client(options.foremanMailbox!);
+      const rows = await ask("business.units", { systemId });
+      const op = rows.result.find((u: any) => u.kind === "operator");
+      const machine = rows.result.find((u: any) => u.kind === "machine");
+      const stage = unit("first", op.id, machine.id);
+      const architecture = { schemaVersion: "mao.business-architecture/1", systemId, revisionId: "intake", units: [stage],
+        conversions: [], systemInputs: [], systemOutputs: [] };
+      const verify = (architecture: object) => ask("business.architecture.validate", { systemId, architecture });
+      receipts.push(await verify({ ...architecture, units: [{ ...stage, primaryOperatorId: "missing" }] }));
+      receipts.push(await verify(architecture));
+      if (commit) {
+        const reserve = async (stageKey: string) => ask("business.operator.ensure", { systemId, stageKey, name: stageKey });
+        receipts.push(await reserve("first"));
+        const reserved = await reserve("second");
+        receipts.push(reserved);
+        const second = unit("second", reserved.result?.unitId, machine.id);
+        const candidate = { ...architecture, units: [stage, second] };
+        const preview = await verify(candidate);
+        receipts.push(preview);
+        receipts.push(await ask("business.graph", { systemId, architecture: candidate, expectedRevision: preview.result?.baseRevision }));
+      }
+      return { stdout: new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "result", result: "checked" }) + "\n"));
+        controller.close();
+      } }), kill() {} };
+    };
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : undefined;
+    const asyncApp = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, ensureRuntime: async () => {}, spawn }) : undefined;
+    const app = sync ?? asyncApp!;
+    const store = await app.store;
+    try {
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "session",
+        baseUrl: "", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      systemId = (await store.createBusinessSystem({ name: "intake" })).id;
+      const intake = await app.fetch(new Request("http://localhost/api/v1/projects/intake", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ business_system_id: systemId, name: "new project", requirements: "set up stages" }),
+      }));
+      expect(intake.status).toBe(201);
+      const { foreman_inbox_id, project_id } = await intake.json() as { foreman_inbox_id: string; project_id: string };
+      const dispatch = async (id: string) => {
+        if (sync) await sync.foreman.dispatch(id);
+        else await asyncApp!.recoverQueuedWork();
+        for (let i = 0; i < 700; i++) {
+          const message = await store.getForemanMessage(id);
+          if (message?.status === "done" || message?.status === "failed") return message;
+          await new Promise(done => setTimeout(done, 10));
+        }
+        throw new Error("fixture Foreman did not finish");
+      };
+      expect(await dispatch(foreman_inbox_id)).toMatchObject({ status: "done", businessStatus: "no_change" });
+      expect(receipts).toMatchObject([{ ok: true, result: { valid: false } }, { ok: true, result: { valid: true } }]);
+      commit = true;
+      const { envelope } = await store.enqueueForemanTalk({ body: "commit architecture", role: "system",
+        metadata: { business_system_id: systemId, project_id } });
+      const done = await dispatch(envelope.id);
+      expect(receipts.filter(reply => !reply.ok)).toEqual([]);
+      expect(done).toMatchObject({ status: "done", businessStatus: "applied" });
+      expect(readBusinessArchitecture((await store.getBusinessSystem(systemId))!)?.units).toHaveLength(2);
+    } finally {
+      if (sync) sync.stop();
+      else await asyncApp!.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

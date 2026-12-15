@@ -72,6 +72,7 @@
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/production-setup.test.ts#project intake only reports a business change after the architecture commits`
 - 验收：`backend/tests/production-setup.test.ts#sync Foreman reserves and commits dependent stages atomically`
 - 验收：`backend/tests/production-setup.test.ts#async Foreman reserves and commits dependent stages atomically`
 - 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { BusinessSystem, BusinessUnit } from "./models";
 import { productionArgumentError } from "./production-arguments";
+import type { operatorConfigurationState } from "./operator-binding";
 import {
   architectureGraph, architectureSchemaHelp, emptyBusinessArchitecture, parseBusinessArchitecture,
   parseProductionUnitContract, readBusinessArchitecture, validateBusinessArchitecture,
@@ -53,6 +54,11 @@ export function setupProjection(current: BusinessArchitecture, available: Busine
     systemInputs: current.systemInputs.filter(p => uses(p, units, "inputs")),
     systemOutputs: current.systemOutputs.filter(p => uses(p, units, "outputs")),
   };
+}
+
+function setupSchemaHelp(systemId: string) {
+  const { schema, example } = architectureSchemaHelp();
+  return { schema, example: { ...example, systemId, units: example.units.map(unit => ({ ...unit, systemId })) } };
 }
 
 function diagnostics(errors: string[], architecture: BusinessArchitecture) {
@@ -121,6 +127,12 @@ function mergeProjectGraph(current: BusinessArchitecture, before: BusinessArchit
     units: [...hidden, ...candidate.units], conversions: [...retained, ...candidate.conversions], systemInputs, systemOutputs };
 }
 
+export function setupReadiness(body: Record<string, unknown>, configuration: ReturnType<typeof operatorConfigurationState>) {
+  const missing = [...(body.reserved ? ["architecture"] : []), ...(configuration.reason ? ["scriptOrHarness"] : [])];
+  return { ...body, ready: !missing.length, missing, operatorReadiness: configuration,
+    nextAction: body.reserved ? "business.architecture.validate" : configuration.reason ? "business.script.update" : "business.units" };
+}
+
 function ensureOperator(req: SetupRequest, current: BusinessArchitecture, visible: BusinessUnit[], reservations: Reservation[], baseRevision: string): SetupPlan {
   const { systemId, projectId, input } = req;
   if (!projectId || !visible.some(u => u.projectId === projectId) || (input.projectId !== undefined && input.projectId !== projectId)) return forbidden();
@@ -130,10 +142,10 @@ function ensureOperator(req: SetupRequest, current: BusinessArchitecture, visibl
   const existing = current.units.find(u => u.stageKey === stageKey);
   const prior = reservations.find(r => r.stage_key === stageKey);
   const id = existing?.primaryOperatorId ?? prior?.unit_id;
-  const eligible = visible.filter(u => u.kind === "operator" && u.status !== "archived");
+  const eligible = visible.filter(u => u.kind === "operator" && u.status !== "archived" && u.metadata.operator_role !== "developer");
   const operator = id ? eligible.find(u => u.id === id) : eligible.find(u => u.metadata.source === "intake"
     && !current.units.some(c => c.primaryOperatorId === u.id) && !reservations.some(r => r.unit_id === u.id));
-  if ((existing && !operator) || (prior && prior.project_id !== projectId)) {
+  if ((existing && (!operator || !visible.some(u => u.id === existing.primaryMachineId))) || (prior && prior.project_id !== projectId)) {
     if (input.requestSystemReview === true && req.inboxId) return {
       ...forbidden(), review: { id: digest([systemId, projectId, stageKey, req.inboxId]), origin: req.inboxId, projectId, stageKey },
     };
@@ -142,11 +154,10 @@ function ensureOperator(req: SetupRequest, current: BusinessArchitecture, visibl
   }
   const unitId = id ?? operator?.id ?? randomUUID();
   const reservation = id ? undefined : { stage_key: stageKey, project_id: projectId, unit_id: unitId, name: input.name as string };
-  const ready = operator?.status === "ready";
-  const missing = [...(!existing ? ["architecture"] : []), ...(!ready ? ["scriptOrHarness"] : [])];
+  const missing = [...(!existing ? ["architecture"] : []), "scriptOrHarness"];
   return { status: reservation ? 201 : 200, reservation, body: {
     systemId, projectId, stageKey, unitId, primaryOperatorId: unitId, reserved: !existing, idempotent: !!id,
-    baseRevision, ready: !missing.length, missing, nextAction: !existing ? "business.architecture.validate" : ready ? "business.units" : "business.script.update",
+    baseRevision, ready: false, missing, nextAction: !existing ? "business.architecture.validate" : "business.script.update",
     configuration: ["business.script.update", "business.bind"],
   } };
 }
@@ -166,14 +177,18 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
   let conversion: ProductionConversion | undefined;
   if (action === "declare") {
     unit = parseProductionUnitContract(input.unit ?? input, systemId);
-    if (!unit) return fail("BUSINESS_PRODUCTION_UNIT_SCHEMA_INVALID", "unit 不符合生产单元契约", 400, { field: "unit", help: architectureSchemaHelp() });
+    if (!unit) return fail("BUSINESS_PRODUCTION_UNIT_SCHEMA_INVALID", "unit 不符合生产单元契约", 400, { field: "unit", help: setupSchemaHelp(systemId) });
     const prior = before.units.find(u => u.stageKey === unit!.stageKey || u.unitId === unit!.unitId);
     if (prior && !same(prior, unit)) return fail("BUSINESS_PRODUCTION_UNIT_IDEMPOTENCY_CONFLICT", "stageKey 或 unitId 已绑定另一契约", 409, { nextAction: "business.graph" });
     candidate = prior ? before : { ...before, units: [...before.units, unit] };
     if (!prior && ["singleStage", "multiStage", "unknown"].includes(String(input.complexityHint))) candidate.complexityHint = input.complexityHint as BusinessArchitecture["complexityHint"];
   } else if (action === "conversion") {
-    const raw = input.architecture as Record<string, unknown>;
+    const raw = (input.architecture === undefined ? input : input.architecture) as Record<string, unknown>;
     const error = productionArgumentError("business.conversion.register", { ...raw, systemId });
+    if (input.inputs !== undefined || input.outputs !== undefined) {
+      return fail("BUSINESS_CONVERSION_REFS_INVALID", "架构连线只接受端口和材料类型，运行记录需由实际生产产生", 400,
+        { field: input.inputs !== undefined ? "inputs" : "outputs", nextAction: "business.conversion.register" });
+    }
     if (error) return { status: 400, body: error };
     const { sourceUnitId, sourcePortId, targetUnitId, targetPortId, materialKind } = raw;
     conversion = { sourceUnitId, sourcePortId, targetUnitId, targetPortId, materialKind } as ProductionConversion;
@@ -184,7 +199,7 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
     const parsed = action === "validate" && input.architecture === undefined && !input.schemaVersion ? before
       : parseBusinessArchitecture(input.architecture === undefined ? input : input.architecture, systemId);
     if (!parsed) return fail("BUSINESS_ARCHITECTURE_SCHEMA_INVALID", "architecture 不符合 mao.business-architecture/1", 400,
-      { field: "architecture", help: architectureSchemaHelp(), nextAction: "business.architecture.validate" });
+      { field: "architecture", help: setupSchemaHelp(systemId), nextAction: "business.architecture.validate" });
     candidate = parsed;
   }
   if (action !== "validate" && (input.expectedRevision !== undefined ? input.expectedRevision !== baseRevision : action === "graph" && saved)) return stale();
@@ -217,7 +232,7 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
   if (idempotent) return { status: 200, body };
   const mappings = [...units, ...newUnits].filter(u => !projectId || u.projectId === projectId).flatMap(u => {
     const contracts = merged.units.filter(c => c.primaryOperatorId === u.id || c.primaryMachineId === u.id);
-    if (!contracts.length && !u.metadata.productionUnitId && !u.metadata.productionUnit) return [];
+    if (!contracts.length && !u.metadata.productionUnitId && !u.metadata.productionUnit && !u.metadata.productionUnitIds) return [];
     const contract = contracts.length === 1 ? contracts[0] : undefined;
     return [{ id: u.id, metadata: { productionUnit: contract, productionUnitId: contract?.unitId, productionStageKey: contract?.stageKey,
       productionUnitIds: contracts.length ? contracts.map(c => c.unitId) : undefined } }];
@@ -234,7 +249,9 @@ export function setupReviewTask(systemId: string, stageKey: string, projectId: s
     metadata: { source: "production-stage-review", business_system_id: systemId },
   };
 }
-export function setupReviewQueued(reviewId: string, idempotent: boolean) {
+export function setupReviewQueued(reviewId: string, idempotent: boolean, returned = false) {
+  if (returned) return { status: 200, event: undefined, body: { status: "review_completed", reviewId, idempotent,
+    nextAction: "business.architecture", hint: "本阶段审核已经结束，请复核当前架构。仍有冲突时请使用独立阶段键。" } as Record<string, unknown> };
   return { status: 202, event: undefined, body: { status: "pending_review", reviewId, idempotent, nextAction: "waitForSystemReview" } as Record<string, unknown> };
 }
 export function setupReviewReceipt(stageKey: string, outcome: string) {
