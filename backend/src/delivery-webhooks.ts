@@ -56,7 +56,8 @@ const redact = (value: string) => value.replace(/(api[_-]?key|secret|token|passw
 
 export class DeliveryWebhookManager {
   private readonly unsubscribe: () => boolean;
-  private readonly inFlight = new Set<string>();
+  private readonly inFlight = new Map<string, AbortController>();
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private closed = false;
   private readonly clock: Clock;
   constructor(
@@ -69,18 +70,36 @@ export class DeliveryWebhookManager {
     this.clock = clock;
     this.ensureSchema();
     this.unsubscribe = events.subscribe((event) => { void this.enqueueEvent(event); });
-    void this.recover();
+    for (const row of this.store.listRecoverableDeliveries()) this.schedule(row);
   }
 
-  close(): void { this.closed = true; this.unsubscribe(); }
+  close(): void {
+    this.closed = true;
+    this.unsubscribe();
+    for (const controller of this.inFlight.values()) controller.abort();
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+  }
 
-  private async recover(): Promise<void> {
-    const rows = this.store.listRecoverableDeliveries() as DbRow[];
-    for (const row of rows) {
-      const record = this.delivery(row);
-      if (record.status === "delivering") this.store.markDeliveryQueued(record.id, this.store.timestamp());
-      void this.deliver({ ...record, status: "queued" });
-    }
+  private schedule(row: DbRow): void {
+    if (this.closed || !["queued", "delivering"].includes(row.status)) return;
+    const due = row.status === "delivering" ? row.claim_until : row.next_attempt_at;
+    const delay = due ? Date.parse(due) - this.clock.now().getTime() : 0;
+    this.clearTimer(row.id);
+    if (!(delay > 0)) { void this.deliver(this.delivery(row)); return; }
+    const timer = setTimeout(() => {
+      this.timers.delete(row.id);
+      const current = !this.closed && this.store.getDelivery(row.id);
+      if (current) this.schedule(current);
+    }, Math.min(delay, 2_147_483_647));
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.timers.set(row.id, timer);
+  }
+
+  private clearTimer(id: string) {
+    const timer = this.timers.get(id);
+    if (timer) clearTimeout(timer);
+    this.timers.delete(id);
   }
 
   private ensureSchema(): void {
@@ -174,14 +193,17 @@ export class DeliveryWebhookManager {
   }
 
   async retry(id: string): Promise<DeliveryRecord | undefined> {
-    const record = this.getDelivery(id); if (!record) return undefined;
-    this.store.updateDelivery(id, { status: "queued", nextAttemptAt: null, lastError: null, updatedAt: this.store.timestamp() });
-    const next = this.getDelivery(id); if (next) void this.deliver(next);
+    const changed = this.store.retryDelivery(id);
+    const next = this.getDelivery(id);
+    if (changed && next) { this.clearTimer(id); void this.deliver(next); }
     return next;
   }
 
   cancel(id: string): DeliveryRecord | undefined {
-    this.store.updateDelivery(id, { status: "cancelled", nextAttemptAt: null, updatedAt: this.store.timestamp() });
+    if (this.store.cancelDelivery(id)) {
+      this.clearTimer(id);
+      this.inFlight.get(id)?.abort();
+    }
     return this.getDelivery(id);
   }
 
@@ -250,41 +272,63 @@ export class DeliveryWebhookManager {
   }
 
   private async deliver(record: DeliveryRecord): Promise<void> {
-    if (this.closed) return;
-    if (this.inFlight.has(record.id)) return; this.inFlight.add(record.id);
+    if (this.closed || this.inFlight.has(record.id)) return;
+    const controller = new AbortController();
+    this.inFlight.set(record.id, controller);
     try {
-      const subscription = this.get(record.subscriptionId); if (!subscription || !subscription.enabled || record.status === "cancelled" || record.status === "delivered") return;
-      const secret = await this.secrets.get(subscription.secretRef);
-      if (!this.getDelivery(record.id)) return;
-      if (!secret) { this.fail(record, "delivery secret is unavailable", undefined, subscription); return; }
-      const body = JSON.stringify(record.payload); const timestamp = String(Math.floor(this.clock.now().getTime() / 1000));
+      const subscription = this.get(record.subscriptionId);
+      if (!subscription?.enabled) return;
+      const eventData = { delivery_id: record.id, business_system_id: subscription.businessSystemId,
+        project_id: subscription.projectId, event_id: record.eventId };
+      const settle = (token: string | undefined, outcome: Parameters<SqliteStore["settleDelivery"]>[3]) => {
+        if (this.closed) return;
+        const event = this.store.settleDelivery(record.id, token, this.clock.now().toISOString(), outcome, eventData);
+        if (event) this.events.notifyCommitted(event);
+        else if (outcome.status === "queued") {
+          const row = this.store.getDelivery(record.id);
+          if (row) this.schedule(row);
+        }
+      };
+      if (record.attempts >= subscription.maxAttempts) {
+        settle(undefined, { status: "failed", error: "delivery attempt budget exhausted" });
+        return;
+      }
+      // Credential lookup does not hold a claim. Cancellation or another worker can win here.
+      let secret: string | undefined;
+      try { secret = await this.secrets.get(subscription.secretRef); }
+      catch { secret = undefined; }
+      if (this.closed || controller.signal.aborted) return;
+      const now = this.clock.now();
+      const token = this.store.uuid();
+      const until = new Date(now.getTime() + (subscription.timeoutSeconds + 30) * 1000).toISOString();
+      const attempt = this.store.claimDelivery(record.id, token, now.toISOString(), until);
+      if (!attempt) return;
+      const fail = (error: string, responseStatus?: number, summary?: string) => {
+        const terminal = attempt >= subscription.maxAttempts;
+        const delay = subscription.backoffSeconds * 1000 * 2 ** Math.min(attempt - 1, 8);
+        const nextAttemptAt = terminal ? undefined : new Date(this.clock.now().getTime() + delay).toISOString();
+        settle(token, { status: terminal ? "failed" : "queued", nextAttemptAt, error, responseStatus, summary });
+      };
+      if (!secret) { fail("delivery secret is unavailable"); return; }
+      const body = JSON.stringify(record.payload);
+      const timestamp = String(Math.floor(now.getTime() / 1000));
       const headers: Record<string, string> = { "content-type": "application/json", "x-mao-event-id": record.eventId, "x-mao-timestamp": timestamp };
       if (subscription.authKind === "hmac-sha256") headers["x-mao-signature"] = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`;
       else headers.authorization = `Bearer ${secret}`;
-      this.store.markDeliveryDelivering(record.id, this.store.timestamp());
-      const attempt = (this.getDelivery(record.id)?.attempts ?? record.attempts + 1);
-      const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), subscription.timeoutSeconds * 1000);
+      const timer = setTimeout(() => controller.abort(), subscription.timeoutSeconds * 1000);
       let result: Response;
-      try { result = await this.fetcher(subscription.targetUrl, { method: "POST", headers, body, signal: controller.signal }); }
-      catch (error) { clearTimeout(timer); this.fail(this.getDelivery(record.id) ?? record, error instanceof Error ? error.message : "delivery request failed", undefined, subscription, attempt); return; }
-      clearTimeout(timer);
-      if (this.closed) return;
-      const summary = (await result.text().catch(() => "")).replace(/[\r\n]+/g, " ").slice(0, 500);
-      if (result.ok) {
-        this.store.markDeliveryDelivered(record.id, result.status, summary, this.store.timestamp());
-        this.events.publish("delivery.completed", { delivery_id: record.id, business_system_id: subscription.businessSystemId, project_id: subscription.projectId, status: "delivered", event_id: record.eventId });
-      }
-      else this.fail(this.getDelivery(record.id) ?? record, `HTTP ${result.status}`, result.status, subscription, attempt, summary);
+      let summary: string;
+      try {
+        result = await this.fetcher(subscription.targetUrl, { method: "POST", headers, body, signal: controller.signal });
+        summary = redact((await result.text()).replaceAll(secret, "[REDACTED]").replace(/[\r\n]+/g, " ")).slice(0, 500);
+        controller.signal.throwIfAborted();
+      } catch {
+        fail(controller.signal.aborted ? "delivery request interrupted" : "delivery request failed");
+        return;
+      } finally { clearTimeout(timer); }
+      if (result.ok) settle(token, { status: "delivered", responseStatus: result.status, summary });
+      else fail(`HTTP ${result.status}`, result.status, summary);
     } finally { this.inFlight.delete(record.id); }
-  }
-
-  private fail(record: DeliveryRecord, error: string, responseStatus?: number, subscription?: DeliveryWebhookSubscription, attempt = record.attempts, summary?: string): void {
-    const target = subscription ?? this.get(record.subscriptionId); if (!target) return;
-    const terminal = attempt >= target.maxAttempts;
-    const nextAttemptAt = terminal ? null : new Date(this.clock.now().getTime() + target.backoffSeconds * 1000 * 2 ** Math.min(attempt - 1, 8)).toISOString();
-    this.store.updateDelivery(record.id, { status: terminal ? "failed" : "queued", nextAttemptAt, lastError: error.slice(0, 500), responseStatus: responseStatus ?? null, responseSummary: summary ?? null, updatedAt: this.store.timestamp() });
-    if (terminal) this.events.publish("delivery.failed", { delivery_id: record.id, business_system_id: target.businessSystemId, project_id: target.projectId, status: "failed", event_id: record.eventId });
-    if (!terminal) setTimeout(() => { const current = this.getDelivery(record.id); if (current?.status === "queued") void this.deliver(current); }, Math.min(2 ** Math.min(attempt - 1, 8) * target.backoffSeconds * 1000, 60_000));
   }
 }
 

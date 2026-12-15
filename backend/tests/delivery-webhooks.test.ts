@@ -44,6 +44,92 @@ async function awaitDelivery(manager: AsyncDeliveryWebhookManager, subscriptionI
 }
 
 describe("delivery webhook manager", () => {
+  test("full cancellation during secret lookup prevents sending, including cancellation by another worker", async () => {
+    const store = new SqliteStore(":memory:");
+    const events = new EventBus(store);
+    const credential = deferred<string>();
+    let sends = 0;
+    const manager = new DeliveryWebhookManager(store, events, { ...secret, get: () => credential.promise },
+      async () => { sends++; return new Response("unexpected"); });
+    try {
+      const system = store.createBusinessSystem({ name: "cancel before claim" });
+      const sub = manager.create({ businessSystemId: system.id, targetUrl: "https://receiver.example/hook",
+        eventTypes: ["run.completed"], secretRef: "secret://fixture" });
+      for (const run_id of ["first", "second"]) events.publish("run.completed", { business_system_id: system.id, run_id });
+      const [first, second] = manager.listDeliveries(sub.id);
+      expect(manager.cancel(first.id)?.status).toBe("cancelled");
+      expect(store.cancelDelivery(second.id)).toBe(true);
+      credential.resolve("fixture");
+      await delay(10);
+      expect(sends).toBe(0);
+      for (const item of [first, second]) expect(await manager.retry(item.id)).toMatchObject({ status: "cancelled", attempts: 0 });
+      expect(store.eventsAfter().filter(event => event.type.startsWith("delivery."))).toHaveLength(0);
+    } finally { manager.close(); store.close(); }
+  });
+
+  test("full late success and failure cannot overwrite a cancelled claim", async () => {
+    const store = new SqliteStore(":memory:");
+    const events = new EventBus(store);
+    const responses = [deferred<Response>(), deferred<Response>()];
+    const signals: AbortSignal[] = [];
+    const manager = new DeliveryWebhookManager(store, events, secret, async (_, init) => {
+      signals.push(init!.signal!);
+      return responses[signals.length - 1].promise;
+    });
+    try {
+      const system = store.createBusinessSystem({ name: "cancel in flight" });
+      const sub = manager.create({ businessSystemId: system.id, targetUrl: "https://receiver.example/hook",
+        eventTypes: ["run.completed"], secretRef: "secret://fixture", maxAttempts: 1 });
+      for (const run_id of ["first", "second"]) events.publish("run.completed", { business_system_id: system.id, run_id });
+      await delay(10);
+      const rows = manager.listDeliveries(sub.id);
+      expect(rows.map(row => row.status)).toEqual(["delivering", "delivering"]);
+      for (const row of rows) {
+        if (row.payload.run_id === "first") manager.cancel(row.id);
+        else store.cancelDelivery(row.id);
+      }
+      expect(signals.map(signal => signal.aborted)).toEqual([true, false]);
+      responses[0].resolve(new Response("too late", { status: 500 }));
+      responses[1].resolve(new Response("too late"));
+      await delay(10);
+      for (const row of rows) expect(manager.getDelivery(row.id)).toMatchObject({ status: "cancelled", attempts: 1 });
+      expect(store.eventsAfter().some(event => event.type.startsWith("delivery."))).toBe(false);
+    } finally { manager.close(); store.close(); }
+  });
+
+  test("full missing and throwing credential lookups consume the retry budget across restart", async () => {
+    const store = new SqliteStore(":memory:");
+    const events = new EventBus(store);
+    const clock = new FakeClock();
+    let reads = 0, sends = 0;
+    const start = () => new DeliveryWebhookManager(store, events, { ...secret, get: async (ref) => {
+      reads++;
+      if (ref.endsWith("throw")) throw new Error("internal provider details");
+      return undefined;
+    } }, async () => { sends++; return new Response("unexpected"); }, clock);
+    let manager = start();
+    try {
+      const system = store.createBusinessSystem({ name: "no credential" });
+      const add = (secretRef: string, maxAttempts: number) => manager.create({ businessSystemId: system.id,
+        targetUrl: "https://receiver.example/hook", eventTypes: ["run.completed"], secretRef, maxAttempts, backoffSeconds: 10 });
+      const missing = add("secret://missing", 1), throwing = add("secret://throw", 2);
+      events.publish("run.completed", { business_system_id: system.id, run_id: "no-credentials" });
+      await delay(10);
+      expect(manager.listDeliveries(missing.id)[0]).toMatchObject({ status: "failed", attempts: 1 });
+      expect(manager.listDeliveries(throwing.id)[0]).toMatchObject({ status: "queued", attempts: 1,
+        nextAttemptAt: new Date(clock.now().getTime() + 10_000).toISOString() });
+      manager.close(); manager = start();
+      await delay(10);
+      expect(reads).toBe(2);
+      manager.close(); clock.advance(10); manager = start();
+      await delay(10);
+      expect(manager.listDeliveries(throwing.id)[0]).toMatchObject({ status: "failed", attempts: 2, lastError: "delivery secret is unavailable" });
+      expect(reads).toBe(3);
+      expect(sends).toBe(0);
+      expect(store.eventsAfter().filter(event => event.type === "delivery.failed")).toHaveLength(2);
+    } finally { manager.close(); store.close(); }
+  });
+
   test("full PATCH changes only supplied settings and stops new deliveries while disabled", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
     try {
