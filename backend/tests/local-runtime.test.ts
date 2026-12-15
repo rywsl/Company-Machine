@@ -90,7 +90,9 @@ test("local CLI login does not inject a separate deployment key", () => {
   }
 });
 
-test("local execution isolates scratch paths, maps stdin and rejects traversal or use after close", async () => {
+// The outer limit covers Windows process creation, the five-second exec
+// deadline below, the independent cancellation probe and scratch cleanup.
+test("local execution isolates scratch paths, maps stdin and rejects traversal or use after close", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao sandbox "));
   const host = selectedContainerProvider("local");
   const nested = join(root, "nested");
@@ -101,16 +103,20 @@ test("local execution isolates scratch paths, maps stdin and rejects traversal o
     env: { PAYLOAD: "/workspace/inputs/test.json" },
   });
   const output = { stdout: join(root, "out"), stderr: join(root, "err"), timeoutMs: 5000 };
-  const command = ["bun", "-e", "console.log(JSON.stringify([process.cwd(), process.env.HOME, process.env.PAYLOAD, await Bun.stdin.text()]))"];
+  const command = ["bun", "-e", "console.log(JSON.stringify([process.cwd(), process.env.HOME, process.env.PAYLOAD, await Bun.stdin.text(), process.env.MAO_UNRELATED_ENV]))"];
   try {
+    await Bun.write(join(root, ".env"), "MAO_UNRELATED_ENV=do-not-inherit");
     const run = await sandbox.exec(command, { ...output, stdin: new TextEncoder().encode("输入样本") });
     expect(run).toMatchObject({ exitCode: 0, timedOut: false });
-    const [cwd, home, path, value] = JSON.parse(await Bun.file(output.stdout).text());
+    const [cwd, home, path, value, inherited] = JSON.parse(await Bun.file(output.stdout).text());
     expect(normalize(cwd).toLowerCase()).toBe(normalize(realpathSync(resolve(root))).toLowerCase());
     expect(path).toBe(join(nested, "test.json"));
     expect(value).toBe("输入样本");
+    expect(inherited).toBeNull();
     expect(existsSync(home)).toBe(true);
     await expect(sandbox.exec(["bun", "/workspace/../escape"], output)).rejects.toMatchObject({ code: "SANDBOX_SPEC_INVALID" });
+    const slow = await sandbox.exec(["bun", "-e", "await Bun.sleep(30000)"], { ...output, timeoutMs: 50 });
+    expect(slow).toMatchObject({ timedOut: true, exitCode: null });
     await sandbox.close();
     expect(existsSync(home)).toBe(false);
     await expect(sandbox.exec(command, output)).rejects.toMatchObject({ code: "SANDBOX_CLOSED" });

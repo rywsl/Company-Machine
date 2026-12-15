@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import type { ContainerProvider, Sandbox, SandboxSpec } from "../../runtime/podman";
+import type { ContainerProvider, RuntimeHealth, Sandbox, SandboxSpec } from "../../runtime/podman";
 import { spawnLoggedProcess, type LoggedProcess } from "../../runtime/process-logs";
 import { FactoryError } from "./errors";
 import { SystemClock, type Clock } from "./foundation";
@@ -69,8 +69,18 @@ export class LocalProvider implements ContainerProvider {
   readonly name = "local";
   constructor(readonly commands: LocalCommandMap = {}, private readonly startEgress?: StartSandboxForwarder, private readonly clock: Clock = new SystemClock()) {}
   buildRunArgv(spec: SandboxSpec): string[] { return Object.hasOwn(this.commands, spec.image) ? this.commands[spec.image] : []; }
-  async ensureReady(): Promise<{ available: true; platform: string; executable: string; machine: null; rootless: null }> { return { available: true, platform: process.platform, executable: process.execPath, machine: null, rootless: null }; }
-  async health(): Promise<{ available: true; platform: string; executable: string; machine: null; rootless: null }> { return this.ensureReady(); }
+  async ensureReady(): Promise<RuntimeHealth> {
+    const runtime = { platform: process.platform, executable: process.execPath, machine: null, rootless: null };
+    if (!existsSync(process.execPath)) return { ...runtime, available: false, reason: "bun-executable-unavailable" };
+    try {
+      const probe = mkdtempSync(join(tmpdir(), "mao-ready-"));
+      rmSync(probe, { recursive: true, force: true });
+      return { ...runtime, available: true };
+    } catch {
+      return { ...runtime, available: false, reason: "local-scratch-unavailable" };
+    }
+  }
+  async health(): Promise<RuntimeHealth> { return this.ensureReady(); }
   async open(spec: SandboxSpec): Promise<Sandbox> {
     const egress = await startLocalSandboxEgress(spec, this.startEgress);
     try { return new LocalSandboxImpl(spec, this.commands, this.clock, egress); }
