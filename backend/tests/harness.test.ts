@@ -1183,6 +1183,47 @@ describe("official Harness boundary", () => {
     await session.close();
   });
 
+  test("limits Operator ACP permissions to one covered call and escalates an unexecuted source edit", async () => {
+    const allow = { kind: "allow_once", optionId: "one" };
+    const reject = { kind: "reject_once", optionId: "deny" };
+    const always = { kind: "allow_always", optionId: "permanent" };
+    const ask = (id: number, sessionId = "current", options = [always, allow, reject], path = "/mao/sources/1/data.txt") =>
+      frame({ jsonrpc: "2.0", id, method: "session/request_permission", params: {
+        sessionId, toolCall: { kind: "edit", toolCallId: "edit", rawInput: { path } }, options,
+      } });
+    async function run(frames: Uint8Array[], granted = true, active = true) {
+      const fixture = terminalFixture([
+        frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+        frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "current" } }),
+        ...frames, frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+      ]);
+      const session = await fixture.transport.start({
+        ...acpRequest, operatorPermissionActive: () => active, containerImage: "registry.example/runtime@sha256:" + "a".repeat(64),
+        projectSources: [{ source: "/fixture", index: 1 }], operatorSandboxGrant: { sourceWrite: granted },
+      });
+      try {
+        const events = await collectPrompt(session);
+        return { events, replies: fixture.writes.filter(entry => Number(entry.id) >= 80) };
+      } finally { await session.close(); }
+    }
+    const approved = { result: { outcome: { outcome: "selected", optionId: "one" } } };
+    const denied = { result: { outcome: { outcome: "selected", optionId: "deny" } } };
+    const cancelled = { result: { outcome: { outcome: "cancelled" } } };
+    expect((await run([ask(80)])).replies).toMatchObject([approved]);
+    expect((await run([ask(80), ask(81)])).replies).toMatchObject([approved, denied]);
+    expect((await run([ask(80, "old")])).replies).toMatchObject([cancelled]);
+    expect((await run([ask(80)], true, false)).replies).toMatchObject([cancelled]);
+    expect((await run([ask(80, "current", [always])])).replies).toMatchObject([cancelled]);
+    const invalid = await run([ask(80, "current", [allow, reject], "/mao/sources/1/../../private")]);
+    expect(invalid.replies).toMatchObject([denied]);
+    expect(invalid.events.at(-1)?.type).toBe("session.failed");
+    const request = await run([ask(80)], false);
+    expect(request.replies).toMatchObject([denied]);
+    expect(request.events.at(-1)).toMatchObject({ type: "operator.signal", metadata: {
+      kind: "permission_request", requires_action: true, permission_request: { sourceWrite: true },
+    } });
+  });
+
   test("approves native Harness tool permissions during Foreman passthrough", async () => {
     const fixture = terminalFixture([
       frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),

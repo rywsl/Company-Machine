@@ -1,4 +1,5 @@
 import { rememberThinkingOptions } from "./thinking-capabilities";
+import { operatorAcpPermission } from "./operator-acp-permission";
 import { delimiter, dirname, join } from "node:path";
 import { bundledNode, ensureHarnessAdapter, releaseEntry } from "./harness-adapters";
 import { officialHarness } from "./harness";
@@ -451,6 +452,8 @@ class AcpSession implements HarnessSession {
   private previousMode?: string;
   private promptStarted = false;
   private nativeToolPassthrough = false;
+  private operatorPermission?: ReturnType<typeof operatorAcpPermission>;
+  private permissionEvent?: HarnessEvent;
   private mayContinueText = false;
   private foremanMode?: HarnessSessionRequest["foremanMode"];
 
@@ -465,6 +468,7 @@ class AcpSession implements HarnessSession {
 
   async initialize(request: HarnessSessionRequest, nativeModel: boolean, definition: HarnessDefinition): Promise<void> {
     this.nativeToolPassthrough = request.nativeToolPassthrough === true;
+    if (request.operatorPermissionActive && !request.foremanMode && !this.workerMcp) this.operatorPermission = operatorAcpPermission(request);
     this.foremanMode = request.foremanMode;
     const clientCapabilities = {
       ...(definition.clientCapabilities ?? {}),
@@ -744,6 +748,17 @@ class AcpSession implements HarnessSession {
           });
           continue;
         }
+        if (this.operatorPermission && message.method === "session/request_permission") {
+          const decision = await this.operatorPermission(object(message.params), this.promptStarted ? this.id : "");
+          if (this.closed) return;
+          const outcome = decision.optionId ? { outcome: "selected", optionId: decision.optionId } : { outcome: "cancelled" };
+          await this.write({ jsonrpc: "2.0", id: message.id, result: { outcome } });
+          if (decision.event && this.promptStarted) {
+            this.permissionEvent = decision.event;
+            return message;
+          }
+          continue;
+        }
         const workerPermission = this.allowWorkerPermission(message);
         const nativePermission = this.nativeToolPermission(message);
         await this.write({ jsonrpc: "2.0", id: message.id, ...(workerPermission
@@ -875,6 +890,10 @@ class AcpSession implements HarnessSession {
         if (!message) {
           if (this.closed) return;
           throw new Error("ACP closed before session/prompt response");
+        }
+        if (this.permissionEvent) {
+          yield this.permissionEvent;
+          return;
         }
         if (message.id === promptId) {
           const result = object(message.result);
