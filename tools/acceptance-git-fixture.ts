@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 const placeholderRepositories = [
   "https://github.com/example/repository.git",
   "https://example.invalid/card.git",
+  "https://example.test/producer",
   ...["project", "video", "first", "second", "runtime", "repo", "one", "two", "boundary", "foreign", "fail", "downstream", "retry", "assigned"]
     .map((name) => `https://example.test/${name}.git`),
   "https://fixture:repo-password@example.test/two.git?access_token=repo-secret",

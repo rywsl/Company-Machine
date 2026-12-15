@@ -42,10 +42,11 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 - 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`
 - 验收：`backend/tests/operator-faults.test.ts#a debug result verifies the original unit only when linked to the active fault and its output contract`
 - 验收：`backend/tests/business-runtime.test.ts#rejects direct staged Operator products before downstream dispatch`
+- 验收：`backend/tests/operator-recovery.test.ts#startup settles only Operator claims whose local owner has exited`
 - 验收：`backend/tests/async-coordinators.test.ts#async Operator cannot bypass Machine output collection with records or staged files`
 - 验收：`backend/tests/legacy-operator.test.ts#counts unknown or malformed Claude events and uses the last typed result`
 
-同步和异步路径都应阻止绕过 Machine 收货。Registry 转录遇到坏行时应统计异常并使用最后一条有类型的结果。
+同步和异步路径都应阻止绕过 Machine 收货。Linux 能确认本机领取进程已退出时，独立工位可继续调度。恢复后仍需拒绝由 Operator 自报的产物，同时保留原中断工位的已有输出。Registry 转录遇到坏行时应统计异常并使用最后一条有类型的结果。
 
 ## 8. 错误示范与正确示范
 
