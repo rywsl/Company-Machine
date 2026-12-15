@@ -1,19 +1,67 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { deflateRawSync } from "node:zlib";
 import { installChrome, chromeArchiveUrl, chromeDownloadBase, domesticChromeDownloadBase, officialChromeDownloadBase } from "../src/chrome-install";
+import { createZip, updateZipCrc } from "../src/zip";
+import { operatorPrintChrome, printOperatorHtml } from "../src/operator-print";
 import { pause } from "../src/chrome-session";
 import { SharedProjection } from "../src/browser-projection";
 import { WorkbenchSockets, WorkbenchViewer, type ViewerSocket } from "../src/browser-socket";
 import { BrowserWorkbench } from "../src/browser-workbench";
 import { SqliteStore } from "../src/db";
 import type { SecretProvider } from "../src/providers";
-import { FakeClock } from "../src/legacy/foundation";
+import { FakeClock, SystemClock } from "../src/legacy/foundation";
 import type { BrowserAuthorizations } from "../src/browser-authorization";
 import { ManagedBrowser } from "../src/managed-browser";
 import { browserAddress } from "../src/managed-browser-page";
-import { chromeFullVersion, defaultChromeMajor, locateChrome, pinnedChromeMajor } from "../src/chrome-locate";
+import { chromeFullVersion, locateChrome, pinnedChromeMajor } from "../src/chrome-locate";
+
+function chromeFixture() {
+  const platform = process.platform === "win32" ? (process.arch === "ia32" ? "win32" : "win64")
+    : process.platform === "darwin" ? "mac-" + process.arch : process.arch === "arm64" ? "linux-arm64" : "linux64";
+  const binary = process.platform === "darwin" ? "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    : process.platform === "win32" ? "chrome.exe" : "chrome";
+  return { platform, binary: "chrome-" + platform + "/" + binary };
+}
+
+function preserveEnv(...keys: string[]) {
+  const before = keys.map(key => [key, process.env[key]] as const);
+  return () => {
+    for (const [key, value] of before) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
+// Chrome archives use deflate and Unix executable flags. The business ZIP writer emits stored files.
+function compressedChromeZip(binary: string, bytes: Buffer) {
+  const name = Buffer.from(binary);
+  const compressed = deflateRawSync(bytes);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE((updateZipCrc(bytes) ^ 0xffffffff) >>> 0, 14);
+  local.writeUInt32LE(compressed.length, 18);
+  local.writeUInt32LE(bytes.length, 22);
+  local.writeUInt16LE(name.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50);
+  central.writeUInt16LE(0x0314, 4);
+  local.copy(central, 6, 4);
+  central.writeUInt16LE(0o100755, 40);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length + name.length, 12);
+  end.writeUInt32LE(local.length + name.length + compressed.length, 16);
+  return Buffer.concat([local, name, compressed, central, name, end]);
+}
 
 test("managed Chrome starts disabled and saves distinct named accounts", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-browser-state-"));
@@ -36,12 +84,12 @@ test("managed Chrome starts disabled and saves distinct named accounts", async (
 test("an existing Chrome installation can be reused offline without reporting download progress", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-browser-cache-"));
   const version = "158.0.8100.1";
-  const platform = process.platform === "win32" ? (process.arch === "ia32" ? "win32" : "win64")
-    : process.platform === "darwin" ? "mac-" + process.arch : process.arch === "arm64" ? "linux-arm64" : "linux64";
-  const binary = process.platform === "darwin" ? "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-    : process.platform === "win32" ? "chrome.exe" : "chrome";
-  const executable = join(root, version, "chrome-" + platform, binary);
+  const { platform, binary } = chromeFixture();
+  const executable = join(root, version, binary);
+  const restore = preserveEnv("MAO_CHROME_MAJOR", "MAO_CHROME_CFT_VERSION");
   try {
+    delete process.env.MAO_CHROME_MAJOR;
+    delete process.env.MAO_CHROME_CFT_VERSION;
     mkdirSync(dirname(executable), {recursive:true});
     writeFileSync(executable, new Uint8Array());
     writeFileSync(join(root, "current.json"), JSON.stringify({version, platform}), "utf8");
@@ -49,7 +97,49 @@ test("an existing Chrome installation can be reused offline without reporting do
     expect(await installChrome(root, AbortSignal.abort(), percent => progress.push(percent))).toEqual({version, executable});
     expect(progress).toEqual([]);
   } finally {
+    restore();
     rmSync(root, {recursive:true, force:true});
+  }
+});
+
+test("Chrome installs from a verified ZIP with Bun alone and rejects paths outside its package", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-chrome-install-"));
+  const { binary, platform } = chromeFixture();
+  const version = "166.0.1234.1";
+  const restore = preserveEnv("MAO_CHROME_MAJOR", "MAO_CHROME_CFT_VERSION", "MAO_CHROME_DOWNLOAD_MIRROR", "PATH");
+  const bytes = Buffer.from("fixture executable");
+  let zip: Uint8Array = compressedChromeZip(binary, bytes);
+  const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    if (new URL(request.url).pathname !== `/${version}/${platform}/chrome-${platform}.zip`) return new Response(null, {status:404});
+    return new Response(zip, { headers: { "content-md5": createHash("md5").update(zip).digest("base64") } });
+  } });
+  try {
+    process.env.PATH = root;
+    process.env.MAO_CHROME_MAJOR = "166";
+    process.env.MAO_CHROME_CFT_VERSION = version;
+    process.env.MAO_CHROME_DOWNLOAD_MIRROR = site.url.origin;
+    const progress: number[] = [];
+    const attempt = (dir: string) => installChrome(join(root, dir), new AbortController().signal, percent => progress.push(percent));
+    const installed = await attempt("ok");
+    expect(installed).toEqual({ version, executable: join(root, "ok", version, binary) });
+    expect(await Bun.file(installed.executable).text()).toBe(bytes.toString());
+    if (process.platform !== "win32") expect(statSync(installed.executable).mode & 0o777).toBe(0o755);
+    expect(progress.at(0)).toBe(0);
+    expect(progress.at(-1)).toBe(100);
+    process.env.MAO_CHROME_MAJOR = "167";
+    await expect(attempt("ok")).rejects.toMatchObject({ code: "BROWSER_CHROME_VERSION_UNSUPPORTED" });
+    process.env.MAO_CHROME_MAJOR = "166";
+    zip = await createZip(new Map([[binary, bytes], ["other/binary", bytes]]));
+    await expect(attempt("invalid")).rejects.toMatchObject({ code: "BROWSER_EXTRACT_FAILED" });
+    expect(existsSync(join(root, "invalid", "current.json"))).toBe(false);
+    zip = await createZip(new Map([[binary, bytes]]));
+    zip[Buffer.from(zip).indexOf(bytes)] ^= 1;
+    await expect(attempt("corrupt")).rejects.toMatchObject({ code: "BROWSER_EXTRACT_FAILED" });
+    expect(existsSync(join(root, "corrupt", "current.json"))).toBe(false);
+  } finally {
+    restore();
+    site.stop(true);
+    rmSync(root, {recursive:true,force:true});
   }
 });
 
@@ -76,20 +166,31 @@ test("Chrome downloads use a domestic or international mirror based on region", 
   }
 });
 
-test("normal Chrome is located from configuration and pinned to one major version", () => {
+test("host Chrome uses its reported version unless a major is explicitly pinned", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-chrome-locate-"));
   const executable = join(root, "chrome.exe");
+  const restore = preserveEnv("MAO_CHROME_MAJOR", "MAO_CHROME_EXECUTABLE");
   try {
+    delete process.env.MAO_CHROME_MAJOR;
+    process.env.MAO_CHROME_EXECUTABLE = executable;
     writeFileSync(executable, "");
     expect(locateChrome(executable)).toBe(executable);
     expect(() => locateChrome(join(root, "missing.exe"))).toThrow();
+    expect(() => locateChrome(root)).toThrow();
     expect(pinnedChromeMajor("158")).toBe(158);
-    expect(pinnedChromeMajor("")).toBe(defaultChromeMajor);
+    expect(pinnedChromeMajor("")).toBeUndefined();
+    expect(chromeFullVersion("Chrome/159.0.0.0")).toBe("159.0.0.0");
+    expect(() => chromeFullVersion("invalid")).toThrow();
+    expect(await operatorPrintChrome({})).toEqual({ executable, major: undefined });
+    process.env.MAO_CHROME_MAJOR = "158";
+    expect(await operatorPrintChrome({})).toEqual({ executable, major: 158 });
+    expect(() => chromeFullVersion("Chrome/159.0.0.0")).toThrow();
     expect(() => pinnedChromeMajor("158.0")).toThrow();
     expect(chromeFullVersion("Chrome/158.0.8127.107", 158)).toBe("158.0.8127.107");
     expect(chromeFullVersion("HeadlessChrome/158.0.8127.107", 158)).toBe("158.0.8127.107");
     expect(() => chromeFullVersion("Chrome/159.0.0.0", 158)).toThrow();
   } finally {
+    restore();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -354,6 +455,39 @@ test("scoped authorization preview survives an unbounded web deadline and fences
 
 const installedChrome = process.env.MAO_TEST_CHROME;
 if (installedChrome && existsSync(installedChrome)) {
+  test("real local Chrome probes its version, enforces a pin and prints with separate profiles", { timeout: 35_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-local-chrome-"));
+    const restore = preserveEnv("MAO_CHROME_MAJOR", "MAO_CHROME_EXECUTABLE");
+    const states: string[] = [];
+    const browser = new ManagedBrowser({ root, onChanged: status => states.push(status.state) });
+    const mismatch = new ManagedBrowser({ root: join(root, "mismatch") });
+    try {
+      delete process.env.MAO_CHROME_MAJOR;
+      delete process.env.MAO_CHROME_EXECUTABLE;
+      let discovered: string | undefined;
+      try { discovered = locateChrome(); } catch {}
+      if (discovered !== installedChrome) process.env.MAO_CHROME_EXECUTABLE = installedChrome;
+      expect((await operatorPrintChrome({})).executable).toBe(installedChrome);
+      await enable(browser);
+      expect(states).not.toContain("installing");
+      expect(existsSync(join(root, "probe", "Default"))).toBe(true);
+      const version = browser.status().version!;
+      expect(version).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+      await Bun.write(join(root, "local.html"), "<h1>Local</h1>");
+      await printOperatorHtml(root, { html: "local.html", pdf: "local.pdf" }, { clock: new SystemClock() },
+        () => {}, new AbortController().signal);
+      expect(await Bun.file(join(root, "local.pdf")).slice(0, 5).text()).toBe("%PDF-");
+      process.env.MAO_CHROME_MAJOR = String(Number.parseInt(version, 10) + 1);
+      mismatch.setEnabled(true);
+      for (let i = 0; i < 200 && mismatch.status().state === "starting"; i++) await pause(50);
+      expect(mismatch.status().state).toBe("failed");
+      expect(mismatch.status().error).toContain(version);
+    } finally {
+      restore();
+      await Promise.all([browser.close(), mismatch.close()]);
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
   test("real desktop authorization preserves active tabs, then returns the account to headless", { timeout: 60_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-desktop-auth-"));
     const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {

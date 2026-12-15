@@ -6,7 +6,8 @@ for (let index = 2; index < process.argv.length; index += 2) {
 }
 const executable = args.get("--executable");
 const profile = args.get("--profile");
-const pinnedMajor = Number.parseInt(args.get("--pinned-major") ?? "", 10);
+const pin = args.get("--pinned-major");
+const pinnedMajor = pin === "auto" ? undefined : Number(pin);
 const headless = process.argv.includes("--headless");
 const offline = process.argv.includes("--offline");
 
@@ -23,7 +24,7 @@ function headlessUserAgent(major) {
   return `Mozilla/5.0 (${token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
-if (!executable || !profile || !Number.isSafeInteger(pinnedMajor) || pinnedMajor < 1) {
+if (!executable || !profile || (pinnedMajor !== undefined && (!Number.isSafeInteger(pinnedMajor) || pinnedMajor < 1))) {
   fail("浏览器宿主参数不完整");
 }
 if (!process.versions?.bun) {
@@ -43,18 +44,26 @@ try {
       "--no-default-browser-check",
       ...(offline ? ["--disable-background-networking", "--no-pings", "--proxy-server=http://127.0.0.1:9",
         "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND"] : []),
-      ...(headless ? [`--user-agent=${headlessUserAgent(pinnedMajor)}`, "--screen-info={1920x1080}"] : []),
+      ...(headless && pinnedMajor ? [`--user-agent=${headlessUserAgent(pinnedMajor)}`] : []),
+      ...(headless ? ["--screen-info={1920x1080}"] : []),
     ],
   });
   const version = await browser.version();
   const major = Number.parseInt(version.match(/^(?:Chrome|HeadlessChrome)\/(\d+)/)?.[1] ?? "", 10);
-  if (major !== pinnedMajor) {
+  if (!Number.isSafeInteger(major) || major < 1 || (pinnedMajor !== undefined && major !== pinnedMajor)) {
     try { await browser.close(); } catch {}
+    if (pinnedMajor === undefined) fail("未识别到有效的 Chrome 版本");
     fail("需要已安装的 Google Chrome " + pinnedMajor + "，当前为 " + version);
   }
   console.log(JSON.stringify({ endpoint: browser.wsEndpoint(), version, pid: browser.process()?.pid ?? null }));
 } catch (error) {
-  fail(error instanceof Error ? error.message : "无法启动 Google Chrome");
+  const message = error instanceof Error ? error.message : "无法启动 Google Chrome";
+  const library = message.match(/error while loading shared libraries:\s*([a-zA-Z0-9_+.-]+)/)?.[1];
+  if (library) fail("本机缺少 Chrome 所需的系统库 " + library + "，请安装该库或指定可运行的 MAO_CHROME_EXECUTABLE");
+  if (/No usable sandbox|Running as root without --no-sandbox/i.test(message)) {
+    fail("当前用户或系统不支持 Chrome 沙箱，请用支持沙箱的普通用户运行 Chrome");
+  }
+  fail(message);
 }
 
 let stopping = false;

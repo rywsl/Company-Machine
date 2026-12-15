@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, type Clock } from "./legacy/foundation";
-import { defaultChromeMajor } from "./chrome-locate";
+import { pinnedChromeMajor } from "./chrome-locate";
 
 type Command = {
   resolve(value: any): void;
@@ -112,9 +112,9 @@ export class ChromeSession {
     options: { native?: boolean; pinnedMajor?: number; offline?: boolean } = {}): Promise<ChromeSession> {
     await mkdir(profile, { recursive: true, mode: 0o700 });
     const native = options.native !== false;
-    const pinnedMajor = options.pinnedMajor ?? defaultChromeMajor;
+    const pinnedMajor = options.pinnedMajor ?? pinnedChromeMajor();
     const child = Bun.spawn([process.execPath, browserHostPath(),
-      "--executable", executable, "--profile", profile, "--pinned-major", String(pinnedMajor),
+      "--executable", executable, "--profile", profile, "--pinned-major", String(pinnedMajor ?? "auto"),
       ...(native ? [] : ["--headless"]), ...(options.offline ? ["--offline"] : [])],
     { stdout: "pipe", stderr: "pipe", stdin: "pipe" });
     let socket: WebSocket | undefined;

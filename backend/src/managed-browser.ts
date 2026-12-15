@@ -3,8 +3,8 @@ import { SharedProjection, type FrameConsumer, type Viewport } from "./browser-p
 import type { VisualSource } from "./browser-vision";
 import { appendFileSync, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromeFullVersion, defaultChromeMajor, locateChrome, pinnedChromeMajor } from "./chrome-locate";
-import { chromeCacheDirectory, installedChrome, installChrome } from "./chrome-install";
+import { chromeFullVersion } from "./chrome-locate";
+import { resolveChrome } from "./chrome-install";
 import { ChromeSession, type ChromeDialogType, type ChromeTarget } from "./chrome-session";
 import { browserInput, browserPageAction, browserCdpMethodScope, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserInput } from "./managed-browser-page";
 import { type CaptchaScan } from "./browser-captcha";
@@ -91,7 +91,7 @@ export class ManagedBrowser {
   private readonly actions = new Map<string, Promise<unknown>>();
   private readonly transfers = new Map<string, BrowserTransfer>();
   private stopping?: Promise<void>;
-  private chromeMajor = defaultChromeMajor;
+  private chromeMajor?: number;
   private readonly registry: string;
   private readonly records: Account[];
   private readonly clock: Clock;
@@ -153,28 +153,16 @@ export class ManagedBrowser {
         await previous;
         await stopped;
         controller.signal.throwIfAborted();
-        let executable = this.options.executable ?? process.env.MAO_CHROME_EXECUTABLE;
-        let pinnedMajor: number;
-        if (executable) {
-          pinnedMajor = pinnedChromeMajor();
-        } else {
-          try {
-            executable = locateChrome();
-            pinnedMajor = pinnedChromeMajor();
-          } catch (error) {
-            if (!(error instanceof FactoryError) || error.code !== "BROWSER_CHROME_MISSING") throw error;
-            const installed = await installedChrome(join(this.options.root, "runtime"))
-              ?? await installChrome(chromeCacheDirectory(), controller.signal, progress => {
-                if (!controller.signal.aborted) this.update({ enabled: true, state: "installing", progress });
-              });
-            executable = installed.executable;
-            pinnedMajor = Number.parseInt(installed.version.split(".")[0], 10);
-          }
-        }
+        const { executable, major: pinnedMajor } = await resolveChrome({
+          chromeExecutable: this.options.executable, chromeRoot: join(this.options.root, "runtime"),
+        }, {
+          signal: controller.signal,
+          progress: progress => {
+            if (!controller.signal.aborted) this.update({ enabled: true, state: "installing", progress });
+          },
+        });
         controller.signal.throwIfAborted();
         if (this.state.state === "installing") this.update({ enabled: true, state: "starting" });
-        this.executable = executable;
-        this.chromeMajor = pinnedMajor;
         // The version probe must never flash a desktop window. Ordinary browsing is
         // headless; only an explicit authorization handoff gets a headed profile.
         const probe = await ChromeSession.start(executable, join(this.options.root, "probe"), this.clock, {
@@ -183,6 +171,8 @@ export class ManagedBrowser {
         try {
           const version = chromeFullVersion(probe.version, pinnedMajor);
           controller.signal.throwIfAborted();
+          this.executable = executable;
+          this.chromeMajor = Number.parseInt(version, 10);
           this.update({ enabled: true, state: "ready", version });
         } finally {
           await probe.close();
