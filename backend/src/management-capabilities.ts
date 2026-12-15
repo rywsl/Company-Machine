@@ -1,3 +1,4 @@
+import { productionArguments } from "./production-arguments";
 type Scope = "platform" | "factory" | "system" | "project" | "unit" | "run" | "signal" | "authorization" | "turn" | "workspace" | "maintenance" | "experience";
 type Effect = "read" | "write";
 type Channel = "mailbox" | "machine-development" | "maintenance";
@@ -78,6 +79,11 @@ const entries: Capability[] = [
   capability("business.bind", "write", "unit", "systemId unitId harness", "profileId model", "business.units"),
   capability("business.credential.delegate", "write", "unit", "systemId unitId profileId", "", "business.units business.run.show"),
   capability("business.credential.revoke", "write", "unit", "systemId unitId profileId"),
+  {
+    ...capability("business.operator.ensure", "write", "project", "systemId stageKey name", "", "business.units business.architecture"),
+    description: "当前项目执行轮复用或预留普通生产工位，返回 primaryOperatorId。提交架构后使用 business.script.update 或 business.bind 配置。",
+    examples: [productionArguments["business.operator.ensure"]],
+  },
   capability("business.operator.create", "write", "system", "systemId name", "requirements harness model", "business.units"),
   {
     ...capability("business.unit.declare", "write", "system", "systemId unitId stageKey name purpose primaryOperatorId primaryMachineId inputs outputs retryBoundary archivePolicy automation", "complexityHint boundaryReasons metadata", "business.units business.architecture business.architecture.validate"),
@@ -86,7 +92,7 @@ const entries: Capability[] = [
     examples: [{ systemId: "system", unitId: "unit:collect", stageKey: "collect", name: "采集", purpose: "形成可归档采集物料", primaryOperatorId: "operator:collect", primaryMachineId: "machine:collect", inputs: [], outputs: [{ portId: "captured", artifactKind: "captured.material", phaseKey: "captured", schema: { type: "object" }, acceptance: { required: true } }], retryBoundary: "unit", archivePolicy: "retain", automation: { preferredMode: "script", replacementMode: "script", replaceable: true, deterministicInput: true } }],
   },
   {
-    ...capability("business.architecture.validate", "write", "system", "systemId", "architecture", "business.units business.architecture"),
+    ...capability("business.architecture.validate", "read", "system", "systemId", "architecture", "business.units business.architecture"),
     description: "校验生产单元、物料/产物端口、转换 DAG、系统输入输出和 AI 可替换实现契约。拆分不足只返回 warning，不因单元数量不足阻止运行。",
     parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, architecture: { type: "object", description: "mao.business-architecture/1；省略时校验系统当前架构" } } },
   },
@@ -100,24 +106,27 @@ const entries: Capability[] = [
   capability("business.machine.browser.rollback", "write", "project", "systemId projectId unitId", "", "business.units"),
   capability("business.artifact", "write", "project", "projectId kind ref summary", "recordType files phaseKey status version supersedes", "business.artifacts business.materials"),
   {
-    ...capability("business.artifact.record", "write", "project", "projectId kind ref summary", "recordType files phaseKey status version supersedes unitId runId unitRunId attempt inputs outputs lineage producer metadata", "business.artifacts business.materials business.conversions"),
-    parameterSchema: { type: "object", required: ["projectId", "kind", "ref", "summary"], properties: { projectId: { type: "string" }, kind: { type: "string" }, ref: { type: "string" }, summary: { type: "string" }, recordType: { type: "string", enum: ["artifact"] }, status: { type: "string", enum: ["staged", "produced", "validated", "archived", "superseded", "rejected"] }, unitId: { type: "string" }, runId: { type: "string" }, unitRunId: { type: "string" }, attempt: { type: "integer", minimum: 1 }, inputs: { type: "array", items: { type: "string" } }, outputs: { type: "array", items: { type: "string" } }, lineage: { type: "array", items: { type: "string" } } } },
+    ...capability("business.artifact.record", "write", "project", "projectId unitId kind ref summary", "recordType files phaseKey status version supersedes runId unitRunId attempt inputs outputs lineage producer metadata", "business.artifacts business.materials business.conversions"),
+    examples: [productionArguments["business.artifact.record"]],
+    parameterSchema: { type: "object", required: Object.keys(productionArguments["business.artifact.record"]), properties: { projectId: { type: "string" }, kind: { type: "string" }, ref: { type: "string" }, summary: { type: "string" }, recordType: { type: "string", enum: ["artifact"] }, status: { type: "string", enum: ["staged", "produced", "validated", "archived", "superseded", "rejected"] }, unitId: { type: "string" }, runId: { type: "string" }, unitRunId: { type: "string" }, attempt: { type: "integer", minimum: 1 }, inputs: { type: "array", items: { type: "string" } }, outputs: { type: "array", items: { type: "string" } }, lineage: { type: "array", items: { type: "string" } } } },
   },
   {
     ...capability("business.material.register", "write", "project", "projectId kind ref summary", "files phaseKey status version supersedes unitId runId unitRunId attempt inputs outputs lineage producer metadata", "business.materials"),
-    parameterSchema: { type: "object", required: ["projectId", "kind", "ref", "summary"], properties: { projectId: { type: "string" }, kind: { type: "string" }, ref: { type: "string" }, summary: { type: "string" }, recordType: { type: "string", enum: ["material"] }, status: { type: "string", enum: ["staged", "produced", "validated", "archived", "superseded", "rejected"] }, unitId: { type: "string" }, runId: { type: "string" }, unitRunId: { type: "string" }, attempt: { type: "integer", minimum: 1 }, inputs: { type: "array", items: { type: "string" } }, outputs: { type: "array", items: { type: "string" } }, lineage: { type: "array", items: { type: "string" } } } },
+    examples: [productionArguments["business.material.register"]],
+    parameterSchema: { type: "object", required: Object.keys(productionArguments["business.material.register"]), properties: { projectId: { type: "string" }, kind: { type: "string" }, ref: { type: "string" }, summary: { type: "string" }, recordType: { type: "string", enum: ["material"] }, status: { type: "string", enum: ["staged", "produced", "validated", "archived", "superseded", "rejected"] }, unitId: { type: "string" }, runId: { type: "string" }, unitRunId: { type: "string" }, attempt: { type: "integer", minimum: 1 }, inputs: { type: "array", items: { type: "string" } }, outputs: { type: "array", items: { type: "string" } }, lineage: { type: "array", items: { type: "string" } } } },
   },
   capability("business.artifacts", "read", "system", "systemId"),
   capability("business.materials", "read", "system", "systemId"),
   capability("business.conversion", "write", "system", "systemId kind summary", "inputs outputs sourceUnitId sourcePortId targetUnitId targetPortId materialKind producer", "business.conversions business.graph"),
   {
-    ...capability("business.conversion.register", "write", "system", "systemId sourceUnitId sourcePortId targetUnitId targetPortId", "kind summary inputs outputs materialKind producer", "business.conversions business.graph"),
-    parameterSchema: { type: "object", required: ["systemId", "sourceUnitId", "sourcePortId", "targetUnitId", "targetPortId"], properties: { systemId: { type: "string" }, sourceUnitId: { type: "string" }, sourcePortId: { type: "string" }, targetUnitId: { type: "string" }, targetPortId: { type: "string" }, materialKind: { type: "string" } } },
+    ...capability("business.conversion.register", "write", "system", "systemId sourceUnitId sourcePortId targetUnitId targetPortId materialKind", "expectedRevision", "business.conversions business.graph"),
+    examples: [productionArguments["business.conversion.register"]],
+    parameterSchema: { type: "object", required: Object.keys(productionArguments["business.conversion.register"]), properties: { systemId: { type: "string" }, sourceUnitId: { type: "string" }, sourcePortId: { type: "string" }, targetUnitId: { type: "string" }, targetPortId: { type: "string" }, materialKind: { type: "string" } } },
   },
   capability("business.conversions", "read", "system", "systemId"),
   {
-    ...capability("business.graph", "write", "system", "systemId", "graph architecture", "business.units"),
-    parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, graph: { type: "object", description: "兼容图结构；建议改用 architecture" }, architecture: { type: "object", description: "mao.business-architecture/1" } } },
+    ...capability("business.graph", "write", "system", "systemId", "graph architecture expectedRevision", "business.units business.architecture"),
+    parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, expectedRevision: { type: "string", description: "读取或预检返回的 baseRevision，覆盖已有架构时必填" }, graph: { type: "object", description: "兼容图结构；建议改用 architecture" }, architecture: { type: "object", description: "mao.business-architecture/1" } } },
   },
   capability("business.graph.release.publish", "write", "system", "systemId releaseId", "expectedInputChanges"),
   capability("business.graph.release.rollback", "write", "system", "systemId releaseId"),

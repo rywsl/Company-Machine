@@ -1,3 +1,7 @@
+import { productionArgumentError, productionId } from "./production-arguments";
+
+const setupOperations = new Set(["business.architecture", "business.architecture.validate", "business.operator.ensure",
+  "business.unit.declare", "business.graph", "business.conversion.register", "business.artifact.record", "business.material.register"]);
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -170,7 +174,7 @@ export function configurationFaultTargets(metadata: Record<string, unknown>): Re
   if (metadata.signal_kind !== "operator_configuration_fault" || !Array.isArray(metadata.configuration_targets)) return;
   return new Set(metadata.configuration_targets.filter(object).flatMap(({ unitId }) => typeof unitId === "string" ? [unitId] : []));
 }
-const identifier = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/.test(value);
+const identifier = productionId;
 const text = (value: unknown): value is string => typeof value === "string" && Boolean(value.trim());
 const reference = (value: unknown): value is string =>
   text(value) && !/^(?:[\\/]|[a-z]:[\\/]|(?:file|vault|secret):)/i.test(value.trim());
@@ -358,12 +362,16 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     if (!projectInScope(args.projectId, scope) || !identifier(args.requestId)) return;
     return { method: "POST", path: "/api/v1/secrets/requests/" + encodeURIComponent(args.requestId) + "/ready", body: { project_id: args.projectId } };
   }
-  if (op === "business.unit.declare" || op === "business.architecture.validate" || op === "business.artifact.record"
+  if (op === "business.operator.ensure" || op === "business.unit.declare" || op === "business.architecture.validate" || op === "business.artifact.record"
     || op === "business.material.register" || op === "business.conversion.register") {
     const effectiveSystemId = identifier(systemId) ? systemId : typeof projectId === "string" ? scope.projectSystem(projectId) : undefined;
     if (!identifier(effectiveSystemId) || !scope.systems.has(effectiveSystemId)) return;
-    if ((op === "business.artifact.record" || op === "business.material.register") && (!projectInScope(projectId, scope) || !identifier(ref) || !text(kind) || !text(summary))) return;
+    if ((op === "business.artifact.record" || op === "business.material.register") && !projectInScope(projectId, scope)) return;
     const path = "/api/v1/business-systems/" + encodeURIComponent(effectiveSystemId);
+    if (op === "business.operator.ensure") {
+      if (!scope.projectId || scope.projectSystem(scope.projectId) !== effectiveSystemId || (projectId && scope.projectId !== projectId)) return;
+      return { method: "POST", path: path + "/operators/ensure", body: { stageKey: args.stageKey, name: args.name } };
+    }
     if (op === "business.unit.declare") {
       const unit = object(args.unit) ? args.unit : args;
       if (!identifier(unit.unitId) && !identifier(args.unitId)) return;
@@ -371,10 +379,9 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       return { method: "POST", path: path + "/production-units", body: { ...unit, ...(args.unitId === undefined ? {} : { unitId: args.unitId }), ...(args.projectId === undefined ? {} : { projectId: args.projectId }) } };
     }
     if (op === "business.architecture.validate") {
-      const architecture = object(args.architecture) ? args.architecture : undefined;
-      return { method: "POST", path: path + "/architecture/validate", ...(architecture ? { body: { architecture } } : {}) };
+      return { method: "POST", path: path + "/architecture/validate", preview: true, body: { architecture: args.architecture } };
     }
-    if (op === "business.artifact.record") return { method: "POST", path: path + "/artifacts", body: { ...args, project_id: args.projectId ?? args.project_id } };
+    if (op === "business.artifact.record") return { method: "POST", path: path + "/artifacts", body: { ...args, recordType: "artifact", project_id: args.projectId ?? args.project_id } };
     if (op === "business.material.register") return { method: "POST", path: path + "/materials", body: { ...args, project_id: args.projectId ?? args.project_id } };
     return { method: "POST", path: path + "/conversions", body: { ...args, architecture: args.architecture ?? {
       sourceUnitId: args.sourceUnitId, sourcePortId: args.sourcePortId, targetUnitId: args.targetUnitId, targetPortId: args.targetPortId, materialKind: args.materialKind,
@@ -573,7 +580,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     case "business.conversions":
       return { method: "GET", path: path + "/conversions" };
     case "business.graph":
-      if (object(args.architecture)) return { method: "POST", path: path + "/graph", body: { architecture: args.architecture, by: "foreman" } };
+      if (object(args.architecture)) return { method: "POST", path: path + "/graph", body: { architecture: args.architecture, expectedRevision: args.expectedRevision, by: "foreman" } };
       if (object(graph)) return { method: "POST", path: path + "/graph", body: { graph, by: "foreman" } };
       return;
     case "business.bind":
@@ -616,6 +623,14 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
 }
 
 function reported(op: string, value: unknown, scope: Scope): unknown {
+  if (setupOperations.has(op) && object(value) && (value.architecture || op === "business.operator.ensure")) {
+    const { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration,
+      baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
+      nextAction, hint, idempotent, unit, conversion, graph } = value;
+    return { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration,
+      baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
+      nextAction, hint, idempotent, unit, conversion, graph };
+  }
   if (op === "business.run.parameters") {
     const contract = businessRunParameterContract(value);
     return {
@@ -966,6 +981,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (scope.projectId && (entry.op.startsWith("maintenance.source.") || ["maintenance.releases", "maintenance.release", "maintenance.rollback"].includes(entry.op))) return false;
             if (entry.op === "foreman.diagnostics.get") return Boolean(scope.diagnostics);
             if (entry.op === "business.run.wait_external") return Boolean(scope.handlingRunFault);
+            if (entry.op === "business.operator.ensure" && (!scope.projectId || !scope.ownsClaim)) return false;
             if (scope.projectId && ["factory.link.connect", "factory.link.disconnect", "business.operator.create"].includes(entry.op)) return false;
             if (entry.op === "business.permission.respond") return Boolean(scope.permissionSignal);
             if (entry.op === "project.register") return Boolean(registerRepository);
@@ -1226,6 +1242,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (op === "business.artifact") {
           return denied(id, "BUSINESS_ARTIFACT_OPERATION_RETIRED", "business.artifact 不再是空的兼容操作，请使用 business.artifact.record 写入或 business.artifacts 查询");
         }
+        const argumentError = productionArgumentError(op, op === "business.conversion.register" && object(args.architecture)
+          ? { ...args.architecture, systemId: args.systemId } : args);
+        if (argumentError) return denied(id, argumentError.code, argumentError.message, argumentError);
         const request = operation(id, op, args, operations);
         if (!request) {
           return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
@@ -1254,7 +1273,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             runVerifications.set(businessRequest, { runId, unitRunId, attempt, inboxId: scope.inboxId });
           }
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
-          if (op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update") {
+          if (setupOperations.has(op) || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update") {
             bindingScopes.set(businessRequest, { projectId: scope.projectId, foremanProfileId: scope.foremanProfileId });
           }
           if (scope.configurationTargetIds && (op === "platform.harness.configure" || op === "platform.harness.preview")) {
@@ -1273,6 +1292,12 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
               if (object(payload)) {
                 const value = [payload.message, payload.error, payload.code].find((item): item is string => typeof item === "string" && item.trim().length > 0);
                 if (value) detail = (scope.redactText?.(value) ?? value).slice(0, 400);
+                if (setupOperations.has(op) && typeof payload.code === "string") {
+                  const { field, fields, format, example, errors, warnings, missingInputs, nextAction, hint, help, requiredScope } = payload;
+                  const visible = JSON.parse(JSON.stringify({ op, field, fields, format, example, errors, warnings, missingInputs, nextAction, hint, help, requiredScope },
+                    (_key, item) => typeof item === "string" ? (scope.redactText?.(item) ?? item) : item));
+                  return denied(id, payload.code, detail, visible);
+                }
                 if (op === "business.run" && (payload.code === "BUSINESS_RUN_PARAMETERS_INVALID" || payload.code === "FORBIDDEN_SCOPE"
                   || payload.code === operatorFaultVerificationUnavailable)) {
                   const field = typeof payload.field === "string" ? (scope.redactText?.(payload.field) ?? payload.field).slice(0, 192) : undefined;
@@ -1297,7 +1322,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         };
         if (read) return apply(services);
         const reply = await mutate(command, apply);
-        if (reply.ok) operationCount++;
+        if (reply.ok && op !== "business.operator.ensure"
+          && !(setupOperations.has(op) && object(reply.result) && reply.result.idempotent)) operationCount++;
         return reply;
     };
     const server = new CtlServer(root, {

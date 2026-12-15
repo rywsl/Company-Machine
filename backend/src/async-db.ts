@@ -2,6 +2,7 @@ import { currentPermissionWait, retirePermissionWork, currentPermission, resumeP
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
+import { planSetup, reservationKey, type Reservation, type SetupRequest } from "./production-setup";
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
@@ -321,6 +322,10 @@ export class AsyncBusinessStore {
       CREATE TABLE IF NOT EXISTS project_sources (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL,
         repo_url TEXT, file_ref TEXT, local_folder TEXT, metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS production_operator_reservations (
+        id TEXT PRIMARY KEY,business_system_id TEXT NOT NULL,stage_key TEXT NOT NULL,
+        unit_id TEXT NOT NULL,project_id TEXT NOT NULL,name TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS business_units (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT,
@@ -777,6 +782,44 @@ export class AsyncBusinessStore {
     if (!await this.lockAvailableBusinessSystem(database, id)) {
       throw new FactoryError("BUSINESS_SYSTEM_NOT_FOUND", "business system was not found");
     }
+  }
+
+  async applyProductionSetup(request: SetupRequest) {
+    return this.atomic(async db => {
+      const { systemId } = request;
+      const system = request.action === "validate"
+        ? await db.query("SELECT * FROM business_systems WHERE id=? AND NOT EXISTS (SELECT 1 FROM business_recycle_bin WHERE business_system_id=?)")
+          .get(systemId, systemId).then(row => row ? this.businessSystemFromRow(row) : undefined)
+        : await this.lockAvailableBusinessSystem(db, systemId);
+      const rows = await db.query("SELECT * FROM business_units WHERE business_system_id=? ORDER BY kind,created_at,id").all(systemId);
+      const units = rows.map((row: any) => this.businessUnitFromRow(row));
+      const reservations = await db.query("SELECT * FROM production_operator_reservations WHERE business_system_id=?").all(systemId) as Reservation[];
+      const plan = planSetup(request, system, units, reservations);
+      const r = plan.reservation;
+      if (r) {
+        await db.query("INSERT INTO production_operator_reservations(id,business_system_id,stage_key,unit_id,project_id,name) VALUES(?,?,?,?,?,?)")
+          .run(reservationKey(systemId, r.stage_key), systemId, r.stage_key, r.unit_id, r.project_id, r.name);
+      }
+      const architecture = plan.architecture;
+      if (!system || !architecture) return { ...plan, event: undefined };
+      for (const item of plan.newUnits ?? []) units.push(await this.createBusinessUnit(item, db));
+      const now = this.timestamp();
+      for (const patch of plan.mappings ?? []) {
+        const unit = units.find(item => item.id === patch.id)!;
+        const metadata = redactStoredValue({ ...unit.metadata, ...patch.metadata });
+        await db.query("UPDATE business_units SET metadata=?,updated_at=? WHERE id=? AND business_system_id=?")
+          .run(json(metadata), now, patch.id, systemId);
+      }
+      for (const contract of architecture.units) {
+        await db.query("DELETE FROM production_operator_reservations WHERE id=? AND unit_id=?")
+          .run(reservationKey(systemId, contract.stageKey), contract.primaryOperatorId);
+      }
+      const metadata = { ...system.metadata, productionArchitecture: architecture, productionArchitectureMode: "value-boundary-v1",
+        productionArchitectureRevisionId: architecture.revisionId, productionSetupVersion: plan.version };
+      await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(metadata), now, systemId);
+      const event = await this.appendEventWith(db, "business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, source: request.action });
+      return { ...plan, event };
+    });
   }
 
   async updateBusinessSystemMetadata(id: string, metadata: Record<string, unknown>): Promise<BusinessSystem | undefined> {
