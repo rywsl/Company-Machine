@@ -3267,38 +3267,41 @@ export class SqliteStore {
       : `EXISTS (SELECT 1 FROM unit_secret_requests WHERE unit_run_id=unit_runs.id)
          AND EXISTS (
            SELECT 1 FROM business_runs AS run WHERE run.id=unit_runs.run_id
-             AND run.status IN ('queued','running','failed')
+             AND run.status IN ('queued','running','failed','paused')
              AND (
                EXISTS (SELECT 1 FROM business_run_dispatch WHERE run_id=run.id)
                OR EXISTS (SELECT 1 FROM unit_runs AS prior WHERE prior.run_id=run.id AND prior.status='completed')
              )
          )`;
-    const rows = this.db.query<{ id: string; run_id: string }>(`
-      SELECT id,run_id FROM unit_runs
-      WHERE status='waiting_resources'
-        AND waiting_foreman_id IS NULL
-        AND ${candidates}
-        AND NOT EXISTS (
-          SELECT 1 FROM unit_secret_requests AS link
-          LEFT JOIN secret_requests AS request
-            ON request.id=link.request_id
-            AND request.project_id=(SELECT project_id FROM business_units WHERE id=unit_runs.unit_id AND kind='operator')
-          WHERE link.unit_run_id=unit_runs.id AND (request.status IS NULL OR request.status!='available')
-        )
-    `).all(...(requestId === undefined ? [] : [requestId]));
-    const timestamp = this.timestamp();
-    const resumed = new Set<string>();
-    for (const row of rows) {
-      this.db.transaction(() => {
+    const otherWaits = new Set(["waiting-foreman-action", "SANDBOX_GRANT_UNSUPPORTED", ...recoverableOperatorFaultParams]);
+    return this.db.transaction(() => {
+      const rows = this.db.query<{ id: string; run_id: string; error: string | null }>(`
+        SELECT id,run_id,error FROM unit_runs
+        WHERE status='waiting_resources'
+          AND waiting_foreman_id IS NULL
+          AND ${candidates}
+          AND NOT EXISTS (
+            SELECT 1 FROM unit_secret_requests AS link
+            LEFT JOIN secret_requests AS request
+              ON request.id=link.request_id
+              AND request.project_id=(SELECT project_id FROM business_units WHERE id=unit_runs.unit_id AND kind='operator')
+            WHERE link.unit_run_id=unit_runs.id AND (request.status IS NULL OR request.status!='available')
+          )
+      `).all(...(requestId === undefined ? [] : [requestId]));
+      const timestamp = this.timestamp();
+      const resumed = new Set<string>();
+      for (const row of rows) {
+        // Older project resource waits may retain the previous error. A separate live wait still takes priority.
+        if (row.error && otherWaits.has(row.error)) continue;
         const run = this.getBusinessRun(row.run_id);
-        if (!run) return;
+        if (!run || run.status === "completed" || run.status === "cancelled") continue;
         const result = this.db.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,updated_at=?
-          WHERE id=? AND status='waiting_resources' AND waiting_foreman_id IS NULL AND (error IS NULL OR error='waiting-project-secrets')`)
+          WHERE id=? AND status='waiting_resources' AND waiting_foreman_id IS NULL`)
           .run(readyAfterWait(run), timestamp, row.id);
         if (result.changes && run.status !== "paused") resumed.add(row.run_id);
-      }).immediate();
-    }
-    return [...resumed];
+      }
+      return [...resumed];
+    }).immediate();
   }
 
   answerCapabilityCard(id: string, token: string, answer: Record<string, unknown>, by: string) {

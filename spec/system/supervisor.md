@@ -6,6 +6,7 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/db.ts#resumeResourceRuns`
 - 实现：`backend/src/server.ts#createApp`
 - 实现：`backend/src/async-server.ts#createAsyncApp`
 - 实现：`backend/src/async-server.ts#startAsyncServer`
@@ -23,7 +24,7 @@
 
 1. 清理已失效的领取，恢复计划审批和已应用的厂长动作，复查网络等待、定时任务与人工待办。
 2. 检查配置和运行环境。未就绪的厂长或 Operator 保持排队，缺席厂长可按宽限期生成人工卡片。暂停的评审不得自动开始执行。
-3. 对项目资源逐项核对授权和可用状态，派发已满足条件的运行。恢复源码 Machine 与内核 Machine 时沿用现存运行身份。
+3. 对项目资源逐项核对授权和可用状态。同步入口兼容历史资源等待保留的旧错误文本，不能用已就绪的凭据解除厂长、能力或运行环境等待。业务暂停期间只记录办理结果，继续后才派发。恢复源码 Machine 与内核 Machine 时沿用现存运行身份。
 4. 停止期间保留尚未领取的工作，供下次服务启动继续。
 
 ## 6. 错误
