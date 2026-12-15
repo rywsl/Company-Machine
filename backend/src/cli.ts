@@ -96,7 +96,7 @@ export const factoryCommands = {
     "migrate --source postgres|mysql --dry-run [--source-closure] [--json]",
   ],
   platform: [
-    "backup create DEST [--root ROOT]",
+    "backup create DEST [--root ROOT] [--include-sensitive PATH]...",
     "backup verify DEST",
     "backup restore DEST --root ROOT",
   ],

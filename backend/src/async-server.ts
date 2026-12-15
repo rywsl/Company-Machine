@@ -779,7 +779,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (download && (method === "GET" || method === "HEAD")) return archiveDownloadResponse(request, asyncRoot, download[1], (await storePromise).clock);
     if (method === "GET" && url.pathname === "/readyz") {
       try {
-        await (await storePromise).checkReadiness();
+        const [store] = await Promise.all([storePromise, legacyPromise, kernelPromise, dispatchersPromise, deliveryPromise, ingressPromise]);
+        await store.checkReadiness();
         const health = await runtimeHealth();
         return response({ ready: health.available, runtime: runtime.name }, health.available ? 200 : 503);
       } catch {

@@ -10,7 +10,7 @@ Choose targeted checks for the change. The example uses Foreman plan regression 
 
 ```bash
 bun run docs:check
-bun test backend/tests/foreman-plan-turn.test.ts
+bun test ./backend/tests/foreman-plan-turn.test.ts
 bun run check:web
 bun run acceptance:bun
 bun run verify:bun

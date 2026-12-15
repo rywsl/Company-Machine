@@ -19,6 +19,7 @@
 - `POST|GET /business-systems/{id}/ingress` 创建或列出路由，`GET /business-systems/{id}/ingress/requests` 查询请求。默认模式另支持 `PATCH /ingress/routes/{id}`。
 - `POST /in/{route}` 面向外部发送方，由路由凭据认证。`GET /ingress/{request_id}` 查询状态，在其后追加 `/retry` 或 `/cancel` 以 POST 控制。
 - 默认模式创建及修改路由、取消或重试限管理员或具备所属业务系统授权的厂长。创建检查目标系统，后续按已存路由或请求判断。只有项目授权时不可控制整个系统。
+- 异步模式允许管理员或获授权的 Operator 创建其可访问项目的路由，并控制项目内请求。重试、取消已关联运行的请求还要求完整业务系统范围。
 
 ## 4. 数据格式
 
