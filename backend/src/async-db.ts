@@ -3243,7 +3243,7 @@ export class AsyncBusinessStore {
         JOIN action_requests AS action ON action.id=receipt.action_id
         JOIN operator_foreman_signals AS signal ON signal.id=action.source_id
         WHERE action.id=? AND receipt.outcome='applied'
-          AND (? IS NOT NULL OR NOT EXISTS (
+          AND (signal.foreman_inbox_id=? OR NOT EXISTS (
             SELECT 1 FROM operator_foreman_signals AS newer
             WHERE newer.unit_run_id=signal.unit_run_id AND newer.id<>signal.id
               AND newer.requires_action=1 AND newer.created_at>=signal.created_at

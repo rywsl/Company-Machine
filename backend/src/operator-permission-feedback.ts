@@ -93,7 +93,7 @@ export const returnedPermissionForResume = `
   JOIN action_receipts AS receipt ON receipt.action_id=action.id AND receipt.outcome='returned'
   WHERE signal.run_id=? AND signal.unit_run_id=? AND signal.foreman_inbox_id=?
     AND signal.kind='permission_request' AND signal.status='denied'
-    AND (? IS NOT NULL OR NOT EXISTS (
+    AND (signal.foreman_inbox_id=? OR NOT EXISTS (
       SELECT 1 FROM operator_foreman_signals AS newer WHERE newer.unit_run_id=signal.unit_run_id
         AND newer.requires_action=1 AND newer.id<>signal.id AND newer.created_at>=signal.created_at))`;
 

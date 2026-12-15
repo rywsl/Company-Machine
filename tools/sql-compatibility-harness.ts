@@ -3,6 +3,7 @@ import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AsyncBusinessStore } from "../backend/src/async-db";
+import { operatorSignalForTurn } from "../backend/src/operator-signal";
 import { AsyncBusinessKernel } from "../backend/src/async-kernel";
 import { startAsyncServer, type AsyncServer } from "../backend/src/async-server";
 import { AsyncDeliveryWebhookManager } from "../backend/src/delivery-webhooks";
@@ -122,6 +123,36 @@ async function schemaCounts(provider: AsyncStateProvider): Promise<{ tables: num
   return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: String(version[0]?.version ?? "unknown") };
 }
 
+async function verifyPausedPermission(store: AsyncBusinessStore): Promise<void> {
+  const system = await store.createBusinessSystem({ name: "sql-compatibility-permission" });
+  const unit = await store.createBusinessUnit({ id: store.uuid(), name: "SQL Operator", kind: "operator",
+    businessSystemId: system.id, status: "ready", metadata: {} });
+  const run = await store.createBusinessRun({ businessSystemId: system.id });
+  const session = store.uuid();
+  const attempt = await store.claimUnitRun(run.id, unit.id, session);
+  if (!attempt) throw new Error("permission claim failed");
+  const signal = operatorSignalForTurn(unit, attempt, "harness", {
+    kind: "permission_request", summary: "Source write", permission_request: { sourceWrite: true },
+  });
+  const pending = await store.recordOperatorSignalAndWake(signal, session, "waiting-foreman-action");
+  const inboxId = pending.envelope?.id;
+  const claim = store.uuid();
+  if (!inboxId || !(await store.claimForemanMessage(inboxId, claim))) throw new Error("permission inbox missing");
+  await store.pauseBusinessRun(run.id);
+  if (await store.resumeForemanAction(run.id, attempt.id, inboxId)) throw new Error("unanswered permission resumed");
+  if ((await store.getUnitRun(run.id, attempt.id))?.status !== "waiting_resources") throw new Error("permission wait lost");
+  const decision = await store.respondToOperatorPermission({ businessSystemId: system.id, runId: run.id,
+    unitRunId: attempt.id, signalId: String(pending.signal.id), inboxId, decision: "revise", reason: "Read only", nextStep: "Use a copy" });
+  if (!decision || decision.resumed || (await store.getUnitRun(run.id, attempt.id))?.status !== "paused") {
+    throw new Error("permission response did not preserve the pause");
+  }
+  if (!(await store.replyForemanMessage(inboxId, "Use a copy", {}, claim, "no_change"))) throw new Error("permission turn did not close");
+  await store.resumeBusinessRun(run.id);
+  const resumed = await store.getUnitRun(run.id, attempt.id);
+  if (resumed?.status !== "queued" || resumed.attempt !== attempt.attempt) throw new Error("permission resume lost attempt");
+  await store.cancelBusinessRun(run.id);
+}
+
 async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise<number> {
   try {
     const rollbackId = `tx-rollback-${randomUUID()}`;
@@ -219,7 +250,8 @@ async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise
     if (imported.id === system.id || (await store.listProjects(imported.id)).length !== 1) {
       throw new Error("async business import path failed");
     }
-    return 13;
+    await verifyPausedPermission(store);
+    return 14;
   } finally { /* provider lifecycle is owned by the harness */ }
 }
 
