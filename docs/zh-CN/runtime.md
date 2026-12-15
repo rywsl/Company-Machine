@@ -80,6 +80,8 @@ bun run factory storage verify --json
 
 Operator 的 `question` 默认等待厂长处理。仅通知时请显式设置 `requires_action=false`。脚本可输出单行 `{"type":"mao.signal","kind":"question","summary":"请选择币种","requestId":"invoice-currency"}`。同一尝试重发同一问题时沿用原请求标识。缺少摘要或信号字段冲突时，按回执中的字段名修正请求。
 
+厂长有已确认的决定时，可用 `business.question.answer` 提交 `signalId` 和 `value`。需要用户选择时，通过 `operator.signal` 转交原 `signalId`、选项和自定义规则。只有关联原问题的回答才会恢复工位。Operator 在下一次输入的 `questionAnswers` 里读取答案和来源，在 `previousOutputs` 里读取先前产物引用。每道新题使用独立的 `requestId`，重发已答请求会返回原答案，厂长无需再次暂停。
+
 ## 投递故障
 
 在「入站与交付」核对订阅事件、目标、项目范围和尝试次数。密钥缺失也会消耗尝试次数。按 `x-mao-event-id` 核对接收方记录，避免重复处理。HMAC 模式下，接收方用共享密钥对 `x-mao-timestamp` 的值、一个英文句点及原始请求体依次计算 HMAC-SHA256，与 `x-mao-signature` 中 `sha256=` 后的十六进制摘要比对。Bearer 模式核对授权头。

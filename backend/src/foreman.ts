@@ -1,3 +1,4 @@
+import { questionPrompt } from "./operator-question";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { EventBus } from "./event-bus";
@@ -355,14 +356,20 @@ export class ForemanCoordinator {
       const referencedSystemId = typeof message.business_system_id === "string" ? message.business_system_id : project?.businessSystemId;
       const scopedSystem = referencedSystemId ? this.options.store.getBusinessSystem(referencedSystemId) : undefined;
       const systems = scopedSystem ? [scopedSystem] : intake || referencedSystemId ? [] : this.options.store.listBusinessSystems();
+      const originalQuestion = typeof message.signal_id === "string" && message.signal_kind === "question"
+        ? this.options.store.getPendingOperatorQuestion(id, message.signal_id) : undefined;
       const createQuestionCard = (question: ForemanQuestion) => {
-        const card = this.options.store.createHumanActionCard({
-          kind: "foreman_question", title: question.summary, summary: question.summary, detail: question.detail,
-          businessSystemId: referencedSystemId, projectId, sourceRef: id, payload: { options: question.options, allowCustomInput: question.allowCustomInput !== false, ...(question.decisionKey ? { decisionKey: question.decisionKey } : {}) },
-          answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
-          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify({ options: question.options, allowCustomInput: question.allowCustomInput !== false, decisionKey: question.decisionKey ?? null })}`,
-        });
-        this.options.events.publish("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
+        if (question.signalId && (!plan.canWrite || resultNotification || question.signalId !== message.signal_id)) {
+          throw new Error("OPERATOR_QUESTION_UNAVAILABLE");
+        }
+        const result = this.options.store.pauseForForemanQuestion(id, claimToken, question, referencedSystemId, projectId, owner.resume);
+        for (const event of result.events) this.options.events.notifyCommitted(event);
+        return { paused: result.paused, answer: result.answer };
+      };
+      const closeQuestionTurn = () => {
+        owner.paused = true;
+        this.replies.delete(id);
+        void turn.close();
       };
       if (this.options.fetchBusiness) {
         let permissionSignal: ForemanPermissionSignal | null | undefined;
@@ -386,7 +393,14 @@ export class ForemanCoordinator {
             this.options.events.publish("operator.configuration.checked", { inboxId: id, unitId, readiness });
           },
           onQuestion: createQuestionCard,
-          onQuestionAccepted: () => { this.pause(id); },
+          onQuestionAccepted: closeQuestionTurn,
+          onQuestionAnswer: originalQuestion && (async (signalId, value) => {
+            if (signalId !== originalQuestion.signalId) throw new Error("OPERATOR_QUESTION_STALE");
+            const result = this.options.store.answerOperatorQuestion(id, claimToken, signalId, value);
+            for (const event of result.events) this.options.events.notifyCommitted(event);
+            if (result.resumed) await this.options.resumeOperator?.(result.runId, result.unitRunId);
+            return result.answer;
+          }),
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
           redactText: (text) => redactForemanText(text, credential?.value),
           traceRedact: (text) => credential?.value ? text.replaceAll(credential.value, "[REDACTED]") : text,
@@ -462,7 +476,7 @@ export class ForemanCoordinator {
       const appendedContext = appendedSession
         ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
         : "";
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}${decisionPrompt}`;
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}${decisionPrompt}${questionPrompt(originalQuestion)}`;
       const contract = resultNotification ? promptText(locale, "foreman.readOnlyContract") : planMode
         ? promptText(locale, "foreman.planContract") + (mailbox ? " " + promptText(locale, "foreman.mailboxContract") : "")
         : promptText(locale, "foreman.contract")
@@ -586,9 +600,8 @@ export class ForemanCoordinator {
               ...metadata,
               ...(typeof metadata.summary !== "string" && typeof event.text === "string" ? { summary: event.text } : {}),
             }, true);
-            if (question) {
-              createQuestionCard(question);
-              this.pause(id);
+            if (question && createQuestionCard(question).paused) {
+              closeQuestionTurn();
               break;
             }
           }

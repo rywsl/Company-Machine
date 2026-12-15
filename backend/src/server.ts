@@ -2819,6 +2819,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         }
         if (!token) return response({ error: "claim_token is required" }, 400);
         if ((card.status === "answered" || card.status === "validated" || card.status === "applied") && card.claimToken === token) {
+          if (card.kind === "foreman_question") {
+            const value = (input.answer as { value?: unknown } | undefined)?.value;
+            if (typeof value !== "string" || card.answer?.value !== value.trim()) {
+              return response({ code: "FOREMAN_QUESTION_ANSWER_CONFLICT", message: "此问题已有其他答案，请刷新后核对" }, 409);
+            }
+          }
           if (card.kind === "secret_request") {
             const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
             if (requestId) store.resumeResourceRuns(requestId);
@@ -2838,6 +2844,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           const result = store.answerForemanQuestion(card.id, token, safeAnswer, by);
           if (!result) return response({ error: "问题领取已失效或原厂长会话当前无法继续" }, 409);
           for (const event of result.events) events.notifyCommitted(event);
+          if (result.operatorRunId && options.dispatchWork !== false) dispatchOperatorRun(result.operatorRunId);
           if (result.dispatchId && options.dispatchWork !== false) runInBackground(foreman.dispatchRetry(result.dispatchId));
           return response(result.card);
         }

@@ -15,6 +15,8 @@ export const waitingActionInbox = `
         AND s.kind='resource_request' AND s.required_resource='project-source' AND receipt.outcome='no_change')
       OR (a.status='waiting_human' AND f.status='done' AND f.business_status='no_change' AND s.kind='permission_request'
         AND s.source='platform' AND s.required_resource='sandbox-network' AND receipt.outcome='no_change')
+      OR (a.status='waiting_human' AND f.status='done' AND s.kind='question'
+        AND receipt.outcome='no_change' AND receipt.reason='operator-question-answer-required')
       OR (a.status='open' AND f.status IN ('queued','claimed') AND receipt.outcome IN ('failed','no_change')))
     AND s.run_id=r.id AND s.unit_run_id=u.id AND s.requires_action=1 AND s.status IN ('queued','acknowledged')
     AND u.status='waiting_resources' AND u.error='waiting-foreman-action'

@@ -6,6 +6,9 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/operator-question.ts#questionCardInput`
+- 实现：`backend/src/db.ts#pauseForForemanQuestion`
+- 实现：`backend/src/async-db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxRunSystems`
 - 实现：`backend/src/foreman-skill.ts#writeForemanSkill`
@@ -24,6 +27,7 @@
 2. 按可归档、复用、分叉、独立验收或重试的产物划分生产单元。单元明确主要 Operator、Machine 及输入输出与血缘契约。只有缺少独立价值的紧耦合步骤才留在同一 Machine 内。
 3. 优先复用脚本或程序。需要推理的 agent 应声明 `replacementMode` 为 `script` 或 `program`。首次成功运行后按证据逐单元改进。
 4. 通过 `foreman.experience.list` 查询经验，执行轮可用 `foreman.experience.save` 保存已验证的方法。需要真人提供材料、登录或签批时说明办理入口和恢复条件，完成后继续验证。修宪由真人发起和签批。
+5. 结构化提问将卡片与原收件箱暂停一并提交。对同一收件箱按已持久化的卡片序列分配轮次。同一 `requestId` 重试读取已有答案，每道新题使用独立标识。未指定标识时按轮次、摘要、详情、选项、自定义规则和原信号识别。业务决定键 `decisionKey` 不承担提问去重。扫描发现等待提问的轮次缺少可答卡时重新排队，手动暂停保持不变。
 
 ## 6. 错误
 
@@ -31,6 +35,7 @@
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/operator-handoff.test.ts#question cards separate identical text across rounds and replay the same named request`
 - 验收：`backend/tests/foreman-skill.test.ts#the Foreman mailbox helper uses the exact id/op protocol and reads its receipt`
 - 验收：`backend/tests/foreman.test.ts#applies a container Foreman mailbox request within its intake scope`
 - 验收：`backend/tests/foreman-plan-turn.test.ts#native approval unlocks mailbox writes while preserving reads during planning`

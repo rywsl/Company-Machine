@@ -3,9 +3,11 @@ import { SqliteStore } from "../src/db";
 import { AsyncBusinessStore } from "../src/async-db";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { AsyncProviderStateDatabase } from "../src/state-database";
-import { AsyncOperatorCoordinator } from "../src/async-coordinators";
+import { ForemanCoordinator } from "../src/foreman";
+import { AsyncForemanCoordinator, AsyncOperatorCoordinator } from "../src/async-coordinators";
 import { OperatorCoordinator } from "../src/operator";
 import { EventBus } from "../src/event-bus";
+import { questionCardInput } from "../src/operator-question";
 import { operatorSignalForTurn } from "../src/operator-signal";
 import { request } from "../src/legacy/factoryctl";
 import type { OfficialSpawn } from "../src/harness";
@@ -50,6 +52,14 @@ async function fixture(mode: "sync" | "async", spawn: OfficialSpawn) {
   } };
 }
 
+async function foremanFixture(f: Awaited<ReturnType<typeof fixture>>, spawn: OfficialSpawn, wakes: string[] = []) {
+  const fetchBusiness = async () => new Response("{}");
+  await f.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
+  return f.sync
+    ? new ForemanCoordinator({ store: f.sync, events: f.events!, spawn, fetchBusiness, resumeOperator: (runId) => { wakes.push(runId); } })
+    : new AsyncForemanCoordinator({ store: f.asyncStore!, spawn, foremanFetch: fetchBusiness }, async runId => { wakes.push(runId); });
+}
+
 for (const mode of ["sync", "async"] as const) {
   test(`${mode} Operator turns notifications into durable waits even without severity`, async () => {
     const first = { ...question, requires_action: false, requestId: "currency" };
@@ -69,6 +79,130 @@ for (const mode of ["sync", "async"] as const) {
       const signals = await f.store.listOperatorSignals(f.system.id);
       expect(signals).toHaveLength(3);
       expect(signals.filter(s => s.requiresAction)).toMatchObject([{ severity: "blocking" }]);
+    } finally { await f.close(); }
+  });
+
+  test(`${mode} Foreman can only answer the current Operator question once through its mailbox`, async () => {
+    const prompts: string[] = [];
+    const f = await fixture(mode, (argv, opts) => {
+      prompts.push(JSON.stringify([argv, opts.stdin]));
+      return output(question, done);
+    });
+    await f.dispatch();
+    const [{ foreman_inbox_id: inbox, source_id: signalId }] = await f.actions();
+    const replies: unknown[] = [];
+    const wakes: string[] = [];
+    let task = "";
+    const foreman = await foremanFixture(f, async (argv, opts) => {
+      task = JSON.stringify([argv, opts.stdin]);
+      for (const args of [{ signalId: "other", value: "USD" }, { signalId, value: "GBP" }, { signalId, value: "USD" },
+        { signalId, value: "USD" }, { signalId, value: "EUR" }]) {
+        replies.push(await request("business.question.answer", args, { ctl: opts.foremanMailbox!, timeoutMs: 3000, pollIntervalMs: 10 }));
+      }
+      return output(done);
+    }, wakes);
+    try {
+      await foreman.dispatch(inbox);
+      expect(task).toContain("business.question.answer");
+      expect(task).toContain("Dollar");
+      expect(replies).toMatchObject([
+        { ok: false, error: { code: "OPERATOR_QUESTION_STALE" } },
+        { ok: false, error: { code: "OPERATOR_QUESTION_OPTION_INVALID" } },
+        { ok: true, result: { signalId, answer: "USD", source: "foreman" } },
+        { ok: true, result: { signalId, answer: "USD" } },
+        { ok: false, error: { code: "OPERATOR_QUESTION_ANSWER_CONFLICT" } },
+      ]);
+      expect(wakes).toEqual([f.run.id]);
+      expect((await f.row())?.status).toBe("queued");
+      expect(await f.store.getOperatorQuestionAnswers(f.id, 1)).toMatchObject([{ signalId, answer: "USD", source: "foreman" }]);
+      expect(await f.store.getOperatorQuestionAnswers(f.id, 2)).toEqual([]);
+      await f.dispatch();
+      expect(prompts[1]).toContain("questionAnswers");
+      expect(prompts[1]).toContain("USD");
+      expect(await f.actions()).toHaveLength(2);
+    } finally { await foreman.close(); await f.close(); }
+  });
+
+  test(`${mode} only explicitly linked human answers resume the original attempt and retain completed outputs`, async () => {
+    const f = await fixture(mode, () => output(question, done));
+    await f.dispatch();
+    const [{ foreman_inbox_id: inbox, source_id: signalId }] = await f.actions();
+    await f.store.db.query("UPDATE unit_runs SET outputs=? WHERE id=?").run('["artifact-1"]', f.id);
+    let turn = 0;
+    const foreman = await foremanFixture(f, () => output(++turn === 1 ? question : { ...question, signalId }, done));
+    try {
+      await foreman.dispatch(inbox);
+      const getOpen = async () => (await f.store.listHumanActionCards()).find(card => card.sourceRef === inbox && card.status === "open")!;
+      const answer = (id: string, token: string, value = "USD") => f.store.answerForemanQuestion(id, token, { action: "select", value }, "tester");
+      const generic = await getOpen();
+      const claim = (await f.store.claimHumanActionCard(generic.id, "tester"))!;
+      expect((await answer(generic.id, claim.claimToken!))?.operatorRunId).toBeUndefined();
+      expect((await f.row())?.status).toBe("waiting_resources");
+      await foreman.dispatch(inbox);
+      const linked = await getOpen();
+      expect(linked.payload).toMatchObject({ operatorSignalId: signalId, operatorAttempt: 1, round: 2, options: question.options, allowCustomInput: false });
+      expect((await answer(generic.id, claim.claimToken!))?.dispatchId).toBeUndefined();
+      expect((await f.row())?.status).toBe("waiting_resources");
+      const claimed = (await f.store.claimHumanActionCard(linked.id, "tester"))!;
+      const receipt = await answer(linked.id, claimed.claimToken!);
+      expect(receipt).toMatchObject({ operatorRunId: f.run.id, dispatchId: inbox });
+      expect((await answer(linked.id, claimed.claimToken!))?.operatorRunId).toBeUndefined();
+      expect(await answer(linked.id, claimed.claimToken!, "EUR")).toBeUndefined();
+      await f.store.recoverAppliedForemanActions();
+      expect(await f.row()).toMatchObject({ status: "queued", outputs: ["artifact-1"] });
+      expect(await f.store.getOperatorQuestionAnswers(f.id, 1)).toMatchObject([{ signalId, answer: "USD", source: "human" }]);
+      expect((await f.store.getForemanMessage(inbox))?.text).toContain("USD");
+    } finally { await foreman.close(); await f.close(); }
+  });
+
+  test(`${mode} question replay, stale attempts and lost cards cannot silently complete a wait`, async () => {
+    const f = await fixture(mode, () => output(question, done));
+    try {
+      await f.dispatch();
+      const [{ foreman_inbox_id: inbox, source_id: signalId }] = await f.actions();
+      const ask = (token: string, requestId: string, detail: string, linked = false) => f.store.pauseForForemanQuestion(
+        inbox, token, { ...question, detail, requestId, allowCustomInput: false, ...(linked && { signalId }) }, f.system.id, f.project.id);
+      const claim = async (token: string) => expect(await f.store.claimForemanMessage(inbox, token)).toBeDefined();
+      await claim("first");
+      await expect(Promise.resolve().then(() => ask("expired", "item-1", "Item 1"))).rejects.toThrow("FOREMAN_QUESTION_CLAIM_LOST");
+      expect((await f.store.listHumanActionCards()).filter(card => card.sourceRef === inbox)).toHaveLength(0);
+      for (const i of [1, 2]) {
+        const token = i === 1 ? "first" : "second";
+        if (i === 2) {
+          await claim(token);
+          expect(await ask(token, "item-1", "Item 1")).toMatchObject({ paused: false, answer: "USD" });
+        }
+        expect(await ask(token, "item-" + i, "Item " + i)).toMatchObject({ paused: true });
+        await f.store.listQueuedForemanMessageIds();
+        const card = (await f.store.listHumanActionCards()).find(card => card.sourceRef === inbox && card.status === "open")!;
+        expect(card.detail).toBe("Item " + i);
+        const claimed = (await f.store.claimHumanActionCard(card.id, "tester"))!;
+        expect(await f.store.answerForemanQuestion(card.id, claimed.claimToken!, { action: "select", value: "USD" }, "tester")).toBeDefined();
+      }
+      await claim("third");
+      expect(await ask("third", "item-2", "Item 2")).toMatchObject({ paused: false, answer: "USD" });
+      expect(await ask("third", "item-3", "Item 2", true)).toMatchObject({ paused: true });
+      const open = (await f.store.listHumanActionCards()).find(card => card.sourceRef === inbox && card.status === "open")!;
+      const card = (await f.store.claimHumanActionCard(open.id, "tester"))!;
+      await f.store.db.query("UPDATE unit_runs SET attempt=attempt+1 WHERE id=?").run(f.id);
+      expect(await f.store.answerForemanQuestion(card.id, card.claimToken!, { action: "select", value: "USD" }, "tester")).toBeUndefined();
+      expect((await f.row())?.status).toBe("waiting_resources");
+      await f.store.cancelHumanActionCard(card.id, "tester");
+      expect(await f.store.listQueuedForemanMessageIds()).toContain(inbox);
+    } finally { await f.close(); }
+  });
+
+  test(`${mode} an unrelated applied turn leaves the question retriable`, async () => {
+    const f = await fixture(mode, () => output(question, done));
+    try {
+      await f.dispatch();
+      const [{ foreman_inbox_id: inbox, source_id: signalId }] = await f.actions();
+      await f.store.claimForemanMessage(inbox, "turn");
+      if (f.sync) f.sync.finishForemanTurn(inbox, { claimToken: "turn", businessStatus: "applied" });
+      else await f.asyncStore!.replyForemanMessage(inbox, "Use USD", {}, "turn", "applied");
+      expect(await f.store.resumeForemanAction(f.run.id, f.id, inbox)).toBeUndefined();
+      expect((await f.row())?.status).toBe("waiting_resources");
+      expect(await f.store.retryWaitingForemanAction(f.run.id, f.id, "action:" + signalId)).toMatchObject({ id: inbox, status: "queued" });
     } finally { await f.close(); }
   });
 
@@ -101,6 +235,22 @@ for (const mode of ["sync", "async"] as const) {
     } finally { await f.close(); }
   });
 }
+
+test("question cards separate identical text across rounds and replay the same named request", () => {
+  const data = { ...question, requestId: "item-1", allowCustomInput: false };
+  const now = new Date().toISOString();
+  const first = questionCardInput("inbox", data, [], now).input!;
+  const card = { ...first, id: "first", correlationId: "correlation", status: "answered" as const,
+    answer: { value: "USD" }, createdAt: now, updatedAt: now };
+  expect(questionCardInput("inbox", data, [card], now).previous?.answer?.value).toBe("USD");
+  expect(() => questionCardInput("inbox", { ...data, detail: "another item" }, [card], now)).toThrow("FOREMAN_QUESTION_REQUEST_CONFLICT");
+  const next = questionCardInput("inbox", { ...data, requestId: "item-2" }, [card], now).input!;
+  expect(next.idempotencyKey).not.toBe(first.idempotencyKey);
+  expect(next.payload.round).toBe(2);
+  const anonymous = questionCardInput("inbox", question, [], now).input!;
+  expect(questionCardInput("inbox", { ...question, detail: "Item 2" }, [], now).input!.idempotencyKey).not.toBe(anonymous.idempotencyKey);
+  expect(questionCardInput("inbox", question, [card], now).input!.idempotencyKey).not.toBe(anonymous.idempotencyKey);
+});
 
 test("signal normalization separates attempts, notifications, resources and question rounds", async () => {
   const f = await fixture("sync", () => output(done));

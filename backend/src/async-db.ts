@@ -1,4 +1,7 @@
 import { currentPermissionWait, retirePermissionWork, currentPermission, resumePermissionWait } from "./permission-wait";
+import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
+  recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
+import type { ForemanQuestion } from "./foreman-mailbox";
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
@@ -2708,13 +2711,69 @@ export class AsyncBusinessStore {
     return row ? this.humanActionCardFromRow(row) : undefined;
   }
 
+  async getOperatorQuestionAnswers(unitRunId: string, attempt: number) {
+    return answersForAttempt(await this.db.query<{ result: string }>(returnedQuestions).all(unitRunId), attempt);
+  }
+
+  async getPendingOperatorQuestion(inboxId: string, signalId: string) {
+    return pendingQuestion(await this.db.query<QuestionRow>(questionByInbox).get(inboxId, signalId));
+  }
+
+  private async returnQuestionAnswer(db: AsyncStateDatabase, inboxId: string, row: QuestionRow, value: string, source: "human" | "foreman") {
+    const { answer, replay } = questionAnswer(row, value, source);
+    const { run_id: runId, unit_run_id: unitRunId, business_system_id: businessSystemId } = row;
+    if (replay) return { answer, runId, unitRunId, events: [] as Event[], resumed: false };
+    const at = this.timestamp();
+    const run = await this.lockBusinessRun(db, runId);
+    if (!run || run.status === "cancelled" || run.status === "completed") throw new Error("OPERATOR_QUESTION_STALE");
+    const updated = await db.query(resumeQuestion).run(at, unitRunId, runId, answer.attempt, inboxId);
+    if (!updated.changes) throw new Error("OPERATOR_QUESTION_STALE");
+    const settled = await db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND foreman_inbox_id=? AND status IN ('queued','acknowledged')")
+      .run(at, answer.signalId, inboxId);
+    if (!settled.changes) throw new Error("OPERATOR_QUESTION_STALE");
+    await this.recordActionReceiptIn(db, `action:${answer.signalId}`, "returned", answer, "operator-question-answered", at);
+    await db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='failed'").run(at, runId);
+    const event = await this.appendEventWith(db, "run.unit.resumed", { runId, unitRunId, businessSystemId, signalId: answer.signalId });
+    return { answer, runId, unitRunId, events: [event], resumed: true };
+  }
+
+  async answerOperatorQuestion(inboxId: string, claimToken: string, signalId: string, value: string) {
+    return this.atomic(async (db) => {
+      const owned = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId, claimToken);
+      if (!owned) throw new Error("OPERATOR_QUESTION_STALE");
+      const row = await db.query<QuestionRow>(questionByInbox).get(inboxId, signalId);
+      if (!row) throw new Error("OPERATOR_QUESTION_STALE");
+      return this.returnQuestionAnswer(db, inboxId, row, value.trim(), "foreman");
+    });
+  }
+
+  async pauseForForemanQuestion(inboxId: string, claimToken: string, question: ForemanQuestion,
+    businessSystemId?: string, projectId?: string) {
+    return this.atomic(async (db) => {
+      const owned = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId, claimToken);
+      if (!owned) throw new Error("FOREMAN_QUESTION_CLAIM_LOST");
+      const row = question.signalId ? await db.query<QuestionRow>(questionByInbox).get(inboxId, question.signalId) : undefined;
+      const history = (await db.query(questionHistory).all(inboxId)).map(card => this.humanActionCardFromRow(card));
+      const { previous, input } = questionCardInput(inboxId, question, history, this.timestamp(), businessSystemId, projectId, row);
+      if (previous) return { paused: false, answer: previous.answer?.value, events: [] as Event[] };
+      const card = await this.insertHumanActionCard(db, input);
+      if (!["open", "claimed"].includes(card.status) || card.expiresAt && card.expiresAt <= this.timestamp()) throw new Error("FOREMAN_QUESTION_NOT_ACTIVE");
+      const paused = await this.pauseForemanMessageIn(db, inboxId, "waiting-question");
+      if (paused?.status !== "paused") throw new Error("FOREMAN_QUESTION_CLAIM_LOST");
+      const updated = await this.appendEventWith(db, "human-action.updated", { id: card.id, kind: card.kind, status: card.status,
+        businessSystemId: card.businessSystemId, projectId: card.projectId });
+      return { paused: true, events: [updated] };
+    });
+  }
+
   async answerForemanQuestion(id: string, token: string, answer: Record<string, unknown>, by: string) {
     return this.atomic(async (db) => {
       const lock = this.dbDialect === "sqlite" ? "" : " FOR UPDATE";
       const row = await db.query(`SELECT * FROM human_action_cards WHERE id=? AND kind='foreman_question' AND claim_token=? AND ${visibleActionCard}${lock}`).get(id, token);
       if (!row || typeof answer.value !== "string") return undefined;
       const card = this.humanActionCardFromRow(row);
-      if (card.status === "answered") return { card, events: [] as Event[], dispatchId: undefined };
+      if (card.status === "answered") return card.answer?.value === answer.value
+        ? { card, events: [] as Event[], dispatchId: undefined, operatorRunId: undefined } : undefined;
       if (card.status !== "claimed" || !card.sourceRef) return undefined;
 
       // A question references an inbox, not a talk message. Match the effective
@@ -2732,8 +2791,14 @@ export class AsyncBusinessStore {
 
       const scoped = new AsyncBusinessStore(db, { clock: this.clock, uuid: this.uuid, graphShadowProvider: this.graphShadowProvider });
       scoped.transactionEvents.set(db, this.transactionEvents.get(db)!);
+      const signalId = card.payload.operatorSignalId;
+      const linked = typeof signalId === "string" ? await db.query<QuestionRow>(questionByInbox).get(card.sourceRef, signalId) : undefined;
+      if (signalId !== undefined && (!linked || owner.status !== "paused" || !Number(linked.waiting)
+        || linked.business_system_id !== card.businessSystemId || (linked.project_id ?? undefined) !== card.projectId
+        || Number(linked.attempt) !== card.payload.operatorAttempt || !pendingQuestion(linked))) return undefined;
       const answered = await scoped.answerHumanActionCard(id, token, answer, by);
       if (!answered) return undefined;
+      const resumed = linked ? await this.returnQuestionAnswer(db, card.sourceRef, linked, answer.value.trim(), "human") : undefined;
       const appended = await scoped.appendForemanConversation(card.sourceRef, answer.value, { foreman_question_id: id });
       if (!appended) throw new Error("FOREMAN_QUESTION_INBOX_CHANGED");
       if (typeof card.payload.decisionKey === "string") {
@@ -2742,7 +2807,8 @@ export class AsyncBusinessStore {
       const updated = await this.appendEventWith(db, "human-action.updated", {
         id, kind: card.kind, status: answered.status, businessSystemId: card.businessSystemId, projectId: card.projectId,
       });
-      return { card: answered, events: [...appended.events, updated], dispatchId: appended.envelope.id };
+      return { card: answered, events: [...(resumed?.events ?? []), ...appended.events, updated], dispatchId: appended.envelope.id,
+        operatorRunId: resumed?.resumed ? resumed.runId : undefined };
     });
   }
 
@@ -2969,6 +3035,8 @@ export class AsyncBusinessStore {
       "SELECT waiting_foreman_id FROM unit_runs WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'",
     ).get(unitRunId, runId);
     if (!paused || (paused.waiting_foreman_id && paused.waiting_foreman_id !== inboxId)) return undefined;
+    const question = await transaction.query<{ payload: string }>(questionPayload).get(runId, unitRunId, inboxId);
+    if (question && parseJson(question.payload).question) return;
     const returned = await transaction.query<{ id: string }>(returnedPermissionForResume)
       .get(runId, unitRunId, inboxId, paused.waiting_foreman_id);
     const applied = returned ? undefined : await transaction.query<Pick<PermissionSignalRow, "id" | "kind" | "source" | "required_resource">>(`
@@ -3454,6 +3522,8 @@ export class AsyncBusinessStore {
   }
 
   async listQueuedForemanMessageIds(): Promise<string[]> {
+    const now = this.timestamp();
+    await this.db.query(recoverMissingQuestionCards).run(now, now, now);
     const rows = await this.db.query<{ id: string }>(`SELECT id FROM foreman_outbox WHERE status='queued'
       AND ${availableForemanTurn(this.dbDialect)} ORDER BY queue_seq,id`).all();
     return rows.map(({ id }) => id);
@@ -3766,6 +3836,11 @@ export class AsyncBusinessStore {
       const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : "no_change";
       for (const signal of linkedSignals) {
         if (!signal.requires_action || signal.source === businessResourceSource) continue;
+        if (signal.kind === "question" && parseJson(signal.action_payload).question) {
+          if (signal.receipt_outcome !== "returned") await this.recordActionReceiptIn(transaction, `action:${signal.id}`, "no_change", {},
+            "operator-question-answer-required", at);
+          continue;
+        }
         if (signal.kind === "permission_request" && (signal.receipt_outcome === "returned" || signal.receipt_outcome === "applied"
           || signal.receipt_reason === "capability-resolution-required")) continue;
         if (pending.includes(signal)) {
@@ -3801,7 +3876,10 @@ export class AsyncBusinessStore {
 
   /** Pause a queued or claimed Foreman turn while retaining its resumable Harness cursor. */
   async pauseForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
-    return this.atomic(async (db) => {
+    return this.atomic(db => this.pauseForemanMessageIn(db, id, "paused"));
+  }
+
+  private async pauseForemanMessageIn(db: AsyncStateDatabase, id: string, reason: string) {
       const row = await db.query<{ status: string; started_at: string | null; queued_at: string; created_at: string }>(
         "SELECT status,started_at,queued_at,created_at FROM foreman_outbox WHERE id=?",
       ).get(id);
@@ -3809,8 +3887,8 @@ export class AsyncBusinessStore {
       const at = this.timestamp();
       const execution = row.status === "queued" ? undefined : await this.getForemanExecution(id, db);
       const elapsedMs = Math.max(0, Date.parse(at) - Date.parse(row.started_at ?? row.queued_at ?? row.created_at));
-      const changed = await db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status=?,business_reason='paused',elapsed_ms=? WHERE id=? AND status=?")
-        .run(at, row.status === "queued" ? "not_started" : "in_progress", elapsedMs, id, row.status);
+      const changed = await db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status=?,business_reason=?,elapsed_ms=? WHERE id=? AND status=?")
+        .run(at, row.status === "queued" ? "not_started" : "in_progress", reason, elapsedMs, id, row.status);
       if (!changed.changes) return this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       await db.query(clearNativeReview).run(id, id);
       if (execution) await this.releaseForemanExecution(db, id, execution.resumeId);
@@ -3818,7 +3896,6 @@ export class AsyncBusinessStore {
       const { text: _text, ...state } = value;
       await this.appendEventWith(db, "foreman.message.paused", { ...state, inboxId: id, cancellable: false });
       return value;
-    });
   }
 
   /** Requeue a paused Foreman turn so the coordinator restores its saved session. */

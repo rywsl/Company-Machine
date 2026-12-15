@@ -67,6 +67,8 @@ bun run factory storage verify --json
 
 An Operator question waits for the Foreman by default. Use `requires_action=false` for notifications. A script can emit `{"type":"mao.signal","kind":"question","summary":"Choose a currency","requestId":"invoice-currency"}` on one line. Reuse the request ID when retransmitting the same question within an attempt. Correct any fields identified by the error receipt.
 
+The Foreman may use `business.question.answer` with `signalId` and `value` when the user has already confirmed the decision. Otherwise the Foreman can ask via `operator.signal` with the original `signalId`, options and custom input rule. Only a linked answer resumes the Operator. Its next input includes `questionAnswers` and `previousOutputs`. Give each new user question a fresh `requestId`. Retrying an answered request returns the original answer without pausing.
+
 ## Delivery failures
 
 Check subscribed events, destination, project scope and attempts in the integration panel. A missing secret consumes an attempt. Reconcile by `x-mao-event-id` to avoid processing duplicates. For HMAC, use the shared secret to compute HMAC-SHA256 over the value of `x-mao-timestamp`, a literal period and the raw body, in that order. Compare the hex digest with the value after `sha256=` in `x-mao-signature`. For Bearer authentication check the authorization header.

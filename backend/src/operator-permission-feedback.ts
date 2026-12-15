@@ -32,6 +32,7 @@ export type PermissionSignalRow = {
   business_system_id: string;
   project_id: string | null;
   receipt_outcome?: string | null;
+  action_payload?: string | null;
   receipt_reason?: string | null;
   receipt_result?: string | null;
   fault_status?: string | null;
@@ -43,7 +44,7 @@ export const isPlatformNetworkRequest = (signal: Pick<PermissionSignalRow, "kind
 export const permissionTurnSignals = `
   SELECT signal.id,signal.requires_action,signal.kind,signal.source,signal.required_resource,signal.run_id,signal.unit_run_id,
     signal.business_system_id,signal.project_id,receipt.outcome AS receipt_outcome,receipt.reason AS receipt_reason,receipt.result AS receipt_result,
-    fault.status AS fault_status
+    action.payload AS action_payload,fault.status AS fault_status
   FROM operator_foreman_signals AS signal
   LEFT JOIN operator_faults fault ON fault.signal_id=signal.id
   LEFT JOIN action_requests AS action ON action.source_id=signal.id AND action.source='operator_signal'

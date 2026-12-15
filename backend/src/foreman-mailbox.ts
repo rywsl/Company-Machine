@@ -125,7 +125,7 @@ export type ForemanMailboxMutation = (
   apply: (services: ForemanMailboxServices) => Promise<CtlResponse>,
 ) => Promise<CtlResponse>;
 export type ForemanQuestionOption = { value: string; label: string };
-export type ForemanQuestion = { summary: string; detail?: string; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string };
+export type ForemanQuestion = { summary: string; detail?: string; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string; signalId?: string; requestId?: string };
 type Scope = {
   inboxId: string;
   foremanProfileId?: string;
@@ -154,7 +154,8 @@ type Scope = {
   handlingRunFault?: boolean;
   configurationTargetIds?: ReadonlySet<string>;
   onConfigurationChecked?: (unitId: string, readiness: Record<string, unknown>) => void | Promise<void>;
-  onQuestion?: (question: ForemanQuestion) => void | Promise<void>;
+  onQuestion?: (question: ForemanQuestion) => void | { paused: boolean; answer?: unknown } | Promise<void | { paused: boolean; answer?: unknown }>;
+  onQuestionAnswer?: (signalId: string, value: string) => Promise<unknown>;
   onQuestionAccepted?: () => void | Promise<void>;
   machineDevelopment?: { service: MachineDevelopment; subjectId: string; active: () => boolean | Promise<boolean>; workspace?: MachineWorkspace };
   machineGateway?: { service: Pick<MachineWebPlatform, "settings" | "configure">; canConfigureSharedPort: boolean };
@@ -182,7 +183,7 @@ export function foremanQuestionFromSignal(value: unknown, allowStringOptions = f
   const signal = nested ? { ...value, ...nested } : value;
   if (signal.kind !== "question" || typeof signal.summary !== "string") return undefined;
   const summary = signal.summary.trim();
-  if (!summary || summary.length > 4000 || !Array.isArray(signal.options) || signal.options.length === 0) return undefined;
+  if (!summary || summary.length > 4000 || !Array.isArray(signal.options) || (signal.options.length === 0 && !(signal.signalId || signal.signal_id))) return undefined;
   const options = signal.options.flatMap((option): ForemanQuestionOption[] => {
     if (allowStringOptions && typeof option === "string" && option.trim()) {
       const value = option.trim();
@@ -198,7 +199,12 @@ export function foremanQuestionFromSignal(value: unknown, allowStringOptions = f
   if (customInput !== undefined && typeof customInput !== "boolean") return undefined;
   const decisionKey = signal.decision_key ?? signal.decisionKey;
   if (decisionKey !== undefined && (typeof decisionKey !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$/.test(decisionKey))) return undefined;
-  return { summary, ...(detail ? { detail } : {}), options, ...(customInput === undefined ? {} : { allowCustomInput: customInput }), ...(decisionKey ? { decisionKey } : {}) };
+  const signalId = signal.signalId ?? signal.signal_id;
+  const requestId = signal.requestId ?? signal.request_id;
+  if ((signalId !== undefined && !identifier(signalId)) || (requestId !== undefined && !identifier(requestId))
+    || (signal.signal_id !== undefined && signal.signalId !== undefined && signal.signal_id !== signal.signalId)
+    || (signal.request_id !== undefined && signal.requestId !== undefined && signal.request_id !== signal.requestId)) return;
+  return { summary, ...(signalId ? { signalId } : {}), ...(requestId ? { requestId } : {}), ...(detail ? { detail } : {}), options, ...(customInput === undefined ? {} : { allowCustomInput: customInput }), ...(decisionKey ? { decisionKey } : {}) };
 }
 
 function projectInScope(projectId: unknown, scope: Scope): projectId is string {
@@ -903,12 +909,36 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
         if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
+        if (op === "business.question.answer") {
+          if (!scope.onQuestionAnswer || scope.readOnly || !scope.canWrite?.()) return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", "当前轮次没有可回答的工位问题或未获写入授权");
+          if (!identifier(args.signalId) || typeof args.value !== "string" || Object.keys(args).some(key => !["signalId", "value"].includes(key))) {
+            return denied(id, "FOREMAN_OPERATION_INVALID", "请提供 signalId 和 value");
+          }
+          try {
+            const result = await scope.onQuestionAnswer(args.signalId, args.value.trim());
+            recordEffect("written");
+            operationCount++;
+            return { id, ok: true, result, error: null };
+          } catch (error) {
+            const code = error instanceof Error && error.message.startsWith("OPERATOR_QUESTION_") ? error.message : "OPERATOR_QUESTION_FAILED";
+            return denied(id, code, "请检查当前问题、有效选项及既有答案");
+          }
+        }
         if (op === "operator.signal") {
           const question = foremanQuestionFromSignal(args);
           if (!scope.onQuestion || !question) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "operator.signal 只接受 kind=question、summary、detail、options[{value,label}]，以及可选 allow_custom 布尔值");
           }
-          await scope.onQuestion(question);
+          if (question.signalId && (scope.readOnly || !scope.canWrite?.())) {
+            return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", "当前轮次不能转交此工位问题");
+          }
+          try {
+            const result = await scope.onQuestion(question);
+            if (result && !result.paused) return { id, ok: true, result: { accepted: true, ...result }, error: null };
+          } catch (error) {
+            const code = error instanceof Error && /^(FOREMAN|OPERATOR)_QUESTION_/.test(error.message) ? error.message : "FOREMAN_QUESTION_FAILED";
+            return denied(id, code, "请检查原问题的 signalId、选项和请求标识");
+          }
           questionPending = true;
           recordEffect("pending");
           return { id, ok: true, result: { accepted: true, paused: true, signal_id: id }, error: null };
@@ -922,6 +952,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           }
           const result = managementCapabilityDocument(typeof filter === "string" ? { [key]: filter } : {}, (entry) => {
             if (!entry.execution.identities.includes("foreman")) return false;
+            if (entry.op === "business.question.answer") return Boolean(!scope.readOnly && scope.onQuestionAnswer && scope.canWrite?.());
             if (scope.readOnly) return entry.op === "business.run.show" || entry.scope === "turn";
             if (entry.op === "operator.signal") return Boolean(scope.onQuestion);
             if (entry.op === "foreman.experience.list") return Boolean(scope.experience);
