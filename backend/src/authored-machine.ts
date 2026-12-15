@@ -1,3 +1,4 @@
+import { bindingDifference, callBinding, sharedOutputScope } from "./machine-call-receipt";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,6 +54,8 @@ export type AuthoredMachineResult = {
   products: MachineProductDraft[];
   state: unknown;
   callId: string;
+  originalAttempt?: number;
+  replayed?: boolean;
   tool?: string;
   revisionId?: string;
   ownershipDigest?: string;
@@ -79,6 +82,7 @@ export type AuthoredMachinePublication = {
 };
 type PostgresCapability = { service: MachinePostgres; grant: (machine: BusinessUnit) => MachinePostgresGrant | undefined | Promise<MachinePostgresGrant | undefined> };
 export type AuthoredMachineCaller = {
+  attempt?: number; productionContract?: string | null; unitInputs?: string[];
   unitId: string; runId: string; unitRunId: string; businessSystemId: string; projectId?: string; ownerToken?: string; revisionId?: string;
 };
 export type AuthoredMachineInvocation = {
@@ -299,6 +303,9 @@ export class AuthoredMachineRuntime {
     const selectedTool = tool === undefined ? undefined : definition.tools?.find((item) => item.name === tool);
     if (tool !== undefined && !selectedTool) throw new FactoryError("AUTHORED_MACHINE_TOOL", "Machine 工具不存在或未授权");
     validateToolSchema(input ?? null, selectedTool?.inputSchema, "AUTHORED_MACHINE_INPUT_SCHEMA", "Machine 工具输入不符合契约");
+    const sharedScope = machine.businessSystemId === caller.businessSystemId ? undefined : sharedOutputScope(selectedTool);
+    if (sharedScope === "declaration-required" || sharedScope === "caller-project" && !caller.projectId)
+      throw new FactoryError("MACHINE_SHARED_OUTPUT_UNAUTHORIZED", "共享生产工具需要声明 productKinds 并绑定调用工位的项目");
     const entrypoint = selectedTool?.entrypoint ?? definition.entrypoint;
     const bytes = canonicalBytes(input ?? null);
     if (bytes.byteLength > maxInputBytes) throw new FactoryError("AUTHORED_MACHINE_INPUT", "Machine 输入过大");
@@ -320,13 +327,17 @@ export class AuthoredMachineRuntime {
       }
     };
     await checkGrant();
+    const binding = callBinding(machine, caller, selectedSourceRef, tool, revisionId ?? caller.revisionId, ownershipDigest, pg);
     for (let attempt = 0; attempt < retryLimit; attempt++) {
       await checkActive();
       const replay = await state.replay(callId);
       if (replay) {
         if (replay.digest !== digest) throw conflict();
         const saved = JSON.parse(replay.output) as Record<string, unknown>;
+        const difference = bindingDifference(saved?.binding, binding);
+        if (difference) throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "原调用绑定已变化，请核对回执后使用新的请求 ID。字段 " + difference);
         if (object(saved) && saved.__maoMachineResult === true) return {
+          replayed: true, originalAttempt: Number(saved.attempt),
           output: saved.output,
           products: Array.isArray(saved.products) ? saved.products as MachineProductDraft[] : [],
           state: saved.state,
@@ -354,6 +365,9 @@ export class AuthoredMachineRuntime {
             started = true;
           } : undefined);
         validateToolSchema(result.output, selectedTool?.outputSchema, "AUTHORED_MACHINE_OUTPUT_SCHEMA", "Machine 工具输出不符合契约");
+        if (sharedScope === "output-only" && result.products.length) {
+          throw new FactoryError("MACHINE_SHARED_OUTPUT_UNAUTHORIZED", "共享查询不能生成业务产物，请声明生产工具和 productKinds");
+        }
         if (selectedTool?.productKinds?.length) {
           const allowed = new Set(selectedTool.productKinds);
           if (result.products.some((item) => typeof item.kind !== "string" || !allowed.has(item.kind))) {
@@ -366,9 +380,11 @@ export class AuthoredMachineRuntime {
           machineId: machine.id, sourceRef: selectedSourceRef, machineUpdatedAt: machine.updatedAt,
           runId: caller.runId, unitRunId: caller.unitRunId, unitId: caller.unitId, businessSystemId: caller.businessSystemId, ownerToken: caller.ownerToken,
           callId, digest, revision: Number(current?.revision ?? 0), state: JSON.stringify(result.state),
-          output: JSON.stringify({ __maoMachineResult: true, output: result.output, products: result.products, state: result.state }),
+          output: JSON.stringify({ __maoMachineResult: true, binding, attempt: caller.attempt ?? 1, output: result.output, products: result.products, state: result.state }),
         })) return { ...result, callId, ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), sourceRef: selectedSourceRef };
         if (started) throw uncertain();
+        // A lost claim or a changed publication is deterministic. Only a concurrent state write can be replayed.
+        if (!await state.replay(callId) && Number((await state.read(machine.id))?.revision ?? 0) === Number(current?.revision ?? 0)) break;
       } catch (error) {
         if (started) throw uncertain();
         throw error;

@@ -1,3 +1,4 @@
+import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { currentPermissionWait, retirePermissionWork } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
@@ -2797,21 +2798,24 @@ export class SqliteStore {
     machineId: string; operatorId?: string; runId: string; unitRunId: string; attempt: number; callId: string;
     revisionId?: string; ownershipDigest?: string; products: readonly Record<string, unknown>[];
   }): string[] {
-    const machine = this.getBusinessUnit(input.machineId);
-    const unitRun = this.getUnitRun(input.runId, input.unitRunId);
-    const run = this.getBusinessRun(input.runId);
-    if (!machine || machine.kind !== "machine" || !run || !unitRun || unitRun.runId !== run.id || unitRun.status !== "running"
-      || unitRun.attempt !== input.attempt || machine.businessSystemId !== run.businessSystemId || !machine.projectId
-      || machine.status === "archived" || input.operatorId !== undefined
-      && (unitRun.unitId !== input.operatorId || this.getBusinessUnit(input.operatorId)?.kind !== "operator")) throw new Error("MACHINE_OUTPUT_CONTEXT_INVALID");
-    const proof: MachineProducerProof = {
-      machine: machine.id, ...(input.operatorId && { operator: input.operatorId }), runId: input.runId,
-      unitRunId: input.unitRunId, attempt: input.attempt, callId: input.callId,
-      ...(input.revisionId && { revisionId: input.revisionId }), ...(input.ownershipDigest && { ownershipDigest: input.ownershipDigest }),
-    };
-    if (!isMachineProducerProof(proof)) throw new Error("MACHINE_PRODUCER_REQUIRED");
-    const projectId = machine.projectId;
     return this.db.transaction(() => {
+      const machine = this.getBusinessUnit(input.machineId);
+      const unitRun = this.getUnitRun(input.runId, input.unitRunId);
+      const run = this.getBusinessRun(input.runId);
+      if (!machine || machine.kind !== "machine" || !run || !unitRun || unitRun.runId !== run.id || unitRun.status !== "running"
+        || unitRun.attempt !== input.attempt || !machine.projectId
+        || machine.status === "archived" || input.operatorId !== undefined
+        && (unitRun.unitId !== input.operatorId || this.getBusinessUnit(input.operatorId)?.kind !== "operator")) throw new Error("MACHINE_OUTPUT_CONTEXT_INVALID");
+      const submitted: MachineProducerProof = {
+        machine: machine.id, ...(input.operatorId && { operator: input.operatorId }), runId: input.runId,
+        unitRunId: input.unitRunId, attempt: input.attempt, callId: input.callId,
+        ...(input.revisionId && { revisionId: input.revisionId }), ...(input.ownershipDigest && { ownershipDigest: input.ownershipDigest }),
+      };
+      const registration = this.db.query<RegistrationRow>(callRegistration).get(machine.id, input.callId, unitRun.id, unitRun.attempt);
+      const { proof, projectId, saved, shared } = verifyRegistration(registration, machine, unitRun, run.businessSystemId, submitted, input.products);
+      if (!isMachineProducerProof(proof)) throw new Error("MACHINE_PRODUCER_REQUIRED");
+      if (shared && !this.db.query("SELECT id FROM business_systems WHERE id=? AND status='active'").get(machine.businessSystemId))
+        throw new Error("MACHINE_SHARED_OUTPUT_UNAUTHORIZED");
       const outputs: string[] = [];
       for (const [index, product] of input.products.entries()) {
         const rawRecordType = product.record_type ?? product.recordType;
@@ -2832,12 +2836,27 @@ export class SqliteStore {
           return typeof item.ref !== "string" || !/^cas:\/\/sha256:[0-9a-f]{64}$/.test(item.ref)
             || !/^sha256:[0-9a-f]{64}$/.test(String(item.digest)) || !Number.isSafeInteger(item.size) || (item.size as number) < 0;
         }))) throw new Error("MACHINE_PRODUCT_FILE_INVALID");
+        if (shared && Array.isArray(declaredFiles)) {
+          for (const file of declaredFiles) {
+            const matches = this.db.query<{ id: string; ref: string }>(sharedFileGrant).all(projectId, file.digest, file.size);
+            if (file.ref !== "cas://" + file.digest || !permittedInputFile(matches, unitRun.inputs)) throw new Error("MACHINE_PRODUCT_FILE_UNAUTHORIZED");
+          }
+        }
         const existing = this.db.query("SELECT * FROM artifacts WHERE project_id=? AND ref=? ORDER BY created_at,id LIMIT 1").get(projectId, ref) as any;
         if (existing) {
           const previous = this.artifactFromRow(existing);
-          if (!sameMachineProducerProof(previous.producer, proof)) throw new Error("MACHINE_OUTPUT_IDENTITY_CONFLICT");
+          if (!sameMachineProducerProof(previous.producer, proof) || previous.kind !== kind || (previous.recordType ?? recordType) !== recordType)
+            throw new Error("MACHINE_OUTPUT_IDENTITY_CONFLICT");
+          const key = `${recordType}://${previous.id}`;
+          const original = this.db.query<{ producer: string }>(originalReceipt).get(unitRun.id, proof.attempt, previous.id);
+          confirmExisting(original, proof, key, saved?.registered?.[index]);
+          if (proof.attempt < unitRun.attempt) this.db.query(productReceiptInsert(this.db.dialect))
+            .run(...productReceiptValues(unitRun.id, unitRun.attempt, previous.id, proof, productPortId(product), true));
+          outputs.push(key);
+          continue;
         }
-        const artifact = existing ? this.artifactFromRow(existing) : this.addArtifact({
+        if (saved?.registered) throw new Error("MACHINE_OUTPUT_ORIGINAL_MISSING");
+        const artifact = this.addArtifact({
           projectId, recordType, kind, ref, summary,
           title: typeof product.title === "string" ? product.title : undefined,
           description: typeof product.description === "string" ? product.description : undefined,
@@ -2859,7 +2878,7 @@ export class SqliteStore {
         if (!isMachineProducerProof(artifact.producer)) throw new Error("MACHINE_PRODUCER_REQUIRED");
         const fileGrants = (artifact.files ?? []).flatMap((file, position) => typeof file.digest === "string" && typeof file.size === "number"
           ? [{ position, digest: file.digest, size: file.size }] : []);
-        if (!existing && fileGrants.length) this.registerArtifactFiles(artifact.id, fileGrants);
+        if (fileGrants.length) this.registerArtifactFiles(artifact.id, fileGrants);
         const conversionInputs = [...new Set([...productInputs, ...productLineage])];
         if (conversionInputs.length) {
           const conversionKind = typeof product.conversionKind === "string" && product.conversionKind.trim() ? product.conversionKind : "record-production";
@@ -2887,10 +2906,14 @@ export class SqliteStore {
             });
           }
         }
-        if (!existing) this.db.query(productReceiptInsert(this.db.dialect))
-          .run(...productReceiptValues(unitRun.id, unitRun.attempt, artifact.id, proof, productPortId(product)));
+        this.db.query(productReceiptInsert(this.db.dialect))
+          .run(...productReceiptValues(unitRun.id, proof.attempt, artifact.id, proof, productPortId(product)));
+        if (proof.attempt < unitRun.attempt) this.db.query(productReceiptInsert(this.db.dialect))
+          .run(...productReceiptValues(unitRun.id, unitRun.attempt, artifact.id, proof, productPortId(product), true));
         outputs.push(`${artifact.recordType ?? recordType}://${artifact.id}`);
       }
+      if (saved && !saved.registered) this.db.query("UPDATE authored_machine_calls SET output=? WHERE id=?")
+        .run(json({ ...saved, registered: outputs }), input.callId);
       return outputs;
     }).immediate();
   }

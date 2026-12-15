@@ -111,6 +111,75 @@ function fixtureProvider(onFirstExec?: () => Promise<void>): ContainerProvider {
   } as ContainerProvider;
 }
 
+test("shared production registers only in the caller project and retry reuses the original proof", async () => {
+  for (const mode of ["sync", "async"]) {
+    const files = await sourceDirectory();
+    const store = mode === "sync" ? new SqliteStore(":memory:", ":memory:")
+      : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+    try {
+      const setup = async (name: string) => {
+        const system = await store.createBusinessSystem({ name });
+        const project = store instanceof SqliteStore ? store.createIntake({ business_system_id: system.id, name, skip_default_units: true })
+          : await store.createProject({ businessSystemId: system.id, name });
+        return { businessSystemId: system.id, projectId: project.id };
+      };
+      const client = await setup("Client");
+      const service = await setup("Service");
+      const op = await store.createBusinessUnit({ ...client, id: "produce", name: "Produce", kind: "operator", status: "ready", metadata: {} });
+      const definition = { sourceRef: previousRef, entrypoint: "entry.ts", access: "factory",
+        tools: [{ name: "publish", entrypoint: "entry.ts", productKinds: ["note"] }, { name: "unknown", entrypoint: "entry.ts", effects: ["write"] }] };
+      const serviceMachine = await store.createBusinessUnit({ ...service, id: "service", name: "Notes", kind: "machine",
+        status: "ready", machineRef: previousRef, metadata: { authoredMachine: definition } });
+      await store.db.query("INSERT INTO project_sources(id,project_id,kind,file_ref,metadata,created_at) VALUES(?,?,?,?,?,?)")
+        .run("notes-source", service.projectId, "uploaded_file", previousRef, JSON.stringify({ format: authoredProjectSourceFormat }), now);
+      const state = store instanceof SqliteStore ? syncAuthoredMachineState(store.db) : asyncAuthoredMachineState(store.db);
+      let executions = 0;
+      const runtime = new AuthoredMachineRuntime({ state, prepareSources: files.prepare, provider: () => fixtureProvider(async () => { executions++; }) });
+      const run = store instanceof SqliteStore ? store.createBusinessRun(client.businessSystemId)!
+        : await store.createBusinessRun({ businessSystemId: client.businessSystemId });
+      let pending = true;
+      const register: string[][] = [];
+      const start = async (token: string) => {
+        const attempt = (store instanceof SqliteStore
+          ? store.claimUnitRun(run.id, op.id, token, { token, scope: "test", pid: process.pid })
+          : await store.claimUnitRun(run.id, op.id, token))!;
+        const call = operatorMachines(runtime, store, op, attempt, token, () => true, () => {}, undefined, async ({ result, products }) => {
+          if (pending) { pending = false; throw new Error("simulated disconnect after Machine commit"); }
+          register.push(await store.recordMachineOutputs({ runId: run.id, unitRunId: attempt.id, attempt: attempt.attempt, operatorId: op.id,
+            machineId: serviceMachine.id, callId: result.callId, products }));
+        })!;
+        return { attempt, invoke: (args = {}) => call("machine.call", {
+          machineId: serviceMachine.id, tool: "publish", requestId: "stable", input: { note: "test" }, ...args,
+        }, token) };
+      };
+      const first = await start("one");
+      await expect(first.invoke({ tool: "unknown" })).rejects.toHaveProperty("code", "MACHINE_SHARED_OUTPUT_UNAUTHORIZED");
+      expect(executions).toBe(0);
+      await expect(first.invoke()).rejects.toHaveProperty("code", "MACHINE_OUTPUT_REGISTRATION_PENDING");
+      expect(await store.listArtifacts(client.projectId)).toHaveLength(0);
+      expect(await first.invoke()).toMatchObject({ replayed: true, originalAttempt: 1 });
+      expect(await store.listArtifacts(service.projectId)).toHaveLength(0);
+      await store.completeUnitRun(first.attempt.id, "failed", register[0], "interrupted", "one");
+      await store.retryBusinessRun(run.id);
+      const next = await start("two");
+      expect(next.attempt.attempt).toBe(2);
+      expect(await next.invoke()).toMatchObject({ replayed: true, originalAttempt: 1 });
+      expect(register[1]).toEqual(register[0]);
+      expect(await store.listArtifacts(client.projectId)).toMatchObject([{ producer: {
+        attempt: 1, machine: serviceMachine.id, operator: op.id, sourceSystemId: service.businessSystemId, sourceRef: previousRef, tool: "publish",
+      } }]);
+      expect(await store.db.query("SELECT attempt,reused FROM unit_machine_products ORDER BY attempt").all())
+        .toEqual([{ attempt: 1, reused: 0 }, { attempt: 2, reused: 1 }]);
+      await expect(next.invoke({ input: { note: "different" } })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_CONFLICT");
+      await store.db.query("UPDATE business_units SET metadata=? WHERE id=?").run(JSON.stringify({ authoredMachine: {
+        ...definition, tools: [{ ...definition.tools[0], productKinds: ["changed"] }],
+      } }), serviceMachine.id);
+      await expect(next.invoke()).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_CONFLICT");
+      expect(executions).toBe(1);
+    } finally { await store.close(); files.close(); }
+  }
+});
+
 test("a scheduled projectless Script Operator calls the real Machine mailbox client", async () => {
   const files = await sourceDirectory();
   const store = new SqliteStore(":memory:", ":memory:");

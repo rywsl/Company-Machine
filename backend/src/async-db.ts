@@ -1,3 +1,4 @@
+import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { currentPermissionWait, retirePermissionWork, currentPermission, resumePermissionWait } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
@@ -1805,19 +1806,24 @@ export class AsyncBusinessStore {
     revisionId?: string; ownershipDigest?: string; products: readonly Record<string, unknown>[];
   }): Promise<string[]> {
     return this.atomic(async (transaction) => {
-      const machine = await this.getBusinessUnit(input.machineId);
-      const unitRun = await this.getUnitRun(input.runId, input.unitRunId);
-      const run = await this.getBusinessRun(input.runId);
+      const run = await this.lockBusinessRun(transaction, input.runId);
+      const machine = await this.getExecutionUnit(transaction, input.machineId);
+      const row = await transaction.query("SELECT * FROM unit_runs WHERE run_id=? AND id=?").get(input.runId, input.unitRunId);
+      const unitRun = row && this.unitRunFromRow(row);
       if (!machine || machine.kind !== "machine" || !run || !unitRun || unitRun.runId !== run.id || unitRun.status !== "running"
-        || unitRun.attempt !== input.attempt || machine.businessSystemId !== run.businessSystemId || !machine.projectId
+        || unitRun.attempt !== input.attempt || !machine.projectId
         || machine.status === "archived" || input.operatorId !== undefined
-        && (unitRun.unitId !== input.operatorId || (await this.getBusinessUnit(input.operatorId))?.kind !== "operator")) throw new Error("MACHINE_OUTPUT_CONTEXT_INVALID");
-      const proof: MachineProducerProof = {
+        && (unitRun.unitId !== input.operatorId || (await this.getExecutionUnit(transaction, input.operatorId))?.kind !== "operator")) throw new Error("MACHINE_OUTPUT_CONTEXT_INVALID");
+      const submitted: MachineProducerProof = {
         machine: machine.id, ...(input.operatorId && { operator: input.operatorId }), runId: input.runId,
         unitRunId: input.unitRunId, attempt: input.attempt, callId: input.callId,
         ...(input.revisionId && { revisionId: input.revisionId }), ...(input.ownershipDigest && { ownershipDigest: input.ownershipDigest }),
       };
+      const registration = await transaction.query<RegistrationRow>(callRegistration).get(machine.id, input.callId, unitRun.id, unitRun.attempt);
+      const { proof, projectId, saved, shared } = verifyRegistration(registration, machine, unitRun, run.businessSystemId, submitted, input.products);
       if (!isMachineProducerProof(proof)) throw new Error("MACHINE_PRODUCER_REQUIRED");
+      if (shared && !await transaction.query("SELECT id FROM business_systems WHERE id=? AND status='active'").get(machine.businessSystemId))
+        throw new Error("MACHINE_SHARED_OUTPUT_UNAUTHORIZED");
       const outputs: string[] = [];
       for (const [index, product] of input.products.entries()) {
         const rawRecordType = product.record_type ?? product.recordType;
@@ -1838,13 +1844,28 @@ export class AsyncBusinessStore {
           return typeof item.ref !== "string" || !/^cas:\/\/sha256:[0-9a-f]{64}$/.test(item.ref)
             || !/^sha256:[0-9a-f]{64}$/.test(String(item.digest)) || !Number.isSafeInteger(item.size) || (item.size as number) < 0;
         }))) throw new Error("MACHINE_PRODUCT_FILE_INVALID");
-        const existing = await transaction.query("SELECT * FROM artifacts WHERE project_id=? AND ref=? ORDER BY created_at,id LIMIT 1").get(machine.projectId, ref) as any;
+        if (shared && Array.isArray(declaredFiles)) {
+          for (const file of declaredFiles) {
+            const matches = await transaction.query<{ id: string; ref: string }>(sharedFileGrant).all(projectId, file.digest, file.size);
+            if (file.ref !== "cas://" + file.digest || !permittedInputFile(matches, unitRun.inputs)) throw new Error("MACHINE_PRODUCT_FILE_UNAUTHORIZED");
+          }
+        }
+        const existing = await transaction.query("SELECT * FROM artifacts WHERE project_id=? AND ref=? ORDER BY created_at,id LIMIT 1").get(projectId, ref) as any;
         if (existing) {
           const previous = { ...parseJson(existing.metadata), id: existing.id, projectId: existing.project_id, kind: existing.kind, ref: existing.ref, createdAt: existing.created_at } as Artifact;
-          if (!sameMachineProducerProof(previous.producer, proof)) throw new Error("MACHINE_OUTPUT_IDENTITY_CONFLICT");
+          if (!sameMachineProducerProof(previous.producer, proof) || previous.kind !== kind || (previous.recordType ?? recordType) !== recordType)
+            throw new Error("MACHINE_OUTPUT_IDENTITY_CONFLICT");
+          const key = `${recordType}://${previous.id}`;
+          const original = await transaction.query<{ producer: string }>(originalReceipt).get(unitRun.id, proof.attempt, previous.id);
+          confirmExisting(original, proof, key, saved?.registered?.[index]);
+          if (proof.attempt < unitRun.attempt) await transaction.query(productReceiptInsert(this.dbDialect))
+            .run(...productReceiptValues(unitRun.id, unitRun.attempt, previous.id, proof, productPortId(product), true));
+          outputs.push(key);
+          continue;
         }
+        if (saved?.registered) throw new Error("MACHINE_OUTPUT_ORIGINAL_MISSING");
         const artifact = await this.createArtifactInTransaction(transaction, {
-          projectId: machine.projectId, recordType, kind, ref, summary,
+          projectId, recordType, kind, ref, summary,
           title: typeof product.title === "string" ? product.title : undefined,
           description: typeof product.description === "string" ? product.description : undefined,
           purpose: typeof product.purpose === "string" ? product.purpose : undefined,
@@ -1865,7 +1886,7 @@ export class AsyncBusinessStore {
         if (!isMachineProducerProof(artifact.producer)) throw new Error("MACHINE_PRODUCER_REQUIRED");
         const fileGrants = (artifact.files ?? []).flatMap((file, position) => typeof file.digest === "string" && typeof file.size === "number"
           ? [{ position, digest: file.digest, size: file.size }] : []);
-        if (!existing && fileGrants.length) await this.registerUnitArtifactFiles(transaction, artifact, fileGrants);
+        if (fileGrants.length) await this.registerUnitArtifactFiles(transaction, artifact, fileGrants);
         const conversionInputs = [...new Set([...productInputs, ...productLineage])];
         if (conversionInputs.length) {
           const conversionKind = typeof product.conversionKind === "string" && product.conversionKind.trim() ? product.conversionKind : "record-production";
@@ -1876,10 +1897,14 @@ export class AsyncBusinessStore {
             metadata: { artifact_id: artifact.id, machine_output: true, schema: "mao.business-record/1" },
           }, run.id);
         }
-        if (!existing) await transaction.query(productReceiptInsert(this.dbDialect))
-          .run(...productReceiptValues(unitRun.id, unitRun.attempt, artifact.id, proof, productPortId(product)));
+        await transaction.query(productReceiptInsert(this.dbDialect))
+          .run(...productReceiptValues(unitRun.id, proof.attempt, artifact.id, proof, productPortId(product)));
+        if (proof.attempt < unitRun.attempt) await transaction.query(productReceiptInsert(this.dbDialect))
+          .run(...productReceiptValues(unitRun.id, unitRun.attempt, artifact.id, proof, productPortId(product), true));
         outputs.push(`${artifact.recordType ?? recordType}://${artifact.id}`);
       }
+      if (saved && !saved.registered) await transaction.query("UPDATE authored_machine_calls SET output=? WHERE id=?")
+        .run(json({ ...saved, registered: outputs }), input.callId);
       return outputs;
     });
   }

@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/machine-call-receipt.ts#verifyRegistration`
+
 - 实现：`backend/src/platform-contract.ts#writePlatformContract`
 - 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
 - 实现：`backend/src/operator-tools.ts#createOperatorTools`
@@ -29,11 +31,17 @@
 3. 共享状态初始为 `null`，省略 `state` 时保留原值。成功提交前检查领取权，相同请求和输入可重取原回执。控制面接收 `products` 并记录生产证明，调用方读取公开结果。
 4. 业务交付物只能由 Machine 产生。Operator 不能写 `MAO_OPERATOR_OUTPUT_DIR`、发送 `mao.record` 或直接登记业务产物。改进、修订与运行时控制见 [business-authority.md](business-authority.md)。
 
+共享生产工具在执行前校验调用工位的项目和 `productKinds`。接收方只能是当前调用工位绑定的项目，文件限该工位已授权输入。产物登记时重查授权、来源、工具和冻结契约。无项目或未声明产物的旧查询只能返回普通结果。
+
+同一工位使用原请求 ID 重试时，控制面比对原输入、工具声明、实际源码、归属和契约。首次执行已提交但登记中断时只补登记。跨尝试复用保留首次生产证明并新增复用关系，不能据此核销 Machine 生产故障。
+
 ## 6. 错误
 
 失效或不支持的邮箱操作会被拒绝。`tool.list` 将 `tool.html.print` 标为 `MACHINE_ONLY_OUTPUT`，直接调用报 `OPERATOR_TOOL_FORBIDDEN`。调用方失去领取权后不能继续提交共享状态。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/authored-machine.test.ts#shared production registers only in the caller project and retry reuses the original proof`
 
 - 验收：`backend/tests/operator-tools.test.ts#Operator tooling is discoverable through its real Bun client and fenced to one active claim`
 - 验收：`backend/tests/business-runtime.test.ts#shows script Machine calls and historical Harness details in the original run's work log`
