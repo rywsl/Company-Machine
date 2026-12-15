@@ -525,3 +525,87 @@ test("async run completion delivery includes artifacts, materials and files from
     });
   } finally { await manager.close(); await store.close(); }
 });
+
+test("async delivery separates same-name outputs before limiting each project's references", async () => {
+  const clock = new FakeClock();
+  const store = await openAsyncStore(clock);
+  const manager = new AsyncDeliveryWebhookManager(store, secret, async () => new Response("ok"));
+  try {
+    const system = await store.createBusinessSystem({ name: "scoped outputs" });
+    for (const name of ["one", "two"]) {
+      const project = await store.createProject({ name, businessSystemId: system.id });
+      await store.createBusinessUnit({ id: project.id, name, projectId: project.id, businessSystemId: system.id,
+        kind: "operator", status: "ready", metadata: {} });
+    }
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    // The first unit in the persisted event alone fills the old global limit.
+    const [a, b] = (await store.listUnitRuns(run.id)).sort((left, right) => left.id < right.id ? -1 : 1);
+    const other = await store.createProject({ name: "unrelated", businessSystemId: system.id });
+    const first = await subscribe(manager, system.id, { projectId: a.unitId });
+    const second = await subscribe(manager, system.id, { projectId: b.unitId });
+    const unrelated = await subscribe(manager, system.id, { projectId: other.id });
+    const created = await manager.create({ businessSystemId: system.id, projectId: a.unitId, eventTypes: ["artifact.created"],
+      targetUrl: "https://receiver.example/hook", secretRef: "vault://test/delivery" });
+    const local = await store.createArtifact({ projectId: a.unitId, kind: "source", recordType: "material", ref: "material://local", metadata: {} });
+    const foreign = await store.createArtifact({ projectId: b.unitId, kind: "source", recordType: "material", ref: "material://foreign", metadata: {} });
+    const shared = { ref: "artifact://same-name", kind: "report", recordType: "artifact" as const, metadata: {} };
+    const lineage = [foreign.ref, "material://" + foreign.id, ...Array.from({ length: 100 }, (_, i) => "material://unknown-" + i),
+      local.ref, "material://" + local.id];
+    const more = Array.from({ length: 401 }, (_, i) => ({ projectId: a.unitId, kind: "input", recordType: "material" as const,
+      ref: "material://a-" + i, metadata: {} }));
+    for (const material of more) await store.createArtifact(material);
+    await store.completeUnitRun(a.id, "completed", [shared.ref, ...more.map(({ ref }) => ref)], undefined, undefined, [
+      { ...shared, projectId: a.unitId, files: [{ ref: "cas://a" }], lineage },
+    ]);
+    clock.advance(1);
+    await store.createArtifact({ ...shared, projectId: b.unitId, files: [{ ref: "cas://b" }] });
+    clock.advance(1);
+    await store.createArtifact({ ...shared, projectId: other.id, files: [{ ref: "cas://unrelated" }] });
+    await store.completeUnitRun(b.id, "completed", [shared.ref], undefined, undefined, [
+      { ...shared, projectId: b.unitId, ref: "artifact://b" },
+    ]);
+    const result = await awaitDelivery(manager, first.id, row => row.status === "delivered");
+    expect(result.payload).toMatchObject({ artifact_refs: [shared.ref], file_refs: ["cas://a"], lineage: [local.ref, "material://" + local.id] });
+    expect(result.payload.material_refs).toEqual(more.slice(0, 100).map(({ ref }) => ref));
+    const otherResult = await awaitDelivery(manager, second.id, row => row.status === "delivered");
+    expect(otherResult.payload).toMatchObject({ artifact_refs: [shared.ref, "artifact://b"], material_refs: [], file_refs: ["cas://b"], lineage: [] });
+    expect(await manager.listDeliveries(unrelated.id)).toEqual([]);
+    expect((await manager.listDeliveries(created.id))[0].payload.lineage).toEqual([local.ref, "material://" + local.id]);
+  } finally { await manager.close(); await store.close(); }
+});
+
+test("async replay after retry keeps the failed attempt's output owners, including a called Machine", async () => {
+  const clock = new FakeClock();
+  const store = await openAsyncStore(clock);
+  let manager = new AsyncDeliveryWebhookManager(store, secret, async () => new Response("ok"));
+  try {
+    const system = await store.createBusinessSystem({ name: "replay" });
+    const owner = await store.createProject({ name: "operator", businessSystemId: system.id });
+    const producer = await store.createProject({ name: "machine", businessSystemId: system.id });
+    const subscriptions = [];
+    for (const project of [owner, producer]) {
+      subscriptions.push(await manager.create({ businessSystemId: system.id, projectId: project.id,
+        targetUrl: "https://receiver.example/hook", eventTypes: ["run.failed"], secretRef: "vault://test/delivery" }));
+    }
+    await manager.close();
+    await store.createBusinessUnit({ id: "operator", name: "work", projectId: owner.id, businessSystemId: system.id,
+      kind: "operator", status: "ready", metadata: {} });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const unit = (await store.claimUnitRun(run.id, "operator", "claim"))!;
+    const draft = { kind: "report", recordType: "artifact" as const, ref: "artifact://report", metadata: {} };
+    await store.createArtifact({ ...draft, projectId: owner.id, files: [{ ref: "cas://own" }] });
+    const machine = await store.createArtifact({ ...draft, projectId: producer.id, ref: "artifact://machine",
+      producer: { machine: "worker", runId: run.id, unitRunId: unit.id, attempt: 1, callId: "call" } });
+    const canonical = "artifact://" + machine.id;
+    await store.completeUnitRun(unit.id, "failed", [draft.ref, canonical], "fixture", "claim");
+    expect((await store.retryBusinessRun(run.id))?.status).toBe("queued");
+    expect((await store.listUnitRuns(run.id))[0].outputs).toEqual([]);
+    clock.advance(1);
+    await store.createArtifact({ ...draft, projectId: producer.id, files: [{ ref: "cas://other" }],
+      producer: { machine: "worker", runId: run.id, unitRunId: unit.id, attempt: 2, callId: "next" } });
+    manager = new AsyncDeliveryWebhookManager(store, secret, async () => new Response("ok"));
+    const [first, second] = await Promise.all(subscriptions.map(({ id }) => awaitDelivery(manager, id, row => row.status === "delivered")));
+    expect(first.payload).toMatchObject({ artifact_refs: [draft.ref], file_refs: ["cas://own"] });
+    expect(second.payload).toMatchObject({ artifact_refs: [canonical], file_refs: [] });
+  } finally { await manager.close(); await store.close(); }
+});

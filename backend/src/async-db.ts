@@ -92,6 +92,17 @@ const elapsedMilliseconds = (start: string | null | undefined, end: string): num
 };
 
 type ArtifactInput = Omit<Artifact, "id" | "createdAt">;
+type UnitOutputs = { unitRunId: string; attempt: number; projectId?: string; refs: string[] };
+const deliveryRecordId = (ref: string) => ref.replace(/^(?:artifact|record|material):\/\//, "");
+
+// Each reference needs two bound parameters. Stay below SQLite's traditional limit per statement.
+function* deliveryRefBatches(refs: string[]) {
+  const unique = [...new Set(refs)];
+  for (let start = 0; start < unique.length; start += 400) {
+    const batch = unique.slice(start, start + 400);
+    yield { batch, ids: buildInClause(batch.map(deliveryRecordId)), names: buildInClause(batch) };
+  }
+}
 export type AsyncArtifactFileGrant = { position: number; digest: string; size: number };
 type ConversionInput = Omit<BusinessConversion, "id" | "createdAt" | "updatedAt">;
 export type AsyncUnitRunArtifact = ArtifactInput & { fileGrants?: readonly AsyncArtifactFileGrant[]; conversion?: Pick<ConversionInput, "kind" | "summary" | "inputs" | "producer" | "metadata"> };
@@ -1817,6 +1828,66 @@ export class AsyncBusinessStore {
         supersedes: typeof stored.supersedes === "string" ? stored.supersedes : undefined,
         createdAt: row.created_at } as Artifact;
     });
+  }
+
+  private async runOutputGroups(db: AsyncStateDatabase, businessSystemId: string, runId: string): Promise<UnitOutputs[]> {
+    const rows = await db.query<{ id: string; attempt: number; outputs: string; binding: string | null; project_id: string | null }>(`
+      SELECT u.id,u.attempt,u.outputs,e.binding,b.project_id FROM unit_runs u
+      JOIN business_runs r ON r.id=u.run_id
+      LEFT JOIN async_unit_execution e ON e.unit_run_id=u.id LEFT JOIN business_units b ON b.id=u.unit_id
+      WHERE r.business_system_id=? AND u.run_id=? ORDER BY u.id`).all(businessSystemId, runId);
+    return rows.flatMap(row => {
+      const refs = JSON.parse(row.outputs) as string[];
+      if (!refs.length) return [];
+      const projectId = row.binding ? (JSON.parse(row.binding) as UnitExecution).unit.projectId : row.project_id ?? undefined;
+      return [{ unitRunId: row.id, attempt: Number(row.attempt), projectId, refs }];
+    });
+  }
+
+  async resolveRunDeliveryOutputs(businessSystemId: string, runId: string, snapshot: unknown) {
+    const groups: UnitOutputs[] = Array.isArray(snapshot) ? snapshot.filter(group =>
+      typeof group?.unitRunId === "string" && Number.isSafeInteger(group.attempt) && Array.isArray(group.refs)
+      && group.refs.every((ref: unknown) => typeof ref === "string")) : await this.runOutputGroups(this.db, businessSystemId, runId);
+    const byId = new Map<string, Artifact>();
+    const byRef = new Map<string, Artifact[]>();
+    for (const { ids, names } of deliveryRefBatches(groups.flatMap(group => group.refs))) {
+      const rows = await this.db.query(`SELECT a.* FROM artifacts a JOIN projects p ON p.id=a.project_id
+        WHERE p.business_system_id=? AND (a.id IN (${ids.sql}) OR a.ref IN (${names.sql}))
+        AND NOT EXISTS (SELECT 1 FROM business_recycle_bin r WHERE r.business_system_id=p.business_system_id)
+        ORDER BY a.created_at DESC,a.id DESC`).all(businessSystemId, ...ids.params, ...names.params);
+      for (const row of rows) {
+        const record = this.artifactFromRow(row);
+        if (byId.has(record.id)) continue;
+        byId.set(record.id, record);
+        const matches = byRef.get(record.ref) ?? [];
+        matches.push(record);
+        byRef.set(record.ref, matches);
+      }
+    }
+    const resolved = new Map<string, { ref: string; record: Artifact }>();
+    for (const group of groups) {
+      for (const ref of group.refs) {
+        const matches = byRef.get(ref) ?? [];
+        // A called Machine can produce a record outside its Operator's project.
+        const record = matches.find(({ producer }) => producer?.runId === runId && producer.unitRunId === group.unitRunId && producer.attempt === group.attempt)
+          ?? byId.get(deliveryRecordId(ref))
+          ?? matches.find(item => item.projectId === group.projectId);
+        if (record) resolved.set(record.id, { ref, record });
+      }
+    }
+    return [...resolved.values()];
+  }
+
+  async projectDeliveryLineage(projectId: string, refs: string[]): Promise<string[]> {
+    const result: string[] = [];
+    for (const { batch, ids, names } of deliveryRefBatches(refs)) {
+      const rows = await this.db.query<{ id: string; ref: string }>(`SELECT id,ref FROM artifacts
+        WHERE project_id=? AND (id IN (${ids.sql}) OR ref IN (${names.sql}))`).all(projectId, ...ids.params, ...names.params);
+      const localIds = new Set(rows.map(row => row.id)), localRefs = new Set(rows.map(row => row.ref));
+      result.push(...batch.filter(ref => localIds.has(deliveryRecordId(ref)) || localRefs.has(ref)));
+      if (result.length >= 100) break;
+    }
+    return result.slice(0, 100);
   }
 
   async resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[], db = this.db): Promise<Array<{ ref: string; record?: Artifact }>> {
@@ -4054,9 +4125,10 @@ export class AsyncBusinessStore {
       };
       if (run.status !== runStatus && runStatus !== "running") {
         await this.updateLinkedImprovements(transaction, run, runStatus === "completed" ? "completed" : "failed", at);
-        const allOutputs = await transaction.query<{ outputs: string }>("SELECT outputs FROM unit_runs WHERE run_id=? ORDER BY id").all(row.run_id);
-        const outputs = [...new Set(allOutputs.flatMap(({ outputs }) => JSON.parse(outputs) as string[]))];
-        const terminalEvent = await this.appendEventWith(transaction, `run.${runStatus}`, { ...event, outputs, status: runStatus });
+        // A retry can clear the failed attempt before the delivery worker reads this event.
+        const unitOutputs = await this.runOutputGroups(transaction, run.businessSystemId, run.id);
+        const outputs = [...new Set(unitOutputs.flatMap(group => group.refs))];
+        const terminalEvent = await this.appendEventWith(transaction, `run.${runStatus}`, { ...event, outputs, unitOutputs, status: runStatus });
         await this.recordForemanRunResult(transaction, run.id, runStatus, terminalEvent.seq);
       } else await this.appendEventWith(transaction, `run.unit.${status}`, event);
       if (errorCode && (status === "waiting_resources" || status === "failed" || status === "blocked")) {
