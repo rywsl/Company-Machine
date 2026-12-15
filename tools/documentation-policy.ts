@@ -128,7 +128,13 @@ export function exampleProblem(root: string, line: string, scripts: Set<string>)
   if (argv[0] === "factory") return factoryProblem(argv.slice(1));
   if (argv[0] !== "bun") return;
   const [, action, script, ...args] = argv;
-  if (action === "test" && [script, ...args].some(value => value && !value.startsWith("-") && !existsSync(join(root, value)))) return "测试路径不存在";
+  if (action === "test") {
+    for (const file of [script, ...args]) {
+      if (!file || file.startsWith("-")) continue;
+      if (!file.startsWith("./")) return "测试路径须以 ./ 开头，避免匹配其他目录的副本";
+      if (!existsSync(join(root, file))) return "测试路径不存在";
+    }
+  }
   if (action !== "run" || !script) return;
   if (script.endsWith(".ts") ? !existsSync(join(root, script)) : !scripts.has(script)) return "脚本不存在";
   if (["factory", "factory:bun", "backend/src/cli.ts"].includes(script)) return factoryProblem(args);
