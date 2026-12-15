@@ -4,8 +4,8 @@ import { join } from "node:path";
 import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
 import { businessSystemHidden, type ForemanTurnState, type HarnessProfile } from "./models";
-import { projectSourceFacts } from "./project-sources";
-import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
+import { ForemanSources } from "./foreman-sources";
+import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
 import { configurationFaultTargets, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, foremanQuestionFromSignal, openForemanMailbox, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
@@ -284,8 +284,7 @@ export class ForemanCoordinator {
     this.turns.set(id, owner);
     const useAcp = useAcpProcess(this.options.spawn, this.options.acpSpawn);
     let mailbox: ReturnType<typeof openForemanMailbox> | undefined;
-    let sourceMounts: PreparedProjectSources | undefined;
-    let finishing = false;
+    const sources = new ForemanSources();
     let persistentProfile = false;
     let officialId: string | undefined;
     const stopped = () => this.closed || owner.cancelled || owner.paused;
@@ -326,18 +325,8 @@ export class ForemanCoordinator {
         user: redactForemanText(user, credential?.value),
         foreman: foreman === undefined ? undefined : redactForemanText(foreman, credential?.value),
       }));
-      if (!resultNotification && project && profile.image && this.options.prepareSources) {
-        const prepared = this.options.prepareSources(project, { cloneRepositories: false }).then((result) => {
-          if (finishing) result?.close();
-          else sourceMounts = result;
-          return result;
-        });
-        await turn.wait(prepared);
-      }
-      // A trusted Foreman owns repository preparation. The control plane may
-      // still mount local folders and uploaded bytes, but it must not clone a
-      // repository before the Foreman gets a chance to install its tools.
-      const sources = sourceMounts?.facts ?? (project ? projectSourceFacts(project, !profile.image) : undefined);
+      const sourceTask = await turn.wait(sources.prepare(resultNotification ? undefined : project, message.business_system_id,
+        Boolean(profile.image), planMode, this.options.prepareSources, getActivePlatformSettings().promptLocale, credential?.value));
       const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
       const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(project?.id ?? "general"))
@@ -467,9 +456,6 @@ export class ForemanCoordinator {
       const projectContext = project
         ? promptText(locale, "foreman.projectContext", { projectId: project.id, systemId: project.businessSystemId ?? "" })
         : "";
-      const sourceTask = project && sources?.length
-        ? promptText(locale, "foreman.sourceTask", { sources: JSON.stringify(sources), container: profile.image && !planMode ? "true" : "false" })
-        : "";
       const summary = systems.map((system) => `- ${system.id} ${system.name} (${system.status}${businessSystemHidden(system) ? ", hidden" : ""})`).join("\n") || (locale === "en-US" ? "- No business systems" : "- 尚未建立业务系统");
       const appendToInboxId = typeof message.append_to_inbox_id === "string" ? message.append_to_inbox_id : undefined;
       const appendedSession = appendToInboxId ? this.options.store.getForemanMessage(appendToInboxId) : undefined;
@@ -515,7 +501,7 @@ export class ForemanCoordinator {
         ...(planMode ? { foremanMode: "plan" } : {}),
         foremanWorkspace: !resultNotification && profile.image ? workspace : undefined,
         foremanHome,
-        projectSources: sourceMounts?.mounts,
+        projectSources: sources.mounts,
         platformContractRoot,
         ...(useAcp && (planMode || message.foreman_mode === "default" || executingPlan || typeof priorMode === "string") ? {
           foremanMode: planMode ? "plan" : "default",
@@ -690,7 +676,6 @@ export class ForemanCoordinator {
       if (stopped()) return;
       fail(error instanceof Error ? redactForemanText(error.message, credential?.value) : "official-harness-failed");
     } finally {
-      finishing = true;
       this.replies.delete(id);
       try {
         await Promise.allSettled([mailbox?.stop(), turn.close()]);
@@ -699,7 +684,7 @@ export class ForemanCoordinator {
         finally {
           this.turns.delete(id);
           if (persistentProfile) this.activeProfiles.delete(profile.id);
-          sourceMounts?.close();
+          sources.close();
         }
       }
     }

@@ -12,6 +12,7 @@
 - 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxRunSystems`
 - 实现：`backend/src/foreman-skill.ts#writeForemanSkill`
+- 实现：`backend/src/foreman-sources.ts#ForemanSources`
 
 ## 3. 接口
 
@@ -28,6 +29,7 @@
 3. 优先复用脚本或程序。需要推理的 agent 应声明 `replacementMode` 为 `script` 或 `program`。首次成功运行后按证据逐单元改进。
 4. 通过 `foreman.experience.list` 查询经验，执行轮可用 `foreman.experience.save` 保存已验证的方法。需要真人提供材料、登录或签批时说明办理入口和恢复条件，完成后继续验证。修宪由真人发起和签批。
 5. 结构化提问将卡片与原收件箱暂停一并提交。对同一收件箱按已持久化的卡片序列分配轮次。同一 `requestId` 重试读取已有答案，每道新题使用独立标识。未指定标识时按轮次、摘要、详情、选项、自定义规则和原信号识别。业务决定键 `decisionKey` 不承担提问去重。扫描发现等待提问的轮次缺少可答卡时重新排队，手动暂停保持不变。
+6. 两个控制面都按项目列明脱敏仓库和可用的只读来源。计划轮不指示下载。容器会话只获得挂载路径，异步接入按来源和上传摘要核对文件，无法核对时仅报告来源不可用。退出和取消时释放临时目录。
 
 ## 6. 错误
 
@@ -39,6 +41,8 @@
 - 验收：`backend/tests/foreman-skill.test.ts#the Foreman mailbox helper uses the exact id/op protocol and reads its receipt`
 - 验收：`backend/tests/foreman.test.ts#applies a container Foreman mailbox request within its intake scope`
 - 验收：`backend/tests/foreman-plan-turn.test.ts#native approval unlocks mailbox writes while preserving reads during planning`
+- 验收：`backend/tests/foreman-sources.test.ts#async intake supplies scoped repository facts and only mounts authenticated uploads`
+- 验收：`backend/tests/foreman-sources.test.ts#Foreman source preparation redacts credentials and releases mounts even after cancellation`
 
 验证请求与回执关联、接入轮次的目标范围以及计划审批前后的读写权限。
 

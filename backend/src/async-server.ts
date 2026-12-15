@@ -231,7 +231,7 @@ const textBody = async (request: Request): Promise<Record<string, unknown>> => {
   const value: unknown = await request.json().catch(() => ({}));
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 };
-async function intakeBody(request: Request, blob: { put(input: Uint8Array): Promise<string> }): Promise<Record<string, unknown>> {
+async function intakeBody(request: Request, blob: { put(input: Uint8Array): Promise<string> }, uploaded: Map<string, string>): Promise<Record<string, unknown>> {
   const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
   if (!contentType.startsWith("multipart/form-data")) return textBody(request);
   const form = await request.formData();
@@ -243,7 +243,9 @@ async function intakeBody(request: Request, blob: { put(input: Uint8Array): Prom
   const fileRefs: string[] = [];
   for (const value of form.getAll("files")) {
     if (typeof value === "string" || !value.name) continue;
-    fileRefs.push(`cas://${await blob.put(new Uint8Array(await value.arrayBuffer()))}`);
+    const ref = "cas://" + await blob.put(new Uint8Array(await value.arrayBuffer()));
+    uploaded.set(ref, value.name.split(/[\\/]/).pop() ?? "file");
+    fileRefs.push(ref);
   }
   if (fileRefs.length) result.file_refs = fileRefs;
   return result;
@@ -2431,7 +2433,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (url.pathname === "/api/async/projects/intake" && method === "POST") {
         const denied = roleDenied("operator");
         if (denied) return denied;
-        const input = await intakeBody(request, storage.blob);
+        const uploaded = new Map<string, string>();
+        const input = await intakeBody(request, storage.blob, uploaded);
         const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
         const businessSystemId = text(input.businessSystemId ?? input.business_system_id);
         if (principal?.scoped && principal.role !== "admin" && (!businessSystemId || !hasWholeSystemScope(businessSystemId))) {
@@ -2446,7 +2449,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const requirements = text(input.requirements);
         if (!repoUrl && !localFolder && !fileRef && !fileRefs.length && !requirements) return response({ error: "one project source or requirements is required" }, 400);
         const name = text(input.name ?? input.project_name) ?? repoUrl?.split("/").at(-1)?.replace(/\.git$/i, "") ?? "新项目";
-        const intake = await business.onboardProject({ name, businessSystemId, requirements, repoUrl, localFolder, fileRef, fileRefs });
+        const intake = await business.onboardProject({ name, businessSystemId, requirements, repoUrl, localFolder, fileRef, fileRefs, uploaded });
         if (!intake) return response({ error: "business system was not found" }, 404);
         const configured = (await business.listHarnessProfiles()).some((profile) => profile.role === "foreman");
         dispatch("foreman", intake.envelope.id, business, dispatchers);
