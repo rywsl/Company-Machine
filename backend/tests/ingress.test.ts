@@ -126,8 +126,17 @@ test("local ingress cancellation stops the linked run and retries only an execut
     const result = await (await send("first", "stop")).json() as Receipt;
     const stopped: string[] = [];
     const cancel = app.operator.cancelRun.bind(app.operator);
-    app.operator.cancelRun = async id => { await cancel(id); stopped.push(id); };
-    expect(await (await control(result.request_id, "cancel")).json()).toMatchObject({ status: "cancelled" });
+    let entered!: () => void, finish!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const released = new Promise<void>(resolve => { finish = resolve; });
+    app.operator.cancelRun = async id => { entered(); await released; await cancel(id); stopped.push(id); };
+    const cancelling = control(result.request_id, "cancel");
+    await started;
+    try {
+      expect((await control(result.request_id, "retry")).status).toBe(409);
+      expect(app.store.getBusinessRun(result.run_id)?.status).toBe("cancelled");
+    } finally { finish(); }
+    expect(await (await cancelling).json()).toMatchObject({ status: "cancelled" });
     expect(stopped).toEqual([result.run_id]);
     expect(app.store.getBusinessRun(result.run_id)?.status).toBe("cancelled");
     expect(app.store.listRecoverableBusinessRunIds()).not.toContain(result.run_id);
@@ -139,6 +148,10 @@ test("local ingress cancellation stops the linked run and retries only an execut
     const invalid = await send("first", "bad", "{");
     expect(invalid.status).toBe(422);
     const { request_id } = await invalid.json() as Receipt;
+    const repeated = await send("first", "bad", "{");
+    expect(repeated.status).toBe(422);
+    expect(await repeated.json()).toMatchObject({ request_id });
+    expect((await send("first", "bad", "{}")).status).toBe(409);
     expect((await control(request_id, "retry")).status).toBe(409);
     expect(app.ingress.get(request_id)?.status).toBe("rejected");
   }));
