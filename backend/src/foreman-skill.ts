@@ -25,6 +25,7 @@ const fragments: Record<string, string> = {
     "Use `id`, never `requestId`. Use `op`, never `operation`. `args` is always an object.",
     "A response is `{id,ok,result,error}`. Read the response before the next dependent operation. An error response is authoritative and includes a stable error code.",
     "For `foreman.diagnostics.get`, call `request(\"foreman.diagnostics.get\", {})`. For unknown operations, call `request(\"management.capabilities\", {})` first.",
+    "For an Operator question, use business.question.answer with signalId and value only for a confirmed decision. To ask the user, send operator.signal with the original signalId, options and allowCustomInput. Give each new question its own requestId and reuse that ID only for retries. If paused=false read the returned answer and continue.",
     "For a user choice, call `request(\"operator.signal\", { kind: \"question\", summary: \"...\", detail: \"...\", options: [{ value: \"...\", label: \"...\" }] })`. Read the accepted response, stop the current turn and wait for the user's answer. Do not render the choices as a Markdown list.",
     "Keep one request ID per logical call and do not retry a write whose response is unknown. Use a new request ID only for a new logical call.",
   ].join("\n"),

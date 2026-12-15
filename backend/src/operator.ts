@@ -170,7 +170,8 @@ export class OperatorCoordinator {
 
   private reportSignal(unit: BusinessUnit, claimed: UnitRun, data: Record<string, unknown>,
     source: "harness" | "script", token: string, outputs: Set<string>): boolean {
-    const input = operatorSignalForTurn(unit, claimed, source, data);
+    const prior = this.options.store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
+    const input = operatorSignalForTurn(unit, claimed, source, data, prior.length);
     const queued = input.requiresAction
       ? this.options.store.waitForOperatorPermission(input, [...outputs], token)
       : this.options.store.ownsRunningUnitRun(claimed.id, token) && this.options.store.enqueueOperatorSignal(input);
@@ -334,6 +335,7 @@ export class OperatorCoordinator {
         } : undefined,
       }));
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
+      const questionAnswers = this.options.store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
       const machines = this.options.store.listUnitRuns(runId).flatMap((attempt) => {
         const machine = this.options.store.getBusinessUnit(attempt.unitId);
         return machine?.kind === "machine" && projectId && machine.projectId === projectId
@@ -352,6 +354,7 @@ export class OperatorCoordinator {
         materials,
         machines,
         ...(permissionFeedback.length ? { permissionFeedback } : {}),
+        ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),
       });
       writeFileSync(scriptPath, script.source, { encoding: "utf8", mode: 0o600 });
       writeFileSync(inputPath, input, { encoding: "utf8", mode: 0o600 });
@@ -673,8 +676,9 @@ export class OperatorCoordinator {
         await skills.stage(platformContractRoot, selectedSkills, Boolean(profile.image));
       }
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
+      const questionAnswers = this.options.store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
       const session = await turn.start(transport, {
-        task: this.taskFor(unit, runId, productionTask, sources, materials, materialInputs?.files ?? [], permissionFeedback, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
+        task: this.taskFor(unit, runId, productionTask, sources, materials, materialInputs?.files ?? [], permissionFeedback, questionAnswers, claimed.outputs, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
           + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
           + (operatorMailbox ? " " + operatorToolsContract : "")
@@ -857,7 +861,7 @@ export class OperatorCoordinator {
     }
   }
 
-  private taskFor(unit: BusinessUnit, runId: string, productionTask: Awaited<ReturnType<typeof operatorTask>>, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
+  private taskFor(unit: BusinessUnit, runId: string, productionTask: Awaited<ReturnType<typeof operatorTask>>, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], questionAnswers: import("./operator-question").QuestionAnswer[], previousOutputs: string[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
     const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
     const projectRequirements = requirements ?? (typeof project?.metadata.requirements === "string" ? project.metadata.requirements.trim() : "");
     const positions = new Map(mounted.map((file) => [`${file.artifactId}:${file.position}`, file]));
@@ -907,7 +911,8 @@ export class OperatorCoordinator {
       promptText(locale, "operator.inputs"),
       JSON.stringify({ projectSources: sources, materials: inputs, productionTask, runtimeRevision, machineRevision: activeMachineRevision,
         ...(resourceBindings.length ? { resourceBindings } : {}),
-        ...(permissionFeedback.length ? { permissionFeedback } : {}) }),
+        ...(permissionFeedback.length ? { permissionFeedback } : {}),
+        ...(questionAnswers.length ? { questionAnswers, previousOutputs } : {}) }),
       promptText(locale, "operator.complete"),
     ].join("\n");
   }

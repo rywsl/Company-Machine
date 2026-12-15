@@ -2986,6 +2986,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          }
          if (!token) return response({ error: "claim_token is required" }, 400);
          if ((card.status === "answered" || card.status === "validated" || card.status === "applied") && card.claimToken === token) {
+           if (card.kind === "foreman_question") {
+             const value = (input.answer as { value?: unknown } | undefined)?.value;
+             if (typeof value !== "string" || card.answer?.value !== value.trim()) {
+               return response({ code: "FOREMAN_QUESTION_ANSWER_CONFLICT", message: "此问题已有其他答案，请刷新后核对" }, 409);
+             }
+           }
            if (card.kind === "secret_request") {
              const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
              if (requestId) await business.resumeResourceRuns(requestId);
@@ -3004,6 +3010,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (card.kind === "foreman_question") {
            const result = await business.answerForemanQuestion(card.id, token, safeAnswer, by);
            if (!result) return response({ error: "问题领取已失效或原厂长会话当前无法继续" }, 409);
+           if (result.operatorRunId) dispatch("operator", result.operatorRunId, business, dispatchers, true);
            if (result.dispatchId) {
              const inboxId = result.dispatchId;
              const retry = dispatchers.retryForeman;

@@ -1,3 +1,4 @@
+import { questionPrompt } from "./operator-question";
 import { operatorSignalForTurn } from "./operator-signal";
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile } from "./async-db";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
@@ -451,14 +452,17 @@ export class AsyncForemanCoordinator {
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
         : undefined;
       if (workspace) mkdirSync(workspace, { recursive: true });
+      const originalQuestion = typeof metadata.signal_id === "string" && metadata.signal_kind === "question"
+        ? await store.getPendingOperatorQuestion(id, metadata.signal_id) : undefined;
       const createQuestionCard = async (question: ForemanQuestion) => {
-        const card = await store.createHumanActionCard({
-          kind: "foreman_question", title: question.summary, summary: question.summary, detail: question.detail,
-          businessSystemId: systemId, projectId, sourceRef: id, payload: { options: question.options, allowCustomInput: question.allowCustomInput !== false, ...(question.decisionKey ? { decisionKey: question.decisionKey } : {}) },
-          answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
-          idempotencyKey: `foreman-question:${id}:${question.summary}:${JSON.stringify({ options: question.options, allowCustomInput: question.allowCustomInput !== false, decisionKey: question.decisionKey ?? null })}`,
-        });
-        await store.appendEvent("human-action.updated", { id: card.id, kind: card.kind, status: card.status, businessSystemId: card.businessSystemId, projectId: card.projectId });
+        if (question.signalId && (!plan.canWrite || readOnlyResult || question.signalId !== metadata.signal_id)) {
+          throw new Error("OPERATOR_QUESTION_UNAVAILABLE");
+        }
+        const result = await store.pauseForForemanQuestion(id, claimToken, question, systemId, projectId);
+        return { paused: result.paused, answer: result.answer };
+      };
+      const closeQuestionTurn = () => {
+        void turn.close();
       };
       if (this.options.foremanFetch) {
         const systems = new Set(systemId ? [systemId] : projectId ? [] : (await this.options.store.listBusinessSystems()).map(({ id }) => id));
@@ -480,7 +484,13 @@ export class AsyncForemanCoordinator {
               "SELECT 1 FROM operator_faults WHERE signal_id=?").get(metadata.signal_id)),
             onConfigurationChecked: async (unitId, readiness) => { await store.appendEvent("operator.configuration.checked", { inboxId: id, unitId, readiness }); },
             onQuestion: createQuestionCard,
-            onQuestionAccepted: async () => { await store.pauseForemanMessage(id); void turn.close(); },
+            onQuestionAccepted: closeQuestionTurn,
+            onQuestionAnswer: originalQuestion && (async (signalId, value) => {
+              if (signalId !== originalQuestion.signalId) throw new Error("OPERATOR_QUESTION_STALE");
+              const result = await store.answerOperatorQuestion(id, claimToken, signalId, value);
+              if (result.resumed) void this.onProgress?.(result.runId).catch(() => undefined);
+              return result.answer;
+            }),
             redactText: (text) => redactForemanText(text, credential?.value),
             traceRedact: (text) => credential?.value ? text.replaceAll(credential.value, "[REDACTED]") : text,
             traceNow: () => store.timestamp(),
@@ -557,7 +567,7 @@ export class AsyncForemanCoordinator {
       const appendedContext = appendedSession
         ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
         : "";
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}${context}${decisionPrompt}`;
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}${context}${decisionPrompt}${questionPrompt(originalQuestion)}`;
       if (!await store.ownsForemanClaim(id, claimToken)) return;
       const recordOfficialSession = async (sessionId: string) => {
         if (recovering && resumeId && sessionId !== resumeId) throw new Error("foreman-session-resume-mismatch");
@@ -636,9 +646,7 @@ export class AsyncForemanCoordinator {
               ...metadata,
               ...(typeof metadata.summary !== "string" && typeof event.text === "string" ? { summary: event.text } : {}),
             }, true);
-            if (question) {
-              await createQuestionCard(question);
-              await store.pauseForemanMessage(id);
+            if (question && (await createQuestionCard(question)).paused) {
               await turn.close();
               return "foreman-question";
             }
@@ -937,7 +945,8 @@ export class AsyncOperatorCoordinator {
 
   private async reportSignal(unit: BusinessUnit, claimed: UnitRun, data: Record<string, unknown>,
     source: "harness" | "script", claimId: string, outputs: Set<string>): Promise<boolean> {
-    const input = operatorSignalForTurn(unit, claimed, source, data);
+    const prior = await this.options.store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
+    const input = operatorSignalForTurn(unit, claimed, source, data, prior.length);
     const outcome = await this.options.store.recordOperatorSignalAndWake({ ...input }, claimId,
       input.requiresAction ? "waiting-foreman-action" : undefined, [...outputs]);
     if (!outcome.signal.id) throw new Error("operator-signal-claim-lost");
@@ -1027,12 +1036,14 @@ export class AsyncOperatorCoordinator {
       for (const { source, index } of mounted?.mounts ?? []) mounts.push({ source, target: materialInputRoot + "/" + index, readonly: true });
       if (machineWorkspace) mounts.push({ source: machineWorkspace, target: machineWorkspaceTarget, readonly: false });
       const permissionFeedback = await store.getOperatorPermissionFeedback(unitRunId);
+      const questionAnswers = await store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
       const input = {
         version: 1, runId, unit: { id: unitId, name: unit.name, projectId, businessSystemId },
         ...(project ? { project: { id: project.id, name: project.name, requirements: project.metadata.requirements,
           sources: prepared?.facts ?? projectSourceFacts({ ...project, sources }, false) } } : { requirements: unit.metadata.requirements }),
         productionTask: await operatorTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
         inputs: claimed.inputs, machines, ...(permissionFeedback.length ? { permissionFeedback } : {}),
+          ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),
         materials: materials.map(({ ref, record }) => ({ ref, record: record && {
           id: record.id, kind: record.kind, record_type: record.recordType, title: record.title,
           description: record.description, summary: record.summary, purpose: record.purpose,
@@ -1237,6 +1248,7 @@ export class AsyncOperatorCoordinator {
       if (resuming && (!definition.supportsResume || !execution.resumeId)) throw new Error("operator-session-checkpoint-unavailable");
       await verifyOwnership();
       const permissionFeedback = await store.getOperatorPermissionFeedback(claimed.id);
+      const questionAnswers = await store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
       const network = profile.image ? operatorContainerNetwork(profile.network) : "none";
       if (developer && this.options.machineDevelopment) {
         machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
@@ -1277,6 +1289,7 @@ export class AsyncOperatorCoordinator {
           productionTask: await operatorTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
           runtimeRevision: revision,
           ...(permissionFeedback.length ? { permissionFeedback } : {}),
+          ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),
           ...(resourceBindings.length ? { resourceBindings } : {}),
         }),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")

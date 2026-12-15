@@ -48,8 +48,12 @@ const entries: Capability[] = [
   capability("management.capabilities", "read", "turn", "", "prefix"),
   capability("management.help", "read", "turn", "op"),
   {
-    ...capability("operator.signal", "write", "turn", "kind summary options", "detail"),
+    ...capability("operator.signal", "write", "turn", "kind summary options", "detail allow_custom signalId requestId"),
     description: "需要用户选择时提交 kind=question、summary、detail、options[{value,label}]，需要自由回答时可加 allow_custom=true。成功后本轮暂停，用户回答会追加到同一 Foreman 会话。",
+  },
+  {
+    ...capability("business.question.answer", "write", "turn", "signalId value"),
+    description: "仅依据已确认的决定回答本轮工位普通问题。需要用户选择时用 operator.signal 转交原 signalId、选项和自定义规则。",
   },
   capability("foreman.diagnostics.get", "read", "turn"),
   capability("foreman.experience.list", "read", "experience", "", "key"),
