@@ -287,7 +287,7 @@ export class ForemanCoordinator {
     const sources = new ForemanSources();
     let persistentProfile = false;
     let officialId: string | undefined;
-    const stopped = () => this.closed || owner.cancelled || owner.paused;
+    const stopped = () => this.closed || owner.cancelled || owner.paused || !this.options.store.ownsForemanClaim(id, claimToken);
     const planning = message.foreman_mode === "plan";
     const executingPlan = typeof message.foreman_plan_source === "string";
     const notify = (event: Parameters<EventBus["notifyCommitted"]>[0]) => this.options.events.notifyCommitted(event);
@@ -300,8 +300,8 @@ export class ForemanCoordinator {
     }, (value) => redactForemanText(value, credential?.value), planning, executingPlan);
     const fail = (reason: string, recoverableSessionId = officialId) => {
       const recoverable = Boolean(persistentProfile && definition.supportsResume && recoverableSessionId);
-      if (recoverable) this.options.store.saveForemanSession(profile.id, recoverableSessionId!);
       const event = this.options.store.failForemanMessage(id, { sessionId: recoverableSessionId ?? sessionId, harness: definition.id, reason, recoverable }, claimToken);
+      if (event && recoverable) this.options.store.saveForemanSession(profile.id, recoverableSessionId!, id);
       if (event) this.options.events.notifyCommitted(event);
     };
     try {

@@ -43,6 +43,7 @@ export const cancelledRetryContext = `
   LEFT JOIN action_requests action ON action.source_id=signal.id AND action.source='operator_signal' AND action.run_id=run.id AND action.unit_run_id=unit.id
   LEFT JOIN operator_faults fault ON fault.signal_id=signal.id AND fault.unit_run_id=unit.id
   WHERE signal.id=? AND run.id=? AND unit.id=? AND business.id=?
+    AND (signal.attempt IS NULL OR signal.attempt=unit.attempt)
 `;
 
 export function cancelledRetrySignal(message: TalkMessage) {

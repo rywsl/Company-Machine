@@ -236,6 +236,73 @@ for (const mode of ["sync", "async"] as const) {
   });
 }
 
+test("run cancellation and retry retire pending questions, clarification cards and obsolete sessions", { timeout: 30_000 }, async () => {
+  for (const mode of ["sync", "async"] as const) {
+    for (const scenario of ["linked", "clarification", "resource", "failed-run", "claimed"] as const) {
+      const signal = scenario === "resource" ? { type: question.type, kind: "resource_request", summary: "Prepare records" } : question;
+      const f = await fixture(mode, () => output(signal, done));
+      try {
+        await f.dispatch();
+        const [{ foreman_inbox_id: inbox, source_id: signalId }] = await f.actions();
+        if (f.sync) {
+          expect(f.sync.claimForemanMessage(inbox, "old-turn")).toBeDefined();
+          f.sync.saveForemanSession("unrelated", "keep", "another-inbox");
+        } else {
+          const store = f.asyncStore!;
+          await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", baseUrl: "", mode: "session" });
+          const profile = (await store.listHarnessProfiles()).find(item => item.role === "foreman")!;
+          expect(await store.claimForemanExecution(inbox, "old-turn", { systemId: f.system.id, projectId: f.project.id }, profile)).toBeDefined();
+          expect(await store.saveForemanExecutionSession(inbox, "old-turn", "obsolete")).toBe(true);
+          await store.db.query("INSERT INTO async_foreman_sessions(scope_key,source_inbox_id,official_session_id) VALUES (?,?,?)")
+            .run("unrelated", "another-inbox", "keep");
+        }
+        const ask = () => f.store.pauseForForemanQuestion(inbox, "old-turn", {
+          ...question, allowCustomInput: false, ...(["linked", "failed-run"].includes(scenario) && { signalId }),
+        }, f.system.id, f.project.id, { profileId: "current", sessionId: "obsolete" });
+        if (scenario !== "claimed") expect((await ask()).paused).toBe(true);
+        const card = (await f.store.listHumanActionCards()).find(item => item.sourceRef === inbox);
+        if (scenario !== "claimed") expect(card).toBeDefined();
+        const claimed = card && await f.store.claimHumanActionCard(card.id, "tester");
+        if (card) expect(claimed?.claimToken).toBeDefined();
+        if (scenario === "failed-run") {
+          // A sibling branch can fail while this Operator is still waiting.
+          await f.store.db.query("UPDATE business_runs SET status='failed' WHERE id=?").run(f.run.id);
+        } else {
+          await f.store.cancelBusinessRun(f.run.id);
+          expect((await f.store.getForemanMessage(inbox))?.status).toBe("cancelled");
+        }
+        await f.store.retryBusinessRun(f.run.id);
+        expect(await f.row()).toMatchObject({ status: "queued", attempt: 2 });
+        expect((await f.actions()).find(action => action.source_id === signalId)?.status).toBe("cancelled");
+        expect((await f.store.listOperatorSignals(f.system.id)).find(item => item.id === signalId)?.status).toBe("cancelled");
+        expect((await f.store.getForemanMessage(inbox))?.status).toBe("cancelled");
+        expect(await f.store.retryCancelledForemanTurn(inbox)).toMatchObject({ code: "FOREMAN_RETRY_SOURCE_INACTIVE" });
+        await expect(Promise.resolve().then(ask)).rejects.toThrow("FOREMAN_QUESTION_CLAIM_LOST");
+        if (f.sync) {
+          expect(f.sync.foremanSession("current")).toBeUndefined();
+          expect(f.sync.foremanSession("unrelated")).toBe("keep");
+        } else {
+          const rows = await f.store.db.query("SELECT official_session_id FROM async_foreman_sessions WHERE official_session_id IS NOT NULL OR inbox_id IS NOT NULL").all();
+          expect(rows).toEqual([{ official_session_id: "keep" }]);
+          expect((await f.asyncStore!.getForemanExecution(inbox))?.resumeId).toBeUndefined();
+        }
+        await f.dispatch();
+        expect(await f.row()).toMatchObject({ status: "waiting_resources", attempt: 2 });
+        const next = (await f.actions()).find(action => action.status === "open")!;
+        expect(next.foreman_inbox_id).not.toBe(inbox);
+        if (claimed) {
+          expect((await f.store.listHumanActionCards()).find(item => item.id === claimed.id)?.status).toBe("cancelled");
+          expect(await f.store.answerForemanQuestion(claimed.id, claimed.claimToken!, { action: "select", value: "USD" }, "tester")).toBeUndefined();
+        }
+        expect(await f.store.getOperatorQuestionAnswers(f.id, 2)).toEqual([]);
+        expect((await f.store.getForemanMessage(inbox))?.status).toBe("cancelled");
+        expect((await f.store.getForemanMessage(next.foreman_inbox_id))?.status).toBe("queued");
+        expect((await f.row())?.status).toBe("waiting_resources");
+      } finally { await f.close(); }
+    }
+  }
+});
+
 test("question cards separate identical text across rounds and replay the same named request", () => {
   const data = { ...question, requestId: "item-1", allowCustomInput: false };
   const now = new Date().toISOString();

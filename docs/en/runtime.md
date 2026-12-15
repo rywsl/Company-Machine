@@ -69,6 +69,8 @@ An Operator question waits for the Foreman by default. Use `requires_action=fals
 
 The Foreman may use `business.question.answer` with `signalId` and `value` when the user has already confirmed the decision. Otherwise the Foreman can ask via `operator.signal` with the original `signalId`, options and custom input rule. Only a linked answer resumes the Operator. Its next input includes `questionAnswers` and `previousOutputs`. Give each new user question a fresh `requestId`. Retrying an answered request returns the original answer without pausing.
 
+Cancelling a run or replacing an attempt also cancels its pending questions and clarification cards. If you see an outdated card, refresh the task list and answer only the current request.
+
 ## Testing private Machine revisions
 
 A Developer Operator can pass the `revisionId` from `machine.dev.commit` to `machine.call`. A receipt with `trial=true` uses isolated test state. Trial products cannot count toward production acceptance. The trial cannot connect to the published PostgreSQL database. The Foreman still controls publication.
