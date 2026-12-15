@@ -624,10 +624,10 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
 
 function reported(op: string, value: unknown, scope: Scope): unknown {
   if (setupOperations.has(op) && object(value) && (value.architecture || op === "business.operator.ensure")) {
-    const { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, status, reviewId,
+    const { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, operatorReadiness, status, reviewId,
       baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
       nextAction, hint, idempotent, unit, conversion, graph } = value;
-    return { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, status, reviewId,
+    return { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, operatorReadiness, status, reviewId,
       baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
       nextAction, hint, idempotent, unit, conversion, graph };
   }

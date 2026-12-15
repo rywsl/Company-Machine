@@ -802,14 +802,15 @@ export class AsyncBusinessStore {
       const rows = await db.query("SELECT * FROM business_units WHERE business_system_id=? ORDER BY kind,created_at,id").all(systemId);
       const units = rows.map((row: any) => this.businessUnitFromRow(row));
       const reservations = await db.query("SELECT * FROM production_operator_reservations WHERE business_system_id=?").all(systemId) as Reservation[];
-      const plan = planSetup(request, system, units, reservations);
+      const safeInput = redactStoredValue(request.input) as Record<string, unknown>;
+      const plan = planSetup({ ...request, input: safeInput }, system, units, reservations);
       if (plan.review) {
         const { id, stageKey, projectId, origin } = plan.review;
         const source = await db.query<{ metadata: string }>(setupReviewOrigin).get(origin);
         const metadata = parseJson(source?.metadata);
         if (metadata.project_id !== projectId || metadata.business_system_id !== systemId) return { ...plan, event: undefined };
-        const prior = await db.query<{ review_id: string }>("SELECT review_id FROM production_operator_reviews WHERE id=?").get(id);
-        if (prior) return setupReviewQueued(prior.review_id, true);
+        const prior = await db.query<{ review_id: string; returned_at?: string }>("SELECT review_id,returned_at FROM production_operator_reviews WHERE id=?").get(id);
+        if (prior) return setupReviewQueued(prior.review_id, true, !!prior.returned_at);
         const task = await this.insertForemanTalk(db, setupReviewTask(systemId, stageKey, projectId));
         await db.query(insertSetupReview).run(id, systemId, projectId, stageKey, origin, task.envelope.id);
         return setupReviewQueued(task.envelope.id, false);

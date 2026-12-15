@@ -82,6 +82,9 @@ const entries: Capability[] = [
   {
     ...capability("business.operator.ensure", "write", "project", "systemId stageKey name", "requestSystemReview", "business.units business.architecture"),
     description: "当前项目执行轮复用或预留普通生产工位，返回 primaryOperatorId。提交架构后使用 business.script.update 或 business.bind 配置。阶段键跨项目冲突时可显式指定 requestSystemReview=true，请本业务系统厂长独立审核。",
+    parameterSchema: { type: "object", required: Object.keys(productionArguments["business.operator.ensure"]), properties: {
+      systemId: { type: "string" }, stageKey: { type: "string" }, name: { type: "string" }, requestSystemReview: { type: "boolean" },
+    } },
     examples: [productionArguments["business.operator.ensure"]],
   },
   capability("business.operator.create", "write", "system", "systemId name", "requirements harness model", "business.units"),
@@ -107,11 +110,13 @@ const entries: Capability[] = [
   capability("business.artifact", "write", "project", "projectId kind ref summary", "recordType files phaseKey status version supersedes", "business.artifacts business.materials"),
   {
     ...capability("business.artifact.record", "write", "project", "projectId unitId kind ref summary", "recordType files phaseKey status version supersedes runId unitRunId attempt inputs outputs lineage producer metadata", "business.artifacts business.materials business.conversions"),
+    description: "按 unitId 登记普通业务产物，ref 可以是 artifact://captured/1 等业务引用。实际交付需要 Machine 证明。",
     examples: [productionArguments["business.artifact.record"]],
     parameterSchema: { type: "object", required: Object.keys(productionArguments["business.artifact.record"]), properties: { projectId: { type: "string" }, kind: { type: "string" }, ref: { type: "string" }, summary: { type: "string" }, recordType: { type: "string", enum: ["artifact"] }, status: { type: "string", enum: ["staged", "produced", "validated", "archived", "superseded", "rejected"] }, unitId: { type: "string" }, runId: { type: "string" }, unitRunId: { type: "string" }, attempt: { type: "integer", minimum: 1 }, inputs: { type: "array", items: { type: "string" } }, outputs: { type: "array", items: { type: "string" } }, lineage: { type: "array", items: { type: "string" } } } },
   },
   {
     ...capability("business.material.register", "write", "project", "projectId kind ref summary", "files phaseKey status version supersedes unitId runId unitRunId attempt inputs outputs lineage producer metadata", "business.materials"),
+    description: "登记项目材料，ref 可以是 material://source/1 等业务引用，禁止本机路径和秘密引用。",
     examples: [productionArguments["business.material.register"]],
     parameterSchema: { type: "object", required: Object.keys(productionArguments["business.material.register"]), properties: { projectId: { type: "string" }, kind: { type: "string" }, ref: { type: "string" }, summary: { type: "string" }, recordType: { type: "string", enum: ["material"] }, status: { type: "string", enum: ["staged", "produced", "validated", "archived", "superseded", "rejected"] }, unitId: { type: "string" }, runId: { type: "string" }, unitRunId: { type: "string" }, attempt: { type: "integer", minimum: 1 }, inputs: { type: "array", items: { type: "string" } }, outputs: { type: "array", items: { type: "string" } }, lineage: { type: "array", items: { type: "string" } } } },
   },
@@ -126,6 +131,7 @@ const entries: Capability[] = [
   capability("business.conversions", "read", "system", "systemId"),
   {
     ...capability("business.graph", "write", "system", "systemId", "graph architecture expectedRevision", "business.units business.architecture"),
+    description: "预检 valid=true 后一次提交互相依赖的单元、端口和转换，expectedRevision 填预检回执的 baseRevision。出现版本冲突时重新读取并合并。",
     parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, expectedRevision: { type: "string", description: "读取或预检返回的 baseRevision，覆盖已有架构时必填" }, graph: { type: "object", description: "兼容图结构；建议改用 architecture" }, architecture: { type: "object", description: "mao.business-architecture/1" } } },
   },
   capability("business.graph.release.publish", "write", "system", "systemId releaseId", "expectedInputChanges"),
