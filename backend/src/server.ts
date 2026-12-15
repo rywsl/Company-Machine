@@ -83,7 +83,7 @@ import { readGovernedRegistry } from "./legacy/registry-config";
 import { loadSnapshot, type Snapshot } from "./legacy/snapshot";
 import { RuntimeRevisionStore, validateOperatorSandboxGrant } from "./runtime-revisions";
 import { IngressService } from "./ingress";
-import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryAuthKind, type DeliveryEventType } from "./delivery-webhooks";
+import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryEventType } from "./delivery-webhooks";
 import { foremanUnavailableGraceSeconds, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
 import { releaseHealth } from "./factory-releases";
@@ -2443,7 +2443,33 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以修改交付回调" }, 403);
       if (request.method === "DELETE") { deliveries.delete(id); events.publish("delivery-webhook.deleted", { id, businessSystemId: existing.businessSystemId }); return response({ deleted: true, id }); }
       try {
-        const body = await readJson(request); const updated = deliveries.update(id, { targetUrl: typeof body.target_url === "string" ? body.target_url : undefined, eventTypes: Array.isArray(body.event_types) ? body.event_types.filter((item: unknown): item is DeliveryEventType => typeof item === "string" && DELIVERY_EVENT_TYPES.includes(item as DeliveryEventType)) : undefined, secretRef: typeof body.secret_ref === "string" ? body.secret_ref : undefined, authKind: body.auth_kind === "bearer" || body.auth_kind === "hmac-sha256" ? body.auth_kind as DeliveryAuthKind : undefined, enabled: typeof body.enabled === "boolean" ? body.enabled : undefined, maxAttempts: typeof body.max_attempts === "number" ? body.max_attempts : undefined, backoffSeconds: typeof body.backoff_seconds === "number" ? body.backoff_seconds : undefined, timeoutSeconds: typeof body.timeout_seconds === "number" ? body.timeout_seconds : undefined });
+        const body = await readJson(request);
+        const patch: Parameters<DeliveryWebhookManager["update"]>[1] = {};
+        for (const [key, field] of [["target_url", "targetUrl"], ["secret_ref", "secretRef"]] as const) {
+          const value = body[key];
+          if (value === undefined) continue;
+          if (typeof value !== "string") throw new Error(key + " must be a string");
+          patch[field] = value;
+        }
+        for (const [key, field] of [["max_attempts", "maxAttempts"], ["backoff_seconds", "backoffSeconds"], ["timeout_seconds", "timeoutSeconds"]] as const) {
+          const value = body[key];
+          if (value === undefined) continue;
+          if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(key + " must be a number");
+          patch[field] = value;
+        }
+        if (body.enabled !== undefined) {
+          if (typeof body.enabled !== "boolean") throw new Error("enabled must be a boolean");
+          patch.enabled = body.enabled;
+        }
+        if (body.auth_kind !== undefined) {
+          if (body.auth_kind !== "bearer" && body.auth_kind !== "hmac-sha256") throw new Error("auth_kind is invalid");
+          patch.authKind = body.auth_kind;
+        }
+        if (body.event_types !== undefined) {
+          if (!Array.isArray(body.event_types) || !body.event_types.every((item) => DELIVERY_EVENT_TYPES.includes(item as DeliveryEventType))) throw new Error("event_types is invalid");
+          patch.eventTypes = body.event_types;
+        }
+        const updated = deliveries.update(id, patch);
         return response(updated);
       } catch (error) { return response({ code: "DELIVERY_WEBHOOK_INVALID", message: error instanceof Error ? error.message : "invalid delivery webhook" }, 400); }
     }
