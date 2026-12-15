@@ -2986,7 +2986,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          }
          if (!token) return response({ error: "claim_token is required" }, 400);
          if ((card.status === "answered" || card.status === "validated" || card.status === "applied") && card.claimToken === token) {
-           if (card.kind === "foreman_question") {
+           if (card.kind === "foreman_question" && card.payload.round !== undefined) {
              const value = (input.answer as { value?: unknown } | undefined)?.value;
              if (typeof value !== "string" || card.answer?.value !== value.trim()) {
                return response({ code: "FOREMAN_QUESTION_ANSWER_CONFLICT", message: "此问题已有其他答案，请刷新后核对" }, 409);

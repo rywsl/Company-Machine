@@ -42,89 +42,94 @@ test("async recovery dispatches no paused approval and resumes only its original
   }
 });
 
-for (const mode of ["sync", "async"] as const) {
-  test(`${mode} commits a scoped Foreman question answer and the original inbox continuation exactly once`, { timeout: 30_000 }, async () => {
-    const root = mkdtempSync(join(tmpdir(), "mao-question-api-"));
-    const dispatched: string[] = [];
-    const app = mode === "sync"
-      ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false })
-      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, ensureRuntime: async () => {},
-        dispatchers: { retryForeman: (id) => { dispatched.push(id); } } });
-    try {
-      const store = await app.store;
-      const system = await store.createBusinessSystem({ name: "决策隔离" });
-      const project = "createProject" in store
-        ? await store.createProject({ name: "项目", businessSystemId: system.id })
-        : store.createIntake({ name: "项目", business_system_id: system.id });
-      const metadata = { business_system_id: system.id, project_id: project.id };
-      const scope = foremanPlanScope(metadata);
-      const ask = async (decisionKey: string) => {
-        const { envelope } = await store.enqueueForemanTalk({ role: "user", body: "选择存储", metadata });
-        const sourceRef = envelope.id;
-        if ("pauseForemanTurn" in store) store.pauseForemanTurn(sourceRef, "queued");
-        else await store.pauseForemanMessage(sourceRef);
-        const input = { kind: "foreman_question" as const, businessSystemId: system.id, projectId: project.id,
-          sourceRef, title: "存储", summary: "选择存储", idempotencyKey: sourceRef, payload: { decisionKey, options: ["local", "remote"] } };
-        const card = await store.createHumanActionCard(input);
-        const claimed = await store.claimHumanActionCard(card.id, "tester");
-        const submit = (token = claimed!.claimToken, value = "local") => app.fetch(new Request(
-          "http://localhost/api/v1/human-actions/" + card.id + "/answer", { method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify({ claim_token: token, answer: { action: "select", value } }) }));
-        const replies = async () => (await store.listTalkMessages()).filter(item => item.metadata.foreman_question_id === card.id);
-        return { sourceRef, input, card, submit, replies, token: claimed!.claimToken! };
-      };
-      const question = await ask("storage");
-      expect((await question.submit("invalid")).status).toBe(409);
-      expect(await question.replies()).toHaveLength(0);
-      expect(await store.listForemanDecisions(foremanPlanScope({}))).toHaveLength(0);
-      expect(await store.listForemanDecisions(scope)).toMatchObject([{ decisionKey: "storage", status: "pending", sourceTurnId: question.sourceRef }]);
-      const answers = await Promise.all([question.submit(), question.submit()]);
-      expect(answers.map(r => r.status)).toEqual([200, 200]);
-      expect((await question.submit(undefined, "remote")).status).toBe(200);
-      await store.createHumanActionCard(question.input);
-      expect(await question.replies()).toMatchObject([{ body: "local", metadata: { inbox_id: question.sourceRef } }]);
-      expect(await store.db.query("SELECT id FROM human_action_answers WHERE card_id=?").all(question.card.id)).toHaveLength(1);
-      expect((await store.getForemanMessage(question.sourceRef))?.status).toBe("queued");
-      expect(foremanDecisionContext(await store.listForemanDecisions(scope))).toMatchObject({
-        confirmedDecisions: [{ decisionKey: "storage", value: "local", sourceTurnId: question.sourceRef }], pendingDecisions: [] });
-      expect(await store.listForemanDecisions(foremanPlanScope({}))).toHaveLength(0);
-      expect(await store.listForemanDecisions(foremanPlanScope({ business_system_id: system.id }))).toHaveLength(0);
-      const cancelled = await ask("cancelled");
-      if ("cancelForemanTurn" in store) store.cancelForemanTurn(cancelled.sourceRef, "paused");
-      else await store.cancelForemanMessage(cancelled.sourceRef);
-      expect((await cancelled.submit()).status).toBe(409);
-      expect(await cancelled.replies()).toHaveLength(0);
-      expect((await store.listForemanDecisions(scope)).find(row => row.decisionKey === "cancelled")?.status).toBe("pending");
-      expect(await store.db.query("SELECT id FROM human_action_answers WHERE card_id=?").all(cancelled.card.id)).toHaveLength(0);
-      const mismatch = await ask("mismatch");
-      await store.db.query("UPDATE human_action_cards SET project_id=NULL WHERE id=?").run(mismatch.card.id);
-      expect((await mismatch.submit()).status).toBe(409);
-      expect(await mismatch.replies()).toHaveLength(0);
-      const rollback = await ask("rollback");
-      await store.db.query(`CREATE TRIGGER fail_confirmation BEFORE UPDATE ON foreman_decisions
-        WHEN NEW.status='confirmed' BEGIN SELECT RAISE(ABORT, 'simulate failed decision write'); END`).run();
-      const rejectWrite = async () => store.answerForemanQuestion(rollback.card.id, rollback.token,
-        { action: "select", value: "local" }, "tester");
-      await expect(rejectWrite()).rejects.toThrow(mode === "sync" ? "simulate failed decision write" : "sqlite provider operation failed");
-      expect(await rollback.replies()).toHaveLength(0);
-      expect(await store.db.query("SELECT id FROM human_action_answers WHERE card_id=?").all(rollback.card.id)).toHaveLength(0);
-      expect((await store.getForemanMessage(rollback.sourceRef))?.status).toBe("paused");
-      expect((await store.listHumanActionCards()).find(card => card.id === rollback.card.id)?.status).toBe("claimed");
-      await store.db.query("DROP TRIGGER fail_confirmation").run();
-      if (mode === "async") expect(dispatched).toEqual([question.sourceRef]);
-      expect((await rollback.submit()).status).toBe(200);
-      expect(await rollback.replies()).toHaveLength(1);
-      if (mode === "async") expect(dispatched).toEqual([question.sourceRef, rollback.sourceRef]);
-      for (const value of [false, 0, null, ["local"], { key: "value" }]) {
-        await store.saveForemanDecision(scope, "typed", value, question.sourceRef);
-        expect((await store.listForemanDecisions(scope)).find(row => row.decisionKey === "typed")?.value).toEqual(value);
-      }
-    } finally {
-      await app.shutdown();
-      rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
-    }
-  });
+test("sync commits a scoped Foreman question answer and the original inbox continuation exactly once", { timeout: 30_000 }, () => scopedAnswer("sync"));
+test("async commits a scoped Foreman question answer and the original inbox continuation exactly once", { timeout: 30_000 }, () => scopedAnswer("async"));
 
+async function scopedAnswer(mode: "sync" | "async") {
+  const root = mkdtempSync(join(tmpdir(), "mao-question-api-"));
+  const dispatched: string[] = [];
+  const app = mode === "sync"
+    ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false })
+    : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, ensureRuntime: async () => {},
+      dispatchers: { retryForeman: (id) => { dispatched.push(id); } } });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "决策隔离" });
+    const project = "createProject" in store
+      ? await store.createProject({ name: "项目", businessSystemId: system.id })
+      : store.createIntake({ name: "项目", business_system_id: system.id });
+    const metadata = { business_system_id: system.id, project_id: project.id };
+    const scope = foremanPlanScope(metadata);
+    const ask = async (decisionKey: string) => {
+      const { envelope } = await store.enqueueForemanTalk({ role: "user", body: "选择存储", metadata });
+      const sourceRef = envelope.id;
+      if ("pauseForemanTurn" in store) store.pauseForemanTurn(sourceRef, "queued");
+      else await store.pauseForemanMessage(sourceRef);
+      const input = { kind: "foreman_question" as const, businessSystemId: system.id, projectId: project.id,
+        sourceRef, title: "存储", summary: "选择存储", idempotencyKey: sourceRef, payload: { decisionKey, options: ["local", "remote"] } };
+      const card = await store.createHumanActionCard(input);
+      const claimed = await store.claimHumanActionCard(card.id, "tester");
+      const submit = (token = claimed!.claimToken, value = "local") => app.fetch(new Request(
+        "http://localhost/api/v1/human-actions/" + card.id + "/answer", { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ claim_token: token, answer: { action: "select", value } }) }));
+      const replies = async () => (await store.listTalkMessages()).filter(item => item.metadata.foreman_question_id === card.id);
+      return { sourceRef, input, card, submit, replies, token: claimed!.claimToken! };
+    };
+    const question = await ask("storage");
+    expect((await question.submit("invalid")).status).toBe(409);
+    expect(await question.replies()).toHaveLength(0);
+    expect(await store.listForemanDecisions(foremanPlanScope({}))).toHaveLength(0);
+    expect(await store.listForemanDecisions(scope)).toMatchObject([{ decisionKey: "storage", status: "pending", sourceTurnId: question.sourceRef }]);
+    const answers = await Promise.all([question.submit(), question.submit()]);
+    expect(answers.map(r => r.status)).toEqual([200, 200]);
+    const duplicate = await question.submit(undefined, "remote");
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toMatchObject({ answer: { value: "local" } });
+    await store.createHumanActionCard(question.input);
+    expect(await question.replies()).toMatchObject([{ body: "local", metadata: { inbox_id: question.sourceRef } }]);
+    expect(await store.db.query("SELECT id FROM human_action_answers WHERE card_id=?").all(question.card.id)).toHaveLength(1);
+    expect((await store.getForemanMessage(question.sourceRef))?.status).toBe("queued");
+    expect(foremanDecisionContext(await store.listForemanDecisions(scope))).toMatchObject({
+      confirmedDecisions: [{ decisionKey: "storage", value: "local", sourceTurnId: question.sourceRef }], pendingDecisions: [] });
+    expect(await store.listForemanDecisions(foremanPlanScope({}))).toHaveLength(0);
+    expect(await store.listForemanDecisions(foremanPlanScope({ business_system_id: system.id }))).toHaveLength(0);
+    const cancelled = await ask("cancelled");
+    if ("cancelForemanTurn" in store) store.cancelForemanTurn(cancelled.sourceRef, "paused");
+    else await store.cancelForemanMessage(cancelled.sourceRef);
+    expect((await cancelled.submit()).status).toBe(409);
+    expect(await cancelled.replies()).toHaveLength(0);
+    expect((await store.listForemanDecisions(scope)).find(row => row.decisionKey === "cancelled")?.status).toBe("pending");
+    expect(await store.db.query("SELECT id FROM human_action_answers WHERE card_id=?").all(cancelled.card.id)).toHaveLength(0);
+    const mismatch = await ask("mismatch");
+    await store.db.query("UPDATE human_action_cards SET project_id=NULL WHERE id=?").run(mismatch.card.id);
+    expect((await mismatch.submit()).status).toBe(409);
+    expect(await mismatch.replies()).toHaveLength(0);
+    const rollback = await ask("rollback");
+    await store.db.query(`CREATE TRIGGER fail_confirmation BEFORE UPDATE ON foreman_decisions
+      WHEN NEW.status='confirmed' BEGIN SELECT RAISE(ABORT, 'simulate failed decision write'); END`).run();
+    const rejectWrite = async () => store.answerForemanQuestion(rollback.card.id, rollback.token,
+      { action: "select", value: "local" }, "tester");
+    await expect(rejectWrite()).rejects.toThrow(mode === "sync" ? "simulate failed decision write" : "sqlite provider operation failed");
+    expect(await rollback.replies()).toHaveLength(0);
+    expect(await store.db.query("SELECT id FROM human_action_answers WHERE card_id=?").all(rollback.card.id)).toHaveLength(0);
+    expect((await store.getForemanMessage(rollback.sourceRef))?.status).toBe("paused");
+    expect((await store.listHumanActionCards()).find(card => card.id === rollback.card.id)?.status).toBe("claimed");
+    await store.db.query("DROP TRIGGER fail_confirmation").run();
+    if (mode === "async") expect(dispatched).toEqual([question.sourceRef]);
+    expect((await rollback.submit()).status).toBe(200);
+    expect(await rollback.replies()).toHaveLength(1);
+    if (mode === "async") expect(dispatched).toEqual([question.sourceRef, rollback.sourceRef]);
+    for (const value of [false, 0, null, ["local"], { key: "value" }]) {
+      await store.saveForemanDecision(scope, "typed", value, question.sourceRef);
+      expect((await store.listForemanDecisions(scope)).find(row => row.decisionKey === "typed")?.value).toEqual(value);
+    }
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+  }
+}
+
+for (const mode of ["sync", "async"] as const) {
   test(`${mode} persists the selected plan, scope and single execution across a restart`, { timeout: 30_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-plan-api-"));
     const path = join(root, "state.db");

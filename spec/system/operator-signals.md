@@ -40,6 +40,8 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 7. 在同一事务核对原信号、工位尝试、等待、收件箱及领取权，保存唯一 `returned` 回执，关闭问题并恢复原工位。人工答复还会追加至原对话。同值重放不重复派发，冲突答案拒绝覆盖。原尝试再次领取时通过 `questionAnswers` 获取问题、答案和来源，通过 `previousOutputs` 获取先前产物引用。
 8. 取消业务运行或重试替换尝试时，同一事务作废该尝试的未决阻塞信号、动作、收件箱、领取权，以及关联的提问、澄清和故障提示卡。已保存的会话仅在来源收件箱匹配时清理。迟到答复不能重新唤醒旧轮次或新尝试。纯通知和独立的工位故障核验保留原有生命周期。
 
+有提问轮次的卡片已答复后，再提交其他答案会报告冲突。历史卡片没有轮次，使用同一领取令牌重放时始终返回第一次保存的答案。两种情形都不能覆盖答案或再次派发。
+
 ## 6. 错误
 
 授权与能力预检共同核对运行、工位、尝试、信号、待办和当前等待。历史信号缺少尝试号时须精确匹配当前收件箱。取消或替换尝试时撤销未处理申请、关联卡片和领取权。过期申请返回 `PERMISSION_GRANT_SIGNAL_INVALID`。重复批准已生效申请只返回原回执，不能再次派发。未来授权仅用于当前未暂停的工位，不能用于解除等待。
@@ -47,6 +49,9 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 `OPERATOR_SIGNAL_INVALID` 指出非法字段和最小示例。邮箱可提交修正后的请求，官方事件和脚本的非法信号会使该尝试明确失败。只有 `permission_request` 可附结构化授权请求。缺少固定镜像时授权预检可报 `SANDBOX_GRANT_UNSUPPORTED`。问题选项无效或回答超长时拒绝提交。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/foreman-plans-api.test.ts#sync commits a scoped Foreman question answer and the original inbox continuation exactly once`
+- 验收：`backend/tests/foreman-plans-api.test.ts#async commits a scoped Foreman question answer and the original inbox continuation exactly once`
 
 - 验收：`backend/tests/operator-handoff.test.ts#run cancellation and retry retire pending questions, clarification cards and obsolete sessions`
 - 验收：`backend/tests/operator-signals.test.ts#cancels a claimed permission wait and rejects its late capability preflight after retry`

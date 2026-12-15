@@ -4308,7 +4308,7 @@ export class SqliteStore {
       const row = this.db.query(`SELECT * FROM human_action_cards WHERE id=? AND kind='foreman_question' AND claim_token=? AND ${visibleActionCard}`).get(id, token);
       if (!row || typeof answer.value !== "string") return undefined;
       const card = this.humanActionCardFromRow(row);
-      if (card.status === "answered") return card.answer?.value === answer.value
+      if (card.status === "answered") return card.payload.round === undefined || card.answer?.value === answer.value
         ? { card, events: [] as Event[], dispatchId: undefined, operatorRunId: undefined } : undefined;
       if (card.status !== "claimed" || !card.sourceRef) return undefined;
 
