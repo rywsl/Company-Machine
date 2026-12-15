@@ -1,6 +1,6 @@
 # MRL 1.0 语言规范（MAO Relation Language）
 
-> 状态：1.0　|　日期：2026-11-09　|　参考实现：`src/mrl/`（`mrl` 1.0.0）
+> 状态：1.0　|　日期：2026-11-09　|　参考实现：`backend/mrl/`（Bun / TypeScript），宿主调用与验证见 [运行时说明](typescript-runtime.md)
 >
 > MRL 是用来约束工厂系统边界的小型语言：**可运行、可验证、结果确定**。本文档规定它的值、类型、词法、文法、静态检查、求值语义、标准库、规则语言与错误码。
 > 一致性用例：`spec/mrl/conformance/expr/`、`spec/mrl/conformance/rules/`；工厂 profile 的用例（`factory/`）见 [factory-profile.md](factory-profile.md)。
@@ -17,7 +17,7 @@
 | 看懂一个错误码 | 9 |
 | 修改实现或一致性用例 | 全部；改完运行第 11 章的命令 |
 
-**记号**：`e ⇒ v` 表示表达式 e 求值得到 v；`e ⇒ MRL-X` 表示得到错误 MRL-X。“静态”指编译期（解析 + 静态检查），“运行期”指求值期。值按 `mrl eval` 的显示格式书写：字符串带双引号；float 总带小数点或指数（`2.0`、`1e+16`），因此 `2` 是 int、`2.0` 是 float。
+**记号**：`e ⇒ v` 表示表达式 e 求值得到 v；`e ⇒ MRL-X` 表示得到错误 MRL-X。“静态”指编译期（解析 + 静态检查），“运行期”指求值期。本文的示例值按 MRL 字面量格式书写：字符串带双引号；float 总带小数点或指数（`2.0`、`1e+16`），因此 `2` 是 int、`2.0` 是 float。
 
 ## 目录
 
@@ -44,9 +44,9 @@ MRL 由三部分组成，共用同一套词法、值域与标准库：
 
 | 部分 | 是什么 | 典型用途 | 宿主入口 | 命令行 |
 |---|---|---|---|---|
-| MRL-E 表达式 | CEL 语法的子集，语义另行精确规定 | 验收标准、命名属性、switch/until 条件、审批条件 | `compile_expr` | `mrl eval` |
-| MRL-T 模板 | 文本 + `{{ 表达式 }}` 插值 | 幂等键、步骤参数、配方与运行时模板 | `compile_template` | `mrl template` |
-| MRL-R 规则 | Datalog 风格的带类型关系规则 | 内核与宪法：从 Spec 抽取的事实推导诊断 `diag` | `Program.from_sources` | `mrl check`、`mrl run` |
+| MRL-E 表达式 | CEL 语法的子集，语义另行精确规定 | 验收标准、命名属性、switch/until 条件、审批条件 | `compileExpr` | `mrl eval` |
+| MRL-T 模板 | 文本 + `{{ 表达式 }}` 插值 | 幂等键、步骤参数、配方与运行时模板 | `compileTemplate` | `mrl template` |
+| MRL-R 规则 | Datalog 风格的带类型关系规则 | 内核与宪法：从 Spec 抽取的事实推导诊断 `diag` | `buildRuleProgram` | `mrl check`、`mrl run` |
 
 本文档不规定：Spec 中哪些字段是表达式、各位置的类型环境、内核关系的含义——这些属于工厂 profile（factory-profile.md）。
 
@@ -55,7 +55,7 @@ MRL 由三部分组成，共用同一套词法、值域与标准库：
 | 目标 | 含义 | 怎么保证 |
 |---|---|---|
 | 确定 | 同样的输入总是得到同样的结果：同样的值、同样的错误码、同样的规则输出与顺序 | 没有时间、随机数、环境变量、I/O；map 按键的码点序迭代；求值严格从左到右；规则输出按规范序排序；`sum`、`set` 聚合按规范序计算 |
-| 全函数（有界） | 每次求值都会结束：要么得到值，要么得到一个 `MRL-*` 错误码 | 没有循环和递归函数；宏只遍历有限的集合；步数预算（6.8）；嵌套深度限制（4.7）；递归规则中不构造新值（8.7）；元组总数上限（8.6） |
+| 全函数（有界） | 每次求值都会结束：要么得到值，要么得到一个 `MRL-*` 错误码 | 没有循环和递归函数；宏只遍历有限的集合；步数预算（6.8）；嵌套深度限制（4.7）；递归规则中不构造新值（8.7）；规则体绑定步数预算（8.6） |
 | 失败即关闭 | 任何错误都使整个求值失败；宿主必须把错误当作“检查不通过” | 没有 CEL 式的错误吸收；`&&`、`\|\|` 只在左边已经决定结果时才跳过右边；规则求值遇到错误立即终止，不产生部分结果 |
 | 可静态检查 | 能在求值前发现的错误都在编译期报告 | 名字、函数、元数、类型、记录字段、可选字段的保护、关系归属、安全性、分层，全部静态检查 |
 
@@ -83,7 +83,7 @@ MRL-E 的语法取自 CEL：运算符与优先级、`?:`、`in`、成员与下�
 | 与 Datalog 相同 | 与 Datalog 不同（为什么） |
 |---|---|
 | `head :- body.` 规则与事实；大写开头的变量；`_` 匿名变量 | 关系必须先声明，列带类型（8.2）：类型错误在编译期发现 |
-| 集合语义；分层否定；自底向上的半朴素求值；结果唯一 | 规则体严格从左到右：变量必须先绑定后使用（8.5），守卫的位置决定它在哪些绑定上被求值（8.9）——这样表达式的错误行为是确定的 |
+| 集合语义；分层否定；自底向上的固定点求值；结果唯一 | 规则体严格从左到右：变量必须先绑定后使用（8.5），守卫的位置决定它在哪些绑定上被求值（8.9）——这样表达式的错误行为是确定的 |
 | | 规则中可以使用 MRL-E 表达式：赋值、守卫、头部表达式 |
 | | 聚合 `count/sum/min/max/set`（8.8） |
 | | 模块与归属（8.3）：追加模块只会增加诊断，不会放松已有约束 |
@@ -121,7 +121,7 @@ MRL-E 的语法取自 CEL：运算符与优先级、`?:`、`in`、成员与下�
 - 所有值都不可变；没有引用，没有对象身份。
 - bool 不是数：`true + 1 ⇒ MRL-TYPE`。
 - “记录”只是静态类型（2.4），运行期的记录就是 map。
-- 宿主值的转换：JSON/YAML 的 null、布尔、整数、浮点数、字符串、数组、对象依次对应 null、bool、int、float、string、list、map。整数超出 int64 → MRL-OVERFLOW；浮点数不是有限数 → MRL-DOMAIN；对象的键不是字符串 → MRL-TYPE；−0.0 变为 0.0。
+- 宿主值的转换：JSON/YAML 的 null、布尔、整数、浮点数、字符串、数组、对象依次对应 null、bool、int、float、string、list、map。整数超出 int64 → MRL-OVERFLOW；浮点数不是有限数 → MRL-DOMAIN；−0.0 变为 0.0。宿主对象按字符串键读取。YAML 解析器可能将数字键转换为字符串。MRL 表达式构造 map 时仍要求键为 string。
 - Bun 在表达式宿主值进入环境时检查数值范围，包括嵌套的 list 和 map。规则事实先递归检查数值范围，再按列类型转换。范围错误在事实入口统一返回 MRL-FACT。
 
 ### 2.2 数值模型
@@ -135,7 +135,7 @@ MRL-E 的语法取自 CEL：运算符与优先级、`?:`、`in`、成员与下�
 | `/` 总是 float | 两边先转换为 float 再除：`6 / 3 ⇒ 2.0` |
 | 比较是精确的 | int 与 float 的 `==`、`<` 等按数学值比较，不经过转换：`9007199254740993 == 9007199254740992.0 ⇒ false` |
 
-**float 的文本形式**（`string()`、模板插值、`mrl eval` 的显示）：取能精确往返的最短十进制数字串（与 Python 3 的 `repr(float)` 相同）。设科学记数法的十进制指数为 e：
+**float 的文本形式**（`string()`、模板插值）取能精确往返的最短十进制数字串，由 `formatFloat` 实现。设科学记数法的十进制指数为 e：
 
 - −4 ≤ e ≤ 15：定点形式，至少一位小数：`1.0`、`0.0001`、`1000000000000000.0`、`123456789.12345679`；
 - 否则：`d[.ddd]e±XX`，指数带符号、至少两位：`1e+16`、`1.5e-05`、`5e-324`。
@@ -153,7 +153,7 @@ MRL 有四种比较关系，各有固定用途，不得混用：
 
 例：`1 == 1.0 ⇒ true`；但在 `any` 列中 `1` 与 `1.0` 是两个不同的元组（8.2）。
 
-参考实现（`values.py`）：相等为 `eq`，与它一致的哈希键为 `eq_key`（用于去重）；有序比较为 `compare`；规范序为 `order_key`；身份为 `ident_key`。修改其中任何一个，都必须同时检查上表“用在”一列的全部位置。
+参考实现位于 `backend/mrl/evaluator.ts`。相等用 `equalValues`，去重用 `identityKey(value, false)`，规范序用 `compareCanonical`，身份用 `identityKey(value)`。修改其中任何一个，都必须同时检查上表“用在”一列的全部位置。
 
 ### 2.4 静态类型
 
@@ -233,7 +233,7 @@ name   = 字母、数字、下划线组成的串 ;
 
 ### 3.1 源文本、空白与注释
 
-- 源文本是 Unicode 字符串。单个源（一个表达式、一个规则文件、模板中的一个插值）最多 1,048,576（2^20）个字符，超出 → MRL-LIMIT。
+- 源文本是 Unicode 字符串。表达式词法入口按 `source.length` 计数，最多 1,048,576（2^20）个 UTF-16 码元，超出时报 `MRL-LIMIT`。模板的每个插值去掉首尾空白后单独计数。规则文件由独立的词法入口读取，只有交给 `parseExpression` 的内嵌表达式受此限制。
 - 空白只有空格、制表符（U+0009）、回车（U+000D）、换行（U+000A）。其他字符（全角空格、不换行空格等）出现在字符串与注释之外 → MRL-SYNTAX。
 - 注释：`//` 到行末。没有块注释，`/* */` 是语法错误。表达式中也可以写注释：第一行 `1 + // 注释`、第二行 `2`，合起来是值为 `3` 的表达式。
 - 位置：行、列从 1 开始，列按码点计数。
@@ -860,7 +860,7 @@ bean.meta.title == "x"           // 合法但不检查拼写：meta 是开放记
 ### 6.8 求值预算
 
 - 每访问一个语法树节点计 1 步：字面量、名字、运算、调用、宏本身都算；宏的谓词与变换对每个元素各计一次。步数超过预算 → MRL-COST。默认预算 100,000 步。
-- 预算按一次求值计算：一次表达式求值；一次模板渲染（全部插值共享）；规则中的一次表达式求值（8.9）。
+- 每次表达式求值独立计步。模板中的每个插值以及规则中每次求值的表达式（8.9）各有一份预算。
 - 例：`[1, 2, 3].map(x, x)` 需要 8 步（宏 1、列表 1、元素 3、变换 3）：预算为 7 时 MRL-COST，为 8 时得到 `[1, 2, 3]`。
 - 函数内部的工作（`sort`、`glob`、`split` 等）不计步，但都是参数大小的多项式时间。
 - 预算限制的是步数，不是值的大小：在嵌套的宏中反复拼接，可以用很少的步数构造出很大的字符串或列表。宿主应当限制输入值的大小，表达式作者不得依赖这种构造。
@@ -881,7 +881,7 @@ bean.meta.title == "x"           // 合法但不检查拼写：meta 是开放记
 
 ### 7.2 怎样判断一个字符串是模板
 
-宿主用 `is_template(s)` 判断：s 包含 `{{` 即是模板。不含 `{{` 的字符串是纯文本，渲染结果就是它本身。
+宿主用 `s.includes("{{")` 判断：s 包含 `{{` 即是模板。不含 `{{` 的字符串是纯文本，渲染结果就是它本身。
 
 ### 7.3 静态规则
 
@@ -889,7 +889,9 @@ bean.meta.title == "x"           // 合法但不检查拼写：meta 是开放记
 
 ### 7.4 渲染
 
-从左到右求值各插值（共享一个步数预算），把结果转换为文本，与普通文本依次拼接：
+各插值从左到右独立求值。例如预算为 1 时，`{{ 1 }}/{{ 2 }}` 渲染为 `1/2`，`{{ 1 }}/{{ 2 + 3 }}` 在第二个插值触发 `MRL-COST`。`backend/mrl/checker.test.ts` 覆盖这两种情况。
+
+每个结果按下列规则转换为文本，与普通文本依次拼接。
 
 | 值的种类 | 文本 |
 |---|---|
@@ -939,7 +941,7 @@ END        = 语句结束符 "."（3.5） ;
 ```
 
 - 一个源文件就是一个模块，必须以 `module 名字.` 开头；名字可以用 `.` 分段：`module kernel.types.`。
-- **程序** = 宿主一次给出的全部模块。模块名在程序内唯一（MRL-DUP）。宿主用 `Program.from_sources` 装配并检查程序，用 `Program.evaluate(facts)` 求值，用 `Model.rows(name)` 读取结果（10.3）。
+- **程序** = 宿主一次给出的全部模块。模块名在程序内唯一（MRL-DUP）。宿主用 `buildRuleProgram` 装配并检查程序，用 `program.evaluate(facts)` 求值，用 `model.rowsOf(name)` 读取结果（10.3）。
 - 注解只能写在 `rel` 前，否则 MRL-DECL；未知注解（如 `@output`）→ MRL-DECL。
 - 关系名不能是关键字或保留字：`rel while(a: int).`、`if(1).` → MRL-SYNTAX。
 - 规则体的每个 `Literal` 先按表达式解析，再按 8.4 分类为原子、否定原子、赋值或守卫。
@@ -1087,10 +1089,10 @@ p(X) :- e(X), X > _.          // ✖ MRL-UNSAFE：_ 不能用在表达式中
 ### 8.6 递归与求值
 
 - **依赖图**：对每条规则，规则体中每个原子（正向或否定）的关系指向头部关系。
-- 依赖图的每个强连通分量（SCC）是一**层**；各层按拓扑序从下往上求值，求一层时它依赖的层都已完整。
-- 每层的求值：先用该层的全部规则求一遍；然后对**递归规则**（规则体中有正向原子属于本层）做半朴素迭代——每一轮让一个本层原子读取上一轮新增的元组，其余原子读取完整的关系，直到某一轮不再产生新元组。
-- 集合语义、分层、递归中不构造新值，三者共同保证结果唯一且有限，与规则、事实、模块的书写顺序无关（唯一的例外见 8.8 中 `min`、`max` 的说明）。
-- **元组上限**：每插入一个新元组时检查全部关系的元组总数（包括宿主事实），超过 5,000,000 → MRL-COST。
+- **分层**时，各关系从第 0 层开始。正向依赖允许头部关系与规则体关系同层，否定依赖和聚合规则要求头部关系至少高一层。涉及否定或聚合的依赖环无法满足此要求，报 `MRL-STRATIFY`（8.7）。
+- 从低层到高层依次计算各层的**固定点**。每轮按顺序执行本层全部规则，向对应关系插入新元组，直到整轮没有新增元组。集合语义、分层和递归中的值构造限制保证正常完成时结果有限。
+- **规则步数**按规则体产出的完整绑定计算，每个绑定计 1 步。计数发生在聚合和头部元组去重之前，后续轮次再次产出的绑定仍计步。一次 `RuleProgram.evaluate` 的所有层和轮次共用预算，默认 100,000 步，超出时报 `MRL-COST`。Registry 检查每次求值传入 1,000,000 步。
+- 输入事实的校验和去重不计入绑定步数。运行时没有对所有关系的元组总数另设上限。规则内的表达式另按 6.8 计步。`backend/mrl/rules.test.ts` 验证了未产生绑定的输入行不会消耗规则预算。
 
 ```
 module t.
@@ -1104,7 +1106,7 @@ path(A, C) :- path(A, B), edge(B, C).
 
 ### 8.7 分层与终止性
 
-**分层（MRL-STRATIFY）**：否定原子的关系，以及聚合规则的规则体中任何原子的关系，不能与头部关系处于同一个 SCC（不能出现在递归环上，包括自环）。
+**分层（MRL-STRATIFY）**：否定原子的关系，以及聚合规则的规则体中任何原子的关系，不能与头部关系处于同一个强连通分量（SCC）（不能出现在递归环上，包括自环）。
 
 ```
 p(X) :- e(X), !p(X).                  // ✖ MRL-STRATIFY：否定在自环上
@@ -1241,7 +1243,7 @@ i(V) :- x(V).                          // x(v: float)、i(v: int)：MRL-TYPE（�
 | 错误码 | 阶段 | 含义 | 典型触发 |
 |---|---|---|---|
 | MRL-SYNTAX | 静态 | 词法或语法错误 | 非法字符、前导零、未结束的字符串、未知转义、关键字作名字、`a < b < c`、缺少语句结束符、`: -`、模板插值没有结束或为空、float 字面量溢出 |
-| MRL-LIMIT | 静态 | 超出实现限制 | 源超过 2^20 个字符；嵌套深度超过 64 |
+| MRL-LIMIT | 静态 | 超出实现限制 | 表达式源超过 2^20 个 UTF-16 码元；嵌套深度超过 64 |
 | MRL-UNDEFINED | 静态（也见于运行期） | 未定义的名字、函数或关系 | 拼错的根名字或函数；规则中的小写名字；未声明的关系；宿主声明了根名字却没有提供值（运行期） |
 | MRL-ARITY | 静态 | 参数个数或关系元数不符 | `size()`；原子或头部的项数与列数不同；`count(X)`；头部的 `min(X, Y)` |
 | MRL-MACRO | 静态 | 宏或 `has()` 的用法不正确 | `[1].all(x)`；宏变量不是标识符；`has(m)`、`has(m["k"])` |
@@ -1261,11 +1263,11 @@ i(V) :- x(V).                          // x(v: float)、i(v: int)：MRL-TYPE（�
 | MRL-DIV-ZERO | 运行期 | 除以零 | `x / 0`、`x / 0.0`、`x % 0` |
 | MRL-DOMAIN | 运行期 | 结果不是有限的 float，或参数超出函数的定义域 | float 溢出；`min([])`；`split(s, "")`；`replace(s, "", t)`；`float("1e400")` |
 | MRL-CONVERT | 运行期 | 字符串无法转换为数 | `int(" 7")`、`int("7.0")`、`float(".5")` |
-| MRL-COST | 运行期 | 超出资源上限 | 求值步数超过预算；规则求值的元组总数超过 5,000,000 |
+| MRL-COST | 运行期 | 超出资源上限 | 表达式求值或规则体绑定步数超过相应预算 |
 | MRL-DUP-KEY | 静态与运行期 | map 字面量中出现重复的键 | `{"a": 1, "a": 2}`（静态）；计算出的键重复（运行期） |
 | MRL-FACT | 运行期 | 宿主提供的事实不符合关系声明 | 关系未声明或不是 `@input`；列数不对；值不能规范化为列类型（包括超出 int64、非有限 float） |
 
-`mrl explain MRL-XXX` 输出一个错误码的阶段与说明。
+查错时按本章的诊断码定位阶段和说明。工厂诊断另见 [Factory Profile 第 7 章](factory-profile.md)。
 
 ---
 
@@ -1275,59 +1277,59 @@ i(V) :- x(V).                          // x(v: float)、i(v: int)：MRL-TYPE（�
 
 | 限制 | 值 | 超出时 |
 |---|---|---|
-| 单个源的长度（表达式、规则文件、模板中的一个插值） | 1,048,576（2^20）个字符 | MRL-LIMIT（静态） |
+| 单个表达式源的长度（含单个插值和规则内嵌表达式） | 1,048,576（2^20）个 UTF-16 码元 | MRL-LIMIT（静态） |
 | 表达式嵌套深度（4.7） | 64 | MRL-LIMIT（静态） |
-| 一次求值的步数预算（6.8） | 默认 100,000，宿主可以调整 | MRL-COST（运行期） |
-| 规则求值的元组总数（8.6） | 5,000,000（含宿主事实） | MRL-COST（运行期） |
+| 每次表达式求值的步数预算（6.8） | 默认 100,000，宿主可以调整 | MRL-COST（运行期） |
+| 每次规则求值的绑定步数预算（8.6） | 默认 100,000，Registry 检查传入 1,000,000 | MRL-COST（运行期） |
 | int | −2^63 … 2^63−1 | MRL-OVERFLOW |
 | float | 有限 binary64 | MRL-DOMAIN |
 
-### 10.2 表达式与模板 API（`mrl.expr`）
+宿主应另行限制文件大小、输入规模和输出大小。调用和验证方法见 [TypeScript 运行时](typescript-runtime.md)。
+
+### 10.2 表达式与模板 API
+
+`backend/mrl/index.ts` 统一导出编译、求值和类型接口。
 
 | 接口 | 说明 |
 |---|---|
-| `compile_expr(text, env=None, functions=None, source="", expect=None) -> CompiledExpr` | 解析并静态检查。`env`：根名字 → `Type`；`functions`：函数表，默认为标准库；`source`：诊断中的源名；`expect`：期望类型（5.5）。失败时抛出 `StaticError` |
-| `CompiledExpr.type`、`.warnings`、`.paths` | 静态类型；警告列表（`Diagnostic`）；访问过的字段路径集合 |
-| `CompiledExpr.evaluate(values, budget=100000, convert=True)` | 求值。`values`：根名字 → 值；`convert=True` 时先把 Python/JSON 值转换为 MRL 值（2.1）。失败时抛出 `EvalError` |
-| `compile_template(text, env=None, functions=None, source="") -> CompiledTemplate` | 解析并检查模板 |
-| `CompiledTemplate.render(values, budget=100000, convert=True) -> str` | 渲染 |
-| `evaluate(text, values=None, env=None)` | 便捷函数：没有给出类型的根名字按 dyn 处理 |
-| `types.parse_type(s)` | 解析类型字符串（2.7），失败时抛出 `ValueError` |
-| `parser.is_template(s)` | s 是否包含 `{{`（7.2） |
+| `compileExpr(source, options)` | 解析并检查表达式。用 `environment` 声明根名字类型，`expect` 指定预期类型，`budget` 限制每次求值。返回 `ast`、`type`、`warnings`、`paths` 和 `evaluate` |
+| `compiled.evaluate(values)` | 按编译时的环境约定传入根名字和值。每次调用创建独立求值器 |
+| `evaluate(sourceOrAst, values, options)` | 直接求值文本或语法树。要求静态检查时先调用 `compileExpr` |
+| `compileTemplate(source, checkOptions)` | 解析插值并检查类型，返回 `source`、`parts`、`warnings` 和 `render` |
+| `template.render(values, evaluateOptions)` | 按顺序渲染字符串，求值选项包括 `budget` 与函数实现 |
+| `renderTemplate(source, values, checkOptions, evaluateOptions)` | 一次性编译与渲染 |
+| `parseType(source)`、`typeName(type)` | 将类型文本解析为 `MrlType`，或取得类型名称 |
 
-**错误对象**（`mrl.errors`）：
+```ts
+import { compileExpr, compileTemplate } from "./backend/mrl";
 
-- `StaticError`：`.diagnostics` 是全部诊断（`Diagnostic(code, message, span, source)`，含警告）；`.code`、`.message` 是第一个 error。
-- `EvalError`：`.code`、`.message`、`.span`（行、列）、`.source`。
-- `Diagnostic.severity` 为 `"warning"`（MRL-MAYBE-ABSENT、MRL-UNUSED）或 `"error"`；`Diagnostic.to_json()` 给出 `{code, severity, message, source, line, col}`。
+const environment = { count: "int" };
+const accepted = compileExpr("count > 0", { environment, expect: "bool" });
+const label = compileTemplate("count={{ count }}", { environment });
+console.log(accepted.evaluate({ count: 2 }), label.render({ count: 2 }));
+```
 
-宿主约定：
+编译时的类型环境是编译单元的一部分。改变类型或函数表后重新编译。宿主负责按声明提供全部值，不能把求值异常改成默认通过。
 
-- 编译一次、多次求值。表达式与环境（根名字与类型）一起构成编译单元；改变环境必须重新编译。
-- 宿主必须按声明的类型提供全部根名字的值（6.1）。
-- `EvalError` 一律视为“不通过”，不得改为默认值或忽略。
+`MrlStaticError.diagnostics` 中的每项含 `code`、`severity` 和 `message`。语法错误 `MrlSyntaxError` 带 `offset`。求值错误 `MrlEvalError` 和模板错误 `MrlTemplateError` 带错误码。宿主按调用位置补充文件和字段信息。
 
-### 10.3 规则 API（`mrl.rules`）
+### 10.3 规则 API
 
 | 接口 | 说明 |
 |---|---|
-| `Program.from_sources([(源名, 文本), …], functions=None) -> Program` | 解析全部模块并做全部静态检查（声明、归属、安全性、类型、分层）。失败时抛出 `StaticError`，含全部诊断 |
-| `Program.relations` | 关系名 → 声明信息（列名与类型、`input`、`open`、所属模块、`doc`） |
-| `Program.warnings` | 警告（MRL-UNUSED 等） |
-| `Program.strata` | 求值的层（关系名列表的列表，从下到上） |
-| `Program.evaluate(facts=None, budget=100000) -> Model` | 求值。`facts`：`{关系名: [[列值, …], …]}`，只能给 `@input` 关系，每一行必须是一个列表；`budget` 是每次表达式求值的步数预算。失败时抛出 `EvalError`（事实不合法时为 MRL-FACT） |
-| `Model.rows(name)` | 关系的全部元组，按规范序（逐列）排序；未声明的关系抛出 `KeyError` |
-| `Model.contains(name, row)` | 某个元组是否存在（先按列类型规范化） |
-| `load_program(paths, functions=None)` | 从文件读取模块 |
+| `buildRuleProgram([{name, source}], options)` | 装配模块并检查声明、归属、安全性、类型和分层。返回的 `RuleProgram` 提供 `relations`、`rules` 和 `warnings` |
+| `program.evaluate(facts, budget, onDiagnosticRule)` | 接受按关系名组织的行数组，仅向 `@input` 提供事实。第二参数为规则绑定的计数预算，默认 100,000。可选回调接收触发诊断的规则位置 |
+| `model.rowsOf(name)` | 取得规范序排列的行副本。未声明关系报 `MRL-UNDEFINED` |
+| `model.contains(name, row)` | 查询关系是否含给定行 |
+
+`MrlRuleError` 提供 `code` 和可选的 `location`，其中含 `file` 与 `line`。输入关系、行形状或列值非法时报告 `MRL-FACT`。
 
 ### 10.4 扩展函数
 
-宿主用 `stdlib.make_table(extra)` 在标准库之上增加函数；与标准库同名 → `ValueError`。每个函数是 `Function(name, min_args, max_args, sig, impl, doc)`：
-
-- `min_args`、`max_args`：参数个数范围，`max_args=None` 表示不限。
-- `sig(arg_types) -> Type`：静态规则；参数类型不对时抛出 `SigError(code, message)`（通常是 MRL-TYPE）。dyn 参数应当放行。
-- `impl(*args) -> 值`：必须是纯函数与全函数，只接收与返回 MRL 值，只以 `EvalError("MRL-…")` 报告错误；不得读取时间、随机数、环境或 I/O，否则破坏确定性。
-- 规则程序使用同一个函数表：关系不能与其中的任何函数同名（MRL-DUP）。工厂 profile 的扩展函数（`resolve`、`resolveVia`）见 factory-profile.md 第 5 章。
+- 表达式通过 `functions` 提供实现，`checkFunctions` 描述签名。若没有显式签名，编译器从函数的 `length` 取固定参数数，返回类型按 `dyn` 处理。
+- 模板编译时以 `CheckOptions.functions` 提供签名，渲染时以 `EvaluateOptions.functions` 提供实现。规则程序的两个选项名为 `signatures` 和 `functions`。
+- `FunctionSignature` 含 `minArgs`、可选 `maxArgs` 和 `returns`，可用 `accepts` 校验参数类型，用 `inferReturn` 推断返回类型。
+- 扩展函数须纯且有界。只接收与返回 MRL 值，不能依赖时间、随机数、环境或外部 I/O。关系不得与函数同名。Factory Profile 的 `resolve` 和 `resolveVia` 见 [第 5 章](factory-profile.md)。
 
 ### 10.5 确定性保证
 
@@ -1335,41 +1337,30 @@ i(V) :- x(V).                          // x(v: float)、i(v: int)：MRL-TYPE（�
 
 - 表达式与模板：同样的源、环境与值，得到同样的结果或同样的错误码。
 - 规则：同样的模块集合与事实，得到同样的模型；与事实的顺序、规则与模块的书写顺序无关。
-- 输出：`Model.rows` 按规范序排序；`set` 聚合、`sum` 聚合与集合函数按规范序计算。
+- 输出：`RuleModel.rowsOf` 按规范序排序；`set` 聚合、`sum` 聚合与集合函数按规范序计算。
 - 唯一的例外是 8.8 中 `min`、`max` 在数值相等的 int 与 float 之间的选择。
 
 ### 10.6 命令行
 
+从仓库根目录运行。映射参数 `M` 使用 JSON 对象或 `@文件路径`，文件内容同样是 JSON。命令行按 `--env` 和 `--types` 的名字构造环境，未显式声明类型的值按 `dyn` 处理。
+
 | 命令 | 用途 |
 |---|---|
-| `mrl eval EXPR [--types M] [--env M] [--budget N] [--json]` | 求值一个表达式；M 是 YAML/JSON 映射，或 `@文件路径` |
-| `mrl template TEXT [--types M] [--env M] [--json]` | 渲染一个模板 |
-| `mrl check FILE.mrl… [--json]` | 静态检查规则模块 |
-| `mrl run FILE.mrl… [--facts M] [--rel NAME]… [--json]` | 求值规则模块，输出非 `@input` 关系（或 `--rel` 指定的关系） |
-| `mrl conformance [PATH…] [--json] [-q]` | 运行一致性用例（第 11 章） |
-| `mrl explain CODE` | 解释错误码 |
+| `bun run mrl eval EXPR [--types M] [--env M] [--budget N] [--json]` | 求值表达式，JSON 模式同时给出类型和警告 |
+| `bun run mrl template TEXT [--types M] [--env M] [--budget N] [--json]` | 渲染模板 |
+| `bun run mrl check FILE... [--json]` | 装配规则，报告关系数、规则数与警告 |
+| `bun run mrl run FILE... [--facts M] [--rel NAME]... [--json]` | 输出关系名到行数组的映射，省略 `--rel` 时包含输入关系 |
 
-退出码：0 通过；1 检查未通过（例如有失败的用例）；2 用法错误或输入无法读取；3 MRL 静态错误；4 MRL 运行期错误；5 内部错误。
+正常返回 0，未知子命令返回 2。已捕获的静态诊断及 `check` 的规则错误返回 3，求值错误及 `run` 的规则错误返回 4。无效 JSON、文件读取失败、部分解析异常等会抛到 Bun 进程，调用方应同时检查退出码和错误输出。
 
-```
-$ uv run mrl eval 'x * 0.9' --types '{x: int}' --env '{x: 60}'
-54.0
-$ uv run mrl eval '1 / 0'
-运行时错误 MRL-DIV-ZERO：除以零
-$ uv run mrl template 'explainers/{{ run.id }}/' --env '{run: {id: r-0042}}'
-explainers/r-0042/
+```sh
+bun run mrl eval 'x * 0.9' --types '{"x":"int"}' --env '{"x":60}'
+bun run mrl template 'explainers/{{ run.id }}/' --env '{"run":{"id":"r-0042"}}'
+bun run mrl check spec/mrl/kernel/codes.mrl
+bun run mrl run spec/mrl/kernel/codes.mrl --rel code
 ```
 
-规则文件 `path.mrl` 为 8.6 的例子，事实文件 `facts.yaml` 为 `{edge: [[a, b], [b, c]]}` 时：
-
-```
-$ uv run mrl check path.mrl
-✔ 2 个关系，2 条规则，2 层
-$ uv run mrl run path.mrl --facts @facts.yaml
-path("a", "b").
-path("a", "c").
-path("b", "c").
-```
+前两例分别输出 `54.0` 与 `explainers/r-0042/`。后两例检查并求值工厂码表模块。
 
 ---
 
@@ -1378,7 +1369,7 @@ path("b", "c").
 ### 11.1 文件与套件
 
 - 一致性用例放在 `spec/mrl/conformance/` 下，每个 `.yaml`（或 `.yml`）文件是一个套件，目录递归扫描，按路径排序。
-- 文件按 YAML 1.2 core 规则读取：布尔值只有 `true`、`false`（及首字母大写、全大写的写法），`yes`、`on` 是字符串；整数只有十进制（`0x10` 是字符串）；不解析日期；`1.0` 是 float、`1` 是 int；重复的键是错误。
+- 套件通过 `backend/mrl/factory/yamlio.ts` 的 `loadFile(file, true)` 读取。读取器检查重复键，使用 `Bun.YAML.parse` 解析，并保留数值类型（`1.0` 是 float，`1` 是 int）。需要字符串的数字或键应显式加引号。
 - 套件的顶层字段：
 
 | 字段 | 必需 | 说明 |
@@ -1452,14 +1443,12 @@ kind: factory 的格式（基准 Registry、补丁操作、诊断与解析结果
 
 ### 11.5 运行
 
-```bash
-uv run mrl conformance                                    # 全部套件（spec/mrl/conformance）
-uv run mrl conformance spec/mrl/conformance/expr/arith.yaml   # 单个文件或目录
-uv run mrl conformance --json                             # 机器可读的结果
-uv run pytest                                             # 每个用例也是一个 pytest 用例
+```sh
+bun test ./backend/mrl/
+bun run verify:bun
 ```
 
-全部通过且至少有一个用例时退出码为 0，否则为 1；失败的用例逐个打印原因。
+第一条运行 TypeScript 单元测试。完整校验由 `tools/harness.ts` 调用 `tools/mrl-conformance.ts` 的 `runMrlConformance`，逐套执行表达式、模板、规则和工厂用例。空套件、用例失败、缺少通过用例覆盖的内核诊断码或缺少实际触发证据的诊断规则均阻止通过。
 
 ### 11.6 编写用例的规则
 
@@ -1497,7 +1486,7 @@ uv run pytest                                             # 每个用例也是�
 | `expr/static.yaml` | `expr.static` | 静态类型推导与类型错误（第 5 章） |
 | `expr/stdlib.yaml` | `expr.stdlib` | 标准库每个函数的结果与边界（6.7） |
 | `expr/limits.yaml` | `expr.limits` | 步数预算与嵌套深度（4.7、6.8） |
-| `expr/architecture.yaml` | `expr.architecture` | docs/architecture.md 中出现的全部表达式，在真实的类型环境下编译并求值 |
+| `expr/architecture.yaml` | `expr.architecture` | 在业务类型环境中编译并求值的示例表达式 |
 | `expr/template.yaml` | `template.basic` | 模板的插值边界、渲染与错误（第 7 章） |
 | `rules/basics.yaml` | `rules.basics` | 声明、事实、连接、常量、赋值、守卫、多模块（8.1–8.4） |
 | `rules/syntax.yaml` | `rules.syntax` | 模块头、语句结束符、`:-`、注解、注释（8.1、3.5） |

@@ -2,7 +2,7 @@
 
 > 本文档规定如何用 MRL（见 [mrl-1.0.md](mrl-1.0.md)）检查一个工厂 Registry：哪些文件是 Spec、从 Spec 抽取哪些事实、
 > 嵌入的表达式在什么类型环境下编译、转换怎样解析、诊断怎样产生和输出。
-> 参考实现：`src/mrl/factory/`；规范性规则：`spec/mrl/kernel/*.mrl`；一致性用例：`spec/mrl/conformance/factory/`。
+> 参考实现：`backend/mrl/factory/`；规范性规则：`spec/mrl/kernel/*.mrl`；一致性用例：`spec/mrl/conformance/factory/`。
 >
 > 本文档中的“必须”“不得”是规范要求。实现与本文档不一致时，以一致性用例为准，并且必须修正其中一方。
 
@@ -27,7 +27,7 @@
 
 ```
 Registry（Git 目录）
-  │  YAML 1.2 core 读取、目录布局（E-YAML、E-LAYOUT）
+  │  Bun YAML 读取、目录布局（E-YAML、E-LAYOUT）
   ▼
 Spec 文档 ──JSON Schema（spec/schemas/）──▶ 未通过：E-SCHEMA，文档不参与后续步骤
   │
@@ -37,21 +37,21 @@ Spec 文档 ──JSON Schema（spec/schemas/）──▶ 未通过：E-SCHEMA�
   ▼  内核规则（kernel/*.mrl） + 宪法（constitution/*.mrl）：MRL-R 求值
 diag(code, subject, message)  ◀── 嵌入表达式的静态检查（第 4 章）以 host_diag 的形式汇入
   │
-  ▼  码表校验、位置映射、排序（第 6 章）
+  ▼  码表校验、位置映射、诊断输出（第 6 章）
 诊断报告 + 转换解析表
 ```
 
 | 部分 | 性质 | 谁可以改 |
 |---|---|---|
 | JSON Schema（`spec/schemas/`） | 结构约束 | 维护者（随 profile 版本演进） |
-| 抽取映射（本文档第 3 章，`extract.py`） | 规范性的纯函数 | 维护者 |
+| 抽取映射（本文档第 3 章，`references.ts` 的 `ReferenceFactsBuilder`） | 规范性的纯函数 | 维护者 |
 | 内核规则（`spec/mrl/kernel/`） | 规范性的边界规则，可执行 | 维护者；必须同步更新一致性用例 |
 | 宪法（每个 Registry 的 `constitution/`） | L0 不变量，只能追加诊断 | **只有人** |
-| 嵌入表达式的类型环境（第 4 章，`sites.py`） | 规范性 | 维护者 |
+| 嵌入表达式的类型环境（第 4 章，`sites.ts` 的 `checkExpressionSites`） | 规范性 | 维护者 |
 
 ### 1.2 两条保证
 
-1. **确定性**：同一个 Registry（同样的文件内容）总是得到同样的诊断、同样的顺序、同样的转换解析表。抽取、求值、解析都是纯函数，不读取时间、网络或环境变量（`MRL_SPEC_DIR` 只决定 schema 与内核从哪里读取）。
+1. **确定性**：同一个 Registry（同样的文件内容）总是得到同样的诊断、同样的顺序、同样的转换解析表。抽取、求值、解析都是纯函数，不读取时间、网络或环境变量（`MRL_SPEC_DIR` 可指定规范目录，活动检查器静态导入仓库内核模块）。
 2. **单调性**：宪法模块只能向 `diag` 追加行，不能为内核的关系写规则，也不能读取 `diag`（MRL-R 的归属规则，见 mrl-1.0.md 第 8 章）。因此**加上宪法只会让检查更严，永远不会放松内核的检查**。
 
 ---
@@ -80,8 +80,8 @@ diag(code, subject, message)  ◀── 嵌入表达式的静态检查（第 4 �
 
 ### 2.2 读取规则
 
-- 采用 YAML 1.2 core 的标量规则：布尔值只有 `true/false`（及 `True/TRUE/False/FALSE`），`on/off/yes/no` 是字符串；不做时间戳解析；整数只有十进制。
-- 重复的键、非字符串的键都是 `E-YAML`；语法错误也是 `E-YAML`。出错的文件整个不参与后续步骤。
+- `backend/mrl/factory/yamlio.ts` 在调用 `Bun.YAML.parse` 前检查同一映射内的重复键。重复键或 YAML 解析错误产生 `E-YAML`，整个文件退出后续检查。`backend/mrl/factory.test.ts` 验证了块式和流式嵌套映射中重复键的行列号。
+- 键按解析后的宿主对象读取。未加引号的数字键可能转换为字符串，读取器不单独检查键的原始类型。需要保留字面形式时请加引号，例如 `"0x10"`。
 - 文档的 `kind` 必须与所在位置一致，否则报 `E-LAYOUT`，该文档不参与后续步骤。记录类 kind（Plan、ChangeSet、ConversionRequest）放进 Spec 目录同样是 `E-LAYOUT`。
 - 每个文档按其 kind 的 JSON Schema 校验（`spec/schemas/`，Draft 2020-12）。每个错误一条 `E-SCHEMA`（每个文档最多 20 条），**未通过的文档不参与后续步骤**。因此引用它的地方会报 `E-REF`——这是预期行为。
 - 类型表达式无法解析（例如缺少 `>`、使用保留名 `any`/`list`/`ref` 作为类型名）时报 `E-SCHEMA`，该文档同样整体不参与后续步骤。
@@ -107,8 +107,8 @@ diag(code, subject, message)  ◀── 嵌入表达式的静态检查（第 4 �
 | `Station:K/machine`、`/recipe`、`/operator`、`/policy`、`/limits`、`/params.X` | 对应字段 |
 | `Station:K/converts`、`/equivalence`、`/equivalence[i]`、`/fixtures` | converter 字段 |
 | `Station:K/idempotency_key`、`/approval.propose`、`/approval.in_run`、`/gate.judge` | 对应字段 |
-| `Station:K/monitors.<name>`（M11） | `spec.monitors.<name>.when` |
-| `Station:K/admit`、`/admit[i]`（M14） | `spec.admit`、`spec.admit[i]` |
+| `Station:K/monitors.<name>` | `spec.monitors.<name>.when` |
+| `Station:K/admit`、`/admit[i]` | `spec.admit`、`spec.admit[i]` |
 | `Type:K/extends`、`/fields.F`、`/facts.F`、`/properties.P`、`/always`、`/validators.V` | 类型字段 |
 | `Machine:K/source`、`/recipes.R.<路径>` | 机器字段与配方模板 |
 | `OperatorRuntime:K/invoke.argv[i]`、`/env.NAME` | 运行时模板 |
@@ -181,9 +181,9 @@ texpr ::= "any" | name [ "@" major [ "." minor ] ] | "list<" texpr ">" | "ref<" 
 | `recipe(K, R)` | `spec.recipes` 的每个键 |
 | `recipe_in(K, R, P, texpr, optional)`、`recipe_out(...)` | `recipes.R.inputs/outputs.P`；optional 默认 false |
 | `recipe_param(K, R, X, ptype)` | `recipes.R.params.X.type` |
-| `recipe_run(K, R)` | 配方有 `run`（M2-09） |
+| `recipe_run(K, R)` | 配方有 `run` |
 
-表达式位置（`recipe-template`）：`recipes.R.task_template`、`recipes.R.call` 中的字符串、`recipes.R.run` 中的字符串、`recipes.R.outputs.P.harvest`、`recipes.R.receipt.target`、`recipes.R.receipt.locator.*`（后两项自 M2-09）——只有含 `{{` 的字符串才是模板。
+表达式位置（`recipe-template`）：`recipes.R.task_template`、`recipes.R.call` 中的字符串、`recipes.R.run` 中的字符串、`recipes.R.outputs.P.harvest`、`recipes.R.receipt.target`、`recipes.R.receipt.locator.*`——只有含 `{{` 的字符串才是模板。
 
 ### 3.5 OperatorRuntime
 
@@ -193,7 +193,7 @@ texpr ::= "any" | name [ "@" major [ "." minor ] ] | "list<" texpr ">" | "ref<" 
 | `runtime_model(K, M)` | `spec.models_allowed` 的每一项 |
 | `runtime_volume(K, image)` | `spec.inject.volume` |
 
-表达式位置（`runtime-template`）：`spec.invoke.argv[i]`、`spec.invoke.resume[i]`（M13）、`spec.env.NAME` 中含 `{{` 的字符串。
+表达式位置（`runtime-template`）：`spec.invoke.argv[i]`、`spec.invoke.resume[i]`、`spec.env.NAME` 中含 `{{` 的字符串。
 
 ### 3.6 Station
 
@@ -211,7 +211,7 @@ texpr ::= "any" | name [ "@" major [ "." minor ] ] | "list<" texpr ">" | "ref<" 
 | `converts(K, from, to, lossless, preserves)`、`conv_preserve(K, p)` | `spec.converts`；preserves 默认 `[]` |
 | `conv_cost(K, usd, p50)` | `spec.cost.usd_est`、`spec.cost.p50_s`，默认 0、0（只在有 converts 时产出） |
 | `equivalence_count(K, n)` | `spec.equivalence` 的条数（总是产出）；每条是一个 `equivalence` 表达式位置 |
-| `station_admit(K, n)`（M14） | `spec.admit` 的条数（没有 admit 时不产出）；每条 `admit[i]` 是一个 `admit` 表达式位置（`spec/system/admit.md`） |
+| `station_admit(K, n)` | `spec.admit` 的条数（没有 admit 时不产出）；每条 `admit[i]` 是一个 `admit` 表达式位置，详见[工位准入](../system/admit.md) |
 | `station_fixture(K, polarity, path)` | `spec.fixtures.accept/reject` |
 | `sink_idempotency(K, template)` | `spec.idempotency_key`；同时是一个 `idempotency` 模板位置 |
 | `sink_verify(K, method)` | `spec.verify_receipt` |
@@ -304,24 +304,24 @@ Spec 中的每一处嵌入表达式或模板都在规定的类型环境下编译
 |---|---|---|
 | `property`（Type 的命名属性） | `bean`：该 Type 文档（具体到 minor）的 Bean 类型 | `bool` |
 | `accept`（输出端口的验收标准） | `out`：该端口的 Bean；`inputs`：工位输入端口组成的记录（可选端口为可选字段）；`params`：工位参数组成的记录 | `bool` |
-| `admit`（M14，工位的跨端口来料约束） | `inputs`、`params`：与 `accept` 相同；没有 `out` | `bool` |
+| `admit`（工位的跨端口来料约束） | `inputs`、`params`：与 `accept` 相同；没有 `out` | `bool` |
 | `equivalence`（converter） | `src`：`converts.from` 的 Bean；`dst`：`converts.to` 的 Bean；`params` | `bool` |
 | `approval`，phase = propose | `proposal`：`{summary: string, cost_estimate_usd: num, time_estimate_s: num}`；`inputs`；`params` | `bool` |
 | `approval`，phase = in_run | `request`：`{kind: string, summary: string, cost_usd: num}`；`inputs`；`params` | `bool` |
-| `monitor`（M11，`capabilities.md` 5.4） | 与 `approval`、phase = in_run 相同 | `bool` |
+| `monitor` | 与 `approval`、phase = in_run 相同 | `bool` |
 | `idempotency`（Sink 的幂等键，模板） | `inputs`；`params`；`run` | 模板 |
 | `step-param`（步骤参数中的模板） | `run`；`inputs`：产线接口输入组成的记录；map 的 `as` 名字（见下） | 模板 |
 | `switch`（`cases[i].when`） | `bean`：被观察来源的 Bean | `bool` |
 | `until`（`until.cond`） | `gate`：`{attempt: int, judge_score: float}`，工位没有配置 judge 时 `judge_score` 是可选字段；`out`：工位输出端口组成的记录 | `bool` |
 | `recipe-template` | `inputs`：配方输入组成的记录；`params`：配方参数组成的记录 | 模板 |
-| `runtime-template` | `brief: {task: string, factory_contract: string}`；`limits: {max_turns: int, timeout_s: int, budget_usd: float}`；`operator: {model: string, runtime: string}`；`session: {id: string}`（M13，`invoke.resume` 用） | 模板 |
+| `runtime-template` | `brief: {task: string, factory_contract: string}`；`limits: {max_turns: int, timeout_s: int, budget_usd: float}`；`operator: {model: string, runtime: string}`；`session: {id: string}`（`invoke.resume` 用） | 模板 |
 
 - `run` 的类型：`{id: string, epoch: string, line: string, budget: {cap_usd: float, spent_usd: float, remaining_usd: float}}`。
 - 参数类型：`string/int/float/num/bool` 分别对应同名的 MRL 类型。
 - **map 的 `as` 名字**：字面列表时，类型为各元素字面值类型的最小上界（如 `[en, ja]` 为 `string`）；动态来源时，为来源 `list<T>` 的元素 Bean `bean(T)`。`as` 名字与环境中已有的名字（如 `run`、`inputs`）冲突时报 `E-EXPR`。
 - 模板插值的类型必须是 `string`、数或 `bool`（MRL-T 规则）。
 - 命名属性引用了 `bean.meta`（生产者自报、未经实测）时，额外报 `W-PROPERTY-META`：属性应当建立在 validator 实测的 facts 上。
-- `admit` 编译后的路径中有一条以 `inputs.<端口>.meta` 开头时，额外报 `W-ADMIT-META`（M14）：准入同样应当建立在实测的 facts 上。
+- `admit` 编译后的路径中有一条以 `inputs.<端口>.meta` 开头时，额外报 `W-ADMIT-META`：准入同样应当建立在实测的 facts 上。
 
 ### 4.3 正确与错误示范
 
@@ -345,7 +345,7 @@ idempotency_key: "{{ inputs.artifact.idd }}:{{ params.bucket }}"           # E-E
 
 ## 5. 转换解析
 
-转换解析由两个 profile 函数完成（`src/mrl/factory/functions.py`），内核在 `resolution` 关系中调用它们：边的 `bind_via` 为 `auto` 时用 `resolve(conv_lib, ...)`，为 `none` 时用 `resolve([], ...)`，为 `explicit` 时用 `resolveVia(conv_lib_all, ..., chain)`。两个函数都是纯函数，所以**同一个 epoch 内，同样的边总是解析到同样的转换链**（不变量 I14）。只有两端类型都能解析（`texpr_ok`）的边才参与解析。
+转换解析由两个 profile 函数完成（`backend/mrl/factory/resolve.ts` 中的 `resolutionFunctions`），内核在 `resolution` 关系中调用它们：边的 `bind_via` 为 `auto` 时用 `resolve(conv_lib, ...)`，为 `none` 时用 `resolve([], ...)`，为 `explicit` 时用 `resolveVia(conv_lib_all, ..., chain)`。两个函数都是纯函数，所以**同一个 epoch 内，同样的边总是解析到同样的转换链**（不变量 I14）。只有两端类型都能解析（`texpr_ok`）的边才参与解析。
 
 ### 5.1 输入
 
@@ -412,22 +412,20 @@ r ⊄ P               → contract
 | no-converter | `E-NO-CONVERTER`（生成转换需求） | `E-TYPE-MISMATCH` | （不会出现） |
 | via-invalid | （不会出现） | （不会出现） | `E-VIA` |
 
-### 5.5 例子（示例 Registry）
+### 5.5 读取示例 Registry 的解析结果
 
-```text
-$ mrl resolve spec/examples/registry --from subtitle.vtt@1 --to subtitle.srt@1
-status    convert
-chain     ['subs-convert@1']
-...
-$ mrl resolve spec/examples/registry --from subtitle.vtt@1 --to subtitle.srt@1 --requires non_empty
-status    no-converter          # subs-convert 没有声明 preserves: [non_empty]，属性在转换后丢失
-missing   ['non_empty']
+从仓库根目录运行下列命令，读取 `dub_en` 的字幕输入边。
+
+```sh
+bun -e 'import { checkRegistry } from "./backend/mrl"; const r = checkRegistry("spec/examples/registry"); console.log(r.resolutions.find(e => e.step === "dub_en" && e.port === "subtitle"));'
 ```
+
+该边的上下游均为 `subtitle.srt@1`，因此 `status=direct`、`chain=[]`。若输入改为 `subtitle.vtt@1`，必须依第 5.2 节检查转换链能否到达目标类型并保留所需属性。
 
 ### 5.6 不做的事
 
 - 不对 `list<T>` 自动逐元素转换：转换只作用于整个类型。需要逐元素处理时，用 map 展开后再连接。
-- 不考虑运行期才知道的子类型；运行期遇到新组合时按同样的规则解析并追加到解析表（架构文档 9.3）。
+- 不考虑运行期才知道的子类型；运行期遇到新组合时按同样的规则解析并追加到解析表。
 
 ---
 
@@ -439,86 +437,81 @@ missing   ['non_empty']
 2. 按第 3 章抽取事实。类型表达式无法解析的文档排除后重新抽取。
 3. 构建程序：`kernel/*.mrl` + `constitution/*.mrl`，函数表为标准库 + `resolve`、`resolveVia`。
    - 没有宪法文件：`E-CONSTITUTION`（主体 `Registry`），只用内核继续。
-   - 宪法无法通过 MRL 静态检查（语法、归属、分层等）：每个 MRL 诊断一条 `E-CONSTITUTION`，只用内核继续。
-   - 内核本身无法通过静态检查：内部错误（退出码 5），不产出报告。
-4. 第一遍求值。宪法在求值时出错（如除以零）：`E-CONSTITUTION`，只用内核重新求值；内核求值出错：内部错误。
+   - 宪法无法通过 MRL 静态检查（语法、归属、分层等）时，报告 `E-CONSTITUTION` 并只用内核继续。
+   - 内核本身无法通过静态检查：内部错误，不能产出有效的检查报告。
+4. 第一遍求值。每次调用 `RuleProgram.evaluate` 都传入 1,000,000 步的规则体绑定预算（见 [MRL 1.0 第 8.6 节](mrl-1.0.md)）。宪法在求值时出错（如除以零）：`E-CONSTITUTION`，只用内核重新求值；内核求值出错：内部错误。
 5. 用第一遍的结果构造类型环境，检查第 4 章的全部表达式位置。
-6. 第二遍求值：把第 5 步的诊断加入 `host_diag`，得到最终的 `diag`。
-7. 码表校验：`diag` 的每个 code 都必须在 `kernel/codes.mrl` 的 `code` 关系中登记；没有登记的转为 `E-CONSTITUTION`，消息中保留原码与原消息。
-8. 位置映射：宿主诊断使用自带的位置；其他诊断按主体查 `loc`，找不到时逐级去掉主体 `/` 之后的最后一段（以 `.`、`/`、`[` 分隔），直到 Spec 键。路径再映射到 YAML 节点的行列号。
-9. 排序：严重度（error → warning → info）、文件、行、码、主体、消息。
+6. 若第 5 步产生诊断，将其加入 `host_diag` 并再次求值，否则复用第一遍结果。
+7. 先列出装配或求值期间单独报告的宪法错误，再按 `RuleModel.rowsOf("diag")` 的规范行序逐条处理诊断。每行按 `code`、`subject`、`message` 比较，之后不按严重度重排。
+8. 三个字段与宿主诊断完全匹配时复用原诊断及其位置。其余诊断从 `kernel/codes.mrl` 的 `code` 关系读取严重度。未登记的码改为 `E-CONSTITUTION`，消息中保留原码与原消息。
+9. 对其余诊断，以完整主体查找已登记的文档与路径。主体未登记时仅返回码、严重度、主体和消息。已登记时，`documentPosition` 从路径末尾按照 `.` 或 `[` 逐级缩短路径，查找文档内的位置。普通 YAML 文档只记录根位置，默认使用文档起始行第 1 列。
 
 ### 6.2 结果判定与退出码
 
-| 情况 | `mrl registry check` 的退出码 |
-|---|---|
-| 没有 error | 0（加 `--strict` 时，有 warning 也算未通过） |
-| 有 error | 1 |
-| 用法错误、目录不存在 | 2 |
-| 内部错误（内核规则本身有缺陷） | 5 |
+从仓库根目录运行 `bun run factory registry check PATH [--json] [--strict]`。
 
-`info`（如 `I-CONVERT`）从不影响结果。
+| 情况 | 退出码 |
+|---|---|
+| 无 error，且严格模式下无 warning | 0 |
+| 有 error，包括路径不存在或不是目录时的 `E-LAYOUT` | 1 |
+| 开启 `--strict` 且存在 warning | 1 |
+| 命令、参数、重复选项或缺少路径等用法错误 | 2 |
+
+`info` 不影响结果。`ok` 仅表示没有 error，严格模式下还应检查退出码。未预期的内核异常不能当作通过，应查看错误输出。
 
 ### 6.3 文本输出
 
-```text
-✖ E-CONTRACT       lines/explainer-multilang.yaml:32  Line:explainer-multilang@5/steps.to_shorts.in.video
-    要求 {vertical, hd, has_audio, not_silent}，可提供 {h264, hd, vertical}，缺失 {has_audio, not_silent}
-ℹ I-CONVERT        lines/explainer-multilang.yaml:18  Line:explainer-multilang@5/steps.dub_en.in.subtitle
-    subtitle.vtt@1 → subtitle.srt@1：插入 [subs-convert@1]（无损）
-✖ 未通过：1 个错误，0 个警告，1 条信息 · 33 个 Spec · 9 条边 · 1 处转换
+```sh
+bun run factory registry check spec/examples/registry --strict
 ```
 
-### 6.4 JSON 输出（`--json`）
+CLI 按顺序打印诊断码、位置、主体与消息，最后一行是 `✔ registry passed` 或 `✖ registry failed`。程序化处理请使用 JSON 的 `severity`，不要按终端符号推断等级。
+
+### 6.4 JSON 输出
+
+```sh
+bun run factory registry check spec/examples/registry --json
+```
+
+示例 Registry 的成功输出如下。
 
 ```json
 {
   "root": "spec/examples/registry",
   "ok": true,
   "counts": {"error": 0, "warning": 0, "info": 0},
-  "stats": {"kind:Station": 9, "edges": 9, "conversions": 0},
-  "diagnostics": [
-    {"code": "E-CONTRACT", "severity": "error", "subject": "Line:…/steps.to_shorts.in.video",
-     "message": "…", "file": "lines/explainer-multilang.yaml", "line": 32, "col": 7, "path": "spec.steps.to_shorts.in.video"}
-  ],
-  "resolutions": [
-    {"line": "Line:explainer-multilang@5", "step": "dub_en", "port": "subtitle",
-     "from": "subtitle.vtt@1", "guarantees": [], "to": "subtitle.srt@1", "requires": [],
-     "status": "convert", "chain": ["subs-convert@1"], "type": "subtitle.srt@1",
-     "props": [], "missing": [], "lossless": true, "detail": ""}
-  ]
+  "stats": {
+    "kind:Station": 9, "kind:Line": 1, "kind:Machine": 7,
+    "kind:Policy": 6, "kind:OperatorRuntime": 2, "kind:Type": 8,
+    "edges": 9, "conversions": 0
+  },
+  "diagnostics": []
 }
 ```
 
-`resolutions` 就是本 epoch 的转换解析表（架构文档 9.3、A.13）。
+每条诊断包含 `code`、`severity`、`subject` 和 `message`，有定位信息时还包括 `file`、`doc`、`path`、`line` 或 `col`。
 
-### 6.5 其他命令
+### 6.5 宿主检查结果
 
-| 命令 | 用途 |
-|---|---|
-| `mrl registry facts ROOT [--rel NAME]...` | 不带 `--rel` 时列出每个输入关系的事实数；带 `--rel` 时输出该关系（输入或派生）的全部行 |
-| `mrl registry resolutions ROOT` | 输出转换解析表 |
-| `mrl resolve ROOT --from U --to D [--guarantees ..] [--requires ..] [--via ..]` | 对一条假想的边做解析（U、D 不必在 Registry 中出现过）；direct/convert 时退出码 0，否则 1 |
-| `mrl explain CODE` | 解释诊断码，并列出产生它的内核规则位置 |
-| `mrl coverage` | factory 用例的覆盖情况（第 8.4 节） |
+`backend/mrl/factory/check.ts` 的 `checkRegistry(rootOrRegistry, onDiagnosticRule?)` 还返回 `registry`、`resolutions`、`typeRelations`、`expressionSites` 和 `compiledSites`。解析表按 `line`、`step`、`port` 关联输入边和解析结果。CLI 的 JSON 仅提供统计与诊断，逐边读取见第 5.5 节。
 
 ---
 
 ## 7. 诊断码
 
-码表的唯一来源是 `spec/mrl/kernel/codes.mrl`。`mrl explain <码>` 会列出产生它的规则位置。
+码表的唯一来源是 `spec/mrl/kernel/codes.mrl`。规则触发位置按第 8.4 节核验。
 
 ### 7.1 宿主阶段
 
 | 码 | 严重度 | 含义 | 常见原因 → 修法 |
 |---|---|---|---|
-| `E-YAML` | error | YAML 无法解析、重复的键、非字符串的键 | 改正 YAML；注意 YAML 1.2 规则 |
+| `E-YAML` | error | YAML 无法解析或同一映射内有重复键 | 按报错位置修正语法或移除重复键 |
 | `E-SCHEMA` | error | 不符合 kind 的 JSON Schema；类型表达式无法解析 | 按消息中的 JSON 路径修正字段；对照 `spec/schemas/` |
 | `E-LAYOUT` | error | 文件位置与 kind 不符；记录类 kind 放进了 Spec 目录 | 把文件移到 2.1 表中对应的位置 |
 | `E-EXPR` | error | 嵌入表达式或模板的静态错误 | 看消息中的 MRL 码与行列号；对照第 4.2 节的类型环境 |
 | `W-EXPR` | warning | 嵌入表达式的警告（主要是可选字段没有用 `has()` 保护） | 加 `has()` 判断 |
 | `W-PROPERTY-META` | warning | 命名属性引用了自报的 `bean.meta` | 改用 validator 实测的 facts |
-| `W-ADMIT-META` | warning | 工位 `admit` 引用了输入 Bean 自报的 meta（M14） | 改用 validator 实测的 facts |
+| `W-ADMIT-META` | warning | 工位 `admit` 引用了输入 Bean 自报的 meta | 改用 validator 实测的 facts |
 | `E-CONSTITUTION` | error | 宪法缺失、无法编译、求值出错，或使用了未登记的诊断码 | 交给人处理：宪法只由人修改 |
 
 ### 7.2 引用与类型（`kernel/refs.mrl`、`kernel/types.mrl`）
@@ -538,14 +531,14 @@ missing   ['non_empty']
 
 | 码 | 严重度 | 含义 | 常见原因 → 修法 |
 |---|---|---|---|
-| `E-PORT` | error | 角色要求的端口缺失（source 没有输出、sink 没有输入等）；工位端口与配方不一致；产线绑定、map、switch、keep、接口输出引用了不存在的端口；没有输入端口的工位写了 `admit`（M14） | 按消息修正端口名或类型 |
+| `E-PORT` | error | 角色要求的端口缺失（source 没有输出、sink 没有输入等）；工位端口与配方不一致；产线绑定、map、switch、keep、接口输出引用了不存在的端口；没有输入端口的工位写了 `admit` | 按消息修正端口名或类型 |
 | `E-PARAM` | error | 参数没有在配方 / 工位中声明；类型不一致；必填参数没有提供；值的类型不被参数类型接受；给子产线传参数 | 对齐参数声明 |
 | `E-CONVERTER` | error | converter 结构不合要求：没有 converts、端口不是唯一的 `in`/`out`、converts 与端口类型不一致、没有 equivalence、没有正样例、输出可选；非 converter 声明了 converts | 按 9.2 节的 converter 定义修正 |
 | `E-PERMISSION` | error | 策略不适用于工位角色；模型不在 `models_allowed` 中；agent-cli 工位没有指定 model；（宪法）出网或凭据越级 | 换策略或模型；越级的问题交给人 |
 | `W-NO-BUDGET` | warning | agent 驱动的工位没有 `budget_usd`；产线没有 `budget.cap_usd` | 设置预算上限 |
 | `E-COORDINATION` | error | 外部协作包络的上下文、参与步骤、结果来源或边界不合法 | 修正协作声明并设置有限上限 |
-| `E-RECEIPT` | error | Sink 的 `verify_receipt` 不是其机器的配方、该配方没有 `run`，或声明了 `outputs`（M2-09 登记） | 在机器里补核验配方：有 `run`、没有 `outputs` |
-| `E-APPROVAL` | error | 两阶段工位的 `phases` 与 `approval.propose` 不一致（M2-09 登记） | 两者同时写或同时去掉 |
+| `E-RECEIPT` | error | Sink 的 `verify_receipt` 不是其机器的配方、该配方没有 `run`，或声明了 `outputs` | 在机器里补核验配方：有 `run`、没有 `outputs` |
+| `E-APPROVAL` | error | 两阶段工位的 `phases` 与 `approval.propose` 不一致 | 两者同时写或同时去掉 |
 
 ### 7.4 产线（`kernel/lines.mrl`）
 
@@ -580,7 +573,7 @@ kind: factory
 base: example                     # example = spec/examples/registry；empty = 空 Registry；否则为相对套件文件的目录
 cases:
   - id: contract-violation        # 套件内唯一
-    description: 架构文档 7.3：vertical 删掉了 has_audio、not_silent 两个保证
+    description: vertical 删掉了 has_audio、not_silent 两个保证
     base: example                 # 可选：覆盖套件级的 base
     patch:                        # 按顺序应用；可以嵌套列表（便于用 YAML 锚点复用一组补丁）
       - {file: stations/vertical.yaml, set: {spec.outputs.video.guarantees: [vertical, hd, h264]}}
@@ -619,10 +612,10 @@ cases:
 
 ### 8.4 覆盖要求
 
-`mrl coverage` 必须报告：
+`tools/mrl-conformance.ts` 从通过的用例收集覆盖证据，`tools/harness.ts` 检查以下两项。
 
 1. `kernel/codes.mrl` 中的每个诊断码，至少被一个用例在 `codes` 或 `diags` 中期望；
-2. 内核中每条写 `diag` 的规则，至少在一个用例中触发过一次（求值器记录每条规则新增的元组数）。
+2. 内核中每条写 `diag` 的规则，至少在一个用例中触发过一次（按文件和行号记录触发该规则的用例）。
 
 修改内核时，新增的每条 `diag` 规则都必须配一个让它触发的用例（第 10 章）。
 
@@ -642,7 +635,7 @@ cases:
   expect: {diags: [{code: E-PERMISSION}]}
 
 # ✖ 错误：为了让用例通过而修改期望，却没有确认新的诊断是正确的
-#    （先用 mrl registry check 查看完整输出，逐条确认每条诊断都是补丁的直接后果，再写 codes）
+#    （先用 bun run factory registry check PATH --json 查看完整输出，逐条确认每条诊断都是补丁的直接后果，再写 codes）
 ```
 
 ---
@@ -655,7 +648,7 @@ cases:
 | 可以读 | 全部 `@input` 关系 | 全部 `@input` 关系、内核的全部派生关系、`host_diag` |
 | 可以写 | 自己声明的关系；`diag` | 自己声明的关系；`diag` |
 | 不能做 | — | 为内核的关系写规则（MRL-OWNERSHIP）；读取 `diag`（MRL-OWNERSHIP）；新增诊断码 |
-| 谁修改 | 维护者，经过一致性用例与覆盖检查 | **只有人**（受保护路径，见架构文档 9.1、I13） |
+| 谁修改 | 维护者，经过一致性用例与覆盖检查 | **只有人**（受保护路径，见[Registry 治理](../system/governance.md)） |
 
 **为什么这样就能“约束整个系统的边界”**：
 
@@ -693,10 +686,9 @@ diag("E-INVARIANT", S, "本工厂把表达式警告视为错误：" + M) :- host
 3. 运行并确认全部通过：
 
    ```bash
-   uv run mrl conformance            # 全部一致性用例
-   uv run mrl coverage               # 诊断码与内核规则的覆盖，必须没有缺口
-   uv run mrl registry check spec/examples/registry --strict
-   uv run pytest
+   bun test ./backend/mrl/
+   bun run factory registry check spec/examples/registry --strict
+   bun run verify:bun
    ```
 
 4. 更新本文档对应的章节；抽取映射（第 3 章）与类型环境（第 4 章）的变化必须逐条写明。

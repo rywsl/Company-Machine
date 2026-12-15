@@ -28,6 +28,11 @@ describe("TypeScript MRL static checker and templates", () => {
     expect(compiled.evaluate({ price: 3 })).toBe(6);
   });
 
+  test("applies the evaluation budget separately to each template interpolation", () => {
+    expect(compileTemplate("{{ 1 }}/{{ 2 }}").render({}, { budget: 1 })).toBe("1/2");
+    expect(() => compileTemplate("{{ 1 }}/{{ 2 + 3 }}").render({}, { budget: 1 })).toThrow(/budget/);
+  });
+
   test("compiles and renders human-readable templates", () => {
     const template = compileTemplate("artifact={{ name }} ready={{ ready }}", { environment: { name: "string", ready: "bool" } });
     expect(template.render({ name: "脚本", ready: true })).toBe("artifact=脚本 ready=true");
