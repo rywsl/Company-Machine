@@ -13,7 +13,9 @@
 - 实现：`backend/src/acp.ts#acpStopOutcome`
 - 实现：`backend/src/operator-acp-permission.ts#operatorAcpPermission`
 - 实现：`backend/src/acp.ts#defaultAcpSpawn`
+- 实现：`backend/src/harness-local.ts#hostHarness`
 - 实现：`backend/src/harness-adapters.ts#ensureHarnessAdapter`
+- 实现：`backend/src/harness-adapters.ts#adapterOnlyRelease`
 - 实现：`backend/src/harness-verification.ts#verifyHarness`
 - 实现：`backend/src/foreman-credentials.ts#resolveCredential`
 - 实现：`backend/src/legacy/operator.ts#buildInvocation`
@@ -44,13 +46,19 @@ Base URL 只接受 HTTP(S)，禁止用户信息、片段及携带凭据的查询
 
 ## 5. 行为
 
-1. 先核对配置和启用状态。原生路径找不到 ACP 入口时按需准备受管适配器。已指定容器镜像时使用镜像中的程序，不依赖宿主 ACP 安装情况。
+1. 先核对配置和启用状态。全新本机配置走本机 ACP。按指定程序、PATH、常用用户安装目录查找已有入口，Windows 支持 npm 命令包装器。指定了不存在的程序会报错。已指定容器镜像时使用镜像中的程序，不依赖宿主 ACP 安装情况。
 2. ACP 使用标准输入输出传递 JSON-RPC。初始化后建立或按已声明能力恢复会话，校验模型、思考选项与所需模式，再发送提示。默认系统指令由 Harness 提供，平台上下文追加到任务中。恢复时历史回放不得冒充本轮输出。
 3. 按协议识别完成、失败和异常断流。收到有效的 ACP 本轮终态无需等待进程关闭。CLI 诊断路径按各自的原生格式解析，保留有界、脱敏的失败信息。恢复游标被拒绝时不得假称原会话已恢复。
 4. 验证要求会话正常结束且去除首尾空白后只返回 `MAO-OK`。忽略平台在握手时自行生成的权限模式诊断。来自 Harness 的同名记录、工具调用、结构化记录、密钥申请和 Operator 信号仍须判为验证失败。相同验证可合并，配置更新后旧结果不得覆盖新状态。
 5. Registry 的 `stream-json` 读取最后一条类型为 `result` 的记录，提取费用、轮次、输入用量及会话标识。`codex-jsonl` 至少需要一次 `turn.completed`，出现 `turn.failed` 或 `error` 时按错误处理。
 
 Qwen Code 厂长使用当前配置保存在保险箱的密钥，默认传入 `OPENAI_API_KEY`，不会借用 Codex 的部署密钥。平台显式凭据映射优先。
+
+本机已提供 ACP 入口时直接启动。若只有 Codex、Claude Code、Pi 或 ZCode，平台使用相应的 `CODEX_PATH`、`CLAUDE_CODE_EXECUTABLE`、`PI_ACP_PI_PACKAGE_DIR` 或 `ZCODE_BIN` 绑定本机程序。可复用已缓存的受管适配器，首次安装时按仓库锁文件保留协议桥及其依赖，跳过已有 CLI 的包和原生二进制。仅有 Bun 时，按所选 Harness 的固定版本准备完整受管包及所需的 Node，分别缓存完整包和精简包。适配器安装使用 `--frozen-lockfile --ignore-scripts`。Antigravity 的 Windows ZIP 由平台解包，ZCode 的 XZ 原生发行包仍需能解 XZ 的系统 tar。
+
+本机模型选择为 `default` 时继续使用会话当前模型。显式模型仍须确认。未指定外部端点时，本机 Codex 和 Claude Code 可沿用各自的配置目录。授权登录由对应 Harness 处理。已发现可执行文件、已安装协议桥、已完成 ACP 初始化和真实模型验证成功分别是不同状态。
+
+本机使用实际工作目录及单独的请求目录。Codex 会话可写入本轮邮箱请求。Operator 可以单次获准通过平台提供的 `machine.mjs` 访问本轮邮箱、读取契约和编辑分配给它的 Machine 工作区。邮箱继续检查调用身份与操作授权。本机 Objective Worker 用 Bun 和本轮邮箱路径启动 MCP 桥。容器继续使用固定的挂载目标和容器内 Node。本机执行以当前操作系统账户权限运行，平台的调用检查无法提供容器级网络或文件隔离。
 
 ## 6. 错误
 
@@ -62,6 +70,11 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/harness.test.ts#reuses a host ACP program and the selected CLI without installing packages or passing unrelated credentials`
+- 验收：`backend/tests/harness.test.ts#keeps pinned ACP adapters without downloading a second host CLI`
+- 验收：`backend/tests/harness.test.ts#inherits the current local ACP model without sending a literal default model`
+- 验收：`backend/tests/harness.test.ts#confines native Operator permission to a single mailbox call and assigned files`
+- 验收：`backend/tests/harness.test.ts#starts the native Objective Worker MCP bridge with Bun and a private mailbox`
 - 验收：`backend/tests/harness-matrix.test.ts#covers every official Harness and role with unique offline ACP scenarios`
 
 - 验收：`backend/tests/harness-verification.test.ts#uses the saved Qwen Foreman credential without borrowing a Codex deployment key`

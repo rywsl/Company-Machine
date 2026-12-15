@@ -3,7 +3,7 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
-const mailbox = "/factory/objective-worker";
+const mailbox = process.argv[2] ?? "/factory/objective-worker";
 const output = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 const error = (id, code, message) => output({ jsonrpc: "2.0", id, error: { code, message } });
 

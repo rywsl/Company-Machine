@@ -21,7 +21,7 @@ export function stageZCodeProfile(model: string, env: Record<string, string>, de
   const endpoint = env.MAO_ZCODE_BASE_URL;
   const key = env.OPENAI_API_KEY;
   if (!endpoint || !key || !model) throw new Error("ZCode requires a Base URL, model, and OpenAI-compatible API key");
-  const entry = process.env.MAO_ZCODE_CLI_ENTRY;
+  const entry = env.ZCODE_BIN ?? process.env.MAO_ZCODE_CLI_ENTRY;
   const catalog = process.env.MAO_ZCODE_BUILTIN_PROVIDER_FILE ?? (entry && join(dirname(entry), "..", "config", "provider", "zcode-builtin.json"));
   if (!catalog || !regularFile(catalog)) throw new Error("ZCode requires the official zcode-builtin.json provider catalog");
   const baseUrl = new URL(endpoint);

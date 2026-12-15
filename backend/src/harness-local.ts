@@ -1,0 +1,99 @@
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import type { HarnessDefinition } from "./harness";
+import { getActivePlatformSettings } from "./platform-settings";
+
+function file(path: string) {
+  return statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+/** An app started from the desktop can have a shorter PATH than a login shell. */
+export function findHostExecutable(name: string): string | undefined {
+  const command = Bun.which(name);
+  if (command) return command;
+  if (isAbsolute(name) || /[\\/]/.test(name)) return;
+  const home = process.env.USERPROFILE || process.env.HOME;
+  const directories = [
+    ...(home ? [join(home, ".local", "bin"), join(home, ".bun", "bin"), join(home, ".npm-global", "bin")] : []),
+    ...(process.platform === "win32" ? (process.env.APPDATA ? [join(process.env.APPDATA, "npm")] : [])
+      : ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]),
+  ];
+  for (const directory of directories) {
+    const executable = Bun.which(join(directory, name));
+    if (executable) return executable;
+  }
+}
+
+export function windowsClaudeExecutable(launcher: string | null): string | undefined {
+  if (!launcher) return;
+  if (/\.exe$/i.test(launcher)) return launcher;
+  if (basename(launcher).toLowerCase() !== "claude.cmd") return;
+  const executable = join(dirname(launcher), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+  return file(executable) ? executable : undefined;
+}
+
+/** Resolve npm's native binary, including installations without Node on the service PATH. */
+export function nativeCodexExecutable(launcher: string): string {
+  if (/\.exe$/i.test(launcher)) return launcher;
+  const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+  const platform = process.platform === "win32" ? "pc-windows-msvc" : process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl";
+  const location = realpathSync(launcher);
+  const pkg = /\.cmd$/i.test(location)
+    ? join(dirname(location), "node_modules", "@openai", "codex") : resolve(dirname(location), "..");
+  if (!file(join(pkg, "bin", "codex.js"))) return launcher;
+  const native = "codex-" + process.platform + "-" + process.arch;
+  for (const directory of [join(pkg, "node_modules", "@openai", native), join(dirname(pkg), native), pkg]) {
+    for (const bin of ["bin", "codex"]) {
+      const executable = join(directory, "vendor", arch + "-" + platform, bin, process.platform === "win32" ? "codex.exe" : "codex");
+      if (file(executable)) return executable;
+    }
+  }
+  return launcher;
+}
+
+function piPackage(launcher: string) {
+  const location = realpathSync(launcher);
+  const directory = dirname(location);
+  const candidates = [
+    join(directory, "node_modules", "@earendil-works", "pi-coding-agent"),
+    resolve(directory, "../.."), resolve(directory, ".."),
+  ];
+  const install = resolve(directory, "..", "install");
+  const pointer = join(install, "current-version");
+  if (file(pointer)) {
+    const version = readFileSync(pointer, "utf8").trim();
+    if (/^[a-zA-Z0-9][a-zA-Z0-9+._-]*$/.test(version)) {
+      candidates.push(join(install, "releases", version, "node_modules", "@earendil-works", "pi-coding-agent"));
+    }
+  }
+  return candidates.find(root => basename(root) === "pi-coding-agent" && file(join(root, "package.json")));
+}
+
+export function hostHarness(definition: HarnessDefinition) {
+  const override = getActivePlatformSettings().acp.overrides[definition.id];
+  const first = (names: readonly string[]) => {
+    for (const name of names) {
+      const path = findHostExecutable(name);
+      if (path) return path;
+    }
+  };
+  const explicit = override?.executable || (definition.id === "codex" ? process.env.CODEX_PATH
+    : definition.id === "claude-code" ? process.env.CLAUDE_CODE_EXECUTABLE
+    : definition.id === "zcode" ? process.env.MAO_ZCODE_CLI_ENTRY : undefined);
+  const cli = explicit
+    ? definition.id === "zcode" && isAbsolute(explicit) && file(explicit) ? explicit : findHostExecutable(explicit)
+    : first([definition.executable, ...(definition.aliases ?? [])]);
+  const adapter = override?.acpExecutable ? findHostExecutable(override.acpExecutable)
+    : definition.acpExecutable ? first([definition.acpExecutable, ...(definition.acpAliases ?? [])]) : cli;
+  const bindings: Record<string, string> = {};
+  if (cli) {
+    if (definition.id === "codex") bindings.CODEX_PATH = nativeCodexExecutable(cli);
+    if (definition.id === "claude-code") bindings.CLAUDE_CODE_EXECUTABLE = windowsClaudeExecutable(cli) ?? cli;
+    if (definition.id === "zcode") bindings.ZCODE_BIN = cli;
+    if (definition.id === "pi") {
+      const directory = piPackage(cli);
+      if (directory) bindings.PI_ACP_PI_PACKAGE_DIR = directory;
+    }
+  }
+  return { cli, adapter, bindings, explicit, customAdapter: override?.acpExecutable };
+}

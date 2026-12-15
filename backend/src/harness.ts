@@ -9,6 +9,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { PodmanError, resolveContainerImage, runCommand } from "../runtime/podman";
 import { selectedContainerClient, selectedContainerProvider } from "../runtime/selected";
+import { isLocalRuntime } from "../runtime/local-mode";
+import { findHostExecutable, windowsClaudeExecutable } from "./harness-local";
 import { machineBaseImage, openContainerLoopbackPort, type MachineServicePorts } from "../runtime/machine-service-ports";
 import { prepareHarnessEgress } from "./harness-sandbox";
 import { foremanMailboxTarget } from "./foreman-mailbox";
@@ -313,7 +315,7 @@ export function harnessCatalog(profiles: readonly { runtime?: unknown; image?: u
     const matching = profiles.filter(profile => profile.runtime === definition.id);
     const enabled = Boolean(settings.acp.enabled[definition.id]);
     const localOnly = matching.length > 0 && matching.every(profile => !profile.image && (profile.executionMode ?? profile.execution_mode) === "native_host");
-    const scope = settings.acp.scope[definition.id] ?? (localOnly ? "local" : "container");
+    const scope = settings.acp.scope[definition.id] ?? (localOnly || !matching.length && settings.runtime.provider === "local" ? "local" : "container");
     return {
       id: definition.id, name: definition.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"],
       enabled, available: enabled, state: enabled ? "enabled" : "disabled", execution_scope: scope,
@@ -336,7 +338,7 @@ export function resolveHarnessExecutable(definition: HarnessDefinition, containe
 export function resolveHarnessAcpExecutable(definition: HarnessDefinition, containerImage?: string): string {
   if (containerImage) return definition.acpExecutable ?? definition.executable;
   const candidates = [definition.acpExecutable, ...(definition.acpAliases ?? [])].filter((value): value is string => Boolean(value));
-  return candidates.find((candidate) => Boolean(Bun.which(candidate))) ?? candidates[0] ?? definition.executable;
+  return candidates.find((candidate) => Boolean(findHostExecutable(candidate))) ?? candidates[0] ?? definition.executable;
 }
 
 // An explicitly supplied transport owns its subprocess. Normal launches use ACP.
@@ -357,8 +359,9 @@ export function harnessCredentialVariable(definition: HarnessDefinition): string
 
 /** Returns the official ACP process command, unwrapping the published Windows launcher when needed. */
 export function officialAcpExecutable(definition: HarnessDefinition, containerImage?: string): string[] {
-  const executable = resolveHarnessAcpExecutable(definition, containerImage);
-  return [executable, ...(definition.id === "deepseek-harness" && basename(executable).startsWith("dsh-acp") ? [] : definition.acpArgs ?? [])];
+  const override = containerImage ? undefined : getActivePlatformSettings().acp.overrides[definition.id];
+  const executable = override?.acpExecutable ?? resolveHarnessAcpExecutable(definition, containerImage);
+  return [executable, ...(override?.acpArgs ?? (definition.id === "deepseek-harness" && basename(executable).startsWith("dsh-acp") ? [] : definition.acpArgs ?? []))];
 }
 
 export function chooseTransport(definition: HarnessDefinition, acpAvailable: boolean): HarnessTransportKind {
@@ -875,7 +878,8 @@ function processCommand(
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
   const env: Record<string, string> = {};
-  for (const key of ["PATH", "HOME", "USERPROFILE", "SystemRoot", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "TMP", "TEMP", "LANG", "LC_ALL"]) {
+  for (const key of ["PATH", "HOME", "USERPROFILE", "SystemRoot", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "TMP", "TEMP", "LANG", "LC_ALL",
+    ...(!options.containerImage ? ["ComSpec", "PATHEXT", "SHELL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] : [])]) {
     const value = hostEnv[key];
     if (typeof value === "string") env[key] = value;
   }
@@ -938,15 +942,15 @@ function processCommand(
     }
   }
   if (options.objectiveWorkerMailbox !== undefined) {
-    if (!canMount || network !== "none" || options.trustedForeman || options.foremanMailbox || options.operatorMailbox) {
-      throw new Error("Objective Worker MCP requires an isolated local Linux container");
+    if ((image ? !canMount : !isLocalRuntime()) || network !== "none" || options.trustedForeman || options.foremanMailbox || options.operatorMailbox) {
+      throw new Error("Objective Worker MCP requires a dedicated mailbox and a compatible local runtime");
     }
     const requests = join(options.objectiveWorkerMailbox, "requests");
     const responses = join(options.objectiveWorkerMailbox, "responses");
     if (!materialMountPath(requests)?.isDirectory() || !materialMountPath(responses)?.isDirectory() || !materialMountPath(objectiveWorkerMcpBridge)?.isFile()) {
       throw new Error("Objective Worker MCP requires canonical mailbox directories and bridge");
     }
-    mounts.push(
+    if (image) mounts.push(
       "--mount", "type=bind,source=" + requests + ",target=" + objectiveWorkerMcpTarget + "/requests",
       "--mount", "type=bind,source=" + responses + ",target=" + objectiveWorkerMcpTarget + "/responses,readonly",
       "--mount", "type=bind,source=" + objectiveWorkerMcpBridge + ",target=" + objectiveWorkerMcpTarget + "/bridge.mjs,readonly",
@@ -1069,13 +1073,7 @@ function defaultOfficialSpawn(argv: string[], options: SpawnOptions): Promise<Of
   return spawnOfficialProcess(argv, { ...options, stdin: undefined });
 }
 
-export function windowsClaudeExecutable(launcher: string | null): string | undefined {
-  if (!launcher) return undefined;
-  if (/\.exe$/i.test(launcher)) return launcher;
-  if (basename(launcher).toLowerCase() !== "claude.cmd") return undefined;
-  const executable = join(dirname(launcher), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
-  return statSync(executable, { throwIfNoEntry: false })?.isFile() ? executable : undefined;
-}
+export { windowsClaudeExecutable };
 
 export async function spawnOfficialProcess(
   argv: string[], options: SpawnOptions, prepareEgress = prepareHarnessEgress,
@@ -1144,7 +1142,7 @@ export async function spawnOfficialProcess(
     const launchOptions = {
       ...effectiveOptions, env: relay?.env(effectiveOptions.env) ?? effectiveOptions.env, containerImageLaunch: launchImage,
     };
-    temporaryConfig = options.zcodeModel !== undefined
+    temporaryConfig = options.zcodeModel !== undefined && (image || launchOptions.env.MAO_ZCODE_BASE_URL || launchOptions.env.OPENAI_API_KEY)
       ? stageZCodeProfile(options.zcodeModel, options.env, process.env.FACTORY_ROOT ?? join(harnessControlPlaneRoot, ".factory"))
       : preparePiConfig(argv, launchOptions) ?? prepareKimiConfig(argv, launchOptions) ?? prepareAntigravityConfig(argv, launchOptions);
     if (temporaryConfig) {
@@ -1224,7 +1222,7 @@ export async function spawnOfficialProcess(
 function windowsHarnessCommand(command: string[], env: Record<string, string>, image?: string): string[] {
   if (process.platform !== "win32" || image) return command;
   const bin = basename(command[0] ?? "").toLowerCase().replace(/\.cmd$/, "");
-  if (bin !== "dsh" && bin !== "dsh-acp" && bin !== "qwen" && bin !== "pi" && bin !== "agy" && bin !== "agy-acp" && bin !== "claude-agent-acp" && bin !== "codex-acp" && bin !== "openma-pi-acp" && bin !== "zcode-acp-server") return command;
+  if (bin !== "dsh" && bin !== "dsh-acp" && bin !== "qwen" && bin !== "kimi" && bin !== "pi" && bin !== "agy" && bin !== "agy-acp" && bin !== "claude-agent-acp" && bin !== "codex-acp" && bin !== "openma-pi-acp" && bin !== "zcode-acp-server") return command;
   const launcher = Bun.which(command[0]);
   if (!launcher || !/\.cmd$/i.test(launcher)) return command;
   const directory = dirname(launcher);
@@ -1236,15 +1234,15 @@ function windowsHarnessCommand(command: string[], env: Record<string, string>, i
     env.ELECTRON_RUN_AS_NODE = "1";
     return [executable, "--expose-internals", entry, ...command.slice(1)];
   }
-  const node = Bun.which("node");
-  if (!node) return command;
+  const node = findHostExecutable("node") ?? process.execPath;
   const packagePaths = bin === "pi"
     ? ["@earendil-works/pi-coding-agent/dist/bundle/cli.js", "@mariozechner/pi-coding-agent/dist/cli.js"]
     : bin === "dsh-acp" ? ["@openma/deepseek-harness-acp/dist/bin.js"]
+      : bin === "kimi" ? ["@moonshot-ai/kimi-code/dist/main.mjs"]
       : bin === "qwen" ? ["@qwen-code/qwen-code/cli-entry.js"]
         : bin === "claude-agent-acp" ? ["@agentclientprotocol/claude-agent-acp/dist/index.js"]
             : bin === "codex-acp" ? ["@agentclientprotocol/codex-acp/dist/index.js"]
-              : bin === "openma-pi-acp" ? ["@openma/pi-acp/dist/index.js"]
+              : bin === "openma-pi-acp" ? ["@openma/pi-acp/dist/bin.js", "@openma/pi-acp/dist/index.js"]
                 : bin === "agy-acp" ? ["agy-acp/dist/main.js"]
                   : ["zcode-acp-server/dist/cli.js", "zcode-acp-server/dist/index.js"];
   const packageEntry = packagePaths.flatMap((path) => [resolve(directory, "..", path), resolve(directory, "node_modules", path)]).find(fileExists);
@@ -1260,7 +1258,7 @@ function preparePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "e
   if (container && !supportsContainerMounts()) throw new Error(piContainerMountRequirement);
   if (!options.env.OPENAI_API_KEY) throw new Error("Pi Base URL profiles require an OpenAI-compatible API key");
   const modelIndex = argv.indexOf("--model");
-  const model = modelIndex >= 0 ? argv[modelIndex + 1] : undefined;
+  const model = modelIndex >= 0 ? argv[modelIndex + 1] : options.env.PI_ACP_MODEL;
   if (!model) throw new Error("Pi Base URL profiles require a model");
   const baseUrl = new URL(harnessEndpointEnv(DEFINITIONS.pi, configuredBase).MAO_PI_BASE_URL);
   if (baseUrl.pathname === "/") baseUrl.pathname = "/v1";
@@ -1286,7 +1284,7 @@ function preparePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "e
 }
 
 function kimiProviderBaseUrl(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage">): string | undefined {
-  if (!/^kimi(?:\.exe)?$/i.test(basename(argv[0] ?? ""))) return undefined;
+  if (!/^kimi(?:\.exe|\.cmd)?$/i.test(basename(argv[0] ?? ""))) return undefined;
   const env = options.env;
   if (env.KIMI_CODE_HOME || !(env.KIMI_API_KEY ?? env.KIMI_MODEL_API_KEY)) return undefined;
   // Kimi Coding keys use the official Coding API by default. A custom base
@@ -1343,6 +1341,7 @@ function prepareAntigravityConfig(argv: readonly string[], options: Pick<SpawnOp
   if (!/^agy(?:-acp)?(?:\.exe|\.cmd)?$/i.test(basename(argv[0] ?? ""))) return undefined;
   const baseUrl = options.env.GOOGLE_GEMINI_BASE_URL;
   const apiKey = options.env.GEMINI_API_KEY;
+  if (!options.containerImage && !baseUrl && !apiKey) return;
   if (!baseUrl || !apiKey) throw new Error("Antigravity Gemini provider requires GOOGLE_GEMINI_BASE_URL and GEMINI_API_KEY");
   const container = Boolean(options.containerImage);
   if (container && !supportsContainerMounts()) throw new Error("Antigravity settings require a local container runtime with host path access");
