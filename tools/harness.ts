@@ -141,20 +141,21 @@ function verifyParity(spec: ReturnType<typeof inspectSpecifications>, caseCount:
 async function main(): Promise<number> {
   const [command = "verify", ...args] = Bun.argv.slice(2);
   const json = args.length === 1 && args[0] === "--json";
-  if (!["acceptance", "verify", "parity"].includes(command) || (args.length > 0 && (command !== "parity" || !json))) {
-    console.error("bun run tools/harness.ts <acceptance|verify|parity [--json]>");
+  if (!["docs", "acceptance", "verify", "parity"].includes(command) || (args.length > 0 && (command !== "parity" || !json))) {
+    console.error("bun run tools/harness.ts <docs|acceptance|verify|parity [--json]>");
     return 2;
   }
   const spec = inspectSpecifications(root);
-  reportProblems([...spec.problems, ...activePolicyProblems(root)]);
-  if (!json) console.error(`✔ 活动规范一致性（${spec.componentSpecs} 个组件、${spec.mappedFiles.size} 个验收文件）`);
+  reportProblems([...spec.problems, ...(command === "docs" ? [] : activePolicyProblems(root))]);
+  if (!json) console.error(`✔ 活动规范一致性（${spec.componentSpecs} 个组件、${spec.mappedFiles.size} 个验收文件、${spec.bindings.implementations.length} 个实现绑定、${spec.bindings.cases.length} 个用例绑定）`);
+  if (command === "docs") return 0;
   const caseCount = await acceptance(spec, json);
   if (command === "parity") {
     checkBackendTypes(json);
     return verifyParity(spec, caseCount, json);
   }
   if (command === "verify") {
-    run("代码策略回归", [process.execPath, "test", "tools/registry-policy.test.ts", "tools/module-policy.test.ts", "tools/sql-policy.test.ts"]);
+    run("代码策略回归", [process.execPath, "test", "tools/registry-policy.test.ts", "tools/module-policy.test.ts", "tools/sql-policy.test.ts", "tools/documentation-policy.test.ts"]);
     const { mrl, unwitnessedRules } = verifyMrl(spec);
     reportProblems([
       ...mrl.failures.map(({ name, reason }) => name + " " + reason),

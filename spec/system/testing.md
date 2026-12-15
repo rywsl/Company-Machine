@@ -1,134 +1,46 @@
-# 测试分层与夹具（testing.md）
-
-## Machine 唯一产出验收
-
-验收必须覆盖 Operator 直接输出 `mao.record`、写产物暂存目录、调用 Artifact API 和提交未绑定 Machine 的 UnitRun 输出时的拒绝行为。Machine 工具返回 `products` 时，测试校验原子收货、文件授权、Machine provenance、幂等重试和 private revision 绑定。
-
-> 规范性文档，M1。任务：**M1-10**。
-> 本文件描述**已经存在**的替身、夹具 Registry 和测试镜像。不要改它们的文件名或契约来迁就新测试。
-> **M12/M13 增补**：`tests/fakes/fake_agent.ts` 的续接、对话历史、`by_turn`、`usage` 增补见 `agents.md` 4.7（M13）。冲突时以新规范为准。
-
----
+# 规格校验、测试映射与验证边界
 
 ## 1. 目的与范围
 
-`bun run verify:bun` 在 Web 类型检查和发布构建前执行 `bun test ./frontend/tests/`。归档续传回归使用本地 HTTP 处理器和模拟浏览器存储，检查相同内容改名续传、首尾字节相同但正文不同的文件隔离以及安装后的实际业务数据。
-
-**做什么**
-
-- 固定 M1 验收测试怎么分层、用哪些替身、夹具 Registry 里有什么、测试镜像怎么建。
-- 端到端测试在 Bun 注入替身和 Podman/Kiri 容器下跑同一个业务单元，结果的记录摘要与 lineage 一致。
-
-**不做什么**
-
-- 不把测试镜像的构建放进 `harness gate`。镜像由人按第 5 节预先构建。
-- 不新增第三方测试库。
-
----
+本篇定义哪些测试随仓库运行、哪些验证需要真实外部依赖。每个组件第 7 章列出代表性行为，本章维护活动验收文件全集。
 
 ## 2. 依赖
 
-`tests/fakes/`、`tests/fixtures/registry-m1/`、`tests/fixtures/images/`、`tools/build_test_images.ts`。这些路径受保护。
-
----
+- 实现：`tools/harness.ts#acceptance`
+- 实现：`tools/spec-consistency.ts#inspectSpecifications`
+- 实现：`tools/spec-consistency.ts#acceptanceProblems`
+- 实现：`tools/documentation-policy.ts#inspectComponents`
+- 实现：`tools/mrl-conformance.ts#runMrlConformance`
 
 ## 3. 接口
 
-```ts
-function renderRegistry(destination: string, options?: { images?: Record<string, string> }): Promise<string>
-function localCommands(): Record<string, string[]>
-function imageIds(executable?: string): Promise<Record<string, string>>
-```
-
-这些函数在 `tests/fakes/fakelib.ts`，不是业务控制面的公共 API。Bun 验收测试可以 import 它们。
-
----
+在根目录使用 `bun run docs:check` 做快速静态检查。`bun run acceptance:bun` 执行活动规范、代码策略与 Bun 验收。`bun run tools/harness.ts parity --json` 额外输出覆盖情况并检查后端类型。推送前运行 `bun run verify:bun`。
 
 ## 4. 数据格式
 
-### 4.1 `fake_agent.ts`
-
-命令行模仿 Claude Code 无头模式：`fake-agent -p TASK [--append-system-prompt TEXT] [--output-format stream-json] ...`。其余参数忽略。
-
-脚本查找：`FAKE_AGENT_SCRIPT`，否则 `$FACTORY_IN/task/task.json`。字段：`cost_usd`、`turns`、`default`、`attempts`。动作有 `write`、`copy`、`delete`、`require`、`ctl`、`sleep`、`cost`、`emit`、`garbage`、`echo_task`、`exit`。路径前缀 `/factory/in`、`/factory/out`、`/factory/ctl`、`/workspace` 按对应环境变量替换。stdout 是 stream-json，最后一条是 `type=result`。
-
-M5 起增加的动作与规则（`supervisor.md` 第 7 章）：`run`（执行 argv，可存输出）、`mcp`（经 Bun `factory mcp` 调用工具）；脚本有 `roles` 且 `FACTORY_ROLE` 在其中时按角色取动作。说明以 `tests/fakes/fake_agent.ts` 的文件头为准。
-
-`fake_llm.ts`（M6）：脚本化的模型上游，实现 Anthropic Messages 与 OpenAI Responses 的最小子集，供真实 CLI 在测试里使用（`runtimes.md`、`live.md` 第 7 章）。它记录每个请求的路径、模型、请求头、轮次与工具结果，测试用这些记录断言秘密没有进入沙箱。
-
-### 4.2 夹具工具
-
-| 脚本 | 契约 |
-|---|---|
-| `upper_text.ts` | `upper-text IN OUT`。行 `#fail` 退出码 3；`#slow` 先睡 30 秒；`#keep-lower` 不转大写。由 Bun 执行 |
-| `count_text.ts` | validator。接受时 stdout 是 `chars`、`lines`、`has_lower`。拒绝退出码 1。用法错误退出码 2 |
-| `check_task.ts` | validator。接受时 stdout 是 `{"steps": N}`。拒绝退出码 1。用法错误退出码 2 |
-
-### 4.3 夹具 Registry
-
-`tests/fixtures/registry-m1/`：类型 `note`、`note.text`、`task`；机器 `toolbox`、`studio`；工位 `upper`、`writer`；runtime `script`、`fake-agent`。宪法副本必须与 `spec/mrl/constitution/invariants.mrl` 逐字节相同。镜像 digest 是占位值，Docker 测试用 `render_registry(..., images=...)` 替换。
-
----
+活动文件来自 `backend/tests`、`backend/runtime`、`backend/mrl` 和 `tests/fakes` 下的 `*.test.ts`。表中每个路径对应一个文件。组件验收绑定使用文件路径和静态用例名称。JUnit 按 `file`、`name` 标识结果，Windows 分隔符统一转成斜线。
 
 ## 5. 行为
 
-### 5.1 构建镜像
-
-```bash
-bun run build:test-images
-```
-
-构建 `mao-test/tool`、`mao-test/studio`、`mao-test/operator`。上下文来自 `tests/fixtures/images/<名字>/`，并复制 `tests/fakes/`。复制时把文本文件的 CRLF 换成 LF。Linux Kiri 的构建和镜像检查使用与控制面相同的 Unix 套接字。构建通过 Kiri 提供的经典 Docker build API 提交。
-
-`--save-to DIR` 为选中的每个夹具导出一个 Docker 格式的镜像归档。`--load-from DIR` 将归档装入所选引擎后检查夹具标签和摘要，供同架构的构建主机和无桌面 Kiri 主机之间传输。`--build-timeout SECONDS` 可覆盖经典 Kiri 构建的 300 秒默认时限。实机验收在探测引擎前检查 Registry 夹具所用的 `Bun.YAML` 接口，缺失时报告当前 Bun 版本。
-
-在实际容器引擎上运行工位验收：
-
-```bash
-MAO_CONTAINER_RUNTIME=kiri bun run build:test-images
-MAO_CONTAINER_RUNTIME=kiri bun run tools/verify-runtime.ts
-```
-
-设为 `podman` 可以复用同一套验收。夹具在 UID 10001 下执行，核对只读输入和已安装的 `factoryctl`，并经文件邮箱完成预检和自动审批。宿主收货后核对封存内容、Gate facts 和来料血缘。失败保留临时工厂目录和日志以供复查。
-
-在 Linux 宿主上通过实际容器引擎运行厂长验收。
-
-```bash
-MAO_CONTAINER_RUNTIME=kiri bun run build:test-images --only operator
-MAO_CONTAINER_RUNTIME=kiri bun run tools/verify-runtime.ts --foreman
-```
-
-Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_RUNTIME=kiri bun run factory runtime doctor` 确认 headless Unix socket、Linux 容器平台和 Docker API 均可用。Windows Podman 只覆盖工位路径，不能作为容器厂长邮箱的实机证据。
-
-设置 `MAO_CONTAINER_RUNTIME=podman` 可复用这套验收。容器内的 Bun 夹具通过厂长邮箱登记仓库、查询 Operator 和 Machine、保存 产线，并为登记的项目申请一个必需密钥。重复申请应复用同一记录。夹具再把第二个仓库加入同一业务系统并读取四个基础单元。随后通过项目接收入口提交文件夹和私有 CAS 上传文件，验证两项来源的挂载只读、交付字节正确、该轮无法登记其他仓库，以及会话结束时邮箱和暂存文件已清理。夹具通过官方 CLI 的 JSONL 适配器返回回复，运行时无需模型凭证。
-
-同一命令执行两个 Operator。上游暂存二进制产物并通过官方 CLI 的 JSONL 适配器声明文件。宿主核对 CAS 摘要、项目下载权限和所属业务系统。产线 后继读取只读挂载并核对文件字节，结束后检查临时目录已清理。
-
-厂长验收还会把登记的业务系统导出为业务包，在独立买方根目录完成静态校验和导入。买方不会继承卖方的运行队列、Harness 配置、来源主机路径或凭据值，项目密钥请求重新处于 `requested` 状态。随后买方只配置新的官方 Harness 镜像，创建一次业务运行，先让上游 Operator 读取导入包中的 CAS 物料，再让 产线 后继读取上游新产物。Kiri Linux headless 与 Podman 均需通过这条路径，且验收结束后只保留买方 CAS，来源暂存和 Operator 物料暂存全部清理。
-
-### 5.2 端到端
-
-活动 Bun 测试在 `backend/tests/legacy-runner.test.ts` 中用 `LocalProvider` 执行 `upper` 工位，检查已封存的输入、脚本执行和输出封存。业务 Harness 在容器启动前的就绪检查由 `backend/tests/business-runtime.test.ts` 覆盖。验证实际容器时，`MAO_CONTAINER_RUNTIME` 选择引擎，`imageIds` 提供已构建夹具的镜像 ID。用同一工位比较正文和 facts，Bean ID 可随规范化后的文件字节变化。
-
----
+1. 检查组件、手册、MRL 诊断与标准库、Factory Profile 输入关系、测试清单。按目录收集验收文件，不从文档中拼接待执行命令。
+2. 分片运行验收，合并 JUnit，检查绑定用例真实通过。`tests/fakes` 提供转录、校验器与上游替身。Machine 产物验收覆盖直接写入被拒、授权、来源证明、重试及私有修订。
+3. 完整校验还执行策略回归、MRL 一致性数据与内核规则触发检查、后端类型检查、Web 回归、前端类型和发布构建。新增标准函数、诊断或规则必须同步更新语言资料与覆盖证据。
+4. 异步业务迁移检查引用重映射、文件授权、失败回滚、凭据重新配置与历史运行隔离。真实 SQL 环境另见[兼容性验收](sql-compatibility.md)。
 
 ## 6. 错误
 
-本文件不登记新的运行时错误码。夹具脚本的退出码就是契约：0 接受，1 拒绝，2 用法或设施，3 是 `upper_text` 的内容失败。
-
-| 错误码 | 触发条件 | detail |
-|---|---|---|
-| `FIXTURE_IMAGE_MISSING` | 仅测试代码在 `MAO_REQUIRE_DOCKER=1` 且镜像不存在时抛出 | `name` |
-
-这个码可以只出现在测试里。若登记进 `mao.errors.CODES`，就必须在本文件用反引号写出。默认不登记，测试直接失败并打印镜像名。
-
----
+失败、跳过、空报告、漏跑已登记文件或绑定用例、未知验收文件以及 `.only` 均会阻止通过。部分外部验证按条件注册。未启用时，不能据此声称已验证对应环境。
 
 ## 7. 验收测试
 
-### 7.1 活动 Bun 验收
+- 验收：`backend/mrl/checker.test.ts#applies the evaluation budget separately to each template interpolation`
+- 验收：`backend/mrl/rules.test.ts#counts derived bindings against the rule budget independently of input row count`
+- 验收：`tests/fakes/fakes.test.ts#emits the official stream-json-shaped fake agent result`
+- 验收：`tests/fakes/fakes.test.ts#serves the scripted Anthropic fixture without a model API`
+- 验收：`backend/mrl/mrl.test.ts#reports stable MRL runtime codes`
+- 验收：`backend/tests/async-portability.test.ts#async business portability remaps business references across a provider boundary`
 
-`bun run verify:bun` 校验系统规范章节、MRL 诊断码与标准库说明、工厂内核声明以及本表与活动测试目录之间的双向映射。校验实时输出测试进度，并按文件和用例名称索引 Bun 的 JUnit 报告。任何失败、跳过、待办或遗漏文件都会使验收失败。该命令还运行后端与 Web 的 TypeScript 检查，以及 `spec/mrl/conformance/` 中的 719 项一致性用例。通过的用例须覆盖全部内核诊断码，并实际触发全部 85 条内核诊断规则。
+### 7.1 活动 Bun 验收
 
 | 文件 | 验证 |
 |---|---|
@@ -136,7 +48,6 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/prompt-catalog.test.ts` | 独立 UI/提示词语言默认值、校验和英文提示词渲染 |
 | `backend/tests/storage-providers.test.ts` | 默认本地 provider 选择、远程生产状态的同步 `createApp` 拒绝、OpenBao KV/Transit HTTP 边界、S3 凭据错误、幂等读写与回滚删除、同步生产状态 provider 注入兼容，以及本地应用 provider 状态投影 |
 | `backend/tests/storage-bun-sql.test.ts` | Bun 原生 SQLite/PostgreSQL/MySQL 连接池、Promise-only 异步数据库边界、异步事务、占位符转换、MySQL 保留标识符转义、迁移、provider fail-closed，以及异步工厂不构造同步 CLI SQL provider 的静态门禁 |
-| `tools/sql-compatibility-harness.ts` | 真实 SQLite、PostgreSQL、MySQL provider 的异步服务启动、HTTP 健康检查、连接校验、重复 schema 初始化、迁移摘要和版本、表与索引统计、参数安全、幂等 BusinessRun、Artifact/Material、事件追加、并发序号分配、HMAC Ingress、Bearer 二进制 CAS 摄入、Ingress 重放保护、Delivery Webhook 失败重试、交付回执、Promise-only AsyncRunRepository、AsyncWarehouse、AsyncReceiptRepository、AsyncApprovalRepository、AsyncSchedulerRepository、AsyncLineRunner、AsyncJobCache 的 Job/Run、CAS/封存/血缘/物化、审批、调度、缓存和校验路径。动态异步路径还验证 Map 展开与 max_parallel 恢复、Subline 父子 Run、Until 迭代恢复和 Planner 冻结计划挂接、Registry 脚本工位从入队到封存输出的执行，以及通过同步 StateDatabase 注入的 Legacy JobStore、RunStore、LineRunner、Warehouse、ReceiptStore、TriggerEngine 和 Scheduler/Sink smoke。每个真实 provider 应达到 54 项测试和 52 条业务路径。真实 provider 不可用时失败且不产生隐藏 skip |
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务。覆盖厂长开单的可信来源、终态事件绑定和两个连接恢复同一封结果 |
 | `backend/tests/secret-validator.test.ts` | 固定非 LLM 项目密钥 validator 的 Vault 回读、验证摘要、失败后卡片重开与成功后请求可用，覆盖同步和异步控制面 |
 | `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭，复用已安装版本，持久化账号并校验目标地址。配置 `MAO_TEST_CHROME` 后用真实 Chrome 验证正式 Chrome 定位与版本固定、普通浏览无头桌面指纹（`navigator.webdriver`、User-Agent、屏幕/窗口关系）、headed 授权探针指纹、国内/国外下载镜像选择、登录、弹出标签页、高分屏截图、连续投影及断开后的页面操作、账号隔离与重启恢复；`MAO_TEST_ZHIHU=1` 时实时验收知乎问题页正常内容 |
@@ -164,7 +75,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/legacy-async-cache.test.ts` | Promise-only AsyncJobCache 的绑定、封存 Job 命中和 Bean 失效边界 |
 | `backend/tests/async-portability.test.ts` | Promise-only 业务包导出与导入的 ID 重映射、graph/lineage/file grant 重写、历史 Run 不入队、SecretProvider 脱敏、事务失败回滚和 BlobProvider 新对象清理 |
 | `backend/tests/db-portability.test.ts` | 同步 Repository 在 SQLite 方言边界上的参数绑定、事务和动态标识符安全回归 |
-| `backend/tests/async-server.test.ts` | Promise-only async server 的业务系统、项目、Talk、Foreman、平台备份、异步入站和幂等运行 HTTP 路由闭环 |
+| `backend/tests/async-server.test.ts` | 异步就绪与运行时缓存、业务系统、项目、Talk、Foreman、平台备份、异步入站和幂等运行 HTTP 路由闭环 |
 | `backend/tests/async-security.test.ts` | Promise-only async 控制面 Bearer 身份认证、CSRF 写请求约束、公开 Ingress、业务系统范围隔离及 Run 证据的项目范围和凭据边界 |
 | `backend/tests/objective-authority.test.ts` | 工位契约和目标授权、密钥拒绝、恢复泵生成只读发现资产、事件水位、跨连接预算竞争和 UTC 日界 |
 | `backend/tests/objective-rules.test.ts` | 目标规则的有限事实求值、成功率阈值、预算请求创建和事件去重 |
@@ -181,7 +92,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、缺失 Harness 时 queued waiting 以及配置后的自动恢复 |
 | `backend/tests/async-foreman-control.test.ts` | 反馈与厂长轮次关联、幂等创建改进运行、修订生效、精确终止和重派 |
 | `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS、文件下载和 AsyncIngressService Repository 边界 |
-| `backend/tests/delivery-webhooks.test.ts` | Delivery Webhook HMAC 签名、状态持久化、失败重试和取消，以及 AsyncDeliveryWebhookManager 通过 AsyncBusinessStore Repository 访问 SQL 的边界 |
+| `backend/tests/delivery-webhooks.test.ts` | 项目范围、回执防递归、Webhook HMAC 签名、状态持久化、失败重试和取消，以及 AsyncDeliveryWebhookManager 通过 AsyncBusinessStore Repository 访问 SQL 的边界 |
 | `backend/tests/backup.test.ts` | SQLite、CAS 与 Registry Git bundle 备份，检查原 ID、仓库与上传文件字节、Git 引用、凭据边界和损坏情况 |
 | `backend/tests/platform-backup.test.ts` | `mao-platform-backup/1` 多业务系统导出、CAS 闭集、目标 provider 导入、业务标识重映射以及多系统事务失败回滚 |
 | `backend/tests/business-records.test.ts` | 物料查询、业务 产线 迁移与长链环路校验、跨平台 URI 凭据脱敏，以及同一 Conversion 从 planned/running 幂等升级为 completed 的状态合并 |
@@ -198,7 +109,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/production-architecture.test.ts` | 以物料/产物价值边界划分生产单元、隐含多阶段与多价值产物警告、空输入契约、AI bootstrap 的 script/program 替换目标、同步架构投影及产物 supersedes 血缘 |
 | `backend/tests/business-graph-harness-shadow.test.ts` | 同步和异步发布的离线 Harness 样本、固定启动配置、输出摘要、重复执行、绑定变化后的证据失效及异步外部合成样本的授权和凭据隔离 |
 | `backend/tests/material-files.test.ts` | 验证暂存普通文件、按摘要复用输入挂载、跨读取边界的密钥检测及临时文件清理 |
-| `backend/tests/cli.test.ts` | Bun 工厂命令、生产远程 provider 的同步 CLI 拒绝和 async server 边界、平台备份 CLI 的创建、校验和恢复、登记仓库与读取生产单元 产线、只读 Registry 检查与用法、缓存查询和失效、跨 epoch 重建、从冻结快照恢复审批和调度运行 |
+| `backend/tests/cli.test.ts` | 分组帮助、禁用的业务写入、Bun 工厂命令、生产远程 provider 的同步 CLI 拒绝和 async server 边界、平台备份 CLI 的创建、校验和恢复、登记仓库与读取生产单元 产线、只读 Registry 检查与用法、缓存查询和失效、跨 epoch 重建、从冻结快照恢复审批和调度运行 |
 | `backend/tests/status.test.ts` | 工厂状态、按告警确定退出码、费用口径、Prometheus 文本及按活跃工位查询持久 Run 指标 |
 | `backend/tests/business-package.test.ts` | 业务包 CLI 跨目录移交、平台隔离清单、字节闭包校验、生产导入失败后的 blob 回滚、未来保护 envelope 拒绝和已知密钥拒绝 |
 | `backend/tests/business-bundle.test.ts` | 多生产单元选择性 ZIP bundle、共享 CAS 去重、成员文档闭包校验和跨主机 ID 重映射 |
@@ -245,7 +156,6 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/trusted-foreman-image.test.ts` | 受管 Foreman 镜像按 Harness runtime 选择、拒绝 `mao-test/operator` 测试夹具，并清理历史错误镜像 |
 | `backend/tests/harness-verification.test.ts` | Harness 配置通过官方 CLI 和 ACP 验证，检查结果投影、运行时就绪、超时和配置更新 |
 | `backend/tests/deployment.test.ts` | 生产 systemd user service 不固定 Podman，Podman/Kiri readiness 由 Bun 控制面选择，生产镜像使用 Bun frozen lockfile 构建并排除运行态构建上下文 |
-| `tools/verify-official-harness.ts` | 真实官方 Harness 版本探测和声明传输握手；`--prompt-witness` 执行真实提示词会话，`--record-witness` 额外验证 `mao.record` 事件，`--acp-witness` 与 `--cli-witness` 可分别验证 ACP 和官方 CLI 的真实会话，`--foreman-witness` 额外执行真实 `ForemanCoordinator` 轮次并检查 Talk 回执。DeepSeek Harness 同时发现官方 `deepseek-harness` 和 `dsh-acp` 入口，未配置本机凭据时输出 `missing_credentials` |
 | `backend/tests/source-fetcher.test.ts` | 持久化源码缓存、GitHub archive fallback、归档路径校验和无 Git 工具诊断 |
 | `backend/tests/legacy-approvals.test.ts` | 工位审批的费用规则、尝试隔离、到期、缺失规则和不同 Runtime 的复核票数 |
 | `backend/tests/legacy-contract.test.ts` | validator 正反样例、GoldenSet、Baseline、转换等价、差分及 Sink 方案试运行恢复 |
@@ -282,70 +192,21 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/runtime/kiri.test.ts` | Linux 套接字、标准和 headless 私有 socket 的服务就绪与受限容器参数 |
 | `backend/runtime/podman.test.ts` | 沙箱参数、受管出网配置、rootless 探测、Linux 服务恢复诊断和命令日志 |
 | `backend/runtime/dockerhub-mirror.test.ts` | Docker Hub 镜像引用解析、GeoIP 多端点回退、区域判断、manifest 吞吐排序和失败回退 |
-| `backend/mrl/checker.test.ts` | MRL 表达式静态类型和模板 |
+| `backend/mrl/checker.test.ts` | MRL 表达式静态类型、模板和分段求值预算 |
 | `backend/mrl/cli.test.ts` | MRL 命令行输出和用法 |
 | `backend/mrl/factory.test.ts` | Registry YAML、布局和 schema |
 | `backend/mrl/mrl.test.ts` | MRL 求值、宏和关系查询 |
-| `backend/mrl/rules.test.ts` | MRL 规则解析、连接、守卫和否定 |
+| `backend/mrl/rules.test.ts` | MRL 规则解析、连接、守卫、否定和派生步骤预算 |
 | `tests/fakes/fakes.test.ts` | Bun validator、官方转录形状和模型上游夹具 |
 
-### 7.2 活动 Bun 验收覆盖
+### 7.2 独立验证
 
-活动验收只使用 `backend/tests`、`backend/runtime`、`backend/mrl` 和 `tests/fakes` 下的 TypeScript 测试。规范映射、测试收集和策略检查由 `bun run verify:bun` 统一执行。
+工具策略回归和 Web 测试由完整校验分开运行。真实 SQL 兼容性、官方 Harness 会话与容器见证按所选环境单列结果。
 
-| 范围 | 入口 | 要求 |
-|---|---|---|
-| 活动业务验收 | `bun run acceptance:bun` | 全部测试通过，零失败、零错误、零跳过 |
-| 完整活动校验 | `bun run verify:bun` | 规范一致性、MRL 覆盖、策略检查、类型检查和 Web 构建全部通过 |
-| 活动 parity | `bun run tools/harness.ts parity --json` | 报告当前 Bun 验收和规范覆盖状态 |
-
-旧验收实现已从工作树移除。历史版本和旧测试可通过 Git 历史查看。
-
----
 ## 8. 错误示范与正确示范
 
-**8.1 在测试里 mock 掉 Runner**
-
-```ts
-// ✖ 用替身结果绕过业务运行时
-runner.run = () => sealed;
-// ✔ 使用 Bun fixture 和真实 ContainerProvider 边界
-await runBusinessUnit({ provider, fixture: "upper" });
-```
-
-**8.2 把占位 digest 当成已构建**
-
-```ts
-// ✖ 占位值在本机并不存在
-const image = "registry.local/machines/toolbox@sha256:dd22...";
-// ✔ 测试用 imageIds 替换后再运行
-await renderRegistry(dest, { images: await imageIds() });
-```
-
-**8.3 修改夹具来让测试变绿**
-
-```text
-✖ 改 upper.yaml 去掉验收条件
-✔ 修实现。夹具与替身受保护
-```
-
----
+错误示范是用单文件测试替代完整验收或把模拟运行记录当成真实供应商证据。正确做法是先执行 `bun test ./backend/tests/cli.test.ts` 等定向测试，再执行完整校验，并单独报告有环境要求的项目。
 
 ## 9. 风险与注意事项
 
-- **R13**：容器验收使用 Podman 或 Kiri 的实际运行时，依赖缺失进入失败状态，不把 Local fixture 结果冒充容器证据。
-- **R5**：构建上下文必须把 CRLF 换成 LF，否则 Linux 镜像里的 shebang 无法执行。
-- **S4**：digest 以本机 inspect 为准，写进报告，不写死在受保护的 yaml 里。
-
-## 10. 异步业务包和生产迁移验收
-
-异步业务包测试运行在 `MAO_ASYNC_SQL=1` 下，并使用 Promise-only provider。最小闭环包括以下断言。
-
-- 导出闭包包含选定业务的项目、Source、基础单元、产线、Artifact、Material、Conversion 和文件摘要，且不包含运行队列、Harness session、主机路径或明文密钥。
-- 导入生成新的业务、项目、基础单元和记录标识，graph、lineage、inputs、outputs、Source 引用及文件授权全部重写，历史 Run 不进入执行队列。
-- 相同文件摘要的授权写入可重复执行，重复导入不会产生重复授权或重复 Blob。
-- 目标状态事务失败后状态完全回滚，只删除本次新写入且此前不存在的 Blob，源平台和共享 Blob 保持可用。
-- 导入后密钥申请重新处于 `requested`，目标平台需要重新配置官方 Harness。未知 `protection.envelope` 在安装前拒绝。
-- 生产 PostgreSQL、MySQL 和 S3 迁移通过业务包路径验证。文件级 Backup/Restore 在远程 provider 上必须返回 `BACKUP_UNSUPPORTED`。
-
-对应 Bun 测试位于 `backend/tests/async-portability.test.ts`。标准门禁还要运行真实 provider Harness，确保 SQLite、PostgreSQL 和 MySQL 的异步路径均无失败和隐藏跳过。
+旧的阶段表和测试数量仅用于历史追踪。真实数据库、容器、浏览器与官方 Harness 的验证需要对应环境、镜像或凭据，按[开发指南](../../docs/zh-CN/development.md)单独执行。
