@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
@@ -6,6 +7,121 @@ import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
 import { AsyncIngressService } from "../src/ingress";
+
+async function withLocalIngress(check: (fixture: {
+  app: ReturnType<typeof createApp>; systemId: string; projectId: string;
+  send: (route: string, key: string, body?: string, binary?: boolean) => Promise<Response>;
+  control: (id: string, action: string) => Promise<Response>;
+}) => Promise<void>) {
+  const root = mkdtempSync(join(tmpdir(), "mao-ingress-local-"));
+  const app = createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Intake" });
+    const project = app.store.createIntake({ business_system_id: system.id, name: "Orders", skip_default_units: true });
+    app.store.createBusinessUnit({ id: "intake", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Process", status: "ready", metadata: {} });
+    const secretRef = "vault://test/local-ingress";
+    await app.storage.secret.put(secretRef, "test-local-ingress");
+    for (const route of ["first", "second"]) app.ingress.createRoute({
+      businessSystemId: system.id, projectId: project.id, route, sourceKind: "external.event",
+      authKind: "bearer", secretRef, bodyLimit: 1024, rateLimit: 40, replayWindowSeconds: 300, enabled: true,
+    });
+    const send = async (route: string, key: string, body = "{}", binary = false) => app.fetch(new Request("http://localhost/api/v1/in/" + route, {
+      method: "POST", body, headers: { "content-type": binary ? "application/octet-stream" : "application/json",
+        "content-length": String(Buffer.byteLength(body)), authorization: "Bearer test-local-ingress",
+        "idempotency-key": key, "x-event-id": "event-" + key, "x-mao-nonce": "nonce-" + key },
+    }));
+    const control = async (id: string, action: string) => app.fetch(new Request("http://localhost/api/v1/ingress/" + id + "/" + action, { method: "POST" }));
+    await check({ app, systemId: system.id, projectId: project.id, send, control });
+  } finally {
+    await app.shutdown();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+type Receipt = { request_id: string; material_ref: string; run_id: string };
+
+test("local ingress scopes run and event identity to the route and preserves actual status on duplicate", () =>
+  withLocalIngress(async ({ app, systemId, send }) => {
+    for (const route of ["first", "second"]) {
+      const body = JSON.stringify({ source: route });
+      const first = await send(route, "order-1", body);
+      expect(first.status).toBe(202);
+      const receipt = await first.json() as Receipt;
+      const [unit] = app.store.listUnitRuns(receipt.run_id);
+      expect(unit.inputs).toEqual([receipt.material_ref]);
+      app.store.completeUnitRun(unit.id, "completed");
+      const repeat = await send(route, "order-1", body);
+      expect(repeat.status).toBe(200);
+      expect(await repeat.json()).toMatchObject({ ...receipt, duplicate: true, status: "completed" });
+      expect(app.ingress.get(receipt.request_id)?.status).toBe("completed");
+    }
+    expect(app.store.listBusinessRuns(systemId)).toHaveLength(2);
+    expect(app.ingress.list(systemId).map(row => row.status)).toEqual(["completed", "completed"]);
+    expect(app.store.listBusinessSystemArtifacts(systemId)).toHaveLength(2);
+    expect((await send("first", "order-1", '{"source":"changed"}')).status).toBe(409);
+  }));
+
+test("local ingress retries a failed blob or SQL publication without consuming the nonce or emitting partial results", () =>
+  withLocalIngress(async ({ app, systemId, send }) => {
+    const put = app.storage.blob.put.bind(app.storage.blob);
+    const createRun = app.store.createBusinessRun.bind(app.store);
+    const sendBytes = () => send("first", "original", "raw-bytes", true);
+    app.storage.blob.put = async () => { throw new Error("fixture blob unavailable"); };
+    expect((await sendBytes()).status).toBe(500);
+    app.storage.blob.put = put;
+    app.store.createBusinessRun = () => { throw new Error("fixture SQL unavailable"); };
+    expect((await sendBytes()).status).toBe(500);
+    expect(app.ingress.list(systemId)).toHaveLength(0);
+    expect(app.store.listBusinessSystemArtifacts(systemId)).toHaveLength(0);
+    expect(app.store.eventsAfter().some(event => event.type === "material.created")).toBe(false);
+    app.store.createBusinessRun = createRun;
+    const responses = await Promise.all([sendBytes(), sendBytes()]);
+    expect(responses.map(r => r.status).sort()).toEqual([200, 202]);
+    const receipts = await Promise.all(responses.map(r => r.json() as Promise<Receipt>));
+    expect(receipts[0].run_id).toBeTruthy();
+    expect(receipts[0].run_id).toBe(receipts[1].run_id);
+    expect(receipts[0].material_ref).toBe(receipts[1].material_ref);
+    expect(app.store.listBusinessRuns(systemId)).toHaveLength(1);
+    expect(app.store.listBusinessSystemArtifacts(systemId)).toHaveLength(1);
+    expect(app.store.eventsAfter().filter(event => event.type === "material.created")).toHaveLength(1);
+  }));
+
+test("local ingress repairs a pre-migration interrupted publication on an identical resend", () =>
+  withLocalIngress(async ({ app, systemId, projectId, send }) => {
+    const route = app.store.getIngressRouteByPath("first")!;
+    const old = app.store.createIngressRequest({ routeId: route.id, projectId, businessSystemId: systemId, status: "materializing",
+      contentType: "application/octet-stream", bodyDigest: "sha256:" + createHash("sha256").update("blob").digest("hex"),
+      bodySize: 4, idempotencyKey: "old", externalId: "event-old" });
+    app.store.recordIngressReplay(route.id, "nonce-old");
+    const resend = await send("first", "old", "blob", true);
+    expect(resend.status).toBe(202);
+    const receipt = await resend.json() as Receipt;
+    expect(receipt.request_id).toBe(old.id);
+    expect(app.store.listUnitRuns(receipt.run_id)[0].inputs).toEqual([receipt.material_ref]);
+    expect(app.ingress.list(systemId)).toHaveLength(1);
+  }));
+
+test("local ingress cancellation stops the linked run and retries only an executable input", () =>
+  withLocalIngress(async ({ app, send, control }) => {
+    const result = await (await send("first", "stop")).json() as Receipt;
+    const stopped: string[] = [];
+    const cancel = app.operator.cancelRun.bind(app.operator);
+    app.operator.cancelRun = async id => { await cancel(id); stopped.push(id); };
+    expect(await (await control(result.request_id, "cancel")).json()).toMatchObject({ status: "cancelled" });
+    expect(stopped).toEqual([result.run_id]);
+    expect(app.store.getBusinessRun(result.run_id)?.status).toBe("cancelled");
+    expect(app.store.listRecoverableBusinessRunIds()).not.toContain(result.run_id);
+    expect(app.store.listUnitRuns(result.run_id)[0].status).toBe("cancelled");
+    expect(await (await control(result.request_id, "retry")).json()).toMatchObject({ status: "queued", runId: result.run_id });
+    expect(app.store.listRecoverableBusinessRunIds()).toContain(result.run_id);
+    expect(app.store.listUnitRuns(result.run_id)[0]).toMatchObject({ status: "queued", attempt: 2, inputs: [result.material_ref] });
+    expect((await control(result.request_id, "retry")).status).toBe(409);
+    const invalid = await send("first", "bad", "{");
+    expect(invalid.status).toBe(422);
+    const { request_id } = await invalid.json() as Receipt;
+    expect((await control(request_id, "retry")).status).toBe(409);
+    expect(app.ingress.get(request_id)?.status).toBe("rejected");
+  }));
 
 describe("business ingress", () => {
   test("AsyncIngressService uses AsyncBusinessStore Repository methods", async () => {

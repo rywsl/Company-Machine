@@ -1,5 +1,5 @@
 import { createHmac, createHash, timingSafeEqual } from "node:crypto";
-import type { Artifact } from "./models";
+import { businessSystemDisabled, type BusinessRun, type Event } from "./models";
 import type { EventBus } from "./event-bus";
 import type { SqliteStore, IngressRoute, IngressRequest, IngressTargetBinding } from "./db";
 import type { BlobProvider, SecretProvider } from "./providers";
@@ -13,6 +13,15 @@ const reply = (body: unknown, status = 200, headers: Record<string, string> = {}
 const digest = (body: Uint8Array): string => `sha256:${createHash("sha256").update(body).digest("hex")}`;
 const intakeProducer = (projectId: string, requestId: string) => ({ machine: `${projectId}:machine`, runId: requestId, unitRunId: requestId, attempt: 1, callId: requestId });
 
+function runIdentity(request: IngressRequest) {
+  return {
+    externalId: request.externalId ? `${request.routeId}:${request.externalId}` : undefined,
+    idempotencyKey: request.idempotencyKey ? `${request.routeId}:${request.idempotencyKey}` : `ingress:${request.id}`,
+  };
+}
+
+const ingressStatus = (run: BusinessRun) => run.status === "paused" ? "running" : run.status;
+
 function safeEqual(left: string, right: string): boolean {
   const a = Buffer.from(left);
   const b = Buffer.from(right);
@@ -25,13 +34,15 @@ export interface IngressServiceOptions {
   secret: SecretProvider;
   blob: BlobProvider;
   clock?: Clock;
-  createRun?: (businessSystemId: string, input: string, metadata: Record<string, unknown>, refs: string[], identity?: { externalId?: string; idempotencyKey?: string }) => Promise<{ id: string } | undefined> | { id: string } | undefined;
+  dispatchRun?: (runId: string) => void;
+  stopRun?: (runId: string) => Promise<void>;
 }
 
 /** Business-level external ingress. Route secrets are resolved at request time and
  * request bodies are only retained as registered Materials or CAS blobs. */
 export class IngressService {
   private readonly accepted = new Map<string, number[]>();
+  private readonly stopping = new Map<string, Promise<void>>();
   private readonly clock: Clock;
   constructor(private readonly options: IngressServiceOptions) { this.clock = options.clock ?? new SystemClock(); }
 
@@ -81,49 +92,147 @@ export class IngressService {
     if (!authenticated) return { response: reply({ code: "INGRESS_AUTH_FAILED" }, 401) };
     if (!this.options.store.getIngressRoute(route.id)) return { response: reply({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404) };
     this.accepted.set(route.id, [...recent, now]);
-    const externalId = request.headers.get("x-event-id") ?? request.headers.get("x-external-id") ?? undefined;
-    const idempotencyKey = request.headers.get("idempotency-key") ?? externalId;
-    const existing = this.options.store.findIngressRequest(route.id, idempotencyKey, externalId);
-    if (existing) {
+    const { store, blob } = this.options;
+    const externalId = request.headers.get("x-event-id") || request.headers.get("x-external-id") || undefined;
+    const idempotencyKey = request.headers.get("idempotency-key") || externalId;
+    const bodyDigest = digest(body);
+    const contentType = (request.headers.get("content-type") ?? "application/octet-stream").split(";", 1)[0].toLowerCase();
+    const jsonBody = contentType === "application/json" || contentType.endsWith("+json");
+    const lookup = (): IngressRequest | IngressHandleResult | undefined => {
+      const byKey = idempotencyKey && store.findIngressRequest(route.id, idempotencyKey);
+      const byEvent = externalId && store.findIngressRequest(route.id, undefined, externalId);
+      if (byKey && byEvent && byKey.id !== byEvent.id) return { response: reply({ code: "INGRESS_IDENTITY_CONFLICT" }, 409) };
+      const existing = byKey || byEvent;
+      if (!existing) return;
       if (existing.status === "rejected") {
         return { response: reply({ code: "INGRESS_PAYLOAD_INVALID", request_id: existing.id }, 422), request: existing, duplicate: true };
       }
-      const state = this.options.store.updateIngressRequest(existing.id, { status: "duplicate" }) ?? existing;
-      return { response: this.acceptedResponse(state, true), request: state, duplicate: true };
+      if (existing.bodyDigest && existing.bodyDigest !== bodyDigest) return { response: reply({ code: "INGRESS_IDENTITY_CONFLICT" }, 409) };
+      // Completed receipts imported from an archive intentionally have no local Run.
+      if (existing.runId || existing.status === "completed") {
+        const state = this.linkedStatus(existing);
+        return { response: this.acceptedResponse(state, true), request: state, duplicate: true };
+      }
+      // Older versions could persist the nonce and request before writing the blob.
+      if (existing.bodyDigest === bodyDigest && ["received", "authenticated", "materializing", "duplicate"].includes(existing.status)) return existing;
+      return { response: reply({ code: "INGRESS_REQUEST_CHANGED", request_id: existing.id }, 409) };
+    };
+    const initial = lookup();
+    if (initial && "response" in initial) return initial;
+    let payload: unknown;
+    let invalidJson = false;
+    if (jsonBody) {
+      try { payload = JSON.parse(new TextDecoder().decode(body)); }
+      catch { invalidJson = true; }
     }
-    if (nonce && !this.options.store.recordIngressReplay(route.id, nonce)) return { response: reply({ code: "INGRESS_REPLAY" }, 409) };
-    const bodyDigest = digest(body);
-    const record = this.options.store.createIngressRequest({ routeId: route.id, businessSystemId: route.businessSystemId, projectId: route.projectId, externalId, idempotencyKey, status: "authenticated", contentType: request.headers.get("content-type") ?? undefined, bodyDigest, bodySize: body.byteLength });
-    this.options.events.publish("ingress.authenticated", { request_id: record.id, route: route.route, business_system_id: route.businessSystemId, project_id: route.projectId, bytes: body.byteLength });
-    this.options.store.updateIngressRequest(record.id, { status: "materializing", bodyDigest });
-    let material: Artifact;
-    const contentType = (request.headers.get("content-type") ?? "application/octet-stream").split(";", 1)[0].toLowerCase();
-    if (contentType === "application/json" || contentType.endsWith("+json")) {
-      let payload: unknown;
-      try { payload = JSON.parse(new TextDecoder().decode(body)); } catch { this.options.store.updateIngressRequest(record.id, { status: "rejected", error: "invalid-json" }); return { response: reply({ code: "INGRESS_PAYLOAD_INVALID", request_id: record.id }, 422) }; }
-      material = this.options.store.addArtifact({ projectId: route.projectId, recordType: "material", kind: route.sourceKind || "external.json", ref: `material://ingress/${record.id}`, summary: `External ${route.route} payload`, purpose: "External system ingress", status: "sealed", inputs: [], outputs: [], lineage: [], producer: intakeProducer(route.projectId, record.id), metadata: { schema: "mao.business-record/1", ingress_request_id: record.id, content_type: contentType, body_digest: bodyDigest, validation: { state: "passed", checks: ["authentication", "body_limit", "json", "content_digest"] }, payload } });
-    } else {
-      const bodyRef = await this.options.blob.put(body);
-      if (!this.options.store.getIngressRoute(route.id)) return { response: reply({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404) };
-      material = this.options.store.addArtifact({ projectId: route.projectId, recordType: "material", kind: route.sourceKind || "external.binary", ref: `material://ingress/${record.id}`, summary: `External ${route.route} binary`, purpose: "External system ingress", status: "sealed", files: [{ ref: `cas://${bodyRef}`, mediaType: contentType, digest: bodyRef }], producer: intakeProducer(route.projectId, record.id), metadata: { schema: "mao.business-record/1", ingress_request_id: record.id, content_type: contentType, body_digest: bodyRef, validation: { state: "passed", checks: ["authentication", "body_limit", "cas_digest"] } } });
-      this.options.store.registerArtifactFiles(material.id, [{ position: 0, digest: bodyRef, size: body.byteLength }]);
+    const events: Event[] = [];
+    let result: IngressHandleResult;
+    try {
+      // Publish immutable bytes before taking the SQL lock. A failed upload consumes
+      // neither the nonce nor the identity. Recheck the route and identity after I/O.
+      if (!jsonBody && await blob.put(body, bodyDigest) !== bodyDigest) throw new Error("ingress-blob-digest-mismatch");
+      result = store.db.transaction((): IngressHandleResult => {
+        const current = store.getIngressRoute(route.id);
+        if (!current) return { response: reply({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404) };
+        if (!current.enabled || current.updatedAt !== route.updatedAt) return { response: reply({ code: "INGRESS_REQUEST_CHANGED" }, 409) };
+        const prior = lookup();
+        if (prior && "response" in prior) return prior;
+        if (!prior && nonce && !store.recordIngressReplay(route.id, nonce)) return { response: reply({ code: "INGRESS_REPLAY" }, 409) };
+        const record = prior ?? store.createIngressRequest({ routeId: route.id, businessSystemId: route.businessSystemId,
+          projectId: route.projectId, externalId, idempotencyKey, status: "authenticated", contentType, bodyDigest, bodySize: body.byteLength });
+        events.push(store.appendEvent("ingress.authenticated", { request_id: record.id, route: route.route,
+          business_system_id: route.businessSystemId, project_id: route.projectId, bytes: body.byteLength }));
+        if (invalidJson) {
+          store.updateIngressRequest(record.id, { status: "rejected", error: "invalid-json" });
+          return { response: reply({ code: "INGRESS_PAYLOAD_INVALID", request_id: record.id }, 422) };
+        }
+        const materialRef = "material://ingress/" + record.id;
+        const saved = prior && store.resolveBusinessMaterialRefs(route.businessSystemId, [materialRef])[0]?.record;
+        if (saved && (saved.projectId !== route.projectId || saved.metadata.body_digest !== bodyDigest)) throw new Error("ingress-material-conflict");
+        const material = saved ?? store.addArtifact({
+          projectId: route.projectId, recordType: "material", kind: route.sourceKind || (jsonBody ? "external.json" : "external.binary"),
+          ref: materialRef, summary: "External " + route.route + (jsonBody ? " payload" : " binary"), purpose: "External system ingress",
+          status: "sealed", inputs: [], outputs: [], lineage: [], producer: intakeProducer(route.projectId, record.id),
+          files: jsonBody ? undefined : [{ ref: "cas://" + bodyDigest, mediaType: contentType, digest: bodyDigest }],
+          metadata: { schema: "mao.business-record/1", ingress_request_id: record.id, content_type: contentType, body_digest: bodyDigest,
+            validation: { state: "passed", checks: ["authentication", "body_limit", ...(jsonBody ? ["json", "content_digest"] : ["cas_digest"])] },
+            ...(jsonBody ? { payload } : {}) },
+        });
+        if (!jsonBody && (!saved || !store.artifactFileGrants(route.businessSystemId, [material.id]).length)) {
+          store.registerArtifactFiles(material.id, [{ position: 0, digest: bodyDigest, size: body.byteLength }]);
+        }
+        if (!saved) {
+          events.push(store.appendEvent("ingress.validated", { request_id: record.id, material_ref: materialRef, validation: material.metadata.validation }));
+          events.push(store.appendEvent("material.created", { ...material, ingress_request_id: record.id }));
+        }
+        const previous = prior && store.findBusinessRun({ businessSystemId: prior.businessSystemId,
+          externalId: prior.externalId, idempotencyKey: prior.idempotencyKey });
+        const run = previous?.metadata.source_request_id === record.id ? previous : store.createBusinessRun(route.businessSystemId,
+          "ingress", { source_request_id: record.id, ingress_route: route.route }, [materialRef], true, runIdentity(record));
+        if (!run || run.metadata.source_request_id !== record.id) throw new Error("ingress-run-conflict");
+        const updated = store.updateIngressRequest(record.id, { status: ingressStatus(run), materialRef, runId: run.id, error: undefined });
+        if (!updated) throw new Error("ingress-request-missing");
+        if (run !== previous) events.push(store.appendEvent("business-run.created", { run_id: run.id, business_system_id: route.businessSystemId,
+          project_id: route.projectId, trigger: "ingress", source_request_id: record.id, material_refs: [materialRef], status: run.status }));
+        events.push(store.appendEvent("ingress.queued", { request_id: record.id, material_ref: materialRef, run_id: run.id }));
+        return { response: this.acceptedResponse(updated, false), request: updated };
+      }).immediate();
+    } catch {
+      return { response: reply({ code: "INGRESS_MATERIALIZE_FAILED" }, 500) };
     }
-    this.options.events.publish("ingress.validated", { request_id: record.id, material_ref: material.ref, validation: material.metadata.validation });
-    this.options.events.publish("material.created", { ...material, ingress_request_id: record.id });
-    const materialRef = material.ref;
-    let run: { id: string } | undefined;
-    if (this.options.createRun) run = await this.options.createRun(route.businessSystemId, "ingress", { source_request_id: record.id, ingress_route: route.route }, [materialRef], { externalId, idempotencyKey });
-    if (!this.options.store.getIngressRoute(route.id)) return { response: reply({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404) };
-    const updated = this.options.store.updateIngressRequest(record.id, { status: run ? "queued" : "completed", materialRef, runId: run?.id }) ?? record;
-    if (run) this.options.events.publish("business-run.created", { run_id: run.id, trigger: "ingress", source_request_id: record.id, material_refs: [materialRef] });
-    this.options.events.publish("ingress.queued", { request_id: record.id, material_ref: materialRef, run_id: run?.id });
-    return { response: this.acceptedResponse(updated, false), request: updated };
+    for (const event of events) this.options.events.notifyCommitted(event);
+    const queued = result.request;
+    if (!result.duplicate && queued?.runId && queued.status === "queued") this.options.dispatchRun?.(queued.runId);
+    return result;
   }
 
-  get(id: string) { return this.options.store.getIngressRequest(id); }
-  list(systemId?: string, limit = 100) { return this.options.store.listIngressRequests(systemId, limit); }
-  retry(id: string) { const current = this.options.store.getIngressRequest(id); if (!current || !["failed", "rejected", "cancelled"].includes(current.status)) return current; return this.options.store.updateIngressRequest(id, { status: "queued", error: undefined }); }
-  cancel(id: string) { const current = this.options.store.getIngressRequest(id); if (!current || ["completed", "cancelled"].includes(current.status)) return current; return this.options.store.updateIngressRequest(id, { status: "cancelled" }); }
+  private linkedStatus(record: IngressRequest): IngressRequest {
+    const run = record.runId && this.options.store.getBusinessRun(record.runId);
+    return run ? { ...record, status: ingressStatus(run) } : record;
+  }
+
+  get(id: string) {
+    const record = this.options.store.getIngressRequest(id);
+    return record && this.linkedStatus(record);
+  }
+
+  list(systemId?: string, limit = 100) {
+    return this.options.store.listIngressRequests(systemId, limit).map(record => this.linkedStatus(record));
+  }
+
+  retry(id: string) {
+    const { store } = this.options;
+    const updated = store.db.transaction(() => {
+      const current = this.get(id);
+      if (!current?.runId || !current.materialRef || this.stopping.has(id) || !["failed", "cancelled"].includes(current.status)) return;
+      const system = store.getBusinessSystem(current.businessSystemId);
+      if (!system || businessSystemDisabled(system) || !store.listUnitRuns(current.runId).length) return;
+      const run = store.retryBusinessRun(current.runId);
+      if (!run || run.status !== "queued") return;
+      return store.updateIngressRequest(id, { status: "queued", error: undefined });
+    }).immediate();
+    if (updated?.runId) this.options.dispatchRun?.(updated.runId);
+    return updated;
+  }
+
+  async cancel(id: string) {
+    const { store } = this.options;
+    const updated = store.db.transaction(() => {
+      const current = this.get(id);
+      if (!current || ["completed", "cancelled", "rejected"].includes(current.status)) return current;
+      if (current.runId && store.cancelBusinessRun(current.runId)?.status !== "cancelled") return this.get(id);
+      return store.updateIngressRequest(id, { status: "cancelled" });
+    }).immediate();
+    if (updated?.status === "cancelled" && updated.runId && this.options.stopRun) {
+      let stop = this.stopping.get(id);
+      if (!stop) {
+        stop = this.options.stopRun(updated.runId).finally(() => this.stopping.delete(id));
+        this.stopping.set(id, stop);
+      }
+      await stop;
+    }
+    return updated;
+  }
   private acceptedResponse(request: IngressRequest, duplicate: boolean) { return reply({ accepted: true, duplicate, request_id: request.id, material_ref: request.materialRef ?? null, run_id: request.runId ?? null, status: request.status, status_url: `/api/v1/ingress/${request.id}` }, duplicate ? 200 : 202); }
   private publicRoute(route: IngressRoute) { const { secretRef, ...safe } = route; return { ...safe, secret_ref: `secret://${route.id}`, auth_kind: route.authKind, business_system_id: route.businessSystemId, project_id: route.projectId, body_limit: route.bodyLimit, rate_limit: route.rateLimit, replay_window_seconds: route.replayWindowSeconds }; }
 }
@@ -194,20 +303,13 @@ export class AsyncIngressService {
     else if (current.materialRef) {
       // Requests created before the target snapshot migration may already have a durable Run.
       // If they have never been bound, replay cannot reconstruct the Registry epoch.
-      run = await this.store.findBusinessRun({ businessSystemId: current.businessSystemId, ...this.runIdentity(current) });
+      run = await this.store.findBusinessRun({ businessSystemId: current.businessSystemId, ...runIdentity(current) });
     }
     if (!run) return this.publicRequest(current);
     const status = run.status === "paused" ? "running" : run.status;
     const updated = await this.store.updateIngressRequest(id, { status, runId: run?.id, error: status === "failed" ? "business-run-has-no-executable-units" : undefined });
     if (updated) this.dispatchQueued(updated);
     return this.publicRequest(updated);
-  }
-
-  private runIdentity(request: IngressRequest) {
-    return {
-      externalId: request.externalId ? `${request.routeId}:${request.externalId}` : undefined,
-      idempotencyKey: request.idempotencyKey ? `${request.routeId}:${request.idempotencyKey}` : `ingress:${request.id}`,
-    };
   }
 
   private dispatchQueued(request: IngressRequest) {
