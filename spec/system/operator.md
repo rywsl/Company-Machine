@@ -8,11 +8,15 @@
 
 - 实现：`backend/src/operator.ts#OperatorCoordinator`
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
+- 实现：`backend/src/operator-machines.ts#operatorTask`
+- 实现：`backend/src/production-delivery.ts#evaluateDelivery`
 - 实现：`backend/src/db.ts#recordMachineOutputs`
 - 实现：`backend/src/legacy/operator.ts#buildInvocation`
 - 实现：`backend/src/legacy/operator.ts#parseTranscript`
 
 ## 3. 接口
+
+脚本输入和官方 Harness 的动态任务均包含 `productionTask`。当前领取者可无参数请求 `operator.task.get` 查看本阶段目的、主 Machine、可用工具、授权文件、待交端口和本次回执。用 `machine.list` 的 `machineId` 参数可直接查询主 Machine，结果标记 `primary=true`。主 Machine 不可用时，按任务中的申请说明联系厂长。
 
 脚本和官方 Harness 通过邮箱 `machine.call` 请求工具。脚本输出的 `mao.machine_call` 只记录调用过程。`operator.signal` 将问题和执行状态交给厂长。Registry 用 `renderBrief` 渲染任务，`buildInvocation` 生成参数与环境，`parseTranscript` 读取执行摘要。
 
@@ -26,6 +30,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 2. 收货时复核运行、项目归属、尝试次数、输入血缘和文件引用。控制面在事务内登记一批产物，将引用交给后续工位。
 3. 需要处理的信号可以让工位等待厂长。Operator 不能直接登记 Artifact、Material、Conversion，不能通过 `MAO_OPERATOR_OUTPUT_DIR` 交付产物。
 4. Registry 单独从配方和运行配置生成 `argv`、`env`、`timeoutS`，按 `stream-json` 或 `codex-jsonl` 汇总成本、会话、异常事件和结果。
+5. 有生产契约时，主 Machine 的每个产品按 `portId` 和 `kind` 验收。未指定端口时，类型须唯一匹配。产品需保留本次输入及血缘，`requiredFiles` 中每个路径须有对应文件、摘要和授权。含业务质量要求的端口由主 Machine 提交 `status=validated` 和非空 `evidence`。
+6. 缺少必交产物时记录 `operator-output-gate-missing`，报告端口、类型、文件、已收到的引用和补交方式。故障核销依赖业务成功及匹配契约的实际生产证明，复用历史交付不证明 Machine 已恢复生产。
 
 ## 6. 错误
 
@@ -33,6 +39,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`
+- 验收：`backend/tests/operator-faults.test.ts#a debug result verifies the original unit only when linked to the active fault and its output contract`
 - 验收：`backend/tests/business-runtime.test.ts#rejects direct staged Operator products before downstream dispatch`
 - 验收：`backend/tests/async-coordinators.test.ts#async Operator cannot bypass Machine output collection with records or staged files`
 - 验收：`backend/tests/legacy-operator.test.ts#counts unknown or malformed Claude events and uses the last typed result`

@@ -1,4 +1,11 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { createApp } from "../src/server";
+import { createAsyncApp } from "../src/async-server";
+import type { AcpSpawn } from "../src/acp";
+import { AsyncOperatorCoordinator } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
 import { SqliteStore } from "../src/db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -6,6 +13,7 @@ import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { operatorMachines, operatorTask } from "../src/operator-machines";
 import type { AuthoredMachineRuntime } from "../src/authored-machine";
 import { validateBusinessArchitecture, type BusinessArchitecture, type ProductionPort, type ProductionUnitContract } from "../src/production-architecture";
+import { productReceiptInsert, productReceiptValues } from "../src/production-delivery";
 import type { UnitRun } from "../src/models";
 
 const digest = "sha256:" + "f".repeat(64);
@@ -28,9 +36,9 @@ function architecture(systemId: string): BusinessArchitecture {
     systemOutputs: units[1].outputs };
 }
 
-async function fixture(mode: string) {
-  const store = mode === "sync" ? new SqliteStore(":memory:", ":memory:")
-    : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+async function fixture(mode: string, existing?: SqliteStore | AsyncBusinessStore) {
+  const store = existing ?? (mode === "sync" ? new SqliteStore(":memory:", ":memory:")
+    : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }))));
   const system = await store.createBusinessSystem({ name: "Delivery" });
   const project = store instanceof SqliteStore ? store.createIntake({ business_system_id: system.id, name: "Fixture", skip_default_units: true })
     : await store.createProject({ businessSystemId: system.id, name: "Fixture" });
@@ -41,7 +49,7 @@ async function fixture(mode: string) {
     sourceRef, access: "system", entrypoint: "main.ts", tools: [{ name: "export", entrypoint: "main.ts", inputSchema: { type: "object" } }],
   } } };
   for (const unit of arch.units) {
-    await store.createBusinessUnit({ ...base, id: unit.primaryOperatorId, name: unit.name, kind: "operator", metadata: {} });
+    await store.createBusinessUnit({ ...base, id: unit.primaryOperatorId, name: unit.name, kind: "operator", harnessRuntime: "kimi-code", metadata: {} });
     await store.createBusinessUnit({ ...machine, id: unit.primaryMachineId, name: unit.name });
   }
   const publish = async () => {
@@ -62,6 +70,62 @@ async function fixture(mode: string) {
   return { store, system, machine, arch, publish, start, claim, produce, finish };
 }
 
+test("a normal ACP end without products fails the first stage without launching the downstream agent", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-production-ports-"));
+    const prompts: string[] = [];
+    const acpSpawn: AcpSpawn = () => {
+      let out!: ReadableStreamDefaultController<Uint8Array>;
+      const emit = (value: object) => out.enqueue(new TextEncoder().encode(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n"));
+      return {
+        stdout: new ReadableStream({ start(controller) { out = controller; } }),
+        stdin: { write(data) {
+          const { id, method, params } = JSON.parse(new TextDecoder().decode(data));
+          if (method === "initialize") emit({ id, result: { protocolVersion: 1 } });
+          if (method === "session/new") emit({ id, result: { sessionId: "test" } });
+          if (method === "session/prompt") {
+            prompts.push(params.prompt[0].text);
+            emit({ method: "session/update", params: { sessionId: "test",
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } } } });
+            emit({ id, result: { stopReason: "end_turn" } });
+          }
+        } },
+        kill() { out.close(); },
+      };
+    };
+    const syncApp = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "kiri", machine: "linux-host", rootless: null }) },
+      operator: { acpSpawn } }) : undefined;
+    const asyncApp = !syncApp ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+      acpSpawn, ensureRuntime: async () => {} }) : undefined;
+    const asyncStore = await asyncApp?.store;
+    const coordinator = asyncStore && new AsyncOperatorCoordinator({ store: asyncStore, acpSpawn, ensureRuntime: async () => {} });
+    try {
+      const { store, arch, publish, start } = await fixture(mode, syncApp?.store ?? asyncStore);
+      arch.units.pop();
+      await publish();
+      const image = "registry.example/fixture@sha256:" + "a".repeat(64);
+      if (store instanceof SqliteStore) store.saveHarnessProfile({ role: "operator", runtime: "kimi-code", model: "fixture", mode: "session", image, baseUrl: "" });
+      else await store.saveHarnessProfile({ role: "operator", runtime: "kimi-code", model: "fixture", mode: "session", image, base_url: "", execution_mode: "trusted_container" });
+      const run = await start({ source: "example" });
+      if (syncApp) {
+        for (let turn = 0; turn < 3; turn++) for (const item of syncApp.store.listReadyUnitRuns(run.id)) await syncApp.operator.dispatch(run.id, item.id);
+      } else await coordinator!.dispatch(run.id);
+      const units = await store.listUnitRuns(run.id);
+      expect(units.find(unit => unit.unitId === "extract")?.error).toContain("operator-output-gate-missing");
+      expect(units.find(unit => unit.unitId === "invoice")).toMatchObject({ status: "blocked", error: "predecessor-failed" });
+      expect((await store.getBusinessRun(run.id))?.status).toBe("failed");
+      expect(prompts).toHaveLength(1);
+      for (const required of ["mach-extract", "purpose-extract", "rows.csv", "source=example"]) expect(prompts[0]).toContain(required);
+    } finally {
+      syncApp?.stop();
+      await coordinator?.close();
+      await asyncApp?.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 for (const mode of ["sync", "async"]) {
   test(`${mode} frozen ports stop empty deliveries and only a newly proven retry releases the corresponding downstream input`, async () => {
     const { store, system, arch, publish, start, claim, produce, finish } = await fixture(mode);
@@ -77,6 +141,8 @@ for (const mode of ["sync", "async"]) {
       const [fault] = await store.listOperatorSignals(system.id);
       expect(fault.detail).toContain("rows.csv");
       expect(await claim(run.id, "invoice")).toBeUndefined();
+      if (store instanceof SqliteStore) expect(store.listReadyUnitRuns(run.id).map(u => u.unitId)).toEqual(["parallel"]);
+      expect((await store.getBusinessRun(run.id))?.status).toBe("running");
       const independent = (await claim(run.id, "parallel"))!;
       expect(independent.inputs).toEqual([]);
       expect((await finish(independent))?.status).toBe("completed");
@@ -134,6 +200,30 @@ for (const mode of ["sync", "async"]) {
       const good = await attempt();
       expect((await finish(good, await produce(good, [{ ...csv, portId: "table" },
         { ...csv, portId: "copy", status: "validated", evidence: { check: "ok" } }])))?.status).toBe("completed");
+    } finally { await store.close(); }
+  });
+
+  test(`${mode} an explicitly reused receipt can supply a port but cannot close the original production fault`, async () => {
+    const { store, arch, system, publish, start, claim, produce, finish } = await fixture(mode);
+    try {
+      arch.units = arch.units.slice(0, 1);
+      arch.systemOutputs = [];
+      arch.conversions = [];
+      await publish();
+      const run = await start({ source: "example" });
+      const current = (await claim(run.id))!;
+      const [ref] = await produce(current, [csv]);
+      if (store instanceof SqliteStore) store.completeUnitRun(current.id, "failed", [ref], "worker-failed");
+      else await store.completeUnitRun(current.id, "failed", [ref], "worker-failed", "claim");
+      const [fault] = await store.listOperatorSignals(system.id);
+      await store.retryBusinessRun(run.id);
+      const retry = (await claim(run.id))!;
+      const proof = await store.db.query<{ producer: string; artifact_id: string }>(
+        "SELECT producer,artifact_id FROM unit_machine_products WHERE unit_run_id=? AND attempt=?").get(current.id, current.attempt);
+      await store.db.query(productReceiptInsert()).run(...productReceiptValues(retry.id, retry.attempt, proof!.artifact_id, JSON.parse(proof!.producer), undefined, true));
+      expect((await finish(retry, [ref]))?.status).toBe("completed");
+      expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+      expect((await store.getActionRequest("action:" + fault.id))?.status).toBe("open");
     } finally { await store.close(); }
   });
 

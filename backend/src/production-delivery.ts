@@ -164,7 +164,10 @@ export function evaluateDelivery(run: UnitRun, unit: BusinessUnit, contract: Fro
     const proof = JSON.parse(row.receipt_producer) as unknown;
     const reused = Boolean(Number(row.reused));
     if (!isMachineProducerProof(proof) || !sameMachineProducerProof(artifact.producer, proof) || !verifiedProduct(run, unit, proof, reused)
-      || !["produced", "validated", "sealed", "archived"].includes(artifact.status ?? "produced")) continue;
+      || !["produced", "validated", "sealed", "archived"].includes(artifact.status ?? "produced")) {
+      rejected.push(ref + ":invalid-producer-or-status");
+      continue;
+    }
     let port: DeliveryPort | undefined;
     if (contract) {
       const matches = contract.outputs.filter(p => p.artifactKind === artifact.kind && (row.port_id == null || row.port_id === p.portId));
@@ -189,13 +192,14 @@ export function evaluateDelivery(run: UnitRun, unit: BusinessUnit, contract: Fro
   }
   const missing = contract?.outputs.filter(port => port.required && !accepted.some(p => p.portId === port.portId)) ?? [];
   const receipt: ProductionReceipt = { attempt: run.attempt, accepted, contractDigest: contract?.digest };
+  const required = contract?.outputs.filter(p => p.required) ?? [];
   if (missing.length || (contract && rejected.length && !accepted.length)) {
     receipt.error = "operator-output-gate-missing: " + JSON.stringify({
       missing: missing.map(({ portId, artifactKind, requiredFiles }) => ({ portId, artifactKind, requiredFiles })),
       received: preview ? accepted.map(p => p.ref) : run.outputs, rejected,
       nextStep: "请调用主 Machine 补齐缺少的产物并核实回执。相同类型的多个端口需要分别指定 portId。",
     });
-  } else if (accepted.some(p => !p.reused) && (!contract || contract.outputs.every(port => !port.required || accepted.some(p => p.portId === port.portId && !p.reused)))) {
+  } else if (accepted.some(p => !p.reused) && required.every(port => accepted.some(p => p.portId === port.portId && !p.reused))) {
     receipt.outputContract = contract?.digest ?? (unit.kind === "machine" ? "machine" : operatorFaultContract(unit));
   }
   return receipt;

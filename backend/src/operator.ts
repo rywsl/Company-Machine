@@ -414,7 +414,7 @@ export class OperatorCoordinator {
         if (completed.status !== "completed") {
           this.options.events.publish("operator.run.failed", completed);
           this.signal(unit, unitRun, "failed", "error", "脚本 Operator 未通过交付验收", { detail: completed.error, source: "script" });
-          return null;
+          return;
         }
         this.options.events.publish("operator.run.completed", completed);
         this.signal(unit, unitRun, "completed", "info", "脚本 Operator 已完成本轮工作", { refs: completed.outputs, requiresAction: false, source: "script" });

@@ -10,18 +10,20 @@
 
 - 实现：`backend/src/platform-contract.ts#writePlatformContract`
 - 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
+- 实现：`backend/src/operator-machines.ts#operatorTask`
 - 实现：`backend/src/operator-tools.ts#createOperatorTools`
 - 实现：`backend/src/run-work-log.ts#scriptMachineCall`
 - 实现：`backend/src/authored-machine.ts#authoredMachineForCaller`
 
 ## 3. 接口
 
-契约根由 `MAO_PLATFORM_CONTRACT_ROOT` 指定，在容器内只读挂载到 `/factory/ctl/platform`。入口为 `AGENTS.md`，按需读取 `contract/`。厂长使用[受信邮箱](foreman.md)。Operator 通过 `MAO_OPERATOR_MAILBOX` 访问 `operator.signal`、`machine.list`、`machine.call`、`machine.exec` 和授权工具。
+契约根由 `MAO_PLATFORM_CONTRACT_ROOT` 指定，在容器内只读挂载到 `/factory/ctl/platform`。入口为 `AGENTS.md`，按需读取 `contract/`。厂长使用[受信邮箱](foreman.md)。Operator 通过 `MAO_OPERATOR_MAILBOX` 访问 `operator.signal`、`operator.task.get`、`machine.list`、`machine.call`、`machine.exec` 和授权工具。
 
 ## 4. 数据格式
 
 - `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list` 返回当前运行环境及挂载项目的脚本、CLI、工作目录和版本。`MAO_OPERATOR_TOOL_MANIFEST` 指向生效授权下的 MCP 和 Service 清单。存在 `operator-skills.json` 时读取固定的技能版本。
-- 脚本从 `MAO_SCRIPT_INPUT_FILE` 读取本次可用的 `machines`。独立的 `mao.machine_call` JSON 行以 `phase=started|finished` 和相同的 `callId`、`machineId` 记录过程，可带 `input`、`output`、`exitCode` 与失败状态。
+- `operator.task.get` 无参数，只返回当前工位的任务和收货进度。`machine.list` 可按 `machineId` 在授权范围内查询，主 Machine 带 `primary=true`。
+- 脚本从 `MAO_SCRIPT_INPUT_FILE` 读取 `productionTask` 和本次可用的 `machines`。独立的 `mao.machine_call` JSON 行以 `phase=started|finished` 和相同的 `callId`、`machineId` 记录过程，可带 `input`、`output`、`exitCode` 与失败状态。
 - Bun Machine 默认导出函数接收 `input`、`state`、`caller` 等调用上下文，返回 `{output,products,state}`。业务记录可带 `evidence`，保存来源 URL、采集时间、访问情况等经脱敏的证据。
 
 ## 5. 行为
@@ -42,7 +44,7 @@
 ## 7. 验收测试
 
 - 验收：`backend/tests/authored-machine.test.ts#shared production registers only in the caller project and retry reuses the original proof`
-
+- 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`
 - 验收：`backend/tests/operator-tools.test.ts#Operator tooling is discoverable through its real Bun client and fenced to one active claim`
 - 验收：`backend/tests/business-runtime.test.ts#shows script Machine calls and historical Harness details in the original run's work log`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine pins an archived source and commits shared state and idempotent replies`

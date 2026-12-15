@@ -115,7 +115,7 @@ export class MachineExecutor {
         }];
       }
       if (this.stopped || this.cancelledRuns.has(runId)) return;
-      const outputs = this.options.onActivated?.(project, sourceFacts, unit.id, { runId, unitRunId, attempt: attempt.attempt }) ?? [];
+      const outputs = this.options.onActivated?.(project, sourceFacts, unit.id, { runId, unitRunId, attempt: unitRun.attempt }) ?? [];
       const completed = store.completeUnitRun(unitRun.id, "completed", outputs, undefined, attempt.ownerToken);
       store.finishMachineAttempt(unitRun.id, attempt.attempt, completed ? "completed" : "failed", completed ? undefined : "machine-run-already-finished");
       if (!completed) return;

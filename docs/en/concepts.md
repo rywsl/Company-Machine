@@ -13,6 +13,12 @@
 | Business and unit runs | A `BusinessRun` tracks the overall outcome. A `UnitRun` records an individual step’s attempt, session, inputs, outputs and errors. |
 | Materials and products | Materials are inputs you can reference. Business products carry production evidence and can serve as inputs in a later run. |
 
+## Why a downstream stage is still waiting after the Operator says it is done
+
+Check the run for missing ports, product types and files. For a declared production stage, run `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.task.get` within the current claim to review inputs, the assigned Machine, receipts and outstanding outputs. Follow the returned request instructions if the Machine is unavailable.
+
+When multiple ports share one product type, the Machine must specify `portId` on each product. After the Foreman repairs the issue, retry the original stage. Downstream stages receive only accepted products on their own connections. A successful run with fresh production evidence closes the matching fault.
+
 ## Why a Machine may have no separate unit run
 
 Under the [domain model](../../backend/src/models.ts), Machines declaring `authoredMachine` or `browserMachine` are callable by Operators. Look for tool calls, production evidence and products. An independently scheduled Machine has its own unit run. Parallel work must finish all required steps. Completion of one Operator tells you only that step’s progress.

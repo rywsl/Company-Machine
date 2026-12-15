@@ -288,7 +288,7 @@ export const verifiedOperatorFaults = `
 
 export function hasMatchingOperatorFaultContract(row: { details: string; accepted_output_contract: string }): boolean {
   const expected = (JSON.parse(row.details) as OperatorFaultDetails).outputContract;
-  return expected === undefined || expected === row.accepted_output_contract;
+  return expected !== undefined && expected === row.accepted_output_contract;
 }
 
 export const linkedVerifiedOperatorFaults = `
