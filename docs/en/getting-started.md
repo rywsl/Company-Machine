@@ -45,7 +45,7 @@ Expand the business run console. Fill in parameters and review the selected inpu
 | --- | --- |
 | Queued | Check the runtime and bindings. Dispatch the queued run if needed. |
 | Waiting for resources or blocked | Inspect requests, permissions and errors. Supply a project secret through its card, or mark a source tool ready after installing it. Check the original run for recovery. |
-| Paused | Continue the session on that record. Foreman conversations and business runs have separate pause controls. |
+| Paused | Continue the session on that record. Foreman conversations and business runs have separate pause controls. You can answer questions, grant access and supply credentials while a run is paused. Resuming the run delivers saved answers and keeps unresolved requests waiting. |
 | Failed | Reference the failing step when asking Foreman to investigate. Confirm the repair and check previous external effects before retrying. |
 | Need to stop | Cancel a queued, running or paused run. Check any data already sent separately. |
 

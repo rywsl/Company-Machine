@@ -46,7 +46,7 @@ const waitSelect = `SELECT signal.id,signal.run_id,signal.unit_run_id,signal.uni
   JOIN foreman_outbox AS inbox ON inbox.id=signal.foreman_inbox_id
   WHERE signal.source='resource_dispatch' AND signal.status IN ('queued','acknowledged')
     AND unit.waiting_foreman_id=signal.foreman_inbox_id AND unit.status='waiting_resources'
-    AND run.status IN ('queued','running','failed')`;
+    AND run.status IN ('queued','running','failed','paused')`;
 
 const safeText = (value: unknown, fallback: string) => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/.test(value) ? value : fallback;
 const safeCapabilities = (value: unknown): string[] => Array.isArray(value)

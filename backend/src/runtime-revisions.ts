@@ -1,4 +1,4 @@
-import { currentPermission, currentPermissionWait, resumePermissionWait } from "./permission-wait";
+import { readyAfterWait, currentPermission, currentPermissionWait, resumePermissionWait } from "./permission-wait";
 import { createHash } from "node:crypto";
 import type { SqliteStore } from "./db";
 import { randomUuid } from "./legacy/foundation";
@@ -403,11 +403,14 @@ export class RuntimeRevisionStore {
       this.store.db.query("UPDATE runtime_revisions SET status='active',activated_at=? WHERE id=?").run(now, revision.id);
       const effects: { dispatchRunIds: string[]; interrupted: Array<{ runId: string; unitRunId: string; sessionId: string }> } = { dispatchRunIds: [], interrupted: [] };
       if (scope !== "future") {
-        if (!this.store.db.query(resumePermissionWait).run(now, unitRunId, signalId).changes) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+        const run = this.store.getBusinessRun(signal.run_id);
+        if (!run || !this.store.db.query(resumePermissionWait).run(readyAfterWait(run), now, unitRunId, signalId).changes) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
         this.store.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(unitRunId);
-        this.store.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(now, signal.run_id);
-        this.store.authorizeBusinessRunDispatch(signal.run_id);
-        effects.dispatchRunIds.push(signal.run_id);
+        if (run.status !== "paused") {
+          this.store.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(now, signal.run_id);
+          this.store.authorizeBusinessRunDispatch(signal.run_id);
+          effects.dispatchRunIds.push(signal.run_id);
+        }
         this.store.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND status IN ('queued','acknowledged')").run(now, signalId);
       }
       this.store.recordActionReceipt(`action:${signalId}`, "applied", { permissionGrantId: permissionGrant.id, unitRunId, dispatchRunIds: effects.dispatchRunIds }, reason);

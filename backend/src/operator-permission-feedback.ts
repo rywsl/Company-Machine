@@ -79,7 +79,7 @@ export const pendingPermissionResponse = (availableGrants = true) => `
   WHERE signal.business_system_id=? AND signal.run_id=? AND signal.unit_run_id=? AND signal.id=? AND signal.foreman_inbox_id=?
     AND signal.kind='permission_request' AND signal.requires_action=1 AND signal.status IN ('queued','acknowledged')
     AND (unit.attempt=signal.attempt OR (signal.attempt IS NULL AND unit.waiting_foreman_id=inbox.id))
-    AND run.status IN ('queued','running','failed') AND inbox.status='claimed' AND action.status='open'
+    AND run.status IN ('queued','running','failed','paused') AND inbox.status='claimed' AND action.status='open'
     ${availableGrants ? "AND NOT EXISTS (SELECT 1 FROM runtime_permission_grants AS grant_row WHERE grant_row.signal_id=signal.id)" : ""}
     AND (unit.status='running' OR (unit.status='waiting_resources' AND unit.error='waiting-foreman-action'))
     AND (unit.waiting_foreman_id=inbox.id OR (unit.waiting_foreman_id IS NULL AND NOT EXISTS (

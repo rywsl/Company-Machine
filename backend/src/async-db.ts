@@ -1,5 +1,5 @@
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
-import { currentPermissionWait, retireOperatorWaits, currentPermission, resumePermissionWait } from "./permission-wait";
+import { pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits, currentPermission, resumePermissionWait } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
   recoverMissingQuestionCards, resumeQuestion, returnedQuestions, type QuestionRow } from "./operator-question";
 import type { ForemanQuestion } from "./foreman-mailbox";
@@ -2506,7 +2506,7 @@ export class AsyncBusinessStore {
     return this.atomic(async (transaction) => {
       if (!await this.lockBusinessRunSystem(transaction, runId)) return undefined;
       const run = await this.lockBusinessRun(transaction, runId);
-      if (!run || run.status === "completed" || run.status === "cancelled" || !(await this.businessRunPlan(transaction, runId)).dispatchAllowed) return undefined;
+      if (!run || run.status === "paused" || run.status === "completed" || run.status === "cancelled" || !(await this.businessRunPlan(transaction, runId)).dispatchAllowed) return undefined;
       const pending = await transaction.query<FrozenRow & { id: string; attempt: number; inputs: string; error: string | null }>("SELECT id,attempt,inputs,error,production_contract FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
       if (!pending || (expectedAttempt !== undefined && Number(pending.attempt) !== expectedAttempt)) return undefined;
       let preparedBinding: UnitExecution | undefined;
@@ -2730,7 +2730,7 @@ export class AsyncBusinessStore {
       if (signalId && !signal) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
       const row = await transaction.query<any>(`SELECT u.*,b.project_id FROM unit_runs u JOIN business_runs r ON r.id=u.run_id
         JOIN business_units b ON b.id=u.unit_id AND b.business_system_id=r.business_system_id
-        WHERE u.id=? AND u.unit_id=? AND r.business_system_id=? AND r.status IN ('running','queued','failed')`).get(input.unitRunId, input.targetId, input.businessSystemId);
+        WHERE u.id=? AND u.unit_id=? AND r.business_system_id=? AND (r.status IN ('running','queued','failed') OR (r.status='paused' AND u.status='waiting_resources'))`).get(input.unitRunId, input.targetId, input.businessSystemId);
       if (!row || (!signal && !(row.status === "running" && input.sessionId && input.sessionId === row.session_id)
         && !(row.status === "waiting_resources" && row.error === "SANDBOX_GRANT_UNSUPPORTED" && !row.waiting_foreman_id))) return;
       const actionId = signalId ? `action:${signalId}` : undefined;
@@ -2843,12 +2843,13 @@ export class AsyncBusinessStore {
     const at = this.timestamp();
     const run = await this.lockBusinessRun(db, runId);
     if (!run || run.status === "cancelled" || run.status === "completed") throw new Error("OPERATOR_QUESTION_STALE");
-    const updated = await db.query(resumeQuestion).run(at, unitRunId, runId, answer.attempt, inboxId);
+    const updated = await db.query(resumeQuestion).run(readyAfterWait(run), at, unitRunId, runId, answer.attempt, inboxId);
     if (!updated.changes) throw new Error("OPERATOR_QUESTION_STALE");
     const settled = await db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND foreman_inbox_id=? AND status IN ('queued','acknowledged')")
       .run(at, answer.signalId, inboxId);
     if (!settled.changes) throw new Error("OPERATOR_QUESTION_STALE");
     await this.recordActionReceiptIn(db, `action:${answer.signalId}`, "returned", answer, "operator-question-answered", at);
+    if (run.status === "paused") return { answer, runId, unitRunId, events: [] as Event[], resumed: false };
     await db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='failed'").run(at, runId);
     const event = await this.appendEventWith(db, "run.unit.resumed", { runId, unitRunId, businessSystemId, signalId: answer.signalId });
     return { answer, runId, unitRunId, events: [event], resumed: true };
@@ -3050,16 +3051,18 @@ export class AsyncBusinessStore {
     return this.atomic(async (transaction) => {
       const rows = await transaction.query<{ id: string; run_id: string }>(`SELECT unit.id,unit.run_id FROM unit_runs AS unit
         JOIN business_runs AS run ON run.id=unit.run_id JOIN business_units AS binding ON binding.id=unit.unit_id
-        WHERE unit.status='waiting_resources' AND unit.error='waiting-project-secrets' AND run.status IN ('queued','running','failed')
+        WHERE unit.status='waiting_resources' AND unit.error='waiting-project-secrets' AND run.status IN ('queued','running','failed','paused')
         AND EXISTS (SELECT 1 FROM unit_secret_requests AS link WHERE link.unit_run_id=unit.id${requestId === undefined ? "" : " AND link.request_id=?"})
         AND NOT EXISTS (SELECT 1 FROM unit_secret_requests AS link LEFT JOIN secret_requests AS request
           ON request.id=link.request_id AND request.project_id=binding.project_id
           WHERE link.unit_run_id=unit.id AND (request.status IS NULL OR request.status<>'available'))`).all(...(requestId === undefined ? [] : [requestId]));
       const runIds = new Set<string>();
       for (const row of rows) {
-        const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='waiting-project-secrets'")
-          .run(this.timestamp(), row.id);
-        if (updated.changes) runIds.add(row.run_id);
+        const run = await this.lockBusinessRun(transaction, row.run_id);
+        if (!run) continue;
+        const updated = await transaction.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='waiting-project-secrets'`)
+          .run(readyAfterWait(run), this.timestamp(), row.id);
+        if (updated.changes && run.status !== "paused") runIds.add(row.run_id);
       }
       return [...runIds];
     });
@@ -3068,15 +3071,16 @@ export class AsyncBusinessStore {
   async completeBusinessResourceWait(wait: BusinessResourceWait, bindings: BusinessResourceBinding[]): Promise<boolean> {
     return this.atomic(async (transaction) => {
       const run = await this.lockBusinessRun(transaction, wait.run_id);
-      if (!run || !["queued", "running", "failed"].includes(run.status)) return false;
+      if (!run || !["queued", "running", "failed", "paused"].includes(run.status)) return false;
       const at = this.timestamp();
       const ready = await transaction.query<{ count: number }>(resourceWaitReady(bindings.length)).get(wait.id, wait.unit_id, ...bindings.map(({ name }) => name));
       if (Number(ready?.count) !== bindings.length) return false;
-      const changed = await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
-        WHERE id=? AND status='waiting_resources' AND waiting_foreman_id=?`).run(at, wait.unit_run_id, wait.foreman_inbox_id);
+      const changed = await transaction.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
+        WHERE id=? AND status='waiting_resources' AND waiting_foreman_id=?`).run(readyAfterWait(run), at, wait.unit_run_id, wait.foreman_inbox_id);
       if (!changed.changes) return false;
       await transaction.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, wait.id);
       await this.recordActionReceiptIn(transaction, `action:${wait.id}`, "applied", { bindings }, undefined, at);
+      if (run.status === "paused") return false;
       await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, wait.run_id);
       await this.appendEventWith(transaction, "run.unit.resumed", { runId: wait.run_id, unitRunId: wait.unit_run_id, businessSystemId: wait.business_system_id, reason: "resource-granted" });
       return true;
@@ -3087,13 +3091,18 @@ export class AsyncBusinessStore {
     return this.atomic(async (transaction) => {
       const row = await transaction.query<{ run_id: string }>("SELECT run_id FROM unit_runs WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").get(unitRunId);
       if (!row) return [];
+      const run = await this.lockBusinessRun(transaction, row.run_id);
+      if (!run || run.status === "cancelled" || run.status === "completed") return [];
       const at = this.timestamp();
-      const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
+      const updated = await transaction.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'`).run(readyAfterWait(run), at, unitRunId);
       if (!updated.changes) return [];
-      await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status IN ('running','failed')").run(at, row.run_id);
-      await this.appendEventWith(transaction, "run.unit.resumed", { runId: row.run_id, unitRunId, reason: "human-capability-resolution" });
-      if (actionId) await this.recordActionReceiptIn(transaction, actionId, "applied", { action: "provision_trusted_image", unitRunId, dispatchRunIds: [row.run_id] }, undefined, at);
-      return [row.run_id];
+      const dispatchRunIds = run.status === "paused" ? [] : [row.run_id];
+      if (dispatchRunIds.length) {
+        await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status IN ('running','failed')").run(at, row.run_id);
+        await this.appendEventWith(transaction, "run.unit.resumed", { runId: row.run_id, unitRunId, reason: "human-capability-resolution" });
+      }
+      if (actionId) await this.recordActionReceiptIn(transaction, actionId, "applied", { action: "provision_trusted_image", unitRunId, dispatchRunIds }, undefined, at);
+      return dispatchRunIds;
     });
   }
 
@@ -3104,11 +3113,13 @@ export class AsyncBusinessStore {
         "SELECT unit.run_id,run.business_system_id,unit.unit_id FROM unit_runs AS unit JOIN business_runs AS run ON run.id=unit.run_id WHERE unit.id=? AND unit.status='waiting_resources' AND unit.error='SANDBOX_GRANT_UNSUPPORTED'",
       ).get(unitRunId);
       if (!row) return [];
+      const run = await this.lockBusinessRun(transaction, row.run_id);
+      if (!run || run.status === "cancelled" || run.status === "completed") return [];
       const at = this.timestamp();
       if (action === "deny_and_adapt_operator") {
         await transaction.query("UPDATE unit_runs SET status='blocked',error='CAPABILITY_DENIED_ADAPT_OPERATOR',updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
         await transaction.query("UPDATE business_units SET status='blocked',updated_at=? WHERE id=?").run(at, row.unit_id);
-        await transaction.query("UPDATE business_runs SET status='failed',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, row.run_id);
+        await transaction.query("UPDATE business_runs SET status='failed',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled','paused')").run(at, row.run_id);
         await this.appendEventWith(transaction, "run.unit.blocked", { runId: row.run_id, unitRunId, businessSystemId: row.business_system_id, error: "CAPABILITY_DENIED_ADAPT_OPERATOR" });
         if (actionId) await this.recordActionReceiptIn(transaction, actionId, "applied", { action, unitRunId, result: "blocked" }, undefined, at);
         return [];
@@ -3130,13 +3141,15 @@ export class AsyncBusinessStore {
       await transaction.query("UPDATE runtime_revisions SET status='superseded' WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' AND id<>?").run(row.business_system_id, row.unit_id, revisionId);
       await transaction.query("INSERT INTO runtime_control_requests(id,business_system_id,target_kind,target_id,revision_id,kind,scope,reason,status,created_by,created_at,applied_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(controlId, row.business_system_id, "operator", row.unit_id, revisionId, "patch", "queued", summary, "applied", "human:capability-card", at, at);
-      await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
-      await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, row.run_id);
-      const plan = await this.businessRunPlan(transaction, row.run_id);
-      await this.appendEventWith(transaction, "runtime.control.applied", { id: controlId, businessSystemId: row.business_system_id, targetId: row.unit_id, revisionId, reason: summary, createdBy: "human:capability-card", dispatchRunIds: [row.run_id] });
-      await this.appendEventWith(transaction, "run.unit.resumed", { runId: row.run_id, unitRunId, businessSystemId: row.business_system_id, reason: "human-capability-narrow-grant", revisionId });
-      if (actionId) await this.recordActionReceiptIn(transaction, actionId, "applied", { action, unitRunId, revisionId, dispatchRunIds: [row.run_id] }, undefined, at);
-      return plan.dispatchAllowed ? [row.run_id] : [];
+      await transaction.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'`).run(readyAfterWait(run), at, unitRunId);
+      const dispatchRunIds = run.status === "paused" || !(await this.businessRunPlan(transaction, row.run_id)).dispatchAllowed ? [] : [row.run_id];
+      if (run.status !== "paused") {
+        await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status IN ('running','failed')").run(at, row.run_id);
+        await this.appendEventWith(transaction, "run.unit.resumed", { runId: row.run_id, unitRunId, businessSystemId: row.business_system_id, reason: "human-capability-narrow-grant", revisionId });
+      }
+      await this.appendEventWith(transaction, "runtime.control.applied", { id: controlId, businessSystemId: row.business_system_id, targetId: row.unit_id, revisionId, reason: summary, createdBy: "human:capability-card", dispatchRunIds });
+      if (actionId) await this.recordActionReceiptIn(transaction, actionId, "applied", { action, unitRunId, revisionId, dispatchRunIds }, undefined, at);
+      return dispatchRunIds;
     });
   }
 
@@ -3191,10 +3204,11 @@ export class AsyncBusinessStore {
       `).get(`action:${signal.id}`, paused.waiting_foreman_id);
       if (parseJson(receipt?.result).projectSourceReady !== true) return undefined;
     }
-    const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'")
-      .run(at, unitRunId, runId);
+    const updated = await transaction.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'`)
+      .run(readyAfterWait(run), at, unitRunId, runId);
     if (!updated.changes) return undefined;
     if (!returned) await transaction.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, signal.id);
+    if (run.status === "paused") return;
     await this.appendEventWith(transaction, "run.unit.resumed", { runId, unitRunId, businessSystemId: run.businessSystemId });
     return run;
   }
@@ -3670,7 +3684,7 @@ export class AsyncBusinessStore {
       const runIds = new Set<string>();
       for (const row of rows) {
         const run = await this.lockBusinessRun(transaction, row.run_id);
-        if (!run || run.status === "cancelled" || run.status === "completed") continue;
+        if (!run || run.status === "cancelled" || run.status === "completed" || run.status === "paused") continue;
         const unit = await this.getExecutionUnit(transaction, row.unit_id);
         if (!unit || unit.status === "archived") continue;
         const resolved = resolveOperatorBinding(unit, profiles);
@@ -3700,6 +3714,8 @@ export class AsyncBusinessStore {
       const rows = await transaction.query<{ id: string; run_id: string }>("SELECT id,run_id FROM unit_runs WHERE status='waiting_resources' AND error='operator-runtime-unavailable'").all();
       const runIds = new Set<string>();
       for (const row of rows) {
+        const run = await this.lockBusinessRun(transaction, row.run_id);
+        if (!run || run.status === "paused") continue;
         const result = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='operator-runtime-unavailable'")
           .run(this.timestamp(), row.id);
         if (result.changes) runIds.add(row.run_id);
@@ -4217,10 +4233,10 @@ export class AsyncBusinessStore {
   private async releaseLegacyRunOwners(db: AsyncStateDatabase, id: string, at: string, reason: string) {
     if (this.dbDialect !== "sqlite") return;
     if ((await asyncTableColumns(db, "machine_attempts")).size) {
-      await db.query("UPDATE machine_attempts SET status='failed',error=?,finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(reason, at, id);
+      await db.query("UPDATE machine_attempts SET status='failed',error=?,finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=? AND (?<>'run-paused' OR status='paused')) AND status='running'").run(reason, at, id, reason);
     }
     if ((await asyncTableColumns(db, "unit_run_owners")).size) {
-      await db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(id);
+      await db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=? AND (?<>'run-paused' OR status='paused'))").run(id, reason);
     }
   }
 
@@ -4237,7 +4253,7 @@ export class AsyncBusinessStore {
       if (!run || (run.status !== "queued" && run.status !== "running")) return;
       const activeProjects = await transaction.query<{ project_id: string | null }>(runningUnitActivityProjects).all(id);
       await transaction.query("UPDATE business_runs SET status='paused',updated_at=? WHERE id=? AND status IN ('queued','running')").run(at, id);
-      await transaction.query("UPDATE unit_runs SET status='paused',error='run-paused',updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(at, id);
+      await transaction.query(pauseActiveUnits).run(at, id);
       await this.releaseLegacyRunOwners(transaction, id, at, "run-paused");
       await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=0 WHERE run_id=?").run(id);
       for (const { project_id } of activeProjects) await this.appendUnitActivityChanged(transaction, run.businessSystemId, project_id);
@@ -4253,8 +4269,8 @@ export class AsyncBusinessStore {
       if (!await this.lockBusinessRunSystem(transaction, id)) return;
       const run = await this.lockBusinessRun(transaction, id);
       if (!run || run.status !== "paused") return;
-      await transaction.query("UPDATE unit_runs SET status='queued',error=NULL,updated_at=? WHERE run_id=? AND status='paused'").run(at, id);
-      await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='paused'").run(at, id);
+      await transaction.query(resumePausedUnits).run(at, id);
+      await transaction.query(resumePausedRun).run(at, id);
       await this.businessRunPlan(transaction, id);
       await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=1 WHERE run_id=?").run(id);
       await this.appendEventWith(transaction, "business.run.resumed", { runId: id, businessSystemId: run.businessSystemId });
@@ -5013,7 +5029,7 @@ export class AsyncBusinessStore {
           throw new Error("PERMISSION_REQUEST_INVALID:network");
         }
         const run = await this.lockBusinessRun(db, signal.run_id);
-        const waiting = run?.status === "running" && await db.query(
+        const waiting = run && ["running", "queued", "paused"].includes(run.status) && await db.query(
           "SELECT id FROM unit_runs WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action' AND waiting_foreman_id=?",
         ).get(signal.unit_run_id, run.id, signal.foreman_inbox_id);
         if (!waiting) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
@@ -5047,7 +5063,11 @@ export class AsyncBusinessStore {
       await db.query(insertGrant)
         .run(permissionGrant.id, permissionGrant.signalId, permissionGrant.revisionId, permissionGrant.controlId, permissionGrant.businessSystemId, permissionGrant.targetId, permissionGrant.unitRunId, json(permissionGrant.grant), permissionGrant.grantDigest, permissionGrant.reason, permissionGrant.createdBy, permissionGrant.createdAt);
       const applied = await this.applyControlIn(db, control, signal.unit_run_id);
-      if (control.scope !== "future" && applied.dispatchRunIds.length !== 1) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+      if (control.scope !== "future" && applied.dispatchRunIds.length !== 1 && !await db.query(`
+        SELECT 1 FROM unit_runs u JOIN business_runs r ON r.id=u.run_id
+        JOIN operator_foreman_signals s ON s.unit_run_id=u.id AND s.run_id=r.id
+        WHERE u.id=? AND s.id=? AND s.status='resolved' AND r.status='paused' AND u.status='paused'
+          AND u.waiting_foreman_id IS NULL`).get(unitRunId, signalId)) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
       await this.recordActionReceiptIn(db, `action:${signalId}`, "applied", {
         permissionGrantId: permissionGrant.id, revisionId: revision.id, unitRunId: signal.unit_run_id,
       }, reason);
@@ -5109,7 +5129,8 @@ export class AsyncBusinessStore {
     const permissionGrant = await db.query<{ unit_run_id: string; signal_id: string; control_id: string }>("SELECT unit_run_id,signal_id,control_id FROM runtime_permission_grants WHERE control_id=?").get(control.id);
     if (control.scope !== "future") {
       const candidates = await db.query<{ run_id: string }>(`SELECT unit.run_id FROM unit_runs AS unit JOIN business_runs AS run ON run.id=unit.run_id
-        WHERE run.business_system_id=? AND unit.unit_id=? AND run.status IN ('queued','running','failed') ORDER BY unit.run_id`).all(control.businessSystemId, control.targetId);
+        WHERE run.business_system_id=? AND unit.unit_id=? AND (run.status IN ('queued','running','failed')
+          OR (run.status='paused' AND unit.id=? AND unit.status='waiting_resources')) ORDER BY unit.run_id`).all(control.businessSystemId, control.targetId, permissionGrant?.unit_run_id ?? "");
       for (const { run_id: runId } of candidates) {
         const run = await this.lockBusinessRun(db, runId);
         if (!run || run.status === "completed" || run.status === "cancelled") continue;
@@ -5120,11 +5141,13 @@ export class AsyncBusinessStore {
         if (unit.status === "completed" || unit.status === "cancelled" || (unit.status === "running" && control.scope !== "running")) continue;
         const waitingPermission = Boolean(permissionGrant && permissionGrant.unit_run_id === unit.id && unit.status === "waiting_resources" && (unit.error === "waiting-foreman-action" || unit.error === "SANDBOX_GRANT_UNSUPPORTED"));
         const restart = unit.status === "running" || (control.kind === "restart" && unit.status === "failed");
+        if (run.status === "paused" && !waitingPermission) continue;
         if (control.revisionId || restart) await this.refreshUnitRuntimeBinding(db, unit.id, control.revisionId);
         if (permissionGrant && waitingPermission && (control.scope === "queued" || control.scope === "running")) {
-          if (!(await db.query(resumePermissionWait).run(now, unit.id, permissionGrant.signal_id)).changes) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
-          await db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status<>'queued'").run(now, runId);
+          if (!(await db.query(resumePermissionWait).run(readyAfterWait(run), now, unit.id, permissionGrant.signal_id)).changes) throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
           await db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND status IN ('queued','acknowledged')").run(now, permissionGrant.signal_id);
+          if (run.status === "paused") continue;
+          await db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status<>'queued'").run(now, runId);
           await this.appendEventWith(db, "run.unit.resumed", { runId, unitRunId: unit.id, businessSystemId: run.businessSystemId, permissionGrantId: permissionGrant.control_id });
           effects.dispatchRunIds.push(runId);
           continue;
