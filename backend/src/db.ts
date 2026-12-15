@@ -2444,6 +2444,10 @@ export class SqliteStore {
       if (!current) return undefined;
       const queued = this.enqueueOperatorSignal(input);
       if (queued.duplicate && (queued.envelope.status === "cancelled" || ["denied", "resolved", "cancelled"].includes(queued.signal.status))) return queued;
+      if (!queued.signal.requiresAction || queued.signal.runId !== input.runId || queued.signal.unitRunId !== input.unitRunId
+        || !this.db.query("SELECT 1 FROM action_requests WHERE source_id=? AND foreman_inbox_id=? AND status IN ('open','waiting_human')").get(queued.signal.id, queued.envelope.id)) {
+        throw new Error("operator-signal-missing-action");
+      }
       const waiting = this.writeUnitRunOutcome(input.unitRunId, "waiting_resources", outputs, "waiting-foreman-action", ownerToken)!;
       this.db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=?").run(queued.envelope.id, waiting.id);
       queued.events.push(this.appendEvent("operator.run.waiting_foreman", waiting));
@@ -3324,7 +3328,7 @@ export class SqliteStore {
       (id,correlation_id,source,source_id,run_id,unit_run_id,foreman_inbox_id,kind,summary,payload,status,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(actionId, `corr:${signal.id}`, "operator_signal", signal.id, signal.runId, signal.unitRunId, foremanInboxId, signal.kind, signal.summary,
-        json({ businessSystemId: signal.businessSystemId, projectId: signal.projectId, severity: signal.severity, detail: signal.detail, requiredResource: signal.requiredResource, requestedAction: signal.requestedAction, refs: signal.refs, permissionRequest: signal.permissionRequest }),
+        json({ businessSystemId: signal.businessSystemId, projectId: signal.projectId, severity: signal.severity, detail: signal.detail, requiredResource: signal.requiredResource, requestedAction: signal.requestedAction, refs: signal.refs, permissionRequest: signal.permissionRequest, question: signal.question }),
         "open", at, at);
     this.db.query("UPDATE action_requests SET foreman_inbox_id=?,updated_at=? WHERE id=? AND foreman_inbox_id IS NULL")
       .run(foremanInboxId, at, actionId);
@@ -3416,6 +3420,7 @@ export class SqliteStore {
         detail: signal.detail, required_resource: signal.requiredResource, requested_action: signal.requestedAction,
         permission_request: signal.permissionRequest,
         requires_action: signal.requiresAction, ...(previousInboxId && { previous_inbox_id: previousInboxId }),
+        ...(signal.question && { question: signal.question, options: signal.question.options, allow_custom: signal.question.allowCustomInput }),
       } });
       this.bridgeHumanTalk(message.id, message.body, "operator");
       const envelope = this.queueForemanMessage(message.id, message.body, signal.requiresAction ? "queued" : "done");

@@ -1,0 +1,85 @@
+import { FactoryError } from "./legacy/errors";
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import type { BusinessUnit, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
+import type { OperatorSignalInput } from "./db";
+import { validateOperatorSandboxGrant } from "./runtime-revisions";
+
+const signalKinds = new Set<OperatorSignalKind>([
+  "permission_request", "secret_request", "resource_request", "blocked", "failed", "artifact_produced", "completed", "question",
+]);
+const severities = new Set<OperatorSignalSeverity>(["info", "warning", "blocking", "error"]);
+
+function invalid(field: string): never {
+  throw new FactoryError("OPERATOR_SIGNAL_INVALID",
+    `OPERATOR_SIGNAL_INVALID: ${field}. Example: {"kind":"question","summary":"Select the currency","requires_action":true}`, { field });
+}
+
+export type OperatorQuestion = {
+  attempt: number;
+  options: { value: string; label: string }[];
+  allowCustomInput: boolean;
+};
+
+function choices(raw: unknown) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || !raw.length || raw.length > 100) invalid("options");
+  const seen = new Set<string>();
+  return raw.map((item) => {
+    const value = typeof item === "string" ? item.trim() : typeof item?.value === "string" ? item.value.trim() : "";
+    const label = typeof item === "string" ? value : typeof item?.label === "string" ? item.label.trim() : "";
+    if (!value || value.length > 4000 || !label || label.length > 4000 || seen.has(value)) invalid("options");
+    seen.add(value);
+    return { value, label };
+  });
+}
+
+export function operatorSignalForTurn(unit: BusinessUnit, run: UnitRun, source: "harness" | "script",
+  value: Record<string, unknown>, questionRound = 0): OperatorSignalInput {
+  const nested = value.metadata;
+  const raw = nested && typeof nested === "object" && !Array.isArray(nested) ? { ...value, ...nested } : value;
+  const field = (snake: string, camel: string) => {
+    if (raw[snake] !== undefined && raw[camel] !== undefined && JSON.stringify(raw[snake]) !== JSON.stringify(raw[camel])) invalid(snake);
+    return raw[snake] === undefined ? raw[camel] : raw[snake];
+  };
+  const text = (v: unknown, key: string) => {
+    if (v === undefined) return;
+    if (typeof v !== "string" || v.length > 4000) invalid(key);
+    return v.trim() || undefined;
+  };
+  const kind = (raw.kind === undefined ? "question" : raw.kind) as OperatorSignalKind;
+  if (!signalKinds.has(kind)) invalid("kind");
+  const summary = text(raw.summary ?? raw.message ?? raw.text, "summary");
+  if (!summary) invalid("summary");
+  const requested = field("requires_action", "requiresAction");
+  if (requested !== undefined && typeof requested !== "boolean") invalid("requires_action");
+  const notification = kind === "completed" || kind === "artifact_produced";
+  const severity = (raw.severity === undefined
+    ? (requested ?? !notification) ? (kind === "failed" ? "error" : "blocking") : "info"
+    : raw.severity) as OperatorSignalSeverity;
+  if (!severities.has(severity)) invalid("severity");
+  const requiresAction = severity === "blocking" || severity === "error";
+  if (requested !== undefined && requiresAction !== requested) invalid("severity/requires_action");
+  const refs = raw.refs ?? [];
+  if (!Array.isArray(refs) || refs.some(ref => typeof ref !== "string" || !ref.trim())) invalid("refs");
+  const permission = field("permission_request", "permissionRequest");
+  if (permission !== undefined && kind !== "permission_request") invalid("permission_request");
+  let permissionRequest;
+  try { permissionRequest = permission === undefined ? undefined : validateOperatorSandboxGrant(permission); }
+  catch { invalid("permission_request"); }
+  const options = choices(raw.options);
+  const allowCustomInput = field("allow_custom", "allowCustomInput");
+  if ((allowCustomInput !== undefined && typeof allowCustomInput !== "boolean") || (allowCustomInput === false && !options.length)) invalid("allow_custom");
+  if (kind !== "question" && (options.length || allowCustomInput !== undefined)) invalid("kind/options");
+  const question = kind === "question" ? { attempt: run.attempt, options, allowCustomInput: allowCustomInput !== false } : undefined;
+  const detail = text(raw.detail, "detail");
+  const requiredResource = text(field("required_resource", "requiredResource"), "required_resource");
+  const requestedAction = text(field("requested_action", "requestedAction"), "requested_action");
+  // Never trust caller-supplied identity/scope. A notification cannot suppress an escalation.
+  const requestId = text(field("request_id", "requestId") ?? field("dedupe_key", "dedupeKey"), "requestId");
+  const content = [summary, detail ?? null, requiredResource ?? null, requestedAction ?? null, [...refs].sort(), severity,
+    permissionRequest ? JSON.parse(JSON.stringify(permissionRequest)) : null, question ?? null, question ? questionRound : 0];
+  const dedupeKey = digestBytes(canonicalBytes([run.id, run.attempt, kind, requiresAction, requestId ?? content]));
+  return { runId: run.runId, unitRunId: run.id, unitId: unit.id, businessSystemId: unit.businessSystemId,
+    projectId: unit.projectId, source, kind, severity, summary, detail, refs, permissionRequest, requestedAction, requiredResource,
+    requiresAction, dedupeKey, ...(question && { question }) };
+}
