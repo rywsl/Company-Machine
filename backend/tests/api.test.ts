@@ -545,8 +545,9 @@ describe("Bun business backend", () => {
       app.store.linkUnitSecret(unit.id, resource.id);
       app.store.completeUnitRun(unit.id, "waiting_resources", ["material://retained"]);
       const activityEvents = reader.eventsAfter();
-      expect(activityEvents.map(({ type }) => type)).toEqual(["business-unit.activity.changed", "business-unit.activity.changed"]);
-      const beforeSubmit = activityEvents[1].seq;
+      expect(activityEvents.map(({ type }) => type)).toEqual(["run.started", "business-unit.activity.changed", "business-unit.activity.changed"]);
+      expect(activityEvents[0].data).toMatchObject({ runId: run.id, businessSystemId: system.id, status: "running" });
+      const beforeSubmit = activityEvents[2].seq;
       const submit = (value: string) => app.fetch(new Request(`http://localhost/api/v1/secrets/requests/${resource.id}/value`, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ value }),
       }));
