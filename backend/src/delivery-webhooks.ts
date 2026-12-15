@@ -52,6 +52,25 @@ const json = (value: unknown) => JSON.stringify(value ?? {});
 const parse = (value: unknown): any => { try { return typeof value === "string" ? JSON.parse(value) : value; } catch { return {}; } };
 const safeUrl = (value: string) => { try { const url = new URL(value); return url.protocol === "http:" || url.protocol === "https:"; } catch { return false; } };
 const allowed = new Set<string>(DELIVERY_EVENT_TYPES);
+const isReceipt = (type: string) => type === "delivery.completed" || type === "delivery.failed";
+
+// Persist the direct cause with the audit event. It remains available when an
+// async worker replays the log or a receiver retries a receipt after restart.
+function settlementData(record: DeliveryRecord, subscription: DeliveryWebhookSubscription) {
+  return {
+    delivery_id: record.id, event_id: record.eventId, source_event_type: record.eventType,
+    business_system_id: subscription.businessSystemId, project_id: subscription.projectId ?? record.payload.project_id,
+    run_id: record.payload.run_id,
+  };
+}
+
+function receiptFields(type: string, data: Record<string, unknown>) {
+  if (!isReceipt(type)) return {};
+  const cause = data.source_event_type;
+  if (typeof cause !== "string" || !allowed.has(cause) || isReceipt(cause)
+    || typeof data.delivery_id !== "string" || typeof data.event_id !== "string") return undefined;
+  return { source_delivery_id: data.delivery_id, source_event_id: data.event_id, source_event_type: cause };
+}
 const redact = (value: string) => value.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, "$1=[REDACTED]");
 
 export class DeliveryWebhookManager {
@@ -271,10 +290,12 @@ export class DeliveryWebhookManager {
   }
 
   private enqueueEvent(event: Event): string[] {
-    if (this.closed || event.type === "delivery.completed" || event.type === "delivery.failed") return [];
+    if (this.closed) return [];
     const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
     const eventType = this.normalizeEventType(event.type, data);
     if (!allowed.has(eventType)) return [];
+    const receipt = receiptFields(eventType, data);
+    if (!receipt) return [];
     const payload = this.payloadFor(event);
     const systemId = payload.business_system_id;
     if (typeof systemId !== "string") return [];
@@ -291,7 +312,7 @@ export class DeliveryWebhookManager {
       const id = this.store.uuid(); const now = this.store.timestamp();
       const refs = (key: string, more: string[]) => [...new Set([...(payload[key] as string[]), ...more])].slice(0, 100);
       const lineage = records.flatMap(({ record }) => record.lineage ?? []);
-      const deliveryPayload = { ...payload, delivery_id: id, project_id: payload.project_id ?? subscription.projectId,
+      const deliveryPayload = { ...payload, ...receipt, delivery_id: id, project_id: payload.project_id ?? subscription.projectId,
         artifact_refs: refs("artifact_refs", records.filter(({ record }) => record.recordType === "artifact").map(({ ref }) => ref)),
         material_refs: refs("material_refs", records.filter(({ record }) => record.recordType === "material").map(({ ref }) => ref)),
         file_refs: refs("file_refs", records.flatMap(({ record }) => record.files?.map(({ ref }) => ref) ?? [])),
@@ -310,8 +331,7 @@ export class DeliveryWebhookManager {
     try {
       const subscription = this.get(record.subscriptionId);
       if (!subscription?.enabled) return;
-      const eventData = { delivery_id: record.id, business_system_id: subscription.businessSystemId,
-        project_id: subscription.projectId, event_id: record.eventId };
+      const eventData = settlementData(record, subscription);
       const settle = (token: string | undefined, outcome: Parameters<SqliteStore["settleDelivery"]>[3]) => {
         if (this.closed) return;
         const event = this.store.settleDelivery(record.id, token, this.clock.now().toISOString(), outcome, eventData);
@@ -534,7 +554,9 @@ export class AsyncDeliveryWebhookManager {
     const type = event.type === "human-action.updated"
       ? (["answered", "validated", "applied", "cancelled", "expired", "rejected"].includes(String(rawData.status)) ? "human-action.resolved" : "human-action.created")
       : aliases[event.type] ?? event.type;
-    if (!allowed.has(type) || type === "delivery.completed" || type === "delivery.failed") return;
+    if (!allowed.has(type)) return;
+    const receipt = receiptFields(type, rawData);
+    if (!receipt) return;
     const data = rawData;
     const systemId = data.businessSystemId ?? data.business_system_id;
     if (typeof systemId !== "string") return;
@@ -556,7 +578,7 @@ export class AsyncDeliveryWebhookManager {
       const direct = (key: string) => subscription.projectId && projectId === undefined ? [] : refs(key);
       const lineage = [...refs("lineage"), ...records.flatMap(({ record }) => record.lineage ?? [])];
       const payload = {
-        schema: "mao.delivery-event/1", event_id: event.id, event_type: type, occurred_at: event.createdAt,
+        ...receipt, schema: "mao.delivery-event/1", event_id: event.id, event_type: type, occurred_at: event.createdAt,
         business_system_id: systemId, project_id: projectId ?? subscription.projectId, run_id: runId, status: data.status, delivery_id: id,
         artifact_refs: unique([...direct("artifact_refs"), ...records.filter(({ record }) => record.recordType === "artifact").map(({ ref }) => ref)]),
         material_refs: unique([...direct("material_refs"), ...records.filter(({ record }) => record.recordType === "material").map(({ ref }) => ref)]),
@@ -580,7 +602,7 @@ export class AsyncDeliveryWebhookManager {
   private async deliver(record: DeliveryRecord, controller: AbortController): Promise<void> {
     const subscription = await this.get(record.subscriptionId);
     if (!subscription?.enabled || controller.signal.aborted) return;
-    const eventData = { delivery_id: record.id, business_system_id: subscription.businessSystemId, project_id: subscription.projectId, event_id: record.eventId };
+    const eventData = settlementData(record, subscription);
     if (record.attempts >= subscription.maxAttempts) {
       await this.store.failExhaustedDelivery(record.id, eventData);
       return;

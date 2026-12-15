@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { createHmac } from "node:crypto";
 import { createAsyncApp, startAsyncServer } from "../src/async-server";
 import { controlPlaneMode } from "../src/index";
+import { PodmanProvider } from "../runtime/podman";
 import { RunPlan } from "../src/legacy/runplan";
 import { importAsyncBusinessSystem } from "../src/async-portability";
 
@@ -12,6 +13,41 @@ test("production defaults to the complete control loop and opts into async worke
   expect(() => controlPlaneMode({ MAO_STORAGE_MODE: "production" })).toThrow(/MAO_ASYNC_SQL=1/);
   expect(controlPlaneMode({ MAO_STORAGE_MODE: "production", MAO_STATE_PROVIDER: "sqlite" })).toBe("full");
   expect(controlPlaneMode({ MAO_STORAGE_MODE: "production", MAO_ASYNC_SQL: "1" })).toBe("async");
+});
+
+test("async readiness probes SQL every time and refreshes runtime health after five seconds", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-ready-"));
+  const runtime = new PodmanProvider();
+  let probes = 0;
+  runtime.health = async () => ({
+    available: ++probes === 1, platform: "linux", executable: "podman", machine: null, rootless: true,
+  });
+  const app = createAsyncApp({ root, runtime,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const store = await app.store;
+    let seconds = 1;
+    store.clock.monotonic = () => seconds;
+    const request = async (ready: boolean) => {
+      const result = await app.fetch(new Request("http://localhost/readyz"));
+      expect(result.status).toBe(ready ? 200 : 503);
+      expect(await result.json()).toEqual({ ready, runtime: "podman" });
+    };
+    await request(true);
+    const query = store.db.query.bind(store.db);
+    store.db.query = (sql: string) => {
+      if (sql === "SELECT 1") throw new Error("private database error");
+      return query(sql);
+    };
+    await request(false);
+    store.db.query = query;
+    seconds += 4;
+    await request(true);
+    expect(probes).toBe(1);
+    seconds += 1;
+    await request(false);
+    expect(probes).toBe(2);
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test("async HTTP serves the configured Web build and preserves API routing", async () => {

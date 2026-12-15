@@ -361,6 +361,58 @@ describe("delivery webhook manager", () => {
   });
 });
 
+test("both delivery managers forward the first outcome only and preserve its project and cause", async () => {
+  for (const asyncMode of [false, true]) {
+    const store = asyncMode ? await openAsyncStore(new FakeClock()) : new SqliteStore(":memory:");
+    const events = store instanceof SqliteStore ? new EventBus(store) : undefined;
+    const sent: Array<Record<string, unknown>> = [];
+    const receiver: typeof fetch = async (_, init) => {
+      const payload = JSON.parse(String(init?.body));
+      sent.push(payload);
+      // Exercise both failure and success on the receipt itself.
+      return new Response("private response", { status: payload.event_type === "run.failed" || payload.event_type === "delivery.completed" ? 500 : 200 });
+    };
+    const manager = store instanceof SqliteStore ? new DeliveryWebhookManager(store, events!, secret, receiver)
+      : new AsyncDeliveryWebhookManager(store, secret, receiver);
+    try {
+      const system = await store.createBusinessSystem({ name: "receipts" });
+      const settings = { businessSystemId: system.id, secretRef: "vault://fixture", maxAttempts: 1,
+        targetUrl: "https://receiver.example/hook", eventTypes: ["delivery.completed", "delivery.failed"] };
+      const source = await manager.create({ ...settings, eventTypes: ["run.failed", "run.completed"] });
+      const subscriber = await manager.create({ ...settings, projectId: "project-a" });
+      const other = await manager.create({ ...settings, projectId: "project-b" });
+      for (const type of ["run.completed", "run.failed"]) {
+        const data = { business_system_id: system.id, project_id: "project-a", run_id: "run-1" };
+        if (events) events.publish(type, data);
+        else await store.appendEvent(type, data);
+      }
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        const audit = (await store.eventsAfter()).filter(({ type }) => type.startsWith("delivery."));
+        if (audit.length >= 4 && (store instanceof SqliteStore || await store.deliveryEventCursor() >= audit.at(-1)!.seq)) break;
+        await delay(10);
+      }
+      const audit = (await store.eventsAfter()).filter(({ type }) => type.startsWith("delivery."));
+      expect(audit).toHaveLength(4);
+      if (store instanceof AsyncBusinessStore) expect(await store.deliveryEventCursor()).toBeGreaterThanOrEqual(audit.at(-1)!.seq);
+      expect(sent).toHaveLength(4);
+      expect(await manager.listDeliveries(other.id)).toEqual([]);
+      const receipts = await manager.listDeliveries(subscriber.id);
+      expect(receipts).toHaveLength(2);
+      for (const row of await manager.listDeliveries(source.id)) {
+        const success = row.status === "delivered";
+        const receipt = receipts.find(item => item.payload.source_delivery_id === row.id)!;
+        expect(receipt.status).toBe(success ? "failed" : "delivered");
+        expect(receipt.payload).toMatchObject({ event_type: success ? "delivery.completed" : "delivery.failed",
+          status: row.status, source_event_id: row.eventId, source_event_type: row.eventType,
+          project_id: "project-a", run_id: "run-1", delivery_id: receipt.id });
+        expect(receipt.eventId).not.toBe(row.eventId);
+        expect(JSON.stringify(receipt.payload)).not.toContain("private response");
+      }
+    } finally { await manager.close(); await store.close(); }
+  }
+});
+
 test("async webhook replays committed events after downtime without replaying events predating a subscription", async () => {
   const clock = new FakeClock();
   const store = await openAsyncStore(clock);
