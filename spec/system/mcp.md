@@ -20,6 +20,8 @@
 
 ## 5. 行为
 
+本机 MCP 桥由控制面所用的 Bun 启动。容器内的桥使用 `/usr/local/bin/bun` 与固定路径 `/factory/objective-worker/bridge.mjs`。授权和邮箱范围保持一致。
+
 1. 初始化后只公布 `run_start` 与 `run_get`。ACP 工具标题分别映射自 `mcp__factory__run_start` 和 `mcp__factory__run_get`。
 2. 当前绑定最多接纳 32 个不同调用编号。每次工具调用消耗相应工具的一次许可。重新绑定清空授权、计数和可读取的运行标识。
 3. 首次成功启动后保留分配的运行标识，再次获准启动时复用该标识。只返回此运行的状态。

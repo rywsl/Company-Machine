@@ -124,6 +124,8 @@ try {
       "local Bun Machine", "local Web Machines", "published local Bun revisions", "Bun-only Machine Git",
       "Chrome installs from a verified ZIP", "an existing Chrome installation", "host Chrome uses its reported version",
       "reuses a host ACP program", "keeps pinned ACP adapters",
+      "runs host JavaScript Harness commands", "starts managed JavaScript ACP adapters",
+      "runs portable ZCode CLI", "binds the DeepSeek Bun resolver",
       "confines native Operator permission", "inherits the current local ACP model", "starts the native Objective Worker MCP",
     ].join("|"));
 } finally {

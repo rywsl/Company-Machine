@@ -2,6 +2,9 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { HarnessDefinition } from "./harness";
 import { getActivePlatformSettings } from "./platform-settings";
+import { deepSeekRuntimeModules } from "../../deploy/harness/native-release";
+
+const script = /\.[cm]?[jt]s$/i;
 
 function file(path: string) {
   return statSync(path, { throwIfNoEntry: false })?.isFile() === true;
@@ -17,6 +20,8 @@ export function windowsProcessPath(path: string) {
 
 /** An app started from the desktop can have a shorter PATH than a login shell. */
 export function findHostExecutable(name: string): string | undefined {
+  // Explicit script paths need no executable permission when passed to Bun.
+  if (isAbsolute(name) && script.test(name) && file(name)) return name;
   const command = Bun.which(name);
   if (command) return command;
   if (isAbsolute(name) || /[\\/]/.test(name)) return;
@@ -51,11 +56,94 @@ function claudeBinding(launcher: string) {
   if (native) return native;
   if (/\.cmd$/i.test(launcher)) {
     // Claude Agent SDK treats a .cmd path as a native executable and fails
-    // to spawn it. Its JS entry is started by the adapter's Node runtime.
+    // to spawn it. Its JS entry is started by the adapter's Bun runtime.
     const entry = join(windowsNpmPackage(launcher, "@anthropic-ai/claude-code"), "cli.js");
     if (file(entry)) return entry;
   }
-  return launcher;
+  const entry = realpathSync(launcher);
+  return script.test(entry) ? entry : launcher;
+}
+
+/** Never inherit a project's .env or bunfig preload in an agent process. */
+export const harnessBunFlags = ["--no-env-file", "--no-install", process.platform === "win32" ? "--config=NUL" : "--config=/dev/null"];
+
+// dsh-acp accepts a runtime root, a package directory or a CLI executable.
+// Its own compatibility check still decides whether that runtime is supported.
+function deepSeekModules(entry: string, env: Record<string, string>, args: string[], cwd?: string) {
+  const flag = args.findIndex(arg => arg === "--dsh-path" || arg.startsWith("--dsh-path="));
+  const path = flag < 0 ? env.DSH_ACP_HOST || env.DSH_PATH : args[flag] === "--dsh-path" ? args[flag + 1] : args[flag].slice(11);
+  if (path && path !== "bundled") {
+    const target = cwd ? resolve(cwd, path) : path;
+    if (!isAbsolute(target) || !statSync(target, { throwIfNoEntry: false })) return;
+    const base = realpathSync(target);
+    for (let dir = base; ; dir = dirname(dir)) {
+      const modules = basename(dir) === "node_modules" ? dir : join(dir, "node_modules");
+      if (file(join(modules, "@deepseek-ai/dsh/package.json"))) return modules;
+      if (dir === dirname(dir)) break;
+    }
+    const modules = join(base, "lib/node_modules");
+    if (file(join(modules, "@deepseek-ai/dsh/package.json"))) return modules;
+    return;
+  }
+  const home = env.HOME || env.USERPROFILE || process.env.HOME || process.env.USERPROFILE;
+  const base = (process.platform === "win32" && (env.LOCALAPPDATA || process.env.LOCALAPPDATA))
+    || env.XDG_CACHE_HOME || process.env.XDG_CACHE_HOME || (home && join(home, ".cache"));
+  const cache = env.DSH_ACP_CACHE_DIR || (base && join(base, "dsh-acp"));
+  return cache && deepSeekRuntimeModules(entry, cache);
+}
+
+export function harnessBunCommand(entry: string, env: Record<string, string> = {}, args: string[] = [], cwd?: string) {
+  const preload = /[\\/]@openma[\\/]deepseek-harness-acp[\\/]dist[\\/]bin\.js$/i.test(entry) ? "deepseek-bun.mjs"
+    : basename(entry).toLowerCase() === "zcode.cjs" ? "zcode-bun.mjs" : undefined;
+  if (preload === "deepseek-bun.mjs") {
+    // Bun resolves NODE_PATH at startup, before the adapter's resolver runs.
+    const modules = deepSeekModules(entry, env, args, cwd);
+    if (modules) env.NODE_PATH = modules;
+  }
+  return [process.execPath, ...harnessBunFlags, ...(preload ? ["--preload", resolve(import.meta.dir, "../../deploy/harness", preload)] : []), entry];
+}
+
+/** Resolve only the known, argument-preserving npm and Pi launcher forms.
+ * Arbitrary user wrappers may set environment or pass flags of their own. */
+function shimScript(launcher: string, source: string) {
+  const npm = /"%_prog%"\s+"%dp0%[\\/]((?:\.\.|node_modules)[\\/][^"%\r\n]+)"\s+%\*\s*$/im.exec(source);
+  if (npm && /set\s+"_prog=node"/i.test(source)) {
+    const entry = resolve(dirname(launcher), npm[1]);
+    if (script.test(entry) && file(entry)) return entry;
+  }
+  if (/^pi(?:\.cmd)?$/i.test(basename(launcher)) &&
+    /(?:"%node%" "%~dp0pi-launcher\.js" %\*|exec "\$node" "\$basedir\/pi-launcher\.js" "\$@")/i.test(source)) {
+    const entry = join(dirname(launcher), "pi-launcher.js");
+    if (file(entry)) return entry;
+  }
+}
+
+export async function localHarnessCommand(command: string[], env: Record<string, string>, cwd?: string): Promise<string[]> {
+  const launcher = findHostExecutable(command[0]);
+  if (!launcher || /\.exe$/i.test(launcher)) return command;
+  const args = command.slice(1);
+  const entry = realpathSync(launcher);
+  if (script.test(entry)) return [...harnessBunCommand(entry, env, args, cwd), ...args];
+  if (process.platform === "win32" && /\.cmd$/i.test(launcher)) {
+    const native = windowsClaudeExecutable(launcher);
+    if (native) return [windowsProcessPath(native), ...args];
+    if (basename(launcher).toLowerCase() === "dsh.cmd") {
+      // The user-installed desktop app owns its Electron runtime and ASAR.
+      const directory = dirname(launcher);
+      const executable = resolve(directory, "../../../../DeepSeek Harness.exe");
+      const archive = resolve(directory, "../../../app.asar");
+      if (file(executable) && file(archive)) {
+        env.ELECTRON_RUN_AS_NODE = "1";
+        return [executable, "--expose-internals", join(archive, "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"), ...args];
+      }
+    }
+  }
+  let source: string;
+  try { source = await Bun.file(entry).slice(0, 4096).text(); }
+  catch { return command; } // An execute-only native program can still be launched.
+  const js = /^#!\s*(?:\S*\/env\s+(?:-S\s+)?|\S*\/)?(?:node|bun)\s*(?:\r?\n|$)/.test(source)
+    ? entry : shimScript(entry, source);
+  return js ? [...harnessBunCommand(js, env, args, cwd), ...args] : command;
 }
 
 /** Resolve npm's native binary, including installations without Node on the service PATH. */

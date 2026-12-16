@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { HarnessDefinition } from "./harness";
-import { hostHarness } from "./harness-local";
+import { harnessBunCommand, harnessBunFlags, hostHarness } from "./harness-local";
 import { getActivePlatformSettings } from "./platform-settings";
 
 export const releaseDirectory = resolve(import.meta.dir, "../../deploy/harness");
@@ -23,11 +23,6 @@ export async function fromPackageSource<T>(sources: string[], attempt: (source: 
 }
 
 const pending = new Map<string, Promise<string>>();
-export function bundledNode(root: string) {
-  const platform = process.platform === "win32" ? "win" : process.platform;
-  const name = platform === "darwin" && process.arch === "arm64" ? "node-bin-darwin-arm64" : `node-${platform}-${process.arch}`;
-  return join(root, "node_modules", name, "bin", process.platform === "win32" ? "node.exe" : "node");
-}
 
 export function releaseEntry(root: string, definition: HarnessDefinition) {
   const modules = join(root, "node_modules");
@@ -38,6 +33,14 @@ export function releaseEntry(root: string, definition: HarnessDefinition) {
     if (entry) return join(modules, pkg, entry);
   }
   throw new Error(`${definition.displayName} 缺少启动入口`);
+}
+
+export function managedAcpCommand(root: string, definition: HarnessDefinition, env: Record<string, string>, args: string[] = [], cwd?: string) {
+  if (definition.id === "antigravity-cli") return [join(root, process.platform === "win32" ? "agy.exe" : "agy")];
+  // Codex and Qwen start another JavaScript process via process.execPath.
+  // Preserve ZCode's additional preload while isolating these children too.
+  env.BUN_OPTIONS ??= harnessBunFlags.join(" ");
+  return harnessBunCommand(releaseEntry(root, definition), env, args, cwd);
 }
 
 type Package = {
@@ -100,11 +103,13 @@ export async function ensureHarnessAdapter(definition: HarnessDefinition, root =
       } else {
         for (const name of ["package.json", "bun.lock"]) copyFileSync(join(source, name), join(staging, name));
       }
-      const child = Bun.spawn([process.execPath, "install", "--frozen-lockfile", "--ignore-scripts", "--registry", registry], {
-        cwd: staging, stdout: "ignore", stderr: "ignore", timeout: 180_000,
-      });
-      if (await child.exited !== 0 || !existsSync(bundledNode(staging))) throw new Error("受管运行包安装失败");
-      if (definition.id !== "antigravity-cli" && !existsSync(releaseEntry(staging, definition))) throw new Error("受管启动入口缺失");
+      if (definition.id !== "antigravity-cli") {
+        const child = Bun.spawn([process.execPath, "install", "--frozen-lockfile", "--ignore-scripts", "--registry", registry], {
+          cwd: staging, stdout: "ignore", stderr: "ignore", timeout: 180_000,
+        });
+        if (await child.exited !== 0) throw new Error("受管运行包安装失败");
+        if (!existsSync(releaseEntry(staging, definition))) throw new Error("受管启动入口缺失");
+      }
       if (!bridgeOnly) await installNativeRelease(definition.id, staging);
       await Bun.write(join(staging, "ready"), digest);
       try { renameSync(staging, destination); } catch (error) { if (!ready()) throw error; }

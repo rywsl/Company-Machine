@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, harnessPrompt, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine, defaultAcpSpawn } from "../src/acp";
-import { hostHarness, managedWindowsExecutable, windowsProcessPath } from "../src/harness-local";
-import { adapterOnlyRelease, releaseDirectory } from "../src/harness-adapters";
+import { hostHarness, localHarnessCommand, managedWindowsExecutable, windowsProcessPath } from "../src/harness-local";
+import { adapterOnlyRelease, managedAcpCommand, releaseDirectory } from "../src/harness-adapters";
+import { zcodeCliPrefix } from "../src/zcode-harness";
 import { openObjectiveWorkerMcp, objectiveWorkerMcpBridge } from "../src/objective-worker-mcp";
 import { operatorAcpPermission } from "../src/operator-acp-permission";
 import { harnessEventOfficialFailure, harnessEventTerminal } from "../src/harness";
@@ -95,10 +96,163 @@ test("keeps pinned ACP adapters without downloading a second host CLI", () => {
     expect(Object.keys(manifest.dependencies ?? {})).toEqual([adapter]);
     expect(lock.packages[adapter][3]).toMatch(/^sha512-/);
     expect(source).toContain(lock.packages[adapter][3]);
-    expect(lock.packages["node-win-x64"]).toBeDefined();
-    expect(lock.packages["node-linux-arm64"]).toBeDefined();
-    expect(lock.packages["node-bin-darwin-arm64"]).toBeDefined();
+    expect(Object.keys(lock.packages).filter(name => /(?:^|\/)node(?:-(?:bin-)?(?:win|linux|darwin)-(?:x64|arm64))?$/.test(name))).toEqual([]);
   }
+});
+
+test("runs host JavaScript Harness commands and npm shims with Bun without loading workspace secrets", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao host js "));
+  try {
+    const args = ["--prompt", "line 1\nline 2 & \"quotes\""];
+    const inspect = '#!/usr/bin/env node\nconsole.log(JSON.stringify([process.versions.bun,process.argv.slice(2),Bun.which("node"),process.env.MAO_TEST_WORKSPACE]))';
+    writeFileSync(join(root, ".env"), "MAO_TEST_WORKSPACE=secret");
+    writeFileSync(join(root, "bunfig.toml"), 'preload=["./inject.js"]');
+    writeFileSync(join(root, "inject.js"), 'throw new Error("unexpected workspace preload")');
+    const pkg = join(root, "node_modules", "fixture");
+    mkdirSync(pkg, { recursive: true });
+    const entry = join(pkg, "adapter.mjs");
+    writeFileSync(entry, inspect);
+    const npm = join(root, "fixture.cmd");
+    writeFileSync(npm, '@echo off\r\nSET "_prog=node"\r\n"%_prog%" "%dp0%/node_modules/fixture/adapter.mjs" %*\r\n', { mode: 0o755 });
+    const pi = join(root, "pi.cmd");
+    writeFileSync(pi, '@echo off\r\nSET "node=node"\r\n"%node%" "%~dp0pi-launcher.js" %*\r\n', { mode: 0o755 });
+    writeFileSync(join(root, "pi-launcher.js"), inspect);
+    const commands = [entry, npm, pi];
+    if (process.platform !== "win32") {
+      const command = join(root, "agent-with-shebang");
+      writeFileSync(command, inspect, { mode: 0o755 });
+      commands.push(command);
+    }
+    for (const executable of commands) {
+      const processHandle = await spawnOfficialProcess([executable, ...args], { cwd: root, env: { PATH: root }, stdout: "pipe" });
+      try {
+        expect(await processHandle.exited).toBe(0);
+        expect(JSON.parse(await new Response(processHandle.stdout).text())).toEqual([Bun.version, args, null, null]);
+      } finally { await processHandle.kill(); }
+    }
+    const wrapper = join(root, "custom.cmd");
+    writeFileSync(wrapper, '@echo off\r\n"%CUSTOM%" "%dp0%/node_modules/fixture/adapter.mjs" %*\r\n', { mode: 0o755 });
+    expect(await localHarnessCommand([wrapper, ...args], {})).toEqual([wrapper, ...args]);
+  } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test("starts managed JavaScript ACP adapters under Bun without a Node executable", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao managed acp "));
+  try {
+    const pkg = join(root, "node_modules", "fixture");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { fixture: "1" } }));
+    const bin = Object.fromEntries(officialHarnesses().map(definition => [definition.acpExecutable ?? definition.executable, "adapter.mjs"]));
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ bin }));
+    const entry = join(pkg, "adapter.mjs");
+    writeFileSync(join(root, ".env"), "MAO_TEST_WORKSPACE=secret");
+    writeFileSync(join(root, "bunfig.toml"), 'preload=["./inject.js"]');
+    writeFileSync(join(root, "inject.js"), 'throw new Error("unexpected workspace preload")');
+    writeFileSync(join(pkg, "child.js"), 'console.log(JSON.stringify([process.versions.bun, process.argv.slice(2), Bun.which("node"), process.env.MAO_TEST_WORKSPACE]))');
+    writeFileSync(entry, `#!/usr/bin/env node
+      import {spawnSync} from "node:child_process";
+      const child = spawnSync(process.execPath, [import.meta.dir + "/child.js", ...process.argv.slice(2)], { stdio: "inherit" });
+      process.exitCode = child.status;`);
+    for (const definition of officialHarnesses()) {
+      const launch = managedAcpCommand(root, definition, {});
+      if (definition.id === "antigravity-cli") {
+        expect(launch).toEqual([join(root, process.platform === "win32" ? "agy.exe" : "agy")]);
+      } else {
+        expect(launch[0]).toBe(process.execPath);
+        expect(launch.at(-1)).toBe(entry);
+      }
+    }
+    const env = { PATH: root };
+    const command = managedAcpCommand(root, officialHarness("codex")!, env);
+    const child = await spawnOfficialProcess(["codex-acp", "cli"], { localLaunch: command, cwd: root, env, stdout: "pipe" });
+    try {
+      expect(await child.exited).toBe(0);
+      expect(JSON.parse(await new Response(child.stdout).text())).toEqual([Bun.version, ["cli"], null, null]);
+    } finally { await child.kill(); }
+  } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test("runs portable ZCode CLI and ACP probes through the Bun compatibility preload", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao zcode ACP "));
+  const previous = process.env.MAO_ZCODE_CLI_ENTRY;
+  try {
+    const entry = join(root, "zcode.cjs");
+    const adapter = join(root, "probe.mjs");
+    writeFileSync(entry, 'new (require("node:sqlite").DatabaseSync)(":memory:"); console.log(JSON.stringify([process.versions.bun,require("node:sea").isSea()]));');
+    writeFileSync(adapter, 'const r=Bun.spawnSync([process.env.ZCODE_NODE,process.env.ZCODE_BIN]); process.stdout.write(r.stdout); process.exitCode=r.exitCode');
+    process.env.MAO_ZCODE_CLI_ENTRY = entry;
+    const cli = Bun.spawnSync(zcodeCliPrefix()!, { cwd: root, env: { PATH: root } });
+    expect(cli.exitCode).toBe(0);
+    expect(JSON.parse(new TextDecoder().decode(cli.stdout))).toEqual([Bun.version, false]);
+    setActivePlatformSettingsOverride({ acp: { enabled: { zcode: true }, overrides: { zcode: { acpExecutable: adapter } } } });
+    const child = await defaultAcpSpawn([adapter], { cwd: root, env: {}, stdout: "pipe", stdin: "pipe", runtimeId: "zcode" });
+    try {
+      expect(JSON.parse(await new Response(child.stdout).text())).toEqual([Bun.version, false]);
+    } finally { await child.kill(); }
+  } finally {
+    setActivePlatformSettingsOverride({});
+    if (previous === undefined) delete process.env.MAO_ZCODE_CLI_ENTRY; else process.env.MAO_ZCODE_CLI_ENTRY = previous;
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("binds the DeepSeek Bun resolver to the selected runtime and rejects unsafe PTC execution", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao dsh ACP "));
+  try {
+    const pkg = join(root, "node_modules", "@openma", "deepseek-harness-acp");
+    const entry = join(pkg, "dist", "bin.js");
+    const cache = join(root, "cache");
+    const runtime = join(cache, "1.2.3-" + "a".repeat(12));
+    const modules = join(runtime, "node_modules");
+    const dsh = join(modules, "@deepseek-ai/dsh/package.json");
+    const ptc = join(modules, "@deepseek-ai/dsh-ptc-runtime-node/lib/index.js");
+    const files = new Map([
+      [join(pkg, "vendor", "runtime.json"), JSON.stringify({ dsh: "1.2.3", sha256: "a".repeat(64) })],
+      [dsh, JSON.stringify({ name: "@deepseek-ai/dsh" })],
+      [ptc, 'import {stripTypeScriptTypes} from "node:module"; stripTypeScriptTypes("let x: number = 1");'],
+      [entry, `import {registerHooks} from "node:module";
+        import {pathToFileURL} from "node:url";
+        const expected = process.env.EXPECTED_DSH;
+        registerHooks({ resolve() { return { url: pathToFileURL(expected).href }; } });
+        try { await import("@deepseek-ai/dsh-ptc-runtime-node/lib/index.js"); }
+        catch (error) { console.log(error.message); }`],
+    ]);
+    for (const [path, content] of files) await Bun.write(path, content);
+    const env: Record<string, string> = { PATH: root, DSH_ACP_CACHE_DIR: cache, EXPECTED_DSH: dsh };
+    const command = await localHarnessCommand([entry], env);
+    expect(env.NODE_PATH).toBe(modules);
+    const child = Bun.spawnSync(command, { cwd: root, env });
+    expect(child.exitCode).toBe(0);
+    expect(new TextDecoder().decode(child.stdout)).toContain("DeepSeek PTC");
+    const mismatch = Bun.spawnSync(command, { cwd: root, env: { ...env, EXPECTED_DSH: entry } });
+    expect(mismatch.exitCode).not.toBe(0);
+    expect(new TextDecoder().decode(mismatch.stderr)).toContain("DeepSeek Harness 运行包路径不匹配");
+    const custom: Record<string, string> = { DSH_PATH: "unused" };
+    await localHarnessCommand([entry, "--dsh-path", runtime], custom);
+    expect(custom.NODE_PATH).toBe(modules);
+  } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test("uses a private local Antigravity home without requiring a container mount", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao native agy "));
+  try {
+    const inspect = `const home = process.env.HOME;
+      const config = await Bun.file(home + "/.gemini/antigravity-cli/settings.json").json();
+      console.log(JSON.stringify({ home, config, same: home === process.env.USERPROFILE }));`;
+    const child = await spawnOfficialProcess(["agy", "acp"], {
+      cwd: root, env: { GOOGLE_GEMINI_BASE_URL: "https://provider.example", GEMINI_API_KEY: "test-key" },
+      localLaunch: [process.execPath, "--no-env-file", "-e", inspect], stdout: "pipe",
+    });
+    try {
+      const result = JSON.parse(await new Response(child.stdout).text());
+      expect(result.home).not.toBe(process.env.HOME);
+      expect(result.same).toBe(true);
+      expect(result.config).toEqual({ modelProvider: "gemini" });
+      expect(child.stderrRedactions).toContain("test-key");
+      expect(await child.exited).toBe(0);
+      expect(existsSync(result.home)).toBe(false);
+    } finally { await child.kill(); }
+  } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test("uses extended Windows paths for long managed executable names", () => {

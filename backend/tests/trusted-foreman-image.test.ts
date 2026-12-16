@@ -50,10 +50,44 @@ describe("trusted Foreman image discovery", () => {
     expect(calls[0].at(-1)).toBe(tag);
     expect(calls[1]).toContain(id);
     expect(calls[1]).toContain("--network");
+    expect(calls[1]).toContain('test -x /usr/local/bin/bun && ! command -v node && command -v "$1"');
     expect(calls[1].at(-1)).toBe("codex-acp");
 
     executablePresent = false;
     expect(await provider.findLocalImageWithExecutable(tag, "codex-acp")).toBeUndefined();
+  });
+
+  test("rebuilds legacy Node Harness images only for mutable managed profiles", async () => {
+    const tag = managedForemanImageCandidate("codex")!;
+    const repository = tag.split(":acp")[0];
+    const old = repository + "@sha256:" + "a".repeat(64);
+    const current = repository + "@sha256:" + "b".repeat(64);
+    const profile = { runtime: "codex", imageOrigin: "managed" as const, image: old };
+    let builds = 0;
+    const resolver = new ManagedHarnessImageResolver(Object.assign(new PodmanProvider(), {
+      async findLocalImageWithExecutable(reference: string, executable: string, options?: { managedBun: boolean }) {
+        expect(executable).toBe("codex-acp");
+        if (reference === current) return options?.managedBun ? current : undefined;
+        if (reference === old || reference === tag) return options?.managedBun ? undefined : old;
+      },
+      async buildImage(_context: string, candidate: string) {
+        expect(candidate).toBe(tag);
+        builds++;
+        return current;
+      },
+    }));
+    expect(await resolver.resolve({ ...profile, imageOrigin: "pinned" }, "codex-acp")).toBe(old);
+    expect(await resolver.resolve(profile, "codex-acp", { frozen: true })).toBe(old);
+    expect(builds).toBe(0);
+    const country = process.env.MAO_GEOIP_COUNTRY;
+    try {
+      process.env.MAO_GEOIP_COUNTRY = "US";
+      expect(await resolver.resolve(profile, "codex-acp")).toBe(current);
+    } finally {
+      if (country === undefined) delete process.env.MAO_GEOIP_COUNTRY;
+      else process.env.MAO_GEOIP_COUNTRY = country;
+    }
+    expect(builds).toBe(1);
   });
 
   test("resolves a rotated managed pin once per concurrent dispatch and keeps explicit or frozen pins exact", async () => {

@@ -1,6 +1,7 @@
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { harnessBunCommand, harnessBunFlags } from "./harness-local";
 
 export const zcodeNativeRequirement = "ZCode's packaged profile requires the native official CLI";
 
@@ -12,9 +13,18 @@ export function zcodeCliPrefix(): string[] | undefined {
   const entry = process.env.MAO_ZCODE_CLI_ENTRY;
   if (!entry) return undefined;
   if (basename(entry).toLowerCase() !== "zcode.cjs" || !regularFile(entry)) throw new Error("MAO_ZCODE_CLI_ENTRY must name the official ZCode zcode.cjs file");
-  const node = Bun.which("node");
-  if (!node) throw new Error("The official ZCode JavaScript entry requires Node.js");
-  return [node, entry];
+  return harnessBunCommand(entry);
+}
+
+/** The ACP bridge probes its app-server runtime separately. Its executable
+ * option accepts one path, so the preload must also reach that child. */
+export function zcodeBackendEnv() {
+  const shim = readFileSync(resolve(import.meta.dir, "../../deploy/harness/zcode-bun.mjs")).toString("base64");
+  return {
+    ZCODE_NODE: process.execPath,
+    ZCODE_KEEP_HAPPY_EYEBALLS: "1",
+    BUN_OPTIONS: harnessBunFlags.join(" ") + " --preload=data:text/javascript;base64," + shim,
+  };
 }
 
 export function stageZCodeProfile(model: string, env: Record<string, string>, defaultRoot: string) {

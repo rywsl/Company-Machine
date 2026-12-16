@@ -1,14 +1,17 @@
 ARG BASE_IMAGE=oven/bun:1.4.5
 
 FROM ${BASE_IMAGE} AS build
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /app
 COPY package.json bun.lock ./
 COPY frontend/package.json frontend/package.json
 RUN bun install --frozen-lockfile
 COPY . .
-RUN bun run --cwd frontend build
+RUN bun --bun run --cwd frontend build
 
 FROM ${BASE_IMAGE}
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN rm -f /usr/local/bun-node-fallback-bin/node && test -z "$(command -v node)"
 WORKDIR /app
 COPY --from=build /app /app
 ENV FACTORY_ROOT=/var/lib/mao \

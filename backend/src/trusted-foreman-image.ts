@@ -102,7 +102,7 @@ export async function ensureManagedForemanImage(provider: ContainerProvider, run
   const executable = definition.acpExecutable ?? definition.executable;
   const required = requiredExecutable ?? executable;
   const tag = managedForemanImageCandidate(runtime)!;
-  const installed = await provider.findLocalImageWithExecutable?.(tag, required);
+  const installed = await provider.findLocalImageWithExecutable?.(tag, required, { managedBun: true });
   if (installed) return installed;
   if (!provider.buildImage) throw new Error("当前运行时无法构建所选 Harness 镜像");
   let active = builds.get(provider);
@@ -143,7 +143,7 @@ export async function ensureManagedForemanImage(provider: ContainerProvider, run
 
 async function verifyBuiltImage(provider: ContainerProvider, image: string, executable: string): Promise<string> {
   if (!provider.findLocalImageWithExecutable) return image;
-  const verified = await provider.findLocalImageWithExecutable(image, executable);
+  const verified = await provider.findLocalImageWithExecutable(image, executable, { managedBun: true });
   if (!verified) throw new Error(`构建的 Harness 镜像无法运行 ${executable}`);
   return verified;
 }
@@ -169,7 +169,7 @@ export class ManagedHarnessImageResolver {
     if (image && !managed && !isManagedHarnessImageReference(image)) return image;
     if (image && !(managed && needsManagedImageUpgrade(profile.runtime, image, profile.verification))) {
       if (this.provider.findLocalImageWithExecutable) {
-        const exact = await this.provider.findLocalImageWithExecutable(image, executable);
+        const exact = await this.provider.findLocalImageWithExecutable(image, executable, { managedBun: managed });
         if (exact) return managed ? exact : image;
       } else {
         try { await this.provider.resolveImage(image); return image; }
