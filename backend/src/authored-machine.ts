@@ -287,7 +287,7 @@ export class AuthoredMachineRuntime {
       const stderrPath = join(root, "stderr");
       if (local && request.active && !await request.active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Machine 调用已结束或重新启动");
       const command = local && (request.argv[0] === "bun" || request.argv[0] === "node" && !Bun.which("node"))
-        ? [process.execPath, "--no-env-file", ...request.argv.slice(1)] : request.argv;
+        ? [process.execPath, "--no-env-file", ...(request.argv[1] === "run" ? ["--bun"] : []), ...request.argv.slice(1)] : request.argv;
       const execution = await sandbox.exec(command, {
         timeoutMs, stdout: stdoutPath, stderr: stderrPath,
         ...(request.cwd ? { workdir: sourceMount.length ? codePath + "/" + request.cwd : request.cwd } : {}),

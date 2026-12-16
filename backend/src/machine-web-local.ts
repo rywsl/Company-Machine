@@ -93,7 +93,7 @@ export async function startLocalWebMachine(candidate: MachinePublishCandidate, d
   const startup = join(directory, "local-start.mjs");
   const portFile = join(directory, "port");
   await writeFile(startup, preload, { encoding: "utf8", mode: 0o600 });
-  const child = Bun.spawn([process.execPath, "run", "--no-env-file", "--preload=" + startup, ...command], {
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "--preload=" + startup, ...command], {
     cwd: source, stdin: "pipe", stdout: "ignore", stderr: "ignore",
     env: { ...env, ...database, HOST: "127.0.0.1", HOSTNAME: "127.0.0.1", PORT: "0", MACHINE_BASE_PATH: machineBasePath(candidate.scope), MAO_INSTANCE_PROOF: proof },
   });

@@ -29,8 +29,9 @@ test("local Web Machines serve pinned Bun and Node sources on distinct loopback 
         leaked:process.env.MAO_INSTANCE_PROOF || r.headers.get("x-mao-instance") || undefined,
       })});
     `)],
-    ["node.js", Buffer.from(`
+    ["node.js", Buffer.from(`#!/usr/bin/env node
       import {createServer} from "node:http";
+      if (!process.versions.bun) throw new Error("Expected the local Bun runtime");
       const server = createServer((req,res)=>res.end(
         req.headers["x-mao-instance"] || req.rawHeaders.some(h=>h.toLowerCase()==="x-mao-instance") ? "internal header" : "node app"
       )).listen(3000, "0.0.0.0");

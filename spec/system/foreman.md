@@ -30,6 +30,8 @@
 
 ## 5. 行为
 
+项目源码工具发现对清单中的脚本返回 `bun --bun run <name>`，对已核验的 JavaScript 或 TypeScript 文件返回直接调用 Bun 的参数。
+
 1. 依据本轮的工厂、业务系统和项目范围检查目标。跨系统连接和运行需覆盖所涉及的系统。计划阶段允许读取，写操作须有执行授权和有效领取权。
 2. 按可归档、复用、分叉、独立验收或重试的产物划分生产单元。单元明确主要 Operator、Machine 及输入输出与血缘契约。只有缺少独立价值的紧耦合步骤才留在同一 Machine 内。
 3. 优先复用脚本或程序。需要推理的 agent 应声明 `replacementMode` 为 `script` 或 `program`。首次成功运行后按证据逐单元改进。
@@ -47,6 +49,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-tools.test.ts#Operator tool discovery reports usable commands and versions from mounted sources`
 
 - 验收：`backend/tests/foreman-cancelled.test.ts#cancelling a Foreman wait revokes old claims and retries the same question or permission in a new inbox`
 - 验收：`backend/tests/operator-handoff.test.ts#question cards separate identical text across rounds and replay the same named request`

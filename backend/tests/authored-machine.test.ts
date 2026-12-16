@@ -122,6 +122,22 @@ test("local Bun Machine runs real tools and terminals with isolated state, stdin
   }
 });
 
+test("local Bun Machine runs package scripts with Bun even when they name node", { timeout: 30_000 }, async () => {
+  const files = await sourceDirectory();
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    const runtime = new AuthoredMachineRuntime({ provider: () => new LocalProvider(), prepareSources: files.prepare, state: syncAuthoredMachineState(store.db) });
+    await Bun.write(join(files.path, "package.json"), JSON.stringify({ scripts: { probe: "node probe.js" } }));
+    await Bun.write(join(files.path, "probe.js"), "console.log(process.versions.bun)");
+    const probe = await runtime.execTerminal({ machine, project, caller: caller("a"), requestId: "probe", argv: ["bun", "run", "probe"] });
+    expect(probe.exitCode).toBe(0);
+    expect(probe.stdout.trim()).toBe(Bun.version);
+  } finally {
+    store.close();
+    files.close();
+  }
+});
+
 function fixtureProvider(onFirstExec?: () => Promise<void>): ContainerProvider {
   return {
     name: "fixture",

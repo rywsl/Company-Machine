@@ -6,9 +6,36 @@ import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { decryptDeepSeekCheckpoint, encryptDeepSeekCheckpoint } from "../src/deepseek-checkpoint-transfer";
+import { checkpointTransferCommand } from "../src/deepseek-checkpoint-handoff";
 import { LocalKmsProvider } from "../src/providers";
 import { VaultStore } from "../src/vault";
 import { FakeClock } from "../src/legacy/foundation";
+
+test("uses an isolated Bun entrypoint for DeepSeek checkpoint transfer", () => {
+  const id = "00000000-0000-0000-0000-000000000001";
+  const command = checkpointTransferCommand("image", "export", id);
+  expect(command.slice(0, 6)).toEqual(["--entrypoint", "bun", "image", "--no-install", "--no-env-file", "-e"]);
+  expect(command.slice(-5)).toEqual(["export", id, "/checkpoint", String(4 * 1024 * 1024), "10001"]);
+  // The transfer script opens paths relative to Linux /proc/self/fd descriptors.
+  if (process.platform !== "linux") return;
+  const root = mkdtempSync(join(tmpdir(), "mao-checkpoint-bun-"));
+  try {
+    const run = (operation: "import" | "export", stdin?: Uint8Array) => {
+      const args = checkpointTransferCommand("image", operation, id).slice(3);
+      args[args.length - 3] = root;
+      args[args.length - 1] = String(process.getuid!());
+      return Bun.spawnSync([process.execPath, ...args], { cwd: root, stdin: stdin ?? "ignore", stdout: "pipe", stderr: "pipe" });
+    };
+    const bytes = new Uint8Array([0, 255, 0, 10, 128]);
+    expect(run("import", bytes).exitCode).toBe(0);
+    expect(run("import", bytes).exitCode).not.toBe(0);
+    const result = run("export");
+    expect(result.exitCode).toBe(0);
+    expect([...result.stdout]).toEqual([...bytes]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("rejects the final interrupted turn appended by dsh-acp restore", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-vendor-turn-end-"));

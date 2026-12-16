@@ -79,7 +79,7 @@ test("Operator tool discovery reports usable commands and versions from mounted 
       const discovered = await tools.handle("tool.list", {});
       expect(discovered).toMatchObject({ projects: [
         { package: "@example/tools", version: "1.2.3", revision, sourceIndex: 1, cwd: "/mao/sources/1", entries: [
-          { name: "normalize", argv: ["bun", "run", "normalize"] },
+          { name: "normalize", argv: ["bun", "--bun", "run", "normalize"] },
           { name: "convert", argv: ["bun", "./normalize.ts"] },
         ] },
       ] });

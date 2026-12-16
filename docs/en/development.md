@@ -18,6 +18,8 @@ bun run verify:bun
 
 Documentation checks help detect drift between references and implementation. The [verification entry point](../../tools/harness.ts) organizes active acceptance tests from the specification mapping. Full verification also covers policy regressions, MRL, backend and Web type checks, Web tests and the release build. Follow repository rules on dependencies, test integrity and credential handling. Route model calls through Harnesses.
 
+Development, type checks and release builds use Bun. The scripts run TypeScript and Vite with `--bun` so no Node.js installation is needed. Local Machine tasks that use `bun run` also run package scripts that invoke `node` through Bun. Explicitly selected external programs can have their own requirements.
+
 ## Local acceptance
 
 Run `bun run verify:local` with an isolated home and a Bun-only PATH. Add `--install` to include cold dependency installation and real HTTP checks for both control planes. The Windows, macOS and Linux workflow uses `bun run verify:local --install --chrome`. This also requires a real browser to pass profile isolation, version and print checks. It downloads Chrome if needed. Verify the external model and login separately.
