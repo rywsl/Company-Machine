@@ -225,7 +225,7 @@ export async function mountedProjectTools(prepared: PreparedProjectSources | und
       const validName = (name: string) => /^[a-z0-9][a-z0-9:_-]{0,79}$/i.test(name);
       if (data.scripts && typeof data.scripts === "object" && !Array.isArray(data.scripts)) {
         for (const [name, script] of Object.entries(data.scripts).slice(0, 32)) {
-          if (validName(name) && typeof script === "string" && script.trim()) entries.push({ name, argv: ["bun", "run", name] });
+          if (validName(name) && typeof script === "string" && script.trim()) entries.push({ name, argv: ["bun", "--bun", "run", name] });
         }
       }
       const bins = typeof data.bin === "string" && typeof data.name === "string"

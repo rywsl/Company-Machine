@@ -16,6 +16,7 @@
 - 实现：`backend/src/harness-local.ts#hostHarness`
 - 实现：`backend/src/harness-adapters.ts#ensureHarnessAdapter`
 - 实现：`backend/src/harness-adapters.ts#adapterOnlyRelease`
+- 实现：`backend/src/deepseek-checkpoint-handoff.ts#checkpointTransferCommand`
 - 实现：`backend/src/harness-verification.ts#verifyHarness`
 - 实现：`backend/src/foreman-credentials.ts#resolveCredential`
 - 实现：`backend/src/legacy/operator.ts#buildInvocation`
@@ -46,6 +47,8 @@ Base URL 只接受 HTTP(S)，禁止用户信息、片段及携带凭据的查询
 
 ## 5. 行为
 
+DeepSeek 的已关闭会话通过固定镜像中的 Bun 进程迁移。进程禁用自动安装与环境文件加载，保留只读根目录、无网络、指定用户与挂载边界。Linux 验收使用真实 Bun 进程核对二进制内容往返与禁止覆盖。
+
 1. 先核对配置和启用状态。全新本机配置走本机 ACP。按指定程序、PATH、常用用户安装目录查找已有入口，Windows 支持 npm 命令包装器。指定了不存在的程序会报错。已指定容器镜像时使用镜像中的程序，不依赖宿主 ACP 安装情况。
 2. ACP 使用标准输入输出传递 JSON-RPC。初始化后建立或按已声明能力恢复会话，校验模型、思考选项与所需模式，再发送提示。默认系统指令由 Harness 提供，平台上下文追加到任务中。恢复时历史回放不得冒充本轮输出。
 3. 按协议识别完成、失败和异常断流。收到有效的 ACP 本轮终态无需等待进程关闭。CLI 诊断路径按各自的原生格式解析，保留有界、脱敏的失败信息。恢复游标被拒绝时不得假称原会话已恢复。
@@ -71,6 +74,8 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 未启用适配器、无法确认指定模型或要求的会话模式、启动超时及供应方拒绝都应保留失败。验证区分 `RUNTIME_UNAVAILABLE、SESSION_FAILED、TEXT_ONLY_REQUIRED、TIMEOUT` 等原因。Registry 调用可报告 `MODEL_NOT_ALLOWED、TIMEOUT_NOT_INTEGRAL、TRANSCRIPT_FORMAT、TRANSCRIPT_MISSING`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/async-db.test.ts#uses an isolated Bun entrypoint for DeepSeek checkpoint transfer`
 
 - 验收：`backend/tests/harness.test.ts#reuses a host ACP program and the selected CLI without installing packages or passing unrelated credentials`
 - 验收：`backend/tests/harness.test.ts#resolves npm shims in paths with spaces and prefers the installed Claude native executable`

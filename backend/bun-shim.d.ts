@@ -169,7 +169,7 @@ declare const Bun: {
   build(options: { entrypoints: string[]; target: "bun" }): Promise<{ outputs: Blob[] }>;
   Glob: new (pattern: string) => { match(path: string): boolean };
   YAML: { parse(source: string): unknown; stringify(value: unknown): string };
-  spawnSync(argv: string[], options?: { cwd?: string; stdout?: "pipe" | "inherit"; stderr?: "pipe" | "inherit" | "ignore";
+  spawnSync(argv: string[], options?: { cwd?: string; stdin?: "ignore" | Uint8Array; stdout?: "pipe" | "inherit"; stderr?: "pipe" | "inherit" | "ignore";
     env?: Record<string, string | undefined>; timeout?: number }): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
   spawn(argv: string[], options: {
     cwd?: string; env?: Record<string, string | undefined>;

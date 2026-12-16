@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -p tsconfig.app.json --noEmit && vite build",
-    "check": "tsc -p tsconfig.app.json --noEmit --pretty false"
+    "dev": "bun --bun run vite",
+    "build": "bun --bun run tsc -p tsconfig.app.json --noEmit && bun --bun run vite build",
+    "check": "bun --bun run tsc -p tsconfig.app.json --noEmit --pretty false"
   },
   "dependencies": {
     "@xyflow/react": "^13.0.2",

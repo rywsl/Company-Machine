@@ -124,6 +124,11 @@ async function transfer() {
 transfer().catch(() => { process.exitCode = 1; });
 `;
 
+export function checkpointTransferCommand(image: string, operation: "export" | "import", sessionId: string) {
+  return ["--entrypoint", "bun", image, "--no-install", "--no-env-file", "-e", script,
+    operation, sessionId, mount, String(maxBytes), containerUid];
+}
+
 interface TransferProcess {
   exited: Promise<number>;
   stdout: ReadableStream<Uint8Array>;
@@ -174,8 +179,7 @@ async function transfer(engine: LocalPodman, image: string, root: string, sessio
     ...engine.argv, "--remote=false", "run", "--rm", "--name", name, "--pull=never",
     "--log-driver=none", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
     "--user", containerUid + ":" + containerUid, "--mount", mountOptions,
-    ...(operation === "import" ? ["-i"] : []), "--entrypoint", "node",
-    image, "-e", script, operation, sessionId, mount, String(maxBytes), containerUid,
+    ...(operation === "import" ? ["-i"] : []), ...checkpointTransferCommand(image, operation, sessionId),
   ], { stdin: input ?? "ignore", stdout: "pipe", stderr: "ignore", env: engine.env });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const reader = child.stdout.getReader();

@@ -41,6 +41,8 @@
 
 ## 5. 行为
 
+本机终端的 `bun run` 包脚本由 Bun 执行，包括脚本中的 `node` 兼容命令。本机 Web Machine 直接用 Bun 启动已校验的源码文件，兼容声明为 `node` 的 JavaScript 入口。用户明确指定的外部终端程序仍按原命令调用。
+
 1. 检查业务范围、项目、角色和领取权，检出到全新工作目录。提交只捕获可移植普通文件，按预期分支头推进。竞争提交保留其哈希，调用者须检查是否推进成功。
 2. Operator 提交到 `main` 时转入其草稿分支。未匹配的路径归厂长。仅涉及本人负责路径的提交产生私有 `revisionId`，对已发布的自编 Machine，按已发布源码核对全部差异和路径归属。私有修订分别保存执行源码、已发布源码、发布版本与归属摘要。
 3. 涉及厂长路径时保留草稿，并登记基线、目标提交、变更路径、归属摘要和原因。批准时只有共享 `main` 仍在登记基线才可快进。拒绝保留草稿，决定记录双方主体。
@@ -60,6 +62,7 @@
 ## 7. 验收测试
 
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs real tools and terminals with isolated state, stdin and a private environment`
+- 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs package scripts with Bun even when they name node`
 - 验收：`backend/tests/machine-web-runtime.test.ts#local Web Machines serve pinned Bun and Node sources on distinct loopback ports and stop on close`
 - 验收：`backend/tests/machine-web-runtime.test.ts#published local Bun revisions install dependencies and survive remapping, restart and rollback`
 - 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git preserves history, conflicting drafts and interoperable bundles without git`

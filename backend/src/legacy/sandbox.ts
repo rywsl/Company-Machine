@@ -110,7 +110,7 @@ class LocalSandboxImpl implements Sandbox {
   alive(): boolean { return !this.closing && !this.mainExited; }
   private command(argv: string[], mappings: Array<[string, string]>): string[] {
     const prefix = Object.hasOwn(this.commands, argv[0]) ? this.commands[argv[0]]
-      : argv[0] === "bun" ? [process.execPath, "--no-env-file"] : [replacePath(argv[0], mappings)];
+      : argv[0] === "bun" ? [process.execPath, "--no-env-file", ...(argv[1] === "run" ? ["--bun"] : [])] : [replacePath(argv[0], mappings)];
     return [...prefix, ...argv.slice(1).map(item => replacePath(item, mappings))];
   }
   async exec(argv: string[], options: Parameters<Sandbox["exec"]>[1]) {
