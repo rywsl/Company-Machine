@@ -11,6 +11,7 @@
 - 实现：`backend/src/factory-maintenance.ts#verifyReleaseProbes`
 - 实现：`backend/src/factory-releases.ts#releaseManifest`
 - 实现：`backend/src/factory-releases.ts#releaseHealth`
+- 实现：`backend/src/factory-release-builder.ts#checkBunReleaseArtifacts`
 
 ## 3. 接口
 
@@ -25,12 +26,16 @@
 1. 维护服务限制可修复的目标与探针。检查自己的操作日志及上次重启结果，避免把一次请求重复执行。
 2. 启动候选前核验清单、目录和文件。切换后核对 `/healthz` 的构建修订及宪法版本、`/readyz` 和代表性只读业务探针。失败回滚后再次核验恢复结果。
 3. 容器诊断使用 `bun run factory runtime doctor`。Harness 版本、ACP 会话、官方 CLI、厂长轮次和真实业务见证分开记录，相关命令见[开发与验证](../../docs/zh-CN/development.md)。
+4. 构建新源码发布时，检查暂存清单中没有名为 `node`、`nodejs` 及其 Windows 可执行文件的条目，并核对受管 Harness 安装器和兼容脚本齐全。原有版本仍按原登记清单验证，保留可用的回滚目标。
 
 ## 6. 错误
 
 未登记资源、非本地探针、修订与清单不符、检查点缺失或验收未完成时拒绝操作。候选身份或业务探针不符不能视为切换成功。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/bun-runtime.test.ts#Bun runtime manifests and resolved Harness packages exclude Node binaries`
+- 验收：`backend/tests/bun-runtime.test.ts#Bun runtime release checks reject bundled executables and missing Harness launchers`
 
 - 验收：`backend/tests/factory-maintenance.test.ts#supervisor detects failure, reconciles a previous restart and verifies recovery with its own journal`
 - 验收：`backend/tests/factory-maintenance.test.ts#maintenance registration limits targets to enrolled local services and rejects remote probes`

@@ -26,6 +26,8 @@ bun run verify:bun
 
 Linux 真实浏览器验收为 Chrome 启动脚本单独提供系统中的 `readlink`、`dirname`、`mkdir`、`touch` 和 `cat`。测试分别检查普通环境和浏览器环境均找不到 Node、npm、npx、Git 和容器工具。
 
+本机验收还会检查平台与受管 Harness 的依赖清单和锁文件是否引入 Node 运行包。源码发布前核对实际文件，发现 Node 可执行文件或缺少 Harness 启动脚本时停止发布。已有版本仍可按原清单回滚。
+
 ## Harness 离线验收
 
 在根目录运行 `bun run test:harness-matrix`。可以只调试一种 Harness 或其中一组，例如 `bun run ./backend/tests/harness-matrix/run.ts kimi-code operator`。省略组名可检查该 Harness 的全部 40 项。正式验收仍运行整个矩阵。
