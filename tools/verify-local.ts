@@ -1,5 +1,5 @@
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { strict as assert } from "node:assert";
 import { resolveChrome } from "../backend/src/chrome-install";
@@ -24,6 +24,29 @@ const env = {
 async function run(...args: string[]) {
   const child = Bun.spawn([bun, ...args], { cwd: root, env, stdout: "inherit", stderr: "inherit" });
   assert.equal(await child.exited, 0, args.join(" "));
+}
+
+// Google's Linux launcher is a shell script. Expose only its core utilities
+// to the browser smoke test, keeping the startup and business PATH unchanged.
+function browserPath() {
+  if (process.platform !== "linux") return bin;
+  const helpers = join(temp, "chrome-tools");
+  mkdirSync(helpers);
+  for (const name of ["readlink", "dirname", "mkdir", "touch", "cat"]) {
+    const executable = Bun.which(name, { path: "/usr/bin:/bin" });
+    if (executable) symlinkSync(executable, join(helpers, name));
+  }
+  return [bin, helpers].join(delimiter);
+}
+
+async function checkIsolation(PATH: string) {
+  const check = Bun.spawn([bun, "--no-env-file", "-e", `
+    if (!process.versions.bun) throw Error("Bun required");
+    for (const name of ["node","npm","npx","git","podman","docker","kiri","unzip","tar"]) {
+      if (Bun.which(name)) throw Error(name + " visible in isolated PATH");
+    }
+  `], { cwd: root, env: { ...env, PATH }, stdout: "inherit", stderr: "inherit" });
+  assert.equal(await check.exited, 0, "isolated Bun environment");
 }
 
 async function startup(asyncSql: boolean) {
@@ -66,7 +89,7 @@ async function startup(asyncSql: boolean) {
 try {
   for (const dir of [home, env.APPDATA, env.LOCALAPPDATA, bin, checkout]) mkdirSync(dir, { recursive: true });
   copyFileSync(process.execPath, bun);
-  await run("--no-env-file", "-e", 'for (const name of ["node","npm","git","podman","docker","kiri","unzip","tar"]) if (Bun.which(name)) throw Error(name + " visible in isolated PATH")');
+  await checkIsolation(env.PATH);
   if (process.argv.includes("--install")) {
     for (const file of ["package.json", "bun.lock", "frontend/package.json", "frontend/dist", "backend/src", "backend/runtime",
       "backend/mrl", "backend/tests/managed-browser.test.ts", "deploy/harness", "spec/mrl", "tools/start.ts"]) {
@@ -82,10 +105,12 @@ try {
       signal: AbortSignal.timeout(300_000), progress() {},
     });
     assert(existsSync(executable), "Chrome unavailable");
+    const PATH = browserPath();
+    await checkIsolation(PATH);
     const cwd = process.argv.includes("--install") ? checkout : root;
     const live = Bun.spawn([bun, "test", "--no-env-file", "./backend/tests/managed-browser.test.ts",
       "--test-name-pattern", "real local Chrome probes its version"], {
-      cwd, env: { ...env, MAO_TEST_CHROME: executable }, stdout: "inherit", stderr: "inherit",
+      cwd, env: { ...env, PATH, MAO_TEST_CHROME: executable }, stdout: "inherit", stderr: "inherit",
     });
     assert.equal(await live.exited, 0, "real Chrome smoke test");
   }
