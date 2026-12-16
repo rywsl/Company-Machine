@@ -17,7 +17,7 @@ Local jobs run with the OS account's permissions. Separate work directories, tem
 
 MAO reuses local Codex and Claude executables and installed ACP adapters. It fetches missing adapters or a managed Harness as needed. Managed JavaScript entry points use Bun without installing Node.js. Custom launchers and business programs may require other runtimes. Supply a login or API key. Machine revision history works without Git. A native Foreman can fetch a registered public GitHub archive without Git. Private repositories, other Git hosts and Registry operations may need Git.
 
-The managed DeepSeek adapter supports ordinary ACP sessions. Its optional PTC tool requires Node VM isolation and reports an error under Bun. If you need PTC, configure an external ACP launcher with its own compatible runtime.
+The managed DeepSeek adapter runs optional PTC programs in a separate Bun process. It supports `per-call`, `persistent-in-memory`, and `vm-script` without a Node.js installation. Execution fails if the selected file sandbox is unavailable. Full access grants the program the current OS user's permissions. Bun periodically checks growth in resident memory. Set hard limits through the container or OS when required.
 
 Enabling the browser reuses local Chrome or Chromium with isolated profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. Otherwise MAO can install Chrome for Testing independently. `MAO_CHROME_CFT_VERSION` selects the download version. Check package availability, OS libraries and sandbox support on Linux.
 

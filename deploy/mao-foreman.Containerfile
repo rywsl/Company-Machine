@@ -46,7 +46,8 @@ RUN set -eu; \
       if [ -n "$registry" ] && timeout 240 bun install --frozen-lockfile --ignore-scripts --registry "$registry"; then exit 0; fi; \
     done; \
     exit 1
-COPY harness/native-release.ts harness/container-launchers.mjs harness/deepseek-bun.mjs harness/zcode-bun.mjs /opt/mao-installer/
+COPY harness/native-release.ts harness/container-launchers.mjs harness/deepseek-bun.mjs \
+     harness/deepseek-ptc.mjs harness/deepseek-ptc-types.mjs harness/zcode-bun.mjs /opt/mao-installer/
 COPY harness/antigravity-cli/binaries.json /opt/mao-installer/antigravity-cli/binaries.json
 ENV PATH=/opt/mao-harness:/opt/mao-harness/bin:${PATH}
 RUN bun /opt/mao-installer/container-launchers.mjs "$HARNESS_RUNTIME" \

@@ -4,7 +4,15 @@ The Bun control plane defaults to trusted local execution. For the container dep
 
 Managed Foreman images run JavaScript adapters with Bun and keep native CLI binaries. Each adapter has its own launcher under `/opt/mao-harness/bin`. A managed image must expose `/usr/local/bin/bun` and the selected command, with no `node` on its PATH. Rebuild custom images separately if you want the same runtime.
 
-The managed DeepSeek image prefetches the vendor runtime for `dsh-acp` 0.4.43 during the build. Its launchers set `DSH_ACP_CACHE_DIR` and `NODE_PATH` for the verified runtime. For custom images, make this cache readable by the unprivileged Operator and keep UnitRun sessions on their separate mount. Cold expansion can exhaust the Operator's 256 MiB `/tmp`. DeepSeek PTC programs require Node's VM sandbox and cannot run through the Bun adapter.
+The managed DeepSeek image prefetches the vendor runtime for `dsh-acp` 0.4.43 during the build. Its launchers set `DSH_ACP_CACHE_DIR` and `NODE_PATH` for the verified runtime. For custom images, make this cache readable by the unprivileged Operator and keep UnitRun sessions on their separate mount. Cold expansion can exhaust the Operator's 256 MiB `/tmp`.
+
+The PTC adapter runs the bundled `@deepseek-ai/dsh-ptc-runtime-node` provider on Bun. Keep the three DeepSeek preload and helper files together. The adapter checks the expected launch code in memory and preserves the provider's sandbox policy and private control pipe. Rebuild existing images to pick up these files. A requested sandbox must be available inside the image. Configure a container memory limit for a hard ceiling because the Bun worker samples resident memory growth.
+
+After a provider upgrade, set `NODE_PATH` to the absolute `node_modules` directory of the verified DeepSeek runtime. From the repository root, run the offline check below on a host that supports the provider's read-only sandbox. It exercises fixed programs in a temporary directory, including full-access cases and a denied file write, without model requests. Omit `--read-only` to skip the OS-specific write check.
+
+```sh
+bun --no-env-file --no-install --config=/dev/null --preload ./deploy/harness/deepseek-bun.mjs tools/verify-deepseek-ptc.ts "$NODE_PATH" --read-only
+```
 
 Build the production image with Bun 1.4.5 and the repository's `bun.lock` frontend lockfile.
 

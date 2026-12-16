@@ -54,6 +54,19 @@ test("resolves the component against a declaration and an exact literal case", (
   expect(check().problems.join("\n")).toContain("找不到验收声明");
 });
 
+test("binds managed Harness preload declarations without accepting arbitrary deployment scripts", () => {
+  const { text, check, write } = fixture();
+  const path = "deploy/harness/example.mjs";
+  write(path, "export function finish() {}");
+  write(doc, text.replace(impl, path));
+  expect(check().problems).toEqual([]);
+  write(path, "export function renamed() {}");
+  expect(check().problems.join("\n")).toContain("找不到实现声明");
+  write("deploy/example.mjs", "export function finish() {}");
+  write(doc, text.replace(impl, "deploy/example.mjs"));
+  expect(check().problems.join("\n")).toContain("无效的实现文件");
+});
+
 test("rejects wrong chapters, illustrative bindings and tests outside the mapped suite", () => {
   const { text, check, write } = fixture();
   for (const invalid of [

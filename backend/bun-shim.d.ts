@@ -3,6 +3,10 @@ declare module "*.mrl" {
   export default source;
 }
 
+declare module "*/deploy/harness/deepseek-ptc-types.mjs" {
+  export function stripTypeScriptTypes(source: string): string;
+}
+
 declare module "*.mjs" {
   const source: string;
   export default source;
@@ -35,6 +39,10 @@ declare module "node:url" {
 
 declare module "node:util" {
   export function isDeepStrictEqual(a: unknown, b: unknown): boolean;
+}
+
+declare module "node:vm" {
+  export function runInNewContext(source: string, context?: Record<string, unknown>): unknown;
 }
 
 declare module "node:zlib" {

@@ -196,7 +196,7 @@ test("runs portable ZCode CLI and ACP probes through the Bun compatibility prelo
   }
 });
 
-test("binds the DeepSeek Bun resolver to the selected runtime and rejects unsafe PTC execution", { timeout: 20_000 }, async () => {
+test("binds the DeepSeek Bun resolver to the selected runtime and rejects unknown PTC launch protocols", { timeout: 20_000 }, async () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "mao dsh ACP "));
   try {
     const pkg = join(root, "node_modules", "@openma", "deepseek-harness-acp");
@@ -209,7 +209,7 @@ test("binds the DeepSeek Bun resolver to the selected runtime and rejects unsafe
     const files = new Map([
       [join(pkg, "vendor", "runtime.json"), JSON.stringify({ dsh: "1.2.3", sha256: "a".repeat(64) })],
       [dsh, JSON.stringify({ name: "@deepseek-ai/dsh" })],
-      [ptc, 'import {stripTypeScriptTypes} from "node:module"; stripTypeScriptTypes("let x: number = 1");'],
+      [ptc, 'throw new Error("unrecognized provider was executed");'],
       [entry, `import {registerHooks} from "node:module";
         import {pathToFileURL} from "node:url";
         const expected = process.env.EXPECTED_DSH;
@@ -223,7 +223,7 @@ test("binds the DeepSeek Bun resolver to the selected runtime and rejects unsafe
     expect(env.NODE_PATH).toBe(modules);
     const child = Bun.spawnSync(command, { cwd: root, env });
     expect(child.exitCode).toBe(0);
-    expect(new TextDecoder().decode(child.stdout)).toContain("DeepSeek PTC");
+    expect(new TextDecoder().decode(child.stdout)).toContain("DeepSeek PTC 启动协议不兼容");
     const mismatch = Bun.spawnSync(command, { cwd: root, env: { ...env, EXPECTED_DSH: entry } });
     expect(mismatch.exitCode).not.toBe(0);
     expect(new TextDecoder().decode(mismatch.stderr)).toContain("DeepSeek Harness 运行包路径不匹配");
