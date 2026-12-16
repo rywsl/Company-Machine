@@ -74,6 +74,7 @@
 | `backend/tests/operator-experience-review.test.ts` | 厂长巡检开关与恢复、逐次取消、空闲跳过、业务变更唤醒与打印产物回执 |
 | `backend/tests/operator-skills.test.ts` | 工位自存技能、独立运行验证、并发试用与授权分享 |
 | `backend/tests/bun-runtime.test.ts` | 核对根包、前端和全部受管 Harness 的清单、锁定依赖及候选发布文件，防止重新附带 Node 运行程序 |
+| `backend/tests/deepseek-ptc.test.ts` | DeepSeek PTC 的 Bun 类型擦除、末表达式、异步函数体、只允许可擦除语法与禁用宏 |
 | `backend/tests/operator-tools.test.ts` | Bun 工具发现、离线打印与尝试所有权 |
 | `backend/tests/legacy-async.test.ts` | Promise-only AsyncJobRepository 的 Job 创建、状态迁移、领域错误恢复和并发事件序号 |
 | `backend/tests/legacy-async-runs.test.ts` | Promise-only AsyncRunRepository 的计划摘要、Run/Node 读取、状态迁移、事件和并发序号 |
