@@ -1,10 +1,21 @@
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import antigravity from "./antigravity-cli/binaries.json";
 
 type Archive = { url: string; digest: string; algorithm: "sha256" | "sha512" };
+
+// dsh-acp 0.4.43 resolves a separately verified standalone runtime. Bun
+// reads NODE_PATH before the adapter has had a chance to unpack that tree.
+export function deepSeekRuntimeModules(entry: string, cache: string): string | undefined {
+  const manifest = join(dirname(entry), "..", "vendor", "runtime.json");
+  if (!lstatSync(manifest, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const { dsh, sha256 } = JSON.parse(readFileSync(manifest, "utf8"));
+  if (typeof dsh !== "string" || !/^[0-9][0-9A-Za-z.+-]*$/.test(dsh)
+    || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) throw new Error("无效的 DeepSeek Harness 运行包清单");
+  return join(cache, dsh + "-" + sha256.slice(0, 12), "node_modules");
+}
 
 async function download(release: Archive) {
   const urls = [release.url];

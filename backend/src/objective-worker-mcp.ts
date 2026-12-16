@@ -6,7 +6,7 @@ import { CtlServer } from "./legacy/factoryctl";
 export const objectiveWorkerMcpFormat = "kimi-acp-run-start";
 export const objectiveWorkerMcpTarget = "/factory/objective-worker";
 export const objectiveWorkerMcpBridge = join(import.meta.dir, "objective-worker-mcp-bridge.mjs");
-export const objectiveWorkerMcpNode = "/usr/local/bin/node";
+export const objectiveWorkerMcpBun = "/usr/local/bin/bun";
 const tools = {
   run_start: { name: "run_start", description: "Start the Run assigned to this objective task", inputSchema: {
     type: "object", properties: {}, additionalProperties: false,

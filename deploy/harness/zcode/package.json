@@ -3,13 +3,5 @@
   "private": true,
   "dependencies": {
     "zcode-acp-server": "0.98.0"
-  },
-  "optionalDependencies": {
-    "node-win-x64": "22.22.0",
-    "node-win-arm64": "22.22.0",
-    "node-linux-x64": "22.22.0",
-    "node-linux-arm64": "22.22.0",
-    "node-darwin-x64": "22.22.0",
-    "node-bin-darwin-arm64": "22.22.0"
   }
 }

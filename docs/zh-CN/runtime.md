@@ -19,7 +19,8 @@
 
 - 「设置 → 运行环境 → 运行模式」默认选「本机」。选择「容器 · Podman」或「容器 · Kiri」并保存后，后续任务使用所选引擎。原有本机 Harness 可以单独选择运行位置。切回本机时，已存的容器镜像仍可供以后切回使用。新工厂也可通过 `MAO_CONTAINER_RUNTIME` 指定 `local`、`podman` 或 `kiri`。已保存的选择优先。
 - 本机模式按系统账号权限启动子进程。工位使用独立工作目录、临时文件和邮箱，源码副本与凭据按任务准备。Web Machine 使用本机回环端口。程序仍有该系统账号的文件和网络权限。只运行可信代码。需要硬性网络、文件或资源隔离时，应使用支持这些限制的容器并单独验收。
-- 选择 Codex 或 Claude Code 时优先复用已有 ACP 程序和 CLI。缺少协议适配器时下载锁定的适配器和必要运行时。缺少 CLI 时按所选 Harness 准备受管包。首次安装需要网络。登录、密钥和模型服务需自行提供。仅有镜像的业务需要提供本机可执行入口。业务依赖的原生程序和外部服务仍需可用。
+- 选择 Codex 或 Claude Code 时优先复用已有 ACP 程序和 CLI。缺少适配器或 CLI 时按所选 Harness 准备锁定的受管包，JavaScript 入口使用 Bun，无需安装 Node.js。首次安装需要网络。登录、密钥和模型服务需自行提供。仅有镜像的业务需要提供本机可执行入口。自备启动器与业务程序仍可能要求其他运行时。
+- DeepSeek 的受管 ACP 支持普通会话。可选的 PTC 工具需要 Node VM 隔离，在 Bun 下调用会收到明确错误。需要该工具时可指定自带相应运行环境的外部 ACP 启动器。
 - 在设置中启用内置浏览器时，优先复用本机 Chrome 或 Chromium。各账号使用独立资料目录。可用 `MAO_CHROME_EXECUTABLE` 指定程序，按需用 `MAO_CHROME_MAJOR` 固定主版本。缺少浏览器时独立安装 Chrome for Testing，`MAO_CHROME_CFT_VERSION` 只指定下载版本。Linux 还需要浏览器所需的系统库和可用的沙箱。安装包取决于平台与架构。
 - Machine 自带源码版本管理可在没有 Git 的环境运行。未装 Git 时，厂长执行轮可下载已登记的公开 GitHub 仓库归档。私有源、其他 Git 主机或外部 Registry 操作可能需要 Git 和相应授权。
 
@@ -47,6 +48,8 @@ bun run backend:dev
 Kiri 可发现 `/run/kiri/docker.sock` 或 `/var/lib/kiri-daemon/.kiri/run/docker.sock`。自定义时设置 `MAO_KIRI_SOCKET` 和 `MAO_DOCKER_EXECUTABLE`。若 80 或 443 被占用，可在 Kiri 服务环境中设置 `KIRI_HTTP_PORT=18080` 和 `KIRI_HTTPS_PORT=18443`，重启 Kiri 后复查。持久化服务需在服务配置里单独设置相同的环境变量。参阅[部署说明](../../deploy/README.md)。
 
 ## Harness 与网络边界
+
+首次使用旧版受管镜像时，平台会检查 Bun 和 Harness 入口，发现仍依赖 Node 时会重新准备镜像。已固定的镜像及已冻结的执行记录继续使用原摘要。自备镜像如需使用 Objective Worker 的 MCP 桥，请提供 `/usr/local/bin/bun`。DeepSeek 会话迁移也需要镜像内可运行 Bun。
 
 Qwen Code 厂长可使用本配置保存的 API Key。默认通过 `OPENAI_API_KEY` 传给 Qwen，不会使用 Codex 的部署密钥。Codex 厂长验证会忽略平台记录的权限模式。模型必须只回复 `MAO-OK` 并正常结束会话，工具和业务操作需要单独验收。
 

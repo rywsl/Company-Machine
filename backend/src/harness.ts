@@ -4,13 +4,13 @@
  * provider authentication remain inside the official Harness.
  */
 
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { PodmanError, resolveContainerImage, runCommand } from "../runtime/podman";
 import { selectedContainerClient, selectedContainerProvider } from "../runtime/selected";
 import { isLocalRuntime } from "../runtime/local-mode";
-import { findHostExecutable, windowsClaudeExecutable } from "./harness-local";
+import { findHostExecutable, localHarnessCommand, windowsClaudeExecutable } from "./harness-local";
 import { machineBaseImage, openContainerLoopbackPort, type MachineServicePorts } from "../runtime/machine-service-ports";
 import { prepareHarnessEgress } from "./harness-sandbox";
 import { foremanMailboxTarget } from "./foreman-mailbox";
@@ -1157,12 +1157,8 @@ export async function spawnOfficialProcess(
     }
     const containerName = checkpoint?.name ?? relay?.name ?? (image ? `mao-harness-${randomUuid()}` : undefined);
     const { command, env, engine, redactions } = processCommand(argv, launchOptions, relay ?? modelPort, containerName, checkpoint, client);
-    // The npm batch wrapper can interfere with prompts containing newlines.
-    const claude = !image && process.platform === "win32" && command[0] === "claude"
-      ? windowsClaudeExecutable(Bun.which("claude"))
-      : undefined;
-    const launch = !image && options.localLaunch ? [...options.localLaunch, ...argv.slice(1)]
-      : claude ? [claude, ...command.slice(1)] : windowsHarnessCommand(command, env, image);
+    const launch = image ? command : options.localLaunch ? [...options.localLaunch, ...argv.slice(1)]
+      : await localHarnessCommand(command, env, options.cwd);
     await checkpoint?.beforeLaunch(engine, env);
     const launchClock = process.platform === "win32" && !image ? new SystemClock() : undefined;
     const launchBeganAt = launchClock?.now().getTime();
@@ -1217,36 +1213,6 @@ export async function spawnOfficialProcess(
     temporaryConfig?.cleanup();
     throw error;
   }
-}
-
-function windowsHarnessCommand(command: string[], env: Record<string, string>, image?: string): string[] {
-  if (process.platform !== "win32" || image) return command;
-  const bin = basename(command[0] ?? "").toLowerCase().replace(/\.cmd$/, "");
-  if (bin !== "dsh" && bin !== "dsh-acp" && bin !== "qwen" && bin !== "kimi" && bin !== "pi" && bin !== "agy" && bin !== "agy-acp" && bin !== "claude-agent-acp" && bin !== "codex-acp" && bin !== "openma-pi-acp" && bin !== "zcode-acp-server") return command;
-  const launcher = Bun.which(command[0]);
-  if (!launcher || !/\.cmd$/i.test(launcher)) return command;
-  const directory = dirname(launcher);
-  const fileExists = (path: string) => statSync(path, { throwIfNoEntry: false })?.isFile() === true;
-  if (bin === "dsh") {
-    const executable = resolve(directory, "../../../../DeepSeek Harness.exe");
-    const entry = resolve(directory, "../../../app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js");
-    if (!fileExists(executable) || !fileExists(resolve(directory, "../../../app.asar"))) return command;
-    env.ELECTRON_RUN_AS_NODE = "1";
-    return [executable, "--expose-internals", entry, ...command.slice(1)];
-  }
-  const node = findHostExecutable("node") ?? process.execPath;
-  const packagePaths = bin === "pi"
-    ? ["@earendil-works/pi-coding-agent/dist/bundle/cli.js", "@mariozechner/pi-coding-agent/dist/cli.js"]
-    : bin === "dsh-acp" ? ["@openma/deepseek-harness-acp/dist/bin.js"]
-      : bin === "kimi" ? ["@moonshot-ai/kimi-code/dist/main.mjs"]
-      : bin === "qwen" ? ["@qwen-code/qwen-code/cli-entry.js"]
-        : bin === "claude-agent-acp" ? ["@agentclientprotocol/claude-agent-acp/dist/index.js"]
-            : bin === "codex-acp" ? ["@agentclientprotocol/codex-acp/dist/index.js"]
-              : bin === "openma-pi-acp" ? ["@openma/pi-acp/dist/bin.js", "@openma/pi-acp/dist/index.js"]
-                : bin === "agy-acp" ? ["agy-acp/dist/main.js"]
-                  : ["zcode-acp-server/dist/cli.js", "zcode-acp-server/dist/index.js"];
-  const packageEntry = packagePaths.flatMap((path) => [resolve(directory, "..", path), resolve(directory, "node_modules", path)]).find(fileExists);
-  return packageEntry ? [node, packageEntry, ...command.slice(1)] : command;
 }
 
 type TemporaryHarnessConfig = { env: Record<string, string>; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; redactions?: readonly string[]; cleanup: () => void };
@@ -1360,7 +1326,7 @@ function prepareAntigravityConfig(argv: readonly string[], options: Pick<SpawnOp
     };
     return container
       ? { env: { ...env, ...(options.network === "egress" ? { NODE_USE_ENV_PROXY: "1" } : {}) }, antigravitySettingsFile: settingsFile, redactions: [apiKey], cleanup }
-      : { env, antigravitySettingsFile: settingsFile, redactions: [apiKey], cleanup };
+      : { env, redactions: [apiKey], cleanup };
   } catch (error) {
     cleanup();
     throw error;

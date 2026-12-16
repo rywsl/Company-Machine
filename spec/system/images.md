@@ -23,7 +23,7 @@
 ## 5. 行为
 
 1. 优先采用有效的显式默认摘要。测试环境跳过本机自动发现。其他环境只检查目标 Runtime 对应的托管候选，从检查结果提取固定摘要。
-2. 准备托管镜像时验证声明的可执行程序。需要构建时通过提供方执行，构建后再验证。相同并发准备请求可共享解析工作。
+2. 准备可更新的托管镜像时，Podman 和 Kiri 在断网容器中验证声明的可执行程序、`/usr/local/bin/bun` 和 PATH 中没有 `node`。对旧摘要和原有标签执行同一检查，旧镜像不符合要求时由提供方重新构建，构建后再次验证。相同并发准备请求可共享解析工作。
 3. 托管配置可在镜像轮换后重新解析。显式固定或已冻结的引用须精确匹配，不能静默指向另一个摘要。
 
 ## 6. 错误
@@ -35,6 +35,7 @@
 - 验收：`backend/tests/trusted-foreman-image.test.ts#rejects a test fixture even when supplied as the default image`
 - 验收：`backend/tests/trusted-foreman-image.test.ts#reuses an installed managed image only when it contains the declared ACP executable`
 - 验收：`backend/tests/trusted-foreman-image.test.ts#resolves a rotated managed pin once per concurrent dispatch and keeps explicit or frozen pins exact`
+- 验收：`backend/tests/trusted-foreman-image.test.ts#rebuilds legacy Node Harness images only for mutable managed profiles`
 
 覆盖测试镜像隔离、安装后能力探测、托管摘要变更及显式固定引用不漂移。单元验收使用模拟提供方，不代表本机已成功构建镜像。
 

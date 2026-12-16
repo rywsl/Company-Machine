@@ -4,13 +4,5 @@
   "dependencies": {
     "@agentclientprotocol/codex-acp": "2.12.1",
     "@openai/codex": "0.172.0"
-  },
-  "optionalDependencies": {
-    "node-win-x64": "22.22.0",
-    "node-win-arm64": "22.22.0",
-    "node-linux-x64": "22.22.0",
-    "node-linux-arm64": "22.22.0",
-    "node-darwin-x64": "22.22.0",
-    "node-bin-darwin-arm64": "22.22.0"
   }
 }

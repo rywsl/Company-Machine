@@ -4,27 +4,8 @@
   "workspaces": {
     "": {
       "name": "mao-runtime-antigravity-cli",
-      "optionalDependencies": {
-        "node-bin-darwin-arm64": "22.22.0",
-        "node-darwin-x64": "22.22.0",
-        "node-linux-arm64": "22.22.0",
-        "node-linux-x64": "22.22.0",
-        "node-win-arm64": "22.22.0",
-        "node-win-x64": "22.22.0",
-      },
     },
   },
   "packages": {
-    "node-bin-darwin-arm64": ["node-bin-darwin-arm64@22.22.0", "", { "os": "darwin", "cpu": "arm64", "bin": { "node": "bin/node" } }, "sha512-qTAwpAy1UARj1xyzCor+tpOh6nyZQTHWtu8c+SUtO/+PSgpyB+Zum9L1cmoBD+boxa8KcPquvsAS+LXa/5urXA=="],
-
-    "node-darwin-x64": ["node-darwin-x64@22.22.0", "", { "os": "darwin", "cpu": "x64", "bin": { "node": "bin/node" } }, "sha512-A3JQtCN3ZLy8hwmltZIY8wpuai9oHrYCz83Q64bZZj5yhViCdGNHwZ8qdO7TCeCvikQuLfsYq1KoCivDXFZEXA=="],
-
-    "node-linux-arm64": ["node-linux-arm64@22.22.0", "", { "os": "linux", "cpu": "arm64", "bin": { "node": "bin/node" } }, "sha512-/QRxQQbxM+ociUFSUNGqBNASBrIu9swJtf5pRfqSfeyIIyAV5GR1OG2cdIPPP/sLfcBik0T7KEJniQq5y4LdMA=="],
-
-    "node-linux-x64": ["node-linux-x64@22.22.0", "", { "os": "linux", "cpu": "x64", "bin": { "node": "bin/node" } }, "sha512-IUPhYvEZMuxK5isuiosZwtFGZb7Q/M12pG3JrWF12azSAxSnAoRira5Nlt6FuWvxQJglRQVltLoBwPNPOUYXKw=="],
-
-    "node-win-arm64": ["node-win-arm64@22.22.0", "", { "os": "win32", "cpu": "arm64", "bin": { "node": "bin/node.exe" } }, "sha512-Am6e04U3d255A4ximEb+lvfdyaRgfkM2B0dJ7Ri09+GTx7QiByN+7k+pzrwpLuTyl8PsUfQlP8BWRUWlrAMAMg=="],
-
-    "node-win-x64": ["node-win-x64@22.22.0", "", { "os": "win32", "cpu": "x64", "bin": { "node": "bin/node.exe" } }, "sha512-kTV5L713/HxGrZiygonv0xZPjwQiTp3ato4Xgg0JOHlaXH7lP8+Xb12vwGWoB8BRdm0ThdyA1pCga1HzxAVP/A=="],
   }
 }

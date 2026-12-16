@@ -16,7 +16,7 @@ describe("production service runtime selection", () => {
     const containerfile = readFileSync(resolve(import.meta.dir, "../../deploy/mao-control-plane.Containerfile"), "utf8");
     expect(containerfile).toContain("COPY package.json bun.lock ./");
     expect(containerfile).toContain("RUN bun install --frozen-lockfile");
-    expect(containerfile).toContain("RUN bun run --cwd frontend build");
+    expect(containerfile).toContain("RUN bun --bun run --cwd frontend build");
     expect(containerfile).not.toContain("pnpm");
     expect(existsSync(resolve(import.meta.dir, "../../bun.lock"))).toBe(true);
     const ignore = readFileSync(resolve(import.meta.dir, "../../.containerignore"), "utf8");
@@ -26,6 +26,9 @@ describe("production service runtime selection", () => {
 
   test("builds managed Foreman images with a practical repository toolchain", () => {
     const containerfile = readFileSync(resolve(import.meta.dir, "../../deploy/mao-foreman.Containerfile"), "utf8");
+    expect(containerfile).toContain("bun /opt/mao-installer/container-launchers.mjs");
+    expect(containerfile).toContain('test -z "$(command -v node)"');
+    expect(containerfile).not.toContain("node_modules/node-linux-");
     for (const tool of ["git", "git-lfs", "curl", "jq", "openssh-client", "python3", "make", "g++", "rsync"]) {
       expect(containerfile).toContain(tool);
     }

@@ -10,7 +10,7 @@ ENV DISABLE_AUTOUPDATER=1 \
     DISABLE_ERROR_REPORTING=1 \
     BUN_INSTALL=/opt/bun \
     BUN_INSTALL_BIN=/usr/local/bin \
-    PATH=/root/.bun/bin:${PATH}
+    PATH=/root/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # Keep the managed image useful for ordinary repository work. Official
 # Harness packages are layered on top of this toolchain, so a Foreman can
@@ -40,20 +40,18 @@ RUN set -eux; \
 
 WORKDIR /opt/mao-harness
 COPY harness/${HARNESS_RUNTIME}/package.json harness/${HARNESS_RUNTIME}/bun.lock ./
-COPY harness/native-release.ts /opt/mao-installer/native-release.ts
-COPY harness/antigravity-cli/binaries.json /opt/mao-installer/antigravity-cli/binaries.json
 RUN set -eu; \
+    if [ "$HARNESS_RUNTIME" = antigravity-cli ]; then exit 0; fi; \
     for registry in "${HARNESS_NPM_REGISTRY}" https://registry.npmmirror.com https://registry.npmjs.org; do \
-      if timeout 240 bun install --frozen-lockfile --ignore-scripts --registry "$registry"; then installed=yes; break; fi; \
+      if [ -n "$registry" ] && timeout 240 bun install --frozen-lockfile --ignore-scripts --registry "$registry"; then exit 0; fi; \
     done; \
-    test "${installed:-}" = yes; \
-    arch="$(uname -m)"; case "$arch" in x86_64) arch=x64;; aarch64) arch=arm64;; esac; \
-    ln -sf "/opt/mao-harness/node_modules/node-linux-$arch/bin/node" /usr/local/bin/node; \
-    bun /opt/mao-installer/native-release.ts "$HARNESS_RUNTIME" /opt/mao-harness; \
-    node --version
-ENV PATH=/opt/mao-harness:/opt/mao-harness/node_modules/.bin:/usr/local/bin:${PATH} \
-    ZCODE_BIN=/opt/mao-harness/glm/zcode.cjs \
-    PI_ACP_PI_PACKAGE_DIR=/opt/mao-harness/node_modules/@earendil-works/pi-coding-agent
-RUN command -v "${HARNESS_EXECUTABLE}"
+    exit 1
+COPY harness/native-release.ts harness/container-launchers.mjs harness/deepseek-bun.mjs harness/zcode-bun.mjs /opt/mao-installer/
+COPY harness/antigravity-cli/binaries.json /opt/mao-installer/antigravity-cli/binaries.json
+ENV PATH=/opt/mao-harness:/opt/mao-harness/bin:${PATH}
+RUN bun /opt/mao-installer/container-launchers.mjs "$HARNESS_RUNTIME" \
+    && rm -f /usr/local/bun-node-fallback-bin/node \
+    && command -v "${HARNESS_EXECUTABLE}" \
+    && test -z "$(command -v node)"
 
 WORKDIR /workspace

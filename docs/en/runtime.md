@@ -15,7 +15,9 @@ New factories default to local Bun execution. Run `bun start` in a writable chec
 
 Local jobs run with the OS account's permissions. Separate work directories, temporary files, mailbox authorization and scoped credentials help prevent accidental sharing. Use trusted code. Use a suitable container when you require enforced filesystem, network or resource isolation. Web Machines bind to loopback. Image-only workloads require a native entry point. Platform-specific executables and external services remain workload prerequisites.
 
-MAO reuses local Codex and Claude executables and installed ACP adapters. It fetches missing adapters, runtime support or a managed Harness as needed. Supply a login or API key. Machine revision history works without Git. A native Foreman can fetch a registered public GitHub archive without Git. Private repositories, other Git hosts and Registry operations may need Git.
+MAO reuses local Codex and Claude executables and installed ACP adapters. It fetches missing adapters or a managed Harness as needed. Managed JavaScript entry points use Bun without installing Node.js. Custom launchers and business programs may require other runtimes. Supply a login or API key. Machine revision history works without Git. A native Foreman can fetch a registered public GitHub archive without Git. Private repositories, other Git hosts and Registry operations may need Git.
+
+The managed DeepSeek adapter supports ordinary ACP sessions. Its optional PTC tool requires Node VM isolation and reports an error under Bun. If you need PTC, configure an external ACP launcher with its own compatible runtime.
 
 Enabling the browser reuses local Chrome or Chromium with isolated profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. Otherwise MAO can install Chrome for Testing independently. `MAO_CHROME_CFT_VERSION` selects the download version. Check package availability, OS libraries and sandbox support on Linux.
 
@@ -41,6 +43,8 @@ bun run backend:dev
 Kiri can discover `/run/kiri/docker.sock` or `/var/lib/kiri-daemon/.kiri/run/docker.sock`. Override with `MAO_KIRI_SOCKET` and `MAO_DOCKER_EXECUTABLE`. If ports 80 or 443 are occupied, set `KIRI_HTTP_PORT=18080` and `KIRI_HTTPS_PORT=18443` in the Kiri service environment, restart Kiri and check again. Configure persistent services with the same environment. See [deployment](../../deploy/README.md).
 
 ## Harnesses and networking
+
+MAO checks the Bun and Harness executables and rebuilds older managed images that still depend on Node. Explicit pins and frozen executions retain their original digests. Custom images need `/usr/local/bin/bun` for the Objective Worker MCP bridge and a working Bun executable for DeepSeek checkpoint transfers.
 
 - `native_host` executes with host process permissions. Reserve this for trusted projects. Manage project and model credentials separately. The Web form can reuse an existing credential or write a key into the vault. For deployment credentials, set the corresponding API key and matching base URL according to [Foreman credential resolution](../../backend/src/foreman-credentials.ts).
 - A `trusted_container` Foreman uses a digest-pinned image containing the official Harness. Supply a default with `MAO_TRUSTED_FOREMAN_IMAGE`. **With an image configured, Foreman uses `bridge` even when the UI selects `none`.** It uses neither host networking nor the host engine socket. If offline operation is required, enforce and verify network restrictions externally.

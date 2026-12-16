@@ -1,15 +1,16 @@
 import { rememberThinkingOptions } from "./thinking-capabilities";
 import { operatorAcpPermission } from "./operator-acp-permission";
 import { delimiter, dirname, join } from "node:path";
-import { bundledNode, ensureHarnessAdapter, releaseEntry } from "./harness-adapters";
-import { findHostExecutable, hostHarness, managedWindowsExecutable } from "./harness-local";
+import { ensureHarnessAdapter, managedAcpCommand } from "./harness-adapters";
+import { hostHarness, managedWindowsExecutable } from "./harness-local";
+import { zcodeBackendEnv } from "./zcode-harness";
 import { isLocalRuntime } from "../runtime/local-mode";
 import { officialHarness } from "./harness";
 import { getActivePlatformSettings } from "./platform-settings";
 import type { HarnessDefinition, HarnessEvent, HarnessPlanEntry, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
 import { decodeOfficialLine, harnessPrompt, officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
-import { objectiveWorkerToolFromTitle, objectiveWorkerMcpBridge, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
+import { objectiveWorkerToolFromTitle, objectiveWorkerMcpBridge, objectiveWorkerMcpBun, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { materialOutputRoot } from "./material-files";
 import { operatorMailboxTarget } from "./platform-contract";
 import { machineWorkspaceTarget } from "./machine-development-types";
@@ -495,7 +496,7 @@ class AcpSession implements HarnessSession {
     const mcpServers = [
       ...(request.mcpServers ?? []),
       ...(this.workerMcp ? [{
-        name: "factory", command: request.containerImage ? objectiveWorkerMcpNode : process.execPath,
+        name: "factory", command: request.containerImage ? objectiveWorkerMcpBun : process.execPath,
         args: request.containerImage ? [objectiveWorkerMcpTarget + "/bridge.mjs"] : [objectiveWorkerMcpBridge, this.workerMcp.root], env: [],
       }] : []),
     ];
@@ -1054,24 +1055,22 @@ export async function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpa
     const env: Record<string, string> = { ...options.env, ...host.bindings };
     const configHome = definition.id === "codex" ? "CODEX_HOME" : definition.id === "claude-code" ? "CLAUDE_CONFIG_DIR" : undefined;
     if (configHome && !options.egressBaseUrl && process.env[configHome]) env[configHome] ??= process.env[configHome]!;
+    env.PATH = [dirname(process.execPath), ...(root ? [join(root, "node_modules", ".bin")] : []), process.env.PATH].filter(Boolean).join(delimiter);
+    if (definition.id === "zcode") {
+      if (root) env.ZCODE_BIN ??= join(root, "glm/zcode.cjs");
+      if (env.ZCODE_BIN && /\.[cm]?js$/i.test(env.ZCODE_BIN)) Object.assign(env, zcodeBackendEnv());
+    }
     if (!root) {
       if (!host.adapter) throw new Error("本机 ACP 程序不存在");
-      const node = findHostExecutable("node");
-      env.PATH = [dirname(process.execPath), ...(node ? [dirname(node)] : []), process.env.PATH].filter(Boolean).join(delimiter);
       return spawnOfficialProcess([host.adapter, ...argv.slice(1)], { ...options, env });
     }
-    const node = bundledNode(root);
-    const launch = definition.id === "antigravity-cli"
-      ? [join(root, process.platform === "win32" ? "agy.exe" : "agy")]
-      : [node, releaseEntry(root, definition)];
-    env.PATH = [dirname(node), dirname(process.execPath), join(root, "node_modules", ".bin"), process.env.PATH].filter(Boolean).join(delimiter);
+    const launch = managedAcpCommand(root, definition, env, argv.slice(1), options.cwd);
     if (!host.cli) {
       const program = managedWindowsExecutable(root, definition.id);
       if (program && definition.id === "codex") env.CODEX_PATH = program;
       if (program && definition.id === "claude-code") env.CLAUDE_CODE_EXECUTABLE = program;
     }
     if (definition.id === "pi") env.PI_ACP_PI_PACKAGE_DIR ??= join(root, "node_modules", "@earendil-works/pi-coding-agent");
-    if (definition.id === "zcode") env.ZCODE_BIN ??= join(root, "glm/zcode.cjs");
     return spawnOfficialProcess(argv, { ...options, env, localLaunch: launch });
   }
   return spawnOfficialProcess(argv, options);

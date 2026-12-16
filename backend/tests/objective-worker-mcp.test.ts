@@ -131,7 +131,7 @@ test("offline objective Worker scopes Kimi ACP run_start and run_get to its assi
             emit({ id: frame.id, result: { protocolVersion: 1 } });
             break;
           case "session/new":
-            expect(frame.params.mcpServers).toEqual([{ name: "factory", command: "/usr/local/bin/node", args: ["/factory/objective-worker/bridge.mjs"], env: [] }]);
+            expect(frame.params.mcpServers).toEqual([{ name: "factory", command: "/usr/local/bin/bun", args: ["/factory/objective-worker/bridge.mjs"], env: [] }]);
             expect((await mcp("initialize")).message.result.capabilities).toEqual({ tools: {} });
             expect((await mcp("tools/list")).message.result.tools.map(({ name }: { name: string }) => name)).toEqual(["run_start", "run_get"]);
             results.push((await call()).message.result);

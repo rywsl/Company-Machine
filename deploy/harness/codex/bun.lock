@@ -8,14 +8,6 @@
         "@agentclientprotocol/codex-acp": "2.12.1",
         "@openai/codex": "0.172.0",
       },
-      "optionalDependencies": {
-        "node-bin-darwin-arm64": "22.22.0",
-        "node-darwin-x64": "22.22.0",
-        "node-linux-arm64": "22.22.0",
-        "node-linux-x64": "22.22.0",
-        "node-win-arm64": "22.22.0",
-        "node-win-x64": "22.22.0",
-      },
     },
   },
   "packages": {
@@ -58,18 +50,6 @@
     "is-wsl": ["is-wsl@3.1.1", "", { "dependencies": { "is-inside-container": "^1.0.0" } }, "sha512-e6rvdUCiQCAuumZslxRJWR/Doq4VpPR82kqclvcS0efgt430SlGIk05vdCN58+VrzgtIcfNODjozVielycD4Sw=="],
 
     "isexe": ["isexe@2.0.0", "", {}, "sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw=="],
-
-    "node-bin-darwin-arm64": ["node-bin-darwin-arm64@22.22.0", "", { "os": "darwin", "cpu": "arm64", "bin": { "node": "bin/node" } }, "sha512-qTAwpAy1UARj1xyzCor+tpOh6nyZQTHWtu8c+SUtO/+PSgpyB+Zum9L1cmoBD+boxa8KcPquvsAS+LXa/5urXA=="],
-
-    "node-darwin-x64": ["node-darwin-x64@22.22.0", "", { "os": "darwin", "cpu": "x64", "bin": { "node": "bin/node" } }, "sha512-A3JQtCN3ZLy8hwmltZIY8wpuai9oHrYCz83Q64bZZj5yhViCdGNHwZ8qdO7TCeCvikQuLfsYq1KoCivDXFZEXA=="],
-
-    "node-linux-arm64": ["node-linux-arm64@22.22.0", "", { "os": "linux", "cpu": "arm64", "bin": { "node": "bin/node" } }, "sha512-/QRxQQbxM+ociUFSUNGqBNASBrIu9swJtf5pRfqSfeyIIyAV5GR1OG2cdIPPP/sLfcBik0T7KEJniQq5y4LdMA=="],
-
-    "node-linux-x64": ["node-linux-x64@22.22.0", "", { "os": "linux", "cpu": "x64", "bin": { "node": "bin/node" } }, "sha512-IUPhYvEZMuxK5isuiosZwtFGZb7Q/M12pG3JrWF12azSAxSnAoRira5Nlt6FuWvxQJglRQVltLoBwPNPOUYXKw=="],
-
-    "node-win-arm64": ["node-win-arm64@22.22.0", "", { "os": "win32", "cpu": "arm64", "bin": { "node": "bin/node.exe" } }, "sha512-Am6e04U3d255A4ximEb+lvfdyaRgfkM2B0dJ7Ri09+GTx7QiByN+7k+pzrwpLuTyl8PsUfQlP8BWRUWlrAMAMg=="],
-
-    "node-win-x64": ["node-win-x64@22.22.0", "", { "os": "win32", "cpu": "x64", "bin": { "node": "bin/node.exe" } }, "sha512-kTV5L713/HxGrZiygonv0xZPjwQiTp3ato4Xgg0JOHlaXH7lP8+Xb12vwGWoB8BRdm0ThdyA1pCga1HzxAVP/A=="],
 
     "open": ["open@11.0.4", "", { "dependencies": { "default-browser": "^5.5.1", "define-lazy-prop": "^3.0.0", "is-in-ssh": "^1.0.0", "is-inside-container": "^1.0.0", "powershell-utils": "^0.2.1", "wsl-utils": "^1.0.0" } }, "sha512-++Zlftm0kVLPmzC06t6epuWmcRMDbI4z5P3NNX979WA/k23+NtSOynEGzsVfZwguKw2mi5umVgnBlJQMwRz4Pg=="],
 

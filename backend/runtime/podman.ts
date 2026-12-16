@@ -106,7 +106,7 @@ export type ContainerProvider = {
   ensureReady(): Promise<RuntimeHealth>;
   resolveImage(image: string): Promise<string>;
   ensureImage?(image: string): Promise<string>;
-  findLocalImageWithExecutable?(reference: string, executable: string): Promise<string | undefined>;
+  findLocalImageWithExecutable?(reference: string, executable: string, options?: { managedBun: boolean }): Promise<string | undefined>;
   buildImage?(context: string, tag: string, args?: Record<string, string>, containerfile?: string): Promise<string>;
   prepareInjectVolume(image: string, volume: string): Promise<void>;
   open(spec: SandboxSpec): Promise<Sandbox>;
@@ -521,15 +521,20 @@ export class PodmanProvider implements ContainerProvider {
     return manifestPin(reference, image) ?? (this.supportsLocalImageIdPins ? `${reference.split("@")[0]}@${image.id}` : undefined);
   }
 
-  async findLocalImageWithExecutable(reference: string, executable: string): Promise<string | undefined> {
+  async findLocalImageWithExecutable(reference: string, executable: string, options?: { managedBun: boolean }): Promise<string | undefined> {
     const pinned = IMAGE_REF.test(reference) && reference.includes("@");
     const image = pinned ? await resolveLocalImage(this.runImageCommand, reference) : await inspectImage(this.runImageCommand, reference);
     if (!image) return undefined;
     const pin = this.managedLocalImagePin(reference, image) ?? (pinned ? reference : undefined);
     if (!pin) return undefined;
+    // Both the old tag and detached manifest digests may still refer to the
+    // Node-based image. Only enforce migration for mutable managed profiles.
+    const probe = options?.managedBun
+      ? 'test -x /usr/local/bin/bun && ! command -v node && command -v "$1"'
+      : 'command -v "$1"';
     const checked = await this.run(this.command(
       "run", "--rm", "--pull=never", "--network", "none", "--entrypoint", "/bin/sh", image.id,
-      "-c", 'command -v "$1"', "sh", executable,
+      "-c", probe, "sh", executable,
     ), { timeoutMs: 15_000 });
     if (checked.exitCode !== 0) return undefined;
     await retainManagedImage(this.runImageCommand, pin, image);
