@@ -73,6 +73,7 @@
 | `backend/tests/fault-wait-api.test.ts` | 定时复查的取消回执、访问权限、CSRF、过期请求和幂等性，以及历史复查日志的项目隔离、游标分页与 SSE |
 | `backend/tests/operator-experience-review.test.ts` | 厂长巡检开关与恢复、逐次取消、空闲跳过、业务变更唤醒与打印产物回执 |
 | `backend/tests/operator-skills.test.ts` | 工位自存技能、独立运行验证、并发试用与授权分享 |
+| `backend/tests/bun-runtime.test.ts` | 核对根包、前端和全部受管 Harness 的清单、锁定依赖及候选发布文件，防止重新附带 Node 运行程序 |
 | `backend/tests/operator-tools.test.ts` | Bun 工具发现、离线打印与尝试所有权 |
 | `backend/tests/legacy-async.test.ts` | Promise-only AsyncJobRepository 的 Job 创建、状态迁移、领域错误恢复和并发事件序号 |
 | `backend/tests/legacy-async-runs.test.ts` | Promise-only AsyncRunRepository 的计划摘要、Run/Node 读取、状态迁移、事件和并发序号 |

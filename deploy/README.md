@@ -2,7 +2,9 @@
 
 The Bun control plane defaults to trusted local execution. For the container deployment below, select Podman or Kiri in Settings or set `MAO_CONTAINER_RUNTIME=podman` or `MAO_CONTAINER_RUNTIME=kiri` before first launch. The supported production topology runs Bun as the same user that owns the local container runtime. This keeps project and material bind mounts in one host path namespace. In this guide, `factory` is shorthand for `bun run factory` from the repository root.
 
-For a pinned DeepSeek container image using `dsh-acp` 0.4.41, warm the vendor runtime during the image build and set `DSH_ACP_CACHE_DIR` in the image to that cache. Cold expansion of the bundled runtime can exhaust the Operator's 256 MiB `/tmp`. Keep the runtime cache in the image and let the control plane mount the separate UnitRun session directory at launch.
+Managed Foreman images run JavaScript adapters with Bun and keep native CLI binaries. Each adapter has its own launcher under `/opt/mao-harness/bin`. A managed image must expose `/usr/local/bin/bun` and the selected command, with no `node` on its PATH. Rebuild custom images separately if you want the same runtime.
+
+The managed DeepSeek image prefetches the vendor runtime for `dsh-acp` 0.4.43 during the build. Its launchers set `DSH_ACP_CACHE_DIR` and `NODE_PATH` for the verified runtime. For custom images, make this cache readable by the unprivileged Operator and keep UnitRun sessions on their separate mount. Cold expansion can exhaust the Operator's 256 MiB `/tmp`. DeepSeek PTC programs require Node's VM sandbox and cannot run through the Bun adapter.
 
 Build the production image with Bun 1.4.5 and the repository's `bun.lock` frontend lockfile.
 

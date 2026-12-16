@@ -115,17 +115,17 @@ try {
     assert.equal(await live.exited, 0, "real Chrome smoke test");
   }
   await run("test", "--no-env-file", "./backend/tests/local-runtime.test.ts", "./backend/tests/local-business-matrix.test.ts",
-    "./backend/tests/async-db.test.ts",
+    "./backend/tests/async-db.test.ts", "./backend/tests/bun-runtime.test.ts",
     "./backend/tests/legacy-sandbox.test.ts", "./backend/tests/machine-development.test.ts", "./backend/tests/authored-machine.test.ts",
     "./backend/tests/machine-web-runtime.test.ts", "./backend/tests/managed-browser.test.ts", "./backend/tests/harness.test.ts",
     "--test-name-pattern", [
       "fresh factories use local", "local CLI login", "local execution isolates", "local business runs", "Bun M1 local sandbox",
-      "uses an isolated Bun entrypoint for DeepSeek checkpoint transfer",
+      "uses an isolated Bun entrypoint for DeepSeek checkpoint transfer", "Bun runtime",
       "local Bun Machine", "local Web Machines", "published local Bun revisions", "Bun-only Machine Git",
       "Chrome installs from a verified ZIP", "an existing Chrome installation", "host Chrome uses its reported version",
       "reuses a host ACP program", "keeps pinned ACP adapters",
       "runs host JavaScript Harness commands", "starts managed JavaScript ACP adapters",
-      "runs portable ZCode CLI", "binds the DeepSeek Bun resolver",
+      "runs portable ZCode CLI", "binds the DeepSeek Bun resolver", "uses a private local Antigravity home",
       "confines native Operator permission", "inherits the current local ACP model", "starts the native Objective Worker MCP",
     ].join("|"));
 } finally {

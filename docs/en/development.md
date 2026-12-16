@@ -26,6 +26,8 @@ Run `bun run verify:local` with an isolated home and a Bun-only PATH. Add `--ins
 
 Only the Linux browser check exposes the system utilities used by the Chrome launcher (`readlink`, `dirname`, `mkdir`, `touch` and `cat`). Both environments check that Node, npm, npx, Git and container tools remain unavailable.
 
+Local acceptance also checks the application and managed Harness manifests and lockfiles for Node runtime packages. The source release builder rejects staged Node executables and missing Harness launchers. Existing releases remain eligible for rollback under their original inventories.
+
 ## Optional live checks
 
 With [Podman or Kiri](runtime.md) ready, build the test images and verify the station and Foreman mailbox separately. Building images uses the network. The default base supports region-based mirror selection. Configure `MAO_GEOIP_COUNTRY`, `MAO_GEOIP_URL` or `MAO_DOCKERHUB_MIRRORS`, or specify an image with `--base`.

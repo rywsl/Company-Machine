@@ -120,6 +120,18 @@ const compile = [
   "cp -R frontend/dist /output/frontend/dist",
 ].join("\n");
 
+// Check the actual candidate before publication. Existing release inventories
+// must remain readable so a rollback can still select the prior revision.
+export function checkBunReleaseArtifacts(files: readonly { path: string }[]) {
+  const paths = new Set(files.map(file => file.path));
+  for (const path of paths) {
+    if (/(?:^|\/)node(?:js)?(?:\.exe)?$/i.test(path)) throw new Error("source-release-node-runtime: " + path);
+  }
+  for (const name of ["native-release.ts", "container-launchers.mjs", "zcode-bun.mjs", "deepseek-bun.mjs"]) {
+    if (!paths.has("deploy/harness/" + name)) throw new Error("source-release-harness-entry-missing: " + name);
+  }
+}
+
 function stageArtifacts(input: string, output: string) {
   const files: Array<{ path: string; digest: string }> = [];
   let bytes = 0;
@@ -145,6 +157,7 @@ function stageArtifacts(input: string, output: string) {
   mkdirSync(join(output, "frontend"));
   for (const path of ["backend", "deploy", "spec", "tools", "node_modules", "package.json", "bun.lock"]) copy(path);
   copy("frontend/dist");
+  checkBunReleaseArtifacts(files);
   return files;
 }
 
