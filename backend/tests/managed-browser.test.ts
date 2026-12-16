@@ -455,7 +455,8 @@ test("scoped authorization preview survives an unbounded web deadline and fences
 
 const installedChrome = process.env.MAO_TEST_CHROME;
 if (installedChrome && existsSync(installedChrome)) {
-  test("real local Chrome probes its version, enforces a pin and prints with separate profiles", { timeout: 35_000 }, async () => {
+  // This case starts Chrome three times, with a fresh profile each time.
+  test("real local Chrome probes its version, enforces a pin and prints with separate profiles", { timeout: 100_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-local-chrome-"));
     const restore = preserveEnv("MAO_CHROME_MAJOR", "MAO_CHROME_EXECUTABLE");
     const states: string[] = [];
@@ -478,9 +479,7 @@ if (installedChrome && existsSync(installedChrome)) {
         () => {}, new AbortController().signal);
       expect(await Bun.file(join(root, "local.pdf")).slice(0, 5).text()).toBe("%PDF-");
       process.env.MAO_CHROME_MAJOR = String(Number.parseInt(version, 10) + 1);
-      mismatch.setEnabled(true);
-      for (let i = 0; i < 200 && mismatch.status().state === "starting"; i++) await pause(50);
-      expect(mismatch.status().state).toBe("failed");
+      await enable(mismatch, "failed");
       expect(mismatch.status().error).toContain(version);
     } finally {
       restore();
@@ -857,10 +856,25 @@ if (process.env.MAO_TEST_ZHIHU === "1") {
   });
 }
 
-async function enable(browser: ManagedBrowser) {
+async function enable(browser: ManagedBrowser, expected: "ready" | "failed" = "ready") {
+  // ChromeSession allows 20s for the host handshake and 5s for the socket.
+  // Observe the actual outcome, including failures during a cold start.
   browser.setEnabled(true);
-  for (let attempt = 0; attempt < 150 && ["starting", "installing"].includes(browser.status().state); attempt += 1) await pause(50);
-  expect(browser.status()).toMatchObject({ enabled: true, state: "ready" });
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      unsubscribe();
+      reject(new Error("Chrome startup did not settle within 30s: " + JSON.stringify(browser.status())));
+    }, 30_000);
+    const check = (kind: string) => {
+      if (kind !== "status" || ["starting", "installing"].includes(browser.status().state)) return;
+      clearTimeout(timeout);
+      unsubscribe();
+      resolve();
+    };
+    const unsubscribe = browser.subscribe(check);
+    check("status");
+  });
+  expect(browser.status()).toMatchObject({ enabled: true, state: expected });
 }
 
 function html(body: string) {
