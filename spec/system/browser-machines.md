@@ -89,6 +89,8 @@
 
 三系统本机验收额外执行 `bun run verify:local --install --chrome`，要求真实用例 `real local Chrome probes its version, enforces a pin and prints with separate profiles` 通过。该用例需启动实际浏览器，单独记录结果。
 
+Linux 仅在真实浏览器验收的 PATH 增加临时目录，按需链接系统提供的 `readlink`、`dirname`、`mkdir`、`touch` 和 `cat`，供 Chrome 启动脚本调用。普通验收和真实浏览器验收都在子进程中检查 Bun 运行时及 Node、npm、npx、Git 和容器工具不可见。
+
 核对原页恢复、待确认动作保护、流程提升、跨系统授权、控件单次消费和匿名研究档案。`browser-machine.test.ts` 中的真实 Chrome 用例仅在设置 `MAO_TEST_CHROME_EXECUTABLE` 时注册，`managed-browser.test.ts` 的真实本机探测与打印用例使用 `MAO_TEST_CHROME` 指定浏览器程序，应与普通回归分开报告。
 
 ## 8. 错误示范与正确示范

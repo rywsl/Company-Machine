@@ -22,6 +22,8 @@ Documentation checks help detect drift between references and implementation. Th
 
 Run `bun run verify:local` with an isolated home and a Bun-only PATH. Add `--install` to include cold dependency installation and real HTTP checks for both control planes. The Windows, macOS and Linux workflow uses `bun run verify:local --install --chrome`. This also requires a real browser to pass profile isolation, version and print checks. It downloads Chrome if needed. Verify the external model and login separately.
 
+Only the Linux browser check exposes the system utilities used by the Chrome launcher (`readlink`, `dirname`, `mkdir`, `touch` and `cat`). Both environments check that Node, npm, npx, Git and container tools remain unavailable.
+
 ## Optional live checks
 
 With [Podman or Kiri](runtime.md) ready, build the test images and verify the station and Foreman mailbox separately. Building images uses the network. The default base supports region-based mirror selection. Configure `MAO_GEOIP_COUNTRY`, `MAO_GEOIP_URL` or `MAO_DOCKERHUB_MIRRORS`, or specify an image with `--base`.
