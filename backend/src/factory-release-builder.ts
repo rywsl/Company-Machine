@@ -127,7 +127,8 @@ export function checkBunReleaseArtifacts(files: readonly { path: string }[]) {
   for (const path of paths) {
     if (/(?:^|\/)node(?:js)?(?:\.exe)?$/i.test(path)) throw new Error("source-release-node-runtime: " + path);
   }
-  for (const name of ["native-release.ts", "container-launchers.mjs", "zcode-bun.mjs", "deepseek-bun.mjs"]) {
+  for (const name of ["native-release.ts", "container-launchers.mjs", "zcode-bun.mjs",
+    "deepseek-bun.mjs", "deepseek-ptc.mjs", "deepseek-ptc-types.mjs"]) {
     if (!paths.has("deploy/harness/" + name)) throw new Error("source-release-harness-entry-missing: " + name);
   }
 }

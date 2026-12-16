@@ -40,12 +40,17 @@ test("Bun runtime manifests and resolved Harness packages exclude Node binaries"
 });
 
 test("Bun runtime release checks reject bundled executables and missing Harness launchers", () => {
-  const files = ["native-release.ts", "container-launchers.mjs", "zcode-bun.mjs", "deepseek-bun.mjs"]
+  const files = ["native-release.ts", "container-launchers.mjs", "zcode-bun.mjs",
+    "deepseek-bun.mjs", "deepseek-ptc.mjs", "deepseek-ptc-types.mjs"]
     .map(name => ({ path: "deploy/harness/" + name }));
   for (const { path } of files) expect(read(path).length).toBeGreaterThan(0);
   checkBunReleaseArtifacts([...files, { path: "node_modules/@types/node/index.d.ts" }]);
   for (const path of ["node_modules/node-linux-x64/bin/node", "deploy/bin/node.exe", "tools/NODE.EXE"]) {
     expect(() => checkBunReleaseArtifacts([...files, { path }])).toThrow("source-release-node-runtime");
   }
-  expect(() => checkBunReleaseArtifacts(files.slice(1))).toThrow("source-release-harness-entry-missing");
+  const container = read("deploy/mao-foreman.Containerfile");
+  for (const file of files) {
+    expect(container).toContain(file.path.slice("deploy/".length));
+    expect(() => checkBunReleaseArtifacts(files.filter(item => item !== file))).toThrow("source-release-harness-entry-missing");
+  }
 });

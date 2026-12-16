@@ -17,6 +17,10 @@
 - 实现：`backend/src/harness-local.ts#localHarnessCommand`
 - 实现：`backend/src/harness-local.ts#harnessBunCommand`
 - 实现：`backend/src/harness-adapters.ts#managedAcpCommand`
+- 实现：`deploy/harness/deepseek-bun.mjs#bunPtcArgs`
+- 实现：`deploy/harness/deepseek-ptc-types.mjs#stripTypeScriptTypes`
+- 实现：`deploy/harness/deepseek-ptc.mjs#ControlPipe`
+- 实现：`backend/src/factory-release-builder.ts#checkBunReleaseArtifacts`
 - 实现：`backend/src/zcode-harness.ts#zcodeBackendEnv`
 - 实现：`backend/src/harness-adapters.ts#ensureHarnessAdapter`
 - 实现：`backend/src/harness-adapters.ts#adapterOnlyRelease`
@@ -65,7 +69,11 @@ Qwen Code 厂长使用当前配置保存在保险箱的密钥，默认传入 `OP
 
 受管 JavaScript 入口、识别出的 npm 和 Pi 包装脚本、带标准 Node 或 Bun 声明的入口使用当前 Bun 进程路径启动，禁用自动安装、工作目录环境文件和项目 Bun 配置。外部原生程序和自定义启动器保留自身参数与运行环境。Antigravity 本机临时配置无需容器挂载。
 
-ZCode 的便携脚本与应用服务使用 Bun，按普通文件运行。DeepSeek 受管 ACP 核对所选运行包与实际模块解析路径，路径不符即失败。其可选 PTC 程序依赖 Node VM 隔离，Bun 环境下拒绝执行该程序。普通会话仍须完成自身的登录和模型校验。
+ZCode 的便携脚本与应用服务使用 Bun，按普通文件运行。DeepSeek 受管 ACP 核对所选运行包与实际模块解析路径，路径不符即失败。普通会话仍须完成自身的登录和模型校验。
+
+DeepSeek 的可选 PTC 工具使用独立 Bun 进程。受管入口在内存中适配锁定版官方运行包的启动参数，保留原包、工具绑定校验、文件沙箱和进程管理。通过私有文件描述符 7 收发协议 2 消息，标准输出和错误分别计入输出预算。类型转换禁用 Bun 宏，保留异步函数体和脚本末表达式。默认 `per-call` 每次新建进程，`persistent-in-memory` 按所有者保留 REPL 状态，`vm-script` 仅在开启 `scriptPersistence` 时保留状态。宿主在每次调用时重新检查可用工具。官方提供方负责撤销、超时、取消、输出和消息上限以及状态释放。
+
+子进程禁用自动安装、项目配置和环境文件。启动时只保留官方允许的系统路径和临时目录等信息，执行程序前清空 `process.env`。Bun 按 `maxOldGenerationSizeMb` 指定的 MiB 数监测进程相对启动基线的常驻内存增长，每 20 毫秒检查一次，超限终止子进程。此预算与 V8 老生代堆上限口径不同，采样间可能短暂超限。要求硬上限时还需在容器或操作系统配置资源限制。
 
 本机模型选择为 `default` 时继续使用会话当前模型。显式模型仍须确认。未指定外部端点时，本机 Codex 和 Claude Code 可沿用各自的配置目录。授权登录由对应 Harness 处理。Windows 的 Claude npm 包优先使用原生程序，旧版 JS 包复用自己的 `cli.js`。Codex 和 Claude Code 原生程序的绝对路径达到 260 个字符时，使用 Windows 扩展路径启动。已发现可执行文件、已安装协议桥、已完成 ACP 初始化和真实模型验证成功分别是不同状态。
 
@@ -74,6 +82,8 @@ ZCode 的便携脚本与应用服务使用 Bun，按普通文件运行。DeepSee
 本机使用实际工作目录及单独的请求目录。Codex 会话可写入本轮邮箱请求。Operator 可以单次获准通过平台提供的 `machine.mjs` 访问本轮邮箱、读取契约和编辑分配给它的 Machine 工作区。邮箱继续检查调用身份与操作授权。Objective Worker 在本机和容器中都使用 Bun 启动 MCP 桥，容器使用固定的挂载目标。本机执行以当前操作系统账户权限运行，平台的调用检查无法提供容器级网络或文件隔离。
 
 ## 6. 错误
+
+DeepSeek 启动协议不匹配、PTC 入口缺失、控制通道无效或所需文件沙箱不可用时拒绝执行，不自动改用全权限模式。明确选择 `danger-full-access` 时沿用官方的全权限语义。用户自备执行器仍按其配置启动。
 
 Operator 的 ACP 授权核对会话、领取权、工具调用 ID 和已挂载范围，只能单次允许。未获授权的来源编辑产生阻塞权限申请。重复请求、未知参数或只有长期授权选项时拒绝或取消，记录原因，禁止将这次工具阻塞当作交付。Foreman 计划和 Worker 保留专用回调。
 
@@ -93,7 +103,12 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 - 验收：`backend/tests/harness.test.ts#runs host JavaScript Harness commands and npm shims with Bun without loading workspace secrets`
 - 验收：`backend/tests/harness.test.ts#starts managed JavaScript ACP adapters under Bun without a Node executable`
 - 验收：`backend/tests/harness.test.ts#runs portable ZCode CLI and ACP probes through the Bun compatibility preload`
-- 验收：`backend/tests/harness.test.ts#binds the DeepSeek Bun resolver to the selected runtime and rejects unsafe PTC execution`
+- 验收：`backend/tests/harness.test.ts#binds the DeepSeek Bun resolver to the selected runtime and rejects unknown PTC launch protocols`
+- 验收：`backend/tests/deepseek-ptc.test.ts#DeepSeek PTC keeps per-call wrapper offsets, await, return and multiline strings`
+- 验收：`backend/tests/deepseek-ptc.test.ts#DeepSeek PTC preserves script declarations, last expressions and runtime environment`
+- 验收：`backend/tests/deepseek-ptc.test.ts#DeepSeek PTC rejects TypeScript transforms while allowing literal and comment text`
+- 验收：`backend/tests/deepseek-ptc.test.ts#DeepSeek PTC disables Bun macros before sandbox startup`
+- 验收：`backend/tests/deepseek-ptc.test.ts#DeepSeek PTC launches a Bun child without Node and exchanges multiple private pipe messages`
 - 验收：`backend/tests/harness.test.ts#uses a private local Antigravity home without requiring a container mount`
 - 验收：`backend/tests/harness.test.ts#inherits the current local ACP model without sending a literal default model`
 - 验收：`backend/tests/harness.test.ts#confines native Operator permission to a single mailbox call and assigned files`
