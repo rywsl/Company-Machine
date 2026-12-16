@@ -87,7 +87,7 @@
 - 验收：`backend/tests/managed-browser.test.ts#Chrome installs from a verified ZIP with Bun alone and rejects paths outside its package`
 - 验收：`backend/tests/managed-browser.test.ts#an existing Chrome installation can be reused offline without reporting download progress`
 
-三系统本机验收额外执行 `bun run verify:local --install --chrome`，要求真实用例 `real local Chrome probes its version, enforces a pin and prints with separate profiles` 通过。该用例需启动实际浏览器，单独记录结果。
+三系统本机验收额外执行 `bun run verify:local --install --chrome`，要求真实用例 `real local Chrome probes its version, enforces a pin and prints with separate profiles` 通过。该用例分别启动实际浏览器进行版本探测、独立资料目录打印和错误版本锁定检查。正常探测与错误版本检查均订阅状态变化，等待启动结束后分别断言就绪或版本不匹配，单次等待上限为 30 秒。真实浏览器结果单独记录。
 
 Linux 仅在真实浏览器验收的 PATH 增加临时目录，按需链接系统提供的 `readlink`、`dirname`、`mkdir`、`touch` 和 `cat`，供 Chrome 启动脚本调用。普通验收和真实浏览器验收都在子进程中检查 Bun 运行时及 Node、npm、npx、Git 和容器工具不可见。
 
