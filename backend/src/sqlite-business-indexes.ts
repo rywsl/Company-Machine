@@ -19,8 +19,14 @@ export function ensureRegistryRunIndexes(db: StateDatabase) {
   }
 }
 
+// The history reader uses exactly this expression for both replies and follow-ups.
+export const sqliteTalkInbox = "CASE WHEN json_valid(metadata) THEN coalesce(json_extract(metadata,'$.inbox_id'),json_extract(metadata,'$.turn_id')) END";
+
 // Execute only after the additive column migrations in both repositories.
 export const sqliteBusinessIndexes = [
+  "CREATE INDEX IF NOT EXISTS foreman_outbox_history ON foreman_outbox(created_at,id)",
+  "CREATE INDEX IF NOT EXISTS foreman_outbox_message ON foreman_outbox(message_id)",
+  `CREATE INDEX IF NOT EXISTS business_talk_history_inbox ON business_talk_messages(${sqliteTalkInbox},created_at,id)`,
   "CREATE INDEX IF NOT EXISTS business_runs_system_status ON business_runs(business_system_id,status)",
   "DROP INDEX IF EXISTS unit_runs_pending_dispatch",
   "DROP INDEX IF EXISTS unit_runs_waiting_resources",
