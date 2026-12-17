@@ -37,15 +37,17 @@ export type BusinessResourceDescriptor = {
 type Database = StateDatabase | AsyncStateDatabase;
 type Store = SqliteStore | AsyncBusinessStore;
 type Grant = { name: string; kind: BusinessResourceKind; resourceId: string };
-type WaitRow = { id: string; run_id: string; unit_run_id: string; unit_id: string; business_system_id: string; project_id: string; foreman_inbox_id: string; refs: string; detail: string | null; foreman_status: string };
+type WaitRow = { id: string; run_id: string; unit_run_id: string; unit_id: string; business_system_id: string; project_id: string; foreman_inbox_id: string; refs: string; detail: string | null; foreman_status: string; required_resource: string | null; requested_action: string | null };
 
 const waitSelect = `SELECT signal.id,signal.run_id,signal.unit_run_id,signal.unit_id,signal.business_system_id,
-  signal.project_id,signal.foreman_inbox_id,signal.refs,signal.detail,inbox.status AS foreman_status
+  signal.project_id,signal.foreman_inbox_id,signal.refs,signal.detail,signal.required_resource,signal.requested_action,inbox.status AS foreman_status
   FROM operator_foreman_signals AS signal JOIN unit_runs AS unit ON unit.id=signal.unit_run_id AND unit.run_id=signal.run_id
   JOIN business_runs AS run ON run.id=signal.run_id
   JOIN foreman_outbox AS inbox ON inbox.id=signal.foreman_inbox_id
   WHERE signal.source='resource_dispatch' AND signal.status IN ('queued','acknowledged')
     AND unit.waiting_foreman_id=signal.foreman_inbox_id AND unit.status='waiting_resources'
+    AND unit.unit_id=signal.unit_id AND (signal.attempt IS NULL OR unit.attempt=signal.attempt)
+    AND run.business_system_id=signal.business_system_id
     AND run.status IN ('queued','running','failed','paused')`;
 
 const safeText = (value: unknown, fallback: string) => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/.test(value) ? value : fallback;
@@ -78,7 +80,7 @@ export function describeBusinessResource(input: {
 
 export async function getPendingBusinessResourceSignal(db: Database, signalId: string) {
   const row = await db.query<WaitRow>(waitSelect + " AND signal.id=?").get(signalId);
-  return row ? { ...row, names: JSON.parse(row.refs) as string[] } : undefined;
+  return row ? { ...row, names: JSON.parse(row.refs) as string[], operatorLogin: row.requested_action === "browser.authorization.request" } : undefined;
 }
 
 export async function hasBusinessResourceGrant(db: Database, unitId: string, kind: BusinessResourceKind, resourceId: string): Promise<boolean> {
@@ -163,9 +165,51 @@ export async function recoverBusinessResourceWaits(store: Store): Promise<string
   return [...runs];
 }
 
+// Serialize the final authorization check with cancellation and retries. A stale browser
+// callback must not leave behind a live grant, even when the subsequent resume is fenced.
+async function bindOperatorLogin(store: Store, signal: WaitRow, name: string, accountId: string) {
+  const dialect = store.db.dialect ?? "sqlite";
+  const active = waitSelect + ` AND signal.id=? AND EXISTS (
+    SELECT 1 FROM browser_authorizations ticket JOIN human_action_cards card ON card.source_ref=ticket.id
+    WHERE ticket.id=signal.id AND ticket.status='finishing' AND card.kind='browser_authorization'
+      AND card.project_id=signal.project_id AND card.status IN ('open','claimed'))
+    AND NOT EXISTS (SELECT 1 FROM business_resource_resolutions r WHERE r.signal_id=signal.id AND r.name=?)
+    AND NOT EXISTS (SELECT 1 FROM business_resource_grants g WHERE g.unit_id=signal.unit_id
+      AND g.binding_name=? AND g.revoked_at IS NULL AND g.kind<>'browser_account')`;
+  const grants = ["unit_id","binding_name","kind","resource_id","revoked_at","updated_at"];
+  const resolutions = ["signal_id","name","kind","resource_id"];
+  const writes = [
+    [upsert(dialect,"business_resource_grants",grants,grants.slice(0,2),grants.slice(2)),
+      signal.unit_id,name,"browser_account",accountId,null,store.timestamp()],
+    [upsert(dialect,"business_resource_resolutions",resolutions,resolutions.slice(0,2),resolutions.slice(2)),
+      signal.id,name,"browser_account",accountId],
+  ] as const;
+  const bound = "getUnitRunOwnerToken" in store ? store.db.transaction(() => {
+    if (!store.db.query(active).get(signal.id,name,name)) return false;
+    for (const [sql,...values] of writes) store.db.query(sql).run(...values);
+    return true;
+  }).immediate() : await store.db.transaction(async db => {
+    if (dialect !== "sqlite") await db.query("SELECT id FROM business_runs WHERE id=? FOR UPDATE").get(signal.run_id);
+    if (!await db.query(active).get(signal.id,name,name)) return false;
+    for (const [sql,...values] of writes) await db.query(sql).run(...values);
+    return true;
+  });
+  if (bound) await store.appendEvent("business.resource.bound", { unitId:signal.unit_id,name,kind:"browser_account",resourceId:accountId });
+  return bound;
+}
+
 export async function completeBrowserResource(store: Store, input: { signalId: string; name: string; accountId: string; secretRequestId?: string }): Promise<string[]> {
   const signal = await getPendingBusinessResourceSignal(store.db, input.signalId);
   if (!signal?.names.includes(input.name)) return [];
+  if (signal.operatorLogin) {
+    const ticket = await store.db.query<{config:string}>("SELECT config FROM browser_authorizations WHERE id=? AND status IN ('finishing','applied')").get(signal.id);
+    if (!ticket || input.secretRequestId || input.name !== signal.required_resource) return [];
+    const config = JSON.parse(ticket.config);
+    if (config.mode !== "web" || config.signalId !== signal.id || config.accountId !== input.accountId ||
+        config.projectId !== signal.project_id || config.name !== input.name) return [];
+    await bindOperatorLogin(store,signal,input.name,input.accountId);
+    return recoverBusinessResourceWaits(store);
+  }
   if (input.secretRequestId) {
     const item = await store.getSecretRequest(input.secretRequestId);
     if (item?.status !== "available" || item.projectId !== signal.project_id) return [];
@@ -250,6 +294,9 @@ export async function businessResourceRoutes(request: Request, options: Business
   const handle = args.resourceId;
   const kind = args.kind;
   if (signal && (!key(name) || !signal.names.includes(name))) return reject("RESOURCE_NAME_INVALID");
+  if (signal?.operatorLogin && (name === signal.required_resource || kind !== "machine" || handle !== name)) {
+    return reject("RESOURCE_REQUEST_INVALID", 409);
+  }
   if (operation === "revoke") {
     if (!key(handle) || !["secret", "machine", "browser_account"].includes(String(kind))) return reject("RESOURCE_REQUEST_INVALID");
     const grants = await listBusinessResourceGrants(store.db, unitId);

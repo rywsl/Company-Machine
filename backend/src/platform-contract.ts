@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { CtlServer } from "./legacy/factoryctl";
 import { AttemptBrowserVision } from "./browser-vision";
 import { FactoryError } from "./legacy/errors";
+import { operatorLoginOperation } from "./operator-browser-login";
 import machineClient from "./operator-machine-client.mjs" with { type: "text" };
 import type { PlatformLocale } from "./platform-settings";
 import { machineDevelopmentOperations } from "./machine-development";
@@ -51,7 +52,8 @@ const CONTRACTS: Record<string, string> = {
     "After the CAPTCHA is gone, resume by calling machine.call again with the same UnitRun, machineId, requestId and input. Do not start a new UnitRun and do not omit input: the platform treats a different UnitRun as a new call and returns BROWSER_MACHINE_CALL_CONFLICT when the original input is missing. When uncertainStep is true, keep the pending business receipt and confirm it before continuing. The platform never escalates to a person automatically.",
     "Use browser.session.captcha with the same action shape when a verified Operator session shows a CAPTCHA. It only acts on the visible challenge area and does not change the login authorization card path.",
     "Steps include {\"type\":\"click\",\"selector\":\"#submit\",\"receipt\":{\"origin\":\"https://service.example\",\"selector\":\"#receipt\"}}, {\"type\":\"fill\",\"selector\":\"#name\",\"input\":\"name\"}, {\"type\":\"press\",\"key\":\"Enter\",\"selector\":\"#name\"}, {\"type\":\"navigate\",\"url\":\"https://service.example/form\"}, and {\"type\":\"waitFor\",\"selector\":\"#ready\"}. A fill step reads the named field from the original input. A verification condition contains origin, selector, and optional pathPrefix and text. Use a business receipt for side effects.",
-    'After Foreman fulfills a browser account request, run the same client with browser.session.list. Use browser.session.observe with {"sessionId":"<returned id>"} to inspect the verified tab. Use browser.session.step with sessionId and an action to navigate within the approved site, click, fill with text, press a key, wait for a selector, or read visible text. The browser session is usable as soon as login authorization is applied.',
+    'Check browser.session.list first. Reuse an authorized session for the exact origin. Use browser.session.observe with {"sessionId":"<returned id>"} to inspect its tab. Use browser.session.step with sessionId and an action to navigate within the approved site, click, fill with text, press a key, wait for a selector, or read visible text.',
+    'When login is required and no working authorized session exists, immediately call browser.authorization.request with {"name":"SITE_BROWSER","entry":"https://example.org/login","purpose":"Read the requested results"}. Use the real site, a stable ASCII binding name and a clean HTTPS URL without query or fragment. If an additional Machine grant is required include machineId. Stop on acceptance. The platform opens a login card directly. On resume use browser.session.list. Never ask for cookies, QR contents or credentials in text.',
     "Call browser.session.capabilities with sessionId from browser.session.list, or machine.browser.capabilities with machineId. Follow the returned actions and required fields. For a paused Machine keep requestId and input from machine.call.",
     "Session operations: " + [...sessionBrowserActions].join(", "),
     "Machine operations: " + [...machineBrowserActions].join(", "),
@@ -72,7 +74,7 @@ const CONTRACTS: Record<string, string> = {
     "# Operator skills",
     "Begin by reading operator-skills.json in MAO_PLATFORM_CONTRACT_ROOT when it exists. It lists the current pinned skill version, when it applies, and its files.",
     "Use a matching skill for the task. During a trial, give the pinned Bun program its own shell tool call so the Harness returns its exit code. Prepare stdin in a file first if needed, then run bun with the mounted program and file redirection. Validate and submit the output in a later call. Read a guidance-only version directly with cat.",
-    "After discovering a reusable correction, use the platform mailbox client machine.mjs to call operator.skill.save with key, summary, applicability and files [{path,content}]. Save concise guidance and reusable Bun source. Use placeholders for people, secrets and run-specific inputs.",
+    "After reporting blockers, use operator.skill.save for reusable guidance with key, summary, applicability and files [{path,content}]. Use SKILL.md or lowercase relative file names, for example main.ts. Never delay a user login request to save a skill. Use placeholders for people, secrets and run-specific inputs.",
     "operator.skill.list shows local history and verification. operator.skill.rollback takes expectedVersionId and expectedGeneration from the listed head.",
     "operator.skill.catalog shows versions published to this business system. operator.skill.adopt takes versionId and an optional local key and proposes a local trial.",
   ].join("\n"),
@@ -96,7 +98,7 @@ const CONTRACTS: Record<string, string> = {
   "resources.md": [
     "# Resources",
     "",
-    "Report missing credentials, tools and permissions through the Operator message port.",
+    "For website login use browser.authorization.request as documented in machines.md. Scripts can also emit mao.signal with kind=resource_request and browserAuthorization containing name, entry and purpose. Report other missing credentials, tools and permissions through the Operator message port.",
     "A request becomes a durable Foreman task. Do not place secret values in messages, files or logs.",
     "Foreman uses business.permission.grant when approving an Operator request and business.permission.respond with reason and nextStep when returning it for revision or denying it.",
   ].join("\n"),
@@ -198,7 +200,9 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
           return { id, ok: true, result: await skills(op, args), error: null };
         } catch (error) {
           const code = error instanceof Error && /^OPERATOR_SKILL_[A-Z_]+$/.test(error.message) ? error.message : "OPERATOR_SKILL_UNAVAILABLE";
-          return { id, ok: false, result: null, error: { code, message: "无法完成本次工位技能操作" } };
+          return { id, ok: false, result: null, error: { code, message: code === "OPERATOR_SKILL_FILES_INVALID"
+            ? "请提供 1 到 12 个不重复的 {path,content} 文件。路径使用 SKILL.md 或小写相对路径，内容非空且合计不超过 200000 字节。"
+            : "无法完成本次工位技能操作" } };
         }
       }
       if (active && tools && (op === "tool.list" || op === "tool.html.print")) {
@@ -221,9 +225,9 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
           return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
         }
       }
-      if (!active || op !== "operator.signal" || !onSignal) return { id, ok: false, result: null, error: { code: "OPERATOR_MAILBOX_INVALID", message: "工位不支持此操作" } };
+      if (!active || (op !== "operator.signal" && op !== operatorLoginOperation) || !onSignal) return { id, ok: false, result: null, error: { code: "OPERATOR_MAILBOX_INVALID", message: "工位不支持此操作" } };
       try {
-        await onSignal(args);
+        await onSignal(op === operatorLoginOperation ? { kind: "resource_request", browserAuthorization: args } : args);
       } catch (error) {
         if (error instanceof FactoryError) return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
         const code = error instanceof Error && /^(operator-signal-claim-lost|permission-request-already-answered|operator-signal-already-answered|foreman-action-cancelled)$/.test(error.message)
@@ -234,7 +238,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
     },
   }, { responseMode: 0o644, waitOperations:["browser.watch.next","browser.watch.nextNotice"],
     afterResponse: (command, response) => {
-      if (command.op === "operator.signal" && response.ok) afterSignal?.();
+      if ((command.op === "operator.signal" || command.op === operatorLoginOperation) && response.ok) afterSignal?.();
     },
   });
   server.start();

@@ -21,6 +21,7 @@ import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkF
 import { cancelForemanActions, cancelForemanFaults, cancelForemanSignals, waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
 import { browserAuthorizationSchema } from "./browser-authorization";
+import { operatorLoginTicket, type OperatorLogin } from "./operator-browser-login";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
@@ -4974,17 +4975,31 @@ export class AsyncBusinessStore {
         ...(value.question && { question: value.question, options: value.question.options, allow_custom: value.question.allowCustomInput }) }, createdAt: value.createdAt };
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)").run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
       const queueSeq = await this.nextSequence(transaction, "foreman_outbox");
-      const envelope: ForemanEnvelope = { id: this.uuid(), messageId: message.id, text: message.body, status: "queued", createdAt: message.createdAt, queuedAt: message.createdAt, businessStatus: "not_started" };
-      await transaction.query("INSERT INTO foreman_outbox(id,message_id,text,status,created_at,queued_at,business_status,queue_seq) VALUES (?,?,?,?,?,?,?,?)").run(envelope.id, envelope.messageId, envelope.text, envelope.status, envelope.createdAt, envelope.queuedAt, envelope.businessStatus, queueSeq);
+      const login = input.browserAuthorization as OperatorLogin | undefined;
+      if (login && (!pause || value.source !== businessResourceSource || value.kind !== "resource_request")) throw new Error("operator-signal-claim-lost");
+      const direct = login && !login.machineId;
+      const envelope: ForemanEnvelope = { id: this.uuid(), messageId: message.id, text: message.body, status: direct ? "done" : "queued",
+        createdAt: message.createdAt, queuedAt: message.createdAt, businessStatus: direct ? "blocked_input" : "not_started",
+        ...(direct && { businessReason: "browser-authorization", completedAt: message.createdAt, lastEventAt: message.createdAt, elapsedMs: 0 }) };
+      await transaction.query("INSERT INTO foreman_outbox(id,message_id,text,status,created_at,queued_at,business_status,queue_seq,business_reason,completed_at,last_event_at,elapsed_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(envelope.id, envelope.messageId, envelope.text, envelope.status, envelope.createdAt, envelope.queuedAt, envelope.businessStatus, queueSeq,
+          envelope.businessReason ?? null, envelope.completedAt ?? null, envelope.lastEventAt ?? null, envelope.elapsedMs ?? null);
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
       await transaction.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
       await transaction.query("UPDATE operator_foreman_signals SET foreman_inbox_id=?,updated_at=? WHERE id=?").run(envelope.id, value.updatedAt, value.id);
       await this.ensureActionForSignal(transaction, value, envelope.id, value.updatedAt);
       if (faultSignalId) await transaction.query("UPDATE action_requests SET foreman_inbox_id=? WHERE id=?").run(envelope.id, `action:${faultSignalId}`);
       await pause?.(envelope.id);
+      if (login) {
+        const ticket = operatorLoginTicket(value, login);
+        await transaction.query(ticket.sql).run(...ticket.params);
+        const card = await this.insertHumanActionCard(transaction, ticket.card);
+        if (direct) await transaction.query("UPDATE action_requests SET status='waiting_human' WHERE source_id=?").run(value.id);
+        await this.appendEventWith(transaction, "human-action.created", { id: card.id, kind: card.kind, status: card.status, projectId: card.projectId });
+      }
       await this.appendEventWith(transaction, faultSignalId ? "operator.signal.recovered" : "operator.signal.created", { ...value, foremanInboxId: envelope.id });
       await this.appendEventWith(transaction, "talk.message.created", message);
-      await this.appendEventWith(transaction, "foreman.message.queued", envelope);
+      if (!direct) await this.appendEventWith(transaction, "foreman.message.queued", envelope);
       return { signal: { ...value, foremanInboxId: envelope.id }, envelope, duplicate: false };
   }
 

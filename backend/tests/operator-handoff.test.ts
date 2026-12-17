@@ -10,6 +10,7 @@ import { OperatorCoordinator } from "../src/operator";
 import { EventBus } from "../src/event-bus";
 import { questionCardInput } from "../src/operator-question";
 import { operatorSignalForTurn } from "../src/operator-signal";
+import { businessResourceRoutes, completeBrowserResource, getPendingBusinessResourceSignal } from "../src/business-resource-grants";
 import { request } from "../src/legacy/factoryctl";
 import type { OfficialSpawn } from "../src/harness";
 
@@ -60,6 +61,82 @@ async function foremanFixture(f: Awaited<ReturnType<typeof fixture>>, spawn: Off
     ? new ForemanCoordinator({ store: f.sync, events: f.events!, spawn, fetchBusiness, resumeOperator: (runId) => { wakes.push(runId); } })
     : new AsyncForemanCoordinator({ store: f.asyncStore!, spawn, foremanFetch: fetchBusiness }, async runId => { wakes.push(runId); });
 }
+
+test("login mailbox commits one scoped card without Foreman and fences late confirmations", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const args = { name: "SITE_USER", entry: "https://service.example/login", purpose: "读取搜索结果" };
+    const replies: unknown[] = [];
+    const f = await fixture(mode, async (_, opts) => {
+      for (const extra of [{ accountId: "other" }, { entry: "http://127.0.0.1/" }, { entry: args.entry + "?token=example" }, {}]) {
+        replies.push(await request("browser.authorization.request", { ...args, ...extra },
+          { ctl: opts.operatorMailbox!, timeoutMs: 3000, pollIntervalMs: 5 }));
+      }
+      return output(done);
+    });
+    try {
+      await f.dispatch();
+      expect(replies).toMatchObject([{ok:false},{ok:false},{ok:false},{ok:true,result:{accepted:true}}]);
+      const [action] = await f.actions();
+      expect(action.status).toBe("waiting_human");
+      expect(await f.store.getForemanMessage(action.foreman_inbox_id)).toMatchObject({status:"done",businessStatus:"blocked_input"});
+      expect(await f.row()).toMatchObject({status:"waiting_resources",attempt:1});
+      expect(await getPendingBusinessResourceSignal(f.store.db,action.source_id)).toMatchObject({
+        operatorLogin:true,names:[args.name],unit_id:f.unit.id,project_id:f.project.id,
+      });
+      await f.dispatch();
+      const cards = (await f.store.listHumanActionCards()).filter(c=>c.kind==="browser_authorization");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]).toMatchObject({status:"open",projectId:f.project.id,sourceRef:action.source_id,summary:"https://service.example"});
+      const authorization = {signalId:action.source_id,name:args.name,accountId:String(cards[0].payload.accountId)};
+      expect(await completeBrowserResource(f.store,authorization)).toEqual([]);
+      expect((await f.row())?.status).toBe("waiting_resources");
+      await f.store.db.query("UPDATE browser_authorizations SET status='finishing' WHERE id=?").run(action.source_id);
+      const late = completeBrowserResource(f.store,authorization);
+      await f.store.cancelBusinessRun(f.run.id);
+      expect(await late).toEqual([]);
+      expect(await f.store.db.query("SELECT status FROM human_action_cards WHERE id=?").get(cards[0].id)).toEqual({status:"cancelled"});
+      await f.store.retryBusinessRun(f.run.id);
+      expect(await completeBrowserResource(f.store,authorization)).toEqual([]);
+      expect(await f.row()).toMatchObject({status:"queued",attempt:2});
+      expect(await f.store.db.query("SELECT * FROM business_resource_grants").all()).toHaveLength(0);
+    } finally { await f.close(); }
+  }
+});
+
+test("structured browser request waits for both grants and respects run pause", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const args = {name:"SITE_USER",entry:"https://service.example/login",purpose:"读取搜索结果",machineId:"render"};
+    const f = await fixture(mode,()=>output({type:"mao.operator_signal",kind:"resource_request",browserAuthorization:args},done));
+    try {
+      await f.dispatch();
+      const [action] = await f.actions();
+      const [card] = await f.store.listHumanActionCards();
+      expect(card).toMatchObject({kind:"browser_authorization",status:"open"});
+      expect(await f.store.getForemanMessage(action.foreman_inbox_id)).toMatchObject({status:"queued"});
+      const db = f.store.db;
+      await db.query("UPDATE browser_authorizations SET status='finishing' WHERE id=?").run(action.source_id);
+      const complete = () => completeBrowserResource(f.store,{signalId:action.source_id,name:args.name,accountId:String(card.payload.accountId)});
+      expect(await complete()).toEqual([]);
+      expect((await f.row())?.status).toBe("waiting_resources");
+      await f.store.pauseBusinessRun(f.run.id);
+      const sourceRef = "cas://sha256:"+"a".repeat(64);
+      await f.store.createBusinessUnit({id:"render",businessSystemId:f.system.id,projectId:f.project.id,
+        kind:"machine",name:"Render",status:"ready",machineRef:sourceRef,
+        metadata:{authoredMachine:{sourceRef,entrypoint:"main.ts",access:"system"}}});
+      await f.store.claimForemanMessage(action.foreman_inbox_id,"grant");
+      const resolve = (name:string) => businessResourceRoutes(new Request("https://factory.example/api/v1/factory/resources/resolve",
+        {method:"POST",body:JSON.stringify({name,kind:"machine",resourceId:"render",signalId:action.source_id})}),
+        {store:f.store,inboxId:action.foreman_inbox_id,readSecret:async()=>undefined,dispatch:()=>{throw Error("paused");}});
+      expect((await resolve(args.name)).status).toBe(409);
+      expect((await resolve("render")).status).toBe(200);
+      expect(await complete()).toEqual([]);
+      expect(await f.row()).toMatchObject({status:"paused",attempt:1});
+      expect(await f.store.resumeBusinessRun(f.run.id)).toBeDefined();
+      expect(await f.row()).toMatchObject({status:"queued",attempt:1});
+      expect(await complete()).toEqual([]);
+    } finally { await f.close(); }
+  }
+});
 
 for (const mode of ["sync", "async"] as const) {
   test(`${mode} Operator turns notifications into durable waits even without severity`, async () => {
