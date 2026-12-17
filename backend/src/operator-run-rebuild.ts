@@ -10,7 +10,7 @@ import { readBusinessArchitecture } from "./production-architecture";
 
 const messages = {
   REQUIRED: "主 Machine 绑定已更换，原运行仍绑定旧版本。请在本轮使用 business.run.rebuild，沿用原运行、工位和尝试编号。",
-  UNAVAILABLE: "请在当前仍待处理的主 Machine 资源申请或故障轮次中操作，核对项目、运行和尝试编号。",
+  UNAVAILABLE: "请在当前仍待处理的故障、主 Machine 申请或已授权登录的资源轮次中操作，核对项目、运行和尝试编号。",
   UNCHANGED: "主 Machine 尚未更换。请在发布并绑定新的主 Machine 后重建，同一版本的执行故障可使用原运行重试。",
   UNSAFE: "原运行已有执行或外部交付记录，或关联其他生产任务。请先核对影响，不能自动重建。",
   INCOMPATIBLE: "新旧生产单元、端口或验收要求不兼容，或新的主 Machine 尚未就绪。请核对已发布架构。",
@@ -29,8 +29,8 @@ export function rebuildRejection(error: unknown) {
   if (error instanceof RunRebuildError) return error;
   if (error instanceof BusinessRunContractError) return new RunRebuildError("INCOMPATIBLE");
   if (error instanceof BusinessRunParameterError) return new RunRebuildError("INPUT_INVALID");
-  if (error instanceof Error && ["FACTORY_LINE_SCOPE_REQUIRED","BUSINESS_SYSTEM_DISABLED","BUSINESS_ACCEPTANCE_REQUIRED",
-    "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED","BUSINESS_INPUT_CONTRACT_MISSING"].includes(error.message)) return new RunRebuildError("UNAVAILABLE");
+  if (error instanceof Error && ["FACTORY_LINE_SCOPE_REQUIRED", "BUSINESS_SYSTEM_DISABLED", "BUSINESS_ACCEPTANCE_REQUIRED",
+    "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED", "BUSINESS_INPUT_CONTRACT_MISSING"].includes(error.message)) return new RunRebuildError("UNAVAILABLE");
   throw error;
 }
 
@@ -43,21 +43,28 @@ export function checkFaultRetryBinding(system: BusinessSystem, row: FrozenRow | 
 }
 
 export type RebuildSource = OperatorFaultVerification & { projectId?: string };
-export type RebuildOwner = { signal_id:string; unit_id:string; project_id:string | null; source:string;
-  kind:string; required_resource:string | null; waiting_foreman_id:string | null; status:string; fault_status:string | null;
-  signal_status:string; action_status:string; inbox_status:string };
-export type RebuildUnit = { id:string; unit_id:string; status:string; attempt:number; production_contract:string | null;
-  inputs:string; outputs:string; error:string | null; accepted_output_contract:string | null; context_ref:string | null; coordination_id:string | null };
-export type RebuildLink = { run_id:string; source_run_id:string; source_unit_run_id:string; source_attempt:number;
-  source_inbox_id:string; source_signal_id:string; unit_id:string; contract:string; verified_at:string | null };
+export type RebuildOwner = { signal_id: string; unit_id: string; project_id: string | null; source: string;
+  kind: string; required_resource: string | null; waiting_foreman_id: string | null; status: string; fault_status: string | null;
+  signal_status: string; action_status: string; inbox_status: string; login_config: string | null; login_key: string | null; login_account: string | null };
+export type RebuildUnit = { id: string; unit_id: string; status: string; attempt: number; production_contract: string | null;
+  inputs: string; outputs: string; error: string | null; accepted_output_contract: string | null; context_ref: string | null; coordination_id: string | null };
+export type RebuildLink = { run_id: string; source_run_id: string; source_unit_run_id: string; source_attempt: number;
+  source_inbox_id: string; source_signal_id: string; unit_id: string; contract: string; verified_at: string | null };
 
 export const rebuildOwner = `SELECT s.id AS signal_id,s.unit_id,s.project_id,s.source,s.kind,s.required_resource,
+    ticket.config AS login_config,card.idempotency_key AS login_key,granted.resource_id AS login_account,
     u.waiting_foreman_id,u.status,f.status AS fault_status,s.status AS signal_status,a.status AS action_status,i.status AS inbox_status
   FROM operator_foreman_signals s JOIN unit_runs u ON u.run_id=s.run_id AND u.id=s.unit_run_id AND u.attempt=s.attempt AND u.unit_id=s.unit_id
   JOIN business_units b ON b.id=u.unit_id AND b.business_system_id=s.business_system_id AND b.kind='operator' AND b.status<>'archived'
   JOIN foreman_outbox i ON i.id=s.foreman_inbox_id
   JOIN action_requests a ON a.source_id=s.id AND a.run_id=u.run_id AND a.unit_run_id=u.id AND a.foreman_inbox_id=i.id AND a.source='operator_signal'
   LEFT JOIN operator_faults f ON f.signal_id=s.id AND f.unit_run_id=u.id AND f.attempt=u.attempt
+  LEFT JOIN browser_authorizations ticket ON ticket.id=s.id AND ticket.status='applied'
+  LEFT JOIN human_action_cards card ON card.source_ref=ticket.id AND card.kind='browser_authorization' AND card.status='applied'
+    AND card.business_system_id=s.business_system_id AND card.project_id=s.project_id
+  LEFT JOIN business_resource_resolutions proof ON proof.signal_id=card.source_ref AND proof.name=s.required_resource AND proof.kind='browser_account'
+  LEFT JOIN business_resource_grants granted ON granted.unit_id=s.unit_id AND granted.binding_name=proof.name
+    AND granted.kind=proof.kind AND granted.resource_id=proof.resource_id AND granted.revoked_at IS NULL
   WHERE s.business_system_id=? AND u.run_id=? AND u.id=? AND u.attempt=? AND i.id=? AND s.requires_action=1
     AND (s.project_id=b.project_id OR (s.project_id IS NULL AND b.project_id IS NULL))`;
 export const rebuildUnits = "SELECT * FROM unit_runs WHERE run_id=? ORDER BY unit_id";
@@ -108,24 +115,32 @@ function contract(row: RebuildUnit): FrozenProduction {
   return JSON.parse(row.production_contract);
 }
 
+// The login callback may have supplied the requested account while the primary was being replaced.
+function approvedLogin(owner: RebuildOwner) {
+  if (owner.login_key !== "browser-auth:" + owner.signal_id || !owner.login_config || !owner.login_account || !owner.project_id) return false;
+  const ticket = JSON.parse(owner.login_config);
+  return ticket.mode === "web" && ticket.signalId === owner.signal_id && ticket.projectId === owner.project_id
+    && ticket.name === owner.required_resource && ticket.accountId === owner.login_account;
+}
+
 export function rebuildPlan(system: BusinessSystem | undefined, run: BusinessRun | undefined, source: RebuildSource,
   owner: RebuildOwner | null, units: RebuildUnit[], unsafe: boolean) {
   if (!run || run.id !== source.runId || run.businessSystemId !== system?.id || !owner ||
-      (source.projectId && source.projectId !== owner.project_id) || !["failed","running","queued"].includes(run.status) ||
-      owner.inbox_status !== "claimed" || !["queued","acknowledged"].includes(owner.signal_status) ||
-      !["open","waiting_human"].includes(owner.action_status)) throw new RunRebuildError("UNAVAILABLE");
+      (source.projectId && source.projectId !== owner.project_id) || !["failed", "running", "queued"].includes(run.status) ||
+      owner.inbox_status !== "claimed" || !["queued", "acknowledged"].includes(owner.signal_status) ||
+      !["open", "waiting_human"].includes(owner.action_status)) throw new RunRebuildError("UNAVAILABLE");
   const row = units.find(unit => unit.id === source.unitRunId);
   if (!row || Number(row.attempt) !== source.attempt) throw new RunRebuildError("UNAVAILABLE");
   const prior = contract(row);
-  const fault = owner.source === "operator-binding-fault" && ["open","waiting_human"].includes(owner.fault_status ?? "")
-    && ["blocked","failed","waiting_resources"].includes(owner.status);
-  const request = ["harness","script"].includes(owner.source) && owner.kind === "resource_request"
+  const fault = owner.source === "operator-binding-fault" && ["open", "waiting_human"].includes(owner.fault_status ?? "")
+    && ["blocked", "failed", "waiting_resources"].includes(owner.status);
+  const request = ["harness", "script"].includes(owner.source) && owner.kind === "resource_request"
     && owner.status === "waiting_resources" && row.error === "waiting-foreman-action" && owner.waiting_foreman_id === source.inboxId
-    && owner.required_resource === prior.primaryMachineId;
+    && (owner.required_resource === prior.primaryMachineId || approvedLogin(owner));
   if (!fault && !request) throw new RunRebuildError("UNAVAILABLE");
   const graphReleaseId = system.metadata.graphReleaseId;
   if (typeof graphReleaseId !== "string" || !graphReleaseId || graphReleaseId === run.metadata.graphReleaseId) throw new RunRebuildError("UNCHANGED");
-  if (unsafe || !["manual","web","foreman","foreman-rebuild"].includes(run.trigger) || run.metadata.kernel ||
+  if (unsafe || !["manual", "web", "foreman", "foreman-rebuild"].includes(run.trigger) || run.metadata.kernel ||
       run.externalId || run.metadata.coordination || run.metadata.coordination_id || run.metadata.context_ref || run.metadata.source_request_id) throw new RunRebuildError("UNSAFE");
   const inputs = new Set<string>();
   for (const unit of units) {
@@ -138,10 +153,10 @@ export function rebuildPlan(system: BusinessSystem | undefined, run: BusinessRun
     refs.forEach(ref => inputs.add(ref));
   }
   const mode = run.metadata.factoryMode;
-  return { businessSystemId: system.id, trigger:"foreman-rebuild", inputs:[...inputs], dispatch:true,
-    metadata:{ rebuiltFrom: run.id, sourceUnitRunId:row.id, sourceAttempt:source.attempt },
-    mailboxProjectId:source.projectId,
-    factory: mode === "start" || mode === "debug" ? {mode,canStartTarget:()=>false} as const : undefined };
+  return { businessSystemId: system.id, trigger: "foreman-rebuild", inputs: [...inputs], dispatch: true,
+    metadata: { rebuiltFrom: run.id, sourceUnitRunId: row.id, sourceAttempt: source.attempt },
+    mailboxProjectId: source.projectId,
+    factory: mode === "start" || mode === "debug" ? { mode, canStartTarget: () => false } as const : undefined };
 }
 
 // Compare the actual snapshots produced by normal admission. Only the broken assignment
@@ -150,7 +165,7 @@ export function checkRebuiltUnits(source: RebuildSource, before: RebuildUnit[], 
   if (before.length !== after.length) throw new RunRebuildError("INCOMPATIBLE");
   let result: FrozenProduction | undefined;
   for (const row of before) {
-    const replacement = after.find(item=>item.unit_id===row.unit_id);
+    const replacement = after.find(item => item.unit_id === row.unit_id);
     if (!replacement) throw new RunRebuildError("INCOMPATIBLE");
     const old = contract(row), fresh = contract(replacement);
     if (row.id === source.unitRunId) {
@@ -167,11 +182,11 @@ export function checkRebuiltUnits(source: RebuildSource, before: RebuildUnit[], 
 export function rebuildWrites(source: RebuildSource, owner: RebuildOwner, run: BusinessRun, digest: string, at: string) {
   return [
     [`INSERT INTO operator_run_rebuilds (source_run_id,source_unit_run_id,source_attempt,source_inbox_id,source_signal_id,run_id,unit_id,contract,created_at)
-       VALUES (?,?,?,?,?,?,?,?,?)`,source.runId,source.unitRunId,source.attempt,source.inboxId,owner.signal_id,run.id,owner.unit_id,digest,at],
-    ["UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=?",at,source.runId],
+       VALUES (?,?,?,?,?,?,?,?,?)`, source.runId, source.unitRunId, source.attempt, source.inboxId, owner.signal_id, run.id, owner.unit_id, digest, at],
+    ["UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=?", at, source.runId],
     [`UPDATE unit_runs SET status='cancelled',session_id=NULL,waiting_foreman_id=NULL,updated_at=?,
-      error=COALESCE(error,'run-rebuilt') WHERE run_id=?`,at,source.runId],
-    ["UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE id=?",at,owner.signal_id],
+      error=COALESCE(error,'run-rebuilt') WHERE run_id=?`, at, source.runId],
+    ["UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE id=?", at, owner.signal_id],
   ] as const;
 }
 
@@ -179,8 +194,8 @@ export function rebuildReceipt(source: RebuildSource, run: BusinessRun | undefin
   if (!run || !run.metadata.graphReleaseId || prior && (owner?.inbox_status !== "claimed" || prior.source_inbox_id !== source.inboxId || prior.source_unit_run_id !== source.unitRunId ||
       Number(prior.source_attempt) !== source.attempt || owner.signal_id !== prior.source_signal_id ||
       projectId && projectId !== owner.project_id)) throw new RunRebuildError("UNAVAILABLE");
-  return { id:run.id, status:run.status, sourceRunId:source.runId, sourceUnitRunId:source.unitRunId,
-    sourceAttempt:source.attempt, graphReleaseId:run.metadata.graphReleaseId, idempotent:Boolean(prior) };
+  return { id: run.id, status: run.status, sourceRunId: source.runId, sourceUnitRunId: source.unitRunId,
+    sourceAttempt: source.attempt, graphReleaseId: run.metadata.graphReleaseId, idempotent: Boolean(prior) };
 }
 
 export const verifiedRebuild = `SELECT link.* FROM operator_run_rebuilds link
