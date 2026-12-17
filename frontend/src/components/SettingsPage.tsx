@@ -372,7 +372,6 @@ export function SettingsPage({
         </div>
         <div className="compose-actions" />
       </div>
-      <WorkareaRecycleBin locale={locale} revision={recycleRevision} onRestored={() => { void onRuntimeReady(); }} />
       <ScheduledTasks locale={locale} revision={scheduledTaskRevision} patrolEnabled={patrolEnabled} onOpenRun={onOpenRun}>
         <div className="patrol-schedule-settings">
           <div className="patrol-schedule-heading">
@@ -875,6 +874,8 @@ export function SettingsPage({
           <div className="context-note">系统会自动完成底层规则校验。这里展示面向业务的状态与时间。</div>
         </details>
       </section>
+
+      <WorkareaRecycleBin locale={locale} revision={recycleRevision} onRestored={() => { void onRuntimeReady(); }} />
     </section>
   );
 }
