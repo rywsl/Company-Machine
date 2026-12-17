@@ -70,7 +70,7 @@ import { managementCapabilities, managementCapabilityDocument } from "./manageme
 import { handleOperatorSkillManagement, OperatorSkills, readOperatorSkillHistory } from "./operator-skills";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, resolveOfficialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
-import { ensureHarnessAdapter } from "./harness-adapters";
+import { installAdapterPath, installLocalHarness, localHarnesses, localHarnessStatusPath } from "./harness-local-routes";
 import { archiveReviewOperatorId } from "./archive-review";
 import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materializeBusinessKernel } from "./business-kernel-bridge";
 import { createBusinessKernelExecution } from "./business-kernel-bridge";
@@ -3389,18 +3389,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       events.publish("foreman.sessions.reset", { cleared });
       return response({ ok: true, cleared });
     }
-    const installAdapterMatch = url.pathname.match(/^\/api\/v1\/harnesses\/([^/]+)\/install-adapter$/);
+    if (url.pathname === localHarnessStatusPath && request.method === "GET") {
+      if (principal?.role !== "admin" || foremanMailboxRequests.has(request)) return response({ code: "FORBIDDEN_ROLE" }, 403);
+      return response(localHarnesses(storageRoot));
+    }
+    const installAdapterMatch = url.pathname.startsWith("/api/v1/") && url.pathname.match(installAdapterPath);
     if (installAdapterMatch && request.method === "POST") {
-      if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以安装 ACP 适配器" }, 403);
-      const definition = officialHarness(decodeURIComponent(installAdapterMatch[1]));
-      if (!definition) return response({ error: "unknown official Harness" }, 404);
-      try {
-        await ensureHarnessAdapter(definition, storageRoot);
-        events.publish("harness.adapter.installed", { runtime: definition.id });
-        return response({ ok: true, runtime: definition.id });
-      } catch (error) {
-        return response({ code: "ACP_ADAPTER_INSTALL_FAILED", message: error instanceof Error ? error.message : "ACP 适配器安装失败" }, 502);
-      }
+      if (principal?.role !== "admin" || foremanMailboxRequests.has(request)) return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以安装 ACP 适配器" }, 403);
+      return installLocalHarness(decodeURIComponent(installAdapterMatch[1]), storageRoot, response,
+        runtime => { events.publish("harness.adapter.installed", { runtime }); });
     }
     if (url.pathname === "/api/v1/harnesses/credentials" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以写入 Harness 保险箱凭据" }, 403);
@@ -4977,7 +4974,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
         const path = new URL(request.url).pathname;
         if (workbenchSocketPath.test(path)) return app.browserWorkbench.sockets.upgrade(request,server);
         if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path)))
-          || (request.method === "POST" && path === harnessUpgradePath) || isArchiveRoute(path)) server.timeout(request, 0);
+          || (request.method === "POST" && (path === harnessUpgradePath || installAdapterPath.test(path))) || isArchiveRoute(path)) server.timeout(request, 0);
         return app.fetch(request);
       },
     });

@@ -41,7 +41,7 @@ import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBinding
 import { modelCredentialEndpoint, operatorCredentialChange, operatorCredentialKey } from "./operator-credential-delegation";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
 import { handleOperatorSkillManagement, OperatorSkills, readOperatorSkillHistory } from "./operator-skills";
-import { ensureHarnessAdapter } from "./harness-adapters";
+import { installAdapterPath, installLocalHarness, localHarnesses, localHarnessStatusPath } from "./harness-local-routes";
 import { missingArchiveBindings, rebindArchiveResources } from "./archive-workflow";
 import { archiveReviewOperatorId, type ArchiveReviewContext } from "./archive-review";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
@@ -3717,15 +3717,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         await business.appendEvent("foreman.sessions.reset", { cleared });
         return response({ ok: true, cleared });
       }
-      const asyncInstallAdapter = url.pathname.match(/^\/api\/(?:async|v1)\/harnesses\/([^/]+)\/install-adapter$/);
+      if (url.pathname === localHarnessStatusPath && method === "GET") {
+        if (principal?.role !== "admin" || mailboxRequest || harnessDirectory) return response({ code: "FORBIDDEN_ROLE" }, 403);
+        return response(localHarnesses(asyncRoot));
+      }
+      const asyncInstallAdapter = url.pathname.match(installAdapterPath);
       if (asyncInstallAdapter && method === "POST") {
-        const denied = roleDenied();
-        if (denied) return denied;
-        const definition = officialHarness(id(asyncInstallAdapter[1]));
-        if (!definition) return response({ error: "unknown official Harness" }, 404);
-        await ensureHarnessAdapter(definition, asyncRoot);
-        await business.appendEvent("harness.adapter.installed", { runtime: definition.id });
-        return response({ ok: true, runtime: definition.id });
+        if (principal?.role !== "admin" || mailboxRequest || harnessDirectory) return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以安装 ACP 适配器" }, 403);
+        return installLocalHarness(id(asyncInstallAdapter[1]), asyncRoot, response,
+          async runtime => { await business.appendEvent("harness.adapter.installed", { runtime }); });
       }
       if ((url.pathname === "/api/async/constitution/requests" || url.pathname === "/api/v1/constitution/requests") && method === "POST") {
         const input = await body();
@@ -3886,7 +3886,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
       const path = new URL(request.url).pathname;
       if (workbenchSocketPath.test(path)) return (await app.browserWorkbench).sockets.upgrade(request,server);
       if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))
-        || (request.method === "POST" && path === harnessUpgradePath)
+        || (request.method === "POST" && (path === harnessUpgradePath || installAdapterPath.test(path)))
         || path.startsWith("/api/archive-downloads/") || /^\/api\/(?:v1|async)\/business-(?:bundles\/|systems\/(?:import-package$|[^/]+\/package$))/.test(path)) server.timeout(request, 0);
       return app.fetch(request);
     },
