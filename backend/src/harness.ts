@@ -235,6 +235,9 @@ export function harnessFailureReason(event: HarnessEvent): string {
 }
 
 export function harnessFailurePayload(event: HarnessEvent): string {
+  if (event.metadata?.codexThreadStatus === "systemError" && event.metadata.officialFailure === true) {
+    return event.metadata.reason === "codex-acp-missing-openai-api-key" ? "codex-acp-missing-openai-api-key" : "codex-acp-system-error";
+  }
   const source = harnessEventTransportFailure(event) ? "transport"
     : harnessEventProcessExit(event) ? "process" : "official";
   return JSON.stringify({ source, reason: harnessFailureReason(event), ...(event.raw ? { raw: event.raw } : {}) });

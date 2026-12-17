@@ -10,7 +10,7 @@ import { adapterOnlyRelease, managedAcpCommand, releaseDirectory } from "../src/
 import { zcodeCliPrefix } from "../src/zcode-harness";
 import { openObjectiveWorkerMcp, objectiveWorkerMcpBridge } from "../src/objective-worker-mcp";
 import { operatorAcpPermission } from "../src/operator-acp-permission";
-import { harnessEventOfficialFailure, harnessEventTerminal } from "../src/harness";
+import { harnessEventOfficialFailure, harnessEventTerminal, harnessFailurePayload } from "../src/harness";
 import type { HarnessEvent, HarnessSession, HarnessSessionRequest } from "../src/harness";
 import { writePlatformContract } from "../src/platform-contract";
 import { setActivePlatformSettingsOverride } from "../src/platform-settings";
@@ -1785,6 +1785,39 @@ describe("official Harness boundary", () => {
         : { terminal: true } }]);
       if (!expected.stopReason) expect(typeof collected[0].metadata?.transportError).toBe("string");
     }
+  });
+
+  test("Codex ACP systemError overrides end_turn without trusting ordinary text or replayed diagnostics", async () => {
+    const info = (sessionId: string) => frame({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId, update: { sessionUpdate: "session_info_update", _meta: { codex: { threadStatus: { type: "systemError" } } } },
+    } });
+    const chunk = (text: string) => frame({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    } });
+    const missing = [chunk("Missing environment variable: "), chunk("`OPENAI_API_KEY`.\n")];
+    const run = async (updates: Uint8Array[], beforePrompt: Uint8Array[] = [], stopReason = "end_turn") => {
+      const { transport, writes } = terminalFixture([
+        frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+        ...beforePrompt,
+        frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }),
+        ...updates,
+        frame({ jsonrpc: "2.0", id: 3, result: { stopReason, usage: null, _meta: { quota: { token_count: null, model_usage: [] }, private: "fixture-secret" } } }),
+      ], true, officialHarness("codex")!);
+      const events = await collectPrompt(await transport.start({ ...acpRequest, model: "default", continueTruncatedText: true }));
+      expect(writes.filter(item => item.method === "session/prompt")).toHaveLength(1);
+      const terminal = events.at(-1)!;
+      expect(harnessEventTerminal(terminal)).toBe(true);
+      return terminal;
+    };
+    for (const updates of [[info("s"), ...missing], [...missing, info("s")]]) {
+      const terminal = await run(updates);
+      expect(harnessEventOfficialFailure(terminal)).toBe(true);
+      expect(terminal.metadata?.stopReason).toBe("end_turn");
+      expect(harnessFailurePayload(terminal)).toBe("codex-acp-missing-openai-api-key");
+    }
+    expect(harnessFailurePayload(await run([info("s"), chunk("fixture-secret")]))).toBe("codex-acp-system-error");
+    expect(harnessFailurePayload(await run([info("s"), chunk("partial")], [], "max_tokens"))).toBe("codex-acp-system-error");
+    expect(harnessEventOfficialFailure(await run([...missing, info("other")], [info("s")]))).toBe(false);
   });
 
   test("keeps an exhausted ACP reconnect from becoming a successful reply", async () => {

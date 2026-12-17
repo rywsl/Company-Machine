@@ -70,6 +70,12 @@ function isTransportFailureText(text: string | undefined): boolean {
   return typeof text === "string" && /stream disconnected|service unavailable|servers are currently overloaded|response stream|\b503\b/i.test(text);
 }
 
+function codexThreadFailed(event: HarnessEvent): boolean {
+  const update = object(event.metadata?.update);
+  const codex = object(object(update?._meta)?.codex);
+  return update?.sessionUpdate === "session_info_update" && object(codex?.threadStatus)?.type === "systemError";
+}
+
 function mergeCodexProviderConfig(raw: string | undefined, baseUrl: string | undefined, model?: string, effort?: string): string {
   let config: Record<string, unknown> = {};
   if (raw !== undefined) {
@@ -939,6 +945,8 @@ class AcpSession implements HarnessSession {
   async *events(): AsyncIterable<HarnessEvent> {
     const records = new AcpTextRecords();
     let transportFailure: string | undefined;
+    let threadFailed = false;
+    let diagnostic: string | undefined = "";
     let promptId: number | string = PROMPT_ID;
     let receivedText = false;
     try {
@@ -970,9 +978,9 @@ class AcpSession implements HarnessSession {
           const reason = typeof rpcError?.message === "string" ? rpcError.message : rpcError ? "ACP session/prompt returned a JSON-RPC error" : undefined;
           const terminalFailure = reason ?? transportFailure;
           const outcome = acpStopOutcome(stopReason);
-          const tail = records.finish(this.id, !terminalFailure && outcome === "complete");
+          const tail = records.finish(this.id, !terminalFailure && !threadFailed && outcome === "complete");
           if (tail) yield tail;
-          if (this.mayContinueText && receivedText && !tail && !terminalFailure && outcome === "truncated") {
+          if (this.mayContinueText && receivedText && !tail && !terminalFailure && !threadFailed && outcome === "truncated") {
             // Stay in the confirmed session. Never submit the original task again.
             this.mayContinueText = false;
             yield { type: "raw", sessionId: this.id, metadata: { stopReason, continuation: true }, raw: message };
@@ -988,7 +996,10 @@ class AcpSession implements HarnessSession {
             metadata: {
               terminal: true,
               ...(terminalFailure ? { transportError: terminalFailure, reason: terminalFailure } : {}),
-              ...(!terminalFailure && outcome !== "complete" ? { officialFailure: true, outcome,
+              ...(!terminalFailure && threadFailed ? { officialFailure: true, codexThreadStatus: "systemError",
+                reason: diagnostic?.trim() === "Missing environment variable: `OPENAI_API_KEY`."
+                  ? "codex-acp-missing-openai-api-key" : "codex-acp-system-error" }
+                : !terminalFailure && outcome !== "complete" ? { officialFailure: true, outcome,
                 ...(outcome === "invalid" ? { reason: "ACP invalid stop reason: " + (typeof stopReason === "string" ? stopReason.slice(0, 128) : "missing") } : {}),
               } : {}),
               ...(stopReason !== undefined ? { stopReason } : {}),
@@ -1003,6 +1014,13 @@ class AcpSession implements HarnessSession {
         }
         const event = decodeAcpEvent(message);
         if (!event || (event.sessionId && event.sessionId !== this.id)) continue;
+        // Only consider updates received after the prompt. A replayed session may have failed in a previous turn.
+        if (this.definition.id === "codex") {
+          if (codexThreadFailed(event)) threadFailed = true;
+          if (event.type === "text.delta" && event.text && diagnostic !== undefined) {
+            diagnostic = diagnostic.length + event.text.length <= 128 ? diagnostic + event.text : undefined;
+          }
+        }
         if (event.type !== "text.delta") this.mayContinueText = false;
         const terminal = event.type === "session.finished" || event.type === "session.failed";
         if (terminal && message.jsonrpc === "2.0") continue;

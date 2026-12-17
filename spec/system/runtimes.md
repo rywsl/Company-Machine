@@ -17,6 +17,9 @@
 - 实现：`backend/src/harness.ts#harnessEndpointEnv`
 - 实现：`backend/src/acp.ts#AcpTransport`
 - 实现：`backend/src/acp.ts#acpStopOutcome`
+- 实现：`backend/src/acp.ts#codexThreadFailed`
+- 实现：`backend/src/harness.ts#harnessFailurePayload`
+- 实现：`backend/src/operator-faults.ts#unitFaultDetails`
 - 实现：`backend/src/operator-acp-permission.ts#operatorAcpPermission`
 - 实现：`backend/src/acp.ts#defaultAcpSpawn`
 - 实现：`backend/src/harness-local.ts#hostHarness`
@@ -101,7 +104,11 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 
 未启用适配器、无法确认指定模型或要求的会话模式、启动超时及供应方拒绝都应保留失败。验证区分 `RUNTIME_UNAVAILABLE、SESSION_FAILED、TEXT_ONLY_REQUIRED、TIMEOUT` 等原因。Registry 调用可报告 `MODEL_NOT_ALLOWED、TIMEOUT_NOT_INTEGRAL、TRANSCRIPT_FORMAT、TRANSCRIPT_MISSING`。
 
+Codex 在本轮提示发出后通过当前会话的 `session_info_update` 上报 `_meta.codex.threadStatus.type=systemError` 时，即使随后返回 `end_turn` 也判定为执行器故障，禁止接写及交付验收。诊断仅保留 `codex-acp-system-error`。只有同时收到完整的 `OPENAI_API_KEY` 环境变量缺失诊断才细分为 `codex-acp-missing-openai-api-key`。普通正文、其他会话和历史回放不能触发该判断。
+
 ## 7. 验收测试
+
+- 验收：`backend/tests/harness.test.ts#Codex ACP systemError overrides end_turn without trusting ordinary text or replayed diagnostics`
 
 - 验收：`backend/tests/harness-local-status.test.ts#checks full local releases and CLI-only bridges without executing or downloading them`
 
