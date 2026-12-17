@@ -632,10 +632,10 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
 function reported(op: string, value: unknown, scope: Scope): unknown {
   if (setupOperations.has(op) && object(value) && (value.architecture || op === "business.operator.ensure")) {
     const { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, operatorReadiness, status, reviewId,
-      baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
+      baseRevision, declared, architecture, validation, machineReadiness, productionUnits, valid, errors, warnings, field, fields, missingInputs,
       parameters, materialInputs, nextAction, hint, idempotent, unit, conversion, graph } = value;
     return { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, operatorReadiness, status, reviewId,
-      baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
+      baseRevision, declared, architecture, validation, machineReadiness, productionUnits, valid, errors, warnings, field, fields, missingInputs,
       parameters, materialInputs, nextAction, hint, idempotent, unit, conversion, graph };
   }
   if (op === "business.run.parameters") {
@@ -1310,7 +1310,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
                     (_key, item) => typeof item === "string" ? (scope.redactText?.(item) ?? item) : item));
                   return denied(id, payload.code, detail, visible);
                 }
-                if (op === "business.run" && (payload.code === "BUSINESS_RUN_PARAMETERS_INVALID" || payload.code === "FORBIDDEN_SCOPE"
+                if (op === "business.run" && (payload.code === "BUSINESS_RUN_PARAMETERS_INVALID" || payload.code === "BUSINESS_RUN_CONTRACT_INVALID" || payload.code === "FORBIDDEN_SCOPE"
                   || payload.code === operatorFaultVerificationUnavailable)) {
                   const field = typeof payload.field === "string" ? (scope.redactText?.(payload.field) ?? payload.field).slice(0, 192) : undefined;
                   return denied(id, payload.code, detail, field ? { field } : undefined);

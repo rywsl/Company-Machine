@@ -172,7 +172,8 @@ function mergeProjectGraph(current: BusinessArchitecture, before: BusinessArchit
 }
 
 export function setupReadiness(body: Record<string, unknown>, configuration: ReturnType<typeof operatorConfigurationState>) {
-  const missing = [...(body.reserved ? ["architecture"] : []), ...(configuration.reason ? ["scriptOrHarness"] : [])];
+  const missing = [...(body.reserved ? ["architecture"] : []), ...(configuration.reason ? ["scriptOrHarness"] : []),
+    ...(Array.isArray(body.machineReadiness) && body.machineReadiness.some(item => !item.ready) ? ["primaryMachine"] : [])];
   return { ...body, ready: !missing.length, missing, operatorReadiness: configuration,
     nextAction: body.reserved ? "business.architecture.validate" : configuration.reason ? "business.script.update" : "business.units" };
 }
@@ -199,8 +200,10 @@ function ensureOperator(req: SetupRequest, current: BusinessArchitecture, visibl
   const unitId = id ?? operator?.id ?? randomUuid();
   const reservation = id ? undefined : { stage_key: stageKey, project_id: projectId, unit_id: unitId, name: input.name as string };
   const missing = [...(!existing ? ["architecture"] : []), "scriptOrHarness"];
+  const machineReadiness = existing ? validateBusinessArchitecture(current, visible).machineReadiness
+    .filter(item => item.unitId === existing.unitId) : [];
   return { status: reservation ? 201 : 200, reservation, body: {
-    systemId, projectId, stageKey, unitId, primaryOperatorId: unitId, reserved: !existing, idempotent: !!id,
+    systemId, projectId, stageKey, unitId, primaryOperatorId: unitId, reserved: !existing, idempotent: !!id, machineReadiness,
     baseRevision, ready: false, missing, nextAction: !existing ? "business.architecture.validate" : "business.script.update",
     configuration: ["business.script.update", "business.bind"],
   } };
@@ -267,6 +270,7 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
     const localValidation = validateBusinessArchitecture(candidate, [...visible, ...newUnits]);
     if (validation.errors.some(error => !localValidation.errors.includes(error))) return forbidden();
     validation.warnings = localValidation.warnings;
+    validation.machineReadiness = localValidation.machineReadiness;
   }
   const preview = checkRunInputs(candidate, before, validation.errors);
   const detail = { ...preview, ...diagnostics(validation.errors, candidate) };

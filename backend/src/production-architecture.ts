@@ -1,5 +1,6 @@
 import type { BusinessSystem, BusinessUnit } from "./models";
 import { productionQuality, reviewerBinding } from "./production-quality";
+import { primaryMachineReadiness } from "./production-machine";
 
 export const productionLifecycleStates = ["staged", "produced", "validated", "archived", "superseded", "rejected"] as const;
 export type ProductionLifecycleState = typeof productionLifecycleStates[number];
@@ -92,6 +93,7 @@ export type BusinessArchitecture = {
 export type ArchitectureValidation = {
   errors: string[];
   warnings: string[];
+  machineReadiness: ReturnType<typeof primaryMachineReadiness>[];
 };
 
 export type ProductionGraphNode = Record<string, unknown> & { id: string };
@@ -486,7 +488,15 @@ export function resolveArchitecturePorts(architecture: BusinessArchitecture) {
       errors.push("manual input has no system input contract: " + unit.unitId + "." + port.portId);
     }
   }
-  return { roots, outputs, errors };
+  const resolved = outputs.map(entry => {
+    const { unit, port, systemPorts } = entry;
+    const linked = architecture.conversions.some(c => c.sourceUnitId === unit.unitId && c.sourcePortId === port.portId
+      && byId.get(c.targetUnitId)?.inputs.find(input => input.portId === c.targetPortId)?.required !== false);
+    const required = linked || [port, ...systemPorts].some(p =>
+      (p.required ?? (p.acceptance as { required?: boolean } | undefined)?.required) !== false);
+    return { ...entry, required };
+  });
+  return { roots, outputs: resolved, errors };
 }
 
 export function validateBusinessArchitecture(
@@ -602,7 +612,10 @@ export function validateBusinessArchitecture(
   if (architecture.units.length > 1 && !architecture.conversions.length) {
     warnings.push("MULTI_UNIT_NO_CONVERSION: multiple production units are declared without a material conversion edge");
   }
-  return { errors, warnings };
+  const machineReadiness = architecture.units.map(unit => primaryMachineReadiness(architecture.systemId, {
+    ...unit, outputs: resolved.outputs.filter(entry => entry.unit === unit).map(({ port, required }) => ({ ...port, required })),
+  }, byId.get(unit.primaryMachineId)));
+  return { errors, warnings, machineReadiness };
 }
 
 export function architectureInputGraph(architecture: BusinessArchitecture): ArchitectureInputGraph {

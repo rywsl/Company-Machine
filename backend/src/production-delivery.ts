@@ -60,11 +60,10 @@ export type FrozenProduction = Pick<ProductionUnitContract, "unitId" | "stageKey
   digest: string;
 };
 
-function deliveryPort(port: ProductionPort, linkedRequired: boolean, external: ProductionPort[], unit: ProductionUnitContract,
+function deliveryPort(port: ProductionPort, required: boolean, external: ProductionPort[], unit: ProductionUnitContract,
   reviewers: ReadonlyMap<string, BusinessUnit>) {
   const contracts = [port, ...external];
   const rules = contracts.map(p => record(p.acceptance));
-  const required = linkedRequired || contracts.some((p, i) => (p.required ?? rules[i]?.required) !== false);
   const requiredFiles = [...new Set(rules.flatMap(r => {
     const files = r?.requiredFiles ?? r?.required_files;
     return Array.isArray(files) ? files.filter((f): f is string => typeof f === "string") : [];
@@ -111,11 +110,8 @@ export function freezeProduction(architecture: BusinessArchitecture | undefined,
       operatorId: byId.get(c.sourceUnitId)!.primaryOperatorId, sourcePortId: c.sourcePortId, targetPortId: c.targetPortId,
     }));
     const external = externalPorts.filter(entry => entry.unit === unit).map(({ port, refs }) => ({ portId: port.portId, refs }));
-    const outputs = exposed.filter(entry => entry.unit === unit).map(({ port: p, systemPorts }) => {
-      const linked = architecture.conversions.some(c => c.sourceUnitId === unit.unitId && c.sourcePortId === p.portId
-        && byId.get(c.targetUnitId)?.inputs.find(input => input.portId === c.targetPortId)?.required !== false);
-      return deliveryPort(p, linked, systemPorts, unit, reviewers);
-    });
+    const outputs = exposed.filter(entry => entry.unit === unit).map(({ port, required, systemPorts }) =>
+      deliveryPort(port, required, systemPorts, unit, reviewers));
     const { unitId, stageKey, name, purpose, primaryMachineId, primaryOperatorId } = unit;
     const digest = digestBytes(canonicalBytes(JSON.parse(JSON.stringify({ unitId, primaryMachineId, outputs }))));
     result.set(primaryOperatorId, { unitId, stageKey, name, purpose, primaryMachineId, primaryOperatorId, inputs: unit.inputs,
