@@ -48,6 +48,7 @@
 - 验收：`backend/tests/storage-providers.test.ts#SQLite replaces duplicate unit indexes and probes fault evidence by key`
 - 验收：`backend/tests/storage-providers.test.ts#SQLite fetches four eligible Foreman turns and the latest indexed replies`
 - 验收：`backend/tests/storage-bun-sql.test.ts#Bun SQLite upgrades mixed conversion rows and installs fault indexes on reopen`
+- 验收：`backend/tests/storage-bun-sql.test.ts#SQLite conversion indexes tolerate concurrent initialization on one file`
 - 验收：`backend/tests/operator-handoff.test.ts#a permission grant during business pause settles the exact wait without dispatching`
 - 验收：`backend/tests/storage-providers.test.ts#CLI provider dialect normalization runs before binding caller values`
 - 验收：`backend/tests/storage-providers.test.ts#MySQL SQL normalization bounds every indexed legacy text identifier`

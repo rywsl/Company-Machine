@@ -652,7 +652,21 @@ export class AsyncBusinessStore {
     if (this.dbDialect === "sqlite") {
       await this.db.exec("CREATE INDEX IF NOT EXISTS unit_runs_run ON unit_runs(run_id,status,created_at,id)");
       for (const statement of sqliteBusinessIndexes) await this.db.exec(statement);
-      if (await this.db.query(sqliteConversionsNeedUpgrade).get()) await this.db.transaction(upgradeConversions);
+      for (let attempt = 0; await this.db.query(sqliteConversionsNeedUpgrade).get(); attempt++) {
+        // Two controllers can open the same file. Avoid upgrading a shared
+        // read lock: acquire the writer before reading the rows to migrate.
+        try {
+          if (!await this.db.query("SELECT 1 FROM business_conversions LIMIT 1").get()) await this.db.exec(uniqueConversionIndex);
+          else await this.db.transaction(async db => {
+            await db.exec("UPDATE business_conversions SET identity_digest=identity_digest WHERE 0");
+            if (await db.query(sqliteConversionsNeedUpgrade).get()) await upgradeConversions(db);
+          });
+          break;
+        } catch (error) {
+          if (attempt >= 6 || !/database is locked/i.test(providerErrorText(error))) throw error;
+          await Bun.sleep(10 * 2 ** attempt);
+        }
+      }
     } else {
       await upgradeConversions(this.db);
     }
