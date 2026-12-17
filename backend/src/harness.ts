@@ -4,7 +4,7 @@
  * provider authentication remain inside the official Harness.
  */
 
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, posix, resolve } from "node:path";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { PodmanError, resolveContainerImage, runCommand } from "../runtime/podman";
@@ -19,7 +19,7 @@ import { materialInputRoot, materialOutputRoot, type MaterialInputMount } from "
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { operatorMailboxEnv, operatorMailboxTarget, operatorToolManifestEnv, operatorToolManifestTarget, platformContractEnv, platformContractTarget, writeOperatorToolManifest, type OperatorToolManifest as PlatformOperatorToolManifest } from "./platform-contract";
 import { machineWorkspaceEnv, machineWorkspaceTarget } from "./machine-development-types";
-import { stageZCodeProfile, zcodeCliPrefix, zcodeNativeRequirement } from "./zcode-harness";
+import { stageZCodeProfile, zcodeCliPrefix, zcodeContainerProviderFile, zcodeNativeRequirement } from "./zcode-harness";
 import { deepSeekContainerHome, identifyDeepSeekCheckpointEngine, openDeepSeekOperatorCheckpoint, requireDeepSeekCheckpointFiles, type DeepSeekOperatorCheckpoint } from "./deepseek-checkpoint";
 import { objectiveWorkerMcpBridge, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
@@ -272,7 +272,7 @@ export type OfficialProcess = {
 };
 
 type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "delegatedModelPort" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "operatorHarnessAccess" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
-  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; foremanWorkspaceReadOnly?: boolean; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string; localLaunch?: string[] };
+  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; foremanWorkspaceReadOnly?: boolean; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeProviderFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string; localLaunch?: string[] };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
 const SENSITIVE_ENDPOINT_QUERY = /(?:api[_-]?key|secret|token|password|authorization|credential)/i;
@@ -836,7 +836,7 @@ export class OfficialCliTransport implements HarnessTransport {
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "operatorHarnessAccess" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "operatorHarnessAccess" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "zcodeProviderFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
   relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options, relay);
@@ -872,7 +872,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "operatorHarnessAccess" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "operatorHarnessAccess" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "zcodeProviderFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network"> & Partial<Pick<HarnessRelay, "image">>, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
   client = options.containerImage ? selectedContainerClient() : undefined,
 ) {
@@ -923,12 +923,6 @@ function processCommand(
       throw new Error("Kimi provider configuration requires a canonical local Linux container file");
     }
     mounts.push("--mount", `type=bind,source=${options.kimiConfigFile},target=${kimiContainerConfigRoot}/config.toml,readonly`);
-  }
-  if (options.antigravitySettingsFile !== undefined) {
-    if (!canMount || !materialMountPath(options.antigravitySettingsFile)?.isFile()) {
-      throw new Error("Antigravity settings require a canonical local Linux container file");
-    }
-    mounts.push("--mount", `type=bind,source=${options.antigravitySettingsFile},target=/tmp/.gemini/antigravity-cli/settings.json,readonly`);
   }
   if (options.platformContractRoot !== undefined) {
     if ((image && !canMount) || !materialMountPath(options.platformContractRoot)?.isDirectory()) {
@@ -1021,6 +1015,24 @@ function processCommand(
       throw new Error("Trusted Foreman home requires a canonical directory");
     }
     mounts.push("--mount", "type=bind,source=" + options.foremanHome + ",target=/root");
+  }
+  for (const [name, file, target] of [
+    ["ZCode", options.zcodeProviderFile, zcodeContainerProviderFile],
+    ["Antigravity", options.antigravitySettingsFile, `${scratch.HOME}/.gemini/antigravity-cli/settings.json`],
+  ] as const) {
+    if (file === undefined) continue;
+    if (!canMount || !materialMountPath(file)?.isFile()) {
+      throw new Error(name + " settings require a canonical local container file");
+    }
+    // Binding a single file creates root-owned parent directories. Operators
+    // also need to write adjacent session state without changing that file.
+    if (!options.trustedForeman) {
+      const parent = posix.dirname(target);
+      for (const dir of [posix.dirname(parent), parent]) {
+        mounts.push("--tmpfs", dir + ":rw,nosuid,nodev,mode=1777");
+      }
+    }
+    mounts.push("--mount", `type=bind,source=${file},target=${target},readonly`);
   }
   const indexes = new Set<number>();
   if (options.projectSources?.length && !canMount) {
@@ -1143,13 +1155,16 @@ export async function spawnOfficialProcess(
       ...effectiveOptions, env: relay?.env(effectiveOptions.env) ?? effectiveOptions.env, containerImageLaunch: launchImage,
     };
     temporaryConfig = options.zcodeModel !== undefined && (image || launchOptions.env.MAO_ZCODE_BASE_URL || launchOptions.env.OPENAI_API_KEY)
-      ? stageZCodeProfile(options.zcodeModel, options.env, process.env.FACTORY_ROOT ?? join(harnessControlPlaneRoot, ".factory"))
+      ? stageZCodeProfile(options.zcodeModel, launchOptions.env, process.env.FACTORY_ROOT ?? join(harnessControlPlaneRoot, ".factory"), Boolean(image))
       : preparePiConfig(argv, launchOptions) ?? prepareKimiConfig(argv, launchOptions) ?? prepareAntigravityConfig(argv, launchOptions);
     if (temporaryConfig) {
       launchOptions.env = { ...launchOptions.env, ...temporaryConfig.env };
       launchOptions.piModelsFile = temporaryConfig.piModelsFile;
       launchOptions.kimiConfigFile = temporaryConfig.kimiConfigFile;
       launchOptions.antigravitySettingsFile = temporaryConfig.antigravitySettingsFile;
+      launchOptions.zcodeProviderFile = temporaryConfig.zcodeProviderFile;
+      if (options.zcodeModel !== undefined) delete launchOptions.env.OPENAI_API_KEY;
+      delete launchOptions.env.MAO_ANTIGRAVITY_MODEL;
       if (temporaryConfig.kimiConfigFile) {
         delete launchOptions.env.KIMI_API_KEY;
         delete launchOptions.env.KIMI_MODEL_API_KEY;
@@ -1215,7 +1230,7 @@ export async function spawnOfficialProcess(
   }
 }
 
-type TemporaryHarnessConfig = { env: Record<string, string>; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; redactions?: readonly string[]; cleanup: () => void };
+type TemporaryHarnessConfig = { env: Record<string, string>; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeProviderFile?: string; redactions?: readonly string[]; cleanup: () => void };
 
 function preparePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network">): TemporaryHarnessConfig | undefined {
   const configuredBase = options.env.MAO_PI_BASE_URL;
@@ -1315,14 +1330,15 @@ function prepareAntigravityConfig(argv: readonly string[], options: Pick<SpawnOp
   const configDirectory = join(home, ".gemini", "antigravity-cli");
   mkdirSync(configDirectory, { recursive: true, mode: 0o700 });
   const settingsFile = join(configDirectory, "settings.json");
-  const settings = JSON.stringify({ modelProvider: "gemini" });
+  const model = options.env.MAO_ANTIGRAVITY_MODEL;
+  const settings = JSON.stringify({ modelProvider: "gemini", ...(model ? { model } : {}) });
   const cleanup = () => rmSync(home, { recursive: true, force: true, maxRetries: 3 });
   try {
     writeFileSync(settingsFile, settings, { encoding: "utf8", mode: container ? 0o644 : 0o600 });
     const env = {
       GOOGLE_GEMINI_BASE_URL: baseUrl,
       GEMINI_API_KEY: apiKey,
-      ...(container ? { HOME: "/tmp" } : { HOME: home, USERPROFILE: home }),
+      ...(!container ? { HOME: home, USERPROFILE: home } : {}),
     };
     return container
       ? { env: { ...env, ...(options.network === "egress" ? { NODE_USE_ENV_PROXY: "1" } : {}) }, antigravitySettingsFile: settingsFile, redactions: [apiKey], cleanup }
