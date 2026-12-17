@@ -616,7 +616,7 @@ button:disabled {
   margin-bottom: 18px;
 }
 .overview-panel,
-.boundary-panel,
+.constitution-panel,
 .recent-panel,
 .list-panel {
   padding: 22px 24px;
@@ -743,56 +743,31 @@ button:disabled {
   color: var(--faint);
   font-size: 18px;
 }
-.boundary-panel p {
-  margin: 18px 0;
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.75;
-}
-.boundary-chain {
+.constitution-panel {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 12px 0 16px;
-  color: var(--ink);
-  font: 650 10px var(--mono);
-}
-.boundary-chain b {
-  color: var(--faint);
-}
-.boundary-chain span {
-  padding: 7px 9px;
-  border: 1px solid var(--line-soft);
-  border-radius: 8px;
-  background: var(--bg-surface-subtle);
-}
-.boundary-action {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 14px 0 0;
-  border-top: 1px solid var(--line-soft);
-  background: transparent;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
   text-align: left;
+  transition: border-color 0.15s ease;
 }
-.boundary-action strong,
-.boundary-action small {
-  display: block;
+.constitution-panel:hover,
+.constitution-panel:focus-visible {
+  border-color: var(--blue);
 }
-.boundary-action strong {
-  font-size: 12px;
-}
-.boundary-action small {
-  margin-top: 5px;
-  color: var(--faint);
-  font: 9px var(--mono);
-}
-.boundary-action b {
-  color: var(--faint);
+.constitution-title {
   font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+}
+.constitution-text {
+  max-height: 20rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.9;
 }
 .recent-strip {
   display: grid;
@@ -3844,6 +3819,13 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   color: var(--muted);
   font-size: 11px;
   line-height: 1.6;
+}
+.context-drawer.constitution-drawer {
+  bottom: auto;
+  max-height: calc(100dvh - 48px);
+}
+.constitution-drawer p[role="alert"] {
+  color: var(--red);
 }
 .settings-harness-overlay {
   position: fixed;

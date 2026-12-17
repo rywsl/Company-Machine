@@ -1,4 +1,5 @@
 import { thinkingLabel } from "../useThinkingOptions";
+import { basicConstitutionText } from "../../../backend/src/constitution-text";
 import { credentialDraft } from "../harness-settings";
 import { useEffect, useState, type ReactElement } from "react";
 import {
@@ -55,18 +56,6 @@ function statusTone(status: unknown): "good" | "warn" | "bad" | "quiet" {
   if (["waiting", "pending", "requested", "unconfigured", "needs_install", "needs_config"].includes(value)) return "warn";
   if (["offline", "unavailable", "failed", "invalid", "exception"].includes(value)) return "bad";
   return "quiet";
-}
-
-function defaultConstitutionNaturalText(limits: ConstitutionView["limits"]): string {
-  const stationBudget = limits?.find((item) => item.name === "station_budget_usd")?.value;
-  const lineBudget = limits?.find((item) => item.name === "line_budget_usd")?.value;
-  return [
-    "工厂遵守以下边界：",
-    stationBudget === undefined ? "" : `单个工位预算不得超过 ${stationBudget} USD。`,
-    lineBudget === undefined ? "" : `单条产线预算不得超过 ${lineBudget} USD。`,
-    "只有 source 工位可以使用 ingress，只有 sink 工位可以使用 publish 出网，converter 的出网只能是 none 或 providers。",
-    "每个 sink 必须定义幂等键和回执核验。违反这些边界时只追加诊断，不能削弱内核规则。",
-  ].join("");
 }
 
 function constitutionEditedAt(view: ConstitutionView): string | undefined {
@@ -203,7 +192,7 @@ export function SettingsPage({
 
   // Constitution natural-language draft state
   const [constitutionDraft, setConstitutionDraft] = useState<ConstitutionDraft>(bootstrap.constitution.draft ?? {
-    naturalText: defaultConstitutionNaturalText(bootstrap.constitution.limits),
+    naturalText: bootstrap.constitution.naturalText || basicConstitutionText,
     variables: [],
     status: "default",
   });
@@ -238,7 +227,7 @@ export function SettingsPage({
           setConstitutionDraft((current) => current.status === "draft" ? current : draft);
         } else {
           setConstitutionDraft((current) => current.status === "default"
-            ? { ...current, naturalText: defaultConstitutionNaturalText(res.limits) }
+            ? { ...current, naturalText: res.naturalText || basicConstitutionText }
             : current);
         }
         if (res.limits) setConstitutionLimits(res.limits);
