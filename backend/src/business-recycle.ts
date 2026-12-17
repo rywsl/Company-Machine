@@ -53,6 +53,11 @@ const cancelUnboundIngress = cancelIngress + " AND run_id IS NULL";
 const cancelRunIngress = cancelIngress + " AND run_id=?";
 const archiveSystem = "UPDATE business_systems SET status='archived',updated_at=? WHERE id=?";
 const restoreSystem = "UPDATE business_systems SET status=?,updated_at=? WHERE id=?";
+// Another branch may have finished while this completed source was invisible.
+// Only re-evaluate joins, never replace a claimed join or a request for user input.
+const recheckRestoredJoins = `UPDATE factory_run_continuations SET status='pending',reason=NULL
+  WHERE status='waiting_join' AND source_run_id IN (
+    SELECT id FROM business_runs WHERE business_system_id=? AND status='completed')`;
 const insertEntry = `INSERT INTO business_recycle_bin
   (business_system_id,previous_status,deletion_scope,project_count,deleted_at,expires_at) VALUES (?,?,?,?,?,?)`;
 const projectCount = "SELECT COUNT(*) AS total FROM projects WHERE business_system_id=?";
@@ -129,7 +134,7 @@ function planChange(action: Mutation, row: SystemRow | null, entry: BinRow | nul
   if (entry) {
     if (entry.expires_at <= at) return { code: "RECYCLE_EXPIRED", status: 410 };
     if (entry.deletion_scope === "unit_only") statements.push([reattachProjects, id, id], [forgetProjects, id]);
-    statements.push([restoreSystem, entry.previous_status, at, id], [removeEntry, id]);
+    statements.push([restoreSystem, entry.previous_status, at, id], [removeEntry, id], [recheckRestoredJoins, id]);
     return { type: "business-system.restored", statements,
       data: { id, businessSystemId: id, scope: entry.deletion_scope, projectCount: Number(entry.project_count) } };
   }
@@ -201,6 +206,7 @@ type RecycleContext = {
   canManage: boolean;
   allowed: (id: string) => boolean;
   notify?: (event: Event) => void;
+  resumeSource?: (runId: string) => void | Promise<void>;
   stopRun: (id: string) => Promise<void>;
   trackClaims?: boolean;
   stopTurn: (id: string) => Promise<void> | void;
@@ -229,6 +235,11 @@ export async function handleRecycleRequest(request: Request, path: string, conte
   const result = "cancelBusinessRunIn" in store ? await applyAsyncChange(store, action, context.trackClaims ?? false) : applyChange(store, action);
   if ("code" in result) return response({ code: result.code }, result.status);
   context.notify?.(result.event);
+  if (restore && context.resumeSource) {
+    const pending = await store.db.query<{ source_run_id: string }>(`SELECT DISTINCT c.source_run_id FROM factory_run_continuations c
+      JOIN business_runs r ON r.id=c.source_run_id WHERE r.business_system_id=? AND r.status='completed' AND c.status='pending'`).all(id);
+    await Promise.allSettled(pending.map(({ source_run_id }) => context.resumeSource!(source_run_id)));
+  }
   // No worker is interrupted on a validation failure or a transaction rollback.
   const [stopped] = await Promise.all([
     Promise.allSettled(result.stops.map(stop => stopRecycledRun(store, stop, context.stopRun))),

@@ -4195,6 +4195,11 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   flex: 0 0 auto;
   container-type: inline-size;
 }
+@media (width > 720px) {
+  /* Keep form fields and run actions clear of the floating navigation button. */
+  .app-shell.dock-left:not(.sidebar-open) .business-runs-panel { padding-inline-start: 82px; }
+  .app-shell.dock-right:not(.sidebar-open) .business-runs-panel { padding-inline-end: 82px; }
+}
 .business-runs-panel.is-expanded {
   display: flex;
   flex-direction: column;

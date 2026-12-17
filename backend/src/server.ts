@@ -1324,6 +1324,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const result = await handleRecycleRequest(request, url.pathname, {
         store, response, canManage: !trustedMailbox && canMutate(principal, "foreman"),
         allowed: id => canAccessSystem(principal, id),
+        resumeSource: options.dispatchWork === false ? undefined : dispatchFactoryContinuations,
         notify: event => events.notifyCommitted(event),
         stopTurn: id => foreman.stopCancelledTurn(id),
         stopRun: async id => { await Promise.all([operator.cancelRun(id), machineExecutor.cancelRun(id), stopKernelRun(id)]); },

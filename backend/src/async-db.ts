@@ -1530,23 +1530,17 @@ export class AsyncBusinessStore {
         id: project.id + ":operator", businessSystemId: system.id, projectId: project.id,
         kind: "operator", name: project.name + " Operator", status: "pending", metadata: { source: "intake" },
       }, transaction);
-      if (!system.productionArchitecture) {
+      if (!system.productionArchitecture && !system.metadata.graphReleaseId) {
         const authored = system.metadata.graph as { nodes?: unknown[]; edges?: unknown[] } | undefined;
-        const graph = {
+        const shadow = await transaction.query("SELECT 1 FROM business_graph_shadow_cases WHERE business_system_id=? LIMIT 1").get(system.id);
+        const graph = shadow ? authored ?? { nodes: existing.map(({ id, kind }) => ({ id, type: kind })), edges: [] } : {
+          ...authored,
           nodes: [...(Array.isArray(authored?.nodes) ? authored.nodes : existing.map((unit) => ({ id: unit.id, type: unit.kind }))),
             { id: machine.id, type: machine.kind }, { id: operator.id, type: operator.kind }],
           edges: [...(Array.isArray(authored?.edges) ? authored.edges : []), { source: machine.id, target: operator.id, kind: "material" }],
         };
-        const baseReleaseId = typeof system.metadata.graphReleaseId === "string" ? system.metadata.graphReleaseId : undefined;
-        const releaseId = baseReleaseId ? this.uuid() : undefined;
-        const updatedAt = this.timestamp();
-        if (releaseId) {
-          await transaction.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)")
-            .run(releaseId, system.id, json(graph), json(authored), baseReleaseId, updatedAt, updatedAt);
-          await this.appendEventWith(transaction, "business.graph.published", { businessSystemId: system.id, releaseId, baseReleaseId, source: "project-intake" });
-        }
-        await transaction.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
-          .run(json({ ...system.metadata, graph, ...(releaseId ? { graphReleaseId: releaseId } : {}) }), updatedAt, system.id);
+        if (graph !== authored) await transaction.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
+          .run(json({ ...system.metadata, graph }), this.timestamp(), system.id);
       }
       const metadata = { source: "project-intake", business_system_id: system.id, project_id: project.id };
       await this.appendEventWith(transaction, "project.intake.created", { projectId: project.id, businessSystemId: system.id });

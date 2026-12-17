@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, getFactoryContinuations, updateBusinessSystemControl } from "../api";
 import { t, type Locale, type TranslationKey } from "../i18n";
-import type { FactoryContinuation, FactoryJoin, GraphNode } from "../types";
+import type { FactoryContinuation, FactoryJoin } from "../types";
 
 const policies = {
   per_source: "factoryJoinEach", all_success: "factoryJoinAll", any_success: "factoryJoinAny",
@@ -69,8 +69,8 @@ export function FactoryJoinSettings({ locale, source, target, targetId }: {
   </div>;
 }
 
-export function FactoryRunRecords({ items, nodes, locale, disabled, onSelect }: {
-  items: FactoryContinuation[]; nodes: GraphNode[]; locale: Locale;
+export function FactoryRunRecords({ items, locale, disabled, onSelect }: {
+  items: FactoryContinuation[]; locale: Locale;
   disabled: boolean; onSelect: (item: FactoryContinuation) => void;
 }) {
   const pending = items.filter(item => item.status === "waiting_inputs");
@@ -78,7 +78,7 @@ export function FactoryRunRecords({ items, nodes, locale, disabled, onSelect }: 
   if (!pending.length && !other.length) return null;
   const cards = (rows: FactoryContinuation[]) => <div className="business-run-list">
     {rows.map(item => {
-      const source = nodes.find(node => node.id === item.sourceSystemId)?.label ?? item.sourceSystemId;
+      const source = item.sourceSystemName || item.sourceSystemId;
       const waiting = item.status === "waiting_inputs";
       const label = waiting ? "factoryJoinInput" : item.status === "waiting_join" ? "factoryJoinBlocked" : "factoryJoinFailed";
       return <article className="business-run-card" key={item.sourceRunId}>

@@ -957,6 +957,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (principal && (url.pathname === "/api/async/recycle-bin" || url.pathname.startsWith("/api/async/business-systems/"))) {
         const result = await handleRecycleRequest(request, url.pathname, {
           store: business, response, canManage: !mailboxRequest && roleAllowed("foreman"),
+          resumeSource: runId => drainFactoryContinuations(business, dispatchers, runId),
           allowed: hasWholeSystemScope, stopRun: cancelRun, reconcile: async () => (await machineWeb).reconcile(),
           trackClaims: !options.dispatchers?.cancelRun, stopTurn: id => dispatchers.cancelForeman?.(id),
         });

@@ -2386,7 +2386,7 @@ function BusinessRunsPanel({
               </div>
             )}
             {continuationError && <p className="context-note" role="status">{t(locale, "factoryJoinError")}</p>}
-            <FactoryRunRecords items={continuations} nodes={bootstrap.graph.factory.nodes} locale={locale}
+            <FactoryRunRecords items={continuations} locale={locale}
               disabled={Boolean(resumeSource || creatingMode)} onSelect={item => {
                 setResumeSource(item.sourceRunId);
                 setMessage("");

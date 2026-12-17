@@ -30,6 +30,48 @@ function unit(stageKey: string, primaryOperatorId: string, primaryMachineId: str
     retryBoundary: "unit", archivePolicy: "retain" };
 }
 
+test("project intake preserves published input contracts and shadow-controlled graph versions", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-intake-graph-"));
+    const local = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const app = local ?? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      for (const kind of ["published", "shadow", "unreleased"]) {
+        const unitId = "old-" + kind;
+        const inputSchema = { type: "object", properties: { count: { type: "integer" } }, required: ["count"] };
+        const graph = { nodes: [{ id: unitId, type: "operator" }], edges: [], inputSchema };
+        const system = await store.createBusinessSystem({ name: kind, metadata: kind === "unreleased" ? { graph } : {} });
+        await store.createBusinessUnit({ businessSystemId: system.id, name: unitId, id: unitId, kind: "operator", status: "ready", metadata: {} });
+        if (kind === "published") {
+          const release = await store.changeGraphRelease(system.id, { kind: "apply", graph, publicGraph: graph, updatedBy: "fixture" });
+          expect(release.release).toBeDefined();
+        } else if (kind === "shadow") {
+          const draft = await store.changeGraphRelease(system.id, { kind: "draft", graph, offlineSamples: [{
+            unitId, profileId: "operator:claude-code", runtime: "claude-code", model: "fixture-model",
+            image: "local/offline@sha256:" + "a".repeat(64), network: "none", task: "offline", outputDigests: ["sha256:" + "b".repeat(64)],
+          }] });
+          expect(draft.release).toBeDefined();
+        }
+        const before = await store.listGraphReleases(system.id);
+        if ("onboardProject" in store) await store.onboardProject({ name: "Extra", businessSystemId: system.id }, false);
+        else store.createIntake({ name: "Extra", business_system_id: system.id });
+        expect(await store.listProjects(system.id)).toHaveLength(1);
+        expect(await store.listBusinessUnits(system.id)).toHaveLength(3);
+        const current = (await store.getBusinessSystem(system.id))!.metadata.graph as typeof graph;
+        if (kind !== "shadow") expect(current.inputSchema).toEqual(inputSchema);
+        if (kind !== "unreleased") {
+          expect(await store.listGraphReleases(system.id)).toEqual(before);
+          expect(current.nodes.map(node => node.id)).toEqual([unitId]);
+        }
+      }
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
 test("both stores bind runs to the declared architecture and reject stale graph editors", async () => {
   for (const mode of ["sync", "async"]) {
     const root = mkdtempSync(join(tmpdir(), "mao-graph-authority-"));

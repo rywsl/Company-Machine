@@ -329,8 +329,21 @@ async function checkJoins(provider: "sync" | "async") {
     await finish(second);
     const blocked = (await history()).items.filter(row => row.rootRunId === waiting && row.status === "waiting_inputs");
     expect(blocked).toHaveLength(1);
-    expect(blocked[0]).toMatchObject({ sourceRunId: first, policy: "any_success", reason: "FACTORY_INPUT_REQUIRED" });
+    expect(blocked[0]).toMatchObject({ sourceRunId: first, sourceSystemName: expect.stringMatching(/^(left|right)$/), policy: "any_success", reason: "FACTORY_INPUT_REQUIRED" });
     expect(await store.listPendingFactoryRunContinuations(first)).toEqual([]);
+    const recycleSource = async (source: string, during: () => Promise<void>) => {
+      const owner = (await store.getBusinessRun(source))!.businessSystemId;
+      const name = (await store.getBusinessSystem(owner))!.name;
+      const endpoint = "http://localhost/api/v1/business-systems/" + owner;
+      expect((await app.fetch(new Request(endpoint, { method: "DELETE", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scope: "unit_and_projects", confirmation: "Confirm delete " + name }) }))).status).toBe(200);
+      await during();
+      expect((await app.fetch(new Request(endpoint + "/restore", { method: "POST" }))).status).toBe(200);
+    };
+    await recycleSource(first, async () => {
+      expect((await history()).items.some(row => row.sourceRunId === first)).toBe(false);
+    });
+    expect((await history()).items.find(row => row.sourceRunId === first)?.status).toBe("waiting_inputs");
     const resume = (count?: number) => launch(app, d, { mode: "start", continuation: { sourceRunId: first },
       parameters: count === undefined ? undefined : { count } });
     expect((await resume()).status).toBe(400);
@@ -341,6 +354,24 @@ async function checkJoins(provider: "sync" | "async") {
     expect((await store.listUnitRuns(child.id))[0].inputs).toEqual([resumed[0].ok ? "count=2" : "count=3"]);
     expect((await history()).items.find(row => row.sourceRunId === first)).toMatchObject({ childRunId: child.id, status: "started" });
     expect(await store.listBusinessRuns(d)).toHaveLength(5);
+    await store.updateBusinessSystemMetadata(d, { graph: { nodes: [{ id: "destination" }], edges: [] } });
+    const interrupted = await start(a, "all_success");
+    const [early, later] = await branches(interrupted);
+    await finish(early);
+    await recycleSource(early, async () => {
+      await finish(later);
+      expect((await history()).items.find(row => row.sourceRunId === later)?.status).toBe("waiting_join");
+      expect(await store.listBusinessRuns(d)).toHaveLength(5);
+    });
+    // The synchronous fixture disables automatic dispatch. Its committed work must survive for recovery.
+    if (sync) expect((await store.listPendingFactoryRunContinuations(early)).map(row => row.targetSystemId)).toEqual([d]);
+    for (const row of await store.listPendingFactoryRunContinuations(early)) {
+      await store.resolveFactoryRunContinuation(early, row.targetSystemId, { metadata: {} });
+    }
+    const restored = (await history()).items.filter(row => row.rootRunId === interrupted);
+    expect(restored.map(row => row.status).sort()).toEqual(["skipped", "started"]);
+    expect(restored.find(row => row.status === "started")?.sourceRunIds.sort()).toEqual([early, later].sort());
+    expect(await store.listBusinessRuns(d)).toHaveLength(6);
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });

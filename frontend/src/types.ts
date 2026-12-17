@@ -75,6 +75,7 @@ export interface FactoryContinuation {
   sourceRunId: string;
   sourceRunIds: string[];
   sourceSystemId: string;
+  sourceSystemName: string;
   targetSystemId: string;
   rootRunId: string;
   policy: FactoryJoin;
