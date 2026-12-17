@@ -6,6 +6,8 @@ import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
 import type { OfficialSpawn } from "../src/harness";
 import { request } from "../src/legacy/factoryctl";
+import { operatorLoginTicket } from "../src/operator-browser-login";
+import { completeBrowserResource } from "../src/business-resource-grants";
 import type { AcpSpawn } from "../src/acp";
 import { AsyncOperatorCoordinator } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -94,7 +96,7 @@ async function replacementFixture(mode: string, existing?: SqliteStore | AsyncBu
     expect(result.body).toMatchObject({ validation: { errors: [] } });
   };
   await publish("mach-extract");
-  const blocked = async (resource = false) => {
+  const blocked = async (resource = false, requiredResource = arch.units[0].primaryMachineId) => {
     const run = await f.start({ source: "上海火锅" });
     const attempt = store instanceof SqliteStore
       ? store.claimUnitRun(run.id, "extract", "claim", { token: "claim", scope: "fixture", pid: process.pid })!
@@ -102,7 +104,7 @@ async function replacementFixture(mode: string, existing?: SqliteStore | AsyncBu
     if (resource) {
       const signal = { runId: run.id, unitRunId: attempt.id, unitId: attempt.unitId, businessSystemId: system.id,
         projectId: machine.projectId, kind: "resource_request", severity: "blocking", summary: "主 Machine 未就绪",
-        requiredResource: arch.units[0].primaryMachineId, refs: [], source: "harness", requiresAction: true, dedupeKey: attempt.id } as const;
+        requiredResource, refs: [], source: "harness", requiresAction: true, dedupeKey: attempt.id } as const;
       if (store instanceof SqliteStore) store.waitForOperatorPermission({ ...signal, refs: [] }, [], "claim");
       else await store.recordOperatorSignalAndWake(signal, "claim", "waiting-foreman-action");
     } else {
@@ -157,6 +159,40 @@ test("rebuilding a replaced primary preserves inputs and verifies only the repla
       expect((await store.getActionRequest(actionId))?.status).toBe("resolved");
       expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ businessStatus: "verified" });
       expect((await store.getBusinessRun(source.runId))?.status).toBe("cancelled");
+    } finally { await store.close(); }
+  }
+});
+
+test("a login request may rebuild a changed primary only after the same card is applied and the browser grant is live", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, blocked, publish } = await replacementFixture(mode);
+    try {
+      const name = "SITE_LOGIN";
+      const { source, actionId } = await blocked(true, name);
+      const signalId = (await store.getActionRequest(actionId))!.sourceId;
+      const ticket = operatorLoginTicket({ id: signalId, projectId: source.projectId, businessSystemId: system.id },
+        { name, purpose: "搜索", entry: "https://example.org/login" });
+      await store.db.query(ticket.sql).run(...ticket.params);
+      await store.createHumanActionCard(ticket.card);
+      await publish("mach-parallel");
+      expect(await store.claimForemanMessage(source.inboxId, "repair")).toBeDefined();
+      const recover = async () => store.rebuildBusinessRun(system.id, source);
+      await expect(recover()).rejects.toMatchObject({ code: "RUN_REBUILD_UNAVAILABLE" });
+      if (store instanceof SqliteStore) store.finishForemanTurn(source.inboxId, { claimToken: "repair" });
+      else await store.replyForemanMessage(source.inboxId, "login", {}, "repair");
+      await store.db.query("UPDATE browser_authorizations SET status='finishing' WHERE id=?").run(signalId);
+      expect(await completeBrowserResource(store, { signalId, name, accountId: ticket.card.payload.accountId })).toEqual([]);
+      await store.db.query("UPDATE browser_authorizations SET status='applied' WHERE id=?").run(signalId);
+      await store.db.query("UPDATE human_action_cards SET status='applied' WHERE source_ref=?").run(signalId);
+      expect(await store.retryWaitingForemanAction(source.runId, source.unitRunId, actionId)).toMatchObject({ status: "queued" });
+      expect(await store.claimForemanMessage(source.inboxId, "repair-2")).toBeDefined();
+      await store.db.query("UPDATE business_resource_grants SET revoked_at=? WHERE binding_name=?").run(store.timestamp(), name);
+      await expect(recover()).rejects.toMatchObject({ code: "RUN_REBUILD_UNAVAILABLE" });
+      await store.db.query("UPDATE business_resource_grants SET revoked_at=NULL WHERE binding_name=?").run(name);
+      const result = await recover();
+      const receipt = "receipt" in result ? result.receipt : result;
+      expect(receipt).toMatchObject({ sourceRunId: source.runId, sourceAttempt: 1 });
+      expect((await store.listUnitRuns(receipt.id))[0].inputs).toEqual(["source=上海火锅"]);
     } finally { await store.close(); }
   }
 });
