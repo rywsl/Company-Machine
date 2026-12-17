@@ -10,7 +10,8 @@ import type { AttemptBrowserVision } from "./browser-vision";
 import { machineDevelopmentOperations, machineOwnershipDigest, privateMachineTrial, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { ResearchBrowserRuntime } from "./research-browser";
 import { browserCapabilityOperations, sessionBrowserActions, machineBrowserActions } from "./browser-capabilities";
-import { evaluateDelivery, frozenProduction, productionInputs, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow } from "./production-delivery";
+import { evaluateDelivery, frozenProduction, productionInputs, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type ReviewRequest, type SourceRow } from "./production-delivery";
+import { reviewPassed, reviewerBinding } from "./production-quality";
 import { sanitizePortableValue } from "./portable-sanitizer";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
@@ -69,13 +70,8 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
     : !primaryMachineId || machine ? undefined : !runtime ? "Machine 调用服务不可用"
     : !assigned?.machineRef || assigned.status !== "ready" ? "主 Machine 尚未发布或未就绪" : "主 Machine 或其依赖账号未授权或不可用";
   const bindings = contract && productionInputs(contract, await store.db.query<SourceRow>(selectSources).all(attempt.runId))?.bindings;
-  const products = await store.db.query<ProductRow & { metadata: string; kind: string; ref: string }>(selectProducts).all(attempt.id, attempt.attempt);
-  const receipt = evaluateDelivery(attempt, unit, contract, products, row => {
-    const item = row as typeof products[number];
-    const stored = JSON.parse(item.metadata);
-    return { ...stored, id: row.id, kind: item.kind, ref: item.ref, recordType: stored.record_type ?? stored.recordType,
-      metadata: stored.metadata ?? stored };
-  }, true);
+  const products = await store.db.query<ProductRow>(selectProducts).all(attempt.id, attempt.attempt);
+  const receipt = evaluateDelivery(attempt, unit, contract, products, true);
   const faults = await store.db.query<{ reason: string; attempt: number }>(
     "SELECT reason,attempt FROM operator_faults WHERE unit_run_id=? AND status IN ('open','waiting_human') ORDER BY attempt DESC LIMIT 10",
   ).all(attempt.id);
@@ -96,6 +92,41 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
     receipts: receipt.accepted, outstanding: receipt.error, faults,
     previousProducts: previous.map(row => ({ attempt: Number(row.attempt), artifactId: row.artifact_id, portId: row.port_id, callId: JSON.parse(row.producer).callId })),
   };
+}
+
+type ReviewSummary = { artifactId: string; machineId: string; callId: string; passed: boolean };
+async function reviewProducts(runtime: AuthoredMachineRuntime, store: OperatorStore, unit: BusinessUnit,
+  attempt: UnitRun, caller: AuthoredMachineCaller, result: AuthoredMachineResult, active: () => boolean | Promise<boolean>,
+  log: (event: string, data: Record<string, unknown>) => unknown) {
+  const contract = frozenProduction({ production_contract: caller.productionContract });
+  const reviews: ReviewSummary[] = [];
+  if (!contract?.outputs.some(port => port.quality?.reviewer)) return reviews;
+  const pending: ReviewRequest[] = [];
+  const rows = await store.db.query<ProductRow>(selectProducts).all(attempt.id, attempt.attempt);
+  evaluateDelivery(attempt, unit, contract, rows, true, request => {
+    if (request.input.artifact.producer?.callId === result.callId) pending.push(request);
+  });
+  for (const { reviewer, input, decision } of pending) {
+    const artifactId = input.artifact.id;
+    const { machineId, sourceRef, tool } = reviewer;
+    if (decision) {
+      reviews.push({ artifactId, machineId, callId: decision.callId, passed: decision.passed });
+      continue;
+    }
+    const machine = await store.getBusinessUnit(machineId);
+    const binding = reviewerBinding(reviewer, machine, caller.businessSystemId);
+    const project = binding && machine?.projectId ? await store.getProject(machine.projectId) : undefined;
+    if (!machine || !binding || !project || binding.sourceRef !== sourceRef || binding.definition !== reviewer.definition
+      || binding.projectId !== reviewer.projectId || machineId === contract.primaryMachineId) {
+      throw new FactoryError("MACHINE_REVIEW_UNAVAILABLE", "请厂长核对独立质检 Machine 的发布版本、工具和权限后重新运行");
+    }
+    const checked = await runtime.invokeWithReceipt({ machine, project, caller, input, active, sourceRef, tool,
+      requestId: artifactId, review: { artifactId, attempt: attempt.attempt }, reviewFiles: input.artifact.files });
+    const summary = { artifactId, machineId, callId: checked.callId, passed: reviewPassed(checked.output) };
+    reviews.push(summary);
+    await log("operator.machine.review.finished", { runId: attempt.runId, unitRunId: attempt.id, attempt: attempt.attempt, ...summary });
+  }
+  return reviews;
 }
 
 /** Capabilities of a single claimed Operator attempt. The guest supplies only the target and input. */
@@ -280,10 +311,12 @@ export function operatorMachines(
         }
       }
       const productionContract = (await store.db.query<FrozenRow>(selectFrozen).get(attempt.id))?.production_contract;
+      const invocation = { ...caller, ownerToken, revisionId, attempt: attempt.attempt, productionContract, unitInputs: attempt.inputs };
       const result = await runtime.invokeWithReceipt({ machine, project,
-        caller: { ...caller, ownerToken, revisionId, attempt: attempt.attempt, productionContract, unitInputs: attempt.inputs }, requestId, input, tool,
+        caller: invocation, requestId, input, tool,
         sourceRef: trial?.sourceRef, ownershipDigest, trial,
         revisionId, accessGranted, active: accessGranted ? async () => await active() && await grant() : active });
+      let reviews: ReviewSummary[] = [];
       if (!trial && result.products.length && recordProducts) {
         if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "工位已失效，请在重试时使用原请求编号补办登记");
         try { await recordProducts({ machine, caller, requestId, result, products: result.products }); }
@@ -291,11 +324,12 @@ export function operatorMachines(
           const code = error instanceof Error && /^MACHINE_[A-Z_]+/.test(error.message) ? error.message.split(":")[0] : "MACHINE_OUTPUT_REGISTRATION_PENDING";
           throw new FactoryError(code, "Machine 已执行。请核对授权和产物，使用原 requestId 和输入补办登记。");
         }
+        reviews = await reviewProducts(runtime, store, unit, attempt, invocation, result, active, log);
       }
       await log("operator.machine.call.finished", { ...detail, status: "completed", ...(result.ownershipDigest && { ownershipDigest: result.ownershipDigest }) });
       if (trial) return { output: result.output, trial: true, revisionId, ownershipDigest,
         sourceRef: trial.sourceRef, publishedSourceRef: trial.publishedSourceRef };
-      return { output: result.output, ...(result.products.length && { callId: result.callId, requestId, replayed: result.replayed === true,
+      return { output: result.output, ...(reviews.length && { reviews }), ...(result.products.length && { callId: result.callId, requestId, replayed: result.replayed === true,
         originalAttempt: result.originalAttempt ?? attempt.attempt }) };
     } catch (error) {
       await log("operator.machine.call.finished", { ...detail, status: "failed", error: error instanceof FactoryError ? error.code : "AUTHORED_MACHINE_FAILED" });

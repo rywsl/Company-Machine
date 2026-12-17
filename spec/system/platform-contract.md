@@ -16,6 +16,11 @@
 - 实现：`backend/src/run-work-log.ts#readRunWorkLog`
 - 实现：`backend/src/run-work-log.ts#readRunWorkLogAsync`
 - 实现：`backend/src/authored-machine.ts#authoredMachineForCaller`
+- 实现：`backend/src/authored-machine.ts#stageReviewFiles`
+- 实现：`backend/src/authored-machine.ts#productReviewCallId`
+- 实现：`backend/src/authored-machine-state.ts#reviewAuthorization`
+- 实现：`backend/src/authored-machine-state.ts#syncAuthoredMachineState`
+- 实现：`backend/src/authored-machine-state.ts#asyncAuthoredMachineState`
 
 ## 3. 接口
 
@@ -27,6 +32,7 @@
 - `operator.task.get` 无参数，只返回当前工位的任务和收货进度。`machine.list` 可按 `machineId` 在授权范围内查询，主 Machine 带 `primary=true`。
 - 脚本从 `MAO_SCRIPT_INPUT_FILE` 读取 `productionTask` 和本次可用的 `machines`。独立的 `mao.machine_call` JSON 行以 `phase=started|finished` 和相同的 `callId`、`machineId` 记录过程，可带 `input`、`output`、`exitCode` 与失败状态。
 - Bun Machine 默认导出函数接收 `input`、`state`、`caller` 等调用上下文，返回 `{output,products,state}`。业务记录可带 `evidence`，保存来源 URL、采集时间、访问情况等经脱敏的证据。
+- 独立质检 Machine 可在默认导出函数中通过 `reviewFiles` 读取本次送审附件。每项包含原始路径标签 `path`、运行时可读路径 `localPath`、SHA-256 摘要 `digest` 和字节数 `size`。没有附件时省略该字段。普通调用传入的 `input.reviewFiles` 只属于业务输入，不能获得文件访问权。
 
 ## 5. 行为
 
@@ -38,11 +44,21 @@
 
 共享生产工具在执行前校验调用工位的项目和 `productKinds`。接收方只能是当前调用工位绑定的项目，文件限该工位已授权输入。产物登记时重查授权、来源、工具和冻结契约。无项目或未声明产物的旧查询只能返回普通结果。
 
+平台核验文件授权后单独传入送审清单。运行时按 `cas://sha256:…` 引用读取内容，复算摘要并核对已登记的摘要和大小。原路径仅作标签，副本按清单顺序独立命名。容器使用只读的 `/mao/machine-input` 挂载，本机使用每次调用独立的临时副本。Machine 使用 `localPath` 读取，调用结束清理副本。本机进程拥有宿主用户权限，修改副本不会改写原始存储对象。
+
+质检由平台在产物登记后发起。执行、重放和提交时核对工位领取权、当前尝试、主产物登记和同业务的独立质检 Machine。私有试运行不可签发质检回执。质检可以返回判定与证据，不得返回业务产物。调用标识对 `mao.product-review/1`、质检 Machine、固定源码、工具、工位运行、尝试、产物标识和规范输入摘要组成的有序数组计算 SHA-256。普通调用使用单独的标识规则。
+
+每个 `unit_run_id、attempt、artifact_id` 只允许一条 `unit_product_reviews` 记录，通过 `call_id` 关联 `authored_machine_calls`。关联、回执和共享状态同事务提交。相同质检重试可复用结果，输入、文件清单或绑定发生变化时拒绝复用。新的工位尝试需要重新质检。生产单元到期清理时按所属工位运行清理质检关联与对应调用回执。
+
 同一工位使用原请求 ID 重试时，控制面比对原输入、工具声明、实际源码、归属和契约。首次执行已提交但登记中断时只补登记。跨尝试复用保留首次生产证明并新增复用关系，不能据此核销 Machine 生产故障。
 
 ## 6. 错误
 
 失效或不支持的邮箱操作会被拒绝。`tool.list` 将 `tool.html.print` 标为 `MACHINE_ONLY_OUTPUT`，直接调用报 `OPERATOR_TOOL_FORBIDDEN`。调用方失去领取权后不能继续提交共享状态。
+
+送审文件无法读取、引用无效、摘要或大小不符时，在执行入口前返回 `AUTHORED_MACHINE_REVIEW_FILE`。
+
+质检授权、尝试或独立性核对失败返回 `AUTHORED_MACHINE_REVIEW_FORBIDDEN`。质检返回业务产物时拒绝提交并报告 `AUTHORED_MACHINE_REVIEW_PRODUCTS`。
 
 ## 7. 验收测试
 
@@ -53,6 +69,9 @@
 - 验收：`backend/tests/business-runtime.test.ts#work log polls advance across empty ranges without skipping the next matching unit`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine pins an archived source and commits shared state and idempotent replies`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine tools return product drafts through the receipt while the public invoke hides them`
+- 验收：`backend/tests/authored-machine.test.ts#local review Machines read verified copies without exposing the blob store or trusting input paths`
+- 验收：`backend/tests/authored-machine.test.ts#container review descriptors point only to verified files in the read-only runner mount`
+- 验收：`backend/tests/authored-machine.test.ts#product reviews bind the active owner and attempt and commit one independent receipt atomically`
 - 验收：`backend/tests/machine-output-evidence.test.ts#Machine outputs preserve generic evidence alongside business record fields`
 
 检查工具发现、过程日志、固定来源、共享状态与重放，并核对公开结果隐藏产物草稿且收货记录保留证据。

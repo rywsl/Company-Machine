@@ -282,7 +282,7 @@ async function checkJoins(provider: "sync" | "async") {
     const history = async () => {
       const response = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + d + "/continuations"));
       expect(response.status).toBe(200);
-      return await response.json() as { factory_join: string; items: { rootRunId: string; sourceRunId: string; status: string; policy: string; sourceRunIds: string[] }[] };
+      return await response.json() as { factory_join: string; items: { rootRunId: string; sourceRunId: string; sourceSystemName: string; status: string; policy: string; sourceRunIds: string[] }[] };
     };
     expect((await setJoin("invalid")).status).toBe(400);
     expect((await history()).factory_join).toBe("per_source");
@@ -329,7 +329,8 @@ async function checkJoins(provider: "sync" | "async") {
     await finish(second);
     const blocked = (await history()).items.filter(row => row.rootRunId === waiting && row.status === "waiting_inputs");
     expect(blocked).toHaveLength(1);
-    expect(blocked[0]).toMatchObject({ sourceRunId: first, sourceSystemName: expect.stringMatching(/^(left|right)$/), policy: "any_success", reason: "FACTORY_INPUT_REQUIRED" });
+    expect(blocked[0]).toMatchObject({ sourceRunId: first, policy: "any_success", reason: "FACTORY_INPUT_REQUIRED" });
+    expect(blocked[0].sourceSystemName).toMatch(/^(left|right)$/);
     expect(await store.listPendingFactoryRunContinuations(first)).toEqual([]);
     const recycleSource = async (source: string, during: () => Promise<void>) => {
       const owner = (await store.getBusinessRun(source))!.businessSystemId;

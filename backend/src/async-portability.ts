@@ -1,4 +1,5 @@
 import { restorePublications } from "./archive-publications";
+import { validatePortableReviewers } from "./portable-reviewers";
 import { missingArchiveBindings, recordArchiveInstallation, type ArchiveInstallation } from "./archive-workflow";
 import { missingArchiveReviewResources, type ArchiveReviewContext } from "./archive-review";
 import { captureArchiveContinuity, restoreArchiveStates, restoreIngressReceipts } from "./archive-continuity";
@@ -128,6 +129,7 @@ export async function installPortableRegistry(document: Json, root: string | und
 export function validatePortableBusinessDocument(document: Json, validateGraph?: (graph: unknown) => string | undefined): void {
   const source = object(document.system);
   if (document.schema !== schema || typeof source?.name !== "string" || !source.name.trim()) throw new Error("business system document schema or name is invalid");
+  validatePortableReviewers(document);
   const graph = document.graph ?? object(source.metadata)?.graph;
   const error = graph === undefined ? undefined : validateGraph?.(graph);
   if (error) throw new Error("business system graph is invalid: " + error);
@@ -213,7 +215,7 @@ function rows(value: unknown, name: string): Json[] {
   return value as Json[];
 }
 
-function rewrite(value: unknown, ids: Map<string, string>): unknown {
+function rewrite(value: unknown, ids: Map<string, string>, field = ""): unknown {
   if (typeof value === "string") {
     if (/^cas:\/\/sha256:[a-f0-9]{64}$/.test(value)) return value;
     const direct = ids.get(value);
@@ -223,7 +225,8 @@ function rewrite(value: unknown, ids: Map<string, string>): unknown {
   }
   if (Array.isArray(value)) return value.map((item) => rewrite(item, ids));
   const record = object(value);
-  if (record) return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, rewrite(item, ids)]));
+  if (record) return Object.fromEntries(Object.entries(record).map(([key, item]) =>
+    [key, field === "acceptance" && (key === "reviewTool" || key === "criteria") ? item : rewrite(item, ids, key)]));
   return value;
 }
 
@@ -305,7 +308,7 @@ export async function exportAsyncBusinessSystem(
   const conversions = await store.listBusinessConversions(businessSystemId);
   const runs = [];
   for (const run of await store.listBusinessRuns(businessSystemId)) runs.push({ ...run, units: await store.listUnitRuns(run.id) });
-  const { graph, portability: _portability, ...metadata } = system.metadata;
+  const { graph, graphReleaseId: _localRelease, portability: _portability, ...metadata } = system.metadata;
   const credentialBindings = composition && await captureArchiveCredentialBindings(store.db, businessSystemId,
     new Set(projectDocuments.flatMap(project => project.secretRequests.map(request => request.id))), async (ref, name) => {
       const value = vaultValues.get(ref) ?? await readSecret(ref);
@@ -449,7 +452,7 @@ export async function importAsyncBusinessSystem(
     if (error) throw new Error("business system graph is invalid after import: " + error);
   }
   const importRows = async (database: AsyncStateDatabase) => {
-    const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, portability: _oldPortability,
+    const { graph: _oldGraph, graph_updated_by: _oldBy, graphReleaseId: _localRelease, imported_runs: _oldRuns, portability: _oldPortability,
       bundleInstallationId: _oldBundle, bundleMemberKind: _oldMember, bundleSourceId: _oldSource, packageInstallationId: _oldPackage,
       archiveReviewMissing: _oldReviewMissing, kernel, ...restMetadata } = sourceMetadata;
     const kernelFields = object(importValue(kernel));

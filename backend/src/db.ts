@@ -51,7 +51,7 @@ import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinks
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { restoreDeliveryHistory } from "./production-history";
-import { evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
+import { deliveryAvailable, evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectArtifactGate, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
 import { architectureGraph, architectureInputGraph, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, runInputFileFromRow, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, selectRunUpstreamInputFiles, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunInputFileRow, type RunMaterialReference } from "./factory-run-inputs";
 import { foremanExperienceSchema } from "./foreman-experience";
@@ -1535,7 +1535,8 @@ export class SqliteStore {
       const missingExternalInputs = architecture ? architectureInputGraph(architecture).missingExternalInputs : [];
       if (missingExternalInputs.length) throw new Error("BUSINESS_INPUT_CONTRACT_MISSING");
       const runInputs = businessRunInputs(inputGraph, [...inputs, ...(options?.rawInputs ?? []), ...(selected?.refs ?? [])], options?.parameters);
-      const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived" && !callableMachineUnit(unit));
+      const availableUnits = this.listBusinessUnits(businessSystemId);
+      const units = availableUnits.filter((unit) => unit.status !== "archived" && !callableMachineUnit(unit));
       const graph = this.businessGraph(businessSystemId);
       const executionUnits = graph.nodes ? units.filter((unit) => graph.nodes!.has(unit.id)) : units;
       if (options?.mailboxProjectId) {
@@ -1555,7 +1556,8 @@ export class SqliteStore {
       this.db.query("INSERT INTO business_run_graphs (run_id, edges, nodes) VALUES (?,?,?)")
         .run(run.id, json(edges), graph.nodes ? json([...graph.nodes]) : null);
       this.indexRunEdges(run.id, edges);
-      const contracts = freezeProduction(architecture, architecture ? this.resolveBusinessRunMaterialRefs(businessSystemId, run.id, runInputs) : []);
+      const contracts = freezeProduction(architecture, architecture ? this.resolveBusinessRunMaterialRefs(businessSystemId, run.id, runInputs) : [],
+        new Map(availableUnits.map(unit => [unit.id, unit])));
       const insert = this.db.query("INSERT INTO unit_runs (id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at,production_contract) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?,?)");
       for (const unit of executionUnits) {
         const contract = contracts.get(unit.id);
@@ -1670,7 +1672,7 @@ export class SqliteStore {
     const invalid: string[] = [];
     for (const ref of new Set(refs)) {
       if (!/^(?:artifact|material|record):\/\//.test(ref)) continue;
-      const record = this.resolveBusinessMaterialRefs(businessSystemId, [ref])[0]?.record;
+      const record = this.resolveBusinessMaterialRefs(businessSystemId, [ref], requireComplete)[0]?.record;
       if (!record || (requireComplete && record.status === "partial")) invalid.push(ref);
     }
     return invalid;
@@ -1692,9 +1694,10 @@ export class SqliteStore {
   resolveBusinessRunMaterialRefs(businessSystemId: string, runId: string, refs: readonly string[]): RunMaterialReference[] {
     const upstream = this.db.query(selectRunUpstreamInput);
     const files = this.db.query<RunInputFileRow>(selectRunUpstreamInputFiles);
-    return this.resolveBusinessMaterialRefs(businessSystemId, refs).map(({ ref, record }) => {
+    return this.resolveBusinessMaterialRefs(businessSystemId, refs, true).map(({ ref, record }) => {
       const granted = upstream.get(runId, businessSystemId, ref);
       if (!granted) return { ref, record };
+      if (!deliveryAvailable(granted)) return { ref };
       const artifact = this.artifactFromRow(granted);
       const upstreamFiles = artifact.files?.length ? files.all(runId, businessSystemId, ref).map(runInputFileFromRow) : [];
       return { ref, record: artifact, upstream: true, upstreamFiles };
@@ -2687,8 +2690,9 @@ export class SqliteStore {
       const attempt = this.unitRunFromRow(current);
       const contract = frozenProduction(current);
       const products = this.db.query<ProductRow>(selectProducts).all(id, attempt.attempt);
-      receipt = evaluateDelivery({ ...attempt, outputs: outputs ?? attempt.outputs }, definition, contract, products, row => this.artifactFromRow(row));
+      receipt = evaluateDelivery({ ...attempt, outputs: outputs ?? attempt.outputs }, definition, contract, products);
       if (receipt.error) { status = "failed"; error = receipt.error; }
+      else if (contract) outputs = receipt.accepted.map(item => item.ref);
       if (!contract && definition.kind === "operator" && receipt.outputContract) {
         const snapshot = this.db.query<{ binding: string }>("SELECT binding FROM operator_binding_snapshots WHERE unit_run_id=? AND attempt=?")
           .get(id, attempt.attempt);
@@ -2999,8 +3003,8 @@ export class SqliteStore {
           metadata: {
             schema: "mao.business-record/1",
             machine_output: true,
-            ...(product.evidence && typeof product.evidence === "object" && !Array.isArray(product.evidence) ? { evidence: product.evidence } : {}),
             ...(product.metadata && typeof product.metadata === "object" ? product.metadata as Record<string, unknown> : {}),
+            ...(product.evidence && typeof product.evidence === "object" && !Array.isArray(product.evidence) ? { evidence: product.evidence } : {}),
             ...(productPortId(product) && { portId: productPortId(product) }),
           },
         });
@@ -3223,21 +3227,22 @@ export class SqliteStore {
     return refs.filter(ref => Boolean(local.get(projectId, ref.replace(/^(?:artifact|record|material):\/\//, ""), ref)));
   }
 
-  resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[]): Array<{ ref: string; record?: Artifact }> {
+  resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[], requireDelivery = false): Array<{ ref: string; record?: Artifact }> {
+    const gate = requireDelivery ? ", " + selectArtifactGate : "";
     const byId = this.db.query(`
-      SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id = artifact.project_id
+      SELECT artifact.*${gate} FROM artifacts AS artifact JOIN projects AS project ON project.id = artifact.project_id
       WHERE artifact.id=? AND project.business_system_id=? AND NOT EXISTS (
         SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
     `);
     const byRef = this.db.query(`
-      SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id = artifact.project_id
+      SELECT artifact.*${gate} FROM artifacts AS artifact JOIN projects AS project ON project.id = artifact.project_id
       WHERE artifact.ref=? AND project.business_system_id=? AND NOT EXISTS (
         SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
       ORDER BY artifact.created_at DESC,artifact.id DESC LIMIT 1
     `);
     return [...new Set(refs)].map((ref) => {
       const row = byId.get(ref.replace(/^(?:artifact|record|material):\/\//, ""), businessSystemId) ?? byRef.get(ref, businessSystemId);
-      return { ref, record: row ? this.artifactFromRow(row) : undefined };
+      return { ref, record: row && deliveryAvailable(row) ? this.artifactFromRow(row) : undefined };
     });
   }
 

@@ -19,6 +19,8 @@
 - 实现：`backend/src/business-bundle-installation.ts#rollbackBundleInstallation`
 - 实现：`backend/src/business-bundle-installation.ts#recoverBundleStops`
 - 实现：`backend/src/async-portability.ts#acceptAsyncBusinessSystem`
+- 实现：`backend/src/portable-reviewers.ts#validatePortableReviewers`
+- 实现：`backend/src/business-portability.ts#portableUnitMetadata`
 
 ## 3. 接口
 
@@ -65,6 +67,12 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 
 管理员只能回退尚未验收的安装。回退在同一事务内取消未结束的运行，撤销派发和工位认领，关闭连接器，归档隐藏成员，记录 `rolled_back` 和待停止的运行 ID。提交后通知使用中的调度器停止执行，失败的停止请求保留在 `archive_bundle_stops`，重启或重试回退时再处理。已完成的外部操作不会自动撤销。两种终态均不可切换到另一终态。
 
+### 质检 Machine 的迁移
+
+导入前，归档按成员合并工位输出与对应系统输出的质量要求。主观验收必须绑定本成员已发布的独立质检 Machine，且指定工具必须存在。不能借用另一成员、源工厂或买方已有的同名 Machine。仅声明必交文件、是否必交或有效数值条件时，无需单独配置质检 Machine。
+
+`acceptance.reviewMachineId` 随所属业务的工位 ID 一起重映射。工具名、入口路径与验收条件按字面保留，即使它们与源端 ID 同名。新建的 debug 运行冻结买方的 Machine、项目、工具和源码引用。
+
 ## 6. 错误
 
 - 远程状态库不能走本地检查点，返回 `BACKUP_UNSUPPORTED`。活动 Job、未停服务实例、有效的计划、派发或收尾认领可导致目标备份返回 `BACKUP_BUSY`。
@@ -88,6 +96,7 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 - 验收：`backend/tests/business-package.test.ts#bundle acceptance and rollback have one terminal winner and reject incomplete historical receipts`
 - 验收：`backend/tests/business-package.test.ts#default Web archive bridge retains bundle rollback and blocks delayed synchronous claims`
 - 验收：`backend/tests/business-package.test.ts#sync Web archives carry executable contracts and verify with the buyer's local Harness`
+- 验收：`backend/tests/async-portability.test.ts#portable reviewer bindings are member-local and retain literal tool names through debug runs`
 
 Web 回归 `frontend/tests/archive-import.test.ts` 的 `Web package checks replay the started key and parameters even after the form changes` 使用进程内接口检查验收参数与运行键的复用。
 

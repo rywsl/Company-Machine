@@ -136,7 +136,7 @@ export function businessRunParameterContract(graph: unknown): BusinessRunParamet
 }
 
 export class BusinessRunParameterError extends Error {
-  readonly code = "BUSINESS_RUN_PARAMETERS_INVALID";
+  readonly code: "BUSINESS_RUN_PARAMETERS_INVALID" | "BUSINESS_RUN_CONTRACT_INVALID" = "BUSINESS_RUN_PARAMETERS_INVALID";
 
   constructor(reason: string, field?: BusinessRunParameter) {
     super(field ? `「${field.label}」${reason}` : reason);
@@ -148,6 +148,11 @@ export class BusinessRunParameterError extends Error {
   toJSON() {
     return { code: this.code, message: this.message, field: this.field };
   }
+}
+
+/** Configuration failures cannot be repaired by asking for more run inputs. */
+export class BusinessRunContractError extends BusinessRunParameterError {
+  override readonly code = "BUSINESS_RUN_CONTRACT_INVALID" as const;
 }
 
 function isDate(value: string): boolean {

@@ -15,6 +15,10 @@ export const authoredMachineStateSchema = `
   CREATE TABLE IF NOT EXISTS authored_machine_calls (
     id VARCHAR(71) PRIMARY KEY, digest VARCHAR(71) NOT NULL, output TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS unit_product_reviews (
+    unit_run_id VARCHAR(191) NOT NULL, attempt INTEGER NOT NULL, artifact_id VARCHAR(191) NOT NULL,
+    call_id VARCHAR(71) NOT NULL UNIQUE, PRIMARY KEY(unit_run_id,attempt,artifact_id)
+  );
   CREATE TABLE IF NOT EXISTS authored_machine_database_claims (
     id VARCHAR(71) PRIMARY KEY, digest VARCHAR(71) NOT NULL
   );
@@ -29,12 +33,14 @@ type Invocation = {
   machineId: string; sourceRef: string; machineUpdatedAt: string;
   runId: string; unitRunId: string; unitId: string; businessSystemId: string; ownerToken?: string;
   trial?: MachineTrial;
+  review?: { attempt: number; artifactId: string };
 };
 type Commit = Invocation & {
   callId: string; digest: string; revision: number; state: string; output: string;
 };
 export type AuthoredMachineState = {
   assertTrial?(input: Invocation): void | Promise<void>;
+  assertReview?(input: Invocation, callId: string): void | Promise<void>;
   read(machineId: string, trial?: MachineTrial): State | null | Promise<State | null>;
   replay(callId: string): Receipt | null | Promise<Receipt | null>;
   commit(input: Commit): boolean | Promise<boolean>;
@@ -75,6 +81,30 @@ function verifyTrial(row: TrialRow | null, input: Invocation) {
 }
 
 const readReceipt = "SELECT digest,output FROM authored_machine_calls WHERE id=?";
+const readReview = "SELECT call_id FROM unit_product_reviews WHERE unit_run_id=? AND attempt=? AND artifact_id=?";
+const insertReview = "INSERT INTO unit_product_reviews(unit_run_id,attempt,artifact_id,call_id) VALUES (?,?,?,?)";
+const reviewKey = (input: Invocation) => [input.unitRunId, input.review!.attempt, input.review!.artifactId] as const;
+
+function reviewAuthorization(input: Invocation, asyncClaims: boolean, lock = false): [string, ...(string | number)[]] {
+  if (input.trial || !input.ownerToken || !input.review) machineFailure("AUTHORED_MACHINE_REVIEW_FORBIDDEN", "质检需要当前工位的有效归属");
+  const owner = asyncClaims ? "u.session_id=?" : "EXISTS (SELECT 1 FROM unit_run_owners o WHERE o.unit_run_id=u.id AND o.token=?)";
+  return [`SELECT p.producer FROM unit_machine_products p
+    JOIN unit_runs u ON u.id=p.unit_run_id AND u.attempt=p.attempt AND u.status='running'
+    JOIN business_runs r ON r.id=u.run_id AND r.status='running'
+    JOIN business_systems s ON s.id=r.business_system_id AND s.status='active'
+    JOIN business_units m ON m.business_system_id=s.id AND m.kind='machine' AND m.status='ready'
+    WHERE p.unit_run_id=? AND p.attempt=? AND p.artifact_id=? AND u.unit_id=? AND r.id=? AND s.id=?
+      AND m.id=? AND m.machine_ref=? AND m.updated_at=? AND (u.error IS NULL OR u.error<>'project-secret-updated')
+      AND ${owner}${lock ? " FOR UPDATE" : ""}`, ...reviewKey(input), input.unitId, input.runId, input.businessSystemId,
+    input.machineId, input.sourceRef, input.machineUpdatedAt, input.ownerToken];
+}
+
+function verifyReview(input: Invocation, callId: string, product: { producer: string } | null, prior: { call_id: string } | null) {
+  const producer = product && JSON.parse(product.producer)?.machine;
+  if (!producer || producer === input.machineId) machineFailure("AUTHORED_MACHINE_REVIEW_FORBIDDEN", "质检需要当前工位的已登记产物和独立 Machine");
+  if (prior && prior.call_id !== callId) machineFailure("AUTHORED_MACHINE_CALL_CONFLICT", "本次产物已绑定其他质检回执");
+}
+
 const insertReceipt = "INSERT INTO authored_machine_calls(id,digest,output) VALUES (?,?,?)";
 const readDatabaseClaim = "SELECT digest FROM authored_machine_database_claims WHERE id=?";
 const databaseClaim = (dialect: StateDatabase["dialect"]) => dialect === "mysql"
@@ -109,12 +139,17 @@ function writeState(dialect: StateDatabase["dialect"], input: Commit, asyncClaim
 }
 
 export function syncAuthoredMachineState(db: StateDatabase): AuthoredMachineState {
+  const assertReview = (input: Invocation, callId: string) => {
+    const [sql, ...params] = reviewAuthorization(input, false);
+    verifyReview(input, callId, db.query<{ producer: string }>(sql).get(...params),
+      db.query<{ call_id: string }>(readReview).get(...reviewKey(input)));
+  };
   const assertTrial = (input: Invocation) => {
     const [sql, ...params] = trialAuthorization(input, false);
     verifyTrial(db.query<TrialRow>(sql).get(...params), input);
   };
   return {
-    assertTrial,
+    assertTrial, assertReview,
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
     databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),
@@ -124,21 +159,30 @@ export function syncAuthoredMachineState(db: StateDatabase): AuthoredMachineStat
     }).immediate(),
     commit: (input) => db.transaction(() => {
       if (input.trial) assertTrial(input);
+      if (input.review) assertReview(input, input.callId);
       const [sql, ...parameters] = writeState(db.dialect, input, false);
       if (db.query<Receipt>(readReceipt).get(input.callId) || !db.query(sql).run(...parameters).changes) return false;
       db.query(insertReceipt).run(input.callId, input.digest, input.output);
+      if (input.review) db.query(insertReview).run(...reviewKey(input), input.callId);
       return true;
     }).immediate(),
   };
 }
 
 export function asyncAuthoredMachineState(db: AsyncStateDatabase): AuthoredMachineState {
+  const assertReview = async (input: Invocation, callId: string, tx = db, committing = false) => {
+    const lock = committing && (db.dialect === "postgres" || db.dialect === "mysql");
+    if (committing && !lock) await tx.query("UPDATE unit_runs SET attempt=attempt WHERE id=?").run(input.unitRunId);
+    const [sql, ...params] = reviewAuthorization(input, true, lock);
+    verifyReview(input, callId, await tx.query<{ producer: string }>(sql).get(...params),
+      await tx.query<{ call_id: string }>(readReview + (lock ? " FOR UPDATE" : "")).get(...reviewKey(input)));
+  };
   const assertTrial = async (input: Invocation, tx = db, lock = false) => {
     const [sql, ...params] = trialAuthorization(input, true, lock && db.dialect !== "sqlite");
     verifyTrial(await tx.query<TrialRow>(sql).get(...params), input);
   };
   return {
-    assertTrial,
+    assertTrial, assertReview,
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
     databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),
@@ -148,6 +192,7 @@ export function asyncAuthoredMachineState(db: AsyncStateDatabase): AuthoredMachi
     }),
     commit: (input) => db.transaction(async (transaction) => {
       if (input.trial) await assertTrial(input, transaction, true);
+      if (input.review) await assertReview(input, input.callId, transaction, true);
       // Update first so a concurrent writer cannot change this state between
       // the compare-and-swap and the receipt insert.
       const [sql, ...parameters] = writeState(db.dialect, input, true);
@@ -157,6 +202,7 @@ export function asyncAuthoredMachineState(db: AsyncStateDatabase): AuthoredMachi
       if (!written) return false;
       if (await transaction.query<Receipt>(readReceipt).get(input.callId)) throw replayedCall;
       await transaction.query(insertReceipt).run(input.callId, input.digest, input.output);
+      if (input.review) await transaction.query(insertReview).run(...reviewKey(input), input.callId);
       return true;
     }).catch((error) => {
       if (error === replayedCall) return false;

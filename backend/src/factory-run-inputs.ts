@@ -1,4 +1,5 @@
 import type { Artifact } from "./models";
+import { deliveryAvailable, selectArtifactGate } from "./production-delivery";
 import { buildInClause } from "./sql";
 
 export const factoryRunInputSchema = `
@@ -47,7 +48,7 @@ export function parseRawInputRefs(value: unknown) {
 export function factoryInputAssetsQuery(targetId: string, refs?: string[], lock = false) {
   const filter = refs ? buildInClause(refs.map((ref) => reference.exec(ref)?.[1] ?? "")) : undefined;
   return {
-    sql: `SELECT artifact.*, source.id AS source_system_id, source.name AS source_system_name,
+    sql: `SELECT artifact.*, ${selectArtifactGate}, source.id AS source_system_id, source.name AS source_system_name,
       source.metadata AS source_metadata, target.metadata AS target_metadata
       FROM factory_links AS link
       JOIN business_systems AS source ON source.id=link.source_system_id AND source.status IN ('active','disabled')
@@ -94,9 +95,9 @@ const authorizedRunInput = `WITH selected_input AS (
 // The recorded grant survives source retirement. The snapshot is reachable
 // only here, and never participates in current artifact or input selection.
 export const selectRunUpstreamInput = `${authorizedRunInput}
-  SELECT snapshot.* FROM selected_input JOIN business_upstream_artifact_snapshots AS snapshot ON snapshot.id=selected_input.artifact_id
+  SELECT snapshot.*, NULL AS delivery_gate FROM selected_input JOIN business_upstream_artifact_snapshots AS snapshot ON snapshot.id=selected_input.artifact_id
   UNION ALL
-  SELECT artifact.id,artifact.project_id,artifact.source_id,artifact.kind,artifact.ref,artifact.metadata,artifact.created_at
+  SELECT artifact.id,artifact.project_id,artifact.source_id,artifact.kind,artifact.ref,artifact.metadata,artifact.created_at,${selectArtifactGate}
   FROM selected_input JOIN artifacts AS artifact ON artifact.id=selected_input.artifact_id
   WHERE NOT EXISTS (SELECT 1 FROM business_upstream_artifact_snapshots AS snapshot WHERE snapshot.id=artifact.id)`;
 
@@ -160,7 +161,8 @@ export function factoryInputCandidates(assets: readonly FactoryInputAssetRow[], 
   canRead: FactoryInputAccess, fromRow: (row: FactoryInputAssetRow) => Artifact) {
   const byProject = outputsByProject(outputs);
   return assets.flatMap((row) => {
-    if (!canRead(row.source_system_id, row.project_id) || object(row.source_metadata).hidden === true || object(row.target_metadata).hidden === true) return [];
+    if (!canRead(row.source_system_id, row.project_id) || object(row.source_metadata).hidden === true || object(row.target_metadata).hidden === true
+      || !deliveryAvailable(row)) return [];
     const record = fromRow(row);
     if (platformSource(record) || record.sourceId !== undefined || /^(?:material|record|artifact):\/\/ingress\//.test(record.ref)
       || typeof record.metadata.ingress_request_id === "string" || !selectable(record)) return [];

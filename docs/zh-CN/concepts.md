@@ -27,6 +27,14 @@
 
 系统输出的 `artifactKind` 应与目标工位的输出一致。转换两端的产物和物料类型也应一致，并检查双方声明的 Schema 类型是否兼容。
 
+## 如何验收业务质量
+
+在输出端口的 `acceptance.criteria` 中填写 `total >= 100`，主 Machine 在产物的 `evidence.total` 提供数值。平台逐条计算工位和系统的条件。字符串 `"100"`、缺失字段和自报合格都不能代替数值。
+
+对“报告是否专业”这类条件，请厂长先在本系统发布另一台质检 Machine，再用 `acceptance.reviewMachineId` 指定它。需要特定工具时填写 `reviewTool`。缺少配置会阻止发布。质检 Machine 可读取独立的文件副本，需返回 `{ "output": { "passed": true, "evidence": { "reason": "已核对术语和引用" } } }`。业务包安装时会重新绑定质检 Machine。
+
+在当前任务中查看 `operator.task.get` 的 `outstanding` 和 `receipts`。修正产物后重试，系统会重新质检。若质检 Machine 的发布版本已经变化，请核对配置后新建运行。
+
 ## 为什么 Operator 回答完成后，下游还没有启动
 
 先查看运行中的缺失端口、产物类型和文件要求。声明了生产单元的业务需要指定的主 Machine 交付产物。Operator 可在当前任务中运行 `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.task.get` 核对输入、主 Machine、已收到的产物和缺项。主 Machine 不可用时，按返回的申请说明联系厂长。

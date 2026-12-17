@@ -1,5 +1,6 @@
 import { localArchiveStates, restoreLocalArchiveStates } from "./archive-continuity";
 import type { SqliteStore } from "./db";
+import { validatePortableReviewers } from "./portable-reviewers";
 import type { Artifact, BusinessConversion, BusinessSystem, BusinessUnit, ProjectSourceKind } from "./models";
 import { isMachineProducerProof } from "./machine-provenance";
 import { projectCredentialName } from "./operator";
@@ -7,7 +8,7 @@ import { resolveOperatorBinding } from "./operator-binding";
 import { LOCAL_PATH, REDACTED, sanitizePortableText, sensitiveKey } from "./portable-sanitizer";
 
 type Json = Record<string, unknown>;
-type Rewrite = (value: unknown) => string | undefined;
+type Rewrite = (value: unknown, literal?: boolean) => string | undefined;
 type GraphValidator = (graph: unknown) => string | undefined;
 const SCHEMA = "mao.business-system/1";
 
@@ -35,13 +36,21 @@ export function portableUnitMetadata(original: unknown, rewritten: Json): Json {
   if (!source) return rewritten;
   const authoredMachine = object(rewritten.authoredMachine);
   const originalMachine = object(source.authoredMachine);
+  const tools = originalMachine?.tools;
   return {
     ...rewritten,
     ...(source.operator_role === "developer" && { operator_role: "developer" }),
     ...(source.operator_mode === "script" && { operator_mode: "script" }),
     ...(authoredMachine && originalMachine && (originalMachine.access === "system" || originalMachine.access === "factory") && {
       authoredMachine: { ...authoredMachine, access: originalMachine.access,
-        entrypoint: typeof originalMachine.entrypoint === "string" ? originalMachine.entrypoint : authoredMachine.entrypoint },
+        entrypoint: typeof originalMachine.entrypoint === "string" ? originalMachine.entrypoint : authoredMachine.entrypoint,
+        ...(Array.isArray(tools) && Array.isArray(authoredMachine.tools) && {
+          tools: authoredMachine.tools.map((tool, index) => {
+            const original = object(tools[index]);
+            return original && object(tool) && typeof original.name === "string" && typeof original.entrypoint === "string"
+              ? { ...tool, name: original.name, entrypoint: original.entrypoint } : tool;
+          }),
+        }) },
     }),
   };
 }
@@ -65,13 +74,13 @@ function text(value: unknown, secrets: readonly string[]): string | undefined {
   return sanitizePortableText(value, secrets);
 }
 
-function portable(value: unknown, clean: Rewrite, key = ""): unknown {
+function portable(value: unknown, clean: Rewrite, key = "", literal = false): unknown {
   if (sensitiveKey(key)) return undefined;
-  if (typeof value === "string") return clean(value);
-  if (Array.isArray(value)) return value.map((item) => portable(item, clean));
+  if (typeof value === "string") return clean(value, literal);
+  if (Array.isArray(value)) return value.map((item) => portable(item, clean, "", literal));
   if (object(value)) {
     return Object.fromEntries(Object.entries(value as Json).flatMap(([name, item]) => {
-      const safe = portable(item, clean, name);
+      const safe = portable(item, clean, name, key === "acceptance" && (name === "reviewTool" || name === "criteria"));
       return safe === undefined ? [] : [[name, safe]];
     }));
   }
@@ -249,6 +258,7 @@ export function importBusinessSystem(store: SqliteStore, document: Json, validat
     throw new Error("business system document schema or name is invalid");
   }
   if (Array.isArray(document.externalResources) && document.externalResources.length) throw new Error("use the archive importer to restore external business resources");
+  validatePortableReviewers(document);
   const sourceName = sourceSystem.name;
   const sourceGraph = document.graph === undefined ? object(sourceSystem.metadata)?.graph : document.graph;
   if (sourceGraph !== undefined) {
@@ -295,8 +305,9 @@ export function importBusinessSystem(store: SqliteStore, document: Json, validat
     }
   }
   const recordRows = records.map((record) => ({ record, id: allocate(record.id) }));
-  const clean: Rewrite = (value) => {
+  const clean: Rewrite = (value, literal) => {
     if (typeof value !== "string") return undefined;
+    if (literal) return text(value, []);
     if (/^cas:\/\/sha256:[a-f0-9]{64}$/.test(value)) return value;
     const direct = ids.get(value);
     if (direct) return direct;
