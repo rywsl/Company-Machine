@@ -2,7 +2,8 @@ import type { AsyncBusinessStore } from "./async-db";
 import type { SqliteStore } from "./db";
 import { harnessEndpointEnv, officialHarness } from "./harness";
 import type { HumanActionCard } from "./human-action-cards";
-import { harnessConfigurationProfileId } from "./operator-binding";
+import { harnessConfigurationProfileId, operatorProfileRuntime } from "./operator-binding";
+import type { BusinessUnit } from "./models";
 import { modelCredentialEndpoint, operatorCredentialKey, resolveOperatorCredentialGrant, type OperatorCredentialGrant } from "./operator-credential-delegation";
 import type { AsyncSecretProvider } from "./storage-bun-sql";
 import { isDeploymentVaultReference } from "./vault";
@@ -54,6 +55,39 @@ export function harnessCredentialPrompt(input: Record<string, unknown>, summary?
   };
 }
 
+export function operatorCredentialWait(unit: BusinessUnit, profile: { id: string; role: string; runtime: string; model?: string } | undefined,
+  baseUrl: string | undefined, inboxId: string, signalId: string, at: string) {
+  const endpoint = modelCredentialEndpoint(baseUrl);
+  if (!endpoint || !profile || profile.role !== "operator" || profile.runtime !== "codex" || unit.profileId !== profile.id
+    || operatorProfileRuntime(profile.id) !== "codex" || unit.status === "archived") return;
+  const prompt = harnessCredentialPrompt({ role: profile.role, runtime: profile.runtime, profile_id: profile.id,
+    model: profile.model, base_url: endpoint }, `请为工位「${unit.name}」的专用 Codex 配置 ${profile.id} 授权模型凭据`, inboxId);
+  if (!prompt) return;
+  const card = { ...prompt, businessSystemId: unit.businessSystemId, projectId: unit.projectId,
+    payload: { ...prompt.payload, unit_id: unit.id } };
+  const changes: [string, ...string[]][] = [
+    ["UPDATE foreman_outbox SET status='done',business_status='blocked_input',business_reason='operator-codex-credential-required',completed_at=?,last_event_at=?,elapsed_ms=0 WHERE id=? AND status='queued'", at, at, inboxId],
+    ["UPDATE action_requests SET status='waiting_human' WHERE source_id=? AND foreman_inbox_id=?", signalId, inboxId],
+    ["UPDATE operator_faults SET status='waiting_human' WHERE signal_id=?", signalId],
+  ];
+  return { card, changes };
+}
+
+// Reopen only this attempt's original diagnosis. Its claim fences concurrent wakeups.
+export function wakeCredentialDiagnosis(inboxId: string, at: string): [string, ...string[]][] {
+  const target = `SELECT s.id FROM operator_foreman_signals s JOIN unit_runs u ON u.id=s.unit_run_id AND u.attempt=s.attempt
+    WHERE s.foreman_inbox_id=? AND s.status IN ('queued','acknowledged')
+      AND u.status='waiting_resources' AND u.error='operator-codex-credential-required'`;
+  return [
+    [`UPDATE foreman_outbox SET status='queued',business_status='not_started',
+  business_reason='operator-credential-answered',queued_at=?,completed_at=NULL,elapsed_ms=NULL
+  WHERE id=? AND status='done' AND business_reason='operator-codex-credential-required'
+      AND EXISTS (${target})`, at, inboxId, inboxId],
+    [`UPDATE operator_faults SET status='open',updated_at=? WHERE status='waiting_human' AND signal_id IN (${target})`, at, inboxId],
+    [`UPDATE action_requests SET status='open',updated_at=? WHERE status='waiting_human' AND source_id IN (${target})`, at, inboxId],
+  ];
+}
+
 // A card can predate named targets. Never infer a profile or unit from its free-text summary.
 async function credentialChoices(card: HumanActionCard, store: Store, secret: AsyncSecretProvider, sourceId?: string) {
   const target = credentialTarget(card.payload);
@@ -82,6 +116,7 @@ async function credentialChoices(card: HumanActionCard, store: Store, secret: As
       if (system.status === "archived" || (card.businessSystemId && card.businessSystemId !== system.id)) continue;
       for (const unit of await store.listBusinessUnits(system.id)) {
         if ((card.payload.profile_id !== undefined && unit.profileId !== target.id)
+          || (card.payload.unit_id !== undefined && unit.id !== card.payload.unit_id)
           || (card.projectId && card.projectId !== unit.projectId) || unit.metadata.operator_mode === "script") continue;
         const grant = resolveOperatorCredentialGrant(unit, profiles, profile.id);
         if (!grant) continue;
@@ -107,6 +142,11 @@ export async function prepareHarnessCredential(
 ) {
   const target = credentialTarget(card.payload);
   if (!target) return { error: "Harness 目标配置无效" } as const;
+  if (typeof card.payload.unit_id === "string") {
+    const unit = await store.getBusinessUnit(card.payload.unit_id);
+    if (!unit || unit.status === "archived" || unit.profileId !== target.id || unit.businessSystemId !== card.businessSystemId
+      || unit.projectId !== card.projectId) return { error: "工位绑定已变更，请核对当前配置" } as const;
+  }
   const runtime = target.definition.id;
   const model = typeof answer.model === "string" ? answer.model.trim() : "";
   const baseUrl = typeof answer.base_url === "string" ? answer.base_url.trim() : undefined;

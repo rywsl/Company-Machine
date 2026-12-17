@@ -68,6 +68,8 @@ import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExter
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
   type FaultExternalAction, type FaultExternalWait, type FaultExternalWaitCancellation } from "./operator-faults";
 import { operatorCredentialKey } from "./operator-credential-delegation";
+import { operatorCredentialWait, wakeCredentialDiagnosis } from "./harness-credential-card";
+import { cancelOperatorCredentialCards } from "./operator-faults";
 import { validateOperatorSandboxGrant, type ImprovementRequest, type OperatorSandboxGrant, type RuntimeControlRequest, type RuntimePermissionGrant, type RuntimeRevision } from "./runtime-revisions";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
 import { claimOfflineGraphPlan, graphShadowDeclarations, graphShadowFixtureDigest, prepareOfflineGraphPlan, type GraphShadowProviderApproval, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
@@ -3104,6 +3106,9 @@ export class AsyncBusinessStore {
     if (!changed.changes) return undefined;
     await this.db.query("INSERT INTO human_action_answers(id,card_id,claim_token,answer,answered_by,created_at) VALUES (?,?,?,?,?,?)")
       .run(this.uuid(), id, claimToken, json(answer), by, at);
+    if (existing.kind === "harness_credential" && existing.source_ref && answer.action === "set_credential") {
+      for (const [sql, ...params] of wakeCredentialDiagnosis(existing.source_ref, at)) await this.db.query(sql).run(...params);
+    }
     const row = await this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
   }
@@ -4483,6 +4488,7 @@ export class AsyncBusinessStore {
     for (const [sql, ...params] of retireOperatorWaits(true, true, at, id)) await transaction.query(sql).run(...params);
     await this.releaseLegacyRunOwners(transaction, id, at, "run-cancelled");
     await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=0 WHERE run_id=?").run(id);
+    await transaction.query(cancelOperatorCredentialCards).run(at, id);
     await transaction.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='run-cancelled',completed_at=?
       WHERE status IN ('queued','claimed') AND id IN (${operatorFaultEnvelopes})`).run(at, id);
     await transaction.query(`UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE id IN (${operatorFaultSignals})`).run(at, id);
@@ -4711,6 +4717,16 @@ export class AsyncBusinessStore {
     if (!fault) await db.query(
       "INSERT INTO operator_faults(unit_run_id,attempt,reason,details,status,signal_id,created_at,updated_at) VALUES (?,?,?,?,'open',?,?,?)",
     ).run(run.id, run.attempt, details.reason, json(details), String(queued.signal.id), at, at);
+    if (!fault && details.reason === "operator-codex-credential-required" && queued.envelope) {
+      const profile = (await this.listHarnessProfiles(db)).find(p => p.id === unit.profileId);
+      const current = await this.getExecutionUnit(db, unit.id);
+      const wait = current && operatorCredentialWait(current, profile, profile?.base_url, queued.envelope.id, String(queued.signal.id), at);
+      if (wait) {
+        const card = await this.insertHumanActionCard(db, wait.card);
+        for (const [sql, ...params] of wait.changes) await db.query(sql).run(...params);
+        await this.appendEventWith(db, "human-action.created", { id: card.id, kind: card.kind, status: card.status });
+      }
+    }
   }
 
   async operatorFaultInbox(unitRunId: string, attempt: number): Promise<string | undefined> {

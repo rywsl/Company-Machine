@@ -9,7 +9,7 @@ import type { PrepareProjectSources, PreparedProjectSources } from "./project-so
 import { AcpTransport, acpSpawnForRoot, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { HarnessTurn } from "./harness-turn";
-import { isDeveloperOperator, operatorContainerNetwork } from "./operator-binding";
+import { isDeveloperOperator, missingNamedCodexCredential, operatorContainerNetwork } from "./operator-binding";
 import { operatorCredentialKey, operatorCredentialSourceMatches, prepareOperatorCredentialDelegation } from "./operator-credential-delegation";
 import { operatorStartupPermission } from "./harness-sandbox";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
@@ -661,6 +661,10 @@ export class OperatorCoordinator {
       else if (credentialName && !credentials[credentialName] && profile.secretRef && this.options.readSecret) {
         const value = await this.options.readSecret(profile.secretRef);
         if (value) credentials[credentialName] = value;
+      }
+      if (missingNamedCodexCredential(profile, profile.baseUrl, credentials)) {
+        this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "operator-codex-credential-required", owner.token);
+        return null;
       }
       const sandboxGrant = activeSandboxGrant(this.options.store, unit);
       if (sandboxGrant && !profile.image) {

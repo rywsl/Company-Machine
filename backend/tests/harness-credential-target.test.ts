@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { createAsyncApp } from "../src/async-server";
 import { createApp } from "../src/server";
 import { operatorCredentialKey } from "../src/operator-credential-delegation";
+import { missingNamedCodexCredential } from "../src/operator-binding";
+import { AsyncOperatorCoordinator } from "../src/async-coordinators";
+import { SqliteStore } from "../src/db";
+import type { AcpSpawn } from "../src/acp";
 
 test("Vault rotation targets the shared role and runtime without modifying a named Operator profile", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-vault-target-"));
@@ -51,9 +55,9 @@ const source = "operator:codex";
 const foreman = "foreman:codex";
 const denied = [400, 409];
 
-async function credentialFixture(mode: "sync" | "async") {
+async function credentialFixture(mode: "sync" | "async", acpSpawn?: AcpSpawn) {
   const root = mkdtempSync(join(tmpdir(), "mao-credential-card-"));
-  const app = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false })
+  const app = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false, operator: { acpSpawn } })
     : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
   const store = await app.store;
   const request = async (path: string, body?: object, statuses = [200]) => {
@@ -85,10 +89,97 @@ async function credentialFixture(mode: "sync" | "async") {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   };
-  return { store, request, configure, prompt, claim, ref, close, secret: app.storage.secret };
+  return { store, request, configure, prompt, claim, ref, close, secret: app.storage.secret, operator: "operator" in app ? app.operator : undefined };
 }
 
+test("named Codex credential preflight preserves native login, shared profiles and resolved credentials", () => {
+  const profile = { ...defaults, id: target };
+  expect(missingNamedCodexCredential(profile, defaults.base_url, {})).toBe(true);
+  expect(missingNamedCodexCredential(profile, "", {})).toBe(false);
+  expect(missingNamedCodexCredential({ ...profile, id: source }, defaults.base_url, {})).toBe(false);
+  expect(missingNamedCodexCredential({ ...profile, id: "operator:pi:review", runtime: "pi" }, defaults.base_url, {})).toBe(false);
+  for (const key of ["project-fixture", "delegated-fixture", "profile-fixture"]) {
+    expect(missingNamedCodexCredential(profile, defaults.base_url, { OPENAI_API_KEY: key })).toBe(false);
+  }
+});
+
 for (const mode of ["sync", "async"] as const) describe(mode, () => {
+  test("missing named Codex credentials wait on one targeted card and wake the original fault once", async () => {
+    const keys: string[] = [];
+    const spawn: AcpSpawn = (_argv, options) => {
+      keys.push(options.env.OPENAI_API_KEY);
+      let output!: ReadableStreamDefaultController<Uint8Array>;
+      const emit = (value: object) => output.enqueue(new TextEncoder().encode(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n"));
+      return {
+        stdout: new ReadableStream({ start(controller) { output = controller; } }),
+        stdin: { write(data) {
+          const { id, method } = JSON.parse(new TextDecoder().decode(data));
+          if (method === "initialize") emit({ id, result: { protocolVersion: 1 } });
+          if (method === "session/new") emit({ id, result: { sessionId: "fixture" } });
+          if (method === "session/prompt") {
+            emit({ method: "session/update", params: { sessionId: "fixture",
+              update: { sessionUpdate: "session_info_update", _meta: { codex: { threadStatus: { type: "systemError" } } } } } });
+            emit({ id, result: { stopReason: "end_turn" } });
+          }
+        } }, kill() { output.close(); },
+      };
+    };
+    const { store, configure, claim, ref, close, secret, operator } = await credentialFixture(mode, spawn);
+    const coordinator = store instanceof SqliteStore ? undefined : new AsyncOperatorCoordinator({ store, acpSpawn: spawn, readSecret: key => secret.get(key) });
+    try {
+      await configure({ profile_id: target, model: "default" });
+      const system = await store.createBusinessSystem({ name: "Named Codex" });
+      const project = store instanceof SqliteStore ? store.createIntake({ name: "Fixture", business_system_id: system.id, skip_default_units: true })
+        : await store.createProject({ name: "Fixture", businessSystemId: system.id });
+      const unit = await store.createBusinessUnit({ id: "review", businessSystemId: system.id, projectId: project.id, kind: "operator",
+        name: "Review", status: "ready", profileId: target, harnessRuntime: "codex", metadata: { output_gate: { kind: "dataset", required_files: [] } } });
+      const start = async () => store instanceof SqliteStore ? store.createBusinessRun(system.id, "manual", {}, [], true)!
+        : store.createBusinessRun({ businessSystemId: system.id });
+      const dispatch = async (runId: string) => {
+        if (store instanceof SqliteStore) {
+          for (const item of store.listReadyUnitRuns(runId)) await operator!.dispatch(runId, item.id);
+        } else await coordinator!.dispatch(runId);
+      };
+      const wait = async () => {
+        const run = await start();
+        await dispatch(run.id);
+        await dispatch(run.id);
+        await store.recoverOperatorFaults();
+        const [attempt] = await store.listUnitRuns(run.id);
+        expect(attempt).toMatchObject({ status: "waiting_resources", attempt: 1, error: "operator-codex-credential-required" });
+        expect(keys).toEqual([]);
+        const signal = (await store.listOperatorSignals(system.id)).find(s => s.unitRunId === attempt.id)!;
+        const action = await store.getActionRequest(`action:${signal.id}`);
+        expect(action?.status).toBe("waiting_human");
+        const inboxId = String(action!.foremanInboxId);
+        const cards = (await store.listHumanActionCards()).filter(c => c.sourceRef === inboxId);
+        expect(cards).toHaveLength(1);
+        expect(cards[0]).toMatchObject({ kind: "harness_credential", status: "open", projectId: project.id,
+          payload: { profile_id: target, unit_id: unit.id, runtime: "codex", base_url: defaults.base_url } });
+        expect(await store.claimForemanMessage(inboxId, "too-early")).toBeUndefined();
+        return { cardId: cards[0].id, source: { runId: run.id, unitRunId: attempt.id, attempt: 1, inboxId } };
+      };
+      const cancelled = await wait();
+      await store.cancelBusinessRun(cancelled.source.runId);
+      expect((await store.listHumanActionCards()).find(c => c.id === cancelled.cardId)?.status).toBe("cancelled");
+      const { cardId, source: fault } = await wait();
+      const { answer } = await claim(cardId);
+      expect(await store.retryUnitFault(system.id, fault)).toBeUndefined();
+      await answer({ value: "fixture-secret-codex" });
+      expect(await ref(source)).toBeFalsy();
+      expect(await ref(target)).toBeTruthy();
+      expect(await store.listQueuedForemanMessageIds()).toContain(fault.inboxId);
+      expect(await store.claimForemanMessage(fault.inboxId, "repair")).toBeDefined();
+      expect(await store.retryUnitFault(system.id, fault)).toBeDefined();
+      expect(await store.retryUnitFault(system.id, fault)).toBeUndefined();
+      await dispatch(fault.runId);
+      expect(keys).toEqual(["fixture-secret-codex"]);
+      expect((await store.listUnitRuns(fault.runId))[0]).toMatchObject({ attempt: 2, status: "failed", error: "codex-acp-system-error" });
+    } finally {
+      await coordinator?.close();
+      await close();
+    }
+  });
   test("credential cards reuse only matching Harness keys and isolate subsequent rotation", async () => {
     const { store, request, configure, prompt, claim, ref, secret, close } = await credentialFixture(mode);
     try {

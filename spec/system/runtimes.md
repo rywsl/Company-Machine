@@ -20,6 +20,9 @@
 - 实现：`backend/src/acp.ts#codexThreadFailed`
 - 实现：`backend/src/harness.ts#harnessFailurePayload`
 - 实现：`backend/src/operator-faults.ts#unitFaultDetails`
+- 实现：`backend/src/operator-binding.ts#missingNamedCodexCredential`
+- 实现：`backend/src/harness-credential-card.ts#operatorCredentialWait`
+- 实现：`backend/src/harness-credential-card.ts#wakeCredentialDiagnosis`
 - 实现：`backend/src/operator-acp-permission.ts#operatorAcpPermission`
 - 实现：`backend/src/acp.ts#defaultAcpSpawn`
 - 实现：`backend/src/harness-local.ts#hostHarness`
@@ -94,6 +97,8 @@ DeepSeek 的可选 PTC 工具使用独立 Bun 进程。受管入口在内存中�
 
 本机使用实际工作目录及单独的请求目录。Codex 会话可写入本轮邮箱请求。Operator 可以单次获准通过平台提供的 `machine.mjs` 访问本轮邮箱、读取契约和编辑分配给它的 Machine 工作区。邮箱继续检查调用身份与操作授权。Objective Worker 在本机和容器中都使用 Bun 启动 MCP 桥，容器使用固定的挂载目标。本机执行以当前操作系统账户权限运行，平台的调用检查无法提供容器级网络或文件隔离。
 
+具名 Operator Codex 配置使用自定义服务地址时，两个传输入口均需要 `OPENAI_API_KEY`。在解析委托、项目、资源绑定和配置凭据后仍缺少该变量，工位以 `operator-codex-credential-required` 进入 `waiting_resources`。平台在故障事务中给原工位、原专用配置创建一张 `harness_credential` 卡。等待期间不启动会话或重试该故障。答复提交后唤醒原故障轮次，厂长可用 `business.run.retry` 按尝试号重新调度，重新读取凭据。取消运行同时撤销待处理卡。共享配置和未指定自定义服务的本机登录保留原有授权路径。
+
 ## 6. 错误
 
 DeepSeek 启动协议不匹配、PTC 入口缺失、控制通道无效或所需文件沙箱不可用时拒绝执行，不自动改用全权限模式。明确选择 `danger-full-access` 时沿用官方的全权限语义。用户自备执行器仍按其配置启动。
@@ -109,6 +114,8 @@ Codex 在本轮提示发出后通过当前会话的 `session_info_update` 上报
 ## 7. 验收测试
 
 - 验收：`backend/tests/harness.test.ts#Codex ACP systemError overrides end_turn without trusting ordinary text or replayed diagnostics`
+- 验收：`backend/tests/harness-credential-target.test.ts#named Codex credential preflight preserves native login, shared profiles and resolved credentials`
+- 验收：`backend/tests/harness-credential-target.test.ts#missing named Codex credentials wait on one targeted card and wake the original fault once`
 
 - 验收：`backend/tests/harness-local-status.test.ts#checks full local releases and CLI-only bridges without executing or downloading them`
 

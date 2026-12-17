@@ -34,6 +34,14 @@ export function operatorProfileRuntime(id: string): string | undefined {
   return namedOperatorProfile.exec(id)?.[1];
 }
 
+// Both Codex transports explicitly set env_key for a custom provider. An unmodified
+// official endpoint can still use the native login in the user's Codex configuration.
+export function missingNamedCodexCredential(profile: { id: string; runtime: string; role: string },
+  baseUrl: string | undefined, credentials: Record<string, string>) {
+  return profile.role === "operator" && profile.runtime === "codex" && operatorProfileRuntime(profile.id) === "codex"
+    && Boolean(baseUrl?.trim()) && !credentials.OPENAI_API_KEY?.trim();
+}
+
 export function harnessConfigurationProfileId(role: string, runtime: OfficialHarnessName, requested: unknown): string | undefined {
   const defaultId = `${role}:${runtime}`;
   if (requested === undefined || requested === defaultId) return defaultId;

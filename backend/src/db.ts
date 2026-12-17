@@ -36,6 +36,8 @@ import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExter
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
   type FaultExternalAction, type FaultExternalWait, type FaultExternalWaitCancellation } from "./operator-faults";
 import { operatorCredentialKey } from "./operator-credential-delegation";
+import { operatorCredentialWait, wakeCredentialDiagnosis } from "./harness-credential-card";
+import { cancelOperatorCredentialCards } from "./operator-faults";
 import { browserAuthorizationSchema } from "./browser-authorization";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { createHash } from "node:crypto";
@@ -1748,6 +1750,7 @@ export class SqliteStore {
       this.db.query("UPDATE machine_attempts SET status='failed', error='run-cancelled', finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("DELETE FROM business_run_dispatch WHERE run_id=?").run(runId);
+      this.db.query(cancelOperatorCredentialCards).run(timestamp, runId);
       this.db.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='run-cancelled',completed_at=?
         WHERE status IN ('queued','claimed') AND id IN (${operatorFaultEnvelopes})`).run(timestamp, runId);
       this.db.query(`UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE id IN (${operatorFaultSignals})`).run(timestamp, runId);
@@ -2506,6 +2509,15 @@ export class SqliteStore {
     if (!fault) this.db.query(
       "INSERT INTO operator_faults(unit_run_id,attempt,reason,details,status,signal_id,created_at,updated_at) VALUES (?,?,?,?,'open',?,?,?)",
     ).run(run.id, run.attempt, details.reason, json(details), queued.signal.id, at, at);
+    if (!fault && details.reason === "operator-codex-credential-required") {
+      const profile = this.listHarnessProfiles().find(p => p.id === unit.profileId);
+      const wait = operatorCredentialWait(unit, profile, profile?.baseUrl, queued.envelope.id, queued.signal.id, at);
+      if (wait) {
+        const card = this.createHumanActionCard(wait.card);
+        for (const [sql, ...params] of wait.changes) this.db.query(sql).run(...params);
+        this.appendEvent("human-action.created", { id: card.id, kind: card.kind, status: card.status });
+      }
+    }
     return queued;
   }
 
@@ -4620,6 +4632,9 @@ export class SqliteStore {
     if (!changed.changes) return undefined;
     this.db.query("INSERT OR IGNORE INTO human_action_answers(id,card_id,claim_token,answer,answered_by,created_at) VALUES (?,?,?,?,?,?)")
       .run(this.uuid(), id, claimToken, json(answer), by, at);
+    if (existing.kind === "harness_credential" && existing.source_ref && answer.action === "set_credential") {
+      for (const [sql, ...params] of wakeCredentialDiagnosis(existing.source_ref, at)) this.db.query(sql).run(...params);
+    }
     const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
   }

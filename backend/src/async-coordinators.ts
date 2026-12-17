@@ -15,7 +15,7 @@ import { operatorStartupPermission } from "./harness-sandbox";
 import type { AcpSpawn } from "./acp";
 import type { BusinessUnit, TalkMessage, UnitRun } from "./models";
 import { projectCredentialName } from "./operator";
-import { isDeveloperOperator, operatorContainerNetwork, operatorModelSelection } from "./operator-binding";
+import { isDeveloperOperator, missingNamedCodexCredential, operatorContainerNetwork, operatorModelSelection } from "./operator-binding";
 import { operatorCredentialKey, operatorCredentialSourceMatches, prepareOperatorCredentialDelegation } from "./operator-credential-delegation";
 import { projectSourceFacts } from "./project-sources";
 import { ForemanSources } from "./foreman-sources";
@@ -1239,9 +1239,13 @@ export class AsyncOperatorCoordinator {
       else if (credentialName && !credentials[credentialName]) {
         if (configuredRef) {
           const value = await this.options.readSecret?.(configuredRef);
-          if (!value) throw new Error("operator-profile-credential-unavailable");
-          credentials[credentialName] = value;
+          if (value) credentials[credentialName] = value;
+          else if (!missingNamedCodexCredential(profile, profile.base_url, credentials)) throw new Error("operator-profile-credential-unavailable");
         }
+      }
+      if (missingNamedCodexCredential(profile, profile.base_url, credentials)) {
+        await store.completeUnitRun(claimed.id, "waiting_resources", [], "operator-codex-credential-required", claimId);
+        return;
       }
       const sources = projectId ? await store.listProjectSources(projectId) : [];
       if (project && sources.length && this.options.prepareSources) {
