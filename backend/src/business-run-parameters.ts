@@ -45,20 +45,13 @@ function architectureFromValue(value: Record<string, unknown> | undefined): Busi
   return readBusinessArchitecture({ id: architecture.systemId, metadata: { productionArchitecture: architecture } });
 }
 
-function architectureInputs(value: Record<string, unknown> | undefined): Map<string, Record<string, unknown>> {
-  const architecture = record(value?.architecture) ?? record(value?.productionArchitecture) ?? (value?.schemaVersion === "mao.business-architecture/1" ? value : undefined);
-  const rows = architecture && Array.isArray(architecture.systemInputs) ? architecture.systemInputs : undefined;
-  const result = new Map<string, Record<string, unknown>>();
-  if (!rows) return result;
-  for (const row of rows) {
-    const item = record(row);
-    if (!item) continue;
-    const key = item?.portId;
-    if (typeof key !== "string" || !key.trim()) continue;
-    const schema = record(item.schema) ?? { type: "string", title: key };
-    result.set(key, { ...schema, required: item.required !== false });
-  }
-  return result;
+// A port can wrap its own value in an object. Never discard sibling fields
+// or guess which property of a structured material the user should fill.
+function wrappedScalar(key: string, schema: Record<string, unknown>) {
+  const properties = record(schema.properties);
+  if (!properties || Object.keys(properties).length !== 1 || !Object.hasOwn(properties, key)) return;
+  if (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.some(name => name !== key))) return;
+  return record(properties[key]);
 }
 
 function parameterKey(value: unknown): value is string {
@@ -76,23 +69,16 @@ export function preserveBusinessRunParameters(current: unknown, replacement: Rec
 }
 
 export function businessRunParameters(graph: unknown): BusinessRunParameter[] {
-  return businessRunParameterContract(graph).parameters;
+  return runForm(graph).parameters;
 }
 
-/**
- * Return the run contract from the canonical production architecture. The
- * legacy graph/inputSchema path remains readable for old systems, but a new
- * architecture distinguishes an intentionally empty input contract from a
- * missing contract.
- */
-export function businessRunParameterContract(graph: unknown): BusinessRunParameterContract {
+function runForm(graph: unknown) {
   const authored = record(graph);
   const architecture = architectureFromValue(authored);
   const architectureContract = architecture ? architectureInputGraph(architecture) : undefined;
-  const inputSchema = record(authored?.inputSchema);
-  const architectureProperties = architectureInputs(authored);
-  const inputProperties = record(inputSchema?.properties) ?? (architectureProperties.size ? Object.fromEntries(architectureProperties) : undefined);
-  const required = new Set(Array.isArray(inputSchema?.required) ? inputSchema.required : [...architectureProperties.entries()].filter(([, field]) => field.required === true).map(([key]) => key));
+  const inputSchema = architectureContract?.inputSchema ?? record(authored?.inputSchema);
+  const inputProperties = record(inputSchema?.properties);
+  const required = new Set<unknown>(Array.isArray(inputSchema?.required) ? inputSchema.required : []);
   const explicitFields = new Map<string, Record<string, unknown>>();
   if (Array.isArray(authored?.inputs)) {
     for (const row of authored.inputs) {
@@ -101,15 +87,20 @@ export function businessRunParameterContract(graph: unknown): BusinessRunParamet
     }
   }
 
-  const result: BusinessRunParameter[] = [];
+  const parameters: BusinessRunParameter[] = [];
+  const wrapped = new Set<string>();
   for (const [key, raw] of inputProperties ? Object.entries(inputProperties) : explicitFields) {
-    const declaration = record(raw);
+    const schema = record(raw);
+    if (!parameterKey(key) || !schema) continue;
+    const isWrapped = architecture && schema.type === "object";
+    const declaration = isWrapped ? wrappedScalar(key, schema) : schema;
+    if (!declaration) continue;
     const explicit = explicitFields.get(key);
-    if (!parameterKey(key) || !declaration) continue;
     const type = declaration.type === "string" && declaration.format === "date" ? "date" : parameterType(declaration.type);
     if (!type) continue;
-    const title = declaration.title ?? explicit?.label;
-    result.push({
+    if (isWrapped) wrapped.add(key);
+    const title = declaration.title ?? schema.title ?? explicit?.label;
+    parameters.push({
       key,
       label: typeof title === "string" && title.trim() ? title.trim() : key,
       type,
@@ -121,14 +112,20 @@ export function businessRunParameterContract(graph: unknown): BusinessRunParamet
       choices: Array.isArray(declaration.enum) && declaration.enum.every(isParameterValue) ? declaration.enum : undefined,
     });
   }
+  return { architecture, architectureContract, declared: Boolean(inputSchema || explicitFields.size), parameters, required, wrapped };
+}
+
+/** An explicitly empty architecture is distinct from a missing input contract. */
+export function businessRunParameterContract(graph: unknown): BusinessRunParameterContract {
+  const { architecture, architectureContract, declared, parameters } = runForm(graph);
   const rootInputs = architectureContract?.rootInputs ?? [];
   const missingExternalInputs = architectureContract?.missingExternalInputs ?? [];
   const architectureWarnings = architecture
     ? validateBusinessArchitecture(architecture, []).warnings
     : [];
   return {
-    declared: Boolean(architecture || inputSchema || explicitFields.size),
-    parameters: result,
+    declared,
+    parameters,
     rootInputs,
     missingExternalInputs,
     architectureWarnings,
@@ -182,14 +179,13 @@ export function businessRunInputs(graph: unknown, materialInputs: string[], valu
   if (value === undefined) return materialInputs;
   const parameters = record(value);
   if (!parameters) throw new BusinessRunParameterError("运行参数须为对象");
-  const fields = businessRunParameters(graph);
+  const { parameters: fields, required, wrapped } = runForm(graph);
   if (!fields.length) {
     if (Object.keys(parameters).length === 0) return materialInputs;
     throw new BusinessRunParameterError("此业务系统已声明无外部运行参数，不能传入额外参数");
   }
-  const required = record(record(graph)?.inputSchema)?.required;
   const keys = new Set(fields.map(({ key }) => key));
-  if (Array.isArray(required) && required.some((key) => typeof key !== "string" || !keys.has(key))) {
+  if ([...required].some((key) => typeof key !== "string" || !keys.has(key))) {
     throw new BusinessRunParameterError("此生产单元声明了当前运行表单无法填写的必填参数");
   }
   if (Object.keys(parameters).some((key) => !keys.has(key))) throw new BusinessRunParameterError("包含未声明的运行参数");
@@ -203,7 +199,12 @@ export function businessRunInputs(graph: unknown, materialInputs: string[], valu
     const problem = parameterProblem(field, parameter);
     if (problem) throw new BusinessRunParameterError(problem, field);
     if (materialInputs.some((input) => input.startsWith(field.key + "="))) throw new BusinessRunParameterError("已通过普通输入提供", field);
-    inputs.push(`${field.key}=${String(parameter)}`);
+    // Check for blank text before JSON encoding, which would hide it from port binding.
+    if (wrapped.has(field.key) && typeof parameter === "string" && !parameter.trim()) {
+      throw new BusinessRunParameterError("不能为空", field);
+    }
+    const value = wrapped.has(field.key) ? JSON.stringify({ [field.key]: parameter }) : String(parameter);
+    inputs.push(`${field.key}=${value}`);
   }
   return inputs;
 }
