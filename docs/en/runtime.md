@@ -72,6 +72,8 @@ The default is for trusted local use. With authentication unset, requests using 
 2. For multiple users, set `MAO_AUTH_SCOPES_JSON` to a map keyed by token, with `role`, `business_systems` and `projects` in each value. This map takes precedence even on loopback. Keep CSRF configured. Roles are `admin`, `foreman`, `operator` and `viewer`. Administrators have cross-scope access.
 3. Grant only necessary production units or projects. Managing an entire system requires system authority. Check the role and target system for ingress route changes, request controls and Webhook configuration. See the [Machine gateway guide in Chinese](../zh-CN/machine-web-gateway.md) for application access and credentials.
 
+Each ingress route counts new requests over a rolling 60-second window that survives restarts. Resend the same bytes and idempotency key to avoid a second charge against the limit. Use a new key and event ID when changing the body to avoid HTTP 409. After HTTP 429, wait for the window to clear. Recent deliveries shows the eight newest entries first.
+
 In synchronous mode, the log list and live event stream use the same access rules. A project grant lets you read that project's logs. Ordinary events that specify a business system or identify only a run require access to the corresponding business system.
 
 ## Blocked Foreman turns

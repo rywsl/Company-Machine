@@ -11,6 +11,7 @@
 - 实现：`backend/src/db.ts#onDeliveryTransition`
 - 实现：`backend/src/delivery-webhooks.ts#AsyncDeliveryWebhookManager`
 - 实现：`backend/src/delivery-webhooks.ts#receiptFields`
+- 实现：`backend/src/web-windows.ts#deliveryWindowQuery`
 - 实现：`backend/src/legacy/egress.ts#compileEgress`
 - 实现：`backend/src/legacy/egress-forwarder.ts#startEgressForwarder`
 
@@ -41,11 +42,15 @@
 7. 默认同步模式只在[厂长运行环境的阻塞状态变化](agents.md)时触发对应的 `foreman.failed`。从原轮次的持久消息核实业务系统，并检查关联项目、运行和工位是否一致。全局消息、无法核实或归属冲突的消息不外发。系统订阅接收该系统的通知，项目订阅只接收本项目通知。阻塞通知只携带标准投递字段与 `blocked_environment` 状态，不复制对话或运行环境错误详情。
 8. 阻塞状态、事件及匹配订阅的投递记录在同一事务中提交。投递记录写入失败时整批回滚。只有提交后才向订阅方发送 HTTP 请求。提交后尚未发送就退出时，重启从已有的投递队列恢复，不再生成新的阻塞事件。
 
+9. 最近投递记录由数据库按订阅所属业务系统和授权项目过滤，按创建时间和标识倒序读取，默认最多 100 条。界面显示其中最新 8 条。投递领取队列沿用原有顺序。
+
 ## 6. 错误
 
 默认模式缺少范围权限返回 403。取消排队投递后不得发送，取消在途投递会尝试中止本地请求，迟到结果不得覆盖取消。手动重试不能重新激活已取消或成功的投递。停用订阅后不为新事件入队。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/delivery-webhooks.test.ts#both delivery panels limit the latest visible history without reordering the dispatch queue`
 
 - 验收：`backend/tests/delivery-webhooks.test.ts#both delivery managers forward the first outcome only and preserve its project and cause`
 - 验收：`backend/tests/delivery-webhooks.test.ts#Foreman runtime blocks notify only verified subscriptions once per state change`

@@ -1,8 +1,9 @@
 import { sqliteEventIndexes } from "./sqlite-event-log";
+import { countRecentIngress } from "./ingress-policy";
 import { addAttachment, attachmentKey } from "./foreman-attachments";
 import { localProfileOverride } from "./platform-settings";
 import { buildInClause } from "./sql";
-import { assetTypeCondition, assetWindowQueries, runUnitQuery, runWindowQueries, runWindowResult, type AssetFilter, type RunWindow } from "./web-windows";
+import { assetTypeCondition, assetWindowQueries, deliveryWindowQuery, runUnitQuery, runWindowQueries, runWindowResult, type AssetFilter, type RunWindow } from "./web-windows";
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { claimedCapability, policyChangeCard, pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
@@ -455,6 +456,7 @@ export class SqliteStore {
         PRIMARY KEY(route_id, nonce)
       );
       CREATE INDEX IF NOT EXISTS ingress_requests_system ON ingress_requests(business_system_id, received_at, id);
+      CREATE INDEX IF NOT EXISTS ingress_route_window ON ingress_requests(route_id, received_at);
       CREATE INDEX IF NOT EXISTS ingress_requests_status ON ingress_requests(status, updated_at);
       CREATE INDEX IF NOT EXISTS business_talk_messages_created ON business_talk_messages(created_at, id);
       CREATE INDEX IF NOT EXISTS business_talk_foreman_reply ON business_talk_messages (role, created_at, id);
@@ -735,6 +737,11 @@ export class SqliteStore {
     const scope = subscriptionId === undefined ? "" : " AND subscription_id=?";
     return this.db.query(`SELECT * FROM deliveries WHERE ${visibleDelivery}${scope} ORDER BY created_at,id`)
       .all(...(subscriptionId === undefined ? [] : [subscriptionId]));
+  }
+
+  recentDeliveries(systemId: string, limit: number, projects?: ReadonlySet<string>): Array<Record<string, unknown>> {
+    const { sql, params } = deliveryWindowQuery(systemId, limit, this.db.dialect, projects);
+    return this.db.query(sql).all(...params);
   }
 
   listRecoverableDeliveries(): Array<Record<string, unknown>> {
@@ -1908,6 +1915,10 @@ export class SqliteStore {
     this.db.query("UPDATE ingress_routes SET secret_ref=?,auth_header=?,body_limit=?,rate_limit=?,replay_window_s=?,enabled=?,updated_at=? WHERE id=?")
       .run(value.secretRef, value.authHeader ?? null, value.bodyLimit, value.rateLimit, value.replayWindowSeconds, value.enabled ? 1 : 0, value.updatedAt, id);
     return this.getIngressRoute(id);
+  }
+
+  countRecentIngress(routeId: string, cutoff: string): number {
+    return Number(this.db.query<{ count: number }>(countRecentIngress).get(routeId, cutoff)?.count ?? 0);
   }
 
   recordIngressReplay(routeId: string, nonce: string, observedAt = this.timestamp()): boolean {

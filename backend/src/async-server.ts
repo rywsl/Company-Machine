@@ -1254,7 +1254,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!await business.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
         if (!(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
         const scope = await systemScope(systemId);
-        const items = await deliveries.listSystemDeliveries(systemId);
+        const items = await deliveries.listSystemDeliveries(systemId, 100, scope.whole ? undefined : scope.projectIds);
         return response(scope.whole ? items : items.filter((item) => item.projectId && scope.projectIds.has(item.projectId)));
       }
       if (deliveryCollection && method === "GET") {

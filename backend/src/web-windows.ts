@@ -2,6 +2,24 @@ import { buildInClause, type SqlDialect } from "./sql";
 
 export type AssetFilter = "all" | "artifact" | "material";
 
+/** The history panel reads the newest visible deliveries. Dispatch keeps its own FIFO order. */
+export function deliveryWindowQuery(systemId: string, limit: number, dialect?: SqlDialect, projects?: ReadonlySet<string>) {
+  const project = dialect === "postgres" ? "CAST(d.payload AS json)->>'project_id'"
+    : dialect === "mysql" ? "CASE WHEN JSON_VALID(d.payload) THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(d.payload,'$.project_id')),'null') END"
+    : "CASE WHEN json_valid(d.payload) THEN json_extract(d.payload,'$.project_id') END";
+  const scope = buildInClause(projects ? [...projects] : []);
+  const size = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.trunc(limit))) : 100;
+  return {
+    sql: `SELECT d.*,w.target_url AS webhook_url,w.project_id AS webhook_project FROM deliveries d
+      JOIN delivery_webhooks w ON w.id=d.subscription_id
+      WHERE w.business_system_id=? AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin r WHERE r.business_system_id=w.business_system_id)
+      ${projects ? `AND COALESCE(${project},w.project_id) IN (${scope.sql})` : ""}
+      ORDER BY d.created_at DESC,d.id DESC LIMIT ?`,
+    params: [systemId, ...scope.params, size],
+  };
+}
+
 export function readAssetFilter(url: URL): AssetFilter | undefined {
   const type = url.searchParams.get("record_type") ?? "all";
   return type === "all" || type === "artifact" || type === "material" ? type : undefined;
