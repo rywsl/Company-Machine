@@ -1,6 +1,6 @@
 import { installNativeRelease } from "../../deploy/harness/native-release";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { HarnessDefinition } from "./harness";
 import { harnessBunCommand, harnessBunFlags, hostHarness } from "./harness-local";
@@ -75,7 +75,7 @@ export function adapterOnlyRelease(runtime: string, source: string) {
   return { manifest: { ...lock.workspaces[""], private: true }, lock };
 }
 
-export async function ensureHarnessAdapter(definition: HarnessDefinition, root = process.env.FACTORY_ROOT ?? resolve(".factory"), host = hostHarness(definition)) {
+function localRelease(definition: HarnessDefinition, root: string, host: ReturnType<typeof hostHarness>) {
   if (host.customAdapter && !host.adapter) throw new Error(definition.displayName + " 指定的 ACP 程序不存在");
   if (host.explicit && !host.cli) throw new Error(definition.displayName + " 指定的本机程序不存在");
   if (host.adapter) return;
@@ -84,11 +84,54 @@ export async function ensureHarnessAdapter(definition: HarnessDefinition, root =
   const lock = readFileSync(join(source, "bun.lock"));
   const digest = createHash("sha256").update(lock).update(readFileSync(join(releaseDirectory, "native-release.ts"))).update(readFileSync(join(releaseDirectory, "antigravity-cli/binaries.json"))).digest("hex");
   const full = resolve(root, "harness", "releases", definition.id, process.platform + "-" + process.arch, digest);
-  if (existsSync(join(full, "ready"))) return full;
   const bridgeOnly = Object.keys(host.bindings).length > 0;
   const destination = bridgeOnly ? full + "-adapter" : full;
-  const ready = () => existsSync(join(destination, "ready"));
-  if (ready()) return destination;
+  const ready = (path = destination) => {
+    try {
+      if (readFileSync(join(path, "ready"), "utf8") !== digest) return false;
+      const entry = definition.id === "antigravity-cli" ? join(path, process.platform === "win32" ? "agy.exe" : "agy")
+        : releaseEntry(path, definition);
+      if (!statSync(entry).isFile()) return false;
+      if (!bridgeOnly && !host.cli) {
+        if (definition.id === "zcode") return statSync(join(path, "glm", "zcode.cjs")).isFile()
+          && statSync(join(path, "config", "provider", "zcode-builtin.json")).isFile();
+        if (definition.id === "pi") return statSync(join(path, "node_modules", "@earendil-works", "pi-coding-agent", "package.json")).isFile();
+        if (definition.id === "codex") return statSync(join(path, "node_modules", "@openai", "codex", "bin", "codex.js")).isFile();
+      }
+      return true;
+    } catch { return false; }
+  };
+  const installed = ready(full) ? full : bridgeOnly && ready() ? destination : undefined;
+  return { source, lock, digest, bridgeOnly, destination, ready, installed };
+}
+
+export type LocalHarnessStatus = {
+  runtime: string;
+  state: "ready" | "missing" | "missing_adapter" | "blocked";
+  source?: "host" | "managed" | "mixed";
+  message?: string;
+};
+
+/** Inspect exactly the same local programs and release as startup, without installing or running anything. */
+export function localHarnessStatus(definition: HarnessDefinition, root: string): LocalHarnessStatus {
+  const runtime = definition.id;
+  try {
+    const host = hostHarness(definition);
+    const release = localRelease(definition, root, host);
+    if (!release) return { runtime, state: "ready", source: "host" };
+    if (release.installed) return { runtime, state: "ready", source: release.bridgeOnly ? "mixed" : "managed" };
+    return { runtime, state: release.bridgeOnly ? "missing_adapter" : "missing" };
+  } catch (error) {
+    const message = error instanceof Error && /^(?:找不到本机 Pi 的安装目录|.+ 指定的(?: ACP |本机)程序不存在)$/.test(error.message)
+      ? error.message : "无法检测本机程序，请检查安装路径和运行包。";
+    return { runtime, state: "blocked", message };
+  }
+}
+
+export async function ensureHarnessAdapter(definition: HarnessDefinition, root = process.env.FACTORY_ROOT ?? resolve(".factory"), host = hostHarness(definition)) {
+  const release = localRelease(definition, root, host);
+  if (!release || release.installed) return release?.installed;
+  const { source, lock, digest, bridgeOnly, destination, ready } = release;
   const existing = pending.get(destination);
   if (existing) return existing;
   const work = fromPackageSource(packageSources(), async registry => {
@@ -112,7 +155,16 @@ export async function ensureHarnessAdapter(definition: HarnessDefinition, root =
       }
       if (!bridgeOnly) await installNativeRelease(definition.id, staging);
       await Bun.write(join(staging, "ready"), digest);
-      try { renameSync(staging, destination); } catch (error) { if (!ready()) throw error; }
+      if (!ready(staging)) throw new Error("受管运行包不完整");
+      if (ready()) return destination;
+      // Retain an incomplete release until its replacement has passed checks.
+      const previous = staging + "-incomplete";
+      if (existsSync(destination)) renameSync(destination, previous);
+      try { renameSync(staging, destination); } catch (error) {
+        if (!existsSync(destination) && existsSync(previous)) renameSync(previous, destination);
+        if (!ready()) throw error;
+      }
+      if (existsSync(previous)) rmSync(previous, { recursive: true, force: true });
       return destination;
     } finally { rmSync(staging, { recursive: true, force: true }); }
   }).finally(() => pending.delete(destination));

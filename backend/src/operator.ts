@@ -6,7 +6,7 @@ import type { OperatorSignalInput } from "./db";
 import { type createMaterialFileStage } from "./material-files";
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
-import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
+import { AcpTransport, acpSpawnForRoot, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { isDeveloperOperator, operatorContainerNetwork } from "./operator-binding";
@@ -41,6 +41,7 @@ export interface OperatorCoordinatorOptions {
   cwd?: string;
   spawn?: OfficialSpawn;
   acpSpawn?: AcpSpawn;
+  factoryRoot?: string;
   onProgress?: (runId: string, completedUnitRunId?: string) => void;
   ensureRuntime?: () => Promise<void>;
   prepareHarnessImage?: (profile: HarnessProfile) => Promise<HarnessProfile | undefined>;
@@ -490,7 +491,7 @@ export class OperatorCoordinator {
     const secretRestartPending = () => this.options.store.unitSecretRestartPending(unitRun.id, owner.token);
     let secretRestartTimer: ReturnType<typeof setInterval> | undefined;
     const cli = new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
-    const acpSpawn: AcpSpawn = this.options.acpSpawn ?? this.options.spawn ?? defaultAcpSpawn;
+    const acpSpawn: AcpSpawn = this.options.acpSpawn ?? this.options.spawn ?? acpSpawnForRoot(this.options.factoryRoot);
     const acp = useAcp ? new AcpTransport(definition, turn.ownProcess(acpSpawn)) : undefined;
     const transport = acp ?? cli;
     const outputIds = new Set(unitRun.outputs);
