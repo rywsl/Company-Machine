@@ -428,7 +428,9 @@ async function scenario(mode: "sync" | "async") {
     expect(await validate({ ...basic, units: [{ ...first, primaryOperatorId: "missing" }] })).toMatchObject({
       ok: true, result: { valid: false, errors: ["primary operator is invalid: missing"], field: "units[0].primaryOperatorId", nextAction: "business.units" },
     });
-    expect(await validate(basic)).toMatchObject({ ok: true, result: { valid: true } });
+    expect(await validate(basic)).toMatchObject({ ok: true, result: { valid: true, machineReadiness: [
+      { ready: false, reason: "primary-machine-unavailable", primaryMachineId: machine.id, required: ["captured"] },
+    ] } });
     expect(await validate({})).toMatchObject({ ok: false, error: { detail: { field: "architecture" } } });
     expect(mailbox.operationCount).toBe(0);
     writable = true;
@@ -496,6 +498,13 @@ async function scenario(mode: "sync" | "async") {
     await expect(debug()).rejects.toThrow("FACTORY_LINE_SCOPE_REQUIRED");
     expect(await store.listBusinessRuns(systemId)).toHaveLength(0);
     expect(await ask("business.script.update", { systemId, unitId: reviewOperatorId, source: "console.log('review')" })).toMatchObject({ ok: true });
+    expect(await reserve("review")).toMatchObject({ ok: true, result: { ready: false, missing: ["primaryMachine"],
+      machineReadiness: [{ primaryMachineId: machine.id, reason: "primary-machine-unavailable" }] } });
+    const sourceRef = "cas://sha256:" + "a".repeat(64);
+    await store.db.query("UPDATE business_units SET status='ready',machine_ref=?,metadata=? WHERE id=?").run(sourceRef,
+      JSON.stringify({ ...(await store.getBusinessUnit(machine.id))!.metadata, authoredMachine: {
+        sourceRef, entrypoint: "main.ts", access: "system", tools: [{ name: "collect", entrypoint: "main.ts", productKinds: ["captured"] }],
+      } }), machine.id);
     expect(await reserve("review")).toMatchObject({ ok: true, result: { ready: true, missing: [], unitId: reviewOperatorId } });
     expect((await post("conversions", { ...edge, systemId })).status).toBe(200);
     const material = { ...productionArguments["business.material.register"], projectId: project.id };

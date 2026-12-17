@@ -7,6 +7,8 @@
 ## 2. 依赖
 
 - 实现：`backend/src/production-setup.ts#planSetup`
+- 实现：`backend/src/production-setup.ts#setupReadiness`
+- 实现：`backend/src/production-machine.ts#primaryMachineReadiness`
 - 实现：`backend/src/production-arguments.ts#productionArgumentError`
 - 实现：`backend/src/db.ts#applyProductionSetup`
 - 实现：`backend/src/async-db.ts#applyProductionSetup`
@@ -83,6 +85,10 @@
 计划审批后暂停仍保留执行归属。巡检或重复批准不能自动唤醒暂停轮次。转交未消费的审批时同步移除原排队工作。结构化问题关联原 Inbox，答复、同范围决策、继续派发和事件按[人工待办规则](inbox.md)一起提交，决策读回保持 JSON 类型。
 
 ### 5.4 生产架构变更
+
+结构校验通过后允许保存尚在搭建的生产架构。`business.architecture.validate` 返回按单元列出的 `machineReadiness`，架构提交与回读在 `validation` 中返回同一检查。项目视图仅列出可见单元。`business.operator.ensure` 同时核对执行器和主 Machine，主 Machine 缺少可调用定义或不支持必交类型时返回 `ready=false` 和 `missing` 中的 `primaryMachine`。
+
+必交类型合并工位、系统输出与下游必填输入的要求。只有同一系统、状态就绪且具备可调用发布定义的主 Machine 才能通过检查。浏览器 Machine 返回网页结果，不能签发业务产物回执。自编 Machine 的工具全部限制了 `productKinds` 时，合并后的类型须覆盖必交类型。既有本系统入口未限制产物类型时，继续由实际交付回执验证产物。
 
 系统端口首先遵守 `targetUnitId` 和 `targetPortId` 的限定。可按同名端口或 `unitId:portId` 唯一定位。只指定单元且名称不同的别名，要求对应方向仅有一个候选端口。系统输入只绑定没有上游转换的输入。范围投影保留实际指向可见工位的端口。多个候选、无目标或重复系统端口名均拒绝。
 
