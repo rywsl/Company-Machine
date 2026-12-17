@@ -17,6 +17,9 @@
 - 实现：`backend/src/db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/async-db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
+- 实现：`backend/src/foreman.ts#ForemanCoordinator`
+- 实现：`backend/src/async-coordinators.ts#AsyncForemanCoordinator`
+- 实现：`backend/src/prompt-catalog.ts#foremanConstitutionPrompt`
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxRunSystems`
 - 实现：`backend/src/foreman-skill.ts#writeForemanSkill`
 - 实现：`backend/src/foreman-sources.ts#ForemanSources`
@@ -48,6 +51,7 @@
 
 8. 上传答复必须来自有效领取人提交的文件。控制面检查相对路径、排除私密文件和依赖目录，归档后把摘要和文件数关联到原卡。重复提交同一归档只恢复一次，内容冲突时拒绝替换。仅原轮次及经审批移交的执行轮次可以读取，须匹配业务系统和项目，并核验归档摘要。解包目录由本轮使用，容器只读挂载，退出时清理。上传不登记项目，不改变计划授权。执行获准后由厂长按需将源码复制到工作区子目录并登记或发布。
 9. 聊天附件与本地项目答复分别授权。通过会话范围检查后，控制面归档本次提交的非空文件，并在消息入队或追加的事务中将归档摘要绑定到收件轮次。文件重名、非法路径或被排除的私密配置使本批提交失败。消息仅附文件名。计划移交执行和取消后重试时由服务端继承授权。读取时再次核对轮次、项目、业务系统和内容摘要，本机使用临时目录，容器仅获得挂载目录。轮次退出后清理临时文件。
+10. 真人提交宪法草案时，对话只记录草案正文。同步和异步厂长在可写邮箱轮次核对草案的发起人记录、收件箱和正文。匹配后仅在厂长任务中提供参考 MRL 与编译要求。厂长将原文作为 `naturalText`，调用 `platform.constitution.draft.save` 校验完整修订稿，通过后用同一份修订稿调用 `platform.constitution.propose` 提交真人签批。过期轮次不提供新草案的 MRL。同一收件箱的后续补充按普通对话处理。
 
 本机厂长执行时，可为当前项目登记的公开 HTTPS GitHub 仓库准备源码。先复用已缓存的来源。仅在缺少 Git 和本地缓存时，读取 GitHub 默认分支并下载 ZIP。计划轮、容器轮、其他仓库和仅检查来源可用性的调用不触发此下载。下载随轮次取消，失败时在来源事实中报告原因，仍允许厂长协调其他来源。
 
@@ -64,6 +68,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 - 验收：`backend/tests/foreman-cancelled.test.ts#cancelling a Foreman wait revokes old claims and retries the same question or permission in a new inbox`
 - 验收：`backend/tests/operator-handoff.test.ts#question cards separate identical text across rounds and replay the same named request`
 - 验收：`backend/tests/foreman-skill.test.ts#the Foreman mailbox helper uses the exact id/op protocol and reads its receipt`
+- 验收：`backend/tests/constitution-governance.test.ts#sync constitution compiles drafts and applies a current proposal only after administrator signoff`
+- 验收：`backend/tests/constitution-governance.test.ts#async constitution compiles drafts and applies a current proposal only after administrator signoff`
 - 验收：`backend/tests/foreman-skill.test.ts#local project requests require an explicit upload input without choices or operator linkage`
 - 验收：`backend/tests/foreman.test.ts#applies a container Foreman mailbox request within its intake scope`
 - 验收：`backend/tests/foreman-project-upload.test.ts#sync and async local project cards archive only uploaded sources and resume the same inbox once`

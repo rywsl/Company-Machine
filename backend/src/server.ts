@@ -99,7 +99,7 @@ import { ownedProjectSecretRef, replaceProjectSecret } from "./project-secret-up
 import { harnessScope, defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
+import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView, describedConstitution, webConstitution } from "./constitution-governance";
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { buildWebMentionTree } from "./web-mentions";
 import { handleRecycleRequest, isRecycled, purgeExpiredBusinessSystems } from "./business-recycle";
@@ -3274,7 +3274,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const constitutionInbox = foremanMailboxConstitutionInbox(request);
     const constitutionHuman = principal?.role === "admin" && authenticatedConstitutionAdministrator(request) && !foremanMailboxRequests.has(request) ? managementActor(request, "admin") : undefined;
     if (url.pathname === "/api/v1/constitution" && request.method === "GET") {
-      return response(constitutionView(storageRoot, store.getPlatformRecord(constitutionActiveKey), store.getPlatformRecord(constitutionDraftKey)));
+      return response(await describedConstitution(store.db, constitutionView(storageRoot, store.getPlatformRecord(constitutionActiveKey), store.getPlatformRecord(constitutionDraftKey))));
     }
     if (url.pathname === "/api/v1/constitution/drafts" && request.method === "PUT") {
       if (!constitutionHuman && !constitutionInbox) return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
@@ -3289,7 +3289,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           if (!built.draft) return { check: built.check, error: built.error };
           if (legacy && !store.getPlatformRecord(constitutionLegacyKey)) store.setPlatformRecord(constitutionLegacyKey, legacy);
           const queued = constitutionHuman && built.draft.status === "pending_review" ? store.enqueueForemanTalk({
-            body: '请处理新的宪法自然语言草案。用 platform.constitution.draft.save 编译校验，再提交签批卡。\n' + built.draft.naturalText,
+            body: built.draft.naturalText,
             metadata: { constitution_draft: true },
           }) : undefined;
           const saved = store.setPlatformRecord(constitutionDraftKey, { draft: built.draft, baseDigest: current.digest, baseVersion: current.version,
@@ -3304,7 +3304,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           for (const event of result.queued.events) events.notifyCommitted(event);
           dispatchForemanIfConfigured(result.queued.envelope.id);
         }
-        return response({ draft: result.draft, validation: result.check, updatedAt: result.saved.updatedAt });
+        return response({ draft: result.draft, validation: result.check, updatedAt: result.saved.updatedAt,
+          ...(result.queued && { message: result.queued.message, foremanTurn: foreman.turnState(result.queued.envelope) }) });
       } catch (error) {
         if (!(error instanceof FactoryError)) throw error;
         return response({ code: error.code, message: error.message }, 409);
@@ -4893,31 +4894,18 @@ function rowObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-async function constitutionProjection(root: string, store?: SqliteStore) {
-  const stored = store?.getPlatformRecord(constitutionActiveKey);
-  const sourceView = constitutionView(root, stored);
+async function constitutionProjection(root: string, store: SqliteStore) {
+  const sourceView = await describedConstitution(store.db, constitutionView(root, store.getPlatformRecord(constitutionActiveKey)));
+  const projection = { ...webConstitution(sourceView), source: sourceView.source, digest: sourceView.digest,
+    rules: sourceView.rules, relations: sourceView.relations };
   const configured = readGovernedRegistry(root);
-  if (!configured || process.env.MAO_CONSTITUTION_AUTHORITY_DIR?.trim()) {
-    return {
-      available: sourceView.available,
-      status: sourceView.sourceKind !== "builtin_reference" ? sourceView.status : "unconfigured",
-      epoch: sourceView.updatedAt ? sourceView.digest.slice(0, 19) : null,
-      version: sourceView.sourceKind !== "builtin_reference" ? sourceView.digest.slice(0, 19) : null,
-      recent_change: sourceView.updatedAt ? { kind: "constitution.updated", at: sourceView.updatedAt, digest: sourceView.digest } : null,
-      source: sourceView.source,
-      source_kind: sourceView.sourceKind,
-      digest: sourceView.digest,
-      limits: sourceView.limits,
-      rules: sourceView.rules,
-      relations: sourceView.relations,
-    };
-  }
+  if (!configured || process.env.MAO_CONSTITUTION_AUTHORITY_DIR?.trim()) return projection;
   let context: Context | undefined;
   try {
     context = Context.open(root);
     const epochs = await EpochStore.open(context, { registry: configured.registry });
     const active = epochs.pointers().active;
-    if (!active) return { available: false, status: "uninitialized", epoch: null, version: null, recent_change: null, source: sourceView.source, source_kind: sourceView.sourceKind, digest: sourceView.digest, limits: sourceView.limits, rules: sourceView.rules, relations: sourceView.relations };
+    if (!active) return { ...projection, available: false, status: "uninitialized", version: null };
     const row = context.db.query<{ kind: string; data: string; at: string }>(
       "SELECT kind,data,at FROM events WHERE kind LIKE 'epoch.%' ORDER BY seq DESC LIMIT 1",
     ).get();
@@ -4926,9 +4914,9 @@ async function constitutionProjection(root: string, store?: SqliteStore) {
       try { recentChange = { kind: row.kind, at: row.at, ...portableValue(JSON.parse(row.data)) }; }
       catch { recentChange = { kind: row.kind, at: row.at }; }
     }
-    return { available: true, status: "active", epoch: active, version: active, recent_change: recentChange, source: sourceView.source, source_kind: sourceView.sourceKind, digest: sourceView.digest, limits: sourceView.limits, rules: sourceView.rules, relations: sourceView.relations };
+    return { ...projection, epoch: active, version: active, recent_change: recentChange };
   } catch {
-    return { available: false, status: "unavailable", epoch: null, version: null, recent_change: null, source: sourceView.source, source_kind: sourceView.sourceKind, digest: sourceView.digest, limits: sourceView.limits, rules: sourceView.rules, relations: sourceView.relations };
+    return { ...projection, available: false, status: "unavailable", version: null };
   } finally {
     context?.close();
   }

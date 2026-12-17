@@ -21,7 +21,8 @@ import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from 
 import { writePlatformContract } from "./platform-contract";
 import { randomUuid } from "./legacy/foundation";
 import { getActivePlatformSettings } from "./platform-settings";
-import { promptText } from "./prompt-catalog";
+import { foremanConstitutionPrompt, promptText } from "./prompt-catalog";
+import { constitutionDraftKey } from "./constitution-governance";
 import { foremanActionContext } from "./foreman-action-context";
 import { readBusinessArchitecture, validateBusinessArchitecture } from "./production-architecture";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
@@ -471,7 +472,10 @@ export class ForemanCoordinator {
       const appendedContext = appendedSession
         ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
         : "";
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}${decisionPrompt}${questionPrompt(originalQuestion)}`;
+      const currentMessage = message.constitution_draft === true && mailbox && !planMode && !resultNotification
+        ? redactForemanText(foremanConstitutionPrompt(locale, id, claimed.text, this.options.store.getPlatformRecord(constitutionDraftKey)?.value), credential?.value)
+        : promptText(locale, "foreman.currentMessage", { message: claimed.text });
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${currentMessage}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}${decisionPrompt}${questionPrompt(originalQuestion)}`;
       const contract = resultNotification ? promptText(locale, "foreman.readOnlyContract") : planMode
         ? promptText(locale, "foreman.planContract") + (mailbox ? " " + promptText(locale, "foreman.mailboxContract") : "")
         : promptText(locale, "foreman.contract")

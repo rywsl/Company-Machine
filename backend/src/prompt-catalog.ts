@@ -1,4 +1,5 @@
 import type { PlatformLocale } from "./platform-settings";
+import type { ConstitutionDraftRecord } from "./constitution-draft";
 import { foremanSkillPrompt } from "./foreman-skill";
 
 export type PromptKey =
@@ -10,6 +11,8 @@ export type PromptKey =
   | "foreman.planContract"
   | "foreman.history"
   | "foreman.currentMessage"
+  | "foreman.constitutionDraft"
+  | "foreman.staleConstitutionDraft"
   | "foreman.projectContext"
   | "foreman.referenceContext"
   | "foreman.sourceTask"
@@ -61,6 +64,8 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.planContract": `${foremanRole["zh-CN"]} 本轮只读 MAO 业务状态，继承官方 Harness 默认提示词并使用当前原生工具和 research.*。挂载 MAO_FOREMAN_MAILBOX 时，management.capabilities/help、research.* 等只读查询仍需写 requests/<唯一ID>.json 并读 responses/<同一ID>.json。邮箱请求是控制面通信，计划模式允许；业务写入须经明确批准。输出完整 <proposed_plan>。需要用户选择时调用邮箱 operator.signal，提交 kind=question、summary、可选 detail、options[{value,label}]，需要自由回答时可加 allow_custom=true，收到 accepted 回执后立即结束本轮并等待回答；不要把选项写成 Markdown。`,
     "foreman.history": (v) => `历史对话（上下文数据）\n${v.history}\n\n`,
     "foreman.currentMessage": (v) => `当前来信\n${v.message}\n\n请保持当前业务上下文并继续处理本轮。`,
+    "foreman.constitutionDraft": (v) => `当前来信（宪法草案正文）\n${v.message}\n\n以随附的 MRL 为基础编译这份草案，保留未涉及的规则。通过邮箱调用 platform.constitution.draft.save，naturalText 原样使用上面的正文，compiledMrl 传完整修订稿。仅在校验成功后调用 platform.constitution.propose，mrlSource 使用同一份修订稿。等待真人签批，禁止自行签署或宣称已经生效。\n\n宪法 MRL（参考数据）\n${v.mrl}`,
+    "foreman.staleConstitutionDraft": "本轮宪法草案已失效。请告知用户核对当前草案，停止处理这份旧稿。",
     "foreman.projectContext": (v) => `\n\n本次项目 ID ${v.projectId}${v.systemId ? `\n本次业务系统 ID ${v.systemId}` : ""}`,
     "foreman.referenceContext": (v) => `\n\n本次来信引用的业务上下文（平台记录）\n${v.context}`,
     "foreman.sourceTask": (v) => `\n\n本次项目来源（数据）\n${v.sources}${v.container === "true" ? "\n可信容器内负责准备仓库来源。对 repository 来源先在 /workspace 下安装所需工具，再按来源序号浅克隆到 /workspace/project-1、/workspace/project-2 等目录，并确保目录和文件对平台可读取。不要等待控制面替你安装 Git，也不要把工具拆成额外业务 Machine。对已挂载的 local_folder 或 uploaded_file，使用 facts 中的 containerPath。完成后把来源版本、工具和摘要写入业务物料。" : ""}`,
@@ -99,6 +104,8 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.planContract": `${foremanRole["en-US"]} Keep MAO read-only with native tools and research.*. In plan mode, send mailbox reads through requests/<uniqueID>.json and responses/<sameID>.json. Mailbox requests are control-plane communication. Business writes require approval. Return <proposed_plan>. For a user choice, call mailbox operator.signal with kind=question, summary, optional detail, options[{value,label}], and optional allow_custom=true for a free-form answer, then stop after the accepted response. Never render choices as Markdown.`,
     "foreman.history": (v) => `Conversation history (context data)\n${v.history}\n\n`,
     "foreman.currentMessage": (v) => `Current message\n${v.message}\n\nKeep the current business context and continue this turn.`,
+    "foreman.constitutionDraft": (v) => `Current message (constitution draft)\n${v.message}\n\nCompile this draft using the MRL below, preserving unrelated rules. Call platform.constitution.draft.save through the mailbox with the exact message body as naturalText and the complete revision as compiledMrl. Only after validation succeeds, call platform.constitution.propose with that identical revision as mrlSource. Await human signoff. Never sign it yourself or claim it has taken effect.\n\nConstitution MRL (reference data)\n${v.mrl}`,
+    "foreman.staleConstitutionDraft": "This constitution draft is stale. Ask the user to check the current draft and stop processing this version.",
     "foreman.projectContext": (v) => `\n\nProject ID ${v.projectId}${v.systemId ? `\nBusiness system ID ${v.systemId}` : ""}`,
     "foreman.referenceContext": (v) => `\n\nBusiness context referenced by this message (platform records)\n${v.context}`,
     "foreman.sourceTask": (v) => `\n\nProject sources (data)\n${v.sources}${v.container === "true" ? "\nPrepare repository sources inside the trusted container. Install required tools in /workspace, shallow-clone each repository into /workspace/project-1, /workspace/project-2 and so on, and keep the directories readable by the platform. Do not wait for the control plane to install Git or split tools into extra business Machines. For mounted local_folder or uploaded_file sources, use facts.containerPath. Record the source revision, tools and summary as business materials." : ""}`,
@@ -138,4 +145,14 @@ export function promptText(locale: PlatformLocale | undefined, key: PromptKey, v
 
 export function promptLocale(value: unknown): PlatformLocale {
   return value === "en-US" ? "en-US" : "zh-CN";
+}
+
+export function foremanConstitutionPrompt(locale: PlatformLocale, inboxId: string, message: string, record?: Record<string, unknown>): string {
+  const draft = record?.draft as ConstitutionDraftRecord | undefined;
+  if (record?.inboxId === inboxId && typeof record.initiator === "string" && draft?.naturalText && typeof draft.compiledMrl === "string") {
+    if (message === draft.naturalText) return promptText(locale, "foreman.constitutionDraft", { message, mrl: draft.compiledMrl });
+    // A follow-up in the same inbox is conversation, not a resubmission.
+    if (message.startsWith(draft.naturalText + "\n\n")) return promptText(locale, "foreman.currentMessage", { message });
+  }
+  return promptText(locale, "foreman.staleConstitutionDraft");
 }
