@@ -102,6 +102,12 @@ button:disabled {
   padding: 40px clamp(24px, 4.5vw, 68px) 72px;
   transition: margin 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
+/* Let only in-flow dashboard content extend the document's scroll range. */
+.app-main:has(> .dashboard-page) {
+  position: relative;
+  overflow: clip;
+  padding-bottom: 16px;
+}
 .app-shell.sidebar-open.dock-left .app-main {
   margin-left: 304px;
 }
@@ -334,6 +340,9 @@ button:disabled {
   display: grid;
   gap: 8px;
   margin-top: 10px;
+}
+.human-actions-history:not([open]) > .human-actions-history-list {
+  display: none;
 }
 
 /* @Reference Button & Chips */

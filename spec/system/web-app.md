@@ -9,6 +9,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 ## 2. 依赖
 
 - 实现：`frontend/src/App.tsx#App`
+- 实现：`frontend/src/App.tsx#Dashboard`
+- 实现：`frontend/src/App.tsx#HumanActionCardsPanel`
 - 实现：`frontend/src/App.tsx#ConstitutionDrawer`
 - 实现：`frontend/src/api.ts#sendConstitutionToForeman`
 - 实现：`frontend/src/App.tsx#HarnessConfigPanel`
@@ -98,6 +100,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ### 导航、图与布局
 
+看板的滚动范围随可见内容变化。「最近已处理事项」收起后，历史卡片不再占用布局高度。滚动到底时「最近运行」下方保留 16 像素边距，隐藏浮层不延长滚动范围。内容能在一屏内放下时，页面无需滚动。
+
 看板的宪法卡片仅显示标题和现行正文。单击卡片打开空白的两行修改方案输入框，最多 2000 字。「发送给厂长」只提交一次，成功后关闭卡片并打开工厂对话，失败保留输入。免登录本机通过普通对话引用当前宪法讨论方案。已认证管理员的方案绑定当前版本和厂长轮次，厂长提交修订后的完整自然语言正文和对应规则，经校验后生成签批卡。签批要求与设置页的完整草案流程一致。
 
 1. 看板、编排、资产、日志和设置构成主要导航。厂长和浏览器工作台可从全局入口打开。桌面侧栏按 MAO 按钮的停靠侧展开，主内容随之让位。浏览器保存主题、展开状态、停靠侧和按钮位置。首次打开、拖动结束和调整窗口时将按钮限制在可见区域。宽度不超过 720 像素时，按钮固定在左上角，选择页面后自动收起。收起的侧栏不接收键盘焦点。展开时聚焦当前菜单，侧栏内按 Esc 或点击关闭时焦点回到 MAO。看板项目资源为空时显示「暂无资源请求」，有请求时才提供详情入口。
@@ -156,6 +160,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `dashboard scrolling stops at the last visible panel after folding completed actions`，验证桌面、窄屏和高屏下看板的末端位置，以及事项开合和隐藏浮层对滚动范围的影响。
 
 - 验收：`backend/tests/foreman-cancelled.test.ts#Foreman history pages all scoped conversations with their replies and linked plan execution`
 
