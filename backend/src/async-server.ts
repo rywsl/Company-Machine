@@ -1614,14 +1614,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ code: "INVALID_CURSOR", message: "日志分页参数无效" }, 400);
         }
         const items: Event[] = [];
+        const batchSize = Math.max(limit + 1, 100);
         let before = cursor;
         while (items.length <= limit) {
-          const batch = (await logBatch(Math.max(limit, 100), before, false, category, before === cursor)).reverse();
+          const batch = (await logBatch(batchSize, before, false, category, before === cursor)).reverse();
           if (!batch.length) break;
           const matching: Event[] = [];
           for (const event of batch) if (webLogCategoryMatches(event, category) && await visibleEvent(event)) matching.push(event);
           items.unshift(...matching);
-          if (batch.length < Math.max(limit, 100)) break;
+          if (batch.length < batchSize) break;
           before = batch[0]?.seq;
         }
         const page = items.slice(-limit);

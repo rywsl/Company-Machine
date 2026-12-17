@@ -90,6 +90,60 @@ test("SQLite category candidates preserve review exclusions, error fields and se
   } finally { store.close(); }
 });
 
+test("synchronous logs and SSE authorize system, project and run ID values across page boundaries", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-log-scope-"));
+  const prior = process.env.MAO_AUTH_SCOPES_JSON;
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
+  try {
+    const store = app.store;
+    const owner = store.createBusinessSystem({ name: "Owner" });
+    const foreign = store.createBusinessSystem({ name: "Foreign" });
+    const project = store.createIntake({ business_system_id: owner.id, name: "Visible" });
+    const sibling = store.createIntake({ business_system_id: owner.id, name: "Sibling" });
+    const run = store.createBusinessRun(owner.id)!;
+    const otherRun = store.createBusinessRun(foreign.id)!;
+    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+      whole: { role: "viewer", business_systems: [owner.id] },
+      limited: { role: "viewer", projects: [project.id] },
+      keys: { role: "viewer", business_systems: ["businessSystemId", "system_id"], projects: ["projectId"] },
+    });
+    const start = store.latestEventSequence();
+    const add = (data: Record<string, string>) => store.appendEvent("artifact.created", data);
+    add({ businessSystemId: foreign.id });
+    add({ run_id: otherRun.id });
+    const systemEvents = [add({ businessSystemId: owner.id }), add({ business_system_id: owner.id }),
+      add({ systemId: owner.id }), add({ system_id: owner.id })];
+    const projectEvents = [add({ projectId: project.id }), add({ project_id: project.id })];
+    const wholeEvents = [...systemEvents, ...projectEvents, add({ projectId: sibling.id }),
+      add({ runId: run.id }), add({ run_id: run.id }), add({ businessSystemId: owner.id, projectId: project.id })];
+    add({ businessSystemId: foreign.id, projectId: project.id });
+    for (let i = 0; i < 105; i++) add({ businessSystemId: foreign.id });
+    const request = (token: string, path: string) => app.fetch(new Request("http://localhost" + path,
+      { headers: { authorization: "Bearer " + token } }));
+    for (const [token, expected] of [["whole", wholeEvents], ["limited", projectEvents], ["keys", []]] as const) {
+      for (const path of ["/api/web/logs/page", "/api/web/logs?since=" + start]) {
+        const response = await request(token, path);
+        expect(response.status).toBe(200);
+        const result = await response.json();
+        const rows: { id: string; seq: number }[] = result.items ?? result;
+        expect(rows.filter(row => row.seq > start).map(row => row.id)).toEqual(expected.map(row => row.id));
+      }
+    }
+    const stream = await request("whole", "/api/v1/events?cursor=" + start);
+    const reader = stream.body!.getReader();
+    const decode = new TextDecoder();
+    try {
+      expect(decode.decode((await reader.read()).value)).toBe(": connected\n\n");
+      for (const event of wholeEvents) expect(decode.decode((await reader.read()).value)).toStartWith("id: " + event.seq + "\n");
+    } finally { await reader.cancel(); }
+  } finally {
+    if (prior === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+    else process.env.MAO_AUTH_SCOPES_JSON = prior;
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 type Page = { items: { id: string }[]; olderCursor: string | null };
 async function scopedLogReplay(mode: "sync" | "async") {
   const root = mkdtempSync(join(tmpdir(), "mao-log-page-"));
@@ -139,6 +193,30 @@ async function scopedLogReplay(mode: "sync" | "async") {
       .run(JSON.stringify({ business_system_id: other.id }), turns[0]);
     const changed: { id: string }[] = await get(incremental);
     expect(changed.map(e => e.id)).toEqual([...visible.slice(1), shared.id, global.id]);
+
+    const dense = [];
+    for (let i = 0; i < 201; i++) dense.push(await store.appendEvent("artifact.created", { businessSystemId: owner.id }));
+    const reads: string[] = [];
+    const query = store.db.query;
+    store.db.query = new Proxy(query, {
+      apply(target, receiver, args) {
+        // Webhook delivery can independently read the same table in ascending order.
+        if (/\bFROM business_events\b/i.test(args[0]) && /ORDER BY (?:e\.)?seq DESC/i.test(args[0])) reads.push(args[0]);
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+    try {
+      const url = "/api/web/logs/page?category=run&limit=100" + scope;
+      const first: Page = await get(url);
+      expect(first.items.map(row => row.id)).toEqual(dense.slice(101).map(event => event.id));
+      expect(first.olderCursor).toBe(String(dense[101].seq));
+      expect(reads).toHaveLength(1);
+      const second: Page = await get(url + "&cursor=" + first.olderCursor);
+      expect(second.items.map(row => row.id)).toEqual(dense.slice(1, 101).map(event => event.id));
+      expect(second.olderCursor).toBe(String(dense[1].seq));
+      expect(reads).toHaveLength(2);
+      expect(reads.some(sql => sql.includes("UNION"))).toBe(false);
+    } finally { store.db.query = query; }
   } finally {
     if (prior === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
     else process.env.MAO_AUTH_SCOPES_JSON = prior;
