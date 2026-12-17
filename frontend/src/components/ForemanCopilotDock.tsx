@@ -1026,12 +1026,12 @@ export function ForemanCopilotDock({
                     </div>
                   );
                 })()}
-                <div className="talk-message-actions">
+                {human && <div className="talk-message-actions">
                   {messageTimeLabel && <time dateTime={messageTime}>{messageTimeLabel}</time>}
                   <button type="button" className="talk-message-copy" onClick={() => void copyMessage(messageId, displayedBody)}>
                     <span aria-hidden="true">▣</span>{copiedMessageId === messageId ? "已复制" : "复制"}
                   </button>
-                </div>
+                </div>}
                 </div>
               </Fragment>
             );
