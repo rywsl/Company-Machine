@@ -12,6 +12,7 @@ export type PromptKey =
   | "foreman.history"
   | "foreman.currentMessage"
   | "foreman.constitutionDraft"
+  | "foreman.constitutionChange"
   | "foreman.staleConstitutionDraft"
   | "foreman.projectContext"
   | "foreman.referenceContext"
@@ -65,6 +66,7 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.history": (v) => `历史对话（上下文数据）\n${v.history}\n\n`,
     "foreman.currentMessage": (v) => `当前来信\n${v.message}\n\n请保持当前业务上下文并继续处理本轮。`,
     "foreman.constitutionDraft": (v) => `当前来信（宪法草案正文）\n${v.message}\n\n以随附的 MRL 为基础编译这份草案，保留未涉及的规则。通过邮箱调用 platform.constitution.draft.save，naturalText 原样使用上面的正文，compiledMrl 传完整修订稿。仅在校验成功后调用 platform.constitution.propose，mrlSource 使用同一份修订稿。等待真人签批，禁止自行签署或宣称已经生效。\n\n宪法 MRL（参考数据）\n${v.mrl}`,
+    "foreman.constitutionChange": (v) => `当前来信（宪法修改方案）\n${v.message}\n\n按修改方案修订下方的现行宪法和 MRL，保留未涉及的规则。通过邮箱调用 platform.constitution.draft.save，naturalText 传修订后的完整自然语言正文，禁止直接照抄修改方案。compiledMrl 传与新正文一致的完整 MRL 修订稿。仅在校验成功后调用 platform.constitution.propose，mrlSource 使用同一份修订稿。向用户展示修订后的完整正文，等待真人签批，禁止自行签署或宣称已经生效。\n\n现行宪法正文\n${v.currentText}\n\n现行宪法 MRL（参考数据）\n${v.mrl}`,
     "foreman.staleConstitutionDraft": "本轮宪法草案已失效。请告知用户核对当前草案，停止处理这份旧稿。",
     "foreman.projectContext": (v) => `\n\n本次项目 ID ${v.projectId}${v.systemId ? `\n本次业务系统 ID ${v.systemId}` : ""}`,
     "foreman.referenceContext": (v) => `\n\n本次来信引用的业务上下文（平台记录）\n${v.context}`,
@@ -105,6 +107,7 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.history": (v) => `Conversation history (context data)\n${v.history}\n\n`,
     "foreman.currentMessage": (v) => `Current message\n${v.message}\n\nKeep the current business context and continue this turn.`,
     "foreman.constitutionDraft": (v) => `Current message (constitution draft)\n${v.message}\n\nCompile this draft using the MRL below, preserving unrelated rules. Call platform.constitution.draft.save through the mailbox with the exact message body as naturalText and the complete revision as compiledMrl. Only after validation succeeds, call platform.constitution.propose with that identical revision as mrlSource. Await human signoff. Never sign it yourself or claim it has taken effect.\n\nConstitution MRL (reference data)\n${v.mrl}`,
+    "foreman.constitutionChange": (v) => `Current message (constitution change request)\n${v.message}\n\nApply the requested changes to the current constitution and MRL below, preserving unrelated rules. Call platform.constitution.draft.save through the mailbox with the complete revised natural-language constitution as naturalText and the matching complete MRL revision as compiledMrl. Never copy the change request into naturalText. Only after validation succeeds, call platform.constitution.propose with that identical MRL revision as mrlSource. Show the user the complete revised natural-language text and await human signoff. Never sign it yourself or claim it has taken effect.\n\nCurrent constitution\n${v.currentText}\n\nCurrent constitution MRL (reference data)\n${v.mrl}`,
     "foreman.staleConstitutionDraft": "This constitution draft is stale. Ask the user to check the current draft and stop processing this version.",
     "foreman.projectContext": (v) => `\n\nProject ID ${v.projectId}${v.systemId ? `\nBusiness system ID ${v.systemId}` : ""}`,
     "foreman.referenceContext": (v) => `\n\nBusiness context referenced by this message (platform records)\n${v.context}`,
@@ -150,9 +153,13 @@ export function promptLocale(value: unknown): PlatformLocale {
 export function foremanConstitutionPrompt(locale: PlatformLocale, inboxId: string, message: string, record?: Record<string, unknown>): string {
   const draft = record?.draft as ConstitutionDraftRecord | undefined;
   if (record?.inboxId === inboxId && typeof record.initiator === "string" && draft?.naturalText && typeof draft.compiledMrl === "string") {
-    if (message === draft.naturalText) return promptText(locale, "foreman.constitutionDraft", { message, mrl: draft.compiledMrl });
+    const change = typeof record.changeRequest === "string" && record.changeRequest.trim() ? record.changeRequest : undefined;
+    const original = change ?? draft.naturalText;
+    if (message === original) return promptText(locale, change ? "foreman.constitutionChange" : "foreman.constitutionDraft", {
+      message, currentText: draft.naturalText, mrl: draft.compiledMrl,
+    });
     // A follow-up in the same inbox is conversation, not a resubmission.
-    if (message.startsWith(draft.naturalText + "\n\n")) return promptText(locale, "foreman.currentMessage", { message });
+    if (message.startsWith(original + "\n\n")) return promptText(locale, "foreman.currentMessage", { message });
   }
   return promptText(locale, "foreman.staleConstitutionDraft");
 }

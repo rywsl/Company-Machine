@@ -27,6 +27,7 @@ function checkConstitution(backend: "sync" | "async") {
     process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ "admin-first": { role: "admin" }, "admin-second": { role: "admin" }, "agent-fixture": { role: "foreman" } });
     process.env.MAO_CSRF_TOKEN = "csrf-fixture";
     let naturalText = "Lower the candidate budget.";
+    const change = "把单个工位的预算改成 20 美元，其他规则保持不变。";
     let source = "";
     let prompt = "";
     const mailboxReplies: unknown[] = [];
@@ -42,6 +43,9 @@ function checkConstitution(backend: "sync" | "async") {
         for (let i = 0; i < 200 && !existsSync(response); i++) await new Promise(resolve => setTimeout(resolve, 10));
         return Bun.file(response).json();
       };
+      if (prompt.includes(change)) {
+        mailboxReplies.push(await send("0", "platform.constitution.draft.save", { naturalText: change, compiledMrl: source }));
+      }
       mailboxReplies.push(await send("1", "platform.constitution.draft.save", { naturalText, compiledMrl: source }));
       mailboxReplies.push(await send("2", "platform.constitution.propose", { mrlSource: source }));
       return { stdout: new ReadableStream({ start(controller) {
@@ -87,21 +91,27 @@ diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :
 `;
       source = compiled;
       await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", baseUrl: "", mode: "session", image: "local/reviewer@sha256:" + "a".repeat(64) });
-      const submit = async () => {
-        const result = await call(base + "/drafts", "PUT", { natural_text: naturalText });
+      const submit = async (request?: string) => {
+        const message = request ?? naturalText;
+        const result = await call(base + "/drafts", "PUT", request ? { change_request: request } : { natural_text: naturalText });
         expect(result.status).toBe(200);
         const sent = await result.json();
         const inboxId = String((await store.getPlatformRecord(constitutionDraftKey))?.value.inboxId);
-        expect(sent.message).toMatchObject({ body: naturalText, role: "user", metadata: { inbox_id: inboxId, constitution_draft: true } });
+        expect(sent.message).toMatchObject({ body: message, role: "user", metadata: { inbox_id: inboxId, constitution_draft: true } });
+        if (request) {
+          expect(sent.message.metadata.constitution_change).toBe(true);
+          expect(sent.draft.naturalText).toContain("25 美元");
+        }
         expect(sent.foremanTurn).toMatchObject({ id: inboxId, messageId: sent.message.id });
         if (syncApp) await syncApp.foreman.dispatch(inboxId);
         else for (let i = 0; i < 200 && (await store.getForemanMessage(inboxId))?.status !== "done"; i++) await new Promise(resolve => setTimeout(resolve, 10));
-        expect(prompt).toContain(naturalText);
+        expect(prompt).toContain(message);
+        if (request) expect(prompt).toContain(sent.draft.naturalText);
         expect(prompt).toContain("platform.constitution.draft.save");
         expect(prompt).toContain("platform.constitution.propose");
         expect(prompt).toContain("module constitution.invariants.");
         const snapshot = await dashboard();
-        expect(snapshot.talk.filter((item: { body: string }) => item.body === naturalText)).toHaveLength(1);
+        expect(snapshot.talk.filter((item: { body: string }) => item.body === message)).toHaveLength(1);
         expect(snapshot.constitution).not.toHaveProperty("draft");
         return inboxId;
       };
@@ -148,11 +158,19 @@ diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :
       expect((await store.getPlatformRecord(constitutionDraftKey))?.value.draft).toEqual(draft.draft);
       expect((await store.recentEvents(50)).filter(event => event.type === "constitution.updated")).toHaveLength(1);
       expect((await dashboard()).constitution.naturalText).toContain("25 美元");
-      naturalText = "每个工位的预算不得超过 20 美元。\n发布时必须核验回执。";
+      expect((await call(base + "/drafts", "PUT", { change_request: change }, "agent-fixture")).status).toBe(403);
+      for (const invalid of [{ change_request: " " }, { change_request: "x".repeat(2001) }, { change_request: change, compiled_mrl: source }]) {
+        const response = await call(base + "/drafts", "PUT", invalid);
+        expect(response.status).toBe(422);
+        expect(await response.json()).toMatchObject({ code: "CONSTITUTION_CHANGE_INVALID" });
+      }
+      naturalText = original.naturalText + "\n每个工位的预算不得超过 20 美元。";
       source = compiled.replace("25.0", "20.0");
-      const inboxId = await submit();
+      const inboxId = await submit(change);
+      expect(mailboxReplies.slice(2)).toMatchObject([{ ok: false }, { ok: true }, { ok: true }]);
       const candidate = (await store.listHumanActionCards()).find(item => item.kind === "constitution_proposal" && item.sourceRef === inboxId)!;
       expect(candidate.payload.source).toBe(source);
+      expect(candidate.payload.natural_text).toBe(naturalText);
       expect((await dashboard()).constitution.naturalText).toContain("25 美元");
       const later = await call(base + "/drafts", "PUT", { natural_text: "Another draft", compiled_mrl: source });
       expect(later.status).toBe(200);
@@ -169,5 +187,5 @@ diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :
   };
 }
 
-test("sync constitution compiles drafts and applies a current proposal only after administrator signoff", checkConstitution("sync"));
-test("async constitution compiles drafts and applies a current proposal only after administrator signoff", checkConstitution("async"));
+test("sync constitution compiles drafts and applies a current proposal only after administrator signoff", { timeout: 20_000 }, checkConstitution("sync"));
+test("async constitution compiles drafts and applies a current proposal only after administrator signoff", { timeout: 20_000 }, checkConstitution("async"));

@@ -9,6 +9,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 ## 2. 依赖
 
 - 实现：`frontend/src/App.tsx#App`
+- 实现：`frontend/src/App.tsx#ConstitutionDrawer`
+- 实现：`frontend/src/api.ts#sendConstitutionToForeman`
 - 实现：`frontend/src/App.tsx#HarnessConfigPanel`
 - 实现：`frontend/src/harness-settings.ts#credentialDraft`
 - 实现：`frontend/src/harness-settings.ts#harnessChanged`
@@ -45,6 +47,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/ScheduledTasks.tsx#ScheduledTasks`
 - 实现：`backend/src/server.ts#createApp`
 - 实现：`backend/src/constitution-governance.ts#describedConstitution`
+- 实现：`backend/src/constitution-governance.ts#constitutionChangeRequest`
+- 实现：`backend/src/constitution-governance.ts#constitutionDraftUpdate`
 - 实现：`backend/src/constitution-governance.ts#webConstitution`
 - 实现：`backend/src/constitution-text.ts#basicConstitutionText`
 - 实现：`backend/src/registry-line-activity.ts#registryLineActivity`
@@ -61,7 +65,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 | 首屏和导航 | `GET /api/web/bootstrap`、`GET /api/web/graph?scope=factory`、`GET /api/web/graph?scope=workarea&workarea={id}` |
 | 事件和历史 | `GET /api/v1/events?cursor={seq}`、`GET /api/web/foreman/timeline`、`GET /api/web/assets/page`、`GET /api/web/logs/page` |
 | 厂长消息与引用 | `GET /api/web/mentions`、`GET /api/web/talk`、`POST /api/web/talk`。受限对话提交 `business_system_id` 或 `project_id` 及授权范围内的 `references`。 |
-| 工厂宪法 | `GET /api/v1/constitution` 读取正文与草案。已认证管理员用 `PUT /api/v1/constitution/drafts` 提交自然语言草案，响应中的 `message` 和 `foremanTurn` 对应同一次厂长对话。 |
+| 工厂宪法 | `GET /api/v1/constitution` 读取正文与草案。已认证管理员用 `PUT /api/v1/constitution/drafts` 单独提交 `change_request`（修改方案）或使用 `natural_text` 提交完整草案。入队响应中的 `message` 和 `foremanTurn` 对应同一次厂长对话。 |
 | 计划和会话 | `PATCH /api/v1/foreman/plan-mode`，在 `/api/v1/foreman/inbox/{id}` 下读取 `plan`、提交 `plan/execute` 或操作 `pause`、`resume`、`cancel`。 |
 | 项目及绑定 | 厂长上传卡使用 `POST /api/v1/human-actions/{id}/claim` 和 `POST /api/v1/human-actions/{id}/answer`。工位绑定使用 `PATCH /api/v1/business-systems/{id}/units/{unit}/binding`。项目密钥写入和来源工具就绪分别使用 `/api/v1/secrets/requests/{id}/value`、`/api/v1/secrets/requests/{id}/ready`。 |
 | 图和运行 | 在 `/api/v1/business-systems/{id}` 下使用 `graph/releases`、`run-input-candidates`、`runs`、`runs/{run}/diagnosis` 和 `runs/{run}/work-log`。在 `/api/v1/runs/{run}` 下调用 `dispatch`、`pause`、`resume`、`cancel` 或 `retry`。 |
@@ -74,7 +78,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 边包含 `id`、`source`、`target`、`kind` 和可选的条件、状态与元数据。只渲染有事实依据且两端可见的边。工厂连线与单元内依赖分开处理。
 - 创建运行时分别提交 `parameters`、`raw_inputs` 和 `upstream_inputs`。参数按生效图声明的类型与约束校验。模式为 `debug` 或 `start`。详情按运行、工位、尝试和会话关联输入、输出、错误及等待记录。
 - 计划卡按 `inboxId` 和 `version` 识别计划。提交执行请求带当前版本。消息和时间线通过收件轮次关联。状态、时间与文本增量来自服务端记录。
-- 首屏的 `constitution.naturalText` 对应当前宪法，未签署修订时使用内置基本宪法。宿主签署后，按账本的提案 ID 和摘要关联原始对话正文。没有关联对话时可使用对应提案摘要或已知规则的文字说明。新草案及其编译产物不覆盖首屏正文。
+- 首屏的 `constitution.naturalText` 对应当前宪法，未签署修订时使用内置基本宪法。宿主签署后，按账本的提案 ID 和摘要读取提案保存的完整修订正文。旧提案可从原始完整草案、提案摘要或已知规则恢复文字说明。修改方案和待签草案不覆盖首屏正文。
 - `POST /api/web/talk` 的纯文本消息继续使用 JSON。带附件时使用 `multipart/form-data`，唯一的 `message` 字段是包含 `text`、可选范围、引用和附加轮次的 JSON 字符串，每个文件各占一个 `files` 字段。允许只发附件。客户端不能通过指定归档摘要取得文件访问权。
 - 本地项目请求为 `foreman_question`，带 `payload.input=project_upload`。答复采用 `multipart/form-data`，包含 `claim_token`、逐个上传的 `files` 和顺序对应的相对路径 `paths`。拒绝直接提交摘要、宿主路径或文本答案。
 - 资产按实际的物料与产物类型展示摘要、文件引用、来源、血缘和可用的验证信息。公开字段隐藏宿主路径、凭据及私有元数据。项目和业务引用须在当前授权范围内可解析。
@@ -84,6 +88,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 设置中的 Harness 表格按有效运行位置显示操作。本机行自动检查安装情况，可以重新检测和下载缺少的组件。容器行可以直接升级，显示进度与结果。未启用的程序也可检查和安装，下载不改变启用状态。同步供应商目录时保留所选 Harness 和已填写的模型 ID，同协议的候选模型不按名称推断结果隐藏。连通性检查仍由正式 Harness 执行。
 
 ### 导航、图与布局
+
+看板的宪法卡片仅显示标题和现行正文。单击卡片打开空白的两行修改方案输入框，最多 2000 字。「发送给厂长」只提交一次，成功后关闭卡片并打开工厂对话，失败保留输入。免登录本机通过普通对话引用当前宪法讨论方案。已认证管理员的方案绑定当前版本和厂长轮次，厂长提交修订后的完整自然语言正文和对应规则，经校验后生成签批卡。签批要求与设置页的完整草案流程一致。
 
 1. 看板、编排、资产、日志和设置构成主要导航。厂长和浏览器工作台可从全局入口打开。桌面侧栏按 MAO 按钮的停靠侧展开，主内容随之让位。浏览器保存主题、展开状态、停靠侧和按钮位置。首次打开、拖动结束和调整窗口时将按钮限制在可见区域。宽度不超过 720 像素时，按钮固定在左上角，选择页面后自动收起。收起的侧栏不接收键盘焦点。展开时聚焦当前菜单，侧栏内按 Esc 或点击关闭时焦点回到 MAO。看板项目资源为空时显示「暂无资源请求」，有请求时才提供详情入口。
 2. 工厂卡片按权限统计关联项目，并按工位去重统计处于 `running` 的 Operator 或 Machine。看板的当前运行汇总可见工位。选择运行中或未运行筛选时同步过滤连线。单击看摘要，双击进入生产单元，通过返回操作切回工厂。两个层级互斥。
@@ -139,6 +145,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+构建 Web 后设置 `MAO_TEST_CHROME`，额外运行 `backend/tests/web-runtime-settings.test.ts` 的 `local constitution editor retries in Foreman chat without creating a governance request`，核对看板正文、空白两行输入、失败重试和对话跳转。
 
 - 验收：`backend/tests/constitution-governance.test.ts#sync constitution compiles drafts and applies a current proposal only after administrator signoff`
 - 验收：`backend/tests/constitution-governance.test.ts#async constitution compiles drafts and applies a current proposal only after administrator signoff`

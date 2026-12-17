@@ -105,7 +105,7 @@ import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { harnessScope, defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView, describedConstitution, webConstitution } from "./constitution-governance";
+import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionChangeRequest, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView, describedConstitution, webConstitution } from "./constitution-governance";
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { defaultTrustedForemanImage, HarnessImagePreparation, HarnessImageWaits, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { createHarnessUpgrade, harnessUpgradePath, upgradedImage, upgradedImageKey, type HarnessImageBuilder } from "./harness-upgrade";
@@ -3647,21 +3647,23 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!constitutionHuman && !constitutionInbox) return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
         const input = await body();
         try {
+          const change = constitutionHuman ? await constitutionChangeRequest(asyncRoot, business.db, input) : undefined;
           const result = await business.transaction(async db => {
             await business.setPlatformRecord(constitutionLockKey, {}, db);
             const scoped = new AsyncBusinessStore(db, { clock: business.clock, uuid: business.uuid });
             const legacy = await scoped.getPlatformRecord(constitutionActiveKey);
             const previous = await scoped.getPlatformRecord(constitutionDraftKey);
             const current = constitutionView(asyncRoot, legacy, previous);
-            const draftInput = constitutionInbox ? constitutionDraftUpdate(previous?.value, constitutionInbox, input, current) : input;
+            const draftInput = constitutionDraftUpdate(previous?.value, constitutionInbox, input, current, change);
             const built = buildConstitutionDraft(draftInput, current.source, scoped.timestamp());
             if (!built.draft) return { check: built.check, error: built.error };
             if (legacy && !await scoped.getPlatformRecord(constitutionLegacyKey)) await scoped.setPlatformRecord(constitutionLegacyKey, legacy);
             const queued = constitutionHuman && built.draft.status === "pending_review" ? await scoped.enqueueForemanTalk({
-              body: built.draft.naturalText,
-              metadata: { constitution_draft: true },
+              body: change?.text ?? built.draft.naturalText,
+              metadata: { constitution_draft: true, ...(change && { constitution_change: true }) },
             }) : undefined;
             const saved = await scoped.setPlatformRecord(constitutionDraftKey, { draft: built.draft, baseDigest: current.digest, baseVersion: current.version,
+              changeRequest: constitutionInbox ? previous?.value.changeRequest : change?.text,
               initiator: constitutionHuman ?? previous?.value.initiator, inboxId: constitutionInbox ?? queued?.envelope.id });
             await business.appendEventInTransaction(db, "constitution.draft.updated", { digest: built.draft.compiledDigest, status: built.draft.status,
               by: constitutionHuman ?? "foreman", ...(constitutionInbox && { inboxId: constitutionInbox }) });
@@ -3675,7 +3677,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
               status: queued.envelope.status, cancellable: true, queuedAt: queued.envelope.queuedAt, businessStatus: queued.envelope.businessStatus } }) });
         } catch (error) {
           if (!(error instanceof FactoryError)) throw error;
-          return response({ code: error.code, message: error.message }, 409);
+          return response({ code: error.code, message: error.message }, error.code === "CONSTITUTION_CHANGE_INVALID" ? 422 : 409);
         }
       }
       if (((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "PUT")
@@ -3686,8 +3688,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const summary = typeof input.summary === "string" ? redactHumanActionText(input.summary.trim().slice(0, 300)) || "宪法 MRL 修订草案" : "宪法 MRL 修订草案";
         try {
           const current = constitutionView(asyncRoot, await business.getPlatformRecord(constitutionActiveKey));
-          const initiator = constitutionInbox ? constitutionProposalOrigin((await business.getPlatformRecord(constitutionDraftKey))?.value, constitutionInbox, source, current) : constitutionHuman!;
-          const proposed = constitutionProposal(source, summary, current, initiator, constitutionInbox, business.uuid());
+          const origin = constitutionInbox ? constitutionProposalOrigin((await business.getPlatformRecord(constitutionDraftKey))?.value, constitutionInbox, source, current) : { initiator: constitutionHuman! };
+          const proposed = constitutionProposal(source, summary, current, origin, constitutionInbox, business.uuid());
           if (!proposed.card) return response({ code: "CONSTITUTION_MRL_INVALID", diagnostics: proposed.check.diagnostics }, 422);
           const card = await business.createHumanActionCard(proposed.card);
           await business.appendEvent("human-action.created", { id: card.id, kind: card.kind, status: card.status });
