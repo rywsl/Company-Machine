@@ -1,9 +1,27 @@
 import { fromPackageSource, packageSources, domesticRegistry, internationalRegistry } from "../src/harness-adapters";
 import { describe, expect, test } from "bun:test";
 import { PodmanProvider } from "../runtime/podman";
-import { defaultTrustedForemanImage, discoverTrustedForemanImage, ensureManagedForemanImage, isTestFixtureForemanImage, managedForemanImageCandidate, ManagedHarnessImageResolver, needsManagedImageUpgrade } from "../src/trusted-foreman-image";
+import { defaultTrustedForemanImage, discoverTrustedForemanImage, ensureManagedForemanImage, HarnessImageWaits, isTestFixtureForemanImage, managedForemanImageCandidate, ManagedHarnessImageResolver, needsManagedImageUpgrade } from "../src/trusted-foreman-image";
 
 describe("trusted Foreman image discovery", () => {
+  test("image waits separate candidate probes and reset only for effective runtime changes", () => {
+    const waits = new HarnessImageWaits({ provider: "podman" });
+    const profile = { id: "profile", role: "foreman", runtime: "codex" };
+    const check = (image: string, candidate = false) => waits.changed(profile, new Error("offline"), image, candidate);
+    expect(check("first")).toBe(true);
+    expect(check("candidate", true)).toBe(true);
+    waits.ready(profile.id, true);
+    waits.refresh({ provider: "podman", kiriSocket: "/unused" });
+    expect(check("first")).toBe(false);
+    expect(check("second")).toBe(true);
+    waits.refresh({ provider: "podman", podmanExecutable: "/different/podman" });
+    expect(check("second")).toBe(true);
+    waits.refresh({ provider: "kiri" });
+    expect(check("second")).toBe(true);
+    waits.refresh({ provider: "kiri", kiriSocket: "/new/socket" });
+    expect(check("second")).toBe(true);
+  });
+
   test("only names a managed image for the selected Harness runtime", () => {
     expect(managedForemanImageCandidate("codex")).toBe("localhost/mao-managed/foreman-codex:acp");
     expect(managedForemanImageCandidate("mao-test/operator")).toBeUndefined();

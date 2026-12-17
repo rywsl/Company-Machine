@@ -341,7 +341,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   }
   let runtime = options.runtime ?? selectedContainerProvider(defaultPlatformSettings(env).runtime.provider);
   let imageResolver = new ManagedHarnessImageResolver(runtime);
-  const imageWaits = new HarnessImageWaits();
+  const imageWaits = new HarnessImageWaits(defaultPlatformSettings(env).runtime);
   let runtimeClock: Clock | undefined;
   const runtimeNow = () => runtimeClock?.monotonic() ?? 0;
   let runtimeCache: { at: number; health: RuntimeHealth } | undefined;
@@ -350,7 +350,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (options.runtime) return;
     runtime = selectedContainerProvider(getActivePlatformSettings(env).runtime.provider);
     imageResolver = new ManagedHarnessImageResolver(runtime);
-    imageWaits.clear();
+    imageWaits.refresh(getActivePlatformSettings(env).runtime);
     runtimeCache = undefined;
     runtimeHealthPromise = undefined;
   };
@@ -476,7 +476,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let closingObjectiveCycle: Promise<void> | undefined;
   const managedDefault = async (business: AsyncBusinessStore, id: string) =>
     upgradedImage(id, (await business.getPlatformRecord(upgradedImageKey(id)))?.value.image);
-  const prepareHarnessImage = async (business: AsyncBusinessStore, profile: AsyncHarnessProfile, settings?: { frozen?: boolean; candidate?: boolean; background?: boolean }) => {
+  const prepareHarnessImage = async (business: AsyncBusinessStore, profile: AsyncHarnessProfile, settings?: { frozen?: boolean; candidate?: boolean; background?: { preferred?: string } }) => {
     if (!profile.image && profile.execution_mode !== "trusted_container") return profile;
     const definition = officialHarness(profile.runtime);
     if (!definition || !getActivePlatformSettings().acp.enabled[definition.id]) return undefined;
@@ -488,8 +488,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return undefined;
       }
     }
-    const preferred = !settings?.frozen && !profile.image && isManagedHarnessImageProfile(input)
-      ? await managedDefault(business, profile.runtime) : undefined;
+    const preferred = settings?.background ? settings.background.preferred
+      : !settings?.frozen && !profile.image && isManagedHarnessImageProfile(input) ? await managedDefault(business, profile.runtime) : undefined;
     const image = await resolver.resolve(preferred ? { ...input, image: preferred, imageOrigin: "managed" } : input,
       definition.acpExecutable ?? definition.executable, settings).catch(error => {
         if (settings?.background) throw error;
@@ -695,10 +695,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     for (const profile of await business.listHarnessProfiles()) {
       const definition = officialHarness(profile.runtime);
       if (!definition || profile.execution_mode !== "trusted_container" || profile.image || !getActivePlatformSettings().acp.enabled[definition.id]) continue;
+      const background: { preferred?: string } = {};
       preparations.schedule(profile.id, () => business.clock.monotonic(), async () => {
-        if (!await prepareHarnessImage(business, profile, { background: true }) && !stopped) throw new Error("harness-image-unavailable");
+        if (profile.image_origin !== "pinned") background.preferred = await managedDefault(business, profile.runtime);
+        if (!await prepareHarnessImage(business, profile, { background }) && !stopped) throw new Error("harness-image-unavailable");
       }, error => {
-        if (!stopped && imageWaits.changed(profile, error)) {
+        if (!stopped && imageWaits.changed(profile, error, background.preferred)) {
           void business.appendEvent("harness.image.waiting", { runtime: definition.id }).catch(() => imageWaits.ready(profile.id));
         }
       });

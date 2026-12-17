@@ -89,11 +89,12 @@ export class DeliveryWebhookManager {
     this.clock = clock;
     this.ensureSchema();
     const prepared = new WeakMap<Event, string[]>();
-    const removeWriter = store.onRunTransition(event => {
-      // The run, event and delivery rows commit together. A synchronous outer
+    const removeWriter = store.onDeliveryTransition(event => {
+      // State, event and delivery rows commit together. A synchronous outer
       // transaction may still roll back, so do not call listeners or HTTP yet.
       prepared.set(event, this.enqueueEvent(event));
-      if (event.type === "business-run.created") return; // The caller publishes the committed creation batch in order.
+      // These callers already notify listeners after their transactions commit.
+      if (event.type === "business-run.created" || event.type === "foreman.runtime.blocked") return;
       queueMicrotask(() => {
         if (!this.closed && store.hasCommittedEvent(event)) events.notifyCommitted(event);
       });
@@ -340,7 +341,13 @@ export class DeliveryWebhookManager {
         file_refs: refs("file_refs", records.flatMap(({ record }) => record.files?.map(({ ref }) => ref) ?? [])),
         lineage: refs("lineage", subscription.projectId ? this.store.projectDeliveryLineage(subscription.projectId, lineage) : lineage),
       };
-      if (!this.store.createDelivery({ id, subscriptionId: subscription.id, eventId: event.id, eventType, payload: json(deliveryPayload), createdAt: now, updatedAt: now })) continue;
+      if (!this.store.createDelivery({ id, subscriptionId: subscription.id, eventId: event.id, eventType, payload: json(deliveryPayload), createdAt: now, updatedAt: now })) {
+        // A coalesced block will have no second event to repair a failed insert.
+        if (event.type === "foreman.runtime.blocked" && !this.store.hasDeliveryForEvent(subscription.id, event.id)) {
+          throw new Error("Foreman block delivery was not persisted");
+        }
+        continue;
+      }
       ids.push(id);
     }
     return ids;

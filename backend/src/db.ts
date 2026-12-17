@@ -211,7 +211,7 @@ export class SqliteStore {
   readonly db: StateDatabase;
   readonly legacy?: StateDatabase;
   private readonly bridgeLegacy: boolean;
-  private readonly runEventWriters = new Set<(event: Event) => void>();
+  private readonly deliveryWriters = new Set<(event: Event) => void>();
 
   readonly clock: Clock;
   readonly uuid: () => string;
@@ -741,13 +741,17 @@ export class SqliteStore {
 
   createDelivery(input: Record<string, unknown>): boolean {
     try {
-      this.db.query("INSERT INTO deliveries(id,subscription_id,event_id,event_type,payload,status,attempts,created_at,updated_at) VALUES (?,?,?,?,?,'queued',0,?,?)")
+      const inserted = this.db.query("INSERT INTO deliveries(id,subscription_id,event_id,event_type,payload,status,attempts,created_at,updated_at) VALUES (?,?,?,?,?,'queued',0,?,?)")
         .run(String(input.id), String(input.subscriptionId), String(input.eventId), String(input.eventType), String(input.payload), String(input.createdAt), String(input.updatedAt));
-      return true;
+      return inserted.changes !== 0;
     } catch (error) {
       if (/UNIQUE|constraint/i.test(error instanceof Error ? error.message : String(error))) return false;
       throw error;
     }
+  }
+
+  hasDeliveryForEvent(subscriptionId: string, eventId: string) {
+    return Boolean(this.db.query("SELECT 1 FROM deliveries WHERE subscription_id=? AND event_id=?").get(subscriptionId, eventId));
   }
 
   retryDelivery(id: string): boolean {
@@ -1426,9 +1430,9 @@ export class SqliteStore {
   }
 
   /** Writers stage durable outbox records in the same transaction as the transition. */
-  onRunTransition(write: (event: Event) => void) {
-    this.runEventWriters.add(write);
-    return () => this.runEventWriters.delete(write);
+  onDeliveryTransition(write: (event: Event) => void) {
+    this.deliveryWriters.add(write);
+    return () => this.deliveryWriters.delete(write);
   }
 
   hasCommittedEvent(event: Event): boolean {
@@ -1436,8 +1440,11 @@ export class SqliteStore {
   }
 
   private stageRunEvent(type: string, data: Record<string, unknown>) {
-    const event = this.appendEvent(type, { ...data, deliveryStaged: this.runEventWriters.size > 0 });
-    for (const write of this.runEventWriters) write(event);
+    return this.stageDelivery(this.appendEvent(type, { ...data, deliveryStaged: this.deliveryWriters.size > 0 }));
+  }
+
+  private stageDelivery(event: Event) {
+    for (const write of this.deliveryWriters) write(event);
     return event;
   }
 
@@ -4034,7 +4041,7 @@ export class SqliteStore {
       }
       const changed = this.db.query("UPDATE foreman_outbox SET business_status='blocked_environment',business_reason=?,runtime_block=? WHERE id=? AND status='queued'")
         .run(reason, json(block), id);
-      if (changed.changes) return this.appendEvent("foreman.runtime.blocked", { inboxId: id, reason, executionMode });
+      if (changed.changes) return this.stageDelivery(this.appendEvent("foreman.runtime.blocked", { inboxId: id, reason, executionMode }));
     }).immediate();
   }
 
