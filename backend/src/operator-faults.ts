@@ -13,6 +13,7 @@ export const operatorBindingFaultReasons: readonly OperatorBindingFailure["reaso
 
 export const operatorFaultSource = "operator-binding-fault";
 const waitingFaultReasons = [
+  "operator-codex-credential-required",
   ...operatorBindingFaultReasons, "operator-runtime-unavailable", "operator-image-unavailable", "machine-dispatcher-not-configured",
 ];
 export const operatorFaultSchema = `
@@ -254,12 +255,14 @@ export function operatorFaultSignal(unit: BusinessUnit, run: UnitRun, details: O
   return {
     runId: run.runId, unitRunId: run.id, unitId: unit.id, businessSystemId: unit.businessSystemId,
     projectId: unit.projectId, kind: "blocked" as const, severity: "blocking" as const, summary,
+    ...(details.reason === "operator-codex-credential-required" && { requiredResource: unit.profileId, requestedAction: "business.run.retry" }),
     detail: details.reason === "operator-output-gate-missing" ? run.error ?? details.reason : details.reason, source: operatorFaultSource as typeof operatorFaultSource, requiresAction: true,
     refs: [`unit-run:${run.id}:attempt:${run.attempt}`], dedupeKey: `${run.id}:binding-fault:${run.attempt}`,
   };
 }
 
 function faultSummary(reason: string): string {
+  if (reason === "operator-codex-credential-required") return "Operator 专用 Codex 配置缺少模型凭据";
   if (reason === "codex-acp-missing-openai-api-key") return "Codex 会话缺少 OPENAI_API_KEY";
   if (reason === "codex-acp-system-error") return "Codex 会话报告系统错误";
   if (reason.startsWith("operator-output-gate-")) return "Operator 产出未通过业务验收";
@@ -316,3 +319,7 @@ export const operatorFaultSignals = `
   SELECT fault.signal_id FROM operator_faults AS fault JOIN unit_runs AS unit ON unit.id=fault.unit_run_id
   WHERE unit.run_id=? AND fault.status IN ('open','waiting_human')
 `;
+
+export const cancelOperatorCredentialCards = `UPDATE human_action_cards SET status='cancelled',claim_token=NULL,
+  claim_expires_at=NULL,claimed_by=NULL,updated_at=? WHERE kind='harness_credential' AND status IN ('open','claimed')
+    AND source_ref IN (${operatorFaultEnvelopes} AND fault.reason='operator-codex-credential-required')`;
