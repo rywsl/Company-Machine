@@ -141,6 +141,103 @@ test("login mailbox commits one scoped card without Foreman and fences late conf
   }
 });
 
+async function ordinaryWait(mode: "sync" | "async", name: string) {
+  const f = await fixture(mode, () => output({ type: question.type, kind: "resource_request", summary: "Prepare records", required_resource: name }, done));
+  await f.dispatch();
+  const [{ foreman_inbox_id: inbox, source_id: signalId }] = await f.actions();
+  const actionId = "action:" + signalId;
+  const claim = async () => expect(await f.store.claimForemanMessage(inbox, "turn")).toBeDefined();
+  const finish = async () => {
+    if (f.sync) f.sync.finishForemanTurn(inbox, { businessStatus: "applied", claimToken: "turn" });
+    else await f.asyncStore!.replyForemanMessage(inbox, "ready", {}, "turn", "applied");
+    return f.store.getForemanMessage(inbox);
+  };
+  const publish = (id: string) => {
+    const sourceRef = "cas://sha256:" + "a".repeat(64);
+    return f.store.createBusinessUnit({ id, businessSystemId: f.system.id, projectId: f.project.id, kind: "machine",
+      name: "Render", status: "ready", machineRef: sourceRef, metadata: { authoredMachine: { sourceRef, entrypoint: "main.ts", access: "system" } } });
+  };
+  const grant = (operation: string, resourceId: string, binding = name, signal = signalId) => businessResourceRoutes(
+    new Request("https://factory.example/api/v1/factory/resources/" + operation, { method: "POST",
+      body: JSON.stringify({ name: binding, kind: "machine", resourceId, signalId: signal, unitId: f.unit.id, systemId: f.system.id }) }),
+    { store: f.store, inboxId: inbox, readSecret: async () => undefined, dispatch: () => { throw Error("premature dispatch"); } });
+  return { ...f, claim, finish, publish, grant, actionId, inbox, signalId };
+}
+
+test("ordinary resource waits require a matching live grant and preserve pause on retry", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const f = await ordinaryWait(mode, "render");
+    try {
+      await f.claim();
+      await f.publish("render");
+      await f.publish("other");
+      expect((await f.grant("resolve", "render", "render", "different")).status).toBe(409);
+      expect((await f.grant("bind", "other", "unrelated")).status).toBe(200);
+      expect((await f.grant("resolve", "render")).status).toBe(200);
+      expect((await f.grant("revoke", "render")).status).toBe(200);
+      expect(await f.finish()).toMatchObject({ status: "done", businessStatus: "blocked_input", businessReason: "operator-resource-unverified" });
+      expect(await f.row()).toMatchObject({ status: "waiting_resources", attempt: 1 });
+      expect((await f.actions())[0].status).toBe("waiting_human");
+      expect(await f.store.resumeForemanAction(f.run.id, f.id, f.inbox)).toBeUndefined();
+      expect(await f.store.retryWaitingForemanAction(f.run.id, f.id, f.actionId)).toMatchObject({ id: f.inbox, status: "queued" });
+      await f.claim();
+      await f.store.pauseBusinessRun(f.run.id);
+      expect((await f.grant("bind", "render")).status).toBe(200);
+      expect(await f.finish()).toMatchObject({ businessStatus: "applied", businessReason: "operator-resource-paused" });
+      expect(await f.row()).toMatchObject({ status: "paused", attempt: 1 });
+      expect(await f.store.getActionReceipt(f.actionId)).toMatchObject({ outcome: "applied", result: {
+        attempt: 1, bindings: [{ name: "render", kind: "machine", resourceId: "render" }] } });
+      await f.store.resumeBusinessRun(f.run.id);
+      expect(await f.row()).toMatchObject({ status: "queued", attempt: 1 });
+    } finally { await f.close(); }
+  }
+});
+
+test("a new Machine under the old binding name cannot release the frozen primary wait", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const f = await ordinaryWait(mode, "old:machine");
+    try {
+      const contract = { unitId: "collector", stageKey: "collect", purpose: "collect", name: "Collector", inputs: [], outputs: [],
+        automation: { preferredMode: "script" }, primaryOperatorId: f.unit.id, primaryMachineId: "old:machine" };
+      await f.store.db.query("UPDATE unit_runs SET production_contract=? WHERE id=?").run(JSON.stringify(contract), f.id);
+      await f.claim();
+      await f.publish("replacement");
+      const architecture = { schemaVersion: "mao.business-architecture/1", systemId: f.system.id, revisionId: "edited",
+        units: [{ ...contract, primaryMachineId: "replacement" }], conversions: [] };
+      await f.store.db.query("UPDATE business_systems SET metadata=? WHERE id=?")
+        .run(JSON.stringify({ productionArchitecture: architecture }), f.system.id);
+      expect((await f.grant("resolve", "replacement")).status).toBe(409);
+      expect((await f.grant("bind", "replacement")).status).toBe(200);
+      expect(await f.finish()).toMatchObject({ businessStatus: "blocked_input", businessReason: "operator-resource-rebuild-required" });
+      expect(await f.store.db.query("SELECT * FROM business_resource_resolutions WHERE signal_id=?").all(f.signalId)).toHaveLength(0);
+      await f.store.db.query("UPDATE action_requests SET status='applied' WHERE id=?").run(f.actionId);
+      await f.store.db.query("UPDATE action_receipts SET outcome='applied' WHERE action_id=?").run(f.actionId);
+      await f.store.db.query("UPDATE foreman_outbox SET business_status='applied' WHERE id=?").run(f.inbox);
+      await f.store.recoverAppliedForemanActions();
+      expect(await f.row()).toMatchObject({ status: "waiting_resources", attempt: 1 });
+    } finally { await f.close(); }
+  }
+});
+
+test("primary publication can resume the exact frozen request but never a later attempt", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    for (const stale of [false, true]) {
+      const f = await ordinaryWait(mode, "source:machine");
+      try {
+        const contract = { unitId: "collector", primaryOperatorId: f.unit.id, primaryMachineId: "source:machine", outputs: [] };
+        await f.store.db.query("UPDATE unit_runs SET production_contract=? WHERE id=?").run(JSON.stringify(contract), f.id);
+        await f.claim();
+        await f.publish("source:machine");
+        if (stale) await f.store.db.query("UPDATE unit_runs SET attempt=2 WHERE id=?").run(f.id);
+        const outcome = await f.finish();
+        expect(outcome?.businessStatus).toBe(stale ? "blocked_input" : "applied");
+        expect(await f.row()).toMatchObject(stale ? { status: "waiting_resources", attempt: 2 } : { status: "queued", attempt: 1 });
+        expect((await f.actions())[0].status).toBe(stale ? "open" : "applied");
+      } finally { await f.close(); }
+    }
+  }
+});
+
 test("structured browser request waits for both grants and respects run pause", async () => {
   for (const mode of ["sync", "async"] as const) {
     const args = {name:"SITE_USER",entry:"https://service.example/login",purpose:"读取搜索结果",machineId:"render"};

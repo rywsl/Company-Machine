@@ -87,6 +87,7 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["runtime_permission_grants", system],
     ["operator_foreman_signals", system],
     ["operator_fault_verifications", runOwned],
+    ["operator_run_rebuilds", runOwned],
     ["authored_machine_database_claims", reviewCalls],
     ["authored_machine_calls", reviewCalls],
     ["unit_product_reviews", unitRunOwned],

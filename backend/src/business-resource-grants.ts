@@ -1,6 +1,7 @@
 import type { AsyncBusinessStore } from "./async-db";
 import type { SqliteStore } from "./db";
 import type { SecretRequest } from "./models";
+import { operatorResourceWait, requestedBinding, type ResourceWait } from "./operator-resource-proof";
 import { upsert } from "./sql";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { isDeploymentVaultReference, openBaoVaultKey } from "./vault";
@@ -284,12 +285,15 @@ export async function businessResourceRoutes(request: Request, options: Business
   const args = await request.json().catch(() => null) as Record<string, unknown> | null;
   if (!args || typeof args !== "object" || Array.isArray(args)) return reject("RESOURCE_REQUEST_INVALID");
   const signal = operation === "resolve" && key(args.signalId) ? await getPendingBusinessResourceSignal(store.db, args.signalId) : undefined;
-  if (operation === "resolve" && (!signal || signal.foreman_inbox_id !== inboxId || signal.foreman_status !== "claimed")) return reject("RESOURCE_SIGNAL_UNAVAILABLE", 409);
-  const unitId = signal?.unit_id ?? args.unitId;
+  const ordinary = !signal && inboxId && (operation === "bind" || (operation === "resolve" && key(args.signalId)))
+    ? await store.db.query<ResourceWait>(operatorResourceWait).get(inboxId) : undefined;
+  if (operation === "resolve" && !(ordinary && ordinary.id === args.signalId)
+      && (!signal || signal.foreman_inbox_id !== inboxId || signal.foreman_status !== "claimed")) return reject("RESOURCE_SIGNAL_UNAVAILABLE", 409);
+  const unitId = operation === "resolve" ? signal?.unit_id ?? ordinary?.unit_id : args.unitId;
   if (!key(unitId)) return reject("RESOURCE_REQUEST_INVALID");
   const unit = await store.getBusinessUnit(unitId);
   if (!unit || unit.status === "archived" || (projectScope && unit.projectId !== projectScope)
-    || (!signal && args.systemId !== unit.businessSystemId)) return reject("RESOURCE_TARGET_UNAVAILABLE", 404);
+    || (operation !== "resolve" && args.systemId !== unit.businessSystemId)) return reject("RESOURCE_TARGET_UNAVAILABLE", 404);
   const name = args.name;
   const handle = args.resourceId;
   const kind = args.kind;
@@ -335,7 +339,9 @@ export async function businessResourceRoutes(request: Request, options: Business
   } else {
     return reject("RESOURCE_REQUEST_INVALID");
   }
-  await applyGrant(store, unitId, binding, signal?.id);
+  const matched = ordinary && ordinary.unit_id === unitId && requestedBinding(ordinary, binding);
+  if (operation === "resolve" && !signal && !matched) return reject("RESOURCE_REQUEST_INVALID", 409);
+  await applyGrant(store, unitId, binding, signal?.id ?? (matched ? ordinary.id : undefined));
   options.grantsChanged?.();
   const runs = await recoverBusinessResourceWaits(store);
   for (const runId of runs) options.dispatch(runId);

@@ -23,6 +23,8 @@ import { browserAuthorizationSchema } from "./browser-authorization";
 import { operatorLoginTicket, type OperatorLogin } from "./operator-browser-login";
 import { cancelledLoginWait } from "./operator-login-cancel";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
+import { operatorResourceProof, operatorResourceRequest, operatorResourceWait, rebuiltResourceOutcome, rebuiltTurn, resourceRequestPredicate,
+  resourceTurnOutcome, resumeResourceWait, type RebuiltTurn, type ResourceProof, type ResourceWait } from "./operator-resource-proof";
 import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
 import { verifyRegistryRunRoute } from "./registry-run-route";
@@ -3416,6 +3418,7 @@ export class AsyncBusinessStore {
       FROM operator_foreman_signals AS signal JOIN foreman_outbox AS reply ON reply.id=signal.foreman_inbox_id
       WHERE signal.run_id=? AND signal.unit_run_id=? AND signal.foreman_inbox_id=? AND signal.status IN ('queued','acknowledged')
         AND signal.requires_action=1 AND reply.business_status='applied' AND signal.source<>'resource_dispatch'
+        AND NOT (${resourceRequestPredicate})
         AND (signal.kind<>'permission_request' OR EXISTS (SELECT 1 FROM runtime_permission_grants AS grant_row WHERE grant_row.signal_id=signal.id))
     `).get(runId, unitRunId, inboxId);
     const signal = returned ?? applied;
@@ -4243,8 +4246,42 @@ export class AsyncBusinessStore {
     return value;
   }
 
+  private async settleResourceTurn(transaction: AsyncStateDatabase, id: string, linked: PermissionSignalRow[], appended: boolean, at: string) {
+    const rebuilt = await transaction.query<RebuiltTurn>(rebuiltTurn).get(id);
+    if (rebuilt) return rebuiltResourceOutcome(rebuilt);
+    const signal = linked.find(operatorResourceRequest);
+    if (!signal) return;
+    if (appended) return { businessStatus: "not_started" as const, reason: "appended", body: "已收到追加内容，等待继续核实资源。" };
+    const wait = await transaction.query<ResourceWait>(operatorResourceWait + " AND signal.id=?").get(id, signal.id);
+    const proof = wait && await transaction.query<ResourceProof>(operatorResourceProof + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"))
+      .get(wait.unit_id, wait.id, wait.required_resource, wait.required_resource);
+    const primaryId = frozenProduction(wait)?.primaryMachineId;
+    const primary = primaryId ? await this.getExecutionUnit(transaction, primaryId) : undefined;
+    const granted = proof?.kind === "machine" ? await this.getExecutionUnit(transaction, proof.resourceId) : undefined;
+    const result = resourceTurnOutcome(wait, proof, primary, granted);
+    if (!wait) return result;
+    const actionId = `action:${signal.id}`;
+    if (!result.binding) {
+      await this.recordActionReceiptIn(transaction, actionId, "no_change", {}, result.reason, at);
+      return result;
+    }
+    const changed = await transaction.query(resumeResourceWait)
+      .run(readyAfterWait({ status: wait.run_status }), at, wait.unit_run_id, wait.run_id, wait.attempt, id);
+    if (!changed.changes) return resourceTurnOutcome(null);
+    await transaction.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, wait.id);
+    await this.recordActionReceiptIn(transaction, actionId, "applied", { bindings: [result.binding], attempt: wait.attempt }, result.reason, at);
+    if (wait.run_status !== "paused") {
+      await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, wait.run_id);
+      await this.appendEventWith(transaction, "run.unit.resumed", { runId: wait.run_id, unitRunId: wait.unit_run_id, businessSystemId: wait.business_system_id, reason: "resource-granted" });
+    }
+    return result;
+  }
+
   async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}, claimToken?: string, businessStatus: "applied" | "no_change" | "blocked_input" = "applied", nativeSessionId?: string, projectSourceReady = false): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
     return this.atomic(async (transaction) => {
+      if (this.dbDialect !== "sqlite") await transaction.query(`SELECT id FROM business_runs WHERE id IN (
+        SELECT signal.run_id FROM operator_foreman_signals signal WHERE signal.foreman_inbox_id=? AND ${resourceRequestPredicate}
+      ) FOR UPDATE`).all(id);
       const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id) as any;
       if (!current || !["queued", "claimed"].includes(String(current.status)) || (claimToken && current.claim_token !== claimToken)) return undefined;
       const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
@@ -4256,19 +4293,20 @@ export class AsyncBusinessStore {
       const linkedSignals = await transaction.query<PermissionSignalRow>(permissionTurnSignals).all(id);
       const { pending, reason: permissionReason } = permissionTurnDisposition(linkedSignals, businessStatus);
       if (permissionReason) businessStatus = "no_change";
+      const at = this.timestamp();
+      const settlement = await this.settleResourceTurn(transaction, id, linkedSignals, appended, at);
       const message: TalkMessage = {
-        id: this.uuid(), role: "foreman", body,
+        id: this.uuid(), role: "foreman", body: settlement?.body ?? body,
         metadata: { ...metadata, business_system_id: scope.business_system_id, project_id: scope.project_id, inbox_id: id },
-        createdAt: this.timestamp(),
+        createdAt: at,
       };
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
         .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
-      const at = message.createdAt;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
       const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
-      const reason = permissionReason ?? (businessStatus === "blocked_input" ? "project-source-unavailable" : null);
+      const reason = settlement?.reason ?? permissionReason ?? (businessStatus === "blocked_input" ? "project-source-unavailable" : null);
       if (!appended && scope.source === "production-stage-review") await this.returnSetupReview(transaction, id, businessStatus);
-      const displayed = faultTurnOutcome(linkedSignals.find(signal => signal.fault_status)?.fault_status, businessStatus) ?? businessStatus;
+      const displayed = settlement?.businessStatus ?? faultTurnOutcome(linkedSignals.find(signal => signal.fault_status)?.fault_status, businessStatus) ?? businessStatus;
       const params = claimToken
         ? [appended ? "queued" : "done", appended ? null : at, at, elapsedMs, appended ? "not_started" : displayed, appended ? "appended" : reason, id, claimToken]
         : [appended ? "queued" : "done", appended ? null : at, at, elapsedMs, appended ? "not_started" : displayed, appended ? "appended" : reason, id];
@@ -4278,7 +4316,7 @@ export class AsyncBusinessStore {
         .run(json({ ...scope, append_pending: false }), current.message_id);
       const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : "no_change";
       for (const signal of linkedSignals) {
-        if (!signal.requires_action || signal.source === businessResourceSource) continue;
+        if (!signal.requires_action || signal.source === businessResourceSource || settlement) continue;
         if (signal.kind === "question" && parseJson(signal.action_payload).question) {
           if (signal.receipt_outcome !== "returned") await this.recordActionReceiptIn(transaction, `action:${signal.id}`, "no_change", {},
             "operator-question-answer-required", at);
@@ -4298,6 +4336,9 @@ export class AsyncBusinessStore {
       }
       await this.releaseForemanExecution(transaction, id, claimToken ? nativeSessionId : undefined);
       const envelopeRow = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
+      if (settlement) await this.appendEventWith(transaction, "foreman.reply.delta", {
+        inboxId: id, text: message.body, businessSystemId: scope.business_system_id, projectId: scope.project_id,
+      });
       await this.appendEventWith(transaction, "talk.message.created", message);
       const envelope = this.envelopeFromRow(envelopeRow);
       await this.appendEventWith(transaction, appended ? "foreman.message.requeued" : "foreman.message.completed", {

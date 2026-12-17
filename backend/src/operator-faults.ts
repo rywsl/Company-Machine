@@ -32,6 +32,12 @@ export const operatorFaultSchema = `
     run_id VARCHAR(191) PRIMARY KEY, fault_unit_run_id VARCHAR(191) NOT NULL, fault_attempt INTEGER NOT NULL,
     unit_id VARCHAR(191) NOT NULL, contract TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0
   );
+  CREATE TABLE IF NOT EXISTS operator_run_rebuilds (
+    source_run_id VARCHAR(191) PRIMARY KEY, source_unit_run_id VARCHAR(191) NOT NULL, source_attempt INTEGER NOT NULL,
+    source_inbox_id VARCHAR(191) NOT NULL UNIQUE, source_signal_id VARCHAR(191) NOT NULL,
+    run_id VARCHAR(191) NOT NULL UNIQUE, unit_id VARCHAR(191) NOT NULL, contract TEXT NOT NULL,
+    created_at VARCHAR(64) NOT NULL, verified_at VARCHAR(64)
+  );
 `;
 
 export const recoverableOperatorFaults = `
