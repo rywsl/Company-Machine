@@ -1,23 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getForemanHistory, type WebScope } from "../api";
+import { getForemanHistory } from "../api";
 import { foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
 import type { ForemanHistoryItem, ForemanTurn } from "../types";
 
 interface Props {
-  scope?: WebScope;
   selectedId?: string;
   statusLabel: (turn: ForemanTurn) => string;
   onSelect: (item: ForemanHistoryItem) => void;
 }
 
-export function ForemanHistoryList({ scope, selectedId, statusLabel, onSelect }: Props) {
+export function ForemanHistoryList({ selectedId, statusLabel, onSelect }: Props) {
   const request = useRef<AbortController | null>(null);
   const [items, setItems] = useState<ForemanHistoryItem[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const systemId = scope?.business_system_id;
-  const projectId = scope?.project_id;
 
   const load = useCallback(async (after?: string) => {
     request.current?.abort();
@@ -26,7 +23,7 @@ export function ForemanHistoryList({ scope, selectedId, statusLabel, onSelect }:
     setLoading(true);
     setError("");
     try {
-      const page = await getForemanHistory({ business_system_id: systemId, project_id: projectId }, after, controller.signal);
+      const page = await getForemanHistory(after, controller.signal);
       if (controller.signal.aborted) return;
       setItems(current => {
         if (!after) return page.items;
@@ -39,7 +36,7 @@ export function ForemanHistoryList({ scope, selectedId, statusLabel, onSelect }:
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [systemId, projectId]);
+  }, []);
 
   useEffect(() => {
     void load();

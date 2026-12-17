@@ -1,12 +1,25 @@
 import { expect, test } from "bun:test";
 import { mergeForemanTurn } from "../src/foreman-turn-presentation";
-import { foremanConversation, groupForemanTalk, newForemanBoundary } from "../src/foreman-talk-history";
+import { foremanAppendScope, foremanConversation, groupForemanTalk, newForemanBoundary } from "../src/foreman-talk-history";
 import { foremanTimelineForInboxes, orderTalkMessages, planInsertAfterIndex, timelinesForReplies } from "../src/components/ForemanCopilotDock";
 import type { ForemanTurn, TalkMessage } from "../src/types";
 
 function turn(id: string, messageId: string, status: ForemanTurn["status"]): ForemanTurn {
   return { id, messageId, status, cancellable: status === "queued", createdAt: "2026-01-01T00:00:00.000Z" };
 }
+
+test("an append follows the original inbox across workareas, including a selected plan execution", () => {
+  const source = { id: "source", role: "user", metadata: { business_system_id: "a", project_id: "project" } };
+  const root = turn("first", source.id, "processing");
+  const reply = { id: "reply", role: "foreman", metadata: { inbox_id: root.id } };
+  expect(foremanAppendScope(root.id, [reply, source], { source: root })).toEqual(source.metadata);
+  const execution = { id: "execution", role: "user", metadata: { inbox_id: "exec", business_system_id: "b" } };
+  const selected = { message: source, messages: [source, execution], foremanTurn: root, retryAvailable: false };
+  expect(foremanAppendScope("exec", [], {}, selected)).toEqual({ business_system_id: "b", project_id: undefined });
+  expect(foremanAppendScope(root.id, [], {}, selected)).toEqual(source.metadata);
+  const global = { id: "global", role: "user", metadata: { inbox_id: "factory" } };
+  expect(JSON.stringify(foremanAppendScope("factory", [global], {}))).toBe("{}");
+});
 
 test("an observing tab resumes a paused Foreman turn without regressing terminal turns", () => {
   const event = (status: ForemanTurn["status"]) => turn("same-inbox", "source", status);

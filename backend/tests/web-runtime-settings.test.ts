@@ -334,6 +334,100 @@ if (chrome) {
     expect(await page.$eval(panel + " .constitution-text", el => el.textContent)).toBe(basicConstitutionText);
   }));
 
+  // Only the browser sees a configured profile. All conversations use the isolated local server.
+  const enableForemanComposer = async (page: Page, app: BackendApp) => {
+    await page.setRequestInterception(true);
+    page.on("request", async request => {
+      const path = new URL(request.url()).pathname;
+      if (path === "/api/web/harnesses/thinking") return request.respond({ contentType: "application/json", body: '{"options":[]}' });
+      if (path !== "/api/web/bootstrap") return request.continue();
+      const snapshot = await (await app.fetch(new Request(request.url()))).json() as Bootstrap;
+      const foreman = { configured: true, runtime: "codex", model: "fixture", profile: { runtime: "codex", model: "fixture", local_configured: true } };
+      return request.respond({ contentType: "application/json", body: JSON.stringify({ ...snapshot, foreman }) });
+    });
+  };
+
+  test("Foreman keeps factory history, drafts and live replies across workarea navigation", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    const { id: inboxId } = app.store.enqueueForemanTalk({ body: "准备采集任务" }, true).envelope;
+    expect(app.store.claimForemanMessage(inboxId)?.status).toBe("claimed");
+    const system = app.store.createBusinessSystem({ name: "主题采集" });
+    app.store.createIntake({ business_system_id: system.id, name: "主题采集项目" });
+    const turn = `.talk-turn[data-inbox-id="${inboxId}"]`;
+    const composer = ".talk-form textarea";
+    const draft = () => page.$eval(composer, el => (el as HTMLTextAreaElement).value);
+    await enableForemanComposer(page, app);
+    await page.setViewport({ width: 1440, height: 900 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".workarea-row");
+    await page.click('[aria-label="打开厂长副驾"]');
+    await page.waitForSelector(`${turn}[data-turn-status="claimed"]`);
+    app.events.publish("foreman.reply.delta", { inboxId, text: "开始采集" });
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes("开始采集"), {}, turn);
+    await page.type(composer, "export CSV");
+    await page.click(".workarea-row");
+    await page.waitForSelector(".workarea-compose-page .compose-head-context");
+    expect(await draft()).toBe("export CSV");
+    expect(await page.$eval(turn, el => el.getAttribute("data-turn-status"))).toBe("claimed");
+    expect(await page.$eval(turn, el => el.textContent)).toContain("开始采集");
+    app.events.publish("foreman.reply.delta", { inboxId, text: "，已就绪" });
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes("开始采集，已就绪"), {}, turn);
+    app.events.publish("foreman.mailbox.op", { inboxId, op: "project.register", effect: "written", ok: true });
+    for (const event of app.store.finishForemanTurn(inboxId, { reply: { body: "开始采集，已就绪", metadata: {} } })) {
+      app.events.notifyCommitted(event);
+    }
+    await page.waitForSelector(`${turn}[data-turn-status="done"]`);
+    await page.click(".foreman-history-toggle");
+    const row = `.foreman-history-row[data-inbox-id="${inboxId}"]`;
+    await page.waitForSelector(row);
+    await page.click(row);
+    await page.waitForSelector(".foreman-history-navigation");
+    await page.waitForSelector(`${turn} .foreman-timeline-traces`);
+    expect(await page.$eval(turn, el => el.textContent)).toContain("project.register");
+    const sent = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/web/talk");
+    await page.click(".talk-form .composer-submit");
+    const response = await sent;
+    expect(response.ok()).toBe(true);
+    const posted = JSON.parse(response.request().postData()!);
+    expect(posted).toMatchObject({ text: "export CSV", append_to_inbox_id: inboxId });
+    expect(posted.business_system_id).toBeUndefined();
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".talk-form textarea")?.value === "");
+    await page.type(composer, "next draft");
+    await page.click(".workarea-compose-page .compose-head .text-button");
+    await page.waitForSelector(".factory-compose-page");
+    expect(await draft()).toBe("next draft");
+    expect(await page.$(".foreman-history-navigation")).not.toBeNull();
+    expect(await page.$eval(turn, el => el.textContent)).toContain("export CSV");
+  }));
+
+  test("Foreman sends from a workarea and receives its live reply once in the shared factory conversation", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    const system = app.store.createBusinessSystem({ name: "导出记录" });
+    app.store.createIntake({ business_system_id: system.id, name: "导出项目" });
+    await enableForemanComposer(page, app);
+    await page.setViewport({ width: 1440, height: 900 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".workarea-row");
+    await page.click(".workarea-row");
+    await page.waitForSelector(".workarea-compose-page .compose-head-context");
+    await page.click('[aria-label="打开厂长副驾"]');
+    await page.type(".talk-form textarea", "export records");
+    const sent = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/web/talk");
+    await page.click(".talk-form .composer-submit");
+    const response = await sent;
+    expect(response.ok()).toBe(true);
+    expect(JSON.parse(response.request().postData()!)).toMatchObject({ business_system_id: system.id });
+    const { foremanTurn: { id: inboxId } } = await response.json();
+    const turn = `.talk-turn[data-inbox-id="${inboxId}"]`;
+    await page.waitForSelector(turn);
+    app.events.publish("foreman.reply.delta", { inboxId, text: "导出准备中" });
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes("导出准备中"), {}, turn);
+    await page.click(".workarea-compose-page .compose-head .text-button");
+    await page.waitForSelector(".factory-compose-page");
+    app.events.publish("foreman.reply.delta", { inboxId, text: "，请稍候" });
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes("导出准备中，请稍候"), {}, turn);
+    expect(await page.$eval(turn, el => el.textContent?.match(/导出准备中/g)?.length)).toBe(1);
+    expect(await page.$eval(turn, el => el.textContent)).toContain("export records");
+  }));
+
   test("Foreman history reopens one conversation inline and new sessions stay empty after reload", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
     const enqueue = (body: string) => app.store.enqueueForemanTalk({ body }, true).envelope.id;
     const finish = (id: string, body: string) => {
@@ -347,16 +441,7 @@ if (chrome) {
     const cancelled = enqueue("取消的报表");
     expect(app.foreman.cancel(cancelled).cancelled).toBe(true);
 
-    // Only the browser sees a configured profile. History, append and reset use the local server.
-    await page.setRequestInterception(true);
-    page.on("request", async request => {
-      const path = new URL(request.url()).pathname;
-      if (path === "/api/web/harnesses/thinking") return request.respond({ contentType: "application/json", body: '{"options":[]}' });
-      if (path !== "/api/web/bootstrap") return request.continue();
-      const snapshot = await (await app.fetch(new Request(request.url()))).json() as Bootstrap;
-      const foreman = { configured: true, runtime: "codex", model: "fixture", profile: { runtime: "codex", model: "fixture", local_configured: true } };
-      return request.respond({ contentType: "application/json", body: JSON.stringify({ ...snapshot, foreman }) });
-    });
+    await enableForemanComposer(page, app);
     const toggle = ".global-foreman-overlay .foreman-history-toggle";
     const list = ".global-foreman-overlay .foreman-history-list";
     const row = (id: string) => `${list} button.foreman-history-row[data-inbox-id="${id}"]`;

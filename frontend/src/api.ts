@@ -148,12 +148,12 @@ export const recycleWorkarea = (systemId: string, confirmation: string, scope: W
   });
 export const restoreRecycledWorkarea = (systemId: string) =>
   api<unknown>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/restore`, { method: "POST" });
-export const getTalk = (scope?: WebScope, signal?: AbortSignal) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`, { signal });
+export const getTalk = (signal?: AbortSignal) => api<TalkMessage[]>("/api/web/talk?limit=80", { signal });
 
-export function getForemanTimeline(inboxIds: string[], after: number, signal: AbortSignal, scope?: WebScope) {
+export function getForemanTimeline(inboxIds: string[], after: number, signal: AbortSignal) {
   const query = new URLSearchParams({ after: String(after), limit: "1000" });
   for (const id of inboxIds) query.append("inboxId", id);
-  return api<{ items: EventRecord[]; cursor: number; hasMore: boolean }>(`/api/web/foreman/timeline?${query}${scopeQuery(scope)}`, { signal });
+  return api<{ items: EventRecord[]; cursor: number; hasMore: boolean }>(`/api/web/foreman/timeline?${query}`, { signal });
 }
 export const PAGE_SIZE = 50;
 export type CursorDirection = "older" | "newer";
@@ -284,16 +284,16 @@ export const pauseForemanTurn = (id: string) =>
 export const resumeForemanTurn = (id: string) =>
   api<{ foremanTurn: ForemanTurn }>(`/api/v1/foreman/inbox/${encodeURIComponent(id)}/resume`, { method: "POST" });
 
-export const continueForemanSession = (id: string, scope?: WebScope) =>
+export const continueForemanSession = (id: string) =>
   api<{ foremanTurn: ForemanTurn; message: TalkMessage }>(
-    `/api/web/foreman/inbox/${encodeURIComponent(id)}/continue${scopeQuery(scope).replace(/^&/, "?")}`, { method: "POST" });
+    `/api/web/foreman/inbox/${encodeURIComponent(id)}/continue`, { method: "POST" });
 
-export const getForemanHistory = (scope: WebScope | undefined, cursor?: string, signal?: AbortSignal) =>
+export const getForemanHistory = (cursor?: string, signal?: AbortSignal) =>
   api<{ items: ForemanHistoryItem[]; nextCursor: string | null }>(
-    `/api/web/foreman/history?limit=30${scopeQuery(scope)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { signal });
-export const retryCancelledForemanSession = (id: string, scope?: WebScope) =>
+    `/api/web/foreman/history?limit=30${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { signal });
+export const retryCancelledForemanSession = (id: string) =>
   api<{ foremanTurn: ForemanTurn; message: TalkMessage; duplicate: boolean }>(
-    `/api/web/foreman/cancelled/${encodeURIComponent(id)}/retry${scopeQuery(scope).replace(/^&/, "?")}`, { method: "POST" });
+    `/api/web/foreman/cancelled/${encodeURIComponent(id)}/retry`, { method: "POST" });
 
 export const listHumanActionCards = (scope?: WebScope, signal?: AbortSignal) =>
   api<HumanActionCard[] | { items: HumanActionCard[] }>(`/api/v1/human-actions?limit=100${scopeQuery(scope)}`, { signal })
@@ -783,12 +783,48 @@ export const markProjectResourceReady = (request_id: string) => api<{ request_id
   method: "POST",
 });
 
+// A scoped stream still owns the canvas and log updates. For the drawer,
+// replay only conversation changes from the factory cursor, exactly once.
+const conversationEvents = new Set([
+  "talk.message.created", "talk.foreman.replied", "foreman.reply.delta",
+  "foreman.message.queued", "foreman.message.claim", "foreman.message.claimed",
+  "foreman.message.paused", "foreman.message.resumed", "foreman.message.requeued",
+  "foreman.message.done", "foreman.message.completed", "foreman.message.failed", "foreman.message.cancelled",
+  "foreman.runtime.blocked", "foreman.session.failed", "foreman.plan.updated", "foreman.plan-mode.updated",
+  "human-action.created", "human-action.updated", "human-action.resolved",
+]);
+
+export function subscribeToWorkspaceEvents(
+  scope: WebScope | undefined, cursor: number, foremanCursor: { current: number | null },
+  onEvent: (event: StreamEvent) => void, onActivity: (event: StreamEvent) => void,
+  onError: (detail?: { fatal?: boolean; status?: number }) => void, onOpen: () => void,
+): () => void {
+  const resume = foremanCursor.current ?? cursor;
+  const close = subscribeToEvents(event => {
+    const seq = Number(event.id);
+    const conversation = conversationEvents.has(String(event.data?.type ?? event.type));
+    if (!scope && seq > (foremanCursor.current ?? 0)) foremanCursor.current = seq;
+    if (seq > cursor) onActivity(event);
+    if (conversation ? !scope && seq > resume : seq > cursor) onEvent(event);
+  }, onError, String(scope ? cursor : Math.min(cursor, resume)), scope, onOpen);
+  if (!scope) return close;
+  const closeConversation = subscribeToEvents(event => {
+    foremanCursor.current = Number(event.id);
+    onEvent(event);
+  }, onError, String(resume), undefined, undefined, conversationEvents);
+  return () => {
+    close();
+    closeConversation();
+  };
+}
+
 export function subscribeToEvents(
   onEvent: (event: StreamEvent) => void,
   onError?: (detail?: { fatal?: boolean; status?: number }) => void,
   cursor?: string,
   scope?: WebScope,
   onOpen?: () => void,
+  eventTypes?: ReadonlySet<string>,
 ): () => void {
   const controller = new AbortController();
   let closed = false;
@@ -820,7 +856,8 @@ export function subscribeToEvents(
   };
   const connect = () => {
     if (closed) return;
-    const query = `?cursor=${encodeURIComponent(nextCursor ?? "0")}${scopeQuery(scope)}`;
+    const filter = eventTypes?.size ? `&event_types=${encodeURIComponent([...eventTypes].join(","))}` : "";
+    const query = `?cursor=${encodeURIComponent(nextCursor ?? "0")}${scopeQuery(scope)}${filter}`;
     void fetch(`/api/v1/events${query}`, { headers: { ...authHeaders(), Accept: "text/event-stream" }, signal: controller.signal }).then(async (response) => {
       if (!response.ok || !response.body) {
         await response.body?.cancel();
