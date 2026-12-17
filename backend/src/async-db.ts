@@ -3266,6 +3266,8 @@ export class AsyncBusinessStore {
         WHERE id=? AND status='waiting_resources' AND waiting_foreman_id=?`).run(readyAfterWait(run), at, wait.unit_run_id, wait.foreman_inbox_id);
       if (!changed.changes) return false;
       await transaction.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, wait.id);
+      await transaction.query("UPDATE foreman_outbox SET business_status='applied',business_reason=NULL WHERE id=? AND status='done' AND business_reason='browser-authorization'")
+        .run(wait.foreman_inbox_id);
       await this.recordActionReceiptIn(transaction, `action:${wait.id}`, "applied", { bindings }, undefined, at);
       if (run.status === "paused") return false;
       await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, wait.run_id);

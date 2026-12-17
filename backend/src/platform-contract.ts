@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { CtlServer } from "./legacy/factoryctl";
 import { AttemptBrowserVision } from "./browser-vision";
 import { FactoryError } from "./legacy/errors";
-import { operatorLoginOperation } from "./operator-browser-login";
+import { operatorLoginArguments, operatorLoginOperation } from "./operator-browser-login";
 import machineClient from "./operator-machine-client.mjs" with { type: "text" };
 import type { PlatformLocale } from "./platform-settings";
 import { machineDevelopmentOperations } from "./machine-development";
@@ -54,6 +54,7 @@ const CONTRACTS: Record<string, string> = {
     "Steps include {\"type\":\"click\",\"selector\":\"#submit\",\"receipt\":{\"origin\":\"https://service.example\",\"selector\":\"#receipt\"}}, {\"type\":\"fill\",\"selector\":\"#name\",\"input\":\"name\"}, {\"type\":\"press\",\"key\":\"Enter\",\"selector\":\"#name\"}, {\"type\":\"navigate\",\"url\":\"https://service.example/form\"}, and {\"type\":\"waitFor\",\"selector\":\"#ready\"}. A fill step reads the named field from the original input. A verification condition contains origin, selector, and optional pathPrefix and text. Use a business receipt for side effects.",
     'Check browser.session.list first. Reuse an authorized session for the exact origin. Use browser.session.observe with {"sessionId":"<returned id>"} to inspect its tab. Use browser.session.step with sessionId and an action to navigate within the approved site, click, fill with text, press a key, wait for a selector, or read visible text.',
     'When login is required and no working authorized session exists, immediately call browser.authorization.request with {"name":"SITE_BROWSER","entry":"https://example.org/login","purpose":"Read the requested results"}. Use the real site, a stable ASCII binding name and a clean HTTPS URL without query or fragment. If an additional Machine grant is required include machineId. Stop on acceptance. The platform opens a login card directly. On resume use browser.session.list. Never ask for cookies, QR contents or credentials in text.',
+    'If the response has status=available, use its sessionId now. If that session still shows the login page, repeat the request with reauthorize:true and a new requestId. Reuse the same requestId on transport retries.',
     "Call browser.session.capabilities with sessionId from browser.session.list, or machine.browser.capabilities with machineId. Follow the returned actions and required fields. For a paused Machine keep requestId and input from machine.call.",
     "Session operations: " + [...sessionBrowserActions].join(", "),
     "Machine operations: " + [...machineBrowserActions].join(", "),
@@ -183,6 +184,26 @@ export interface OperatorMailbox {
   remove(): void;
 }
 
+// Consult only the invoking Operator's grant-filtered sessions. A matching name alone
+// must never carry an account to a different site.
+async function reusableLogin(machines: (op:string,args:Record<string,unknown>,id:string)=>Promise<unknown>,
+  id:string, name:string, origin:string) {
+  let after = "";
+  try {
+    for (;;) {
+      const page = await machines("browser.session.list", {after}, id) as {
+        items: {id:string;name:string;origin:string}[]; nextCursor?:string | null;
+      };
+      const match = page.items.find(item => item.name === name && item.origin === origin);
+      if (match) return match.id;
+      if (!page.nextCursor || page.nextCursor <= after) return;
+      after = page.nextCursor;
+    }
+  } catch (error) {
+    if (!(error instanceof FactoryError && ["AUTHORED_MACHINE_UNAVAILABLE","BROWSER_SESSION_UNAVAILABLE"].includes(error.code))) throw error;
+  }
+}
+
 /** Creates the per-attempt mailbox shared by script and official Harness Operators. */
 export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) => void | Promise<void>,
   machines?: (op: string, args: Record<string, unknown>, id: string, vision?:AttemptBrowserVision) => Promise<unknown>,
@@ -227,6 +248,13 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
       }
       if (!active || (op !== "operator.signal" && op !== operatorLoginOperation) || !onSignal) return { id, ok: false, result: null, error: { code: "OPERATOR_MAILBOX_INVALID", message: "工位不支持此操作" } };
       try {
+        if (op === operatorLoginOperation && machines) {
+          const login = operatorLoginArguments(args);
+          if (!login.reauthorize && !login.machineId) {
+            const session = await reusableLogin(machines, id, login.name, new URL(login.entry).origin);
+            if (session) return { id, ok:true, result:{ status:"available", sessionId:session }, error:null };
+          }
+        }
         await onSignal(op === operatorLoginOperation ? { kind: "resource_request", browserAuthorization: args } : args);
       } catch (error) {
         if (error instanceof FactoryError) return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
@@ -234,11 +262,13 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
           ? error.message : "OPERATOR_SIGNAL_UNCOMMITTED";
         return { id, ok: false, result: null, error: { code, message: code === "OPERATOR_SIGNAL_UNCOMMITTED" ? "Signal not committed. Retry with the same requestId." : code } };
       }
-      return { id, ok: true, result: { accepted: true, signal_id: id }, error: null };
+      return { id, ok: true, result: op === operatorLoginOperation
+        ? { accepted:true, status:"waiting_human" } : { accepted: true, signal_id: id }, error: null };
     },
   }, { responseMode: 0o644, waitOperations:["browser.watch.next","browser.watch.nextNotice"],
     afterResponse: (command, response) => {
-      if ((command.op === "operator.signal" || command.op === operatorLoginOperation) && response.ok) afterSignal?.();
+      if (response.ok && (command.op === "operator.signal" || command.op === operatorLoginOperation &&
+          (response.result as {accepted?:boolean})?.accepted)) afterSignal?.();
     },
   });
   server.start();

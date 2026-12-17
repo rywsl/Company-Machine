@@ -80,7 +80,7 @@ Qwen Code 厂长可使用本配置保存的 API Key。默认通过 `OPENAI_API_K
 
 网站要求登录时，Operator 先检查当前工位可用的同站会话。没有可用会话时，通过 `browser.authorization.request` 发起网页登录，平台直接显示「浏览器授权」卡。请核对站点和用途，在卡片里打开 MAO 浏览器或桌面 Chrome，在网站上完成扫码并确认登录。不要把登录凭据发到对话框。工位可从原标签页继续，其他资源仍缺失时会继续等待。已暂停的业务须手动恢复。
 
-申请示例为 `{"name":"SEARCH_BROWSER","entry":"https://example.org/login","purpose":"读取搜索结果"}`。请将地址替换为实际站点的 HTTPS 登录页，移除查询参数和片段。若还需绑定特定 Machine，请附上 `machineId`。工位技能支持根目录 `SKILL.md`，同一目录中的文件名不能仅靠大小写区分。
+申请示例为 `{"name":"SEARCH_BROWSER","entry":"https://example.org/login","purpose":"读取搜索结果"}`。请将地址替换为实际站点的 HTTPS 登录页，移除查询参数和片段。邮箱返回 `available` 时使用返回的 `sessionId` 继续操作。该会话仍提示登录时，带上 `reauthorize: true` 和新 `requestId` 重新申请。若还需绑定特定 Machine，请附上 `machineId`。工位技能支持根目录 `SKILL.md`，同一目录中的文件名不能仅靠大小写区分。
 
 Operator 的原生工具只能对当前领取且已有权限的操作申请单次允许。修改只读项目来源会转交厂长审核。收到 `operator-permission-unverified` 时，改用已授权的工位邮箱，或提交具体的沙箱权限申请。看到重复调用提示时，先核对第一次调用的回执。
 

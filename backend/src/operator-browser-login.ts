@@ -14,23 +14,29 @@ function invalid(field: string): never {
 }
 
 /** An Operator can request a fresh login, never choose another user's browser profile or its login proof. */
-export function operatorLoginSignal(unit: BusinessUnit, run: UnitRun, args: unknown): OperatorSignalInput {
-  if (!unit.projectId || unit.id !== run.unitId || unit.kind !== "operator") invalid("projectId");
+export function operatorLoginArguments(args: unknown) {
   if (!args || typeof args !== "object" || Array.isArray(args)) invalid("browserAuthorization");
   const data = args as Record<string, unknown>;
-  if (Object.keys(data).some(k => !["name","entry","purpose","machineId","requestId"].includes(k))) invalid("fields");
-  const { name, machineId, purpose, requestId } = data;
+  if (Object.keys(data).some(k => !["name","entry","purpose","machineId","requestId","reauthorize"].includes(k))) invalid("fields");
+  const { name, machineId, purpose, requestId, reauthorize } = data;
   if (!productionId(name) || name.length > 96) invalid("name");
-  if (machineId !== undefined && (!productionId(machineId) || machineId === name)) invalid("machineId");
+  if (machineId !== undefined && (!productionId(machineId) || machineId.length > 191 || machineId === name)) invalid("machineId");
+  if (reauthorize !== undefined && typeof reauthorize !== "boolean") invalid("reauthorize");
   if (requestId !== undefined && !productionId(requestId)) invalid("requestId");
   if (typeof purpose !== "string" || !purpose.trim() || purpose.length > 500 || /[\u0000-\u001f]/.test(purpose)) invalid("purpose");
   let entry: string;
   try {
-    entry = loginSpec({ name, projectId: unit.projectId, accountId: "pending", signalId: "pending",
+    entry = loginSpec({ name, projectId: "pending", accountId: "pending", signalId: "pending",
       mode: "web", entry: data.entry }, "").entry;
   } catch { invalid("entry"); }
   if (entry.includes("?") || entry.includes("#")) invalid("entry");
-  const browserAuthorization = { name, entry, purpose: purpose.trim(), ...(machineId && { machineId }) };
+  return { name, entry, purpose: purpose.trim(), machineId, requestId, reauthorize };
+}
+
+export function operatorLoginSignal(unit: BusinessUnit, run: UnitRun, args: unknown): OperatorSignalInput {
+  if (!unit.projectId || unit.id !== run.unitId || unit.kind !== "operator") invalid("projectId");
+  const {name, entry, purpose, machineId, requestId, reauthorize} = operatorLoginArguments(args);
+  const browserAuthorization = { name, entry, purpose, ...(machineId && { machineId }) };
   const origin = new URL(entry).origin;
   return {
     runId: run.runId, unitRunId: run.id, unitId: unit.id, projectId: unit.projectId, businessSystemId: unit.businessSystemId,
@@ -38,7 +44,7 @@ export function operatorLoginSignal(unit: BusinessUnit, run: UnitRun, args: unkn
     requiredResource: name, refs: machineId ? [name, machineId] : [name], requestedAction: operatorLoginOperation,
     summary: `需要登录 ${origin} · ${purpose.trim()}`,
     detail: machineId ? `浏览器授权卡由平台处理。请核实 Machine ${machineId} 已发布，使用 business.resource.resolve 绑定 kind=machine，name 和 resourceId 均为该 Machine ID。` : purpose.trim(),
-    dedupeKey: digestBytes(canonicalBytes([run.id, run.attempt, operatorLoginOperation, requestId ?? null, name, entry, machineId ?? null])),
+    dedupeKey: digestBytes(canonicalBytes([run.id, run.attempt, operatorLoginOperation, requestId ?? null, name, entry, machineId ?? null, !!reauthorize])),
     browserAuthorization,
   };
 }
