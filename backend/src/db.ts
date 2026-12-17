@@ -52,11 +52,11 @@ import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { restoreDeliveryHistory } from "./production-history";
 import { deliveryAvailable, evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectArtifactGate, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
-import { architectureGraph, architectureInputGraph, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
+import { architectureGraph, architectureInputGraph, containsProductionArchitecture, readBusinessArchitecture, validateBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, runInputFileFromRow, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, selectRunUpstreamInputFiles, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunInputFileRow, type RunMaterialReference } from "./factory-run-inputs";
 import { foremanExperienceSchema } from "./foreman-experience";
 import { factoryHistory, factoryJoinDecision, insertJoinClaim, releaseJoinWaits, selectFactoryPlan, selectJoinClaim,
-  selectJoinSources, selectTargetContinuations, type FactoryAdmission, type FactoryJoin, type FactoryStateRow } from "./factory-run";
+  selectJoinSources, selectTargetContinuations, type FactoryAdmission, type FactoryJoin, type FactoryJoinClaim, type FactoryStateRow } from "./factory-run";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { assertIdentifier, insertIgnore, upsert } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
@@ -66,7 +66,7 @@ import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
 import { activeForemanProfileKey } from "./harness-verification";
 import type { UnitRunOwner } from "./unit-run-owner";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
-import { activeGraphReleaseId, architectureRelease, graphRevision, insertArchitectureRelease, matchesArchitecture } from "./business-graph-authority";
+import { activeGraphReleaseId, architectureRelease, graphBaseline, graphEditorSnapshot, graphPublicationChecks, graphRevision, insertArchitectureRelease, matchesArchitecture, type PublishedGraph } from "./business-graph-authority";
 import { claimOfflineGraphPlan, graphShadowDeclarations, prepareOfflineGraphPlan, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
 import { resolveOperatorBinding } from "./operator-binding";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
@@ -640,9 +640,17 @@ export class SqliteStore {
   }
 
   listBusinessSystems(includeRecycled = false): BusinessSystem[] {
-    return this.db.query(`SELECT * FROM business_systems WHERE (?=1 OR NOT EXISTS (
+    const systems = this.db.query(`SELECT * FROM business_systems WHERE (?=1 OR NOT EXISTS (
       SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id))
       ORDER BY created_at`).all(Number(includeRecycled)).map((row) => this.businessSystemFromRow(row));
+    return this.verifyGraphPublications(systems);
+  }
+
+  private verifyGraphPublications(systems: BusinessSystem[]) {
+    for (const check of graphPublicationChecks(systems)) {
+      check.verify(this.db.query<PublishedGraph>(check.sql).all(...check.params));
+    }
+    return systems;
   }
 
   listFactoryLinks(sourceSystemId?: string): FactoryLink[] {
@@ -830,7 +838,7 @@ export class SqliteStore {
   getBusinessSystem(id: string): BusinessSystem | undefined {
     const row = this.db.query(`SELECT * FROM business_systems WHERE id=? AND NOT EXISTS (
       SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id)`).get(id);
-    return row ? this.businessSystemFromRow(row) : undefined;
+    return row ? this.verifyGraphPublications([this.businessSystemFromRow(row)])[0] : undefined;
   }
 
   countProjectsByBusinessSystem(): Map<string, number> {
@@ -977,7 +985,8 @@ export class SqliteStore {
 
   createBusinessSystem(input: Partial<BusinessSystem> & { name: string }): BusinessSystem {
     const timestamp = this.timestamp();
-    const metadata = redactStoredValue(input.metadata ?? {}) as Record<string, unknown>;
+    const { graphReleaseId: _unpublished, ...fields } = input.metadata ?? {};
+    const metadata = redactStoredValue(fields) as Record<string, unknown>;
     const value: BusinessSystem = { id: input.id ?? this.uuid(), name: input.name, description: input.description,
       status: input.status ?? "active", metadata, createdAt: timestamp, updatedAt: timestamp };
     this.db.query("INSERT INTO business_systems (id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
@@ -1093,9 +1102,10 @@ export class SqliteStore {
     if (!system) return undefined;
     const rows = this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId);
     const units = this.listBusinessUnits(systemId).filter(({ status }) => status !== "archived");
-    const graph = system.metadata.graph ?? { nodes: units.map(({ id, kind }) => ({ id, type: kind })), edges: this.businessGraph(systemId).edges };
+    const graph = graphBaseline(system.metadata.graph, units, () => this.businessGraph(systemId).edges);
     const activeReleaseId = system.metadata.graphReleaseId ?? null;
     return { items: rows.map(graphRelease), activeReleaseId, architectureManaged: Boolean(system.productionArchitecture),
+      ...(!activeReleaseId && !system.productionArchitecture && { baseGraph: graphEditorSnapshot(graph) }),
       baseRevision: graphRevision(activeReleaseId, json(graph)) };
   }
 
@@ -1105,14 +1115,13 @@ export class SqliteStore {
       if (!system) return { error: "system" as const };
       const metadata = system.metadata;
       const units = this.listBusinessUnits(systemId).filter(({ status }) => status !== "archived");
-      const currentGraph = json(metadata.graph ?? {
-        nodes: units.map(({ id, kind }) => ({ id, type: kind })), edges: this.businessGraph(systemId).edges,
-      });
+      const currentGraph = json(graphBaseline(metadata.graph, units, () => this.businessGraph(systemId).edges));
       let activeId = typeof metadata.graphReleaseId === "string" ? metadata.graphReleaseId : null;
       const architecture = readBusinessArchitecture({ id: systemId, metadata });
       // A legacy store may register its exact frozen snapshot once. Ordinary graph
       // changes must go through production setup, including releases saved earlier.
-      if (architecture && (activeId || action.kind !== "apply" || !matchesArchitecture(action.graph, architecture))) {
+      if (architecture && (activeId || action.kind !== "apply" || !matchesArchitecture(action.graph, architecture)
+        || validateBusinessArchitecture(architecture, units).errors.length)) {
         return { error: "architecture" as const };
       }
       if ("expectedRevision" in action && action.expectedRevision !== undefined
@@ -1129,6 +1138,7 @@ export class SqliteStore {
       const graph = "graph" in action
         ? redactStoredValue(preserveBusinessRunParameters(metadata.graph, action.graph)) as Record<string, unknown>
         : parseJson(prior?.graph);
+      if (!architecture && containsProductionArchitecture(graph)) return { error: "architecture" as const };
       if (action.kind === "draft" || action.kind === "publish") {
         const allowed = new Map(units.map(({ id, kind }) => [id, kind]));
         if (!Array.isArray(graph.nodes) || graph.nodes.some((node) => !node || !allowed.has(node.id) || node.type !== undefined && node.type !== allowed.get(node.id))) {
@@ -1620,7 +1630,14 @@ export class SqliteStore {
   }
 
   factoryContinuations(targetSystemId: string, canRead: (systemId: string) => boolean) {
-    return factoryHistory(this.db.query<FactoryStateRow>(selectTargetContinuations).all(targetSystemId), canRead);
+    const history = factoryHistory(canRead);
+    const query = this.db.query<FactoryStateRow>(selectTargetContinuations);
+    for (let offset = 0; ; ) {
+      const rows = query.all(targetSystemId, offset);
+      for (const check of history.append(rows)) check.accept(this.db.query<{ id: string }>(check.sql).all(...check.params));
+      if (history.complete(rows)) return history.items;
+      offset += rows.length;
+    }
   }
 
   resolveFactoryRunContinuation(sourceRunId: string, targetSystemId: string, result: FactoryAdmission) {
@@ -1637,9 +1654,10 @@ export class SqliteStore {
       if (!plan) return undefined;
       const edges = JSON.parse(plan.edges) as FactoryRunEdge[];
       const policy = edges.find(edge => edge.target_system_id === targetSystemId)?.policy ?? "per_source";
-      const claim = policy !== "per_source" ? this.db.query<{ source_run_id: string }>(selectJoinClaim + lock).get(row.root_run_id, targetSystemId) : undefined;
+      const claim = policy !== "per_source" ? this.db.query<FactoryJoinClaim>(selectJoinClaim + lock).get(row.root_run_id, targetSystemId) : undefined;
       const sources = policy === "all_success" ? this.db.query<FactoryRunContinuationRow>(selectJoinSources + lock).all(row.root_run_id, targetSystemId) : [];
       const decision = factoryJoinDecision(row, edges, claim, sources, result, system, unavailable);
+      if (!decision) return undefined;
       if (decision.acquire) {
         this.db.query(insertJoinClaim).run(row.root_run_id, targetSystemId, sourceRunId, json(decision.sourceRunIds));
         this.db.query(releaseJoinWaits).run(row.root_run_id, targetSystemId);
@@ -1892,6 +1910,7 @@ export class SqliteStore {
       JOIN business_runs AS run ON run.id=pending.run_id
       JOIN business_systems AS system ON system.id=run.business_system_id AND system.status='active'
       WHERE run.status IN ('queued','running','failed')
+        AND run.trigger<>'package-acceptance'
         AND NOT EXISTS (SELECT 1 FROM unit_runs WHERE run_id=run.id AND status='running')
         AND (
           EXISTS (SELECT 1 FROM business_run_dispatch WHERE run_id=run.id)

@@ -109,12 +109,33 @@ export async function rollbackBundleInstallation(store: AsyncBusinessStore, inst
   await recoverBundleStops(store, stop, installation.installationId);
 }
 
+const stopping = new WeakMap<AsyncBusinessStore, Map<string, Promise<void>>>();
+
 export async function recoverBundleStops(store: AsyncBusinessStore, stop: (id: string) => Promise<void>, installationId?: string) {
   // Worker cancellation can await a callback which itself needs a database transaction.
   const stops = await store.db.query<{ run_id: string }>("SELECT run_id FROM archive_bundle_stops" + (installationId ? " WHERE installation_id=?" : ""))
     .all(...(installationId ? [installationId] : []));
-  await Promise.all(stops.map(async ({ run_id }) => {
-    await stop(run_id);
-    await store.db.query("DELETE FROM archive_bundle_stops WHERE run_id=?").run(run_id);
+  const active = stopping.get(store) ?? new Map<string, Promise<void>>();
+  stopping.set(store, active);
+  const results = await Promise.allSettled(stops.map(({ run_id }) => {
+    const pending = active.get(run_id);
+    if (pending) return pending;
+    // Share one bounded wait. A timeout leaves the real cancellation in flight until it settles.
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("bundle stop pending")), 2_000);
+    });
+    const work = (async () => {
+      if (!await store.db.query("SELECT 1 FROM archive_bundle_stops WHERE run_id=?").get(run_id)) return;
+      await stop(run_id);
+      await store.db.query("DELETE FROM archive_bundle_stops WHERE run_id=?").run(run_id);
+    })().finally(() => {
+      clearTimeout(timer);
+      active.delete(run_id);
+    });
+    const result = Promise.race([work, timeout]);
+    active.set(run_id, result);
+    return result;
   }));
+  if (results.some(result => result.status === "rejected")) throw new Error("bundle stop pending");
 }

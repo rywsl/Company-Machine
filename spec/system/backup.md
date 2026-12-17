@@ -18,6 +18,9 @@
 - 实现：`backend/src/business-bundle-installation.ts#commitBundleAcceptance`
 - 实现：`backend/src/business-bundle-installation.ts#rollbackBundleInstallation`
 - 实现：`backend/src/business-bundle-installation.ts#recoverBundleStops`
+- 实现：`backend/src/business-package-http.ts#acceptBusinessPackageRequest`
+- 实现：`backend/src/async-server.ts#createAsyncApp`
+- 实现：`backend/src/server.ts#createApp`
 - 实现：`backend/src/async-portability.ts#acceptAsyncBusinessSystem`
 - 实现：`backend/src/portable-reviewers.ts#validatePortableReviewers`
 - 实现：`backend/src/business-portability.ts#portableUnitMetadata`
@@ -63,9 +66,13 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 
 单业务和整包的 Web 验收都在当前面板保留本次运行键、参数、输入与 Registry 绑定。检查结果复用启动快照。重开面板可用原参数和绑定检查最近一次运行。工作区投影提供验收状态和适用的安装 ID，多成员 ZIP 只能经整包入口验收。单成员 ZIP 也可以经单业务入口提交，沿用同一安装记录。重新导入时由目标安装分配身份，不沿用源端安装 ID。两种服务均在普通运行入口和创建事务内检查验收状态，省略运行模式也须通过验收。
 
+服务重启后，默认 Web 服务的归档调度器仅接管带有可派发异步计划的 `package-acceptance` 运行。它重新派发排队工位，回收超过 15 分钟没有更新的认领，并沿用原有会话恢复规则。同步调度器跳过验收运行。重开面板检查结果时，即使没有提供运行键，也会重新派发仍在排队的原验收运行。
+
 成员验收运行可以先后完成。整包提交先锁定安装记录，再按 ID 顺序锁定全部成员并复核执行配置。只有全部通过时，才在同一事务内启用原先开启的连接器、记录各成员的 `business.system.accepted` 和安装终态 `accepted`。重复检查不重复写入事件，任一成员失败则整个提交回滚。
 
-管理员只能回退尚未验收的安装。回退在同一事务内取消未结束的运行，撤销派发和工位认领，关闭连接器，归档隐藏成员，记录 `rolled_back` 和待停止的运行 ID。提交后通知使用中的调度器停止执行，失败的停止请求保留在 `archive_bundle_stops`，重启或重试回退时再处理。已完成的外部操作不会自动撤销。两种终态均不可切换到另一终态。
+管理员只能回退尚未验收的安装。回退在同一事务内取消未结束的运行，撤销派发和工位认领，关闭连接器，归档隐藏成员，记录 `rolled_back` 和待停止的运行 ID。已完成的外部操作不会自动撤销。两种终态均不可切换到另一终态。
+
+提交后通知调度器停止执行。停止回调失败或 2 秒内未确认时，回退接口返回 409，未确认的请求保留在 `archive_bundle_stops`。服务在后台恢复时或管理员重试回退时处理这些请求，不阻塞普通运行恢复。同一存储实例对同一运行只发起一次并发停止，回调成功后才删除记录。
 
 ### 质检 Machine 的迁移
 
@@ -93,6 +100,9 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 - 验收：`backend/tests/archive-linked-credentials.test.ts#linked credentials cannot clobber keys or corrupt the linking IDs and schema`
 - 验收：`backend/tests/business-package.test.ts#bundle acceptance commits all member events and connectors once across concurrent checks`
 - 验收：`backend/tests/business-package.test.ts#bundle rollback revokes pending and running claims and retries failed worker stops after restart`
+- 验收：`backend/tests/business-package.test.ts#slow and failing bundle stops do not block recovery or duplicate an in-flight cancellation`
+- 验收：`backend/tests/business-package.test.ts#keyless bundle checks redispatch the same queued acceptance runs`
+- 验收：`backend/tests/business-package.test.ts#default Web archive bridge recovers queued and stale acceptance runs without claiming ordinary async work`
 - 验收：`backend/tests/business-package.test.ts#bundle acceptance and rollback have one terminal winner and reject incomplete historical receipts`
 - 验收：`backend/tests/business-package.test.ts#default Web archive bridge retains bundle rollback and blocks delayed synchronous claims`
 - 验收：`backend/tests/business-package.test.ts#sync Web archives carry executable contracts and verify with the buyer's local Harness`

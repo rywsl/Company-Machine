@@ -28,7 +28,7 @@ import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, t
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameterContract, businessRunParameters } from "./business-run-parameters";
-import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture,
+import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture, initialArchitectureProblem,
   productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
@@ -276,6 +276,7 @@ export interface AsyncBusinessApp {
   fetch(request: Request): Promise<Response>;
   recoverQueuedWork(): Promise<void>;
   recoverArchiveStops(): Promise<void>;
+  recoverPackageAcceptances(): Promise<void>;
   shutdown(): Promise<void>;
 }
 
@@ -685,6 +686,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
   const stopArchiveRun = async (runId: string) => { await Promise.all([cancelRun(runId), options.stopArchiveRun?.(runId)]); };
   const recoverArchiveStops = async () => recoverBundleStops(await storePromise, stopArchiveRun);
+  let packageRecovery: Promise<void> | undefined;
+  // The synchronous server shares this database but owns all ordinary work.
+  const recoverPackageAcceptances = () => packageRecovery ??= (async () => {
+    if (stopped) return;
+    const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
+    const cutoff = new Date(business.clock.now().getTime() - 15 * 60_000).toISOString();
+    await business.recoverStaleUnitRuns(cutoff, packageAcceptanceTrigger);
+    for (const id of await business.listRecoverableBusinessRunIds(packageAcceptanceTrigger)) dispatch("operator", id, business, dispatchers);
+  })().finally(() => { packageRecovery = undefined; });
   const ingressPromise = Promise.all([storePromise, kernelPromise, dispatchersPromise]).then(([business, kernel, dispatchers]) =>
     new AsyncIngressService(business, storage.secret, storage.blob,
       (runId) => dispatch("operator", runId, business, dispatchers), cancelRun,
@@ -716,7 +726,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (stopped) return;
     const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
     await recoverRecycleStops(business, cancelRun);
-    await recoverArchiveStops();
+    void recoverArchiveStops().catch(() => {
+      if (!stopped) console.error("Pending bundle worker stops will be retried");
+    });
     await recoverManagedArchiveInstallations({ store: business, env }).catch(() => {
       console.error("Pending Machine PostgreSQL installation cleanup will be retried");
     });
@@ -2016,6 +2028,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (denied) return denied;
         const input = await body();
         if (typeof input.name !== "string" || !input.name.trim()) return response({ error: "name is required" }, 400);
+        const problem = initialArchitectureProblem(input.metadata);
+        if (problem) return response(problem, 400);
         return response(await business.createBusinessSystem({ name: input.name.trim(), description: typeof input.description === "string" ? input.description : undefined, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
       }
       const systemMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)$/);
@@ -3895,12 +3909,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
 
   let closing: Promise<void> | undefined;
-  return { machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, shutdown: () => closing ??= (async () => {
+  return { machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, recoverPackageAcceptances, shutdown: () => closing ??= (async () => {
     stopped = true;
     eventStreams.abort();
     for (const controller of verificationJobs.values()) controller.abort();
     verificationJobs.clear();
-    await Promise.allSettled([recovery]);
+    await Promise.allSettled([recovery, packageRecovery]);
     await unsubscribeRegistry.then((unsubscribe) => unsubscribe());
     registryWaiters.clear();
     await Promise.allSettled([objectiveWorkers?.close(), objectiveCloseout?.close(), closingObjectiveCycle]);

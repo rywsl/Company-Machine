@@ -42,6 +42,52 @@ function scopedPorts(systemId: string): BusinessArchitecture {
   return architecture;
 }
 
+test("public creation and plain graph releases cannot bypass quality publication", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-protected-architecture-"));
+    const app = mode === "sync"
+      ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      const { id } = await store.createBusinessSystem({ name: "quality" });
+      const architecture = scopedPorts(id);
+      architecture.systemOutputs[0].acceptance = { criteria: "报告是否专业" };
+      const graph = { ...architectureGraph(architecture), productionArchitecture: architecture };
+      const post = (path: string, body: object) => app.fetch(new Request("http://localhost/api/v1/business-systems" + path, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      }));
+      for (const metadata of [{ productionArchitecture: architecture }, { production_architecture: architecture }, { graph }]) {
+        const result = await post("", { name: "bypass", metadata });
+        expect(result.status).toBe(400);
+        expect(await result.json()).toMatchObject({ code: "BUSINESS_ARCHITECTURE_INVALID", nextAction: "business.graph" });
+      }
+      expect(await store.listBusinessSystems()).toHaveLength(1);
+      for (const stage of architecture.units) {
+        for (const kind of ["machine", "operator"] as const) await store.createBusinessUnit({
+          businessSystemId: id, kind, id: kind === "machine" ? stage.primaryMachineId : stage.primaryOperatorId,
+          name: stage.name, status: "ready", metadata: {},
+        });
+      }
+      expect((await post("/" + id + "/graph", { graph })).status).toBe(409);
+      expect((await post("/" + id + "/graph/releases", { graph })).status).toBe(409);
+      const invalid = await post("/" + id + "/graph", { architecture });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.text()).toContain("reviewMachineId");
+      await store.updateBusinessSystemMetadata(id, { productionArchitecture: architecture });
+      expect((await post("/" + id + "/graph", { graph })).status).toBe(409);
+      expect((await store.listGraphReleases(id))?.items).toHaveLength(0);
+      architecture.systemOutputs[0].acceptance = { criteria: "报告是否专业", reviewMachineId: "private" };
+      const visible = visibleBusinessArchitecture(architecture, new Set(["op-a", "m-a", "op-b", "m-b"]));
+      expect(visible.units.map(item => item.unitId)).toEqual(["b"]);
+      expect(visible.systemOutputs).toEqual([]);
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
 test("explicit system ports stay scoped through validation, projection and frozen input binding", async () => {
   for (const mode of ["sync", "async"]) {
     const root = mkdtempSync(join(tmpdir(), "mao-port-contracts-"));

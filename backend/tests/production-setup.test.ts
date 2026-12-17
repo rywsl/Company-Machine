@@ -72,6 +72,130 @@ test("project intake preserves published input contracts and shadow-controlled g
   }
 });
 
+test("both stores open an unpublished graph and its revision together after another project arrives", async () => {
+  const { graphForEditing } = await import("../../frontend/src/WorkareaGraphReleases.tsx" as string);
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-first-publication-"));
+    const local = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const remote = local ? undefined : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    const app = local ?? remote!;
+    try {
+      const store = await app.store;
+      const { id } = await store.createBusinessSystem({ name: "First publication" });
+      const add = async (name: string) => local ? local.store.createIntake({ name, business_system_id: id })
+        : (await remote!.store).onboardProject({ name, businessSystemId: id }, false);
+      const request = async (path: string, body?: object, status?: number) => {
+        const response = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + id + path, body && {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        }));
+        if (status) expect(response.status).toBe(status);
+        else expect(response.ok).toBe(true);
+        return await response.json() as Record<string, any>;
+      };
+      const releases = "/graph/releases";
+      await add("First");
+      const previous = await request(releases);
+      expect(previous.baseGraph.nodes).toHaveLength(2);
+      await add("Second");
+      const list = await request(releases);
+      expect(list.activeReleaseId).toBeNull();
+      expect(list.baseRevision).not.toBe(previous.baseRevision);
+      expect((await request(releases, { graph: previous.baseGraph, expectedRevision: previous.baseRevision }, 409)).code).toBe("GRAPH_RELEASE_STALE");
+      const units = await request("/units");
+      const graph = graphForEditing(list, units.items ?? units);
+      expect(graph.nodes).toHaveLength(4);
+      expect(graph.edges).toHaveLength(2);
+      expect(graph.nodes.some((node: { label: string }) => node.label === "Second")).toBe(true);
+      expect(graphForEditing({ ...list, baseGraph: undefined }, [])).toBeUndefined();
+      graph.nodes[0].label = "renamed";
+      const draft = await request(releases, { graph, expectedRevision: list.baseRevision }, 201);
+      await request(releases + "/" + draft.id + "/publish", {}, 200);
+      const active = await request(releases);
+      expect(active.baseGraph).toBeUndefined();
+      expect(graphForEditing(active, [])).toEqual(draft.graph);
+      const run = await request("/runs", { mode: "debug", dispatch: false });
+      expect(await store.listUnitRuns(run.id)).toHaveLength(4);
+
+      // Earlier metadata can include non-editor fields and text with a credential or local path.
+      graph.nodes[0] = { ...graph.nodes[0], metadata: { password: "hidden" }, label: "token=hidden" };
+      graph.edges[0].condition = "file:///hidden";
+      await store.db.query("UPDATE business_systems SET metadata=? WHERE id=?")
+        .run(JSON.stringify({ graph: { ...graph, inputs: [{ key: "hidden" }] } }), id);
+      const safe = (await request(releases)).baseGraph;
+      expect(JSON.stringify(safe)).not.toContain("hidden");
+      expect(safe.nodes[0].metadata).toBeUndefined();
+      expect(safe.inputs).toBeUndefined();
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
+test("both stores bind ordinary runs only to their own matching published graph", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-ordinary-publication-"));
+    const app = mode === "sync"
+      ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      const request = async (path: string, body?: object) => {
+        const response = await app.fetch(new Request("http://localhost/api/v1/business-systems" + path, body && {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        }));
+        expect(response.ok).toBe(true);
+        return await response.json() as Record<string, any>;
+      };
+      const system = await request("", { name: "Copied", metadata: { graphReleaseId: "missing", label: "keep" } });
+      expect(system.metadata).toEqual({ label: "keep" });
+      const path = "/" + system.id;
+      const graph = { nodes: [{ id: "stage", type: "operator" }], edges: [] };
+      await store.createBusinessUnit({ id: "stage", name: "Stage", kind: "operator", businessSystemId: system.id, status: "ready", metadata: {} });
+      const launch = () => request(path + "/runs", { dispatch: false, mode: "debug", metadata: { graphReleaseId: "untrusted" } });
+      expect((await launch()).metadata.graphReleaseId).toBeUndefined();
+
+      await request(path + "/graph", { graph });
+      const published = (await request(path + "/graph/releases")).activeReleaseId;
+      expect(published).toBeTruthy();
+      const original = await launch();
+      expect(original.metadata.graphReleaseId).toBe(published);
+      const draft = await request(path + "/graph/releases", { graph });
+      const other = await store.createBusinessSystem({ name: "Other" });
+      // Simulate earlier databases containing stale metadata, including an exact graph owned by another system.
+      const replace = async (graphReleaseId: string, current: object) => {
+        await store.db.query("UPDATE business_systems SET metadata=? WHERE id=?")
+          .run(JSON.stringify({ graph: current, graphReleaseId }), system.id);
+      };
+      const checkIgnored = async () => {
+        expect((await request(path + "/graph/releases")).activeReleaseId).toBeNull();
+        expect((await request(path)).metadata.graphReleaseId).toBeUndefined();
+        expect((await store.listBusinessSystems()).find(row => row.id === system.id)?.metadata.graphReleaseId).toBeUndefined();
+        const run = await launch();
+        expect(run.status).toBe("queued");
+        expect(run.metadata.graphReleaseId).toBeUndefined();
+      };
+      await replace("missing", graph);
+      await checkIgnored();
+      await replace(draft.id, graph);
+      await checkIgnored();
+      await replace(published, { ...graph, inputs: [{ key: "order", type: "integer" }] });
+      await checkIgnored();
+      await replace(published, { edges: [], nodes: graph.nodes });
+      expect((await launch()).metadata.graphReleaseId).toBe(published);
+      await store.db.query("UPDATE business_graph_releases SET business_system_id=? WHERE id=?").run(other.id, published);
+      await checkIgnored();
+      const list = await request(path + "/graph/releases");
+      const next = await request(path + "/graph/releases", { graph, expectedRevision: list.baseRevision });
+      expect(next.baseRevision).toBe(list.baseRevision);
+      expect((await store.getBusinessRun(original.id))?.metadata.graphReleaseId).toBe(published);
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
 test("both stores bind runs to the declared architecture and reject stale graph editors", async () => {
   for (const mode of ["sync", "async"]) {
     const root = mkdtempSync(join(tmpdir(), "mao-graph-authority-"));

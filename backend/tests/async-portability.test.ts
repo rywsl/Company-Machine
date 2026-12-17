@@ -120,8 +120,9 @@ test("async business portability remaps business references across a provider bo
     expect(importedArtifacts[0]?.metadata).toMatchObject({ project_id: importedProjects[0].id, unit_id: importedUnits[0]?.id });
     const importedSystem = await target.getBusinessSystem(imported.id);
     expect(JSON.stringify(importedSystem?.metadata)).not.toContain(releaseId);
-    const { baseRevision, ...importedReleases } = (await target.listGraphReleases(imported.id))!;
+    const { baseGraph, baseRevision, ...importedReleases } = (await target.listGraphReleases(imported.id))!;
     expect(baseRevision).toMatch(/^[0-9a-f]{64}$/);
+    expect(baseGraph).toEqual({ nodes: [{ id: importedUnits[0].id }], edges: [] });
     expect(importedReleases).toEqual({ items: [], activeReleaseId: null, architectureManaged: false });
     const importedGraph = importedSystem?.metadata.graph as { nodes?: Array<{ id?: string }> } | undefined;
     expect(importedGraph?.nodes?.[0]?.id).toBe(importedUnits[0]?.id);

@@ -50,6 +50,7 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/api.ts#answerProjectUpload`
 - 实现：`frontend/src/components/ForemanPlanCard.tsx#ForemanPlanCard`
 - 实现：`frontend/src/WorkareaGraphReleases.tsx#WorkareaGraphReleases`
+- 实现：`frontend/src/WorkareaGraphReleases.tsx#graphForEditing`
 - 实现：`frontend/src/foreman-turn-presentation.ts#mergeForemanTurn`
 - 实现：`frontend/src/App.tsx#BusinessRunsPanel`
 - 实现：`frontend/src/App.tsx#AssetFilePreview`
@@ -114,7 +115,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 2. 工厂卡片按权限统计关联项目，并按工位去重统计处于 `running` 的 Operator 或 Machine。看板的当前运行汇总可见工位。选择运行中或未运行筛选时同步过滤连线。单击看摘要，双击进入生产单元，通过返回操作切回工厂。两个层级互斥。
 3. 拖动按缩放比例换算。节点位置、平移和缩放按画布独立保存。仅整理布局不会改变依赖。用户可在版本编辑中明确采纳布局。业务系统图来自已保存的业务记录，受治理的 Registry 产线按 Line、Station 和实际绑定投影。
    Registry 工厂图按产线全名和短名合并旧运行与未回收的关联业务运行。总数和异常数在数据库分组统计，单条产线详情只读最近状态。最新运行按创建时间和原有 ID 地区排序决定；同一时间的候选不重复计数。工厂图权限范围和完整历史接口保持不变。
-4. 版本列表通过 `canEdit` 控制编辑入口。只读用户、已声明生产架构的系统、工厂总览和 Registry 产线保持浏览模式。可编辑用户可新增依赖或重连端点。新边默认传递物料，重连保留边类型与条件。拒绝重复和循环依赖。打开编辑时保存 `baseRevision`，保存普通图草案和回滚时通过 `expectedRevision` 校验。过期冲突保留本页编辑。更改离线样本后必须先保存草案。发布验证基线和依赖，回滚从历史版本建立新版本。既有运行保留创建时的工位和依赖。
+4. 版本列表通过 `canEdit` 控制编辑入口。只读用户、已声明生产架构的系统、工厂总览和 Registry 产线保持浏览模式。可编辑用户可新增依赖或重连端点。新边默认传递物料，重连保留边类型与条件。拒绝重复和循环依赖。首次发布前从同一版本响应读取 `baseGraph` 和 `baseRevision`，没有有效基线时只能浏览。已发布时按生效版本读取图，保存普通图草案和回滚时通过 `expectedRevision` 校验。过期冲突保留本页编辑。更改离线样本后必须先保存草案。发布验证基线和依赖，回滚从历史版本建立新版本。既有运行保留创建时的工位和依赖。
 
 ### 项目、配置与厂长
 
@@ -138,8 +139,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 2. 调试只执行当前单元。启动依据本轮冻结的工厂连线，在当前单元成功后触发直接下游。各单元仍各自确定输入。可调用的 Machine 由 Operator 经工具驱动，独立调度的 Machine 单独记录工位状态。所有必需的并行工位结束前不得显示整体成功。
    - 在工厂连线详情配置目标单元的汇合策略，`PATCH /api/v1/business-systems/{targetId}` 写入 `factory_join`，对该目标的所有直接上游生效。根运行以 `mode=start` 启动时冻结可达连线和各目标策略。启动请求也可用 `factory_join` 覆盖本轮所有目标。后续配置变化不影响已启动的轮次。
    - 默认 `per_source` 按来源运行分别派发。其余策略在同一根运行内按目标最多领取一次，`all_success` 等待每个可达直接上游单元至少一次成功，`any_success` 在任一上游成功后即可领取。失败、取消不会计为成功。领取、来源标识、子运行或待补输入记录与派发事件同事务提交。
-   - 回收站内的来源暂不参与汇合。恢复时，同一事务将该来源已完成运行的 `waiting_join` 记录重新置为 `pending`。提交后触发复核，服务重启也可接续。保留 `waiting_inputs` 和已领取的记录，不重复启动下游。
-   - `GET /api/v1/business-systems/{targetId}/continuations` 返回当前目标策略和派发记录，包含根运行、来源、策略、状态、原因与关联子运行。来源失败或取消时显示失败，重试原运行成功后可继续汇合。等待其余来源时为 `waiting_join`，已有其他来源领取时为 `skipped`。查询记录和补参都需拥有本轮所涉单元权限。
+   - 回收站内的来源暂不参与汇合。恢复时，同一事务将该来源已完成运行的 `waiting_join` 记录重新置为 `pending`。提交后触发复核，服务重启也可接续。保留 `waiting_inputs` 和已领取的记录，不重复启动下游。全部成功后等待补参时，按领取时冻结的每个来源运行复核，任何来源已被回收则隐藏该组记录、补参返回 409。恢复后可继续，不得用同单元的其他运行替代。
+   - `GET /api/v1/business-systems/{targetId}/continuations` 返回当前目标策略和派发记录，包含根运行、来源、策略、状态、原因与关联子运行。来源失败或取消时显示失败，重试原运行成功后可继续汇合。等待其余来源时为 `waiting_join`，已有其他来源领取时为 `skipped`。查询记录和补参都需拥有本轮所涉单元权限。按权限和来源可见性过滤后，返回全部等待补参记录和最多 200 条其他记录。
    - 缺少必填输入时记录 `waiting_inputs`，不再自动重复派发。在目标运行记录补充参数或物料后，用原 `POST /api/v1/business-systems/{targetId}/runs` 提交 `mode=start`、`continuation.sourceRunId` 和输入。输入不合法时保留等待，已恢复的记录再次提交返回 409。补参形成的子运行沿用原冻结连线。
 3. 运行历史标明创建时间和模式。宽屏输入与记录可分别滚动，窄屏堆叠。刷新保留用户输入、详情展开状态和阅读位置。按状态提供派发、暂停、继续、取消和重试。等待厂长时展示实际请求、处理进度和回执。显示等待资源的工位及仍在排队的后继，允许引用具体工位排障。
 4. 业务产物和转换由 Machine 生成，保留生产 Machine、操作 Operator 及可核验的版本证明。资产接口在可见范围内先按 `record_type` 筛选，再计数和分页。可选值为 `all`（默认）、`artifact` 和 `material`，其他值返回 400。Web 默认每页 50 项。切换类别回到最新页，区分分类空结果与请求失败。新事件刷新匹配总数和最新页，同时保留当前历史页。附件仅在用户明确请求时获取预览内容。下载及 HTML 内关联资源都要核对授权引用。
@@ -217,11 +218,13 @@ Web 回归 `frontend/tests/project-upload.test.tsx` 检查上传卡的可用状�
 - 验收：`backend/tests/factory-run.test.ts#sync factory joins freeze per target, record failed sources and resume missing inputs only once`
 - 验收：`backend/tests/factory-run.test.ts#async factory joins freeze per target, record failed sources and resume missing inputs only once`
 - 验收：`backend/tests/factory-run.test.ts#factory input waits survive recovery and resume after restart with the original plan`
+- 验收：`backend/tests/factory-run.test.ts#factory history keeps authorized input waits reachable beyond the first 200 rows`
 - 验收：`backend/tests/web-runtime-settings.test.ts#factory run history offers input only for the waiting source in both languages`
 - 验收：`backend/tests/web-contract.test.ts#factory graph projects governed Registry Lines, explicit material edges, and legacy run status`
 - 验收：`backend/tests/web-contract.test.ts#Registry graphs aggregate mapped and legacy history and resolve latest ties without loading runs`
 - 验收：`backend/tests/web-contract.test.ts#local web graph releases publish, reject stale drafts, and roll back without changing prior runs`
 - 验收：`backend/tests/production-setup.test.ts#both stores bind runs to the declared architecture and reject stale graph editors`
+- 验收：`backend/tests/production-setup.test.ts#both stores open an unpublished graph and its revision together after another project arrives`
 - 验收：`backend/tests/web-contract.test.ts#workarea projects published run parameters and carries them alongside selected materials`
 - 验收：`backend/tests/async-server.test.ts#async workareas validate declared typed run parameters and use the existing worker inputs`
 - 验收：`backend/tests/async-server.test.ts#project intake commits a runnable workarea and its Foreman turn`

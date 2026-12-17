@@ -161,7 +161,7 @@ export async function acceptBusinessPackageRequest(systemId: string, request: Re
     if (bindings.registry_root !== undefined && !options.allowRegistryOverride) return failure(403, "FORBIDDEN_ROLE", "只有管理员可以指定买方 Registry 路径");
     if (!await options.store.getBusinessSystem(systemId)) return missingSystem();
     const result = await acceptAsyncBusinessSystem(options.store, systemId, options.secret, options.validate, bindings, options.bundle);
-    if (bindings.run_key && result.runStatus === "queued" && typeof result.runId === "string") options.dispatch(result.runId);
+    if (result.runStatus === "queued" && typeof result.runId === "string") options.dispatch(result.runId);
     return json(result, result.state === "needs_acceptance" && ["queued", "running"].includes(String(result.runStatus)) ? 202 : 200);
   } catch (error) {
     if (error instanceof BusinessRunParameterError) return json(error.toJSON(), 400);

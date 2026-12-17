@@ -31,7 +31,7 @@ import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLin
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, unitActivityChangedEvent, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
 import { packageProjection } from "./business-bundle-installation";
-import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture,
+import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture, initialArchitectureProblem,
   productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
 import { isDeploymentVaultReference, UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
@@ -1219,6 +1219,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (archiveRoutesAvailable && store.db.query("SELECT 1 FROM archive_bundle_stops LIMIT 1").get()) {
       runInBackground(archiveService().then(app => app.recoverArchiveStops()));
     }
+    if (archiveRoutesAvailable && store.db.query(`SELECT 1 FROM business_runs r JOIN unit_runs u ON u.run_id=r.id
+      WHERE r.trigger='package-acceptance' AND r.status IN ('queued','running','failed')
+        AND u.status IN ('queued','running','waiting_resources') LIMIT 1`).get()) {
+      runInBackground(archiveService().then(app => app.recoverPackageAcceptances()));
+    }
     recoverStaleForemanClaims();
     store.settleInformationalForemanTurns();
     store.recoverForemanPlanApprovals((event) => events.notifyCommitted(event));
@@ -1413,6 +1418,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有创建业务系统权限" }, 403);
       const body = await readJson(request);
       if (!body.name || typeof body.name !== "string") return response({ error: "name is required" }, 400);
+      const problem = initialArchitectureProblem(body.metadata);
+      if (problem) return response(problem, 400);
       try {
         const candidate = { id: "kernel-check", name: body.name, status: "active", metadata: body.metadata ?? {}, createdAt: "", updatedAt: "" } as BusinessSystem;
         await loadBusinessKernel(candidate);

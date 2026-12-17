@@ -24,7 +24,7 @@ type OfflineShadow = {
   cases: { unitId: string; state: "passed" | "failed" | "not_performed"; reason?: string }[];
 };
 type Release = { id: string; status: string; baseReleaseId?: string; baseRevision: string; graph: DraftGraph; createdAt?: string; publishedAt?: string; shadow?: ShadowReport; offlineShadow?: OfflineShadow };
-type ReleaseList = { activeReleaseId?: string | null; baseRevision: string; items: Release[]; canEdit?: boolean };
+type ReleaseList = { activeReleaseId?: string | null; baseGraph?: DraftGraph; baseRevision: string; items: Release[]; canEdit?: boolean };
 type BusinessUnit = { id: string; kind: "operator" | "machine"; name: string };
 type Connection = { source: string; target: string };
 export type GraphCanvasEditor = {
@@ -58,6 +58,20 @@ function fromProjection(graph: Graph): DraftGraph {
     nodes: graph.nodes.filter((node): node is GraphNode & { type: "operator" | "machine" } => node.type !== "workarea")
       .map(({ id, type, label, position }) => ({ id, type, label, position })),
     edges: graph.edges.map(({ id, source, target, kind, condition }) => ({ id, source, target, kind, condition })),
+  };
+}
+
+export function graphForEditing(list: ReleaseList, units: BusinessUnit[]): DraftGraph | undefined {
+  if (list.activeReleaseId) return list.items.find(({ id }) => id === list.activeReleaseId)?.graph;
+  const base = list.baseGraph;
+  if (!base) return;
+  const byId = new Map(units.map(unit => [unit.id, unit]));
+  return {
+    nodes: base.nodes.map(node => {
+      const unit = byId.get(node.id);
+      return { ...node, type: unit?.kind ?? node.type, label: node.label ?? unit?.name };
+    }),
+    edges: base.edges,
   };
 }
 
@@ -132,14 +146,15 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [rollback, setRollback] = useState<Release>();
-  const activeGraph = releases?.items.find(({ id }) => id === releases.activeReleaseId)?.graph ?? fromProjection(graph);
+  const baseline = releases && graphForEditing(releases, units);
+  const activeGraph = baseline ?? fromProjection(graph);
   const selectedRelease = releases?.items.find(({ id }) => id === selected);
   const shadow = changed ? undefined : (selectedRelease ?? releases?.items.find(({ id }) => id === releases.activeReleaseId))?.shadow;
   const offline = changed ? undefined : (selectedRelease ?? releases?.items.find(({ id }) => id === releases.activeReleaseId))?.offlineShadow;
   const unusedUnits = units.filter((unit) => !working.nodes.some(({ id }) => id === unit.id));
   const difference = edgeDifference(activeGraph, working);
   const defect = validate(working);
-  const canEdit = releases?.canEdit === true;
+  const canEdit = releases?.canEdit === true && Boolean(baseline && releases.baseRevision);
 
   useEffect(() => {
     if (!open) return;
@@ -151,8 +166,9 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
       if (controller.signal.aborted) return;
       setReleases(list);
       setEditRevision(list.baseRevision);
-      setUnits(Array.isArray(available) ? available : available.items);
-      setWorking(list.items.find(({ id }) => id === list.activeReleaseId)?.graph ?? fromProjection(graph));
+      const units = Array.isArray(available) ? available : available.items;
+      setUnits(units);
+      setWorking(graphForEditing(list, units) ?? fromProjection(graph));
     }).catch((cause) => {
       if (controller.signal.aborted) return;
       setError(cause instanceof ApiError && cause.status === 404 ? "当前服务未启用编排版本管理。" : cause instanceof Error ? cause.message : "无法读取编排版本。");

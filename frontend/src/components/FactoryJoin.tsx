@@ -10,6 +10,7 @@ const reasons: Record<string, TranslationKey> = {
   FACTORY_SOURCE_FAILED: "factorySourceFailed", FACTORY_SOURCE_CANCELLED: "factorySourceCancelled",
   BUSINESS_SYSTEM_DISABLED: "factoryTargetDisabled", BUSINESS_SYSTEM_ARCHIVED: "factoryTargetDisabled",
   BUSINESS_ACCEPTANCE_REQUIRED: "factoryTargetAcceptance", BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED: "factoryTargetAcceptance",
+  BUSINESS_RUN_CONTRACT_INVALID: "factoryContractInvalid",
   NO_EXECUTABLE_WORKSTATIONS: "factoryNoWorkstations",
 };
 

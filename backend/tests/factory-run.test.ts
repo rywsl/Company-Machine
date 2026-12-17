@@ -248,6 +248,39 @@ test("async factory start wakes successors after commit and records target admis
 test("sync factory joins freeze per target, record failed sources and resume missing inputs only once", () => checkJoins("sync"));
 test("async factory joins freeze per target, record failed sources and resume missing inputs only once", () => checkJoins("async"));
 
+test("factory history keeps authorized input waits reachable beyond the first 200 rows", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-wait-window-"));
+    const app = mode === "sync"
+      ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      const { id: destination } = await store.createBusinessSystem({ name: "Destination" });
+      const { id: visible } = await store.createBusinessSystem({ name: "Visible" });
+      const { id: hidden } = await store.createBusinessSystem({ name: "Hidden" });
+      const run = store.db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,created_at,updated_at) VALUES (?,?,'completed','test',?,?)");
+      const plan = store.db.query("INSERT INTO factory_run_plans(root_run_id,edges) VALUES (?,?)");
+      const continuation = store.db.query("INSERT INTO factory_run_continuations(source_run_id,target_system_id,root_run_id,status) VALUES (?,?,?,?)");
+      const time = new Date().toISOString();
+      for (let i = 0; i <= 201; i++) {
+        const id = "input-" + String(i).padStart(3, "0");
+        const source = i < 2 ? visible : hidden;
+        await run.run(id, source, time, time);
+        await plan.run(id, JSON.stringify([{ source_system_id: source, target_system_id: destination }]));
+        await continuation.run(id, destination, id, i === 0 ? "failed" : "waiting_inputs");
+      }
+      const mine = await store.factoryContinuations(destination, id => id !== hidden);
+      expect(mine.map(row => row.sourceRunId)).toEqual(["input-001", "input-000"]);
+      const all = await store.factoryContinuations(destination, () => true);
+      expect(all.filter(row => row.status === "waiting_inputs")).toHaveLength(201);
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 async function checkJoins(provider: "sync" | "async") {
   const root = mkdtempSync(join(tmpdir(), "mao-factory-joins-"));
   const sync = provider === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false }) : undefined;
@@ -373,6 +406,25 @@ async function checkJoins(provider: "sync" | "async") {
     expect(restored.map(row => row.status).sort()).toEqual(["skipped", "started"]);
     expect(restored.find(row => row.status === "started")?.sourceRunIds.sort()).toEqual([early, later].sort());
     expect(await store.listBusinessRuns(d)).toHaveLength(6);
+
+    await store.updateBusinessSystemMetadata(d, { graph: { nodes: [{ id: "destination" }],
+      inputSchema: { properties: { count: { type: "integer" } }, required: ["count"] } } });
+    const held = await start(a, "all_success");
+    const [contributor, claimant] = await branches(held);
+    await finish(contributor);
+    await finish(claimant);
+    const completeJoin = () => launch(app, d, { mode: "start", continuation: { sourceRunId: claimant }, parameters: { count: 4 } });
+    const waitingRow = () => history().then(data => data.items.find(row => row.rootRunId === held && row.status === "waiting_inputs"));
+    expect((await waitingRow())?.sourceRunIds.sort()).toEqual([claimant, contributor].sort());
+    await recycleSource(contributor, async () => {
+      expect((await completeJoin()).status).toBe(409);
+      expect((await history()).items.some(row => row.sourceRunIds.includes(contributor))).toBe(false);
+      expect(await store.listBusinessRuns(d)).toHaveLength(6);
+    });
+    expect((await waitingRow())?.sourceRunIds.sort()).toEqual([claimant, contributor].sort());
+    expect((await completeJoin()).status).toBe(sync ? 201 : 202);
+    expect((await completeJoin()).status).toBe(409);
+    expect(await store.listBusinessRuns(d)).toHaveLength(7);
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
