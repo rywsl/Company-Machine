@@ -87,7 +87,8 @@ export function freezeProduction(architecture: BusinessArchitecture | undefined,
   const { roots, outputs: exposed, errors } = resolveArchitecturePorts(architecture);
   if (errors.length) throw new BusinessRunContractError(errors.join("; "));
   const externalPorts = roots.map(entry => ({ ...entry, refs: [] as string[] }));
-  const named = new Map(externalPorts.flatMap(entry => entry.systemPorts.map(port => [port.portId, entry] as const)));
+  const named = new Map(externalPorts.flatMap(entry => entry.systemPorts
+    .filter(port => port.inputMode !== "material").map(port => [port.portId, entry] as const)));
   const ordinary = [];
   for (const input of inputs) {
     const index = input.ref.indexOf("=");

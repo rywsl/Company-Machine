@@ -24,6 +24,7 @@
 - 实现：`backend/src/foreman.ts#ForemanCoordinator`
 - 实现：`backend/src/async-coordinators.ts#AsyncForemanCoordinator`
 - 实现：`backend/src/prompt-catalog.ts#foremanConstitutionPrompt`
+- 实现：`backend/src/prompt-catalog.ts#promptText`
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxRunSystems`
 - 实现：`backend/src/foreman-skill.ts#writeForemanSkill`
 - 实现：`backend/src/foreman-sources.ts#ForemanSources`
@@ -46,6 +47,8 @@
 管理员新建会话时，控制面以当时的厂长队列序号划分新旧对话，清除共享会话游标，保留对话记录和正在处理的任务。新轮次只自动加载分界后的对话。分界前的会话仍可按原权限查看和追加，旧轮次完成时不得覆盖新会话的共享游标。显式续聊时加载所选轮次的记录，即使尚未新建会话，也要避免复用已转到其他对话的共享游标。
 
 项目源码工具发现对清单中的脚本返回 `bun --bun run <name>`，对已核验的 JavaScript 或 TypeScript 文件返回直接调用 Bun 的参数。
+
+厂长逐项声明手填标量端口，保持 `systemInputs` 和对应单元的 `inputs` 一致。预检和发布回执分别列出手填字段 `parameters` 与物料端口 `materialInputs`。发布前对照用户需求检查两份清单。发布后调用 `business.run.parameters`，逐项核对 `key`、`type` 和 `required`。如有差异，修正契约并复查后再确认手动入口可用。`declared=true` 且字段为空不能证明存在手填入口或必需物料已满足。
 
 1. 依据本轮的工厂、业务系统和项目范围检查目标。跨系统连接和运行需覆盖所涉及的系统。计划阶段允许读取，写操作须有执行授权和有效领取权。
 2. 按可归档、复用、分叉、独立验收或重试的产物划分生产单元。单元明确主要 Operator、Machine 及输入输出与血缘契约。只有缺少独立价值的紧耦合步骤才留在同一 Machine 内。
@@ -77,6 +80,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 - 验收：`backend/tests/foreman-cancelled.test.ts#cancelling a Foreman wait revokes old claims and retries the same question or permission in a new inbox`
 - 验收：`backend/tests/operator-handoff.test.ts#question cards separate identical text across rounds and replay the same named request`
 - 验收：`backend/tests/foreman-skill.test.ts#the Foreman mailbox helper uses the exact id/op protocol and reads its receipt`
+- 验收：`backend/tests/foreman-skill.test.ts#stages the Foreman skill index, fragments and mailbox helper only for Foreman`
+- 验收：`backend/tests/production-setup.test.ts#Foreman previews and publishes the same manual fields and cannot silently drop an input`
 - 验收：`backend/tests/constitution-governance.test.ts#sync constitution compiles drafts and applies a current proposal only after administrator signoff`
 - 验收：`backend/tests/constitution-governance.test.ts#async constitution compiles drafts and applies a current proposal only after administrator signoff`
 - 验收：`backend/tests/foreman-skill.test.ts#local project requests require an explicit upload input without choices or operator linkage`

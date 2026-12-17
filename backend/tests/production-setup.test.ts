@@ -7,7 +7,7 @@ import type { OfficialSpawn } from "../src/harness";
 import { createAsyncApp } from "../src/async-server";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { productionArguments } from "../src/production-arguments";
-import { readBusinessArchitecture } from "../src/production-architecture";
+import { architectureSchemaHelp, readBusinessArchitecture } from "../src/production-architecture";
 import { inspectDeliveryHistory } from "../src/production-history";
 
 function client(root: string) {
@@ -277,6 +277,112 @@ test("both stores bind runs to the declared architecture and reject stale graph 
       expect(historical.metadata.graphReleaseId).toBeUndefined();
       expect((await store.listUnitRuns(historical.id)).map(u => u.unitId).sort()).toEqual(["a", "b"]);
     } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
+test("manual port checks reject unusable forms and preserve unchanged historical material inputs", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const { id } = app.store.createBusinessSystem({ name: "Inputs" });
+    const { example } = architectureSchemaHelp();
+    const stage = { ...example.units[0], systemId: id };
+    for (const kind of ["operator", "machine"] as const) app.store.createBusinessUnit({
+      businessSystemId: id, id: kind === "operator" ? stage.primaryOperatorId : stage.primaryMachineId,
+      name: kind, kind, status: "ready", metadata: {},
+    });
+    const preview = (architecture: object) => app.store.applyProductionSetup({ action: "validate", systemId: id, input: { architecture } });
+    const original = { ...example, systemId: id, units: [stage] };
+    const parameter = example.systemInputs[0];
+    expect(preview(original).body).toMatchObject({ valid: true, parameters: [{ key: "topic", required: true }] });
+    for (const schema of [{ type: "string", enum: [] }, { type: "string", enum: [""] },
+      { type: "string", maxLength: 0 }, { type: "integer", minimum: 1.2, maximum: 1.4 }, { type: "array" }]) {
+      expect(preview({ ...original, systemInputs: [{ ...parameter, schema }],
+        units: [{ ...stage, inputs: [{ ...stage.inputs[0], schema }] }] }).body)
+        .toMatchObject({ valid: false, field: "systemInputs[0].schema" });
+    }
+    expect(preview({ ...original, systemInputs: [{ ...parameter, required: false }] }).body)
+      .toMatchObject({ valid: false, field: "systemInputs[0].required" });
+    const manual = { ...parameter, required: false };
+    expect(preview({ ...original, systemInputs: [], units: [{ ...stage, inputs: [manual] }] }).body)
+      .toMatchObject({ valid: false, field: "units[0].inputs[0]" });
+    const source = { portId: "doc", materialKind: "document", schema: { type: "object" } };
+    const legacy = { ...original, units: [{ ...stage, inputs: [source] }], systemInputs: [source] };
+    expect(preview(legacy).body).toMatchObject({ valid: false, field: "systemInputs[0].schema" });
+    app.store.updateBusinessSystemMetadata(id, { productionArchitecture: legacy });
+    expect(preview({ ...legacy, units: [{ ...legacy.units[0], name: "Renamed" }] }).body)
+      .toMatchObject({ valid: true, parameters: [], materialInputs: [{ portId: "doc", required: true }] });
+    expect(preview({ ...legacy, systemInputs: [{ ...source, inputMode: "manual" }] }).body)
+      .toMatchObject({ valid: false, field: "systemInputs[0].schema" });
+  } finally {
+    await app.shutdown();
+  }
+});
+
+test("Foreman previews and publishes the same manual fields and cannot silently drop an input", { timeout: 20000 }, async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-setup-inputs-"));
+    const app = mode === "sync"
+      ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    const store = await app.store;
+    const { id: systemId } = await store.createBusinessSystem({ name: "Topic collection" });
+    let status = 0;
+    const mailbox = openForemanMailbox({ inboxId: "manual-inputs", systems: new Set([systemId]), projectSystem: () => undefined,
+      ownsClaim: () => true, canWrite: () => true }, async request => {
+      const response = await app.fetch(request);
+      status = response.status;
+      return response;
+    });
+    try {
+      for (const kind of ["operator", "machine"] as const) await store.createBusinessUnit({
+        businessSystemId: systemId, id: kind, name: kind, kind, status: "ready", metadata: {},
+      });
+      const ask = client(mailbox.root);
+      const topic = { type: "string", title: "主题", minLength: 1 };
+      const source = { portId: "source", materialKind: "source.document", required: true, schema: { type: "object" } };
+      const graph = (properties: object) => {
+        const input = { portId: "topic", materialKind: "search.topic", required: true,
+          schema: { type: "object", properties, required: ["topic"] } };
+        return { schemaVersion: "mao.business-architecture/1", revisionId: "collect", systemId,
+          units: [{ ...unit("collect", "operator", "machine"), inputs: [input, source] }],
+          conversions: [], systemInputs: [input, { ...source, inputMode: "material" }], systemOutputs: [] };
+      };
+      const invalid = graph({ topic, limit: { type: "integer" } });
+      const validate = (architecture: object) => ask("business.architecture.validate", { systemId, architecture });
+      const publish = (architecture: object, expectedRevision: string) => ask("business.graph", { systemId, architecture, expectedRevision });
+      const rejected = await validate(invalid);
+      expect(status).toBe(200);
+      expect(rejected).toMatchObject({ ok: true, result: { valid: false, field: "systemInputs[0].schema" } });
+      expect(rejected.result.hint).toContain("inputMode");
+      const failure = { ok: false, error: { code: "BUSINESS_ARCHITECTURE_INVALID" } };
+      expect(await publish(invalid, rejected.result.baseRevision)).toMatchObject(failure);
+      expect(readBusinessArchitecture((await store.getBusinessSystem(systemId))!)).toBeUndefined();
+      expect((await store.listGraphReleases(systemId))?.items).toHaveLength(0);
+      expect(mailbox.operationCount).toBe(0);
+
+      const architecture = graph({ topic });
+      const preview = await validate(architecture);
+      expect(preview).toMatchObject({ ok: true, result: { valid: true } });
+      const saved = await publish(architecture, preview.result.baseRevision);
+      expect(saved).toMatchObject({ ok: true, result: { idempotent: false } });
+      const read = await ask("business.run.parameters", { systemId });
+      for (const receipt of [preview, saved, read]) {
+        expect(receipt).toMatchObject({ ok: true, result: {
+          parameters: [{ key: "topic", label: "主题", type: "string", required: true, minLength: 1 }],
+          materialInputs: [{ portId: "source", materialKind: "source.document", required: true }],
+        } });
+      }
+      const before = await store.listGraphReleases(systemId);
+      expect(await publish(invalid, saved.result.baseRevision)).toMatchObject(failure);
+      expect(await store.listGraphReleases(systemId)).toEqual(before);
+      expect((await ask("business.run.parameters", { systemId })).result).toEqual(read.result);
+      expect(mailbox.operationCount).toBe(1);
+    } finally {
+      await mailbox.stop();
+      mailbox.remove();
       await app.shutdown();
       rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
