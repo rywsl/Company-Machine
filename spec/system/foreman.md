@@ -13,6 +13,8 @@
 - 实现：`backend/src/async-db.ts#listForemanTalkHistory`
 - 实现：`backend/src/foreman-cancelled.ts#cancelledRetryInfo`
 - 实现：`backend/src/foreman-resource-reply.ts#resourceTurnReply`
+- 实现：`backend/src/operator-resource-proof.ts#ordinaryLoginState`
+- 实现：`backend/src/operator-resource-proof.ts#resumedBrowserOutcome`
 - 实现：`backend/src/db.ts#retryCancelledForemanTurn`
 - 实现：`backend/src/async-db.ts#retryCancelledForemanTurn`
 - 实现：`backend/src/operator-question.ts#questionCardInput`
@@ -78,6 +80,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 
 同步和异步厂长处理来自 Harness 或脚本的普通 Operator 资源申请时，保留工具轨迹和会话诊断。申请结算事务按当前尝试的资源证据生成同一份聊天正文和时间线回复。模型输出及邮箱操作次数均不能证明资源已就绪。仅当原工位确已排队时通知调度器，暂停和等待中的工位不触发派发。项目源码和平台资源分配继续使用各自的受理流程。
 
+普通申请已生成有效网页登录卡时，厂长回复确认发卡，动作进入 `waiting_human`，工位继续等待。平台只认可匹配本项目、请求、尝试、资源名及账号的授权及有效绑定。授权回调与厂长收尾按原运行串行核对，先完成授权的回执可供收尾复用，后完成授权时更新已结束轮次的业务状态，同一等待只派发一次。若主 Machine 已更换或未就绪，保留可重试的受阻回执。
+
 重建请求受理后立即结束当前厂长执行，按已提交的关联读取新运行编号、状态和验收记录。原运行已取消，厂长不得再次唤醒它。新运行已结束但缺少匹配的验收记录时，回复仍须说明验收结果尚未确认。
 
 ## 6. 错误
@@ -93,6 +97,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 - 验收：`backend/tests/operator-handoff.test.ts#Foreman wakes the resource owner once after a committed grant unless the run is paused`
 - 验收：`backend/tests/operator-handoff.test.ts#accepted resource rebuild releases the Foreman and reports the persisted replacement without waking the source`
 - 验收：`backend/tests/operator-handoff.test.ts#resource replies distinguish pause, queue, changed Machine, and verified replacement`
+- 验收：`backend/tests/operator-handoff.test.ts#ordinary browser confirmation before or after Foreman settlement preserves the card and resumes once`
+- 验收：`backend/tests/operator-handoff.test.ts#ordinary browser approval cannot bypass missing or replaced primary Machine`
 
 - 验收：`backend/tests/management-capabilities.test.ts#resource help and mailbox preflight agree on QR login and conditional resource fields`
 - 验收：`backend/tests/management-capabilities.test.ts#a Foreman can issue a browser card only for its own pending resource request`

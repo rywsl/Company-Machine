@@ -50,7 +50,8 @@ export const permissionTurnSignals = `
   LEFT JOIN action_requests AS action ON action.source_id=signal.id AND action.source='operator_signal'
     AND action.foreman_inbox_id=signal.foreman_inbox_id AND action.run_id=signal.run_id AND action.unit_run_id=signal.unit_run_id
   LEFT JOIN action_receipts AS receipt ON receipt.action_id=action.id
-  WHERE signal.foreman_inbox_id=? AND (signal.status IN ('queued','acknowledged') OR receipt.outcome='returned')`;
+  WHERE signal.foreman_inbox_id=? AND (signal.status IN ('queued','acknowledged') OR receipt.outcome='returned'
+    OR (signal.status='resolved' AND receipt.outcome='applied' AND receipt.reason IN ('operator-browser-queued','operator-browser-paused')))`;
 
 export function permissionTurnDisposition(
   signals: PermissionSignalRow[],

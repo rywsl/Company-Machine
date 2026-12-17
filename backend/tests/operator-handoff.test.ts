@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { resourceTurnReply } from "../src/foreman-resource-reply";
+import { operatorLoginTicket } from "../src/operator-browser-login";
 import { RuntimeRevisionStore } from "../src/runtime-revisions";
 import { SqliteStore } from "../src/db";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -806,4 +807,80 @@ test("resource replies distinguish pause, queue, changed Machine, and verified r
     expect(resourceTurnReply({ ...replacement, replacementStatus })).not.toContain("业务验收已通过");
   }
   expect(resourceTurnReply({ ...replacement, verified: true })).toContain("业务验收已通过");
+});
+
+async function pendingOrdinaryLogin(mode: "sync" | "async") {
+  const name = "LOGIN_ACCOUNT";
+  const f = await ordinaryWait(mode, name);
+  await f.claim();
+  const ticket = operatorLoginTicket({ id: f.signalId, projectId: f.project.id, businessSystemId: f.system.id },
+    { name, purpose: "Read the requested page", entry: "https://service.example/login" });
+  await f.store.db.query(ticket.sql).run(...ticket.params);
+  await f.store.createHumanActionCard(ticket.card);
+  const authorize = async () => {
+    await f.store.db.query("UPDATE browser_authorizations SET status='finishing' WHERE id=?").run(f.signalId);
+    return completeBrowserResource(f.store, { signalId: f.signalId, name, accountId: ticket.card.payload.accountId });
+  };
+  const replies = async () => (await f.store.listTalkMessages())
+    .filter(item => item.role === "foreman" && item.metadata.inbox_id === f.inbox).map(item => item.body);
+  return { ...f, authorize, replies };
+}
+
+test("ordinary browser confirmation before or after Foreman settlement preserves the card and resumes once", async () => {
+  for (const mode of ["sync", "async"] as const) for (const early of [false, true]) {
+    const f = await pendingOrdinaryLogin(mode);
+    try {
+      if (early) expect(await f.authorize()).toEqual([f.run.id]);
+      const outcome = await f.finish();
+      expect(outcome).toMatchObject({ status: "done", businessStatus: "applied",
+        businessReason: early ? "operator-browser-queued" : "browser-authorization" });
+      const replies = await f.replies();
+      expect(replies).toHaveLength(1);
+      expect(replies[0]).toContain(early ? "已确认网页登录授权" : "已发出「浏览器授权」卡");
+      expect(replies[0]).not.toContain("尚未核实所需资源");
+      if (!early) {
+        expect((await f.actions())[0].status).toBe("waiting_human");
+        expect(await f.store.getActionReceipt(f.actionId)).toBeUndefined();
+        expect(await f.row()).toMatchObject({ status: "waiting_resources" });
+        expect(await f.authorize()).toEqual([f.run.id]);
+      }
+      expect(await f.authorize()).toEqual([]);
+      expect(await f.store.getForemanMessage(f.inbox)).toMatchObject({ businessReason: "operator-browser-queued" });
+      expect(await f.row()).toMatchObject({ status: "queued", attempt: 1 });
+      expect(await f.store.getActionReceipt(f.actionId)).toMatchObject({ outcome: "applied", reason: "operator-browser-queued" });
+      expect((await f.store.eventsAfter()).filter(event => event.type === "run.unit.resumed")).toHaveLength(1);
+    } finally { await f.close(); }
+  }
+});
+
+test("ordinary browser approval cannot bypass missing or replaced primary Machine", async () => {
+  for (const mode of ["sync", "async"] as const) for (const replaced of [false, true]) for (const early of [false, true]) {
+    const f = await pendingOrdinaryLogin(mode);
+    try {
+      const contract = { unitId: "collector", stageKey: "collect", purpose: "collect", name: "Collector", inputs: [], outputs: [],
+        automation: { preferredMode: "script" }, primaryOperatorId: f.unit.id, primaryMachineId: "original" };
+      await f.store.db.query("UPDATE unit_runs SET production_contract=? WHERE id=?").run(JSON.stringify(contract), f.id);
+      if (replaced) {
+        await f.publish("replacement");
+        const architecture = { schemaVersion: "mao.business-architecture/1", systemId: f.system.id, revisionId: "new",
+          units: [{ ...contract, primaryMachineId: "replacement" }], conversions: [] };
+        await f.store.db.query("UPDATE business_systems SET metadata=? WHERE id=?")
+          .run(JSON.stringify({ productionArchitecture: architecture }), f.system.id);
+      }
+      if (!early) await f.finish();
+      expect(await f.authorize()).toEqual([]);
+      if (early) await f.finish();
+      expect(await f.store.getForemanMessage(f.inbox)).toMatchObject({ status: "done", businessStatus: "blocked_input",
+        businessReason: replaced ? "operator-resource-rebuild-required" : "operator-browser-machine-unavailable" });
+      if (early) {
+        const [body] = await f.replies();
+        expect(body).toContain("已确认网页登录授权");
+        expect(body).toContain(replaced ? "重建运行" : "主 Machine 尚未就绪");
+      }
+      expect(await f.authorize()).toEqual([]);
+      expect(await f.row()).toMatchObject({ status: "waiting_resources", attempt: 1 });
+      expect((await f.store.eventsAfter()).filter(event => event.type === "run.unit.resumed")).toHaveLength(0);
+      expect(await f.store.retryWaitingForemanAction(f.run.id, f.id, f.actionId)).toMatchObject({ id: f.inbox, status: "queued" });
+    } finally { await f.close(); }
+  }
 });
