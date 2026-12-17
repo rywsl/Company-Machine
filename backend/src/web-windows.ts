@@ -1,10 +1,29 @@
-import { buildInClause } from "./sql";
+import { buildInClause, type SqlDialect } from "./sql";
 
-export function assetWindowQueries(projectIds: readonly string[], limit: number, older?: { createdAt: string; id: string }) {
+export type AssetFilter = "all" | "artifact" | "material";
+
+export function readAssetFilter(url: URL): AssetFilter | undefined {
+  const type = url.searchParams.get("record_type") ?? "all";
+  return type === "all" || type === "artifact" || type === "material" ? type : undefined;
+}
+
+// Match the web projection, including records written before record_type was present.
+export function assetTypeCondition(dialect: SqlDialect | undefined, column: "a.metadata" | "artifacts.metadata" | "document", filter: AssetFilter) {
+  if (filter === "all") return "";
+  const field = (key: "record_type" | "recordType") => {
+    if (dialect === "postgres") return `CAST(${column} AS json)->>'${key}'`;
+    if (dialect === "mysql") return `CASE WHEN JSON_VALID(${column}) THEN JSON_UNQUOTE(JSON_EXTRACT(${column},'$.${key}')) END`;
+    return `CASE WHEN json_valid(${column}) THEN json_extract(${column},'$.${key}') END`;
+  };
+  const keys = column === "document" ? field("record_type") : `${field("record_type")},${field("recordType")}`;
+  return ` AND ${filter === "artifact" ? "NOT " : ""}COALESCE('material' IN (${keys}), FALSE)`;
+}
+
+export function assetWindowQueries(projectIds: readonly string[], limit: number, older?: { createdAt: string; id: string }, dialect?: SqlDialect, filter: AssetFilter = "all") {
   const projects = buildInClause(projectIds);
   const scope = `FROM artifacts a JOIN projects p ON p.id=a.project_id
     WHERE a.project_id IN (${projects.sql}) AND NOT EXISTS (
-      SELECT 1 FROM business_recycle_bin recycle WHERE recycle.business_system_id=p.business_system_id)`;
+      SELECT 1 FROM business_recycle_bin recycle WHERE recycle.business_system_id=p.business_system_id)${assetTypeCondition(dialect, "a.metadata", filter)}`;
   return {
     count: `SELECT COUNT(*) AS total ${scope}`,
     page: `SELECT a.*,p.business_system_id ${scope}${older ? " AND (a.created_at,a.id) < (?,?)" : ""}

@@ -14,6 +14,38 @@ async function jsonResponse(response: Response) {
 }
 
 describe("Bun business backend", () => {
+  test("asset type filters precede SQL counts and pagination across visible projects", async () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", clock: new FakeClock(), dispatchWork: false });
+    try {
+      const { store } = app;
+      const system = store.createBusinessSystem({ name: "Assets" });
+      const project = store.createIntake({ name: "A", business_system_id: system.id });
+      const other = store.createIntake({ name: "B", business_system_id: system.id });
+      const add = (id: string, recordType: "material" | "artifact", projectId = project.id) =>
+        store.addArtifact({ projectId, recordType, kind: "report", ref: "mao://" + id, metadata: {} }, id);
+      add("m1", "material");
+      add("m2", "material");
+      add("m3", "material", other.id);
+      for (let index = 0; index < 50; index++) add("z" + index, "artifact");
+      const read = (query: string) => app.fetch(new Request("http://localhost/api/web/assets/page?project_id=" + project.id + query));
+      const get = async (query: string) => jsonResponse(await read(query));
+      const all = await get("");
+      expect(all.total).toBe(52);
+      expect(all.items).toHaveLength(50);
+      expect(all.items.every((item: any) => item.record_type === "artifact")).toBe(true);
+      expect(await get("&record_type=all")).toEqual(all);
+      expect(await get("&record_type=artifact")).toEqual({ items: all.items, total: 50, olderCursor: null });
+      const query = "&record_type=material&limit=1";
+      const first = await get(query);
+      expect(first).toMatchObject({ items: [{ id: "m2", record_type: "material" }], total: 2 });
+      expect(typeof first.olderCursor).toBe("string");
+      add("m4", "material");
+      expect(await get(query + "&cursor=" + first.olderCursor)).toMatchObject({ items: [{ id: "m1" }], total: 3, olderCursor: null });
+      expect(await get(query)).toMatchObject({ items: [{ id: "m4" }], total: 3 });
+      expect((await read("&record_type=unknown")).status).toBe(400);
+    } finally { await app.shutdown(); }
+  });
+
   test("scoped assets and recent runs page in SQL and retain visible pinned details", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", clock: new FakeClock(), dispatchWork: false });
     try {
@@ -318,7 +350,7 @@ describe("Bun business backend", () => {
       archive.db.exec(`
         CREATE TABLE asset_records (id TEXT PRIMARY KEY, document TEXT NOT NULL, by_actor TEXT NOT NULL, created_at TEXT NOT NULL);
         INSERT INTO asset_records (id,document,by_actor,created_at) VALUES
-          ('legacy-z','{"title":"Earlier archive"}','fixture','2026-01-02'),
+          ('legacy-z','{"title":"Earlier archive","record_type":"material"}','fixture','2026-01-02'),
           ('legacy-a','{"title":"Later archive"}','fixture','2026-01-02');
       `);
     } finally { archive.close(); }
@@ -335,7 +367,7 @@ describe("Bun business backend", () => {
       const file = { digest, ref: "cas://" + digest, path: "output/report.md" };
       const record = { projectId: project.id, kind: "report", ref: "mao://report", metadata: {}, files: [file] };
       app.store.addArtifact(record, "active-z");
-      app.store.addArtifact(record, "active-a");
+      app.store.addArtifact({ ...record, recordType: "material" }, "active-a");
       app.store.registerArtifactFiles("active-z", [{ position: 0, digest, size: 42 }]);
       const request = (path: string) => app.fetch(new Request("http://localhost" + path));
       const full = (await (await request("/api/web/bootstrap")).json() as { assets: Array<{ id: string; files: Array<{ download?: string }> }> }).assets;
@@ -353,6 +385,13 @@ describe("Bun business backend", () => {
       expect((await jsonResponse(await request("/api/web/assets/page?limit=1")))).toEqual({
         items: window.assets, total: window.assetTotal, olderCursor: window.assetOlderCursor,
       });
+      const materials = "/api/web/assets/page?limit=1&record_type=material";
+      const latestMaterial = await jsonResponse(await request(materials));
+      expect(latestMaterial).toMatchObject({ items: [{ id: "legacy-z" }], total: 2 });
+      expect(await jsonResponse(await request(materials + "&cursor=" + latestMaterial.olderCursor)))
+        .toMatchObject({ items: [{ id: "active-a" }], total: 2, olderCursor: null });
+      expect(await jsonResponse(await request("/api/web/assets/page?record_type=artifact")))
+        .toMatchObject({ items: [{ id: "legacy-a" }, { id: "active-z" }], total: 2, olderCursor: null });
 
       clock.advance(3 * 24 * 60 * 60);
       app.store.addArtifact(record, "active-zz");

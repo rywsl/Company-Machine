@@ -152,12 +152,14 @@ export function getForemanTimeline(inboxIds: string[], after: number, signal: Ab
 export const PAGE_SIZE = 50;
 export type CursorDirection = "older" | "newer";
 export const getAssetsPage = (options: {
+  recordType?: "all" | "artifact" | "material";
   cursor?: string;
   direction?: CursorDirection;
   signal?: AbortSignal;
   scope?: WebScope;
 } = {}) => {
   const params = new URLSearchParams({ limit: String(PAGE_SIZE) });
+  if (options.recordType && options.recordType !== "all") params.set("record_type", options.recordType);
   if (options.cursor) {
     params.set("cursor", options.cursor);
     params.set("direction", options.direction ?? "older");
