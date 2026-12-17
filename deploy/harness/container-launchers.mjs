@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { deepSeekRuntimeModules, installNativeRelease } from "./native-release.ts";
+import { deepSeekRuntimeModules, installArchiveFiles, installNativeRelease } from "./native-release.ts";
 
 const runtime = process.argv[2];
 const root = process.cwd();
@@ -47,7 +47,30 @@ async function deepSeek(entry) {
   throw new Error("DeepSeek runtime prefetch failed");
 }
 
-await installNativeRelease(runtime, root);
+// An explicit image upgrade carries its own Linux release. The host installer
+// and its cache key stay pinned to the release shipped with the platform.
+async function installZCode({ version, sha512 }) {
+  const arch = process.arch;
+  if (!["x64", "arm64"].includes(arch)) throw new Error("Unsupported ZCode architecture");
+  const path = `/zcode/electron/releases/${version}/linux-${arch}/ZCode-${version}-linux-${arch}.pkg.tar.zst`;
+  for (const host of ["https://cdn-zcode.z.ai", "https://cdn.codegeex.cn"]) {
+    const response = await fetch(host + path, { signal: AbortSignal.timeout(600_000) }).catch(() => undefined);
+    if (!response?.ok) continue;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (new Bun.CryptoHasher("sha512").update(bytes).digest("base64") !== sha512[arch]) continue;
+    const files = await installArchiveFiles(bytes, root, name => {
+      const suffix = name.match(/(?:^|\/)(?:resources|usr\/lib\/zcode)\/(glm\/.+|config\/provider\/.+)$/)?.[1];
+      return suffix && !suffix.includes("..") && !suffix.includes("\\") ? suffix : undefined;
+    });
+    if (!files.has("glm/zcode.cjs")) throw new Error("ZCode release missing launcher");
+    return;
+  }
+  throw new Error("ZCode release download or verification failed");
+}
+
+const zcode = runtime === "zcode" && manifest(root).zcodeRelease;
+if (zcode) await installZCode(zcode);
+else await installNativeRelease(runtime, root);
 mkdirSync(bin, { recursive: true });
 if (runtime === "claude-code") {
   const suffix = process.report.getReport().header.glibcVersionRuntime ? "" : "-musl";
