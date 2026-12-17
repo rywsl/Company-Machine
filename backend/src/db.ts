@@ -4078,8 +4078,10 @@ export class SqliteStore {
       .all(inboxId).reverse().map(({ body }) => ({ user: "", foreman: body.slice(0, 1000) }));
   }
 
-  foremanSession(profileId: string): string | undefined {
-    return this.db.query<{ session_id: string }>("SELECT session_id FROM business_foreman_sessions WHERE profile_id=?").get(profileId)?.session_id;
+  foremanSession(profileId: string, sourceInboxId?: string): string | undefined {
+    const saved = this.db.query<{ session_id: string; source_inbox_id: string | null }>(
+      "SELECT session_id,source_inbox_id FROM business_foreman_sessions WHERE profile_id=?").get(profileId);
+    return sourceInboxId && saved?.source_inbox_id !== sourceInboxId ? undefined : saved?.session_id;
   }
 
   saveForemanSession(profileId: string, sessionId: string, sourceInboxId?: string): void {

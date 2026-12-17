@@ -1539,6 +1539,14 @@ describe("Foreman official Harness dispatch", () => {
       expect(calls[1].at(-1)).toContain("继续原任务");
       expect(calls[1].at(-1)).not.toContain("新对话请求");
       expect(app.store.foremanSession(profile.id)).toBe("cursor-1");
+      const other = app.store.enqueueForemanTalk({ body: "另一条无关请求" }).envelope;
+      await app.foreman.dispatch(other.id);
+      expect(app.store.appendForemanConversation(fresh.id, "按第一条回复继续")?.envelope.status).toBe("queued");
+      await app.foreman.dispatch(fresh.id);
+      expect(calls[3]).not.toContain("--resume");
+      expect(calls[3].at(-1)).toContain("回复-1");
+      expect(calls[3].at(-1)).toContain("按第一条回复继续");
+      expect(calls[3].at(-1)).not.toContain("另一条无关请求");
     } finally { app.stop(); }
   });
 
