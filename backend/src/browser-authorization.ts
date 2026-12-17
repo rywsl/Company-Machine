@@ -177,15 +177,16 @@ export class BrowserAuthorizations {
     const id = "login-" + digest(JSON.stringify([spec.signalId, spec.name, spec.accountId]));
     const db = store.db;
     const expires = spec.mode === "web" ? webDeadline : new Date(this.store.clock.now().getTime() + providerDeadline).toISOString();
-    await db.query(insertIgnore(db.dialect ?? "sqlite", "browser_authorizations",
+    const created = await db.query(insertIgnore(db.dialect ?? "sqlite", "browser_authorizations",
       ["id","status","config","tab_id","expires","next_poll","poll_seconds","detail"], ["id"], Array(8).fill("?")))
       .run(id, "created", JSON.stringify(spec), "", expires, 0, 5, "");
     const existing = await db.query<Ticket>("SELECT * FROM browser_authorizations WHERE id=?").get(id);
+    let reopened = false;
     if (existing?.status === "failed" && spec.mode !== "web") {
       await db.query("UPDATE browser_authorizations SET status='created',config=?,tab_id='',next_poll=0,expires=?,detail='' WHERE id=? AND status='failed'")
         .run(JSON.stringify(spec),expires,id);
-      await db.query("UPDATE human_action_cards SET status='open',expires_at=?,updated_at=?,claim_token=NULL,claimed_by=NULL WHERE source_ref=? AND kind='browser_authorization' AND status IN ('cancelled','rejected','expired')")
-        .run(expires,this.store.timestamp(),id);
+      reopened = Boolean((await db.query("UPDATE human_action_cards SET status='open',expires_at=?,updated_at=?,claim_token=NULL,claimed_by=NULL WHERE source_ref=? AND kind='browser_authorization' AND status IN ('cancelled','rejected','expired')")
+        .run(expires,this.store.timestamp(),id)).changes);
       // A retry must navigate a new tab so an old challenge cannot satisfy the new request.
       if (existing.tab_id && this.chrome.status().enabled) await this.chrome.closeTab(spec.accountId,existing.tab_id).catch(()=>{});
       existing.status="created"; existing.config=JSON.stringify(spec);
@@ -195,6 +196,8 @@ export class BrowserAuthorizations {
     const card = await store.createHumanActionCard({ kind: "browser_authorization", title: "浏览器授权", summary: spec.name,
       sourceRef: id, projectId: spec.projectId, businessSystemId: project?.businessSystemId, idempotencyKey: "browser-auth:" + id,
       expiresAt: spec.mode === "web" ? null : existing.expires, payload: { authorizationId: id, accountId: spec.accountId, name: spec.name }, answerSchema: {} });
+    if (created.changes || reopened) await store.appendEvent(reopened ? "human-action.updated" : "human-action.created",
+      { id: card.id, kind: card.kind, status: card.status, projectId: spec.projectId });
     if (afterCommit) afterCommit(() => this.startWatching());
     else this.startWatching();
     return { id, cardId: card.id, status: existing.status };
@@ -547,6 +550,9 @@ export class BrowserAuthorizations {
   }
   private async markCancelledCard(id: string, projectId: string, by: string) {
     const db = this.store.db;
+    // A direct ticket is keyed by its Operator signal. Replay during cleanup after a restart.
+    const wait = await getPendingBusinessResourceSignal(db,id);
+    if (wait?.operatorLogin && wait.project_id === projectId) await this.store.cancelOperatorLogin(wait);
     const card = await db.query<{id:string; business_system_id:string | null}>(`SELECT id,business_system_id FROM human_action_cards
       WHERE source_ref=? AND kind='browser_authorization' AND idempotency_key=? AND project_id=?`).get(id,cardKey(id),projectId);
     if (!card) return;

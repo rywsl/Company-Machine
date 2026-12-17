@@ -21,6 +21,7 @@ import { cancelForemanActions, cancelForemanFaults, cancelForemanSignals, waitin
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
 import { browserAuthorizationSchema } from "./browser-authorization";
 import { operatorLoginTicket, type OperatorLogin } from "./operator-browser-login";
+import { cancelledLoginWait } from "./operator-login-cancel";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
@@ -3227,6 +3228,30 @@ export class AsyncBusinessStore {
         if (updated.changes && run.status !== "paused") runIds.add(row.run_id);
       }
       return [...runIds];
+    });
+  }
+
+  async cancelOperatorLogin(wait: BusinessResourceWait) {
+    await this.atomic(async db => {
+      const run = await this.lockBusinessRun(db, wait.run_id);
+      if (!run || run.status === "cancelled" || run.status === "completed") return;
+      const at = this.timestamp();
+      const plan = cancelledLoginWait(wait, at);
+      if (!(await db.query(plan.transition).run(...plan.params)).changes) return;
+      for (const [sql, ...values] of plan.writes) await db.query(sql).run(...values);
+      const inboxId = wait.foreman_inbox_id;
+      await this.releaseForemanExecution(db, inboxId);
+      await db.query("UPDATE async_foreman_sessions SET source_inbox_id=NULL,profile_key=NULL,official_session_id=NULL WHERE source_inbox_id=? AND inbox_id IS NULL").run(inboxId);
+      await db.query("UPDATE async_foreman_execution SET official_session_id=NULL WHERE inbox_id=?").run(inboxId);
+      await this.appendEventWith(db, "foreman.message.cancelled", { id: inboxId, inboxId, status: "cancelled", cancellable: false });
+      await this.appendEventWith(db, "run.unit.blocked", plan.event);
+      if (run.status === "paused" || run.status === "failed" || await db.query(plan.remaining).get(run.id)) return;
+      await db.query("UPDATE business_runs SET status='failed',updated_at=? WHERE id=?").run(at, run.id);
+      await this.updateLinkedImprovements(db, run, "failed", at);
+      const unitOutputs = await this.runOutputGroups(db, run.businessSystemId, run.id);
+      const outputs = [...new Set(unitOutputs.flatMap(group => group.refs))];
+      const event = await this.appendEventWith(db, "run.failed", { ...plan.event, status: "failed", unitOutputs, outputs });
+      await this.recordForemanRunResult(db, run.id, "failed", event.seq);
     });
   }
 

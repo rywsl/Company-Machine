@@ -44,7 +44,7 @@ export const recoverableOperatorFaults = `
   LEFT JOIN business_talk_messages AS message ON message.id=envelope.message_id
   LEFT JOIN action_requests AS fault_action ON fault_action.source_id=fault_signal.id AND fault_action.source='operator_signal'
   WHERE run.status IN ('queued','running','failed') AND definition.status<>'archived'
-    AND ((unit.status IN ('failed','blocked') AND unit.error IS NOT NULL AND unit.error<>'predecessor-failed')
+    AND ((unit.status IN ('failed','blocked') AND unit.error IS NOT NULL AND unit.error NOT IN ('predecessor-failed','BROWSER_AUTHORIZATION_CANCELLED'))
       OR (unit.status='waiting_resources' AND unit.error IN (${waitingFaultReasons.map(() => "?").join(",")}))
       OR (unit.status='queued' AND unit.error IN ('operator-image-unavailable','worker-stale-recovered')))
     AND (fault.signal_id IS NULL OR (fault.status IN ('open','waiting_human')
@@ -275,7 +275,7 @@ function faultSummary(reason: string): string {
 
 export function unitFaultDetails(unit: BusinessUnit, run: UnitRun): OperatorFaultDetails | undefined {
   const error = run.error;
-  if (!error || error === "predecessor-failed") return;
+  if (!error || error === "predecessor-failed" || error === "BROWSER_AUTHORIZATION_CANCELLED") return;
   const known = waitingFaultReasons.some((reason) => reason === error)
     || error === "codex-acp-missing-openai-api-key" || error === "codex-acp-system-error"
     || error === "worker-stale-recovered" || error === "CONTROL_PLANE_RESTART"
