@@ -83,12 +83,14 @@ test("factory run history offers input only for the waiting source in both langu
       { ...item, sourceRunId: "second", status: "skipped" },
       { ...item, sourceRunId: "third", status: "waiting_join" },
       { ...item, sourceRunId: "fourth", status: "failed", reason: "FACTORY_SOURCE_FAILED" },
+      { ...item, sourceRunId: "fifth", status: "failed", reason: "BUSINESS_RUN_CONTRACT_INVALID" },
     ] }));
     expect(html).toContain("Reports");
     expect(html).toContain("first, second");
     expect(html).toContain(locale === "zh-CN" ? "补充输入" : "Supply inputs");
     expect(html).toContain(locale === "zh-CN" ? "等待其他上游" : "Waiting for other sources");
     expect(html).toContain(locale === "zh-CN" ? "上游运行失败" : "Upstream run failed");
+    expect(html).toContain(locale === "zh-CN" ? "请厂长核对目标的端口和质检配置" : "Ask the Foreman to check the destination ports and review settings");
     expect(html.match(/<button/g)).toHaveLength(1);
   }
 });

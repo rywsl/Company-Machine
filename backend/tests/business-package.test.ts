@@ -49,8 +49,76 @@ async function legacyBundleFixture(app: ReturnType<typeof createAsyncApp>) {
   const bindings = { run_key: "offline", members: Object.fromEntries(members.map(item => [item.id, { parameters: { count: 3 } }])) };
   const accept = () => app.fetch(new Request(bundleEndpoint + "/accept", { method: "POST", body: JSON.stringify(bindings) }));
   const rollback = () => app.fetch(new Request(bundleEndpoint + "/rollback", { method: "POST" }));
-  return { members, store, accept, rollback };
+  return { members, store, accept, rollback, bindings };
 }
+
+async function ordinaryQueuedRun(store: AsyncBusinessStore) {
+  const system = await store.createBusinessSystem({ name: "ordinary" });
+  await store.createBusinessUnit({ id: "unrelated", businessSystemId: system.id, kind: "operator", name: "ordinary", status: "ready", metadata: {} });
+  return store.createBusinessRun({ businessSystemId: system.id });
+}
+
+test("keyless bundle checks redispatch the same queued acceptance runs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-bundle-keyless-"));
+  let app = createAsyncApp({ root, dispatchers: {} });
+  try {
+    const { store, accept, bindings } = await legacyBundleFixture(app);
+    expect((await accept()).status).toBe(202);
+    const ids = await store.listRecoverableBusinessRunIds();
+    expect(ids).toHaveLength(2);
+    await app.shutdown();
+    const dispatched: string[] = [];
+    app = createAsyncApp({ root, dispatchers: { operator: id => { dispatched.push(id); } } });
+    const check = await app.fetch(new Request(bundleEndpoint + "/accept", {
+      method: "POST", body: JSON.stringify({ members: bindings.members }),
+    }));
+    expect(check.status).toBe(202);
+    expect(dispatched.sort()).toEqual(ids.sort());
+    expect((await (await app.store).listRecoverableBusinessRunIds()).sort()).toEqual(ids);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("slow and failing bundle stops do not block recovery or duplicate an in-flight cancellation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-bundle-stop-isolation-"));
+  const dispatched: string[] = [];
+  const attempts: string[] = [];
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let failing = true;
+  const app = createAsyncApp({ root, dispatchers: {
+    operator: id => { dispatched.push(id); },
+    cancelRun: async id => {
+      attempts.push(id);
+      if (id === "slow") await blocked;
+      else if (failing) throw new Error("worker unavailable");
+    },
+  } });
+  try {
+    const store = await app.store;
+    const pending = await ordinaryQueuedRun(store);
+    const stops = () => store.db.query("SELECT run_id FROM archive_bundle_stops").all();
+    await store.db.exec("INSERT INTO archive_bundle_stops(run_id,installation_id) VALUES ('slow','old'),('failed','old')");
+    for (let cycle = 0; cycle < 2; cycle++) {
+      await app.recoverQueuedWork();
+      expect(dispatched).toContain(pending.id);
+      expect(await stops()).toHaveLength(2);
+    }
+    expect(attempts.filter(id => id === "slow")).toHaveLength(1);
+    expect(attempts.filter(id => id === "failed")).toHaveLength(2);
+    failing = false;
+    release();
+    await app.recoverArchiveStops();
+    expect(await stops()).toHaveLength(0);
+    expect(attempts.filter(id => id === "slow")).toHaveLength(1);
+  } finally {
+    release();
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 test("bundle acceptance commits all member events and connectors once across concurrent checks", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-bundle-commit-"));
@@ -175,7 +243,7 @@ test("bundle acceptance and rollback have one terminal winner and reject incompl
   }
 });
 
-async function waitForAcceptanceRun(store: AsyncBusinessStore, id: string) {
+async function waitForAcceptanceRun(store: AsyncBusinessStore | ReturnType<typeof createApp>["store"], id: string) {
   for (let tick = 0; tick < 300; tick++) {
     const run = await store.getBusinessRun(id);
     if (run && ["completed", "failed", "cancelled"].includes(run.status)) return run;
@@ -189,6 +257,60 @@ function factory(root: string) {
   return createApp({ storageRoot: root, dbPath: database, legacyPath: database, dispatchWork: false,
     vault: new VaultStore(join(root, "vault.json"), join(root, "vault.key")) });
 }
+
+test("default Web archive bridge recovers queued and stale acceptance runs without claiming ordinary async work", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-archive-restart-"));
+  const database = join(root, "factory.db");
+  const initial = factory(root);
+  initial.store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "fixture", mode: "session", interfaceType: "anthropic", baseUrl: "" });
+  const profiles = initial.store.listHarnessProfiles().map(profile => ({
+    id: profile.id, role: profile.role, runtime: profile.runtime, model: profile.model, mode: profile.mode,
+    interface_type: profile.interfaceType, base_url: profile.baseUrl, execution_mode: profile.executionMode,
+    image: profile.image, image_origin: profile.imageOrigin, network: profile.network,
+    thinking_effort: profile.thinkingEffort, context: profile.contextTokens, max_turns: profile.maxTurns,
+    updated_at: profile.updatedAt, api_key_configured: Boolean(profile.secretRef),
+  }));
+  await initial.shutdown();
+  // Stage a crash before the archive worker could dispatch, with the bridge's buyer profile snapshot.
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_DB_PATH: database, MAO_SQLITE_DSN: "sqlite://" + database },
+    dispatchers: {}, archiveHarnessProfiles: async () => profiles, archiveHarnessSecretRef: async () => undefined });
+  try {
+    const { store, accept, bindings, members } = await legacyBundleFixture(app);
+    expect((await accept()).status).toBe(202);
+    const ids = await store.listRecoverableBusinessRunIds();
+    expect(ids).toHaveLength(2);
+    const first = await store.findPackageAcceptanceRun(members[0].id);
+    const claim = await store.claimUnitRun(first!.id, members[0].name, "lost-worker");
+    await store.saveUnitOfficialSession(claim!.id, "lost-worker", "fixture-session");
+    await store.db.query("UPDATE unit_runs SET updated_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", claim!.id);
+    const ordinary = await ordinaryQueuedRun(store);
+    await app.shutdown();
+    const launches: string[][] = [];
+    const sync = createApp({ storageRoot: root, dbPath: database, legacyPath: database,
+      vault: new VaultStore(join(root, "vault.json"), join(root, "vault.key")),
+      operator: { spawn: async argv => {
+        launches.push([...argv]);
+        return { stdout: new Blob([JSON.stringify({ type: "result", result: "done" }) + "\n"]).stream(), exited: Promise.resolve(0), kill() {} };
+      } },
+    });
+    try {
+      sync.recoverQueuedWork();
+      sync.recoverQueuedWork();
+      const runs = await Promise.all(ids.map(id => waitForAcceptanceRun(sync.store, id)));
+      expect(runs.map(run => run.status)).toEqual(["completed", "completed"]);
+      expect(launches).toHaveLength(2);
+      expect(launches.filter(argv => argv.includes("fixture-session"))).toHaveLength(1);
+      expect(sync.store.getBusinessRun(ordinary.id)?.status).toBe("queued");
+      const check = await sync.fetch(new Request(bundleEndpoint + "/accept", {
+        method: "POST", body: JSON.stringify({ members: bindings.members }),
+      }));
+      expect(await check.json()).toMatchObject({ state: "accepted" });
+    } finally { await sync.shutdown(); }
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 test("default Web archive bridge retains bundle rollback and blocks delayed synchronous claims", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-archive-bridge-"));

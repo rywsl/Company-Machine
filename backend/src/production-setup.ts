@@ -5,7 +5,7 @@ import { productionArgumentError } from "./production-arguments";
 import { qualityReviewerIds } from "./production-quality";
 import type { operatorConfigurationState } from "./operator-binding";
 import {
-  architectureGraph, architectureSchemaHelp, emptyBusinessArchitecture, parseBusinessArchitecture,
+  architectureGraph, architectureSchemaHelp, emptyBusinessArchitecture, inaccessibleReviewUnits, parseBusinessArchitecture,
   parseProductionUnitContract, readBusinessArchitecture, resolveArchitecturePorts, systemInputMatches, validateBusinessArchitecture,
   type BusinessArchitecture, type ProductionConversion, type ProductionUnitContract, type ProductionPort,
 } from "./production-architecture";
@@ -49,10 +49,7 @@ function uses(port: ProductionPort, units: ProductionUnitContract[], direction: 
 export function setupProjection(current: BusinessArchitecture, available: BusinessUnit[]): BusinessArchitecture {
   const ids = new Set(available.map(u => u.id));
   const { roots, outputs } = resolveArchitecturePorts(current);
-  const hidden = new Set(outputs.filter(({ port, systemPorts }) => [port, ...systemPorts].some(p => {
-    const reviewer = (p.acceptance as { reviewMachineId?: string } | undefined)?.reviewMachineId;
-    return reviewer && !ids.has(reviewer);
-  })).map(entry => entry.unit.unitId));
+  const hidden = inaccessibleReviewUnits(outputs, ids);
   const units = current.units.filter(u => ids.has(u.primaryOperatorId) && ids.has(u.primaryMachineId) && !hidden.has(u.unitId));
   const unitIds = new Set(units.map(u => u.unitId));
   const visible = new Set([...roots, ...outputs].filter(entry => unitIds.has(entry.unit.unitId)).flatMap(entry => entry.systemPorts));

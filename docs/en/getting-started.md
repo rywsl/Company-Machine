@@ -64,7 +64,7 @@ Set the join policy in the link details. It applies to all incoming links for th
 
 Links trigger work. If the destination needs inputs, open its run history, check the source and supply the required parameters or materials to continue. If an upstream run fails, fix it and retry that run to keep the work in the same launch.
 
-Restoring a successful upstream unit from the recycle bin prompts the factory to check pending joins again. Runs waiting for your input still need that input.
+Restoring a successful upstream unit from the recycle bin prompts the factory to check pending joins again. If a join requires all sources to succeed and is waiting for input, moving any contributor to the recycle bin temporarily hides the group. Restore all contributors to supply input on the original record.
 
 For external integration, open the inbound and delivery panel to configure an ingress route or delivery subscription. Check the destination, events, authentication and signing secret reference. Inspect recent deliveries for status, attempts and response codes, and confirm receipt with the destination. If only delivery failed, check for prior processing before fixing and retrying that delivery.
 

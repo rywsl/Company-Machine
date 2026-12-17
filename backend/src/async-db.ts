@@ -26,7 +26,7 @@ import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
 import { verifyRegistryRunRoute } from "./registry-run-route";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
-import { activeGraphReleaseId, architectureRelease, graphRevision, insertArchitectureRelease, matchesArchitecture } from "./business-graph-authority";
+import { activeGraphReleaseId, architectureRelease, graphBaseline, graphEditorSnapshot, graphPublicationChecks, graphRevision, insertArchitectureRelease, matchesArchitecture, type PublishedGraph } from "./business-graph-authority";
 import { businessSystemDisabled, callableMachineUnit, type ActionReceipt, type ActionReceiptOutcome, type ActionRequest, type ActionRequestStatus, type Artifact, type BusinessConversion, type BusinessRun, type BusinessSystem, type BusinessUnit, type Event, type ForemanEnvelope, type Project, type ProjectSource, type ProjectUpdate, type SecretRequest, type SecretRequestStatus, type TalkMessage, type UnitRun } from "./models";
 import { isMachineProducerProof, sameMachineProducerProof, type MachineProducerProof } from "./machine-provenance";
 import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
@@ -37,7 +37,7 @@ import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { restoreAsyncDeliveryHistory } from "./production-history";
 import { deliveryAvailable, evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectArtifactGate, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
-import { architectureGraph, architectureInputGraph, parseBusinessArchitecture, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
+import { architectureGraph, architectureInputGraph, containsProductionArchitecture, parseBusinessArchitecture, readBusinessArchitecture, validateBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
@@ -48,7 +48,7 @@ import { archiveInstallationSchema } from "./archive-installation-schema";
 import { authoredMachineStateSchema } from "./authored-machine-state";
 import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryHistory, factoryJoinDecision, insertJoinClaim, releaseJoinWaits, selectFactoryPlan, selectJoinClaim,
-  selectJoinSources, selectTargetContinuations, type FactoryAdmission, type FactoryJoin, type FactoryStateRow } from "./factory-run";
+  selectJoinSources, selectTargetContinuations, type FactoryAdmission, type FactoryJoin, type FactoryJoinClaim, type FactoryStateRow } from "./factory-run";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { buildInClause, insertIgnore, upsert } from "./sql";
 import { resolveOperatorBinding, type OperatorBinding, type OperatorBindingFailure, type OperatorConfigurationTask } from "./operator-binding";
@@ -769,7 +769,14 @@ export class AsyncBusinessStore {
     const rows = await this.db.query(`SELECT * FROM business_systems WHERE (?=1 OR NOT EXISTS (
       SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id))
       ORDER BY created_at`).all(Number(includeRecycled));
-    return rows.map((row) => this.businessSystemFromRow(row));
+    return this.verifyGraphPublications(this.db, rows.map((row) => this.businessSystemFromRow(row)));
+  }
+
+  private async verifyGraphPublications(db: AsyncStateDatabase, systems: BusinessSystem[]) {
+    for (const check of graphPublicationChecks(systems)) {
+      check.verify(await db.query<PublishedGraph>(check.sql).all(...check.params));
+    }
+    return systems;
   }
 
   async listFactoryLinks(sourceSystemId?: string): Promise<FactoryLink[]> {
@@ -803,7 +810,7 @@ export class AsyncBusinessStore {
   async getBusinessSystem(id: string): Promise<BusinessSystem | undefined> {
     const row = await this.db.query(`SELECT * FROM business_systems WHERE id=? AND NOT EXISTS (
       SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_systems.id)`).get(id);
-    return row ? this.businessSystemFromRow(row) : undefined;
+    return row ? (await this.verifyGraphPublications(this.db, [this.businessSystemFromRow(row)]))[0] : undefined;
   }
 
   private async lockAvailableBusinessSystem(database: AsyncStateDatabase, id: string): Promise<BusinessSystem | undefined> {
@@ -813,7 +820,7 @@ export class AsyncBusinessStore {
     const recycleQuery = "SELECT 1 FROM business_recycle_bin WHERE business_system_id=?" + lock;
     const row = await database.query(systemQuery).get(id);
     if (!row || row.status === "archived" && await database.query(recycleQuery).get(id)) return undefined;
-    return this.businessSystemFromRow(row);
+    return (await this.verifyGraphPublications(database, [this.businessSystemFromRow(row)]))[0];
   }
 
   private async requireAvailableBusinessSystem(database: AsyncStateDatabase, id: string): Promise<void> {
@@ -936,11 +943,13 @@ export class AsyncBusinessStore {
     const system = await this.getBusinessSystem(systemId);
     if (!system) return undefined;
     const rows = await this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId);
-    const graph = system.metadata.graph ?? { nodes: (await this.db.query<{ id: string; kind: string }>(
+    const units = Array.isArray((system.metadata.graph as { nodes?: unknown })?.nodes) ? [] : await this.db.query<{ id: string; kind: string }>(
       "SELECT id,kind FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id",
-    ).all(systemId)).map(({ id, kind }) => ({ id, type: kind })), edges: [] };
+    ).all(systemId);
+    const graph = graphBaseline(system.metadata.graph, units);
     const activeReleaseId = system.metadata.graphReleaseId ?? null;
     return { items: rows.map(graphRelease), activeReleaseId, architectureManaged: Boolean(system.productionArchitecture),
+      ...(!activeReleaseId && !system.productionArchitecture && { baseGraph: graphEditorSnapshot(graph) }),
       baseRevision: graphRevision(activeReleaseId, json(graph)) };
   }
 
@@ -949,18 +958,22 @@ export class AsyncBusinessStore {
     action: { kind: "draft"; expectedRevision?: unknown; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] } | { kind: "apply"; expectedRevision?: unknown; graph: Record<string, unknown> } | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] } | { kind: "rollback"; expectedRevision?: unknown; id: string },
   ) {
     return this.atomic(async (db) => {
-      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
-      const row = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(systemId);
-      if (!row) return { error: "system" as const };
-      const metadata = parseJson(row.metadata);
+      const system = await this.lockAvailableBusinessSystem(db, systemId);
+      if (!system) return { error: "system" as const };
+      const metadata = system.metadata;
       const units = await db.query<{ id: string; kind: string }>(
         "SELECT id,kind FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id",
       ).all(systemId);
-      const currentGraph = json(metadata.graph ?? { nodes: units.map(({ id, kind }) => ({ id, type: kind })), edges: [] });
+      const currentGraph = json(graphBaseline(metadata.graph, units));
       const architecture = readBusinessArchitecture({ id: systemId, metadata });
       let activeReleaseId = activeGraphReleaseId(metadata, architecture) ?? null;
       if (architecture && (activeReleaseId || action.kind !== "apply" || !matchesArchitecture(action.graph, architecture))) {
         return { error: "architecture" as const };
+      }
+      if (architecture) {
+        const available = await db.query("SELECT * FROM business_units WHERE business_system_id=? AND status<>'archived'").all(systemId);
+        if (validateBusinessArchitecture(architecture, available.map(row => this.businessUnitFromRow(row))).errors.length)
+          return { error: "architecture" as const };
       }
       if ("expectedRevision" in action && action.expectedRevision !== undefined
         && action.expectedRevision !== graphRevision(activeReleaseId, currentGraph)) return { error: "stale" as const };
@@ -974,6 +987,7 @@ export class AsyncBusinessStore {
       }
       if (action.kind === "rollback" && !prior?.published_at) return { error: "release" as const };
       const graph = "graph" in action ? preserveBusinessRunParameters(metadata.graph, action.graph) : parseJson(prior?.graph);
+      if (!architecture && containsProductionArchitecture(graph)) return { error: "architecture" as const };
       const allowed = new Map(units.map(({ id, kind }) => [id, kind]));
       if (!Array.isArray(graph.nodes) || graph.nodes.some((node) => !allowed.has(node.id) || node.type !== undefined && node.type !== allowed.get(node.id))) {
         return { error: "units" as const };
@@ -1146,8 +1160,9 @@ export class AsyncBusinessStore {
 
   async createBusinessSystem(input: Partial<BusinessSystem> & { name: string }, db = this.db): Promise<BusinessSystem> {
     const timestamp = this.timestamp();
+    const { graphReleaseId: _unpublished, ...metadata } = input.metadata ?? {};
     const value: BusinessSystem = { id: input.id ?? this.uuid(), name: input.name,
-      description: input.description, status: input.status ?? "active", metadata: input.metadata ?? {},
+      description: input.description, status: input.status ?? "active", metadata,
       createdAt: timestamp, updatedAt: timestamp };
     await db.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run(value.id, value.name, value.description ?? null, value.status, json(value.metadata), timestamp, timestamp);
@@ -2447,7 +2462,14 @@ export class AsyncBusinessStore {
   }
 
   async factoryContinuations(targetSystemId: string, canRead: (systemId: string) => boolean) {
-    return factoryHistory(await this.db.query<FactoryStateRow>(selectTargetContinuations).all(targetSystemId), canRead);
+    const history = factoryHistory(canRead);
+    const query = this.db.query<FactoryStateRow>(selectTargetContinuations);
+    for (let offset = 0; ; ) {
+      const rows = await query.all(targetSystemId, offset);
+      for (const check of history.append(rows)) check.accept(await this.db.query<{ id: string }>(check.sql).all(...check.params));
+      if (history.complete(rows)) return history.items;
+      offset += rows.length;
+    }
   }
 
   async resolveFactoryRunContinuation(sourceRunId: string, targetSystemId: string, result: FactoryAdmission) {
@@ -2469,9 +2491,10 @@ export class AsyncBusinessStore {
       if (!plan) return undefined;
       const edges = JSON.parse(plan.edges) as FactoryRunEdge[];
       const policy = edges.find(edge => edge.target_system_id === targetSystemId)?.policy ?? "per_source";
-      const claim = policy !== "per_source" ? await transaction.query<{ source_run_id: string }>(selectJoinClaim + lock).get(row.root_run_id, targetSystemId) : undefined;
+      const claim = policy !== "per_source" ? await transaction.query<FactoryJoinClaim>(selectJoinClaim + lock).get(row.root_run_id, targetSystemId) : undefined;
       const sources = policy === "all_success" ? await transaction.query<FactoryRunContinuationRow>(selectJoinSources + lock).all(row.root_run_id, targetSystemId) : [];
       const decision = factoryJoinDecision(row, edges, claim, sources, result, system ? { id: targetSystemId, metadata } : undefined, unavailable);
+      if (!decision) return undefined;
       if (decision.acquire) {
         await transaction.query(insertJoinClaim).run(row.root_run_id, targetSystemId, sourceRunId, json(decision.sourceRunIds));
         await transaction.query(releaseJoinWaits).run(row.root_run_id, targetSystemId);
@@ -2509,12 +2532,13 @@ export class AsyncBusinessStore {
     return this.businessRunPlan(this.db, runId);
   }
 
-  async listRecoverableBusinessRunIds(): Promise<string[]> {
+  async listRecoverableBusinessRunIds(onlyTrigger?: typeof packageAcceptanceTrigger): Promise<string[]> {
     const rows = await this.db.query<{ id: string }>(`SELECT run.id FROM business_runs AS run JOIN business_systems AS system ON system.id=run.business_system_id AND system.status='active' LEFT JOIN async_business_run_plans AS plan ON plan.run_id=run.id
       WHERE run.status IN ('queued','running','failed') AND COALESCE(plan.dispatch_allowed,1)=1
+      ${onlyTrigger ? `AND run.${this.triggerColumn}=? AND plan.run_id IS NOT NULL` : ""}
       AND EXISTS (SELECT 1 FROM unit_runs AS unit WHERE unit.run_id=run.id AND
         (unit.status='queued' OR (unit.status='waiting_resources' AND unit.error IN (${dispatchWaitClause.sql}))))
-      ORDER BY run.created_at,run.id`).all(...dispatchWaitClause.params);
+      ORDER BY run.created_at,run.id`).all(...(onlyTrigger ? [onlyTrigger] : []), ...dispatchWaitClause.params);
     return rows.map(({ id }) => id);
   }
 
@@ -2694,11 +2718,13 @@ export class AsyncBusinessStore {
     });
   }
 
-  async recoverStaleUnitRuns(cutoff: string): Promise<string[]> {
+  async recoverStaleUnitRuns(cutoff: string, onlyTrigger?: typeof packageAcceptanceTrigger): Promise<string[]> {
     return this.atomic(async (transaction) => {
       const rows = await transaction.query<any>(
-        "SELECT * FROM unit_runs WHERE status='running' AND updated_at < ? ORDER BY run_id,id",
-      ).all(cutoff);
+        `SELECT * FROM unit_runs WHERE status='running' AND updated_at < ?
+          ${onlyTrigger ? `AND run_id IN (SELECT r.id FROM business_runs r JOIN async_business_run_plans p ON p.run_id=r.id
+            WHERE r.${this.triggerColumn}=? AND p.dispatch_allowed=1)` : ""} ORDER BY run_id,id`,
+      ).all(cutoff, ...(onlyTrigger ? [onlyTrigger] : []));
       const recovered = [];
       for (const row of rows) {
         const businessRun = await this.lockBusinessRun(transaction, row.run_id);

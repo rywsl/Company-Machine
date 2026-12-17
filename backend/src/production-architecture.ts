@@ -143,6 +143,17 @@ const object = (value: unknown): value is Record<string, unknown> =>
 
 const text = (value: unknown): value is string => typeof value === "string" && Boolean(value.trim());
 
+export function containsProductionArchitecture(value: unknown): boolean {
+  return object(value) && (value.productionArchitecture !== undefined || value.production_architecture !== undefined);
+}
+
+export function initialArchitectureProblem(metadata: unknown) {
+  if (containsProductionArchitecture(metadata) || object(metadata) && containsProductionArchitecture(metadata.graph)) {
+    return { code: "BUSINESS_ARCHITECTURE_INVALID", nextAction: "business.graph",
+      message: "请厂长先创建业务系统并登记工位，再通过生产架构校验和发布主 Machine、验收条件与独立质检 Machine。" };
+  }
+}
+
 function port(value: unknown, direction: "input" | "output"): ProductionPort | undefined {
   if (!object(value) || !text(value.portId)) return undefined;
   const result: ProductionPort = { portId: value.portId };
@@ -328,10 +339,12 @@ export function visibleBusinessArchitecture(
   visibleUnitIds?: ReadonlySet<string>,
 ): BusinessArchitecture {
   if (!visibleUnitIds) return architecture;
-  const units = architecture.units.filter((item) => visibleUnitIds.has(item.primaryOperatorId) || visibleUnitIds.has(item.primaryMachineId));
+  const { roots, outputs } = resolveArchitecturePorts(architecture);
+  const hidden = inaccessibleReviewUnits(outputs, visibleUnitIds);
+  const units = architecture.units.filter((item) => !hidden.has(item.unitId)
+    && (visibleUnitIds.has(item.primaryOperatorId) || visibleUnitIds.has(item.primaryMachineId)));
   const unitIds = new Set(units.map((item) => item.unitId));
   const conversions = architecture.conversions.filter((item) => unitIds.has(item.sourceUnitId) && unitIds.has(item.targetUnitId));
-  const { roots, outputs } = resolveArchitecturePorts(architecture);
   const visible = (entries: BoundPort[]) => new Set(entries.filter(entry => unitIds.has(entry.unit.unitId)).flatMap(entry => entry.systemPorts));
   const inputs = visible(roots), exposed = visible(outputs);
   return {
@@ -383,6 +396,12 @@ export function systemInputMatches(input: ProductionPort, unitId: string, portId
 }
 
 type BoundPort = { unit: ProductionUnitContract; port: ProductionPort; systemPorts: ProductionPort[] };
+
+export function inaccessibleReviewUnits(outputs: BoundPort[], visible: ReadonlySet<string>) {
+  return new Set(outputs.filter(({ port, systemPorts }) => [port, ...systemPorts].some(({ acceptance }) =>
+    object(acceptance) && typeof acceptance.reviewMachineId === "string" && !visible.has(acceptance.reviewMachineId)))
+    .map(entry => entry.unit.unitId));
+}
 
 // Compare declared types in the direction of data flow. The existing untyped
 // material schemas ({}) describe opaque values and impose no type constraint.

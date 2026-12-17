@@ -1,4 +1,5 @@
 import type { BusinessSystem } from "./models";
+import { buildInClause } from "./sql";
 import { businessRunParameters, BusinessRunContractError, BusinessRunParameterError } from "./business-run-parameters";
 import { architectureInputGraph, readBusinessArchitecture } from "./production-architecture";
 import type { FactoryInputSelection } from "./factory-run-inputs";
@@ -119,7 +120,8 @@ export const selectFactoryRunContinuation = `${continuationRows} JOIN factory_ru
 export const selectFactoryPlan = "SELECT edges FROM factory_run_plans WHERE root_run_id=?";
 export const selectJoinSources = `${continuationRows} WHERE c.root_run_id=? AND c.target_system_id=? AND source.status='completed'
   AND ${visibleSource} ORDER BY source.updated_at,source.id`;
-export const selectJoinClaim = "SELECT source_run_id FROM factory_run_joins WHERE root_run_id=? AND target_system_id=?";
+export type FactoryJoinClaim = { source_run_id: string; sources: string };
+export const selectJoinClaim = "SELECT source_run_id,sources FROM factory_run_joins WHERE root_run_id=? AND target_system_id=?";
 export const insertJoinClaim = "INSERT INTO factory_run_joins(root_run_id,target_system_id,source_run_id,sources) VALUES (?,?,?,?)";
 export const releaseJoinWaits = `UPDATE factory_run_continuations SET status='skipped',reason='FACTORY_JOIN_CLAIMED'
   WHERE root_run_id=? AND target_system_id=? AND status='waiting_join'`;
@@ -132,13 +134,13 @@ export const selectTargetContinuations = `SELECT c.*,source.business_system_id A
   LEFT JOIN factory_run_joins j ON j.root_run_id=c.root_run_id AND j.target_system_id=c.target_system_id
   WHERE c.target_system_id=? AND ${visibleSource}
   ORDER BY CASE WHEN c.status='waiting_inputs' THEN 0 WHEN c.status IN ('pending','waiting_join') THEN 1 ELSE 2 END,
-    source.updated_at DESC,c.source_run_id DESC LIMIT 200`;
+    source.updated_at DESC,c.source_run_id DESC LIMIT 200 OFFSET ?`;
 export type FactoryStateRow = FactoryRunContinuationRow & {
   source_status: string; source_name: string; status: string; child_run_id: string | null; reason: string | null;
   edges: string; sources: string | null; joined_by: string | null;
 };
 
-export function factoryHistory(rows: FactoryStateRow[], canRead: (systemId: string) => boolean) {
+function visibleHistory(rows: FactoryStateRow[], canRead: (systemId: string) => boolean) {
   return rows.flatMap(row => {
     const edges = JSON.parse(row.edges) as FactoryRunEdge[];
     if (edges.some(edge => !canRead(edge.source_system_id) || !canRead(edge.target_system_id))) return [];
@@ -150,6 +152,33 @@ export function factoryHistory(rows: FactoryStateRow[], canRead: (systemId: stri
       joinedBy: row.joined_by ?? undefined, childRunId: row.child_run_id ?? undefined,
       status: failed ? "failed" : row.status, reason: failed ? "FACTORY_SOURCE_" + row.source_status.toUpperCase() : row.reason ?? undefined }];
   });
+}
+
+// Read in bounded batches. Pending user actions remain reachable, and only
+// authorized records count against the history window.
+export function factoryHistory(canRead: (systemId: string) => boolean) {
+  const items: ReturnType<typeof visibleHistory> = [];
+  let historyCount = 0;
+  function* append(rows: FactoryStateRow[]) {
+    const visible = visibleHistory(rows, canRead);
+    // A visible claimant may refer to a different workstation in the recycle bin.
+    const ids = [...new Set(visible.flatMap(item => item.joinedBy ? item.sourceRunIds : []))];
+    const available = new Set<string>();
+    for (let i = 0; i < ids.length; i += 250) {
+      const batch = buildInClause(ids.slice(i, i + 250));
+      yield {
+        sql: `SELECT source.id FROM business_runs source WHERE source.id IN (${batch.sql}) AND ${visibleSource}`,
+        params: batch.params,
+        accept: (records: { id: string }[]) => { for (const record of records) available.add(record.id); },
+      };
+    }
+    for (const item of visible) {
+      if (item.joinedBy && item.sourceRunIds.some(id => !available.has(id))) continue;
+      if (item.status !== "waiting_inputs" && ++historyCount > 200) break;
+      items.push(item);
+    }
+  }
+  return { items, append, complete: (rows: FactoryStateRow[]) => rows.length < 200 || historyCount >= 200 };
 }
 
 export const insertFactoryRunContinuation = `
@@ -189,7 +218,7 @@ export function factoryRunPlan(edges: (FactoryRunEdge & { target_metadata?: stri
 export type { FactoryRunEdge };
 
 export function factoryJoinDecision(row: FactoryRunContinuationRow, edges: FactoryRunEdge[],
-  claim: { source_run_id: string } | null | undefined, completed: FactoryRunContinuationRow[], result: FactoryAdmission,
+  claim: FactoryJoinClaim | null | undefined, completed: FactoryRunContinuationRow[], result: FactoryAdmission,
   target: Pick<BusinessSystem, "id" | "metadata"> | undefined, unavailable?: string) {
   const incoming = edges.filter(edge => edge.target_system_id === row.target_system_id);
   const policy = incoming[0]?.policy ?? "per_source";
@@ -200,12 +229,18 @@ export function factoryJoinDecision(row: FactoryRunContinuationRow, edges: Facto
   if (policy !== "per_source" && claim && claim.source_run_id !== row.source_run_id) {
     return { policy, status: "skipped", reason: "FACTORY_JOIN_CLAIMED" };
   }
+  const frozen = policy === "all_success" && claim ? JSON.parse(claim.sources) as string[] : undefined;
+  if (resume && frozen) {
+    const available = new Set(completed.map(source => source.source_run_id));
+    // Do not consume the wait or substitute a newer run from the same system.
+    if (frozen.some(id => !available.has(id))) return;
+  }
   const sources = new Map<string, string>();
   for (const source of completed) if (!sources.has(source.source_system_id)) sources.set(source.source_system_id, source.source_run_id);
   if (policy === "all_success" && !claim && incoming.some(edge => !sources.has(edge.source_system_id))) {
     return { policy, status: "waiting_join", reason: "FACTORY_WAITING_FOR_SOURCES" };
   }
-  const sourceRunIds = policy === "all_success" ? [...sources.values()] : [row.source_run_id];
+  const sourceRunIds = frozen ?? (policy === "all_success" ? [...sources.values()] : [row.source_run_id]);
   const acquire = policy !== "per_source" && !claim;
   const reason = unavailable ?? ("reason" in result ? result.reason : undefined);
   if (reason && reason !== "FACTORY_INPUT_REQUIRED") return { policy, status: "failed", reason, sourceRunIds, acquire };
