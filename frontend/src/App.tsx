@@ -38,7 +38,7 @@ import {
   getBootstrap,
   getBusinessRun,
   getBusinessRunDiagnosis,
-  getBusinessRuns,
+  getRecentBusinessRuns,
   getForemanPlan,
   getGraph,
   getLogs,
@@ -2170,6 +2170,8 @@ function BusinessRunsPanel({
   onAskForeman: (ref: ContextReference) => void;
 }): ReactElement {
   const [runs, setRuns] = useState<BusinessRunSummary[]>([]);
+  const [runCount, setRunCount] = useState(0);
+  const [pinnedRun, setPinnedRun] = useState<BusinessRunSummary>();
   const [openRunId, setOpenRunId] = useState<string>();
   const [selectedInputs, setSelectedInputs] = useState<string[]>([]);
   const [upstream, setUpstream] = useState<{
@@ -2251,9 +2253,11 @@ function BusinessRunsPanel({
       const { signal } = controller;
       runsRequest.current = controller;
       try {
-        const next = await getBusinessRuns(businessSystemId, signal);
+        const next = await getRecentBusinessRuns(businessSystemId, openRunId, signal);
         if (!signal.aborted) {
-          setRuns(next);
+          setRuns(next.items);
+          setRunCount(next.total);
+          setPinnedRun(next.pinned);
           setLoadError("");
         }
       } catch (error) {
@@ -2265,7 +2269,7 @@ function BusinessRunsPanel({
         }
       }
     },
-    [businessSystemId],
+    [businessSystemId, openRunId],
   );
 
   useEffect(() => {
@@ -2340,7 +2344,7 @@ function BusinessRunsPanel({
   const revisions = (bootstrap.runtime_revisions ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const controls = (bootstrap.runtime_controls ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const signals = (bootstrap.operator_signals ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-5).reverse();
-  const openRun = runs.find(({ id }) => id === openRunId);
+  const openRun = runs.find(({ id }) => id === openRunId) ?? (pinnedRun?.id === openRunId ? pinnedRun : undefined);
   const launchDisabled = creatingMode !== null || checkingSelectedUpstream;
   const launchActions = (
     <div className="compose-actions business-run-launch">
@@ -2357,7 +2361,7 @@ function BusinessRunsPanel({
     <section className={`panel business-runs-panel ${expanded ? "is-expanded" : "is-collapsed"}`}>
       <div className="panel-head">
         <div className="compose-actions">
-          <h2>业务运行{!loading && `（${runs.length}）`}</h2>
+          <h2>业务运行{!loading && `（${runCount}）`}</h2>
           <button type="button" className="text-button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
             {expanded ? "收起控制台 ▾" : "展开控制台 ▴"}
           </button>

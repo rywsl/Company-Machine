@@ -1,4 +1,6 @@
 import { localProfileOverride } from "./platform-settings";
+import { buildInClause } from "./sql";
+import { assetWindowQueries, runUnitQuery, runWindowQueries, runWindowResult, type RunWindow } from "./web-windows";
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { claimedCapability, policyChangeCard, pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
@@ -91,7 +93,7 @@ import { businessSystemDisabled, businessSystemHidden, callableMachineUnit } fro
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { humanActionClaimTimeoutSeconds, humanActionCardTtlSeconds, redactHumanActionText, type HumanActionCard, type HumanActionCardKind } from "./human-action-cards";
 import { businessConversionIdentity as conversionIdentity, conversionRowsById, planConversionUpgrade, sqliteConversionsNeedUpgrade, uniqueConversionIndex, type ConversionIdentityRow } from "./business-conversions";
-import { latestForemanReply, sqliteBusinessIndexes, sqliteForemanHistoryIndexes } from "./sqlite-business-indexes";
+import { ensureRegistryRunIndexes, latestForemanReply, sqliteBusinessIndexes, sqliteForemanHistoryIndexes } from "./sqlite-business-indexes";
 
 export const BUSINESS_RECORD_SCHEMA = "mao.business-record/1";
 
@@ -565,6 +567,7 @@ export class SqliteStore {
       this.addColumnIfMissing("operator_foreman_signals", "foreman_inbox_id", "TEXT");
       for (const statement of sqliteBusinessIndexes) this.db.exec(statement);
       for (const statement of sqliteForemanHistoryIndexes) this.db.exec(statement);
+      ensureRegistryRunIndexes(this.db);
     }
     this.backfillForemanQueueSequence();
     const queueMax = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(queue_seq),0) AS value FROM foreman_outbox").get()?.value ?? 0);
@@ -1947,20 +1950,21 @@ export class SqliteStore {
   }
 
   listBusinessRunsWithUnits(businessSystemId: string): Array<BusinessRun & { units: UnitRun[] }> {
+    return this.businessRunWindow(businessSystemId).items;
+  }
+
+  businessRunWindow(systemId: string, projectIds?: string[], window?: RunWindow) {
     return this.db.transaction(() => {
-      const history = this.listBusinessRuns(businessSystemId).map((run) => ({ ...run, units: [] as UnitRun[] }));
-      const byRun = new Map(history.map((run) => [run.id, run]));
-      const rows = this.db.query(`
-        SELECT unit_run.* FROM unit_runs AS unit_run
-        JOIN business_units AS unit ON unit.id=unit_run.unit_id
-        WHERE unit_run.run_id IN (SELECT id FROM business_runs WHERE business_system_id = ?)
-        ORDER BY unit_run.run_id, CASE unit.kind WHEN 'operator' THEN 0 ELSE 1 END, unit_run.created_at, unit_run.id
-      `).all(businessSystemId);
-      for (const row of rows) {
-        const unit = this.unitRunFromRow(row);
-        byRun.get(unit.runId)!.units.push(unit);
+      const query = runWindowQueries(systemId, projectIds, window);
+      const runs = this.db.query(query.page).all(...query.params)
+        .map(row => ({ ...this.businessRunFromRow(row), units: [] as UnitRun[] }));
+      const total = window ? Number(this.db.query(query.count).get(...query.countParams)!.total) : runs.length;
+      if (runs.length) {
+        const byId = new Map(runs.map(run => [run.id, run]));
+        const units = runUnitQuery(systemId, projectIds, window && [...byId.keys()], true);
+        for (const row of this.db.query(units.sql).all(...units.params)) byId.get(row.run_id)?.units.push(this.unitRunFromRow(row));
       }
-      return history;
+      return runWindowResult(runs, total, window);
     })();
   }
 
@@ -3046,6 +3050,39 @@ export class SqliteStore {
       ? this.db.query(`SELECT * FROM artifacts WHERE ${visible} ORDER BY created_at,id`).all()
       : this.db.query(`SELECT * FROM artifacts WHERE ${visible} ORDER BY created_at DESC,id DESC LIMIT ?`).all(limit).reverse();
     return rows.map((row) => this.artifactFromRow(row));
+  }
+
+  projectAssetWindow(projectIds: string[], limit: number, older?: AssetCursor) {
+    if (!projectIds.length) return { records: [], total: 0, older: null };
+    return this.db.transaction(() => {
+      const query = assetWindowQueries(projectIds, limit, older?.source === "business" ? older : undefined);
+      const total = Number(this.db.query(query.count).get(...projectIds)!.total);
+      const rows = this.db.query(query.page).all(...query.params);
+      const records = rows.slice(0, limit).map(row => this.artifactFromRow(row));
+      const last = records.at(-1);
+      return { records, total, older: last && rows.length > limit
+        ? { source: "business" as const, createdAt: last.createdAt, id: last.id } : null };
+    })();
+  }
+
+  assetProjects(records: Artifact[]) {
+    const projects = new Map<string, Project>();
+    if (!records.length) return projects;
+    const ids = buildInClause([...new Set(records.map(record => record.projectId))]);
+    const sources = new Map<string, any[]>();
+    const sourceIds = buildInClause([...new Set(records.filter(record => record.kind === "project.source").map(record => record.projectId))]);
+    if (sourceIds.params.length) {
+      for (const row of this.db.query(`SELECT * FROM project_sources WHERE project_id IN (${sourceIds.sql}) ORDER BY created_at,id`).all(...sourceIds.params)) {
+        const group = sources.get(row.project_id) ?? [];
+        group.push(row);
+        sources.set(row.project_id, group);
+      }
+    }
+    for (const row of this.db.query(`SELECT * FROM projects WHERE id IN (${ids.sql}) AND NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin recycle WHERE recycle.business_system_id=projects.business_system_id)`).all(...ids.params)) {
+      projects.set(row.id, this.projectFromRow(row, sources.get(row.id) ?? [], []));
+    }
+    return projects;
   }
 
   assetPage(limit: number, older?: AssetCursor): { business: Artifact[]; legacy: Artifact[]; total: number; older: AssetCursor | null } {

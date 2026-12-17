@@ -1,5 +1,6 @@
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
+import { readRunWindow, runStatusQuery } from "./web-windows";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
 import { faultReviewEvent, faultReviewLocation, isExceptionEvent, isWebLogCategory, selectFaultReviewScope, webLogCategoryMatches,
@@ -112,8 +113,6 @@ import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidate
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
-const compareWebAssetTime = (left: { created_at: string; id: string }, right: { created_at: string; id: string }) =>
-  right.created_at.localeCompare(left.created_at) || (left.id === right.id ? 0 : left.id < right.id ? 1 : -1);
 const stringRefs = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 function kernelPortInputs(value: unknown): Record<string, string | string[]> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -920,13 +919,21 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const visibleProjects = projects.filter((project) => !principal?.scoped || principal.role === "admin" || principal.projects?.has("*") || principal.projects?.has(project.id) || explicitSystemScope(principal, systemId));
         return { whole: hasWholeSystemScope(systemId), projectIds: new Set(visibleProjects.map((project) => project.id)) };
       };
-      const visibleSystemRuns = async (systemId: string, visibleUnitIds: Set<string>, whole: boolean) => {
-        const runs = await business.listBusinessRuns(systemId);
-        if (whole) return runs;
-        return (await Promise.all(runs.map(async (run) => {
-          const unitRuns = await business.listUnitRuns(run.id);
-          return unitRuns.some((unitRun) => visibleUnitIds.has(unitRun.unitId)) ? run : undefined;
-        }))).filter((run): run is NonNullable<typeof run> => Boolean(run));
+      const webProjects = async () => (await business.listProjects(webSystemFilter || undefined)).filter(project =>
+        matchesWebScope(project.businessSystemId, project.id) && (!principal?.scoped || principal.role === "admin"
+          || principal.projects?.has("*") || principal.projects?.has(project.id)
+          || Boolean(project.businessSystemId && explicitSystemScope(principal, project.businessSystemId))));
+      const dashboardRuns = async (systemIds: string[], projectIds: string[]) => {
+        const entire = systemIds.filter(id => !webProjectFilter && hasWholeSystemScope(id));
+        const restricted = systemIds.filter(id => webProjectFilter || !hasWholeSystemScope(id));
+        const counts = new Map<string, number>();
+        for (const ids of [entire, restricted]) {
+          if (!ids.length) continue;
+          const query = runStatusQuery(ids, ids === entire ? undefined : projectIds);
+          const rows = await business.db.query<{ status: string; total: number }>(query.sql).all(...query.params);
+          for (const row of rows) counts.set(row.status, (counts.get(row.status) ?? 0) + Number(row.total));
+        }
+        return Object.fromEntries(counts);
       };
       const visibleConversion = (conversion: BusinessConversion, projectIds: Set<string>, whole: boolean) => {
         if (whole) return true;
@@ -1356,10 +1363,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const eventCursor = await business.latestEventSequence();
         const allSystems = await visibleAsyncSystems();
         const systems = allSystems.filter((system) => !webSystemFilter || system.id === webSystemFilter);
-        const selectedProjects = (await business.listProjects()).filter((project) => matchesWebScope(project.businessSystemId, project.id));
-        const visibleProjectIds = new Set((await Promise.all(selectedProjects.map(async (project) => await visibleAsyncProject(project.id) ? project.id : undefined))).filter((value): value is string => Boolean(value)));
-        const [assets, recentTalk, events, signals, profiles, secrets, inbox, humanActionCards, runGroups] = await Promise.all([
-          Promise.all(systems.map((system) => business.listBusinessSystemArtifacts(system.id))).then((groups) => groups.flatMap((items, index) => items.filter((item) => visibleProjectIds.has(item.projectId)).map((item) => assetView(item, systems[index].id)))),
+        const selectedProjects = await webProjects();
+        const visibleProjectIds = new Set(selectedProjects.map(project => project.id));
+        const systemIds = new Set(systems.map(system => system.id));
+        const assetProjects = selectedProjects.filter(project => project.businessSystemId && systemIds.has(project.businessSystemId));
+        const [assets, recentTalk, events, signals, profiles, secrets, inbox, humanActionCards, runStatus] = await Promise.all([
+          business.projectAssetWindow(assetProjects.map(project => project.id), assetLimit),
           business.listTalkMessages(80, { excludeCancelled: true }).then(async (items) => (await Promise.all(items.map(async (item) => await visibleTalk(item) ? item : undefined)))
             .filter((item): item is NonNullable<typeof item> => Boolean(item))),
           eventPage(100),
@@ -1368,13 +1377,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           business.listHarnessProfiles(), business.listSecretRequests().then((items) => items.filter((item) => visibleProjectIds.has(item.projectId))),
           business.listForemanInbox(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleForeman(item) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item))),
           business.listWorkbenchCards().then((items) => items.filter((item) => !item.businessSystemId || systems.some((system) => system.id === item.businessSystemId) && (!item.projectId || visibleProjectIds.has(item.projectId)))),
-          Promise.all(systems.map(async (system) => {
-            const scope = await systemScope(system.id);
-            const units = await business.listBusinessUnits(system.id);
-            const visibleUnitIds = new Set(units.filter((unit) => (!webProjectFilter || unit.projectId === webProjectFilter)
-              && (scope.whole || Boolean(unit.projectId && scope.projectIds.has(unit.projectId)))).map((unit) => unit.id));
-            return visibleSystemRuns(system.id, visibleUnitIds, scope.whole && !webProjectFilter);
-          })),
+          dashboardRuns([...systemIds], [...visibleProjectIds]),
         ]);
         const projectedProfiles = await Promise.all(profiles.map((profile) => projectAsyncHarnessProfile(profile, business, (ref) => storage.secret.get(ref))));
         const foremanProfile = projectedProfiles.find((profile) => profile.role === "foreman");
@@ -1403,8 +1406,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           : asyncConstitutionProjection(asyncRoot);
         const storedPlatform = await business.getPlatformRecord("platform_settings");
         const platformSettings = mergePlatformSettings(defaultPlatformSettings(env), stripRemovedPlatformSettings(storedPlatform?.value), storedPlatform?.updatedAt);
-        const runs = runGroups.flat();
-        const runStatus = Object.fromEntries(runs.reduce((counts, run) => counts.set(run.status, (counts.get(run.status) ?? 0) + 1), new Map<string, number>()));
         const webSecrets = secrets.map(secret => ({
           ...secret, key: secret.name, configured: secretRequestState(secret).configured,
           request: { id: secret.id, project_id: secret.projectId, status: secret.status, purpose: secret.metadata.purpose, scope: secret.metadata.scope },
@@ -1424,12 +1425,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           pendingActions,
           routes: { running: { page: "compose", filter: "running" }, completed: { page: "assets" }, workareas: { page: "compose" }, exceptions: { page: "logs", filter: "exception" } },
         };
-        const assetTotal = assets.length;
-        const assetWindow = assets.sort(compareWebAssetTime).slice(0, assetLimit);
-        const assetFirst = assetWindow.at(-1);
-        const assetOlderCursor = assetFirst && assetTotal > assetWindow.length
-          ? Buffer.from(JSON.stringify({ created_at: assetFirst.created_at, id: assetFirst.id })).toString("base64url")
-          : null;
+        const { total: assetTotal, olderCursor: assetOlderCursor } = assets;
+        const assetWindow = assets.records.map(({ artifact, systemId }) => assetView(artifact, systemId));
         return {
           version: "async-bun/1", eventCursor, pendingForemanReplies: {}, foremanTurns: projectedInbox, foremanPlans: await business.listForemanPlans(projectedInbox.map(({ id }) => id)),
           businessPackages: {
@@ -1612,28 +1609,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         });
       }
       if (url.pathname === "/api/web/assets/page" && method === "GET") {
-        const systems = (await visibleAsyncSystems()).filter((system) => !webSystemFilter || system.id === webSystemFilter);
-         const assets = (await Promise.all(systems.map(async (system) => {
-           const items = await business.listBusinessSystemArtifacts(system.id);
-           return (await Promise.all(items.map(async (item) => matchesWebScope(system.id, item.projectId) && await visibleAsyncProject(item.projectId) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item));
-         }))).flatMap((items, index) => items.map((item) => assetView(item, systems[index].id)))
-          .sort(compareWebAssetTime);
         const limit = listLimit(url.searchParams.get("limit"), 100);
-        let eligible = assets;
+        let before: { createdAt: string; id: string } | undefined;
         const older = url.searchParams.get("cursor") ?? url.searchParams.get("older");
         if (older) {
           try {
             const cursor = JSON.parse(Buffer.from(older, "base64url").toString("utf8")) as { created_at?: string; id?: string };
             if (typeof cursor.created_at !== "string" || typeof cursor.id !== "string") throw new Error("invalid cursor");
-            const cursorCreatedAt = cursor.created_at;
-            const cursorId = cursor.id;
-            eligible = assets.filter((item) => String(item.created_at) < cursorCreatedAt || (String(item.created_at) === cursorCreatedAt && String(item.id) < cursorId));
+            before = { createdAt: cursor.created_at, id: cursor.id };
           } catch { return response({ error: "invalid asset cursor" }, 400); }
         }
-        const page = eligible.slice(0, limit);
-        const first = page.at(-1);
-        const olderCursor = first && eligible.length > page.length ? Buffer.from(JSON.stringify({ created_at: first.created_at, id: first.id })).toString("base64url") : null;
-        return response({ items: page, total: assets.length, olderCursor });
+        const systems = new Set((await visibleAsyncSystems()).map(system => system.id));
+        const projects = (await webProjects()).filter(project => project.businessSystemId && systems.has(project.businessSystemId));
+        const { records, total, olderCursor } = await business.projectAssetWindow(projects.map(project => project.id), limit, before);
+        return response({ items: records.map(({ artifact, systemId }) => assetView(artifact, systemId)), total, olderCursor });
       }
       if (url.pathname === "/api/web/secrets" && method === "GET") {
         const projectId = url.searchParams.get("project_id");
@@ -2038,19 +2027,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const systemId = id(systemMatch[1]);
         const item = await business.getBusinessSystem(systemId);
         if (!item) return response({ error: "business system was not found" }, 404);
-         if (!(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
-        const [projects, units, artifacts, conversions, runs] = await Promise.all([
-          business.listProjects(systemId), business.listBusinessUnits(systemId), business.listBusinessSystemArtifacts(systemId),
-          business.listBusinessConversions(systemId), business.listBusinessRuns(systemId),
+        const whole = hasWholeSystemScope(systemId);
+        const visibleProjects = (await business.listProjects(systemId)).filter(project =>
+          whole || principal?.projects?.has("*") || principal?.projects?.has(project.id));
+        if (!whole && !visibleProjects.length) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+        const visibleProjectIds = new Set(visibleProjects.map(project => project.id));
+        const [units, artifacts, conversions, visibleRuns] = await Promise.all([
+          business.listBusinessUnits(systemId), business.listBusinessSystemArtifacts(systemId),
+          business.listBusinessConversions(systemId), business.listBusinessRuns(systemId, whole ? undefined : [...visibleProjectIds]),
         ]);
-        const visibleProjects = (await Promise.all(projects.map(async (project) => await visibleAsyncProject(project.id) ? project : undefined))).filter((project): project is NonNullable<typeof project> => Boolean(project));
-        const visibleProjectIds = new Set(visibleProjects.map((project) => project.id));
-         const whole = hasWholeSystemScope(systemId);
-         const visibleUnits = whole ? units : units.filter((unit) => Boolean(unit.projectId && visibleProjectIds.has(unit.projectId)));
-         const visibleUnitIds = new Set(visibleUnits.map((unit) => unit.id));
-         const visibleRuns = whole ? runs : (await Promise.all(runs.map(async (run) => (await business.listUnitRuns(run.id)).some((unitRun) => visibleUnitIds.has(unitRun.unitId)) ? run : undefined))).filter((run): run is NonNullable<typeof run> => Boolean(run));
-         const visibleConversions = conversions.filter((conversion) => visibleConversion(conversion, visibleProjectIds, whole));
-         return response({ ...item, projects: visibleProjects, units: visibleUnits, artifacts: artifacts.filter((artifact) => visibleProjectIds.has(artifact.projectId)), materials: artifacts.filter((artifact) => visibleProjectIds.has(artifact.projectId) && artifact.recordType === "material"), conversions: visibleConversions, runs: visibleRuns });
+        const visibleUnits = whole ? units : units.filter((unit) => Boolean(unit.projectId && visibleProjectIds.has(unit.projectId)));
+        const visibleConversions = conversions.filter((conversion) => visibleConversion(conversion, visibleProjectIds, whole));
+        return response({ ...item, projects: visibleProjects, units: visibleUnits, artifacts: artifacts.filter((artifact) => visibleProjectIds.has(artifact.projectId)), materials: artifacts.filter((artifact) => visibleProjectIds.has(artifact.projectId) && artifact.recordType === "material"), conversions: visibleConversions, runs: visibleRuns });
       }
       if (systemMatch && method === "PATCH") {
         const denied = roleDenied("foreman");
@@ -3182,18 +3170,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const projectId = url.searchParams.get("project_id");
         if (projectId !== null && !scope.projectIds.has(projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行项目权限" }, 403);
         const scoped = !scope.whole || projectId !== null;
-        if (!scoped && !mailboxRequest) return response({ items: await business.listBusinessRuns(systemId) });
-        const visibleUnitIds = !scoped ? undefined : new Set((await business.listBusinessUnits(systemId)).filter((unit) =>
-          unit.projectId && scope.projectIds.has(unit.projectId) && (projectId === null || unit.projectId === projectId)).map((unit) => unit.id));
-        const runs = await business.listBusinessRuns(systemId);
-        const items = await Promise.all(runs.map(async (run) => {
-          const unitRuns = await business.listUnitRuns(run.id);
-          const units = unitRuns.filter((unit) => !visibleUnitIds || visibleUnitIds.has(unit.unitId))
-            .map(({ id, unitId, status }) => ({ id, unitId, status }));
-          const { id, status, trigger } = run;
-          return !scoped || units.length ? { id, status, trigger, units } : undefined;
-        }));
-        return response({ items: items.filter(Boolean) });
+        const window = readRunWindow(url);
+        if (window === null) return response({ error: "invalid run limit" }, 400);
+        const projects = !scoped ? undefined : projectId === null ? [...scope.projectIds] : [projectId];
+        const withUnits = scoped || Boolean(mailboxRequest);
+        const page = await business.businessRunWindow(systemId, projects, window, withUnits);
+        const projectRun = ({ units, ...run }: typeof page.items[number]) => withUnits
+          ? { id: run.id, status: run.status, trigger: run.trigger, units } : run;
+        return response({ items: page.items.map(projectRun), ...(window && { total: page.total, pinned: page.pinned && projectRun(page.pinned) }) });
       }
       const systemConversions = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/conversions$/);
       if (systemConversions && method === "POST") {

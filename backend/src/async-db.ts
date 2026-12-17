@@ -1,4 +1,5 @@
 import { localProfileOverride } from "./platform-settings";
+import { assetWindowQueries, runUnitQuery, runWindowQueries, runWindowResult, type RunWindow } from "./web-windows";
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { claimedCapability, policyChangeCard, pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits, currentPermission, resumePermissionWait } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
@@ -354,6 +355,7 @@ export class AsyncBusinessStore {
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_id TEXT, kind TEXT NOT NULL,
         ref TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS artifacts_project_created ON artifacts(project_id,created_at,id);
       CREATE TABLE IF NOT EXISTS ingress_routes (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT NOT NULL,
         route TEXT NOT NULL, source_kind TEXT NOT NULL, target_line TEXT, input_port TEXT,
@@ -392,6 +394,7 @@ export class AsyncBusinessStore {
         coordination_id TEXT, context_ref TEXT, production_contract TEXT, production_receipt TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, unit_id)
       );
+      CREATE INDEX IF NOT EXISTS business_runs_system ON business_runs(business_system_id,created_at,id);
       CREATE INDEX IF NOT EXISTS unit_runs_activity ON unit_runs(status,run_id,unit_id);
       CREATE TABLE IF NOT EXISTS async_business_run_plans (
         run_id TEXT PRIMARY KEY, edges TEXT NOT NULL, dispatch_allowed INTEGER NOT NULL
@@ -1946,13 +1949,28 @@ export class AsyncBusinessStore {
       WHERE projects.business_system_id=? AND NOT EXISTS (
         SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=projects.business_system_id)
       ORDER BY artifacts.created_at,artifacts.id`).all(businessSystemId);
-    return rows.map((row: any) => {
-      const stored = parseJson(row.metadata);
-      return { ...stored, id: row.id, projectId: row.project_id, sourceId: row.source_id ?? undefined,
-        kind: row.kind, ref: row.ref, phaseKey: typeof stored.phase_key === "string" ? stored.phase_key : stored.phaseKey,
-        version: typeof stored.version === "string" ? stored.version : undefined,
-        supersedes: typeof stored.supersedes === "string" ? stored.supersedes : undefined,
-        createdAt: row.created_at } as Artifact;
+    return rows.map(row => this.systemArtifactFromRow(row));
+  }
+
+  private systemArtifactFromRow(row: any): Artifact {
+    const stored = parseJson(row.metadata);
+    return { ...stored, id: row.id, projectId: row.project_id, sourceId: row.source_id ?? undefined,
+      kind: row.kind, ref: row.ref, phaseKey: typeof stored.phase_key === "string" ? stored.phase_key : stored.phaseKey,
+      version: typeof stored.version === "string" ? stored.version : undefined,
+      supersedes: typeof stored.supersedes === "string" ? stored.supersedes : undefined,
+      createdAt: row.created_at } as Artifact;
+  }
+
+  async projectAssetWindow(projectIds: string[], limit: number, older?: { createdAt: string; id: string }) {
+    if (!projectIds.length) return { records: [], total: 0, olderCursor: null };
+    return this.db.transaction(async db => {
+      const query = assetWindowQueries(projectIds, limit, older);
+      const total = Number((await db.query(query.count).get(...projectIds))!.total);
+      const rows = await db.query(query.page).all(...query.params);
+      const records = rows.slice(0, limit).map(row => ({ artifact: this.systemArtifactFromRow(row), systemId: row.business_system_id }));
+      const last = records.at(-1)?.artifact;
+      return { records, total, olderCursor: last && rows.length > limit
+        ? Buffer.from(JSON.stringify({ created_at: last.createdAt, id: last.id })).toString("base64url") : null };
     });
   }
 
@@ -2448,12 +2466,27 @@ export class AsyncBusinessStore {
       metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
-  async listBusinessRuns(businessSystemId: string): Promise<BusinessRun[]> {
-    const rows = await this.db.query(`SELECT * FROM business_runs WHERE business_system_id=? AND NOT EXISTS (
-      SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=business_runs.business_system_id)
-      ORDER BY created_at,id`).all(businessSystemId);
-    return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, externalId: row.external_id ?? undefined, idempotencyKey: row.idempotency_key ?? undefined, status: row.status, trigger: row.trigger,
-      metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at }));
+  async listBusinessRuns(businessSystemId: string, projectIds?: string[]): Promise<BusinessRun[]> {
+    const query = runWindowQueries(businessSystemId, projectIds);
+    const rows = await this.db.query(query.page).all(...query.params);
+    return rows.reverse().map(row => this.businessRunFromRow(row));
+  }
+
+  async businessRunWindow(systemId: string, projectIds: string[] | undefined, window: RunWindow | undefined, withUnits: boolean) {
+    return this.db.transaction(async db => {
+      const query = runWindowQueries(systemId, projectIds, window);
+      const runs = (await db.query(query.page).all(...query.params))
+        .map(row => ({ ...this.businessRunFromRow(row), units: [] as Pick<UnitRun, "id" | "unitId" | "status">[] }));
+      const total = window ? Number((await db.query(query.count).get(...query.countParams))!.total) : runs.length;
+      if (withUnits && runs.length) {
+        const byId = new Map(runs.map(run => [run.id, run]));
+        const units = runUnitQuery(systemId, projectIds, window && [...byId.keys()], false);
+        for (const row of await db.query(units.sql).all(...units.params)) {
+          byId.get(row.run_id)?.units.push({ id: row.id, unitId: row.unit_id, status: row.status });
+        }
+      }
+      return runWindowResult(runs, total, window);
+    });
   }
 
   async createUnitRun(input: { runId: string; unitId: string; inputs?: string[] }): Promise<UnitRun> {

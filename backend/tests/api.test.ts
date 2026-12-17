@@ -14,6 +14,73 @@ async function jsonResponse(response: Response) {
 }
 
 describe("Bun business backend", () => {
+  test("scoped assets and recent runs page in SQL and retain visible pinned details", async () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", clock: new FakeClock(), dispatchWork: false });
+    try {
+      const { store } = app;
+      const system = store.createBusinessSystem({ name: "Visible" });
+      const other = store.createBusinessSystem({ name: "Elsewhere" });
+      const project = store.createIntake({ name: "A", business_system_id: system.id });
+      const another = store.createIntake({ name: "B", business_system_id: system.id });
+      const outside = store.createIntake({ name: "Private", business_system_id: other.id });
+      for (const [id, projectId] of [["a", project.id], ["b", another.id], ["c", project.id], ["d", outside.id]]) {
+        store.addArtifact({ projectId, kind: "report", ref: "mao://" + id, metadata: {} }, id);
+      }
+      const get = async (path: string) => jsonResponse(await app.fetch(new Request("http://localhost" + path)));
+      const assetScope = "business_system_id=" + system.id;
+      const runs = "/api/v1/business-systems/" + system.id + "/runs";
+      const ids = ["r1", "r2", "r3", "r4", "r5"];
+      const unit = store.listBusinessUnits(system.id).find(unit => unit.projectId === project.id)!;
+      for (const id of ids) {
+        store.db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,created_at,updated_at) VALUES(?,?,?,'manual','t','t')")
+          .run(id, id === "r5" ? other.id : system.id, id === "r4" ? "failed" : "completed");
+        if (id <= "r3") store.db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,created_at,updated_at) VALUES(?,?,?,'completed','t','t')")
+          .run("unit-" + id, id, unit.id);
+      }
+      const statements: string[] = [];
+      const query = store.db.query.bind(store.db);
+      store.db.query = sql => { statements.push(sql); return query(sql); };
+      const first = await get("/api/web/assets/page?limit=2&" + assetScope);
+      expect(first.items.map((item: any) => item.id)).toEqual(["c", "b"]);
+      expect(first.total).toBe(3);
+      expect(statements.some(sql => /FROM artifacts a JOIN projects/.test(sql) && sql.includes("LIMIT ?"))).toBe(true);
+      expect(statements.filter(sql => /SELECT \* FROM projects WHERE id=\?/.test(sql))).toHaveLength(0);
+      const next = await get("/api/web/assets/page?limit=2&" + assetScope + "&cursor=" + first.olderCursor);
+      expect(next).toMatchObject({ items: [{ id: "a" }], total: 3, olderCursor: null });
+      expect((await get("/api/web/assets/page?project_id=" + project.id)).total).toBe(2);
+      const bootstrap = await get("/api/web/bootstrap?assetLimit=2&" + assetScope);
+      expect(bootstrap.assets).toEqual(first.items);
+      expect(bootstrap.assetTotal).toBe(3);
+      expect(bootstrap.status.runs).toEqual({ completed: 3, failed: 1 });
+      expect(statements.some(sql => sql.includes("GROUP BY r.status"))).toBe(true);
+      statements.length = 0;
+      const recent = await get(runs + "?limit=2&pinned=r1");
+      expect(recent).toMatchObject({ total: 4, items: [{ id: "r3" }, { id: "r4" }], pinned: { id: "r1", units: [{ id: "unit-r1" }] } });
+      expect(statements.some(sql => /ORDER BY r.created_at DESC,r.id DESC LIMIT \?/.test(sql))).toBe(true);
+      expect(statements.filter(sql => /FROM unit_runs ur/.test(sql))).toHaveLength(1);
+      expect((await get(runs + "?limit=2&pinned=r4")).pinned).toBeUndefined();
+      expect((await get(runs + "?limit=2&pinned=r5")).pinned).toBeUndefined();
+      const projected = await get(runs + "?limit=1&pinned=r4&project_id=" + project.id);
+      expect(projected).toMatchObject({ total: 3, items: [{ id: "r3" }] });
+      expect(projected.pinned).toBeUndefined();
+      expect((await get(runs)).map((item: any) => item.id)).toEqual(ids.slice(0, 4));
+      expect((await app.fetch(new Request("http://localhost" + runs + "?limit=0"))).status).toBe(400);
+      const prior = process.env.MAO_AUTH_SCOPES_JSON;
+      try {
+        process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ viewer: { role: "viewer", projects: [project.id] } });
+        statements.length = 0;
+        const visible = await jsonResponse(await app.fetch(new Request("http://remote.example/api/web/assets/page?" + assetScope,
+          { headers: { authorization: "Bearer viewer" } })));
+        expect(visible.items.map((item: any) => item.id)).toEqual(["c", "a"]);
+        expect(visible.total).toBe(2);
+        expect(statements.filter(sql => /SELECT \* FROM projects WHERE id=\?/.test(sql))).toHaveLength(0);
+      } finally {
+        if (prior === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+        else process.env.MAO_AUTH_SCOPES_JSON = prior;
+      }
+    } finally { await app.shutdown(); }
+  });
+
   test("scopes effort to the selected model, endpoint and Harness and clears an explicit override", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
     const query = async (model: string, extra = "") => (await app.fetch(new Request(

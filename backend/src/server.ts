@@ -1,5 +1,7 @@
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
+import { readRunWindow, runStatusQuery } from "./web-windows";
+import { registryLineActivity } from "./registry-line-activity";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { foremanMailboxOperation } from "./foreman-mailbox";
 import { foremanMailboxConfigurationTargets } from "./foreman-mailbox";
@@ -175,23 +177,33 @@ function canAccessSystem(principal: AuthPrincipal, businessSystemId: string): bo
   return !principal.scoped || principal.role === "admin" || Boolean(principal.businessSystems?.has("*") || principal.businessSystems?.has(businessSystemId));
 }
 
-function canAccessProject(principal: AuthPrincipal, store: SqliteStore, projectId: string): boolean {
+type ProjectLookup = { getProject(id: string): { businessSystemId?: string } | undefined };
+
+function canAccessProject(principal: AuthPrincipal, store: ProjectLookup, projectId: string): boolean {
   if (!principal.scoped || principal.role === "admin") return true;
   if (principal.projects?.has("*") || principal.projects?.has(projectId)) return true;
   const project = store.getProject(projectId);
   return Boolean(project?.businessSystemId && (principal.businessSystems?.has("*") || principal.businessSystems?.has(project.businessSystemId)));
 }
 
-function canAccessBusinessSystem(principal: AuthPrincipal, store: SqliteStore, businessSystemId: string): boolean {
+function canAccessBusinessSystem(principal: AuthPrincipal, store: ProjectLookup, businessSystemId: string): boolean {
   // A business-system endpoint exposes the whole system graph and all of its
   // projects. A project grant therefore cannot be widened into a system
   // grant by discovering the project's parent system.
   return canAccessSystem(principal, businessSystemId);
 }
 
-function canViewBusinessSystemProjection(principal: AuthPrincipal, store: SqliteStore, businessSystemId: string): boolean {
+function projectAssignments(store: Pick<SqliteStore, "db">, systemId?: string) {
+  const scope = systemId === undefined ? "" : " AND business_system_id=?";
+  return store.db.query<{ id: string; business_system_id: string | null }>(`
+    SELECT id,business_system_id FROM projects WHERE NOT EXISTS (
+      SELECT 1 FROM business_recycle_bin recycle WHERE recycle.business_system_id=projects.business_system_id)
+      ${scope} ORDER BY created_at,id`).all(...(systemId === undefined ? [] : [systemId]));
+}
+
+function canViewBusinessSystemProjection(principal: AuthPrincipal, store: ProjectLookup & Pick<SqliteStore, "db">, businessSystemId: string): boolean {
   return canAccessBusinessSystem(principal, store, businessSystemId)
-    || store.listProjects(businessSystemId).some((project) => canAccessProject(principal, store, project.id));
+    || projectAssignments(store, businessSystemId).some(project => principal.projects?.has("*") || principal.projects?.has(project.id));
 }
 
 function canMutate(principal: AuthPrincipal, role: "foreman" | "operator" = "operator"): boolean {
@@ -200,21 +212,13 @@ function canMutate(principal: AuthPrincipal, role: "foreman" | "operator" = "ope
 
 function visibleBusinessSystemIds(principal: AuthPrincipal | undefined, store: SqliteStore): Set<string> | undefined {
   if (!principal?.scoped || principal.role === "admin") return undefined;
-  const systems = new Set(store.listBusinessSystems()
-    .filter((system) => canViewBusinessSystemProjection(principal, store, system.id))
-    .map((system) => system.id));
-  for (const project of store.listProjects()) {
-    if (project.businessSystemId && canAccessProject(principal, store, project.id)) systems.add(project.businessSystemId);
-  }
+  const granted = new Set(projectAssignments(store).flatMap(({ id, business_system_id }) =>
+    business_system_id && (principal.projects?.has("*") || principal.projects?.has(id) || canAccessSystem(principal, business_system_id))
+      ? [business_system_id] : []));
+  const systems = new Set(store.listBusinessSystemSummaries()
+    .filter(system => granted.has(system.id) || canAccessSystem(principal, system.id)).map(system => system.id));
+  for (const id of granted) systems.add(id);
   return systems;
-}
-
-function visibleProjectIds(principal: AuthPrincipal | undefined, store: SqliteStore, systems: Set<string> | undefined): Set<string> | undefined {
-  if (!systems) return undefined;
-  return new Set(store.listProjects()
-    .filter((project) => project.businessSystemId && systems.has(project.businessSystemId)
-      && (!principal?.scoped || canAccessProject(principal, store, project.id)))
-    .map((project) => project.id));
 }
 
 function scopedFactoryGraph<T extends { nodes?: Array<{ id: string }>; edges?: Array<{ source: string; target: string }> }>(graph: T, systems: Set<string> | undefined): T {
@@ -269,32 +273,25 @@ function scopedTalkMessages(store: SqliteStore, limit: number, principal: AuthPr
   }).slice(-limit);
 }
 
-function webProjectIds(store: SqliteStore, principal: AuthPrincipal | undefined, systems: Set<string> | undefined, filter: WebReadScope) {
-  const allowed = visibleProjectIds(principal, store, systems);
-  if (!filter.systemId && !filter.projectId) return allowed;
-  return new Set(store.listProjects(filter.systemId)
-    .map(({ id }) => id)
-    .filter((id) => (!filter.projectId || id === filter.projectId) && (!allowed || allowed.has(id))));
+function webProjectIds(store: SqliteStore, principal: AuthPrincipal | undefined, systems: Set<string> | undefined, filter: WebReadScope = {}) {
+  if (!systems && !filter.systemId && !filter.projectId) return undefined;
+  return new Set(projectAssignments(store, filter.systemId)
+    .filter(({ id, business_system_id }) => (!filter.projectId || filter.projectId === id)
+      && (!systems || business_system_id && systems.has(business_system_id)
+        && (!principal?.scoped || principal.projects?.has("*") || principal.projects?.has(id) || canAccessSystem(principal, business_system_id))))
+    .map(({ id }) => id));
 }
 
 function scopedAssets(store: SqliteStore, limit: number, projectIds: Set<string> | undefined) {
   if (!projectIds) return webAssets(store, limit);
-  const records = store.listAllArtifacts().filter((record) => projectIds.has(record.projectId));
-  return projectWebAssets(store, records.slice(-limit), []);
+  const { records } = store.projectAssetWindow([...projectIds], limit);
+  return projectWebAssets(store, records.reverse(), []);
 }
 
 function scopedAssetPage(store: SqliteStore, limit: number, older: AssetCursor | undefined, projectIds: Set<string> | undefined) {
   if (!projectIds) return undefined;
-  const records = store.listAllArtifacts()
-    .filter((record) => projectIds.has(record.projectId))
-    .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
-  const eligible = older?.source === "business"
-    ? records.filter((record) => record.createdAt < older.createdAt || (record.createdAt === older.createdAt && record.id < older.id))
-    : records;
-  const selected = eligible.slice(-limit);
-  const first = selected[0];
-  const next = first && eligible.length > selected.length ? { source: "business" as const, createdAt: first.createdAt, id: first.id } : null;
-  return { items: projectWebAssets(store, selected.reverse(), []), total: records.length, older: next };
+  const page = store.projectAssetWindow([...projectIds], limit, older);
+  return { items: projectWebAssets(store, page.records, []), total: page.total, older: page.older };
 }
 
 function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincipal | undefined, store: SqliteStore): {
@@ -2185,11 +2182,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (projectId !== null && (store.getProject(projectId)?.businessSystemId !== systemId || (principal && !canAccessProject(principal, store, projectId)))) {
         return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行项目权限" }, 403);
       }
-      return response(store.listBusinessRunsWithUnits(systemId).flatMap((run) => {
-        const units = run.units.filter((unit) => projectId === null || store.getBusinessUnit(unit.unitId)?.projectId === projectId);
-        if (projectId !== null) return units.length ? [{ id: run.id, status: run.status, trigger: run.trigger, units: units.map(publicUnitRun) }] : [];
-        return [{ ...publicBusinessRun(run), units: units.map(publicUnitRun) }];
-      }));
+      const window = readRunWindow(url);
+      if (window === null) return response({ error: "invalid run limit" }, 400);
+      const page = store.businessRunWindow(systemId, projectId === null ? undefined : [projectId], window);
+      const projectRun = (run: typeof page.items[number]) => ({
+        ...(projectId === null ? publicBusinessRun(run) : { id: run.id, status: run.status, trigger: run.trigger }),
+        units: run.units.map(publicUnitRun),
+      });
+      const items = page.items.map(projectRun);
+      return response(window ? { items, total: page.total, pinned: page.pinned && projectRun(page.pinned) } : items);
     }
     if (runsMatch && request.method === "POST") {
       if (principal?.scoped && !canMutate(principal, "operator")) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有启动业务运行权限" }, 403);
@@ -3738,7 +3739,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (url.pathname === "/api/web/assets" && request.method === "GET") {
       const limit = Math.trunc(Math.max(1, Number(url.searchParams.get("limit") ?? 100)));
       const systems = visibleBusinessSystemIds(principal, store);
-      return response(scopedAssets(store, Number.isSafeInteger(limit) ? limit : 100, visibleProjectIds(principal, store, systems)));
+      return response(scopedAssets(store, Number.isSafeInteger(limit) ? limit : 100, webProjectIds(store, principal, systems)));
     }
     if (url.pathname === "/api/web/assets/page" && request.method === "GET") {
       const limit = assetPageLimit(url.searchParams.get("limit") ?? "50");
@@ -3869,11 +3870,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const hiddenWorkareas = store.listBusinessSystems()
         .filter((system) => businessSystemHidden(system) && (!systems || systems.has(system.id)))
         .map((system) => ({ id: system.id, name: system.name, description: system.description, status: system.status, hidden: true }));
-      const runs = new Map<string, number>();
-      for (const systemId of visibleSystems) {
-        if (principal && !canAccessSystem(principal, systemId)) continue;
-        for (const run of store.listBusinessRuns(systemId)) runs.set(run.status, (runs.get(run.status) ?? 0) + 1);
-      }
+      const statuses = runStatusQuery(visibleSystems.filter(id => !principal || canAccessSystem(principal, id)));
+      const runs = new Map(store.db.query<{ status: string; total: number }>(statuses.sql)
+        .all(...statuses.params).map(row => [row.status, Number(row.total)]));
       const running = countRunningFactoryWorkstations(factoryGraph.nodes);
       const completed = Number(runs.get("completed") ?? runs.get("SUCCEEDED") ?? 0);
       const exceptions = Number(runs.get("failed") ?? runs.get("FAILED") ?? 0)
@@ -4254,8 +4253,9 @@ function projectWebAssets(store: SqliteStore, records: Artifact[], archived: Art
   });
   const grants = new Map(store.artifactFileGrants(null, records.map(({ id }) => id))
     .map(({ artifactId, position, digest }) => [`${artifactId}:${position}`, digest]));
+  const projects = store.assetProjects(records);
   const business = records.map((record) => {
-    const project = store.getProject(record.projectId);
+    const project = projects.get(record.projectId);
     return {
       ...(record.kind === "project.source" ? { project_source: publicProjectSourceDetails(project) } : {}),
       id: record.id,
@@ -4316,16 +4316,15 @@ async function factoryGraphProjection(store: SqliteStore, storageRoot: string) {
   if (!snapshot) return businessGraph;
   const recycledIds = new Set(store.db.query<{ business_system_id: string }>("SELECT business_system_id FROM business_recycle_bin").all().map(row => row.business_system_id));
   const lineKeys = snapshot.keys("Line").filter(key => !recycledIds.has(key));
-  const businessRuns = businessRunFactsByLine(store, lineKeys);
+  const activity = registryLineActivity(store, lineKeys, "factory");
   const activeByLine = legacyActiveUnitsByLine(store);
 
   const lines = lineKeys.map((lineKey, index) => {
     const document = snapshot.doc(lineKey);
     const spec = document?.spec && typeof document.spec === "object" ? document.spec as Record<string, unknown> : {};
     const metadata = document?.metadata && typeof document.metadata === "object" ? document.metadata as Record<string, unknown> : {};
-    const runs = [...legacyRunsForLine(store, lineKey), ...(businessRuns.get(lineKey) ?? [])]
-      .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
-    const latest = runs.at(-1);
+    const facts = activity.get(lineKey);
+    const latest = facts?.latest;
     const status = lineStatus(latest?.state);
     const steps = spec.steps && typeof spec.steps === "object" && !Array.isArray(spec.steps) ? Object.keys(spec.steps) : [];
     const references = lineReferences(snapshot, spec);
@@ -4342,9 +4341,9 @@ async function factoryGraphProjection(store: SqliteStore, storageRoot: string) {
         stations: references.stations,
         machines: references.machines,
         active: activeByLine.get(lineKey) ?? 0,
-        runs: runs.length,
+        runs: facts?.runs ?? 0,
         latest: latest?.id ?? null,
-        exception: runs.filter((run) => ["FAILED", "FAILING"].includes(run.state.toUpperCase())).length,
+        exception: facts?.exceptions ?? 0,
       },
     };
   });
@@ -4421,8 +4420,6 @@ async function factoryRegistrySnapshot(store: SqliteStore, storageRoot: string):
   return undefined;
 }
 
-type LegacyLineRun = { id: string; line: string; state: string; createdAt: string; updatedAt: string };
-
 function legacyActiveUnitsByLine(store: SqliteStore): Map<string, number> {
   const database = store.legacy ?? store.db;
   if (!hasTable(database, "runs") || !hasTable(database, "run_nodes") || !hasTable(database, "jobs")) return new Map();
@@ -4441,19 +4438,6 @@ function legacyActiveUnitsByLine(store: SqliteStore): Map<string, number> {
   return new Map([...lineNodes].map(([line, ids]) => [line, ids.size]));
 }
 
-function legacyRunsForLine(store: SqliteStore, line: string): LegacyLineRun[] {
-  const database = store.legacy ?? store.db;
-  const short = line.includes(":") ? line.slice(line.indexOf(":") + 1) : line;
-  try {
-    if (!hasTable(database, "runs")) return [];
-    return database.query<any>("SELECT id,line,state,created_at,updated_at FROM runs WHERE line IN (?, ?) ORDER BY created_at, id").all(line, short).map((row: any) => ({
-      id: String(row.id), line: String(row.line), state: String(row.state), createdAt: String(row.created_at), updatedAt: String(row.updated_at),
-    }));
-  } catch {
-    return [];
-  }
-}
-
 function lineStatus(state: string | undefined): string {
   if (!state) return "unknown";
   // FAILING is an exception state even though the run may still be active.
@@ -4462,22 +4446,6 @@ function lineStatus(state: string | undefined): string {
   if (["PENDING", "RUNNING", "CANCELLING", "QUEUED"].includes(normalized)) return normalized === "QUEUED" ? "waiting" : "running";
   if (["SUCCEEDED", "COMPLETED"].includes(normalized)) return "ready";
   return normalized.toLowerCase();
-}
-
-function businessRunFactsByLine(store: SqliteStore, lineKeys: string[]): Map<string, LegacyLineRun[]> {
-  const found = new Map<string, LegacyLineRun[]>();
-  const byRef = new Map(lineKeys.flatMap((key) => [[key, key], [key.slice(key.indexOf(":") + 1), key]]));
-  for (const system of store.listBusinessSystems()) {
-    const kernel = system.metadata.kernel;
-    if (!kernel || typeof kernel !== "object" || Array.isArray(kernel)) continue;
-    const line = (kernel as Record<string, unknown>).line;
-    if (typeof line !== "string") continue;
-    const lineKey = byRef.get(line);
-    if (!lineKey) continue;
-    const facts = store.listBusinessRuns(system.id).map((run) => ({ id: run.id, line: lineKey, state: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt }));
-    if (facts.length) found.set(lineKey, [...(found.get(lineKey) ?? []), ...facts]);
-  }
-  return found;
 }
 
 function lineName(lineKey: string): string {
@@ -4545,9 +4513,7 @@ async function registryWorkareaProjection(store: SqliteStore, storageRoot: strin
     machines.add(machine);
     internalSteps.push({ name: stepName, station: stationKey, operator: runtime, machine, status: "unknown" });
   }
-  const runFacts = [...legacyRunsForLine(store, lineKey), ...(businessRunFactsByLine(store, [lineKey]).get(lineKey) ?? [])]
-    .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
-  const latest = runFacts.at(-1);
+  const latest = registryLineActivity(store, [lineKey], "workarea").get(lineKey)?.latest;
   const status = lineStatus(latest?.state);
   for (const step of internalSteps) step.status = status;
   const operatorId = "Operator:" + lineKey;
