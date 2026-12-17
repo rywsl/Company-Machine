@@ -38,7 +38,7 @@ On a Harness credential card, check the target profile. In **API Key**, choose a
 
 To authorize one Operator to use the Foreman key, choose **授权厂长 Key** in the same menu. Check the business, Operator and named profile, then select **授权给指定 Operator**. The Operator must already be bound to a named profile with the same Harness, effective model, protocol and service endpoint. You can revoke access. The Operator never receives the Foreman key itself.
 
-In a narrow chat panel, settings wrap onto additional lines below the message box. The factory and each production unit have separate drafts. Closing and reopening the panel preserves unsent text, files, references and the conversation you selected. You can start writing the next message while the previous one sends. Your new edits stay in the draft. Drafts are held in memory until you reload or close the page.
+In a narrow chat panel, settings wrap onto additional lines below the message box. Foreman chat is shared across the factory. When you enter a production unit or return to the factory, your selected conversation, progress, replies and tool history stay visible. New messages default to the current unit. Follow-ups keep the original conversation’s business scope. Switching units or closing and reopening the panel preserves unsent text, files and references. You can start writing the next message while the previous one sends. Your new edits stay in the draft. Drafts are held in memory until you reload or close the page.
 
 ## 3. Review the plan and graph
 

@@ -367,20 +367,18 @@ export function ForemanCopilotDock({
     const id = talkInboxId(message, turns);
     return id ? [id] : [];
   }));
-  const inboxKey = historyInboxes.size ? JSON.stringify([...historyInboxes].slice(-80).sort()) : "";
-  const systemId = scope?.business_system_id;
-  const projectId = scope?.project_id;
-  const timelineKey = JSON.stringify([systemId, projectId, inboxKey]);
+  // The visible inboxes own their timeline, independent of the open workarea.
+  const timelineKey = historyInboxes.size ? JSON.stringify([...historyInboxes].slice(-80).sort()) : "";
   const activeTimeline = [...runningIds].some(id => historyInboxes.has(id));
   const [timeline, setTimeline] = useState<{ key: string; events: EventRecord[] }>({ key: "", events: [] });
   const lastPage = useRef<{ key: string; events: EventRecord[]; cursor: number } | null>(null);
   useEffect(() => {
-    if (!open || !inboxKey) {
+    if (!open || !timelineKey) {
       lastPage.current = null;
       return;
     }
     const controller = new AbortController();
-    const ids: string[] = JSON.parse(inboxKey);
+    const ids: string[] = JSON.parse(timelineKey);
     const prior = lastPage.current?.key === timelineKey ? lastPage.current : null;
     let cursor = prior?.cursor ?? 0;
     let events: EventRecord[] = prior?.events ?? [];
@@ -390,7 +388,7 @@ export function ForemanCopilotDock({
       try {
         let more: boolean;
         do {
-          const page = await getForemanTimeline(ids, cursor, controller.signal, { business_system_id: systemId, project_id: projectId });
+          const page = await getForemanTimeline(ids, cursor, controller.signal);
           if (controller.signal.aborted) return;
           if (page.items.length) events = events.concat(page.items);
           cursor = page.cursor;
@@ -409,7 +407,7 @@ export function ForemanCopilotDock({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [activeTimeline, inboxKey, open, projectId, systemId, timelineKey]);
+  }, [activeTimeline, open, timelineKey]);
   const usingLogWindow = timeline.key !== timelineKey;
   const timelineEvents = usingLogWindow ? bootstrap.logs : timeline.events;
   const timelineByInbox = useMemo(() => collectForemanTimeline(timelineEvents), [timelineEvents]);
@@ -489,7 +487,7 @@ export function ForemanCopilotDock({
     setContinuing(turn.id);
     setContinueError(undefined);
     try {
-      const result = await continueForemanSession(turn.id, scope);
+      const result = await continueForemanSession(turn.id);
       onRetried(result.foremanTurn, result.message ?? message);
     } catch (cause) {
       setContinueError({ id: turn.id, message: cause instanceof Error ? cause.message : "继续会话失败" });
@@ -744,7 +742,7 @@ export function ForemanCopilotDock({
     setContinuing(id);
     setContinueError(undefined);
     try {
-      const result = await retryCancelledForemanSession(id, scope);
+      const result = await retryCancelledForemanSession(id);
       onRetried(result.foremanTurn, result.message);
       if (draft.getSnapshot().history === selected) {
         draft.update({ history: { foremanTurn: result.foremanTurn, message: result.message, messages: [result.message], retryAvailable: false } });
@@ -832,7 +830,7 @@ export function ForemanCopilotDock({
       )}
 
       {showHistory && (
-        <ForemanHistoryList scope={scope} selectedId={selectedId}
+        <ForemanHistoryList selectedId={selectedId}
           statusLabel={turn => foremanTurnStatus[turn.status]?.label ?? turn.status}
           onSelect={item => {
             draft.update({ history: item, target: undefined });
@@ -885,7 +883,7 @@ export function ForemanCopilotDock({
         </details>
       )}
 
-      {!showHistory && <TalkHistory key={selectedId ?? scopeTitle} viewport={historyViewport}>
+      {!showHistory && <TalkHistory key={selectedId} viewport={historyViewport}>
         {groups.map(group => {
           const { key, inboxId, source, turn, view, runTarget } = group;
           const pendingUpload = turn?.status === "paused" ? uploadsByInbox.get(turn.id) : undefined;

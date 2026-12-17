@@ -13,10 +13,12 @@ interface Draft {
 }
 
 const emptyInput = { text: "", mentionQuery: null };
+// Reuse the existing factory-wide reset boundary across workarea navigation.
+const boundaryKey = 'mao.foreman.session.""';
 
-function readBoundary(key: string): ForemanBoundary {
+function readBoundary(): ForemanBoundary {
   try {
-    const stored = JSON.parse(localStorage.getItem(key) ?? "null");
+    const stored = JSON.parse(localStorage.getItem(boundaryKey) ?? "null");
     if (stored && typeof stored.resetAt === "string" && Array.isArray(stored.inboxes) && Array.isArray(stored.messages)) {
       return { resetAt: stored.resetAt, inboxes: new Set(stored.inboxes), messages: new Set(stored.messages) };
     }
@@ -27,9 +29,9 @@ function readBoundary(key: string): ForemanBoundary {
   }
 }
 
-function createDraft(scope: string) {
-  const key = `mao.foreman.session.${JSON.stringify(scope)}`;
-  let draft: Draft = { input: emptyInput, attachments: [], references: [], sending: false, startingNewSession: false, boundary: readBoundary(key) };
+// Each App owns one draft. Only the open composer subscribes to keystrokes.
+export function createForemanDraft() {
+  let draft: Draft = { input: emptyInput, attachments: [], references: [], sending: false, startingNewSession: false, boundary: readBoundary() };
   const listeners = new Set<() => void>();
   const update = (patch: Partial<Draft>) => {
     draft = { ...draft, ...patch };
@@ -44,7 +46,7 @@ function createDraft(scope: string) {
     update,
     newSession(boundary: ForemanBoundary, submitted: Draft) {
       try {
-        localStorage.setItem(key, JSON.stringify({ resetAt: boundary.resetAt, inboxes: [...boundary.inboxes], messages: [...boundary.messages] }));
+        localStorage.setItem(boundaryKey, JSON.stringify({ resetAt: boundary.resetAt, inboxes: [...boundary.inboxes], messages: [...boundary.messages] }));
       } catch { /* Keep the new session in memory when storage is unavailable. */ }
       this.sent(submitted);
       update({ history: undefined, boundary });
@@ -66,17 +68,4 @@ function createDraft(scope: string) {
   };
 }
 
-export type ForemanDraft = ReturnType<typeof createDraft>;
-
-// The App owns the drafts while only the open composer subscribes to keystrokes.
-export function createForemanDrafts() {
-  const drafts = new Map<string, ForemanDraft>();
-  return (scope: string) => {
-    let draft = drafts.get(scope);
-    if (!draft) {
-      draft = createDraft(scope);
-      drafts.set(scope, draft);
-    }
-    return draft;
-  };
-}
+export type ForemanDraft = ReturnType<typeof createForemanDraft>;

@@ -6,6 +6,18 @@ export function talkInboxId(message: TalkMessage, turns: Record<string, ForemanT
   return typeof explicit === "string" ? explicit : message.id ? turns[message.id]?.id : undefined;
 }
 
+// An append belongs to the original turn even when it started outside any unit.
+// The execution prompt can have a different inbox from the selected plan.
+export function foremanAppendScope(inboxId: string, talk: TalkMessage[], turns: Record<string, ForemanTurn>, selected?: ForemanHistoryItem) {
+  const matches = (message: TalkMessage) => !isForemanReply(message) && talkInboxId(message, turns) === inboxId;
+  const source = selected?.messages.find(matches) ?? talk.find(matches) ?? selected?.message;
+  const metadata = source?.metadata;
+  return {
+    business_system_id: typeof metadata?.business_system_id === "string" ? metadata.business_system_id : undefined,
+    project_id: typeof metadata?.project_id === "string" ? metadata.project_id : undefined,
+  };
+}
+
 export interface ForemanBoundary {
   resetAt: string;
   inboxes: Set<string>;

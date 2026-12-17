@@ -58,7 +58,7 @@ import {
   sendConstitutionToForeman,
   sendTalk,
   setForemanPlanMode,
-  subscribeToEvents,
+  subscribeToWorkspaceEvents,
   updateBusinessSystemControl,
   updateProjectSource,
   verifyHarness,
@@ -71,7 +71,8 @@ import { BusinessBundleExport, BusinessPackageExport, BusinessPackagePanel } fro
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
-import { createForemanDrafts } from "./foreman-draft";
+import { createForemanDraft } from "./foreman-draft";
+import { foremanAppendScope } from "./foreman-talk-history";
 import { foremanTurnStatus, mergeForemanTurn } from "./foreman-turn-presentation";
 import { isProjectUploadCard } from "./project-upload";
 import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
@@ -4424,7 +4425,7 @@ export function App(): ReactElement {
     if (page === "browser" && browserPreferences.status && !(browserAuthorization ? browserPreferences.status.enabled : showBrowserWorkbench)) setPage(priorPage.current);
   }, [page, browserPreferences.status, showBrowserWorkbench, browserAuthorization]);
   const [talk, setTalk] = useState<TalkMessage[]>([]);
-  const [draftForScope] = useState(createForemanDrafts);
+  const [foremanDraft] = useState(createForemanDraft);
   const [settingsSection, setSettingsSection] = useState<string>();
   const [logCategory, setLogCategory] = useState<WebLogCategory>("all");
   const [harnessConfigRole, setHarnessConfigRole] = useState<"operator" | "foreman" | null>(null);
@@ -4441,6 +4442,7 @@ export function App(): ReactElement {
   const [foremanTurns, setForemanTurns] = useState<Record<string, ForemanTurn>>({});
   const cancelledTurns = useRef(new Set<string>());
   const [eventStart, setEventStart] = useState<{ scopeKey: string; cursor: string }>();
+  const foremanCursor = useRef<number | null>(null);
   const liveEventCursor = useRef<{ scopeKey: string; seq: number } | null>(null);
   const [workareaRevision, setWorkareaRevision] = useState(0);
   const [factoryGraphRevision, setFactoryGraphRevision] = useState(0);
@@ -4456,7 +4458,6 @@ export function App(): ReactElement {
   const bootstrapRequest = useRef<AbortController | null>(null);
   const logCursor = useRef<number | undefined>(undefined);
   const scopeKey = scope === "workarea" ? workarea ?? "" : "";
-  const foremanDraft = draftForScope(scopeKey);
   const registryWorkarea = Boolean(
     bootstrap?.graph.factory.nodes.find((node) => node.id === scopeKey)?.metadata?.line,
   );
@@ -4538,6 +4539,30 @@ export function App(): ReactElement {
     setBootstrap((current) => current ? { ...current, foreman: { ...current.foreman, planMode: enabled } } : current);
   }, []);
 
+  // Workarea snapshots describe the canvas. Only a factory snapshot can
+  // replace the shared conversation, including its plans and active turns.
+  const applySnapshot = useCallback((next: Bootstrap, keepLogs: boolean) => {
+    const currentConversation = !activeWebScope() && Number(next.eventCursor ?? 0) >= (foremanCursor.current ?? 0);
+    setBootstrap((current) => {
+      if (!current) return next;
+      return {
+        ...next,
+        logs: keepLogs ? current.logs : next.logs,
+        ...(!currentConversation && {
+          talk: current.talk, foremanTurns: current.foremanTurns, foremanPlans: current.foremanPlans,
+          pendingForemanReplies: current.pendingForemanReplies,
+          foreman: { ...next.foreman, planMode: current.foreman.planMode },
+        }),
+      };
+    });
+    if (!currentConversation) return;
+    setTalk(next.talk ?? []);
+    setForemanTurns(Object.fromEntries((next.foremanTurns ?? []).map((turn) => [turn.messageId, turn])));
+    cancelledTurns.current = new Set(
+      (next.foremanTurns ?? []).filter(({ status }) => status === "cancelled").map(({ id }) => id),
+    );
+  }, [activeWebScope]);
+
   const retry = useCallback(async () => {
     bootstrapRequest.current?.abort();
     const request = new AbortController();
@@ -4549,20 +4574,10 @@ export function App(): ReactElement {
       const seq = Number(next.eventCursor ?? 0);
       const live = liveEventCursor.current;
       const newScope = live?.scopeKey !== scopeKey;
-      const snapshotIsCurrent = newScope || seq >= live.seq;
       setError("");
-      setBootstrap((current) => snapshotIsCurrent || !current ? next : {
-        ...next, talk: current.talk, logs: current.logs,
-        foreman: { ...next.foreman, planMode: current.foreman.planMode }, foremanPlans: current.foremanPlans,
-      });
-      if (snapshotIsCurrent) {
-        setTalk(next.talk ?? []);
-        setForemanTurns(Object.fromEntries((next.foremanTurns ?? []).map((turn) => [turn.messageId, turn])));
-        cancelledTurns.current = new Set(
-          (next.foremanTurns ?? []).filter(({ status }) => status === "cancelled").map(({ id }) => id),
-        );
-      }
-      if (newScope) {
+      applySnapshot(next, !newScope && seq < live.seq);
+      if (foremanCursor.current === null) {
+        foremanCursor.current = seq;
         setLiveReplies(
           Object.fromEntries(
             Object.entries(next.pendingForemanReplies ?? {})
@@ -4579,6 +4594,8 @@ export function App(): ReactElement {
               ]),
           ),
         );
+      }
+      if (newScope) {
         liveEventCursor.current = { scopeKey, seq };
         logCursor.current = next.logs.reduce<number | undefined>(
           (highest, event) => (event.seq === undefined ? highest : Math.max(highest ?? 0, event.seq)),
@@ -4594,7 +4611,7 @@ export function App(): ReactElement {
       if (liveEventCursor.current?.scopeKey !== scopeKey) setBootstrapFailure({ scopeKey, message });
       else setError(message);
     }
-  }, [activeWebScope, scopeKey]);
+  }, [activeWebScope, applySnapshot, scopeKey]);
 
   const updateOperatorNode = useCallback((unitId: string, binding: OperatorBindingView) => {
     setWorkareaGraph((current) =>
@@ -4664,7 +4681,7 @@ export function App(): ReactElement {
             setLiveReplies((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== turn.id)));
           } else if (turn.status === "claimed" || turn.status === "processing") {
             try {
-              const messages = await getTalk(activeWebScope(), signal);
+              const messages = await getTalk(signal);
               if (signal.aborted) return;
               setTalk((current) => {
                 if (current.some(({ id }) => id === turn.messageId)) return current;
@@ -4819,7 +4836,7 @@ export function App(): ReactElement {
           return;
         }
         if (normalized.includes("talk")) {
-          const messages = await getTalk(activeWebScope(), signal);
+          const messages = await getTalk(signal);
           if (signal.aborted) return;
           setTalk(messages);
           setBootstrap((current) => (current ? { ...current, talk: messages } : current));
@@ -4838,7 +4855,7 @@ export function App(): ReactElement {
             type === "run.unit.waiting_resources"
           ) {
             const next = await getBootstrap(activeWebScope(), signal);
-            if (!signal.aborted) setBootstrap((current) => (current ? { ...next, logs: current.logs } : next));
+            if (!signal.aborted) applySnapshot(next, true);
             return;
           }
           return;
@@ -4860,16 +4877,13 @@ export function App(): ReactElement {
           normalized.includes("platform.settings")
         ) {
           const next = await getBootstrap(activeWebScope(), signal);
-          if (signal.aborted) return;
-          setBootstrap((current) => (current ? { ...next, logs: current.logs } : next));
-          setTalk(next.talk ?? []);
-          for (const turn of next.foremanTurns ?? []) rememberTurn(turn);
+          if (!signal.aborted) applySnapshot(next, true);
         }
       } catch {
         // SSE is an enhancement. The initial page remains usable while a later event is retried.
       }
     },
-    [activeWebScope, rememberPlan, rememberPlanMode, rememberTurn, updateOperatorNode],
+    [activeWebScope, applySnapshot, rememberPlan, rememberPlanMode, rememberTurn, updateOperatorNode],
   );
 
   useEffect(() => {
@@ -4919,17 +4933,16 @@ export function App(): ReactElement {
         void refreshLogs();
       }, 80);
     }
-    const close = subscribeToEvents(
+    const close = subscribeToWorkspaceEvents(
+      activeWebScope(), Number(eventStart.cursor), foremanCursor,
+      (event) => void refreshLive(controller.signal, event.type, event.data),
       (event) => {
         if (event.id && /^\d+$/.test(event.id)) liveEventCursor.current = { scopeKey, seq: Number(event.id) };
         scheduleLogs();
-        void refreshLive(controller.signal, event.type, event.data);
       },
       (detail) => {
         setConnection((current) => (detail?.fatal ? "exception" : current === "exception" ? current : "degraded"));
       },
-      eventStart.cursor,
-      activeWebScope(),
       () => {
         setConnection("connected");
         setScheduledTaskRevision((revision) => revision + 1);
@@ -5239,16 +5252,10 @@ export function App(): ReactElement {
     try {
       const referencedScopes = new Set((attachedRefs ?? []).map((reference) => reference.businessSystemId).filter(Boolean));
       const refScope = referencedScopes.size === 1 ? [...referencedScopes][0] : undefined;
-      const selected = foremanDraft.getSnapshot().history;
-      const source = appendToInboxId && selected
-        ? (selected.messages.find(message => message.metadata?.inbox_id === appendToInboxId) ?? selected.message).metadata
-        : undefined;
-      const targetScope = source ? {
-        business_system_id: typeof source.business_system_id === "string" ? source.business_system_id : undefined,
-        project_id: typeof source.project_id === "string" ? source.project_id : undefined,
-      } : referencedScopes.size > 1 ? undefined : refScope ? { business_system_id: refScope } : activeWebScope();
+      const targetScope = appendToInboxId
+        ? foremanAppendScope(appendToInboxId, talk, foremanTurns, foremanDraft.getSnapshot().history)
+        : referencedScopes.size > 1 ? undefined : refScope ? { business_system_id: refScope } : activeWebScope();
       const response = await sendTalk(text, targetScope, attachedRefs, appendToInboxId, attachments);
-      if (liveEventCursor.current?.scopeKey !== scopeKey) return;
       if (response.foremanTurn) rememberTurn(response.foremanTurn,
         appendToInboxId && response.foremanTurn.status === "queued" ? "foreman.message.requeued" : undefined);
       setTalk((items) => (items.some((item) => item.id === response.message.id) ? items : [...items, response.message]));
@@ -5516,13 +5523,12 @@ export function App(): ReactElement {
       {foremanOpen && bootstrap && (
         <div className="global-foreman-overlay">
           <ForemanCopilotDock
-            key={scopeKey}
             open={foremanOpen}
             scopeTitle="全局工厂"
             scope={activeWebScope()}
             bootstrap={bootstrap}
-            talk={scopeReady ? [...talk, ...Object.values(liveReplies)] : []}
-            turns={scopeReady ? foremanTurns : {}}
+            talk={[...talk, ...Object.values(liveReplies)]}
+            turns={foremanTurns}
             draft={foremanDraft}
             onOpenRun={setForemanRun}
             onAddReference={handleAskForeman}

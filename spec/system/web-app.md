@@ -26,7 +26,9 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/harness-settings.ts#containerNetwork`
 - 实现：`frontend/src/App.tsx#visibleMaoTop`
 - 实现：`frontend/src/App.tsx#AssetsPage`
-- 实现：`frontend/src/foreman-draft.ts#createForemanDrafts`
+- 实现：`frontend/src/foreman-draft.ts#createForemanDraft`
+- 实现：`frontend/src/foreman-talk-history.ts#foremanAppendScope`
+- 实现：`frontend/src/api.ts#subscribeToWorkspaceEvents`
 - 实现：`frontend/src/foreman-talk-history.ts#foremanConversation`
 - 实现：`frontend/src/foreman-talk-history.ts#newForemanBoundary`
 - 实现：`frontend/src/components/ForemanCopilotDock.tsx#timelinesForReplies`
@@ -104,7 +106,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 边包含 `id`、`source`、`target`、`kind` 和可选的条件、状态与元数据。只渲染有事实依据且两端可见的边。工厂连线与单元内依赖分开处理。
 - 创建运行时分别提交 `parameters`、`raw_inputs` 和 `upstream_inputs`。参数按生效图声明的类型与约束校验。模式为 `debug` 或 `start`。详情按运行、工位、尝试和会话关联输入、输出、错误及等待记录。
 - 计划卡按 `inboxId` 和 `version` 识别计划。提交执行请求带当前版本。消息和时间线通过收件轮次关联。状态、时间与文本增量来自服务端记录。
-- 厂长历史接口按当前权限、`business_system_id` 和 `project_id` 筛选会话，以原始轮次创建时间和标识倒序分页。默认每页 30 条，最多 100 条，返回 `items` 和 `nextCursor`。每项含原始消息、追加消息、回复和轮次状态；计划及其执行轮合并为一项。已取消的会话附重试资格，重试时再次检查权限和来源。历史涵盖所有状态，不受最近对话条数和取消时间限制。
+- 厂长面板读取当前账号在工厂内有权查看的全部会话。历史、工具及邮箱时间线、继续和重试请求均不附加当前生产单元筛选。历史接口仍按当前权限和调用方显式指定的 `business_system_id`、`project_id` 筛选会话，以原始轮次创建时间和标识倒序分页。默认每页 30 条，最多 100 条，返回 `items` 和 `nextCursor`。每项含原始消息、追加消息、回复和轮次状态；计划及其执行轮合并为一项。已取消的会话附重试资格，重试时再次检查权限和来源。历史涵盖所有状态，不受最近对话条数和取消时间限制。
 - 首屏的 `constitution.naturalText` 对应当前宪法，未签署修订时使用内置基本宪法。宿主签署后，按账本的提案 ID 和摘要读取提案保存的完整修订正文。旧提案可从原始完整草案、提案摘要或已知规则恢复文字说明。修改方案和待签草案不覆盖首屏正文。
 - `POST /api/web/talk` 的纯文本消息继续使用 JSON。带附件时使用 `multipart/form-data`，唯一的 `message` 字段是包含 `text`、可选范围、引用和附加轮次的 JSON 字符串，每个文件各占一个 `files` 字段。允许只发附件。客户端不能通过指定归档摘要取得文件访问权。
 - 本地项目请求为 `foreman_question`，带 `payload.input=project_upload`。答复采用 `multipart/form-data`，包含 `claim_token`、逐个上传的 `files` 和顺序对应的相对路径 `paths`。拒绝直接提交摘要、宿主路径或文本答案。
@@ -132,11 +134,12 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 2. 厂长和 Operator 分别保存 Harness、模型及适用的效果与上下文设置。本机模式可选「使用本机登录」或「配置 API Key」，本机登录不注入部署密钥，已有端点和密钥的本机配置重新打开时保留其凭据来源。托管连接可配置接口类型、地址、密钥来源和模型。用户可复用已有凭据、主动写入保险箱或等待资源卡。只展示脱敏状态。保存、同步模型、验证和真实调用分别报告结果。Operator 详情区分要求的绑定和实际生效的配置。脚本只读，修改交给厂长处理。
 3. 节点、资产、运行及日志可通过引用加入对话。输入 `@` 时从可访问实体中选择。提交消息只确认入队。未配置厂长时给出配置入口。队列、运行中会话和历史记录按轮次展示。回复增长时跟随底部，用户上滚时保留阅读位置。工具记录按需展开，并仅展示经过处理的参数、结果和变更证据。
    - 每条厂长输出只保留本段的时间和「复制」，整轮末尾不再重复显示操作栏。用户消息保留独立的时间和复制按钮。
+   - 工厂和生产单元共用一个厂长面板。切换单元及等待业务图加载时保留当前会话、队列、运行状态、流式回复、计划和工具记录。单元的业务图、日志和资产仍按所在单元读取。新消息默认使用当前业务上下文，引用指定的业务对象可改变目标范围。附加对话、计划修改及历史续聊沿用原轮次的归属，包括从工厂发起且尚未指定单元的轮次。
    - 「历史对话」在厂长面板内展开列表，每行展示标题、状态和时间。选择一项后收起列表，只在对话区展示对应会话。连续发送时沿用该会话的范围和收件箱，已执行计划优先使用执行轮。多次回复时分别显示各条正文，工具及邮箱记录按时间归入对应回复，避免重复显示先前的流式内容。可返回当前对话。已取消会话可查阅，有重试资格时可通过原重试接口重新入队。
-   - 「新建会话」调用会话重置接口。成功后按当前范围清空对话区、队列显示、历史选择、附加目标和原草稿，浏览器记住服务端返回的 `resetAt` 和旧轮次标识。刷新或收到旧轮次后续消息时继续隔离。重置失败保留原对话和草稿。后台任务、历史数据及待处理事项均保留。
+   - 「新建会话」调用会话重置接口。成功后清空全厂共享的对话区、队列显示、历史选择、附加目标和原草稿，浏览器记住服务端返回的 `resetAt` 和旧轮次标识。刷新或收到旧轮次后续消息时继续隔离。重置失败保留原对话和草稿。后台任务、历史数据及待处理事项均保留。
 4. 计划模式中先呈现草稿。计划可执行时允许提出修改意见或按版本执行。已发起的请求显示执行状态，暂停后仅从关联的轮次恢复。用户可单独暂停、继续或取消厂长会话。已取消轮次退出当前对话和活动队列，仍可在历史列表查看并按条件重试。仅旧版 `GET /api/web/foreman/cancelled` 接口保留最近 24 小时的查询窗口。
 5. 项目请求按项目和资源标识区分，标明用途、范围、检查及状态。密钥经校验写入保险箱，按绑定注入需要它的执行。已配置的值只有显式替换才更新。来源工具需实际准备后再标为可用。关联请求满足后恢复原工位，保留处理回执。
-6. 对话草稿按工厂与生产单元分别保存在页面内存中。收起面板再打开时保留文字、附件、引用和附加目标。发送成功只清理本次提交的内容，保留等待期间的新编辑。失败保留草稿，刷新页面清除。窄面板中设置项可换行，添加附件与发送按钮分别占位。
+6. 工厂和生产单元在同一个页面内共用一份内存草稿。切换单元或收起面板再打开时保留文字、附件、引用和附加目标。发送成功只清理本次提交的内容，保留等待期间的新编辑。失败保留草稿，刷新页面清除。窄面板中设置项可换行，添加附件与发送按钮分别占位。
 7. 凭据按角色和 Harness 读取共享配置。切换目标时清空未提交的密钥和提示，未配置目标留空，禁止覆盖具名 Operator 配置。连接参数有未保存的变化时隐藏旧验证结果并禁用验证，保存或恢复原值后允许验证。本机隐藏容器网络，厂长容器只读显示桥接联网，仅容器 Operator 可选择网络。
 8. 凭据卡由 `platform.credential.prompt` 的 `profileId` 指定目标，对应 HTTP 的 `profile_id`。省略时手填和同角色复用作用于角色的共享配置。卡片只展示实际目标，不从摘要推断配置。管理员通过 `GET /api/v1/human-actions/{id}/credential-options` 获取同一 Harness 下的有效来源。答复只接受新值或来源配置 ID 二选一。复用时固定来源服务地址，保留目标的运行设置，后续更换密钥使用独立的保险箱记录。
 9. 厂长 Key 仅可按[模型凭据委托](delegation.md)授权给指定工位。选择时必须明确工位和具名配置，已指定目标的卡片仅允许该配置。提交时重新检查领取权、配置、服务端点、协议及生效模型。答复与委托或配置更新在同一事务内提交，答复和选项均不包含密钥或保险箱引用。用户之后明确改用 Operator 自有凭据时，仅解除该目标配置的委托。
@@ -179,7 +182,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 其他标签页或 API 恢复厂长会话后，观察页按 `foreman.message.resumed` 将暂停轮次转回排队，再跟随领取事件进入处理状态。普通排队快照不能解除暂停，迟到的恢复事件不能重启已完成、失败或取消的轮次。
 
-首屏从引导响应取得事件游标及进行中的回复。SSE 连接立即发送注释帧，空闲 15 秒发送心跳，均不消耗事件序号。每批最多 128 条，进程内事件直接唤醒，外部提交按 250 毫秒间隔检查。客户端按已接收游标续接，按轮次累积 `foreman.reply.delta`，最终由持久化回复替换。订阅范围变化或断开时释放原订阅。生产单元事件刷新对应图，禁止把其他上下文中的迟到响应合并进当前页面。
+首屏从引导响应取得事件游标及进行中的回复。SSE 连接立即发送注释帧，空闲 15 秒发送心跳，均不消耗事件序号。每批最多 128 条，进程内事件直接唤醒，外部提交按 250 毫秒间隔检查。客户端按已接收游标续接，按轮次累积 `foreman.reply.delta`，最终由持久化回复替换。工厂页通过同一订阅更新业务和对话。进入生产单元后，业务订阅按单元筛选，厂长对话通过工厂事件游标续接，单元订阅中的同一条回复不再重复拼接。订阅范围变化或断开时释放原订阅。生产单元事件刷新对应图，禁止把其他上下文中的迟到响应合并进当前页面。
 
 ## 6. 错误
 
@@ -199,7 +202,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `an observing tab resumes a paused Foreman turn without regressing terminal turns` 验证跨页恢复及终态保护。
 
-Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `reopening streamed replies shows each answer once with its own tool and mailbox traces` 检查历史续聊时回复去重及工具记录归属。`frontend/tests/foreman-draft.test.ts` 检查新建会话后的草稿隔离。构建 Web 后设置 `MAO_TEST_CHROME`，另运行 `backend/tests/web-runtime-settings.test.ts` 的 `Foreman history reopens one conversation inline and new sessions stay empty after reload`，检查单段复制、整轮无重复操作栏、面板内选择、真实追加、清空、迟到回复与刷新恢复。
+Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `reopening streamed replies shows each answer once with its own tool and mailbox traces` 检查历史续聊时回复去重及工具记录归属。`frontend/tests/foreman-draft.test.ts` 检查跨单元草稿和新建会话的重置边界。`frontend/tests/foreman-talk-history.test.ts` 的 `an append follows the original inbox across workareas, including a selected plan execution` 核对附加对话的归属。构建 Web 后设置 `MAO_TEST_CHROME`，另运行 `backend/tests/web-runtime-settings.test.ts` 的 `Foreman history reopens one conversation inline and new sessions stay empty after reload`，检查单段复制、整轮无重复操作栏、面板内选择、真实追加、清空、迟到回复与刷新恢复。同文件的 `Foreman keeps factory history, drafts and live replies across workarea navigation` 与 `Foreman sends from a workarea and receives its live reply once in the shared factory conversation` 验证工厂与单元双向切换、原会话续聊、操作记录、业务归属和增量回复去重。
 
 构建 Web 后设置 `MAO_TEST_CHROME`，额外运行 `backend/tests/web-runtime-settings.test.ts` 的 `local constitution editor retries in Foreman chat without creating a governance request`，核对看板正文、空白两行输入、失败重试和对话跳转。
 
