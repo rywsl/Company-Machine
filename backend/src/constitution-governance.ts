@@ -1,8 +1,10 @@
-import { validateHumanActionAnswer, type HumanActionCard } from "./human-action-cards";
+import { redactHumanActionText, validateHumanActionAnswer, type HumanActionCard } from "./human-action-cards";
 import { builtinConstitutionSource, inspectConstitutionSource, validateConstitutionMrl } from "./mrl-governance-api";
 import { FactoryError } from "./legacy/errors";
 import type { ConstitutionDraftRecord } from "./constitution-draft";
 import { readConfiguredConstitutionAuthority } from "./constitution-authority";
+import { basicConstitutionText } from "./constitution-text";
+import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 
 export const constitutionActiveKey = "constitution_mrl";
 export const constitutionDraftKey = "constitution_mrl_draft";
@@ -23,7 +25,44 @@ export function constitutionView(root: string, stored?: PlatformRecord, draft?: 
   const active = inspectConstitutionSource(root, { source, updatedAt: head?.signedAt });
   const legacy = typeof stored?.value.source === "string" && stored.value.source !== source;
   return { ...active, sourceKind: ledger ? active.sourceKind : "builtin_reference" as const, version: head?.version ?? 0,
-    draft: draft?.value.draft ?? stored?.value.draft, ...(legacy && { legacyReviewRequired: true }) };
+    proposalId: head?.proposalId, draft: draft?.value.draft ?? stored?.value.draft, ...(legacy && { legacyReviewRequired: true }) };
+}
+
+// The latest draft can already belong to a different round. Only the signed
+// proposal identifies the original conversation for the current constitution.
+export async function describedConstitution(db: StateDatabase | AsyncStateDatabase, current: ReturnType<typeof constitutionView>) {
+  const { proposalId, ...view } = current;
+  if (proposalId) {
+    const row = await db.query<{ payload: string; summary: string; body: string | null; metadata: string | null }>(`
+      SELECT card.payload, card.summary, message.body, message.metadata FROM human_action_cards card
+      LEFT JOIN foreman_outbox inbox ON inbox.id=card.source_ref
+      LEFT JOIN business_talk_messages message ON message.id=inbox.message_id
+      WHERE card.id=? AND card.kind='constitution_proposal'`).get(proposalId);
+    if (row && JSON.parse(row.payload).digest === view.digest) {
+      if (row.body && row.metadata && JSON.parse(row.metadata).constitution_draft === true) {
+        const text = row.body.replace(/^请处理新的宪法自然语言草案。用 platform\.constitution\.draft\.save 编译校验，再提交签批卡。\r?\n/, "");
+        return { ...view, naturalText: redactHumanActionText(text)! };
+      }
+      if (row.summary && row.summary !== "宪法 MRL 修订草案" && row.summary !== "厂长提交宪法 MRL 修订草案") {
+        return { ...view, naturalText: row.summary };
+      }
+    }
+  }
+  const rules = view.source.trim().startsWith(builtinConstitutionSource().trim()) ? [basicConstitutionText] : [];
+  for (const limit of view.limits) {
+    if (limit.name === "station_budget_usd") rules.push(`每个工位的预算不得超过 ${limit.value} 美元。`);
+    if (limit.name === "line_budget_usd") rules.push(`每条产线的预算不得超过 ${limit.value} 美元。`);
+  }
+  return { ...view, naturalText: rules.join("\n") || "工厂遵循已签署的自定义宪法。" };
+}
+
+export function webConstitution(view: Awaited<ReturnType<typeof describedConstitution>>) {
+  const version = view.digest.slice(0, 19);
+  return {
+    available: view.available, status: view.status, epoch: view.updatedAt ? version : null, version,
+    recent_change: view.updatedAt ? { kind: "constitution.updated", at: view.updatedAt, digest: view.digest } : null,
+    naturalText: view.naturalText, source_kind: view.sourceKind, limits: view.limits,
+  };
 }
 
 export function constitutionDraftUpdate(previous: Record<string, unknown> | undefined, inboxId: string, input: Record<string, unknown>, current: ReturnType<typeof constitutionView>) {

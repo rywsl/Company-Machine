@@ -10,8 +10,8 @@ import { adoptConstitution, initializeConstitutionAuthority, readConstitutionAut
 import { restoreBackup } from "../src/backup";
 import type { OfficialSpawn } from "../src/harness";
 
-for (const backend of ["sync", "async"] as const) {
-  test(`${backend} constitution compiles drafts and applies a current proposal only after administrator signoff`, async () => {
+function checkConstitution(backend: "sync" | "async") {
+  return async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-constitution-governance-"));
     const path = join(root, "state.db");
     const storageRoot = join(root, "factory");
@@ -26,10 +26,12 @@ for (const backend of ["sync", "async"] as const) {
     process.env.MAO_CONSTITUTION_AUTHORITY_DIR = authority;
     process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ "admin-first": { role: "admin" }, "admin-second": { role: "admin" }, "agent-fixture": { role: "foreman" } });
     process.env.MAO_CSRF_TOKEN = "csrf-fixture";
-    const naturalText = "Lower the candidate budget.";
+    let naturalText = "Lower the candidate budget.";
     let source = "";
+    let prompt = "";
     const mailboxReplies: unknown[] = [];
-    const spawn: OfficialSpawn = async (_, options) => {
+    const spawn: OfficialSpawn = async (argv, options) => {
+      prompt = argv.join(" ");
       const mailbox = options.foremanMailbox!;
       const send = async (index: string, op: string, args: Record<string, string>) => {
         const id = "r-" + index.padStart(32, "0");
@@ -60,6 +62,7 @@ for (const backend of ["sync", "async"] as const) {
     const base = "/api/v1/constitution";
     const card = (id: string, action: string) => `/api/v1/human-actions/${id}/${action}`;
     const view = async () => (await call(base)).json();
+    const dashboard = async () => (await call("/api/web/bootstrap")).json();
     const approve = (id: string, token: string, credential?: string) => call(card(id, "answer"), "POST", { claim_token: token, by: "caller-supplied", answer: { action: "approve" } }, credential);
     const sign = (proposal: { id: string; card: { payload: { base_version: number; base_digest: string; source: string; digest: string } } }) => {
       const payload = proposal.card.payload;
@@ -69,8 +72,13 @@ for (const backend of ["sync", "async"] as const) {
       const store = await app.store;
       const original = await view();
       expect(original).toMatchObject({ version: 0, limits: [] });
+      expect(original.naturalText).toContain("只有采集工位");
+      expect(original.naturalText).toContain("应拒绝的样例");
+      expect(original.naturalText).not.toMatch(/预算|MRL|未配置|unconfigured/);
       delete process.env.MAO_CONSTITUTION_AUTHORITY_DIR;
       expect(await view()).toMatchObject({ sourceKind: "builtin_reference", digest: original.digest, limits: [] });
+      expect((await dashboard()).constitution).toMatchObject({ available: true, status: "active", naturalText: original.naturalText,
+        version: original.digest.slice(0, 19), recent_change: null });
       process.env.MAO_CONSTITUTION_AUTHORITY_DIR = authority;
       const compiled = `${original.source}
 limit("station_budget_usd", 25.0).
@@ -79,10 +87,26 @@ diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :
 `;
       source = compiled;
       await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", baseUrl: "", mode: "session", image: "local/reviewer@sha256:" + "a".repeat(64) });
-      expect((await call(base + "/drafts", "PUT", { natural_text: naturalText })).status).toBe(200);
-      const inboxId = String((await store.getPlatformRecord(constitutionDraftKey))?.value.inboxId);
-      if (syncApp) await syncApp.foreman.dispatch(inboxId);
-      else for (let i = 0; i < 200 && (await store.getForemanMessage(inboxId))?.status !== "done"; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      const submit = async () => {
+        const result = await call(base + "/drafts", "PUT", { natural_text: naturalText });
+        expect(result.status).toBe(200);
+        const sent = await result.json();
+        const inboxId = String((await store.getPlatformRecord(constitutionDraftKey))?.value.inboxId);
+        expect(sent.message).toMatchObject({ body: naturalText, role: "user", metadata: { inbox_id: inboxId, constitution_draft: true } });
+        expect(sent.foremanTurn).toMatchObject({ id: inboxId, messageId: sent.message.id });
+        if (syncApp) await syncApp.foreman.dispatch(inboxId);
+        else for (let i = 0; i < 200 && (await store.getForemanMessage(inboxId))?.status !== "done"; i++) await new Promise(resolve => setTimeout(resolve, 10));
+        expect(prompt).toContain(naturalText);
+        expect(prompt).toContain("platform.constitution.draft.save");
+        expect(prompt).toContain("platform.constitution.propose");
+        expect(prompt).toContain("module constitution.invariants.");
+        const snapshot = await dashboard();
+        expect(snapshot.talk.filter((item: { body: string }) => item.body === naturalText)).toHaveLength(1);
+        expect(snapshot.constitution).not.toHaveProperty("draft");
+        return inboxId;
+      };
+      await submit();
+      expect((await dashboard()).constitution.naturalText).toBe(original.naturalText);
       expect(mailboxReplies).toMatchObject([{ ok: true }, { ok: true, result: { status: "open" } }]);
       expect(await view()).toMatchObject({ digest: original.digest, draft: { compiledMrl: compiled } });
       const draft = await (await call(base + "/drafts", "PUT", { natural_text: "Draft candidate", compiled_mrl: compiled })).json();
@@ -123,6 +147,18 @@ diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :
       expect(await view()).toMatchObject({ digest: proposal.validation.digest, version: 1 });
       expect((await store.getPlatformRecord(constitutionDraftKey))?.value.draft).toEqual(draft.draft);
       expect((await store.recentEvents(50)).filter(event => event.type === "constitution.updated")).toHaveLength(1);
+      expect((await dashboard()).constitution.naturalText).toContain("25 美元");
+      naturalText = "每个工位的预算不得超过 20 美元。\n发布时必须核验回执。";
+      source = compiled.replace("25.0", "20.0");
+      const inboxId = await submit();
+      const candidate = (await store.listHumanActionCards()).find(item => item.kind === "constitution_proposal" && item.sourceRef === inboxId)!;
+      expect(candidate.payload.source).toBe(source);
+      expect((await dashboard()).constitution.naturalText).toContain("25 美元");
+      const later = await call(base + "/drafts", "PUT", { natural_text: "Another draft", compiled_mrl: source });
+      expect(later.status).toBe(200);
+      adoptConstitution(authority, privateKey, candidate.id, 1, proposal.validation.digest, source, String(candidate.payload.digest));
+      expect(await view()).toMatchObject({ version: 2, naturalText, draft: { naturalText: "Another draft" } });
+      expect((await dashboard()).constitution).toMatchObject({ naturalText, recent_change: { kind: "constitution.updated" } });
     } finally {
       await app.shutdown();
       if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
@@ -130,5 +166,8 @@ diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :
       if (oldAuthority === undefined) delete process.env.MAO_CONSTITUTION_AUTHORITY_DIR; else process.env.MAO_CONSTITUTION_AUTHORITY_DIR = oldAuthority;
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  };
 }
+
+test("sync constitution compiles drafts and applies a current proposal only after administrator signoff", checkConstitution("sync"));
+test("async constitution compiles drafts and applies a current proposal only after administrator signoff", checkConstitution("async"));

@@ -537,9 +537,10 @@ test("createAsyncApp exposes the web projection and external Foreman control loo
     expect(reply.status).toBe(200);
     const bootstrap = await app.fetch(new Request("http://localhost/api/web/bootstrap"));
     expect(bootstrap.status).toBe(200);
-    const bootstrapBody = await bootstrap.json() as { talk: Array<{ body: string }>; constitution: { status: string } };
+    const bootstrapBody = await bootstrap.json() as { talk: Array<{ body: string }>; constitution: { status: string; naturalText: string } };
     expect(bootstrapBody.talk.map(({ body }) => body)).toContain("已完成规划");
-    expect(bootstrapBody.constitution.status).toBe("unconfigured");
+    expect(bootstrapBody.constitution).toMatchObject({ available: true, status: "active", source_kind: "builtin_reference" });
+    expect(bootstrapBody.constitution.naturalText).toContain("核验每次发布的回执");
     const revision = await app.fetch(new Request("http://localhost/api/v1/business-systems/missing/runtime/revisions", { method: "GET" }));
     expect(revision.status).toBe(200);
     const events = await app.fetch(new Request("http://localhost/api/v1/events", { headers: { accept: "text/event-stream" } }));

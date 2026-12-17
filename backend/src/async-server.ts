@@ -21,7 +21,8 @@ import { webStaticResponse } from "./web-static";
 import { allowsManagementWrite } from "./management-origin";
 import { MachineWebPlatform } from "./machine-web-platform";
 import { handleMachineWebApi, machineWebApiPath, managementActor } from "./machine-web-http";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
+import { readGovernedRegistry } from "./legacy/registry-config";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type AsyncHarnessProfile, type RuntimeControlEffects } from "./async-db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
@@ -104,7 +105,7 @@ import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { harnessScope, defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
+import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView, describedConstitution, webConstitution } from "./constitution-governance";
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { defaultTrustedForemanImage, HarnessImagePreparation, HarnessImageWaits, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { createHarnessUpgrade, harnessUpgradePath, upgradedImage, upgradedImageKey, type HarnessImageBuilder } from "./harness-upgrade";
@@ -130,19 +131,15 @@ const publicUnit = <T extends { sessionId?: string }>(unit: T) => {
 };
 const platformBackupName = (value: unknown): string | undefined => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value) ? value : undefined;
 
-function asyncConstitutionProjection(root: string): { available: boolean; status: string; epoch: string | null; version: string | null; recent_change: null } {
-  let configuration: { governance?: { registry?: unknown } };
-  try { configuration = JSON.parse(readFileSync(join(root, "factory.json"), "utf8")); }
-  catch { return { available: false, status: "unconfigured", epoch: null, version: null, recent_change: null }; }
-  const registry = typeof configuration.governance?.registry === "string" ? resolve(root, configuration.governance.registry) : undefined;
-  if (!registry) return { available: false, status: "unconfigured", epoch: null, version: null, recent_change: null };
-  if (!existsSync(registry)) return { available: false, status: "unavailable", epoch: null, version: null, recent_change: null };
-  if (!Bun.which("git")) return { available: false, status: "unavailable", epoch: null, version: null, recent_change: null };
+function asyncConstitutionProjection(root: string, projection: ReturnType<typeof webConstitution>) {
+  const registry = readGovernedRegistry(root)?.registry;
+  if (!registry || process.env.MAO_CONSTITUTION_AUTHORITY_DIR?.trim()) return projection;
+  if (!existsSync(registry) || !Bun.which("git")) return { ...projection, available: false, status: "unavailable", version: null };
   const git = Bun.spawnSync(["git", "-C", registry, "rev-parse", "HEAD"], { stdout: "pipe", stderr: "pipe" });
   const version = git.exitCode === 0 ? new TextDecoder().decode(git.stdout).trim() : null;
   return version
-    ? { available: true, status: "active", epoch: version, version, recent_change: null }
-    : { available: false, status: "uninitialized", epoch: null, version: null, recent_change: null };
+    ? { ...projection, epoch: version, version }
+    : { ...projection, available: false, status: "uninitialized", version: null };
 }
 const redactError = (value: string): string => value.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, "$1=[REDACTED]").replace(/[A-Za-z]:\\[^\s]+/g, "[PATH]");
 const bindingProfiles = (profiles: Array<Record<string, unknown>>) => profiles.flatMap(({ id, role, runtime, model }) =>
@@ -1433,12 +1430,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           runtimeHealth().then((result) => result.available, () => false),
         ]);
         const storedConstitution = await business.getPlatformRecord(constitutionActiveKey);
-        const activeConstitution = constitutionView(asyncRoot, storedConstitution);
-        const constitution = process.env.MAO_CONSTITUTION_AUTHORITY_DIR?.trim()
-          ? { available: true, status: activeConstitution.status, epoch: activeConstitution.updatedAt ? activeConstitution.digest.slice(0, 19) : null,
-              version: activeConstitution.digest.slice(0, 19),
-              recent_change: activeConstitution.updatedAt ? { kind: "constitution.updated", at: activeConstitution.updatedAt, digest: activeConstitution.digest } : null }
-          : asyncConstitutionProjection(asyncRoot);
+        const activeConstitution = await describedConstitution(business.db, constitutionView(asyncRoot, storedConstitution));
+        const constitution = asyncConstitutionProjection(asyncRoot, webConstitution(activeConstitution));
         const storedPlatform = await business.getPlatformRecord("platform_settings");
         const platformSettings = mergePlatformSettings(defaultPlatformSettings(env), stripRemovedPlatformSettings(storedPlatform?.value), storedPlatform?.updatedAt);
         const webSecrets = secrets.map(secret => ({
@@ -3648,7 +3641,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const constitutionInbox = mailboxTransaction?.inboxId === foremanMailboxConstitutionInbox(request) ? mailboxTransaction?.inboxId : undefined;
       const constitutionHuman = principal?.role === "admin" && authenticatedConstitutionAdministrator(request) && !mailboxRequest ? managementActor(request, "admin") : undefined;
       if ((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "GET") {
-        return response(constitutionView(asyncRoot, await business.getPlatformRecord(constitutionActiveKey), await business.getPlatformRecord(constitutionDraftKey)));
+        return response(await describedConstitution(business.db, constitutionView(asyncRoot, await business.getPlatformRecord(constitutionActiveKey), await business.getPlatformRecord(constitutionDraftKey))));
       }
       if ((url.pathname === "/api/async/constitution/drafts" || url.pathname === "/api/v1/constitution/drafts") && method === "PUT") {
         if (!constitutionHuman && !constitutionInbox) return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
@@ -3665,7 +3658,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             if (!built.draft) return { check: built.check, error: built.error };
             if (legacy && !await scoped.getPlatformRecord(constitutionLegacyKey)) await scoped.setPlatformRecord(constitutionLegacyKey, legacy);
             const queued = constitutionHuman && built.draft.status === "pending_review" ? await scoped.enqueueForemanTalk({
-              body: '请处理新的宪法自然语言草案。用 platform.constitution.draft.save 编译校验，再提交签批卡。\n' + built.draft.naturalText,
+              body: built.draft.naturalText,
               metadata: { constitution_draft: true },
             }) : undefined;
             const saved = await scoped.setPlatformRecord(constitutionDraftKey, { draft: built.draft, baseDigest: current.digest, baseVersion: current.version,
@@ -3676,7 +3669,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           });
           if (!result.saved) return response({ code: "CONSTITUTION_DRAFT_INVALID", message: result.error, diagnostics: result.check.diagnostics }, 422);
           if (result.queued) dispatch("foreman", result.queued.envelope.id, business, dispatchers);
-          return response({ draft: result.draft, validation: result.check, updatedAt: result.saved.updatedAt });
+          const queued = result.queued;
+          return response({ draft: result.draft, validation: result.check, updatedAt: result.saved.updatedAt,
+            ...(queued && { message: queued.message, foremanTurn: { id: queued.envelope.id, messageId: queued.message.id,
+              status: queued.envelope.status, cancellable: true, queuedAt: queued.envelope.queuedAt, businessStatus: queued.envelope.businessStatus } }) });
         } catch (error) {
           if (!(error instanceof FactoryError)) throw error;
           return response({ code: error.code, message: error.message }, 409);

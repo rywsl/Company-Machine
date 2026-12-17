@@ -44,6 +44,9 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/MachineGatewaySettings.tsx#MachineGatewaySettings`
 - 实现：`frontend/src/components/ScheduledTasks.tsx#ScheduledTasks`
 - 实现：`backend/src/server.ts#createApp`
+- 实现：`backend/src/constitution-governance.ts#describedConstitution`
+- 实现：`backend/src/constitution-governance.ts#webConstitution`
+- 实现：`backend/src/constitution-text.ts#basicConstitutionText`
 - 实现：`backend/src/registry-line-activity.ts#registryLineActivity`
 - 实现：`backend/src/sqlite-business-indexes.ts#ensureRegistryRunIndexes`
 - 实现：`backend/src/async-server.ts#createAsyncApp`
@@ -58,6 +61,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 | 首屏和导航 | `GET /api/web/bootstrap`、`GET /api/web/graph?scope=factory`、`GET /api/web/graph?scope=workarea&workarea={id}` |
 | 事件和历史 | `GET /api/v1/events?cursor={seq}`、`GET /api/web/foreman/timeline`、`GET /api/web/assets/page`、`GET /api/web/logs/page` |
 | 厂长消息与引用 | `GET /api/web/mentions`、`GET /api/web/talk`、`POST /api/web/talk`。受限对话提交 `business_system_id` 或 `project_id` 及授权范围内的 `references`。 |
+| 工厂宪法 | `GET /api/v1/constitution` 读取正文与草案。已认证管理员用 `PUT /api/v1/constitution/drafts` 提交自然语言草案，响应中的 `message` 和 `foremanTurn` 对应同一次厂长对话。 |
 | 计划和会话 | `PATCH /api/v1/foreman/plan-mode`，在 `/api/v1/foreman/inbox/{id}` 下读取 `plan`、提交 `plan/execute` 或操作 `pause`、`resume`、`cancel`。 |
 | 项目及绑定 | 厂长上传卡使用 `POST /api/v1/human-actions/{id}/claim` 和 `POST /api/v1/human-actions/{id}/answer`。工位绑定使用 `PATCH /api/v1/business-systems/{id}/units/{unit}/binding`。项目密钥写入和来源工具就绪分别使用 `/api/v1/secrets/requests/{id}/value`、`/api/v1/secrets/requests/{id}/ready`。 |
 | 图和运行 | 在 `/api/v1/business-systems/{id}` 下使用 `graph/releases`、`run-input-candidates`、`runs`、`runs/{run}/diagnosis` 和 `runs/{run}/work-log`。在 `/api/v1/runs/{run}` 下调用 `dispatch`、`pause`、`resume`、`cancel` 或 `retry`。 |
@@ -70,6 +74,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 边包含 `id`、`source`、`target`、`kind` 和可选的条件、状态与元数据。只渲染有事实依据且两端可见的边。工厂连线与单元内依赖分开处理。
 - 创建运行时分别提交 `parameters`、`raw_inputs` 和 `upstream_inputs`。参数按生效图声明的类型与约束校验。模式为 `debug` 或 `start`。详情按运行、工位、尝试和会话关联输入、输出、错误及等待记录。
 - 计划卡按 `inboxId` 和 `version` 识别计划。提交执行请求带当前版本。消息和时间线通过收件轮次关联。状态、时间与文本增量来自服务端记录。
+- 首屏的 `constitution.naturalText` 对应当前宪法，未签署修订时使用内置基本宪法。宿主签署后，按账本的提案 ID 和摘要关联原始对话正文。没有关联对话时可使用对应提案摘要或已知规则的文字说明。新草案及其编译产物不覆盖首屏正文。
 - `POST /api/web/talk` 的纯文本消息继续使用 JSON。带附件时使用 `multipart/form-data`，唯一的 `message` 字段是包含 `text`、可选范围、引用和附加轮次的 JSON 字符串，每个文件各占一个 `files` 字段。允许只发附件。客户端不能通过指定归档摘要取得文件访问权。
 - 本地项目请求为 `foreman_question`，带 `payload.input=project_upload`。答复采用 `multipart/form-data`，包含 `claim_token`、逐个上传的 `files` 和顺序对应的相对路径 `paths`。拒绝直接提交摘要、宿主路径或文本答案。
 - 资产按实际的物料与产物类型展示摘要、文件引用、来源、血缘和可用的验证信息。公开字段隐藏宿主路径、凭据及私有元数据。项目和业务引用须在当前授权范围内可解析。
@@ -135,6 +140,9 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/constitution-governance.test.ts#sync constitution compiles drafts and applies a current proposal only after administrator signoff`
+- 验收：`backend/tests/constitution-governance.test.ts#async constitution compiles drafts and applies a current proposal only after administrator signoff`
+- 验收：`backend/tests/async-server.test.ts#createAsyncApp exposes the web projection and external Foreman control loop`
 - 验收：`backend/tests/api.test.ts#asset type filters precede SQL counts and pagination across visible projects`
 - 验收：`backend/tests/api.test.ts#paginates active and archived assets together from newest to oldest`
 - 验收：`backend/tests/async-server.test.ts#async asset type filters recognize both metadata formats before pagination`

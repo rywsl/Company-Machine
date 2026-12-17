@@ -28,7 +28,8 @@ import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics
 import { foremanTraceCapture } from "./foreman-trace-detail";
 import { isLocalObjectiveProfile, isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
-import { promptText } from "./prompt-catalog";
+import { foremanConstitutionPrompt, promptText } from "./prompt-catalog";
+import { constitutionDraftKey } from "./constitution-governance";
 import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepositoryAsync } from "./project-registration";
@@ -597,7 +598,10 @@ export class AsyncForemanCoordinator {
       const appendedContext = appendedSession
         ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
         : "";
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}${context}${sourceTask}${decisionPrompt}${questionPrompt(originalQuestion)}`;
+      const currentMessage = metadata.constitution_draft === true && mailbox && !planMode && !readOnlyResult
+        ? redactForemanText(foremanConstitutionPrompt(locale, id, claimed.text, (await store.getPlatformRecord(constitutionDraftKey))?.value), credential?.value)
+        : promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) });
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${currentMessage}${context}${sourceTask}${decisionPrompt}${questionPrompt(originalQuestion)}`;
       if (!await store.ownsForemanClaim(id, claimToken)) return;
       const recordOfficialSession = async (sessionId: string) => {
         if (recovering && resumeId && sessionId !== resumeId) throw new Error("foreman-session-resume-mismatch");
