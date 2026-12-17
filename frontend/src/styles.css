@@ -3896,6 +3896,17 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   margin-bottom: 8px;
   font-size: 21px;
 }
+.bootstrap-failure {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.bootstrap-failure strong { color: var(--ink); }
+.app-main > .bootstrap-failure { margin-top: var(--top-bar-height); }
 
 /* Conversions & Integrations */
 .conversion-flows,
@@ -5075,14 +5086,23 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   .app-main {
     padding: 68px 16px 48px;
   }
-  .app-shell:has(.settings-page) .mao-float {
+  .mao-float:not(.is-dragging) {
+    --mao-compact-top: 34px;
+    left: 14px;
+    right: auto;
     width: 44px;
-    height: 48px;
+    height: 44px;
+    font-size: 11px;
+    border-radius: 12px;
+    cursor: pointer;
+    touch-action: manipulation;
   }
-  .app-shell:has(.settings-page) .mao-left { left: 0; }
-  .app-shell:has(.settings-page) .mao-right { right: 0; }
-  .app-shell.dock-left:not(.sidebar-open) .settings-page { padding-left: 32px; }
-  .app-shell.dock-right:not(.sidebar-open) .settings-page { padding-right: 32px; }
+  .mao-cat { bottom: 3px; width: 10px; height: 10px; }
+  .top-bar-wordmark { display: none; }
+  .app-main.app-main-compose { padding: 68px 0 0; }
+  .app-shell .app-main:has(.browser-page) { padding-top: 68px; }
+  .app-shell .browser-titlebar { height: 38px; padding-right: 0; }
+  .global-foreman-overlay .foreman-panel { width: 100%; }
   .page-heading,
   .compose-head {
     display: block;

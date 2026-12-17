@@ -2,7 +2,7 @@ import { thinkingLabel, useThinkingOptions } from "./useThinkingOptions";
 import { containerNetwork, harnessChanged, harnessDraft, visibleVerification, type HarnessForm } from "./harness-settings";
 import { pendingActions } from "../../backend/src/pending-actions";
 import { faultReviewEvent, faultReviewLocation, webLogCategories, type WebLogCategory } from "../../backend/src/web-log-category";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -362,7 +362,13 @@ function Sidebar({
   locale: Locale;
 }): ReactElement {
   return (
-    <aside className={`sidebar sidebar-${dock} ${open ? "is-open" : ""} ${docking ? "is-docking" : ""}`} aria-label="主导航">
+    <aside id="main-navigation" className={`sidebar sidebar-${dock} ${open ? "is-open" : ""} ${docking ? "is-docking" : ""}`}
+      aria-label="主导航" inert={!open} onKeyDown={event => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          onClose();
+        }
+      }}>
       <div className="sidebar-brand">
         <div className="brand-mark"><img src={catBrand} alt="" /></div>
         <div>
@@ -377,6 +383,7 @@ function Sidebar({
         {NAV.map((item) => (
           <button
             className={`nav-item ${page === item.id ? "active" : ""}`}
+            aria-current={page === item.id ? "page" : undefined}
             key={item.id}
             onClick={() => onNavigate(item.id)}
           >
@@ -433,6 +440,14 @@ function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOp
   </header>;
 }
 
+const compactNavigation = () => window.matchMedia("(max-width: 720px)").matches;
+function visibleMaoTop(top?: number) {
+  const height = window.innerHeight;
+  const inset = Math.min(44, height / 2);
+  const desired = typeof top === "number" && Number.isFinite(top) ? top : height - 82;
+  return Math.max(inset, Math.min(height - inset, desired));
+}
+
 function MaoButton({
   dock,
   top,
@@ -454,6 +469,7 @@ function MaoButton({
   const previewDockRef = useRef(dock);
   const handlePointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
     suppressClick.current = false;
+    if (compactNavigation()) return;
     pointer.current = { startX: event.clientX, startY: event.clientY, top, moved: false };
     setPreviewDock(dock);
     previewDockRef.current = dock;
@@ -483,7 +499,7 @@ function MaoButton({
     suppressClick.current = true;
     onDock(
       previewDockRef.current,
-      Math.max(30, Math.min(window.innerHeight - 30, current.top + event.clientY - current.startY)),
+      visibleMaoTop(current.top + event.clientY - current.startY),
     );
   };
   return (
@@ -491,12 +507,14 @@ function MaoButton({
       className={`mao-float mao-${dragging ? previewDock : dock} ${dragging ? "is-dragging" : ""}`}
       style={dragging && dragPoint
         ? { left: dragPoint.x, right: "auto", top: dragPoint.y, transform: "translate(-50%, -50%)" }
-        : { top }}
+        : { top: `var(--mao-compact-top, ${top}px)` }}
       aria-grabbed={dragging}
       data-dock-preview={dragging ? previewDock : undefined}
       onContextMenu={(event) => event.preventDefault()}
       aria-label="打开 MAO 侧边栏"
-      title="拖动 MAO 调整停靠侧，点击打开侧边栏"
+      aria-controls="main-navigation"
+      aria-expanded={false}
+      title="打开 MAO 侧边栏"
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -734,13 +752,9 @@ function Dashboard({
           tone={exceptions === undefined ? "blue" : exceptions ? "bad" : "good"}
           onClick={onOpenLogs}
         />
-        <button className="metric-card metric-action" onClick={onSecrets}>
-          <span className="eyebrow">项目资源</span>
-          <strong className="metric-value violet">
-            {configuredSecrets}/{secrets.length}
-          </strong>
-          <small>查看项目资源请求</small>
-        </button>
+        {secrets.length
+          ? <MetricActionCard label="项目资源" value={`${configuredSecrets}/${secrets.length}`} note="查看项目资源请求" tone="violet" onClick={onSecrets} />
+          : <MetricCard label="项目资源" value="0" note="暂无资源请求" tone="violet" />}
       </div>
 
       <div className="dashboard-columns">
@@ -4392,6 +4406,7 @@ export function App(): ReactElement {
   const initialLayout = useRef(readLayout());
   const [page, setPage] = useState<Page>("dashboard");
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
+  const [bootstrapFailure, setBootstrapFailure] = useState<{ scopeKey: string; message: string }>();
   const [connection, setConnection] = useState("connecting");
   const [error, setError] = useState("");
   const [scope, setScope] = useState<Scope>("factory");
@@ -4407,9 +4422,14 @@ export function App(): ReactElement {
   const [sidebarOpen, setSidebarOpen] = useState(initialLayout.current.sidebarCollapsed === false);
   const [sidebarDocking, setSidebarDocking] = useState(false);
   const [sidebarDock, setSidebarDock] = useState<"left" | "right">(initialLayout.current.sidebarDock ?? "left");
-  const [maoTop, setMaoTop] = useState(
-    initialLayout.current.maoTop ?? Math.max(70, window.innerHeight - 82),
-  );
+  const [maoTop, setMaoTop] = useState(() => visibleMaoTop(initialLayout.current.maoTop));
+  const previousSidebarOpen = useRef(sidebarOpen);
+  useLayoutEffect(() => {
+    if (previousSidebarOpen.current === sidebarOpen) return;
+    previousSidebarOpen.current = sidebarOpen;
+    document.querySelector<HTMLButtonElement>(sidebarOpen ? "#main-navigation .nav-item.active" : ".mao-float")
+      ?.focus({ preventScroll: true });
+  }, [sidebarOpen]);
   const [foremanOpen, setForemanOpen] = useState(false);
   const [browserAuthorization,setBrowserAuthorization] = useState<string>();
   const priorPage = useRef<Page>("dashboard");
@@ -4541,6 +4561,7 @@ export function App(): ReactElement {
     bootstrapRequest.current?.abort();
     const request = new AbortController();
     bootstrapRequest.current = request;
+    setBootstrapFailure(undefined);
     try {
       const next = await getBootstrap(activeWebScope(), request.signal);
       if (request.signal.aborted) return;
@@ -4588,7 +4609,9 @@ export function App(): ReactElement {
     } catch (cause) {
       if (request.signal.aborted) return;
       setConnection("exception");
-      setError(cause instanceof Error ? cause.message : "无法连接本地服务");
+      const message = cause instanceof Error ? cause.message : "无法连接本地服务";
+      if (liveEventCursor.current?.scopeKey !== scopeKey) setBootstrapFailure({ scopeKey, message });
+      else setError(message);
     }
   }, [activeWebScope, scopeKey]);
 
@@ -5012,7 +5035,7 @@ export function App(): ReactElement {
   }, [page, scope, workarea, workareaRevision]);
 
   useEffect(() => {
-    const handleResize = () => setMaoTop((value) => Math.max(44, Math.min(window.innerHeight - 44, value)));
+    const handleResize = () => setMaoTop(top => visibleMaoTop(top));
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, []);
@@ -5265,12 +5288,19 @@ export function App(): ReactElement {
     }
   };
 
-  if (!bootstrap && connection === "connecting")
+  const loadFailure = !scopeReady && bootstrapFailure?.scopeKey === scopeKey ? (
+    <div className="bootstrap-failure">
+      <strong role="alert">{t(locale, "bootstrapFailed")}</strong>
+      <span>{bootstrapFailure.message}</span>
+      <button type="button" className="primary-button" onClick={() => void retry()}>{t(locale, "reloadScope")}</button>
+      {scope === "workarea" && <button type="button" className="text-button" onClick={returnFactory}>← 返回工厂</button>}
+    </div>
+  ) : null;
+  if (!bootstrap)
     return (
       <div className="boot-screen">
         <div className="boot-mark"><img src={catBrand} alt="" /></div>
-        <strong>正在连接本地工厂</strong>
-        <span>读取真实产线与运行上下文…</span>
+        {loadFailure ?? <strong role="status">{t(locale, "connectingFactory")}</strong>}
       </div>
     );
 
@@ -5306,7 +5336,10 @@ export function App(): ReactElement {
         locale={locale}
         pendingCount={pendingActionCount}
         onClose={() => setSidebarOpen(false)}
-        onNavigate={navigate}
+        onNavigate={next => {
+          navigate(next);
+          if (compactNavigation()) setSidebarOpen(false);
+        }}
         onToggleTheme={() => setTheme((curr) => (curr === "dark" ? "light" : "dark"))}
         onToggleForeman={() => setForemanOpen((v) => !v)}
       />
@@ -5337,7 +5370,7 @@ export function App(): ReactElement {
         {page === "compose" && scope === "workarea" && activeGraph && workareaLoadError && (
           <ErrorBanner message={workareaLoadError} onDismiss={() => setWorkareaLoadError("")} />
         )}
-        {page === "compose" && bootstrap && !activeGraph && (
+        {page === "compose" && scopeReady && !activeGraph && (
           <section className={`compose-page ${scope === "factory" ? "factory-compose-page" : "workarea-compose-page"}`}>
             <div className="compose-head">
               <div>
@@ -5377,7 +5410,7 @@ export function App(): ReactElement {
             onOpenCard={openActionCard}
           />
         )}
-        {page === "compose" && bootstrap && activeGraph && (
+        {page === "compose" && scopeReady && activeGraph && (
           <ComposePage
             bootstrap={bootstrap}
             locale={locale}
@@ -5479,7 +5512,7 @@ export function App(): ReactElement {
         {page === "logs" && scopeReady && bootstrap && (
           <LogsPage logs={bootstrap.logs} locale={locale} scope={activeWebScope()} initialCategory={logCategory} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
         )}
-        {!error && (!bootstrap || (page !== "compose" && !scopeReady)) && <LoadingIndicator label="正在读取当前范围…" />}
+        {!scopeReady && page !== "browser" && (loadFailure ?? <LoadingIndicator label="正在读取当前范围…" />)}
       </main>
 
       {/* Persistent Foreman Copilot Drawer shared by the dashboard and compose pages */}
