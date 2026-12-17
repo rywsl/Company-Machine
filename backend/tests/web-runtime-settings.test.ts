@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "rebrowser-puppeteer-core";
 import type { Bootstrap } from "../../frontend/src/types";
+import { basicConstitutionText } from "../src/constitution-text";
 import { defaultPlatformSettings, type PlatformContainerRuntime, type PlatformLocale } from "../src/platform-settings";
 
 // Resolve the same React instance as the Web app, outside the backend's non-JSX TypeScript project.
@@ -140,6 +141,58 @@ if (chrome) {
     await page.waitForSelector(".filter-pill-group");
     await page.waitForSelector(".sidebar[inert]");
     expect(await page.$(".mao-float")).not.toBeNull();
+  }));
+
+  test("local constitution editor retries in Foreman chat without creating a governance request", { timeout: 45_000 }, () => withPage(async (page, url) => {
+    await page.setViewport({ width: 1366, height: 768 });
+    const writes: string[] = [];
+    await page.setRequestInterception(true);
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (request.method() !== "GET" && (path === "/api/web/talk" || path.startsWith("/api/v1/constitution"))) {
+        writes.push(path);
+        if (writes.length === 1) return request.respond({ status: 503, contentType: "application/json", body: '{"message":"暂时无法发送"}' });
+      }
+      return request.continue();
+    });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    const panel = "button.constitution-panel";
+    const editor = '.constitution-drawer textarea[aria-label="修改方案"]';
+    const send = ".constitution-drawer .primary-button";
+    await page.waitForSelector(panel, { visible: true });
+    expect(await page.$eval(panel + " .constitution-title", el => el.textContent)).toBe("宪法");
+    expect(await page.$eval(panel + " .constitution-text", el => el.textContent)).toBe(basicConstitutionText);
+    expect(await page.$eval(panel, el => el.textContent?.replace(/\s/g, ""))).toBe("宪法" + basicConstitutionText.replace(/\s/g, ""));
+    await page.click(panel);
+    await page.waitForSelector(editor, { visible: true });
+    expect(await page.$$eval(".constitution-drawer input, .constitution-drawer select, .constitution-drawer textarea", els => els.length)).toBe(1);
+    expect(await page.$eval(editor, el => (el as HTMLTextAreaElement).value)).toBe("");
+    expect(await page.$eval(editor, el => (el as HTMLTextAreaElement).rows)).toBe(2);
+    expect(await page.$eval(editor, el => el.getBoundingClientRect().height)).toBeLessThan(70);
+    expect(await page.$eval(send, el => (el as HTMLButtonElement).disabled)).toBe(true);
+    expect(await page.$eval(send, el => el.textContent)).toBe("发送给厂长");
+    await page.focus(editor);
+    await page.$eval(editor, el => (el as HTMLTextAreaElement).select());
+    await page.keyboard.press("Space");
+    await page.waitForSelector(send + ":disabled");
+    const revision = "请加一条，发布后保留三个月的回执。";
+    await page.$eval(editor, el => (el as HTMLTextAreaElement).select());
+    await page.keyboard.sendCharacter(revision);
+    await page.waitForSelector(send + ":enabled");
+    const failure = page.waitForResponse(response => response.status() === 503 && new URL(response.url()).pathname === "/api/web/talk");
+    await page.click(send);
+    await failure;
+    await page.waitForSelector(send + ":enabled");
+    expect(await page.$eval(editor, el => (el as HTMLTextAreaElement).value)).toBe(revision);
+    expect(await page.$(".global-foreman-overlay")).toBeNull();
+    await page.click(send);
+    const human = ".global-foreman-overlay .talk-message.human";
+    await page.waitForSelector(human, { visible: true });
+    expect(await page.$(".constitution-drawer")).toBeNull();
+    expect(await page.$$eval(human + " .markdown-renderer", els => els.map(el => el.textContent))).toEqual([revision]);
+    expect(await page.$eval(human + " .reference-chip", el => el.textContent)).toContain("宪法");
+    expect(writes).toEqual(["/api/web/talk", "/api/web/talk"]);
+    expect(await page.$eval(panel + " .constitution-text", el => el.textContent)).toBe(basicConstitutionText);
   }));
 
   test("closing Foreman settings preserves the runtime draft without opening chat", { timeout: 45_000 }, () => withPage(async (page, url) => {

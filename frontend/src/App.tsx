@@ -1,6 +1,7 @@
 import { thinkingLabel, useThinkingOptions } from "./useThinkingOptions";
 import { containerNetwork, harnessChanged, harnessDraft, visibleVerification, type HarnessForm } from "./harness-settings";
 import { pendingActions } from "../../backend/src/pending-actions";
+import { basicConstitutionText } from "../../backend/src/constitution-text";
 import { faultReviewEvent, faultReviewLocation, webLogCategories, type WebLogCategory } from "../../backend/src/web-log-category";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
@@ -30,7 +31,6 @@ import {
   configureHarness,
   discoverHarnessModels,
   createBusinessRun,
-  createConstitutionRequest,
   dispatchBusinessRun,
   downloadAssetFile,
   executeForemanPlan,
@@ -54,6 +54,7 @@ import {
   resumeBusinessRun,
   resetForemanSessions,
   sendArtifactFeedback,
+  sendConstitutionToForeman,
   sendTalk,
   setForemanPlanMode,
   subscribeToEvents,
@@ -809,44 +810,10 @@ function Dashboard({
           )}
         </section>
 
-        <section className="panel boundary-panel">
-          <div className="panel-head">
-            <div>
-              <span className="eyebrow">HUMAN BOUNDARY</span>
-              <div className="inline-reference-title">
-                <AskForemanButton
-                  compact
-                  title="引用厂长边界向厂长提问"
-                  reference={{ kind: "constitution", id: "constitution:boundary", label: "厂长边界", summary: "人、Foreman、Operator 与 Machine 的治理边界" }}
-                  onAsk={onAskForeman}
-                />
-                <h2>厂长边界</h2>
-              </div>
-            </div>
-            <div className="compose-actions">
-              <span className="signal good" />
-            </div>
-          </div>
-          <p>人决定工厂方向。厂长管理工位和业务流程，项目只申请运行所需的密钥。</p>
-          <div className="boundary-chain">
-            <span>人</span>
-            <b>→</b>
-            <span>Foreman</span>
-            <b>→</b>
-            <span>Operator</span>
-            <b>→</b>
-            <span>Machine</span>
-          </div>
-          <button className="boundary-action" onClick={onConstitution}>
-            <span>
-              <strong>宪法</strong>
-              <small>
-                {display(bootstrap.constitution.version, "未配置")} · {display(bootstrap.constitution.status, "边界状态未知")}
-              </small>
-            </span>
-            <b>›</b>
-          </button>
-        </section>
+        <button type="button" className="panel constitution-panel" onClick={onConstitution} aria-label="修改宪法">
+          <strong className="constitution-title">宪法</strong>
+          <span className="constitution-text">{bootstrap.constitution.naturalText || basicConstitutionText}</span>
+        </button>
       </div>
 
       <section className="panel recent-panel">
@@ -871,7 +838,7 @@ function Dashboard({
           <SummaryItem label="最近日志" value={`${bootstrap.logs.length} 条`} />
           <SummaryItem label="资产" value={`${bootstrap.assetTotal ?? bootstrap.assets.length} 项`} />
           <SummaryItem label="Foreman" value={bootstrap.foreman.configured ? "可用" : "待配置"} />
-          <SummaryItem label="宪法" value={display(bootstrap.constitution.version, "未配置")} />
+          <SummaryItem label="宪法" value={bootstrap.constitution.recent_change?.kind === "constitution.updated" ? "自定义宪法" : "基本宪法"} />
         </div>
       </section>
     </section>
@@ -3592,7 +3559,7 @@ function DetailDrawer({
   children,
 }: {
   title: string;
-  eyebrow: string;
+  eyebrow?: string;
   className?: string;
   contentClassName?: string;
   onClose: () => void;
@@ -3603,7 +3570,7 @@ function DetailDrawer({
       <button className="icon-button" onClick={onClose} aria-label="关闭详情">
         ×
       </button>
-      <span className="eyebrow">{eyebrow}</span>
+      {eyebrow && <span className="eyebrow">{eyebrow}</span>}
       <h2>{title}</h2>
       {contentClassName ? <div className={contentClassName}>{children}</div> : children}
     </aside>
@@ -4334,70 +4301,40 @@ function AssetDrawer({
 }
 
 function ConstitutionDrawer({
-  bootstrap,
+  currentText,
   onClose,
-  onSaved,
+  onSent,
 }: {
-  bootstrap: Bootstrap;
+  currentText: string;
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSent: (result: { message?: TalkMessage; foremanTurn?: ForemanTurn }) => void;
 }): ReactElement {
-  const constitution = bootstrap.constitution;
-  const [option, setOption] = useState("tighten_boundary");
-  const [comment, setComment] = useState("");
-  const [message, setMessage] = useState("");
+  const [change, setChange] = useState("");
+  const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const submit = async () => {
+    if (busy || !change.trim()) return;
     setBusy(true);
-    setMessage("");
+    setError("");
     try {
-      await createConstitutionRequest(option, comment);
-      await onSaved();
-      setMessage("申请已进入人工治理事项");
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "申请提交失败");
+      onSent(await sendConstitutionToForeman(change.trim(), currentText));
+    } catch (cause) {
+      setError(cause instanceof ApiError && cause.status === 403 ? "需要管理员权限才能提交修改方案。"
+        : cause instanceof Error ? cause.message : "发送失败，请重试。");
     } finally {
       setBusy(false);
     }
   };
   return (
-    <DetailDrawer title="宪法" eyebrow="CONSTITUTION" onClose={onClose}>
-      <div className="context-line">
-        <span>当前版本</span>
-        <strong>{display(constitution.version, "未配置")}</strong>
-      </div>
-      <div className="context-line">
-        <span>生效状态</span>
-        <strong>{display(constitution.status, "未知")}</strong>
-      </div>
-      <div className="context-line">
-        <span>最近变更</span>
-        <strong>{display(constitution.recent_change, "暂无")}</strong>
-      </div>
-      <div className="context-note">
-        宪法由自然语言草案、Foreman 编译结果和人工治理签批共同维护。当前页面展示状态和治理申请。
-      </div>
+    <DetailDrawer title="宪法修改方案" className="constitution-drawer" onClose={onClose}>
       <label className="config-field">
-        <span>申请类型</span>
-        <select value={option} onChange={(event) => setOption(event.target.value)}>
-          <option value="tighten_boundary">收紧边界</option>
-          <option value="expand_capability">扩展能力</option>
-          <option value="change_policy">调整策略</option>
-          <option value="other">其他</option>
-        </select>
+        <textarea autoFocus aria-label="修改方案" rows={2} maxLength={2000} value={change} readOnly={busy}
+          onChange={(event) => setChange(event.target.value)} />
       </label>
-      <label className="config-field">
-        <span>补充说明</span>
-        <textarea value={comment} maxLength={2000} onChange={(event) => setComment(event.target.value)} />
-      </label>
-      <button className="primary-button" type="button" disabled={busy} onClick={() => void submit()}>
-        {busy ? "提交中…" : "提交治理申请"}
+      {error && <p role="alert">{error}</p>}
+      <button className="primary-button" type="button" disabled={busy || !change.trim()} onClick={() => void submit()}>
+        {busy ? "发送中…" : "发送给厂长"}
       </button>
-      {message && (
-        <div className="context-note" role="status">
-          {message}
-        </div>
-      )}
     </DetailDrawer>
   );
 }
@@ -4501,7 +4438,7 @@ export function App(): ReactElement {
   useEffect(() => {
     const timer = window.setTimeout(() => translateDom(locale), 0);
     return () => window.clearTimeout(timer);
-  }, [locale, page, settingsSection, activeActionCardId, bootstrap?.eventCursor, bootstrap?.logs.length]);
+  }, [locale, page, settingsSection, activeActionCardId, constitutionOpen, bootstrap?.eventCursor, bootstrap?.logs.length]);
 
   useEffect(() => {
     if (connection !== "connected") {
@@ -5663,9 +5600,15 @@ export function App(): ReactElement {
       )}
       {constitutionOpen && bootstrap && (
         <ConstitutionDrawer
-          bootstrap={bootstrap}
+          currentText={bootstrap.constitution.naturalText || basicConstitutionText}
           onClose={() => setConstitutionOpen(false)}
-          onSaved={retry}
+          onSent={({ message, foremanTurn }) => {
+            if (foremanTurn) rememberTurn(foremanTurn);
+            if (message) setTalk((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
+            else void retry();
+            setConstitutionOpen(false);
+            setForemanOpen(true);
+          }}
         />
       )}
     </div></BrowserNavigation.Provider></BrowserPreferences.Provider>

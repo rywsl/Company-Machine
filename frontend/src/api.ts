@@ -321,11 +321,6 @@ export const cancelHumanActionCard = (id: string, by = "human") =>
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ by }),
   });
 
-export const createConstitutionRequest = (option: string, comment?: string) =>
-  api<HumanActionCard>("/api/v1/constitution/requests", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ option, comment }),
-  });
-
 export const getConstitutionSource = (signal?: AbortSignal) =>
   api<ConstitutionView>("/api/v1/constitution", { signal });
 
@@ -339,13 +334,21 @@ export const proposeConstitutionSource = (source: string, summary?: string) =>
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source, summary }),
   });
 
-export const saveConstitutionDraft = (payload: {
+export const saveConstitutionDraft = (payload: { change_request: string } | {
   natural_text: string;
   variables?: Array<{ name: string; label?: string; type?: string; value?: unknown; editable?: boolean }>;
   references?: ContextReference[];
-}) => api<{ draft: ConstitutionDraft; validation?: ConstitutionValidationResult; updatedAt?: string }>("/api/v1/constitution/drafts", {
+}) => api<{ draft: ConstitutionDraft; validation?: ConstitutionValidationResult; updatedAt?: string; message?: TalkMessage; foremanTurn?: ForemanTurn }>("/api/v1/constitution/drafts", {
   method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
 });
+
+export function sendConstitutionToForeman(change: string, currentText: string) {
+  // Local sessions can discuss the text without gaining authority to submit a proposal.
+  if (!authHeaders().Authorization) {
+    return sendTalk(change, undefined, [{ kind: "constitution", id: "constitution:boundary", label: "宪法修改方案", summary: currentText }]);
+  }
+  return saveConstitutionDraft({ change_request: change });
+}
 
 export const evaluateMrl = (payload: { mode: "eval" | "template" | "rules"; source: string; env?: Record<string, unknown>; types?: Record<string, string>; budget?: number }) =>
   api<MrlEvaluationResult>("/api/v1/mrl/evaluate", {

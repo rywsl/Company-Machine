@@ -483,9 +483,10 @@ export interface PlatformSettings {
 }
 
 export interface ConstitutionView {
+  naturalText?: string;
   available?: boolean;
   status?: string;
-  version?: string | null;
+  version?: string | number | null;
   epoch?: string | null;
   recent_change?: Record<string, unknown> | null;
   source?: string;
