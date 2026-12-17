@@ -23,6 +23,7 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/HarnessMaintenance.tsx#useLocalHarnesses`
 - 实现：`frontend/src/api.ts#getLocalHarnesses`
 - 实现：`frontend/src/api.ts#upgradeHarness`
+- 实现：`frontend/src/components/MachineGatewaySettings.tsx#MachineGatewaySettings`
 - 实现：`frontend/src/components/ScheduledTasks.tsx#ScheduledTasks`
 - 实现：`backend/src/server.ts#createApp`
 - 实现：`backend/src/async-server.ts#createAsyncApp`
@@ -80,10 +81,10 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ### 设置、浏览器和维护
 
-1. 设置的「运行模式」默认本机，可选择 Podman 或 Kiri 并保存。展示当前运行时的真实状态。本机模式提示系统账号权限，隐藏仅容器可用的设置。厂长会话维护中的「下次使用新会话」清理续接标识并保留聊天记录。计划任务默认显示接下来的三个巡检场次，巡检间隔默认 24 小时。取消仅作用于选定场次。关闭巡检后收起巡检项，保留故障复查和已存间隔。刷新与取消结果在原处显示，保留其他设置的编辑值。
+1. 「运行环境」在模式选择下连续显示说明、适用的引擎和出网字段、Harness、厂长和 Operator 参数与凭据、Machine 应用网关。浏览器保持独立，存储与密钥单独展示。默认本机，可选择 Podman 或 Kiri 并保存。选择时预览对应说明和字段，标明尚未保存，状态、检测和 Harness 仍对应生效环境。只提交可见的引擎与出网编辑。本机模式提示系统账号权限，隐藏容器专用字段。厂长会话维护中的「下次使用新会话」清理续接标识并保留聊天记录。计划任务默认显示接下来的三个巡检场次，巡检间隔默认 24 小时。取消仅作用于选定场次。关闭巡检后收起巡检项，保留故障复查和已存间隔。刷新与取消结果在原处显示，保留其他设置的编辑值。
 2. 启用内置浏览器后优先使用合规的已安装 Chrome，缺少时再安装。普通页面无头运行，命名账号各用独立档案。关闭标签会关闭对应页面。授权卡默认继续原标签，桌面接管需用户明确请求并满足显示与档案条件。用户实际操作期间独占控制，空闲后释放。后台在关闭工作台后仍可核验授权。
 3. 网页、PKCE 和设备码授权关联具体资源请求。网页授权校验预期页面及登录后标记，OAuth 使用 `/api/v1/browser/oauth/callback`。核验后记录回执，全部依赖满足后恢复原运行。取消和迟到的授权结果按当前状态处理，保留无关标签。
-4. Machine 应用网关区分独立端口和共享路径。切换视图保留编辑，提交限于明确更改的属性。应用入口审批及来源隔离见[网关指南](../../docs/zh-CN/machine-web-gateway.md)。宪法草案、签批与生效版本分开显示，浏览器不能替代独立签名授权。
+4. 内置浏览器与网关监听始终在宿主机运行，Web Machine 启动时采用已保存的环境，切换不会迁移运行中的应用。Machine 应用网关区分独立端口和共享路径。切换视图保留编辑，提交限于明确更改的属性。应用入口审批及来源隔离见[网关指南](../../docs/zh-CN/machine-web-gateway.md)。宪法草案、签批与生效版本分开显示，浏览器不能替代独立签名授权。
 
 ### 业务包和回收
 
@@ -106,6 +107,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 验收：`backend/tests/harness-local-routes.test.ts#detects local Harnesses and verifies adapter installation without exposing paths`
 - 验收：`backend/tests/harness-upgrade.test.ts#preserves the previous deployment on failure and refuses unsafe upgrades`
 
+- 验收：`backend/tests/web-runtime-settings.test.ts#keeps runtime controls in one panel and explains the selected execution boundary`
 - 验收：`backend/tests/web-contract.test.ts#web graph validates scope, workarea and edge kinds`
 - 验收：`backend/tests/web-contract.test.ts#factory counts distinct running workstations and applies project-only permissions`
 - 验收：`backend/tests/web-contract.test.ts#factory graph projects governed Registry Lines, explicit material edges, and legacy run status`

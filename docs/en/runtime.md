@@ -11,7 +11,15 @@ Build and start the service at the repository root using [the first-run guide](g
 
 ## Container runtimes
 
-New factories default to local Bun execution. Run `bun start` in a writable checkout. It installs missing locked runtime packages and initializes local storage. Set `BUN_CONFIG_REGISTRY` before launch to select a package mirror. In Settings, save Local, Podman or Kiri as the runtime. This setting takes precedence over the initial `MAO_CONTAINER_RUNTIME` value of `local`, `podman` or `kiri`. Existing local Harness profiles can be configured individually when containers are enabled.
+New factories default to local Bun execution. Run `bun start` in a writable checkout. It installs missing locked runtime packages and initializes local storage. Set `BUN_CONFIG_REGISTRY` before launch to select a package mirror.
+
+In Settings, choose the local host, Podman or Kiri and save the runtime. This choice overrides the initial `MAO_CONTAINER_RUNTIME` value of `local`, `podman` or `kiri`. Newly started source Machines, web Machines and Registry workstations use the saved runtime. Running apps stay where they are.
+
+Below the selector, manage Harness locations, installs and upgrades, configure Foreman and Operator profiles and credentials, and set up the Machine app gateway. Podman and Kiri also show engine and network egress settings.
+
+- Switching the global runtime to local runs existing Harness profiles on the host and preserves their image bindings. In container mode, changing a single Harness row to local updates both Foreman and Operator profiles for that Harness and clears their image bindings.
+- Script Operators run on the MAO host by default. With the asynchronous control plane (`MAO_ASYNC_SQL=1`), they follow the selected runtime.
+- The gateway listens on the MAO host in every mode and forwards requests to the web Machine.
 
 Local jobs run with the OS account's permissions. Separate work directories, temporary files, mailbox authorization and scoped credentials help prevent accidental sharing. Use trusted code. Use a suitable container when you require enforced filesystem, network or resource isolation. Web Machines bind to loopback. Image-only workloads require a native entry point. Platform-specific executables and external services remain workload prerequisites.
 
@@ -19,7 +27,7 @@ MAO reuses local Codex and Claude executables and installed ACP adapters. It fet
 
 The managed DeepSeek adapter runs optional PTC programs in a separate Bun process. It supports `per-call`, `persistent-in-memory`, and `vm-script` without a Node.js installation. Execution fails if the selected file sandbox is unavailable. Full access grants the program the current OS user's permissions. Bun periodically checks growth in resident memory. Set hard limits through the container or OS when required.
 
-Enabling the browser reuses local Chrome or Chromium with isolated profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. Otherwise MAO can install Chrome for Testing independently. `MAO_CHROME_CFT_VERSION` selects the download version. Check package availability, OS libraries and sandbox support on Linux.
+The built-in browser has separate settings and always runs on the MAO host. The workbench, research sessions and browser Machines share this browser. MAO reuses local Chrome or Chromium with isolated profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. Otherwise MAO can install Chrome for Testing independently. `MAO_CHROME_CFT_VERSION` selects the download version. Check package availability, OS libraries and sandbox support on Linux.
 
 For Podman, use these commands to create the first default VM on Windows or macOS. Start an existing VM with `podman machine start` when needed. On Linux check rootless Podman directly. Set `MAO_PODMAN_EXECUTABLE` if the service cannot find the executable.
 
