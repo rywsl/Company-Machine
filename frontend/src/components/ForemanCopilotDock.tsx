@@ -380,28 +380,37 @@ export function ForemanCopilotDock({
     const id = talkInboxId(message, turns);
     return id ? [id] : [];
   }));
-  const inboxKey = [...historyInboxes].slice(-80).sort().join(",");
+  const inboxKey = historyInboxes.size ? JSON.stringify([...historyInboxes].slice(-80).sort()) : "";
+  const systemId = scope?.business_system_id;
+  const projectId = scope?.project_id;
+  const timelineKey = JSON.stringify([systemId, projectId, inboxKey]);
   const activeTimeline = runningIds.size > 0;
   const [timeline, setTimeline] = useState<{ key: string; events: EventRecord[] }>({ key: "", events: [] });
+  const lastPage = useRef<{ key: string; events: EventRecord[]; cursor: number } | null>(null);
   useEffect(() => {
-    if (!open || !inboxKey) return;
+    if (!open || !inboxKey) {
+      lastPage.current = null;
+      return;
+    }
     const controller = new AbortController();
-    const ids = inboxKey.split(",");
-    let cursor = 0;
-    let events: EventRecord[] = [];
+    const ids: string[] = JSON.parse(inboxKey);
+    const prior = lastPage.current?.key === timelineKey ? lastPage.current : null;
+    let cursor = prior?.cursor ?? 0;
+    let events: EventRecord[] = prior?.events ?? [];
     let timer: number | undefined;
     const load = async () => {
       let retry = activeTimeline;
       try {
         let more: boolean;
         do {
-          const page = await getForemanTimeline(ids, cursor, controller.signal);
+          const page = await getForemanTimeline(ids, cursor, controller.signal, { business_system_id: systemId, project_id: projectId });
           if (controller.signal.aborted) return;
-          events = events.concat(page.items);
+          if (page.items.length) events = events.concat(page.items);
           cursor = page.cursor;
+          lastPage.current = { key: timelineKey, events, cursor };
           more = page.hasMore;
         } while (more);
-        setTimeline((current) => current.key === inboxKey && current.events.length === events.length ? current : { key: inboxKey, events });
+        setTimeline((current) => current.key === timelineKey && current.events === events ? current : { key: timelineKey, events });
       } catch (error) {
         retry = !(error instanceof ApiError && error.status === 404);
       } finally {
@@ -413,8 +422,8 @@ export function ForemanCopilotDock({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [activeTimeline, inboxKey, open]);
-  const usingLogWindow = !timeline.key;
+  }, [activeTimeline, inboxKey, open, projectId, systemId, timelineKey]);
+  const usingLogWindow = timeline.key !== timelineKey;
   const timelineEvents = usingLogWindow ? bootstrap.logs : timeline.events;
   const timelineByInbox = useMemo(() => collectForemanTimeline(timelineEvents), [timelineEvents]);
 

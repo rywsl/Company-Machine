@@ -1,3 +1,4 @@
+import { sqliteEventIndexes } from "./sqlite-event-log";
 import { localProfileOverride } from "./platform-settings";
 import { buildInClause } from "./sql";
 import { assetWindowQueries, runUnitQuery, runWindowQueries, runWindowResult, type RunWindow } from "./web-windows";
@@ -476,6 +477,9 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS ingress_routes_system ON ingress_routes(business_system_id, route, id);
     `);
     this.db.exec(factoryRunInputSchema);
+    if ((this.db.dialect ?? "sqlite") === "sqlite") {
+      for (const statement of sqliteEventIndexes) this.db.exec(statement);
+    }
     this.db.exec(foremanExperienceSchema);
     this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_sequences(name,value) VALUES (?,?)"))
       .run("foreman_outbox", 0);

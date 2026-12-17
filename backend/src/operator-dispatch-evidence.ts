@@ -1,3 +1,4 @@
+import { sqliteEventRunId } from "./sqlite-event-log";
 import type { BusinessUnit } from "./models";
 import { operatorBindingView, operatorProfileRuntime, resolveOperatorBinding } from "./operator-binding";
 import { buildInClause } from "./sql";
@@ -40,7 +41,8 @@ export async function readDispatchEvidence(db: StateDatabase | AsyncStateDatabas
   const evidence = new Map<string, Record<string, unknown>[]>();
   if (!unitIds.length) return evidence;
   const field = (name: string) => db.dialect === "postgres" ? `CAST(data AS jsonb)->>'${name}'`
-    : db.dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(data,'$.${name}'))` : `json_extract(data,'$.${name}')`;
+    : db.dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(data,'$.${name}'))`
+    : name === "runId" ? sqliteEventRunId : `json_extract(data,'$.${name}')`;
   const visible = buildInClause(unitIds);
   const rows = await db.query<Row>(`SELECT seq,type,created_at,data FROM business_events
     WHERE type IN ('operator.binding.evaluated','operator.harness.opened','operator.run.blocked','operator.credential.checked')

@@ -6,6 +6,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createApp } from "../src/server";
 import { SqliteStore } from "../src/db";
+import { readRunWorkLogAsync } from "../src/run-work-log";
+import { AsyncBusinessStore } from "../src/async-db";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { businessResourceRoutes, getPendingBusinessResourceSignal } from "../src/business-resource-grants";
 import type { OfficialProcess } from "../src/harness";
 import { HarnessEgressUnavailable, operatorStartupPermission } from "../src/harness-sandbox";
@@ -59,6 +63,49 @@ describe("Bun business execution loop", () => {
       expect(store.completeUnitRun(machine.id, "failed", [], "source unavailable", attempt.ownerToken)?.status).toBe("failed");
       expect(store.getBusinessRun(run.id)?.status).toBe("failed");
     } finally { store.close(); }
+  });
+
+  test("work log polls advance across empty ranges without skipping the next matching unit", async () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    const asynchronous = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+    try {
+      const system = app.store.createBusinessSystem({ name: "Work cursor" });
+      app.store.createIntake({ name: "Fixture", business_system_id: system.id });
+      const run = app.store.createBusinessRun(system.id)!;
+      const unit = app.store.listUnitRuns(run.id)[0];
+      const path = `http://localhost/api/v1/business-systems/${system.id}/runs/${run.id}/work-log?unit_run_id=${unit.id}`;
+      const syncRead = async (before?: number, after?: number) => {
+        const response = await app.fetch(new Request(path + (before !== undefined ? "&before=" + before : after !== undefined ? "&after=" + after : "")));
+        expect(response.status).toBe(200);
+        return await response.json() as Awaited<ReturnType<typeof readRunWorkLogAsync>>;
+      };
+      for (const store of [app.store, asynchronous]) {
+        const read = store instanceof SqliteStore ? syncRead : (before?: number, after?: number) =>
+          readRunWorkLogAsync(store.db, run.id, [unit.id], before, after);
+        const append = (unitRunId: string) => store.appendEvent("operator.session.tool.finished", { unitRunId, runId: run.id });
+        const high = (await append("unrelated")).seq;
+        const first = await read();
+        expect(first).toMatchObject({ items: [], cursor: high, hasMore: false, olderCursor: null });
+        expect(await read(undefined, first.cursor)).toEqual(first);
+        const idle = (await append("unrelated")).seq;
+        expect(await read(undefined, first.cursor)).toMatchObject({ items: [], cursor: idle });
+        const sequences: number[] = [];
+        for (let i = 0; i < 100; i++) sequences.push((await append(unit.id)).seq);
+        const last = (await append("unrelated")).seq;
+        const page = await read(undefined, idle);
+        expect(page.items.map(item => item.seq)).toEqual(sequences.slice(0, 50));
+        expect(page).toMatchObject({ cursor: sequences[49], hasMore: true, olderCursor: null });
+        const tail = await read(undefined, page.cursor);
+        expect(tail.items.map(item => item.seq)).toEqual(sequences.slice(50));
+        expect(tail).toMatchObject({ cursor: last, hasMore: false, olderCursor: null });
+        const latest = await read();
+        expect(latest.items.map(item => item.seq)).toEqual(sequences.slice(50).reverse());
+        expect(latest).toMatchObject({ cursor: last, olderCursor: sequences[50] });
+        const older = await read(latest.olderCursor!);
+        expect(older.items.map(item => item.seq)).toEqual(sequences.slice(0, 50).reverse());
+        expect(older.olderCursor).toBeNull();
+      }
+    } finally { await asynchronous.close(); await app.shutdown(); }
   });
 
   test("shows script Machine calls and historical Harness details in the original run's work log", async () => {

@@ -13,6 +13,7 @@ import { FakeClock } from "../src/legacy/foundation";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { createAsyncApp } from "../src/async-server";
 import { ForemanExperience } from "../src/foreman-experience";
+import { readForemanTimeline } from "../src/foreman-timeline";
 import type { MachineDevelopmentRecord } from "../src/machine-development";
 
 function fakeProcess(lines: string[]): OfficialProcess {
@@ -35,6 +36,43 @@ async function askMailbox(root: string, index: number, op: string, args: Record<
   for (let attempt = 0; attempt < 100 && !existsSync(response); attempt++) await new Promise((done) => setTimeout(done, 10));
   return JSON.parse(await Bun.file(response).text());
 }
+
+test("Foreman timeline limits authorized turns and advances only through the captured event range", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", clock: new FakeClock(), dispatchWork: false });
+  try {
+    const { store } = app;
+    const a = store.enqueueForemanTalk({ body: "A" }).envelope.id;
+    const b = store.enqueueForemanTalk({ body: "B" }).envelope.id;
+    const other = store.enqueueForemanTalk({ body: "Other" }).envelope.id;
+    const path = `http://localhost/api/web/foreman/timeline?inboxId=${a}&inboxId=${b}`;
+    const read = async (params: string) => (await app.fetch(new Request(path + params))).json() as Promise<{
+      items: Array<{ seq: number; data: { inboxId: string; text: string } }>; cursor: number; hasMore: boolean;
+    }>;
+    for (let i = 0; i < 210; i++) store.appendEvent("foreman.reply.delta", { inboxId: other, text: "unrelated" });
+    const high = store.appendEvent("operator.progress", {}).seq;
+    const empty = await read("");
+    expect(empty).toEqual({ items: [], cursor: high, hasMore: false });
+    expect(await read("&after=" + high)).toEqual(empty);
+    const concurrent = await readForemanTimeline(store.db, { ids: [a], after: 0, limit: 200 }, () => {
+      store.appendEvent("foreman.reply.delta", { inbox_id: a, text: "first" });
+      return true;
+    });
+    expect(concurrent).toEqual(empty);
+    for (let i = 1; i <= 1000; i++) store.appendEvent("foreman.reply.delta", { inboxId: i % 2 ? b : a, text: String(i) });
+    const end = store.appendEvent("foreman.reply.delta", { inboxId: other, inbox_id: a, text: "unrelated" }).seq;
+    const page = await read(`&limit=1000&after=${high}`);
+    expect(page.items).toHaveLength(1000);
+    expect(page.items[0].data).toEqual({ inboxId: a, text: "first" });
+    expect(page.items.at(-1)?.data).toEqual({ inboxId: b, text: "999" });
+    expect(page.hasMore).toBe(true);
+    expect(page.cursor).toBe(page.items.at(-1)?.seq!);
+    const tail = await read(`&limit=1&after=${page.cursor}`);
+    expect(tail.items.map(item => item.data)).toEqual([{ inboxId: a, text: "1000" }]);
+    expect(tail.hasMore).toBe(false);
+    expect(tail.cursor).toBe(end);
+    expect((await app.fetch(new Request(path + "&limit=1001"))).status).toBe(400);
+  } finally { await app.shutdown(); }
+});
 
 for (const mode of ["sync", "async"] as const) {
   test(`${mode} Foreman discovers, changes and reads back Machine application gateway mappings`, { timeout: 15_000 }, async () => {
