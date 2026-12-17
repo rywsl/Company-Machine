@@ -9,11 +9,12 @@
 - 实现：`backend/src/foreman-plans.ts#nextForemanPlan`
 - 实现：`backend/src/foreman-plan-turn.ts#ForemanPlanTurn`
 - 实现：`backend/src/foreman-timeline.ts#projectForemanTimeline`
+- 实现：`backend/src/foreman-timeline.ts#readForemanTimeline`
 - 实现：`backend/src/foreman-talk-source.ts#projectForemanTalkSources`
 
 ## 3. 接口
 
-按轮次读取历史与时间线。时间线查询可重复传入 `inboxId`，去重后接受 1 至 80 个非空标识，每个最长 192 字符。`after` 默认 0，只接受十进制非负安全整数。
+按轮次读取历史与时间线。时间线查询可重复传入 `inboxId`，去重后接受 1 至 80 个非空标识，每个最长 192 字符。`after` 默认 0，只接受十进制非负安全整数。`limit` 接受 1 至 1000 的整数，默认 200。
 
 ## 4. 数据格式
 
@@ -23,7 +24,7 @@
 
 1. 按轮次开始时间显示对话。保留暂停轮次及轨迹，普通窗口排除已取消的来源与回复。
 2. 方案可以是 `draft`、`ready` 或 `withdrawn`。评审撤回后清理原评审凭据，只有新提案才能再次就绪。已确认的候选方案进入 `executing`，恢复时检查执行归属。
-3. 时间线按序号扫描回复增量、工具开始与结束、邮箱操作，每页扫描 200 条，按所选轮次投影内容与诊断。
+3. 时间线批量核对轮次的原始消息及可见范围，按序号升序读取授权轮次的回复增量、工具开始与结束、邮箱操作。兼容历史 `inbox_id`。Web 每页最多读取 1000 条，轮次集合或范围改变时重新加载。
 
 ## 6. 错误
 
@@ -34,6 +35,8 @@
 - 验收：`backend/tests/foreman-plan-turn.test.ts#orders Foreman turns by when they began while their replies and status change`
 - 验收：`backend/tests/foreman-plan-turn.test.ts#recovering the original planning turn cannot execute a transferred approval`
 - 验收：`backend/tests/foreman-plans-api.test.ts#async recovery dispatches no paused approval and resumes only its original inbox`
+- 验收：`backend/tests/foreman.test.ts#Foreman timeline limits authorized turns and advances only through the captured event range`
+- 验收：`backend/tests/async-security.test.ts#async Foreman timeline pages visible turns and preserves reply scope`
 
 更新回复不改变开始顺序。重启时暂停中的审批不能自动派发，恢复和转交均须维持唯一执行归属。
 
@@ -43,4 +46,4 @@
 
 ## 9. 风险与注意事项
 
-游标取扫描到的最后一行。即使 `items` 为空，只要 `hasMore` 为真也应使用返回的 `cursor` 继续查询。
+查询开始时固定事件序号上限。授权轮次还有下一页时，游标只到本页末行。读完后即使返回空页也可以推进到本次上限。没有授权轮次时保留传入游标。后续请求使用返回的 `cursor` 作为 `after`，并发追加的事件留到下一次读取。

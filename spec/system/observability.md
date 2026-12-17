@@ -11,6 +11,10 @@
 - 实现：`backend/src/legacy/status.ts#renderMetrics`
 - 实现：`backend/src/legacy/station-metrics.ts#stationMetrics`
 - 实现：`backend/src/event-stream.ts#eventStreamResponse`
+- 实现：`backend/src/sqlite-event-log.ts#sqliteEventIndexes`
+- 实现：`backend/src/sqlite-event-log.ts#sqliteLogQuery`
+- 实现：`backend/src/log-owners.ts#LogOwners`
+- 实现：`backend/src/server.ts#webLogVisibility`
 
 ## 3. 接口
 
@@ -28,11 +32,21 @@
 
 事件流先发送连接注释，按 `Last-Event-ID` 或 `cursor` 后的序号分页回放，每页最多 128 条。逐条按权限判断可见性，对输出做投影。空闲连接通过本地通知和周期查询接续跨进程写入，并发送心跳。取消后解除订阅。
 
+同步和异步 SQLite 的工区首页、日志和分类分页先按序号读取一个有界窗口，批量解析当前会话、项目、运行和故障复查的实际归属。可见项不足时，用归属索引从已检查的序号接续查找。多种来源命中同一事件时按序号去重。分类与权限检查在输出前仍须执行，双端连接、全局计划模式、历史字段别名和复查工位保留各自的可见规则。不能因无关历史太长而漏掉可见事件。归属缓存只用于单次分页请求，长连接不复用。
+
+SQLite 首次升级根据已有记录建立表达式和部分索引，重复启动复用索引。日志按序号向前翻页或按 `since` 增量读取，返回项保持时间正序。Web 端初始化时以首页的全局事件游标为下界，避免在可见事件稀疏时重复读取已经检查过的区间。
+
 ## 6. 错误
 
 当前错误级告警使状态命令返回 1。未知工位指标或倒置的时间窗口报 `QUERY_DENIED`。受限身份只能看授权范围的事件。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/sqlite-event-log.test.ts#SQLite indexes legacy events and resolves sparse log pages without scanning unrelated history`
+- 验收：`backend/tests/sqlite-event-log.test.ts#SQLite category candidates preserve review exclusions, error fields and sequence order`
+- 验收：`backend/tests/sqlite-event-log.test.ts#SQLite keeps conflicting legacy hints for the original authorization checks`
+- 验收：`backend/tests/sqlite-event-log.test.ts#synchronous SQLite log pages resolve current ownership before projecting scoped events`
+- 验收：`backend/tests/sqlite-event-log.test.ts#asynchronous SQLite log pages resolve current ownership before projecting scoped events`
 
 - 验收：`backend/tests/status.test.ts#terminal Foreman history and active work are independent of human actions and health`
 - 验收：`backend/tests/status.test.ts#emits the documented Prometheus families with sorted and escaped sample labels`

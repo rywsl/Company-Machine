@@ -50,9 +50,9 @@ export function RunWorkLog({ systemId, runId, units, active }: {
           setEvents(page.items);
         } else if (page.items.length) {
           setEvents((current) => [...page.items].reverse().concat(current));
-          if (page.items.length === 50) delay = 0;
+          if (page.hasMore ?? (page.items.length === 50)) delay = 0;
         }
-        newest.current = page.items.reduce((max, item) => Math.max(max, item.seq), seq ?? 0);
+        newest.current = page.cursor ?? page.items.reduce((max, item) => Math.max(max, item.seq), seq ?? 0);
         setError("");
       } catch {
         if (!controller.signal.aborted) setError("无法读取工作日志");

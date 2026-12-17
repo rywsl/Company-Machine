@@ -1,3 +1,5 @@
+import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
+import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
 import { readRunWindow, runStatusQuery } from "./web-windows";
@@ -100,7 +102,7 @@ import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitu
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { buildWebMentionTree } from "./web-mentions";
 import { handleRecycleRequest, isRecycled, purgeExpiredBusinessSystems } from "./business-recycle";
-import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
+import { readForemanTimeline, readForemanTimelineQuery } from "./foreman-timeline";
 import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { defaultTrustedForemanImage, HarnessImageWaits, isManagedHarnessImageProfile, isManagedHarnessImageReference, ManagedHarnessImageResolver, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { createHarnessUpgrade, harnessUpgradePath, upgradedImage, upgradedImageKey, type HarnessImageBuilder } from "./harness-upgrade";
@@ -360,9 +362,12 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
   } };
 }
 
-function talkEnvelopeVisible(principal: AuthPrincipal, store: SqliteStore, envelope: { messageId: string }): boolean {
+function talkEnvelopeVisible(principal: AuthPrincipal, store: ProjectLookup & Pick<SqliteStore, "talkMessageMetadata">, envelope: { messageId: string }): boolean {
   if (!principal.scoped || principal.role === "admin") return true;
-  const metadata = store.talkMessageMetadata(envelope.messageId);
+  return envelopeMetadataVisible(principal, store, store.talkMessageMetadata(envelope.messageId));
+}
+
+function envelopeMetadataVisible(principal: AuthPrincipal, store: ProjectLookup, metadata: Record<string, unknown>): boolean {
   const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
   if (projectId) return canAccessProject(principal, store, projectId);
   const systemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined;
@@ -3782,18 +3787,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!query) return response({ error: "invalid Foreman timeline query" }, 400);
       const scope = webReadScope(url, principal, store);
       if (scope instanceof Response) return scope;
-      const envelopes = query.ids.flatMap((id) => {
-        const turn = store.getForemanMessage(id);
-        if (!turn || (principal && !talkEnvelopeVisible(principal, store, turn))) return [];
-        const metadata = store.talkMessageMetadata(turn.messageId);
+      return response(await readForemanTimeline(store.db, query, (metadata = {}) => {
+        if (principal?.scoped && principal.role !== "admin" && !envelopeMetadataVisible(principal, store, metadata)) return false;
         const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
-        const systemId = metadata.business_system_id ?? (projectId ? store.getProject(projectId)?.businessSystemId : undefined);
-        if ((scope.systemId && systemId !== scope.systemId) || (scope.projectId && projectId !== scope.projectId)) return [];
-        return [turn];
-      });
-      const earliest = envelopes.map((turn) => turn.createdAt).sort()[0];
-      const rows = earliest ? store.db.query<ForemanTimelineRow>(foremanTimelineQuery).all(query.after, earliest, foremanTimelinePageSize) : [];
-      return response(projectForemanTimeline(rows, new Set(envelopes.map((turn) => turn.id)), query.after));
+        const systemId = metadata.business_system_id ?? (scope.systemId && projectId ? store.getProject(projectId)?.businessSystemId : undefined);
+        return (!scope.systemId || systemId === scope.systemId) && (!scope.projectId || projectId === scope.projectId);
+      }));
     }
     if (url.pathname === "/api/web/talk" && request.method === "POST") {
       const body = await readJson(request);
@@ -3912,7 +3911,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const category = url.searchParams.get("category") ?? "all";
       if (!isWebLogCategory(category)) return response({ code: "INVALID_CURSOR", message: "日志分类无效" }, 400);
       const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
-      const visible = webLogVisibility(store, principal, filter);
+      const visible = webLogVisibility(store, principal, filter, true);
       return eventStreamResponse({
         cursor: Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0,
         clock: store.clock,
@@ -3920,7 +3919,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         after: (sequence, limit) => events.after(sequence, limit),
         subscribe: (wake) => events.subscribe(wake),
         visible: (event) => (!typeFilter.size || typeFilter.has(event.type)) && webLogCategoryMatches(event, category)
-          && (event.type.startsWith("harness.profile.") ? !principal || scopedEventVisible(principal, store, event) : !visible || visible(event)),
+          && (event.type.startsWith("harness.profile.") ? !principal || scopedEventVisible(principal, store, event) : !visible || visible.allows(event)),
         project: async (data) => portableValue(await projectForemanTalkEvent(store.db, {
           ...rowObject(publicForemanEventData(String(data.type), data)), type: data.type,
         })),
@@ -4743,7 +4742,28 @@ async function saveProjectUploads(root: string, warehouse: Warehouse, store: Sql
   }
 }
 
-function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (event: Event) => boolean) {
+type LogVisibility = ReturnType<typeof webLogVisibility>;
+type EventLookups = ProjectLookup & Pick<SqliteStore, "db" | "talkMessageMetadata"> & {
+  getBusinessRun(id: string): { businessSystemId: string } | undefined;
+  getForemanMessage(id: string): { messageId: string } | undefined;
+};
+
+function logBatch(store: SqliteStore, limit: number, cursor: number | undefined, visible: LogVisibility,
+  category: WebLogCategory, firstBatch: boolean, forward = false) {
+  if ((store.db.dialect ?? "sqlite") === "sqlite" && (visible || category !== "all")) {
+    const { sql, params } = sqliteLogQuery(visible?.candidates, category, limit, cursor, forward, firstBatch);
+    const rows = store.db.query<LogRow>(sql).all(...params);
+    const events = (forward ? rows : rows.reverse()).map(logEvent);
+    if (visible) {
+      const pending = visible.owners.pending(events);
+      if (pending) visible.owners.fill(store.db.query<OwnerRow>(logOwnerQuery).all(...pending));
+    }
+    return events;
+  }
+  return forward ? store.eventsAfter(cursor, limit) : store.recentEvents(limit, cursor);
+}
+
+function webLogs(store: SqliteStore, limit: number, since?: number, visible?: LogVisibility) {
   store.syncLegacyEvents();
   if (visible || since !== undefined) {
     const events: Event[] = [];
@@ -4751,9 +4771,9 @@ function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (e
     if (visible && since === undefined) {
       let before: number | undefined;
       while (events.length < limit) {
-        const page = store.recentEvents(pageSize, before);
+        const page = logBatch(store, pageSize, before, visible, "all", before === undefined);
         if (!page.length) break;
-        events.unshift(...page.filter(visible));
+        events.unshift(...page.filter(visible.allows));
         if (page.length < pageSize) break;
         before = page[0]!.seq;
       }
@@ -4761,13 +4781,12 @@ function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (e
     }
     let cursor = since ?? 0;
     while (true) {
-      const page = store.eventsAfter(cursor, pageSize);
-      events.push(...(visible ? page.filter(visible) : page));
-      if (since === undefined && events.length > limit) events.splice(0, events.length - limit);
-      if (page.length < pageSize || (since !== undefined && events.length >= limit)) break;
+      const page = logBatch(store, pageSize, cursor, visible, "all", cursor === since, true);
+      events.push(...(visible ? page.filter(visible.allows) : page));
+      if (page.length < pageSize || events.length >= limit) break;
       cursor = page.at(-1)!.seq;
     }
-    if (since !== undefined) events.length = Math.min(events.length, limit);
+    events.length = Math.min(events.length, limit);
     return events.map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(publicForemanEventData(event.type, event.data)) }));
   }
   const recent = store.recentEvents(limit);
@@ -4786,16 +4805,16 @@ function webLogPage(
   store: SqliteStore,
   limit: number,
   before?: number,
-  visible?: (event: Event) => boolean,
+  visible?: LogVisibility,
   category: WebLogCategory = "all",
 ) {
   store.syncLegacyEvents();
   const items: Event[] = [];
   let cursor = before;
   while (items.length <= limit) {
-    const batch = store.recentEvents(Math.max(limit, 100), cursor);
+    const batch = logBatch(store, Math.max(limit, 100), cursor, visible, category, cursor === before);
     if (!batch.length) break;
-    const filtered = batch.filter((event) => webLogCategoryMatches(event, category) && (!visible || visible(event)));
+    const filtered = batch.filter((event) => webLogCategoryMatches(event, category) && (!visible || visible.allows(event)));
     items.unshift(...filtered);
     if (batch.length < Math.max(limit, 100)) break;
     cursor = batch[0]?.seq;
@@ -4813,20 +4832,31 @@ function webLogPage(
   };
 }
 
-function webLogVisibility(store: SqliteStore, principal: AuthPrincipal | undefined, scope: WebReadScope) {
+function webLogVisibility(store: SqliteStore, principal: AuthPrincipal | undefined, scope: WebReadScope, stream = false) {
   if (!scope.systemId && !scope.projectId && (!principal?.scoped || principal.role === "admin")) return undefined;
-  return (event: Event) => {
+  // Cache for one finite request only. SSE must re-evaluate later changes to grants and ownership.
+  const owners = new LogOwners();
+  const lookup: EventLookups = stream ? store : {
+    getProject: cacheLogLookup(id => owners.projects.has(id) ? owners.projects.get(id) : store.getProject(id)),
+    getBusinessRun: cacheLogLookup(id => owners.runs.has(id) ? owners.runs.get(id) : store.getBusinessRun(id)),
+    getForemanMessage: cacheLogLookup(id => owners.turns.has(id) ? owners.turns.get(id) : store.getForemanMessage(id)),
+    talkMessageMetadata: cacheLogLookup(id => owners.metadata.get(id) ?? store.talkMessageMetadata(id)),
+    db: store.db,
+  };
+  const allows = (event: Event) => {
     if (faultReviewEvent(event)) {
       const { runId, unitRunId } = faultReviewLocation(event);
-      const target = runId && unitRunId ? store.db.query<FaultReviewScope>(selectFaultReviewScope).get(runId, unitRunId) : undefined;
+      const target = runId && unitRunId ? owners.reviews.has(unitRunId) ? owners.review(runId, unitRunId)
+        : store.db.query<FaultReviewScope>(selectFaultReviewScope).get(runId, unitRunId) : undefined;
       if (!target || scope.systemId && target.system_id !== scope.systemId || scope.projectId && target.project_id !== scope.projectId) return false;
-      return !principal || (target.project_id ? canAccessProject(principal, store, target.project_id) : canAccessSystem(principal, target.system_id));
+      return !principal || (target.project_id ? canAccessProject(principal, lookup, target.project_id) : canAccessSystem(principal, target.system_id));
     }
-    return eventInWebScope(store, event, scope) && (!principal || scopedEventVisible(principal, store, event));
+    return eventInWebScope(lookup, event, scope) && (!principal || scopedEventVisible(principal, lookup, event));
   };
+  return { owners, allows, candidates: logCandidates(scope.systemId, scope.projectId, principal) };
 }
 
-function eventInWebScope(store: SqliteStore, event: Event, scope: WebReadScope): boolean {
+function eventInWebScope(store: EventLookups, event: Event, scope: WebReadScope): boolean {
   if (event.type === "foreman.plan-mode.updated") return true;
   if (!scope.systemId && !scope.projectId) return true;
   if (isFactoryLinkEvent(event.type)) {
@@ -4895,7 +4925,7 @@ async function constitutionProjection(root: string, store?: SqliteStore) {
   }
 }
 
-function scopedEventVisible(principal: AuthPrincipal, store: SqliteStore, event: Event): boolean {
+function scopedEventVisible(principal: AuthPrincipal, store: EventLookups, event: Event): boolean {
   if (event.type === "foreman.plan-mode.updated") return canMutate(principal, "foreman");
   if (!principal.scoped || principal.role === "admin") return true;
   if (isFactoryLinkEvent(event.type)) {

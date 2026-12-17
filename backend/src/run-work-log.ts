@@ -2,6 +2,7 @@ import { redactForemanText } from "./foreman-credentials";
 import { buildInClause } from "./sql";
 import type { SqlDialect } from "./sql";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+import { sqliteEventRunId } from "./sqlite-event-log";
 
 const workEvents = [
   "operator.session.tool.started", "operator.session.tool.finished",
@@ -73,16 +74,18 @@ function entry(row: WorkRow) {
   };
 }
 
-function workLogQuery(dialect: SqlDialect | undefined, runId: string, units: readonly string[], before?: number, after?: number) {
-  const runPath = dialect === "postgres" ? "data::jsonb ->> 'runId'" : dialect === "mysql" ? "JSON_UNQUOTE(JSON_EXTRACT(data,'$.runId'))" : "json_extract(data,'$.runId')";
+const workLogHigh = "SELECT COALESCE(MAX(seq),0) AS high FROM business_events";
+
+function workLogQuery(dialect: SqlDialect | undefined, runId: string, units: readonly string[], high: number, after?: number) {
+  const runPath = dialect === "postgres" ? "data::jsonb ->> 'runId'" : dialect === "mysql" ? "JSON_UNQUOTE(JSON_EXTRACT(data,'$.runId'))" : sqliteEventRunId;
   const unitPath = dialect === "postgres" ? "data::jsonb ->> 'unitRunId'" : dialect === "mysql" ? "JSON_UNQUOTE(JSON_EXTRACT(data,'$.unitRunId'))" : "json_extract(data,'$.unitRunId')";
   const kinds = buildInClause(workEvents);
   const unitIds = buildInClause(units);
   return {
     sql: `SELECT seq,id,type,data,created_at FROM business_events
       WHERE type IN (${kinds.sql}) AND ${runPath}=? AND ${unitPath} IN (${unitIds.sql})
-        AND ${after === undefined ? "seq < ? ORDER BY seq DESC" : "seq > ? ORDER BY seq ASC"} LIMIT ?`,
-    params: [...kinds.params, runId, ...unitIds.params, after ?? before ?? Number.MAX_SAFE_INTEGER, 51],
+        AND seq <= ? ${after === undefined ? "ORDER BY seq DESC" : "AND seq > ? ORDER BY seq ASC"} LIMIT ?`,
+    params: [...kinds.params, runId, ...unitIds.params, high, ...(after === undefined ? [] : [after]), 51],
   };
 }
 
@@ -92,17 +95,30 @@ export function workLogBefore(value: string | null): number | undefined {
   return Number.isSafeInteger(before) && before >= 0 ? before : NaN;
 }
 
-function workLogPage(rows: WorkRow[], after?: number) {
+function workLogPage(rows: WorkRow[], high: number, before?: number, after?: number) {
   const page = rows.slice(0, 50);
-  return { items: page.map(entry), olderCursor: after === undefined && rows.length > page.length ? Number(page.at(-1)?.seq) : null };
+  const hasMore = rows.length > page.length;
+  const last = Number(page.at(-1)?.seq);
+  return {
+    items: page.map(entry),
+    olderCursor: after === undefined && hasMore ? last : null,
+    ...(before === undefined && {
+      cursor: after !== undefined && hasMore ? last : Math.max(after ?? 0, high),
+      hasMore: after !== undefined && hasMore,
+    }),
+  };
 }
 
 export function readRunWorkLog(db: StateDatabase, runId: string, units: readonly string[], before?: number, after?: number) {
-  const { sql, params } = workLogQuery(db.dialect, runId, units, before, after);
-  return workLogPage(db.query<WorkRow>(sql).all(...params), after);
+  const high = before !== undefined ? before - 1 : Number(db.query<{ high: number }>(workLogHigh).get()?.high ?? 0);
+  if (!units.length || high <= (after ?? 0)) return workLogPage([], high, before, after);
+  const { sql, params } = workLogQuery(db.dialect, runId, units, high, after);
+  return workLogPage(db.query<WorkRow>(sql).all(...params), high, before, after);
 }
 
 export async function readRunWorkLogAsync(db: AsyncStateDatabase, runId: string, units: readonly string[], before?: number, after?: number) {
-  const { sql, params } = workLogQuery(db.dialect, runId, units, before, after);
-  return workLogPage(await db.query<WorkRow>(sql).all(...params), after);
+  const high = before !== undefined ? before - 1 : Number((await db.query<{ high: number }>(workLogHigh).get())?.high ?? 0);
+  if (!units.length || high <= (after ?? 0)) return workLogPage([], high, before, after);
+  const { sql, params } = workLogQuery(db.dialect, runId, units, high, after);
+  return workLogPage(await db.query<WorkRow>(sql).all(...params), high, before, after);
 }

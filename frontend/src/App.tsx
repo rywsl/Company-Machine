@@ -4651,7 +4651,7 @@ export function App(): ReactElement {
         liveEventCursor.current = { scopeKey, seq };
         logCursor.current = next.logs.reduce<number | undefined>(
           (highest, event) => (event.seq === undefined ? highest : Math.max(highest ?? 0, event.seq)),
-          undefined,
+          next.eventCursor,
         );
         setEventStart({ scopeKey, cursor: String(seq) });
         setConnection(next.connection.state);

@@ -1,3 +1,4 @@
+import { sqliteEventIndexes } from "./sqlite-event-log";
 import { localProfileOverride } from "./platform-settings";
 import { assetWindowQueries, runUnitQuery, runWindowQueries, runWindowResult, type RunWindow } from "./web-windows";
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
@@ -664,7 +665,7 @@ export class AsyncBusinessStore {
           break;
         } catch (error) {
           if (attempt >= 6 || !/database is locked/i.test(providerErrorText(error))) throw error;
-          await Bun.sleep(10 * 2 ** attempt);
+          await new Promise<void>(resolve => setTimeout(resolve, 10 * 2 ** attempt));
         }
       }
     } else {
@@ -698,6 +699,9 @@ export class AsyncBusinessStore {
       this.permissionGrantColumn = "grant";
     }
     await this.ensureDeliverySchema();
+    if (this.dbDialect === "sqlite") {
+      for (const statement of sqliteEventIndexes) await this.db.exec(statement);
+    }
     if (upgradingDelivery) await restoreAsyncDeliveryHistory(this.db);
   }
 

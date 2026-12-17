@@ -1,3 +1,5 @@
+import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
+import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
 import { readRunWindow, runStatusQuery } from "./web-windows";
@@ -107,7 +109,7 @@ import { defaultTrustedForemanImage, HarnessImagePreparation, HarnessImageWaits,
 import { createHarnessUpgrade, harnessUpgradePath, upgradedImage, upgradedImageKey, type HarnessImageBuilder } from "./harness-upgrade";
 import { buildWebMentionTree } from "./web-mentions";
 import { handleRecycleRequest, isRecycled, purgeExpiredAsyncBusinessSystems, recoverRecycleStops } from "./business-recycle";
-import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
+import { readForemanTimeline, readForemanTimelineQuery } from "./foreman-timeline";
 import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
@@ -1052,27 +1054,43 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ dependency: { state: "offline", provider: runtime.name, message: redactError(error instanceof Error ? error.message : String(error)) } }, 503);
         }
       }
-      const visibleTalk = async (message: { metadata: Record<string, unknown> }) => {
+      const visibleTalk = async (message: { metadata: Record<string, unknown> }, fromLogPage = false) => {
         const projectId = typeof message.metadata.project_id === "string" ? message.metadata.project_id : undefined;
         const systemId = typeof message.metadata.business_system_id === "string" ? message.metadata.business_system_id
-          : webSystemFilter && projectId ? (await business.getProject(projectId))?.businessSystemId : undefined;
+          : webSystemFilter && projectId ? (await (fromLogPage ? eventProject(projectId) : business.getProject(projectId)))?.businessSystemId : undefined;
         if (!matchesWebScope(systemId, projectId)) return false;
         if (!principal?.scoped || principal.role === "admin") return true;
-        return projectId ? visibleAsyncProject(projectId) : Boolean(systemId && hasWholeSystemScope(systemId));
+        return projectId ? (fromLogPage ? allowedProject : visibleAsyncProject)(projectId) : Boolean(systemId && hasWholeSystemScope(systemId));
       };
       const visibleForeman = async (envelope: { messageId: string }) => {
         if (!webSystemFilter && !webProjectFilter && (!principal?.scoped || principal.role === "admin")) return true;
         const message = await business.getTalkMessage(envelope.messageId);
         return Boolean(message && await visibleTalk(message));
       };
+      const streamingEvents = url.pathname === "/api/async/events" && request.headers.get("accept")?.includes("text/event-stream");
+      const owners = new LogOwners();
+      const cachedTurnAccess = cacheLogLookup(async (inboxId) => {
+        const envelope = owners.turns.has(inboxId) ? owners.turns.get(inboxId) : await business.getForemanMessage(inboxId);
+        if (envelope && owners.metadata.has(envelope.messageId)) {
+          return visibleTalk({ metadata: owners.metadata.get(envelope.messageId)! }, true);
+        }
+        return Boolean(envelope && await visibleForeman(envelope));
+      });
+      const eventProject = cacheLogLookup(async id => owners.projects.has(id) ? owners.projects.get(id) : business.getProject(id));
+      const allowedProject = cacheLogLookup(async id => {
+        const project = await eventProject(id);
+        return Boolean(project && (!principal?.scoped || principal.role === "admin" || principal.projects?.has("*")
+          || principal.projects?.has(id) || project.businessSystemId && explicitSystemScope(principal, project.businessSystemId)));
+      });
       const visibleEvent = async (event: { type: string; data: unknown }) => {
         if (event.type === "foreman.plan-mode.updated") return !roleDenied("foreman");
         if (faultReviewEvent(event)) {
           if (!webSystemFilter && !webProjectFilter && (!principal?.scoped || principal.role === "admin")) return true;
           const { runId, unitRunId } = faultReviewLocation(event);
-          const target = runId && unitRunId ? await business.db.query<FaultReviewScope>(selectFaultReviewScope).get(runId, unitRunId) : undefined;
+          const target = runId && unitRunId ? owners.reviews.has(unitRunId) ? owners.review(runId, unitRunId)
+            : await business.db.query<FaultReviewScope>(selectFaultReviewScope).get(runId, unitRunId) : undefined;
           if (!target || !matchesWebScope(target.system_id, target.project_id)) return false;
-          return target.project_id ? visibleAsyncProject(target.project_id) : hasWholeSystemScope(target.system_id);
+          return target.project_id ? (streamingEvents ? visibleAsyncProject : allowedProject)(target.project_id) : hasWholeSystemScope(target.system_id);
         }
         if (isFactoryLinkEvent(event.type)) {
           const link = parseFactoryLink(event.data);
@@ -1083,24 +1101,38 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
         if (event.type.startsWith("foreman.message.") || event.type.startsWith("foreman.session.") || event.type === "foreman.mailbox.op" || event.type === "foreman.reply.delta") {
           const inboxId = data.inboxId ?? data.inbox_id ?? data.id;
+          if (!streamingEvents && typeof inboxId === "string") return cachedTurnAccess(inboxId);
           const envelope = typeof inboxId === "string" ? await business.getForemanMessage(inboxId) : undefined;
           return Boolean(envelope && await visibleForeman(envelope));
         }
         const metadata = data.metadata && typeof data.metadata === "object" ? data.metadata as Record<string, unknown> : {};
-        const eventProject = data.project_id ?? data.projectId ?? metadata.project_id;
-        const projectId = typeof eventProject === "string" ? eventProject : undefined;
+        const projectRef = data.project_id ?? data.projectId ?? metadata.project_id;
+        const projectId = typeof projectRef === "string" ? projectRef : undefined;
         const eventSystem = data.business_system_id ?? data.businessSystemId ?? metadata.business_system_id;
-        const systemId = typeof eventSystem === "string" ? eventSystem : projectId ? (await business.getProject(projectId))?.businessSystemId : undefined;
+        const systemId = typeof eventSystem === "string" ? eventSystem : projectId
+          ? (await (streamingEvents ? business.getProject(projectId) : eventProject(projectId)))?.businessSystemId : undefined;
         if (!matchesWebScope(systemId, projectId)) return false;
         if (!principal?.scoped || principal.role === "admin") return true;
-        return projectId ? visibleAsyncProject(projectId) : Boolean(systemId && hasWholeSystemScope(systemId));
+        return projectId ? (streamingEvents ? visibleAsyncProject : allowedProject)(projectId) : Boolean(systemId && hasWholeSystemScope(systemId));
+      };
+      const logBatch = async (limit: number, cursor: number | undefined, forwards: boolean, category: WebLogCategory, firstBatch: boolean) => {
+        const candidates = logCandidates(webSystemFilter, webProjectFilter, principal);
+        const restricted = webSystemFilter || webProjectFilter || principal?.scoped && principal.role !== "admin";
+        if ((business.db.dialect ?? "sqlite") === "sqlite" && (restricted || category !== "all")) {
+          const { sql, params } = sqliteLogQuery(candidates, category, limit, cursor, forwards, firstBatch);
+          const events = (await business.db.query<LogRow>(sql).all(...params)).map(logEvent);
+          const pending = restricted && owners.pending(events);
+          if (pending) owners.fill(await business.db.query<OwnerRow>(logOwnerQuery).all(...pending));
+          return events;
+        }
+        return forwards ? business.eventsAfter(cursor, limit) : (await business.recentEvents(limit, cursor)).reverse();
       };
       const eventPage = async (limit: number, after?: number, types?: Set<string>, category: WebLogCategory = "all") => {
         const forwards = after !== undefined;
         let cursor = after;
         const page: Event[] = [];
         for (;;) {
-          const batch = forwards ? await business.eventsAfter(cursor, limit) : (await business.recentEvents(limit, cursor)).reverse();
+          const batch = await logBatch(limit, cursor, forwards, category, cursor === after);
           for (const event of batch) {
             if (types?.size && !types.has(event.type) || !webLogCategoryMatches(event, category) || !await visibleEvent(event)) continue;
             page.push({ ...event, data: publicForemanEventData(event.type, event.data) });
@@ -1484,13 +1516,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (url.pathname === "/api/web/foreman/timeline" && method === "GET") {
         const query = readForemanTimelineQuery(url);
         if (!query) return response({ error: "invalid Foreman timeline query" }, 400);
-        const envelopes = (await Promise.all(query.ids.map(async (id) => {
-          const turn = await business.getForemanMessage(id);
-          return turn && await visibleForeman(turn) ? turn : undefined;
-        }))).filter((turn) => turn !== undefined);
-        const earliest = envelopes.map((turn) => turn.createdAt).sort()[0];
-        const rows = earliest ? await business.db.query<ForemanTimelineRow>(foremanTimelineQuery).all(query.after, earliest, foremanTimelinePageSize) : [];
-        return response(projectForemanTimeline(rows, new Set(envelopes.map((turn) => turn.id)), query.after));
+        return response(await readForemanTimeline(business.db, query, metadata => {
+          if (!webSystemFilter && !webProjectFilter && (!principal?.scoped || principal.role === "admin")) return true;
+          return metadata ? visibleTalk({ metadata }) : false;
+        }));
       }
       if (url.pathname === "/api/web/talk" && method === "GET") {
         const messages = await business.listTalkMessages(listLimit(url.searchParams.get("limit"), 80), { excludeCancelled: true });
@@ -1587,7 +1616,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const items: Event[] = [];
         let before = cursor;
         while (items.length <= limit) {
-          const batch = await business.recentEvents(Math.max(limit, 100), before);
+          const batch = (await logBatch(Math.max(limit, 100), before, false, category, before === cursor)).reverse();
           if (!batch.length) break;
           const matching: Event[] = [];
           for (const event of batch) if (webLogCategoryMatches(event, category) && await visibleEvent(event)) matching.push(event);

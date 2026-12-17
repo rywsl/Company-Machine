@@ -118,6 +118,8 @@ export interface RunWorkEvent {
 export interface RunWorkLogPage {
   items: RunWorkEvent[];
   olderCursor: number | null;
+  cursor?: number;
+  hasMore?: boolean;
 }
 
 export interface BusinessRun {

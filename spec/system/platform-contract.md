@@ -13,6 +13,8 @@
 - 实现：`backend/src/operator-machines.ts#operatorTask`
 - 实现：`backend/src/operator-tools.ts#createOperatorTools`
 - 实现：`backend/src/run-work-log.ts#scriptMachineCall`
+- 实现：`backend/src/run-work-log.ts#readRunWorkLog`
+- 实现：`backend/src/run-work-log.ts#readRunWorkLogAsync`
 - 实现：`backend/src/authored-machine.ts#authoredMachineForCaller`
 
 ## 3. 接口
@@ -32,6 +34,7 @@
 2. 默认 `access=system`。可调用的就绪 Machine 还可通过 `access=factory` 或有效资源绑定提供跨系统访问。`machine.call` 执行工具，`machine.exec` 执行受管命令。脚本日志本身不触发调用。
 3. 共享状态初始为 `null`，省略 `state` 时保留原值。成功提交前检查领取权，相同请求和输入可重取原回执。控制面接收 `products` 并记录生产证明，调用方读取公开结果。
 4. 业务交付物只能由 Machine 产生。Operator 不能写 `MAO_OPERATOR_OUTPUT_DIR`、发送 `mao.record` 或直接登记业务产物。改进、修订与运行时控制见 [business-authority.md](business-authority.md)。
+5. 运行工作日志按运行与授权工位过滤。首次或带 `before` 时按序号倒序返回至多 50 条，用 `olderCursor` 回查更早的记录。首次和带 `after` 的请求返回增量游标 `cursor`。增量按序号升序，每页至多 50 条，`hasMore` 为真时从本页末行继续。读完增量或未找到记录时推进到查询开始时的序号上限，保留之后追加的事件。
 
 共享生产工具在执行前校验调用工位的项目和 `productKinds`。接收方只能是当前调用工位绑定的项目，文件限该工位已授权输入。产物登记时重查授权、来源、工具和冻结契约。无项目或未声明产物的旧查询只能返回普通结果。
 
@@ -47,6 +50,7 @@
 - 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`
 - 验收：`backend/tests/operator-tools.test.ts#Operator tooling is discoverable through its real Bun client and fenced to one active claim`
 - 验收：`backend/tests/business-runtime.test.ts#shows script Machine calls and historical Harness details in the original run's work log`
+- 验收：`backend/tests/business-runtime.test.ts#work log polls advance across empty ranges without skipping the next matching unit`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine pins an archived source and commits shared state and idempotent replies`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine tools return product drafts through the receipt while the public invoke hides them`
 - 验收：`backend/tests/machine-output-evidence.test.ts#Machine outputs preserve generic evidence alongside business record fields`

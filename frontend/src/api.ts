@@ -144,10 +144,10 @@ export const restoreRecycledWorkarea = (systemId: string) =>
   api<unknown>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/restore`, { method: "POST" });
 export const getTalk = (scope?: WebScope, signal?: AbortSignal) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`, { signal });
 
-export function getForemanTimeline(inboxIds: string[], after: number, signal: AbortSignal) {
-  const query = new URLSearchParams({ after: String(after) });
+export function getForemanTimeline(inboxIds: string[], after: number, signal: AbortSignal, scope?: WebScope) {
+  const query = new URLSearchParams({ after: String(after), limit: "1000" });
   for (const id of inboxIds) query.append("inboxId", id);
-  return api<{ items: EventRecord[]; cursor: number; hasMore: boolean }>(`/api/web/foreman/timeline?${query}`, { signal });
+  return api<{ items: EventRecord[]; cursor: number; hasMore: boolean }>(`/api/web/foreman/timeline?${query}${scopeQuery(scope)}`, { signal });
 }
 export const PAGE_SIZE = 50;
 export type CursorDirection = "older" | "newer";
