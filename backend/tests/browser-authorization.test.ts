@@ -7,7 +7,7 @@ import { createAsyncApp } from "../src/async-server";
 import { BrowserAuthorizations, loginSpec, type LoginSpec } from "../src/browser-authorization";
 import { BrowserCardActions } from "../src/browser-card-actions";
 import { BrowserWorkbench } from "../src/browser-workbench";
-import { businessResourceSignal, completeBrowserResource } from "../src/business-resource-grants";
+import { businessResourceSignal, completeBrowserResource, recoverBusinessResourceWaits } from "../src/business-resource-grants";
 import { WorkbenchSockets, type ViewerSocket } from "../src/browser-socket";
 import { SqliteStore } from "../src/db";
 import { FakeClock } from "../src/legacy/foundation";
@@ -221,6 +221,82 @@ test("generic card cancellation uses the authorization lifecycle in both control
     await Promise.all([sync.shutdown(),async.shutdown()]);
     rmSync(root,{recursive:true,force:true});
   }
+});
+
+test("an ordinary browser request issues one scoped card and only its live attempt may resume after login", {timeout: 15000}, async () => {
+  const root = mkdtempSync(join(tmpdir(),"mao-browser-request-"));
+  const app = createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"}});
+  const asyncStore = await app.store;
+  try {
+    for (const sync of [true,false]) for (const scenario of ["normal","paused","stale","cancelled"] as const) {
+      const f = fixture();
+      const store = sync ? f.store : asyncStore;
+      const dispatched: string[] = [];
+      const make = () => new BrowserWorkbench(f.chrome,store,f.vault,id => dispatched.push(id));
+      let workbench = make();
+      try {
+        const system = await store.createBusinessSystem({name:"Search"});
+        const project = sync ? f.store.createIntake({business_system_id:system.id,name:"Search",skip_default_units:true})
+          : await asyncStore.createProject({businessSystemId:system.id,name:"Search"});
+        const unit = await store.createBusinessUnit({id:"search-"+scenario,businessSystemId:system.id,projectId:project.id,
+          kind:"operator",name:"Search",status:"ready",metadata:{}});
+        const run = sync ? f.store.createBusinessRun(system.id)! : await asyncStore.createBusinessRun({businessSystemId:system.id});
+        const owner = createUnitRunOwner();
+        const attempt = sync ? f.store.claimUnitRun(run.id,unit.id,"test",owner)! : (await asyncStore.claimUnitRun(run.id,unit.id,owner.token))!;
+        const name = "LOGIN";
+        const request = { ...businessResourceSignal(unit,attempt,new Map([[name,"Search"]])), kind:"resource_request" as const,
+          source:sync ? "harness" as const : "script" as const,refs:["unrelated"],dedupeKey:attempt.id };
+        const pending = sync ? f.store.waitForOperatorPermission(request,[],owner.token)!
+          : await asyncStore.recordOperatorSignalAndWake(request,owner.token,"waiting-foreman-action");
+        const id = String(pending.signal.id);
+        const inbox = pending.envelope!.id;
+        expect(await store.claimForemanMessage(inbox,"claim")).toBeDefined();
+        const args = {signalId:id,projectId:project.id,name,accountId:account,mode:"web",entry:"https://service.example/login"};
+        const start = (changes:Record<string,unknown>={}, inboxId=inbox) => workbench.handle(
+          new Request(origin+"/api/v1/browser/authorizations",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...args,...changes})}),
+          {admin:false,mailbox:true,inboxId,canProject:target=>target===project.id});
+        const outside = await start({},"other");
+        expect([outside.status,await outside.json()]).toMatchObject([403,{code:"RESOURCE_SIGNAL_UNAVAILABLE"}]);
+        expect((await start({name:"unrelated"})).status).toBe(403);
+        const issued = await start();
+        expect(issued.status).toBe(201);
+        const card = await issued.json() as {id:string;cardId:string};
+        expect(card.id).toBe(id);
+        expect(await (await start()).json()).toMatchObject({id,cardId:card.cardId});
+        expect((await start({accountId:"other"})).status).toBe(409);
+        expect(await store.db.query("SELECT id,business_system_id,project_id FROM human_action_cards WHERE source_ref=?").all(id))
+          .toEqual([{id:card.cardId,business_system_id:system.id,project_id:project.id}]);
+        if (sync) f.store.finishForemanTurn(inbox,{claimToken:"claim",businessStatus:"applied"});
+        else await asyncStore.replyForemanMessage(inbox,"waiting",{},"claim","applied");
+        expect(await store.getForemanMessage(inbox)).toMatchObject({businessReason:"browser-authorization"});
+        expect((await start()).ok).toBe(false);
+        if (scenario === "paused") await store.pauseBusinessRun(run.id);
+        await workbench.close();
+        workbench = make();
+        await until(workbench.auth,id,"pending");
+        f.tabs.get(id)!.url="https://service.example/search";
+        if (scenario === "stale" || scenario === "cancelled") {
+          if (scenario === "stale") await store.db.query("UPDATE unit_runs SET attempt=attempt+1 WHERE id=?").run(attempt.id);
+          else {
+            expect(await workbench.auth.cancel(id,project.id,"admin")).toBe("cancelled");
+            expect(await store.getUnitRun(run.id,attempt.id)).toMatchObject({status:"blocked",error:"BROWSER_AUTHORIZATION_CANCELLED"});
+          }
+          expect(await workbench.auth.confirmLogin(id,project.id)).not.toBe("confirmed");
+          expect(await completeBrowserResource(store,args)).toEqual([]);
+          expect(await store.db.query("SELECT * FROM business_resource_grants WHERE unit_id=?").all(unit.id)).toEqual([]);
+          expect(dispatched).toEqual([]);
+          continue;
+        }
+        expect(await workbench.auth.confirmLogin(id,project.id)).toBe("confirmed");
+        await until(workbench.auth,id,"applied");
+        expect(await recoverBusinessResourceWaits(store)).toEqual([]);
+        expect(await store.getUnitRun(run.id,attempt.id)).toMatchObject({status:scenario==="paused"?"paused":"queued",attempt:1});
+        expect(dispatched).toEqual(scenario==="paused"?[]:[run.id]);
+        expect(await store.getActionRequest("action:"+id)).toMatchObject({status:"applied"});
+        if (scenario==="paused") expect((await workbench.auth.find(id))?.detail).toContain("暂停");
+      } finally { await workbench.close(); f.store.close(); }
+    }
+  } finally { await app.shutdown(); rmSync(root,{recursive:true,force:true}); }
 });
 
 test("cancelling a direct login closes only its waiting attempt and preserves an independent pause", async () => {

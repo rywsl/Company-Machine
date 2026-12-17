@@ -19,6 +19,10 @@
 - 实现：`backend/src/browser-card-actions.ts#BrowserCardActions`
 - 实现：`backend/src/browser-socket.ts#WorkbenchSockets`
 - 实现：`backend/src/browser-authorization.ts#BrowserAuthorizations`
+- 实现：`backend/src/browser-workbench.ts#BrowserWorkbench`
+- 实现：`backend/src/business-resource-grants.ts#getPendingBusinessResourceSignal`
+- 实现：`backend/src/business-resource-grants.ts#completeBrowserResource`
+- 实现：`backend/src/business-resource-grants.ts#recoverBusinessResourceWaits`
 - 实现：`backend/src/operator-login-cancel.ts#cancelledLoginWait`
 - 实现：`backend/src/db.ts#cancelOperatorLogin`
 - 实现：`backend/src/async-db.ts#cancelOperatorLogin`
@@ -36,6 +40,7 @@
 | `browser.session.list`、`observe`、`step` | 在已验证授权的原标签页工作。撤销后移除会话并拒绝操作 |
 | `machine.browser.captcha`、`browser.session.captcha` | 仅处理当前可见验证区域，不能替代普通业务操作 |
 | `browser.authorization.step`、`browser.authorization.present` | 观察登录页面并将已核验的可见控件提供给授权卡 |
+| `browser.authorization.start` | 厂长可在当前普通浏览器资源申请轮次内用 `mode=web` 发起网页授权。项目、信号和绑定名必须匹配该申请 |
 | `research.browser.*`、`browser.research.*` | 分别供厂长轮次和 Operator 尝试使用，按所有者打开、观察、操作和关闭研究标签页 |
 
 ## 4. 数据格式
@@ -64,6 +69,8 @@
 
 ### 5.2 授权、图形监听与研究
 
+- 对于 Harness 或脚本提出的普通资源申请，厂长只能针对当前尝试的 `required_resource` 发起登录，引用列表中的其他名称和主 Machine 标识不能作为登录名。同一信号复用一张授权卡。登录确认后平台核对票据、账号、有效绑定和工位状态。主 Machine 更换或不可用时保留等待，运行已暂停时保留暂停。重启后可继续处理仍有效的卡片。取消卡片仅终止匹配的等待尝试，失效的授权不能唤醒新尝试。
+
 - 厂长首次发起登录授权时写入 `human-action.created`，同一申请的幂等重放不会重复通知。事件只携带卡片标识、类型、状态及项目范围。
 - 取消 Operator 直接申请的登录卡后，按登录票据、信号、当前等待和尝试号终止对应工位及其厂长待办。合并申请中的 Machine 处置不能唤醒该尝试。若取消过程中服务重启，清理任务继续终结原等待。工位记录 `BROWSER_AUTHORIZATION_CANCELLED`，保留其他工位的执行和独立暂停状态。用户可在运行失败后手动重试，平台不为主动取消派发自动诊断。
 
@@ -82,6 +89,8 @@
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/browser-authorization.test.ts#an ordinary browser request issues one scoped card and only its live attempt may resume after login`
 
 - 验收：`backend/tests/browser-authorization.test.ts#generic card cancellation uses the authorization lifecycle in both control planes`
 - 验收：`backend/tests/browser-authorization.test.ts#cancelling a direct login closes only its waiting attempt and preserves an independent pause`
