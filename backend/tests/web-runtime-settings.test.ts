@@ -383,6 +383,16 @@ if (chrome) {
     expect(await page.$eval(toggle, button => button.textContent)).toContain("历史对话");
     expect(await page.$eval(".foreman-panel-head-actions", head => head.textContent)).not.toMatch(/清空消息|查看已取消的会话/);
     await selectCompleted();
+    expect(await page.$$eval(turns + " .talk-message.human .talk-message-copy", buttons => buttons.length)).toBe(1);
+    expect(await page.$$eval(turns + " .talk-message.agent .talk-message-copy", buttons =>
+      buttons.map(button => button.closest(".foreman-timeline-output") !== null))).toEqual([true]);
+    expect(await page.$(turns + " .talk-message.agent > .talk-message-actions")).toBeNull();
+    // Install the test clipboard in the application's JS world, separate from the browser driver's context.
+    await page.addScriptTag({ content: `Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async body => { document.body.dataset.copied = body; }
+    } });` });
+    await page.$eval(turns + " .foreman-output-actions .talk-message-copy", button => (button as HTMLButtonElement).click());
+    expect(await page.evaluate(() => document.body.dataset.copied)).toBe("昨日交付已整理。");
     await page.type(".talk-form textarea", "export CSV");
     const sent = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/web/talk");
     await page.click(".talk-form .composer-submit");
