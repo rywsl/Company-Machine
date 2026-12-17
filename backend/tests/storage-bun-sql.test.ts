@@ -272,6 +272,26 @@ test("Bun SQLite upgrades mixed conversion rows and installs fault indexes on re
   } finally { await store.close(); }
 });
 
+test("SQLite conversion indexes tolerate concurrent initialization on one file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-concurrent-conversions-"));
+  const dsn = "sqlite://" + join(root, "state.db");
+  const databases = [0, 1].map(() => AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
+  try {
+    const open = async () => {
+      const results = await Promise.allSettled(databases.map(db => AsyncBusinessStore.open(db)));
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+    };
+    await open();
+    const first = databases[0]!;
+    await first.exec("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,created_at,updated_at) VALUES ('a','sys','k','test','planned','[]','[]','t','t'),('b','sys','k','test','planned','[]','[]','t','t')");
+    await open();
+    expect(await first.query("SELECT id,length(identity_digest) AS size FROM business_conversions").all()).toEqual([{ id: "a", size: 64 }]);
+  } finally {
+    await Promise.all(databases.map(db => db.close()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Bun SQLite provider derives a local DSN without reading remote SQL configuration", async () => {
   const provider = new BunSqliteStateProvider({ env: { FACTORY_DB_PATH: ":memory:", MAO_POSTGRES_DSN: "postgres://ignored" } });
   try {
