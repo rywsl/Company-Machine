@@ -37,6 +37,8 @@
 5. 仅原业务事件的成功或最终失败可以触发回执。结算时持久化直接来源类型和项目，回执自身的结算仍写审计事件，禁止再次产生回执。跨订阅、失败、重试和重启重放使用同一规则。
 6. Registry 的 `none` 隔离网络。`egress` 按工位许可编译 `providers`、`web_read`、`publish`、`ingress` 分级规则。受管转发器检查授权、目标和方法。无法判别方法的 HTTPS 隧道不能绕过方法限制，受监控请求也不能借隧道规避检查。
 
+7. 默认同步模式只在[厂长运行环境的阻塞状态变化](agents.md)时触发 `foreman.failed`。从原轮次的持久消息核实业务系统，并检查关联项目、运行和工位是否一致。全局消息、无法核实或归属冲突的消息不外发。系统订阅接收该系统的通知，项目订阅只接收本项目通知。阻塞通知只携带标准投递字段与 `blocked_environment` 状态，不复制对话或运行环境错误详情。
+
 ## 6. 错误
 
 默认模式缺少范围权限返回 403。取消排队投递后不得发送，取消在途投递会尝试中止本地请求，迟到结果不得覆盖取消。手动重试不能重新激活已取消或成功的投递。停用订阅后不为新事件入队。
@@ -44,6 +46,7 @@
 ## 7. 验收测试
 
 - 验收：`backend/tests/delivery-webhooks.test.ts#both delivery managers forward the first outcome only and preserve its project and cause`
+- 验收：`backend/tests/delivery-webhooks.test.ts#Foreman runtime blocks notify only verified subscriptions once per state change`
 - 验收：`backend/tests/delivery-webhooks.test.ts#full missing and throwing credential lookups consume the retry budget across restart`
 - 验收：`backend/tests/delivery-webhooks.test.ts#full terminal events survive restart, roll back with the run and respect project outputs`
 - 验收：`backend/tests/delivery-webhooks.test.ts#async delivery separates same-name outputs before limiting each project's references`

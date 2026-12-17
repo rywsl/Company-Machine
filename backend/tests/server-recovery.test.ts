@@ -35,6 +35,43 @@ async function waitFor(condition: () => boolean, timeout = 2_000) {
 
 const healthyRuntime = { available: true, platform: "linux", executable: "fixture", machine: null, rootless: true };
 
+test("image waiting keeps probing and emits only on a new wait or changed reason", async () => {
+  const image = "localhost/mao-managed/foreman-codex@sha256:" + "a".repeat(64);
+  let reason = "private runtime error";
+  let probes = 0;
+  const runtime = new class extends PodmanProvider {
+    override async health() { return healthyRuntime; }
+    override async ensureReady() { return healthyRuntime; }
+    override async findLocalImageWithExecutable() {
+      probes++;
+      if (reason) throw new Error(reason);
+      return image;
+    }
+  }();
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", runtime, dispatchWork: false,
+    foreman: { spawn: () => fixtureProcess("Recovered") } });
+  try {
+    const profile = app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session",
+      image, imageOrigin: "pinned", executionMode: "trusted_container" });
+    const { envelope } = app.store.enqueueForemanTalk({ body: "A" });
+    const other = app.store.enqueueForemanTalk({ body: "B" }).envelope;
+    const waits = () => app.store.eventsAfter().filter(({ type }) => type === "harness.image.waiting").map(({ data }) => data);
+    for (const id of [envelope.id, envelope.id, other.id]) await app.foreman.dispatch(id);
+    expect(waits()).toEqual([{ id: profile.id, runtime: "codex", role: "foreman" }]);
+    expect(probes).toBe(3);
+    reason = "private changed error";
+    await app.foreman.dispatch(envelope.id);
+    expect(waits()).toHaveLength(2);
+    reason = "";
+    await app.foreman.dispatch(envelope.id);
+    expect(app.store.getForemanMessage(envelope.id)?.status).toBe("done");
+    reason = "private changed error";
+    await app.foreman.dispatch(other.id);
+    expect(waits()).toHaveLength(3);
+    expect(probes).toBe(6);
+  } finally { await app.shutdown(); }
+});
+
 test("retries a missing local Foreman pin and runs the original turn once after exact recovery", { timeout: 12_000 }, async () => {
   const repository = "localhost/mao-managed/foreman-codex";
   const image = `${repository}@sha256:${"a".repeat(64)}`;

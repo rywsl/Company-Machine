@@ -88,6 +88,14 @@ Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查�
 2. 多用户场景可设置 `MAO_AUTH_SCOPES_JSON`，以令牌为键，值包含 `role`、`business_systems` 和 `projects`。配置后优先使用这张表，回环请求也要认证。保留 CSRF 配置。角色可选 `admin`、`foreman`、`operator`、`viewer`，管理员可跨范围访问。
 3. 按需授权生产单元或项目。项目权限不能替代整条业务系统的管理授权。写入入站路由、控制请求和配置 Webhook 时检查目标业务系统及角色。Web Machine 的入口和凭据另见[应用网关](machine-web-gateway.md)。
 
+## 厂长环境阻塞
+
+默认同步模式下，运行环境未就绪时，厂长消息保留在队列中。无需重复提交。可以在轮次的 `runtimeBlock` 查看阻塞检查次数、首次和最近一次阻塞时间。恢复后由原轮次继续执行。
+
+订阅 `foreman.failed` 可在首次阻塞、原因或执行模式变化、恢复后再次阻塞时收到通知。连续重试同一阻塞时只更新统计。通知只发给归属明确的业务系统及匹配的项目订阅，全局会话不外发。
+
+镜像准备失败后，重复检查相同原因时不重复写入 `harness.image.waiting`。同步派发仍会在 5 秒后重试。异步模式首次准备受管镜像失败后，满 60 秒的下一次轮询可再次尝试。即使没有新的等待日志，重试也会继续。
+
 ## 状态、文件和密钥
 
 本地 `FACTORY_ROOT` 默认是 `.factory`。默认状态库为 `factory.db`，文件在 `cas/`，保险箱使用 `vault.json` 和 `vault.key`。保护整个目录和备份，勿提交到仓库。单独复制数据库会遗漏文件和凭据。

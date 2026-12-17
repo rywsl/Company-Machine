@@ -120,6 +120,7 @@ export class ForemanCoordinator {
     const { id, messageId, status, createdAt, queuedAt, claimedAt, startedAt, lastEventAt, completedAt, elapsedMs, businessStatus, businessReason, error } = envelope;
     const owner = this.turns.get(id);
     return { id, messageId, status, createdAt, queuedAt, claimedAt, startedAt, lastEventAt, completedAt, elapsedMs, businessStatus, businessReason, error,
+      ...(envelope.runtimeBlock && { runtimeBlock: envelope.runtimeBlock }),
       cancellable: status === "queued" || (status === "claimed" && Boolean(owner && this.options.store.ownsForemanClaim(id, owner.claimToken))) };
   }
 
@@ -198,6 +199,12 @@ export class ForemanCoordinator {
     await Promise.allSettled(this.active.values());
   }
 
+  private runtimeBlocked(id: string, reason: string, mode: NonNullable<HarnessProfile["executionMode"]>) {
+    if (this.closed) return;
+    const event = this.options.store.recordForemanRuntimeBlock(id, reason, mode);
+    if (event) this.options.events.notifyCommitted(event);
+  }
+
   private async run(id: string): Promise<void> {
     if (this.closed) return;
     const envelope = this.options.store.getForemanMessage(id);
@@ -231,8 +238,7 @@ export class ForemanCoordinator {
     }
     if (!this.options.spawn && !this.options.acpSpawn && !(getActivePlatformSettings().acp.enabled[definition.id] ?? definition.id === "codex")) {
       const reason = `${definition.displayName} 尚未启用`;
-      this.options.store.setForemanBusinessStatus(id, "blocked_environment", reason);
-      this.options.events.publish("foreman.runtime.blocked", { inboxId: id, reason, executionMode: configuredProfile.executionMode ?? "trusted_container" });
+      this.runtimeBlocked(id, reason, configuredProfile.executionMode ?? "trusted_container");
       return;
     }
     const executionMode = configuredProfile.executionMode ?? (configuredProfile.image ? "trusted_container" : "native_host");
@@ -245,10 +251,8 @@ export class ForemanCoordinator {
         profile = prepared;
         await this.options.ensureRuntime?.();
       } catch (error) {
-        if (this.closed || this.options.store.getForemanMessage(id)?.status !== "queued") return;
         const reason = error instanceof Error ? error.message : "container-runtime-unavailable";
-        this.options.store.setForemanBusinessStatus(id, "blocked_environment", reason);
-        this.options.events.publish("foreman.runtime.blocked", { inboxId: id, reason, executionMode });
+        this.runtimeBlocked(id, reason, executionMode);
         return;
       }
     }

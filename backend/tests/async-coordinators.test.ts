@@ -183,6 +183,57 @@ test("async managed image CAS preserves newer pinned configurations", async () =
   }
 });
 
+test("async image preparation retries after 60 seconds and coalesces identical wait events", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-image-preflight-"));
+  const clock = new FakeClock();
+  const image = "localhost/mao-managed/foreman-codex:acp@sha256:" + "b".repeat(64);
+  let probes = 0;
+  let reason = "private offline detail";
+  const runtime = Object.assign(new LocalProvider(), {
+    findLocalImageWithExecutable: async () => {
+      probes++;
+      if (reason) throw new Error(reason);
+      return image;
+    },
+    buildImage: async () => { throw new Error("unexpected build"); },
+  });
+  const app = createAsyncApp({ root, runtime, ensureRuntime: async () => {},
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const store = await app.store;
+    store.clock.monotonic = () => clock.monotonic();
+    const profile = { runtime: "codex", role: "operator", execution_mode: "trusted_container", image_origin: "managed", model: "fixture" };
+    await store.saveHarnessProfile(profile);
+    const waits = async () => (await store.eventsAfter()).filter(({ type }) => type === "harness.image.waiting").map(({ data }) => data);
+    await app.recoverQueuedWork();
+    expect(await waits()).toEqual([{ runtime: "codex" }]);
+    clock.advance(59);
+    await app.recoverQueuedWork();
+    expect(probes).toBe(1);
+    clock.advance(1);
+    await app.recoverQueuedWork();
+    expect(probes).toBe(2);
+    expect(await waits()).toHaveLength(1);
+    reason = "private changed detail";
+    clock.advance(60);
+    await app.recoverQueuedWork();
+    expect(await waits()).toHaveLength(2);
+    reason = "";
+    clock.advance(60);
+    await app.recoverQueuedWork();
+    expect((await store.listHarnessProfiles())[0].image).toBe(image);
+    await store.saveHarnessProfile(profile);
+    reason = "private changed detail";
+    clock.advance(60);
+    await app.recoverQueuedWork();
+    expect(await waits()).toHaveLength(3);
+    expect(probes).toBe(5);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("async dispatch repairs a managed image without replacing the pinned run configuration", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-harness-image-"));
   const tag = "localhost/mao-managed/foreman-codex:acp";

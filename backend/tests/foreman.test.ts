@@ -2224,6 +2224,63 @@ describe("Foreman official Harness dispatch", () => {
     }
   });
 
+  test("coalesces repeated Foreman runtime blocks across restart and retries the original turn once", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-blocks-"));
+    const dbPath = join(root, "business.db");
+    const clock = new FakeClock();
+    let reason = "runtime offline";
+    let probes = 0;
+    let launched = 0;
+    const health = async () => ({ available: !reason, platform: "linux", executable: "fixture", reason, machine: null, rootless: null });
+    const open = () => createApp({
+      storageRoot: root, dbPath, legacyPath: dbPath, clock, dispatchWork: false,
+      runtime: { health, ensureReady: async () => { probes++; return health(); } },
+      foreman: { spawn: () => {
+        launched++;
+        return fakeProcess([JSON.stringify({ type: "result", text: "complete" })]);
+      } },
+    });
+    let app = open();
+    try {
+      app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session",
+        executionMode: "trusted_container", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      const { envelope: { id } } = app.store.enqueueForemanTalk({ body: "Retry the queued task" });
+      const blocked = () => app.store.eventsAfter().filter(({ type }) => type === "foreman.runtime.blocked");
+      const firstAt = clock.now().toISOString();
+      for (let i = 0; i < 20; i++) {
+        await app.foreman.dispatch(id);
+        clock.advance(1);
+      }
+      expect(probes).toBe(20);
+      expect(blocked()).toHaveLength(1);
+      await app.shutdown();
+      app = open();
+      await app.foreman.dispatch(id);
+      expect(blocked()).toHaveLength(1);
+      expect(app.foreman.turnState(app.store.getForemanMessage(id)!)).toMatchObject({
+        status: "queued", runtimeBlock: { count: 21, firstAt, lastAt: clock.now().toISOString(), executionMode: "trusted_container" },
+      });
+      reason = "image missing";
+      await app.foreman.dispatch(id);
+      await app.foreman.dispatch(id);
+      expect(blocked()).toHaveLength(2);
+      expect(launched).toBe(0);
+      reason = "";
+      await Promise.all([app.foreman.dispatch(id), app.foreman.dispatch(id)]);
+      expect(launched).toBe(1);
+      expect(app.store.getForemanMessage(id)?.status).toBe("done");
+      app.store.appendForemanConversation(id, "Again");
+      reason = "image missing";
+      clock.advance(6);
+      await app.foreman.dispatch(id);
+      expect(blocked()).toHaveLength(3);
+      expect(app.store.getForemanMessage(id)).toMatchObject({ status: "queued", runtimeBlock: { count: 24 } });
+    } finally {
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 });
+    }
+  });
+
   test("keeps a disabled Foreman queued without probing host executables", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
     const which = Bun.which;
@@ -2232,6 +2289,8 @@ describe("Foreman official Harness dispatch", () => {
       app.store.saveHarnessProfile({ runtime: "deepseek-harness", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
       const queued = app.store.queueForemanMessage("acp-turn", "使用 DeepSeek Harness");
       await app.foreman.dispatch(queued.id);
+      await app.foreman.dispatch(queued.id);
+      expect(app.store.eventsAfter().filter(({ type }) => type === "foreman.runtime.blocked")).toHaveLength(1);
       expect(app.store.getForemanMessage(queued.id)?.status).toBe("queued");
       expect(app.store.eventsAfter().some(({ type, data }) => type === "foreman.runtime.blocked" && JSON.stringify(data).includes("尚未启用"))).toBe(true);
     } finally {

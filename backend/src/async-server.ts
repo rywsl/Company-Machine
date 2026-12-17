@@ -102,7 +102,7 @@ import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
-import { defaultTrustedForemanImage, HarnessImagePreparation, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, HarnessImagePreparation, HarnessImageWaits, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { createHarnessUpgrade, harnessUpgradePath, upgradedImage, upgradedImageKey, type HarnessImageBuilder } from "./harness-upgrade";
 import { buildWebMentionTree } from "./web-mentions";
 import { handleRecycleRequest, isRecycled, purgeExpiredAsyncBusinessSystems, recoverRecycleStops } from "./business-recycle";
@@ -342,6 +342,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   }
   let runtime = options.runtime ?? selectedContainerProvider(defaultPlatformSettings(env).runtime.provider);
   let imageResolver = new ManagedHarnessImageResolver(runtime);
+  const imageWaits = new HarnessImageWaits();
   let runtimeClock: Clock | undefined;
   const runtimeNow = () => runtimeClock?.monotonic() ?? 0;
   let runtimeCache: { at: number; health: RuntimeHealth } | undefined;
@@ -350,6 +351,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (options.runtime) return;
     runtime = selectedContainerProvider(getActivePlatformSettings(env).runtime.provider);
     imageResolver = new ManagedHarnessImageResolver(runtime);
+    imageWaits.clear();
     runtimeCache = undefined;
     runtimeHealthPromise = undefined;
   };
@@ -475,25 +477,35 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let closingObjectiveCycle: Promise<void> | undefined;
   const managedDefault = async (business: AsyncBusinessStore, id: string) =>
     upgradedImage(id, (await business.getPlatformRecord(upgradedImageKey(id)))?.value.image);
-  const prepareHarnessImage = async (business: AsyncBusinessStore, profile: AsyncHarnessProfile, settings?: { frozen?: boolean; candidate?: boolean }) => {
+  const prepareHarnessImage = async (business: AsyncBusinessStore, profile: AsyncHarnessProfile, settings?: { frozen?: boolean; candidate?: boolean; background?: boolean }) => {
     if (!profile.image && profile.execution_mode !== "trusted_container") return profile;
     const definition = officialHarness(profile.runtime);
     if (!definition || !getActivePlatformSettings().acp.enabled[definition.id]) return undefined;
     const resolver = imageResolver;
     const input = { runtime: definition.id, image: profile.image, imageOrigin: profile.image_origin, verification: profile.verification };
     if (isManagedHarnessImageProfile(input) || isManagedHarnessImageReference(input.image)) {
-      try { await ensureRuntime(); } catch { return undefined; }
+      try { await ensureRuntime(); } catch (error) {
+        if (settings?.background) throw error;
+        return undefined;
+      }
     }
     const preferred = !settings?.frozen && !profile.image && isManagedHarnessImageProfile(input)
       ? await managedDefault(business, profile.runtime) : undefined;
     const image = await resolver.resolve(preferred ? { ...input, image: preferred, imageOrigin: "managed" } : input,
-      definition.acpExecutable ?? definition.executable, settings).catch(() => undefined);
+      definition.acpExecutable ?? definition.executable, settings).catch(error => {
+        if (settings?.background) throw error;
+        return undefined;
+      });
     if (!image || stopped || resolver !== imageResolver) return undefined;
     if (settings?.candidate) return { ...profile, image };
     if (settings?.frozen) return image === profile.image ? profile : undefined;
-    if (harnessDirectory) return { ...profile, image };
-    if (!isManagedHarnessImageProfile(input)) return image === profile.image ? profile : undefined;
-    if (image === profile.image && profile.image_origin === "managed") return profile;
+    const ready = (prepared: AsyncHarnessProfile) => {
+      imageWaits.ready(prepared.id);
+      return prepared;
+    };
+    if (harnessDirectory) return ready({ ...profile, image });
+    if (!isManagedHarnessImageProfile(input)) return image === profile.image ? ready(profile) : undefined;
+    if (image === profile.image && profile.image_origin === "managed") return ready(profile);
 
     const currentProfile = async () => (await business.listHarnessProfiles()).find(({ id, role, runtime, execution_mode }) =>
       id === profile.id && role === profile.role && runtime === profile.runtime && execution_mode === "trusted_container");
@@ -505,7 +517,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       await business.appendEvent("harness.image.ready", { runtime: definition.id, role: profile.role });
     }
     const latest = await currentProfile();
-    return latest?.image === image && latest.image_origin === "managed" ? latest : undefined;
+    return latest?.image === image && latest.image_origin === "managed" ? ready(latest) : undefined;
   };
   const foremanResearch = createForemanResearchGateway({ browser: researchBrowser });
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise, machineWeb]).then(([store, kernel, web]) => options.dispatchers ?? createAsyncDispatchers({
@@ -685,8 +697,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const definition = officialHarness(profile.runtime);
       if (!definition || profile.execution_mode !== "trusted_container" || profile.image || !getActivePlatformSettings().acp.enabled[definition.id]) continue;
       preparations.schedule(profile.id, () => business.clock.monotonic(), async () => {
-        if (!await prepareHarnessImage(business, profile) && !stopped) throw new Error("harness-image-unavailable");
-      }, () => { if (!stopped) void business.appendEvent("harness.image.waiting", { runtime: definition.id }).catch(() => {}); });
+        if (!await prepareHarnessImage(business, profile, { background: true }) && !stopped) throw new Error("harness-image-unavailable");
+      }, error => {
+        if (!stopped && imageWaits.changed(profile, error)) {
+          void business.appendEvent("harness.image.waiting", { runtime: definition.id }).catch(() => imageWaits.ready(profile.id));
+        }
+      });
     }
   };
   const recoverQueuedWork = () => recovery ??= (async () => {

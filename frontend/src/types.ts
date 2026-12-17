@@ -825,6 +825,7 @@ export interface ForemanTurn {
   error?: string;
   businessStatus?: string;
   businessReason?: string;
+  runtimeBlock?: { count: number; firstAt: string; lastAt: string; executionMode: "native_host" | "trusted_container" };
 }
 
 export interface ImprovementRequest {

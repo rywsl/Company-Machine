@@ -100,7 +100,7 @@ import { buildWebMentionTree } from "./web-mentions";
 import { handleRecycleRequest, isRecycled, purgeExpiredBusinessSystems } from "./business-recycle";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
 import { publicForemanEventData } from "./foreman-tool-diagnostics";
-import { defaultTrustedForemanImage, isManagedHarnessImageProfile, isManagedHarnessImageReference, ManagedHarnessImageResolver, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, HarnessImageWaits, isManagedHarnessImageProfile, isManagedHarnessImageReference, ManagedHarnessImageResolver, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { createHarnessUpgrade, harnessUpgradePath, upgradedImage, upgradedImageKey, type HarnessImageBuilder } from "./harness-upgrade";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
@@ -512,9 +512,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     store.reconcileForemanUnavailableCards();
   }
+  const imageWaits = new HarnessImageWaits();
   const refreshRuntimeFromSettings = () => {
     if (options.runtime) return;
     runtime = selectedContainerProvider();
+    imageWaits.clear();
     provider = runtimeProvider(runtime);
     runtimeHealthPromise = undefined;
     runtimeReadyPromise = undefined;
@@ -604,6 +606,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return;
       }
       if (!image) throw new Error("正在准备 Harness 容器镜像");
+      imageWaits.ready(profile.id);
       if (candidate) return { ...profile, image };
       const current = store.listHarnessProfiles().find(({ id }) => id === profile.id);
       if (!managed) {
@@ -622,8 +625,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return updated;
     } catch (error) {
       if (!stopped && !signal?.aborted) {
-        events.publish("harness.image.waiting", { id: profile.id, runtime: definition.id, role: profile.role });
         scheduleImageRetry();
+        if (imageWaits.changed(profile, error)) {
+          try { events.publish("harness.image.waiting", { id: profile.id, runtime: definition.id, role: profile.role }); }
+          catch (failure) { imageWaits.ready(profile.id); throw failure; }
+        }
       }
       throw new Error(redactText(error instanceof Error ? error.message : "Harness 容器镜像暂不可用"));
     }

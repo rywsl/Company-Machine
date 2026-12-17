@@ -249,8 +249,30 @@ export class DeliveryWebhookManager {
     return { id: row.id, subscriptionId: row.subscription_id, eventId: row.event_id, eventType: row.event_type, payload: parse(row.payload) ?? {}, status: row.status, attempts: row.attempts, nextAttemptAt: row.next_attempt_at ?? undefined, lastError: row.last_error ?? undefined, responseStatus: row.response_status ?? undefined, responseSummary: row.response_summary ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
+  private blockedTurnScope(inboxId: unknown): Record<string, unknown> | undefined {
+    if (typeof inboxId !== "string") return;
+    const envelope = this.store.getForemanMessage(inboxId);
+    if (!envelope) return;
+    const { inbox_id, business_system_id, project_id, run_id, unit_run_id } = this.store.talkMessageMetadata(envelope.messageId);
+    if (inbox_id != null && inbox_id !== inboxId) return;
+    if ([business_system_id, project_id, run_id, unit_run_id].some(value => value != null && (typeof value !== "string" || !value))) return;
+    const project = typeof project_id === "string" ? this.store.getProject(project_id) : undefined;
+    const run = typeof run_id === "string" ? this.store.getBusinessRun(run_id) : undefined;
+    const businessSystemId = business_system_id ?? project?.businessSystemId ?? run?.businessSystemId;
+    if (typeof businessSystemId !== "string" || !this.store.getBusinessSystem(businessSystemId)) return;
+    if (project_id != null && project?.businessSystemId !== businessSystemId) return;
+    if (run_id != null && run?.businessSystemId !== businessSystemId) return;
+    if (unit_run_id != null || (project && run)) {
+      const unitRunId = typeof unit_run_id === "string" ? unit_run_id : undefined;
+      if (!run || !this.store.matchesDeliveryUnit(businessSystemId, run.id, project?.id, unitRunId)) return;
+    }
+    return { businessSystemId, projectId: project?.id, runId: run?.id, status: "blocked_environment" };
+  }
+
   private payloadFor(event: Event): Record<string, unknown> {
-    const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+    const source = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+    // Resolve only the persisted source turn; never forward its body, runtime error or unverified routing hints.
+    const data = event.type === "foreman.runtime.blocked" ? this.blockedTurnScope(source.inboxId) ?? {} : source;
     const refs = (key: string) => Array.isArray(data[key]) ? data[key].filter((v): v is string => typeof v === "string").slice(0, 100) : [];
     const runId = typeof data.runId === "string" ? data.runId : typeof data.run_id === "string" ? data.run_id
       : event.type.startsWith("business-run.") && typeof data.id === "string" ? data.id : undefined;
