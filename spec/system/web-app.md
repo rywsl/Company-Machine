@@ -9,6 +9,7 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 ## 2. 依赖
 
 - 实现：`frontend/src/App.tsx#App`
+- 实现：`frontend/src/App.tsx#HarnessConfigPanel`
 - 实现：`frontend/src/types.ts#Graph`
 - 实现：`frontend/src/api.ts#authHeaders`
 - 实现：`frontend/src/api.ts#subscribeToEvents`
@@ -81,6 +82,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ### 设置、浏览器和维护
 
+在设置中点击「编辑厂长参数」时，配置面板在当前页面打开，保留当前工作区与未保存的设置。关闭时只收起配置面板，不切换到编排，也不主动打开厂长对话。从厂长对话进入配置时，关闭后仍可回到对话。
+
 1. 「运行环境」在模式选择下连续显示说明、适用的引擎和出网字段、Harness、厂长和 Operator 参数与凭据、Machine 应用网关。浏览器保持独立，存储与密钥单独展示。默认本机，可选择 Podman 或 Kiri 并保存。选择时预览对应说明和字段，标明尚未保存，状态、检测和 Harness 仍对应生效环境。只提交可见的引擎与出网编辑。本机模式提示系统账号权限，隐藏容器专用字段。厂长会话维护中的「下次使用新会话」清理续接标识并保留聊天记录。计划任务默认显示接下来的三个巡检场次，巡检间隔默认 24 小时。取消仅作用于选定场次。关闭巡检后收起巡检项，保留故障复查和已存间隔。刷新与取消结果在原处显示，保留其他设置的编辑值。
 2. 启用内置浏览器后优先使用合规的已安装 Chrome，缺少时再安装。普通页面无头运行，命名账号各用独立档案。关闭标签会关闭对应页面。授权卡默认继续原标签，桌面接管需用户明确请求并满足显示与档案条件。用户实际操作期间独占控制，空闲后释放。后台在关闭工作台后仍可核验授权。
 3. 网页、PKCE 和设备码授权关联具体资源请求。网页授权校验预期页面及登录后标记，OAuth 使用 `/api/v1/browser/oauth/callback`。核验后记录回执，全部依赖满足后恢复原运行。取消和迟到的授权结果按当前状态处理，保留无关标签。
@@ -103,6 +106,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+构建 Web 后设置 `MAO_TEST_CHROME` 指向 Chrome 可执行文件，额外运行 `backend/tests/web-runtime-settings.test.ts` 的 `closing Foreman settings preserves the runtime draft without opening chat`。在独立工厂选择尚未保存的运行模式，打开、关闭厂长配置，检查原设置草稿和对话状态。
 
 - 验收：`backend/tests/harness-local-routes.test.ts#detects local Harnesses and verifies adapter installation without exposing paths`
 - 验收：`backend/tests/harness-upgrade.test.ts#preserves the previous deployment on failure and refuses unsafe upgrades`

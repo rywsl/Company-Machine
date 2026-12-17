@@ -164,7 +164,7 @@
 | `backend/tests/legacy-sse.test.ts` | legacy MAO 事件到业务 SSE 的实时桥接、持久去重和日志投影去重，同步与异步 HTTP 空闲连接的首帧、心跳、游标与关闭 |
 | `backend/tests/business-secret-governance.test.ts` | 业务 Material 与 Conversion 写入前的密钥字段和文本脱敏 |
 | `backend/tests/security-boundary.test.ts` | Bearer scope 的业务系统、项目、密钥和角色边界，以及写请求的 CSRF 约束 |
-| `backend/tests/web-runtime-settings.test.ts` | 设置页运行环境的连续布局、三种模式的说明与字段、Harness 运行位置和宿主机边界。 |
+| `backend/tests/web-runtime-settings.test.ts` | 设置页运行环境的连续布局、三种模式的说明与字段、Harness 运行位置和宿主机边界。设置 `MAO_TEST_CHROME` 后验证原地编辑厂长参数，关闭保留草稿且不打开对话。 |
 | `backend/tests/web-contract.test.ts` | Web 图查询边界、增量日志游标、Foreman 事件游标和业务记录元数据脱敏 |
 | `backend/tests/operator-recovery.test.ts` | Operator 领取归属、会话更新和结果提交的归属校验、Linux 确认原进程退出后的恢复及其他环境保留未知状态 |
 | `backend/tests/operator-handoff.test.ts` | 两种控制面的 Operator 信号默认值、阻塞升级、非法请求、问题处理，以及业务暂停期间的答复、授权、资源和取消重试 |
