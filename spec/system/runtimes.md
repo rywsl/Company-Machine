@@ -6,6 +6,12 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/acp.ts#configureAcpModel`
+- 实现：`backend/src/acp.ts#resolveRequestedModel`
+- 实现：`backend/src/acp.ts#acpSpawnForRoot`
+- 实现：`backend/src/harness-adapters.ts#localHarnessStatus`
+- 实现：`backend/src/harness-local-routes.ts#localHarnesses`
+- 实现：`backend/src/harness-local-routes.ts#installLocalHarness`
 - 实现：`backend/src/harness.ts#officialHarnesses`
 - 实现：`backend/src/harness.ts#useAcpProcess`
 - 实现：`backend/src/harness.ts#harnessEndpointEnv`
@@ -55,6 +61,10 @@ Base URL 只接受 HTTP(S)，禁止用户信息、片段及携带凭据的查询
 
 ## 5. 行为
 
+设置页通过 `GET /api/web/harnesses/local-status` 查询本机程序和受管安装目录，检测不执行程序、不下载、不涉及模型凭据。管理员可用 `POST /api/v1/harnesses/:runtime/install-adapter` 按需安装并复检。检测与启动复用相同的工厂目录及安装解析逻辑。已有 CLI 时优先补齐 ACP，指定的程序路径无效时提示修正。安装不改变启用开关。
+
+新建或恢复会话之前，厂长、Operator 和连通性验证通过各 Harness 的原生配置传入明确的上游模型。Codex 合并 `CODEX_CONFIG.model` 和 `model_reasoning_effort`，保留其他配置。模型未进入内置目录时，Codex 可能省略思考选项，此时使用已提交的原生参数。Claude、DeepSeek、Pi、Qwen 使用适配器支持的模型变量，Kimi、ZCode 和 Antigravity 使用命令或私有配置。显式上游的模型 ID 不受静态推荐名单限制。ACP 未列出目标时，按原 ID 申请选择，接受配置响应或当前会话的选项更新，兼容旧版 `session/set_model`。明确拒绝、歧义或确认为其他模型时在提示发送前终止。禁止静默改用其他模型或重放业务提示。
+
 DeepSeek 的已关闭会话通过固定镜像中的 Bun 进程迁移。进程禁用自动安装与环境文件加载，保留只读根目录、无网络、指定用户与挂载边界。Linux 验收使用真实 Bun 进程核对二进制内容往返与禁止覆盖。
 
 1. 先核对配置和启用状态。全新本机配置走本机 ACP。按指定程序、PATH、常用用户安装目录查找已有入口，Windows 支持 npm 命令包装器。指定了不存在的程序会报错。已指定容器镜像时使用镜像中的程序，不依赖宿主 ACP 安装情况。
@@ -93,6 +103,16 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/harness-local-status.test.ts#checks full local releases and CLI-only bridges without executing or downloading them`
+
+- 验收：`backend/tests/acp-upstream-model.test.ts#seeds the requested upstream model before ACP startup for every official Harness`
+- 验收：`backend/tests/acp-upstream-model.test.ts#negotiates an unlisted exact upstream ID on new and restored modern and legacy ACP sessions`
+- 验收：`backend/tests/acp-upstream-model.test.ts#stops before prompting when ACP rejects or substitutes an upstream model`
+- 验收：`backend/tests/harness-provider-model.test.ts#isolates ZCode provider models for native and container ACP`
+- 验收：`backend/tests/harness-provider-model.test.ts#stages the requested Antigravity model in a private ACP home`
+- 验收：`backend/tests/harness-provider-model.test.ts#mounts provider files under the effective Harness home without exposing credentials`
+- 验收：`backend/tests/harness-local-routes.test.ts#detects local Harnesses and verifies adapter installation without exposing paths`
+- 验收：`backend/tests/harness-local-routes.test.ts#restricts local Harness inspection and installation to administrators`
 - 验收：`backend/tests/async-db.test.ts#uses an isolated Bun entrypoint for DeepSeek checkpoint transfer`
 
 - 验收：`backend/tests/harness.test.ts#reuses a host ACP program and the selected CLI without installing packages or passing unrelated credentials`

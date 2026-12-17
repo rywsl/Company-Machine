@@ -169,6 +169,12 @@
 | `backend/tests/operator-handoff.test.ts` | 两种控制面的 Operator 信号默认值、阻塞升级、非法请求、问题处理，以及业务暂停期间的答复、授权、资源和取消重试 |
 | `backend/tests/operator-signals.test.ts` | Operator → Foreman 信号去重、Harness 事件解码和统一消息链路 |
 | `backend/tests/harness-matrix.test.ts` | 八种 Harness 的离线 ACP 矩阵，160 个双角色通用检查、80 个厂长和 80 个 Operator 业务检查。对不支持的能力验证明确拒绝及无副作用。 |
+| `backend/tests/acp-upstream-model.test.ts` | 八个官方 Harness 的上游模型传入、新建与恢复、现代和旧版 ACP 协商及拒绝时阻止提示发送 |
+| `backend/tests/harness-provider-model.test.ts` | ZCode、Antigravity 的本机与容器模型配置和隔离挂载 |
+| `backend/tests/harness-local-routes.test.ts` | 本机探测、管理员下载、复检和路径保密 |
+| `backend/tests/harness-local-status.test.ts` | 本机完整受管包和仅补齐适配器的检测与缓存复用 |
+| `backend/tests/harness-image-upgrade.test.ts` | 动态发行包解析、校验与隔离构建 |
+| `backend/tests/harness-upgrade.test.ts` | 同步和异步容器升级、并发合并、失败回滚、冻结任务及重启后默认摘要 |
 | `backend/tests/harness.test.ts` | 八个官方 Harness 的目录、Claude/Codex 思考与预算参数、可信 Foreman 官方无人值守参数、Pi 与 Qwen Code CLI 参数、Windows 原生 Claude Code 路径、ACP 会话和执行参数协商、事件流、有界脱敏 stderr，以及可信 Foreman 的 root 工作区和隔离 bridge 网络边界 |
 | `backend/tests/thinking-capabilities.test.ts` | Harness、模型和思考效果选项的能力映射与端点过滤 |
 | `backend/tests/trusted-foreman-image.test.ts` | 受管 Foreman 镜像按 Harness runtime 选择、拒绝 `mao-test/operator` 测试夹具，并清理历史错误镜像 |
