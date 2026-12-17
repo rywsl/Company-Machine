@@ -7,6 +7,81 @@ import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
 import { AsyncIngressService } from "../src/ingress";
+import { FakeClock } from "../src/legacy/foundation";
+
+test("ingress rate limits survive concurrent publication and restart without charging identical retries", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-rate-"));
+  const clock = new FakeClock();
+  const open = () => createApp({ storageRoot: root, dbPath: join(root, "state.db"), legacyPath: ":memory:", dispatchWork: false, clock });
+  let app = open();
+  try {
+    const system = app.store.createBusinessSystem({ name: "intake" });
+    const project = app.store.createIntake({ name: "orders", business_system_id: system.id });
+    const secretRef = "vault://test/orders";
+    await app.storage.secret.put(secretRef, "fixture");
+    app.ingress.createRoute({ businessSystemId: system.id, projectId: project.id, route: "orders", sourceKind: "order",
+      authKind: "bearer", secretRef, bodyLimit: 128, rateLimit: 1, replayWindowSeconds: 300, enabled: true });
+    const send = (key: string, body = "{}") => app.fetch(new Request("http://localhost/api/v1/in/orders", {
+      method: "POST", body, headers: { "content-length": String(body.length), "content-type": "application/json",
+        authorization: "Bearer fixture", "idempotency-key": key, "x-mao-nonce": key },
+    }));
+    const keys = ["first", "second", "third"];
+    const statuses = (await Promise.all(keys.map(key => send(key)))).map(r => r.status);
+    const accepted = keys[statuses.indexOf(202)];
+    const rejected = keys[statuses.indexOf(429)];
+    expect([...statuses].sort()).toEqual([202, 429, 429]);
+    expect(app.store.listBusinessRuns(system.id)).toHaveLength(1);
+    await app.shutdown();
+    app = open();
+    expect((await send(accepted)).status).toBe(200);
+    expect((await send(accepted, '{"n":1}')).status).toBe(409);
+    expect((await send(rejected)).status).toBe(429);
+    clock.advance(60);
+    expect((await send(rejected)).status).toBe(202);
+    expect(app.store.listBusinessRuns(system.id)).toHaveLength(2);
+  } finally {
+    await app.shutdown();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("async ingress compares the body digest both before upload and under the route lock", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-digest-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "intake" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "orders" });
+    const secretRef = "vault://test/orders";
+    await app.storage.secret.put(secretRef, "fixture");
+    await store.createIngressRoute({ businessSystemId: system.id, projectId: project.id, route: "orders", sourceKind: "order",
+      authKind: "bearer", secretRef, bodyLimit: 128, rateLimit: 1, replayWindowSeconds: 300, enabled: true });
+    const send = (body: string, key = "order") => app.fetch(new Request("http://localhost/api/v1/in/orders", {
+      method: "POST", body, headers: { "content-length": String(body.length), "content-type": "application/json",
+        authorization: "Bearer fixture", "idempotency-key": key },
+    }));
+    const accept = store.acceptIngressRequest.bind(store);
+    let both!: () => void;
+    const ready = new Promise<void>(resolve => { both = resolve; });
+    let calls = 0;
+    store.acceptIngressRequest = async (...args) => {
+      if (++calls === 2) both();
+      await ready;
+      return accept(...args);
+    };
+    const bodies = ['{"amount":10}', '{"amount":99}'];
+    const statuses = (await Promise.all(bodies.map(body => send(body)))).map(r => r.status);
+    expect([...statuses].sort()).toEqual([202, 409]);
+    expect((await send(bodies[statuses.indexOf(202)])).status).toBe(200);
+    expect((await send(bodies[statuses.indexOf(409)])).status).toBe(409);
+    expect((await send("{}", "another")).status).toBe(429);
+    expect(await store.listBusinessRuns(system.id)).toHaveLength(1);
+    expect(await store.listArtifacts(project.id)).toHaveLength(1);
+  } finally {
+    await app.shutdown();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 async function withLocalIngress(check: (fixture: {
   app: ReturnType<typeof createApp>; systemId: string; projectId: string;

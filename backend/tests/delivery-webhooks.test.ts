@@ -462,6 +462,38 @@ describe("delivery webhook manager", () => {
   });
 });
 
+test("both delivery panels limit the latest visible history without reordering the dispatch queue", async () => {
+  for (const asyncMode of [false, true]) {
+    const store = asyncMode ? await openAsyncStore(new FakeClock()) : new SqliteStore(":memory:");
+    const manager = store instanceof SqliteStore
+      ? new DeliveryWebhookManager(store, new EventBus(store), secret, async () => new Response())
+      : new AsyncDeliveryWebhookManager(store, secret, async () => new Response());
+    try {
+      const system = await store.createBusinessSystem({ name: "history" });
+      const other = await store.createBusinessSystem({ name: "outside" });
+      const subscribe = (businessSystemId: string) => manager.create({ businessSystemId, secretRef: "vault://fixture",
+        targetUrl: "https://receiver.example/hook", eventTypes: ["run.failed"] });
+      const main = await subscribe(system.id), outside = await subscribe(other.id);
+      for (let i = 1; i <= 103; i++) {
+        const at = new Date(Date.UTC(2026, 0, 1, 1, 0, Math.min(i, 101))).toISOString();
+        await store.createDelivery({ id: "delivery-" + i, subscriptionId: i === 103 ? outside.id : main.id,
+          eventId: "event-" + i, eventType: "run.failed", createdAt: at, updatedAt: at,
+          payload: JSON.stringify({ run_id: "run-" + i, project_id: i === 1 ? "first" : "others" }) });
+      }
+      await store.db.query("UPDATE deliveries SET status='failed' WHERE id=?").run("delivery-102");
+      const rows = await manager.listSystemDeliveries(system.id);
+      expect(rows).toHaveLength(100);
+      expect(rows[0]).toMatchObject({ id: "delivery-102", status: "failed", runId: "run-102" });
+      expect(rows[1].id).toBe("delivery-101");
+      expect(rows.at(-1)?.id).toBe("delivery-3");
+      expect(rows[0]).not.toHaveProperty("payload");
+      expect((await manager.listSystemDeliveries(system.id, 1, new Set(["first"]))).map(d => d.id)).toEqual(["delivery-1"]);
+      expect(await manager.listSystemDeliveries(system.id, 1, new Set())).toEqual([]);
+      expect((await manager.listDeliveries(main.id))[0].id).toBe("delivery-1");
+    } finally { await manager.close(); await store.close(); }
+  }
+});
+
 test("both delivery managers forward the first outcome only and preserve its project and cause", async () => {
   for (const asyncMode of [false, true]) {
     const store = asyncMode ? await openAsyncStore(new FakeClock()) : new SqliteStore(":memory:");

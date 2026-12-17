@@ -5,6 +5,7 @@ import type { SqliteStore, IngressRoute, IngressRequest, IngressTargetBinding } 
 import type { BlobProvider, SecretProvider } from "./providers";
 import { SystemClock, type Clock } from "./legacy/foundation";
 import type { AsyncBusinessStore } from "./async-db";
+import { ingressCutoff, ingressIdentity } from "./ingress-policy";
 
 export type IngressHandleResult = { response: Response; request?: IngressRequest; duplicate?: boolean };
 
@@ -41,7 +42,6 @@ export interface IngressServiceOptions {
 /** Business-level external ingress. Route secrets are resolved at request time and
  * request bodies are only retained as registered Materials or CAS blobs. */
 export class IngressService {
-  private readonly accepted = new Map<string, number[]>();
   private readonly stopping = new Map<string, Promise<void>>();
   private readonly clock: Clock;
   constructor(private readonly options: IngressServiceOptions) { this.clock = options.clock ?? new SystemClock(); }
@@ -66,8 +66,7 @@ export class IngressService {
     if (contentLength === undefined || !Number.isSafeInteger(contentLength) || contentLength < 0) return { response: reply({ code: "INGRESS_BAD_REQUEST" }, 400) };
     if (contentLength > route.bodyLimit) return { response: reply({ code: "INGRESS_TOO_LARGE" }, 413) };
     const now = this.clock.now().getTime();
-    const recent = (this.accepted.get(route.id) ?? []).filter((at) => at > now - 60_000);
-    if (recent.length >= route.rateLimit) return { response: reply({ code: "INGRESS_RATE_LIMITED" }, 429) };
+    const cutoff = ingressCutoff(now);
     const secret = await this.options.secret.get(route.secretRef);
     if (!secret) return { response: reply({ code: "INGRESS_SECRET_MISSING" }, 503) };
     const body = new Uint8Array(await request.arrayBuffer());
@@ -91,7 +90,6 @@ export class IngressService {
     }
     if (!authenticated) return { response: reply({ code: "INGRESS_AUTH_FAILED" }, 401) };
     if (!this.options.store.getIngressRoute(route.id)) return { response: reply({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404) };
-    this.accepted.set(route.id, [...recent, now]);
     const { store, blob } = this.options;
     const externalId = request.headers.get("x-event-id") || request.headers.get("x-external-id") || undefined;
     const idempotencyKey = request.headers.get("idempotency-key") || externalId;
@@ -99,12 +97,11 @@ export class IngressService {
     const contentType = (request.headers.get("content-type") ?? "application/octet-stream").split(";", 1)[0].toLowerCase();
     const jsonBody = contentType === "application/json" || contentType.endsWith("+json");
     const lookup = (): IngressRequest | IngressHandleResult | undefined => {
-      const byKey = idempotencyKey && store.findIngressRequest(route.id, idempotencyKey);
-      const byEvent = externalId && store.findIngressRequest(route.id, undefined, externalId);
-      if (byKey && byEvent && byKey.id !== byEvent.id) return { response: reply({ code: "INGRESS_IDENTITY_CONFLICT" }, 409) };
-      const existing = byKey || byEvent;
-      if (!existing) return;
-      if (existing.bodyDigest && existing.bodyDigest !== bodyDigest) return { response: reply({ code: "INGRESS_IDENTITY_CONFLICT" }, 409) };
+      const match = ingressIdentity(idempotencyKey ? store.findIngressRequest(route.id, idempotencyKey) : undefined,
+        externalId ? store.findIngressRequest(route.id, undefined, externalId) : undefined, bodyDigest);
+      if (!match) return;
+      if (match.status === "identity-conflict") return { response: reply({ code: "INGRESS_IDENTITY_CONFLICT" }, 409) };
+      const existing = match.request;
       if (existing.status === "rejected") {
         return { response: reply({ code: "INGRESS_PAYLOAD_INVALID", request_id: existing.id }, 422), request: existing, duplicate: true };
       }
@@ -119,6 +116,7 @@ export class IngressService {
     };
     const initial = lookup();
     if (initial && "response" in initial) return initial;
+    if (!initial && store.countRecentIngress(route.id, cutoff) >= route.rateLimit) return { response: reply({ code: "INGRESS_RATE_LIMITED" }, 429) };
     let payload: unknown;
     let invalidJson = false;
     if (jsonBody) {
@@ -137,6 +135,7 @@ export class IngressService {
         if (!current.enabled || current.updatedAt !== route.updatedAt) return { response: reply({ code: "INGRESS_REQUEST_CHANGED" }, 409) };
         const prior = lookup();
         if (prior && "response" in prior) return prior;
+        if (!prior && store.countRecentIngress(route.id, cutoff) >= current.rateLimit) return { response: reply({ code: "INGRESS_RATE_LIMITED" }, 429) };
         if (!prior && nonce && !store.recordIngressReplay(route.id, nonce)) return { response: reply({ code: "INGRESS_REPLAY" }, 409) };
         const record = prior ?? store.createIngressRequest({ routeId: route.id, businessSystemId: route.businessSystemId,
           projectId: route.projectId, externalId, idempotencyKey, status: "authenticated", contentType, bodyDigest, bodySize: body.byteLength });
@@ -340,18 +339,18 @@ export class AsyncIngressService {
   async handle(request: Request, routeName: string): Promise<Response> {
     const route = await this.findRoute(routeName); if (!route) return reply({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404); if (!route.enabled) return reply({ code: "INGRESS_ROUTE_DISABLED" }, 503);
     const length = request.headers.get("content-length"); const contentLength = length === null ? undefined : Number(length); if (contentLength === undefined || !Number.isSafeInteger(contentLength) || contentLength < 0) return reply({ code: "INGRESS_BAD_REQUEST" }, 400); if (contentLength > route.bodyLimit) return reply({ code: "INGRESS_TOO_LARGE" }, 413);
-    const now = this.store.clock.now().getTime(); const cutoff = new Date(now - 60_000).toISOString(); const value = await this.secret.get(route.secretRef); if (!value) return reply({ code: "INGRESS_SECRET_MISSING" }, 503);
+    const now = this.store.clock.now().getTime(); const cutoff = ingressCutoff(now); const value = await this.secret.get(route.secretRef); if (!value) return reply({ code: "INGRESS_SECRET_MISSING" }, 503);
     const bytes = new Uint8Array(await request.arrayBuffer()); if (bytes.byteLength > route.bodyLimit) return reply({ code: "INGRESS_TOO_LARGE" }, 413); const timestamp = request.headers.get("x-mao-timestamp") ?? request.headers.get("x-timestamp"); const nonce = request.headers.get("x-mao-nonce") ?? request.headers.get("x-nonce") ?? request.headers.get("x-event-id");
     if (timestamp) { const parsed = Number(timestamp); const millis = parsed > 1e12 ? parsed : parsed * 1000; if (!Number.isFinite(millis) || Math.abs(now - millis) > route.replayWindowSeconds * 1000) return reply({ code: "INGRESS_REPLAY_WINDOW" }, 401); }
     const authHeader = route.authHeader ?? (route.authKind === "bearer" ? "authorization" : "x-mao-signature"); const presented = request.headers.get(authHeader) ?? ""; const raw = createHmac("sha256", value).update(Buffer.from(bytes)).digest("hex"); const signed = timestamp && nonce ? createHmac("sha256", value).update(`${timestamp}.${nonce}.`).update(Buffer.from(bytes)).digest("hex") : raw; const authenticated = route.authKind === "bearer" ? safeEqual(presented, `Bearer ${value}`) : safeEqual(presented.replace(/^sha256=/i, "").trim().toLowerCase(), raw) || safeEqual(presented.replace(/^sha256=/i, "").trim().toLowerCase(), signed); if (!authenticated) return reply({ code: "INGRESS_AUTH_FAILED" }, 401);
     const externalId = request.headers.get("x-event-id") || request.headers.get("x-external-id") || undefined;
     const idempotencyKey = request.headers.get("idempotency-key") || externalId;
-    const existing = await this.store.lookupIngressIdentity(route.id, idempotencyKey, externalId);
+    const bodyDigest = digest(bytes);
+    const existing = await this.store.lookupIngressIdentity(route.id, idempotencyKey, externalId, bodyDigest);
     if (existing?.status === "identity-conflict") return reply({ code: "INGRESS_IDENTITY_CONFLICT" }, 409);
     if (existing?.status === "duplicate") return this.duplicateResponse(existing.request);
     if (await this.store.countRecentIngress(route.id, cutoff) >= route.rateLimit) return reply({ code: "INGRESS_RATE_LIMITED" }, 429);
     const contentType = (request.headers.get("content-type") ?? "application/octet-stream").split(";", 1)[0].toLowerCase();
-    const bodyDigest = digest(bytes);
     const id = this.store.uuid();
     const materialRef = "material://ingress/" + id;
     const jsonBody = contentType === "application/json" || contentType.endsWith("+json");

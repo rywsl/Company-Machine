@@ -11,6 +11,8 @@
 - 实现：`backend/src/db.ts#IngressRoute`
 - 实现：`backend/src/db.ts#IngressRequest`
 - 实现：`backend/src/async-db.ts#lookupIngressIdentity`
+- 实现：`backend/src/ingress-policy.ts#ingressIdentity`
+- 实现：`backend/src/db.ts#countRecentIngress`
 
 ## 3. 接口
 
@@ -35,11 +37,16 @@
 4. 异步用 AsyncBusinessStore 登记请求身份、目标绑定、物料与授权。创建运行和关联请求在同一事务中完成。启动和周期恢复会补派已登记但未关联的物料。取消与入队按请求记录协调。
 5. 异步 Registry 目标通过 `target_line` 与 `input_port` 选择。仅一个未绑定端口时可省略端口名。固定 epoch、产线和输入映射，重试复用原绑定。此类 JSON 同时授权 CAS 中的原始字节。
 
+两种控制面都先核对已有请求的身份和正文摘要，登记时在同一写事务内再核对一次。按路由统计最近 60 秒持久化的新请求，包括已登记的无效 JSON。重复或冲突请求、限流拒绝及存储回滚不占新名额。服务重启保留窗口。历史导入回执若没有正文摘要，只能按原身份识别。
+
 ## 6. 错误
 
-认证或时间窗口失败返回 401，控制权限不足返回 403，超限返回 413 或 429。身份冲突、重放冲突以及同步正文与原摘要不一致返回 409。同步缺少可重放输入、仍在收尾或无法重试时也返回 409 并保持原记录。无效 JSON 原样重发保持原请求 ID 和 422。
+认证或时间窗口失败返回 401，控制权限不足返回 403，超限返回 413 或 429。身份冲突、重放冲突以及正文与原摘要不一致返回 409。同步缺少可重放输入、仍在收尾或无法重试时也返回 409 并保持原记录。无效 JSON 原样重发保持原请求 ID 和 422。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/ingress.test.ts#ingress rate limits survive concurrent publication and restart without charging identical retries`
+- 验收：`backend/tests/ingress.test.ts#async ingress compares the body digest both before upload and under the route lock`
 
 - 验收：`backend/tests/ingress.test.ts#local ingress keeps JSON in the material and out of persisted and live event data`
 - 验收：`backend/tests/ingress.test.ts#local ingress scopes run and event identity to the route and preserves actual status on duplicate`

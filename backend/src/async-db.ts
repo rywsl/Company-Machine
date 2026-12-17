@@ -1,7 +1,8 @@
 import { sqliteEventIndexes } from "./sqlite-event-log";
+import { countRecentIngress, ingressIdentity } from "./ingress-policy";
 import { addAttachment, attachmentKey } from "./foreman-attachments";
 import { localProfileOverride } from "./platform-settings";
-import { assetWindowQueries, runUnitQuery, runWindowQueries, runWindowResult, type AssetFilter, type RunWindow } from "./web-windows";
+import { assetWindowQueries, deliveryWindowQuery, runUnitQuery, runWindowQueries, runWindowResult, type AssetFilter, type RunWindow } from "./web-windows";
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { claimedCapability, policyChangeCard, pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits, currentPermission, resumePermissionWait } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
@@ -381,6 +382,7 @@ export class AsyncBusinessStore {
         PRIMARY KEY(route_id, nonce)
       );
       CREATE INDEX IF NOT EXISTS async_ingress_system ON ingress_requests(business_system_id, received_at, id);
+      CREATE INDEX IF NOT EXISTS ingress_route_window ON ingress_requests(route_id, received_at);
       CREATE TABLE IF NOT EXISTS artifact_file_grants (
         artifact_id TEXT NOT NULL, position INTEGER NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL,
         PRIMARY KEY (artifact_id, position)
@@ -1284,7 +1286,7 @@ export class AsyncBusinessStore {
   }
 
   async countRecentIngress(routeId: string, cutoff: string): Promise<number> {
-    const row = await this.db.query<{ count: number }>("SELECT COUNT(*) AS count FROM ingress_requests WHERE route_id=? AND received_at > ?").get(routeId, cutoff);
+    const row = await this.db.query<{ count: number }>(countRecentIngress).get(routeId, cutoff);
     return Number(row?.count ?? 0);
   }
 
@@ -1311,14 +1313,13 @@ export class AsyncBusinessStore {
     return row ? this.ingressRequestFromRow(row) : undefined;
   }
 
-  async lookupIngressIdentity(routeId: string, idempotencyKey?: string, externalId?: string, database = this.db): Promise<
+  async lookupIngressIdentity(routeId: string, idempotencyKey?: string, externalId?: string, bodyDigest?: string, database = this.db): Promise<
     { status: "duplicate"; request: IngressRequest } | { status: "identity-conflict" } | undefined
   > {
     const byKey = idempotencyKey ? await database.query("SELECT * FROM ingress_requests WHERE route_id=? AND idempotency_key=?").get(routeId, idempotencyKey) : undefined;
     const byEvent = externalId ? await database.query("SELECT * FROM ingress_requests WHERE route_id=? AND external_id=?").get(routeId, externalId) : undefined;
-    if (byKey && byEvent && byKey.id !== byEvent.id) return { status: "identity-conflict" };
-    const existing = byKey ?? byEvent;
-    return existing ? { status: "duplicate", request: this.ingressRequestFromRow(existing) } : undefined;
+    return ingressIdentity(byKey ? this.ingressRequestFromRow(byKey) : undefined,
+      byEvent ? this.ingressRequestFromRow(byEvent) : undefined, bodyDigest);
   }
 
   async recordIngressReplay(routeId: string, nonce: string, observedAt = this.timestamp()): Promise<boolean> {
@@ -1380,10 +1381,10 @@ export class AsyncBusinessStore {
       if (!await this.lockAvailableBusinessSystem(transaction, request.businessSystemId)) return { status: "route-changed" };
       const route = await transaction.query(`SELECT * FROM ingress_routes WHERE id=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(request.routeId);
       if (!route || !booleanValue(route.enabled) || route.project_id !== request.projectId || route.business_system_id !== request.businessSystemId) return { status: "route-changed" };
-      const existing = await this.lookupIngressIdentity(request.routeId, request.idempotencyKey, request.externalId, transaction);
+      const existing = await this.lookupIngressIdentity(request.routeId, request.idempotencyKey, request.externalId, request.bodyDigest, transaction);
       if (existing) return existing;
       if (nonce && await transaction.query("SELECT 1 FROM ingress_replays WHERE route_id=? AND nonce=?").get(request.routeId, nonce)) return { status: "replay" };
-      const recent = await transaction.query<{ count: number }>("SELECT COUNT(*) AS count FROM ingress_requests WHERE route_id=? AND received_at>?").get(request.routeId, cutoff);
+      const recent = await transaction.query<{ count: number }>(countRecentIngress).get(request.routeId, cutoff);
       if (Number(recent?.count ?? 0) >= Number(route.rate_limit)) return { status: "rate-limited" };
       if (nonce) {
         const recorded = await transaction.query(insertIgnore(this.dbDialect, "ingress_replays", ["route_id", "nonce", "observed_at"], ["route_id", "nonce"]))
@@ -5532,6 +5533,11 @@ export class AsyncBusinessStore {
     const scope = subscriptionId === undefined ? "" : " AND subscription_id=?";
     return this.db.query(`SELECT * FROM deliveries WHERE ${visibleDelivery}${scope} ORDER BY created_at,id`)
       .all(...(subscriptionId === undefined ? [] : [subscriptionId]));
+  }
+
+  async recentDeliveries(systemId: string, limit: number, projects?: ReadonlySet<string>): Promise<Array<Record<string, unknown>>> {
+    const { sql, params } = deliveryWindowQuery(systemId, limit, this.dbDialect, projects);
+    return this.db.query(sql).all(...params);
   }
 
   async listRecoverableDeliveries(): Promise<Array<Record<string, unknown>>> {
