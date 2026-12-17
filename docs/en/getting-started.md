@@ -25,11 +25,11 @@ bun run factory runtime status
 - Check [service health](http://127.0.0.1:3000/healthz). If [readiness](http://127.0.0.1:3000/readyz) returns 503, use the [runtime guide](runtime.md) to check local state storage and the selected runtime.
 - If you have a trusted package, [import the archive](business-archives.md), complete acceptance and proceed to step 4.
 
-## 2. Configure Foreman and add a project
+## 2. Configure Foreman and describe your goal
 
 1. Open the Foreman panel and configure its Harness. Codex is enabled initially. Enable Claude Code or another Harness in Settings before use. Select the service account’s local login or configure an API key. The local model value `default` uses the current session model. Other profiles let you choose an interface, endpoint, credential source and model. Reuse a saved credential or enter a key in the vault. Supply connection details before syncing the model list. Save and check connectivity. Model calls may incur charges.
-2. On the dashboard select **Import project** (导入项目), or open an existing production unit and select **Add project** (添加项目). Supply a repository URL, project files or a local folder. Confirm the source and destination before handing the project to Foreman (交给 Foreman 搭建). This queues a setup request immediately. Switching to plan mode afterward affects future requests.
-3. Reference the project in the conversation. Specify the input, output and acceptance criteria. For example, “Read the sample CSV, group by category and sum each group. Write summary.csv, keep the original and hold external delivery.” Use project resource cards for secrets. Keep them out of chat and source control.
+2. If you're working in an existing production unit, open that unit first. Open Foreman chat and describe the input, output and acceptance criteria. For example, “Use the script on my computer to read the sample CSV and total each category. Write summary.csv, keep the original and hold external delivery.” If the code is in a repository, you can include its URL.
+3. Foreman shows the **Upload local project** (上传本地项目) card only when it needs your local files. Check what they're needed for, select a folder or files and choose **Upload and continue** (上传并继续). Foreman resumes the same conversation. In plan mode, setup still requires your approval. Use project resource cards for secrets. Keep them out of chat and source control.
 
 ## 3. Review the plan and graph
 

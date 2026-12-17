@@ -1,6 +1,7 @@
 import { useState, type ReactElement } from "react";
 import {
   answerHumanActionCard,
+  answerProjectUpload,
   cancelHumanActionCard,
   claimHumanActionCard,
   ensureRuntime,
@@ -10,6 +11,8 @@ import {
   putProjectSecret,
 } from "../api";
 import type { ContextReference, HumanActionCard, HumanActionEvidence, SecretRecord } from "../types";
+import { isProjectUploadCard, type ProjectUploadFile } from "../project-upload";
+import { ProjectUploadPicker } from "./ProjectUploadPicker";
 import { AskForemanButton } from "./ReferenceChipBar";
 
 import { BrowserAuthorizationCard } from "./BrowserAuthorizationCard";
@@ -48,6 +51,7 @@ export function humanActionLabel(card: HumanActionCard): string | undefined {
   const answer = card.answer;
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) return undefined;
   const action = typeof answer.action === "string" ? answer.action : undefined;
+  if (action === "upload" && isProjectUploadCard(card) && typeof answer.value === "string") return answer.value;
   if (action === "select" && typeof answer.value === "string") {
     const options = Array.isArray(card.payload.options) ? card.payload.options : [];
     const selected = options.find((option) => {
@@ -73,6 +77,8 @@ export function PassiveActionCard({
   inline = false,
   inBrowserModal = false,
   onChanged,
+  onProjectUploaded,
+  onDismiss,
   onConfigureForeman,
   onOpenSettings,
   onAskForeman,
@@ -81,6 +87,8 @@ export function PassiveActionCard({
   inline?: boolean;
   inBrowserModal?: boolean;
   onChanged: () => Promise<void>;
+  onProjectUploaded?: () => void;
+  onDismiss?: () => void;
   onConfigureForeman?: () => void;
   onOpenSettings?: (section?: string) => void;
   onAskForeman?: (ref: ContextReference) => void;
@@ -102,12 +110,13 @@ export function PassiveActionCard({
   const harnessCred = card.kind === "harness_credential";
   const unavailable = card.kind === "foreman_unavailable";
   const failed = card.kind === "foreman_failed";
-  const question = card.kind === "foreman_question";
+  const upload = isProjectUploadCard(card);
+  const question = card.kind === "foreman_question" && !upload;
   const capability = card.kind === "capability_resolution";
   const constitutionReq = card.kind === "constitution_request";
   const constitutionProp = card.kind === "constitution_proposal";
   const browserAuthorization = card.kind === "browser_authorization";
-  const showHeader = !(browserAuthorization && inBrowserModal);
+  const showHeader = !(browserAuthorization && inBrowserModal) && !(upload && inline);
   const badge = KIND_BADGE[card.kind] ?? { label: card.kind, tone: "warn" as const };
   const resolved = cancelledLocally || !["open", "claimed"].includes(card.status);
   const actionLabel = cancelledLocally ? ACTION_LABELS.cancel : humanActionLabel(card);
@@ -137,13 +146,20 @@ export function PassiveActionCard({
 
   const claim = async () => (card.claimToken ? card : claimHumanActionCard(card.id));
 
-  const submitAnswer = async (answerPayload: Record<string, unknown>) => {
-    const action: BusyAction = answerPayload.action === "retry" || answerPayload.action === "recover_session" ? "retry" : "answer";
+  const submitAnswer = async (answerPayload: Record<string, unknown> | ProjectUploadFile[]) => {
+    const method = Array.isArray(answerPayload) ? "upload" : answerPayload.action;
+    const action: BusyAction = method === "retry" || method === "recover_session" ? "retry" : "answer";
     setBusyAction(action);
-    setFeedback(action === "retry" ? answerPayload.action === "recover_session" ? "正在恢复原会话…" : "正在提交重试请求…" : "");
+    setFeedback(action === "retry" ? method === "recover_session" ? "正在恢复原会话…" : "正在提交重试请求…" : "");
     try {
       const claimed = await claim();
       if (!claimed.claimToken) throw new Error("无法认领该事项");
+      if (Array.isArray(answerPayload)) {
+        await answerProjectUpload(card.id, claimed.claimToken, answerPayload);
+        onProjectUploaded?.();
+        void onChanged().catch(() => undefined);
+        return;
+      }
       await answerHumanActionCard(card.id, claimed.claimToken, answerPayload);
       setInputValue("");
       if (question && answerPayload.action === "select" && typeof answerPayload.value === "string") {
@@ -231,7 +247,7 @@ export function PassiveActionCard({
         {!browserAuthorization && <div className="passive-card-tools" />}
       </div>}
 
-      {(!browserAuthorization || (card.summary.trim() && card.summary.trim() !== card.title.trim())) && (
+      {!(upload && inline) && (!browserAuthorization || (card.summary.trim() && card.summary.trim() !== card.title.trim())) && (
         <p className="passive-card-summary">{card.summary}</p>
       )}
       {browserAuthorization && typeof card.payload.authorizationId === "string" && <BrowserAuthorizationCard
@@ -328,6 +344,7 @@ export function PassiveActionCard({
 
       {!resolved && (
         <div className="passive-card-actions">
+          {upload && <ProjectUploadPicker disabled={busyAction !== null} uploading={busyAction === "answer"} onUpload={submitAnswer} />}
           {!showHeader && referenceButton}
           {secret && (
             <button
@@ -505,7 +522,10 @@ export function PassiveActionCard({
             </section>
           )}
 
-          {!secret && (
+          {upload && onDismiss && (
+            <button type="button" className="text-button" disabled={busyAction !== null} onClick={onDismiss}>稍后处理</button>
+          )}
+          {!secret && !upload && (
             <button
               type="button"
               className="text-button"

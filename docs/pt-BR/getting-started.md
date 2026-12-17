@@ -11,8 +11,9 @@ Mantenha o servidor em execução e abra o [aplicativo web](http://127.0.0.1:300
 Por padrão, instalações novas executam as tarefas localmente, sem contêineres, com as permissões da sua conta. Execute apenas projetos confiáveis. Para usar contêineres, selecione o Podman ou o Kiri nas configurações. [Operação e recuperação](runtime.md)
 
 1. Configure o Harness e o modelo do Foreman. O MAO reutiliza o Codex CLI ou o Claude Code já instalado e baixa o adaptador ACP quando necessário. Faça login na CLI com a mesma conta do sistema. O uso do modelo pode gerar cobranças.
-2. No painel, selecione “导入项目” e importe um repositório, arquivos ou uma pasta que você tenha autorização para usar. Defina as entradas e o resultado esperado. Confira o plano no modo de planejamento antes de executá-lo. Insira as chaves nas solicitações de recursos.
-3. Teste apenas a unidade atual no modo de depuração com uma amostra pequena. Confira os detalhes da execução, os arquivos e a origem dos dados antes de acionar as unidades seguintes. Verifique também os registros de entrega.
+2. Abra a conversa com o Foreman. Se for trabalhar em uma unidade de produção existente, abra essa unidade primeiro. Descreva os dados de entrada e o resultado esperado. Você também pode incluir o link do repositório.
+3. O Foreman só exibe o cartão “上传本地项目” quando precisa de um projeto local. Selecione uma pasta ou arquivos e clique em “上传并继续”. O Foreman retoma o trabalho na mesma conversa. No modo de planejamento, a configuração só começa depois que você aprova o plano. Insira as chaves nas solicitações de recursos.
+4. Teste apenas a unidade atual no modo de depuração com uma amostra pequena. Confira os detalhes da execução, os arquivos e a origem dos dados antes de acionar as unidades seguintes. Verifique também os registros de entrega.
 
 ## Guias detalhados
 

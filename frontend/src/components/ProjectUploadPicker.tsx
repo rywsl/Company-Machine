@@ -1,0 +1,40 @@
+import { useRef, useState, type ChangeEvent } from "react";
+import { projectUploadFiles, type ProjectUploadFile } from "../project-upload";
+
+export function ProjectUploadPicker({ disabled, uploading, onUpload }: {
+  disabled: boolean;
+  uploading: boolean;
+  onUpload: (entries: ProjectUploadFile[]) => void;
+}) {
+  const folderInput = useRef<HTMLInputElement>(null);
+  const filesInput = useRef<HTMLInputElement>(null);
+  const [entries, setEntries] = useState<ProjectUploadFile[]>([]);
+  const [summary, setSummary] = useState("");
+  const choose = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.currentTarget.files;
+    if (!files?.length) return;
+    const selected = projectUploadFiles(files);
+    const skipped = files.length - selected.length;
+    const folder = files[0].webkitRelativePath?.split("/")[0];
+    const label = folder || (selected.length === 1 ? selected[0].file.name : "");
+    setEntries(selected);
+    setSummary(selected.length
+      ? [label, `已选择 ${selected.length} 个文件`, skipped ? `已跳过 ${skipped} 个文件` : ""].filter(Boolean).join(" · ")
+      : "没有可上传的文件，请重新选择。");
+    event.currentTarget.value = "";
+  };
+  return (
+    <div className="project-upload-picker">
+      <div className="file-picker-card">
+        <button type="button" className="secondary-button" disabled={disabled} onClick={() => folderInput.current?.click()}>选择文件夹</button>
+        <input hidden ref={folderInput} type="file" multiple {...{ webkitdirectory: "" }} onChange={choose} />
+        <button type="button" className="secondary-button" disabled={disabled} onClick={() => filesInput.current?.click()}>选择文件</button>
+        <input hidden ref={filesInput} type="file" multiple onChange={choose} />
+        <small role="status">{summary || "上传前请确认项目中没有密钥或其他私密文件。"}</small>
+      </div>
+      <button type="button" className="primary-button" disabled={!entries.length || disabled} onClick={() => onUpload(entries)}>
+        {uploading ? "上传中…" : "上传并继续"}
+      </button>
+    </div>
+  );
+}

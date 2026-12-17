@@ -1,5 +1,6 @@
 import type { ReactElement } from "react";
 import type { ContextReference, HumanActionCard, SecretRecord } from "../types";
+import { isProjectUploadCard } from "../project-upload";
 import { PassiveActionCard, PassiveSecretRequestCard } from "./PassiveActionCard";
 
 export function ActionCardModal({
@@ -7,6 +8,7 @@ export function ActionCardModal({
   secret,
   onClose,
   onChanged,
+  onProjectUploaded,
   onConfigureForeman,
   onOpenSettings,
   onAskForeman,
@@ -15,18 +17,21 @@ export function ActionCardModal({
   secret?: SecretRecord;
   onClose: () => void;
   onChanged: () => Promise<void>;
+  onProjectUploaded?: () => void;
   onConfigureForeman: () => void;
   onOpenSettings?: (section?: string) => void;
   onAskForeman?: (ref: ContextReference) => void;
 }): ReactElement | null {
   if (!card && !secret) return null;
+  const upload = isProjectUploadCard(card);
+  const title = upload ? "上传本地项目" : card?.title ?? secret?.key ?? "待处理事项";
   return (
-    <div className="action-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section className="action-modal" role="dialog" aria-modal="true" aria-label={card?.title ?? secret?.key ?? "待处理事项"}>
+    <div className="action-modal-backdrop" data-project-upload={upload || undefined} role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="action-modal" role="dialog" aria-modal="true" aria-label={title}>
         <div className="action-modal-head">
           <div>
-            <span className="eyebrow">需要你的决定</span>
-            <h2>{card?.title ?? secret?.key ?? "待处理事项"}</h2>
+            <span className="eyebrow">{upload ? "厂长请求" : "需要你的决定"}</span>
+            <h2>{title}</h2>
           </div>
           <button type="button" className="icon-button" onClick={onClose} aria-label="暂时关闭事项" title="暂时关闭，稍后可从待办事项继续">×</button>
         </div>
@@ -35,6 +40,8 @@ export function ActionCardModal({
           <PassiveActionCard
             card={card}
             inline
+            onProjectUploaded={onProjectUploaded}
+            onDismiss={onClose}
             onChanged={() => {
               onClose();
               void onChanged().catch(() => undefined);
