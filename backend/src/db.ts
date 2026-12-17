@@ -44,7 +44,8 @@ import { browserAuthorizationSchema } from "./browser-authorization";
 import { operatorLoginTicket, type OperatorLogin } from "./operator-browser-login";
 import { cancelledLoginWait } from "./operator-login-cancel";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
-import { operatorResourceProof, operatorResourceRequest, operatorResourceWait, rebuiltResourceOutcome, rebuiltTurn, resourceRequestPredicate,
+import { browserTicketForWait, completedBrowserTurn, ordinaryBrowserWait, ordinaryLoginState, resumedBrowserOutcome,
+  waitingForBrowser, type BrowserTicketForWait, operatorResourceProof, operatorResourceRequest, operatorResourceWait, rebuiltResourceOutcome, rebuiltTurn, resourceRequestPredicate,
   resourceTurnOutcome, resumeResourceWait, type RebuiltTurn, type ResourceProof, type ResourceWait } from "./operator-resource-proof";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -2719,6 +2720,19 @@ export class SqliteStore {
       const run = this.getBusinessRun(wait.run_id);
       if (!run || !["queued", "running", "failed", "paused"].includes(run.status)) return false;
       const at = this.timestamp();
+      if (wait.ordinary) {
+        const current = this.db.query<ResourceWait>(ordinaryBrowserWait + " AND signal.id=? AND inbox.id=? AND run.id=?")
+          .get(wait.id, wait.foreman_inbox_id, wait.run_id);
+        if (!current) return false;
+        const result = this.applyOrdinaryWait(wait.foreman_inbox_id, current, at, true);
+        if (current.foreman_status === "done") {
+          const updated = this.db.query(completedBrowserTurn).run(result.businessStatus, result.reason, wait.foreman_inbox_id, result.reason);
+          if (updated.changes && result.businessStatus === "blocked_input") {
+            this.recordActionReceiptInTransaction(`action:${current.id}`, "no_change", {}, result.reason, at);
+          }
+        }
+        return result.reason === "operator-browser-queued";
+      }
       const ready = this.db.query<{ count: number }>(resourceWaitReady(bindings.length)).get(wait.id, wait.unit_id, ...bindings.map(({ name }) => name));
       if (Number(ready?.count) !== bindings.length) return false;
       const changed = this.db.query(`UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
@@ -4290,18 +4304,32 @@ export class SqliteStore {
     if (rebuilt) return rebuiltResourceOutcome(rebuilt);
     const signal = linked.find(operatorResourceRequest);
     if (!signal) return;
+    const resumed = resumedBrowserOutcome(signal);
+    if (resumed) return resumed;
     if (appended) return { businessStatus: "not_started" as const, reason: "appended", body: "已收到追加内容，等待继续核实资源。" };
     const wait = this.db.query<ResourceWait>(operatorResourceWait + " AND signal.id=?").get(id, signal.id);
-    const proof = wait && this.db.query<ResourceProof>(operatorResourceProof)
+    if (!wait) return resourceTurnOutcome(null);
+    return this.applyOrdinaryWait(id, wait, at, false);
+  }
+
+  private applyOrdinaryWait(id: string, wait: ResourceWait, at: string, browserCallback: boolean) {
+    const ticket = this.db.query<BrowserTicketForWait>(browserTicketForWait)
+      .get("browser-auth:" + wait.id, wait.business_system_id, wait.project_id, wait.id);
+    const proof = this.db.query<ResourceProof>(operatorResourceProof)
       .get(wait.unit_id, wait.id, wait.required_resource, wait.required_resource);
     const primaryId = frozenProduction(wait)?.primaryMachineId;
     const primary = primaryId ? this.getBusinessUnit(primaryId) : undefined;
     const granted = proof?.kind === "machine" ? this.getBusinessUnit(proof.resourceId) : undefined;
-    const result = resourceTurnOutcome(wait, proof, primary, granted);
-    if (!wait) return result;
-    const actionId = `action:${signal.id}`;
+    const login = ordinaryLoginState(wait, ticket, proof);
+    if (browserCallback && login !== "verified") return resourceTurnOutcome(null);
+    const result = resourceTurnOutcome(wait, proof, primary, granted, login, browserCallback);
+    const actionId = `action:${wait.id}`;
     if (!result.binding) {
-      this.recordActionReceiptInTransaction(actionId, "no_change", {}, result.reason, at);
+      if (result.reason === "browser-authorization") {
+        this.db.query(waitingForBrowser).run(at, actionId);
+      } else if (!browserCallback) {
+        this.recordActionReceiptInTransaction(actionId, "no_change", {}, result.reason, at);
+      }
       return result;
     }
     const changed = this.db.query(resumeResourceWait)

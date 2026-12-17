@@ -5,6 +5,7 @@ export function resourceTurnReply(input: {
   replacementRunId?: string;
   replacementStatus?: string;
   verified?: boolean;
+  login?: "pending" | "verified" | "invalid";
 }): string {
   if (input.status === "rebuilt") {
     const prefix = `原运行已取消，已按当前架构创建新运行${input.replacementRunId ? " " + input.replacementRunId : ""}。`;
@@ -19,10 +20,15 @@ export function resourceTurnReply(input: {
       default: return prefix + "尚未确认业务验收结果。";
     }
   }
-  if (input.status === "queued") return "已核实所需资源，原任务已重新排队，等待执行和业务验收。";
-  if (input.status === "paused") return "已核实所需资源，原任务仍处于暂停状态，恢复后才能继续执行。";
+  if (input.login === "pending") return "已发出「浏览器授权」卡。请在卡片中打开网页并完成登录。平台确认授权后会核对其余资源，再恢复原任务。";
+  const ready = input.login === "verified" ? "已确认网页登录授权，" : "已核实所需资源，";
+  if (input.login === "verified" && input.status === "queued") return ready + "原任务已重新排队。请查看关联运行，核对实际执行和验收结果。";
+  if (input.login === "verified" && input.status === "paused") return ready + "授权时业务处于暂停状态，平台未自动派发工位。";
+  if (input.status === "queued") return ready + "原任务已重新排队，等待执行和业务验收。";
+  if (input.status === "paused") return ready + "原任务仍处于暂停状态，恢复后才能继续执行。";
   if (input.reason === "operator-resource-rebuild-required") {
-    return "主 Machine 绑定已变更，原运行仍在等待资源。需要按当前架构重建运行，才能继续执行。";
+    return (input.login === "verified" ? ready : "") + "主 Machine 绑定已变更，原运行仍在等待资源。需要按当前架构重建运行，才能继续执行。";
   }
+  if (input.reason === "operator-browser-machine-unavailable") return ready + "主 Machine 尚未就绪，原任务仍在等待资源。";
   return "尚未核实所需资源已就绪，原任务仍在等待资源，未重新调度。";
 }

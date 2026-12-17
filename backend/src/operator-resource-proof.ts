@@ -20,9 +20,10 @@ export const operatorResourceTurn = `SELECT 1 FROM operator_foreman_signals sign
 
 // A turn may publish a Machine, edit the graph and bind unrelated resources.
 // Only this attempt's request can authorize a transition out of its wait.
-export const operatorResourceWait = `
+const ordinaryWait = `
   SELECT signal.id,signal.required_resource,signal.unit_id,signal.run_id,signal.unit_run_id,signal.business_system_id,
-    unit.attempt,unit.production_contract,run.status AS run_status,system_row.metadata AS system_metadata
+    signal.project_id,signal.foreman_inbox_id,signal.detail,signal.requested_action,signal.refs,inbox.status AS foreman_status,
+    signal.attempt AS signal_attempt,unit.attempt,unit.production_contract,run.status AS run_status,system_row.metadata AS system_metadata
   FROM operator_foreman_signals signal
   JOIN foreman_outbox inbox ON inbox.id=signal.foreman_inbox_id
   JOIN action_requests action ON action.source='operator_signal' AND action.source_id=signal.id
@@ -32,17 +33,57 @@ export const operatorResourceWait = `
   JOIN business_systems system_row ON system_row.id=run.business_system_id AND system_row.status='active'
   JOIN business_units op ON op.id=unit.unit_id AND op.kind='operator' AND op.business_system_id=run.business_system_id
     AND (op.project_id=signal.project_id OR (op.project_id IS NULL AND signal.project_id IS NULL))
-  WHERE inbox.id=? AND inbox.status='claimed' AND action.status='open' AND op.status<>'archived'
+  WHERE op.status<>'archived'
     AND ${resourceRequestPredicate} AND signal.status IN ('queued','acknowledged')
     AND unit.waiting_foreman_id=inbox.id AND unit.status='waiting_resources' AND unit.error='waiting-foreman-action'
-    AND (signal.attempt=unit.attempt OR signal.attempt IS NULL) AND run.status IN ('queued','running','failed','paused')`;
+    AND run.status IN ('queued','running','failed','paused')`;
+
+export const operatorResourceWait = ordinaryWait + `
+    AND inbox.id=? AND inbox.status='claimed' AND action.status='open'
+    AND (signal.attempt=unit.attempt OR signal.attempt IS NULL)`;
+
+export const ordinaryBrowserWait = ordinaryWait + `
+    AND inbox.status IN ('claimed','done') AND action.status IN ('open','waiting_human')
+    AND signal.attempt=unit.attempt AND signal.project_id IS NOT NULL AND signal.required_resource IS NOT NULL`;
 
 export type ResourceWait = {
   id: string; required_resource: string | null; unit_id: string; run_id: string; unit_run_id: string;
+  project_id: string | null; signal_attempt: number | null; foreman_status: string;
   business_system_id: string; attempt: number; production_contract: string | null; run_status: string; system_metadata: string;
 };
 
 export type ResourceProof = { name: string; kind: string; resourceId: string };
+
+export const browserTicketForWait = `SELECT ticket.config,ticket.status,card.status AS card_status
+  FROM browser_authorizations ticket LEFT JOIN human_action_cards card ON card.source_ref=ticket.id
+    AND card.kind='browser_authorization' AND card.idempotency_key=? AND card.business_system_id=? AND card.project_id=?
+  WHERE ticket.id=?`;
+export type BrowserTicketForWait = { config: string; status: string; card_status: string | null };
+
+export function ordinaryLoginState(wait: ResourceWait, ticket?: BrowserTicketForWait | null, proof?: ResourceProof | null) {
+  if (!ticket) return;
+  if (!ticket.card_status || !wait.project_id || wait.signal_attempt === null
+    || Number(wait.signal_attempt) !== Number(wait.attempt) || wait.required_resource === frozenProduction(wait)?.primaryMachineId) return "invalid";
+  const config = JSON.parse(ticket.config);
+  if (config.mode !== "web" || config.projectId !== wait.project_id || config.signalId !== wait.id
+    || config.name !== wait.required_resource || !config.accountId) return "invalid";
+  if (["finishing", "applied"].includes(ticket.status) && ["open", "claimed", "applied"].includes(ticket.card_status)
+    && proof?.kind === "browser_account" && proof.name === config.name && proof.resourceId === config.accountId) return "verified";
+  if (["created", "opening", "pending", "verified", "finishing"].includes(ticket.status)
+    && ["open", "claimed"].includes(ticket.card_status)) return "pending";
+  return "invalid";
+}
+
+export const waitingForBrowser = "UPDATE action_requests SET status='waiting_human',updated_at=? WHERE id=? AND status='open'";
+export const completedBrowserTurn = `UPDATE foreman_outbox SET business_status=?,business_reason=?
+  WHERE id=? AND status='done' AND (business_reason IS NULL OR business_reason<>?)`;
+
+export function resumedBrowserOutcome(signal: PermissionSignalRow) {
+  const reason = signal.receipt_reason;
+  if (signal.receipt_outcome !== "applied" || (reason !== "operator-browser-queued" && reason !== "operator-browser-paused")) return;
+  return { businessStatus: "applied" as const, reason,
+    body: resourceTurnReply({ status: reason === "operator-browser-paused" ? "paused" : "queued", login: "verified" }) };
+}
 
 export const operatorResourceProof = `
   SELECT proof.name,proof.kind,proof.resource_id AS "resourceId"
@@ -81,19 +122,26 @@ export const resumeResourceWait = `UPDATE unit_runs SET status=?,session_id=NULL
   WHERE id=? AND run_id=? AND attempt=? AND waiting_foreman_id=? AND status='waiting_resources' AND error='waiting-foreman-action'`;
 
 export function resourceTurnOutcome(wait: ResourceWait | null,
-  proof?: ResourceProof | null, primary?: BusinessUnit, granted?: BusinessUnit) {
+  proof?: ResourceProof | null, primary?: BusinessUnit, granted?: BusinessUnit,
+  login?: ReturnType<typeof ordinaryLoginState>, browserCallback = false) {
   const blocked = (reason = "operator-resource-unverified") => ({
     businessStatus: "blocked_input" as const, reason, binding: undefined,
-    body: resourceTurnReply({ status: "waiting", reason }),
+    body: resourceTurnReply({ status: "waiting", reason, login }),
   });
-  if (!wait || !wait.required_resource) return blocked();
+  if (!wait || !wait.required_resource || login === "invalid") return blocked();
+  if (login === "pending") return {
+    businessStatus: "applied" as const, reason: "browser-authorization", binding: undefined,
+    body: resourceTurnReply({ status: "waiting", login }),
+  };
   const contract = frozenProduction(wait);
   let binding = proof && requestedBinding(wait, proof) ? proof : undefined;
   if (contract) {
     const architecture = readBusinessArchitecture({ id: wait.business_system_id, metadata: JSON.parse(wait.system_metadata) });
     const current = architecture?.units.find(item => item.primaryOperatorId === wait.unit_id);
     if (architecture && current?.primaryMachineId !== contract.primaryMachineId) return blocked("operator-resource-rebuild-required");
-    if (!primaryMachineReadiness(wait.business_system_id, contract, primary).ready) return blocked();
+    if (!primaryMachineReadiness(wait.business_system_id, contract, primary).ready) {
+      return blocked(login === "verified" ? "operator-browser-machine-unavailable" : undefined);
+    }
     // Same-system primary access is inherent. Publishing the original ID can suffice without another grant.
     if (wait.required_resource === contract.primaryMachineId) {
       binding = { name: wait.required_resource, kind: "machine", resourceId: contract.primaryMachineId };
@@ -104,7 +152,7 @@ export function resourceTurnOutcome(wait: ResourceWait | null,
       (!granted || (!authoredMachineForCaller(granted, wait.business_system_id, true) && !browserMachineDefinition(granted)))) return blocked();
   const status = wait.run_status === "paused" ? "paused" : "queued";
   return {
-    businessStatus: "applied" as const, reason: `operator-resource-${status}`, binding,
-    body: resourceTurnReply({ status }),
+    businessStatus: "applied" as const, reason: browserCallback ? `operator-browser-${status}` : `operator-resource-${status}`, binding,
+    body: resourceTurnReply({ status, login }),
   };
 }
