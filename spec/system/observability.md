@@ -15,6 +15,7 @@
 - 实现：`backend/src/sqlite-event-log.ts#sqliteLogQuery`
 - 实现：`backend/src/log-owners.ts#LogOwners`
 - 实现：`backend/src/server.ts#webLogVisibility`
+- 实现：`backend/src/server.ts#scopedEventVisible`
 
 ## 3. 接口
 
@@ -34,7 +35,9 @@
 
 同步和异步 SQLite 的工区首页、日志和分类分页先按序号读取一个有界窗口，批量解析当前会话、项目、运行和故障复查的实际归属。可见项不足时，用归属索引从已检查的序号接续查找。多种来源命中同一事件时按序号去重。分类与权限检查在输出前仍须执行，双端连接、全局计划模式、历史字段别名和复查工位保留各自的可见规则。不能因无关历史太长而漏掉可见事件。归属缓存只用于单次分页请求，长连接不复用。
 
-SQLite 首次升级根据已有记录建立表达式和部分索引，重复启动复用索引。日志按序号向前翻页或按 `since` 增量读取，返回项保持时间正序。Web 端初始化时以首页的全局事件游标为下界，避免在可见事件稀疏时重复读取已经检查过的区间。
+同步模式下，普通事件依次按实际业务系统 ID、项目 ID、运行所属的业务系统校验权限，兼容驼峰和下划线字段。带有明确系统归属的普通事件要求该系统授权，项目授权不扩大到整个系统。分页、增量和 SSE 回放遵守相同的可见性规则。
+
+SQLite 首次升级根据已有记录建立表达式和部分索引，重复启动复用索引。日志按序号向前翻页或按 `since` 增量读取，返回项保持时间正序。分页首次读取的窗口至少容纳一页加一条记录，用额外一条可见记录判定能否继续翻页。Web 端初始化时以首页的全局事件游标为下界，避免在可见事件稀疏时重复读取已经检查过的区间。
 
 ## 6. 错误
 
@@ -45,6 +48,7 @@ SQLite 首次升级根据已有记录建立表达式和部分索引，重复启�
 - 验收：`backend/tests/sqlite-event-log.test.ts#SQLite indexes legacy events and resolves sparse log pages without scanning unrelated history`
 - 验收：`backend/tests/sqlite-event-log.test.ts#SQLite category candidates preserve review exclusions, error fields and sequence order`
 - 验收：`backend/tests/sqlite-event-log.test.ts#SQLite keeps conflicting legacy hints for the original authorization checks`
+- 验收：`backend/tests/sqlite-event-log.test.ts#synchronous logs and SSE authorize system, project and run ID values across page boundaries`
 - 验收：`backend/tests/sqlite-event-log.test.ts#synchronous SQLite log pages resolve current ownership before projecting scoped events`
 - 验收：`backend/tests/sqlite-event-log.test.ts#asynchronous SQLite log pages resolve current ownership before projecting scoped events`
 

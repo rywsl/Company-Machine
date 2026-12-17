@@ -4810,13 +4810,14 @@ function webLogPage(
 ) {
   store.syncLegacyEvents();
   const items: Event[] = [];
+  const batchSize = Math.max(limit + 1, 100);
   let cursor = before;
   while (items.length <= limit) {
-    const batch = logBatch(store, Math.max(limit, 100), cursor, visible, category, cursor === before);
+    const batch = logBatch(store, batchSize, cursor, visible, category, cursor === before);
     if (!batch.length) break;
     const filtered = batch.filter((event) => webLogCategoryMatches(event, category) && (!visible || visible.allows(event)));
     items.unshift(...filtered);
-    if (batch.length < Math.max(limit, 100)) break;
+    if (batch.length < batchSize) break;
     cursor = batch[0]?.seq;
   }
   const page = items.slice(-limit);
@@ -4947,14 +4948,14 @@ function scopedEventVisible(principal: AuthPrincipal, store: EventLookups, event
   if (event.type === "talk.message.created" && typeof messageMetadata.project_id === "string") {
     return canAccessProject(principal, store, messageMetadata.project_id);
   }
-  const systemId = ["businessSystemId", "business_system_id", "systemId", "system_id"].find((key) => typeof data[key] === "string") as string | undefined;
-  const projectId = ["projectId", "project_id"].find((key) => typeof data[key] === "string") as string | undefined;
-  const scopedSystemId = systemId ?? (typeof messageMetadata.business_system_id === "string" ? messageMetadata.business_system_id : undefined);
-  const scopedProjectId = projectId ?? (typeof messageMetadata.project_id === "string" ? messageMetadata.project_id : undefined);
-  if (scopedSystemId) return canAccessBusinessSystem(principal, store, scopedSystemId);
-  if (scopedProjectId) return canAccessProject(principal, store, scopedProjectId);
-  const runId = ["runId", "run_id"].find((key) => typeof data[key] === "string") as string | undefined;
-  if (runId) {
+  // Keep system-level events behind the full system grant even when they also name a project.
+  const systemId = [data.businessSystemId, data.business_system_id, data.systemId, data.system_id, messageMetadata.business_system_id]
+    .find(value => typeof value === "string");
+  if (systemId !== undefined) return canAccessBusinessSystem(principal, store, systemId);
+  const projectId = [data.projectId, data.project_id, messageMetadata.project_id].find(value => typeof value === "string");
+  if (projectId !== undefined) return canAccessProject(principal, store, projectId);
+  const runId = [data.runId, data.run_id].find(value => typeof value === "string");
+  if (runId !== undefined) {
     const run = store.getBusinessRun(runId);
     return Boolean(run && canAccessSystem(principal, run.businessSystemId));
   }

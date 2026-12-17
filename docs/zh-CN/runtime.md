@@ -88,6 +88,8 @@ Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查�
 2. 多用户场景可设置 `MAO_AUTH_SCOPES_JSON`，以令牌为键，值包含 `role`、`business_systems` 和 `projects`。配置后优先使用这张表，回环请求也要认证。保留 CSRF 配置。角色可选 `admin`、`foreman`、`operator`、`viewer`，管理员可跨范围访问。
 3. 按需授权生产单元或项目。项目权限不能替代整条业务系统的管理授权。写入入站路由、控制请求和配置 Webhook 时检查目标业务系统及角色。Web Machine 的入口和凭据另见[应用网关](machine-web-gateway.md)。
 
+同步模式下，日志列表和实时事件流使用相同的权限规则。项目授权可以查看该项目的日志。普通事件明确标注业务系统或仅标注运行时，需要对应业务系统的授权。
+
 ## 厂长环境阻塞
 
 默认同步模式下，运行环境未就绪时，厂长消息保留在队列中。无需重复提交。可以在轮次的 `runtimeBlock` 查看阻塞检查次数、首次和最近一次阻塞时间。恢复后由原轮次继续执行。

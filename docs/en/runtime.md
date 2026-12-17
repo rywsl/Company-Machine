@@ -68,6 +68,8 @@ The default is for trusted local use. With authentication unset, requests using 
 2. For multiple users, set `MAO_AUTH_SCOPES_JSON` to a map keyed by token, with `role`, `business_systems` and `projects` in each value. This map takes precedence even on loopback. Keep CSRF configured. Roles are `admin`, `foreman`, `operator` and `viewer`. Administrators have cross-scope access.
 3. Grant only necessary production units or projects. Managing an entire system requires system authority. Check the role and target system for ingress route changes, request controls and Webhook configuration. See the [Machine gateway guide in Chinese](../zh-CN/machine-web-gateway.md) for application access and credentials.
 
+In synchronous mode, the log list and live event stream use the same access rules. A project grant lets you read that project's logs. Ordinary events that specify a business system or identify only a run require access to the corresponding business system.
+
 ## Blocked Foreman turns
 
 In the default synchronous mode, a turn stays queued while the runtime is unavailable. You can check the number of blocked attempts and the first and last observed times in the turn’s `runtimeBlock` field. The original turn continues when the runtime recovers.
