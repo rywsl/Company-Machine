@@ -77,7 +77,9 @@ async function lockPackages(directory: string, registry: string, packages: Await
       BUN_INSTALL_CACHE_DIR: join(directory, "cache"), PATH: process.env.PATH },
   });
   if (await child.exited !== 0) throw new Error("生成 Harness 临时依赖锁失败");
-  const lock = Bun.JSONC.parse(readFileSync(join(directory, "bun.lock"), "utf8")) as { packages: Record<string, string[]> };
+  type Lock = { packages: Record<string, [string, string, object, string]> };
+  const { JSONC } = Bun as typeof Bun & { JSONC: { parse(text: string): Lock } };
+  const lock = JSONC.parse(readFileSync(join(directory, "bun.lock"), "utf8"));
   for (const { name, version, integrity } of packages) {
     const entry = lock.packages[name];
     if (entry?.[0] !== name + "@" + version || entry[3] !== integrity) throw new Error(name + " 版本或校验值与临时依赖锁不一致");

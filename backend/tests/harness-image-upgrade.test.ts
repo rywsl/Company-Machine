@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import type { ContainerProvider } from "../runtime/podman";
 import { releaseDirectory } from "../src/harness-adapters";
 import { buildLatestHarnessImage } from "../src/harness-image-upgrade";
 
-const sha512 = Buffer.alloc(64, 17).toString("base64");
+const sha512 = Buffer.alloc(64).fill(17).toString("base64");
 const sha256 = "c".repeat(64);
 const version = "99.1.2";
 const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
@@ -60,7 +61,7 @@ async function fixture(run: (options: Parameters<typeof buildLatestHarnessImage>
   } finally { registry.stop(true); }
 }
 
-test("stages stable CLI and ACP packages in an isolated upgrade context", async () => {
+test("stages stable CLI and ACP packages in an isolated upgrade context", { timeout: 45_000 }, async () => {
   const lock = join(releaseDirectory, "codex", "bun.lock");
   const before = readFileSync(lock, "utf8");
   const probes: string[] = [];
@@ -96,9 +97,9 @@ test("stages stable CLI and ACP packages in an isolated upgrade context", async 
   expect(contexts.some(path => existsSync(path))).toBe(false);
   expect(probes).toEqual(["codex-acp", "codex", "openma-pi-acp", "pi", "dsh-acp", "dsh", "claude-agent-acp", "claude", "qwen", "kimi"]);
   expect(readFileSync(lock, "utf8")).toBe(before);
-}, 45_000);
+});
 
-test("checks native Linux release archives for both container architectures", async () => {
+test("checks native Linux release archives for both container architectures", { timeout: 20_000 }, async () => {
   for (const runtime of ["zcode", "antigravity-cli"]) {
     await fixture(async options => {
       const result = await buildLatestHarnessImage(provider({
@@ -122,17 +123,18 @@ test("checks native Linux release archives for both container architectures", as
       await expect(buildLatestHarnessImage(provider(), runtime, options)).rejects.toThrow("arm64");
     }, "arm64");
   }
-}, 20_000);
+});
 
-test("the ZCode upgrade launcher verifies archives before extracting the CLI and provider catalog", async () => {
+test("the ZCode upgrade launcher verifies archives before extracting the CLI and provider catalog", { timeout: 20_000 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), "mao-zcode-test-"));
   try {
-    const data = await new Bun.Archive({
+    const { Archive } = Bun as typeof Bun & { Archive: new (entries: Record<string, string>) => { bytes(): Promise<Uint8Array> } };
+    const data = await new Archive({
       "usr/lib/zcode/glm/zcode.cjs": "// fixture",
       "usr/lib/zcode/config/provider/zcode-builtin.json": "{}",
       "usr/lib/zcode/unrelated": "unused",
     }).bytes();
-    const digest = new Bun.CryptoHasher("sha512").update(data).digest("base64");
+    const digest = createHash("sha512").update(data).digest("base64");
     writeFileSync(join(directory, "release.tar"), data);
     writeFileSync(join(directory, "local.mjs"), 'globalThis.fetch = async () => new Response(Bun.file("release.tar"));', "utf8");
     for (const checksum of [sha512, digest]) {
@@ -146,9 +148,9 @@ test("the ZCode upgrade launcher verifies archives before extracting the CLI and
       expect(existsSync(join(directory, "unrelated"))).toBe(false);
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
-}, 20_000);
+});
 
-test("rejects unstable or inconsistent package metadata before building", async () => {
+test("rejects unstable or inconsistent package metadata before building", { timeout: 20_000 }, async () => {
   let builds = 0;
   const engine = provider({ buildImage: async () => { builds++; return pin("codex"); } });
   for (const invalid of ["version", "integrity"]) {
@@ -158,7 +160,7 @@ test("rejects unstable or inconsistent package metadata before building", async 
   }
   await expect(buildLatestHarnessImage(engine, "../codex")).rejects.toThrow("未知 Harness");
   expect(builds).toBe(0);
-}, 20_000);
+});
 
 test("rejects unverified upgrade digests and cleans temporary contexts", async () => {
   const contexts: string[] = [];
