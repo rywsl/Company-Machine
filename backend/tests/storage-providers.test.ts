@@ -17,6 +17,101 @@ import type { AsyncStateProvider, AsyncStateTransaction } from "../src/storage-b
 import { VaultStore } from "../src/vault";
 import { ProviderStateDatabase } from "../src/state-database";
 import { SqliteStore } from "../src/db";
+import { unattendedFaults } from "../src/operator-faults";
+
+class TracedSqliteDatabase extends ManagedDatabase {
+  readonly queries: string[] = [];
+  override query<T = any>(sql: string) {
+    this.queries.push(sql);
+    return super.query<T>(sql);
+  }
+  explain(sql: string, param: string) {
+    return super.query<{ detail: string }>("EXPLAIN QUERY PLAN " + sql).all(param).map(row => row.detail).join("\n");
+  }
+}
+
+test("SQLite upgrades conversion identities once and checks new rows by digest", () => {
+  const db = new TracedSqliteDatabase(":memory:");
+  try {
+    db.exec(`CREATE TABLE business_conversions (
+      id TEXT PRIMARY KEY, business_system_id TEXT, kind TEXT, summary TEXT, status TEXT,
+      inputs TEXT, outputs TEXT, producer TEXT, metadata TEXT, created_at TEXT, updated_at TEXT
+    )`);
+    const seed = db.query("INSERT INTO business_conversions VALUES (?,?,'kind','sum','planned','[]',?,NULL,'{}','t','t')");
+    seed.run("z", "one", "[]");
+    seed.run("b", "one", "[]");
+    seed.run("c", "two", "[]");
+    seed.run("d", "one", '["result"]');
+    const store = new SqliteStore(":memory:", ":memory:", { database: db });
+    const ids = () => db.query("SELECT id FROM business_conversions ORDER BY id").all().map(row => row.id);
+    expect(ids()).toEqual(["b", "c", "d"]);
+    // Older writers can still insert a NULL after the unique index exists.
+    db.exec("INSERT INTO business_conversions VALUES ('a','one','kind','sum','planned','[]','[]',NULL,'{}','t','t',NULL)");
+    store.init();
+    expect(ids()).toEqual(["a", "c", "d"]);
+    const digest = createHash("sha256").update(JSON.stringify(["one", "kind", "sum", "[]", "[]"])).digest("hex");
+    expect(db.query("SELECT identity_digest FROM business_conversions WHERE id='a'").get()?.identity_digest).toBe(digest);
+    db.queries.length = 0;
+    store.init();
+    expect(db.queries.filter(sql => /FROM business_conversions/i.test(sql))).toHaveLength(1);
+    expect(db.queries.some(sql => /WHERE identity_digest IS NULL/.test(sql))).toBe(true);
+    db.queries.length = 0;
+    const value = store.createBusinessConversion({ businessSystemId: "one", kind: "kind", summary: "sum", inputs: [], outputs: [], status: "completed", metadata: {} });
+    expect(value.id).toBe("a");
+    expect(value.status).toBe("completed");
+    const lookup = db.queries.find(sql => /FROM business_conversions/.test(sql))!;
+    expect(db.explain(lookup, digest)).toContain("business_conversions_identity");
+  } finally { db.close(); }
+});
+
+test("SQLite replaces duplicate unit indexes and probes fault evidence by key", () => {
+  const db = new TracedSqliteDatabase(":memory:");
+  try {
+    const store = new SqliteStore(":memory:", ":memory:", { database: db });
+    db.exec(`CREATE INDEX IF NOT EXISTS unit_runs_pending_dispatch ON unit_runs(run_id,status);
+      CREATE INDEX IF NOT EXISTS unit_runs_waiting_resources ON unit_runs(run_id,status);
+      CREATE INDEX IF NOT EXISTS unit_runs_unfinished ON unit_runs(run_id,status);`);
+    store.init();
+    const names = db.query("PRAGMA index_list(unit_runs)").all().map(row => row.name);
+    expect(names).toContain("unit_runs_run");
+    for (const name of ["unit_runs_pending_dispatch", "unit_runs_waiting_resources", "unit_runs_unfinished"]) expect(names).not.toContain(name);
+    const plan = db.explain(unattendedFaults, "cutoff");
+    for (const name of ["operator_fault_attempt", "human_action_cards_correlation", "human_action_cards_source"]) expect(plan).toContain(name);
+    expect(db.explain("SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND status='queued'", "inbox"))
+      .toContain("operator_foreman_signals_inbox");
+  } finally { db.close(); }
+});
+
+test("SQLite fetches four eligible Foreman turns and the latest indexed replies", () => {
+  const db = new TracedSqliteDatabase(":memory:");
+  try {
+    const store = new SqliteStore(":memory:", ":memory:", { database: db });
+    const talk = db.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)");
+    const turn = db.query("INSERT INTO foreman_outbox(id,message_id,text,status,created_at,queue_seq) VALUES (?,?,?,?,'t',?)");
+    for (let i = 0; i < 8; i++) {
+      const role = ["user", "human", "operator", "user", "system", "user", "user", "user"][i];
+      talk.run("q" + i, role, "Q" + i, "{}", "t");
+      turn.run(String(i), "q" + i, "Q" + i, i === 5 ? "cancelled" : "done", i);
+    }
+    talk.run("r1", "foreman", "old", '{"inbox_id":"1"}', "1");
+    talk.run("r2", "foreman", "second", '{"inbox_id":"1"}', "2");
+    talk.run("r3", "foreman", "latest", '{"inbox_id":"1"}', "2");
+    talk.run("r4", "foreman", "bad", "{", "3");
+    talk.run("r5", "foreman", "numeric", '{"inbox_id":2}', "3");
+    talk.run("r6", "foreman", "a".repeat(1200), '{"inbox_id":"6"}', "3");
+    db.queries.length = 0;
+    expect(store.previousForemanTurns("7")).toEqual([
+      { user: "Q1", foreman: "latest" }, { user: "Q2", foreman: undefined },
+      { user: "Q3", foreman: undefined }, { user: "Q6", foreman: "a".repeat(1000) },
+    ]);
+    const [prior, reply] = db.queries;
+    expect(db.explain(prior, "7")).toContain("foreman_outbox_queue");
+    expect(db.explain(prior, "7")).not.toContain("TEMP B-TREE");
+    expect(db.explain(reply, "1")).toContain("business_talk_reply_inbox");
+    expect(reply).toContain("LIMIT 1");
+    expect(store.previousForemanTurns("unknown")).toEqual([]);
+  } finally { db.close(); }
+});
 
 test("local storage configuration never selects external providers", () => {
   expect(resolveStorageProviderConfig({} as NodeJS.ProcessEnv)).toEqual({ mode: "local", state: "sqlite", blob: "local", secret: "local" });

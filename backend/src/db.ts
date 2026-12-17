@@ -90,14 +90,14 @@ import { isMachineProducerProof, sameMachineProducerProof, type MachineProducerP
 import { businessSystemDisabled, businessSystemHidden, callableMachineUnit } from "./models";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { humanActionClaimTimeoutSeconds, humanActionCardTtlSeconds, redactHumanActionText, type HumanActionCard, type HumanActionCardKind } from "./human-action-cards";
+import { businessConversionIdentity as conversionIdentity, conversionRowsById, planConversionUpgrade, sqliteConversionsNeedUpgrade, uniqueConversionIndex, type ConversionIdentityRow } from "./business-conversions";
+import { latestForemanReply, sqliteBusinessIndexes, sqliteForemanHistoryIndexes } from "./sqlite-business-indexes";
 
 export const BUSINESS_RECORD_SCHEMA = "mao.business-record/1";
 
 const defaultFactoryDatabase = () => process.env.FACTORY_DB_PATH ?? join(process.env.FACTORY_ROOT ?? ".factory", "factory.db");
 const defaultContextTokens = (role: string): number => role === "foreman" ? 500_000 : 256_000;
 const json = (value: unknown) => JSON.stringify(value ?? {});
-const conversionIdentity = (businessSystemId: string, kind: string, summary: string, inputs: string, outputs: string): string =>
-  createHash("sha256").update(JSON.stringify([businessSystemId, kind, summary, inputs, outputs])).digest("hex");
 const secretField = /(secret|token|password|api[_-]?key|authorization|cookie|local[_-]?folder|host[_-]?path)/i;
 const secretText = /(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi;
 function redactStoredValue(value: unknown, key = ""): unknown {
@@ -452,8 +452,6 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS ingress_requests_system ON ingress_requests(business_system_id, received_at, id);
       CREATE INDEX IF NOT EXISTS ingress_requests_status ON ingress_requests(status, updated_at);
       CREATE INDEX IF NOT EXISTS business_talk_messages_created ON business_talk_messages(created_at, id);
-      -- Keep this index portable.  The inbox id is stored in metadata and is
-      -- decoded by the repository when filtering replies.
       CREATE INDEX IF NOT EXISTS business_talk_foreman_reply ON business_talk_messages (role, created_at, id);
       CREATE INDEX IF NOT EXISTS projects_system_created ON projects(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS project_sources_project_created ON project_sources(project_id, created_at, id);
@@ -472,9 +470,6 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS unit_runs_run ON unit_runs(run_id, status, created_at, id);
       CREATE INDEX IF NOT EXISTS unit_runs_history ON unit_runs(run_id, created_at, id);
       CREATE INDEX IF NOT EXISTS unit_runs_activity ON unit_runs(status, run_id, unit_id);
-      CREATE INDEX IF NOT EXISTS unit_runs_pending_dispatch ON unit_runs(run_id,status);
-      CREATE INDEX IF NOT EXISTS unit_runs_waiting_resources ON unit_runs(run_id,status);
-      CREATE INDEX IF NOT EXISTS unit_runs_unfinished ON unit_runs(run_id,status);
       CREATE INDEX IF NOT EXISTS business_conversions_system ON business_conversions(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS ingress_routes_system ON ingress_routes(business_system_id, route, id);
     `);
@@ -490,28 +485,15 @@ export class SqliteStore {
     this.db.query("UPDATE business_sequences SET value=? WHERE name=? AND value<?")
       .run(eventMax, "business_events", eventMax);
     this.addColumnIfMissing("business_conversions", "identity_digest", "VARCHAR(64)");
-    this.db.transaction(() => {
-      const duplicates = this.db.query<{ duplicate: string }>(`
-        SELECT duplicate.id AS duplicate
-        FROM business_conversions AS keep
-        JOIN business_conversions AS duplicate
-          ON duplicate.business_system_id=keep.business_system_id
-         AND duplicate.kind=keep.kind
-         AND duplicate.summary=keep.summary
-         AND duplicate.inputs=keep.inputs
-         AND duplicate.outputs=keep.outputs
-         AND duplicate.id > keep.id
-      `).all();
-      for (const { duplicate } of duplicates) this.db.query("DELETE FROM business_conversions WHERE id=?").run(duplicate);
-      const conversions = this.db.query<{ id: string; business_system_id: string; kind: string; summary: string; inputs: string; outputs: string }>(
-        "SELECT id,business_system_id,kind,summary,inputs,outputs FROM business_conversions WHERE identity_digest IS NULL",
-      ).all();
-      for (const conversion of conversions) {
-        this.db.query("UPDATE business_conversions SET identity_digest=? WHERE id=? AND identity_digest IS NULL")
-          .run(conversionIdentity(conversion.business_system_id, conversion.kind, conversion.summary, conversion.inputs, conversion.outputs), conversion.id);
-      }
-      this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_conversions_identity ON business_conversions(identity_digest)");
-    }).immediate();
+    const sqlite = (this.db.dialect ?? "sqlite") === "sqlite";
+    if (!sqlite || this.db.query(sqliteConversionsNeedUpgrade).get()) {
+      this.db.transaction(() => {
+        const { duplicates, updates } = planConversionUpgrade(this.db.query<ConversionIdentityRow>(conversionRowsById).all());
+        for (const id of duplicates) this.db.query("DELETE FROM business_conversions WHERE id=?").run(id);
+        for (const { id, digest } of updates) this.db.query("UPDATE business_conversions SET identity_digest=? WHERE id=?").run(digest, id);
+        this.db.exec(uniqueConversionIndex);
+      }).immediate();
+    }
     this.addColumnIfMissing("harness_profiles", "thinking_effort", "TEXT NOT NULL DEFAULT ''");
     this.addColumnIfMissing("business_units", "profile_id", "TEXT");
     const hadContextTokens = tableColumns(this.db, "harness_profiles").has("context_tokens");
@@ -578,6 +560,11 @@ export class SqliteStore {
     this.addColumnIfMissing("action_receipts", "correlation_id", "TEXT");
     this.addColumnIfMissing("operator_foreman_signals", "attempt", "INTEGER");
     this.addColumnIfMissing("operator_foreman_signals", "permission_request", "TEXT");
+    if (sqlite) {
+      this.addColumnIfMissing("operator_foreman_signals", "foreman_inbox_id", "TEXT");
+      for (const statement of sqliteBusinessIndexes) this.db.exec(statement);
+      for (const statement of sqliteForemanHistoryIndexes) this.db.exec(statement);
+    }
     this.backfillForemanQueueSequence();
     const queueMax = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(queue_seq),0) AS value FROM foreman_outbox").get()?.value ?? 0);
     this.db.query("UPDATE business_sequences SET value=? WHERE name=? AND value<?").run(queueMax, "foreman_outbox", queueMax);
@@ -3141,11 +3128,8 @@ export class SqliteStore {
     return this.db.transaction(() => {
       const inputJson = json(safe.inputs);
       const outputJson = json(safe.outputs);
-      const existing = this.db.query<any>(`
-        SELECT * FROM business_conversions
-        WHERE business_system_id=? AND kind=? AND summary=? AND inputs=? AND outputs=?
-        ORDER BY created_at DESC, id DESC LIMIT 1
-      `).get(input.businessSystemId, input.kind, input.summary, inputJson, outputJson);
+      const identityDigest = conversionIdentity(safe.businessSystemId, safe.kind, safe.summary, inputJson, outputJson);
+      const existing = this.db.query<any>("SELECT * FROM business_conversions WHERE identity_digest=?").get(identityDigest);
       if (existing) {
         const status = mergedConversionStatus(existing.status, safe.status);
         const producer = safe.producer ?? (existing.producer ? parseJson(existing.producer) as BusinessConversion["producer"] : undefined);
@@ -3161,7 +3145,6 @@ export class SqliteStore {
       }
       const timestamp = this.timestamp();
       const value: BusinessConversion = { ...safe, id: this.uuid(), createdAt: timestamp, updatedAt: timestamp };
-      const identityDigest = conversionIdentity(value.businessSystemId, value.kind, value.summary, inputJson, outputJson);
       this.db.query("INSERT INTO business_conversions (id,business_system_id,kind,summary,status,inputs,outputs,identity_digest,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(value.id, value.businessSystemId, value.kind, value.summary, value.status, inputJson, outputJson, identityDigest, value.producer ? json(value.producer) : null, json(value.metadata), timestamp, timestamp);
       return value;
@@ -3831,8 +3814,12 @@ export class SqliteStore {
       JOIN foreman_outbox AS current ON current.id = ?
       WHERE prior.queue_seq < current.queue_seq
         AND prior.status = 'done' AND message.role IN ('user','human','operator')
-      ORDER BY prior.queue_seq DESC LIMIT 4
+      ORDER BY prior.queue_seq DESC,prior.id DESC LIMIT 4
     `).all(inboxId);
+    if ((this.db.dialect ?? "sqlite") === "sqlite") {
+      const reply = this.db.query<{ body: string }>(latestForemanReply);
+      return previous.reverse().map(({ id, user }) => ({ user, foreman: reply.get(id)?.body.slice(0, 1000) }));
+    }
     const replies = this.db.query<{ body: string; metadata: string; created_at: string; id: string }>(
       "SELECT body,metadata,created_at,id FROM business_talk_messages WHERE role='foreman' ORDER BY created_at DESC,id DESC",
     ).all();
