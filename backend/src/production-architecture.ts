@@ -158,6 +158,8 @@ function port(value: unknown, direction: "input" | "output"): ProductionPort | u
     result.boundaryReasons = [...new Set(value.boundaryReasons)] as ProductionBoundaryReason[];
   }
   if (text(value.branchKey)) result.branchKey = value.branchKey;
+  if (value.targetUnitId !== undefined && !text(value.targetUnitId)) return undefined;
+  if (value.targetPortId !== undefined && !text(value.targetPortId)) return undefined;
   if (text(value.targetUnitId)) result.targetUnitId = value.targetUnitId;
   if (text(value.targetPortId)) result.targetPortId = value.targetPortId;
   if (direction === "input" && !result.materialKind && !result.schema) return undefined;
@@ -327,18 +329,15 @@ export function visibleBusinessArchitecture(
   const units = architecture.units.filter((item) => visibleUnitIds.has(item.primaryOperatorId) || visibleUnitIds.has(item.primaryMachineId));
   const unitIds = new Set(units.map((item) => item.unitId));
   const conversions = architecture.conversions.filter((item) => unitIds.has(item.sourceUnitId) && unitIds.has(item.targetUnitId));
-  const inputUsed = (input: ProductionPort) => input.targetUnitId
-    ? unitIds.has(input.targetUnitId)
-    : units.some((unit) => unit.inputs.some((port) => port.portId === input.portId));
-  const outputUsed = (output: ProductionPort) => output.targetUnitId
-    ? unitIds.has(output.targetUnitId)
-    : units.some((unit) => unit.outputs.some((port) => port.portId === output.portId));
+  const { roots, outputs } = resolveArchitecturePorts(architecture);
+  const visible = (entries: BoundPort[]) => new Set(entries.filter(entry => unitIds.has(entry.unit.unitId)).flatMap(entry => entry.systemPorts));
+  const inputs = visible(roots), exposed = visible(outputs);
   return {
     ...architecture,
     units,
     conversions,
-    systemInputs: architecture.systemInputs.filter(inputUsed),
-    systemOutputs: architecture.systemOutputs.filter(outputUsed),
+    systemInputs: architecture.systemInputs.filter(port => inputs.has(port)),
+    systemOutputs: architecture.systemOutputs.filter(port => exposed.has(port)),
   };
 }
 
@@ -376,8 +375,86 @@ function validateAcceptance(port: ProductionPort, location: string, errors: stri
 }
 
 export function systemInputMatches(input: ProductionPort, unitId: string, portId: string): boolean {
-  return input.portId === portId || input.portId === rootInputKey(unitId, portId)
-    || input.targetUnitId === unitId && (input.targetPortId === undefined || input.targetPortId === portId);
+  if (input.targetUnitId !== undefined && input.targetUnitId !== unitId) return false;
+  if (input.targetPortId !== undefined) return input.targetPortId === portId;
+  return input.portId === portId || input.portId === rootInputKey(unitId, portId);
+}
+
+type BoundPort = { unit: ProductionUnitContract; port: ProductionPort; systemPorts: ProductionPort[] };
+
+// Compare declared types in the direction of data flow. The existing untyped
+// material schemas ({}) describe opaque values and impose no type constraint.
+function compatibleTypes(source: unknown, target: unknown): boolean {
+  if (!object(source) || !object(target)) return true;
+  const types = (value: unknown) => Array.isArray(value) ? value : [value];
+  if (source.type !== undefined && target.type !== undefined) {
+    const expected = types(target.type);
+    if (!types(source.type).every(kind => expected.includes(kind) || kind === "integer" && expected.includes("number"))) return false;
+  }
+  if (!compatibleTypes(source.items, target.items)) return false;
+  const properties = source.properties;
+  if (object(properties) && object(target.properties)) {
+    for (const [field, schema] of Object.entries(target.properties)) {
+      if (Object.hasOwn(properties, field) && !compatibleTypes(properties[field], schema)) return false;
+    }
+  }
+  return true;
+}
+
+/** Resolve once against the complete architecture, before projecting or freezing a subset. */
+export function resolveArchitecturePorts(architecture: BusinessArchitecture) {
+  const errors: string[] = [];
+  const byId = new Map(architecture.units.map(unit => [unit.unitId, unit]));
+  const incoming = new Map<string, Set<string>>();
+  for (const edge of architecture.conversions) {
+    const source = byId.get(edge.sourceUnitId)?.outputs.find(port => port.portId === edge.sourcePortId);
+    const target = byId.get(edge.targetUnitId)?.inputs.find(port => port.portId === edge.targetPortId);
+    const name = edge.sourceUnitId + "." + edge.sourcePortId + " -> " + edge.targetUnitId + "." + edge.targetPortId;
+    if (!source || !target) {
+      errors.push("conversion references a missing port: " + name);
+      continue;
+    }
+    if (!edge.materialKind || source.artifactKind !== edge.materialKind || target.materialKind !== edge.materialKind) {
+      errors.push("conversion material kind does not match: " + name);
+    }
+    if (!compatibleTypes(source.schema, target.schema)) errors.push("conversion schema type does not match: " + name);
+    const connected = incoming.get(edge.targetUnitId) ?? new Set<string>();
+    connected.add(target.portId);
+    incoming.set(edge.targetUnitId, connected);
+  }
+  const collect = (direction: "inputs" | "outputs"): BoundPort[] => architecture.units.flatMap(unit =>
+    unit[direction].filter(port => direction === "outputs" || !incoming.get(unit.unitId)?.has(port.portId))
+      .map(port => ({ unit, port, systemPorts: [] })));
+  const roots = collect("inputs"), outputs = collect("outputs");
+  function bind(port: ProductionPort, entries: BoundPort[], direction: "input" | "output") {
+    let matches = entries.filter(entry => systemInputMatches(port, entry.unit.unitId, entry.port.portId));
+    // A unit-only alias is safe only when it identifies a single port.
+    if (!matches.length && port.targetUnitId && !port.targetPortId) matches = entries.filter(entry => entry.unit.unitId === port.targetUnitId);
+    const name = "system " + direction;
+    if (matches.length !== 1) {
+      errors.push(name + (matches.length ? " has an ambiguous target: " : " does not reference a declared production " + direction + ": ") + port.portId);
+      return;
+    }
+    const target = matches[0];
+    const location = port.portId + " -> " + target.unit.unitId + "." + target.port.portId;
+    const key = direction === "input" ? "materialKind" : "artifactKind";
+    if (!port[key] || port[key] !== target.port[key]) errors.push(name + " " + key + " does not match: " + location);
+    const [from, to] = direction === "input" ? [port, target.port] : [target.port, port];
+    if (!compatibleTypes(from.schema, to.schema)) errors.push(name + " schema type does not match: " + location);
+    target.systemPorts.push(port);
+  }
+  for (const [ports, entries, direction] of [[architecture.systemInputs, roots, "input"], [architecture.systemOutputs, outputs, "output"]] as const) {
+    const keys = new Set<string>();
+    for (const port of ports) {
+      if (keys.has(port.portId)) errors.push("duplicate system " + direction + " port: " + port.portId);
+      keys.add(port.portId);
+      bind(port, entries, direction);
+    }
+  }
+  for (const { unit, port, systemPorts } of roots) {
+    if (port.required !== false && !systemPorts.length) errors.push("required root input has no system input contract: " + unit.unitId + "." + port.portId);
+  }
+  return { roots, outputs, errors };
 }
 
 export function validateBusinessArchitecture(
@@ -426,23 +503,19 @@ export function validateBusinessArchitecture(
       errors.push(`production unit must declare a script/program replacement target: ${item.unitId}`);
     }
   }
-  const inputIds = new Set<string>();
   for (const input of architecture.systemInputs) {
     if (!input.materialKind) errors.push(`system input requires materialKind: ${input.portId}`);
     if (input.schema === undefined) errors.push(`system input requires schema: ${input.portId}`);
-    if (inputIds.has(input.portId)) errors.push(`duplicate system input port: ${input.portId}`); else inputIds.add(input.portId);
   }
-  const outputIds = new Set<string>();
   for (const output of architecture.systemOutputs) {
     validateAcceptance(output, output.portId, errors);
     if (!output.artifactKind) errors.push(`system output requires artifactKind: ${output.portId}`);
     if (!output.phaseKey) errors.push(`system output requires phaseKey: ${output.portId}`);
     if (output.schema === undefined) errors.push(`system output requires schema: ${output.portId}`);
     if (output.acceptance === undefined) errors.push(`system output requires acceptance: ${output.portId}`);
-    if (outputIds.has(output.portId)) errors.push(`duplicate system output port: ${output.portId}`); else outputIds.add(output.portId);
   }
 
-  const incoming = new Set<string>();
+  errors.push(...resolveArchitecturePorts(architecture).errors);
   const edges = new Map<string, string[]>();
   for (const item of architecture.conversions) {
     const source = unitById.get(item.sourceUnitId);
@@ -456,26 +529,10 @@ export function validateBusinessArchitecture(
     const targetPort = target.inputs.find((port) => port.portId === item.targetPortId);
     if (!sourcePort) errors.push(`conversion source port is missing: ${item.sourceUnitId}.${item.sourcePortId}`);
     if (!targetPort) errors.push(`conversion target port is missing: ${item.targetUnitId}.${item.targetPortId}`);
-    if (sourcePort?.artifactKind && targetPort?.materialKind && sourcePort.artifactKind !== targetPort.materialKind && item.materialKind !== targetPort.materialKind) {
-      errors.push(`conversion material kind does not match: ${item.sourceUnitId}.${item.sourcePortId} -> ${item.targetUnitId}.${item.targetPortId}`);
-    }
     if (!item.materialKind) errors.push(`conversion requires materialKind: ${item.sourceUnitId}.${item.sourcePortId} -> ${item.targetUnitId}.${item.targetPortId}`);
-    incoming.add(rootInputKey(item.targetUnitId, item.targetPortId));
     const next = edges.get(item.sourceUnitId) ?? [];
     next.push(item.targetUnitId);
     edges.set(item.sourceUnitId, next);
-  }
-  for (const item of architecture.units) {
-    for (const input of item.inputs) {
-      if (input.required === false || incoming.has(rootInputKey(item.unitId, input.portId)) || architecture.systemInputs.some((candidate) => systemInputMatches(candidate, item.unitId, input.portId))) continue;
-      errors.push(`required root input has no system input contract: ${item.unitId}.${input.portId}`);
-    }
-  }
-  for (const systemOutput of architecture.systemOutputs) {
-    const target = systemOutput.targetUnitId && systemOutput.targetPortId
-      ? unitById.get(systemOutput.targetUnitId)?.outputs.find((port) => port.portId === systemOutput.targetPortId)
-      : architecture.units.flatMap((unit) => unit.outputs).find((port) => port.portId === systemOutput.portId);
-    if (!target) errors.push(`system output does not reference a declared production output: ${systemOutput.portId}`);
   }
   const incomingCounts = new Map(architecture.units.map((item) => [item.unitId, 0]));
   for (const targets of edges.values()) for (const target of targets) incomingCounts.set(target, (incomingCounts.get(target) ?? 0) + 1);
@@ -513,10 +570,8 @@ export function architectureInputGraph(architecture: BusinessArchitecture): Arch
     properties: Object.fromEntries(architecture.systemInputs.map((item) => [item.portId, item.schema ?? { type: "string", title: item.portId }])),
     required: architecture.systemInputs.filter((item) => item.required !== false).map((item) => item.portId),
   };
-  const incoming = new Set(architecture.conversions.map((item) => rootInputKey(item.targetUnitId, item.targetPortId)));
-  const rootInputs = architecture.units.flatMap((unit) => unit.inputs
-    .filter((input) => !incoming.has(rootInputKey(unit.unitId, input.portId)))
-    .map((input) => ({ unitId: unit.unitId, stageKey: unit.stageKey, ...input, external: architecture.systemInputs.some((candidate) => systemInputMatches(candidate, unit.unitId, input.portId)) })));
+  const rootInputs = resolveArchitecturePorts(architecture).roots.map(({ unit, port, systemPorts }) =>
+    ({ unitId: unit.unitId, stageKey: unit.stageKey, ...port, external: systemPorts.length > 0 }));
   const missingExternalInputs = rootInputs.filter((input) => input.required !== false && !input.external);
   return {
     declared: true,

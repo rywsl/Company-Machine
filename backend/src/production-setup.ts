@@ -5,7 +5,7 @@ import { productionArgumentError } from "./production-arguments";
 import type { operatorConfigurationState } from "./operator-binding";
 import {
   architectureGraph, architectureSchemaHelp, emptyBusinessArchitecture, parseBusinessArchitecture,
-  parseProductionUnitContract, readBusinessArchitecture, validateBusinessArchitecture,
+  parseProductionUnitContract, readBusinessArchitecture, resolveArchitecturePorts, systemInputMatches, validateBusinessArchitecture,
   type BusinessArchitecture, type ProductionConversion, type ProductionUnitContract, type ProductionPort,
 } from "./production-architecture";
 
@@ -41,19 +41,21 @@ const stale = () => fail("BUSINESS_ARCHITECTURE_REVISION_CONFLICT", "请重新�
   { field: "expectedRevision", nextAction: "business.architecture" });
 
 function uses(port: ProductionPort, units: ProductionUnitContract[], direction: "inputs" | "outputs") {
-  return units.some(unit => port.targetUnitId ? port.targetUnitId === unit.unitId
-    : unit[direction].some(p => p.portId === port.portId));
+  return units.some(unit => unit[direction].some(p => systemInputMatches(port, unit.unitId, p.portId))
+    || port.targetUnitId === unit.unitId && !port.targetPortId && unit[direction].length === 1);
 }
 
 export function setupProjection(current: BusinessArchitecture, available: BusinessUnit[]): BusinessArchitecture {
   const ids = new Set(available.map(u => u.id));
   const units = current.units.filter(u => ids.has(u.primaryOperatorId) && ids.has(u.primaryMachineId));
   const unitIds = new Set(units.map(u => u.unitId));
+  const { roots, outputs } = resolveArchitecturePorts(current);
+  const visible = new Set([...roots, ...outputs].filter(entry => unitIds.has(entry.unit.unitId)).flatMap(entry => entry.systemPorts));
   return {
     ...current, warnings: undefined, units,
     conversions: current.conversions.filter(c => unitIds.has(c.sourceUnitId) && unitIds.has(c.targetUnitId)),
-    systemInputs: current.systemInputs.filter(p => uses(p, units, "inputs")),
-    systemOutputs: current.systemOutputs.filter(p => uses(p, units, "outputs")),
+    systemInputs: current.systemInputs.filter(p => visible.has(p)),
+    systemOutputs: current.systemOutputs.filter(p => visible.has(p)),
   };
 }
 

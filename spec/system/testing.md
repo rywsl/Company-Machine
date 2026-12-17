@@ -104,8 +104,8 @@
 | `backend/tests/objective-worker.test.ts` | 两个异步入口的离线发现、Worker 开单、Registry 实际脚本工位、唯一 Run 及 Foreman 契约结案 |
 | `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、新建会话时保留在途任务并隔离历史续聊、缺失 Harness 时 queued waiting 以及配置后的自动恢复 |
 | `backend/tests/async-foreman-control.test.ts` | 反馈与厂长轮次关联、幂等创建改进运行、修订生效、精确终止和重派 |
-| `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS、文件下载和 AsyncIngressService Repository 边界 |
-| `backend/tests/delivery-webhooks.test.ts` | 项目范围、回执防递归、Webhook HMAC 签名、状态持久化、失败重试和取消，以及 AsyncDeliveryWebhookManager 通过 AsyncBusinessStore Repository 访问 SQL 的边界 |
+| `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS、文件下载和 AsyncIngressService Repository 边界、事务内并发限流、重启与同键异文冲突 |
+| `backend/tests/delivery-webhooks.test.ts` | 项目范围、回执防递归、Webhook HMAC 签名、状态持久化、失败重试和取消，以及 AsyncDeliveryWebhookManager 通过 AsyncBusinessStore Repository 访问 SQL 的边界、按可见范围倒序查询最近投递 |
 | `backend/tests/backup.test.ts` | SQLite、CAS 与 Registry Git bundle 备份，检查原 ID、仓库与上传文件字节、Git 引用、凭据边界和损坏情况 |
 | `backend/tests/platform-backup.test.ts` | `mao-platform-backup/1` 多业务系统导出、CAS 闭集、目标 provider 导入、业务标识重映射以及多系统事务失败回滚 |
 | `backend/tests/business-records.test.ts` | 物料查询、业务 产线 迁移与长链环路校验、跨平台 URI 凭据脱敏，以及同一 Conversion 从 planned/running 幂等升级为 completed 的状态合并 |
@@ -113,20 +113,20 @@
 | `backend/tests/business-resource-descriptors.test.ts` | 外部资源的 provider、认证方式、能力和绑定目标投影，以及 secret value 不进入资源描述 |
 | `backend/tests/machine-exec.test.ts` | Machine 原生终端的 argv、cwd、stdin、原始输出和退出回执 |
 | `backend/tests/machine-output-evidence.test.ts` | Machine 通用输出保留来源 URL、采集时间、授权状态、置信度和原始命令等证据字段 |
-| `backend/tests/factory-run.test.ts` | 工厂级调试和启动模式、跨生产单元成功派发、冻结连线、重启恢复、重复完成和下游准入失败 |
+| `backend/tests/factory-run.test.ts` | 工厂级调试和启动模式、跨生产单元成功派发、冻结连线、重启恢复、重复完成和下游准入失败、按目标冻结汇合策略、缺参等待及补参防重 |
 | `backend/tests/business-recycle.test.ts` | 生产单元删除范围、二次确认、取消运行、授权隔离、恢复与 24 小时到期边界 |
 | `backend/tests/async-business-recycle.test.ts` | 异步生产单元回收站、执行器停止、恢复授权及服务重启后的清理 |
 | `backend/tests/business-purge.test.ts` | 同步与异步永久清除、外键顺序、共享记录与其他生产单元保护 |
 | `backend/tests/recycle-executions.test.ts` | 删除正在运行的生产单元时中止脚本和 Registry 沙箱，恢复后保持旧运行已取消 |
 | `backend/tests/business-graph-shadow.test.ts` | 同步和异步发布回放已封存物料，校验输入变化、未覆盖工位、预期改线与拒绝时的生效版本 |
-| `backend/tests/production-setup.test.ts` | 两套控制面的架构预检、工位预留、项目隔离、版本冲突与引用校验 |
+| `backend/tests/production-setup.test.ts` | 两套控制面的架构预检、工位预留、项目隔离、版本冲突与引用校验、发布版本与实际执行一致、旧画布冲突 |
 | `backend/tests/production-delivery.test.ts` | 两种控制面按端口收货、ACP 空交付拦截、主 Machine 查询、领取权、血缘校验、重试、故障核销、历史契约升级和只读待核对清单 |
-| `backend/tests/production-architecture.test.ts` | 以物料/产物价值边界划分生产单元、隐含多阶段与多价值产物警告、空输入契约、AI bootstrap 的 script/program 替换目标、同步架构投影及产物 supersedes 血缘 |
+| `backend/tests/production-architecture.test.ts` | 以物料/产物价值边界划分生产单元、隐含多阶段与多价值产物警告、空输入契约、AI bootstrap 的 script/program 替换目标、同步架构投影及产物 supersedes 血缘、显式端口隔离、类型与结构兼容校验 |
 | `backend/tests/business-graph-harness-shadow.test.ts` | 同步和异步发布的离线 Harness 样本、固定启动配置、输出摘要、重复执行、绑定变化后的证据失效及异步外部合成样本的授权和凭据隔离 |
 | `backend/tests/material-files.test.ts` | 验证暂存普通文件、按摘要复用输入挂载、跨读取边界的密钥检测及临时文件清理 |
 | `backend/tests/cli.test.ts` | 分组帮助、禁用的业务写入、Bun 工厂命令、生产远程 provider 的同步 CLI 拒绝和 async server 边界、平台备份 CLI 的创建、校验和恢复、登记仓库与读取生产单元 产线、只读 Registry 检查与用法、缓存查询和失效、跨 epoch 重建、从冻结快照恢复审批和调度运行 |
 | `backend/tests/status.test.ts` | 工厂状态、按告警确定退出码、费用口径、Prometheus 文本及按活跃工位查询持久 Run 指标 |
-| `backend/tests/business-package.test.ts` | 业务包 CLI 跨目录移交、平台隔离清单、字节闭包校验、生产导入失败后的 blob 回滚、未来保护 envelope 拒绝和已知密钥拒绝 |
+| `backend/tests/business-package.test.ts` | 业务包 CLI 跨目录移交、平台隔离清单、字节闭包校验、生产导入失败后的 blob 回滚、未来保护 envelope 拒绝和已知密钥拒绝、单包参数绑定、整包原子验收、回退和重启恢复 |
 | `backend/tests/business-bundle.test.ts` | 多生产单元选择性 ZIP bundle、共享 CAS 去重、成员文档闭包校验和跨主机 ID 重映射 |
 | `backend/tests/archive-transfer.test.ts` | Web 分块上传回执、暂存凭据的验证和重试、安装前输入阻断、ZIP/TAR 安装结果恢复与幂等、过期清理保护已提交的凭据 |
 | `backend/tests/archive-linked-git.test.ts` | Machine Git 历史中的已知凭据替换、未改内容保持原对象、提交和合并关系重写、分支与草稿引用及 Git 完整性校验 |
@@ -236,7 +236,7 @@
 
 `frontend/tests/project-upload.test.tsx` 检查只有待处理的厂长上传卡提供本地项目选择，以及浏览器端的私密文件过滤、相对路径和答复内容。
 
-`frontend/tests/foreman-draft.test.ts` 覆盖作用域隔离、收起重开、在途编辑及新建会话后的草稿清理。`frontend/tests/foreman-talk-history.test.ts` 覆盖历史对话续聊、计划执行合并、增量回复和新旧会话隔离。`frontend/tests/harness-settings.test.ts` 覆盖角色和 Harness 切换、网络控件及验证状态。
+`frontend/tests/foreman-draft.test.ts` 覆盖作用域隔离、收起重开、在途编辑及新建会话后的草稿清理。`frontend/tests/foreman-talk-history.test.ts` 覆盖历史对话续聊、计划执行合并、跨页暂停恢复、增量回复和新旧会话隔离。`frontend/tests/archive-import.test.ts` 覆盖验收参数快照与整包重开。`frontend/tests/harness-settings.test.ts` 覆盖角色和 Harness 切换、网络控件及验证状态。
 
 ## 8. 错误示范与正确示范
 

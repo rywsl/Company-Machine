@@ -4,7 +4,7 @@ import type { Artifact, BusinessUnit, UnitRun } from "./models";
 import { operatorFaultContract } from "./operator-faults";
 import { operatorOutputGate } from "./operator-output-gate";
 import { BusinessRunParameterError } from "./business-run-parameters";
-import { systemInputMatches } from "./production-architecture";
+import { resolveArchitecturePorts } from "./production-architecture";
 import type { BusinessArchitecture, ProductionPort, ProductionUnitContract } from "./production-architecture";
 import { insertIgnore, type SqlDialect } from "./sql";
 
@@ -73,23 +73,36 @@ export function freezeProduction(architecture: BusinessArchitecture | undefined,
   inputs: readonly { ref: string; record?: Pick<Artifact, "kind"> }[]) {
   const result = new Map<string, FrozenProduction>();
   if (!architecture) return result;
+  const { roots, outputs: exposed, errors } = resolveArchitecturePorts(architecture);
+  if (errors.length) throw new BusinessRunParameterError(errors.join("; "));
+  const externalPorts = roots.map(entry => ({ ...entry, refs: [] as string[] }));
+  const named = new Map(externalPorts.flatMap(entry => entry.systemPorts.map(port => [port.portId, entry] as const)));
+  const ordinary = [];
+  for (const input of inputs) {
+    const index = input.ref.indexOf("=");
+    const target = index > 0 ? named.get(input.ref.slice(0, index)) : undefined;
+    if (target) {
+      if (input.ref.slice(index + 1).trim()) target.refs.push(input.ref);
+    } else if (input.record) ordinary.push({ ref: input.ref, kind: input.record.kind });
+  }
+  // Resolve ordinary materials after all named arguments, independent of input order.
+  // Do not add kind-matched values to a port that already has an explicit value.
+  const unbound = externalPorts.filter(entry => !entry.refs.length);
+  for (const { ref, kind } of ordinary) {
+    const matches = unbound.filter(entry => entry.port.materialKind === kind);
+    if (matches.length > 1) throw new BusinessRunParameterError("同类物料对应多个输入端口，请指定输入参数 " + kind);
+    matches[0]?.refs.push(ref);
+  }
   const byId = new Map(architecture.units.map(u => [u.unitId, u]));
   for (const unit of architecture.units) {
     const incoming = architecture.conversions.filter(c => c.targetUnitId === unit.unitId).map(c => ({
       operatorId: byId.get(c.sourceUnitId)!.primaryOperatorId, sourcePortId: c.sourcePortId, targetPortId: c.targetPortId,
     }));
-    const external = unit.inputs.filter(p => !incoming.some(c => c.targetPortId === p.portId)).map(p => {
-      const keys = architecture.systemInputs.filter(s => systemInputMatches(s, unit.unitId, p.portId)).map(s => s.portId);
-      const refs = inputs.flatMap(input => keys.some(k => input.ref.startsWith(k + "=") && input.ref.slice(k.length + 1).trim())
-        || input.record?.kind === p.materialKind ? [input.ref] : []);
-      return { portId: p.portId, refs };
-    });
-    const outputs = unit.outputs.map(p => {
+    const external = externalPorts.filter(entry => entry.unit === unit).map(({ port, refs }) => ({ portId: port.portId, refs }));
+    const outputs = exposed.filter(entry => entry.unit === unit).map(({ port: p, systemPorts }) => {
       const linked = architecture.conversions.some(c => c.sourceUnitId === unit.unitId && c.sourcePortId === p.portId
         && byId.get(c.targetUnitId)?.inputs.find(input => input.portId === c.targetPortId)?.required !== false);
-      const externalOutputs = architecture.systemOutputs.filter(s => s.targetUnitId && s.targetPortId
-        ? s.targetUnitId === unit.unitId && s.targetPortId === p.portId : s.portId === p.portId);
-      return deliveryPort(p, linked, externalOutputs);
+      return deliveryPort(p, linked, systemPorts);
     });
     const { unitId, stageKey, name, purpose, primaryMachineId, primaryOperatorId } = unit;
     const digest = digestBytes(canonicalBytes(JSON.parse(JSON.stringify({ unitId, primaryMachineId, outputs }))));
@@ -223,7 +236,9 @@ export function productionInputs(contract: FrozenProduction, sources: SourceRow[
     if (!row?.production_receipt || row.status !== "completed") return;
     const receipt: ProductionReceipt = JSON.parse(row.production_receipt);
     if (receipt.attempt !== Number(row.attempt) || receipt.error) return;
-    const refs = receipt.accepted.filter(p => p.portId === edge.sourcePortId).map(p => p.ref);
+    const expected = contract.inputs.find(port => port.portId === edge.targetPortId);
+    if (!expected?.materialKind) return;
+    const refs = receipt.accepted.filter(p => p.portId === edge.sourcePortId && p.kind === expected.materialKind).map(p => p.ref);
     bindings.push({ portId: edge.targetPortId, refs });
   }
   if (contract.inputs.some(port => port.required !== false && !bindings.some(b => b.portId === port.portId && b.refs.length))) return;

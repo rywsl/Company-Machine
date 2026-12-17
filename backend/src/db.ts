@@ -55,6 +55,8 @@ import { evaluateDelivery, externalInputs, freezeProduction, frozenProduction, p
 import { architectureGraph, architectureInputGraph, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, runInputFileFromRow, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, selectRunUpstreamInputFiles, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunInputFileRow, type RunMaterialReference } from "./factory-run-inputs";
 import { foremanExperienceSchema } from "./foreman-experience";
+import { factoryHistory, factoryJoinDecision, insertJoinClaim, releaseJoinWaits, selectFactoryPlan, selectJoinClaim,
+  selectJoinSources, selectTargetContinuations, type FactoryAdmission, type FactoryJoin, type FactoryStateRow } from "./factory-run";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { assertIdentifier, insertIgnore, upsert } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
@@ -64,6 +66,7 @@ import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
 import { activeForemanProfileKey } from "./harness-verification";
 import type { UnitRunOwner } from "./unit-run-owner";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
+import { activeGraphReleaseId, architectureRelease, graphRevision, insertArchitectureRelease, matchesArchitecture } from "./business-graph-authority";
 import { claimOfflineGraphPlan, graphShadowDeclarations, prepareOfflineGraphPlan, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
 import { resolveOperatorBinding } from "./operator-binding";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
@@ -134,13 +137,14 @@ const parseList = (value: unknown): string[] => {
 
 type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null; shadow_report?: string | null; offline_shadow?: string | null };
 type GraphReleaseAction =
-  | { kind: "draft"; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] }
-  | { kind: "apply"; graph: Record<string, unknown>; updatedBy: unknown; publicGraph: unknown }
+  | { kind: "draft"; expectedRevision?: unknown; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] }
+  | { kind: "apply"; expectedRevision?: unknown; graph: Record<string, unknown>; updatedBy: unknown; publicGraph: unknown }
   | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] }
-  | { kind: "rollback"; id: string };
+  | { kind: "rollback"; expectedRevision?: unknown; id: string };
 
 const graphRelease = (row: GraphReleaseRow) => ({
   id: row.id, graph: parseJson(row.graph), baseReleaseId: row.base_release_id,
+  baseRevision: graphRevision(row.base_release_id, row.base_graph),
   status: row.published_at ? "published" as const : "draft" as const, createdAt: row.created_at, publishedAt: row.published_at,
   ...(row.shadow_report ? { shadow: JSON.parse(row.shadow_report) as BusinessGraphShadowReport } : {}),
   ...(row.offline_shadow ? { offlineShadow: JSON.parse(row.offline_shadow) as OfflineGraphEvidence } : {}),
@@ -850,6 +854,7 @@ export class SqliteStore {
       metadata, createdAt: row.created_at, updatedAt: row.updated_at,
     } as BusinessSystem;
     const architecture = readBusinessArchitecture(value);
+    if (architecture && !activeGraphReleaseId(metadata, architecture)) delete metadata.graphReleaseId;
     return architecture ? { ...value, productionArchitecture: architecture } : value;
   }
 
@@ -1020,10 +1025,11 @@ export class SqliteStore {
         db.query("DELETE FROM production_operator_reservations WHERE id=? AND unit_id=?")
           .run(reservationKey(systemId, contract.stageKey), contract.primaryOperatorId);
       }
-      const metadata = { ...system.metadata, productionArchitecture: architecture, productionArchitectureMode: "value-boundary-v1",
-        productionArchitectureRevisionId: architecture.revisionId, productionSetupVersion: plan.version };
+      const graphReleaseId = this.uuid();
+      const { metadata, params } = architectureRelease(system, architecture, plan.version, graphReleaseId, now);
+      db.query(insertArchitectureRelease).run(...params);
       db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(metadata), now, systemId);
-      const event = this.appendEvent("business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, source: request.action });
+      const event = this.appendEvent("business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, graphReleaseId, source: request.action });
       return { ...plan, event };
     }).immediate();
   }
@@ -1031,19 +1037,21 @@ export class SqliteStore {
   updateBusinessSystemMetadata(id: string, metadata: Record<string, unknown>): BusinessSystem | undefined {
     const current = this.getBusinessSystem(id);
     if (!current) return undefined;
-    const merged = redactStoredValue({ ...current.metadata, ...metadata }) as Record<string, unknown>;
+    const { portability: _portability, bundleInstallationId: _bundle, packageInstallationId: _package, ...changes } = metadata;
+    const merged = redactStoredValue({ ...current.metadata, ...changes }) as Record<string, unknown>;
     const updatedAt = this.timestamp();
     this.db.query("UPDATE business_systems SET metadata = ?, updated_at = ? WHERE id = ?").run(json(merged), updatedAt, id);
     return { ...current, metadata: merged, updatedAt };
   }
 
-  updateBusinessSystemControl(id: string, input: { status?: BusinessSystem["status"]; hidden?: boolean }): BusinessSystem | undefined {
+  updateBusinessSystemControl(id: string, input: { status?: BusinessSystem["status"]; hidden?: boolean; factoryJoin?: FactoryJoin }): BusinessSystem | undefined {
     return this.db.transaction(() => {
       const current = this.getBusinessSystem(id);
       if (!current) return undefined;
       const status = input.status ?? current.status;
       const metadata = { ...current.metadata };
       if (input.hidden !== undefined) metadata.hidden = input.hidden;
+      if (input.factoryJoin !== undefined) metadata.factory_join = input.factoryJoin;
       const updatedAt = this.timestamp();
       this.db.query("UPDATE business_systems SET status=?,metadata=?,updated_at=? WHERE id=?")
         .run(status, json(redactStoredValue(metadata)), updatedAt, id);
@@ -1084,7 +1092,11 @@ export class SqliteStore {
     const system = this.getBusinessSystem(systemId);
     if (!system) return undefined;
     const rows = this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId);
-    return { items: rows.map(graphRelease), activeReleaseId: system.metadata.graphReleaseId ?? null };
+    const units = this.listBusinessUnits(systemId).filter(({ status }) => status !== "archived");
+    const graph = system.metadata.graph ?? { nodes: units.map(({ id, kind }) => ({ id, type: kind })), edges: this.businessGraph(systemId).edges };
+    const activeReleaseId = system.metadata.graphReleaseId ?? null;
+    return { items: rows.map(graphRelease), activeReleaseId, architectureManaged: Boolean(system.productionArchitecture),
+      baseRevision: graphRevision(activeReleaseId, json(graph)) };
   }
 
   changeGraphRelease(systemId: string, action: GraphReleaseAction) {
@@ -1097,6 +1109,14 @@ export class SqliteStore {
         nodes: units.map(({ id, kind }) => ({ id, type: kind })), edges: this.businessGraph(systemId).edges,
       });
       let activeId = typeof metadata.graphReleaseId === "string" ? metadata.graphReleaseId : null;
+      const architecture = readBusinessArchitecture({ id: systemId, metadata });
+      // A legacy store may register its exact frozen snapshot once. Ordinary graph
+      // changes must go through production setup, including releases saved earlier.
+      if (architecture && (activeId || action.kind !== "apply" || !matchesArchitecture(action.graph, architecture))) {
+        return { error: "architecture" as const };
+      }
+      if ("expectedRevision" in action && action.expectedRevision !== undefined
+        && action.expectedRevision !== graphRevision(activeId, currentGraph)) return { error: "stale" as const };
       const prior = "id" in action ? this.db.query<GraphReleaseRow>(
         "SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?",
       ).get(systemId, action.id) : undefined;
@@ -1203,8 +1223,10 @@ export class SqliteStore {
 
   claimGraphOfflineShadow(systemId: string, releaseId: string) {
     return this.db.transaction(() => {
+      const system = this.getBusinessSystem(systemId);
+      if (system?.productionArchitecture) return { error: "architecture" as const };
       const row = this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?").get(systemId, releaseId);
-      if (!row) return { error: "release" as const };
+      if (!system || !row) return { error: "release" as const };
       const plan = this.offlineGraphPlan(systemId, parseJson(row.graph));
       if (!plan.cases.length) return { error: "samples" as const };
       const prior = graphRelease(row).offlineShadow;
@@ -1217,9 +1239,10 @@ export class SqliteStore {
 
   saveGraphOfflineShadow(systemId: string, releaseId: string, attemptId: string, evidence: OfflineGraphEvidence) {
     return this.db.transaction(() => {
+      const system = this.getBusinessSystem(systemId);
       const row = this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?").get(systemId, releaseId);
       if (!row || graphRelease(row).offlineShadow?.attemptId !== attemptId) return undefined;
-      if (this.offlineGraphPlan(systemId, parseJson(row.graph)).digest !== evidence.digest) {
+      if (!system || system.productionArchitecture || this.offlineGraphPlan(systemId, parseJson(row.graph)).digest !== evidence.digest) {
         this.db.query("UPDATE business_graph_releases SET offline_shadow=? WHERE business_system_id=? AND id=?")
           .run(json({ ...evidence, state: "not_performed" }), systemId, releaseId);
         return undefined;
@@ -1491,7 +1514,7 @@ export class SqliteStore {
       const system = this.getBusinessSystem(businessSystemId);
       if (!system) return undefined;
       if (businessSystemDisabled(system)) throw new Error("BUSINESS_SYSTEM_DISABLED");
-      const denied = factory && this.businessRunAcceptanceFailure(system);
+      const denied = this.businessRunAcceptanceFailure(system);
       if (denied) throw new Error(denied.code);
       const selected = options?.upstream;
       const upstream = selected?.refs.length ? this.factoryRunInputCandidates(businessSystemId, selected.canRead, selected.refs) : [];
@@ -1543,7 +1566,7 @@ export class SqliteStore {
         }
         this.db.query(insertOperatorFaultVerification).run(run.id, source.unitRunId, source.attempt, unit.id, contract);
       }
-      if (factory?.mode === "start" && run.status === "queued") this.planFactoryRunContinuations(run, options?.factoryRootRunId, factory.canStartTarget);
+      if (factory?.mode === "start" && run.status === "queued") this.planFactoryRunContinuations(run, options?.factoryRootRunId, factory.canStartTarget, factory.join);
       if (options?.createdEvents) {
         const details = trigger === "ingress" ? { ...options.creationDetails, run_id: run.id }
           : { ...run, ...options.creationDetails, units: this.listUnitRuns(run.id) };
@@ -1566,10 +1589,10 @@ export class SqliteStore {
     return runAcceptanceFailure(system, typeof system.metadata.bundleInstallationId === "string" ? this.listBusinessSystems(true) : []);
   }
 
-  private planFactoryRunContinuations(run: BusinessRun, rootRunId = run.id, canStartTarget?: FactoryRunRequest["canStartTarget"]): void {
+  private planFactoryRunContinuations(run: BusinessRun, rootRunId = run.id, canStartTarget?: FactoryRunRequest["canStartTarget"], join?: FactoryJoin): void {
     let edges: FactoryRunEdge[];
     if (rootRunId === run.id) {
-      edges = factoryRunPlan(this.db.query<FactoryRunEdge>(selectFactoryRunEdges).all(), run.businessSystemId, canStartTarget);
+      edges = factoryRunPlan(this.db.query<FactoryRunEdge>(selectFactoryRunEdges).all(), run.businessSystemId, canStartTarget, join);
       if (!edges.length) return;
       this.db.query("INSERT INTO factory_run_plans(root_run_id,edges) VALUES (?,?)").run(rootRunId, json(edges));
     } else {
@@ -1588,25 +1611,45 @@ export class SqliteStore {
     return this.db.query<FactoryRunContinuationRow>(sql).all(...(sourceRunId ? [sourceRunId] : [])).map(factoryRunContinuation);
   }
 
-  resolveFactoryRunContinuation(sourceRunId: string, targetSystemId: string, result: { metadata: Record<string, unknown> } | { reason: string }) {
+  factoryContinuations(targetSystemId: string, canRead: (systemId: string) => boolean) {
+    return factoryHistory(this.db.query<FactoryStateRow>(selectTargetContinuations).all(targetSystemId), canRead);
+  }
+
+  resolveFactoryRunContinuation(sourceRunId: string, targetSystemId: string, result: FactoryAdmission) {
     return this.db.transaction(() => {
-      const sql = selectFactoryRunContinuation + (!this.db.dialect || this.db.dialect === "sqlite" ? "" : " FOR UPDATE");
-      const row = this.db.query<FactoryRunContinuationRow>(sql).get(sourceRunId, targetSystemId);
+      const lock = !this.db.dialect || this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      const resume = "resume" in result ? result.resume : undefined;
+      const expected = resume ? "waiting_inputs" : "pending";
+      const row = this.db.query<FactoryRunContinuationRow>(selectFactoryRunContinuation + lock).get(sourceRunId, targetSystemId, expected);
       if (!row) return undefined;
       const system = this.getBusinessSystem(targetSystemId);
       const unavailable = factoryTargetUnavailable(system) ?? (system && this.businessRunAcceptanceFailure(system)?.code);
       const events: Event[] = [];
-      const run = "metadata" in result && !unavailable
-        ? this.createBusinessRun(targetSystemId, "factory-line", result.metadata, [], true, {}, { mode: "start" }, { factoryRootRunId: row.root_run_id, createdEvents: events }) : undefined;
-      const reason = unavailable ?? ("reason" in result ? result.reason : !run ? "BUSINESS_SYSTEM_NOT_FOUND" : run.status === "failed" ? "NO_EXECUTABLE_WORKSTATIONS" : undefined);
-      const status = reason ? "failed" : "started";
-      this.db.query(updateFactoryRunContinuation).run(status, run?.id ?? null, reason ?? null, sourceRunId, targetSystemId);
+      const plan = this.db.query<{ edges: string }>(selectFactoryPlan).get(row.root_run_id);
+      if (!plan) return undefined;
+      const edges = JSON.parse(plan.edges) as FactoryRunEdge[];
+      const policy = edges.find(edge => edge.target_system_id === targetSystemId)?.policy ?? "per_source";
+      const claim = policy !== "per_source" ? this.db.query<{ source_run_id: string }>(selectJoinClaim + lock).get(row.root_run_id, targetSystemId) : undefined;
+      const sources = policy === "all_success" ? this.db.query<FactoryRunContinuationRow>(selectJoinSources + lock).all(row.root_run_id, targetSystemId) : [];
+      const decision = factoryJoinDecision(row, edges, claim, sources, result, system, unavailable);
+      if (decision.acquire) {
+        this.db.query(insertJoinClaim).run(row.root_run_id, targetSystemId, sourceRunId, json(decision.sourceRunIds));
+        this.db.query(releaseJoinWaits).run(row.root_run_id, targetSystemId);
+      }
+      const run = "metadata" in result && decision.status === "started"
+        ? this.createBusinessRun(targetSystemId, "factory-line", result.metadata, resume?.inputs ?? [], resume?.dispatch ?? true,
+          {}, { mode: "start" }, { factoryRootRunId: row.root_run_id, createdEvents: events,
+            parameters: resume?.parameters, rawInputs: resume?.rawInputs, upstream: resume?.upstream })
+        : undefined;
+      const reason = decision.reason ?? (run?.status === "failed" ? "NO_EXECUTABLE_WORKSTATIONS" : undefined);
+      const status = run?.status === "failed" ? "failed" : decision.status;
+      this.db.query(updateFactoryRunContinuation).run(status, run?.id ?? null, reason ?? null, sourceRunId, targetSystemId, expected);
       if (run) {
         if (run.metadata.kernel && typeof run.metadata.kernel === "object") {
           events.push(this.appendEvent("business-run.kernel.bound", { runId: run.id, ...run.metadata.kernel }));
         }
       }
-      events.push(this.appendEvent(factoryRunDispatchEvent, { ...factoryRunContinuation(row), status, childRunId: run?.id, reason }));
+      events.push(this.appendEvent(factoryRunDispatchEvent, { ...factoryRunContinuation(row), policy, status, childRunId: run?.id, reason }));
       return { run, events };
     }).immediate();
   }
@@ -2327,6 +2370,7 @@ export class SqliteStore {
       const run = this.getBusinessRun(runId);
       if (!run || run.status === "paused") return undefined;
       const current = this.db.query<FrozenRow & { id: string; attempt: number }>("SELECT id,attempt,production_contract FROM unit_runs WHERE run_id=? AND unit_id=? AND status='queued'").get(runId, unitId);
+      if (run.trigger === "package-acceptance" && this.getBusinessSystem(run.businessSystemId)?.status !== "active") return undefined;
       if (!current || (expectedAttempt !== undefined && Number(current.attempt) !== expectedAttempt)) return undefined;
       const contract = frozenProduction(current);
       if (contract) {

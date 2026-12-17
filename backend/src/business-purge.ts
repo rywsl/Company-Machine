@@ -110,6 +110,7 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["business_run_graphs", runOwned],
     ["business_run_upstream_inputs", runOwned],
     ["factory_run_continuations", either(exact("target_system_id"), through("source_run_id", runs), through("root_run_id", runs))],
+    ["factory_run_joins", either(exact("target_system_id"), through("root_run_id", runs))],
     ["factory_run_plans", through("root_run_id", runs)],
     ["async_foreman_run_results", runOwned],
     ["unit_runs", runOwned],

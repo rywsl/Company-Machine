@@ -23,8 +23,8 @@ type OfflineShadow = {
   state: "passed" | "failed" | "not_performed";
   cases: { unitId: string; state: "passed" | "failed" | "not_performed"; reason?: string }[];
 };
-type Release = { id: string; status: string; baseReleaseId?: string; graph: DraftGraph; createdAt?: string; publishedAt?: string; shadow?: ShadowReport; offlineShadow?: OfflineShadow };
-type ReleaseList = { activeReleaseId?: string | null; items: Release[]; canEdit?: boolean };
+type Release = { id: string; status: string; baseReleaseId?: string; baseRevision: string; graph: DraftGraph; createdAt?: string; publishedAt?: string; shadow?: ShadowReport; offlineShadow?: OfflineShadow };
+type ReleaseList = { activeReleaseId?: string | null; baseRevision: string; items: Release[]; canEdit?: boolean };
 type BusinessUnit = { id: string; kind: "operator" | "machine"; name: string };
 type Connection = { source: string; target: string };
 export type GraphCanvasEditor = {
@@ -123,6 +123,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
   const [releases, setReleases] = useState<ReleaseList>();
   const [units, setUnits] = useState<BusinessUnit[]>([]);
   const [working, setWorking] = useState<DraftGraph>(() => fromProjection(graph));
+  const [editRevision, setEditRevision] = useState<string>();
   const [selected, setSelected] = useState<string>();
   const [addUnit, setAddUnit] = useState("");
   const [offlineSamples, setOfflineSamples] = useState("");
@@ -149,6 +150,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
     ]).then(([list, available]) => {
       if (controller.signal.aborted) return;
       setReleases(list);
+      setEditRevision(list.baseRevision);
       setUnits(Array.isArray(available) ? available : available.items);
       setWorking(list.items.find(({ id }) => id === list.activeReleaseId)?.graph ?? fromProjection(graph));
     }).catch((cause) => {
@@ -188,6 +190,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
   });
   const useRelease = (release?: Release) => {
     setSelected(release?.id);
+    setEditRevision(release?.status === "draft" ? release.baseRevision : releases?.baseRevision);
     setWorking(release?.graph ?? activeGraph);
     setChanged(false);
     setOfflineSamples("");
@@ -202,10 +205,11 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
     setNotice("");
     try {
       const path = action === "save" ? route : `${route}/${encodeURIComponent(target!.id)}/${action}`;
-      const draft = action === "save" ? { graph: working, ...(offlineSamples.trim() ? { offlineSamples: JSON.parse(offlineSamples) } : {}) } : undefined;
+      const draft = action === "save" ? { graph: working, expectedRevision: editRevision,
+        ...(offlineSamples.trim() ? { offlineSamples: JSON.parse(offlineSamples) } : {}) } : undefined;
       const response = await api<Release | { release: Release }>(path, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(draft ?? (expectedInputChanges ? { expectedInputChanges } : {})),
+        body: JSON.stringify(draft ?? (action === "rollback" ? { expectedRevision: editRevision } : { expectedInputChanges })),
       });
       const release = "release" in response ? response.release : response;
       setSelected(release.id);
@@ -213,7 +217,10 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
       setChanged(false);
       setOfflineSamples("");
       setRollback(undefined);
-      setReleases(await api<ReleaseList>(route));
+      const list = await api<ReleaseList>(route);
+      setReleases(list);
+      // A second publisher may already have advanced the active graph during this request.
+      if (action !== "save" && list.activeReleaseId === release.id) setEditRevision(list.baseRevision);
       setNotice(action === "save" ? "草案已保存。" : action === "publish" ? "版本已发布。" : "已从历史版本发布新的生效版本。");
       if (action !== "save") onPublished();
     } catch (cause) {
@@ -329,7 +336,10 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
           {shadow.acceptedInputChanges && <p>已记录 {shadow.acceptedInputChanges.length} 项预期物料变化。相应工位输出仍待验证。</p>}
         </details>}
         <details className="detail-collapse"><summary>离线 Harness 样本</summary>
-          <label className="config-field"><span>工位样本 JSON</span><textarea value={offlineSamples} disabled={!canEdit || busy} onChange={(event) => setOfflineSamples(event.target.value)} rows={4} /></label>
+          <label className="config-field"><span>工位样本 JSON</span><textarea value={offlineSamples} disabled={!canEdit || busy} onChange={(event) => {
+            setOfflineSamples(event.target.value);
+            setChanged(true);
+          }} rows={4} /></label>
           {offline && <ul className="check-list">{offline.cases.map(({ unitId, state, reason }) =>
             <li key={unitId}>{working.nodes.find(({ id }) => id === unitId)?.label ?? unitId} · {state === "passed" ? "通过" : state === "failed" ? "失败" : "待执行"}{reason ? ` · ${reason}` : ""}</li>
           )}</ul>}

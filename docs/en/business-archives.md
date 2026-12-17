@@ -23,6 +23,14 @@ If a replacement creates duplicate keys in the package body or a JSON attachment
 
 If upload or installation is interrupted, select the same file again to resume an import that is still active. If the import has expired, upload the file and enter the credentials again.
 
+## Acceptance and rollback
+
+Open buyer acceptance from a production unit. For a multi-member ZIP, this opens the entire bundle. Enter the parameters and materials, start acceptance, then check the result. The open panel uses the original settings for that check even if you edit the form. After closing or refreshing the page, reopen the panel and enter the original parameters, materials and Registry bindings to check the latest run.
+
+Members may finish their runs at different times. Once every member passes, the factory enables the whole bundle and restores previously enabled ingress and delivery connections together. If a check fails, review the resources and run settings.
+
+Before the bundle passes acceptance, an administrator can roll back the import. This archives and hides its production units, cancels queued and active acceptance runs, and disables connectors. Retry rollback if stopping a worker was interrupted. External actions already performed cannot be undone by rollback. Accepted installations cannot be rolled back. Import a rolled-back bundle again to start a new installation.
+
 ## Storage and restore limits
 
 - Machine Git history supports replacing credentials in file contents and commit messages. Export stops if a known credential appears in a branch name, a file name, or an author or committer identity.

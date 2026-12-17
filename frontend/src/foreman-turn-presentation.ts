@@ -1,5 +1,29 @@
 import type { ForemanTurn, TalkMessage } from "./types";
 
+export const foremanTurnStatus = {
+  queued: { rank: 0, label: "排队中" },
+  claimed: { rank: 1, label: "处理中" },
+  processing: { rank: 1, label: "处理中" },
+  paused: { rank: 2, label: "已暂停" },
+  done: { rank: 2, label: "已完成" },
+  completed: { rank: 2, label: "已完成" },
+  failed: { rank: 2, label: "会话失败" },
+  cancelled: { rank: 2, label: "已取消" },
+  blocked: { rank: 2, label: "环境阻塞" },
+  waiting_foreman: { rank: 0, label: "等待厂长处理" },
+  waiting_foreman_runtime: { rank: 0, label: "等待 Foreman 运行环境" },
+} satisfies Record<ForemanTurn["status"], { rank: number; label: string }>;
+
+export function mergeForemanTurn(current: Record<string, ForemanTurn>, turn: ForemanTurn, event?: string) {
+  const previous = current[turn.messageId];
+  // Only an explicit resume may leave a paused state. A late queue or claim
+  // projection must never restart a terminal conversation.
+  const resumed = event === "foreman.message.resumed" && previous?.status === "paused" && turn.status === "queued";
+  if (!resumed && event !== "foreman.message.requeued" && previous
+    && foremanTurnStatus[previous.status].rank > foremanTurnStatus[turn.status].rank) return current;
+  return { ...current, [turn.messageId]: { ...turn, createdAt: previous?.createdAt ?? turn.createdAt } };
+}
+
 const operatorSignalLabels = new Map([
   ["permission_request", "操作工申请权限"],
   ["secret_request", "操作工申请密钥"],

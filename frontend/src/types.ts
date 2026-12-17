@@ -70,6 +70,19 @@ export interface EventRecord {
 
 export type BusinessRunStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled" | string;
 export type BusinessRunMode = "debug" | "start";
+export type FactoryJoin = "per_source" | "all_success" | "any_success";
+export interface FactoryContinuation {
+  sourceRunId: string;
+  sourceRunIds: string[];
+  sourceSystemId: string;
+  targetSystemId: string;
+  rootRunId: string;
+  policy: FactoryJoin;
+  status: "pending" | "waiting_join" | "waiting_inputs" | "started" | "failed" | "skipped";
+  reason?: string;
+  childRunId?: string;
+  sourceStatus: string;
+}
 export type BusinessRunParameterValue = string | number | boolean;
 export interface BusinessRunParameter {
   key: string;

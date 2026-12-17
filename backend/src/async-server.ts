@@ -36,6 +36,7 @@ import { cancelledForemanPage, cancelledRetryInfo, cancelledRetryKey, readCancel
 import { foremanHistoryPage } from "./foreman-history";
 import { foremanPatrolEnabled } from "./operator-experience-review";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
+import { architectureGraphConflict, staleGraphConflict } from "./business-graph-authority";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
@@ -56,13 +57,15 @@ import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
 import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest, installBusinessPackageResponse } from "./business-package-http";
-import { exportBusinessBundleResponse, importBusinessBundleResponse, installBusinessBundleResponse } from "./business-bundle-http";
+import { exportBusinessBundleResponse, handleBundleInstallation, importBusinessBundleResponse, installBusinessBundleResponse } from "./business-bundle-http";
+import { packageProjection, recoverBundleStops } from "./business-bundle-installation";
 import { archiveDownloadResponse, handleArchiveCredentials, handleArchiveUpload } from "./archive-transfer";
 import { findBusinessArchiveInstallation } from "./archive-import-receipt";
 import { createAsyncDispatchers, executeAsyncMachine, offlineObjectiveProfileDigest, runOfflineObjectiveHarness, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { createForemanResearchGateway } from "./foreman-research";
 import { ResearchBrowserRuntime } from "./research-browser";
 import { AsyncBusinessKernel } from "./async-kernel";
+import { continuationChanged, continuationSource, factoryAdmissionFailure, factoryJoin, invalidContinuation, invalidFactoryJoin, isFactoryJoin } from "./factory-run";
 import { runAcceptanceFailure, type FactoryRunContinuation } from "./factory-run";
 import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
 import { ObjectiveDiscovery, isLocalObjectiveProfile, isOfflineObjectiveProfile } from "./objective-discovery";
@@ -272,6 +275,7 @@ export interface AsyncBusinessApp {
   readonly legacy: Promise<AsyncLegacyRuntime>;
   fetch(request: Request): Promise<Response>;
   recoverQueuedWork(): Promise<void>;
+  recoverArchiveStops(): Promise<void>;
   shutdown(): Promise<void>;
 }
 
@@ -291,6 +295,7 @@ export interface AsyncDispatchers {
 export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveReviewContext, "archiveHarnessProfiles" | "archiveHarnessSecretRef"> & {
   browser?: { executable?: string; allowLoopback?: boolean };
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
+  stopArchiveRun?: (runId: string) => Promise<void>;
   dispatchers?: AsyncDispatchers;
   cwd?: string;
   spawn?: OfficialSpawn;
@@ -656,9 +661,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     try {
       run = await business.resolveFactoryRunContinuation(sourceRunId, targetSystemId, admission);
     } catch (error) {
-      if (error instanceof Error && ["BUSINESS_SYSTEM_DISABLED", "BUSINESS_ACCEPTANCE_REQUIRED", "business system was not found"].includes(error.message)) {
-        run = await business.resolveFactoryRunContinuation(sourceRunId, targetSystemId, { reason: error.message });
-      } else throw error;
+      run = await business.resolveFactoryRunContinuation(sourceRunId, targetSystemId, factoryAdmissionFailure(error));
     }
     if (run?.status === "queued") dispatch("operator", run.id, business, dispatchers);
   };
@@ -680,6 +683,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const [kernel, dispatchers] = await Promise.all([kernelPromise, dispatchersPromise]);
     await Promise.all([kernel.cancel(runId), dispatchers.cancelRun?.(runId)]);
   };
+  const stopArchiveRun = async (runId: string) => { await Promise.all([cancelRun(runId), options.stopArchiveRun?.(runId)]); };
+  const recoverArchiveStops = async () => recoverBundleStops(await storePromise, stopArchiveRun);
   const ingressPromise = Promise.all([storePromise, kernelPromise, dispatchersPromise]).then(([business, kernel, dispatchers]) =>
     new AsyncIngressService(business, storage.secret, storage.blob,
       (runId) => dispatch("operator", runId, business, dispatchers), cancelRun,
@@ -711,6 +716,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (stopped) return;
     const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
     await recoverRecycleStops(business, cancelRun);
+    await recoverArchiveStops();
     await recoverManagedArchiveInstallations({ store: business, env }).catch(() => {
       console.error("Pending Machine PostgreSQL installation cleanup will be retried");
     });
@@ -1363,6 +1369,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
               ...(unit ? { operatorBinding: operatorBindingView(unit, profiles) } : {}) };
           });
           return { scope: "workarea", id: system.id, title: system.name, nodes, edges: canonical.edges, metadata: {
+            ...packageProjection(system),
             productionArchitecture: visibleArchitecture, productionUnitCount: visibleArchitecture.units.length,
             canonicalProductionUnitCount: architecture.units.length,
             visibility: { hidden: businessSystemHidden(system), hiddenReason: system.metadata.hiddenReason ?? (businessSystemHidden(system) ? "system-control" : undefined) },
@@ -1384,6 +1391,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const edges = Array.isArray(authored.edges) ? authored.edges.filter((edge) => edge && typeof edge === "object").map((edge: any, index) => ({ id: String(edge.id ?? `${edge.source}-${edge.target}-${index}`), source: String(edge.source), target: String(edge.target), kind: String(edge.kind ?? "material"), status: edge.status, condition: edge.condition, metadata: edge.metadata })) : [];
         const inputParameters = businessRunParameters(authored);
         const metadata = {
+          ...packageProjection(system),
           ...(system.status !== "active" ? { workarea_status: system.status } : {}),
           visibility: { hidden: businessSystemHidden(system), hiddenReason: system.metadata.hiddenReason ?? (businessSystemHidden(system) ? "system-control" : undefined) },
           actualProductionUnitCount: 0,
@@ -1988,68 +1996,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             return response({ code: "BUNDLE_MEMBER_RECYCLED", message: "请先从回收站恢复该业务包的生产单元" }, 409);
           }
         }
-        if (method === "GET" && !bundleMatch[2]) {
-          const members = await Promise.all(systems.map(async (system) => {
-            const projects = await business.listProjects(system.id);
-            const requests = (await Promise.all(projects.map((project) => business.listSecretRequests(project.id)))).flat();
-            const missing = requests.filter((item) => item.status !== "available").map((item) => item.name);
-            missing.push(...await missingArchiveBindings(business, system.id));
-            const units = await business.listBusinessUnits(system.id);
-            if (units.some((unit) => unit.kind === "operator" && !unit.harnessRuntime)) missing.push("Operator Harness");
-            const kernel = system.metadata.kernel && typeof system.metadata.kernel === "object" ? system.metadata.kernel as Record<string, unknown> : undefined;
-            if (kernel || system.metadata.portable_registry_binding) missing.push("买方 Registry");
-            return { id: system.id, name: system.name, sourceKind: system.metadata.bundleMemberKind, state: (system.metadata.portability as { state?: string } | undefined)?.state ?? "needs_acceptance", missing: [...new Set(missing)] };
-          }));
-          const state = members.every((member) => member.state === "accepted") ? "accepted" : members.some((member) => member.state === "failed") ? "failed" : "needs_acceptance";
-          return response({ installationId, state, members, rollbackAvailable: state !== "accepted" });
-        }
-        if (method === "POST" && bundleMatch[2] === "rollback") {
-          if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以回退业务 bundle" }, 403);
-          const updated = [];
-          for (const system of systems) {
-            const item = await business.updateBusinessSystemControl(system.id, { status: "archived", hidden: true });
-            if (item) updated.push({ id: item.id, name: item.name, sourceKind: item.metadata.bundleMemberKind, state: "rolled_back" });
+        if (method === "GET" && !bundleMatch[2] || method === "POST" && bundleMatch[2]) {
+          if (bundleMatch[2] === "rollback" && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以回退业务 bundle" }, 403);
+          if (bundleMatch[2] === "accept") {
+            const denied = roleDenied("foreman");
+            if (denied) return denied;
           }
-          return response({ installationId, state: "rolled_back", rollbackAvailable: false, members: updated });
-        }
-        if (method === "POST" && bundleMatch[2] === "accept") {
-          const denied = roleDenied("foreman");
-          if (denied) return denied;
-          let payload: Record<string, unknown>;
-          try { payload = await request.json() as Record<string, unknown>; } catch { return response({ code: "BUNDLE_BINDINGS_INVALID", message: "整包绑定须为有效 JSON" }, 400); }
-          const membersInput = payload.members && typeof payload.members === "object" && !Array.isArray(payload.members) ? payload.members as Record<string, unknown> : {};
-          const runKey = typeof payload.run_key === "string" ? payload.run_key : undefined;
-          const initialStates = new Map(systems.map((system) => [system.id, (system.metadata.portability as { state?: string } | undefined)?.state]));
-          const results: Array<{ state?: string; [key: string]: unknown }> = [];
-          for (const system of systems) {
-            const bindings = membersInput[system.id] && typeof membersInput[system.id] === "object" && !Array.isArray(membersInput[system.id]) ? membersInput[system.id] as Record<string, unknown> : {};
-            const body = JSON.stringify({ ...bindings, ...(runKey ? { run_key: `${runKey}-${system.id.slice(0, 8)}` } : {}) });
-            const result = await acceptBusinessPackageRequest(system.id, new Request(request.url, { method: "POST", body, headers: { "content-type": "application/json" } }), {
-              store: business, secret: storage.secret, allowRegistryOverride: roleAllowed(),
-              validate: (candidate, admitInputs) => kernel.acceptPortableSystem(candidate, admitInputs),
-              dispatch: (runId) => dispatch("operator", runId, baseStore, dispatchers),
-            });
-            results.push(await result.json());
-          }
-          const accepted = results.every((item) => item && item.state === "accepted");
-          if (!accepted) {
-            await business.transaction(async (transaction) => {
-              for (const system of systems) {
-                if (initialStates.get(system.id) === "accepted") continue;
-                const row = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(system.id);
-                if (!row) continue;
-                const metadata = JSON.parse(row.metadata) as Record<string, unknown>;
-                const portability = metadata.portability && typeof metadata.portability === "object" && !Array.isArray(metadata.portability)
-                  ? metadata.portability as Record<string, unknown> : {};
-                if (portability.state !== "accepted") continue;
-                await transaction.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
-                  .run(JSON.stringify({ ...metadata, portability: { state: "needs_acceptance" } }), business.timestamp(), system.id);
-                await transaction.query("UPDATE ingress_routes SET enabled=0 WHERE business_system_id=?").run(system.id);
-                await transaction.query("UPDATE delivery_webhooks SET enabled=0 WHERE business_system_id=?").run(system.id);
-              }
-            });
-          }
-          return response({ installationId, state: accepted ? "accepted" : "needs_acceptance", members: systems.map((system, index) => ({ id: system.id, name: system.name, sourceKind: system.metadata.bundleMemberKind, state: results[index]?.state ?? "needs_acceptance" })), message: accepted ? undefined : "仍有生产单元未完成验收" }, accepted ? 200 : 202);
+          return handleBundleInstallation(request, installationId, bundleMatch[2], systems, {
+            store: business, secret: storage.secret, allowRegistryOverride: roleAllowed(),
+            validate: (candidate, admitInputs) => kernel.acceptPortableSystem(candidate, admitInputs),
+            dispatch: runId => dispatch("operator", runId, baseStore, dispatchers),
+            stop: stopArchiveRun,
+          });
         }
       }
       if (url.pathname === "/api/async/business-systems" && method === "POST") {
@@ -2084,10 +2042,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         const status = input.status === "active" || input.status === "disabled" || input.status === "archived" ? input.status : undefined;
         const hidden = typeof input.hidden === "boolean" ? input.hidden : undefined;
-        if (input.status !== undefined && status === undefined || input.hidden !== undefined && hidden === undefined || status === undefined && hidden === undefined) {
+        const join = input.factory_join;
+        if (join !== undefined && !isFactoryJoin(join)) return response(invalidFactoryJoin, 400);
+        if (input.status !== undefined && status === undefined || input.hidden !== undefined && hidden === undefined || status === undefined && hidden === undefined && join === undefined) {
           return response({ code: "BUSINESS_SYSTEM_CONTROL_INVALID", message: "生产单元状态或隐藏设置无效" }, 400);
         }
-        const item = await business.updateBusinessSystemControl(id(systemMatch[1]), { status, hidden });
+        const item = await business.updateBusinessSystemControl(id(systemMatch[1]), { status, hidden, factoryJoin: join });
         if (item) await business.appendEvent("business-system.updated", { id: item.id, status: item.status, hidden: businessSystemHidden(item) });
         return item ? response(item) : response({ error: "business system was not found" }, 404);
       }
@@ -2399,7 +2359,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以管理图版本" }, 403);
         if (method === "GET" && !graphReleaseMatch[2]) {
           const releases = await business.listGraphReleases(systemId);
-          return releases ? response({ ...releases, canEdit: roleAllowed("operator", "foreman") }) : response({ error: "business system was not found" }, 404);
+          return releases ? response({ ...releases, canEdit: !releases.architectureManaged && roleAllowed("operator", "foreman") }) : response({ error: "business system was not found" }, 404);
         }
         if (method !== "POST") return response({ error: "route not found" }, 404);
         const denied = roleDenied("operator", "foreman");
@@ -2407,6 +2367,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (graphReleaseMatch[2] && graphReleaseMatch[3] === "shadow") {
           const releaseId = id(graphReleaseMatch[2]);
           const claim = await business.claimGraphOfflineShadow(systemId, releaseId);
+          if (claim.error === "architecture") return response(architectureGraphConflict, 409);
           if (claim.error === "release") return response({ error: "business graph release was not found" }, 404);
           if (claim.error === "samples") return response({ code: "GRAPH_OFFLINE_SAMPLES_REQUIRED", message: "该版本没有声明离线样本" }, 409);
           if (claim.error === "running") return response({ code: "GRAPH_OFFLINE_SHADOW_RUNNING", message: "离线样本正在执行" }, 409);
@@ -2427,7 +2388,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             if (!expectedInputChanges) return response({ code: "GRAPH_SHADOW_EXPECTATION_INVALID", message: "预期物料变化格式无效" }, 400);
             result = await business.changeGraphRelease(systemId, { kind: "publish", id: releaseId, expectedInputChanges });
           } else {
-            result = await business.changeGraphRelease(systemId, { kind: "rollback", id: releaseId });
+            result = await business.changeGraphRelease(systemId, { kind: "rollback", id: releaseId, expectedRevision: (await body()).expectedRevision });
           }
         } else {
           const input = await body();
@@ -2435,10 +2396,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (error) return response({ error }, 400);
           const offlineSamples = readGraphShadowCases(input.offlineSamples, true);
           if (!offlineSamples) return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本格式无效" }, 400);
-          result = await business.changeGraphRelease(systemId, { kind: "draft", graph: input.graph as Record<string, unknown>, offlineSamples });
+          result = await business.changeGraphRelease(systemId, { kind: "draft", graph: input.graph as Record<string, unknown>, offlineSamples, expectedRevision: input.expectedRevision });
         }
         if (result.release) return response(result.release, graphReleaseMatch[2] ? 200 : 201);
-        if (result.error === "stale") return response({ code: "GRAPH_RELEASE_STALE", message: "当前生效图已经变化，请根据最新版本重新保存草稿" }, 409);
+        if (result.error === "architecture") return response(architectureGraphConflict, 409);
+        if (result.error === "stale") return response(staleGraphConflict, 409);
         if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行" }, 409);
         if (result.error === "offline-samples") return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本必须关联本图的 Operator" }, 400);
         if (result.error === "shadow") return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
@@ -2484,7 +2446,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const graph = input.graph && typeof input.graph === "object" ? input.graph as Record<string, unknown> : input;
         const graphError = validateAsyncGraph(graph);
         if (graphError) return response({ error: graphError }, 400);
-        const result = await business.changeGraphRelease(systemId, { kind: "apply", graph });
+        const result = await business.changeGraphRelease(systemId, { kind: "apply", expectedRevision: input.expectedRevision, graph });
+        if (result.error === "architecture") return response(architectureGraphConflict, 409);
+        if (result.error === "stale") return response(staleGraphConflict, 409);
         if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行，请使用图版本发布入口" }, 409);
         if (result.error === "shadow") return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
         if (result.error === "units") return response({ error: "graph nodes must reference matching units in the business system" }, 400);
@@ -3250,6 +3214,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           candidates.map(({ record, source_system_id }) => ({ ...assetView(record, source_system_id), project_id: record.projectId })),
           rawInputs.map((record) => ({ ...assetView(record, systemId), project_id: record.projectId }))));
       }
+      const continuationsMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/continuations$/);
+      if (continuationsMatch && method === "GET") {
+        const target = id(continuationsMatch[1]);
+        const canRead = hasWholeSystemScope;
+        if (!canRead(target)) return response({ code: "FORBIDDEN_SCOPE" }, 403);
+        const system = await business.getBusinessSystem(target);
+        if (!system) return response({ error: "business system was not found" }, 404);
+        return response({ factory_join: factoryJoin(system.metadata), items: await business.factoryContinuations(target, canRead) });
+      }
       const systemRuns = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs$/);
       if (systemRuns && method === "POST") {
         const denied = roleDenied("operator");
@@ -3261,6 +3234,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const rawRefs = parseRawInputRefs(input.raw_inputs);
         if (!rawRefs) return response(rawInputInvalid, 400);
         const mode = input.mode;
+        const join = input.factory_join;
+        if (join !== undefined && (mode !== "start" || !isFactoryJoin(join))) return response(invalidFactoryJoin, 400);
+        const sourceRunId = continuationSource(input);
+        if (sourceRunId === null || (sourceRunId && mailboxRequest)) return response(invalidContinuation, 400);
         if (mode !== undefined && mode !== "debug" && mode !== "start") return response({ code: "FACTORY_RUN_MODE_INVALID", message: "运行模式须为 debug 或 start" }, 400);
         const mailboxSystems = foremanMailboxRunSystems(request);
         const canStartTarget = (targetId: string) => hasWholeSystemScope(targetId) && (!mailboxSystems || mailboxSystems.has(targetId));
@@ -3306,11 +3283,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
                return response({ code: "BUSINESS_KERNEL_INVALID", message: redactError(error instanceof Error ? error.message : String(error)) }, 400);
              }
            }
-           result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs: materialInputs, parameters: input.parameters, dispatch: input.dispatch !== false,
-             factory: mode ? { mode, canStartTarget } : undefined, rawInputs: rawRefs,
-             mailboxProjectId: setupScope?.projectId, verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
-               canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
-             } }, mailboxTransaction?.inboxId);
+           if (sourceRunId) {
+             const run = await business.resolveFactoryRunContinuation(sourceRunId, system.id, { metadata, resume: {
+               canStartTarget, parameters: input.parameters, dispatch: input.dispatch !== false,
+               inputs: materialInputs, rawInputs: rawRefs, upstream: { refs: upstreamRefs, canRead: canReadUpstream },
+             } });
+             if (!run) return response(continuationChanged, 409);
+             result = { run, duplicate: false };
+           } else {
+             result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs: materialInputs, parameters: input.parameters, dispatch: input.dispatch !== false,
+               factory: mode ? { mode, canStartTarget, join } : undefined, rawInputs: rawRefs,
+               mailboxProjectId: setupScope?.projectId, verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
+                 canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
+               } }, mailboxTransaction?.inboxId);
+           }
         } catch (error) {
           if (error instanceof BusinessRunParameterError) return response(error.toJSON(), 400);
           if (error instanceof Error && error.message === operatorFaultVerificationUnavailable) {
@@ -3908,7 +3894,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
 
   let closing: Promise<void> | undefined;
-  return { machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, shutdown: () => closing ??= (async () => {
+  return { machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, shutdown: () => closing ??= (async () => {
     stopped = true;
     eventStreams.abort();
     for (const controller of verificationJobs.values()) controller.abort();

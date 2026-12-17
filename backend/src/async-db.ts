@@ -25,6 +25,7 @@ import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
 import { verifyRegistryRunRoute } from "./registry-run-route";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
+import { activeGraphReleaseId, architectureRelease, graphRevision, insertArchitectureRelease, matchesArchitecture } from "./business-graph-authority";
 import { businessSystemDisabled, callableMachineUnit, type ActionReceipt, type ActionReceiptOutcome, type ActionRequest, type ActionRequestStatus, type Artifact, type BusinessConversion, type BusinessRun, type BusinessSystem, type BusinessUnit, type Event, type ForemanEnvelope, type Project, type ProjectSource, type ProjectUpdate, type SecretRequest, type SecretRequestStatus, type TalkMessage, type UnitRun } from "./models";
 import { isMachineProducerProof, sameMachineProducerProof, type MachineProducerProof } from "./machine-provenance";
 import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
@@ -45,6 +46,8 @@ import { archivePublicationSchema } from "./archive-publications";
 import { archiveInstallationSchema } from "./archive-installation-schema";
 import { authoredMachineStateSchema } from "./authored-machine-state";
 import { machineDevelopmentSchema } from "./machine-development-types";
+import { factoryHistory, factoryJoinDecision, insertJoinClaim, releaseJoinWaits, selectFactoryPlan, selectJoinClaim,
+  selectJoinSources, selectTargetContinuations, type FactoryAdmission, type FactoryJoin, type FactoryStateRow } from "./factory-run";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { buildInClause, insertIgnore, upsert } from "./sql";
 import { resolveOperatorBinding, type OperatorBinding, type OperatorBindingFailure, type OperatorConfigurationTask } from "./operator-binding";
@@ -135,6 +138,7 @@ const runtimeField = (input: Record<string, unknown>, camel: string, snake: stri
 type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null; shadow_report?: string | null; offline_shadow?: string | null };
 const graphRelease = (row: GraphReleaseRow) => ({
   id: row.id, graph: parseJson(row.graph), baseReleaseId: row.base_release_id,
+  baseRevision: graphRevision(row.base_release_id, row.base_graph),
   status: row.published_at ? "published" as const : "draft" as const, createdAt: row.created_at, publishedAt: row.published_at,
   ...(row.shadow_report ? { shadow: JSON.parse(row.shadow_report) as BusinessGraphShadowReport } : {}),
   ...(row.offline_shadow ? { offlineShadow: JSON.parse(row.offline_shadow) as OfflineGraphEvidence } : {}),
@@ -714,6 +718,7 @@ export class AsyncBusinessStore {
     const value = { id: row.id, name: row.name, description: row.description ?? undefined, status: row.status,
       metadata, createdAt: row.created_at, updatedAt: row.updated_at } as BusinessSystem;
     const architecture = readBusinessArchitecture(value);
+    if (architecture && !activeGraphReleaseId(metadata, architecture)) delete metadata.graphReleaseId;
     return architecture ? { ...value, productionArchitecture: architecture } : value;
   }
 
@@ -858,16 +863,18 @@ export class AsyncBusinessStore {
         await db.query("DELETE FROM production_operator_reservations WHERE id=? AND unit_id=?")
           .run(reservationKey(systemId, contract.stageKey), contract.primaryOperatorId);
       }
-      const metadata = { ...system.metadata, productionArchitecture: architecture, productionArchitectureMode: "value-boundary-v1",
-        productionArchitectureRevisionId: architecture.revisionId, productionSetupVersion: plan.version };
+      const graphReleaseId = this.uuid();
+      const { metadata, params } = architectureRelease(system, architecture, plan.version, graphReleaseId, now);
+      await db.query(insertArchitectureRelease).run(...params);
       await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(metadata), now, systemId);
-      const event = await this.appendEventWith(db, "business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, source: request.action });
+      const event = await this.appendEventWith(db, "business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, graphReleaseId, source: request.action });
       return { ...plan, event };
     });
   }
 
   async updateBusinessSystemMetadata(id: string, metadata: Record<string, unknown>): Promise<BusinessSystem | undefined> {
-    const { portability: _portability, portable_registry_binding: _registry, ...changes } = metadata;
+    const { portability: _portability, portable_registry_binding: _registry,
+      bundleInstallationId: _bundle, packageInstallationId: _package, ...changes } = metadata;
     return this.atomic(async (db) => {
       const current = await this.lockAvailableBusinessSystem(db, id);
       if (!current) return undefined;
@@ -881,12 +888,13 @@ export class AsyncBusinessStore {
     });
   }
 
-  async updateBusinessSystemControl(id: string, input: { status?: BusinessSystem["status"]; hidden?: boolean }): Promise<BusinessSystem | undefined> {
+  async updateBusinessSystemControl(id: string, input: { status?: BusinessSystem["status"]; hidden?: boolean; factoryJoin?: FactoryJoin }): Promise<BusinessSystem | undefined> {
     return this.atomic(async (db) => {
       const current = await this.lockAvailableBusinessSystem(db, id);
       if (!current) return undefined;
       const status = input.status ?? current.status;
-      const metadata = { ...current.metadata, ...(input.hidden === undefined ? {} : { hidden: input.hidden }) };
+      const metadata = { ...current.metadata, ...(input.hidden === undefined ? {} : { hidden: input.hidden }),
+        ...(input.factoryJoin === undefined ? {} : { factory_join: input.factoryJoin }) };
       const updatedAt = this.timestamp();
       await db.query("UPDATE business_systems SET status=?,metadata=?,updated_at=? WHERE id=?")
         .run(status, json(metadata), updatedAt, id);
@@ -927,12 +935,17 @@ export class AsyncBusinessStore {
     const system = await this.getBusinessSystem(systemId);
     if (!system) return undefined;
     const rows = await this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId);
-    return { items: rows.map(graphRelease), activeReleaseId: system.metadata.graphReleaseId ?? null };
+    const graph = system.metadata.graph ?? { nodes: (await this.db.query<{ id: string; kind: string }>(
+      "SELECT id,kind FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id",
+    ).all(systemId)).map(({ id, kind }) => ({ id, type: kind })), edges: [] };
+    const activeReleaseId = system.metadata.graphReleaseId ?? null;
+    return { items: rows.map(graphRelease), activeReleaseId, architectureManaged: Boolean(system.productionArchitecture),
+      baseRevision: graphRevision(activeReleaseId, json(graph)) };
   }
 
   async changeGraphRelease(
     systemId: string,
-    action: { kind: "draft"; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] } | { kind: "apply"; graph: Record<string, unknown> } | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] } | { kind: "rollback"; id: string },
+    action: { kind: "draft"; expectedRevision?: unknown; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] } | { kind: "apply"; expectedRevision?: unknown; graph: Record<string, unknown> } | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] } | { kind: "rollback"; expectedRevision?: unknown; id: string },
   ) {
     return this.atomic(async (db) => {
       await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
@@ -943,7 +956,13 @@ export class AsyncBusinessStore {
         "SELECT id,kind FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id",
       ).all(systemId);
       const currentGraph = json(metadata.graph ?? { nodes: units.map(({ id, kind }) => ({ id, type: kind })), edges: [] });
-      let activeReleaseId = typeof metadata.graphReleaseId === "string" ? metadata.graphReleaseId : null;
+      const architecture = readBusinessArchitecture({ id: systemId, metadata });
+      let activeReleaseId = activeGraphReleaseId(metadata, architecture) ?? null;
+      if (architecture && (activeReleaseId || action.kind !== "apply" || !matchesArchitecture(action.graph, architecture))) {
+        return { error: "architecture" as const };
+      }
+      if ("expectedRevision" in action && action.expectedRevision !== undefined
+        && action.expectedRevision !== graphRevision(activeReleaseId, currentGraph)) return { error: "stale" as const };
       const prior = "id" in action ? await db.query<GraphReleaseRow>(
         "SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?",
       ).get(systemId, action.id) : undefined;
@@ -1051,9 +1070,10 @@ export class AsyncBusinessStore {
 
   async claimGraphOfflineShadow(systemId: string, releaseId: string) {
     return this.atomic(async (db) => {
-      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
+      const system = await this.lockAvailableBusinessSystem(db, systemId);
+      if (system?.productionArchitecture) return { error: "architecture" as const };
       const row = await db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?").get(systemId, releaseId);
-      if (!row) return { error: "release" as const };
+      if (!system || !row) return { error: "release" as const };
       const plan = await this.offlineGraphPlan(db, systemId, parseJson(row.graph), true);
       if (!plan.cases.length) return { error: "samples" as const };
       const prior = graphRelease(row).offlineShadow;
@@ -1066,10 +1086,10 @@ export class AsyncBusinessStore {
 
   async saveGraphOfflineShadow(systemId: string, releaseId: string, attemptId: string, evidence: OfflineGraphEvidence) {
     return this.atomic(async (db) => {
-      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
+      const system = await this.lockAvailableBusinessSystem(db, systemId);
       const row = await db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?").get(systemId, releaseId);
       if (!row || graphRelease(row).offlineShadow?.attemptId !== attemptId) return false;
-      if ((await this.offlineGraphPlan(db, systemId, parseJson(row.graph), true)).digest !== evidence.digest) {
+      if (!system || system.productionArchitecture || (await this.offlineGraphPlan(db, systemId, parseJson(row.graph), true)).digest !== evidence.digest) {
         await db.query("UPDATE business_graph_releases SET offline_shadow=? WHERE business_system_id=? AND id=?")
           .run(json({ ...evidence, state: "not_performed" }), systemId, releaseId);
         return false;
@@ -1510,22 +1530,24 @@ export class AsyncBusinessStore {
         id: project.id + ":operator", businessSystemId: system.id, projectId: project.id,
         kind: "operator", name: project.name + " Operator", status: "pending", metadata: { source: "intake" },
       }, transaction);
-      const authored = system.metadata.graph as { nodes?: unknown[]; edges?: unknown[] } | undefined;
-      const graph = {
-        nodes: [...(Array.isArray(authored?.nodes) ? authored.nodes : existing.map((unit) => ({ id: unit.id, type: unit.kind }))),
-          { id: machine.id, type: machine.kind }, { id: operator.id, type: operator.kind }],
-        edges: [...(Array.isArray(authored?.edges) ? authored.edges : []), { source: machine.id, target: operator.id, kind: "material" }],
-      };
-      const baseReleaseId = typeof system.metadata.graphReleaseId === "string" ? system.metadata.graphReleaseId : undefined;
-      const releaseId = baseReleaseId ? this.uuid() : undefined;
-      const updatedAt = this.timestamp();
-      if (releaseId) {
-        await transaction.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)")
-          .run(releaseId, system.id, json(graph), json(authored), baseReleaseId, updatedAt, updatedAt);
-        await this.appendEventWith(transaction, "business.graph.published", { businessSystemId: system.id, releaseId, baseReleaseId, source: "project-intake" });
+      if (!system.productionArchitecture) {
+        const authored = system.metadata.graph as { nodes?: unknown[]; edges?: unknown[] } | undefined;
+        const graph = {
+          nodes: [...(Array.isArray(authored?.nodes) ? authored.nodes : existing.map((unit) => ({ id: unit.id, type: unit.kind }))),
+            { id: machine.id, type: machine.kind }, { id: operator.id, type: operator.kind }],
+          edges: [...(Array.isArray(authored?.edges) ? authored.edges : []), { source: machine.id, target: operator.id, kind: "material" }],
+        };
+        const baseReleaseId = typeof system.metadata.graphReleaseId === "string" ? system.metadata.graphReleaseId : undefined;
+        const releaseId = baseReleaseId ? this.uuid() : undefined;
+        const updatedAt = this.timestamp();
+        if (releaseId) {
+          await transaction.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)")
+            .run(releaseId, system.id, json(graph), json(authored), baseReleaseId, updatedAt, updatedAt);
+          await this.appendEventWith(transaction, "business.graph.published", { businessSystemId: system.id, releaseId, baseReleaseId, source: "project-intake" });
+        }
+        await transaction.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
+          .run(json({ ...system.metadata, graph, ...(releaseId ? { graphReleaseId: releaseId } : {}) }), updatedAt, system.id);
       }
-      await transaction.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
-        .run(json({ ...system.metadata, graph, ...(releaseId ? { graphReleaseId: releaseId } : {}) }), updatedAt, system.id);
       const metadata = { source: "project-intake", business_system_id: system.id, project_id: project.id };
       await this.appendEventWith(transaction, "project.intake.created", { projectId: project.id, businessSystemId: system.id });
       if (!notify) return { project };
@@ -2253,7 +2275,7 @@ export class AsyncBusinessStore {
       if (!current || current.metadata !== json(system.metadata)) throw new Error("business system changed during acceptance");
       const previous = await this.findPackageAcceptanceRun(system.id, key, db);
       if (previous) return previous;
-      const running = await db.query(`SELECT id FROM business_runs WHERE business_system_id=? AND ${this.triggerColumn}=? AND status IN ('queued','running')`)
+      const running = await db.query(`SELECT id FROM business_runs WHERE business_system_id=? AND ${this.triggerColumn}=? AND status IN ('queued','running','paused','waiting_resources')`)
         .get(system.id, packageAcceptanceTrigger);
       if (running) throw new Error("another package acceptance run is active");
       return this.insertBusinessRun(db, {
@@ -2264,6 +2286,9 @@ export class AsyncBusinessStore {
   }
 
   async verifyPackageAcceptanceExecution(systemId: string, runId: string, db: AsyncStateDatabase): Promise<void> {
+    const active = await db.query(`SELECT id FROM business_runs WHERE business_system_id=? AND ${this.triggerColumn}=? AND status IN ('queued','running','paused','waiting_resources')`)
+      .get(systemId, packageAcceptanceTrigger);
+    if (active) throw new Error("another package acceptance run is active");
     const run = await db.query<{ status: string }>(`SELECT status FROM business_runs WHERE id=? AND business_system_id=? AND ${this.triggerColumn}=?`)
       .get(runId, systemId, packageAcceptanceTrigger);
     const rows = await db.query<{ id: string; unit_id: string; status: string }>("SELECT id,unit_id,status FROM unit_runs WHERE run_id=?").all(runId);
@@ -2306,8 +2331,15 @@ export class AsyncBusinessStore {
     const metadata = system.metadata;
     if (businessSystemDisabled(system)) throw new Error("BUSINESS_SYSTEM_DISABLED");
     await verifyRegistryRunRoute(transaction, input.metadata?.kernel);
-    if (((metadata.portability as { state?: string } | undefined)?.state === "needs_acceptance") !== packageAcceptance) {
+    const acceptanceState = (metadata.portability as { state?: string } | undefined)?.state;
+    if (acceptanceState === "rolled_back" || (acceptanceState === "needs_acceptance") !== packageAcceptance) {
       throw new Error("BUSINESS_ACCEPTANCE_REQUIRED");
+    }
+    if (!packageAcceptance && typeof metadata.bundleInstallationId === "string") {
+      const installation = await transaction.query<{ state: string }>("SELECT state FROM archive_bundle_installations WHERE installation_id=?").get(metadata.bundleInstallationId);
+      const peers = installation ? [] : await transaction.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE metadata LIKE ?").all(`%${metadata.bundleInstallationId}%`);
+      if (acceptanceState !== "accepted" || (installation ? installation.state !== "accepted"
+        : runAcceptanceFailure(system, peers.map(row => ({ metadata: parseJson(row.metadata) }))))) throw new Error("BUSINESS_ACCEPTANCE_REQUIRED");
     }
     if (input.upstream?.refs.length) await transaction.query("UPDATE business_sequences SET value=value WHERE name='factory_links'").run();
     const upstream = input.upstream?.refs.length ? await this.factoryRunInputCandidates(input.businessSystemId, input.upstream.canRead, input.upstream.refs, transaction) : [];
@@ -2348,6 +2380,7 @@ export class AsyncBusinessStore {
     }
     const edges = graph.edges.filter(({ source, target }) => unitIds.has(source) && unitIds.has(target));
     const { graphReleaseId: _suppliedRelease, factoryMode: _suppliedMode, ...runMetadata } = input.metadata ?? {};
+    const graphReleaseId = activeGraphReleaseId(metadata, architecture);
     const kernel = runMetadata.kernel;
     if (kernel && typeof kernel === "object" && "registry_route" in kernel) {
       const { registry_route: _routingWitness, ...binding } = kernel;
@@ -2362,7 +2395,7 @@ export class AsyncBusinessStore {
       : typeof coordination?.contextRef === "string" ? coordination.contextRef : undefined;
     const value: BusinessRun = { id: this.uuid(), businessSystemId: input.businessSystemId, status: executionUnits.length ? "queued" : "failed",
       externalId, idempotencyKey, trigger: input.trigger ?? "manual",
-      metadata: { ...runMetadata, ...(input.factory ? { factoryMode: input.factory.mode } : {}), ...(typeof metadata.graphReleaseId === "string" ? { graphReleaseId: metadata.graphReleaseId } : {}) },
+      metadata: { ...runMetadata, ...(input.factory ? { factoryMode: input.factory.mode } : {}), ...(graphReleaseId ? { graphReleaseId } : {}) },
       createdAt: timestamp, updatedAt: timestamp };
     const coordinationId = requestedCoordinationId ?? (contextRef === undefined ? undefined : value.id);
     await transaction.query(`INSERT INTO business_runs(id,business_system_id,status,${this.triggerColumn},metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
@@ -2372,7 +2405,7 @@ export class AsyncBusinessStore {
     for (const { id, ref } of upstream) await transaction.query(insertRunUpstreamInput).run(value.id, id, ref);
     await transaction.query("INSERT INTO async_business_run_plans(run_id,edges,dispatch_allowed) VALUES (?,?,?)")
       .run(value.id, json(edges), input.dispatch === false ? 0 : 1);
-    if (input.factory?.mode === "start" && value.status === "queued") await this.planFactoryRunContinuations(transaction, value, factoryRootRunId, input.factory.canStartTarget);
+    if (input.factory?.mode === "start" && value.status === "queued") await this.planFactoryRunContinuations(transaction, value, factoryRootRunId, input.factory.canStartTarget, input.factory.join);
     const contracts = freezeProduction(architecture, architecture ? await this.resolveBusinessRunMaterialRefs(input.businessSystemId, value.id, runInputs, transaction) : []);
     for (const unit of executionUnits) {
       const unitRunId = this.uuid();
@@ -2389,10 +2422,10 @@ export class AsyncBusinessStore {
     return value;
   }
 
-  private async planFactoryRunContinuations(transaction: AsyncStateDatabase, run: BusinessRun, rootRunId = run.id, canStartTarget?: FactoryRunRequest["canStartTarget"]): Promise<void> {
+  private async planFactoryRunContinuations(transaction: AsyncStateDatabase, run: BusinessRun, rootRunId = run.id, canStartTarget?: FactoryRunRequest["canStartTarget"], join?: FactoryJoin): Promise<void> {
     let edges: FactoryRunEdge[];
     if (rootRunId === run.id) {
-      edges = factoryRunPlan(await transaction.query<FactoryRunEdge>(selectFactoryRunEdges).all(), run.businessSystemId, canStartTarget);
+      edges = factoryRunPlan(await transaction.query<FactoryRunEdge>(selectFactoryRunEdges).all(), run.businessSystemId, canStartTarget, join);
       if (!edges.length) return;
       await transaction.query("INSERT INTO factory_run_plans(root_run_id,edges) VALUES (?,?)").run(rootRunId, json(edges));
     } else {
@@ -2411,25 +2444,45 @@ export class AsyncBusinessStore {
     return (await this.db.query<FactoryRunContinuationRow>(sql).all(...(sourceRunId ? [sourceRunId] : []))).map(factoryRunContinuation);
   }
 
-  async resolveFactoryRunContinuation(sourceRunId: string, targetSystemId: string, result: { metadata: Record<string, unknown> } | { reason: string }) {
+  async factoryContinuations(targetSystemId: string, canRead: (systemId: string) => boolean) {
+    return factoryHistory(await this.db.query<FactoryStateRow>(selectTargetContinuations).all(targetSystemId), canRead);
+  }
+
+  async resolveFactoryRunContinuation(sourceRunId: string, targetSystemId: string, result: FactoryAdmission) {
     return this.atomic(async (transaction) => {
       const lock = this.dbDialect === "sqlite" ? "" : " FOR UPDATE";
+      // Acquire the writer lock before reading competing joins on SQLite.
+      if (!lock) await transaction.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(targetSystemId);
       // Expiry locks the target before removing its continuation rows.
       const system = await transaction.query<{ status: string; metadata: string }>("SELECT status,metadata FROM business_systems WHERE id=?" + lock).get(targetSystemId);
-      const sql = selectFactoryRunContinuation + lock;
-      const row = await transaction.query<FactoryRunContinuationRow>(sql).get(sourceRunId, targetSystemId);
+      const resume = "resume" in result ? result.resume : undefined;
+      const expected = resume ? "waiting_inputs" : "pending";
+      const row = await transaction.query<FactoryRunContinuationRow>(selectFactoryRunContinuation + lock).get(sourceRunId, targetSystemId, expected);
       if (!row) return undefined;
       const metadata = parseJson(system?.metadata);
       const bundle = typeof metadata.bundleInstallationId === "string" ? await transaction.query<{ metadata: string }>("SELECT metadata FROM business_systems").all() : [];
       const unavailable = factoryTargetUnavailable(system ?? undefined)
         ?? runAcceptanceFailure({ metadata }, bundle.map((candidate) => ({ metadata: parseJson(candidate.metadata) })))?.code;
-      const run = "metadata" in result && !unavailable
-        ? await this.insertBusinessRun(transaction, { businessSystemId: targetSystemId, trigger: "factory-line", metadata: result.metadata, factory: { mode: "start" } }, false, row.root_run_id)
+      const plan = await transaction.query<{ edges: string }>(selectFactoryPlan).get(row.root_run_id);
+      if (!plan) return undefined;
+      const edges = JSON.parse(plan.edges) as FactoryRunEdge[];
+      const policy = edges.find(edge => edge.target_system_id === targetSystemId)?.policy ?? "per_source";
+      const claim = policy !== "per_source" ? await transaction.query<{ source_run_id: string }>(selectJoinClaim + lock).get(row.root_run_id, targetSystemId) : undefined;
+      const sources = policy === "all_success" ? await transaction.query<FactoryRunContinuationRow>(selectJoinSources + lock).all(row.root_run_id, targetSystemId) : [];
+      const decision = factoryJoinDecision(row, edges, claim, sources, result, system ? { id: targetSystemId, metadata } : undefined, unavailable);
+      if (decision.acquire) {
+        await transaction.query(insertJoinClaim).run(row.root_run_id, targetSystemId, sourceRunId, json(decision.sourceRunIds));
+        await transaction.query(releaseJoinWaits).run(row.root_run_id, targetSystemId);
+      }
+      const run = "metadata" in result && decision.status === "started"
+        ? await this.insertBusinessRun(transaction, { businessSystemId: targetSystemId, trigger: "factory-line", metadata: result.metadata,
+          inputs: resume?.inputs, parameters: resume?.parameters, rawInputs: resume?.rawInputs, upstream: resume?.upstream,
+          dispatch: resume?.dispatch, factory: { mode: "start" } }, false, row.root_run_id)
         : undefined;
-      const reason = unavailable ?? ("reason" in result ? result.reason : run?.status === "failed" ? "NO_EXECUTABLE_WORKSTATIONS" : undefined);
-      const status = reason ? "failed" : "started";
-      await transaction.query(updateFactoryRunContinuation).run(status, run?.id ?? null, reason ?? null, sourceRunId, targetSystemId);
-      await this.appendEventWith(transaction, factoryRunDispatchEvent, { ...factoryRunContinuation(row), status, childRunId: run?.id, reason });
+      const reason = decision.reason ?? (run?.status === "failed" ? "NO_EXECUTABLE_WORKSTATIONS" : undefined);
+      const status = run?.status === "failed" ? "failed" : decision.status;
+      await transaction.query(updateFactoryRunContinuation).run(status, run?.id ?? null, reason ?? null, sourceRunId, targetSystemId, expected);
+      await this.appendEventWith(transaction, factoryRunDispatchEvent, { ...factoryRunContinuation(row), policy, status, childRunId: run?.id, reason });
       return run;
     });
   }
@@ -2561,8 +2614,10 @@ export class AsyncBusinessStore {
     preparedProfile?: { expected: UnitExecution; prepared: AsyncHarnessProfile; expectedError?: string }, expectedAttempt?: number): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     return this.atomic(async (transaction) => {
-      if (!await this.lockBusinessRunSystem(transaction, runId)) return undefined;
+      const owningSystem = await this.lockBusinessRunSystem(transaction, runId);
+      if (!owningSystem) return undefined;
       const run = await this.lockBusinessRun(transaction, runId);
+      if (run?.trigger === packageAcceptanceTrigger && businessSystemDisabled(owningSystem)) return undefined;
       if (!run || run.status === "paused" || run.status === "completed" || run.status === "cancelled" || !(await this.businessRunPlan(transaction, runId)).dispatchAllowed) return undefined;
       const pending = await transaction.query<FrozenRow & { id: string; attempt: number; inputs: string; error: string | null }>("SELECT id,attempt,inputs,error,production_contract FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
       if (!pending || (expectedAttempt !== undefined && Number(pending.attempt) !== expectedAttempt)) return undefined;

@@ -1,6 +1,6 @@
 import { foremanConversation, groupForemanTalk, newForemanBoundary, talkInboxId } from "../foreman-talk-history";
 import { orderCatalogModels } from "../model-catalog-order";
-import { foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
+import { foremanTurnPresentation, foremanTurnStatus, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode, type RefObject } from "react";
 import type { ForemanDraft } from "../foreman-draft";
@@ -27,19 +27,6 @@ import { ForemanPlanCard, ForemanPlanIcon } from "./ForemanPlanCard";
 import { ForemanTrace, timelineClock, type ForemanTraceDetail, type ForemanTraceItem } from "./ForemanTrace";
 import { foremanPlanMarkdown } from "../../../backend/src/foreman-plan-markdown";
 
-const foremanTurnStatus: Record<ForemanTurn["status"], { rank: number; label: string }> = {
-  queued: { rank: 0, label: "排队中" },
-  claimed: { rank: 1, label: "处理中" },
-  processing: { rank: 1, label: "处理中" },
-  paused: { rank: 2, label: "已暂停" },
-  done: { rank: 2, label: "已完成" },
-  completed: { rank: 2, label: "已完成" },
-  failed: { rank: 2, label: "会话失败" },
-  cancelled: { rank: 2, label: "已取消" },
-  blocked: { rank: 2, label: "环境阻塞" },
-  waiting_foreman: { rank: 0, label: "等待厂长处理" },
-  waiting_foreman_runtime: { rank: 0, label: "等待 Foreman 运行环境" },
-};
 
 const businessOutcomeLabels: Record<string, string> = {
   not_started: "业务尚未执行",

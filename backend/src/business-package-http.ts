@@ -9,6 +9,7 @@ import {
 } from "./async-portability";
 import { businessPackageBlob, installPortableBlob, readBusinessPackage } from "./business-package";
 import { BusinessRunParameterError } from "./business-run-parameters";
+import type { AcceptanceCommit } from "./business-bundle-installation";
 import { FactoryError } from "./legacy/errors";
 import type { BlobProvider, SecretProvider } from "./providers";
 import type { BusinessSystem } from "./models";
@@ -32,6 +33,7 @@ type AcceptanceOptions = Pick<PackageOptions, "store" | "secret"> & {
   allowRegistryOverride: boolean;
   validate: (system: BusinessSystem, admitInputs: boolean) => Promise<PackageAcceptanceValidation>;
   dispatch: (runId: string) => void;
+  bundle?: { installationId: string; commits: Map<string, AcceptanceCommit> };
 };
 const mediaType = "application/x-tar";
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -135,9 +137,8 @@ export async function installBusinessPackageResponse(file: string, options: Impo
     const system = await installWithArchiveResources(documents, { ...options, substitutions }, installationId, async ([archiveInstallation]) => {
       const alreadyInstalled = await findBusinessArchiveInstallation(options.store.db, installationId, "packageInstallationId");
       if (alreadyInstalled) return { id: alreadyInstalled.id, name: alreadyInstalled.name };
-      const source = document.system as Record<string, unknown>;
-      source.metadata = { ...source.metadata as Record<string, unknown>, packageInstallationId: installationId };
       return importAsyncBusinessSystem(options.store, document, {
+        installation: { packageInstallationId: installationId },
         blobSizes: new Map([...verified.blobs, ...replacements.values()].map(({ digest, size }) => [digest, size])), credentials,
         validateGraph: options.validateGraph, registryRoot, requireAcceptance: true, archiveInstallation,
       });
@@ -159,7 +160,7 @@ export async function acceptBusinessPackageRequest(systemId: string, request: Re
     if (!bindings) return failure(400, "PACKAGE_BINDINGS_INVALID", "请检查买方 Registry、验收运行键、输入物料和运行参数的格式");
     if (bindings.registry_root !== undefined && !options.allowRegistryOverride) return failure(403, "FORBIDDEN_ROLE", "只有管理员可以指定买方 Registry 路径");
     if (!await options.store.getBusinessSystem(systemId)) return missingSystem();
-    const result = await acceptAsyncBusinessSystem(options.store, systemId, options.secret, options.validate, bindings);
+    const result = await acceptAsyncBusinessSystem(options.store, systemId, options.secret, options.validate, bindings, options.bundle);
     if (bindings.run_key && result.runStatus === "queued" && typeof result.runId === "string") options.dispatch(result.runId);
     return json(result, result.state === "needs_acceptance" && ["queued", "running"].includes(String(result.runStatus)) ? 202 : 200);
   } catch (error) {
@@ -167,6 +168,8 @@ export async function acceptBusinessPackageRequest(systemId: string, request: Re
     if (error instanceof SyntaxError) return failure(400, "PACKAGE_BINDINGS_INVALID", "买方绑定须为有效的 JSON 对象");
     if (error instanceof FactoryError && error.code === "PACKAGE_TOO_LARGE") return failure(413, "PACKAGE_BINDINGS_INVALID", "买方绑定超出大小限制");
     const message = error instanceof Error ? error.message : "";
+    if (message === "business bundle acceptance required") return failure(409, "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED", "请通过整包验收确认全部生产单元");
+    if (message === "business bundle rolled back") return failure(409, "BUNDLE_ROLLED_BACK", "该业务包已回退");
     if (message.startsWith("buyer archive resources must be bound:") && message.includes("platform/")) {
       return failure(409, "PACKAGE_ARCHIVE_INCOMPLETE", "此归档省略了验收所需的数据。请从源工厂重新导出包含这些数据的归档，再导入。");
     }
