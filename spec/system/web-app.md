@@ -10,6 +10,15 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 
 - 实现：`frontend/src/App.tsx#App`
 - 实现：`frontend/src/App.tsx#HarnessConfigPanel`
+- 实现：`frontend/src/harness-settings.ts#credentialDraft`
+- 实现：`frontend/src/harness-settings.ts#harnessChanged`
+- 实现：`frontend/src/harness-settings.ts#containerNetwork`
+- 实现：`frontend/src/App.tsx#visibleMaoTop`
+- 实现：`frontend/src/App.tsx#AssetsPage`
+- 实现：`frontend/src/foreman-draft.ts#createForemanDrafts`
+- 实现：`frontend/src/api.ts#sendTalk`
+- 实现：`backend/src/foreman-attachments.ts#readWebTalk`
+- 实现：`backend/src/web-windows.ts#assetTypeCondition`
 - 实现：`frontend/src/types.ts#Graph`
 - 实现：`frontend/src/api.ts#authHeaders`
 - 实现：`frontend/src/api.ts#getRecentBusinessRuns`
@@ -61,6 +70,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 边包含 `id`、`source`、`target`、`kind` 和可选的条件、状态与元数据。只渲染有事实依据且两端可见的边。工厂连线与单元内依赖分开处理。
 - 创建运行时分别提交 `parameters`、`raw_inputs` 和 `upstream_inputs`。参数按生效图声明的类型与约束校验。模式为 `debug` 或 `start`。详情按运行、工位、尝试和会话关联输入、输出、错误及等待记录。
 - 计划卡按 `inboxId` 和 `version` 识别计划。提交执行请求带当前版本。消息和时间线通过收件轮次关联。状态、时间与文本增量来自服务端记录。
+- `POST /api/web/talk` 的纯文本消息继续使用 JSON。带附件时使用 `multipart/form-data`，唯一的 `message` 字段是包含 `text`、可选范围、引用和附加轮次的 JSON 字符串，每个文件各占一个 `files` 字段。允许只发附件。客户端不能通过指定归档摘要取得文件访问权。
 - 本地项目请求为 `foreman_question`，带 `payload.input=project_upload`。答复采用 `multipart/form-data`，包含 `claim_token`、逐个上传的 `files` 和顺序对应的相对路径 `paths`。拒绝直接提交摘要、宿主路径或文本答案。
 - 资产按实际的物料与产物类型展示摘要、文件引用、来源、血缘和可用的验证信息。公开字段隐藏宿主路径、凭据及私有元数据。项目和业务引用须在当前授权范围内可解析。
 
@@ -70,7 +80,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ### 导航、图与布局
 
-1. 看板、编排、资产、日志和设置构成主要导航。厂长和浏览器工作台可从全局入口打开。收起侧栏后保留可拖动的 MAO 按钮，按停靠侧展开。桌面侧栏从左右任一侧打开时主内容随之让位。浏览器保存主题、展开状态、停靠侧和按钮位置。
+1. 看板、编排、资产、日志和设置构成主要导航。厂长和浏览器工作台可从全局入口打开。桌面侧栏按 MAO 按钮的停靠侧展开，主内容随之让位。浏览器保存主题、展开状态、停靠侧和按钮位置。首次打开、拖动结束和调整窗口时将按钮限制在可见区域。宽度不超过 720 像素时，按钮固定在左上角，选择页面后自动收起。收起的侧栏不接收键盘焦点。展开时聚焦当前菜单，侧栏内按 Esc 或点击关闭时焦点回到 MAO。看板项目资源为空时显示「暂无资源请求」，有请求时才提供详情入口。
 2. 工厂卡片按权限统计关联项目，并按工位去重统计处于 `running` 的 Operator 或 Machine。看板的当前运行汇总可见工位。选择运行中或未运行筛选时同步过滤连线。单击看摘要，双击进入生产单元，通过返回操作切回工厂。两个层级互斥。
 3. 拖动按缩放比例换算。节点位置、平移和缩放按画布独立保存。仅整理布局不会改变依赖。用户可在版本编辑中明确采纳布局。业务系统图来自已保存的业务记录，受治理的 Registry 产线按 Line、Station 和实际绑定投影。
    Registry 工厂图按产线全名和短名合并旧运行与未回收的关联业务运行。总数和异常数在数据库分组统计，单条产线详情只读最近状态。最新运行按创建时间和原有 ID 地区排序决定；同一时间的候选不重复计数。工厂图权限范围和完整历史接口保持不变。
@@ -83,6 +93,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 3. 节点、资产、运行及日志可通过引用加入对话。输入 `@` 时从可访问实体中选择。提交消息只确认入队。未配置厂长时给出配置入口。队列、运行中会话和历史记录按轮次展示。回复增长时跟随底部，用户上滚时保留阅读位置。工具记录按需展开，并仅展示经过处理的参数、结果和变更证据。
 4. 计划模式中先呈现草稿。计划可执行时允许提出修改意见或按版本执行。已发起的请求显示执行状态，暂停后仅从关联的轮次恢复。用户可单独暂停、继续或取消厂长会话。已取消轮次退出正文和活动队列，最近 24 小时可在权限范围内分页查看及按条件重试。清理当前浏览器会话视图与取消执行相互独立。
 5. 项目请求按项目和资源标识区分，标明用途、范围、检查及状态。密钥经校验写入保险箱，按绑定注入需要它的执行。已配置的值只有显式替换才更新。来源工具需实际准备后再标为可用。关联请求满足后恢复原工位，保留处理回执。
+6. 对话草稿按工厂与生产单元分别保存在页面内存中。收起面板再打开时保留文字、附件、引用和附加目标。发送成功只清理本次提交的内容，保留等待期间的新编辑。失败保留草稿，刷新页面清除。窄面板中设置项可换行，添加附件与发送按钮分别占位。
+7. 凭据按角色和 Harness 读取共享配置。切换目标时清空未提交的密钥和提示，未配置目标留空，禁止覆盖具名 Operator 配置。连接参数有未保存的变化时隐藏旧验证结果并禁用验证，保存或恢复原值后允许验证。本机隐藏容器网络，厂长容器只读显示桥接联网，仅容器 Operator 可选择网络。
 
 ### 运行、资产和交付
 
@@ -93,7 +105,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 1. 运行输入允许同时选择原始物料和直接上游已生成的产物。候选标明来源，排除本单元、间接上游和未连接的单元。创建时服务端再次检查权限、来源和连线。断线后旧选择失效。已创建的运行保留选定输入及血缘。
 2. 调试只执行当前单元。启动依据本轮冻结的工厂连线，在当前单元成功后触发直接下游。各单元仍各自确定输入。可调用的 Machine 由 Operator 经工具驱动，独立调度的 Machine 单独记录工位状态。所有必需的并行工位结束前不得显示整体成功。
 3. 运行历史标明创建时间和模式。宽屏输入与记录可分别滚动，窄屏堆叠。刷新保留用户输入、详情展开状态和阅读位置。按状态提供派发、暂停、继续、取消和重试。等待厂长时展示实际请求、处理进度和回执。显示等待资源的工位及仍在排队的后继，允许引用具体工位排障。
-4. 业务产物和转换由 Machine 生成，保留生产 Machine、操作 Operator 及可核验的版本证明。资产页按类型筛选，默认每页 50 项。新事件刷新总数和最新页，同时保留当前历史页。附件仅在用户明确请求时获取预览内容。下载及 HTML 内关联资源都要核对授权引用。
+4. 业务产物和转换由 Machine 生成，保留生产 Machine、操作 Operator 及可核验的版本证明。资产接口在可见范围内先按 `record_type` 筛选，再计数和分页。可选值为 `all`（默认）、`artifact` 和 `material`，其他值返回 400。Web 默认每页 50 项。切换类别回到最新页，区分分类空结果与请求失败。新事件刷新匹配总数和最新页，同时保留当前历史页。附件仅在用户明确请求时获取预览内容。下载及 HTML 内关联资源都要核对授权引用。
 5. 日志按范围和类别展示记录。看板的异常入口定位到异常分类，详情保留来源、时间、原因和运行标识。通过「入站与交付」管理[入站路由](ingress.md)及[交付订阅](egress.md)，分别显示业务运行和投递结果。投递失败可查看尝试次数、响应码及脱敏错误。
 
 ### 设置、浏览器和维护
@@ -118,10 +130,19 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 ## 6. 错误
 
 - 无效图范围、缺少生产单元标识、目标不存在、越权或过期版本应返回对应错误。保留可修正的输入，重新读取相关事实。禁止用示例数据覆盖加载失败的真实页面。
-- 首次读取、后台刷新、断线重连和不可恢复错误需区分。事件流遇到 408、429 或临时网络中断可退避重试。其他 4xx 导致当前订阅停止，需处理身份、范围或请求错误。
+- 首次读取或切换范围失败时保留独立错误状态和「重新加载」入口，发起新请求后才再次显示读取中。后台刷新失败保留已加载内容。事件流遇到 408、429 或临时网络中断可退避重试。其他 4xx 导致当前订阅停止，需处理身份、范围或请求错误。
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/api.test.ts#asset type filters precede SQL counts and pagination across visible projects`
+- 验收：`backend/tests/api.test.ts#paginates active and archived assets together from newest to oldest`
+- 验收：`backend/tests/async-server.test.ts#async asset type filters recognize both metadata formats before pagination`
+- 验收：`backend/tests/harness-credential-target.test.ts#Vault rotation targets the shared role and runtime without modifying a named Operator profile`
+- 验收：`backend/tests/foreman-talk-attachments.test.ts#sync Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
+- 验收：`backend/tests/foreman-talk-attachments.test.ts#async Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
+
+Web 回归 `frontend/tests/foreman-draft.test.ts` 和 `frontend/tests/harness-settings.test.ts` 检查草稿、凭据、验证状态和网络展示。设置 `MAO_TEST_CHROME` 后另运行 `backend/tests/web-runtime-settings.test.ts` 的 `recovers failed bootstrap and keeps keyboard and mobile navigation reachable`，检查首屏重试、导航、键盘焦点和资源空态。
 
 - 验收：`backend/tests/api.test.ts#scoped assets and recent runs page in SQL and retain visible pinned details`
 - 验收：`backend/tests/async-server.test.ts#async web windows apply project visibility before counts and cursors`
@@ -165,5 +186,5 @@ Web 回归 `frontend/tests/project-upload.test.tsx` 检查上传卡的可用状�
 ## 9. 风险与注意事项
 
 - 回环部署未启用认证时可获得本机管理权限。反向代理与共享部署须设置认证、CSRF 和访问范围。密钥仅通过专用表单提交，避免进入公开构建、日志、对话与普通业务投影。
-- 可信厂长容器有镜像时固定使用 `bridge`。界面选择 `none` 不能保证离线。Operator 网络另行配置。实际权限按[运行与维护](../../docs/zh-CN/runtime.md)核查。
+- 可信厂长容器有镜像时固定使用 `bridge`。界面只读展示联网方式。Operator 网络另行配置。实际权限按[运行与维护](../../docs/zh-CN/runtime.md)核查。
 - Web 编排归档未经加密，普通业务数据可能含未登记的敏感内容。只向获授权的接收方交付。测试页面操作时另核实实际范围、文件、外部回执及恢复后的业务状态。
