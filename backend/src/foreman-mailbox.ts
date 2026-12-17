@@ -1,4 +1,5 @@
 import { productionArgumentError, productionId } from "./production-arguments";
+import { resourceArgumentError, resourceResponseError } from "./resource-arguments";
 
 const setupOperations = new Set(["business.architecture", "business.architecture.validate", "business.operator.ensure",
   "business.unit.declare", "business.graph", "business.conversion", "business.conversion.register", "business.artifact.record", "business.material.register"]);
@@ -1257,6 +1258,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         const argumentError = productionArgumentError(op, op === "business.conversion.register" && object(args.architecture)
           ? { ...args.architecture, systemId: args.systemId } : args);
         if (argumentError) return denied(id, argumentError.code, argumentError.message, argumentError);
+        const resourceError = resourceArgumentError(op, args);
+        if (resourceError) return denied(id, resourceError.code, resourceError.message, resourceError.detail);
         const request = operation(id, op, args, operations);
         if (!request) {
           return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
@@ -1302,6 +1305,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             try {
               const payload = await response.json() as unknown;
               if (object(payload)) {
+                const resourceError = resourceResponseError(op, payload.code);
+                if (resourceError) return denied(id, resourceError.code, resourceError.message, resourceError.detail);
                 const value = [payload.message, payload.error, payload.code].find((item): item is string => typeof item === "string" && item.trim().length > 0);
                 if (value) detail = (scope.redactText?.(value) ?? value).slice(0, 400);
                 if (setupOperations.has(op) && typeof payload.code === "string") {

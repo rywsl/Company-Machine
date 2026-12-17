@@ -21,6 +21,10 @@
 - 实现：`backend/src/db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/async-db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
+- 实现：`backend/src/management-capabilities.ts#managementCapabilityDocument`
+- 实现：`backend/src/resource-arguments.ts#resourceArgumentError`
+- 实现：`backend/src/resource-arguments.ts#resourceResponseError`
+- 实现：`backend/src/browser-workbench.ts#BrowserWorkbench`
 - 实现：`backend/src/foreman.ts#ForemanCoordinator`
 - 实现：`backend/src/async-coordinators.ts#AsyncForemanCoordinator`
 - 实现：`backend/src/prompt-catalog.ts#foremanConstitutionPrompt`
@@ -33,6 +37,8 @@
 - 实现：`backend/src/source-fetcher.ts#SourceFetcher`
 
 ## 3. 接口
+
+登录授权和资源绑定的条件必填项通过 `management.help` 的 `parameterSchema.oneOf` 公布。厂长用 `business.resource.resolve` 绑定已有资源时，须提供本轮申请的 `signalId`、资源绑定名 `name` 和资源目录中的 `kind`、`resourceId`。人工提供密钥使用 `kind=request_human`。用户需扫码时，`browser.authorization.start` 要求 `projectId`、`signalId`、`name`、`accountId`、`mode=web` 和官方 HTTPS 地址 `entry`，新账号还要 `accountName`。另两种授权模式 `pkce` 和 `device` 要求 `clientId`、`authorizeUrl`、`tokenUrl`。
 
 厂长读取 `MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md`，使用 `foreman-mailbox.mjs` 提交操作。源码工作区由 `MAO_FOREMAN_WORKSPACE` 指定。`project.register` 登记项目，`project.source.checkout` 与 `project.source.publish` 管理源码版本。
 
@@ -61,6 +67,7 @@
 8. 上传答复必须来自有效领取人提交的文件。控制面检查相对路径、排除私密文件和依赖目录，归档后把摘要和文件数关联到原卡。重复提交同一归档只恢复一次，内容冲突时拒绝替换。仅原轮次及经审批移交的执行轮次可以读取，须匹配业务系统和项目，并核验归档摘要。解包目录由本轮使用，容器只读挂载，退出时清理。上传不登记项目，不改变计划授权。执行获准后由厂长按需将源码复制到工作区子目录并登记或发布。
 9. 聊天附件与本地项目答复分别授权。通过会话范围检查后，控制面归档本次提交的非空文件，并在消息入队或追加的事务中将归档摘要绑定到收件轮次。文件重名、非法路径或被排除的私密配置使本批提交失败。消息仅附文件名。计划移交执行和取消后重试时由服务端继承授权。读取时再次核对轮次、项目、业务系统和内容摘要，本机使用临时目录，容器仅获得挂载目录。轮次退出后清理临时文件。
 10. 看板对话记录用户的宪法修改方案，设置页对话记录用户提交的完整草案。同步和异步厂长在可写邮箱轮次核对发起人记录和收件箱。若 `changeRequest` 非空，以方案核对来信，厂长根据现行正文和 MRL 修订完整宪法，保留未涉及的规则，将修订后的完整自然语言正文作为 `naturalText`。设置页按完整原稿核对来信，原样使用该正文。厂长调用 `platform.constitution.draft.save` 校验正文和对应的完整 MRL，通过后用同一份 MRL 调用 `platform.constitution.propose` 提交真人签批。参考 MRL 和编译要求只提供给匹配的厂长任务。过期轮次不提供新草案的 MRL。同一收件箱的后续补充按普通对话处理。
+11. 厂长只可为本轮仍在等待的资源申请发起授权。Operator 通过 `browser.authorization.request` 已生成授权卡时，工作台收到创建事件即检查待办，拒绝对该申请再次发卡。厂长继续处理独立的 Machine 需求。原故障重试受理后，厂长将控制权交回平台等待后续事件，避免循环查询运行状态。
 
 本机厂长执行时，可为当前项目登记的公开 HTTPS GitHub 仓库准备源码。先复用已缓存的来源。仅在缺少 Git 和本地缓存时，读取 GitHub 默认分支并下载 ZIP。计划轮、容器轮、其他仓库和仅检查来源可用性的调用不触发此下载。下载随轮次取消，失败时在来源事实中报告原因，仍允许厂长协调其他来源。
 
@@ -68,9 +75,14 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 
 ## 6. 错误
 
+邮箱通过 `BROWSER_AUTHORIZATION_INVALID` 或 `RESOURCE_REQUEST_INVALID` 指出缺少或不合规的字段，错误详情包含帮助入口。跨轮申请返回 `RESOURCE_SIGNAL_UNAVAILABLE`，已有直接登录卡返回 `BROWSER_AUTHORIZATION_ALREADY_REQUESTED`，新账号缺少名称返回 `BROWSER_ACCOUNT_NAME_REQUIRED`。错误回执不包含登录地址和授权码。
+
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/management-capabilities.test.ts#resource help and mailbox preflight agree on QR login and conditional resource fields`
+- 验收：`backend/tests/management-capabilities.test.ts#a Foreman can issue a browser card only for its own pending resource request`
 
 - 验收：`backend/tests/foreman.test.ts#new Foreman sessions isolate prior replies and preserve historical follow-ups`
 - 验收：`backend/tests/async-coordinators.test.ts#async Foreman session reset keeps active claims and isolates historical follow-ups`

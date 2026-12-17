@@ -4,7 +4,10 @@ import { createAsyncApp } from "../src/async-server";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openForemanMailbox } from "../src/foreman-mailbox";
+import { browserMailboxInbox, foremanMailboxResourceScope, openForemanMailbox } from "../src/foreman-mailbox";
+import { businessResourceRoutes, businessResourceSignal } from "../src/business-resource-grants";
+import { operatorLoginSignal } from "../src/operator-browser-login";
+import { createUnitRunOwner } from "../src/unit-run-owner";
 import { createForemanResearchGateway, ForemanResearchError } from "../src/foreman-research";
 import { request } from "../src/legacy/factoryctl";
 import { machineDevelopmentOperations, isMachineDevelopmentRead } from "../src/machine-development";
@@ -36,6 +39,118 @@ test("the management catalog covers Foreman, Machine development and maintenance
   expect(promptText("zh-CN", "foreman.planContract")).toContain("邮箱请求是控制面通信");
   expect(promptText("en-US", "foreman.planContract")).toContain("Mailbox requests are control-plane communication");
   expect(managementCapabilities.get("research.browser.open")?.description).toContain("匿名");
+  for (const field of ["tools","usesPostgres"]) expect(managementCapabilities.get("business.machine.publish")?.parameters.optional).toContain(field);
+});
+
+test("resource help and mailbox preflight agree on QR login and conditional resource fields", async () => {
+  const mailbox = openForemanMailbox({ inboxId: "login", systems: new Set(["factory"]), projectSystem: () => "factory", canWrite: () => true },
+    async () => { throw Error("invalid fields must not reach business HTTP"); });
+  try {
+    const ask = (op: string, args: Record<string,unknown>) => request(op, args, { ctl: mailbox.root, timeoutMs: 5000 });
+    const start = "browser.authorization.start";
+    const resolve = "business.resource.resolve";
+    const base = { projectId: "project", signalId: "signal", accountId: "account", name: "SITE_LOGIN" };
+    const help = (op: string) => ask("management.help", { op });
+    expect(await help(start)).toMatchObject({ result: { items: [{
+      parameters: { required: ["projectId", "signalId", "name", "accountId", "mode"] },
+      parameterSchema: { properties: { mode: { enum: ["web", "pkce", "device"] } },
+        oneOf: [{ properties: { mode: { const: "web" } }, required: ["entry"] },
+          ...["pkce","device"].map(mode => ({ properties: { mode: { const: mode } }, required: ["clientId","authorizeUrl","tokenUrl"] }))] },
+      examples: [{ mode: "web", accountName: "业务账号", entry: "https://example.com/login" }],
+    }] } });
+    const modes = [undefined, "qr", "qrcode", "qr_code", "manual", "website", "website_login"];
+    for (const receipt of await Promise.all(modes.map(mode => ask(start, { ...base, mode, entry: "https://example.com/?code=private-value" })))) {
+      expect(receipt).toMatchObject({ ok: false, error: { code: "BROWSER_AUTHORIZATION_INVALID",
+        detail: { fields: ["mode"], allowed: ["web", "pkce", "device"] } } });
+      expect(receipt.error?.message).toContain("mode=web");
+      expect(JSON.stringify(receipt)).not.toContain("private-value");
+    }
+    expect(await ask(start, { ...base, mode: "web", name: undefined })).toMatchObject({ error: { detail: { fields: ["name", "entry"] } } });
+    for (const mode of ["pkce","device"]) expect(await ask(start, { ...base, mode })).toMatchObject({
+      error: { detail: { fields: ["clientId","authorizeUrl","tokenUrl"] } },
+    });
+    for (const op of [resolve, "external.resource.resolve"]) {
+      expect(await help(op)).toMatchObject({ result: { items: [{ parameterSchema: { oneOf: [
+        ...["browser_account","machine","secret"].map(kind => ({ properties: { kind: { const: kind } }, required: ["resourceId"] })),
+        { properties: { kind: { const: "request_human" } }, required: [] },
+      ] } }] } });
+      const invalid = await ask(op, { signalId: "signal", name: "业务显示名", kind: "browser_account" });
+      expect(invalid).toMatchObject({ ok: false, error: { code: "RESOURCE_REQUEST_INVALID", detail: { fields: ["name","resourceId"] } } });
+      expect(invalid.error?.message).toContain(start);
+    }
+    expect(mailbox.operationCount).toBe(0);
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
+
+test("a Foreman can issue a browser card only for its own pending resource request", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-login-contract-"));
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
+  const { store } = app;
+  const system = store.createBusinessSystem({name:"Login fixture"});
+  const project = store.createIntake({ name:"Login", business_system_id:system.id, skip_default_units:true });
+  const unit = store.createBusinessUnit({ id:"login-operator", businessSystemId:system.id, projectId:project.id,
+    kind:"operator", name:"Operator", status:"ready", metadata:{} });
+  const run = store.createBusinessRun(system.id,"manual",{},[],false)!;
+  const owner = createUnitRunOwner();
+  const attempt = store.claimUnitRun(run.id,unit.id,"legacy-login",owner)!;
+  const name = "SITE_LOGIN";
+  const pending = store.waitForOperatorPermission({ ...businessResourceSignal(unit,attempt,new Map([[name,"Login"]])), dedupeKey:"login" },[],owner.token)!;
+  store.db.query("UPDATE foreman_outbox SET status='claimed' WHERE id=?").run(pending.envelope.id);
+  const open = (inboxId: string) => openForemanMailbox({ inboxId, systems: new Set([system.id]), projectId:project.id,
+    projectSystem: () => system.id, canWrite: () => true }, req => {
+    const scope = foremanMailboxResourceScope(req);
+    if (scope) return businessResourceRoutes(req, { store, ...scope, readSecret: async () => undefined, dispatch: () => {} });
+    return app.browserWorkbench.handle(req, { admin:false, mailbox:true, inboxId:browserMailboxInbox(req), canProject: id => id === project.id });
+  });
+  const original = open(pending.envelope.id);
+  const other = open("other");
+  try {
+    const start = "browser.authorization.start";
+    const args = { projectId:project.id, signalId:pending.signal.id, name, accountId:"login-site", accountName:"业务账号", mode:"web", entry:"https://example.com/login" };
+    const send = (changes: Record<string,unknown> = {}, ctl = original.root) => request(start, { ...args,...changes }, { ctl, timeoutMs:5000 });
+    expect(await send({},other.root)).toMatchObject({ error: { code:"RESOURCE_SIGNAL_UNAVAILABLE", detail:{field:"signalId"} } });
+    expect(await send({name:"OTHER"})).toMatchObject({ error: { code:"RESOURCE_NAME_INVALID", detail:{field:"name"} } });
+    expect(await send({accountName:undefined})).toMatchObject({ error: { code:"BROWSER_ACCOUNT_NAME_REQUIRED", detail:{field:"accountName"} } });
+    const rejected = await send({entry:"http://example.com/?code=private-value"});
+    expect(rejected.ok).toBe(false);
+    expect(JSON.stringify(rejected)).not.toContain("private-value");
+    expect(await request("business.resource.resolve", {signalId:args.signalId, name, kind:"browser_account",resourceId:args.accountId},
+      {ctl:original.root, timeoutMs:5000})).toMatchObject({ error: { code:"RESOURCE_ACCOUNT_UNAVAILABLE", detail:{field:"resourceId"} } });
+    const cards = () => store.db.query("SELECT id, status FROM human_action_cards WHERE kind='browser_authorization'").all();
+    expect(cards()).toEqual([]);
+    const issued = await send();
+    expect(issued.ok).toBe(true);
+    expect((issued.result as {id:string}).id).toMatch(/^login-/);
+    expect(typeof (issued.result as {cardId:string}).cardId).toBe("string");
+    expect(await send({accountName:undefined})).toMatchObject({ok:true,result:issued.result});
+    expect(cards()).toEqual([{id:(issued.result as {cardId:string}).cardId,status:"open"}]);
+
+    const directRun = store.createBusinessRun(system.id,"manual",{},[],false)!;
+    const directOwner = createUnitRunOwner();
+    const directAttempt = store.claimUnitRun(directRun.id,unit.id,"direct-login",directOwner)!;
+    const direct = store.waitForOperatorPermission(operatorLoginSignal(unit,directAttempt,{
+      name,entry:args.entry,purpose:"Read results",machineId:"publish-machine",
+    }),[],directOwner.token)!;
+    const created = direct.events.find(event => event.type === "human-action.created")!;
+    expect(created.data).toMatchObject({kind:"browser_authorization"});
+    const directMailbox = open(direct.envelope.id);
+    try {
+      const auth = app.browserWorkbench.auth;
+      const watch = auth.startWatching.bind(auth);
+      let wakes = 0;
+      auth.startWatching = () => { wakes++; watch(); };
+      app.browserWorkbench.onBusinessEvent(created);
+      expect(wakes).toBe(1);
+      expect(await send({ signalId:direct.signal.id,accountId:"another-account" },directMailbox.root)).toMatchObject({
+        error:{code:"BROWSER_AUTHORIZATION_ALREADY_REQUESTED"},
+      });
+      expect(cards()).toHaveLength(2);
+    } finally { await directMailbox.stop(); directMailbox.remove(); }
+  } finally {
+    for (const mailbox of [original,other]) { await mailbox.stop(); mailbox.remove(); }
+    await app.shutdown();
+    rmSync(root,{recursive:true,force:true});
+  }
 });
 
 test("the planned Foreman can discover operation contracts without acquiring write access", async () => {
@@ -55,6 +170,7 @@ test("the planned Foreman can discover operation contracts without acquiring wri
     expect(await query("business.run.parameters", { systemId: "out-of-scope" })).toMatchObject({ ok: false, error: { code: "FORBIDDEN_SCOPE" } });
     expect(await query("management.help", { op: "business.bind" })).toMatchObject({ result: { items: [{ readBack: ["result", "business.units"], available: false }] } });
     expect(await query("business.bind", { systemId: "fixture", unitId: "one", harness: "codex" })).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
+    expect(await query("browser.authorization.start", {})).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
     expect(mailbox.operationCount).toBe(0);
   } finally { await mailbox.stop(); mailbox.remove(); }
 });

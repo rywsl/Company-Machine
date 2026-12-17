@@ -16,6 +16,10 @@ test("stages the Foreman skill index, fragments and mailbox helper only for Fore
     expect(readFileSync(join(foreman, "contract", "foreman", "research.md"), "utf8")).toContain("Do not send a Markdown link");
     expect(readFileSync(join(foreman, "foreman-mailbox.mjs"), "utf8")).toContain("JSON.stringify({ id, op, args })");
     const business = readFileSync(join(foreman, "contract", "foreman", "business.md"), "utf8");
+    expect(business).toContain("Do not poll business.run.show");
+    expect(business).toMatch(/platform\.credential\.prompt.*profileId/);
+    expect(business).toMatch(/browser\.authorization\.request.*already creates/);
+    expect(business).toMatch(/browser\.authorization\.start.*mode=web.*accountName/);
     for (const guide of [business, promptText("en-US", "foreman.nativeBusinessContract"), promptText("zh-CN", "foreman.nativeBusinessContract")]) {
       expect(guide).toMatch(/systemInputs.*inputs.*schema\.type=string/);
       expect(guide).toMatch(/inputMode=manual.*inputMode=material.*parameters.*materialInputs/);

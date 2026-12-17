@@ -28,6 +28,10 @@ bun run factory archive --help
 | `business run SYSTEM --mode debug` | 创建当前单元的调试运行。可加 `--input REF` 指定物料。选择 `--mode start` 会在成功后触发下游。 |
 | `business runs SYSTEM` / `business run-show SYSTEM RUN` | 查询运行及诊断。 |
 | `foreman inbox` | 检查厂长收件箱。 |
+| `management help browser.authorization.start` | 查看登录授权参数、各模式必填字段和网页授权示例。 |
+| `management help business.resource.resolve` | 查看如何使用原资源申请绑定已有账号、Machine 或密钥。 |
+
+需要扫码登录时，厂长在原申请轮次使用 `mode=web` 和站点官方 HTTPS 入口。收到浏览器授权卡后，在 MAO 浏览器打开登录页，按站点提示扫码。若页面无法自动识别登录状态，管理员可在关联业务页确认。请勿将 Cookie 或验证码粘贴到对话中。授权完成后，平台在所需资源就绪时恢复任务，实际产物仍须通过业务验收。
 
 常用的本地命令在当前进程内打开工厂，后台执行依赖常驻服务。生产 PostgreSQL 或 MySQL 的常规控制操作请使用异步 HTTP 服务。启用 HTTP 认证后也应使用带凭据的客户端。业务产物和转换记录由 Machine 工具生成，见[核心概念](concepts.md)。
 
