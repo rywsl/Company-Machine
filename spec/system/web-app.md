@@ -100,7 +100,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ### 导航、图与布局
 
-看板的滚动范围随可见内容变化。「最近已处理事项」收起后，历史卡片不再占用布局高度。滚动到底时「最近运行」下方保留 16 像素边距，隐藏浮层不延长滚动范围。内容能在一屏内放下时，页面无需滚动。
+看板、资产、日志和设置使用浏览器原生页面滚动，滚动范围随当前可见内容变化。长页面到底时，最后一个面板下方保留 16 像素边距。内容能在一屏内放下时，页面无需滚动。切换页面和关闭弹层后，隐藏浮层的位置不延长滚动范围。看板的「最近已处理事项」收起后，历史卡片不再占用布局高度。编排和浏览器工作台按可见视口高度布局，列表、对话和画布保留各自的滚动或平移操作。
 
 看板的宪法卡片仅显示标题和现行正文。单击卡片打开空白的两行修改方案输入框，最多 2000 字。「发送给厂长」只提交一次，成功后关闭卡片并打开工厂对话，失败保留输入。免登录本机通过普通对话引用当前宪法讨论方案。已认证管理员的方案绑定当前版本和厂长轮次，厂长提交修订后的完整自然语言正文和对应规则，经校验后生成签批卡。签批要求与设置页的完整草案流程一致。
 
@@ -162,6 +162,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 ## 7. 验收测试
 
 构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `dashboard scrolling stops at the last visible panel after folding completed actions`，验证桌面、窄屏和高屏下看板的末端位置，以及事项开合和隐藏浮层对滚动范围的影响。
+
+同一浏览器环境下运行 `backend/tests/web-runtime-settings.test.ts` 的 `page scrolling stays within current content after closing overlays and switching workspaces`，验证设置页的键盘滚动和顶部栏、隐藏浮层残留时切换资产、日志、编排和看板，以及关闭厂长对话后滚轮到达页面底部时的边界。
 
 - 验收：`backend/tests/foreman-cancelled.test.ts#Foreman history pages all scoped conversations with their replies and linked plan execution`
 
