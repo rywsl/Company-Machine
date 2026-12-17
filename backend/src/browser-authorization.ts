@@ -20,7 +20,7 @@ export type LoginSpec = { projectId: string; signalId: string; name: string; acc
 type Ticket = { id: string; status: string; config: string; tab_id: string; expires: string; next_poll: number; poll_seconds: number; detail: string };
 type PrivateLogin = { startUrl: string; state?: string; verifier?: string; deviceCode?: string; userCode?: string };
 type TokenBundle = {access_token:string; refresh_token?:string; expiresAt?:number};
-type Completed = (spec: LoginSpec, secretRequestId?: string) => Promise<void | "waiting" | "resumed" | "ended">;
+type Completed = (spec: LoginSpec, secretRequestId?: string) => Promise<void | "waiting" | "resumed" | "paused" | "ended">;
 const authorizationExpired = "授权已过期";
 const cardEnded = "事项已结束";
 const authorizationCancelled = "授权已取消";
@@ -173,8 +173,9 @@ export class BrowserAuthorizations {
     await this.work;
     for (const id of this.nativeAccounts.keys()) this.releaseNative(id);
   }
-  async start(spec: LoginSpec, store: Store = this.store, afterCommit?: (wake: () => void) => void) {
-    const id = "login-" + digest(JSON.stringify([spec.signalId, spec.name, spec.accountId]));
+  async start(spec: LoginSpec, store: Store = this.store, afterCommit?: (wake: () => void) => void, ordinary = false) {
+    // Single-resource Operator requests share their signal's identity with the card and cancellation fence.
+    const id = ordinary ? spec.signalId : "login-" + digest(JSON.stringify([spec.signalId, spec.name, spec.accountId]));
     const db = store.db;
     const expires = spec.mode === "web" ? webDeadline : new Date(this.store.clock.now().getTime() + providerDeadline).toISOString();
     const created = await db.query(insertIgnore(db.dialect ?? "sqlite", "browser_authorizations",
@@ -552,7 +553,7 @@ export class BrowserAuthorizations {
     const db = this.store.db;
     // A direct ticket is keyed by its Operator signal. Replay during cleanup after a restart.
     const wait = await getPendingBusinessResourceSignal(db,id);
-    if (wait?.operatorLogin && wait.project_id === projectId) await this.store.cancelOperatorLogin(wait);
+    if ((wait?.operatorLogin || wait?.ordinary) && wait.project_id === projectId) await this.store.cancelOperatorLogin(wait);
     const card = await db.query<{id:string; business_system_id:string | null}>(`SELECT id,business_system_id FROM human_action_cards
       WHERE source_ref=? AND kind='browser_authorization' AND idempotency_key=? AND project_id=?`).get(id,cardKey(id),projectId);
     if (!card) return;
@@ -656,7 +657,7 @@ export class BrowserAuthorizations {
     this.options.beforeResume?.(row.id);
     const disposition = await this.complete(spec,secretId);
     if (disposition === "ended") { await this.fail(row.id,"原任务已结束或已经使用其他资源",true); return; }
-    const detail = disposition === "waiting" ? "已授权，等待其余资源" : "已授权，原任务已恢复";
+    const detail = disposition === "waiting" ? "已授权，等待其余资源" : disposition === "paused" ? "已授权，原任务仍处于暂停状态" : "已授权，原任务已恢复";
     const administratorConfirmed = spec.mode === "web" && row.detail === adminLoginConfirmation;
     await db.query(`UPDATE human_action_cards SET status='applied',answer=?,answered_by=?,updated_at=?
       WHERE source_ref=? AND kind='browser_authorization' AND idempotency_key=? AND status IN ('open','claimed')`)

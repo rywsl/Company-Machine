@@ -11,7 +11,9 @@ export function cancelledLoginWait(wait: BusinessResourceWait, at: string) {
     transition: `UPDATE unit_runs SET status='blocked',error=?,session_id=NULL,waiting_foreman_id=NULL,updated_at=?
       WHERE id=? AND run_id=? AND unit_id=? AND waiting_foreman_id=? AND status='waiting_resources'
         AND EXISTS (SELECT 1 FROM operator_foreman_signals s JOIN browser_authorizations t ON t.id=s.id
-          WHERE t.status='cancelled' AND s.id=? AND s.source='resource_dispatch' AND s.requested_action='browser.authorization.request'
+          WHERE t.status='cancelled' AND s.id=? AND (
+            (s.source='resource_dispatch' AND s.requested_action='browser.authorization.request')
+            OR (s.source IN ('harness','script') AND s.kind='resource_request' AND s.requires_action=1 AND s.required_resource<>'project-source'))
             AND s.project_id=? AND s.foreman_inbox_id=unit_runs.waiting_foreman_id
             AND s.unit_run_id=unit_runs.id AND s.run_id=unit_runs.run_id AND s.unit_id=unit_runs.unit_id
             AND s.attempt=unit_runs.attempt AND s.status IN ('queued','acknowledged'))`,

@@ -1,7 +1,7 @@
 import type { AsyncBusinessStore } from "./async-db";
 import type { SqliteStore } from "./db";
 import type { SecretRequest } from "./models";
-import { operatorResourceWait, requestedBinding, type ResourceWait } from "./operator-resource-proof";
+import { operatorResourceWait, ordinaryBrowserWait, requestedBinding, type ResourceWait } from "./operator-resource-proof";
 import { upsert } from "./sql";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { isDeploymentVaultReference, openBaoVaultKey } from "./vault";
@@ -38,7 +38,7 @@ export type BusinessResourceDescriptor = {
 type Database = StateDatabase | AsyncStateDatabase;
 type Store = SqliteStore | AsyncBusinessStore;
 type Grant = { name: string; kind: BusinessResourceKind; resourceId: string };
-type WaitRow = { id: string; run_id: string; unit_run_id: string; unit_id: string; business_system_id: string; project_id: string; foreman_inbox_id: string; refs: string; detail: string | null; foreman_status: string; required_resource: string | null; requested_action: string | null };
+type WaitRow = { id: string; run_id: string; unit_run_id: string; unit_id: string; business_system_id: string; project_id: string; foreman_inbox_id: string; refs: string; detail: string | null; foreman_status: string; required_resource: string | null; requested_action: string | null; ordinary?: boolean };
 
 const waitSelect = `SELECT signal.id,signal.run_id,signal.unit_run_id,signal.unit_id,signal.business_system_id,
   signal.project_id,signal.foreman_inbox_id,signal.refs,signal.detail,signal.required_resource,signal.requested_action,inbox.status AS foreman_status
@@ -81,7 +81,10 @@ export function describeBusinessResource(input: {
 
 export async function getPendingBusinessResourceSignal(db: Database, signalId: string) {
   const row = await db.query<WaitRow>(waitSelect + " AND signal.id=?").get(signalId);
-  return row ? { ...row, names: JSON.parse(row.refs) as string[], operatorLogin: row.requested_action === "browser.authorization.request" } : undefined;
+  if (row) return { ...row, names: JSON.parse(row.refs) as string[], operatorLogin: row.requested_action === "browser.authorization.request" };
+  const wait = await db.query<WaitRow & ResourceWait>(ordinaryBrowserWait + " AND signal.id=?").get(signalId);
+  if (!wait?.required_resource || !requestedBinding(wait, { name: wait.required_resource, kind: "browser_account", resourceId: "" })) return;
+  return { ...wait, names: [wait.required_resource], ordinary: true, operatorLogin: false };
 }
 
 export async function hasBusinessResourceGrant(db: Database, unitId: string, kind: BusinessResourceKind, resourceId: string): Promise<boolean> {
@@ -154,12 +157,15 @@ async function fenceGrantedCredential(store: Store, unitId: string, resourceId: 
 /** Recovered by the control plane even when there is no open browser or Foreman session. */
 export async function recoverBusinessResourceWaits(store: Store): Promise<string[]> {
   const runs = new Set<string>();
-  for (const row of await store.db.query<WaitRow>(waitSelect).all()) {
-    const names = JSON.parse(row.refs) as string[];
+  const ordinary = await store.db.query<WaitRow & {required_resource: string}>(ordinaryBrowserWait + ` AND EXISTS (
+    SELECT 1 FROM browser_authorizations ticket WHERE ticket.id=signal.id AND ticket.status IN ('finishing','applied'))`).all();
+  const waits = await store.db.query<WaitRow>(waitSelect).all();
+  for (const row of [...waits, ...ordinary.map(item => ({ ...item, ordinary: true }))]) {
+    const names = row.ordinary && row.required_resource ? [row.required_resource] : JSON.parse(row.refs) as string[];
     if (!names.length) continue;
     const grants = await store.db.query<Grant>('SELECT name,kind,resource_id AS "resourceId" FROM business_resource_resolutions WHERE signal_id=? ORDER BY name').all(row.id);
     const bindings = names.flatMap((name) => grants.filter((grant) => grant.name === name));
-    if (bindings.length !== names.length) continue;
+    if (bindings.length !== names.length || (row.ordinary && bindings[0]?.kind !== "browser_account")) continue;
     if (!await store.completeBusinessResourceWait(row, bindings)) continue;
     runs.add(row.run_id);
   }
@@ -170,9 +176,9 @@ export async function recoverBusinessResourceWaits(store: Store): Promise<string
 // callback must not leave behind a live grant, even when the subsequent resume is fenced.
 async function bindOperatorLogin(store: Store, signal: WaitRow, name: string, accountId: string) {
   const dialect = store.db.dialect ?? "sqlite";
-  const active = waitSelect + ` AND signal.id=? AND EXISTS (
+  const active = (signal.ordinary ? ordinaryBrowserWait : waitSelect) + ` AND signal.id=? AND EXISTS (
     SELECT 1 FROM browser_authorizations ticket JOIN human_action_cards card ON card.source_ref=ticket.id
-    WHERE ticket.id=signal.id AND ticket.status='finishing' AND card.kind='browser_authorization'
+    WHERE ticket.id=signal.id AND ticket.status='finishing' AND card.kind='browser_authorization' AND card.idempotency_key=?
       AND card.project_id=signal.project_id AND card.status IN ('open','claimed'))
     AND NOT EXISTS (SELECT 1 FROM business_resource_resolutions r WHERE r.signal_id=signal.id AND r.name=?)
     AND NOT EXISTS (SELECT 1 FROM business_resource_grants g WHERE g.unit_id=signal.unit_id
@@ -186,12 +192,12 @@ async function bindOperatorLogin(store: Store, signal: WaitRow, name: string, ac
       signal.id,name,"browser_account",accountId],
   ] as const;
   const bound = "getUnitRunOwnerToken" in store ? store.db.transaction(() => {
-    if (!store.db.query(active).get(signal.id,name,name)) return false;
+    if (!store.db.query(active).get(signal.id,"browser-auth:"+signal.id,name,name)) return false;
     for (const [sql,...values] of writes) store.db.query(sql).run(...values);
     return true;
   }).immediate() : await store.db.transaction(async db => {
     if (dialect !== "sqlite") await db.query("SELECT id FROM business_runs WHERE id=? FOR UPDATE").get(signal.run_id);
-    if (!await db.query(active).get(signal.id,name,name)) return false;
+    if (!await db.query(active).get(signal.id,"browser-auth:"+signal.id,name,name)) return false;
     for (const [sql,...values] of writes) await db.query(sql).run(...values);
     return true;
   });
@@ -202,7 +208,7 @@ async function bindOperatorLogin(store: Store, signal: WaitRow, name: string, ac
 export async function completeBrowserResource(store: Store, input: { signalId: string; name: string; accountId: string; secretRequestId?: string }): Promise<string[]> {
   const signal = await getPendingBusinessResourceSignal(store.db, input.signalId);
   if (!signal?.names.includes(input.name)) return [];
-  if (signal.operatorLogin) {
+  if (signal.operatorLogin || signal.ordinary) {
     const ticket = await store.db.query<{config:string}>("SELECT config FROM browser_authorizations WHERE id=? AND status IN ('finishing','applied')").get(signal.id);
     if (!ticket || input.secretRequestId || input.name !== signal.required_resource) return [];
     const config = JSON.parse(ticket.config);
@@ -284,7 +290,8 @@ export async function businessResourceRoutes(request: Request, options: Business
   if (request.method !== "POST" || !["resolve", "bind", "revoke"].includes(operation ?? "")) return reject("RESOURCE_OPERATION_UNKNOWN", 404);
   const args = await request.json().catch(() => null) as Record<string, unknown> | null;
   if (!args || typeof args !== "object" || Array.isArray(args)) return reject("RESOURCE_REQUEST_INVALID");
-  const signal = operation === "resolve" && key(args.signalId) ? await getPendingBusinessResourceSignal(store.db, args.signalId) : undefined;
+  const pending = operation === "resolve" && key(args.signalId) ? await getPendingBusinessResourceSignal(store.db, args.signalId) : undefined;
+  const signal = pending?.ordinary ? undefined : pending;
   const ordinary = !signal && inboxId && (operation === "bind" || (operation === "resolve" && key(args.signalId)))
     ? await store.db.query<ResourceWait>(operatorResourceWait).get(inboxId) : undefined;
   if (operation === "resolve" && !(ordinary && ordinary.id === args.signalId)
@@ -341,6 +348,9 @@ export async function businessResourceRoutes(request: Request, options: Business
   }
   const matched = ordinary && ordinary.unit_id === unitId && requestedBinding(ordinary, binding);
   if (operation === "resolve" && !signal && !matched) return reject("RESOURCE_REQUEST_INVALID", 409);
+  if (matched && await store.db.query("SELECT 1 FROM browser_authorizations WHERE id=?").get(ordinary.id)) {
+    return reject("RESOURCE_SIGNAL_UNAVAILABLE", 409);
+  }
   await applyGrant(store, unitId, binding, signal?.id ?? (matched ? ordinary.id : undefined));
   options.grantsChanged?.();
   const runs = await recoverBusinessResourceWaits(store);

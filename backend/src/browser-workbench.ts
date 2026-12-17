@@ -39,8 +39,11 @@ export class BrowserWorkbench {
     this.auth = new BrowserAuthorizations(store,chrome,secret, async (spec,secretRequestId) => {
       const runs = await completeBrowserResource(store,{signalId:spec.signalId,name:spec.name,accountId:spec.accountId,secretRequestId});
       for (const id of runs) dispatch(id);
-      const decision = await store.db.query<{status:string}>(`SELECT signal.status FROM operator_foreman_signals AS signal JOIN business_resource_resolutions AS r ON r.signal_id=signal.id WHERE signal.id=? AND r.name=? AND r.resource_id=?`).get(spec.signalId,spec.name,secretRequestId ?? spec.accountId);
+      const decision = await store.db.query<{status:string; run_status:string}>(`SELECT signal.status,run.status AS run_status
+        FROM operator_foreman_signals AS signal JOIN business_resource_resolutions AS r ON r.signal_id=signal.id
+        JOIN business_runs AS run ON run.id=signal.run_id WHERE signal.id=? AND r.name=? AND r.resource_id=?`).get(spec.signalId,spec.name,secretRequestId ?? spec.accountId);
       if (!decision || !["queued","acknowledged","resolved"].includes(decision.status)) return "ended";
+      if (decision.status === "resolved" && decision.run_status === "paused") return "paused";
       return decision.status === "resolved" ? "resumed" : "waiting";
     },{...options,changed:() => this.sockets.changed(),beforeResume:id => this.sockets.finishAuthorization(id)});
     this.sockets = new WorkbenchSockets(chrome,this.auth,store.clock,() => this.showWorkbench,
@@ -144,11 +147,22 @@ export class BrowserWorkbench {
           }
           if (!signal.names.includes(spec.name)) return access.mailbox ? json({code:"RESOURCE_NAME_INVALID",error:"资源名与本轮申请不匹配"},403) : denied();
           if (signal.operatorLogin) return json({code:"BROWSER_AUTHORIZATION_ALREADY_REQUESTED",error:"本次申请已有浏览器授权卡"},409);
+          if (signal.ordinary) {
+            if (!access.mailbox || signal.foreman_status !== "claimed" || spec.mode !== "web") return denied();
+            const store = access.transaction ?? this.store;
+            if ((await store.getProject(spec.projectId))?.businessSystemId !== signal.business_system_id) return denied();
+            const db = store.db;
+            const decided = await db.query("SELECT 1 FROM business_resource_resolutions WHERE signal_id=?").get(signal.id);
+            const ticket = await db.query<{config:string}>("SELECT config FROM browser_authorizations WHERE id=?").get(signal.id);
+            if (decided || (ticket && ticket.config !== JSON.stringify(spec))) {
+              return json({code:"BROWSER_AUTHORIZATION_ALREADY_REQUESTED",error:"本次申请已有授权或其他资源绑定"},409);
+            }
+          }
           if (!this.chrome.hasAccount(spec.accountId)) {
             if (typeof payload.accountName !== "string" || !payload.accountName.trim()) return json({code:"BROWSER_ACCOUNT_NAME_REQUIRED",error:"新账号需要提供名称"},400);
             this.chrome.createAccount({id:spec.accountId,name:payload.accountName});
           }
-          return json(await this.auth.start(spec,access.transaction,access.afterCommit),201);
+          return json(await this.auth.start(spec,access.transaction,access.afterCommit,signal.ordinary),201);
         }
         if (!id) return json({error:"找不到授权事项"},404);
         if ((sub === "cancel" || sub === "confirm-login") && !tabId && method === "POST" &&
