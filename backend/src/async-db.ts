@@ -10,6 +10,7 @@ import type { ForemanQuestion } from "./foreman-mailbox";
 import { insertSetupReview, planSetup, requireProjectRunScope, reservationKey, setupReviewOrigin, setupReviewQueued, setupReviewReceipt, setupReviewTask, type Reservation, type SetupRequest } from "./production-setup";
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanTalk } from "./foreman-talk-source";
+import { inboxExpression } from "./foreman-history";
 import { activeActionSql } from "./pending-actions";
 import { availableForemanTurn, businessRecycleSchema } from "./business-recycle";
 import { cancelInboxCards, clearCancelledDisposition, cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
@@ -3421,15 +3422,34 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ id: row.id, role: row.role, body: row.body, metadata: parseJson(row.metadata), createdAt: row.created_at }));
   }
 
-  async listForemanTalkHistory(scope: { projectId?: string; systemId?: string; excludeMessageId: string }): Promise<Array<Pick<TalkMessage, "role" | "body">>> {
+  async listForemanTalkHistory(scope: { projectId?: string; systemId?: string; excludeMessageId: string; inboxId?: string }): Promise<Array<Pick<TalkMessage, "role" | "body">>> {
     type TalkHistoryRow = { id: string; created_at: string; metadata: string; role: string; body: string };
     const history: Array<Pick<TalkMessage, "role" | "body">> = [];
     const pageSize = 64;
-    const first = this.db.query<TalkHistoryRow>(`SELECT id,created_at,metadata,role,body FROM business_talk_messages
-      WHERE id<>? ORDER BY created_at DESC,id DESC LIMIT ?`);
-    const next = this.db.query<TalkHistoryRow>(`SELECT id,created_at,metadata,role,body FROM business_talk_messages
-      WHERE id<>? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT ?`);
-    let page = await first.all(scope.excludeMessageId, pageSize);
+    const reset = await this.getPlatformRecord("foreman_session_reset");
+    let filter = "id<>?";
+    const args: Array<string | number> = [scope.excludeMessageId];
+    if (reset) {
+      const cutoff = Number(reset.value.queueSeq);
+      const inbox = inboxExpression(this.dbDialect);
+      const current = await this.db.query<{ id: string; queue_seq: number }>(scope.inboxId
+        ? "SELECT id,queue_seq FROM foreman_outbox WHERE id=?"
+        : "SELECT id,queue_seq FROM foreman_outbox WHERE message_id=?").get(scope.inboxId ?? scope.excludeMessageId);
+      if (current && current.queue_seq <= cutoff) {
+        filter += ` AND ${inbox}=?`;
+        args.push(current.id);
+      } else {
+        // Keep the indexed time window small, then fence late replies by the
+        // original queue order. Timestamps alone cannot distinguish tied turns.
+        filter += ` AND created_at>=? AND EXISTS (SELECT 1 FROM foreman_outbox owner
+          WHERE owner.id=${inbox} AND owner.queue_seq>?)`;
+        args.push(reset.updatedAt, cutoff);
+      }
+    }
+    const read = `SELECT id,created_at,metadata,role,body FROM business_talk_messages WHERE ${filter}`;
+    const first = this.db.query<TalkHistoryRow>(`${read} ORDER BY created_at DESC,id DESC LIMIT ?`);
+    const next = this.db.query<TalkHistoryRow>(`${read} AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT ?`);
+    let page = await first.all(...args, pageSize);
     for (;;) {
       for (const row of page) {
         const metadata = parseJson(row.metadata);
@@ -3441,7 +3461,7 @@ export class AsyncBusinessStore {
       }
       if (page.length < pageSize) return history.reverse();
       const cursor = page[page.length - 1];
-      page = await next.all(scope.excludeMessageId, cursor.created_at, cursor.created_at, cursor.id, pageSize);
+      page = await next.all(...args, cursor.created_at, cursor.created_at, cursor.id, pageSize);
     }
   }
 
@@ -3988,7 +4008,7 @@ export class AsyncBusinessStore {
     return this.atomic(async (db) => {
       if (await this.cancelPausedForemanPatrol(db, id)) return;
       if (this.dbDialect === "sqlite") await db.query("UPDATE foreman_outbox SET status=status WHERE id=? AND status='queued'").run(id);
-      const queued = await db.query<{ status: string }>(`SELECT status FROM foreman_outbox WHERE id=? AND ${availableForemanTurn(this.dbDialect)}`
+      const queued = await db.query<{ status: string; queue_seq: number; business_reason: string | null }>(`SELECT status,queue_seq,business_reason FROM foreman_outbox WHERE id=? AND ${availableForemanTurn(this.dbDialect)}`
         + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id);
       if (queued?.status !== "queued") return;
       const prior = await this.getForemanExecution(id, db);
@@ -4003,18 +4023,26 @@ export class AsyncBusinessStore {
         const owner = await db.query<{ status: string }>("SELECT status FROM foreman_outbox WHERE id=?").get(scopeRow.inbox_id);
         if (owner?.status === "claimed" || owner?.status === "queued") return;
       }
-      const legacySession = installed.changes && !scope.systemId && !scope.projectId && typeof profile.foreman_session_id === "string"
+      const reset = await this.getPlatformRecord("foreman_session_reset", db, this.dbDialect === "mysql");
+      const historical = reset && queued.queue_seq <= Number(reset.value.queueSeq);
+      const legacySession = !reset && installed.changes && !scope.systemId && !scope.projectId && typeof profile.foreman_session_id === "string"
         ? profile.foreman_session_id : undefined;
-      const resumeId = scopeRow?.profile_key === profileKey ? scopeRow?.official_session_id ?? undefined : legacySession;
+      const resumeId = !historical && scopeRow?.profile_key === profileKey ? scopeRow?.official_session_id ?? undefined : legacySession;
       const execution = prior ?? { profile, credentialRef, scopeKey, profileKey, resumeId };
       if (!prior) {
         await db.query("INSERT INTO async_foreman_execution(inbox_id,scope_key,profile_key,binding,official_session_id) VALUES (?,?,?,?,?)")
           .run(id, scopeKey, profileKey, json({ profile, credentialRef }), resumeId ?? null);
+      } else if (historical && queued.business_reason === "appended" && prior.resumeId) {
+        // A shared native session may have acquired unrelated turns since this
+        // inbox finished. Rebuild a follow-up from its own transcript instead.
+        execution.resumeId = undefined;
+        await db.query("UPDATE async_foreman_execution SET official_session_id=NULL WHERE inbox_id=?").run(id);
       }
-      // Transfer the saved cursor to this turn. A failed turn may already
-      // have changed the native session, so it cannot remain the scope head.
-      await db.query("UPDATE async_foreman_sessions SET inbox_id=?,source_inbox_id=NULL,profile_key=NULL,official_session_id=NULL WHERE scope_key=?")
-        .run(id, scopeKey);
+      // All turns take the scope lock. Only a current turn may replace the
+      // shared cursor, and a reset can withdraw that right while it runs.
+      if (historical) await db.query("UPDATE async_foreman_sessions SET inbox_id=? WHERE scope_key=?").run(id, scopeKey);
+      else await db.query("UPDATE async_foreman_sessions SET inbox_id=?,source_inbox_id=?,profile_key=NULL,official_session_id=NULL WHERE scope_key=?")
+        .run(id, id, scopeKey);
       const at = this.timestamp();
       const updated = await db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress' WHERE id=? AND status='queued'")
         .run(claimToken, at, at, at, id);
@@ -4231,8 +4259,11 @@ export class AsyncBusinessStore {
     const execution = await this.getForemanExecution(id, db);
     if (!execution) return;
     const reusable = sessionId && execution.resumeId === sessionId;
-    await db.query("UPDATE async_foreman_sessions SET inbox_id=NULL,source_inbox_id=?,profile_key=?,official_session_id=? WHERE scope_key=? AND inbox_id=?")
-      .run(reusable ? id : null, reusable ? execution.profileKey : null, reusable ? sessionId : null, execution.scopeKey, id);
+    const released = await db.query("UPDATE async_foreman_sessions SET inbox_id=NULL,source_inbox_id=?,profile_key=?,official_session_id=? WHERE scope_key=? AND inbox_id=? AND source_inbox_id=?")
+      .run(reusable ? id : null, reusable ? execution.profileKey : null, reusable ? sessionId : null, execution.scopeKey, id, id);
+    if (!released.changes) {
+      await db.query("UPDATE async_foreman_sessions SET inbox_id=NULL WHERE scope_key=? AND inbox_id=?").run(execution.scopeKey, id);
+    }
   }
 
   async retryCancelledForemanTurn(id: string) {
@@ -5742,9 +5773,13 @@ export class AsyncBusinessStore {
   }
 
   async clearForemanSessions(): Promise<number> {
-    const rows = await this.db.query("SELECT scope_key FROM async_foreman_sessions").all();
-    if (rows.length) await this.db.query("DELETE FROM async_foreman_sessions").run();
-    return rows.length;
+    return this.atomic(async db => {
+      await db.query("UPDATE business_sequences SET value=value WHERE name='foreman_outbox'").run();
+      const boundary = await db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='foreman_outbox'").get();
+      const cleared = await db.query("UPDATE async_foreman_sessions SET source_inbox_id=NULL,profile_key=NULL,official_session_id=NULL WHERE source_inbox_id IS NOT NULL OR official_session_id IS NOT NULL").run();
+      await this.setPlatformRecord("foreman_session_reset", { queueSeq: Number(boundary!.value) }, db);
+      return Number(cleared.changes);
+    });
   }
 
   async close(): Promise<void> { await this.db.close(); }

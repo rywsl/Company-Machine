@@ -73,7 +73,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 | 事件和历史 | `GET /api/v1/events?cursor={seq}`、`GET /api/web/foreman/history`、`GET /api/web/foreman/timeline`、`GET /api/web/assets/page`、`GET /api/web/logs/page` |
 | 厂长消息与引用 | `GET /api/web/mentions`、`GET /api/web/talk`、`POST /api/web/talk`。受限对话提交 `business_system_id` 或 `project_id` 及授权范围内的 `references`。 |
 | 工厂宪法 | `GET /api/v1/constitution` 读取正文与草案。已认证管理员用 `PUT /api/v1/constitution/drafts` 单独提交 `change_request`（修改方案）或使用 `natural_text` 提交完整草案。入队响应中的 `message` 和 `foremanTurn` 对应同一次厂长对话。 |
-| 计划和会话 | `PATCH /api/v1/foreman/plan-mode`，在 `/api/v1/foreman/inbox/{id}` 下读取 `plan`、提交 `plan/execute` 或操作 `pause`、`resume`、`cancel`。 |
+| 计划和会话 | `POST /api/v1/foreman/sessions/reset` 新建会话，`PATCH /api/v1/foreman/plan-mode` 切换计划模式。在 `/api/v1/foreman/inbox/{id}` 下读取 `plan`、提交 `plan/execute` 或操作 `pause`、`resume`、`cancel`。 |
 | 项目及绑定 | 厂长上传卡使用 `POST /api/v1/human-actions/{id}/claim` 和 `POST /api/v1/human-actions/{id}/answer`。工位绑定使用 `PATCH /api/v1/business-systems/{id}/units/{unit}/binding`。项目密钥写入和来源工具就绪分别使用 `/api/v1/secrets/requests/{id}/value`、`/api/v1/secrets/requests/{id}/ready`。 |
 | 图和运行 | 在 `/api/v1/business-systems/{id}` 下使用 `graph/releases`、`run-input-candidates`、`runs`、`runs/{run}/diagnosis` 和 `runs/{run}/work-log`。在 `/api/v1/runs/{run}` 下调用 `dispatch`、`pause`、`resume`、`cancel` 或 `retry`。 |
 | 设置与维护 | `/api/web/harnesses` 及其 `configure`、`discover-models`、`verify` 子路由，`/api/v1/platform/settings`、`/api/web/settings/scheduled-tasks`、`/api/v1/foreman/sessions/reset`。 |
@@ -112,7 +112,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 3. 节点、资产、运行及日志可通过引用加入对话。输入 `@` 时从可访问实体中选择。提交消息只确认入队。未配置厂长时给出配置入口。队列、运行中会话和历史记录按轮次展示。回复增长时跟随底部，用户上滚时保留阅读位置。工具记录按需展开，并仅展示经过处理的参数、结果和变更证据。
    - 「历史对话」在厂长面板内展开列表，每行展示标题、状态和时间。选择一项后收起列表，只在对话区展示对应会话。连续发送时沿用该会话的范围和收件箱，已执行计划优先使用执行轮。可返回当前对话。已取消会话可查阅，有重试资格时可通过原重试接口重新入队。
    - 「新建会话」调用会话重置接口。成功后按当前范围清空对话区、队列显示、历史选择、附加目标和原草稿，浏览器记住服务端返回的 `resetAt` 和旧轮次标识。刷新或收到旧轮次后续消息时继续隔离。重置失败保留原对话和草稿。后台任务、历史数据及待处理事项均保留。
-4. 计划模式中先呈现草稿。计划可执行时允许提出修改意见或按版本执行。已发起的请求显示执行状态，暂停后仅从关联的轮次恢复。用户可单独暂停、继续或取消厂长会话。已取消轮次退出正文和活动队列，最近 24 小时可在权限范围内分页查看及按条件重试。清理当前浏览器会话视图与取消执行相互独立。
+4. 计划模式中先呈现草稿。计划可执行时允许提出修改意见或按版本执行。已发起的请求显示执行状态，暂停后仅从关联的轮次恢复。用户可单独暂停、继续或取消厂长会话。已取消轮次退出当前对话和活动队列，仍可在历史列表查看并按条件重试。仅旧版 `GET /api/web/foreman/cancelled` 接口保留最近 24 小时的查询窗口。
 5. 项目请求按项目和资源标识区分，标明用途、范围、检查及状态。密钥经校验写入保险箱，按绑定注入需要它的执行。已配置的值只有显式替换才更新。来源工具需实际准备后再标为可用。关联请求满足后恢复原工位，保留处理回执。
 6. 对话草稿按工厂与生产单元分别保存在页面内存中。收起面板再打开时保留文字、附件、引用和附加目标。发送成功只清理本次提交的内容，保留等待期间的新编辑。失败保留草稿，刷新页面清除。窄面板中设置项可换行，添加附件与发送按钮分别占位。
 7. 凭据按角色和 Harness 读取共享配置。切换目标时清空未提交的密钥和提示，未配置目标留空，禁止覆盖具名 Operator 配置。连接参数有未保存的变化时隐藏旧验证结果并禁用验证，保存或恢复原值后允许验证。本机隐藏容器网络，厂长容器只读显示桥接联网，仅容器 Operator 可选择网络。

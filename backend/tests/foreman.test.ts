@@ -1508,6 +1508,40 @@ describe("Foreman official Harness dispatch", () => {
     } finally { other.stop(); app.stop(); await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 }); }
   });
 
+  test("new Foreman sessions isolate prior replies and preserve historical follow-ups", async () => {
+    const calls: string[][] = [];
+    const app = createApp({
+      dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, clock: new FakeClock(),
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn: argv => {
+        calls.push(argv);
+        return fakeProcess([JSON.stringify({ type: "result", result: "回复-" + calls.length, session_id: "cursor-" + calls.length })]);
+      } },
+    });
+    try {
+      const profile = app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
+      const old = app.store.enqueueForemanTalk({ body: "原对话请求" }).envelope;
+      app.store.claimForemanMessage(old.id, "claim");
+      app.store.saveForemanSession(profile.id, "previous");
+      expect(app.store.clearForemanSessions()).toBe(1);
+      app.store.finishForemanTurn(old.id, { claimToken: "claim", reply: { body: "原对话迟到回复", metadata: {} },
+        session: { profileId: profile.id, sessionId: "late" } });
+      expect(app.store.foremanSession(profile.id)).toBeUndefined();
+      const fresh = app.store.enqueueForemanTalk({ body: "新对话请求" }).envelope;
+      await app.foreman.dispatch(fresh.id);
+      expect(calls[0]).not.toContain("--resume");
+      expect(calls[0].at(-1)).not.toContain("原对话");
+      expect(app.store.appendForemanConversation(old.id, "继续原任务")?.envelope.status).toBe("queued");
+      await app.foreman.dispatch(old.id);
+      expect(calls[1]).not.toContain("--resume");
+      expect(calls[1].at(-1)).toContain("原对话请求");
+      expect(calls[1].at(-1)).toContain("原对话迟到回复");
+      expect(calls[1].at(-1)).toContain("继续原任务");
+      expect(calls[1].at(-1)).not.toContain("新对话请求");
+      expect(app.store.foremanSession(profile.id)).toBe("cursor-1");
+    } finally { app.stop(); }
+  });
+
   test("provides causal and bounded Foreman history including project intake turns", async () => {
     const prompts: string[] = [];
     let nextId = 1_000;

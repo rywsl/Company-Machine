@@ -7,6 +7,10 @@
 ## 2. 依赖
 
 - 实现：`backend/src/async-db.ts#listQueuedForemanMessageIds`
+- 实现：`backend/src/db.ts#clearForemanSessions`
+- 实现：`backend/src/async-db.ts#clearForemanSessions`
+- 实现：`backend/src/db.ts#previousForemanTurns`
+- 实现：`backend/src/async-db.ts#listForemanTalkHistory`
 - 实现：`backend/src/foreman-cancelled.ts#cancelledRetryInfo`
 - 实现：`backend/src/db.ts#retryCancelledForemanTurn`
 - 实现：`backend/src/async-db.ts#retryCancelledForemanTurn`
@@ -39,6 +43,8 @@
 
 ## 5. 行为
 
+管理员新建会话时，控制面以当时的厂长队列序号划分新旧对话，清除共享会话游标，保留对话记录和正在处理的任务。新轮次只自动加载分界后的对话。分界前的会话仍可按原权限查看和追加；显式续聊使用该轮次已有的记录，旧轮次完成时不得覆盖新会话的共享游标。
+
 项目源码工具发现对清单中的脚本返回 `bun --bun run <name>`，对已核验的 JavaScript 或 TypeScript 文件返回直接调用 Bun 的参数。
 
 1. 依据本轮的工厂、业务系统和项目范围检查目标。跨系统连接和运行需覆盖所涉及的系统。计划阶段允许读取，写操作须有执行授权和有效领取权。
@@ -62,6 +68,9 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/foreman.test.ts#new Foreman sessions isolate prior replies and preserve historical follow-ups`
+- 验收：`backend/tests/async-coordinators.test.ts#async Foreman session reset keeps active claims and isolates historical follow-ups`
 
 - 验收：`backend/tests/operator-tools.test.ts#Operator tool discovery reports usable commands and versions from mounted sources`
 

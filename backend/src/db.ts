@@ -11,6 +11,7 @@ import type { ForemanQuestion } from "./foreman-mailbox";
 import { insertSetupReview, planSetup, requireProjectRunScope, reservationKey, setupReviewOrigin, setupReviewQueued, setupReviewReceipt, setupReviewTask, type Reservation, type SetupRequest } from "./production-setup";
 import { savedThinkingEffort } from "./thinking-capabilities";
 import { excludeCancelledForemanSource, excludeCancelledForemanTalk } from "./foreman-talk-source";
+import { inboxExpression } from "./foreman-history";
 import { activeActionSql } from "./pending-actions";
 import { availableForemanTurn, businessRecycleSchema } from "./business-recycle";
 import { FactoryError } from "./legacy/errors";
@@ -3885,6 +3886,7 @@ export class SqliteStore {
       JOIN business_talk_messages AS message ON message.id = prior.message_id
       JOIN foreman_outbox AS current ON current.id = ?
       WHERE prior.queue_seq < current.queue_seq
+        AND prior.queue_seq > COALESCE((SELECT value FROM business_sequences WHERE name='foreman_session_reset'), -1)
         AND prior.status = 'done' AND message.role IN ('user','human','operator')
       ORDER BY prior.queue_seq DESC,prior.id DESC LIMIT 4
     `).all(inboxId);
@@ -4064,11 +4066,24 @@ export class SqliteStore {
     }).immediate();
   }
 
+  isPreviousForemanSession(inboxId: string): boolean {
+    return Boolean(this.db.query(`SELECT 1 FROM foreman_outbox t JOIN business_sequences b
+      ON b.name='foreman_session_reset' AND t.queue_seq<=b.value WHERE t.id=?`).get(inboxId));
+  }
+
+  previousInboxReplies(inboxId: string) {
+    // The outbox already carries the original input and all appended messages.
+    return this.db.query<{ body: string }>(`SELECT body FROM business_talk_messages
+      WHERE role='foreman' AND ${inboxExpression(this.db.dialect)}=? ORDER BY created_at DESC,id DESC LIMIT 4`)
+      .all(inboxId).reverse().map(({ body }) => ({ user: "", foreman: body.slice(0, 1000) }));
+  }
+
   foremanSession(profileId: string): string | undefined {
     return this.db.query<{ session_id: string }>("SELECT session_id FROM business_foreman_sessions WHERE profile_id=?").get(profileId)?.session_id;
   }
 
   saveForemanSession(profileId: string, sessionId: string, sourceInboxId?: string): void {
+    if (sourceInboxId && this.isPreviousForemanSession(sourceInboxId)) return;
     const updated = this.db.query("UPDATE business_foreman_sessions SET session_id=?,source_inbox_id=? WHERE profile_id=?")
       .run(sessionId, sourceInboxId ?? null, profileId);
     if (!updated.changes) this.db.query("INSERT INTO business_foreman_sessions (profile_id,session_id,source_inbox_id) VALUES (?,?,?)")
@@ -5010,9 +5025,12 @@ export class SqliteStore {
   }
 
   clearForemanSessions(): number {
-    const rows = this.db.query<{ profile_id: string }>("SELECT profile_id FROM business_foreman_sessions").all();
-    if (rows.length) this.db.query("DELETE FROM business_foreman_sessions").run();
-    return rows.length;
+    return this.db.transaction(() => {
+      const boundary = this.db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='foreman_outbox'").get()!;
+      this.db.query(upsert(this.db.dialect ?? "sqlite", "business_sequences", ["name", "value"], ["name"], ["value"]))
+        .run("foreman_session_reset", boundary.value);
+      return Number(this.db.query("DELETE FROM business_foreman_sessions").run().changes);
+    }).immediate();
   }
 
   close() {
