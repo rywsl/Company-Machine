@@ -21,15 +21,20 @@ bun run factory status
 bun run factory runtime status
 ```
 
-- If the page does not load, check the address printed by the server and the build in `frontend/dist`. Rebuild after editing the frontend.
+- If you see **Could not load factory data** on startup, choose **Reload** when the service recovers. If the page does not open, check the address printed by the server and the build in `frontend/dist`. Rebuild after editing the frontend.
 - Check [service health](http://127.0.0.1:3000/healthz). If [readiness](http://127.0.0.1:3000/readyz) returns 503, use the [runtime guide](runtime.md) to check local state storage and the selected runtime.
 - If you have a trusted package, [import the archive](business-archives.md), complete acceptance and proceed to step 4.
+
+Select **MAO** to open the sidebar. On desktop, drag the button to either edge. It stays in view when you resize the window. At widths of 720 pixels or less, the button stays in the upper left and choosing a page closes the sidebar. Press `Esc` within the sidebar to close it and return focus to **MAO**.
 
 ## 2. Configure Foreman and describe your goal
 
 1. Open the Foreman panel and configure its Harness. Codex is enabled initially. Enable Claude Code or another Harness in Settings before use. Select the service account’s local login or configure an API key. The local model value `default` uses the current session model. Other profiles let you choose an interface, endpoint, credential source and model. Reuse a saved credential or enter a key in the vault. Supply connection details before syncing the model list. Save and check connectivity. Model calls may incur charges.
 2. If you're working in an existing production unit, open that unit first. Open Foreman chat and describe the input, output and acceptance criteria. For example, “Use the script on my computer to read the sample CSV and total each category. Write summary.csv, keep the original and hold external delivery.” If the code is in a repository, you can include its URL.
-3. Foreman shows the **Upload local project** (上传本地项目) card only when it needs your local files. Check what they're needed for, select a folder or files and choose **Upload and continue** (上传并继续). Foreman resumes the same conversation. In plan mode, setup still requires your approval. Use project resource cards for secrets. Keep them out of chat and source control.
+3. To share a sample, choose **+** below the message box or drag files into it. Check the filenames and use **×** to remove any extras. Send the attachments with or without a message. They go to the current conversation. Instructions inside files grant no additional permissions. Remove secrets and private files before sending.
+4. If Foreman needs the local project, it shows a separate **Upload local project** (上传本地项目) card. Check what the files are needed for, select a folder or files and choose **Upload and continue** (上传并继续). Foreman resumes the same conversation. In plan mode, setup still requires your approval. Use project resource cards for secrets. Keep them out of chat and source control.
+
+In a narrow chat panel, settings wrap onto additional lines below the message box. The factory and each production unit have separate drafts. Closing and reopening the panel preserves unsent text, files, references and the conversation you selected. You can start writing the next message while the previous one sends. Your new edits stay in the draft. Drafts are held in memory until you reload or close the page.
 
 ## 3. Review the plan and graph
 
@@ -44,14 +49,16 @@ Expand the business run console. Fill in parameters and review the selected inpu
 | What you see | What to do |
 | --- | --- |
 | Queued | Check the runtime and bindings. Dispatch the queued run if needed. |
-| Waiting for resources or blocked | Inspect requests, permissions and errors. Supply a project secret through its card, or mark a source tool ready after installing it. Check the original run for recovery. |
+| Waiting for resources or blocked | Inspect requests, permissions and errors. On the dashboard, you can open **Project resources** unless it shows **No resource requests**. Supply a project secret through its card, or mark a source tool ready after installing it. Check the original run for recovery. |
 | Paused | Continue the session on that record. Foreman conversations and business runs have separate pause controls. You can answer questions, grant access and supply credentials while a run is paused. Resuming the run delivers saved answers and keeps unresolved requests waiting. |
 | Failed | Reference the failing step when asking Foreman to investigate. Confirm the repair and check previous external effects before retrying. |
 | Need to stop | Cancel a queued, running or paused run. Check any data already sent separately. |
 
 ## 5. Accept and deliver
 
-Open the output in assets and check its contents, project, inputs and production record. For the sample, compare group subtotals and the grand total. Check all parallel steps and the final run status. To include downstream units, inspect the factory links and choose **Start**. Connected units are triggered after the current unit succeeds.
+In **Assets**, choose **Products** (产物) to find outputs or **Materials** (物料) to review inputs. Filters cover all records in the current scope. Changing the filter returns you to the newest page. The counts above the list show total matches and items on the current page.
+
+Open the output and check its contents, project, inputs and production record. For the sample, compare group subtotals and the grand total. Check all parallel steps and the final run status. To include downstream units, inspect the factory links and choose **Start**. Connected units are triggered after the current unit succeeds.
 
 For external integration, open the inbound and delivery panel to configure an ingress route or delivery subscription. Check the destination, events, authentication and signing secret reference. Inspect recent deliveries for status, attempts and response codes, and confirm receipt with the destination. If only delivery failed, check for prior processing before fixing and retrying that delivery.
 

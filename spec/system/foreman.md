@@ -20,6 +20,7 @@
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxRunSystems`
 - 实现：`backend/src/foreman-skill.ts#writeForemanSkill`
 - 实现：`backend/src/foreman-sources.ts#ForemanSources`
+- 实现：`backend/src/foreman-attachments.ts#saveTalkFiles`
 - 实现：`backend/src/project-source-mounts.ts#prepareProjectSources`
 - 实现：`backend/src/source-fetcher.ts#SourceFetcher`
 
@@ -46,6 +47,7 @@
 7. 单独取消厂长轮次时，撤销原领取权、未决卡片和专属会话，保留待处理的工位等待。取消结果和最近取消列表均返回 `retryAvailable`。可重试时通过 `POST` 请求 `retryPath`，否则读取 `retryReason`。重试再次核验身份、原运行、工位尝试和等待，沿用同一信号与动作并关联新收件箱。重复提交复用新轮次。业务暂停期间仍可重试绑定原工位的等待并办理答复，办理成功的信号立即结清，工位等业务继续后才能派发。已经执行成功的业务操作回执保留，已作废卡片的待处理回执不再复用。
 
 8. 上传答复必须来自有效领取人提交的文件。控制面检查相对路径、排除私密文件和依赖目录，归档后把摘要和文件数关联到原卡。重复提交同一归档只恢复一次，内容冲突时拒绝替换。仅原轮次及经审批移交的执行轮次可以读取，须匹配业务系统和项目，并核验归档摘要。解包目录由本轮使用，容器只读挂载，退出时清理。上传不登记项目，不改变计划授权。执行获准后由厂长按需将源码复制到工作区子目录并登记或发布。
+9. 聊天附件与本地项目答复分别授权。通过会话范围检查后，控制面归档本次提交的非空文件，并在消息入队或追加的事务中将归档摘要绑定到收件轮次。文件重名、非法路径或被排除的私密配置使本批提交失败。消息仅附文件名。计划移交执行和取消后重试时由服务端继承授权。读取时再次核对轮次、项目、业务系统和内容摘要，本机使用临时目录，容器仅获得挂载目录。轮次退出后清理临时文件。
 
 本机厂长执行时，可为当前项目登记的公开 HTTPS GitHub 仓库准备源码。先复用已缓存的来源。仅在缺少 Git 和本地缓存时，读取 GitHub 默认分支并下载 ZIP。计划轮、容器轮、其他仓库和仅检查来源可用性的调用不触发此下载。下载随轮次取消，失败时在来源事实中报告原因，仍允许厂长协调其他来源。
 
@@ -65,6 +67,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 - 验收：`backend/tests/foreman-skill.test.ts#local project requests require an explicit upload input without choices or operator linkage`
 - 验收：`backend/tests/foreman.test.ts#applies a container Foreman mailbox request within its intake scope`
 - 验收：`backend/tests/foreman-project-upload.test.ts#sync and async local project cards archive only uploaded sources and resume the same inbox once`
+- 验收：`backend/tests/foreman-talk-attachments.test.ts#sync Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
+- 验收：`backend/tests/foreman-talk-attachments.test.ts#async Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
 - 验收：`backend/tests/foreman.test.ts#Foreman uploads stay with the requesting conversation and its approved plan`
 - 验收：`backend/tests/foreman-plan-turn.test.ts#native approval unlocks mailbox writes while preserving reads during planning`
 - 验收：`backend/tests/foreman-sources.test.ts#async intake supplies scoped repository facts and only mounts authenticated uploads`
