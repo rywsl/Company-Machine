@@ -141,6 +141,10 @@ bun run factory storage verify --json
 
 ## 工位等待处理
 
+厂长处理资源申请后，聊天和时间线会显示工位的实际状态。看到「仍在等待资源」时，请在关联运行中核对当前申请和授权卡。看到「已重新排队」时，请等待工位执行和业务验收。业务暂停时，资源就绪后仍需手动恢复。
+
+主 Machine 绑定变更后，如果平台已按当前架构重建运行，厂长会给出新运行编号。原运行保留历史记录，状态为已取消。请按新编号跟进产物，只有与原验收要求匹配的交付得到确认后，平台才会报告业务验收已通过。
+
 Operator 的 `question` 默认等待厂长处理。仅通知时请显式设置 `requires_action=false`。脚本可输出单行 `{"type":"mao.signal","kind":"question","summary":"请选择币种","requestId":"invoice-currency"}`。同一尝试重发同一问题时沿用原请求标识。缺少摘要或信号字段冲突时，按回执中的字段名修正请求。
 
 厂长有已确认的决定时，可用 `business.question.answer` 提交 `signalId` 和 `value`。需要用户选择时，通过 `operator.signal` 转交原 `signalId`、选项和自定义规则。只有关联原问题的回答才会恢复工位。Operator 在下一次输入的 `questionAnswers` 里读取答案和来源，在 `previousOutputs` 里读取先前产物引用。每道新题使用独立的 `requestId`，重发已答请求会返回原答案，厂长无需再次暂停。

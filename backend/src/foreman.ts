@@ -3,12 +3,13 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
-import { businessSystemHidden, type ForemanTurnState, type HarnessProfile } from "./models";
+import { businessSystemHidden, type ForemanEnvelope, type ForemanTurnState, type HarnessProfile } from "./models";
 import { ForemanSources } from "./foreman-sources";
 import type { BlobProvider } from "./providers";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
+import { operatorResourceTurn } from "./operator-resource-proof";
 import { configurationFaultTargets, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, foremanQuestionFromSignal, openForemanMailbox, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
@@ -215,6 +216,9 @@ export class ForemanCoordinator {
     const projectId = typeof message.project_id === "string" ? message.project_id : undefined;
     const project = projectId ? this.options.store.getProject(projectId) : undefined;
     const sourceWait = message.signal_kind === "resource_request" && message.required_resource === "project-source";
+    const handlingResourceRequest = message.signal_kind === "resource_request" && !sourceWait
+      && typeof message.signal_id === "string" && typeof message.run_id === "string" && typeof message.unit_run_id === "string"
+      && Boolean(this.options.store.db.query(operatorResourceTurn).get(id, message.signal_id, message.run_id, message.unit_run_id));
     if (sourceWait && typeof message.run_id === "string" && typeof message.unit_run_id === "string"
       && typeof message.signal_id === "string" && project?.businessSystemId === message.business_system_id
       && requirementsOnlySourceReady(project)
@@ -391,6 +395,7 @@ export class ForemanCoordinator {
           readOnly: Boolean(resultNotification),
           resultRunId: resultNotification?.id,
           resultDiagnosisSystemId: resultNotification && scopedSystem?.id,
+          handlingResourceRequest,
           handlingRunFault: typeof message.signal_id === "string" && Boolean(this.options.store.db.query(
             "SELECT 1 FROM operator_faults WHERE signal_id=?").get(message.signal_id)),
           onConfigurationChecked: (unitId, readiness) => {
@@ -565,7 +570,7 @@ export class ForemanCoordinator {
         const redactor = new ForemanReplyRedactor(credential?.value);
         const captureTrace = foremanTraceCapture(value => credential?.value ? value.replaceAll(credential.value, "[REDACTED]") : value);
         const toolNames = new Map<string, string>();
-        this.replies.set(id, "");
+        if (!handlingResourceRequest) this.replies.set(id, "");
         const appendReply = (text: string) => {
           reply += text;
           this.replies.set(id, reply);
@@ -625,7 +630,8 @@ export class ForemanCoordinator {
             ...(event.raw && !isReply ? { raw: redactForemanValue(event.raw, credential?.value) } : {}),
           };
           const sessionType = `foreman.session.${event.type}`;
-          if (isReply && text) {
+          // The committed resource disposition supplies the only user-facing reply.
+          if (isReply && text && !handlingResourceRequest) {
             const committed = this.options.store.db.transaction(() => [
               this.options.store.appendEvent(sessionType, payload),
               this.options.store.appendEvent("foreman.reply.delta", payload),
@@ -634,12 +640,13 @@ export class ForemanCoordinator {
             await plan.observeText(reply);
             for (const update of committed) this.options.events.notifyCommitted(update);
           } else {
+            if (isReply && text) reply += text;
             this.options.events.publish(sessionType, payload);
           }
           if (failedEvent || event.type === "session.finished" && reply.trim() || event.type === "raw" && event.metadata?.terminal === true) break;
         }
         const finalDelta = redactor.finish();
-        if (finalDelta) {
+        if (finalDelta && !handlingResourceRequest) {
           const event = this.options.store.appendEvent("foreman.reply.delta", {
             inboxId: id, sessionId: attemptOfficialId ?? sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli", text: finalDelta,
           });
@@ -649,19 +656,23 @@ export class ForemanCoordinator {
         return { reply, failure, officialId: attemptOfficialId, sideEffect };
       };
       if (resumeId) owner.resume = { profileId: profile.id, sessionId: resumeId };
+      const recoveryAccepted = () => Boolean(mailbox?.faultRetryAccepted || mailbox?.rebuildAccepted);
       let result = await executeAttempt(resumeId).catch(error => {
-        if (!mailbox?.faultRetryAccepted) throw error;
+        if (!recoveryAccepted()) throw error;
         return { reply: "", failure: undefined, officialId: owner.resume?.sessionId, sideEffect: true };
       });
       if (stopped()) return;
-      if (mailbox?.faultRetryAccepted) result = { ...result, reply: "已重新调度原任务，平台将跟进业务验收结果。", failure: undefined };
       officialId = result.officialId ?? resumeId;
-      if (result.failure) {
+      if (result.failure && !recoveryAccepted()) {
         fail(result.failure);
         return;
       }
-      if (mailbox && !mailbox.faultRetryAccepted) await turn.wait(mailbox.flush());
+      if (mailbox && !recoveryAccepted()) await turn.wait(mailbox.flush()).catch(error => {
+        if (!recoveryAccepted()) throw error;
+      });
       if (stopped()) return;
+      if (mailbox?.rebuildAccepted) result.reply = "已受理运行重建，等待业务验收。";
+      else if (mailbox?.faultRetryAccepted) result.reply = "已重新调度原任务，平台将跟进业务验收结果。";
       await plan.complete(result.reply);
       const latestProject = project && this.options.store.getProject(project.id);
       const factoryRoot = this.options.factoryEnv?.FACTORY_ROOT;
@@ -685,6 +696,14 @@ export class ForemanCoordinator {
       const signalRunId = typeof message.run_id === "string" ? message.run_id : undefined;
       const signalUnitRunId = typeof message.unit_run_id === "string" ? message.unit_run_id : undefined;
       const signalId = typeof message.signal_id === "string" ? message.signal_id : undefined;
+      if (handlingResourceRequest || mailbox?.rebuildAccepted) {
+        const disposition = committed.find(event => event.type === "foreman.message.done")?.data as ForemanEnvelope | undefined;
+        if (disposition?.businessReason === "operator-resource-queued" && signalRunId && signalUnitRunId) {
+          await this.options.resumeOperator?.(signalRunId, signalUnitRunId);
+          this.options.events.publish("operator.run.resumed", { runId: signalRunId, signalId, foremanTurnId: id });
+        }
+        return;
+      }
       if (plan.canWrite && signalId && signalRunId && (applied || message.signal_kind === "permission_request")) {
         const resumed = signalUnitRunId
           ? this.options.store.resumeForemanAction(signalRunId, signalUnitRunId, id)
