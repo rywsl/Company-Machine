@@ -9,6 +9,8 @@ import { openForemanMailbox } from "../src/foreman-mailbox";
 import { productionArguments } from "../src/production-arguments";
 import { architectureSchemaHelp, readBusinessArchitecture } from "../src/production-architecture";
 import { inspectDeliveryHistory } from "../src/production-history";
+import { captureAuthoredProjectSource } from "../src/authored-project-source";
+import { SqliteStore } from "../src/db";
 
 function client(root: string) {
   let index = 0;
@@ -29,6 +31,77 @@ function unit(stageKey: string, primaryOperatorId: string, primaryMachineId: str
     automation: { preferredMode: "script", replacementMode: "script", replaceable: true, deterministicInput: true },
     retryBoundary: "unit", archivePolicy: "retain" };
 }
+
+test("Foreman can replace an intake placeholder but cannot republish a primary Machine without its required products", { timeout: 15000 }, async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-machine-publication-"));
+    let publishMachine!: (ask: ReturnType<typeof client>) => Promise<void>;
+    let failure: unknown;
+    const spawn: OfficialSpawn = async (_args, options) => {
+      try { await publishMachine(client(options.foremanMailbox!)); }
+      catch (error) { failure = error; }
+      return { stdout: new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "result", result: "checked" }) + "\n"));
+        controller.close();
+      } }), kill() {} };
+    };
+    const app = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" }, ensureRuntime: async () => {}, spawn });
+    const store = await app.store;
+    const { id: systemId } = await store.createBusinessSystem({ name: "Capture" });
+    await Bun.write(join(root, "source", "main.ts"), 'export default () => ({ output: {}, products: [{kind: "captured"}] })');
+    const snapshot = await captureAuthoredProjectSource(app.storage.blob, root, "source", false);
+    if (store instanceof SqliteStore) store.recordIntakeUpload(snapshot.metadata.digest, snapshot.size);
+    const project = store instanceof SqliteStore
+      ? store.createIntake({ business_system_id: systemId, name: "Capture", portable_sources: [snapshot], skip_default_units: true })
+      : await store.createIntake({ businessSystemId: systemId, name: "Capture", authoredSource: snapshot });
+    publishMachine = async ask => {
+      const publish = (product: string, unitId?: string) => ask("business.machine.publish", {
+        systemId, projectId: project.id, sourceId: project.sources[0].id, name: "producer", entrypoint: "main.ts", unitId,
+        tools: [{ name: "produce", entrypoint: "main.ts", productKinds: [product] }],
+      });
+      const invalid = await publish("captured", "machine");
+      expect(invalid.ok).toBe(false);
+      expect(invalid.error.message).toContain("省略 unitId");
+      const created = await publish("captured");
+      expect(created.ok).toBe(true);
+      const primary = created.result.unitId;
+      const architecture = { schemaVersion: "mao.business-architecture/1", revisionId: "v1", systemId,
+        units: [unit("capture", "operator", primary)], conversions: [], systemInputs: [], systemOutputs: [] };
+      expect(await ask("business.graph", { systemId, architecture })).toMatchObject({
+        ok: true, result: { validation: { machineReadiness: [{ ready: true, primaryMachineId: primary }] } },
+      });
+      const failure = await publish("unrelated", primary);
+      expect(failure.ok).toBe(false);
+      expect(failure.error.message).toContain("productKinds");
+      expect((await store.getBusinessUnit(primary))?.metadata.authoredMachine).toMatchObject({ tools: [{ productKinds: ["captured"] }] });
+      expect(await publish("captured", primary)).toMatchObject({ ok: true, result: { unitId: primary } });
+    };
+    try {
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "session",
+        baseUrl: "", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      for (const kind of ["machine", "operator"] as const) await store.createBusinessUnit({
+        businessSystemId: systemId, id: kind, name: kind, kind, status: "ready", projectId: project.id, metadata: {},
+      });
+      const { envelope } = await store.enqueueForemanTalk({ body: "publish", role: "system",
+        metadata: { business_system_id: systemId, project_id: project.id } });
+      if ("foreman" in app) await app.foreman.dispatch(envelope.id);
+      else await app.recoverQueuedWork();
+      for (let i = 0; i < 500; i++) {
+        const item = await store.getForemanMessage(envelope.id);
+        if (item?.status === "done" || item?.status === "failed") break;
+        await new Promise(done => setTimeout(done, 10));
+      }
+      if (failure) throw failure;
+      expect(await store.getForemanMessage(envelope.id)).toMatchObject({ status: "done", businessStatus: "applied" });
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
 
 test("project intake preserves published input contracts and shadow-controlled graph versions", async () => {
   for (const mode of ["sync", "async"]) {
@@ -213,8 +286,12 @@ test("both stores bind runs to the declared architecture and reject stale graph 
       };
       const releases = "/graph/releases";
       const graph = { nodes: [{ id: "a", type: "operator" }, { id: "b", type: "operator" }], edges: [] };
+      const project = "createProject" in store ? await store.createProject({ businessSystemId: systemId, name: "graph" })
+        : store.createIntake({ business_system_id: systemId, name: "graph", skip_default_units: true });
+      const machineRef = "cas://sha256:" + "a".repeat(64);
       for (const id of ["a", "b", "m"]) await store.createBusinessUnit({
-        businessSystemId: systemId, name: id, id, kind: id === "m" ? "machine" : "operator", status: "ready", metadata: {},
+        businessSystemId: systemId, name: id, id, kind: id === "m" ? "machine" : "operator", status: "ready", projectId: project.id, metadata: {},
+        ...(id === "m" && { machineRef, metadata: { authoredMachine: { sourceRef: machineRef, entrypoint: "produce.ts", access: "system" } } }),
       });
       const firstRevision = (await request(releases)).data.baseRevision;
       expect(firstRevision).toMatch(/^[a-f0-9]{64}$/);

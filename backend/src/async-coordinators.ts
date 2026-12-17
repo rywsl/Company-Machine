@@ -4,7 +4,7 @@ import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessP
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, acpSpawnForRoot } from "./acp";
 import { HarnessTurn } from "./harness-turn";
-import { operatorMachines, operatorTask } from "./operator-machines";
+import { operatorMachines, operatorDispatchTask } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceTarget, type MachineDevelopment } from "./machine-development";
 import { openOperatorMailbox, operatorMachineContract, operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
@@ -1088,7 +1088,7 @@ export class AsyncOperatorCoordinator {
         version: 1, runId, unit: { id: unitId, name: unit.name, projectId, businessSystemId },
         ...(project ? { project: { id: project.id, name: project.name, requirements: project.metadata.requirements,
           sources: prepared?.facts ?? projectSourceFacts({ ...project, sources }, false) } } : { requirements: unit.metadata.requirements }),
-        productionTask: await operatorTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
+        productionTask: await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files, script: true }),
         inputs: claimed.inputs, machines, ...(permissionFeedback.length ? { permissionFeedback } : {}),
           ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),
         materials: materials.map(({ ref, record }) => ({ ref, record: record && {
@@ -1337,7 +1337,7 @@ export class AsyncOperatorCoordinator {
             ? "\n" + promptText(getActivePlatformSettings().promptLocale, "operator.requirements", { requirements: requirements.trim() }) : "") + "\n" + JSON.stringify({
           projectSources: sourceMounts?.facts ?? (project ? projectSourceFacts({ ...project, sources }, !profile.image) : []),
           materials: context,
-          productionTask: await operatorTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
+          productionTask: await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
           runtimeRevision: revision,
           ...(permissionFeedback.length ? { permissionFeedback } : {}),
           ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),

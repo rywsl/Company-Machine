@@ -12,6 +12,8 @@ import type { ResearchBrowserRuntime } from "./research-browser";
 import { browserCapabilityOperations, sessionBrowserActions, machineBrowserActions } from "./browser-capabilities";
 import { evaluateDelivery, frozenProduction, productionInputs, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type ReviewRequest, type SourceRow } from "./production-delivery";
 import { reviewPassed, reviewerBinding } from "./production-quality";
+import { primaryMachineReadiness } from "./production-machine";
+import { BusinessRunContractError } from "./business-run-parameters";
 import { sanitizePortableValue } from "./portable-sanitizer";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
@@ -63,12 +65,9 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
   const primaryMachineId = contract?.primaryMachineId;
   const caller = { unitId: unit.id, businessSystemId: unit.businessSystemId };
   const machine = runtime && primaryMachineId ? (await listMachines(runtime, store, caller, { machineId: primaryMachineId }, primaryMachineId)).items[0] : undefined;
-  const assigned = primaryMachineId && !machine ? await store.getBusinessUnit(primaryMachineId) : undefined;
-  const unsupported = machine?.tools?.length && machine.tools.every(tool => Array.isArray(tool.productKinds) && tool.productKinds.length)
-    ? contract?.outputs.filter(port => port.required && !machine.tools!.some(tool => (tool.productKinds as string[]).includes(port.artifactKind!))) : undefined;
-  const problem = unsupported?.length ? "主 Machine 缺少可生产以下产物的工具 " + unsupported.map(port => port.artifactKind).join(", ")
-    : !primaryMachineId || machine ? undefined : !runtime ? "Machine 调用服务不可用"
-    : !assigned?.machineRef || assigned.status !== "ready" ? "主 Machine 尚未发布或未就绪" : "主 Machine 或其依赖账号未授权或不可用";
+  const state = contract && primaryMachineReadiness(unit.businessSystemId, contract, await store.getBusinessUnit(contract.primaryMachineId));
+  const problem = state && !state.ready ? state.message : !primaryMachineId || machine ? undefined
+    : !runtime ? "Machine 调用服务不可用" : "主 Machine 或其依赖账号未授权或不可用";
   const bindings = contract && productionInputs(contract, await store.db.query<SourceRow>(selectSources).all(attempt.runId))?.bindings;
   const products = await store.db.query<ProductRow>(selectProducts).all(attempt.id, attempt.attempt);
   const receipt = evaluateDelivery(attempt, unit, contract, products, true);
@@ -78,7 +77,7 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
   const previous = attempt.attempt > 1 ? await store.db.query<{ attempt: number; artifact_id: string; port_id: string | null; producer: string }>(
     "SELECT attempt,artifact_id,port_id,producer FROM unit_machine_products WHERE unit_run_id=? AND attempt<? ORDER BY attempt DESC,artifact_id LIMIT 50",
   ).all(attempt.id, attempt.attempt) : [];
-  const summary = problem && `${problem}，请检查 ${primaryMachineId} 的发布和授权。`;
+  const summary = state && !state.ready ? state.message : problem && `${problem}，请检查 ${primaryMachineId} 的发布和授权。`;
   return {
     runId: attempt.runId, unitRunId: attempt.id, attempt: attempt.attempt, operatorId: unit.id,
     contract: sanitizePortableValue(contract, []), bindings: sanitizePortableValue(bindings, []),
@@ -92,6 +91,13 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
     receipts: receipt.accepted, outstanding: receipt.error, faults,
     previousProducts: previous.map(row => ({ attempt: Number(row.attempt), artifactId: row.artifact_id, portId: row.port_id, callId: JSON.parse(row.producer).callId })),
   };
+}
+
+/** Recheck the frozen assignment on retries, delayed dispatch and resumption, before calling a Harness or script. */
+export async function operatorDispatchTask(...args: Parameters<typeof operatorTask>) {
+  const task = await operatorTask(...args);
+  if (task.request) throw new BusinessRunContractError(task.request.args.summary);
+  return task;
 }
 
 type ReviewSummary = { artifactId: string; machineId: string; callId: string; passed: boolean };

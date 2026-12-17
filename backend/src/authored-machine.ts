@@ -194,7 +194,7 @@ export async function prepareAuthoredMachinePublication(
   const existing = previous && authoredMachineDefinition(previous);
   if (input.unitId && (!existing || previous?.projectId !== project.id || previous.businessSystemId !== project.businessSystemId
     || previous.status === "archived")) {
-    throw new FactoryError("AUTHORED_MACHINE_UNIT", "找不到此项目的可调用 Machine");
+    throw new FactoryError("AUTHORED_MACHINE_UNIT", "找不到此项目的可调用 Machine。首次发布请省略 unitId，随后用 business.graph 将返回的 unitId 绑定到 primaryMachineId。");
   }
   const prepared = await prepareEntrypoint(prepareSources, project, source, ref, input.entrypoint);
   for (const tool of input.tools ?? []) {

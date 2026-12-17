@@ -17,7 +17,7 @@ import { SourceToolUnavailableError } from "./source-fetcher";
 import { join } from "node:path";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { operatorMachines, operatorTask, type OperatorTaskContext } from "./operator-machines";
+import { operatorMachines, operatorDispatchTask, type OperatorTaskContext } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceEnv, machineWorkspaceTarget, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import { openOperatorMailbox, operatorMachineContract, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
@@ -351,7 +351,7 @@ export class OperatorCoordinator {
         project: project ? { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources } : undefined,
         ...(projectId ? {} : { requirements: unit.metadata.requirements }),
         inputs: claimed.inputs,
-        productionTask: await operatorTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext),
+        productionTask: await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext),
         materials,
         machines,
         ...(permissionFeedback.length ? { permissionFeedback } : {}),
@@ -608,7 +608,7 @@ export class OperatorCoordinator {
       const inputStage = materialStage ?? nativeInputStage;
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: !profile.image })) : undefined;
       taskContext.files = materialInputs?.files;
-      const productionTask = await operatorTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext);
+      const productionTask = await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext);
       const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
       const credentialName = harnessCredentialVariable(definition);
       delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.baseUrl, Boolean(profile.image), {
@@ -867,7 +867,7 @@ export class OperatorCoordinator {
     }
   }
 
-  private taskFor(unit: BusinessUnit, runId: string, productionTask: Awaited<ReturnType<typeof operatorTask>>, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], questionAnswers: import("./operator-question").QuestionAnswer[], previousOutputs: string[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
+  private taskFor(unit: BusinessUnit, runId: string, productionTask: Awaited<ReturnType<typeof operatorDispatchTask>>, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], questionAnswers: import("./operator-question").QuestionAnswer[], previousOutputs: string[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
     const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
     const projectRequirements = requirements ?? (typeof project?.metadata.requirements === "string" ? project.metadata.requirements.trim() : "");
     const positions = new Map(mounted.map((file) => [`${file.artifactId}:${file.position}`, file]));

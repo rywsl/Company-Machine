@@ -98,10 +98,14 @@ test("explicit system ports stay scoped through validation, projection and froze
       const store = await app.store;
       const { id } = await store.createBusinessSystem({ name: "ports" });
       const architecture = scopedPorts(id);
+      const project = "createProject" in store ? await store.createProject({ businessSystemId: id, name: "ports" })
+        : store.createIntake({ business_system_id: id, name: "ports", skip_default_units: true });
+      const machineRef = "cas://sha256:" + "a".repeat(64);
       for (const stage of architecture.units) {
         for (const kind of ["machine", "operator"] as const) await store.createBusinessUnit({
           businessSystemId: id, kind, id: kind === "machine" ? stage.primaryMachineId : stage.primaryOperatorId,
-          name: stage.name, status: "ready", metadata: {},
+          name: stage.name, status: "ready", projectId: project.id, metadata: {},
+          ...(kind === "machine" && { machineRef, metadata: { authoredMachine: { sourceRef: machineRef, entrypoint: "produce.ts", access: "system" } } }),
         });
       }
       const post = (path: string, body: object) => app.fetch(new Request("http://localhost/api/v1/business-systems/" + id + "/" + path, {
@@ -227,13 +231,21 @@ test("Web and Foreman expose a wrapped topic and both manual modes deliver the d
       expect((await post("/graph", { architecture })).status).toBe(200);
       const graph = await app.fetch(new Request("http://localhost/api/web/graph?scope=workarea&workarea=" + id));
       const expected = [{ key: "topic", label: "采集主题", type: "string", required: true, minLength: 1 }];
-      expect(await graph.json()).toMatchObject({ metadata: { inputParameters: expected } });
+      expect(await graph.json()).toMatchObject({ nodes: [{ id: "operator", status: "blocked" }], metadata: { inputParameters: expected } });
       const published = await (await app.fetch(new Request(base + "/graph"))).json();
       expect(businessRunParameterContract(published).parameters).toMatchObject(expected);
       for (const parameters of [undefined, {}, { topic: "" }, { topic: "  " }, { topic: 1 }]) {
         const invalid = await post("/runs", { trigger: "web", mode: "debug", dispatch: false, parameters });
         expect(invalid.status).toBe(400);
         expect(await invalid.json()).toMatchObject({ code: "BUSINESS_RUN_PARAMETERS_INVALID" });
+      }
+      expect(await store.listBusinessRuns(id)).toHaveLength(0);
+      for (const launch of ["debug", "start"]) {
+        const response = await post("/runs", { trigger: "web", mode: launch, parameters: { topic: "春日露营" } });
+        expect(response.status).toBe(400);
+        const error = await response.json() as { code: string; message: string };
+        expect(error.code).toBe("BUSINESS_RUN_CONTRACT_INVALID");
+        expect(error.message).toContain("主 Machine machine");
       }
       expect(await store.listBusinessRuns(id)).toHaveLength(0);
       for (const launch of ["debug", "start"]) {

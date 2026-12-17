@@ -10,7 +10,7 @@ import { AsyncBusinessStore } from "../src/async-db";
 import { SqliteStore } from "../src/db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
-import { operatorMachines, operatorTask } from "../src/operator-machines";
+import { operatorDispatchTask, operatorMachines, operatorTask } from "../src/operator-machines";
 import { AuthoredMachineRuntime, asyncAuthoredMachineState, syncAuthoredMachineState } from "../src/authored-machine";
 import { authoredProjectSourceFormat } from "../src/authored-project-source";
 import { canonicalBytes, digestBytes } from "../src/legacy/foundation";
@@ -105,6 +105,55 @@ test("mixed manual values and required material ports bind together and still re
   }
 });
 
+test("a primary Machine must support every required product at admission and retain its frozen identity on retry", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, machine, arch, publish, start, claim, finish } = await fixture(mode);
+    try {
+      const id = arch.units[0].primaryMachineId;
+      const definition = machine.metadata.authoredMachine;
+      const update = (ref: string | null, metadata: object) => store.db.query(
+        "UPDATE business_units SET machine_ref=?,metadata=? WHERE id=?").run(ref, JSON.stringify(metadata), id);
+      const withKinds = (kinds: string[]) => update(machine.machineRef, {
+        authoredMachine: { ...definition, tools: [{ ...definition.tools[0], productKinds: kinds }] },
+      });
+      // The downstream invoice requires this port even when the producer calls it optional.
+      arch.units[0].outputs[0].acceptance = { required: false, requiredFiles: ["rows.csv"] };
+      await publish();
+      await update(null, {});
+      await expect(start({ source: "example" })).rejects.toThrow("主 Machine " + id);
+      await update("cas://sha256:" + "a".repeat(64), machine.metadata);
+      await expect(start({ source: "example" })).rejects.toThrow("可调用定义");
+      await update("browser://machine/" + id, { browserMachine: { accountId: "account", entryUrl: "https://example.org/" } });
+      await expect(start({ source: "example" })).rejects.toThrow("rows.csv");
+      await withKinds(["note"]);
+      const unavailable = validateBusinessArchitecture(arch, await store.listBusinessUnits(system.id)).machineReadiness[0];
+      expect(unavailable).toMatchObject({ ready: false, required: ["rows.csv"], reason: "primary-machine-products-missing" });
+      await expect(start({ source: "example" })).rejects.toThrow("rows.csv");
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(0);
+      await withKinds(["rows.csv"]);
+      const run = await start({ source: "example" });
+      const first = (await claim(run.id))!;
+      expect((await finish(first))?.status).toBe("failed");
+      const parallel = (await claim(run.id, "parallel"))!;
+      await finish(parallel);
+      if (!(store instanceof SqliteStore)) {
+        const downstream = (await store.listUnitRuns(run.id)).find(u => u.unitId === "invoice")!;
+        await store.completeUnitRun(downstream.id, "blocked", [], "predecessor-failed");
+      } else store.listReadyUnitRuns(run.id);
+      arch.units[0].primaryMachineId = "mach-parallel";
+      await publish();
+      await withKinds(["note"]);
+      await store.retryBusinessRun(run.id);
+      const retry = (await claim(run.id))!;
+      const operator = (await store.getBusinessUnit(retry.unitId))!;
+      expect(retry.attempt).toBe(2);
+      await expect(operatorDispatchTask({} as AuthoredMachineRuntime, store, operator, retry, {})).rejects.toThrow("mach-extract");
+      await withKinds(["rows.csv"]);
+      expect(await operatorDispatchTask({} as AuthoredMachineRuntime, store, operator, retry, {})).toMatchObject({ primaryMachineId: id });
+    } finally { await store.close(); }
+  }
+});
+
 test("a normal ACP end without products fails the first stage without launching the downstream agent", async () => {
   for (const mode of ["sync", "async"]) {
     const root = mkdtempSync(join(tmpdir(), "mao-production-ports-"));
@@ -134,7 +183,10 @@ test("a normal ACP end without products fails the first stage without launching 
     const asyncApp = !syncApp ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
       acpSpawn, ensureRuntime: async () => {} }) : undefined;
     const asyncStore = await asyncApp?.store;
-    const coordinator = asyncStore && new AsyncOperatorCoordinator({ store: asyncStore, acpSpawn, ensureRuntime: async () => {} });
+    const coordinator = asyncStore && new AsyncOperatorCoordinator({ store: asyncStore, acpSpawn, ensureRuntime: async () => {},
+      authoredMachines: new AuthoredMachineRuntime({ state: asyncAuthoredMachineState(asyncStore.db), provider: () => new LocalProvider(),
+        prepareSources: async () => { throw new Error("the empty delivery fixture must not invoke a Machine"); } }),
+    });
     try {
       const { store, arch, publish, start } = await fixture(mode, syncApp?.store ?? asyncStore);
       arch.units.pop();

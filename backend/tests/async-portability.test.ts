@@ -23,7 +23,8 @@ test("portable reviewer bindings are member-local and retain literal tool names 
   try {
     const machineRef = "cas://" + await storage.blob.put(new TextEncoder().encode("offline reviewer fixture"));
     const base = { businessSystemId: "provider", projectId: "p", status: "ready" };
-    const primary = { ...base, id: "primary", name: "Producer", kind: "machine", metadata: {} };
+    const primary = { ...base, id: "primary", name: "Producer", kind: "machine", machineRef,
+      metadata: { authoredMachine: { sourceRef: machineRef, entrypoint: "produce.ts", access: "system" } } };
     const operator = { ...base, id: "op", name: "Worker", kind: "operator", metadata: {} };
     const reviewer = { ...base, id: "review", name: "Reviewer", kind: "machine", machineRef,
       metadata: { authoredMachine: { sourceRef: machineRef, entrypoint: "main.ts", access: "system",

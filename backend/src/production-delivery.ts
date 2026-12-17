@@ -5,6 +5,7 @@ import { operatorFaultContract } from "./operator-faults";
 import { operatorOutputGate } from "./operator-output-gate";
 import { BusinessRunContractError, BusinessRunParameterError } from "./business-run-parameters";
 import { resolveArchitecturePorts } from "./production-architecture";
+import { primaryMachineReadiness } from "./production-machine";
 import { checkQualityNumbers, productionQuality, qualityDecision, reviewerBinding, type QualityPolicy, type QualityDecision, type Reviewer } from "./production-quality";
 import { productReviewCallId, productReviewFilesDigest } from "./authored-machine";
 import type { BusinessArchitecture, ProductionPort, ProductionUnitContract } from "./production-architecture";
@@ -118,6 +119,13 @@ export function freezeProduction(architecture: BusinessArchitecture | undefined,
       outputs, incoming, external, digest, revisionId: architecture.revisionId });
   }
   return result;
+}
+
+export function requireProductionMachines(systemId: string, contracts: Iterable<FrozenProduction>, machines: ReadonlyMap<string, BusinessUnit>) {
+  for (const contract of contracts) {
+    const state = primaryMachineReadiness(systemId, contract, machines.get(contract.primaryMachineId));
+    if (!state.ready) throw new BusinessRunContractError(state.message);
+  }
 }
 
 export const selectFrozen = "SELECT production_contract FROM unit_runs WHERE id=?";

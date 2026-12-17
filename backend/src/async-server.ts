@@ -29,7 +29,7 @@ import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLin
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameterContract, businessRunParameters } from "./business-run-parameters";
 import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture, initialArchitectureProblem,
-  productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
+  machinePublicationProblem, productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
 import { cancelledForemanPage, cancelledRetryInfo, cancelledRetryKey, readCancelledCursor } from "./foreman-cancelled";
@@ -1378,7 +1378,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const canonical = architectureGraph(visibleArchitecture);
           const nodes = canonical.nodes.map((node, index) => {
             const unit = operatorById.get(String(node.id));
-            return { ...node, group: system.id, position: position(index), status: unit?.status === "pending" ? "waiting" : unit?.status ?? "ready",
+            const machine = validation.machineReadiness[index];
+            return { ...node, group: system.id, position: position(index),
+              status: !unit || unit.status === "ready" && !machine.ready ? "blocked" : unit.status === "pending" ? "waiting" : unit.status,
               metadata: { productionUnitId: node.productionUnitId, stageKey: node.stageKey, primaryMachineId: node.primaryMachineId, visibility: { hidden: businessSystemHidden(system), hiddenReason: system.metadata.hiddenReason ?? (businessSystemHidden(system) ? "system-control" : undefined) } },
               ...(unit ? { operatorBinding: operatorBindingView(unit, profiles) } : {}) };
           });
@@ -2172,6 +2174,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const unitId = previous?.id ?? business.uuid();
         const metadata = { ...previous?.metadata, authoredMachine: definition };
         if (previous) {
+          const problem = machinePublicationProblem(await business.getBusinessSystem(systemId),
+            { ...previous, metadata, machineRef: definition.sourceRef, status: "ready" });
+          if (problem) return response({ code: "BUSINESS_RUN_CONTRACT_INVALID", message: problem }, 409);
           const sql = "UPDATE business_units SET name=?,machine_ref=?,metadata=?,status='ready',updated_at=? WHERE id=? AND updated_at=?";
           const parameters = [input.name, definition.sourceRef, JSON.stringify(metadata), business.timestamp(), unitId, previous.updatedAt];
           const updated = business.db.dialect === "mysql" ? (await business.db.query(sql).run(...parameters)).changes

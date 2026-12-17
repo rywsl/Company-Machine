@@ -496,7 +496,27 @@ export function resolveArchitecturePorts(architecture: BusinessArchitecture) {
       (p.required ?? (p.acceptance as { required?: boolean } | undefined)?.required) !== false);
     return { ...entry, required };
   });
-  return { roots, outputs: resolved, errors };
+  const deliveries = new Map<ProductionUnitContract, ProductionPort[]>();
+  for (const { unit, port, required } of resolved) {
+    const ports = deliveries.get(unit) ?? [];
+    ports.push({ ...port, required });
+    deliveries.set(unit, ports);
+  }
+  const delivery = (unit: ProductionUnitContract) => ({ ...unit, outputs: deliveries.get(unit) ?? [] });
+  return { roots, outputs: resolved, errors, delivery };
+}
+
+/** Check a replacement against the units that already use this Machine, independently of drafts in other units. */
+export function machinePublicationProblem(system: BusinessSystem | undefined, candidate: BusinessUnit) {
+  const architecture = system && readBusinessArchitecture(system);
+  if (!architecture || !architecture.units.some(unit => unit.primaryMachineId === candidate.id)) return;
+  const { delivery } = resolveArchitecturePorts(architecture);
+  for (const unit of architecture.units) {
+    if (unit.primaryMachineId !== candidate.id) continue;
+    const state = primaryMachineReadiness(architecture.systemId, delivery(unit), candidate);
+    // A project-scoped publisher need not have visibility of every consumer.
+    if (!state.ready) return "此次发布无法覆盖已有单元的必交产物。请保留所需的 productKinds，或另行发布并调整主 Machine 绑定。";
+  }
 }
 
 export function validateBusinessArchitecture(
@@ -612,9 +632,8 @@ export function validateBusinessArchitecture(
   if (architecture.units.length > 1 && !architecture.conversions.length) {
     warnings.push("MULTI_UNIT_NO_CONVERSION: multiple production units are declared without a material conversion edge");
   }
-  const machineReadiness = architecture.units.map(unit => primaryMachineReadiness(architecture.systemId, {
-    ...unit, outputs: resolved.outputs.filter(entry => entry.unit === unit).map(({ port, required }) => ({ ...port, required })),
-  }, byId.get(unit.primaryMachineId)));
+  const machineReadiness = architecture.units.map(unit => primaryMachineReadiness(architecture.systemId,
+    resolved.delivery(unit), byId.get(unit.primaryMachineId)));
   return { errors, warnings, machineReadiness };
 }
 
