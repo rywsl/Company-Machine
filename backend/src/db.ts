@@ -45,7 +45,7 @@ import { operatorLoginTicket, type OperatorLogin } from "./operator-browser-logi
 import { cancelledLoginWait } from "./operator-login-cancel";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { browserTicketForWait, completedBrowserTurn, ordinaryBrowserWait, ordinaryLoginState, resumedBrowserOutcome,
-  waitingForBrowser, type BrowserTicketForWait, operatorResourceProof, operatorResourceRequest, operatorResourceWait, rebuiltResourceOutcome, rebuiltTurn, resourceRequestPredicate,
+  waitingForBrowser, type BrowserTicketForWait, operatorResourceProof, operatorResourceRequest, operatorResourceWait, rebuiltResourceOutcome, rebuiltTurn, resourceWaitFence, finishNonResourceSignals,
   resourceTurnOutcome, resumeResourceWait, type RebuiltTurn, type ResourceProof, type ResourceWait } from "./operator-resource-proof";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -1888,8 +1888,7 @@ export class SqliteStore {
       if (!run || run.status === "cancelled" || run.status === "completed" || !unitRun || unitRun.status !== "waiting_resources" || unitRun.error !== "waiting-foreman-action") return undefined;
       const wait = this.db.query<{ waiting_foreman_id: string | null }>("SELECT waiting_foreman_id FROM unit_runs WHERE id=?").get(unitRunId);
       if (wait?.waiting_foreman_id && wait.waiting_foreman_id !== foremanInboxId) return undefined;
-      if (this.db.query(`SELECT 1 FROM operator_foreman_signals signal WHERE signal.unit_run_id=? AND ${resourceRequestPredicate}
-        AND (signal.foreman_inbox_id=? OR (signal.status IN ('queued','acknowledged') AND signal.attempt=?))`)
+      if (this.db.query(resourceWaitFence)
         .get(unitRunId, foremanInboxId ?? null, unitRun.attempt)) return;
       if (foremanInboxId && this.db.query(`
         SELECT 1 FROM operator_foreman_signals
@@ -4490,8 +4489,7 @@ export class SqliteStore {
       ? this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='no_change' WHERE id=? AND status='claimed' AND claim_token=?")
       : this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='no_change' WHERE id=? AND status IN ('queued','claimed')");
     update.run(...(claimToken ? [completedAt, completedAt, elapsedMs, id, claimToken] : [completedAt, completedAt, elapsedMs, id]));
-    this.db.query(`UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')
-      AND NOT (${resourceRequestPredicate.replaceAll("signal.", "")})`).run(completedAt, id);
+    this.db.query(finishNonResourceSignals).run(completedAt, id);
     const row = this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
     return row ? this.foremanEnvelopeFromRow(row) : undefined;
   }

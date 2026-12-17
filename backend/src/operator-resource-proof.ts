@@ -12,8 +12,23 @@ export function operatorResourceRequest(signal: PermissionSignalRow) {
     && ["harness", "script"].includes(signal.source);
 }
 
-export const resourceRequestPredicate = `signal.kind='resource_request' AND signal.source IN ('harness','script') AND signal.requires_action=1
+const resourceRequestPredicate = `signal.kind='resource_request' AND signal.source IN ('harness','script') AND signal.requires_action=1
   AND (signal.required_resource IS NULL OR signal.required_resource<>'project-source')`;
+
+// All the ordinary resource fences share one fixed predicate. Runtime values are bound by the stores.
+export const resourceWaitFence = `SELECT 1 FROM operator_foreman_signals signal WHERE signal.unit_run_id=? AND ${resourceRequestPredicate}
+  AND (signal.foreman_inbox_id=? OR (signal.status IN ('queued','acknowledged') AND signal.attempt=?))`;
+export const finishNonResourceSignals = `UPDATE operator_foreman_signals AS signal SET status='resolved',updated_at=?
+  WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged') AND NOT (${resourceRequestPredicate})`;
+export const lockResourceRuns = `SELECT id FROM business_runs WHERE id IN (
+  SELECT signal.run_id FROM operator_foreman_signals signal WHERE signal.foreman_inbox_id=? AND ${resourceRequestPredicate}
+) FOR UPDATE`;
+export const appliedNonResourceSignal = `SELECT signal.id,signal.kind,signal.source,signal.required_resource
+FROM operator_foreman_signals AS signal JOIN foreman_outbox AS reply ON reply.id=signal.foreman_inbox_id
+WHERE signal.run_id=? AND signal.unit_run_id=? AND signal.foreman_inbox_id=? AND signal.status IN ('queued','acknowledged')
+  AND signal.requires_action=1 AND reply.business_status='applied' AND signal.source<>'resource_dispatch'
+  AND NOT (${resourceRequestPredicate})
+  AND (signal.kind<>'permission_request' OR EXISTS (SELECT 1 FROM runtime_permission_grants AS grant_row WHERE grant_row.signal_id=signal.id))`;
 
 export const operatorResourceTurn = `SELECT 1 FROM operator_foreman_signals signal
   WHERE signal.foreman_inbox_id=? AND signal.id=? AND signal.run_id=? AND signal.unit_run_id=? AND ${resourceRequestPredicate}`;
