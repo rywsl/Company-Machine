@@ -166,17 +166,20 @@ export function SettingsPage({
   const localHarnesses = useLocalHarnesses(harnessStatuses.filter(item =>
     local || (platform?.acp.scope?.[item.id] ?? item.execution_scope) === "local"
   ).map(item => item.id).join(","));
-  const runtime = (local ? dependencies.local : selectedProvider === "kiri" ? dependencies.kiri : selectedProvider === "podman" ? dependencies.podman : undefined)
-    ?? [dependencies.local, dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive")
+  const runtime = (selectedProvider ? dependencies[selectedProvider]
+    : [dependencies.local, dependencies.kiri, dependencies.podman, dependencies.docker].find(item => item && item.state !== "inactive"))
     ?? { state: "unknown", message: "尚未读取" };
   const runtimeNames = { local: t(locale, "runtimeLocal"), podman: "Podman", kiri: "Kiri" };
   const runtimeLabel = selectedProvider ? runtimeNames[selectedProvider] : runtime.provider ?? "—";
-  const providerChanged = runtimeDraft && runtimeDraft.provider !== selectedProvider;
-  const containerDraft = runtimeDraft && runtimeDraft.provider !== "local";
+  const providerChanged = runtimeDraft?.provider !== selectedProvider;
+  const containerDraft = runtimeDraft?.provider === "podman" || runtimeDraft?.provider === "kiri";
   const enginePath = runtimeDraft?.provider === "kiri" ? "kiriSocket" : "podmanExecutable";
   const hasRuntimeEdits = providerChanged || (containerDraft && (
-    runtimeEdits[enginePath] !== undefined || runtimeEdits.dockerhubMirror !== undefined ||
-    egressHostsEdit !== undefined || Object.keys(sandboxEdits).length > 0
+    (runtimeDraft[enginePath] ?? "") !== (platform?.runtime[enginePath] ?? "") ||
+    (runtimeDraft.dockerhubMirror ?? "") !== (platform?.runtime.dockerhubMirror ?? "") ||
+    (sandboxDraft?.egressRelayImage ?? "") !== (platform?.sandbox.egressRelayImage ?? "") ||
+    sandboxDraft?.foremanUnavailableGraceSeconds !== platform?.sandbox.foremanUnavailableGraceSeconds ||
+    egressHostsText !== (platform?.sandbox.egressAllowedHosts.join(", ") ?? "")
   ));
   const [checkingRuntime, setCheckingRuntime] = useState(false);
   const [runtimeMessage, setRuntimeMessage] = useState("");
@@ -474,7 +477,6 @@ export function SettingsPage({
         </div>
       </section>
 
-
       <section className="panel shared-settings-card runtime-settings" aria-labelledby="runtime-heading">
         <div className="panel-head">
           <div className="inline-reference-title">
@@ -488,7 +490,7 @@ export function SettingsPage({
           </div>
           <div className="runtime-state">
             <span>{t(locale, "runtimeCurrent").replace("{name}", runtimeLabel)}</span>
-            {runtime.version && <span className="mono">{runtime.version}</span>}
+            {runtime.version && runtime.version !== "available" && <span className="mono">{local && "Bun "}{runtime.version}</span>}
             <DependencyState item={runtime} />
           </div>
         </div>
@@ -525,11 +527,11 @@ export function SettingsPage({
           {runtimeDraft && <p>{t(locale, containerDraft ? "runtimeContainerHint" : "runtimeLocalHint").replace("{name}", runtimeNames[runtimeDraft.provider])}</p>}
           <p>{t(locale, "runtimeBoundary")}{containerDraft && " " + t(locale, "runtimeScriptHint")}</p>
         </div>
-        {runtime.message && <p className="settings-help">{runtimeLabel} · {runtime.message}</p>}
+        {runtime.message && runtime.state !== "online" && <p className="settings-help">{runtime.message}</p>}
         <SaveStatus message={runtimeMessage || saveMessages.runtime} />
 
-        {containerDraft && runtimeDraft && sandboxDraft && (
-          <fieldset className="runtime-engine" disabled={savingSection === "runtime"}
+        {containerDraft && sandboxDraft && (
+          <fieldset className="runtime-engine" aria-label={t(locale, "runtimeEngine")} disabled={savingSection === "runtime"}
             onChange={() => {
               setRuntimeMessage("");
               setSaveMessages(current => ({ ...current, runtime: "" }));
@@ -583,12 +585,12 @@ export function SettingsPage({
             已启用 {enabledHarnesses.length} / {harnessStatuses.length}
           </span>
         </div>
-        <p className="settings-help">{t(locale, local ? "runtimeHarnessLocal" : "runtimeHarnessLocation")}</p>
+        <p className="settings-help" id="harness-location-hint">{t(locale, local ? "runtimeHarnessLocal" : "runtimeHarnessLocation")}</p>
         {harnessStatuses.length ? (
           <table className="harness-table" aria-labelledby="harness-heading" aria-busy={savingSection === "harness"}>
             <colgroup><col /><col className="harness-location-col" /><col className="harness-state-col" /><col className="harness-maintenance-col" /></colgroup>
             <thead>
-              <tr><th scope="col">名称</th><th scope="col">运行位置</th><th scope="col">状态</th><th scope="col">安装与升级</th></tr>
+              <tr><th scope="col">名称</th><th scope="col">运行位置</th><th scope="col">状态</th><th scope="col">{t(locale, "runtimeMaintenance")}</th></tr>
             </thead>
             <tbody>{harnessStatuses.map(item => {
               const enabled = platform?.acp.enabled[item.id] ?? item.enabled ?? false;
@@ -597,7 +599,7 @@ export function SettingsPage({
                 <tr key={item.id}>
                   <th scope="row">{item.name}</th>
                   <td>
-                    <select aria-label={item.name + " 默认运行位置"} value={local ? "local" : scope} disabled={local || !platform || Boolean(savingSection)}
+                    <select aria-label={item.name + " 默认运行位置"} aria-describedby="harness-location-hint" value={local ? "local" : scope} disabled={local || !platform || Boolean(savingSection)}
                       onChange={async event => {
                         const saved = await handleSavePlatform("harness", { acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置");
                         if (saved) await onRuntimeReady();
@@ -740,8 +742,6 @@ export function SettingsPage({
       {storage && (
         <section className="panel shared-settings-card">
           <div className="panel-head">
-            <div>
-              <span className="eyebrow">存储与密钥</span>
             <div className="inline-reference-title">
               <AskForemanButton
                 compact
@@ -750,7 +750,6 @@ export function SettingsPage({
                 onAsk={onAskForeman}
               />
               <h2>存储与密钥</h2>
-            </div>
             </div>
             <div className="compose-actions">
               <span className="count-badge">{storage.mode || "local"}</span>

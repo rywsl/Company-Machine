@@ -3958,7 +3958,7 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
 .runtime-settings .panel-head h2,
 .runtime-settings .panel-head h3 {
   margin: 0;
-  scroll-margin-top: 24px;
+  scroll-margin-top: 88px;
 }
 .runtime-settings .panel-head h3 {
   font-size: 15px;
@@ -4061,9 +4061,9 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   font-size: 13px;
   line-height: 1.4;
 }
-.harness-location-col { width: 82px; }
-.harness-state-col { width: 80px; }
-.harness-maintenance-col { width: 172px; }
+.harness-location-col { width: 21%; }
+.harness-state-col { width: 17%; }
+.harness-maintenance-col { width: max(172px, 28%); }
 .harness-maintenance { font-size: 12px; color: var(--text-secondary); }
 .harness-maintenance-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .harness-maintenance .secondary-button { min-height: 28px; padding: 3px 9px; font-size: 12px; white-space: nowrap; }
@@ -4103,7 +4103,7 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   border-top: 1px solid var(--border-subtle);
 }
 .harness-table select {
-  width: 100%;
+  width: min(100%, 130px);
   min-height: 30px;
   background: var(--bg-input);
   color: var(--text-secondary);
@@ -4143,6 +4143,8 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
 .harness-switch[aria-checked="true"] i { background: var(--status-good); }
 .harness-switch[aria-checked="true"] i::after { transform: translateX(10px); }
 @container (max-width: 510px) {
+  .runtime-choice .config-field { flex: 1 1 138px; min-width: 0; }
+  .runtime-choice button { flex: 0 0 auto; }
   .harness-table colgroup { display: none; }
   .harness-table tr { display: grid; grid-template-columns: minmax(0, 1fr) 82px 80px; align-items: center; }
   .harness-table thead th:last-child { display: none; }
