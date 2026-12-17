@@ -157,6 +157,7 @@ type Scope = {
   resultRunId?: string;
   resultDiagnosisSystemId?: string;
   handlingRunFault?: boolean;
+  handlingResourceRequest?: boolean;
   configurationTargetIds?: ReadonlySet<string>;
   onConfigurationChecked?: (unitId: string, readiness: Record<string, unknown>) => void | Promise<void>;
   onQuestion?: (question: ForemanQuestion) => void | { paused: boolean; answer?: unknown } | Promise<void | { paused: boolean; answer?: unknown }>;
@@ -177,6 +178,26 @@ export function configurationFaultTargets(metadata: Record<string, unknown>): Re
   return new Set(metadata.configuration_targets.filter(object).flatMap(({ unitId }) => typeof unitId === "string" ? [unitId] : []));
 }
 const identifier = productionId;
+function canRebuild(scope: Scope) {
+  return Boolean(scope.ownsClaim && (scope.handlingRunFault || scope.handlingResourceRequest) && scope.canWrite?.());
+}
+
+function readRebuildReceipt(value: unknown, args: Record<string, unknown>) {
+  if (!object(value)) return;
+  const { id, status, sourceRunId, sourceUnitRunId, sourceAttempt, graphReleaseId, idempotent } = value;
+  if (!identifier(id) || !identifier(status) || !identifier(graphReleaseId) || typeof idempotent !== "boolean"
+    || !identifier(sourceRunId) || sourceRunId !== args.runId || id === sourceRunId
+    || !identifier(sourceUnitRunId) || sourceUnitRunId !== args.unitRunId
+    || typeof sourceAttempt !== "number" || sourceAttempt !== args.attempt) return;
+  return { id, status, sourceRunId, sourceUnitRunId, sourceAttempt, graphReleaseId, idempotent };
+}
+
+function isRunError(op: string, code: unknown): code is string {
+  if (typeof code !== "string" || !["business.run", "business.run.retry", "business.run.rebuild"].includes(op)) return false;
+  if (code === "FORBIDDEN_SCOPE" || code === operatorFaultVerificationUnavailable) return true;
+  return op === "business.run" ? code === "BUSINESS_RUN_PARAMETERS_INVALID" || code === "BUSINESS_RUN_CONTRACT_INVALID"
+    : code.startsWith("RUN_REBUILD_");
+}
 const text = (value: unknown): value is string => typeof value === "string" && Boolean(value.trim());
 const reference = (value: unknown): value is string =>
   text(value) && !/^(?:[\\/]|[a-z]:[\\/]|(?:file|vault|secret):)/i.test(value.trim());
@@ -404,10 +425,14 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   if (projectScopedRun && scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
   const path = "/api/v1/business-systems/" + systemId;
   const projectScope = scope.projectId ? "?project_id=" + encodeURIComponent(scope.projectId) : "";
-  if (op === "business.run.retry" || op === "business.run.wait_external") {
+  if (op === "business.run.retry" || op === "business.run.wait_external" || op === "business.run.rebuild") {
     const { runId, unitRunId, attempt } = args;
     if (!identifier(runId) || !identifier(unitRunId) || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) return;
     if (scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
+    if (op === "business.run.rebuild") {
+      if (!canRebuild(scope) || Object.keys(args).some(key => !["systemId", "runId", "unitRunId", "attempt"].includes(key))) return;
+      return { method: "POST", path: path + "/runs/" + encodeURIComponent(runId) + "/rebuild" };
+    }
     if (op === "business.run.wait_external") {
       const { dependency, wakeAt, wakeOnEvidenceChange } = args;
       if (!text(dependency) || typeof wakeAt !== "string" || typeof wakeOnEvidenceChange !== "boolean") return;
@@ -935,10 +960,12 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     let researchCalls = 0;
     let questionPending = false;
     let faultRetryAccepted = false;
+    let rebuildAccepted: ReturnType<typeof readRebuildReceipt>;
     const execute = async (command: CtlRequest, recordEffect: (effect: string) => void): Promise<CtlResponse> => {
         const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
         if (faultRetryAccepted) return denied(id, "FOREMAN_RETRY_ACCEPTED", "原任务已重新调度，由平台跟进验收结果。");
+        if (rebuildAccepted) return denied(id, "FOREMAN_REBUILD_ACCEPTED", "已按新业务图重建运行，由平台跟进验收结果。");
         if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
         if (op === "business.question.answer") {
           if (!scope.onQuestionAnswer || scope.readOnly || !scope.canWrite?.()) return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", "当前轮次没有可回答的工位问题或未获写入授权");
@@ -997,6 +1024,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (scope.projectId && (entry.op.startsWith("maintenance.source.") || ["maintenance.releases", "maintenance.release", "maintenance.rollback"].includes(entry.op))) return false;
             if (entry.op === "foreman.diagnostics.get") return Boolean(scope.diagnostics);
             if (entry.op === "business.run.wait_external") return Boolean(scope.handlingRunFault);
+            if (entry.op === "business.run.rebuild") return canRebuild(scope);
+            if (entry.op === "business.run" && scope.handlingResourceRequest) return false;
             if (entry.op === "business.operator.ensure" && (!scope.projectId || !scope.ownsClaim)) return false;
             if (scope.projectId && ["factory.link.connect", "factory.link.disconnect", "business.operator.create"].includes(entry.op)) return false;
             if (entry.op === "business.permission.respond") return Boolean(scope.permissionSignal);
@@ -1236,6 +1265,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           }
           if (op === "business.run") {
             if (scope.canWrite?.() === false) return refusePlanWrite();
+            if (scope.handlingResourceRequest) {
+              return denied(id, "RESOURCE_RUN_SCOPE_REQUIRED", "资源申请轮次只能处理原申请。若主 Machine 绑定已更换，请用 business.run.rebuild 关联原运行、工位和尝试编号。");
+            }
             if (mode !== undefined && mode !== "debug" && mode !== "start") {
               return denied(id, "FACTORY_RUN_MODE_INVALID", "mode 须为 debug 或 start", { field: "mode" });
             }
@@ -1285,13 +1317,13 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             const verification = args.verificationFor as Omit<OperatorFaultVerification, "inboxId"> | undefined;
             if (verification) runVerifications.set(businessRequest, { ...verification, inboxId: scope.inboxId });
           }
-          if (op === "business.run.retry" || op === "business.run.wait_external") {
+          if (op === "business.run.retry" || op === "business.run.wait_external" || op === "business.run.rebuild") {
             const { runId, unitRunId, attempt } = args as unknown as Omit<OperatorFaultVerification, "inboxId">;
             runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
             runVerifications.set(businessRequest, { runId, unitRunId, attempt, inboxId: scope.inboxId });
           }
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
-          if (setupOperations.has(op) || op === "business.run" || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update") {
+          if (setupOperations.has(op) || op === "business.run" || op === "business.run.rebuild" || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update") {
             bindingScopes.set(businessRequest, { inboxId: scope.inboxId, projectId: scope.projectId, foremanProfileId: scope.foremanProfileId });
           }
           if (scope.configurationTargetIds && (op === "platform.harness.configure" || op === "platform.harness.preview")) {
@@ -1318,8 +1350,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
                     (_key, item) => typeof item === "string" ? (scope.redactText?.(item) ?? item) : item));
                   return denied(id, payload.code, detail, visible);
                 }
-                if (op === "business.run" && (payload.code === "BUSINESS_RUN_PARAMETERS_INVALID" || payload.code === "BUSINESS_RUN_CONTRACT_INVALID" || payload.code === "FORBIDDEN_SCOPE"
-                  || payload.code === operatorFaultVerificationUnavailable)) {
+                if (isRunError(op, payload.code)) {
                   const field = typeof payload.field === "string" ? (scope.redactText?.(payload.field) ?? payload.field).slice(0, 192) : undefined;
                   return denied(id, payload.code, detail, field ? { field } : undefined);
                 }
@@ -1332,6 +1363,11 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
               }
             } catch { /* Preserve the stable status-only error when the response is not JSON. */ }
             return denied(id, "FOREMAN_OPERATION_FAILED", `业务操作失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`);
+          }
+          if (op === "business.run.rebuild") {
+            const result = readRebuildReceipt(await response.json().catch(() => undefined), args);
+            if (!result) return denied(id, "RUN_REBUILD_RECEIPT_INVALID", "重建回执缺少原尝试、新运行或业务图标识，须先核对运行记录。");
+            return { id, ok: true, result, error: null };
           }
           const result = reported(op, await response.json(), operations);
           if (op === "business.units" && typeof args.unitId === "string" && scope.configurationTargetIds?.has(args.unitId) && Array.isArray(result)) {
@@ -1369,6 +1405,10 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
       responseMode: 0o644,
       afterResponse: async (command, response) => {
         if (command.op === "operator.signal" && response.ok && questionPending) await scope.onQuestionAccepted?.();
+        if (command.op === "business.run.rebuild" && response.ok) {
+          rebuildAccepted = readRebuildReceipt(response.result, command.args);
+          if (rebuildAccepted) scope.onFaultRetryAccepted?.();
+        }
         if (command.op === "business.run.retry" && response.ok && scope.handlingRunFault && scope.onFaultRetryAccepted) {
           // Only a committed retry transfers control to the existing fault-verification lifecycle.
           faultRetryAccepted = true;
@@ -1382,6 +1422,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
       get operationCount() { return operationCount; },
       get questionPending() { return questionPending; },
       get faultRetryAccepted() { return faultRetryAccepted; },
+      get rebuildAccepted() { return rebuildAccepted; },
       flush: () => server.pollOnce(),
       stop: () => { active = false; return stopped ??= server.stop(); },
       remove: () => rmSync(root, { recursive: true, force: true, maxRetries: 3 }),

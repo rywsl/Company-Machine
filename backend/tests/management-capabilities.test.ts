@@ -4,7 +4,10 @@ import { createAsyncApp } from "../src/async-server";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { browserMailboxInbox, foremanMailboxResourceScope, openForemanMailbox } from "../src/foreman-mailbox";
+import {
+  browserMailboxInbox, foremanMailboxBindingScope, foremanMailboxOperation, foremanMailboxResourceScope,
+  foremanMailboxRunSystems, foremanMailboxRunVerification, openForemanMailbox,
+} from "../src/foreman-mailbox";
 import { businessResourceRoutes, businessResourceSignal } from "../src/business-resource-grants";
 import { operatorLoginSignal } from "../src/operator-browser-login";
 import { createUnitRunOwner } from "../src/unit-run-owner";
@@ -40,6 +43,91 @@ test("the management catalog covers Foreman, Machine development and maintenance
   expect(promptText("en-US", "foreman.planContract")).toContain("Mailbox requests are control-plane communication");
   expect(managementCapabilities.get("research.browser.open")?.description).toContain("匿名");
   for (const field of ["tools","usesPostgres"]) expect(managementCapabilities.get("business.machine.publish")?.parameters.optional).toContain(field);
+});
+
+const rebuildOperation = "business.run.rebuild";
+const originalAttempt = { systemId: "factory", runId: "original", unitRunId: "unit-run", attempt: 2 };
+const rebuildScope = {
+  inboxId: "turn", systems: new Set(["factory", "unrelated"]), projectId: "project", foremanProfileId: "profile",
+  projectSystem: () => "factory", ownsClaim: () => true, canWrite: () => true,
+};
+
+test("run rebuild requires an active writable fault or resource turn and immutable original attempt", async () => {
+  let calls = 0;
+  const unexpected = async () => { calls++; return new Response(null, { status: 400 }); };
+  await Promise.all([
+    {}, { ownsClaim: undefined, handlingRunFault: true }, { handlingRunFault: true, readOnly: true },
+    { handlingRunFault: true, configurationTargetIds: new Set(["unit"]) },
+    { handlingResourceRequest: true, canWrite: () => false }, { handlingRunFault: true, ownsClaim: () => false },
+  ].map(async restrictions => {
+    const mailbox = openForemanMailbox({ ...rebuildScope, ...restrictions }, unexpected);
+    try {
+      const options = { ctl: mailbox.root, timeoutMs: 3000, pollIntervalMs: 5 };
+      const help = await request("management.help", { op: rebuildOperation }, options);
+      if (restrictions.ownsClaim?.() === false) expect(help.error?.code).toBe("FOREMAN_CLAIM_LOST");
+      else expect(help).toMatchObject({ result: { items: [{ available: false }] } });
+      expect((await request(rebuildOperation, originalAttempt, options)).ok).toBe(false);
+    } finally { await mailbox.stop(); mailbox.remove(); }
+  }));
+  const mailbox = openForemanMailbox({ ...rebuildScope, handlingResourceRequest: true }, unexpected);
+  try {
+    const options = { ctl: mailbox.root, timeoutMs: 3000, pollIntervalMs: 5 };
+    expect(await request("management.help", { op: "business.run" }, options)).toMatchObject({ result: { items: [{ available: false }] } });
+    expect(await request("business.run", { systemId: "factory" }, options)).toMatchObject({ error: { code: "RESOURCE_RUN_SCOPE_REQUIRED" } });
+    await Promise.all([{ systemId: "unrelated" }, { attempt: 0 }, { attempt: "2" }, { attempt: 1.5 }, { runId: "../other" },
+      { unitRunId: "" }, { parameters: {} }, { inputs: [] }, { bypass: true }, { inboxId: "another" }].map(async override => {
+      expect(await request(rebuildOperation, { ...originalAttempt, ...override }, options)).toMatchObject({ error: { code: "FOREMAN_OPERATION_INVALID" } });
+    }));
+    expect(calls).toBe(0);
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
+
+test("run rebuild preserves scope and errors and closes the turn only after a committed linked receipt", async () => {
+  for (const idempotent of [false, true]) {
+    let closed = 0, calls = 0;
+    const receipt = { id: "replacement", status: "queued", graphReleaseId: "release", idempotent,
+      sourceRunId: "original", sourceUnitRunId: "unit-run", sourceAttempt: 2 };
+    const mailbox = openForemanMailbox({
+      ...rebuildScope, handlingResourceRequest: !idempotent, handlingRunFault: idempotent, onFaultRetryAccepted: () => { closed++; },
+      mutate: async ({ id }, apply) => {
+        const response = await apply({ fetchBusiness });
+        if (response.ok && calls === 3) return { id, ok: false, result: null, error: { code: "FOREMAN_CLAIM_LOST", message: "commit refused" } };
+        return response;
+      },
+    }, fetchBusiness);
+    async function fetchBusiness(req: Request) {
+      expect(foremanMailboxOperation(req)).toBe(rebuildOperation);
+      expect(foremanMailboxRunVerification(req)).toEqual({ inboxId: "turn", runId: "original", unitRunId: "unit-run", attempt: 2 });
+      expect(foremanMailboxRunSystems(req)).toEqual(new Set<string>());
+      expect(foremanMailboxBindingScope(req)).toEqual({ inboxId: "turn", projectId: "project", foremanProfileId: "profile" });
+      expect(new URL(req.url).pathname).toBe("/api/v1/business-systems/factory/runs/original/rebuild");
+      expect(req.method).toBe("POST");
+      expect(await req.text()).toBe("");
+      calls++;
+      if (calls === 1) return Response.json({ code: "RUN_REBUILD_UNSAFE", message: "unsafe replay", field: "attempt" }, { status: 409 });
+      if (calls === 2) return Response.json({ ...receipt, sourceAttempt: 1 });
+      return Response.json({ ...receipt, internal: "hidden" }, { status: 202 });
+    }
+    try {
+      const options = { ctl: mailbox.root, timeoutMs: 3000, pollIntervalMs: 5 };
+      const rebuild = () => request(rebuildOperation, originalAttempt, options);
+      expect(await request("management.help", { op: rebuildOperation }, options)).toMatchObject({ result: { items: [{
+        available: true, parameters: { required: Object.keys(originalAttempt), optional: [] },
+        parameterSchema: { properties: { attempt: { type: "integer", minimum: 1 } } },
+      }] } });
+      expect(await rebuild()).toMatchObject({ error: { code: "RUN_REBUILD_UNSAFE", message: "unsafe replay", detail: { field: "attempt" } } });
+      expect(await rebuild()).toMatchObject({ error: { code: "RUN_REBUILD_RECEIPT_INVALID" } });
+      expect(await rebuild()).toMatchObject({ error: { code: "FOREMAN_CLAIM_LOST" } });
+      expect(closed).toBe(0);
+      expect(mailbox.rebuildAccepted).toBeUndefined();
+      expect((await rebuild()).result).toEqual(receipt);
+      expect(await request("business.run.show", originalAttempt, options)).toMatchObject({ error: { code: "FOREMAN_REBUILD_ACCEPTED" } });
+      expect(mailbox.rebuildAccepted).toEqual(receipt);
+      expect(mailbox.faultRetryAccepted).toBe(false);
+      expect(closed).toBe(1);
+      expect(calls).toBe(4);
+    } finally { await mailbox.stop(); mailbox.remove(); }
+  }
 });
 
 test("resource help and mailbox preflight agree on QR login and conditional resource fields", async () => {

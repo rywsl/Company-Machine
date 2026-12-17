@@ -159,6 +159,14 @@ const entries: Capability[] = [
   },
   capability("business.run.show", "read", "run", "systemId runId", "unitRunId"),
   capability("business.run.retry", "write", "run", "systemId runId unitRunId attempt", "", "business.run.show"),
+  {
+    ...capability("business.run.rebuild", "write", "run", "systemId runId unitRunId attempt", "", "business.run.show business.architecture"),
+    description: "仅限原故障或资源申请轮次。主 Machine 绑定已更换时，用原输入在新业务图上重建。相同尝试只关联一个新运行。若平台拒绝重放，禁止另起运行绕过检查。",
+    parameterSchema: { type: "object", required: ["systemId", "runId", "unitRunId", "attempt"], properties: {
+      systemId: { type: "string" }, runId: { type: "string" }, unitRunId: { type: "string" }, attempt: { type: "integer", minimum: 1 },
+    } },
+    examples: [{ systemId: "factory", runId: "original-run", unitRunId: "original-unit-run", attempt: 1 }],
+  },
   capability("business.run.wait_external", "write", "run", "systemId runId unitRunId attempt dependency wakeAt wakeOnEvidenceChange", "", "business.run.show"),
   capability("business.action.retry", "write", "run", "systemId runId unitRunId actionId", "", "business.run.show"),
   capability("business.improvements", "read", "system", "systemId"),

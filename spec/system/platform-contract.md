@@ -10,6 +10,8 @@
 
 - 实现：`backend/src/platform-contract.ts#writePlatformContract`
 - 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
+- 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
+- 实现：`backend/src/management-capabilities.ts#managementCapabilityDocument`
 - 实现：`backend/src/operator-machines.ts#operatorTask`
 - 实现：`backend/src/operator-tools.ts#createOperatorTools`
 - 实现：`backend/src/run-work-log.ts#scriptMachineCall`
@@ -24,6 +26,8 @@
 
 ## 3. 接口
 
+厂长在原主 Machine 故障或资源申请轮次内，可用 `management.help` 查询 `business.run.rebuild`。邮箱只接受 `systemId`、`runId`、`unitRunId` 和正整数 `attempt`。平台从当前领取权传递轮次与项目范围，校验原申请，沿用平台保存的输入。资源申请轮不能通过 `business.run` 另起运行。
+
 契约根由 `MAO_PLATFORM_CONTRACT_ROOT` 指定，在容器内只读挂载到 `/factory/ctl/platform`。入口为 `AGENTS.md`，按需读取 `contract/`。厂长使用[受信邮箱](foreman.md)。Operator 通过 `MAO_OPERATOR_MAILBOX` 访问 `operator.signal`、`operator.task.get`、`machine.list`、`machine.call`、`machine.exec` 和授权工具。
 
 ## 4. 数据格式
@@ -35,6 +39,8 @@
 - 独立质检 Machine 可在默认导出函数中通过 `reviewFiles` 读取本次送审附件。每项包含原始路径标签 `path`、运行时可读路径 `localPath`、SHA-256 摘要 `digest` 和字节数 `size`。没有附件时省略该字段。普通调用传入的 `input.reviewFiles` 只属于业务输入，不能获得文件访问权。
 
 ## 5. 行为
+
+主 Machine 绑定更换后，重建回执返回新运行 `id`、`status`、`graphReleaseId`、`idempotent` 以及原尝试的 `sourceRunId`、`sourceUnitRunId`、`sourceAttempt`。同一尝试的重复请求复用关联运行。邮箱写出已提交且来源匹配的回执后结束本轮，后续验收交回平台。调度受理不代表业务产物已经通过验收。
 
 1. 厂长用 `business.machine.publish` 指定 `systemId`、`projectId`、`sourceId`、`name` 和相对 `entrypoint`，可声明 `tools` 和 `usage`。发布固定源码，指定同一 `unitId` 更新时沿用共享状态。
 2. 默认 `access=system`。可调用的就绪 Machine 还可通过 `access=factory` 或有效资源绑定提供跨系统访问。`machine.call` 执行工具，`machine.exec` 执行受管命令。脚本日志本身不触发调用。
@@ -54,6 +60,8 @@
 
 ## 6. 错误
 
+重建被拒时保留 `RUN_REBUILD_*` 错误码。遇到 `RUN_REBUILD_UNSAFE` 须停止自动重放。回执缺字段或指向其他尝试时返回 `RUN_REBUILD_RECEIPT_INVALID`，当前轮次可继续核对运行状态。
+
 失效或不支持的邮箱操作会被拒绝。`tool.list` 将 `tool.html.print` 标为 `MACHINE_ONLY_OUTPUT`，直接调用报 `OPERATOR_TOOL_FORBIDDEN`。调用方失去领取权后不能继续提交共享状态。
 
 送审文件无法读取、引用无效、摘要或大小不符时，在执行入口前返回 `AUTHORED_MACHINE_REVIEW_FILE`。
@@ -61,6 +69,9 @@
 质检授权、尝试或独立性核对失败返回 `AUTHORED_MACHINE_REVIEW_FORBIDDEN`。质检返回业务产物时拒绝提交并报告 `AUTHORED_MACHINE_REVIEW_PRODUCTS`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/management-capabilities.test.ts#run rebuild requires an active writable fault or resource turn and immutable original attempt`
+- 验收：`backend/tests/management-capabilities.test.ts#run rebuild preserves scope and errors and closes the turn only after a committed linked receipt`
 
 - 验收：`backend/tests/authored-machine.test.ts#shared production registers only in the caller project and retry reuses the original proof`
 - 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`
