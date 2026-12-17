@@ -82,6 +82,8 @@ Qwen Code 厂长可使用本配置保存的 API Key。默认通过 `OPENAI_API_K
 
 申请示例为 `{"name":"SEARCH_BROWSER","entry":"https://example.org/login","purpose":"读取搜索结果"}`。请将地址替换为实际站点的 HTTPS 登录页，移除查询参数和片段。邮箱返回 `available` 时使用返回的 `sessionId` 继续操作。该会话仍提示登录时，带上 `reauthorize: true` 和新 `requestId` 重新申请。若还需绑定特定 Machine，请附上 `machineId`。工位技能支持根目录 `SKILL.md`，同一目录中的文件名不能仅靠大小写区分。
 
+普通资源申请会在厂长本轮结束时核对绑定。若申请仍未解决，请核对申请中的资源名、工位与授权状态，再重试原待办。运行启动时已确定交付用的主 Machine。若已换成新 ID，需按新架构重建运行，使用旧名称绑定新 Machine 无法恢复原任务。
+
 Operator 的原生工具只能对当前领取且已有权限的操作申请单次允许。修改只读项目来源会转交厂长审核。收到 `operator-permission-unverified` 时，改用已授权的工位邮箱，或提交具体的沙箱权限申请。看到重复调用提示时，先核对第一次调用的回执。
 
 故障需要等待外部条件时，厂长可在当前故障轮通过 `management.help` 查询 `business.run.wait_external`，填写依赖、唤醒时间与证据变化条件，并核对返回的等待记录。

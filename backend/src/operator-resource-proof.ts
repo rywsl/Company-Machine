@@ -1,0 +1,110 @@
+import { authoredMachineForCaller } from "./authored-machine";
+import { browserMachineDefinition } from "./browser-machine";
+import type { BusinessUnit } from "./models";
+import type { PermissionSignalRow } from "./operator-permission-feedback";
+import { readBusinessArchitecture } from "./production-architecture";
+import { frozenProduction } from "./production-delivery";
+import { primaryMachineReadiness } from "./production-machine";
+import { resourceTurnReply } from "./foreman-resource-reply";
+
+export function operatorResourceRequest(signal: PermissionSignalRow) {
+  return signal.requires_action && signal.kind === "resource_request" && signal.required_resource !== "project-source"
+    && ["harness", "script"].includes(signal.source);
+}
+
+export const resourceRequestPredicate = `signal.kind='resource_request' AND signal.source IN ('harness','script') AND signal.requires_action=1
+  AND (signal.required_resource IS NULL OR signal.required_resource<>'project-source')`;
+
+export const operatorResourceTurn = `SELECT 1 FROM operator_foreman_signals signal
+  WHERE signal.foreman_inbox_id=? AND signal.id=? AND signal.run_id=? AND signal.unit_run_id=? AND ${resourceRequestPredicate}`;
+
+// A turn may publish a Machine, edit the graph and bind unrelated resources.
+// Only this attempt's request can authorize a transition out of its wait.
+export const operatorResourceWait = `
+  SELECT signal.id,signal.required_resource,signal.unit_id,signal.run_id,signal.unit_run_id,signal.business_system_id,
+    unit.attempt,unit.production_contract,run.status AS run_status,system_row.metadata AS system_metadata
+  FROM operator_foreman_signals signal
+  JOIN foreman_outbox inbox ON inbox.id=signal.foreman_inbox_id
+  JOIN action_requests action ON action.source='operator_signal' AND action.source_id=signal.id
+    AND action.foreman_inbox_id=inbox.id AND action.run_id=signal.run_id AND action.unit_run_id=signal.unit_run_id
+  JOIN unit_runs unit ON unit.id=signal.unit_run_id AND unit.unit_id=signal.unit_id AND unit.run_id=signal.run_id
+  JOIN business_runs run ON run.id=unit.run_id AND run.business_system_id=signal.business_system_id
+  JOIN business_systems system_row ON system_row.id=run.business_system_id AND system_row.status='active'
+  JOIN business_units op ON op.id=unit.unit_id AND op.kind='operator' AND op.business_system_id=run.business_system_id
+    AND (op.project_id=signal.project_id OR (op.project_id IS NULL AND signal.project_id IS NULL))
+  WHERE inbox.id=? AND inbox.status='claimed' AND action.status='open' AND op.status<>'archived'
+    AND ${resourceRequestPredicate} AND signal.status IN ('queued','acknowledged')
+    AND unit.waiting_foreman_id=inbox.id AND unit.status='waiting_resources' AND unit.error='waiting-foreman-action'
+    AND (signal.attempt=unit.attempt OR signal.attempt IS NULL) AND run.status IN ('queued','running','failed','paused')`;
+
+export type ResourceWait = {
+  id: string; required_resource: string | null; unit_id: string; run_id: string; unit_run_id: string;
+  business_system_id: string; attempt: number; production_contract: string | null; run_status: string; system_metadata: string;
+};
+
+export type ResourceProof = { name: string; kind: string; resourceId: string };
+
+export const operatorResourceProof = `
+  SELECT proof.name,proof.kind,proof.resource_id AS "resourceId"
+  FROM business_resource_resolutions proof
+  JOIN business_resource_grants binding ON binding.unit_id=? AND binding.binding_name=proof.name
+    AND binding.kind=proof.kind AND binding.resource_id=proof.resource_id AND binding.revoked_at IS NULL
+  WHERE proof.signal_id=? AND (proof.name=? OR proof.resource_id=?)
+    AND (proof.kind='browser_account' OR (proof.kind='secret' AND EXISTS (
+      SELECT 1 FROM secret_requests item WHERE item.id=proof.resource_id AND item.status='available'))
+      OR (proof.kind='machine' AND EXISTS (
+      SELECT 1 FROM business_units machine JOIN business_systems owner_system ON owner_system.id=machine.business_system_id
+      WHERE machine.id=proof.resource_id AND owner_system.status='active' AND machine.kind='machine' AND machine.status='ready')))`;
+
+export function requestedBinding(wait: ResourceWait, proof: ResourceProof) {
+  const name = wait.required_resource;
+  if (!name || (name !== proof.name && name !== proof.resourceId)) return false;
+  if (name === frozenProduction(wait)?.primaryMachineId) return proof.kind === "machine" && name === proof.resourceId;
+  return true;
+}
+
+export const rebuiltTurn = `SELECT link.run_id,link.verified_at,replacement.status
+  FROM operator_run_rebuilds link JOIN business_runs replacement ON replacement.id=link.run_id
+  WHERE link.source_inbox_id=?`;
+export type RebuiltTurn = { run_id: string; verified_at: string | null; status: string };
+
+export function rebuiltResourceOutcome(row: RebuiltTurn) {
+  return {
+    businessStatus: row.verified_at ? "verified" as const : "verification_pending" as const,
+    reason: row.verified_at ? "operator-fault-verified" : "operator-resource-rebuilt",
+    body: resourceTurnReply({ status: "rebuilt", replacementRunId: row.run_id, replacementStatus: row.status,
+      verified: !!row.verified_at }),
+  };
+}
+
+export const resumeResourceWait = `UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
+  WHERE id=? AND run_id=? AND attempt=? AND waiting_foreman_id=? AND status='waiting_resources' AND error='waiting-foreman-action'`;
+
+export function resourceTurnOutcome(wait: ResourceWait | null,
+  proof?: ResourceProof | null, primary?: BusinessUnit, granted?: BusinessUnit) {
+  const blocked = (reason = "operator-resource-unverified") => ({
+    businessStatus: "blocked_input" as const, reason, binding: undefined,
+    body: resourceTurnReply({ status: "waiting", reason }),
+  });
+  if (!wait || !wait.required_resource) return blocked();
+  const contract = frozenProduction(wait);
+  let binding = proof && requestedBinding(wait, proof) ? proof : undefined;
+  if (contract) {
+    const architecture = readBusinessArchitecture({ id: wait.business_system_id, metadata: JSON.parse(wait.system_metadata) });
+    const current = architecture?.units.find(item => item.primaryOperatorId === wait.unit_id);
+    if (architecture && current?.primaryMachineId !== contract.primaryMachineId) return blocked("operator-resource-rebuild-required");
+    if (!primaryMachineReadiness(wait.business_system_id, contract, primary).ready) return blocked();
+    // Same-system primary access is inherent. Publishing the original ID can suffice without another grant.
+    if (wait.required_resource === contract.primaryMachineId) {
+      binding = { name: wait.required_resource, kind: "machine", resourceId: contract.primaryMachineId };
+    }
+  }
+  if (!binding) return blocked();
+  if (binding.kind === "machine" && binding.resourceId !== contract?.primaryMachineId &&
+      (!granted || (!authoredMachineForCaller(granted, wait.business_system_id, true) && !browserMachineDefinition(granted)))) return blocked();
+  const status = wait.run_status === "paused" ? "paused" : "queued";
+  return {
+    businessStatus: "applied" as const, reason: `operator-resource-${status}`, binding,
+    body: resourceTurnReply({ status }),
+  };
+}

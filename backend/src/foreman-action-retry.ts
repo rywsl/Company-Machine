@@ -12,7 +12,7 @@ export const waitingActionInbox = `
     AND a.source='operator_signal' AND (
       (a.status='failed' AND f.status='failed' AND receipt.outcome='failed')
       OR (a.status='waiting_human' AND f.status='done' AND f.business_status='blocked_input'
-        AND s.kind='resource_request' AND s.required_resource='project-source' AND receipt.outcome='no_change')
+        AND s.kind='resource_request' AND (s.required_resource='project-source' OR s.source IN ('harness','script')) AND receipt.outcome='no_change')
       OR (a.status='waiting_human' AND f.status='done' AND f.business_status='no_change' AND s.kind='permission_request'
         AND s.source='platform' AND s.required_resource='sandbox-network' AND receipt.outcome='no_change')
       OR (a.status='waiting_human' AND f.status='done' AND s.kind='question'
