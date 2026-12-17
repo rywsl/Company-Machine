@@ -64,7 +64,7 @@
 | `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭，复用已安装版本，持久化账号并校验目标地址。配置 `MAO_TEST_CHROME` 后用真实 Chrome 验证正式 Chrome 定位与版本固定、普通浏览无头桌面指纹（`navigator.webdriver`、User-Agent、屏幕/窗口关系）、headed 授权探针指纹、国内/国外下载镜像选择、登录、弹出标签页、高分屏截图、连续投影及断开后的页面操作、账号隔离与重启恢复；`MAO_TEST_ZHIHU=1` 时实时验收知乎问题页正常内容 |
 | `backend/tests/capability-resolution.test.ts` | 同步和异步 SANDBOX_GRANT_UNSUPPORTED capability resolution 的结构化动作、运行恢复和无镜像权限边界 |
 | `backend/tests/constitution-action.test.ts` | 同步和异步 Constitution 修改申请卡片、结构化选项和治理边界，不直接写入 Registry |
-| `backend/tests/constitution-governance.test.ts` | 核对宪法草案、发起人、原子签批、生效基线及历史记录迁移 |
+| `backend/tests/constitution-governance.test.ts` | 核对默认正文、修改方案与完整草案的厂长对话、发起人、原子签批、生效基线及历史记录迁移 |
 | `backend/tests/factory-maintenance.test.ts` | 独立宿主日志、受管服务恢复与发布探针 |
 | `backend/tests/management-capabilities.test.ts` | 厂长邮箱、CLI 和 Web 管理能力目录与实际操作契约一致 |
 | `backend/tests/foreman-skill.test.ts` | Foreman 专属按需 skill 分片、精确邮箱请求协议、原子请求 helper 及 Foreman/Operator skill 隔离 |

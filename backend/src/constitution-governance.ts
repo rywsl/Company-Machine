@@ -28,8 +28,7 @@ export function constitutionView(root: string, stored?: PlatformRecord, draft?: 
     proposalId: head?.proposalId, draft: draft?.value.draft ?? stored?.value.draft, ...(legacy && { legacyReviewRequired: true }) };
 }
 
-// The latest draft can already belong to a different round. Only the signed
-// proposal identifies the original conversation for the current constitution.
+// A later draft can replace the working copy before the host signs the proposal.
 export async function describedConstitution(db: StateDatabase | AsyncStateDatabase, current: ReturnType<typeof constitutionView>) {
   const { proposalId, ...view } = current;
   if (proposalId) {
@@ -38,8 +37,14 @@ export async function describedConstitution(db: StateDatabase | AsyncStateDataba
       LEFT JOIN foreman_outbox inbox ON inbox.id=card.source_ref
       LEFT JOIN business_talk_messages message ON message.id=inbox.message_id
       WHERE card.id=? AND card.kind='constitution_proposal'`).get(proposalId);
-    if (row && JSON.parse(row.payload).digest === view.digest) {
-      if (row.body && row.metadata && JSON.parse(row.metadata).constitution_draft === true) {
+    const payload = row && JSON.parse(row.payload);
+    if (row && payload?.digest === view.digest) {
+      if (typeof payload.natural_text === "string" && payload.natural_text.trim()) {
+        return { ...view, naturalText: redactHumanActionText(payload.natural_text)! };
+      }
+      // Older proposals only recorded full drafts in the original message.
+      const metadata = row.metadata && JSON.parse(row.metadata);
+      if (row.body && metadata?.constitution_draft === true && !metadata.constitution_change) {
         const text = row.body.replace(/^请处理新的宪法自然语言草案。用 platform\.constitution\.draft\.save 编译校验，再提交签批卡。\r?\n/, "");
         return { ...view, naturalText: redactHumanActionText(text)! };
       }
@@ -65,14 +70,35 @@ export function webConstitution(view: Awaited<ReturnType<typeof describedConstit
   };
 }
 
-export function constitutionDraftUpdate(previous: Record<string, unknown> | undefined, inboxId: string, input: Record<string, unknown>, current: ReturnType<typeof constitutionView>) {
+export async function constitutionChangeRequest(root: string, db: StateDatabase | AsyncStateDatabase, input: Record<string, unknown>) {
+  if (input.change_request === undefined) return;
+  const change = typeof input.change_request === "string" ? input.change_request.trim() : "";
+  if (!change || change.length > 2000 || Object.keys(input).some(key => key !== "change_request")) {
+    throw new FactoryError("CONSTITUTION_CHANGE_INVALID", "请单独填写修改方案，最多 2000 字。");
+  }
+  const current = await describedConstitution(db, constitutionView(root));
+  return { text: redactHumanActionText(change)!, naturalText: current.naturalText, digest: current.digest, version: current.version };
+}
+
+export function constitutionDraftUpdate(previous: Record<string, unknown> | undefined, inboxId: string | undefined, input: Record<string, unknown>,
+  current: ReturnType<typeof constitutionView>, change?: Awaited<ReturnType<typeof constitutionChangeRequest>>) {
+  if (!inboxId) {
+    if (!change) return input;
+    if (change.digest !== current.digest || change.version !== current.version) {
+      throw new FactoryError("CONSTITUTION_DRAFT_STALE", "宪法已更新，请核对后重新发送。");
+    }
+    return { natural_text: change.naturalText };
+  }
   const draft = previous?.draft as ConstitutionDraftRecord | undefined;
   const compiled = input.compiled_mrl;
+  const revised = typeof input.natural_text === "string" ? input.natural_text.trim() : "";
+  const writingRevision = typeof previous?.changeRequest === "string" && draft?.status === "pending_review";
   if (!draft || previous?.inboxId !== inboxId || typeof previous.initiator !== "string" || previous.baseDigest !== current.digest || previous.baseVersion !== current.version
-    || input.natural_text !== draft.naturalText || typeof compiled !== "string" || !compiled.trim()) {
+    || !revised || revised.length > 100_000 || (writingRevision ? revised === previous.changeRequest : input.natural_text !== draft.naturalText)
+    || typeof compiled !== "string" || !compiled.trim()) {
     throw new FactoryError("CONSTITUTION_DRAFT_STALE", "请处理当前真人发起的宪法草案");
   }
-  return { natural_text: draft.naturalText, variables: draft.variables, references: draft.references, compiled_mrl: compiled };
+  return { natural_text: revised, variables: draft.variables, references: draft.references, compiled_mrl: compiled };
 }
 
 export function constitutionProposalOrigin(previous: Record<string, unknown> | undefined, inboxId: string, source: string, current: ReturnType<typeof constitutionView>) {
@@ -81,10 +107,10 @@ export function constitutionProposalOrigin(previous: Record<string, unknown> | u
     || draft?.status !== "valid" || draft.compiledMrl !== source) {
     throw new FactoryError("CONSTITUTION_DRAFT_STALE", "请先处理当前真人发起的宪法草案");
   }
-  return previous.initiator;
+  return { initiator: previous.initiator, naturalText: draft.naturalText };
 }
 
-export function constitutionProposal(source: string, summary: string, current: ReturnType<typeof constitutionView>, initiator: string, inboxId: string | undefined, id: string) {
+export function constitutionProposal(source: string, summary: string, current: ReturnType<typeof constitutionView>, origin: { initiator: string; naturalText?: string }, inboxId: string | undefined, id: string) {
   const check = validateConstitutionMrl(source);
   if (!check.ok) return { check };
   return { check, card: {
@@ -93,7 +119,8 @@ export function constitutionProposal(source: string, summary: string, current: R
     summary,
     detail: `已通过 MRL 静态检查（${check.rules} 条规则，${check.limits.length} 项数值上限）。`,
     sourceRef: inboxId,
-    payload: { source, previous_source: current.source, base_digest: current.digest, base_version: current.version, initiator, digest: check.digest, rules: check.rules, limits: check.limits, inbox_id: inboxId },
+    payload: { source, previous_source: current.source, base_digest: current.digest, base_version: current.version, initiator: origin.initiator,
+      natural_text: redactHumanActionText(origin.naturalText), digest: check.digest, rules: check.rules, limits: check.limits, inbox_id: inboxId },
     answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["approve", "reject", "defer"] }, comment: { type: "string", maxLength: 2000 } } },
     idempotencyKey: `constitution-proposal:${current.version}:${current.digest}:${check.digest}:${inboxId ?? id}`,
   } };

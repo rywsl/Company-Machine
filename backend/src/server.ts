@@ -99,7 +99,7 @@ import { ownedProjectSecretRef, replaceProjectSecret } from "./project-secret-up
 import { harnessScope, defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView, describedConstitution, webConstitution } from "./constitution-governance";
+import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionChangeRequest, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView, describedConstitution, webConstitution } from "./constitution-governance";
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { buildWebMentionTree } from "./web-mentions";
 import { handleRecycleRequest, isRecycled, purgeExpiredBusinessSystems } from "./business-recycle";
@@ -3280,19 +3280,21 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!constitutionHuman && !constitutionInbox) return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
       const input = await readJson(request);
       try {
+        const change = constitutionHuman ? await constitutionChangeRequest(storageRoot, store.db, input) : undefined;
         const result = store.db.transaction(() => {
           const legacy = store.getPlatformRecord(constitutionActiveKey);
           const previous = store.getPlatformRecord(constitutionDraftKey);
           const current = constitutionView(storageRoot, legacy, previous);
-          const draftInput = constitutionInbox ? constitutionDraftUpdate(previous?.value, constitutionInbox, input, current) : input;
+          const draftInput = constitutionDraftUpdate(previous?.value, constitutionInbox, input, current, change);
           const built = buildConstitutionDraft(draftInput, current.source, store.timestamp());
           if (!built.draft) return { check: built.check, error: built.error };
           if (legacy && !store.getPlatformRecord(constitutionLegacyKey)) store.setPlatformRecord(constitutionLegacyKey, legacy);
           const queued = constitutionHuman && built.draft.status === "pending_review" ? store.enqueueForemanTalk({
-            body: built.draft.naturalText,
-            metadata: { constitution_draft: true },
+            body: change?.text ?? built.draft.naturalText,
+            metadata: { constitution_draft: true, ...(change && { constitution_change: true }) },
           }) : undefined;
           const saved = store.setPlatformRecord(constitutionDraftKey, { draft: built.draft, baseDigest: current.digest, baseVersion: current.version,
+            changeRequest: constitutionInbox ? previous?.value.changeRequest : change?.text,
             initiator: constitutionHuman ?? previous?.value.initiator, inboxId: constitutionInbox ?? queued?.envelope.id });
           const event = store.appendEvent("constitution.draft.updated", { digest: built.draft.compiledDigest, status: built.draft.status,
             by: constitutionHuman ?? "foreman", ...(constitutionInbox && { inboxId: constitutionInbox }) });
@@ -3308,7 +3310,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           ...(result.queued && { message: result.queued.message, foremanTurn: foreman.turnState(result.queued.envelope) }) });
       } catch (error) {
         if (!(error instanceof FactoryError)) throw error;
-        return response({ code: error.code, message: error.message }, 409);
+        return response({ code: error.code, message: error.message }, error.code === "CONSTITUTION_CHANGE_INVALID" ? 422 : 409);
       }
     }
     if ((url.pathname === "/api/v1/constitution" && request.method === "PUT")
@@ -3319,8 +3321,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const summary = typeof input.summary === "string" && input.summary.trim() ? redactText(input.summary.trim()).slice(0, 300) : "宪法 MRL 修订草案";
       try {
         const current = constitutionView(storageRoot, store.getPlatformRecord(constitutionActiveKey));
-        const initiator = constitutionInbox ? constitutionProposalOrigin(store.getPlatformRecord(constitutionDraftKey)?.value, constitutionInbox, source, current) : constitutionHuman!;
-        const proposed = constitutionProposal(source, summary, current, initiator, constitutionInbox, store.uuid());
+        const origin = constitutionInbox ? constitutionProposalOrigin(store.getPlatformRecord(constitutionDraftKey)?.value, constitutionInbox, source, current) : { initiator: constitutionHuman! };
+        const proposed = constitutionProposal(source, summary, current, origin, constitutionInbox, store.uuid());
         if (!proposed.card) return response({ code: "CONSTITUTION_MRL_INVALID", diagnostics: proposed.check.diagnostics }, 422);
         const card = store.createHumanActionCard(proposed.card);
         events.publish("human-action.created", { id: card.id, kind: card.kind, status: card.status });
