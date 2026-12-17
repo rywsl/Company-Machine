@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { foremanQuestionFromSignal, openForemanMailbox } from "../src/foreman-mailbox";
 import { writePlatformContract } from "../src/platform-contract";
+import { promptText } from "../src/prompt-catalog";
 
 test("stages the Foreman skill index, fragments and mailbox helper only for Foreman", () => {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-skill-"));
@@ -14,6 +15,13 @@ test("stages the Foreman skill index, fragments and mailbox helper only for Fore
     expect(readFileSync(join(foreman, "contract", "foreman", "research.md"), "utf8")).toContain("is optional");
     expect(readFileSync(join(foreman, "contract", "foreman", "research.md"), "utf8")).toContain("Do not send a Markdown link");
     expect(readFileSync(join(foreman, "foreman-mailbox.mjs"), "utf8")).toContain("JSON.stringify({ id, op, args })");
+    const business = readFileSync(join(foreman, "contract", "foreman", "business.md"), "utf8");
+    for (const guide of [business, promptText("en-US", "foreman.nativeBusinessContract"), promptText("zh-CN", "foreman.nativeBusinessContract")]) {
+      expect(guide).toMatch(/systemInputs.*inputs.*schema\.type=string/);
+      expect(guide).toMatch(/inputMode=manual.*inputMode=material.*parameters.*materialInputs/);
+      expect(guide).toMatch(/business\.graph[^.。]*business\.run\.parameters.*parameters.*key.*type.*required/);
+      expect(guide).toMatch(/declared=true.*(?:neither manual entry nor fulfillment of required materials|不能证明可手填或必需物料已满足)/);
+    }
 
     const operator = writePlatformContract(join(root, "operator"), "operator");
     expect(existsSync(join(operator, "contract", "foreman"))).toBe(false);

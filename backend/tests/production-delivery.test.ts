@@ -77,6 +77,34 @@ async function fixture(mode: string, existing?: SqliteStore | AsyncBusinessStore
   return { store, system, machine, arch, publish, start, claim, produce, finish };
 }
 
+test("mixed manual values and required material ports bind together and still reject missing materials", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, machine, arch, publish } = await fixture(mode);
+    try {
+      const dataset = { portId: "dataset", materialKind: "raw.csv", schema: { type: "string" }, required: true };
+      arch.systemInputs = [...arch.systemInputs, { ...dataset, inputMode: "material" }];
+      arch.units[0].inputs.push(dataset);
+      await publish();
+      const input = { projectId: machine.projectId, kind: dataset.materialKind, recordType: "material" as const,
+        ref: "cas://raw-csv", status: "sealed", metadata: {} };
+      const raw = store instanceof SqliteStore ? store.addArtifact(input) : await store.createArtifact(input);
+      const ref = "material://" + raw.id;
+      const launch = async (parameters: Record<string, string>, rawInputs: string[] = [], inputs: string[] = []) => store instanceof SqliteStore
+        ? store.createBusinessRun(system.id, "manual", {}, inputs, false, {}, undefined, { parameters, rawInputs })!
+        : store.createBusinessRun({ businessSystemId: system.id, dispatch: false, parameters, rawInputs, inputs });
+      const values = { source: "春日露营" };
+      await expect(launch(values)).rejects.toThrow("缺少必填输入 dataset");
+      await expect(launch({ ...values, dataset: ref })).rejects.toThrow("未声明的运行参数");
+      await expect(launch(values, [], ["dataset=forged"])).rejects.toThrow("缺少必填输入 dataset");
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(0);
+      const run = await launch(values, [ref]);
+      const units = await store.listUnitRuns(run.id);
+      expect(units.find(unit => unit.unitId === "extract")?.inputs).toEqual(["source=春日露营", ref]);
+      expect(units.find(unit => unit.unitId === "parallel")?.inputs).toEqual([]);
+    } finally { await store.close(); }
+  }
+});
+
 test("a normal ACP end without products fails the first stage without launching the downstream agent", async () => {
   for (const mode of ["sync", "async"]) {
     const root = mkdtempSync(join(tmpdir(), "mao-production-ports-"));

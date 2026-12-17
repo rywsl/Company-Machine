@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { randomUuid } from "./legacy/foundation";
 import type { BusinessSystem, BusinessUnit } from "./models";
 import { productionArgumentError } from "./production-arguments";
+import { previewRunInputs, usableRunParameter } from "./business-run-parameters";
 import { qualityReviewerIds } from "./production-quality";
 import type { operatorConfigurationState } from "./operator-binding";
 import {
@@ -68,6 +69,10 @@ function setupSchemaHelp(systemId: string) {
 
 function diagnostics(errors: string[], architecture: BusinessArchitecture) {
   const fields = new Set<string>();
+  for (const error of errors) {
+    const path = error.match(/^systemInputs\[\d+\]\.\w+/)?.[0];
+    if (path) fields.add(path);
+  }
   for (const [i, u] of architecture.units.entries()) {
     if (errors.includes("primary operator is invalid: " + u.primaryOperatorId)) fields.add("units[" + i + "].primaryOperatorId");
     if (errors.includes("primary machine is invalid: " + u.primaryMachineId)) fields.add("units[" + i + "].primaryMachineId");
@@ -85,8 +90,10 @@ function diagnostics(errors: string[], architecture: BusinessArchitecture) {
         sources: architecture.units.filter(s => s !== u).flatMap(s => s.outputs.filter(o => o.artifactKind === p.materialKind)
           .map(o => ({ sourceUnitId: s.unitId, sourcePortId: o.portId }))) }] : []));
   const quality = errors.find(e => e.startsWith("quality:"));
+  const input = errors.find(e => e.startsWith("systemInputs["));
   return { fields: [...fields], field: [...fields][0], missingInputs,
     nextAction: quality || errors.some(e => e.startsWith("primary ")) ? "business.units" : "business.graph",
+    ...(input && { hint: input }),
     ...(quality && { hint: quality }),
     ...(missingInputs.length ? { hint: "内部输入请将上游产物端口、下游输入端口和 conversions 组装为整图，校验后一次提交 business.graph" } : {}) };
 }
@@ -102,7 +109,37 @@ export function setupRead(system: BusinessSystem, units: BusinessUnit[], project
     validation.errors = validation.errors.filter(e => full.errors.includes(e));
   }
   return { systemId: system.id, baseRevision: setupRevision(system), declared, architecture,
-    validation, ...diagnostics(validation.errors, architecture), productionUnits: architecture.units };
+    validation, ...previewRunInputs(architecture), ...diagnostics(validation.errors, architecture), productionUnits: architecture.units };
+}
+
+// Check the actual projected fields on preview AND write, including writes without a preview.
+// An unchanged legacy material port must not block unrelated edits to an existing graph.
+function checkRunInputs(candidate: BusinessArchitecture, before: BusinessArchitecture, errors: string[]) {
+  const preview = previewRunInputs(candidate);
+  const fields = new Map(preview.parameters.map(field => [field.key, field]));
+  const { roots } = resolveArchitecturePorts(candidate);
+  const previous = new Map(resolveArchitecturePorts(before).roots.flatMap(root =>
+    root.systemPorts.map(port => [port.portId, { unitId: root.unit.unitId, input: root.port, port }] as const)));
+  for (const [index, port] of candidate.systemInputs.entries()) {
+    const root = roots.find(entry => entry.systemPorts.includes(port));
+    if (!root) continue; // Port resolution already reports a missing or ambiguous target.
+    const path = "systemInputs[" + index + "]";
+    const field = fields.get(port.portId);
+    const unchanged = same(previous.get(port.portId), { unitId: root.unit.unitId, input: root.port, port });
+    if (root.port.inputMode && root.port.inputMode !== (port.inputMode ?? "manual")) {
+      errors.push(path + ".inputMode " + port.portId + " 请与目标输入的 inputMode 保持一致");
+    }
+    if (root.port.required !== false && root.systemPorts.every(p => p.required === false) && !unchanged) {
+      errors.push(path + ".required " + port.portId + " 对应必填根输入，至少一个来源须设为必填");
+    }
+    if (port.inputMode === "material" || (unchanged && !port.inputMode)) continue;
+    if (!field) {
+      errors.push(path + ".schema " + port.portId + " 无法生成手填字段。手填值请逐项声明标量端口，只有通过物料提供的输入才使用 inputMode=material");
+    } else if (!usableRunParameter(field)) {
+      errors.push(path + ".schema " + port.portId + " 没有符合约束的表单值，请核对类型、范围与候选值");
+    }
+  }
+  return preview;
 }
 
 // Hidden ports and inter-project connections are owned by the whole-system turn.
@@ -231,13 +268,15 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
     if (validation.errors.some(error => !localValidation.errors.includes(error))) return forbidden();
     validation.warnings = localValidation.warnings;
   }
-  const detail = diagnostics(validation.errors, candidate);
+  const preview = checkRunInputs(candidate, before, validation.errors);
+  const detail = { ...preview, ...diagnostics(validation.errors, candidate) };
   if (action === "validate") return { status: 200, body: { baseRevision, valid: !validation.errors.length, ...validation, architecture: candidate, ...detail } };
   if (validation.errors.length) return fail("BUSINESS_ARCHITECTURE_INVALID", "架构校验失败", 400, { ...validation, ...detail });
   const idempotent = same(before, candidate);
   const version = randomUuid();
   const revision = idempotent ? baseRevision : setupRevision({ ...system, metadata: { productionArchitecture: merged, productionSetupVersion: version } });
-  const body = { id: systemId, systemId, baseRevision: revision, idempotent, unit, conversion, architecture: candidate, validation, graph: architectureGraph(candidate) };
+  const body = { id: systemId, systemId, baseRevision: revision, idempotent, unit, conversion, architecture: candidate, validation,
+    ...preview, graph: architectureGraph(candidate) };
   if (idempotent) return { status: 200, body };
   const mappings = [...units, ...newUnits].filter(u => !projectId || u.projectId === projectId).flatMap(u => {
     const contracts = merged.units.filter(c => c.primaryOperatorId === u.id || c.primaryMachineId === u.id);

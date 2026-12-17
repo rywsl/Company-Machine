@@ -96,7 +96,7 @@ const entries: Capability[] = [
   },
   {
     ...capability("business.architecture.validate", "read", "system", "systemId", "architecture", "business.units business.architecture"),
-    description: "校验生产单元、物料/产物端口、转换 DAG、系统输入输出和 AI 可替换实现契约。拆分不足只返回 warning。数值条件写入 acceptance.criteria，例如 total >= 100。主观条件必须配置不同于主 Machine 的已发布质检 Machine（acceptance.reviewMachineId，可选 reviewTool），由它返回 passed 和非空 evidence。",
+    description: "校验生产单元、端口、转换 DAG 和 AI 可替换实现契约。核对预检返回的手填字段 parameters 与物料 materialInputs。systemInputs 每个手填值声明独立标量端口（inputMode=manual），仅通过物料提供时声明 inputMode=material。拆分不足只返回 warning。数值条件写入 acceptance.criteria，例如 total >= 100。主观条件必须配置不同于主 Machine 的已发布质检 Machine（acceptance.reviewMachineId，可选 reviewTool），由它返回 passed 和非空 evidence。",
     parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, architecture: { type: "object", description: "mao.business-architecture/1；省略时校验系统当前架构" } } },
   },
   capability("business.script.get", "read", "unit", "systemId unitId"),
@@ -140,7 +140,7 @@ const entries: Capability[] = [
   capability("business.runs", "read", "system", "systemId"),
   {
     ...capability("business.run.parameters", "read", "system", "systemId"),
-    description: "Read the current run form fields, types, constraints and choices for the production unit.",
+    description: "Read the published run form fields (parameters), types, constraints, choices and separate material inputs (materialInputs).",
   },
   {
     ...capability("business.run", "write", "system", "systemId", "inputs parameters mode verificationFor", "business.run.show business.artifacts"),

@@ -632,16 +632,17 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   if (setupOperations.has(op) && object(value) && (value.architecture || op === "business.operator.ensure")) {
     const { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, operatorReadiness, status, reviewId,
       baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
-      nextAction, hint, idempotent, unit, conversion, graph } = value;
+      parameters, materialInputs, nextAction, hint, idempotent, unit, conversion, graph } = value;
     return { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, operatorReadiness, status, reviewId,
       baseRevision, declared, architecture, validation, productionUnits, valid, errors, warnings, field, fields, missingInputs,
-      nextAction, hint, idempotent, unit, conversion, graph };
+      parameters, materialInputs, nextAction, hint, idempotent, unit, conversion, graph };
   }
   if (op === "business.run.parameters") {
     const contract = businessRunParameterContract(value);
     return {
       declared: contract.declared,
       parameters: contract.parameters,
+      materialInputs: contract.materialInputs,
       rootInputs: contract.rootInputs,
       missingExternalInputs: contract.missingExternalInputs,
       architectureWarnings: contract.architectureWarnings,
