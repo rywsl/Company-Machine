@@ -3714,13 +3714,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!role || !definition || !value) return response({ error: "role, runtime, and value are required" }, 400);
         const vaultRef = `vault://harness/${role}/${definition.id}/${business.uuid()}`;
         await storage.secret.put(vaultRef, value);
-        const model = typeof input.model === "string" && input.model.trim() ? input.model.trim() : "default";
-        const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
+        const existing = (await business.listHarnessProfiles()).find(item => item.id === `${role}:${definition.id}`);
+        const model = typeof input.model === "string" && input.model.trim() ? input.model.trim() : existing?.model || "default";
+        const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : existing?.base_url ?? "";
         const profile = await business.saveHarnessProfile({
           execution_mode: harnessScope(definition.id, undefined, getActivePlatformSettings(env)) === "local" ? "native_host" : "trusted_container",
-          ...(await business.listHarnessProfiles()).find(item => item.role === role && item.runtime === definition.id),
+          ...existing,
           runtime: definition.id, role, interface_type: harnessInterfaceForRuntime(definition.id), base_url: baseUrl, model, secret_ref: vaultRef, api_key_configured: true,
-
+          verification: undefined,
         });
         await business.appendEvent("harness.profile.saved", { id: profile.id, runtime: profile.runtime, role: profile.role });
         return response({ ok: true, profile });

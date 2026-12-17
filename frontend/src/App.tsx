@@ -1,4 +1,5 @@
 import { thinkingLabel, useThinkingOptions } from "./useThinkingOptions";
+import { containerNetwork, harnessChanged, harnessDraft, visibleVerification, type HarnessForm } from "./harness-settings";
 import { pendingActions } from "../../backend/src/pending-actions";
 import { faultReviewEvent, faultReviewLocation, webLogCategories, type WebLogCategory } from "../../backend/src/web-log-category";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1043,54 +1044,17 @@ function CanvasView({
   );
 }
 
-type HarnessForm = {
-  runtime: string;
-  interface_type: "openai" | "anthropic" | "gemini";
-  base_url: string;
-  model: string;
-  api_key: string;
-  thinking_effort: string;
-  context: string;
-  image: string;
-  network: string;
-  mode: string;
-  execution_mode: string;
-  harness_access: "standard" | "full_container";
-};
-
-function emptyHarnessForm(
-  role: string,
-  runtime: string,
-  profile?: HarnessProfile | null,
-  platformImage?: string,
-): HarnessForm {
-  return {
-    runtime: profile?.runtime ?? runtime,
-    interface_type: profile?.interface_type === "anthropic" || profile?.interface_type === "gemini"
-      ? profile.interface_type
-      : (profile?.runtime ?? runtime) === "claude-code" ? "anthropic" : (profile?.runtime ?? runtime) === "antigravity-cli" ? "gemini" : "openai",
-    base_url: profile?.base_url || (runtime === "kimi-code" ? "https://api.kimi.com/coding/v1" : ""),
-    model: profile?.model ?? "",
-    api_key: "",
-    thinking_effort: profile?.thinking_effort ?? "",
-    context: String(profile?.context ?? (role === "foreman" ? 500000 : 256000)),
-    image: profile?.image ?? platformImage ?? "",
-    network: profile?.execution_mode === "native_host" ? "bridge" : profile?.network ?? "bridge",
-    mode: role === "foreman" ? (profile?.mode ?? "resident") : "session",
-    execution_mode: profile?.execution_mode ?? "trusted_container",
-    harness_access: profile?.harness_access === "standard" ? "standard" : role === "operator" ? "full_container" : "standard",
-  };
-}
-
 function HarnessConfigPanel({
   role,
+  locale,
   bootstrap,
   initialRuntime,
   onClose,
   onSaved,
   onAskForeman,
 }: {
-  role: string;
+  role: "foreman" | "operator";
+  locale: Locale;
   bootstrap: Bootstrap;
   initialRuntime?: string;
   onClose: () => void;
@@ -1103,42 +1067,31 @@ function HarnessConfigPanel({
   );
   const runtimes = bootstrap.harnesses.filter(item => item.enabled && item.roles?.includes(role));
   const localRuntime = bootstrap.platform_settings?.runtime.provider === "local";
-  const usesLogin = (profile?: HarnessProfile) => Boolean(profile && (localRuntime || profile.execution_mode === "native_host") && !profile.base_url && !profile.api_key_configured);
   const initialRuntimeId = runtimes.find(item => item.id === initialRuntime)?.id || profiles[0]?.runtime || runtimes[0]?.id || "";
   const initialProfile = profiles.find((item) => item.runtime === initialRuntimeId);
-  const [selectedProfile, setSelectedProfile] = useState(initialProfile?.id ?? "");
-  const [profileName, setProfileName] = useState(initialProfile?.id.split(":")[2] ?? "");
-  const [selectedPresetId, setSelectedPresetId] = useState(initialProfile?.id ?? "");
-  const [localMode, setLocalMode] = useState(() => initialProfile
-    ? usesLogin(initialProfile)
-    : localRuntime || runtimes.find((item) => item.id === initialRuntimeId)?.execution_scope === "local");
-  const [form, setForm] = useState<HarnessForm>(() => {
-    const next = emptyHarnessForm(role, initialRuntimeId, initialProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
-    return localMode || localRuntime ? { ...next, execution_mode: "native_host", image: "", model: next.model || "default", harness_access: "standard" } : next;
-  });
+  const [savedProfile, setSavedProfile] = useState<HarnessProfile | null>(initialProfile ?? null);
+  const [draft, setDraft] = useState(() => harnessDraft(bootstrap, role, initialRuntimeId, initialProfile));
+  const { form, profileName, localMode, apiKeySource } = draft;
+  const [newVaultKey, setNewVaultKey] = useState("");
+  const network = containerNetwork(role, localRuntime, form);
   const thinkingOptions = useThinkingOptions(form);
   const effort = thinkingOptions?.includes(form.thinking_effort) ? form.thinking_effort : "";
   useEffect(() => {
     if (thinkingOptions && form.thinking_effort && !thinkingOptions.includes(form.thinking_effort)) {
-      setForm(current => ({ ...current, thinking_effort: "" }));
+      setDraft(current => ({ ...current, form: { ...current.form, thinking_effort: "" } }));
     }
   }, [thinkingOptions, form.thinking_effort]);
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState("");
-  const [savedProfile, setSavedProfile] = useState<HarnessProfile | null>(initialProfile ?? null);
-  const [apiKeySource, setApiKeySource] = useState(initialProfile?.api_key_configured ? initialProfile.id : "");
-  const [newVaultKey, setNewVaultKey] = useState("");
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [discoveringModels, setDiscoveringModels] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [modelQuery, setModelQuery] = useState("");
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
   const persistedProfile = profiles.find((item) => item.id === savedProfile?.id);
-  const verification =
-    (persistedProfile?.verification?.checked_at ?? "") >= (savedProfile?.verification?.checked_at ?? "")
-      ? persistedProfile?.verification ?? savedProfile?.verification
-      : savedProfile?.verification;
+  const changed = harnessChanged(harnessDraft(bootstrap, role, form.runtime, persistedProfile ?? savedProfile), draft, newVaultKey);
+  const verification = visibleVerification(changed, persistedProfile?.verification, savedProfile?.verification);
 
   useEffect(() => {
     if (!modelPickerOpen) return;
@@ -1149,100 +1102,40 @@ function HarnessConfigPanel({
     return () => document.removeEventListener("mousedown", closePicker);
   }, [modelPickerOpen]);
 
-  const update = (key: keyof HarnessForm, value: string) => setForm((current) => ({ ...current, [key]: value }));
-  const selectHarness = (runtime: string) => {
-    const harness = runtimes.find((item) => item.id === runtime);
-    if (!harness) return;
-    const profile = profiles.find((item) => item.runtime === runtime);
-    if ((localRuntime || harness.execution_scope === "local") && (!profile || usesLogin(profile))) {
-      loadLocalHarness(runtime);
-      return;
-    }
-    setLocalMode(false);
-    setSelectedProfile(profile?.id ?? "");
-    setSelectedPresetId(profile?.id ?? "");
-    setProfileName(profile?.id.split(":")[2] ?? "");
+  const update = (key: keyof HarnessForm, value: string) => setDraft(current => ({
+    ...current, form: { ...current.form, [key]: value },
+  }));
+  const loadProfile = (runtime: string, profile?: HarnessProfile) => {
     setSavedProfile(profile ?? null);
-    setApiKeySource(profile?.api_key_configured ? profile.id : "");
+    setDraft(harnessDraft(bootstrap, role, runtime, profile));
     setNewVaultKey("");
-    setCatalog(null);
-    setModelPickerOpen(false);
-    setModelQuery("");
-    setForm(emptyHarnessForm(role, runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined));
-  };
-  const loadProfile = (id: string) => {
-    const profile = profiles.find((item) => item.id === id);
-    setSelectedProfile(id);
-    setProfileName(profile?.id.split(":")[2] ?? "");
-    setSelectedPresetId(id);
-    setSavedProfile(profile ?? null);
-    setLocalMode(usesLogin(profile));
-    setApiKeySource(profile?.api_key_configured ? profile.id : "");
-    setCatalog(null);
-    setModelPickerOpen(false);
-    setModelQuery("");
-    if (profile) setForm(emptyHarnessForm(role, profile.runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined));
-  };
-  const loadPreset = (id: string) => {
-    const profile = presetProfiles.find((item) => item.id === id);
-    setSelectedPresetId(id);
-    setCatalog(null);
-    setModelPickerOpen(false);
-    setModelQuery("");
-    if (!profile) {
-      const current = profiles.find((item) => item.id === selectedProfile);
-      setApiKeySource(current?.api_key_configured ? current.id : "");
-      setLocalMode(false);
-      setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, bootstrap.trusted_foreman_image?.image ?? undefined));
-      return;
-    }
-    const next = emptyHarnessForm(role, profile.runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined);
-    setForm(next);
-    setLocalMode(usesLogin(profile));
-    setApiKeySource(profile.role === role && profile.api_key_configured ? profile.id : "");
-  };
-  const loadLocalHarness = (runtime: string) => {
-    if (!runtime) {
-      setLocalMode(false);
-      update("execution_mode", localRuntime ? "native_host" : "trusted_container");
-      return;
-    }
-    const profile = profiles.find((item) => item.runtime === runtime);
-    const next = emptyHarnessForm(role, runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined);
-    setForm({ ...next, base_url: "", image: "", execution_mode: "native_host", model: profile?.model || "default" });
-    setLocalMode(true);
-    setSelectedPresetId(profile?.id ?? "");
-    setSelectedProfile(profile?.id ?? "");
-    setProfileName(profile?.id.split(":")[2] ?? "");
-    setSavedProfile(profile ?? null);
-    setApiKeySource("");
-    setNewVaultKey("");
+    setMessage("");
     setCatalog(null);
     setModelPickerOpen(false);
     setModelQuery("");
   };
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (saving || checking || !thinkingOptions) return;
     setSaving(true);
     setMessage("");
     try {
       const result = await configureHarness({
         ...form,
+        network,
         thinking_effort: effort || null,
         role,
         profile_id: role === "operator" && profileName ? `operator:${form.runtime}:${profileName}` : undefined,
         base_url: localMode ? "" : form.base_url,
         execution_mode: localRuntime || localMode ? "native_host" : form.execution_mode,
-        image: localRuntime || localMode ? "" : form.image,
-        harness_access: role === "operator" ? localRuntime || localMode ? "standard" : form.harness_access : undefined,
+        image: network === undefined ? "" : form.image,
+        harness_access: role === "operator" ? network === undefined ? "standard" : form.harness_access : undefined,
         api_key: localMode ? undefined : newVaultKey.trim() || undefined,
         api_key_profile_id: localMode ? undefined : selectedCredential?.id,
         context: Number(form.context),
       });
-      setSavedProfile(result.profile);
-      setSelectedProfile(result.profile.id);
-      setNewVaultKey("");
-      setMessage("配置已保存，可以验证模型连通性。");
+      loadProfile(result.profile.runtime, result.profile);
+      setMessage(t(locale, "harnessSaved"));
       onSaved(result.profile, result.foreman);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "配置保存失败");
@@ -1282,6 +1175,7 @@ function HarnessConfigPanel({
     }
   };
   const selectModel = (value: string) => {
+    setMessage("");
     update("model", value);
     setModelQuery("");
     setModelPickerOpen(false);
@@ -1291,15 +1185,12 @@ function HarnessConfigPanel({
     setCatalog(null);
   };
   const verify = async () => {
-    if (!savedProfile) {
-      setMessage("请先保存配置");
-      return;
-    }
+    if (saving || checking || changed || !savedProfile) return;
     setChecking(true);
     try {
       const result = await verifyHarness(savedProfile.id);
       setSavedProfile(result.profile);
-      setMessage(result.profile.verification?.reason ?? "验证请求已提交");
+      setMessage(result.profile.verification ? "" : t(locale, "harnessVerificationRequested"));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "验证请求失败");
     } finally {
@@ -1347,7 +1238,10 @@ function HarnessConfigPanel({
       {profiles.length > 0 && (
         <label className="config-field">
           <span>已保存配置</span>
-          <select value={selectedProfile} onChange={(event) => loadProfile(event.target.value)}>
+          <select value={savedProfile?.id ?? ""} disabled={saving || checking} onChange={(event) => {
+            const profile = profiles.find(item => item.id === event.target.value);
+            loadProfile(profile?.runtime ?? form.runtime, profile);
+          }}>
             <option value="">新建配置</option>
             {profiles.map((item) => (
               <option key={item.id} value={item.id}>
@@ -1357,15 +1251,19 @@ function HarnessConfigPanel({
           </select>
         </label>
       )}
-      <form onSubmit={save} autoComplete="off">
+      <form onSubmit={save} autoComplete="off" onChange={() => setMessage("")}>
+        <fieldset disabled={saving || checking} style={{ display: "contents" }}>
         {role === "operator" && <label className="config-field">
           <span>配置名称</span>
-          <input value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="留空使用共享配置"
+          <input value={profileName} onChange={(event) => setDraft({ ...draft, profileName: event.target.value })} placeholder="留空使用共享配置"
             maxLength={64} pattern="[a-z0-9][a-z0-9._\-]*" title="使用小写英文字母、数字、点、下划线或连字符" />
         </label>}
         <label className="config-field">
           <span>Harness</span>
-          <select value={form.runtime} onChange={(event) => selectHarness(event.target.value)} required>
+          <select value={form.runtime} onChange={(event) => {
+            const runtime = event.target.value;
+            if (runtime) loadProfile(runtime, profiles.find(item => item.runtime === runtime));
+          }} required>
             <option value="">选择启用的 Harness</option>
             {runtimes.map((item) => (
               <option key={item.id} value={item.id}>{item.name}{item.execution_scope === "local" ? " · 本机配置" : ""}</option>
@@ -1378,12 +1276,11 @@ function HarnessConfigPanel({
             <span>凭据来源</span>
             <select value={localMode ? "login" : "key"} onChange={event => {
               const login = event.target.value === "login";
-              setLocalMode(login);
               setNewVaultKey("");
               setCatalog(null);
               setModelQuery("");
-              setForm(current => ({ ...current, execution_mode: "native_host", image: "", harness_access: "standard",
-                model: login ? "default" : current.model === "default" ? "" : current.model }));
+              setDraft({ ...draft, localMode: login, form: { ...form, execution_mode: "native_host", image: "", harness_access: "standard",
+                model: login ? "default" : form.model === "default" ? "" : form.model } });
             }}>
               <option value="login">使用本机登录</option>
               <option value="key">配置 API Key</option>
@@ -1428,7 +1325,7 @@ function HarnessConfigPanel({
             <span>API Key 来源</span>
             <strong className={selectedCredential ? "field-configured" : "field-unconfigured"}>{selectedCredential ? "已填写" : "未填写"}</strong>
           </span>
-          <select value={selectedCredential?.id ?? ""} onChange={(event) => setApiKeySource(event.target.value)}>
+          <select value={selectedCredential?.id ?? ""} onChange={(event) => setDraft({ ...draft, apiKeySource: event.target.value })}>
             <option value="">等待项目资源请求</option>
             {credentialProfiles
               .map((item) => (
@@ -1514,7 +1411,9 @@ function HarnessConfigPanel({
           {role === "foreman" && !localRuntime && (
             <label className="config-field">
               <span>Foreman 执行环境</span>
-              <select value={form.execution_mode} onChange={(event) => { update("execution_mode", event.target.value); if (event.target.value !== "native_host") setLocalMode(false); }}>
+              <select value={form.execution_mode} onChange={(event) => setDraft({
+                ...draft, localMode: false, form: { ...form, execution_mode: event.target.value },
+              })}>
                 <option value="trusted_container">容器</option>
                 <option value="native_host">本机</option>
               </select>
@@ -1545,14 +1444,15 @@ function HarnessConfigPanel({
             </label>
           </div>
           <div className="config-grid">
-            <label className="config-field">
-              <span>容器网络</span>
-              <select value={form.network} onChange={(event) => update("network", event.target.value)}>
-                <option value="bridge">桥接（默认联网）</option>
-                <option value="egress">受控中继</option>
-                <option value="none">离线</option>
-              </select>
-            </label>
+            {network !== undefined && <label className="config-field">
+              <span>{t(locale, "harnessNetwork")}</span>
+              {role === "foreman" ? <output>{t(locale, "harnessBridged")}</output> :
+                <select value={network} onChange={(event) => update("network", event.target.value)}>
+                  <option value="bridge">{t(locale, "harnessBridgeDefault")}</option>
+                  <option value="egress">{t(locale, "harnessEgress")}</option>
+                  <option value="none">{t(locale, "harnessOffline")}</option>
+                </select>}
+            </label>}
             <label className="config-field">
               <span title="session 是单次前台会话，resident 是 Foreman 长期值守并消费邮箱。">会话方式</span>
               <select title="选择会话方式" value={form.mode} onChange={(event) => update("mode", event.target.value)}>
@@ -1562,21 +1462,24 @@ function HarnessConfigPanel({
             </label>
           </div>
         </details>
+        </fieldset>
         <div className="config-actions">
-          <button className="primary-button" type="submit" disabled={saving || !thinkingOptions}>
-            {saving ? "保存中…" : "保存配置"}
+          <button className="primary-button" type="submit" disabled={saving || checking || !thinkingOptions}>
+            {t(locale, saving ? "harnessSaving" : "harnessSave")}
           </button>
-          <button className="secondary-button" type="button" onClick={() => void verify()} disabled={checking || !savedProfile}>
-            {checking ? "请求中…" : "验证连通性"}
+          <button className="secondary-button" type="button" onClick={() => void verify()} disabled={saving || checking || changed || !savedProfile}>
+            {t(locale, checking ? "harnessChecking" : "harnessCheck")}
           </button>
         </div>
       </form>
+      {changed && <div role="status" className="context-note">{t(locale, "harnessUnsaved")}</div>}
       {message && <div className="context-note">{message}</div>}
       {verification && (
         <div className="context-line">
-          <span>验证状态</span>
+          <span>{t(locale, "harnessVerification")}</span>
           <strong className={`status-badge ${verification.state === "verified" ? "good" : verification.state === "failed" ? "bad" : "warn"}`}>
-            {verification.state === "verified" ? "验证通过" : verification.state === "failed" ? "验证失败" : verification.state === "requested" || verification.state === "pending" ? "验证中" : "待验证"}
+            {t(locale, verification.state === "verified" ? "harnessVerified" : verification.state === "failed" ? "harnessFailed"
+              : verification.state === "requested" ? "harnessVerifying" : "harnessPending")}
           </strong>
           {verification.reason && <small className="field-hint">{verification.reason}</small>}
         </div>
@@ -3156,6 +3059,7 @@ function ComposePage({
       {!editor && harnessConfigRole && createPortal(
         <HarnessConfigPanel
           key={`${harnessConfigRole}:${harnessConfigRuntime}`}
+          locale={locale}
           role={harnessConfigRole}
           bootstrap={bootstrap}
           initialRuntime={harnessConfigRuntime}
@@ -5556,6 +5460,7 @@ export function App(): ReactElement {
               <div className="settings-harness-overlay">
                 <HarnessConfigPanel
                   key={`${harnessConfigRole}:${harnessConfigRuntime}`}
+                  locale={locale}
                   role={harnessConfigRole}
                   bootstrap={bootstrap}
                   initialRuntime={harnessConfigRuntime}
