@@ -11,6 +11,7 @@ import { projectSourceRoot, type PrepareProjectSources, type PreparedProjectSour
 import { promptText } from "./prompt-catalog";
 import type { PlatformLocale } from "./platform-settings";
 import { redactForemanText } from "./foreman-credentials";
+import { attachmentDigests, attachmentKey } from "./foreman-attachments";
 
 /** Owns both normal cleanup and completion of a source lookup after cancellation. */
 export class ForemanSources {
@@ -53,14 +54,14 @@ export class ForemanSources {
   async prepareUploads(db: StateDatabase | AsyncStateDatabase, blob: Pick<BlobProvider, "get"> | undefined,
     scope: { inboxId: string; systemId?: string; projectId?: string }, container: boolean, locale: PlatformLocale): Promise<string> {
     if (!blob || this.closed) return "";
-    // Only a persisted plan handoff may transfer an upload to another inbox.
+    // Project requests and chat attachments have distinct grants. A chat
+    // grant can only be issued by the store, never by message metadata.
     const rows = await db.query<{ business_system_id: string | null; project_id: string | null; payload: string; answer: string }>(
       `SELECT business_system_id,project_id,payload,answer FROM human_action_cards
        WHERE kind='foreman_question' AND status='answered' AND (source_ref=? OR source_ref IN
          (SELECT id FROM foreman_plans WHERE execution_id=? AND status='executing'))
        ORDER BY created_at,id`).all(scope.inboxId, scope.inboxId);
-    const facts = [];
-    let index = this.prepared?.facts.length ?? 0;
+    const uploads: { digest: string; requestId?: string; chat?: boolean }[] = [];
     for (const row of rows) {
       const payload = JSON.parse(row.payload);
       if (payload.input !== "project_upload") continue;
@@ -69,9 +70,28 @@ export class ForemanSources {
       }
       const answer = JSON.parse(row.answer);
       if (answer?.action !== "upload" || !/^sha256:[0-9a-f]{64}$/.test(answer.digest)) throw new Error("project-upload-invalid");
-      const bytes = await blob.get(answer.digest);
+      uploads.push({ digest: answer.digest, requestId: payload.requestId });
+    }
+    const key = db.dialect === "mysql" ? "`key`" : "key";
+    const grant = await db.query<{ value: string }>(`SELECT value FROM platform_kv WHERE ${key}=?`).get(attachmentKey(scope.inboxId));
+    if (grant) {
+      const owner = await db.query<{ metadata: string }>(
+        "SELECT m.metadata FROM foreman_outbox f JOIN business_talk_messages m ON m.id=f.message_id WHERE f.id=?"
+      ).get(scope.inboxId);
+      const metadata = owner && JSON.parse(owner.metadata);
+      if (!metadata || metadata.business_system_id !== scope.systemId || metadata.project_id !== scope.projectId) {
+        throw new Error("project-source-out-of-scope");
+      }
+      for (const digest of attachmentDigests(JSON.parse(grant.value))) uploads.push({ digest, chat: true });
+    }
+    const facts = [];
+    const attachments = [];
+    let index = this.prepared?.facts.length ?? 0;
+    for (const upload of uploads) {
       if (this.closed) return "";
-      if (digestBytes(bytes) !== answer.digest) throw new Error("project-upload-checksum-mismatch");
+      const bytes = await blob.get(upload.digest);
+      if (this.closed) return "";
+      if (digestBytes(bytes) !== upload.digest) throw new Error("project-upload-checksum-mismatch");
       const files = await readAuthoredProjectSourceArchive(bytes);
       if (this.closed) return "";
       const source = mkdtempSync(join(realpathSync(tmpdir()), "mao-foreman-upload-"));
@@ -84,9 +104,12 @@ export class ForemanSources {
       }
       this.container = container;
       this.uploads.push({ index: ++index, source });
-      facts.push({ requestId: payload.requestId, fileCount: files.size, path: container ? projectSourceRoot + "/" + index : source });
+      const path = container ? projectSourceRoot + "/" + index : source;
+      if (upload.chat) attachments.push({ fileCount: files.size, path });
+      else facts.push({ requestId: upload.requestId, fileCount: files.size, path });
     }
-    return facts.length ? promptText(locale, "foreman.uploadTask", { sources: JSON.stringify(facts) }) : "";
+    return (facts.length ? promptText(locale, "foreman.uploadTask", { sources: JSON.stringify(facts) }) : "")
+      + (attachments.length ? promptText(locale, "foreman.attachments", { sources: JSON.stringify(attachments) }) : "");
   }
 
   close() {
