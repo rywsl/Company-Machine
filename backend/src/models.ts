@@ -219,6 +219,7 @@ export interface ForemanEnvelope {
   businessStatus?: "not_started" | "in_progress" | "applied" | "no_change" | "blocked_environment" | "blocked_input" | "failed"
     | "diagnosis_pending" | "verification_pending" | "verified";
   businessReason?: string;
+  runtimeBlock?: { count: number; firstAt: string; lastAt: string; executionMode: "native_host" | "trusted_container" };
 }
 
 export type ActionRequestStatus = "open" | "applied" | "resolved" | "waiting_human" | "failed" | "cancelled";
@@ -278,7 +279,7 @@ export interface OperatorSignal {
   createdAt: string;
 }
 
-export type ForemanTurnState = Pick<ForemanEnvelope, "id" | "messageId" | "status" | "createdAt" | "queuedAt" | "claimedAt" | "startedAt" | "lastEventAt" | "completedAt" | "elapsedMs" | "businessStatus" | "businessReason"> & { cancellable: boolean; error?: string };
+export type ForemanTurnState = Pick<ForemanEnvelope, "id" | "messageId" | "status" | "createdAt" | "queuedAt" | "claimedAt" | "startedAt" | "lastEventAt" | "completedAt" | "elapsedMs" | "businessStatus" | "businessReason" | "runtimeBlock"> & { cancellable: boolean; error?: string };
 
 export interface HarnessProfile {
   id: string;

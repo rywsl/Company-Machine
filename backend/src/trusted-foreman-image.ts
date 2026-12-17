@@ -3,6 +3,7 @@ import { packageSources } from "./harness-adapters";
 import type { ContainerProvider } from "../runtime/podman";
 import { harnessControlPlaneRoot, officialHarness } from "./harness";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { SystemClock } from "./legacy/foundation";
 
 const pinnedImagePattern = /^[^\s@]+@sha256:[0-9a-f]{64}$/i;
@@ -181,17 +182,33 @@ export class ManagedHarnessImageResolver {
   }
 }
 
+// Per service and profile. Retain only a digest, since runtime errors can contain credentials.
+export class HarnessImageWaits {
+  private readonly pending = new Map<string, string>();
+
+  changed(profile: { id: string; runtime: string; role: string; image?: string }, error: unknown) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const signature = createHash("sha256").update(JSON.stringify([profile.runtime, profile.role, profile.image, reason])).digest("hex");
+    if (this.pending.get(profile.id) === signature) return false;
+    this.pending.set(profile.id, signature);
+    return true;
+  }
+
+  ready(id: string) { this.pending.delete(id); }
+  clear() { this.pending.clear(); }
+}
+
 // Recovery polls call this for profiles awaiting their first image. Coalesce
 // concurrent work and leave a failed preparation eligible for a later retry.
 export class HarnessImagePreparation {
   private readonly pending = new Map<string, number>();
 
-  schedule(id: string, now: () => number, prepare: () => Promise<void>, failed: () => void) {
-    if ((this.pending.get(id) ?? -Infinity) > now()) return;
+  schedule(id: string, nowSeconds: () => number, prepare: () => Promise<void>, failed: (error: unknown) => void) {
+    if ((this.pending.get(id) ?? -Infinity) > nowSeconds()) return;
     this.pending.set(id, Infinity);
-    void prepare().then(() => this.pending.delete(id), () => {
-      this.pending.set(id, now() + 60_000);
-      failed();
+    void prepare().then(() => this.pending.delete(id), error => {
+      this.pending.set(id, nowSeconds() + 60);
+      failed(error);
     });
   }
 }

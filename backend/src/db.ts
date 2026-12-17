@@ -336,7 +336,7 @@ export class SqliteStore {
         id TEXT PRIMARY KEY, message_id TEXT NOT NULL, text TEXT NOT NULL,
         status TEXT NOT NULL, created_at TEXT NOT NULL, queued_at TEXT, claimed_at TEXT,
         started_at TEXT, last_event_at TEXT, completed_at TEXT, elapsed_ms INTEGER,
-        business_status TEXT NOT NULL DEFAULT 'not_started', business_reason TEXT, queue_seq INTEGER
+        business_status TEXT NOT NULL DEFAULT 'not_started', business_reason TEXT, queue_seq INTEGER, runtime_block TEXT
       );
       CREATE TABLE IF NOT EXISTS operator_foreman_signals (
         attempt INTEGER,
@@ -553,6 +553,7 @@ export class SqliteStore {
     this.addColumnIfMissing("foreman_outbox", "business_reason", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queue_seq", "INTEGER");
     this.addColumnIfMissing("foreman_outbox", "claim_token", "TEXT");
+    this.addColumnIfMissing("foreman_outbox", "runtime_block", "TEXT");
     this.addColumnIfMissing("human_action_cards", "correlation_id", "TEXT");
     this.addColumnIfMissing("human_action_cards", "expires_at", "TEXT");
     this.addColumnIfMissing("human_action_cards", "claim_expires_at", "TEXT");
@@ -711,6 +712,14 @@ export class SqliteStore {
 
   deleteDeliveryWebhook(id: string): boolean {
     return Boolean(this.db.query("DELETE FROM delivery_webhooks WHERE id=?").run(id).changes);
+  }
+
+  matchesDeliveryUnit(systemId: string, runId: string, projectId?: string, unitRunId?: string): boolean {
+    return Boolean(this.db.query(`
+      SELECT 1 FROM unit_runs u JOIN business_units definition ON definition.id=u.unit_id
+      WHERE u.run_id=? AND definition.business_system_id=?
+        ${projectId ? "AND definition.project_id=?" : ""} ${unitRunId ? "AND u.id=?" : ""} LIMIT 1`)
+      .get(runId, systemId, ...(projectId ? [projectId] : []), ...(unitRunId ? [unitRunId] : [])));
   }
 
   listDeliveries(subscriptionId?: string): Array<Record<string, unknown>> {
@@ -3412,6 +3421,7 @@ export class SqliteStore {
       elapsedMs: row.elapsed_ms ?? row.elapsedMs ?? undefined,
       businessStatus: row.business_status ?? row.businessStatus ?? "not_started",
       businessReason: row.business_reason ?? row.businessReason ?? undefined,
+      ...(row.runtime_block && { runtimeBlock: JSON.parse(row.runtime_block) }),
     };
   }
 
@@ -3939,7 +3949,7 @@ export class SqliteStore {
     if (!messageIds.length) return [];
     const placeholders = messageIds.map(() => "?").join(",");
     return this.db.query<any>(`
-      SELECT id, message_id, text, status, created_at, queued_at, claimed_at, started_at, last_event_at, completed_at, elapsed_ms, business_status, business_reason
+      SELECT id, message_id, text, status, created_at, queued_at, claimed_at, started_at, last_event_at, completed_at, elapsed_ms, business_status, business_reason, runtime_block
       FROM foreman_outbox
       WHERE message_id IN (${placeholders}) ORDER BY queue_seq, id
     `).all(...messageIds).map((row: any) => this.foremanEnvelopeFromRow(row));
@@ -3973,8 +3983,22 @@ export class SqliteStore {
     this.db.query("UPDATE foreman_outbox SET last_event_at=? WHERE id=? AND status='claimed'").run(this.timestamp(), id);
   }
 
-  setForemanBusinessStatus(id: string, status: ForemanEnvelope["businessStatus"], reason?: string): void {
-    this.db.query("UPDATE foreman_outbox SET business_status=?, business_reason=? WHERE id=? AND status='queued'").run(status ?? "not_started", reason ?? null, id);
+  recordForemanRuntimeBlock(id: string, reason: string, executionMode: NonNullable<HarnessProfile["executionMode"]>): Event | undefined {
+    // Serialize the state transition with the event so a concurrent claimant or retry cannot duplicate it.
+    return this.db.transaction(() => {
+      const current = this.getForemanMessage(id);
+      if (current?.status !== "queued") return;
+      const prior = current.runtimeBlock;
+      const lastAt = this.timestamp();
+      const block = { executionMode, count: (prior?.count ?? 0) + 1, firstAt: prior?.firstAt ?? lastAt, lastAt };
+      if (current.businessStatus === "blocked_environment" && current.businessReason === reason && prior?.executionMode === executionMode) {
+        this.db.query("UPDATE foreman_outbox SET runtime_block=? WHERE id=? AND status='queued'").run(json(block), id);
+        return;
+      }
+      const changed = this.db.query("UPDATE foreman_outbox SET business_status='blocked_environment',business_reason=?,runtime_block=? WHERE id=? AND status='queued'")
+        .run(reason, json(block), id);
+      if (changed.changes) return this.appendEvent("foreman.runtime.blocked", { inboxId: id, reason, executionMode });
+    }).immediate();
   }
 
   foremanSession(profileId: string): string | undefined {

@@ -45,6 +45,54 @@ async function awaitDelivery(manager: AsyncDeliveryWebhookManager, subscriptionI
 
 const runEvents = ["run.created", "run.started", "run.completed", "run.failed"];
 
+test("Foreman runtime blocks notify only verified subscriptions once per state change", async () => {
+  let reason = "private runtime error";
+  const health = async () => ({ available: false, platform: "linux", executable: "fixture", machine: null, rootless: null, reason });
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, runtime: { health, ensureReady: health } });
+  app.deliveries.close();
+  const sent: Array<Record<string, unknown>> = [];
+  const manager = new DeliveryWebhookManager(app.store, app.events, secret, async (_, init) => {
+    sent.push(JSON.parse(String(init?.body)));
+    return new Response("ok");
+  });
+  try {
+    const store = app.store;
+    store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session",
+      executionMode: "trusted_container", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+    const system = store.createBusinessSystem({ name: "A" });
+    const other = store.createBusinessSystem({ name: "B" });
+    const project = store.createIntake({ name: "P", business_system_id: system.id });
+    const neighbor = store.createIntake({ name: "Q", business_system_id: system.id, skip_default_units: true });
+    const run = store.createBusinessRun(system.id)!;
+    const watch = (businessSystemId: string, projectId?: string) => manager.create({ businessSystemId, projectId,
+      eventTypes: ["foreman.failed"], targetUrl: "https://receiver.example/hook", secretRef: "secret://fixture" });
+    const watches = [watch(system.id), watch(system.id, project.id), watch(system.id, neighbor.id), watch(other.id)];
+    const counts = () => watches.map(sub => manager.listDeliveries(sub.id).length);
+    const queue = (metadata: Record<string, unknown>) => store.enqueueForemanTalk({ body: "private source", metadata }).envelope.id;
+    const id = queue({ project_id: project.id });
+    await app.foreman.dispatch(id);
+    await app.foreman.dispatch(id);
+    expect(counts()).toEqual([1, 1, 0, 0]);
+    reason = "private environment changed";
+    await app.foreman.dispatch(id);
+    expect(counts()).toEqual([2, 2, 0, 0]);
+    await app.foreman.dispatch(queue({ business_system_id: system.id }));
+    expect(counts()).toEqual([3, 2, 0, 0]);
+    await app.foreman.dispatch(queue({ business_system_id: system.id, project_id: project.id, run_id: run.id }));
+    expect(counts()).toEqual([4, 3, 0, 0]);
+    for (const metadata of [{}, { business_system_id: "missing" }, { project_id: "missing", business_system_id: system.id },
+      { business_system_id: other.id, project_id: project.id }, { business_system_id: other.id, run_id: run.id },
+      { project_id: project.id, run_id: run.id, unit_run_id: "missing" },
+      { run_id: run.id, project_id: neighbor.id }]) await app.foreman.dispatch(queue(metadata));
+    expect(counts()).toEqual([4, 3, 0, 0]);
+    for (let n = 0; sent.length < 7 && n < 100; n++) await delay(10);
+    expect(sent).toHaveLength(7);
+    expect(sent.every(row => row.business_system_id === system.id && row.event_type === "foreman.failed" && row.status === "blocked_environment")).toBe(true);
+    expect(sent.filter(row => row.run_id === run.id)).toHaveLength(2);
+    expect(JSON.stringify(sent)).not.toContain("private");
+  } finally { manager.close(); await app.shutdown(); }
+});
+
 test("full HTTP dispatch sends a single business result after both serial Machines finish", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: true });
   app.deliveries.close();
