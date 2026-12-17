@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Page } from "rebrowser-puppeteer-core";
 import type { Bootstrap } from "../../frontend/src/types";
 import { defaultPlatformSettings, type PlatformContainerRuntime, type PlatformLocale } from "../src/platform-settings";
 
@@ -73,7 +74,7 @@ test("keeps runtime controls in one panel and explains the selected execution bo
 
 const chrome = process.env.MAO_TEST_CHROME;
 if (chrome) {
-  test("closing Foreman settings preserves the runtime draft without opening chat", { timeout: 45_000 }, async () => {
+  const withPage = async (run: (page: Page, url: string) => Promise<void>) => {
     const { startServer } = await import("../src/server");
     const puppeteer = fromWeb("rebrowser-puppeteer-core").default;
     const root = mkdtempSync(join(tmpdir(), "mao-settings-ui-"));
@@ -82,25 +83,7 @@ if (chrome) {
     try {
       const browser = await puppeteer.launch({ executablePath: chrome, headless: true, userDataDir: join(root, "chrome") });
       try {
-        const page = await browser.newPage();
-        await page.goto(String(app.server.url), { waitUntil: "domcontentloaded" });
-        await page.waitForSelector(".sidebar .nav-item");
-        await page.evaluate(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".sidebar .nav-item"))
-          .find(button => button.textContent?.includes("设置"))!.click());
-        await page.waitForSelector("#runtime-provider");
-        const draft = await page.evaluate(() =>
-          document.querySelector<HTMLSelectElement>("#runtime-provider")?.value === "kiri" ? "podman" : "kiri");
-        await page.select("#runtime-provider", draft);
-        await page.waitForSelector("#runtime-engine-path");
-        await page.evaluate(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".runtime-settings button"))
-          .find(button => button.textContent === "编辑厂长参数")!.click());
-        const close = '[aria-label="关闭 Harness 配置"]';
-        await page.waitForSelector(close);
-        expect(await page.evaluate(() => document.querySelector(".settings-harness-overlay h2")?.textContent)).toBe("配置厂长 Harness");
-        await page.click(close);
-        await page.waitForSelector(close, { hidden: true });
-        expect(await page.evaluate(() => document.querySelector<HTMLSelectElement>("#runtime-provider")?.value)).toBe(draft);
-        expect(await page.$("#global-foreman-panel")).toBeNull();
+        await run(await browser.newPage(), String(app.server.url));
       } finally {
         await browser.close();
       }
@@ -108,5 +91,75 @@ if (chrome) {
       await app.shutdown();
       rmSync(root, { recursive: true, force: true, maxRetries: 5 });
     }
-  });
+  };
+
+  const openSidebar = async (page: Page) => {
+    await page.waitForSelector(".mao-float");
+    await page.click(".mao-float");
+    await page.waitForSelector(".sidebar.is-open:not([inert])");
+    await page.waitForFunction(() => !document.querySelector(".sidebar")!.getAnimations().length);
+  };
+
+  test("recovers failed bootstrap and keeps keyboard and mobile navigation reachable", { timeout: 45_000 }, () => withPage(async (page, url) => {
+    await page.setViewport({ width: 1366, height: 768 });
+    await page.evaluateOnNewDocument(() => localStorage.setItem("mao-m18-web-layout", JSON.stringify({ maoTop: 918 })));
+    let offline = true;
+    await page.setRequestInterception(true);
+    page.on("request", request => offline && new URL(request.url()).pathname === "/api/web/bootstrap"
+      ? request.respond({ status: 503, contentType: "application/json", body: '{"message":"unavailable"}' })
+      : request.continue());
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".boot-screen [role=alert]");
+    expect(await page.$eval(".boot-screen button", button => button.textContent)).toContain("重新加载");
+    offline = false;
+    await page.click(".boot-screen button");
+    await page.waitForSelector(".metric-card");
+    expect(await page.$(".boot-screen")).toBeNull();
+    expect(await page.evaluate(() => Array.from(document.querySelectorAll(".metric-card"))
+      .find(card => card.textContent?.includes("项目资源") && !card.matches("button,[role=button]"))?.textContent)).toContain("暂无资源请求");
+    expect(await page.$eval(".sidebar", sidebar => sidebar.hasAttribute("inert"))).toBe(true);
+    expect(await page.$eval(".mao-float", button => button.getBoundingClientRect().bottom <= innerHeight)).toBe(true);
+    await page.keyboard.press("Tab");
+    expect(await page.evaluate(() => document.activeElement?.matches(".mao-float"))).toBe(true);
+    await page.keyboard.press("Enter");
+    await page.waitForSelector(".sidebar.is-open:not([inert])");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector(".mao-float:focus");
+    await openSidebar(page);
+    await page.click(".sidebar-brand button");
+    await page.waitForSelector(".mao-float:focus");
+
+    await page.setViewport({ width: 390, height: 844 });
+    expect(await page.$eval(".mao-float", button => {
+      const box = button.getBoundingClientRect();
+      return box.top >= 0 && box.top < 68 && box.left >= 0 && box.left < 68 &&
+        Array.from(document.querySelectorAll(".metric-card")).every(card => card.getBoundingClientRect().top >= box.bottom);
+    })).toBe(true);
+    await openSidebar(page);
+    await page.click(".sidebar .nav-item:nth-child(3)");
+    await page.waitForSelector(".filter-pill-group");
+    await page.waitForSelector(".sidebar[inert]");
+    expect(await page.$(".mao-float")).not.toBeNull();
+  }));
+
+  test("closing Foreman settings preserves the runtime draft without opening chat", { timeout: 45_000 }, () => withPage(async (page, url) => {
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await openSidebar(page);
+    await page.evaluate(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".sidebar .nav-item"))
+      .find(button => button.textContent?.includes("设置"))!.click());
+    await page.waitForSelector("#runtime-provider");
+    const draft = await page.evaluate(() =>
+      document.querySelector<HTMLSelectElement>("#runtime-provider")?.value === "kiri" ? "podman" : "kiri");
+    await page.select("#runtime-provider", draft);
+    await page.waitForSelector("#runtime-engine-path");
+    await page.evaluate(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".runtime-settings button"))
+      .find(button => button.textContent === "编辑厂长参数")!.click());
+    const close = '[aria-label="关闭 Harness 配置"]';
+    await page.waitForSelector(close);
+    expect(await page.evaluate(() => document.querySelector(".settings-harness-overlay h2")?.textContent)).toBe("配置厂长 Harness");
+    await page.click(close);
+    await page.waitForSelector(close, { hidden: true });
+    expect(await page.evaluate(() => document.querySelector<HTMLSelectElement>("#runtime-provider")?.value)).toBe(draft);
+    expect(await page.$("#global-foreman-panel")).toBeNull();
+  }));
 }
