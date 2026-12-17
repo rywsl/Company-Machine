@@ -172,6 +172,28 @@ export function foremanTimelineForInboxes(
   });
 }
 
+export function timelinesForReplies(messages: TalkMessage[], events: ForemanTimelineItem[]) {
+  const replies = messages.filter(isForemanReply);
+  const timelines = new Map<TalkMessage, ForemanTimelineItem[]>();
+  if (replies.length <= 1) {
+    if (replies.length) timelines.set(replies[0], events);
+    return timelines;
+  }
+  // Consecutive deltas in a reused inbox can span several answers. Each
+  // saved or streaming reply already carries its own body. Keep traces once,
+  // with the first answer completed after the operation.
+  const last = replies.at(-1)!;
+  for (const event of events) {
+    if (event.kind === "output") continue;
+    const at = event.at ?? event.completedAt;
+    const reply = (at && replies.find(message => (message.createdAt ?? message.at ?? "") >= at)) || last;
+    const items = timelines.get(reply) ?? [];
+    items.push(event);
+    timelines.set(reply, items);
+  }
+  return timelines;
+}
+
 function linkedRun(source?: TalkMessage) {
   const { business_system_id, run_id, unit_run_id } = source?.metadata ?? {};
   if (typeof business_system_id === "string" && typeof run_id === "string") {
@@ -886,6 +908,7 @@ export function ForemanCopilotDock({
           const messageItems = visibleMessages.length || (!events.length && !turnPlan?.body && !turnPlan?.entries.length)
             ? visibleMessages
             : [{ id: `timeline-${key}`, role: "foreman", body: "" } as TalkMessage];
+          const replyTimelines = timelinesForReplies(messageItems, events);
           const active = turn && foremanTurnStatus[turn.status].rank < 2;
           const status = turn && foremanTurnStatus[turn.status].label;
           const lastMessage = [...messageItems].reverse().find((item) => isForemanReply(item)) ?? [...messageItems].at(-1) ?? source;
@@ -916,8 +939,7 @@ export function ForemanCopilotDock({
           );
           const renderMessage = (item: TalkMessage, index: number) => {
             const human = !isForemanReply(item);
-            const anchor = !human && item === [...messageItems].reverse().find((message) => isForemanReply(message));
-            const timeline = anchor ? events : [];
+            const timeline = replyTimelines.get(item) ?? [];
             const msgRefs = Array.isArray(item.metadata?.references)
               ? (item.metadata.references as Array<{ kind?: string; label?: string; id?: string }>)
               : [];
