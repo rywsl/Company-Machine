@@ -5342,13 +5342,29 @@ export class AsyncBusinessStore {
       .run(json(settings), this.timestamp(), id);
   }
 
-  async markHarnessVerification(id: string, state: string, reason?: string, details?: { reasonCode?: string; responseKind?: string; responseText?: string }): Promise<Record<string, unknown> | undefined> {
-    const row = await this.db.query<{ settings?: string }>("SELECT settings FROM async_harness_profiles WHERE id=?").get(id);
-    if (!row) return undefined;
-    const settings = { ...parseJson(row.settings), verification: { state, reason, ...details, checkedAt: this.timestamp() } };
-    await this.db.query("UPDATE async_harness_profiles SET settings=?,updated_at=? WHERE id=?")
-      .run(json(settings), this.timestamp(), id);
-    return (await this.listHarnessProfiles()).find((profile) => profile.id === id);
+  async markHarnessVerification(id: string, state: string, reason?: string,
+    details?: { reasonCode?: string; responseKind?: string; responseText?: string },
+    guard?: { profile: AsyncHarnessProfile } | { requestedAt: string }): Promise<AsyncHarnessProfile | undefined> {
+    return this.db.transaction(async db => {
+      // A probe may finish while an upgrade or reconfiguration publishes a new
+      // digest. Check ownership under the same row lock as the settings write.
+      const lock = this.dbDialect === "sqlite" ? "" : " FOR UPDATE";
+      const row = await db.query<{ settings?: string; updated_at: string; image: string | null }>(
+        "SELECT settings,updated_at,image FROM async_harness_profiles WHERE id=?" + lock).get(id);
+      if (!row) return undefined;
+      const settings = parseJson(row.settings);
+      if (guard && "profile" in guard && (guard.profile.updated_at !== row.updated_at
+        || (guard.profile.execution_mode === "trusted_container" && guard.profile.image !== (row.image ?? undefined)))) return undefined;
+      if (guard && "requestedAt" in guard) {
+        const pending = settings.verification as { state?: string; checkedAt?: string } | undefined;
+        if (pending?.state !== "requested" || pending.checkedAt !== guard.requestedAt) return undefined;
+      }
+      const checkedAt = this.timestamp();
+      settings.verification = { state, reason, ...details, checkedAt };
+      await db.query("UPDATE async_harness_profiles SET settings=?,updated_at=? WHERE id=?")
+        .run(json(settings), checkedAt, id);
+      return (await this.listHarnessProfiles(db)).find(profile => profile.id === id);
+    });
   }
 
   async ensureDeliverySchema(): Promise<void> {

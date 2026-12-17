@@ -47,11 +47,11 @@ async function publish(store: Store, runtime: OfficialHarnessName, env: NodeJS.P
       const rows = db.query<Row, [string]>(selectProfiles).all(runtime);
       const selected = targets(runtime, rows, store.sync.getPlatformRecord("platform_settings")?.value, env);
       check();
-      if (!result) return 0;
+      if (!result) return [];
       const update = db.query("UPDATE harness_profiles SET image=?,image_origin='managed',verification='{}',updated_at=? WHERE id=?");
       for (const row of selected) update.run(result.image, store.sync.timestamp(), row.id);
       store.sync.setPlatformRecord(upgradedImageKey(runtime), result);
-      return selected.length;
+      return selected.map(row => row.id);
     }).immediate();
   }
   return store.async.db.transaction(async db => {
@@ -60,7 +60,7 @@ async function publish(store: Store, runtime: OfficialHarnessName, env: NodeJS.P
     const rows = await db.query<Row>(selectAsyncProfiles + lock).all(runtime);
     const selected = targets(runtime, rows, settings?.value, env);
     check();
-    if (!result) return 0;
+    if (!result) return [];
     for (const row of selected) {
       const settings = JSON.parse(row.settings ?? "{}");
       delete settings.verification;
@@ -69,7 +69,7 @@ async function publish(store: Store, runtime: OfficialHarnessName, env: NodeJS.P
     }
     await store.async.setPlatformRecord(upgradedImageKey(runtime), result, db);
     check();
-    return selected.length;
+    return selected.map(row => row.id);
   });
 }
 
@@ -77,6 +77,7 @@ export function createHarnessUpgrade(options: {
   provider: () => ContainerProvider | undefined;
   ensureRuntime: () => Promise<void>;
   build?: HarnessImageBuilder;
+  verificationJobs: Map<string, AbortController>;
   env?: NodeJS.ProcessEnv;
   response: (body: unknown, status: number) => Response;
 }) {
@@ -95,8 +96,18 @@ export function createHarnessUpgrade(options: {
       const build = options.build ?? buildLatestHarnessImage;
       const result = await build(provider, runtime);
       if (!upgradedImage(runtime, result.image)) throw new Error("Invalid managed image digest");
-      const updated = await publish(store, runtime, env, check, result);
-      return { status: 200, body: { ok: true, runtime, image: result.image, versions: result.versions, updated } };
+      const probes = new Map(options.verificationJobs);
+      const updatedIds = await publish(store, runtime, env, check, result);
+      // Cancel only probes for replaced images, after commit. Business sessions
+      // and probes already started against the new digest retain their owners.
+      for (const id of updatedIds) {
+        const probe = probes.get(id);
+        if (probe && options.verificationJobs.get(id) === probe) {
+          options.verificationJobs.delete(id);
+          probe.abort();
+        }
+      }
+      return { status: 200, body: { ok: true, runtime, image: result.image, versions: result.versions, updated: updatedIds.length } };
     } catch (error) {
       if (error instanceof UpgradeConflict) return { status: 409, body: { code: "HARNESS_UPGRADE_CONFLICT", message: error.message } };
       // Raw build output may include registry credentials.
