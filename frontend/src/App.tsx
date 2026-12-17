@@ -5297,33 +5297,27 @@ export function App(): ReactElement {
     setSelectedFactoryNodeIds(node ? [node.id] : []);
   }, []);
 
+  const openHarnessPanel = (role: "operator" | "foreman", runtime?: string | null) => {
+    if (window.matchMedia("(max-width: 720px)").matches) setForemanOpen(false);
+    setHarnessConfigRuntime(runtime ?? "");
+    setHarnessConfigRole(role);
+  };
   const openForemanConfig = () => {
     setPage("compose");
     returnFactory();
-    if (window.matchMedia("(max-width: 720px)").matches) setForemanOpen(false);
-    setHarnessConfigRuntime(bootstrap?.foreman.runtime ?? "");
-    setHarnessConfigRole("foreman");
-  };
-  const openOperatorConfig = (runtime?: string) => {
-    if (window.matchMedia("(max-width: 720px)").matches) setForemanOpen(false);
-    setHarnessConfigRuntime(runtime ?? "");
-    setHarnessConfigRole("operator");
+    openHarnessPanel("foreman", bootstrap?.foreman.runtime);
   };
   const openOperatorSettings = (runtime?: string) => {
-    setPage("settings");
     setSettingsSection("harness");
-    if (window.matchMedia("(max-width: 720px)").matches) setForemanOpen(false);
-    setHarnessConfigRuntime(runtime ?? "");
-    setHarnessConfigRole("operator");
+    openHarnessPanel("operator", runtime);
   };
   const openSettingsSection = (section?: string) => {
     setSettingsSection(section);
     setPage("settings");
   };
-  const closeHarnessConfig = () => {
-    const role = harnessConfigRole;
+  const closeComposeHarnessConfig = () => {
     setHarnessConfigRole(null);
-    if (role === "foreman") setForemanOpen(true);
+    if (harnessConfigRole === "foreman") setForemanOpen(true);
   };
 
   const handleAskForeman = useCallback((ref: ContextReference) => {
@@ -5614,11 +5608,11 @@ export function App(): ReactElement {
             onClearFactorySelection={() => setSelectedFactoryNodeIds([])}
             onOpenWorkarea={openWorkarea}
             onConfigureForeman={openForemanConfig}
-            onConfigureOperator={openOperatorConfig}
+            onConfigureOperator={runtime => openHarnessPanel("operator", runtime)}
             onBindingSaved={updateOperatorNode}
             onUpdateWorkarea={updateWorkareaControl}
             onDeleteWorkarea={deleteWorkarea}
-            onCloseHarnessConfig={closeHarnessConfig}
+            onCloseHarnessConfig={closeComposeHarnessConfig}
             onHarnessProfileSaved={updateHarnessProfile}
             onOpenAsset={setActiveAsset}
             onOpenSettings={openSettingsSection}
@@ -5653,7 +5647,7 @@ export function App(): ReactElement {
               recycleRevision={recycleRevision}
               onOpenRun={setForemanRun}
               onRuntimeReady={retry}
-              onConfigureForeman={openForemanConfig}
+              onConfigureForeman={() => openHarnessPanel("foreman", bootstrap.foreman.runtime)}
               onConfigureOperator={openOperatorSettings}
               onAskForeman={handleAskForeman}
             />
@@ -5664,7 +5658,7 @@ export function App(): ReactElement {
                   role={harnessConfigRole}
                   bootstrap={bootstrap}
                   initialRuntime={harnessConfigRuntime}
-                  onClose={closeHarnessConfig}
+                  onClose={() => setHarnessConfigRole(null)}
                   onSaved={updateHarnessProfile}
                   onAskForeman={handleAskForeman}
                 />

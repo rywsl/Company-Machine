@@ -17,6 +17,8 @@ In Settings, choose the local host, Podman or Kiri and save the runtime. This ch
 
 Below the selector, manage Harness locations, installs and upgrades, configure Foreman and Operator profiles and credentials, and set up the Machine app gateway. Podman and Kiri also show engine and network egress settings.
 
+Choose **Edit Foreman settings** to edit the Foreman profile in place. Closing the panel keeps your unsaved runtime settings and leaves the chat closed.
+
 - Switching the global runtime to local runs existing Harness profiles on the host and preserves their image bindings. In container mode, changing a single Harness row to local updates both Foreman and Operator profiles for that Harness and clears their image bindings.
 - Script Operators run on the MAO host by default. With the asynchronous control plane (`MAO_ASYNC_SQL=1`), they follow the selected runtime.
 - The gateway listens on the MAO host in every mode and forwards requests to the web Machine.

@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Bootstrap } from "../../frontend/src/types";
 import { defaultPlatformSettings, type PlatformContainerRuntime, type PlatformLocale } from "../src/platform-settings";
 
@@ -47,7 +50,7 @@ test("keeps runtime controls in one panel and explains the selected execution bo
       local ? "请只运行可信代码" : `使用 ${engine} 容器`,
       "切换不会迁移运行中的应用", "内置浏览器始终在宿主机上独立运行",
       ...(local ? [] : [provider === "podman" ? "Podman 可执行文件路径" : "Kiri Unix Socket 路径"]),
-      'id="harness-heading"', "安装与升级", "配置 Operator Harness", "管理 Harness 凭据", 'id="machine-gateway-heading"',
+      'id="harness-heading"', "安装与升级", "编辑厂长参数", "配置 Operator Harness", "管理 Harness 凭据", 'id="machine-gateway-heading"',
     ]) {
       const position = content.indexOf(marker);
       expect(position).toBeGreaterThan(previous);
@@ -67,3 +70,43 @@ test("keeps runtime controls in one panel and explains the selected execution bo
   expect(english).toContain("run in Kiri containers");
   expect(english).toContain("built-in browser runs independently on the MAO host");
 });
+
+const chrome = process.env.MAO_TEST_CHROME;
+if (chrome) {
+  test("closing Foreman settings preserves the runtime draft without opening chat", { timeout: 45_000 }, async () => {
+    const { startServer } = await import("../src/server");
+    const puppeteer = fromWeb("rebrowser-puppeteer-core").default;
+    const root = mkdtempSync(join(tmpdir(), "mao-settings-ui-"));
+    const dbPath = join(root, "factory.db");
+    const app = startServer({ storageRoot: root, dbPath, legacyPath: dbPath, port: 0, hostname: "127.0.0.1", dispatchWork: false });
+    try {
+      const browser = await puppeteer.launch({ executablePath: chrome, headless: true, userDataDir: join(root, "chrome") });
+      try {
+        const page = await browser.newPage();
+        await page.goto(String(app.server.url), { waitUntil: "domcontentloaded" });
+        await page.waitForSelector(".sidebar .nav-item");
+        await page.evaluate(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".sidebar .nav-item"))
+          .find(button => button.textContent?.includes("设置"))!.click());
+        await page.waitForSelector("#runtime-provider");
+        const draft = await page.evaluate(() =>
+          document.querySelector<HTMLSelectElement>("#runtime-provider")?.value === "kiri" ? "podman" : "kiri");
+        await page.select("#runtime-provider", draft);
+        await page.waitForSelector("#runtime-engine-path");
+        await page.evaluate(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".runtime-settings button"))
+          .find(button => button.textContent === "编辑厂长参数")!.click());
+        const close = '[aria-label="关闭 Harness 配置"]';
+        await page.waitForSelector(close);
+        expect(await page.evaluate(() => document.querySelector(".settings-harness-overlay h2")?.textContent)).toBe("配置厂长 Harness");
+        await page.click(close);
+        await page.waitForSelector(close, { hidden: true });
+        expect(await page.evaluate(() => document.querySelector<HTMLSelectElement>("#runtime-provider")?.value)).toBe(draft);
+        expect(await page.$("#global-foreman-panel")).toBeNull();
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+}
