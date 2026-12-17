@@ -20,6 +20,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/foreman-draft.ts#createForemanDrafts`
 - 实现：`frontend/src/api.ts#sendTalk`
 - 实现：`backend/src/foreman-attachments.ts#readWebTalk`
+- 实现：`backend/src/foreman-history.ts#foremanHistoryPage`
+- 实现：`backend/src/sqlite-business-indexes.ts#sqliteTalkInbox`
 - 实现：`backend/src/web-windows.ts#assetTypeCondition`
 - 实现：`frontend/src/types.ts#Graph`
 - 实现：`frontend/src/api.ts#authHeaders`
@@ -63,7 +65,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 | 场景 | Web 使用的接口 |
 | --- | --- |
 | 首屏和导航 | `GET /api/web/bootstrap`、`GET /api/web/graph?scope=factory`、`GET /api/web/graph?scope=workarea&workarea={id}` |
-| 事件和历史 | `GET /api/v1/events?cursor={seq}`、`GET /api/web/foreman/timeline`、`GET /api/web/assets/page`、`GET /api/web/logs/page` |
+| 事件和历史 | `GET /api/v1/events?cursor={seq}`、`GET /api/web/foreman/history`、`GET /api/web/foreman/timeline`、`GET /api/web/assets/page`、`GET /api/web/logs/page` |
 | 厂长消息与引用 | `GET /api/web/mentions`、`GET /api/web/talk`、`POST /api/web/talk`。受限对话提交 `business_system_id` 或 `project_id` 及授权范围内的 `references`。 |
 | 工厂宪法 | `GET /api/v1/constitution` 读取正文与草案。已认证管理员用 `PUT /api/v1/constitution/drafts` 单独提交 `change_request`（修改方案）或使用 `natural_text` 提交完整草案。入队响应中的 `message` 和 `foremanTurn` 对应同一次厂长对话。 |
 | 计划和会话 | `PATCH /api/v1/foreman/plan-mode`，在 `/api/v1/foreman/inbox/{id}` 下读取 `plan`、提交 `plan/execute` 或操作 `pause`、`resume`、`cancel`。 |
@@ -78,6 +80,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 边包含 `id`、`source`、`target`、`kind` 和可选的条件、状态与元数据。只渲染有事实依据且两端可见的边。工厂连线与单元内依赖分开处理。
 - 创建运行时分别提交 `parameters`、`raw_inputs` 和 `upstream_inputs`。参数按生效图声明的类型与约束校验。模式为 `debug` 或 `start`。详情按运行、工位、尝试和会话关联输入、输出、错误及等待记录。
 - 计划卡按 `inboxId` 和 `version` 识别计划。提交执行请求带当前版本。消息和时间线通过收件轮次关联。状态、时间与文本增量来自服务端记录。
+- 厂长历史接口按当前权限、`business_system_id` 和 `project_id` 筛选会话，以原始轮次创建时间和标识倒序分页。默认每页 30 条，最多 100 条，返回 `items` 和 `nextCursor`。每项含原始消息、追加消息、回复和轮次状态；计划及其执行轮合并为一项。已取消的会话附重试资格，重试时再次检查权限和来源。历史涵盖所有状态，不受最近对话条数和取消时间限制。
 - 首屏的 `constitution.naturalText` 对应当前宪法，未签署修订时使用内置基本宪法。宿主签署后，按账本的提案 ID 和摘要读取提案保存的完整修订正文。旧提案可从原始完整草案、提案摘要或已知规则恢复文字说明。修改方案和待签草案不覆盖首屏正文。
 - `POST /api/web/talk` 的纯文本消息继续使用 JSON。带附件时使用 `multipart/form-data`，唯一的 `message` 字段是包含 `text`、可选范围、引用和附加轮次的 JSON 字符串，每个文件各占一个 `files` 字段。允许只发附件。客户端不能通过指定归档摘要取得文件访问权。
 - 本地项目请求为 `foreman_question`，带 `payload.input=project_upload`。答复采用 `multipart/form-data`，包含 `claim_token`、逐个上传的 `files` 和顺序对应的相对路径 `paths`。拒绝直接提交摘要、宿主路径或文本答案。
@@ -145,6 +148,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/foreman-cancelled.test.ts#Foreman history pages all scoped conversations with their replies and linked plan execution`
 
 构建 Web 后设置 `MAO_TEST_CHROME`，额外运行 `backend/tests/web-runtime-settings.test.ts` 的 `local constitution editor retries in Foreman chat without creating a governance request`，核对看板正文、空白两行输入、失败重试和对话跳转。
 

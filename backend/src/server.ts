@@ -25,6 +25,7 @@ import { EventBus } from "./event-bus";
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
 import { cancelledForemanMessage, cancelledForemanPage, cancelledRetryInfo, cancelledRetryKey, cancelledSource, readCancelledCursor, type CancelledSourceRow } from "./foreman-cancelled";
+import { foremanHistoryPage } from "./foreman-history";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, unitActivityChangedEvent, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
@@ -2987,7 +2988,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const foremanContinue = url.pathname.match(/^\/api\/web\/foreman\/inbox\/([^/]+)\/continue$/);
     const cancelledRetry = url.pathname.match(/^\/api\/web\/foreman\/cancelled\/([^/]+)\/retry$/);
     if ((foremanContinue && request.method === "POST")
-      || (url.pathname === "/api/web/foreman/cancelled" && request.method === "GET")
+      || ((url.pathname === "/api/web/foreman/cancelled" || url.pathname === "/api/web/foreman/history") && request.method === "GET")
       || (cancelledRetry && request.method === "POST")) {
       const mayRetry = !principal?.scoped || canMutate(principal, "foreman");
       if ((foremanContinue || cancelledRetry) && !mayRetry) return response({ code: "FORBIDDEN_ROLE", error: "当前凭据没有厂长控制权限" }, 403);
@@ -2999,7 +3000,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         let inboxId: string;
         try { inboxId = decodeURIComponent(foremanContinue[1]); } catch { return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404); }
         const original = inboxId && store.getForemanMessage(inboxId);
-        const source = original && store.listTalkMessages().find((message) => message.id === original.messageId);
+        const source = original && cancelledSource(store.db.query<CancelledSourceRow>(cancelledForemanMessage).get(original.messageId));
         if (!original || !source) return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404);
         if (!visible(source)) return response({ code: "FORBIDDEN_SCOPE", error: "当前凭据没有该轮次权限" }, 403);
         if (original.status !== "failed") return response({ code: "FOREMAN_SESSION_NOT_FAILED", error: "只有失败的厂长会话可以继续" }, 409);
@@ -3025,6 +3026,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       const cursor = readCancelledCursor(url.searchParams.get("cursor"));
       if (cursor === null) return response({ code: "INVALID_CURSOR", error: "分页游标无效" }, 400);
+      if (url.pathname === "/api/web/foreman/history") {
+        return response(await foremanHistoryPage(store, Number(url.searchParams.get("limit") ?? 30), cursor, visible, mayRetry,
+          readPlatformSettings().autonomy.foremanPatrolEnabled, turn => foreman.turnState(turn)));
+      }
       return response(await cancelledForemanPage(store.db, store.clock.now(), Number(url.searchParams.get("limit") ?? 30), cursor,
         visible, (inboxId) => store.getForemanMessage(inboxId), (inboxId) => Boolean(store.getPlatformRecord(cancelledRetryKey(inboxId))?.value.inboxId),
         mayRetry, readPlatformSettings().autonomy.foremanPatrolEnabled));
@@ -3413,8 +3418,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (url.pathname === "/api/v1/foreman/sessions/reset" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以重置厂长会话游标" }, 403);
       const cleared = store.clearForemanSessions();
+      const resetAt = store.timestamp();
       events.publish("foreman.sessions.reset", { cleared });
-      return response({ ok: true, cleared });
+      return response({ ok: true, cleared, resetAt });
     }
     if (url.pathname === localHarnessStatusPath && request.method === "GET") {
       if (principal?.role !== "admin" || foremanMailboxRequests.has(request)) return response({ code: "FORBIDDEN_ROLE" }, 403);

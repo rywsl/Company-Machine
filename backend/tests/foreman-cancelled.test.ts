@@ -9,10 +9,120 @@ import { createUnitRunOwner } from "../src/unit-run-owner";
 import { operatorSignalForTurn } from "../src/operator-signal";
 import type { OfficialSpawn } from "../src/harness";
 import { request as mailboxRequest } from "../src/legacy/factoryctl";
+import type { ForemanPlan } from "../src/foreman-plans";
+import { sqliteTalkInbox } from "../src/sqlite-business-indexes";
 
 type Page = { items: Array<{ foremanTurn: ForemanEnvelope; message: TalkMessage; retryAvailable: boolean }>; nextCursor: string | null };
 type Retry = { foremanTurn: ForemanEnvelope; message: TalkMessage; duplicate: boolean };
 const path = "/api/web/foreman/cancelled";
+
+test("Foreman history pages all scoped conversations with their replies and linked plan execution", { timeout: 30_000 }, async () => {
+  type History = Page["items"][number] & { messages: TalkMessage[]; plan?: ForemanPlan; executionTurn?: ForemanEnvelope };
+  for (const mode of ["sync", "async"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-history-"));
+    const previousScopes = process.env.MAO_AUTH_SCOPES_JSON;
+    const app = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "Visible" });
+      const project = async (name: string) => "createProject" in store
+        ? store.createProject({ name, businessSystemId: system.id })
+        : store.createIntake({ name, business_system_id: system.id });
+      const a = await project("A");
+      const b = await project("B");
+      process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+        owner: { role: "foreman", projects: [a.id] },
+        reader: { role: "viewer", projects: [a.id] },
+        admin: { role: "admin" },
+      });
+      const get = (params = "", actor = "owner") => app.fetch(new Request("http://remote.example/api/web/foreman/history?" + params,
+        { headers: { authorization: "Bearer " + actor } }));
+      const page = async (params = "", actor = "owner") => {
+        const result = await get(params, actor);
+        expect(result.status).toBe(200);
+        return result.json() as Promise<{ items: History[]; nextCursor: string | null }>;
+      };
+      const enqueue = async (body: string, projectId = a.id) => (await store.enqueueForemanTalk({
+        role: "user", body, metadata: { business_system_id: system.id, project_id: projectId },
+      })).envelope.id;
+      const old = await enqueue("Older than a day");
+      const failed = await enqueue("Failed");
+      const paused = await enqueue("Paused");
+      const plan = await enqueue("Make a plan");
+      await store.claimForemanMessage(plan, "author");
+      await store.saveForemanPlan(plan, "author", { body: "The plan", entries: [], status: "ready", nativeReview: false });
+      await store.completeForemanMessage(plan, "author");
+      const ordinary = await enqueue("In between");
+      await store.appendForemanConversation(ordinary, "More detail");
+      const approval = await store.executeForemanPlan(plan, 1);
+      if (approval.code !== 200 || !approval.queued) throw new Error("missing plan execution");
+      const execution = approval.queued.envelope.id;
+      await store.claimForemanMessage(execution, "execute");
+      if ("finishForemanTurn" in store) {
+        store.finishForemanTurn(execution, { reply: { body: "Executed", metadata: {} }, claimToken: "execute" });
+        store.cancelForemanTurn(old, "queued");
+        store.pauseForemanTurn(paused, "queued");
+        store.claimForemanMessage(failed, "failure");
+        store.failForemanMessage(failed, { sessionId: "fixture", harness: "codex", reason: "failed" }, "failure");
+      } else {
+        await store.replyForemanMessage(execution, "Executed", {}, "execute");
+        await store.cancelForemanMessage(old);
+        await store.pauseForemanMessage(paused);
+        await store.claimForemanMessage(failed, "failure");
+        await store.failForemanMessage(failed, "failed", "failure");
+      }
+      const hour = 3_600_000;
+      const time = (hours: number) => new Date(store.clock.now().getTime() - hours * hour).toISOString();
+      await store.db.query("UPDATE foreman_outbox SET completed_at=?,created_at=? WHERE id=?").run(time(47), time(48), old);
+      await store.db.query("UPDATE foreman_outbox SET created_at=? WHERE id IN (?,?)").run(time(4), failed, paused);
+      await store.db.query("UPDATE foreman_outbox SET created_at=? WHERE id=?").run(time(2), plan);
+      const insert = store.db.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,'foreman',?,?,?)");
+      await insert.run("old-reply", "Legacy reply", JSON.stringify({ turn_id: old }), time(46));
+      await insert.run("foreign-reply", "Other project", JSON.stringify({ inbox_id: old, project_id: b.id }), time(45));
+      await insert.run("late-reply", "Later update", JSON.stringify({ inbox_id: plan }), time(-1));
+      // More than one source batch and the ordinary bootstrap window are invisible.
+      for (let i = 0; i < 85; i++) await enqueue("Private", b.id);
+      const scope = "business_system_id=" + system.id + "&project_id=" + a.id;
+      const seen: History[] = [];
+      let cursor: string | null = null;
+      do {
+        const result = await page(scope + "&limit=1" + (cursor ? "&cursor=" + cursor : ""));
+        expect(result.items).toHaveLength(1);
+        seen.push(...result.items);
+        expect(seen.length).toBeLessThanOrEqual(5);
+        cursor = result.nextCursor;
+      } while (cursor);
+      expect(seen.map(item => item.foremanTurn.id)).toEqual([ordinary, plan, ...[failed, paused].sort().reverse(), old]);
+      expect(seen[0].messages.map(m => m.body)).toEqual(["In between", "More detail"]);
+      expect(seen[0].messages.every(m => m.metadata.inbox_id === ordinary)).toBe(true);
+      expect(seen[1]).toMatchObject({ plan: { inboxId: plan, body: "The plan", executionInboxId: execution },
+        executionTurn: { id: execution, status: "done" }, message: { body: "Make a plan" } });
+      expect(seen[1].messages.map(m => m.metadata.inbox_id)).toEqual([plan, execution, execution, plan]);
+      expect(seen[1].messages.slice(-2).map(m => m.body)).toEqual(["Executed", "Later update"]);
+      expect(seen[4]).toMatchObject({ retryAvailable: true, foremanTurn: { status: "cancelled" } });
+      expect(seen[4].messages.map(m => m.body)).toEqual(["Older than a day", "Legacy reply"]);
+      expect(seen[4].messages[1].metadata.inbox_id).toBe(old);
+      expect(JSON.stringify(seen)).not.toContain("Private");
+      for (const item of seen) expect(item.foremanTurn).not.toHaveProperty("text");
+      expect((await page("", "reader")).items.map(item => item.retryAvailable)).toEqual([false, false, false, false, false]);
+      expect((await page("limit=100", "admin")).items).toHaveLength(90);
+      expect((await get("project_id=" + b.id)).status).toBe(403);
+      expect((await get("cursor=not-a-cursor")).status).toBe(400);
+      const explain = async (sql: string, ...params: string[]) => (await store.db.query<{ detail: string }>(
+        "EXPLAIN QUERY PLAN " + sql).all(...params)).map(row => row.detail).join("\n");
+      expect(await explain("SELECT id FROM foreman_outbox WHERE (created_at,id)<(?,?) ORDER BY created_at DESC,id DESC LIMIT 30", time(1), old))
+        .toContain("foreman_outbox_history");
+      expect(await explain(`SELECT id FROM business_talk_messages WHERE ${sqliteTalkInbox} IN (?,?)`, ordinary, plan))
+        .toContain("business_talk_history_inbox");
+    } finally {
+      if (previousScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+      else process.env.MAO_AUTH_SCOPES_JSON = previousScopes;
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
+});
 
 test("cancelling a Foreman wait revokes old claims and retries the same question or permission in a new inbox", { timeout: 30_000 }, async () => {
   for (const mode of ["sync", "async"] as const) for (const scenario of ["question", "permission", "capability", "paused-capability"]) {

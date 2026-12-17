@@ -33,6 +33,7 @@ import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture,
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
 import { cancelledForemanPage, cancelledRetryInfo, cancelledRetryKey, readCancelledCursor } from "./foreman-cancelled";
+import { foremanHistoryPage } from "./foreman-history";
 import { foremanPatrolEnabled } from "./operator-experience-review";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
@@ -2697,7 +2698,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       }
       const foremanContinue = url.pathname.match(/^\/api\/web\/foreman\/inbox\/([^/]+)\/continue$/);
       const cancelledRetry = url.pathname.match(/^\/api\/web\/foreman\/cancelled\/([^/]+)\/retry$/);
-      if ((foremanContinue && method === "POST") || (url.pathname === "/api/web/foreman/cancelled" && method === "GET") || (cancelledRetry && method === "POST")) {
+      if ((foremanContinue && method === "POST")
+        || ((url.pathname === "/api/web/foreman/cancelled" || url.pathname === "/api/web/foreman/history") && method === "GET")
+        || (cancelledRetry && method === "POST")) {
         const denied = roleDenied("foreman");
         if ((foremanContinue || cancelledRetry) && denied) return denied;
         if (webSystemFilter === "" || webProjectFilter === "") return response({ code: "INVALID_SCOPE", error: "业务范围标识不能为空" }, 400);
@@ -2738,6 +2741,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
         const cursor = readCancelledCursor(url.searchParams.get("cursor"));
         if (cursor === null) return response({ code: "INVALID_CURSOR", error: "分页游标无效" }, 400);
+        if (url.pathname === "/api/web/foreman/history") {
+          return response(await foremanHistoryPage(business, Number(url.searchParams.get("limit") ?? 30), cursor, visibleTalk, !denied,
+            foremanPatrolEnabled((await business.getPlatformRecord("platform_settings"))?.value),
+            turn => ({ ...turn, cancellable: turn.status === "queued" || turn.status === "claimed" })));
+        }
         return response(await cancelledForemanPage(business.db, business.clock.now(), Number(url.searchParams.get("limit") ?? 30), cursor,
           visibleTalk, (inboxId) => business.getForemanMessage(inboxId), async (inboxId) => Boolean((await business.getPlatformRecord(cancelledRetryKey(inboxId)))?.value.inboxId),
           !denied, foremanPatrolEnabled((await business.getPlatformRecord("platform_settings"))?.value)));
@@ -3769,8 +3777,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const denied = roleDenied();
         if (denied) return denied;
         const cleared = await business.clearForemanSessions();
+        const resetAt = business.timestamp();
         await business.appendEvent("foreman.sessions.reset", { cleared });
-        return response({ ok: true, cleared });
+        return response({ ok: true, cleared, resetAt });
       }
       if (url.pathname === localHarnessStatusPath && method === "GET") {
         if (principal?.role !== "admin" || mailboxRequest || harnessDirectory) return response({ code: "FORBIDDEN_ROLE" }, 403);
