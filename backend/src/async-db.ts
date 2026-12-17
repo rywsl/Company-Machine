@@ -24,7 +24,7 @@ import { operatorLoginTicket, type OperatorLogin } from "./operator-browser-logi
 import { cancelledLoginWait } from "./operator-login-cancel";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { browserTicketForWait, completedBrowserTurn, ordinaryBrowserWait, ordinaryLoginState, resumedBrowserOutcome,
-  waitingForBrowser, type BrowserTicketForWait, operatorResourceProof, operatorResourceRequest, operatorResourceWait, rebuiltResourceOutcome, rebuiltTurn, resourceRequestPredicate,
+  waitingForBrowser, type BrowserTicketForWait, operatorResourceProof, operatorResourceRequest, operatorResourceWait, rebuiltResourceOutcome, rebuiltTurn, appliedNonResourceSignal, lockResourceRuns,
   resourceTurnOutcome, resumeResourceWait, type RebuiltTurn, type ResourceProof, type ResourceWait } from "./operator-resource-proof";
 import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
@@ -3458,14 +3458,7 @@ export class AsyncBusinessStore {
     if (question && parseJson(question.payload).question) return;
     const returned = await transaction.query<{ id: string }>(returnedPermissionForResume)
       .get(runId, unitRunId, inboxId, paused.waiting_foreman_id);
-    const applied = returned ? undefined : await transaction.query<Pick<PermissionSignalRow, "id" | "kind" | "source" | "required_resource">>(`
-      SELECT signal.id,signal.kind,signal.source,signal.required_resource
-      FROM operator_foreman_signals AS signal JOIN foreman_outbox AS reply ON reply.id=signal.foreman_inbox_id
-      WHERE signal.run_id=? AND signal.unit_run_id=? AND signal.foreman_inbox_id=? AND signal.status IN ('queued','acknowledged')
-        AND signal.requires_action=1 AND reply.business_status='applied' AND signal.source<>'resource_dispatch'
-        AND NOT (${resourceRequestPredicate})
-        AND (signal.kind<>'permission_request' OR EXISTS (SELECT 1 FROM runtime_permission_grants AS grant_row WHERE grant_row.signal_id=signal.id))
-    `).get(runId, unitRunId, inboxId);
+    const applied = returned ? undefined : await transaction.query<Pick<PermissionSignalRow, "id" | "kind" | "source" | "required_resource">>(appliedNonResourceSignal).get(runId, unitRunId, inboxId);
     const signal = returned ?? applied;
     if (!signal || (applied && isPlatformNetworkRequest(applied))) return undefined;
     if (applied?.required_resource === "project-source") {
@@ -4338,9 +4331,7 @@ export class AsyncBusinessStore {
 
   async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}, claimToken?: string, businessStatus: "applied" | "no_change" | "blocked_input" = "applied", nativeSessionId?: string, projectSourceReady = false): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
     return this.atomic(async (transaction) => {
-      if (this.dbDialect !== "sqlite") await transaction.query(`SELECT id FROM business_runs WHERE id IN (
-        SELECT signal.run_id FROM operator_foreman_signals signal WHERE signal.foreman_inbox_id=? AND ${resourceRequestPredicate}
-      ) FOR UPDATE`).all(id);
+      if (this.dbDialect !== "sqlite") await transaction.query(lockResourceRuns).all(id);
       const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id) as any;
       if (!current || !["queued", "claimed"].includes(String(current.status)) || (claimToken && current.claim_token !== claimToken)) return undefined;
       const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
