@@ -517,6 +517,7 @@ export class AsyncForemanCoordinator {
             onConfigurationChecked: async (unitId, readiness) => { await store.appendEvent("operator.configuration.checked", { inboxId: id, unitId, readiness }); },
             onQuestion: createQuestionCard,
             onQuestionAccepted: closeQuestionTurn,
+            onFaultRetryAccepted: () => { void turn.close(); },
             onQuestionAnswer: originalQuestion && (async (signalId, value) => {
               if (signalId !== originalQuestion.signalId) throw new Error("OPERATOR_QUESTION_STALE");
               const result = await store.answerOperatorQuestion(id, claimToken, signalId, value);
@@ -716,14 +717,18 @@ export class AsyncForemanCoordinator {
         failure = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
       }
       if (failure === "foreman-question") return;
+      if (mailbox?.faultRetryAccepted) failure = undefined;
       if (session?.reportedCost && !await store.recordHarnessCostReceipt("foreman", id, claimToken, session.reportedCost)) return;
       await turn.close();
       if (failure) {
         await this.options.store.failForemanMessage(id, failure, claimToken, Boolean(persistentSession && definition.supportsResume && (officialSessionId ?? resumeId)));
         return;
       }
-      text += redactor.finish();
-      await mailbox?.flush();
+      if (mailbox?.faultRetryAccepted) text = "已重新调度原任务，平台将跟进业务验收结果。";
+      else {
+        text += redactor.finish();
+        await mailbox?.flush();
+      }
       await plan.complete(text);
       let projectSourceReady = false;
       if (plan.canWrite && sourceWait && projectId && this.options.prepareSources) {

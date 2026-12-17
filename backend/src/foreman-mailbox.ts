@@ -162,6 +162,7 @@ type Scope = {
   onQuestion?: (question: ForemanQuestion) => void | { paused: boolean; answer?: unknown } | Promise<void | { paused: boolean; answer?: unknown }>;
   onQuestionAnswer?: (signalId: string, value: string) => Promise<unknown>;
   onQuestionAccepted?: () => void | Promise<void>;
+  onFaultRetryAccepted?: () => void;
   machineDevelopment?: { service: MachineDevelopment; subjectId: string; active: () => boolean | Promise<boolean>; workspace?: MachineWorkspace };
   machineGateway?: { service: Pick<MachineWebPlatform, "settings" | "configure">; canConfigureSharedPort: boolean };
   research?: ForemanResearchGateway;
@@ -933,9 +934,11 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     const researchAttempts = new Map<string, ResearchAttempt>();
     let researchCalls = 0;
     let questionPending = false;
+    let faultRetryAccepted = false;
     const execute = async (command: CtlRequest, recordEffect: (effect: string) => void): Promise<CtlResponse> => {
         const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
+        if (faultRetryAccepted) return denied(id, "FOREMAN_RETRY_ACCEPTED", "原任务已重新调度，由平台跟进验收结果。");
         if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
         if (op === "business.question.answer") {
           if (!scope.onQuestionAnswer || scope.readOnly || !scope.canWrite?.()) return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", "当前轮次没有可回答的工位问题或未获写入授权");
@@ -1366,6 +1369,11 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
       responseMode: 0o644,
       afterResponse: async (command, response) => {
         if (command.op === "operator.signal" && response.ok && questionPending) await scope.onQuestionAccepted?.();
+        if (command.op === "business.run.retry" && response.ok && scope.handlingRunFault && scope.onFaultRetryAccepted) {
+          // Only a committed retry transfers control to the existing fault-verification lifecycle.
+          faultRetryAccepted = true;
+          scope.onFaultRetryAccepted();
+        }
       },
     });
     server.start();
@@ -1373,6 +1381,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
       root,
       get operationCount() { return operationCount; },
       get questionPending() { return questionPending; },
+      get faultRetryAccepted() { return faultRetryAccepted; },
       flush: () => server.pollOnce(),
       stop: () => { active = false; return stopped ??= server.stop(); },
       remove: () => rmSync(root, { recursive: true, force: true, maxRetries: 3 }),

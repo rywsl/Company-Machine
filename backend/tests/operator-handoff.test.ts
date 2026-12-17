@@ -12,7 +12,9 @@ import { questionCardInput } from "../src/operator-question";
 import { operatorSignalForTurn } from "../src/operator-signal";
 import { businessResourceRoutes, completeBrowserResource, getPendingBusinessResourceSignal } from "../src/business-resource-grants";
 import { request } from "../src/legacy/factoryctl";
+import { foremanMailboxRunVerification } from "../src/foreman-mailbox";
 import type { OfficialSpawn } from "../src/harness";
+import type { OperatorBindingFailure } from "../src/operator-binding";
 
 function output(...lines: unknown[]) {
   return { stdout: new ReadableStream<Uint8Array>({ start(c) {
@@ -54,13 +56,49 @@ async function fixture(mode: "sync" | "async", spawn: OfficialSpawn) {
   } };
 }
 
-async function foremanFixture(f: Awaited<ReturnType<typeof fixture>>, spawn: OfficialSpawn, wakes: string[] = []) {
-  const fetchBusiness = async () => new Response("{}");
+async function foremanFixture(f: Awaited<ReturnType<typeof fixture>>, spawn: OfficialSpawn, wakes: string[] = [],
+  fetchBusiness: (request:Request)=>Promise<Response> = async () => new Response("{}")) {
   await f.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
   return f.sync
     ? new ForemanCoordinator({ store: f.sync, events: f.events!, spawn, fetchBusiness, resumeOperator: (runId) => { wakes.push(runId); } })
     : new AsyncForemanCoordinator({ store: f.asyncStore!, spawn, foremanFetch: fetchBusiness }, async runId => { wakes.push(runId); });
 }
+
+test("an accepted fault retry releases the Foreman scope before the Operator finishes", {timeout:15000}, async () => {
+  for (const mode of ["sync","async"] as const) {
+    const f = await fixture(mode,()=>output(done));
+    const mismatch: OperatorBindingFailure = {reason:"operator-harness-mismatch",requiredRuntime:"codex",configuredRuntimes:["kimi-code"]};
+    if (f.sync) f.sync.blockOperatorBinding((await f.row())!,f.unit,mismatch);
+    else await f.asyncStore!.completeUnitRun(f.id,"waiting_resources",[],mismatch,undefined,[],1);
+    const [action] = await f.actions();
+    let closed = 0;
+    const calls:string[] = [];
+    const foreman = await foremanFixture(f, (_argv,opts) => {
+      const retry = async (attempt:number) => request("business.run.retry",
+        {systemId:f.system.id,runId:f.run.id,unitRunId:f.id,attempt},
+        {ctl:opts.foremanMailbox!,timeoutMs:2500,pollIntervalMs:5});
+      // Keep stdout open as a model would while polling. The failed retry must not close this session.
+      const stdout = new ReadableStream<Uint8Array>({start(controller) {
+        void retry(99).then(()=>retry(1)).catch(()=>{});
+        controller.enqueue(new TextEncoder().encode('{"type":"thread.started","thread_id":"repair"}\n'));
+      }});
+      return {stdout,kill(){ closed++; }};
+    },[],async req=>{
+      const source=foremanMailboxRunVerification(req)!;
+      calls.push(new URL(req.url).pathname);
+      const run=await f.store.retryUnitFault(f.system.id,source);
+      return run ? Response.json({id:run.id,status:run.status},{status:202}) : Response.json({code:"FAULT_VERIFICATION_UNAVAILABLE"},{status:409});
+    });
+    try {
+      await foreman.dispatch(action.foreman_inbox_id);
+      expect(calls).toHaveLength(2);
+      expect(closed).toBeGreaterThan(0);
+      expect(await f.row()).toMatchObject({attempt:2,status:"queued"});
+      expect(await f.store.getForemanMessage(action.foreman_inbox_id)).toMatchObject({status:"done",businessStatus:"verification_pending"});
+      expect(await f.store.listHumanActionCards()).toHaveLength(0);
+    } finally {await foreman.close(); await f.close();}
+  }
+});
 
 test("login mailbox commits one scoped card without Foreman and fences late confirmations", async () => {
   for (const mode of ["sync", "async"] as const) {

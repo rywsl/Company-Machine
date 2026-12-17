@@ -21,6 +21,8 @@
 - 实现：`backend/src/db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/async-db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
+- 实现：`backend/src/foreman.ts#ForemanCoordinator`
+- 实现：`backend/src/async-coordinators.ts#AsyncForemanCoordinator`
 - 实现：`backend/src/management-capabilities.ts#managementCapabilityDocument`
 - 实现：`backend/src/resource-arguments.ts#resourceArgumentError`
 - 实现：`backend/src/resource-arguments.ts#resourceResponseError`
@@ -80,6 +82,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-handoff.test.ts#an accepted fault retry releases the Foreman scope before the Operator finishes`
 
 - 验收：`backend/tests/management-capabilities.test.ts#resource help and mailbox preflight agree on QR login and conditional resource fields`
 - 验收：`backend/tests/management-capabilities.test.ts#a Foreman can issue a browser card only for its own pending resource request`
