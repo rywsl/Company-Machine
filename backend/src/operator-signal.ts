@@ -3,6 +3,7 @@ import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import type { BusinessUnit, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
 import type { OperatorSignalInput } from "./db";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
+import { operatorLoginSignal } from "./operator-browser-login";
 
 const signalKinds = new Set<OperatorSignalKind>([
   "permission_request", "secret_request", "resource_request", "blocked", "failed", "artifact_produced", "completed", "question",
@@ -48,6 +49,11 @@ export function operatorSignalForTurn(unit: BusinessUnit, run: UnitRun, source: 
   };
   const kind = (raw.kind === undefined ? "question" : raw.kind) as OperatorSignalKind;
   if (!signalKinds.has(kind)) invalid("kind");
+  const login = field("browser_authorization", "browserAuthorization");
+  if (login !== undefined) {
+    if (kind !== "resource_request" || field("requires_action", "requiresAction") === false) invalid("browserAuthorization");
+    return operatorLoginSignal(unit, run, login);
+  }
   const summary = text(raw.summary ?? raw.message ?? raw.text, "summary");
   if (!summary) invalid("summary");
   const requested = field("requires_action", "requiresAction");

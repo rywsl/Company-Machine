@@ -39,6 +39,7 @@ import { operatorCredentialKey } from "./operator-credential-delegation";
 import { operatorCredentialWait, wakeCredentialDiagnosis } from "./harness-credential-card";
 import { cancelOperatorCredentialCards } from "./operator-faults";
 import { browserAuthorizationSchema } from "./browser-authorization";
+import { operatorLoginTicket, type OperatorLogin } from "./operator-browser-login";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -178,7 +179,7 @@ export interface IntakeInput {
   secret_requests?: Array<{ name: string; metadata?: Record<string, unknown> }>;
 }
 
-export type OperatorSignalInput = Omit<OperatorSignal, "id" | "status" | "createdAt">;
+export type OperatorSignalInput = Omit<OperatorSignal, "id" | "status" | "createdAt"> & { browserAuthorization?: OperatorLogin };
 
 type BusinessRunEdge = { source: string; target: string };
 export type ArtifactFileGrant = { artifactId: string; position: number; digest: string; size: number };
@@ -2643,6 +2644,15 @@ export class SqliteStore {
       }
       const waiting = this.writeUnitRunOutcome(input.unitRunId, "waiting_resources", outputs, "waiting-foreman-action", ownerToken)!;
       this.db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=?").run(queued.envelope.id, waiting.id);
+      if (input.browserAuthorization && !queued.duplicate) {
+        const ticket = operatorLoginTicket(queued.signal, input.browserAuthorization);
+        this.db.query(ticket.sql).run(...ticket.params);
+        const card = this.createHumanActionCard(ticket.card);
+        if (!input.browserAuthorization.machineId) {
+          this.db.query("UPDATE action_requests SET status='waiting_human' WHERE source_id=?").run(queued.signal.id);
+        }
+        queued.events.push(this.appendEvent("human-action.created", { id: card.id, kind: card.kind, status: card.status, projectId: card.projectId }));
+      }
       queued.events.push(this.appendEvent("operator.run.waiting_foreman", waiting));
       return queued;
     }).immediate();
@@ -3745,7 +3755,14 @@ export class SqliteStore {
         ...(signal.question && { question: signal.question, options: signal.question.options, allow_custom: signal.question.allowCustomInput }),
       } });
       this.bridgeHumanTalk(message.id, message.body, "operator");
-      const envelope = this.queueForemanMessage(message.id, message.body, signal.requiresAction ? "queued" : "done");
+      const direct = input.browserAuthorization && !input.browserAuthorization.machineId;
+      const envelope = this.queueForemanMessage(message.id, message.body, signal.requiresAction && !direct ? "queued" : "done");
+      if (direct) {
+        envelope.businessStatus = "blocked_input";
+        envelope.businessReason = "browser-authorization";
+        this.db.query("UPDATE foreman_outbox SET business_status=?,business_reason=? WHERE id=?")
+          .run(envelope.businessStatus, envelope.businessReason, envelope.id);
+      }
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
       this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
       this.db.query("UPDATE operator_foreman_signals SET foreman_inbox_id=?,updated_at=? WHERE id=?").run(envelope.id, createdAt, signal.id);
@@ -3755,7 +3772,7 @@ export class SqliteStore {
         this.appendEvent(existing || faultSignalId ? "operator.signal.recovered" : "operator.signal.created", signal),
         this.appendEvent("talk.message.created", message),
       ];
-      if (signal.requiresAction) events.push(this.appendEvent("foreman.message.queued", envelope));
+      if (envelope.status === "queued") events.push(this.appendEvent("foreman.message.queued", envelope));
       return { signal, message, envelope, events, duplicate: false };
     }).immediate();
   }

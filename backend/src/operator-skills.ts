@@ -86,11 +86,11 @@ function candidate(input: Record<string, unknown>) {
   if (!Array.isArray(input.files) || !input.files.length || input.files.length > 12) throw new Error("OPERATOR_SKILL_FILES_INVALID");
   const files = input.files.map((file: unknown) => {
     const { path, content } = object(file);
-    if (typeof path !== "string" || !skillFilePath.test(path) || path.split("/").some(part => part.includes("..") || windowsDevice.test(part))
+    if (typeof path !== "string" || (path !== "SKILL.md" && !skillFilePath.test(path)) || path.split("/").some(part => part.includes("..") || windowsDevice.test(part))
       || typeof content !== "string" || !content.trim() || content.includes("\0")) throw new Error("OPERATOR_SKILL_FILES_INVALID");
     return { path, content, bytes: new TextEncoder().encode(content) };
   }).sort((left, right) => left.path.localeCompare(right.path, "en"));
-  if (new Set(files.map(file => file.path)).size !== files.length || files.reduce((sum, file) => sum + file.bytes.length, 0) > 200_000) {
+  if (new Set(files.map(file => file.path.toLowerCase())).size !== files.length || files.reduce((sum, file) => sum + file.bytes.length, 0) > 200_000) {
     throw new Error("OPERATOR_SKILL_FILES_INVALID");
   }
   return { key: skillKey(input.key), summary, applicability, files };

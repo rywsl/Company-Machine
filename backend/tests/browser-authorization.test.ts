@@ -17,6 +17,8 @@ import type { ChromeDialogType } from "../src/chrome-session";
 import type { SecretProvider } from "../src/providers";
 import { createApp } from "../src/server";
 import { createUnitRunOwner } from "../src/unit-run-owner";
+import { operatorLoginSignal } from "../src/operator-browser-login";
+import { BrowserMachineRuntime } from "../src/browser-machine";
 
 const origin = "http://127.0.0.1:36170";
 const callback = origin + "/api/v1/browser/oauth/callback";
@@ -78,8 +80,11 @@ function fixture(send?: typeof fetch) {
     tabs.set(id, tab);
     return tab;
   };
+  const profiles = new Set<string>([account]);
   const chrome = {
     status: () => ({ enabled: true, state: "ready" }),
+    hasAccount(id:string) { return profiles.has(id); },
+    createAccount(input:{id:string}) { profiles.add(input.id); },
     subscribe: () => () => {},
     async close() {},
     openTab,
@@ -362,6 +367,44 @@ test("background listener requires the authenticated marker on a related verific
     await restored.close();
     f.store.close();
   }
+});
+
+test("an Operator login survives restart, confirms only the requested site and reuses its tab once", async () => {
+  const f = fixture();
+  const system = f.store.createBusinessSystem({name:"Topic search"});
+  const project = f.store.createIntake({name:"Search",business_system_id:system.id,skip_default_units:true});
+  const unit = f.store.createBusinessUnit({id:"search",businessSystemId:system.id,projectId:project.id,
+    kind:"operator",name:"Operator",status:"ready",metadata:{}});
+  const run = f.store.createBusinessRun(system.id)!;
+  const owner = createUnitRunOwner();
+  const attempt = f.store.claimUnitRun(run.id,unit.id,"search",owner)!;
+  const entry = "https://service.example/login";
+  const input = operatorLoginSignal(unit,attempt,{name:"SEARCH_BROWSER",entry,purpose:"搜索主题"});
+  const wait = f.store.waitForOperatorPermission(input,["partial"],owner.token)!;
+  const id = wait.signal.id;
+  const dispatched:string[] = [];
+  const workbench = new BrowserWorkbench(f.chrome,f.store,f.vault,runId=>dispatched.push(runId));
+  try {
+    await until(workbench.auth,id,"pending");
+    expect(f.tabs.get(id)?.url).toBe(entry);
+    const ticket = await workbench.auth.find(id);
+    expect(JSON.parse(ticket!.config)).toMatchObject({mode:"web",name:"SEARCH_BROWSER",projectId:project.id,signalId:id});
+    const runtime = new BrowserMachineRuntime(f.store.db,f.chrome);
+    const list = (unitId:string) => runtime.operatorSession("browser.session.list",{},
+      {unitId,unitRunId:attempt.id,runId:run.id,businessSystemId:system.id},async()=>true);
+    expect(await list(unit.id)).toMatchObject({items:[]});
+    f.tabs.get(id)!.url = "https://other.example/account";
+    expect(await workbench.auth.confirmLogin(id,project.id)).toBe("conflict");
+    f.tabs.get(id)!.url = "https://service.example/search";
+    expect(await workbench.auth.confirmLogin(id,project.id)).toBe("confirmed");
+    await until(workbench.auth,id,"applied");
+    expect(await workbench.auth.confirmLogin(id,project.id)).toBe("confirmed");
+    expect(dispatched).toEqual([run.id]);
+    expect(f.store.getUnitRun(run.id,attempt.id)).toMatchObject({status:"queued",attempt:1,outputs:["partial"]});
+    expect(await list(unit.id)).toMatchObject({items:[{id,name:"SEARCH_BROWSER",origin:"https://service.example"}]});
+    expect(await list("another-unit")).toMatchObject({items:[]});
+    expect(f.store.listHumanActionCards().filter(c=>c.kind==="browser_authorization")).toHaveLength(1);
+  } finally { await workbench.close(); f.store.close(); }
 });
 
 test("restart recovers expiry-only web cards for live resource waits and dispatches the original run once", async () => {

@@ -98,6 +98,21 @@ test("an Operator writes independent skills, verifies Bun use on real business o
   }
 });
 
+test("Operator guidance accepts SKILL.md and rejects colliding paths", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-guidance-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    const skills = new OperatorSkills(store.db,new LocalBlobProvider(root),()=>store.timestamp());
+    const scope = {runId:"run",unitRunId:"attempt",unitId:"operator",businessSystemId:"business",attempt:1};
+    const save = (...paths:string[]) => skills.mailbox(scope,"operator.skill.save",{
+      key:"search",summary:"Check the login state",applicability:"Search",files:paths.map(path=>({path,content:"Check the session."})),
+    },async()=>{},value=>value);
+    expect(await save("SKILL.md")).toMatchObject({saved:true});
+    await expect(save("SKILL.md","skill.md")).rejects.toThrow("OPERATOR_SKILL_FILES_INVALID");
+    await expect(save("../SKILL.md")).rejects.toThrow("OPERATOR_SKILL_FILES_INVALID");
+  } finally { store.close(); rmSync(root,{recursive:true,force:true}); }
+});
+
 test("ACP trial completion needs the matching tool call and a successful business result", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-skill-acp-"));
   const store = new SqliteStore(":memory:", ":memory:");

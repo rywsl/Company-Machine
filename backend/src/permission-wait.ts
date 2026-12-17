@@ -78,6 +78,9 @@ export function retireOperatorWaits(cancel: boolean, asyncStore: boolean, at: st
   const inboxes = `SELECT foreman_inbox_id FROM operator_foreman_signals WHERE ${predicate}`;
   const work: [string, ...string[]][] = [
     // Fence new card creation before cancelling the outstanding claims.
+    [`UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claim_expires_at=NULL,claimed_by=NULL,updated_at=?
+      WHERE kind='browser_authorization' AND status IN ('open','claimed') AND source_ref IN (
+        SELECT id FROM operator_foreman_signals WHERE ${predicate} AND source='resource_dispatch' AND requested_action='browser.authorization.request')`, at, runId],
     [`UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,claimed_at=NULL,business_status='no_change',completed_at=?,
       business_reason='${cancel ? "run-cancelled" : "operator-attempt-retried"}'
       WHERE status IN ('queued','claimed','paused','failed') AND id IN (${inboxes})`, at, runId],

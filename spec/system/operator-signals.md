@@ -8,6 +8,11 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 
 - 实现：`backend/src/models.ts#OperatorSignal`
 - 实现：`backend/src/operator-signal.ts#operatorSignalForTurn`
+- 实现：`backend/src/operator-browser-login.ts#operatorLoginSignal`
+- 实现：`backend/src/operator-browser-login.ts#operatorLoginTicket`
+- 实现：`backend/src/business-resource-grants.ts#completeBrowserResource`
+- 实现：`backend/src/browser-authorization.ts#BrowserAuthorizations`
+- 实现：`backend/src/operator-skills.ts#OperatorSkills`
 - 实现：`backend/src/operator-question.ts#questionAnswer`
 - 实现：`backend/src/db.ts#answerOperatorQuestion`
 - 实现：`backend/src/async-db.ts#answerOperatorQuestion`
@@ -23,6 +28,8 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 
 ## 4. 数据格式
 
+通过工位邮箱调用 `browser.authorization.request`，传资源标识 `name`、官方 HTTPS 登录地址 `entry` 和 `purpose`。脚本和官方信号也可使用 `kind=resource_request` 配合相同内容的 `browserAuthorization` 对象。需要同时绑定指定 Machine 时在对象里附 `machineId`。不接收账号、站点验证规则、查询参数或项目覆盖。工位保存技能时允许根目录 `SKILL.md`，拒绝大小写冲突的路径。
+
 - 信号关联 `businessSystemId`、可选 `projectId`、`runId`、`unitRunId` 和 `unitId`，携带 `summary`、`refs`、`source`、`requiresAction`、`dedupeKey`，可附 `detail`、`requiredResource` 和 `requestedAction`。
 - `kind` 支持 `permission_request`、`secret_request`、`resource_request`、`blocked`、`failed`、`artifact_produced`、`completed`、`question`。`severity` 支持 `info`、`warning`、`blocking`、`error`。
 - `permissionRequest` 描述身份、Linux 能力、挂载、源码写权限、MCP、服务和网络。厂长向真人发出的 `question` 需含非空 `options[{value,label}]`，转交允许自由回答的无选项工位问题时可保留空数组，默认允许自定义回答，`allow_custom=false` 时只能选择预置值。回答去除首尾空白后最长 4000 字符。
@@ -31,7 +38,7 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 
 ## 5. 行为
 
-1. 按 `dedupeKey` 复用已存在的信号、消息和厂长轮次。`requiresAction=true` 时创建对应动作并排队，纯信息信号仅保留对话与已结束的轮次。
+1. 按 `dedupeKey` 复用已存在的信号、消息和厂长轮次。纯信息信号仅保留对话与已结束的轮次。需要动作时创建待办，网页登录由平台直接处理，其余请求排队交给厂长。
 2. 信号可从 `queued` 进入 `acknowledged`，按处置进入 `resolved`、`denied`、`expired` 或 `cancelled`。厂长只有文字回复或执行了无关操作时，不能据此解除资源或权限等待。
 3. `mao.secret_request` 按工位收集去重后的名称。资源绑定保存资源标识和用途，执行时从专用存储读取密钥。厂长选择 `request_human` 时创建人工待办，所需项目资源全部就绪后才恢复。
 4. 批准时在同一事务内应用授权、修订、运行时控制与等待恢复。退回或拒绝时按 `systemId`、`runId`、`unitRunId`、`signalId` 指向原申请，提供 `decision=revise|denied`、`reason` 和 `nextStep`。工位再次执行时读取 `permissionFeedback`。
@@ -44,11 +51,18 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 
 ## 6. 错误
 
+网页登录申请和工位等待、授权票据、人工卡在同一事务提交。平台按项目和工位建立隔离的浏览器账号，登录卡无须等待厂长会话。管理员在原标签或关联窗口确认对应站点后，平台再次核对申请、工位、尝试和票据，持久化账号绑定。附带的 Machine 只能由厂长按申请的 ID 单独绑定。两项都齐备才恢复，业务暂停期间仅保存结果。取消或替换尝试后旧卡失效，迟到的确认不能留下授权。
+
 授权与能力预检共同核对运行、工位、尝试、信号、待办和当前等待。历史信号缺少尝试号时须精确匹配当前收件箱。取消或替换尝试时撤销未处理申请、关联卡片和领取权。过期申请返回 `PERMISSION_GRANT_SIGNAL_INVALID`。重复批准已生效申请只返回原回执，不能再次派发。未来授权仅用于当前未暂停的工位，不能用于解除等待。
 
 `OPERATOR_SIGNAL_INVALID` 指出非法字段和最小示例。邮箱可提交修正后的请求，官方事件和脚本的非法信号会使该尝试明确失败。只有 `permission_request` 可附结构化授权请求。缺少固定镜像时授权预检可报 `SANDBOX_GRANT_UNSUPPORTED`。问题选项无效或回答超长时拒绝提交。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-handoff.test.ts#login mailbox commits one scoped card without Foreman and fences late confirmations`
+- 验收：`backend/tests/operator-handoff.test.ts#structured browser request waits for both grants and respects run pause`
+- 验收：`backend/tests/browser-authorization.test.ts#an Operator login survives restart, confirms only the requested site and reuses its tab once`
+- 验收：`backend/tests/operator-skills.test.ts#Operator guidance accepts SKILL.md and rejects colliding paths`
 
 - 验收：`backend/tests/foreman-plans-api.test.ts#sync commits a scoped Foreman question answer and the original inbox continuation exactly once`
 - 验收：`backend/tests/foreman-plans-api.test.ts#async commits a scoped Foreman question answer and the original inbox continuation exactly once`

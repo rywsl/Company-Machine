@@ -184,7 +184,7 @@ export class OperatorCoordinator {
       }
     }
     for (const event of queued.events) this.options.events.notifyCommitted(event);
-    if (input.requiresAction && !queued.duplicate) this.options.onForemanWait?.(queued.envelope.id);
+    if (input.requiresAction && !queued.duplicate && queued.envelope.status === "queued") this.options.onForemanWait?.(queued.envelope.id);
     return input.requiresAction;
   }
 

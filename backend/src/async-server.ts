@@ -599,7 +599,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (signal.source === operatorFaultSource && signal.foremanInboxId) dispatch("foreman", signal.foremanInboxId, store, await dispatchersPromise);
       return;
     }
-    if (["human-action.updated","business.run.cancelled","business.resource.revoked"].includes(event.type)) {
+    if (["human-action.created","human-action.updated","business.run.cancelled","business.resource.revoked"].includes(event.type)) {
       (await browserWorkbench).onBusinessEvent(event);
     }
     if (event.type === "run.completed") {

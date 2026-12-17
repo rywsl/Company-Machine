@@ -999,7 +999,7 @@ export class AsyncOperatorCoordinator {
       }
     }
     if (!outcome.envelope) throw new Error("operator-signal-missing-inbox");
-    if (!outcome.duplicate && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
+    if (!outcome.duplicate && this.foreman && outcome.envelope.status === "queued") void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
     return true;
   }
 

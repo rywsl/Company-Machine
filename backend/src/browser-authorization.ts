@@ -28,7 +28,7 @@ const activeCard = `EXISTS (SELECT 1 FROM human_action_cards WHERE source_ref=br
   AND kind='browser_authorization' AND idempotency_key=? AND status IN ('open','claimed'))`;
 const cardKey = (id: string) => `browser-auth:${id}`;
 // Browser tickets use a non-null ISO deadline so existing clients can compare it by timestamp.
-const webDeadline = "9999-12-31T23:59:59.999Z";
+export const webDeadline = "9999-12-31T23:59:59.999Z";
 const providerDeadline = 15 * 60_000;
 export const browserAuthorizationSchema = `CREATE TABLE IF NOT EXISTS browser_authorizations (
   id VARCHAR(96) PRIMARY KEY, status VARCHAR(24) NOT NULL, config TEXT NOT NULL, tab_id VARCHAR(192) NOT NULL,
@@ -754,6 +754,17 @@ export class BrowserAuthorizations {
         }
         if (this.chrome.status().state !== "ready") continue;
         if (row.status === "created" || row.status === "opening") {
+          // Operator tickets commit with the wait. Provision their isolated profile only after commit.
+          if (spec.mode === "web" && spec.signalId === row.id && spec.accountId.startsWith("web-")) {
+            const signal = await getPendingBusinessResourceSignal(db, spec.signalId);
+            if (!signal || signal.project_id !== spec.projectId || signal.required_resource !== spec.name) {
+              await this.cancel(row.id, spec.projectId, "browser");
+              continue;
+            }
+            if (!this.chrome.hasAccount(spec.accountId)) {
+              this.chrome.createAccount({ id: spec.accountId, name: new URL(spec.entry).hostname.slice(0, 120) });
+            }
+          }
           const claimed = await db.query("UPDATE browser_authorizations SET status='opening',next_poll=? WHERE id=? AND (status='created' OR (status='opening' AND next_poll<=?))").run(this.store.clock.now().getTime()+30000,row.id,this.store.clock.now().getTime());
           if (claimed.changes) await this.prepare(row,spec);
           continue;
