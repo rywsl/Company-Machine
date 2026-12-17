@@ -17,6 +17,8 @@
 
 Open the graph version list to see the active graph. If the version changes before you save or roll back, record your edits, reopen the list and merge your edits into the latest graph. For systems with a declared production architecture, the list is read-only. Ask the Foreman to update the architecture. New runs use the updated graph and contracts. Existing runs keep their original versions.
 
+If a system has a published version, shadow samples or a production architecture, registering another project preserves the current graph and input parameters. Publish a graph change or ask the Foreman to update the architecture to include the new workstations.
+
 When you resume a paused Foreman conversation in another tab, connected tabs follow its return to the queue and subsequent processing.
 
 ## Routing inputs with the same port name

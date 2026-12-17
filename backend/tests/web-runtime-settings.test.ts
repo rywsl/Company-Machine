@@ -76,9 +76,9 @@ test("keeps runtime controls in one panel and explains the selected execution bo
 
 test("factory run history offers input only for the waiting source in both languages", () => {
   const { FactoryRunRecords } = fromWeb("./src/components/FactoryJoin.tsx");
-  const item = { rootRunId: "origin", policy: "all_success", sourceSystemId: "reports", sourceRunIds: ["first", "second"] };
+  const item = { rootRunId: "origin", policy: "all_success", sourceSystemId: "reports", sourceSystemName: "Reports", sourceRunIds: ["first", "second"] };
   for (const locale of ["zh-CN", "en-US"]) {
-    const html = renderToStaticMarkup(createElement(FactoryRunRecords, { locale, nodes: [{ id: "reports", label: "Reports" }], items: [
+    const html = renderToStaticMarkup(createElement(FactoryRunRecords, { locale, items: [
       { ...item, sourceRunId: "first", status: "waiting_inputs" },
       { ...item, sourceRunId: "second", status: "skipped" },
       { ...item, sourceRunId: "third", status: "waiting_join" },

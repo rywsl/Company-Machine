@@ -123,16 +123,17 @@ export const insertJoinClaim = "INSERT INTO factory_run_joins(root_run_id,target
 export const releaseJoinWaits = `UPDATE factory_run_continuations SET status='skipped',reason='FACTORY_JOIN_CLAIMED'
   WHERE root_run_id=? AND target_system_id=? AND status='waiting_join'`;
 
-export const selectTargetContinuations = `SELECT c.*,source.business_system_id AS source_system_id,source.status AS source_status,
+export const selectTargetContinuations = `SELECT c.*,source.business_system_id AS source_system_id,source.status AS source_status,origin.name AS source_name,
   p.edges,j.sources,j.source_run_id AS joined_by
   FROM factory_run_continuations c JOIN business_runs source ON source.id=c.source_run_id
+  JOIN business_systems origin ON origin.id=source.business_system_id
   JOIN factory_run_plans p ON p.root_run_id=c.root_run_id
   LEFT JOIN factory_run_joins j ON j.root_run_id=c.root_run_id AND j.target_system_id=c.target_system_id
   WHERE c.target_system_id=? AND ${visibleSource}
   ORDER BY CASE WHEN c.status='waiting_inputs' THEN 0 WHEN c.status IN ('pending','waiting_join') THEN 1 ELSE 2 END,
     source.updated_at DESC,c.source_run_id DESC LIMIT 200`;
 export type FactoryStateRow = FactoryRunContinuationRow & {
-  source_status: string; status: string; child_run_id: string | null; reason: string | null;
+  source_status: string; source_name: string; status: string; child_run_id: string | null; reason: string | null;
   edges: string; sources: string | null; joined_by: string | null;
 };
 
@@ -143,7 +144,7 @@ export function factoryHistory(rows: FactoryStateRow[], canRead: (systemId: stri
     const policy = edges.find(edge => edge.target_system_id === row.target_system_id)?.policy ?? "per_source";
     // The source may be explicitly retried. Its ineligible edge then becomes runnable again.
     const failed = row.status === "pending" && ["failed", "cancelled"].includes(row.source_status);
-    return [{ ...factoryRunContinuation(row), policy, sourceStatus: row.source_status,
+    return [{ ...factoryRunContinuation(row), policy, sourceStatus: row.source_status, sourceSystemName: row.source_name,
       sourceRunIds: row.sources ? JSON.parse(row.sources) as string[] : [row.source_run_id],
       joinedBy: row.joined_by ?? undefined, childRunId: row.child_run_id ?? undefined,
       status: failed ? "failed" : row.status, reason: failed ? "FACTORY_SOURCE_" + row.source_status.toUpperCase() : row.reason ?? undefined }];

@@ -81,6 +81,8 @@
 
 声明架构后，工位、端口与转换统一由架构生成。实际变更在同一事务中保存完整架构、对应图和版本，并在架构事件与新运行中记录同一 `graphReleaseId`。幂等提交保留版本，已创建运行保留原图和契约。历史版本指向与架构不符时，读取和新运行忽略该指针。
 
+登记项目会创建资源和默认工位。已有发布版本、影子样本或生产架构时，登记操作保持生效图、运行参数和版本不变。声明影子样本后若仍使用隐式默认图，先保存登记前的工位和依赖，避免新增工位直接进入执行。尚未发布且无影子样本的异步默认图追加工位时保留既有输入声明。
+
 架构管理的系统在版本列表返回 `architectureManaged=true`、`canEdit=false`。普通图草案、发布、回滚、替换和影子执行返回 `409 GRAPH_MANAGED_BY_ARCHITECTURE`。架构生效前已经领取的影子任务不能写回通过结果。尚无匹配版本的历史架构允许登记一份与现有架构及图完全相同的快照。
 
 项目厂长执行轮用 `business.operator.ensure` 按业务系统和 `stageKey` 预留普通工位，复用已有匹配工位。预留不创建开发角色、不复制其他工位授权、不参加默认图运行。`business.architecture.validate` 在计划轮也可预检，`valid` 表示架构是否有效，`errors`、`fields` 和 `nextAction` 指导纠正。预检和幂等重放不计业务变更。
@@ -110,6 +112,7 @@
 - 验收：`backend/tests/business-graph-shadow.test.ts#async graph publishing records coverage and keeps replay out of the production queue`
 - 验收：`backend/tests/web-contract.test.ts#local web graph releases publish, reject stale drafts, and roll back without changing prior runs`
 - 验收：`backend/tests/production-setup.test.ts#both stores bind runs to the declared architecture and reject stale graph editors`
+- 验收：`backend/tests/production-setup.test.ts#project intake preserves published input contracts and shadow-controlled graph versions`
 - 验收：`backend/tests/production-architecture.test.ts#explicit system ports stay scoped through validation, projection and frozen input binding`
 - 验收：`backend/tests/production-architecture.test.ts#same-name and same-kind inputs require unambiguous mapping without implicit fan-out`
 - 验收：`backend/tests/production-architecture.test.ts#port schemas and material kinds must be compatible in the direction of delivery`

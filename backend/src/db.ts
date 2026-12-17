@@ -1342,8 +1342,14 @@ export class SqliteStore {
 
   createIntake(input: IntakeInput, identity?: { projectId: string; sourceIds: readonly string[] }): Project {
     return this.db.transaction(() => {
-      if (input.business_system_id && !this.getBusinessSystem(input.business_system_id)) {
+      const system = input.business_system_id && this.getBusinessSystem(input.business_system_id);
+      if (input.business_system_id && !system) {
         throw new FactoryError("BUSINESS_SYSTEM_NOT_FOUND", "business system was not found");
+      }
+      if (system && !input.skip_default_units && !system.productionArchitecture && !system.metadata.graph
+        && this.db.query("SELECT 1 FROM business_graph_shadow_cases WHERE business_system_id=? LIMIT 1").get(system.id)) {
+        const nodes = this.listBusinessUnits(system.id).filter(({ status }) => status !== "archived").map(({ id, kind }) => ({ id, type: kind }));
+        this.updateBusinessSystemMetadata(system.id, { graph: { nodes, edges: this.businessGraph(system.id).edges } });
       }
       return this.insertIntake(input, identity);
     }).immediate();
