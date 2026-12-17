@@ -2,7 +2,7 @@ import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
-import { readRunWindow, runStatusQuery } from "./web-windows";
+import { readAssetFilter, readRunWindow, runStatusQuery, type AssetFilter } from "./web-windows";
 import { registryLineActivity } from "./registry-line-activity";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { foremanMailboxOperation } from "./foreman-mailbox";
@@ -290,9 +290,9 @@ function scopedAssets(store: SqliteStore, limit: number, projectIds: Set<string>
   return projectWebAssets(store, records.reverse(), []);
 }
 
-function scopedAssetPage(store: SqliteStore, limit: number, older: AssetCursor | undefined, projectIds: Set<string> | undefined) {
+function scopedAssetPage(store: SqliteStore, limit: number, older: AssetCursor | undefined, projectIds: Set<string> | undefined, filter: AssetFilter = "all") {
   if (!projectIds) return undefined;
-  const page = store.projectAssetWindow([...projectIds], limit, older);
+  const page = store.projectAssetWindow([...projectIds], limit, older, filter);
   return { items: projectWebAssets(store, page.records, []), total: page.total, older: page.older };
 }
 
@@ -3748,6 +3748,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response(scopedAssets(store, Number.isSafeInteger(limit) ? limit : 100, webProjectIds(store, principal, systems)));
     }
     if (url.pathname === "/api/web/assets/page" && request.method === "GET") {
+      const recordType = readAssetFilter(url);
+      if (!recordType) return response({ error: "invalid asset record type" }, 400);
       const limit = assetPageLimit(url.searchParams.get("limit") ?? "50");
       const token = url.searchParams.get("cursor") ?? url.searchParams.get("older");
       const direction = url.searchParams.get("direction") ?? "older";
@@ -3758,11 +3760,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (filter instanceof Response) return filter;
       const projects = webProjectIds(store, principal, systems, filter);
       if (projects) {
-        const page = scopedAssetPage(store, limit, older, projects);
+        const page = scopedAssetPage(store, limit, older, projects, recordType);
         const olderCursor = page?.older ? Buffer.from(JSON.stringify({ v: 1, ...page.older })).toString("base64url") : null;
         return response({ items: page?.items ?? [], total: page?.total ?? 0, olderCursor });
       }
-      return response(webAssetPage(store, limit, older));
+      return response(webAssetPage(store, limit, older, recordType));
     }
     if (url.pathname === "/api/web/logs/page" && request.method === "GET") {
       const requested = Number(url.searchParams.get("limit") ?? "50");
@@ -4210,9 +4212,9 @@ function decodeAssetCursor(token: string): AssetCursor | undefined {
   } catch { return; }
 }
 
-function webAssetPage(store: SqliteStore, limit: number, older?: AssetCursor) {
+function webAssetPage(store: SqliteStore, limit: number, older?: AssetCursor, filter: AssetFilter = "all") {
   return store.db.transaction(() => {
-    const page = store.assetPage(limit, older);
+    const page = store.assetPage(limit, older, filter);
     return {
       items: projectWebAssets(store, page.business, page.legacy).sort((left, right) => left.created_at.localeCompare(right.created_at)).reverse(),
       total: page.total,

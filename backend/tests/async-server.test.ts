@@ -15,6 +15,32 @@ test("production defaults to the complete control loop and opts into async worke
   expect(controlPlaneMode({ MAO_STORAGE_MODE: "production", MAO_ASYNC_SQL: "1" })).toBe("async");
 });
 
+test("async asset type filters recognize both metadata formats before pagination", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-asset-filter-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Assets" });
+    const one = await store.createProject({ name: "A", businessSystemId: system.id });
+    const two = await store.createProject({ name: "B", businessSystemId: system.id });
+    const insert = store.db.query("INSERT INTO artifacts(id,project_id,kind,ref,metadata,created_at) VALUES(?,?,'report',?,?,'t')");
+    await insert.run("a", one.id, "mao://a", JSON.stringify({ record_type: "material" }));
+    await insert.run("b", one.id, "mao://b", JSON.stringify({ recordType: "material", metadata: {} }));
+    await insert.run("c", one.id, "mao://c", JSON.stringify({ metadata: {} }));
+    await insert.run("d", two.id, "mao://d", JSON.stringify({ recordType: "material", metadata: {} }));
+    const read = (query: string) => app.fetch(new Request("http://localhost/api/web/assets/page?project_id=" + one.id + "&record_type=" + query));
+    const get = async (query: string) => (await read(query)).json() as Promise<any>;
+    const first = await get("material&limit=1");
+    expect(first).toMatchObject({ items: [{ id: "b", record_type: "material" }], total: 2 });
+    expect(typeof first.olderCursor).toBe("string");
+    expect(await get("material&limit=1&cursor=" + first.olderCursor))
+      .toMatchObject({ items: [{ id: "a", record_type: "material" }], total: 2, olderCursor: null });
+    expect(await get("artifact")).toMatchObject({ items: [{ id: "c", record_type: "artifact" }], total: 1, olderCursor: null });
+    expect(await get("all")).toMatchObject({ total: 3 });
+    expect((await read("unknown")).status).toBe(400);
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("async web windows apply project visibility before counts and cursors", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-windows-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });

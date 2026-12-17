@@ -3049,9 +3049,13 @@ export class SqliteStore {
     };
   }
 
-  listAllArtifacts(limit?: number, older?: AssetCursor): Artifact[] {
-    const visible = `NOT EXISTS (SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
-      WHERE project.id=artifacts.project_id)`;
+  private visibleAssetCondition(filter: AssetFilter) {
+    return `NOT EXISTS (SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
+      WHERE project.id=artifacts.project_id)${assetTypeCondition(this.db.dialect, "artifacts.metadata", filter)}`;
+  }
+
+  listAllArtifacts(limit?: number, older?: AssetCursor, filter: AssetFilter = "all"): Artifact[] {
+    const visible = this.visibleAssetCondition(filter);
     const rows = older
       ? this.db.query(`
         SELECT * FROM artifacts WHERE ${visible} AND ${older.source === "business" ? "(created_at, id) < (?, ?)" : "created_at < ?"}
@@ -3063,10 +3067,10 @@ export class SqliteStore {
     return rows.map((row) => this.artifactFromRow(row));
   }
 
-  projectAssetWindow(projectIds: string[], limit: number, older?: AssetCursor) {
+  projectAssetWindow(projectIds: string[], limit: number, older?: AssetCursor, filter: AssetFilter = "all") {
     if (!projectIds.length) return { records: [], total: 0, older: null };
     return this.db.transaction(() => {
-      const query = assetWindowQueries(projectIds, limit, older?.source === "business" ? older : undefined);
+      const query = assetWindowQueries(projectIds, limit, older?.source === "business" ? older : undefined, this.db.dialect, filter);
       const total = Number(this.db.query(query.count).get(...projectIds)!.total);
       const rows = this.db.query(query.page).all(...query.params);
       const records = rows.slice(0, limit).map(row => this.artifactFromRow(row));
@@ -3096,14 +3100,13 @@ export class SqliteStore {
     return projects;
   }
 
-  assetPage(limit: number, older?: AssetCursor): { business: Artifact[]; legacy: Artifact[]; total: number; older: AssetCursor | null } {
+  assetPage(limit: number, older?: AssetCursor, filter: AssetFilter = "all"): { business: Artifact[]; legacy: Artifact[]; total: number; older: AssetCursor | null } {
     const source = this.legacyAssetSource();
-    const business = this.listAllArtifacts(limit + 1, older);
-    const legacy = source ? this.legacyAssetRows(source, limit + 1, older) : [];
-    const total = this.db.query<{ count: number }>(`SELECT COUNT(*) AS count FROM artifacts WHERE NOT EXISTS (
-      SELECT 1 FROM projects AS project JOIN business_recycle_bin AS recycle ON recycle.business_system_id=project.business_system_id
-      WHERE project.id=artifacts.project_id)`).get()!.count
-      + (source?.query<{ count: number }>("SELECT COUNT(*) AS count FROM asset_records").get()?.count ?? 0);
+    const business = this.listAllArtifacts(limit + 1, older, filter);
+    const legacy = source ? this.legacyAssetRows(source, limit + 1, older, filter) : [];
+    const activeTotal = this.db.query(`SELECT COUNT(*) AS count FROM artifacts WHERE ${this.visibleAssetCondition(filter)}`).get()!.count;
+    const archivedTotal = source?.query(`SELECT COUNT(*) AS count FROM asset_records WHERE 1=1${assetTypeCondition(source.dialect, "document", filter)}`).get()?.count;
+    const total = Number(activeTotal) + Number(archivedTotal ?? 0);
     // Sources are oldest-first. A stable merge puts business records first on equal
     // timestamps after reversing, while preserving each source's cursor order.
     const ordered = [
@@ -4800,16 +4803,17 @@ export class SqliteStore {
     if (this.hasLegacyTable("asset_records")) return this.legacy ?? this.db;
   }
 
-  private legacyAssetRows(source: StateDatabase, limit?: number, older?: AssetCursor): LegacyAssetRow[] {
+  private legacyAssetRows(source: StateDatabase, limit?: number, older?: AssetCursor, filter: AssetFilter = "all"): LegacyAssetRow[] {
     if (limit === 0) return [];
     const cursorParams = !older ? [] : older.source === "legacy" ? [older.createdAt, older.rowId] : [older.createdAt];
+    const scope = `WHERE 1=1${assetTypeCondition(source.dialect, "document", filter)}`;
     if (source.dialect === "postgres" || source.dialect === "mysql") {
       if (limit === undefined) {
         return source.query<LegacyAssetRow>("SELECT id,document,created_at,by_actor,id AS row_id FROM asset_records ORDER BY created_at,id").all();
       }
       return source.query<LegacyAssetRow>(`
         SELECT id,document,created_at,by_actor,id AS row_id FROM asset_records
-        ${older?.source === "legacy" ? "WHERE (created_at,id) < (?,?)" : older ? "WHERE created_at <= ?" : ""}
+        ${scope}${older?.source === "legacy" ? " AND (created_at,id) < (?,?)" : older ? " AND created_at <= ?" : ""}
         ORDER BY created_at DESC,id DESC LIMIT ?
       `).all(...cursorParams, limit).reverse();
     }
@@ -4820,7 +4824,7 @@ export class SqliteStore {
       SELECT id, document, created_at, by_actor, CAST(rowid AS TEXT) AS row_id FROM asset_records
       WHERE rowid IN (
         SELECT rowid FROM asset_records
-        ${older?.source === "legacy" ? "WHERE (created_at, rowid) < (?, CAST(? AS INTEGER))" : older ? "WHERE created_at <= ?" : ""}
+        ${scope}${older?.source === "legacy" ? " AND (created_at, rowid) < (?, CAST(? AS INTEGER))" : older ? " AND created_at <= ?" : ""}
         ORDER BY created_at DESC, rowid DESC LIMIT ?
       )
       ORDER BY created_at, rowid

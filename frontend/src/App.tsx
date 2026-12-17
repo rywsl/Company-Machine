@@ -3230,28 +3230,39 @@ function AssetsPage({
   scope?: WebScope;
   refreshing: boolean;
 }): ReactElement {
-  const latestPage: AssetPageData = {
+  const [filterKind, setFilterKind] = useState<"all" | "artifact" | "material">("all");
+  const [filteredPage, setFilteredPage] = useState<AssetPageData | null>(null);
+  const [filterError, setFilterError] = useState(false);
+  const [retryFilter, setRetryFilter] = useState(0);
+  const latestPage: AssetPageData | null = filterKind === "all" ? {
     items: bootstrap.assets,
     total: bootstrap.assetTotal ?? bootstrap.assets.length,
     olderCursor: bootstrap.assetOlderCursor,
     newerCursor: null,
-  };
+  } : filteredPage;
   const [browsedPage, setBrowsedPage] = useState<AssetPageData | null>(null);
   const pageData = browsedPage ?? latestPage;
   const [history, setHistory] = useState<(AssetPageData | null)[]>([]);
   const pageRequest = useRef<AbortController | null>(null);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [filterKind, setFilterKind] = useState<"all" | "artifact" | "material">("all");
-  const rawAssets = pageData.items;
+  const assets = pageData?.items ?? [];
+  const loading = pending || (!latestPage && !filterError) || (refreshing && !browsedPage);
   const dateFormat = useMemo(() => new Intl.DateTimeFormat(locale, {
     year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
   }), [locale]);
-  const assets = useMemo(
-    () => (filterKind === "all" ? rawAssets : rawAssets.filter((a) => (a.record_type ?? "artifact") === filterKind)),
-    [rawAssets, filterKind],
-  );
+  // The shared latest page also feeds asset references outside this view. Refresh
+  // the active filter independently, preserving any older page the user is reading.
+  useEffect(() => {
+    if (filterKind === "all") return;
+    const controller = new AbortController();
+    setFilterError(false);
+    void getAssetsPage({ recordType: filterKind, scope, signal: controller.signal })
+      .then(page => { if (!controller.signal.aborted) setFilteredPage(page); })
+      .catch(() => { if (!controller.signal.aborted) setFilterError(true); });
+    return () => controller.abort();
+  }, [filterKind, scope?.business_system_id, scope?.project_id, bootstrap.assets, retryFilter]);
 
   useEffect(() => () => pageRequest.current?.abort(), []);
 
@@ -3261,7 +3272,7 @@ function AssetsPage({
     setFailed(false);
     const controller = new AbortController();
     pageRequest.current = controller;
-    void getAssetsPage({ cursor, signal: controller.signal, scope })
+    void getAssetsPage({ cursor, recordType: filterKind, signal: controller.signal, scope })
       .then((page) => {
         if (controller.signal.aborted) return;
         setBrowsedPage(page);
@@ -3281,6 +3292,16 @@ function AssetsPage({
     setFailed(false);
   };
 
+  const changeFilter = (next: typeof filterKind) => {
+    if (next === filterKind) return;
+    pageRequest.current?.abort();
+    setPending(false);
+    returnLatest();
+    setFilteredPage(null);
+    setFilterError(false);
+    setFilterKind(next);
+  };
+
   return (
     <section className="page list-page">
       <div className="page-heading">
@@ -3295,7 +3316,7 @@ function AssetsPage({
               type="button"
               className={`chip-button ${filterKind === "all" ? "active" : ""}`}
               aria-pressed={filterKind === "all"}
-              onClick={() => setFilterKind("all")}
+              onClick={() => changeFilter("all")}
             >
               全部
             </button>
@@ -3303,7 +3324,7 @@ function AssetsPage({
               type="button"
               className={`chip-button ${filterKind === "artifact" ? "active" : ""}`}
               aria-pressed={filterKind === "artifact"}
-              onClick={() => setFilterKind("artifact")}
+              onClick={() => changeFilter("artifact")}
             >
               产物
             </button>
@@ -3311,15 +3332,15 @@ function AssetsPage({
               type="button"
               className={`chip-button ${filterKind === "material" ? "active" : ""}`}
               aria-pressed={filterKind === "material"}
-              onClick={() => setFilterKind("material")}
+              onClick={() => changeFilter("material")}
             >
               物料
             </button>
           </div>
-          <span className="count-badge">{pageData.total} 项 · 当前 {assets.length}</span>
+          {latestPage && <span className="count-badge">{latestPage.total} 项 · 当前 {assets.length}</span>}
         </div>
       </div>
-      {(pageData.olderCursor || history.length > 0) && (
+      {pageData && (pageData.olderCursor || history.length > 0) && (
         <nav className="asset-page-actions" aria-label="资产分页">
           {history.length > 0 && (
             <button
@@ -3330,6 +3351,7 @@ function AssetsPage({
                 const previous = history.at(-1) ?? null;
                 setHistory((current) => current.slice(0, -1));
                 setBrowsedPage(previous);
+                setFailed(false);
               }}
             >
               上一页
@@ -3349,8 +3371,9 @@ function AssetsPage({
           {failed && <span role="status">读取失败，请重试。</span>}
         </nav>
       )}
-      <div className="panel list-panel" aria-busy={pending || (refreshing && !browsedPage)}>
-        {(pending || (refreshing && !browsedPage)) && <LoadingIndicator label="正在读取资产…" />}
+      <div className="panel list-panel" aria-busy={loading}>
+        {loading && <LoadingIndicator label="正在读取资产…" />}
+        {filterError && <div className="context-note" role="status">资产读取失败。 <button type="button" className="text-button" onClick={() => setRetryFilter(value => value + 1)}>重试</button></div>}
         <div className="list-head">
           <span>资产</span>
           <span>{t(locale, "assetCreatedAt")}</span>
@@ -3391,9 +3414,9 @@ function AssetsPage({
               </div>
             );
           })
-        ) : (
-          <EmptyState text="暂无资产。运行完成后，资产会从真实仓库进入这里。" />
-        )}
+        ) : !loading && !filterError ? (
+          <EmptyState text={browsedPage ? "本页已无资产，请返回最新页。" : filterKind === "material" ? "暂无物料。" : filterKind === "artifact" ? "暂无产物。" : "暂无资产。"} />
+        ) : null}
       </div>
     </section>
   );

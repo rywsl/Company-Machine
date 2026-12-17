@@ -2,7 +2,7 @@ import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
-import { readRunWindow, runStatusQuery } from "./web-windows";
+import { readAssetFilter, readRunWindow, runStatusQuery } from "./web-windows";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
 import { faultReviewEvent, faultReviewLocation, isExceptionEvent, isWebLogCategory, selectFaultReviewScope, webLogCategoryMatches,
@@ -1641,6 +1641,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         });
       }
       if (url.pathname === "/api/web/assets/page" && method === "GET") {
+        const recordType = readAssetFilter(url);
+        if (!recordType) return response({ error: "invalid asset record type" }, 400);
         const limit = listLimit(url.searchParams.get("limit"), 100);
         let before: { createdAt: string; id: string } | undefined;
         const older = url.searchParams.get("cursor") ?? url.searchParams.get("older");
@@ -1653,7 +1655,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
         const systems = new Set((await visibleAsyncSystems()).map(system => system.id));
         const projects = (await webProjects()).filter(project => project.businessSystemId && systems.has(project.businessSystemId));
-        const { records, total, olderCursor } = await business.projectAssetWindow(projects.map(project => project.id), limit, before);
+        const { records, total, olderCursor } = await business.projectAssetWindow(projects.map(project => project.id), limit, before, recordType);
         return response({ items: records.map(({ artifact, systemId }) => assetView(artifact, systemId)), total, olderCursor });
       }
       if (url.pathname === "/api/web/secrets" && method === "GET") {

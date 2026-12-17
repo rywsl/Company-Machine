@@ -1979,13 +1979,18 @@ export class AsyncBusinessStore {
       createdAt: row.created_at } as Artifact;
   }
 
-  async projectAssetWindow(projectIds: string[], limit: number, older?: { createdAt: string; id: string }) {
+  async projectAssetWindow(projectIds: string[], limit: number, older?: { createdAt: string; id: string }, filter: AssetFilter = "all") {
     if (!projectIds.length) return { records: [], total: 0, olderCursor: null };
     return this.db.transaction(async db => {
-      const query = assetWindowQueries(projectIds, limit, older);
+      const query = assetWindowQueries(projectIds, limit, older, db.dialect, filter);
       const total = Number((await db.query(query.count).get(...projectIds))!.total);
       const rows = await db.query(query.page).all(...query.params);
-      const records = rows.slice(0, limit).map(row => ({ artifact: this.systemArtifactFromRow(row), systemId: row.business_system_id }));
+      const records = rows.slice(0, limit).map(row => {
+        const artifact = this.systemArtifactFromRow(row);
+        artifact.recordType = artifact.recordType === "material" || (artifact as { record_type?: string }).record_type === "material" ? "material" : "artifact";
+        artifact.metadata ??= {};
+        return { artifact, systemId: row.business_system_id };
+      });
       const last = records.at(-1)?.artifact;
       return { records, total, olderCursor: last && rows.length > limit
         ? Buffer.from(JSON.stringify({ created_at: last.createdAt, id: last.id })).toString("base64url") : null };
