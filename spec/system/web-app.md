@@ -14,6 +14,9 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/App.tsx#ConstitutionDrawer`
 - 实现：`frontend/src/api.ts#sendConstitutionToForeman`
 - 实现：`frontend/src/App.tsx#HarnessConfigPanel`
+- 实现：`backend/src/harness-credential-card.ts#harnessCredentialPrompt`
+- 实现：`backend/src/harness-credential-card.ts#harnessCredentialOptions`
+- 实现：`backend/src/harness-credential-card.ts#prepareHarnessCredential`
 - 实现：`frontend/src/harness-settings.ts#credentialDraft`
 - 实现：`frontend/src/harness-settings.ts#harnessChanged`
 - 实现：`frontend/src/harness-settings.ts#containerNetwork`
@@ -130,6 +133,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 5. 项目请求按项目和资源标识区分，标明用途、范围、检查及状态。密钥经校验写入保险箱，按绑定注入需要它的执行。已配置的值只有显式替换才更新。来源工具需实际准备后再标为可用。关联请求满足后恢复原工位，保留处理回执。
 6. 对话草稿按工厂与生产单元分别保存在页面内存中。收起面板再打开时保留文字、附件、引用和附加目标。发送成功只清理本次提交的内容，保留等待期间的新编辑。失败保留草稿，刷新页面清除。窄面板中设置项可换行，添加附件与发送按钮分别占位。
 7. 凭据按角色和 Harness 读取共享配置。切换目标时清空未提交的密钥和提示，未配置目标留空，禁止覆盖具名 Operator 配置。连接参数有未保存的变化时隐藏旧验证结果并禁用验证，保存或恢复原值后允许验证。本机隐藏容器网络，厂长容器只读显示桥接联网，仅容器 Operator 可选择网络。
+8. 凭据卡由 `platform.credential.prompt` 的 `profileId` 指定目标，对应 HTTP 的 `profile_id`。省略时手填和同角色复用作用于角色的共享配置。卡片只展示实际目标，不从摘要推断配置。管理员通过 `GET /api/v1/human-actions/{id}/credential-options` 获取同一 Harness 下的有效来源。答复只接受新值或来源配置 ID 二选一。复用时固定来源服务地址，保留目标的运行设置，后续更换密钥使用独立的保险箱记录。
+9. 厂长 Key 仅可按[模型凭据委托](delegation.md)授权给指定工位。选择时必须明确工位和具名配置，已指定目标的卡片仅允许该配置。提交时重新检查领取权、配置、服务端点、协议及生效模型。答复与委托或配置更新在同一事务内提交，答复和选项均不包含密钥或保险箱引用。用户之后明确改用 Operator 自有凭据时，仅解除该目标配置的委托。
 
 ### 运行、资产和交付
 
@@ -200,6 +205,8 @@ Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `reopening streamed
 - 验收：`backend/tests/api.test.ts#paginates active and archived assets together from newest to oldest`
 - 验收：`backend/tests/async-server.test.ts#async asset type filters recognize both metadata formats before pagination`
 - 验收：`backend/tests/harness-credential-target.test.ts#Vault rotation targets the shared role and runtime without modifying a named Operator profile`
+- 验收：`backend/tests/harness-credential-target.test.ts#credential cards reuse only matching Harness keys and isolate subsequent rotation`
+- 验收：`backend/tests/harness-credential-target.test.ts#credential cards delegate a matching Foreman key only to the selected bound Operator`
 - 验收：`backend/tests/foreman-talk-attachments.test.ts#sync Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
 - 验收：`backend/tests/foreman-talk-attachments.test.ts#async Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
 

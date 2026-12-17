@@ -65,11 +65,18 @@ export function validateHumanActionAnswer(card: Pick<HumanActionCard, "kind" | "
   }
   if (card.kind === "harness_credential") {
     if (value.action === "defer") return { action: "defer" };
-    if (typeof value.value !== "string" || !value.value.trim()) throw new Error("HUMAN_ACTION_SECRET_REQUIRED");
+    const source = typeof value.api_key_profile_id === "string" ? value.api_key_profile_id.trim() : "";
+    const delegate = value.delegate_unit_id !== undefined || value.delegate_profile_id !== undefined;
+    if (value.api_key_profile_id !== undefined && (!source || value.value !== undefined)) throw new Error("HUMAN_ACTION_ANSWER_INVALID");
+    if (!source && (typeof value.value !== "string" || !value.value.trim())) throw new Error("HUMAN_ACTION_SECRET_REQUIRED");
+    if (delegate && (!source || typeof value.delegate_unit_id !== "string" || !value.delegate_unit_id
+      || typeof value.delegate_profile_id !== "string" || !value.delegate_profile_id)) throw new Error("HUMAN_ACTION_ANSWER_INVALID");
     return {
       action: "set_credential",
       role: card.payload.role,
       runtime: card.payload.runtime,
+      ...(source && { api_key_profile_id: source }),
+      ...(delegate && { delegate_unit_id: value.delegate_unit_id, delegate_profile_id: value.delegate_profile_id }),
       model: typeof value.model === "string" && value.model.trim() ? value.model.trim() : card.payload.model,
       base_url: typeof value.base_url === "string" ? value.base_url.trim() : card.payload.base_url,
     };

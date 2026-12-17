@@ -94,6 +94,7 @@ import { RuntimeRevisionStore, validateOperatorSandboxGrant } from "./runtime-re
 import { IngressService } from "./ingress";
 import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryEventType } from "./delivery-webhooks";
 import { foremanUnavailableGraceSeconds, validateHumanActionAnswer } from "./human-action-cards";
+import { harnessCredentialOptions, harnessCredentialPrompt, prepareHarnessCredential } from "./harness-credential-card";
 import { canManageProjectUpload, isProjectUploadCard, readProjectUploadAnswer } from "./foreman-project-upload";
 import { readWebTalk, saveTalkFiles } from "./foreman-attachments";
 import { runProjectSecretValidator } from "./secret-validator";
@@ -2773,6 +2774,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       });
       return response(items);
     }
+    const optionsPath = url.pathname.match(/^\/api\/v1\/human-actions\/([^/]+)\/credential-options$/);
+    if (optionsPath && request.method === "GET") {
+      if (principal?.role !== "admin" || foremanMailboxRequests.has(request)) return response({ code: "FORBIDDEN_ROLE" }, 403);
+      const card = store.listHumanActionCards(500).find(item => item.id === decodeURIComponent(optionsPath[1]));
+      if (!card || card.kind !== "harness_credential") return response({ error: "凭据卡不存在" }, 404);
+      return response(await harnessCredentialOptions(card, store, storage.secret));
+    }
     const humanActionEvidencePath = url.pathname.match(/^\/api\/v1\/human-actions\/([^/]+)\/evidence$/);
     if (humanActionEvidencePath && request.method === "GET") {
       const card = store.listHumanActionCards(500).find((item) => item.id === humanActionEvidencePath[1]);
@@ -2809,6 +2817,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (uploadCard ? !canManageProjectUpload(card, foremanMailboxRequests.has(request), principal)
         : principal?.scoped && card.businessSystemId && !canAccessSystem(principal, card.businessSystemId)) {
         return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
+      }
+      if (card.kind === "harness_credential" && (principal?.role !== "admin" || foremanMailboxRequests.has(request))) {
+        return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以处理 Harness 凭据" }, 403);
       }
       const action = humanActionPath[2];
       const upload = uploadCard && action === "answer"
@@ -2879,9 +2890,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           }
           return response(card);
         }
-        if (card.kind === "capability_resolution" && (card.status !== "claimed" || card.claimToken !== token
+        if ((card.kind === "capability_resolution" || card.kind === "harness_credential") && (card.status !== "claimed" || card.claimToken !== token
           || card.expiresAt && card.expiresAt <= store.timestamp() || card.claimExpiresAt && card.claimExpiresAt <= store.timestamp())) {
-          return response({ error: "capability card claim is invalid or expired" }, 409);
+          return response({ error: "human action card claim is invalid or expired" }, 409);
         }
         let safeAnswer: Record<string, unknown>;
         try { safeAnswer = upload?.answer ?? validateHumanActionAnswer(card, input.answer); }
@@ -2943,50 +2954,35 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             return response({ code: error instanceof Error ? error.message : "CAPABILITY_RESOLUTION_FAILED", message: "能力处理未应用" }, 409);
           }
         }
-        if (card.kind === "harness_credential" && safeAnswer.action === "set_credential") {
-          const role = card.payload.role === "foreman" ? "foreman" : "operator";
-          const definition = typeof card.payload.runtime === "string" ? officialHarness(card.payload.runtime) : undefined;
-          const secretValue = input.answer && typeof input.answer === "object" && typeof (input.answer as any).value === "string" ? (input.answer as any).value.trim() : "";
-          if (!definition || !secretValue) return response({ error: "Harness runtime and API key are required" }, 400);
-          const profileId = `${role}:${definition.id}`;
-          const existingProfile = store.listHarnessProfiles().find((item) => item.id === profileId);
-          const vaultRef = existingProfile?.secretRef && !isDeploymentVaultReference(existingProfile.secretRef, storage.secret.kind)
-            ? existingProfile.secretRef
-            : `vault://harness/${role}/${definition.id}/${store.uuid()}`;
-          try { await storage.secret.put(vaultRef, secretValue); }
-          catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
-          const requestedModel = typeof safeAnswer.model === "string" && safeAnswer.model.trim()
-            ? safeAnswer.model.trim()
-            : existingProfile?.model || (typeof card.payload.model === "string" && card.payload.model.trim() ? card.payload.model.trim() : "default");
-          const requestedBaseUrl = typeof safeAnswer.base_url === "string"
-            ? safeAnswer.base_url.trim()
-            : existingProfile?.baseUrl ?? (typeof card.payload.base_url === "string" ? card.payload.base_url.trim() : "");
-          const savedProfile = store.saveHarnessProfile({
-            runtime: definition.id,
-            role,
-            interfaceType: harnessInterfaceForRuntime(definition.id),
-            baseUrl: requestedBaseUrl,
-            model: requestedModel,
-            mode: existingProfile?.mode ?? "session",
-            executionMode: existingProfile?.executionMode ?? (harnessScope(definition.id) === "local" ? "native_host" : "trusted_container"),
-            thinkingEffort: existingProfile?.thinkingEffort,
-            contextTokens: existingProfile?.contextTokens,
-            maxTurns: existingProfile?.maxTurns,
-            image: existingProfile?.image,
-            imageOrigin: existingProfile?.imageOrigin ?? (existingProfile?.image ? (isManagedHarnessImageProfile(existingProfile) ? "managed" : "pinned") : undefined),
-            network: existingProfile?.network,
-            secretRef: vaultRef,
-            verification: { state: "pending", checkedAt: store.timestamp() },
-          });
-          events.publish("harness.profile.saved", { id: savedProfile.id, runtime: savedProfile.runtime, role: savedProfile.role });
-        }
-        const answered = store.answerHumanActionCard(card.id, token, safeAnswer, by);
+        const credential = card.kind === "harness_credential"
+          ? await prepareHarnessCredential(card, safeAnswer, input.answer, store, storage.secret) : undefined;
+        if (credential && "error" in credential) return response({ error: credential.error }, credential.unavailable ? 503 : 400);
+        const answered = !credential ? store.answerHumanActionCard(card.id, token, safeAnswer, by) : store.db.transaction(() => {
+          const result = store.answerHumanActionCard(card.id, token, safeAnswer, by, { requireClaim: true });
+          if (!result) return;
+          const { id, role, runtime, grant } = credential;
+          if (grant) {
+            store.setPlatformRecord(operatorCredentialKey(grant.profileId), grant);
+          } else {
+            const existing = store.listHarnessProfiles(false).find(item => item.id === id);
+            store.saveHarnessProfile({
+              mode: "session", executionMode: harnessScope(runtime) === "local" ? "native_host" : "trusted_container",
+              interfaceType: harnessInterfaceForRuntime(runtime), ...existing, id, role, runtime,
+              model: credential.model || existing?.model || "default", baseUrl: credential.baseUrl ?? existing?.baseUrl ?? "",
+              secretRef: credential.ref, verification: { state: "pending", checkedAt: store.timestamp() },
+            });
+            if (role === "operator") store.clearOperatorCredentialDelegation(id);
+          }
+          return result;
+        }).immediate();
         if (!answered) return response({ error: "human action card claim is invalid or expired" }, 409);
         if (card.kind === "secret_request") {
           const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
           if (requestId) store.resumeResourceRuns(requestId);
         }
-        if (card.kind === "harness_credential" && safeAnswer.action === "set_credential") {
+        if (credential) {
+          if (credential.grant) events.publish("business-unit.credential.active", credential.grant);
+          else events.publish("harness.profile.saved", { id: credential.id, runtime: credential.runtime, role: credential.role });
           recoverQueuedWork();
           if (card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
         }
@@ -3491,9 +3487,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!role || !definition || !value) return response({ error: "role, runtime, and value are required" }, 400);
       const profileId = `${role}:${definition.id}`;
       const existing = store.listHarnessProfiles().find((item) => item.id === profileId);
-      const vaultRef = existing?.secretRef && !isDeploymentVaultReference(existing.secretRef, storage.secret.kind)
-        ? existing.secretRef
-        : `vault://harness/${role}/${definition.id}/${store.uuid()}`;
+      const vaultRef = `vault://harness/${role}/${definition.id}/${store.uuid()}`;
       try {
         await storage.secret.put(vaultRef, value);
       } catch (error) {
@@ -3526,38 +3520,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (url.pathname === "/api/v1/harnesses/credential-prompts" && request.method === "POST") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以发起凭据卡片" }, 403);
       const body = await readJson(request);
-      const role = body.role === "foreman" ? "foreman" : body.role === "operator" ? "operator" : undefined;
-      const definition = typeof body.runtime === "string" ? officialHarness(body.runtime) : undefined;
-      if (!role || !definition) return response({ error: "valid role and official runtime are required" }, 400);
-      const purpose = typeof body.purpose === "string" && body.purpose.trim()
-        ? redactText(body.purpose.trim()).slice(0, 240)
-        : `为 ${role === "foreman" ? "厂长 (Foreman)" : "操作工 (Operator)"} 配置 ${definition.displayName} 保险箱凭据`;
-      const inboxId = typeof body.inbox_id === "string" ? body.inbox_id : undefined;
-      const card = store.createHumanActionCard({
-        kind: "harness_credential",
-        title: `${definition.displayName} 凭据配置`,
-        summary: purpose,
-        detail: "密钥将直接加密存入本地 Vault 保险箱并自动验证连通性，不会进入对话或日志。",
-        sourceRef: inboxId,
-        payload: {
-          role,
-          runtime: definition.id,
-          display_name: definition.displayName,
-          model: typeof body.model === "string" ? body.model : undefined,
-          base_url: typeof body.base_url === "string" ? body.base_url : undefined,
-          inbox_id: inboxId,
-        },
-        answerSchema: {
-          type: "object",
-          required: ["value"],
-          properties: {
-            value: { type: "string", minLength: 1 },
-            model: { type: "string" },
-            base_url: { type: "string" },
-          },
-        },
-        idempotencyKey: `harness-credential:${role}:${definition.id}:${inboxId ?? "manual"}`,
-      });
+      const purpose = typeof body.purpose === "string" ? redactText(body.purpose.trim()).slice(0, 240) : undefined;
+      const prompt = harnessCredentialPrompt(body, purpose, typeof body.inbox_id === "string" ? body.inbox_id : undefined);
+      if (!prompt) return response({ error: "invalid role, Harness runtime or profile_id" }, 400);
+      const card = store.createHumanActionCard(prompt);
       events.publish("human-action.created", { id: card.id, kind: card.kind, status: card.status });
       return response({ id: card.id, status: card.status, card }, 201);
     }

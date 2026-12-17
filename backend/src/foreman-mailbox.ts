@@ -330,6 +330,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       body: {
         role: args.role,
         runtime: args.runtime,
+        ...(args.profileId !== undefined && { profile_id: args.profileId }),
         ...(typeof args.model === "string" ? { model: args.model } : {}),
         ...(typeof args.baseUrl === "string" ? { base_url: args.baseUrl } : typeof args.base_url === "string" ? { base_url: args.base_url } : {}),
         ...(typeof args.purpose === "string" ? { purpose: args.purpose } : {}),

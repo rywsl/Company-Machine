@@ -185,7 +185,8 @@ const entries: Capability[] = [
     "profileId interfaceType baseUrl thinkingEffort context executionMode image network harness_access"),
   capability("platform.harness.configure", "write", "platform", "role runtime model",
     "profileId interfaceType baseUrl thinkingEffort context executionMode image network harness_access", "platform.harness.profiles business.units"),
-  capability("platform.credential.prompt", "write", "platform", "role runtime", "model baseUrl purpose", "platform.harness.profiles"),
+  { ...capability("platform.credential.prompt", "write", "platform", "role runtime", "profileId model baseUrl purpose", "platform.harness.profiles"),
+    description: "请用户选择已保存的凭据或输入新密钥。专用 Operator 配置必须传入 profileId，省略时直接写入共享配置。授权厂长凭据前，先让目标工位绑定模型、协议和服务地址相同的具名配置。" },
   capability("platform.constitution.propose", "write", "platform", "mrlSource", "summary"),
   capability("platform.constitution.draft.save", "write", "platform", "naturalText", "compiledMrl variables references"),
   {
