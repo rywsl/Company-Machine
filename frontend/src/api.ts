@@ -800,16 +800,18 @@ export function subscribeToWorkspaceEvents(
   onError: (detail?: { fatal?: boolean; status?: number }) => void, onOpen: () => void,
 ): () => void {
   const resume = foremanCursor.current ?? cursor;
+  // When returning from a busy unit, an older conversation cursor must
+  // never cause the full factory log to be downloaded again.
+  const separate = Boolean(scope) || resume !== cursor;
   const close = subscribeToEvents(event => {
-    const seq = Number(event.id);
-    const conversation = conversationEvents.has(String(event.data?.type ?? event.type));
-    if (!scope && seq > (foremanCursor.current ?? 0)) foremanCursor.current = seq;
-    if (seq > cursor) onActivity(event);
-    if (conversation ? !scope && seq > resume : seq > cursor) onEvent(event);
-  }, onError, String(scope ? cursor : Math.min(cursor, resume)), scope, onOpen);
-  if (!scope) return close;
+    onActivity(event);
+    if (separate && conversationEvents.has(String(event.data?.type ?? event.type))) return;
+    if (!separate && event.id) foremanCursor.current = Number(event.id);
+    onEvent(event);
+  }, onError, String(cursor), scope, onOpen);
+  if (!separate) return close;
   const closeConversation = subscribeToEvents(event => {
-    foremanCursor.current = Number(event.id);
+    if (event.id) foremanCursor.current = Number(event.id);
     onEvent(event);
   }, onError, String(resume), undefined, undefined, conversationEvents);
   return () => {

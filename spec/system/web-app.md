@@ -137,7 +137,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
    - 工厂和生产单元共用一个厂长面板。切换单元及等待业务图加载时保留当前会话、队列、运行状态、流式回复、计划和工具记录。单元的业务图、日志和资产仍按所在单元读取。新消息默认使用当前业务上下文，引用指定的业务对象可改变目标范围。附加对话、计划修改及历史续聊沿用原轮次的归属，包括从工厂发起且尚未指定单元的轮次。
    - 「历史对话」在厂长面板内展开列表，每行展示标题、状态和时间。选择一项后收起列表，只在对话区展示对应会话。连续发送时沿用该会话的范围和收件箱，已执行计划优先使用执行轮。多次回复时分别显示各条正文，工具及邮箱记录按时间归入对应回复，避免重复显示先前的流式内容。可返回当前对话。已取消会话可查阅，有重试资格时可通过原重试接口重新入队。
    - 「新建会话」调用会话重置接口。成功后清空全厂共享的对话区、队列显示、历史选择、附加目标和原草稿，浏览器记住服务端返回的 `resetAt` 和旧轮次标识。刷新或收到旧轮次后续消息时继续隔离。重置失败保留原对话和草稿。后台任务、历史数据及待处理事项均保留。
-4. 计划模式中先呈现草稿。计划可执行时允许提出修改意见或按版本执行。已发起的请求显示执行状态，暂停后仅从关联的轮次恢复。用户可单独暂停、继续或取消厂长会话。已取消轮次退出当前对话和活动队列，仍可在历史列表查看并按条件重试。仅旧版 `GET /api/web/foreman/cancelled` 接口保留最近 24 小时的查询窗口。
+4. 计划模式中先呈现草稿。计划可执行时允许提出修改意见或按版本执行。已发起的请求显示执行状态，暂停后仅从关联的轮次恢复。暂停、继续响应直接更新对应轮次，切换页面后仍保留关联的问题和项目上传卡。用户可单独暂停、继续或取消厂长会话。已取消轮次退出当前对话和活动队列，仍可在历史列表查看并按条件重试。仅旧版 `GET /api/web/foreman/cancelled` 接口保留最近 24 小时的查询窗口。
 5. 项目请求按项目和资源标识区分，标明用途、范围、检查及状态。密钥经校验写入保险箱，按绑定注入需要它的执行。已配置的值只有显式替换才更新。来源工具需实际准备后再标为可用。关联请求满足后恢复原工位，保留处理回执。
 6. 工厂和生产单元在同一个页面内共用一份内存草稿。切换单元或收起面板再打开时保留文字、附件、引用和附加目标。发送成功只清理本次提交的内容，保留等待期间的新编辑。失败保留草稿，刷新页面清除。窄面板中设置项可换行，添加附件与发送按钮分别占位。
 7. 凭据按角色和 Harness 读取共享配置。切换目标时清空未提交的密钥和提示，未配置目标留空，禁止覆盖具名 Operator 配置。连接参数有未保存的变化时隐藏旧验证结果并禁用验证，保存或恢复原值后允许验证。本机隐藏容器网络，厂长容器只读显示桥接联网，仅容器 Operator 可选择网络。
@@ -182,7 +182,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 其他标签页或 API 恢复厂长会话后，观察页按 `foreman.message.resumed` 将暂停轮次转回排队，再跟随领取事件进入处理状态。普通排队快照不能解除暂停，迟到的恢复事件不能重启已完成、失败或取消的轮次。
 
-首屏从引导响应取得事件游标及进行中的回复。SSE 连接立即发送注释帧，空闲 15 秒发送心跳，均不消耗事件序号。每批最多 128 条，进程内事件直接唤醒，外部提交按 250 毫秒间隔检查。客户端按已接收游标续接，按轮次累积 `foreman.reply.delta`，最终由持久化回复替换。工厂页通过同一订阅更新业务和对话。进入生产单元后，业务订阅按单元筛选，厂长对话通过工厂事件游标续接，单元订阅中的同一条回复不再重复拼接。订阅范围变化或断开时释放原订阅。生产单元事件刷新对应图，禁止把其他上下文中的迟到响应合并进当前页面。
+首屏从引导响应取得事件游标及进行中的回复。SSE 连接立即发送注释帧，空闲 15 秒发送心跳，均不消耗事件序号。每批最多 128 条，进程内事件直接唤醒，外部提交按 250 毫秒间隔检查。客户端按已接收游标续接，按轮次累积 `foreman.reply.delta`，最终由持久化回复替换。工厂页首次加载时共用业务和对话订阅。进入生产单元或两个游标不一致时，业务订阅从当前快照开始，厂长对话单独从上次收到的工厂游标续接，仅订阅对话和待处理事项所需的事件。同一条回复只拼接一次。订阅范围变化或断开时释放原订阅。生产单元事件刷新对应图，禁止把其他上下文中的迟到响应合并进当前页面。
 
 ## 6. 错误
 
@@ -202,7 +202,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `an observing tab resumes a paused Foreman turn without regressing terminal turns` 验证跨页恢复及终态保护。
 
-Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `reopening streamed replies shows each answer once with its own tool and mailbox traces` 检查历史续聊时回复去重及工具记录归属。`frontend/tests/foreman-draft.test.ts` 检查跨单元草稿和新建会话的重置边界。`frontend/tests/foreman-talk-history.test.ts` 的 `an append follows the original inbox across workareas, including a selected plan execution` 核对附加对话的归属。构建 Web 后设置 `MAO_TEST_CHROME`，另运行 `backend/tests/web-runtime-settings.test.ts` 的 `Foreman history reopens one conversation inline and new sessions stay empty after reload`，检查单段复制、整轮无重复操作栏、面板内选择、真实追加、清空、迟到回复与刷新恢复。同文件的 `Foreman keeps factory history, drafts and live replies across workarea navigation` 与 `Foreman sends from a workarea and receives its live reply once in the shared factory conversation` 验证工厂与单元双向切换、原会话续聊、操作记录、业务归属和增量回复去重。
+Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `reopening streamed replies shows each answer once with its own tool and mailbox traces` 检查历史续聊时回复去重及工具记录归属。`frontend/tests/foreman-draft.test.ts` 检查跨单元草稿和新建会话的重置边界。`frontend/tests/foreman-talk-history.test.ts` 的 `an append follows the original inbox across workareas, including a selected plan execution` 核对附加对话的归属。构建 Web 后设置 `MAO_TEST_CHROME`，另运行 `backend/tests/web-runtime-settings.test.ts` 的 `Foreman history reopens one conversation inline and new sessions stay empty after reload`，检查单段复制、整轮无重复操作栏、面板内选择、真实追加、清空、迟到回复与刷新恢复。同文件的 `Foreman keeps factory history, drafts and live replies across workarea navigation` 与 `Foreman sends from a workarea and receives its live reply once in the shared factory conversation` 验证工厂与单元双向切换、原会话续聊、操作记录、业务归属和增量回复去重。`Foreman pause and resume survive navigation while the event stream is offline` 覆盖事件连接中断时暂停和跨页继续会话。
 
 构建 Web 后设置 `MAO_TEST_CHROME`，额外运行 `backend/tests/web-runtime-settings.test.ts` 的 `local constitution editor retries in Foreman chat without creating a governance request`，核对看板正文、空白两行输入、失败重试和对话跳转。
 
