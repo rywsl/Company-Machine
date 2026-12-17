@@ -1,15 +1,17 @@
-import { useState, type ReactElement } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import {
   answerHumanActionCard,
   answerProjectUpload,
   cancelHumanActionCard,
   claimHumanActionCard,
   ensureRuntime,
+  getHarnessCredentialOptions,
   getHumanActionEvidence,
   installHarnessAdapter,
   markProjectResourceReady,
   putProjectSecret,
 } from "../api";
+import { harnessCredentialAnswer, harnessKeyChoice } from "../harness-settings";
 import type { ContextReference, HumanActionCard, HumanActionEvidence, SecretRecord } from "../types";
 import { isProjectUploadCard, type ProjectUploadFile } from "../project-upload";
 import { ProjectUploadPicker } from "./ProjectUploadPicker";
@@ -51,6 +53,8 @@ export function humanActionLabel(card: HumanActionCard): string | undefined {
   const answer = card.answer;
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) return undefined;
   const action = typeof answer.action === "string" ? answer.action : undefined;
+  if (action === "set_credential" && answer.delegate_unit_id) return "授权给指定 Operator";
+  if (action === "set_credential" && answer.api_key_profile_id) return "复用并激活 Harness";
   if (action === "upload" && isProjectUploadCard(card) && typeof answer.value === "string") return answer.value;
   if (action === "select" && typeof answer.value === "string") {
     const options = Array.isArray(card.payload.options) ? card.payload.options : [];
@@ -96,6 +100,9 @@ export function PassiveActionCard({
   const [inputValue, setInputValue] = useState("");
   const [modelInput, setModelInput] = useState(typeof card.payload.model === "string" ? card.payload.model : "");
   const [baseUrlInput, setBaseUrlInput] = useState(typeof card.payload.base_url === "string" ? card.payload.base_url : "");
+  const [keySource, setKeySource] = useState("");
+  const [keyOptions, setKeyOptions] = useState<{ choices: ReturnType<typeof harnessKeyChoice>[]; delegationUnavailable?: boolean } | null>({ choices: [] });
+  const credentialClaim = useRef<HumanActionCard | null>(null);
   const [commentInput, setCommentInput] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
@@ -119,6 +126,19 @@ export function PassiveActionCard({
   const showHeader = !(browserAuthorization && inBrowserModal) && !(upload && inline);
   const badge = KIND_BADGE[card.kind] ?? { label: card.kind, tone: "warn" as const };
   const resolved = cancelledLocally || !["open", "claimed"].includes(card.status);
+  useEffect(() => {
+    if (!harnessCred || resolved) return;
+    const controller = new AbortController();
+    getHarnessCredentialOptions(card.id, controller.signal).then(({ items, delegation_unavailable }) => {
+      if (!controller.signal.aborted) setKeyOptions({ choices: items.map(harnessKeyChoice), delegationUnavailable: delegation_unavailable });
+    }).catch(() => {
+      if (!controller.signal.aborted) setKeyOptions(null);
+    });
+    return () => controller.abort();
+  }, [card.id, harnessCred, resolved]);
+  const keyChoices = keyOptions?.choices;
+  const selectedKey = keyChoices?.find((key) => key.value === keySource)?.source;
+  const delegation = selectedKey?.delegation;
   const actionLabel = cancelledLocally ? ACTION_LABELS.cancel : humanActionLabel(card);
   const actionActor = cancelledLocally ? "用户" : card.answeredBy === "human" ? "用户" : card.answeredBy;
   const questionOptions = (Array.isArray(card.payload.options) ? card.payload.options : []).flatMap((option, index) => {
@@ -144,7 +164,14 @@ export function PassiveActionCard({
     />
   );
 
-  const claim = async () => (card.claimToken ? card : claimHumanActionCard(card.id));
+  const claim = async () => {
+    if (!harnessCred) return card.claimToken ? card : claimHumanActionCard(card.id);
+    const cached = credentialClaim.current;
+    const current = cached?.id === card.id ? cached : card;
+    if (current.claimToken && (!current.claimExpiresAt || Date.parse(current.claimExpiresAt) > Date.now())) return current;
+    credentialClaim.current = await claimHumanActionCard(card.id);
+    return credentialClaim.current;
+  };
 
   const submitAnswer = async (answerPayload: Record<string, unknown> | ProjectUploadFile[]) => {
     const method = Array.isArray(answerPayload) ? "upload" : answerPayload.action;
@@ -167,7 +194,8 @@ export function PassiveActionCard({
         setCustomQuestionInput("");
         setQuestionCollapsed(true);
       }
-      setFeedback(action === "retry" ? answerPayload.action === "recover_session" ? "已提交会话恢复，正在原会话中继续。" : "重试已提交，正在重新连接厂长。" : "已验证并生效，关联流程正在自动恢复。");
+      if (harnessCred) setFeedback(method === "defer" ? "已暂缓处理。" : delegation ? "已授权给指定 Operator。" : "已保存 Harness 凭据。");
+      else setFeedback(action === "retry" ? answerPayload.action === "recover_session" ? "已提交会话恢复，正在原会话中继续。" : "重试已提交，正在重新连接厂长。" : "已验证并生效，关联流程正在自动恢复。");
       setBusyAction(null);
       void onChanged().catch(() => undefined);
     } catch (error) {
@@ -247,12 +275,18 @@ export function PassiveActionCard({
         {!browserAuthorization && <div className="passive-card-tools" />}
       </div>}
 
-      {!(upload && inline) && (!browserAuthorization || (card.summary.trim() && card.summary.trim() !== card.title.trim())) && (
+      {harnessCred && inline ? (
+        <p className="passive-card-summary">目标配置 · {String(delegation?.profile_id ?? card.payload.profile_id ?? `${card.payload.role}:${card.payload.runtime}`)}</p>
+      ) : !(upload && inline) && (!browserAuthorization || (card.summary.trim() && card.summary.trim() !== card.title.trim())) && (
         <p className="passive-card-summary">{card.summary}</p>
       )}
       {browserAuthorization && typeof card.payload.authorizationId === "string" && <BrowserAuthorizationCard
         key={card.payload.authorizationId} authorizationId={card.payload.authorizationId} cardStatus={cancelledLocally ? "cancelled" : card.status} />}
-      {card.detail && <small className="passive-card-detail">{card.detail}</small>}
+      {card.detail && <small className="passive-card-detail">
+        {harnessCred && card.detail === "密钥将直接加密存入本地 Vault 保险箱并自动验证连通性，不会进入对话或日志。"
+          ? "密钥由保险箱保管，不会进入对话或日志。"
+          : card.detail}
+      </small>}
       {actionLabel && !browserAuthorization && (
         <div className="context-line human-action-resolution">
           <span>{resolved ? "处理方式" : "最近处理"}</span>
@@ -266,29 +300,54 @@ export function PassiveActionCard({
           {harnessCred && (
             <div className="config-grid">
               <label className="config-field">
-                <span>模型 (可选覆盖)</span>
+                <span>{delegation ? "模型" : "模型 (可选覆盖)"}</span>
                 <input
-                  value={modelInput}
+                  value={selectedKey?.delegation ? selectedKey.model : modelInput}
+                  readOnly={Boolean(delegation)}
                   placeholder="默认模型"
                   onChange={(e) => setModelInput(e.target.value)}
                 />
               </label>
               <label className="config-field">
-                <span title="可选的 Harness 服务入口地址">服务地址（可选网关）</span>
+                <span>{selectedKey ? "服务地址" : "服务地址（可选网关）"}</span>
                 <input
                   name="project-service-base-url"
                   autoComplete="off"
                   data-form-type="other"
                   data-lpignore="true"
                   data-1p-ignore="true"
-                  value={baseUrlInput}
+                  value={selectedKey?.base_url ?? baseUrlInput}
+                  readOnly={Boolean(selectedKey)}
                   placeholder="默认官方地址"
                   onChange={(e) => setBaseUrlInput(e.target.value)}
                 />
               </label>
             </div>
           )}
-          <label className="config-field">
+          {harnessCred && !keyChoices && <small role="status" className="field-hint">无法加载已保存的 Key，仍可输入新 Key。</small>}
+          {harnessCred && keyOptions?.delegationUnavailable && <small className="field-hint">暂无可授权的工位。请先为 Operator 绑定专用配置，并核对模型、接口类型和服务地址是否与厂长一致。</small>}
+          {keyChoices && keyChoices.length > 0 && (
+            <label className="config-field">
+              <span>API Key</span>
+              <select
+                name="api-key-source"
+                disabled={busyAction !== null}
+                value={keySource}
+                onChange={(event) => {
+                  setKeySource(event.target.value);
+                  setInputValue("");
+                  setShowPassword(false);
+                  setFeedback("");
+                }}
+              >
+                <option value="">输入新 Key</option>
+                {keyChoices.map(({ value, label }) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          {!selectedKey && <label className="config-field">
             <span>{harnessCred ? `输入 ${String(card.payload.display_name ?? card.payload.runtime ?? "Harness")} API Key` : "输入项目密钥（直写 Vault 保险箱并自动校验）"}</span>
             <div className="password-input-row">
               <input
@@ -307,7 +366,7 @@ export function PassiveActionCard({
                 {showPassword ? "隐藏" : "显示"}
               </button>
             </div>
-          </label>
+          </label>}
         </div>
       )}
 
@@ -361,16 +420,10 @@ export function PassiveActionCard({
             <button
               type="button"
               className="primary-button"
-              disabled={!inputValue.trim() || busyAction !== null}
-              onClick={() =>
-                void submitAnswer({
-                  value: inputValue,
-                  ...(modelInput.trim() ? { model: modelInput.trim() } : {}),
-                  ...(baseUrlInput.trim() ? { base_url: baseUrlInput.trim() } : {}),
-                })
-              }
+              disabled={(!selectedKey && !inputValue.trim()) || busyAction !== null}
+              onClick={() => void submitAnswer(harnessCredentialAnswer(selectedKey, modelInput, baseUrlInput, inputValue))}
             >
-              {busyAction === "answer" ? "绑定中…" : "存入保险箱并激活 Harness"}
+              {busyAction === "answer" ? "提交中…" : delegation ? "授权给指定 Operator" : selectedKey ? "复用并激活 Harness" : "存入保险箱并激活 Harness"}
             </button>
           )}
 

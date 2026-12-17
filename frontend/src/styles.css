@@ -288,6 +288,13 @@ button:disabled {
 .passive-card-form {
   margin-top: 10px;
 }
+.passive-card[data-card-kind="harness_credential"] .passive-card-summary {
+  overflow-wrap: anywhere;
+}
+.passive-card-form select[name="api-key-source"] {
+  min-width: 0;
+  text-overflow: ellipsis;
+}
 .password-input-row {
   display: flex;
   align-items: center;

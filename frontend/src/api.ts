@@ -29,6 +29,7 @@ import type {
   ForemanPlan,
   ForemanTurn,
   Graph,
+  HarnessCredentialOption,
   HarnessProfile,
   HarnessRecord,
   HumanActionCard,
@@ -298,6 +299,8 @@ export const listHumanActionCards = (scope?: WebScope, signal?: AbortSignal) =>
   api<HumanActionCard[] | { items: HumanActionCard[] }>(`/api/v1/human-actions?limit=100${scopeQuery(scope)}`, { signal })
     .then((result) => Array.isArray(result) ? result : result.items);
 export const getHumanActionEvidence = (id: string) => api<HumanActionEvidence>(`/api/v1/human-actions/${encodeURIComponent(id)}/evidence`);
+export const getHarnessCredentialOptions = (id: string, signal?: AbortSignal) =>
+  api<{ items: HarnessCredentialOption[]; delegation_unavailable?: boolean }>(`/api/v1/human-actions/${encodeURIComponent(id)}/credential-options`, { signal, cache: "no-store" });
 
 export const claimHumanActionCard = (id: string, by = "human") =>
   api<HumanActionCard>(`/api/v1/human-actions/${encodeURIComponent(id)}/claim`, {

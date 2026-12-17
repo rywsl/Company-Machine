@@ -1,6 +1,33 @@
-import type { Bootstrap, HarnessProfile } from "./types";
+import type { Bootstrap, HarnessCredentialOption, HarnessProfile } from "./types";
 
 type HarnessRole = "operator" | "foreman";
+
+export function harnessKeyChoice(source: HarnessCredentialOption) {
+  const { profile_id, base_url, delegation } = source;
+  if (delegation) return {
+    source,
+    value: JSON.stringify([profile_id, delegation.unit_id, delegation.profile_id]),
+    label: `授权厂长 Key · ${delegation.system_name} / ${delegation.unit_name} · ${delegation.profile_id}`,
+  };
+  const host = base_url ? new URL(base_url).host : "默认官方地址";
+  return { source, value: profile_id, label: `使用已保存的 Key · ${profile_id} · ${host}` };
+}
+
+export function harnessCredentialAnswer(source: HarnessCredentialOption | undefined, model: string, baseUrl: string, value: string) {
+  if (source?.delegation) return {
+    api_key_profile_id: source.profile_id,
+    base_url: source.base_url,
+    model: source.model,
+    delegate_unit_id: source.delegation.unit_id,
+    delegate_profile_id: source.delegation.profile_id,
+  };
+  return {
+    ...(model.trim() ? { model: model.trim() } : {}),
+    ...(source
+      ? { api_key_profile_id: source.profile_id, base_url: source.base_url }
+      : { value, ...(baseUrl.trim() ? { base_url: baseUrl.trim() } : {}) }),
+  };
+}
 
 export function credentialDraft(
   { harness_profiles, foreman }: Pick<Bootstrap, "harness_profiles" | "foreman">,
