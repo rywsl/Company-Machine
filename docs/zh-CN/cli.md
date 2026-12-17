@@ -30,6 +30,9 @@ bun run factory archive --help
 | `foreman inbox` | 检查厂长收件箱。 |
 | `management help browser.authorization.start` | 查看登录授权参数、各模式必填字段和网页授权示例。 |
 | `management help business.resource.resolve` | 查看如何使用原资源申请绑定已有账号、Machine 或密钥。 |
+| `management help business.run.rebuild` | 查看厂长按新业务图重建原任务所需的运行、工位和尝试编号。 |
+
+运行会保留启动时的主 Machine 绑定。若修复后更换了主 Machine，厂长可在原故障或资源申请轮次内调用 `business.run.rebuild`。平台检查能否安全重放，再沿用原输入创建关联运行并取消旧运行。重复申请只返回已关联的运行。若返回 `RUN_REBUILD_UNSAFE`，请先核对既有执行和交付记录，避免重复执行。重建后仍需单独完成网站登录和业务验收。
 
 需要扫码登录时，厂长在原申请轮次使用 `mode=web` 和站点官方 HTTPS 入口。收到浏览器授权卡后，在 MAO 浏览器打开登录页，按站点提示扫码。若页面无法自动识别登录状态，管理员可在关联业务页确认。请勿将 Cookie 或验证码粘贴到对话中。授权完成后，平台在所需资源就绪时恢复任务，实际产物仍须通过业务验收。
 

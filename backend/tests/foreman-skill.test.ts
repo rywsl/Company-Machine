@@ -17,6 +17,7 @@ test("stages the Foreman skill index, fragments and mailbox helper only for Fore
     expect(readFileSync(join(foreman, "foreman-mailbox.mjs"), "utf8")).toContain("JSON.stringify({ id, op, args })");
     const business = readFileSync(join(foreman, "contract", "foreman", "business.md"), "utf8");
     expect(business).toContain("Do not poll business.run.show");
+    expect(business).toMatch(/frozenPrimaryMachineId.*business\.run\.rebuild.*RUN_REBUILD_UNSAFE/);
     expect(business).toMatch(/platform\.credential\.prompt.*profileId/);
     expect(business).toMatch(/browser\.authorization\.request.*already creates/);
     expect(business).toMatch(/browser\.authorization\.start.*mode=web.*accountName/);

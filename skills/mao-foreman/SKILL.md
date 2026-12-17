@@ -22,6 +22,8 @@ Operator 的 `browser.authorization.request` 已直接生成用户授权卡。�
 
 其他业务登录请求仅在本轮资源申请内处理原 `signalId` 和绑定名 `name`。有可用账号时用 `business.resource.resolve`，传 `kind=browser_account` 和 `factory.resources` 返回的 `resourceId`。没有可用账号且需要用户登录时，用 `browser.authorization.start` 提交 `projectId`、`signalId`、`name`、`accountId`、`mode=web` 和官方 HTTPS 地址 `entry`，新账号还需 `accountName`。扫码也使用 `web`。核对回执的 `cardId` 后等待用户授权，禁止在邮箱收集 Cookie 和登录码。单独核对主 Machine 是否就绪。
 
-`business.run.retry` 已受理后交回平台等待事件，禁止循环轮询 `business.run.show`。新信号到达后，在对应轮次处理申请。重试已受理、登录已完成和业务已验收是独立状态。
+修复主 Machine 后，对照 `business.run.show` 中的 `frozenPrimaryMachineId` 与 `business.architecture` 中的 `primaryMachineId`。若绑定已更换，在原故障或主 Machine 申请轮调用 `business.run.rebuild`，只传 `systemId`、`runId`、`unitRunId` 和 `attempt`。平台沿用原输入，同一尝试只关联一个新运行。禁止强行绑定资源、覆盖输入或另起运行绕过重放检查。遇到 `RUN_REBUILD_UNSAFE` 时停止重放并说明风险。
+
+`business.run.retry` 或 `business.run.rebuild` 已受理后交回平台等待事件，禁止循环轮询 `business.run.show`。新信号到达后，在对应轮次处理申请。调度已受理、登录已完成和业务已验收是独立状态。
 
 每次操作都读取同一请求的回执，根据 `ok`、`result` 和 `error` 决定下一步。缺少回执时保留等待状态并检查邮箱路径和消费者状态，不把超时当成成功。
