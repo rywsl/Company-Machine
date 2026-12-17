@@ -2909,14 +2909,19 @@ export class AsyncBusinessStore {
       const row = await db.query(`SELECT * FROM human_action_cards WHERE id=? AND kind='foreman_question' AND claim_token=? AND ${visibleActionCard}${lock}`).get(id, token);
       if (!row || typeof answer.value !== "string") return undefined;
       const card = this.humanActionCardFromRow(row);
-      if (card.status === "answered") return card.payload.round === undefined || card.answer?.value === answer.value
-        ? { card, events: [] as Event[], dispatchId: undefined, operatorRunId: undefined } : undefined;
+      const upload = card.payload.input === "project_upload";
+      if (upload && (answer.action !== "upload" || typeof answer.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(answer.digest))) return undefined;
+      if (card.status === "answered") {
+        const replay = upload ? card.answer?.digest === answer.digest : card.payload.round === undefined || card.answer?.value === answer.value;
+        return replay ? { card, events: [] as Event[], dispatchId: undefined, operatorRunId: undefined } : undefined;
+      }
       if (card.status !== "claimed" || !card.sourceRef) return undefined;
 
       // A question references an inbox, not a talk message. Match the effective
       // project scope used when the coordinator created the card.
       const owner = await db.query(planOwnerQuery + lock).get(card.sourceRef);
-      if (!owner || !["paused", "queued", "done", "failed"].includes(owner.status)) return undefined;
+      if (!owner || !["paused", "queued", "done", "failed"].includes(owner.status)
+        || upload && (owner.status !== "paused" || owner.business_reason !== "waiting-question")) return undefined;
       const metadata = parseJson(owner.metadata);
       if (metadata.business_system_id == null && card.projectId) {
         const project = await db.query<{ business_system_id: string | null }>("SELECT business_system_id FROM projects WHERE id=?").get(card.projectId);

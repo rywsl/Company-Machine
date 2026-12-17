@@ -62,6 +62,27 @@ function validateFiles(entries: ReadonlyMap<string, Uint8Array>): void {
   validateFileNames(entries.keys());
 }
 
+/** Use the same portable paths and exclusions as a snapshot of the Foreman's workspace. */
+export async function archiveUploadedProject(files: FormDataEntryValue[], paths: FormDataEntryValue[]) {
+  if (files.length !== paths.length) invalidSource("项目文件和相对路径不匹配");
+  const selected = new Map<string, File>();
+  for (const [index, file] of files.entries()) {
+    const path = paths[index];
+    if (typeof file === "string" || typeof path !== "string" || !file.name || path.split("/").at(-1) !== file.name) {
+      invalidSource("项目文件和相对路径不匹配");
+    }
+    if (path.split("/").some(excluded)) continue;
+    if (selected.has(path)) invalidSource("项目源码包含重复路径");
+    if (new TextEncoder().encode(path).length > 0xffff) invalidSource("项目源码路径过长");
+    selected.set(path, file);
+  }
+  validateFileNames(selected.keys());
+  const entries = new Map<string, Uint8Array>();
+  for (const [path, file] of selected) entries.set(path, new Uint8Array(await file.arrayBuffer()));
+  const bytes = await createZip(entries);
+  return { bytes, digest: digestBytes(bytes), fileCount: entries.size };
+}
+
 export async function readAuthoredProjectSourceArchive(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
   const entries = await readZip(bytes, undefined, { storedOnly: true });
   validateFiles(entries);

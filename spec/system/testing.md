@@ -148,6 +148,7 @@
 | `backend/tests/portable-sanitizer.test.ts` | CLI 分享包及其他继续调用通用脱敏规则的路径，覆盖提示词、嵌套配置、本地路径、URL 凭据和跨读取边界密钥 |
 | `backend/tests/changesets.test.ts` | ChangeSet 受理、Git 候选、MRL 风险、合同验证和影子运行 |
 | `backend/tests/foreman-sources.test.ts` | 厂长接入项目时加载已授权来源，遮蔽凭据并在取消后释放挂载 |
+| `backend/tests/foreman-project-upload.test.ts` | 两套控制面核验本地项目上传卡权限、文件路径和摘要，排除私密文件，检查原会话只恢复一次 |
 | `backend/tests/foreman.test.ts` | 厂长队列、跨重开状态库的队列序号、运行中取消、官方 Harness 回复与完成事务、容器邮箱的业务持久化、生产单元登记、单个项目密钥请求、项目来源交接和暂存文件清理 |
 | `backend/tests/foreman-action-context.test.ts` | 同步和异步存储按项目、运行、工位引用解析等待请求、信号和回执，包括旧版等待记录 |
 | `backend/tests/foreman-plan-turn.test.ts` | 厂长计划正文、澄清回复、原生审核和只读业务邮箱 |
@@ -229,6 +230,8 @@
 ### 7.2 独立验证
 
 工具策略回归和 Web 测试由完整校验分开运行。真实 SQL 兼容性、官方 Harness 会话与容器见证按所选环境单列结果。
+
+`frontend/tests/project-upload.test.tsx` 检查只有待处理的厂长上传卡提供本地项目选择，以及浏览器端的私密文件过滤、相对路径和答复内容。
 
 ## 8. 错误示范与正确示范
 

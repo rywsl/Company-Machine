@@ -78,6 +78,7 @@ import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienc
   scheduledPatrolId, scheduledPatrolLimit, scheduledTaskAccessDenied, scheduledTasksPath, skipExperienceReviewPath } from "./scheduled-tasks";
 import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
+import { canManageProjectUpload, isProjectUploadCard, readProjectUploadAnswer } from "./foreman-project-upload";
 import { runProjectSecretValidator } from "./secret-validator";
 import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
@@ -514,6 +515,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:web.callablePostgres }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
+    projectUploadBlob: storage.blob,
     factoryRoot: asyncRoot,
     deepSeekHandoff: checkpointKey ? { keyId: checkpointKey, blob: storage.blob, kms: storage.kms } : undefined,
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
@@ -2972,8 +2974,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          const items = await business.listHumanActionCards(500);
          const card = items.find((item) => item.id === id(humanActionPath[1]));
          if (!card) return response({ error: "human action card was not found" }, 404);
-         if (card.businessSystemId && !(await visibleAsyncSystem(card.businessSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
-         const input = await body();
+         const uploadCard = isProjectUploadCard(card);
+         if (uploadCard && !canManageProjectUpload(card, mailboxRequest, principal)
+           || card.businessSystemId && !(await visibleAsyncSystem(card.businessSystemId))) {
+           return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
+         }
+         const upload = uploadCard && humanActionPath[2] === "answer"
+           ? await readProjectUploadAnswer(request, card, business.timestamp(), storage.blob, response) : undefined;
+         if (upload instanceof Response) return upload;
+         const input = upload ?? await body();
          const constitutionCard = card.kind === "constitution_proposal";
          if (constitutionCard && (principal?.role !== "admin" || !authenticatedConstitutionAdministrator(request) || mailboxRequest)) {
            return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
@@ -3045,7 +3054,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            return response({ error: "capability card claim is invalid or expired" }, 409);
          }
          let safeAnswer: Record<string, unknown>;
-         try { safeAnswer = validateHumanActionAnswer(card, input.answer); }
+         try { safeAnswer = upload?.answer ?? validateHumanActionAnswer(card, input.answer); }
          catch (error) { return response({ code: error instanceof Error ? error.message : "HUMAN_ACTION_ANSWER_INVALID", message: "人工事项回答格式无效" }, 400); }
          if (safeAnswer.action === "defer" || card.kind === "foreman_unavailable" && safeAnswer.action === "acknowledge") {
            const deferred = await business.deferHumanActionCard(card.id, token, by);

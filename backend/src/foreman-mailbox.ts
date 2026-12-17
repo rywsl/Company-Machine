@@ -129,7 +129,7 @@ export type ForemanMailboxMutation = (
   apply: (services: ForemanMailboxServices) => Promise<CtlResponse>,
 ) => Promise<CtlResponse>;
 export type ForemanQuestionOption = { value: string; label: string };
-export type ForemanQuestion = { summary: string; detail?: string; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string; signalId?: string; requestId?: string };
+export type ForemanQuestion = { summary: string; detail?: string; input?: "project_upload"; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string; signalId?: string; requestId?: string };
 type Scope = {
   inboxId: string;
   foremanProfileId?: string;
@@ -187,8 +187,11 @@ export function foremanQuestionFromSignal(value: unknown, allowStringOptions = f
   const signal = nested ? { ...value, ...nested } : value;
   if (signal.kind !== "question" || typeof signal.summary !== "string") return undefined;
   const summary = signal.summary.trim();
-  if (!summary || summary.length > 4000 || !Array.isArray(signal.options) || (signal.options.length === 0 && !(signal.signalId || signal.signal_id))) return undefined;
-  const options = signal.options.flatMap((option): ForemanQuestionOption[] => {
+  const upload = signal.input === "project_upload";
+  if (signal.input !== undefined && !upload) return;
+  const choices = upload && signal.options === undefined ? [] : signal.options;
+  if (!summary || summary.length > 4000 || !Array.isArray(choices) || (!upload && choices.length === 0 && !(signal.signalId || signal.signal_id))) return undefined;
+  const options = choices.flatMap((option): ForemanQuestionOption[] => {
     if (allowStringOptions && typeof option === "string" && option.trim()) {
       const value = option.trim();
       return [{ value, label: value }];
@@ -197,7 +200,7 @@ export function foremanQuestionFromSignal(value: unknown, allowStringOptions = f
       || typeof option.label !== "string" || !option.label.trim()) return [];
     return [{ value: option.value.trim(), label: option.label.trim() }];
   });
-  if (options.length !== signal.options.length || new Set(options.map(({ value }) => value)).size !== options.length) return undefined;
+  if (options.length !== choices.length || new Set(options.map(({ value }) => value)).size !== options.length) return undefined;
   const detail = typeof signal.detail === "string" && signal.detail.trim() ? signal.detail.trim() : undefined;
   const customInput = signal.allow_custom ?? signal.allowCustomInput;
   if (customInput !== undefined && typeof customInput !== "boolean") return undefined;
@@ -208,7 +211,10 @@ export function foremanQuestionFromSignal(value: unknown, allowStringOptions = f
   if ((signalId !== undefined && !identifier(signalId)) || (requestId !== undefined && !identifier(requestId))
     || (signal.signal_id !== undefined && signal.signalId !== undefined && signal.signal_id !== signal.signalId)
     || (signal.request_id !== undefined && signal.requestId !== undefined && signal.request_id !== signal.requestId)) return;
-  return { summary, ...(signalId ? { signalId } : {}), ...(requestId ? { requestId } : {}), ...(detail ? { detail } : {}), options, ...(customInput === undefined ? {} : { allowCustomInput: customInput }), ...(decisionKey ? { decisionKey } : {}) };
+  if (upload && (options.length || customInput || signalId || decisionKey)) return;
+  return { summary, ...(signalId ? { signalId } : {}), ...(requestId ? { requestId } : {}), ...(detail ? { detail } : {}), options,
+    ...(upload ? { input: "project_upload" as const, allowCustomInput: false } : customInput === undefined ? {} : { allowCustomInput: customInput }),
+    ...(decisionKey ? { decisionKey } : {}) };
 }
 
 function projectInScope(projectId: unknown, scope: Scope): projectId is string {
@@ -946,7 +952,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (op === "operator.signal") {
           const question = foremanQuestionFromSignal(args);
           if (!scope.onQuestion || !question) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "operator.signal 只接受 kind=question、summary、detail、options[{value,label}]，以及可选 allow_custom 布尔值");
+            return denied(id, "FOREMAN_OPERATION_INVALID", "operator.signal 需要 kind=question 和 summary。选择题提供 options[{value,label}]，请求本地项目则提供 input=project_upload。");
           }
           if (question.signalId && (scope.readOnly || !scope.canWrite?.())) {
             return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", "当前轮次不能转交此工位问题");

@@ -1567,6 +1567,99 @@ describe("Foreman official Harness dispatch", () => {
     } finally { app.stop(); }
   });
 
+  test("Foreman uploads stay with the requesting conversation and its approved plan", { timeout: 30_000 }, async () => {
+    for (const mode of ["sync", "async"] as const) {
+      const root = mkdtempSync(join(tmpdir(), "mao-upload-plan-"));
+      const sessionId = randomUUID();
+      const prompts: string[] = [];
+      const mounts: string[] = [];
+      const replies: MailboxReply[] = [];
+      const spawn: OfficialSpawn = async (argv, options) => {
+        prompts.push(argv.join(" "));
+        const mailbox = options.foremanMailbox!;
+        let result = "完成";
+        if (prompts.length === 1) {
+          await askMailbox(mailbox, 1, "operator.signal", {
+            kind: "question", input: "project_upload", requestId: "orders", summary: "请提供订单脚本",
+          });
+        } else if (prompts.length <= 3) {
+          const source = options.projectSources![0].source;
+          mounts.push(source);
+          const file = await Bun.file(join(source, "src", "orders.ts")).text();
+          if (file !== "export const field = 'total'") throw new Error("unexpected upload");
+          if (prompts.length === 2) result = "<proposed_plan>\n登记订单脚本\n</proposed_plan>";
+          else {
+            mkdirSync(join(options.foremanWorkspace!, "orders", "src"), { recursive: true });
+            writeFileSync(join(options.foremanWorkspace!, "orders", "src", "orders.ts"), file);
+          }
+          replies.push(await askMailbox(mailbox, prompts.length, "project.register", { workspaceDir: "orders" }));
+        } else if (options.projectSources?.length) throw new Error("unrelated inbox received files");
+        return fakeProcess([
+          JSON.stringify({ type: "thread.started", thread_id: sessionId }),
+          JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: result } }),
+          JSON.stringify({ type: "turn.completed" }),
+        ]);
+      };
+      const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+        runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+        foreman: { spawn } }) : undefined;
+      const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+        ensureRuntime: async () => {}, spawn }) : undefined;
+      const app = sync ?? asynchronous!;
+      try {
+        const store = await app.store;
+        const run = async (id: string, status: "paused" | "done") => {
+          if (sync) await sync.foreman.dispatch(id);
+          else await asynchronous!.recoverQueuedWork();
+          for (let i = 0; i < 300; i++) {
+            const message = await store.getForemanMessage(id);
+            if (message?.status === "failed") throw new Error(message.businessReason);
+            if (message?.status === status) return;
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          throw new Error(mode + " inbox did not reach " + status);
+        };
+        await store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session",
+          image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+        const { envelope } = await store.enqueueForemanTalk({ role: "user", body: "使用我本地的订单脚本", metadata: { foreman_mode: "plan" } });
+        await run(envelope.id, "paused");
+        const card = (await store.listHumanActionCards()).find(item => item.sourceRef === envelope.id)!;
+        expect(card.payload).toMatchObject({ input: "project_upload", requestId: "orders", allowCustomInput: false });
+        const claimed = await store.claimHumanActionCard(card.id, "human");
+        const body = new FormData();
+        body.set("claim_token", claimed!.claimToken!);
+        body.append("files", new File(["export const field = 'total'"], "orders.ts"));
+        body.append("paths", "src/orders.ts");
+        const response = await app.fetch(new Request("http://localhost/api/v1/human-actions/" + card.id + "/answer", { method: "POST", body }));
+        expect(response.status).toBe(200);
+        await run(envelope.id, "done");
+        expect(prompts[0]).toContain("input=project_upload");
+        expect(prompts[1]).toContain("使用我本地的订单脚本");
+        expect(replies[0]).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
+        expect(await store.listProjects()).toHaveLength(0);
+        const plan = await store.getForemanPlan(envelope.id);
+        expect(plan?.status).toBe("ready");
+        const execution = await store.executeForemanPlan(envelope.id, plan!.version);
+        if (!execution.queued) throw new Error("expected an approved execution inbox");
+        await run(execution.queued.envelope.id, "done");
+        expect(replies[1]).toMatchObject({ ok: true });
+        expect(await store.listProjects()).toHaveLength(1);
+        for (const prompt of prompts.slice(1, 3)) {
+          expect(prompt).toContain("/mao/sources/1");
+          expect(prompt).not.toContain("mao-foreman-upload-");
+        }
+        const other = await store.enqueueForemanTalk({ role: "user", body: "另一条消息", metadata: {} });
+        await run(other.envelope.id, "done");
+        expect(prompts[3]).not.toContain("/mao/sources/1");
+        expect(mounts).toHaveLength(2);
+        expect(mounts.some(path => existsSync(path))).toBe(false);
+      } finally {
+        await app.shutdown();
+        rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      }
+    }
+  });
+
   test("sync and async Foreman structured questions pause and resume the original inbox", { timeout: 30_000 }, async () => {
     for (const mode of ["sync", "async"] as const) {
       const root = mkdtempSync(join(tmpdir(), "mao-foreman-question-"));

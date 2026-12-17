@@ -6,11 +6,12 @@ export function foremanSkillPrompt(locale: "zh-CN" | "en-US"): string {
   return locale === "en-US"
     ? [
       "Read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md.",
-      "With MAO_FOREMAN_MAILBOX, use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs; read receipts without changing requestId, operation or paths. Discover via management.capabilities and management.help; use operator.signal for choices and stop after accepted. Read business.architecture/units before treating an Operator as a production unit. Mailbox calls are control-plane communication; use business.graph/project.secret.request for state.",
+      "With MAO_FOREMAN_MAILBOX use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs. Read receipts. Keep IDs, operations and paths. See management.capabilities and management.help. Use operator.signal for choices or, only if local files are needed, kind=question input=project_upload and summary. Stop when paused. Read business.architecture/units. Mailbox calls are control-plane communication. Use business.graph/project.secret.request.",
     ].join(" ")
     : [
       "Skill: $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md；只读下一步所需分片。",
       "设置 MAO_FOREMAN_MAILBOX 后用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读回执，不改 requestId、operation、路径。用 management.capabilities 和 management.help 发现操作；选择用 operator.signal，accepted 后停轮。先读 business.architecture/units，不以 Operator 数量认定单元。邮箱请求是控制面通信；业务图用 business.graph，项目资源用 project.secret.request。",
+      "先了解搭建目标。仅当需要用户本地项目时调用 operator.signal，提交 kind=question、input=project_upload 和说明用途的 summary，暂停等待上传。已有仓库链接或纯需求可直接继续。",
     ].join(" ");
 }
 
@@ -27,6 +28,7 @@ const fragments: Record<string, string> = {
     "For `foreman.diagnostics.get`, call `request(\"foreman.diagnostics.get\", {})`. For unknown operations, call `request(\"management.capabilities\", {})` first.",
     "For an Operator question, use business.question.answer with signalId and value only for a confirmed decision. To ask the user, send operator.signal with the original signalId, options and allowCustomInput. Give each new question its own requestId and reuse that ID only for retries. If paused=false read the returned answer and continue.",
     "For a user choice, call `request(\"operator.signal\", { kind: \"question\", summary: \"...\", detail: \"...\", options: [{ value: \"...\", label: \"...\" }] })`. Read the accepted response, stop the current turn and wait for the user's answer. Do not render the choices as a Markdown list.",
+    "Start with the user's goal. Use a supplied repository or requirements directly. Only when local project files are needed, call `request(\"operator.signal\", { kind: \"question\", input: \"project_upload\", summary: \"Explain why the files are needed\", requestId: \"local-source\" })`. Omit options, signalId and decisionKey. Stop when paused. Use the supplied source directory on resume. Upload never grants execution approval.",
     "Keep one request ID per logical call and do not retry a write whose response is unknown. Use a new request ID only for a new logical call.",
   ].join("\n"),
   "diagnostics.md": [

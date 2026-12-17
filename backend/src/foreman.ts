@@ -5,6 +5,7 @@ import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
 import { businessSystemHidden, type ForemanTurnState, type HarnessProfile } from "./models";
 import { ForemanSources } from "./foreman-sources";
+import type { BlobProvider } from "./providers";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
@@ -55,6 +56,7 @@ export interface ForemanCoordinatorOptions {
   registerAuthoredProject?: RegisterAuthoredProject;
   publishAuthoredProject?: PublishAuthoredProject;
   prepareSources?: PrepareProjectSources;
+  projectUploadBlob?: Pick<BlobProvider, "get">;
   /** Persistent writable workspaces for trusted container Foreman sessions. */
   foremanWorkspaceRoot?: string;
   /** Business-level runtime state to include when a talk references a run or artifact. */
@@ -325,8 +327,12 @@ export class ForemanCoordinator {
         user: redactForemanText(user, credential?.value),
         foreman: foreman === undefined ? undefined : redactForemanText(foreman, credential?.value),
       }));
+      const locale = getActivePlatformSettings().promptLocale;
+      const referencedSystemId = typeof message.business_system_id === "string" ? message.business_system_id : project?.businessSystemId;
       const sourceTask = await turn.wait(sources.prepare(resultNotification ? undefined : project, message.business_system_id,
-        Boolean(profile.image), planMode, this.options.prepareSources, getActivePlatformSettings().promptLocale, credential?.value));
+        Boolean(profile.image), planMode, this.options.prepareSources, locale, credential?.value))
+        + (resultNotification ? "" : await turn.wait(sources.prepareUploads(this.options.store.db, this.options.projectUploadBlob,
+          { inboxId: id, systemId: referencedSystemId, projectId }, Boolean(profile.image), locale)));
       const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
       const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(project?.id ?? "general"))
@@ -342,12 +348,12 @@ export class ForemanCoordinator {
       const platformContractRoot = this.options.foremanWorkspaceRoot
         ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman", getActivePlatformSettings().promptLocale)
         : undefined;
-      const referencedSystemId = typeof message.business_system_id === "string" ? message.business_system_id : project?.businessSystemId;
       const scopedSystem = referencedSystemId ? this.options.store.getBusinessSystem(referencedSystemId) : undefined;
       const systems = scopedSystem ? [scopedSystem] : intake || referencedSystemId ? [] : this.options.store.listBusinessSystems();
       const originalQuestion = typeof message.signal_id === "string" && message.signal_kind === "question"
         ? this.options.store.getPendingOperatorQuestion(id, message.signal_id) : undefined;
       const createQuestionCard = (question: ForemanQuestion) => {
+        if (question.input === "project_upload" && (resultNotification || !this.options.projectUploadBlob)) throw new Error("FOREMAN_QUESTION_UPLOAD_UNAVAILABLE");
         if (question.signalId && (!plan.canWrite || resultNotification || question.signalId !== message.signal_id)) {
           throw new Error("OPERATOR_QUESTION_UNAVAILABLE");
         }
@@ -441,7 +447,6 @@ export class ForemanCoordinator {
       const waits = referencedSystemId ? await foremanActionContext(this.options.store.db, {
         systemId: referencedSystemId, projectId, metadata: message, credential: credential?.value,
       }) : [];
-      const locale = getActivePlatformSettings().promptLocale;
       const decisionRows = this.options.store.listForemanDecisions(foremanPlanScope({ business_system_id: referencedSystemId, project_id: projectId }));
       const decisionState = foremanDecisionContext(decisionRows);
       const architecture = scopedSystem ? readBusinessArchitecture(scopedSystem) : undefined;
