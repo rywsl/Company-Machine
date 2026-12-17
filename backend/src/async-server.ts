@@ -102,6 +102,7 @@ import { buildConstitutionDraft } from "./constitution-draft";
 import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { defaultTrustedForemanImage, HarnessImagePreparation, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { createHarnessUpgrade, harnessUpgradePath, upgradedImage, upgradedImageKey, type HarnessImageBuilder } from "./harness-upgrade";
 import { buildWebMentionTree } from "./web-mentions";
 import { handleRecycleRequest, isRecycled, purgeExpiredAsyncBusinessSystems, recoverRecycleStops } from "./business-recycle";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
@@ -297,6 +298,7 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   runtime?: ContainerProvider;
   readSecret?: (ref: string) => Promise<string | undefined>;
   harnessVerificationTimeoutMs?: number;
+  buildHarnessImage?: HarnessImageBuilder;
   machine?: AsyncCoordinatorOptions["machine"];
   legacyPlanResolver?: (id: string) => Promise<RunPlan>;
 };
@@ -470,6 +472,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let objectiveCloseout: OfflineObjectiveCloseout | undefined;
   let objectiveRules: ObjectiveRuleStore | undefined;
   let closingObjectiveCycle: Promise<void> | undefined;
+  const managedDefault = async (business: AsyncBusinessStore, id: string) =>
+    upgradedImage(id, (await business.getPlatformRecord(upgradedImageKey(id)))?.value.image);
   const prepareHarnessImage = async (business: AsyncBusinessStore, profile: AsyncHarnessProfile, settings?: { frozen?: boolean; candidate?: boolean }) => {
     if (!profile.image && profile.execution_mode !== "trusted_container") return profile;
     const definition = officialHarness(profile.runtime);
@@ -479,7 +483,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (isManagedHarnessImageProfile(input) || isManagedHarnessImageReference(input.image)) {
       try { await ensureRuntime(); } catch { return undefined; }
     }
-    const image = await resolver.resolve(input, definition.acpExecutable ?? definition.executable, settings).catch(() => undefined);
+    const preferred = !settings?.frozen && !profile.image && isManagedHarnessImageProfile(input)
+      ? await managedDefault(business, profile.runtime) : undefined;
+    const image = await resolver.resolve(preferred ? { ...input, image: preferred, imageOrigin: "managed" } : input,
+      definition.acpExecutable ?? definition.executable, settings).catch(() => undefined);
     if (!image || stopped || resolver !== imageResolver) return undefined;
     if (settings?.candidate) return { ...profile, image };
     if (settings?.frozen) return image === profile.image ? profile : undefined;
@@ -589,6 +596,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
   }));
   let stopped = false;
+  const upgradeHarness = createHarnessUpgrade({
+    provider: () => stopped ? undefined : runtime,
+    ensureRuntime, build: options.buildHarnessImage, env, response,
+  });
   let recovery: Promise<void> | undefined;
   let objectiveDiscovery: ObjectiveDiscovery | undefined;
   const dispatch = (kind: "operator" | "foreman", itemId: string, business: AsyncBusinessStore, dispatchers: AsyncDispatchers, retry = false) => {
@@ -1650,6 +1661,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (url.pathname === "/api/web/harnesses/thinking" && request.method === "GET") {
         return response(thinkingCapabilities(Object.fromEntries(url.searchParams)));
       }
+      if (url.pathname === harnessUpgradePath && method === "POST") {
+        if (principal?.role !== "admin" || mailboxRequest || harnessDirectory) return response({ code: "FORBIDDEN_ROLE" }, 403);
+        return upgradeHarness(await body(), { async: business });
+      }
       if (url.pathname === "/api/web/harnesses/configure" && method === "POST") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -1719,7 +1734,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           role: input.role,
           runtime: definition.id,
           interface_type: interfaceType as HarnessInterfaceType,
-          image,
+          image: image ?? (executionMode === "trusted_container" ? await managedDefault(business, definition.id) : undefined),
           image_origin: imageOrigin,
           execution_mode: executionMode,
           base_url: baseUrl,
@@ -3871,6 +3886,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
       const path = new URL(request.url).pathname;
       if (workbenchSocketPath.test(path)) return (await app.browserWorkbench).sockets.upgrade(request,server);
       if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))
+        || (request.method === "POST" && path === harnessUpgradePath)
         || path.startsWith("/api/archive-downloads/") || /^\/api\/(?:v1|async)\/business-(?:bundles\/|systems\/(?:import-package$|[^/]+\/package$))/.test(path)) server.timeout(request, 0);
       return app.fetch(request);
     },
