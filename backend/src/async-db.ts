@@ -1,4 +1,5 @@
 import { sqliteEventIndexes } from "./sqlite-event-log";
+import { qualityReviewerIds } from "./production-quality";
 import { countRecentIngress, ingressIdentity } from "./ingress-policy";
 import { addAttachment, attachmentKey } from "./foreman-attachments";
 import { localProfileOverride } from "./platform-settings";
@@ -35,7 +36,7 @@ import { foremanExperienceSchema } from "./foreman-experience";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { restoreAsyncDeliveryHistory } from "./production-history";
-import { evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
+import { deliveryAvailable, evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectArtifactGate, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
 import { architectureGraph, architectureInputGraph, parseBusinessArchitecture, readBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
@@ -1936,8 +1937,8 @@ export class AsyncBusinessStore {
           metadata: {
             schema: "mao.business-record/1",
             machine_output: true,
-            ...(product.evidence && typeof product.evidence === "object" && !Array.isArray(product.evidence) ? { evidence: product.evidence } : {}),
             ...(product.metadata && typeof product.metadata === "object" ? product.metadata as Record<string, unknown> : {}),
+            ...(product.evidence && typeof product.evidence === "object" && !Array.isArray(product.evidence) ? { evidence: product.evidence } : {}),
             ...(productPortId(product) && { portId: productPortId(product) }),
           },
         }, { run });
@@ -2076,23 +2077,24 @@ export class AsyncBusinessStore {
     return result.slice(0, 100);
   }
 
-  async resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[], db = this.db): Promise<Array<{ ref: string; record?: Artifact }>> {
-    const byId = db.query(`SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
+  async resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[], db = this.db, requireDelivery = false): Promise<Array<{ ref: string; record?: Artifact }>> {
+    const gate = requireDelivery ? ", " + selectArtifactGate : "";
+    const byId = db.query(`SELECT artifact.*${gate} FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
       WHERE artifact.id=? AND project.business_system_id=? AND NOT EXISTS (
         SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)`);
-    const byRef = db.query(`SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
+    const byRef = db.query(`SELECT artifact.*${gate} FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
       WHERE artifact.ref=? AND project.business_system_id=? AND NOT EXISTS (
         SELECT 1 FROM business_recycle_bin AS recycle WHERE recycle.business_system_id=project.business_system_id)
       ORDER BY artifact.created_at DESC,artifact.id DESC LIMIT 1`);
     return Promise.all([...new Set(refs)].map(async (ref) => {
       const row = await byId.get(ref.replace(/^(?:artifact|record|material):\/\//, ""), businessSystemId) ?? await byRef.get(ref, businessSystemId);
-      return { ref, record: row ? this.artifactFromRow(row) : undefined };
+      return { ref, record: row && deliveryAvailable(row) ? this.artifactFromRow(row) : undefined };
     }));
   }
 
   async invalidBusinessInputRefs(businessSystemId: string, refs: readonly string[], requireComplete = false): Promise<string[]> {
     const explicit = refs.filter((ref) => /^(?:artifact|record|material):\/\//.test(ref));
-    return (await this.resolveBusinessMaterialRefs(businessSystemId, explicit))
+    return (await this.resolveBusinessMaterialRefs(businessSystemId, explicit, this.db, requireComplete))
       .flatMap(({ ref, record }) => !record || (requireComplete && record.status === "partial") ? [ref] : []);
   }
 
@@ -2112,9 +2114,10 @@ export class AsyncBusinessStore {
   async resolveBusinessRunMaterialRefs(businessSystemId: string, runId: string, refs: readonly string[], db = this.db): Promise<RunMaterialReference[]> {
     const upstream = db.query(selectRunUpstreamInput);
     const files = db.query<RunInputFileRow>(selectRunUpstreamInputFiles);
-    return Promise.all((await this.resolveBusinessMaterialRefs(businessSystemId, refs, db)).map(async ({ ref, record }) => {
+    return Promise.all((await this.resolveBusinessMaterialRefs(businessSystemId, refs, db, true)).map(async ({ ref, record }) => {
       const granted = await upstream.get(runId, businessSystemId, ref);
       if (!granted) return { ref, record };
+      if (!deliveryAvailable(granted)) return { ref };
       const artifact = this.artifactFromRow(granted);
       const upstreamFiles = artifact.files?.length ? (await files.all(runId, businessSystemId, ref)).map(runInputFileFromRow) : [];
       return { ref, record: artifact, upstream: true, upstreamFiles };
@@ -2344,6 +2347,11 @@ export class AsyncBusinessStore {
       if (input.rawInputs.some((ref) => !raw.has(ref))) throw new Error(rawInputUnavailable.code);
     }
     const architecture = readBusinessArchitecture({ id: input.businessSystemId, metadata } as BusinessSystem);
+    const reviewers = new Map<string, BusinessUnit>();
+    for (const id of qualityReviewerIds(architecture)) {
+      const unit = await this.getExecutionUnit(transaction, id);
+      if (unit) reviewers.set(id, unit);
+    }
     const inputGraph = architecture ? architectureInputGraph(architecture) : metadata.graph;
     if (architecture) {
       const missingExternalInputs = architectureInputGraph(architecture).missingExternalInputs;
@@ -2367,7 +2375,7 @@ export class AsyncBusinessStore {
         .get(input.businessSystemId, verification.runId, verification.unitRunId, verification.attempt, verification.inboxId);
       const unit = fault && await this.getExecutionUnit(transaction, fault.unit_id);
       const contract = fault && (JSON.parse(fault.details) as OperatorFaultDetails).outputContract;
-      if (input.factory?.mode !== "debug" || !unit || !unitIds.has(unit.id) || contract === undefined || (freezeProduction(architecture, []).get(unit.id)?.digest ?? operatorFaultContract(unit)) !== contract) {
+      if (input.factory?.mode !== "debug" || !unit || !unitIds.has(unit.id) || contract === undefined || (freezeProduction(architecture, [], reviewers).get(unit.id)?.digest ?? operatorFaultContract(unit)) !== contract) {
         throw new Error(operatorFaultVerificationUnavailable);
       }
       verifiedUnit = { id: unit.id, contract };
@@ -2400,7 +2408,7 @@ export class AsyncBusinessStore {
     await transaction.query("INSERT INTO async_business_run_plans(run_id,edges,dispatch_allowed) VALUES (?,?,?)")
       .run(value.id, json(edges), input.dispatch === false ? 0 : 1);
     if (input.factory?.mode === "start" && value.status === "queued") await this.planFactoryRunContinuations(transaction, value, factoryRootRunId, input.factory.canStartTarget, input.factory.join);
-    const contracts = freezeProduction(architecture, architecture ? await this.resolveBusinessRunMaterialRefs(input.businessSystemId, value.id, runInputs, transaction) : []);
+    const contracts = freezeProduction(architecture, architecture ? await this.resolveBusinessRunMaterialRefs(input.businessSystemId, value.id, runInputs, transaction) : [], reviewers);
     for (const unit of executionUnits) {
       const unitRunId = this.uuid();
       const contract = contracts.get(unit.id);
@@ -4619,8 +4627,13 @@ export class AsyncBusinessStore {
         if (definition) {
           const attempt = this.unitRunFromRow({ ...row, outputs: json([...committedOutputs]) });
           const products = await transaction.query<ProductRow>(selectProducts).all(id, attempt.attempt);
-          receipt = evaluateDelivery(attempt, definition, frozenProduction(row), products, item => this.artifactFromRow(item));
+          const contract = frozenProduction(row);
+          receipt = evaluateDelivery(attempt, definition, contract, products);
           if (receipt.error) { status = "failed"; errorCode = receipt.error; }
+          else if (contract) {
+            committedOutputs.clear();
+            for (const product of receipt.accepted) committedOutputs.add(product.ref);
+          }
         }
       }
       await transaction.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=?,production_receipt=?,accepted_output_contract=? WHERE id=?")

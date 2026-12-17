@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { PodmanProvider, runCommand, type ContainerProvider, type SandboxSpec } from "../runtime/podman";
 import { AsyncBusinessStore, openAsyncBusinessStore } from "../src/async-db";
-import { AuthoredMachineRuntime, asyncAuthoredMachineState, prepareAuthoredMachinePublication, syncAuthoredMachineState } from "../src/authored-machine";
+import { AuthoredMachineRuntime, asyncAuthoredMachineState, prepareAuthoredMachinePublication, productReviewCallId, syncAuthoredMachineState } from "../src/authored-machine";
+import { purgeAsyncBusinessRows, purgeBusinessRows } from "../src/business-purge";
+import { canonicalBytes, digestBytes } from "../src/legacy/foundation";
 import { authoredProjectSourceFormat, captureAuthoredProjectSource } from "../src/authored-project-source";
 import { exportBusinessBundle, importBusinessBundle } from "../src/business-bundle";
 import { SqliteStore } from "../src/db";
@@ -21,6 +23,7 @@ import { inlineResourceConnection } from "../src/external-resource-types";
 import { MachinePostgres, managedMachinePostgresSettings } from "../src/machine-postgres";
 import { randomBytes } from "node:crypto";
 import { LocalProvider } from "../src/legacy/sandbox";
+import { LocalBlobProvider } from "../src/providers";
 
 const now = "2026-01-02T00:00:00.000Z";
 const ref = "cas://sha256:" + "a".repeat(64);
@@ -84,6 +87,176 @@ const expected = (entries: Array<{ note: string; by: string }>) => ({ board: "ex
 const note = { note: "lessons from tests", by: "operator-a" };
 const invoke = (runtime: AuthoredMachineRuntime, id: string, requestId: string, input: unknown) =>
   runtime.invoke({ machine, project, caller: caller(id), requestId, input });
+
+test("product reviews bind the active owner and attempt and commit one independent receipt atomically", { timeout: 15_000 }, async () => {
+  for (const mode of ["sync", "async"]) {
+    const files = await sourceDirectory();
+    const store = mode === "sync" ? new SqliteStore(":memory:", ":memory:")
+      : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+    try {
+      const { db } = store;
+      await seed(db, mode === "async");
+      const state = store instanceof SqliteStore ? syncAuthoredMachineState(store.db) : asyncAuthoredMachineState(store.db);
+      await Bun.write(join(files.path, "entry.ts"), `
+export default ({ input, state }) => ({
+  output: { passed: true, evidence: { checked: 1 } },
+  products: input.produce ? [{ kind: "unexpected" }] : [],
+  state: (state ?? 0) + 1,
+});`);
+      const runtime = new AuthoredMachineRuntime({ provider: () => new LocalProvider(), state, prepareSources: files.prepare });
+      const owner = { ...caller("a"), attempt: 1 };
+      const review = { artifactId: "report", attempt: 1 };
+      const request = { machine, project, caller: owner, requestId: "same-request", input: { count: 3 } };
+      const register = (attempt: number, artifactId: string, producer = "primary") =>
+        db.query("INSERT INTO unit_machine_products(unit_run_id,attempt,artifact_id,producer,reused) VALUES (?,?,?,?,?)")
+          .run(owner.unitRunId, attempt, artifactId, JSON.stringify({ machine: producer, attempt: 1 }), Number(attempt > 1));
+      const verdicts = () => db.query<{ call_id: string }>("SELECT call_id FROM unit_product_reviews ORDER BY attempt").all();
+      await expect(runtime.invoke({ ...request, review })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FORBIDDEN");
+      await register(1, review.artifactId);
+      await register(1, "self", machine.id);
+      await expect(runtime.invoke({ ...request, review: { ...review, artifactId: "self" } })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FORBIDDEN");
+      for (const patch of [{ ownerToken: undefined }, { ownerToken: "stale" }, { attempt: 2 }]) {
+        await expect(runtime.invoke({ ...request, review, caller: { ...owner, ...patch } })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FORBIDDEN");
+      }
+      await expect(runtime.invoke({ ...request, review, trial: { revisionId: "trial", owner: owner.unitId,
+        sourceRef: ref, publishedSourceRef: previousRef, ownershipDigest: "owner", key: "key" } })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FORBIDDEN");
+      await expect(runtime.invoke({ ...request, review, input: { produce: true } })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_PRODUCTS");
+      expect(await state.read(machine.id)).toBeNull();
+      const ordinary = await runtime.invokeWithReceipt(request);
+      expect(await verdicts()).toEqual([]);
+      const digest = digestBytes(canonicalBytes(request.input));
+      const expectedId = productReviewCallId(machine.id, previousRef, undefined, owner.unitRunId, 1, review.artifactId, digest);
+      expect(expectedId).not.toBe(ordinary.callId);
+      expect(expectedId).not.toBe(productReviewCallId(machine.id, previousRef, "check", owner.unitRunId, 1, review.artifactId, digest));
+      await db.exec("CREATE TRIGGER reject_review BEFORE INSERT ON unit_product_reviews BEGIN SELECT RAISE(ABORT,'review interrupted'); END");
+      await expect(runtime.invoke({ ...request, review })).rejects.toThrow();
+      expect(await state.replay(expectedId)).toBeNull();
+      expect((await state.read(machine.id))?.revision).toBe(1);
+      await db.exec("DROP TRIGGER reject_review");
+      const verified = await runtime.invokeWithReceipt({ ...request, review });
+      expect(verified.callId).toBe(expectedId);
+      expect(await verdicts()).toEqual([{ call_id: expectedId }]);
+      const saved = await state.replay(expectedId);
+      expect(saved?.digest).toBe(digest);
+      expect(JSON.parse(saved!.output)).toMatchObject({ review, attempt: 1, products: [], output: { passed: true, evidence: { checked: 1 } } });
+      expect(await runtime.invokeWithReceipt({ ...request, review, requestId: "retry" })).toMatchObject({ replayed: true, callId: verified.callId });
+      expect((await state.read(machine.id))?.revision).toBe(2);
+      await expect(runtime.invoke({ ...request, review, input: { count: 4 } })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_CONFLICT");
+      await expect(runtime.invoke({ ...request, review, reviewFiles: [{ ref }] })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_CONFLICT");
+      await register(1, "delayed");
+      const stale = new AuthoredMachineRuntime({ provider: () => new LocalProvider(), prepareSources: files.prepare, state: {
+        ...state, commit: async input => {
+          await db.query("UPDATE unit_runs SET attempt=2 WHERE id=?").run(owner.unitRunId);
+          return state.commit(input);
+        },
+      } });
+      await expect(stale.invoke({ ...request, review: { ...review, artifactId: "delayed" } })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FORBIDDEN");
+      await expect(runtime.invoke({ ...request, review })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FORBIDDEN");
+      expect(await verdicts()).toHaveLength(1);
+      await register(2, review.artifactId);
+      const retry = await runtime.invokeWithReceipt({ ...request, caller: { ...owner, attempt: 2 }, review: { ...review, attempt: 2 } });
+      expect(retry.callId).not.toBe(verified.callId);
+      expect(await verdicts()).toEqual([{ call_id: verified.callId }, { call_id: retry.callId }]);
+      if (store instanceof SqliteStore) store.db.transaction(() => purgeBusinessRows(store.db, owner.businessSystemId)).immediate();
+      else await store.transaction(tx => purgeAsyncBusinessRows(tx, owner.businessSystemId));
+      expect(await verdicts()).toEqual([]);
+      expect(await state.replay(verified.callId)).toBeNull();
+      expect(await state.replay(retry.callId)).toBeNull();
+      expect(await state.replay(ordinary.callId)).toBeTruthy();
+    } finally {
+      await store.close();
+      files.close();
+    }
+  }
+});
+
+test("local review Machines read verified copies without exposing the blob store or trusting input paths", { timeout: 15_000 }, async () => {
+  const files = await sourceDirectory();
+  const root = mkdtempSync(join(tmpdir(), "mao-review-blob-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const blob = new LocalBlobProvider(root);
+  try {
+    await seed(store.db);
+    await Bun.write(join(files.path, "entry.ts"), `
+import { chmodSync, statSync } from "node:fs";
+export default async ({ input, reviewFiles }) => {
+  const output = [];
+  for (const file of reviewFiles ?? []) {
+    const bytes = [...new Uint8Array(await Bun.file(file.localPath).arrayBuffer())];
+    const writable = Boolean(statSync(file.localPath).mode & 0o222);
+    // A native process can change its own permissions. This must only affect its private copy.
+    chmodSync(file.localPath, 0o600);
+    await Bun.write(file.localPath, "edited copy");
+    output.push({ ...file, bytes, writable });
+  }
+  return { output: { input, files: output } };
+};`);
+    const options = { provider: () => new LocalProvider(), prepareSources: files.prepare, state: syncAuthoredMachineState(store.db) };
+    const runtime = new AuthoredMachineRuntime({ ...options, reviewBlob: blob });
+    const bytes = new Uint8Array([0, 255, 17, 13, 10]);
+    const digest = await blob.put(bytes);
+    const file = { path: "reports/output.bin", ref: "cas://" + digest, digest, size: bytes.byteLength };
+    const input = { reviewFiles: [{ localPath: "ignored", ...file }] };
+    const request = { machine, project, caller: caller("a"), input };
+    expect(await runtime.invoke({ ...request, requestId: "ordinary" })).toEqual({ input, files: [] });
+    const result = await runtime.invoke({ ...request, requestId: "review", reviewFiles: [file, { ref: file.ref, path: file.path }] }) as
+      { input: unknown; files: Array<{ localPath: string }> };
+    expect(result.input).toEqual(input);
+    expect(result.files).toHaveLength(2);
+    expect(result.files[0].localPath).not.toBe(result.files[1].localPath);
+    for (const item of result.files) {
+      expect(item).toEqual({ path: file.path, digest, size: bytes.byteLength, localPath: item.localPath, bytes: [...bytes], writable: false });
+      expect(item.localPath).not.toBe(blob.blobPath(digest));
+      expect(existsSync(item.localPath)).toBe(false);
+    }
+    expect(await blob.get(digest)).toEqual(bytes);
+    const invalid = { ...request, requestId: "invalid", reviewFiles: [file] };
+    for (const patch of [{ size: 2 }, { ref: "file:///source" }, { digest: previousRef.slice(6) }]) {
+      await expect(runtime.invoke({ ...invalid, reviewFiles: [{ ...file, ...patch }] })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FILE");
+    }
+    await expect(new AuthoredMachineRuntime(options).invoke(invalid)).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FILE");
+    const corrupt = new AuthoredMachineRuntime({ ...options, reviewBlob: { get: async () => new Uint8Array(bytes.length) } });
+    await expect(corrupt.invoke(invalid)).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FILE");
+    await expect(runtime.invoke({ ...invalid, reviewFiles: [{ ref: previousRef }] })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_REVIEW_FILE");
+  } finally {
+    store.close();
+    files.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("container review descriptors point only to verified files in the read-only runner mount", async () => {
+  const files = await sourceDirectory();
+  const root = mkdtempSync(join(tmpdir(), "mao-review-container-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const blob = new LocalBlobProvider(root);
+  try {
+    await seed(store.db);
+    const provider = fixtureProvider();
+    const open = provider.open.bind(provider);
+    let staged = "";
+    const digest = await blob.put(new Uint8Array());
+    provider.open = async spec => {
+      const mount = spec.mounts.find(item => item.target === "/mao/machine-input")!;
+      expect(mount.readonly).toBe(true);
+      const request = await Bun.file(join(mount.source, "request.json")).json() as { reviewFiles: unknown };
+      expect(request.reviewFiles).toEqual([{ path: "review-1", localPath: "/mao/machine-input/review-1", digest, size: 0 }]);
+      expect(JSON.stringify(request)).not.toContain(root);
+      staged = join(mount.source, "review-1");
+      expect(existsSync(staged)).toBe(true);
+      return open(spec);
+    };
+    const runtime = new AuthoredMachineRuntime({ provider: () => provider, prepareSources: files.prepare,
+      state: syncAuthoredMachineState(store.db), reviewBlob: blob });
+    await runtime.invoke({ machine, project, caller: caller("a"), requestId: "review", input: {}, reviewFiles: [{ ref: "cas://" + digest }] });
+    expect(staged).not.toBe("");
+    expect(existsSync(staged)).toBe(false);
+  } finally {
+    store.close();
+    files.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 test("local Bun Machine runs real tools and terminals with isolated state, stdin and a private environment", { timeout: 15_000 }, async () => {
   const files = await sourceDirectory();

@@ -1,4 +1,5 @@
 import { managedMachinePostgresDigest } from "./machine-postgres";
+import { validatePortableReviewers } from "./portable-reviewers";
 import { withManagedArchiveInstallation } from "./archive-postgres-install";
 import type { AsyncBusinessStore } from "./async-db";
 import type { AsyncStateDatabase } from "./state-database";
@@ -85,6 +86,7 @@ export async function prepareArchiveDocument(document: Json, context: Capture, o
 }
 
 export function validateArchivePayload(document: Json) {
+  validatePortableReviewers(document);
   if (document.archiveReview !== undefined && !validateArchiveReviewDocument(document)) throw new Error("archive review does not match contents");
   validateExternalResources(document.externalResources);
   const units = Array.isArray(document.units) ? document.units.flatMap(value => {

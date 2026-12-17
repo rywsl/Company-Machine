@@ -1,5 +1,5 @@
 import type { BusinessSystem } from "./models";
-import { businessRunParameters, BusinessRunParameterError } from "./business-run-parameters";
+import { businessRunParameters, BusinessRunContractError, BusinessRunParameterError } from "./business-run-parameters";
 import { architectureInputGraph, readBusinessArchitecture } from "./production-architecture";
 import type { FactoryInputSelection } from "./factory-run-inputs";
 
@@ -38,6 +38,7 @@ export type FactoryAdmission = { reason: string } | {
 export function factoryAdmissionFailure(error: unknown) {
   if (error instanceof Error && ["BUSINESS_SYSTEM_DISABLED", "BUSINESS_ACCEPTANCE_REQUIRED",
     "business system was not found", "BUSINESS_INPUT_CONTRACT_MISSING"].includes(error.message)) return { reason: error.message };
+  if (error instanceof BusinessRunContractError) return { reason: error.code };
   if (error instanceof BusinessRunParameterError) return { reason: "FACTORY_INPUT_REQUIRED" };
   throw error;
 }

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { randomUuid } from "./legacy/foundation";
 import type { BusinessSystem, BusinessUnit } from "./models";
 import { productionArgumentError } from "./production-arguments";
+import { qualityReviewerIds } from "./production-quality";
 import type { operatorConfigurationState } from "./operator-binding";
 import {
   architectureGraph, architectureSchemaHelp, emptyBusinessArchitecture, parseBusinessArchitecture,
@@ -47,9 +48,13 @@ function uses(port: ProductionPort, units: ProductionUnitContract[], direction: 
 
 export function setupProjection(current: BusinessArchitecture, available: BusinessUnit[]): BusinessArchitecture {
   const ids = new Set(available.map(u => u.id));
-  const units = current.units.filter(u => ids.has(u.primaryOperatorId) && ids.has(u.primaryMachineId));
-  const unitIds = new Set(units.map(u => u.unitId));
   const { roots, outputs } = resolveArchitecturePorts(current);
+  const hidden = new Set(outputs.filter(({ port, systemPorts }) => [port, ...systemPorts].some(p => {
+    const reviewer = (p.acceptance as { reviewMachineId?: string } | undefined)?.reviewMachineId;
+    return reviewer && !ids.has(reviewer);
+  })).map(entry => entry.unit.unitId));
+  const units = current.units.filter(u => ids.has(u.primaryOperatorId) && ids.has(u.primaryMachineId) && !hidden.has(u.unitId));
+  const unitIds = new Set(units.map(u => u.unitId));
   const visible = new Set([...roots, ...outputs].filter(entry => unitIds.has(entry.unit.unitId)).flatMap(entry => entry.systemPorts));
   return {
     ...current, warnings: undefined, units,
@@ -82,8 +87,10 @@ function diagnostics(errors: string[], architecture: BusinessArchitecture) {
       ? [{ targetUnitId: u.unitId, targetPortId: p.portId, materialKind: p.materialKind,
         sources: architecture.units.filter(s => s !== u).flatMap(s => s.outputs.filter(o => o.artifactKind === p.materialKind)
           .map(o => ({ sourceUnitId: s.unitId, sourcePortId: o.portId }))) }] : []));
+  const quality = errors.find(e => e.startsWith("quality:"));
   return { fields: [...fields], field: [...fields][0], missingInputs,
-    nextAction: errors.some(e => e.startsWith("primary ")) ? "business.units" : "business.graph",
+    nextAction: quality || errors.some(e => e.startsWith("primary ")) ? "business.units" : "business.graph",
+    ...(quality && { hint: quality }),
     ...(missingInputs.length ? { hint: "内部输入请将上游产物端口、下游输入端口和 conversions 组装为整图，校验后一次提交 business.graph" } : {}) };
 }
 
@@ -217,6 +224,8 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
     if (units.some(existing => [u.primaryOperatorId, u.primaryMachineId].includes(existing.id)
       && (!visible.includes(existing) || existing.status === "archived" || existing.metadata.operator_role === "developer"))) return forbidden();
   }
+  if (projectId && qualityReviewerIds(candidate).some(id => !visible.some(machine => machine.id === id)
+    && units.some(machine => machine.id === id))) return forbidden();
   const merged = projectId ? mergeProjectGraph(current, before, candidate) : candidate;
   if (!merged) return forbidden();
   const validation = validateBusinessArchitecture(merged, [...units, ...newUnits]);
@@ -266,6 +275,7 @@ export function requireProjectRunScope(projectId: string, available: { id: strin
   const ids = new Set(available.map(u => u.id));
   if (execution.some(u => !ids.has(u.id))
     || architecture?.units.some(u => !ids.has(u.primaryOperatorId) || !ids.has(u.primaryMachineId))
+    || qualityReviewerIds(architecture).some(id => !ids.has(id))
     || materials.some(({ record }) => record && record.projectId !== projectId)) {
     throw new Error("FACTORY_LINE_SCOPE_REQUIRED");
   }

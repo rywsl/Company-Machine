@@ -27,6 +27,14 @@ If two units both have a `client` port, declare separate system parameters such 
 
 Match the system output’s `artifactKind` to the selected unit output. Check that each conversion connects matching product and material kinds and that the declared schema types are compatible.
 
+## Checking business quality
+
+Set an output port’s `acceptance.criteria` to `total >= 100`. The producing Machine supplies a number in the product’s `evidence.total`. The platform evaluates every unit and system condition. A missing value, the string `"100"` or a self-reported pass cannot satisfy that comparison.
+
+For subjective criteria such as a professional tone, have the Foreman publish a different review Machine in the same system. Set `acceptance.reviewMachineId` and optionally `reviewTool`. Missing configuration blocks publication. The reviewer can read verified copies of the files and must return a decision with evidence, for example `{ "output": { "passed": true, "evidence": { "reason": "Checked terminology and citations" } } }`. Package installation remaps the reviewer to the destination.
+
+Check `outstanding` and `receipts` in `operator.task.get`. Retry after correcting the product to obtain a fresh review. If the published reviewer has changed, check the configuration and start a new run.
+
 ## Why a downstream stage is still waiting after the Operator says it is done
 
 Check the run for missing ports, product types and files. For a declared production stage, run `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.task.get` within the current claim to review inputs, the assigned Machine, receipts and outstanding outputs. Follow the returned request instructions if the Machine is unavailable.

@@ -64,6 +64,7 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
   const projectOwned = through("project_id", projects);
   const runOwned = through("run_id", runs);
   const unitRunOwned = through("unit_run_id", unitRuns);
+  const reviewCalls = through("id", scope("unit_product_reviews", unitRunOwned, "call_id"));
   const unitOwned = through("unit_id", units);
   const artifacts = scope("artifacts", projectOwned);
   const secrets = scope("secret_requests", projectOwned);
@@ -86,6 +87,9 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["runtime_permission_grants", system],
     ["operator_foreman_signals", system],
     ["operator_fault_verifications", runOwned],
+    ["authored_machine_database_claims", reviewCalls],
+    ["authored_machine_calls", reviewCalls],
+    ["unit_product_reviews", unitRunOwned],
     ["unit_machine_products", unitRunOwned],
     ["operator_faults", unitRunOwned],
     ["operator_skill_attempt_uses", unitRunOwned],

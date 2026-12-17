@@ -11,10 +11,16 @@ import { SqliteStore } from "../src/db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { operatorMachines, operatorTask } from "../src/operator-machines";
-import type { AuthoredMachineRuntime } from "../src/authored-machine";
+import { AuthoredMachineRuntime, asyncAuthoredMachineState, syncAuthoredMachineState } from "../src/authored-machine";
+import { authoredProjectSourceFormat } from "../src/authored-project-source";
+import { canonicalBytes, digestBytes } from "../src/legacy/foundation";
+import { LocalProvider } from "../src/legacy/sandbox";
+import { LocalBlobProvider } from "../src/providers";
 import { inspectDeliveryHistory } from "../src/production-history";
 import { architectureGraph, validateBusinessArchitecture, type BusinessArchitecture, type ProductionPort, type ProductionUnitContract } from "../src/production-architecture";
 import { productReceiptInsert, productReceiptValues } from "../src/production-delivery";
+import { planSetup, setupProjection, setupRevision } from "../src/production-setup";
+import { factoryAdmissionFailure } from "../src/factory-run";
 import type { UnitRun } from "../src/models";
 
 const digest = "sha256:" + "f".repeat(64);
@@ -247,6 +253,234 @@ for (const mode of ["sync", "async"]) {
       await expect(calls("operator.task.get", {}, "stale")).rejects.toThrow();
     } finally { await store.close(); }
   });
+}
+
+test("quality publication rejects missing, self, unpublished, foreign and conflicting reviewers with a Foreman hint", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, arch } = await fixture(mode);
+    try {
+      const saved = (await store.getBusinessSystem(system.id))!;
+      const units = await store.listBusinessUnits(system.id);
+      const reviewMachineId = "mach-parallel";
+      const plan = (available = units) => planSetup({ action: "graph", systemId: system.id,
+        input: { expectedRevision: setupRevision(saved), architecture: arch } }, saved, available, []);
+      const port = arch.units[0].outputs[0];
+      const criteria = ["total >= 100", "报告是否专业"];
+      port.acceptance = { criteria };
+      expect(plan()).toMatchObject({ status: 400, body: { code: "BUSINESS_ARCHITECTURE_INVALID", nextAction: "business.units" } });
+      expect(plan().body.hint).toContain("请厂长");
+      expect(plan().body.hint).toContain("stage-extract.table");
+      for (const invalid of ["mach-extract", "missing", "invoice"]) {
+        port.acceptance = { criteria, reviewMachineId: invalid };
+        expect(plan().status).toBe(400);
+      }
+      port.acceptance = { criteria, reviewMachineId, reviewTool: "missing" };
+      expect(plan().status).toBe(400);
+      port.acceptance = { criteria, reviewMachineId, reviewTool: "export" };
+      expect(plan().status).toBe(200);
+      expect(setupProjection(arch, units.filter(item => item.id !== reviewMachineId)).units.map(item => item.unitId))
+        .toEqual(["stage-invoice"]);
+      for (const override of [{ status: "pending" as const }, { businessSystemId: "other" }, { metadata: {} }]) {
+        expect(plan(units.map(u => u.id === reviewMachineId ? { ...u, ...override } : u)).status).toBe(400);
+      }
+      arch.systemOutputs = [...arch.systemOutputs, output("table", "rows.csv", { reviewMachineId: "mach-invoice" })];
+      expect(plan().body.hint).toContain("不一致");
+      await store.updateBusinessSystemMetadata(system.id, { productionArchitecture: arch });
+      const start = async () => store instanceof SqliteStore ? store.createBusinessRun(system.id, "manual", {}, [], false, {}, undefined, { parameters: { source: "input" } })
+        : store.createBusinessRun({ businessSystemId: system.id, parameters: { source: "input" } });
+      await expect(start()).rejects.toThrow("不一致");
+      expect(await start().catch(factoryAdmissionFailure)).toEqual({ reason: "BUSINESS_RUN_CONTRACT_INVALID" });
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(0);
+    } finally { await store.close(); }
+  }
+});
+
+test("numeric evidence must meet every frozen unit and system condition before downstream or manual selection", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, arch, publish, start, claim, produce, finish } = await fixture(mode);
+    try {
+      const target = await store.createBusinessSystem({ name: "target" });
+      await store.mutateFactoryLink({ sourceSystemId: system.id, targetSystemId: target.id }, true);
+      const available = async () => (await store.factoryRunInputCandidates(target.id, () => true)).map(item => item.ref);
+      arch.units[0].outputs[0].acceptance = { criteria: "total >= 100" };
+      arch.systemOutputs = [...arch.systemOutputs, output("table", "rows.csv", { criteria: ["evidence.stats.errors == 0", "rate < .5"] })];
+      await publish();
+      const begin = async () => (await claim((await start({ source: "example" })).id))!;
+      const good = { total: 100, stats: { errors: 0 }, rate: 0.49 };
+      for (const patch of [{ total: 99 }, { total: "100" }, { total: null }, { stats: {} }, { stats: { errors: 1 } }, { rate: .5 }]) {
+        const current = await begin();
+        const refs = await produce(current, [{ ...csv, status: "validated", evidence: { ...good, ...patch }, metadata: { evidence: good } }]);
+        expect((await finish(current, refs))?.error).toContain("quality-number-failed");
+        expect(await claim(current.runId, "invoice")).toBeUndefined();
+        expect(await store.invalidBusinessInputRefs(system.id, refs, true)).toEqual(refs);
+      }
+      const attempt = await begin();
+      arch.systemOutputs.pop();
+      await publish();
+      const refs = await produce(attempt, [{ ...csv, evidence: { ...good, rate: .6 } }, { ...csv, evidence: good }]);
+      expect(await available()).toEqual([]);
+      expect(await finish(attempt, refs)).toMatchObject({ status: "completed", outputs: [refs[1]] });
+      expect(await available()).toEqual([refs[1]]);
+      expect(await store.invalidBusinessInputRefs(system.id, refs, true)).toEqual([refs[0]]);
+      expect((await claim(attempt.runId, "invoice"))?.inputs).toEqual([refs[1]]);
+      const result = await store.db.query<{ production_receipt: string }>("SELECT production_receipt FROM unit_runs WHERE id=?").get(attempt.id);
+      expect(JSON.parse(result!.production_receipt).accepted[0].checks).toHaveLength(3);
+      await store.updateArtifactMetadata(refs[1].slice("material://".length), { summary: "modified" });
+      expect(await available()).toEqual([]);
+      expect(await store.invalidBusinessInputRefs(system.id, refs, true)).toEqual(refs);
+      arch.units[0].outputs[0].acceptance = { quality: "checked" };
+      await publish();
+      const checked = await begin();
+      expect((await finish(checked, await produce(checked, [{ ...csv, status: "validated", evidence: { ok: true } }])))?.error)
+        .toContain("machine-validation-required");
+    } finally { await store.close(); }
+  }
+});
+
+test("sync independent Machine reviews bind verified files and reject stale or changed products", { timeout: 30_000 },
+  () => checkIndependentReviews("sync"));
+test("async independent Machine reviews bind verified files and reject stale or changed products", { timeout: 30_000 },
+  () => checkIndependentReviews("async"));
+
+async function checkIndependentReviews(mode: "sync" | "async") {
+  const { store, arch, machine, publish, start } = await fixture(mode);
+  const root = mkdtempSync(join(tmpdir(), "mao-independent-review-"));
+  try {
+    const blob = new LocalBlobProvider(join(root, "blobs"));
+    const reviewRef = "cas://sha256:" + "e".repeat(64);
+    const reviewMachineId = "check-rows";
+    await store.createBusinessUnit({ ...machine, id: reviewMachineId, name: "Independent review", machineRef: reviewRef,
+      metadata: { authoredMachine: { sourceRef: reviewRef, access: "system", entrypoint: "review.ts",
+        tools: [{ name: "inspect", entrypoint: "review.ts", inputSchema: { type: "object" } }] } } });
+    for (const [name, ref] of [["production", machine.machineRef], ["review", reviewRef]]) {
+      await store.db.query("INSERT INTO project_sources(id,project_id,kind,file_ref,metadata,created_at) VALUES(?,?,?,?,?,?)")
+        .run(name, machine.projectId, "uploaded_file", ref, JSON.stringify({ format: authoredProjectSourceFormat }), store.timestamp());
+    }
+    const production = join(root, "production"), review = join(root, "review");
+    // The producer always claims validation. Only the separate reader sees the actual CSV bytes.
+    await Bun.write(join(production, "main.ts"), `
+      export default ({ input }) => ({
+        output: { complete: true }, products: [{ kind: "rows.csv", summary: "Report", portId: "table",
+          status: "validated", evidence: { passed: true }, metadata: { document: "invoice" }, files: [input.file] }]
+      });
+    `);
+    await Bun.write(join(review, "review.ts"), `
+      export default async ({ input, caller, tool, reviewFiles }) => {
+        const artifact = input.artifact;
+        const rule = input.acceptance.find(rule => rule.criteria === "approved invoice");
+        if (!rule || tool !== rule.reviewTool || input.portId !== "table" || !input.contractDigest ||
+          input.runId !== caller.runId || input.unitRunId !== caller.unitRunId || !input.attempt ||
+          artifact.kind !== "rows.csv" || artifact.metadata.document !== "invoice" || artifact.files[0].path !== "rows.csv" ||
+          reviewFiles.length !== 1 || reviewFiles[0].digest !== artifact.files[0].digest) throw new Error("invalid review context");
+        const data = await Bun.file(reviewFiles[0].localPath).text();
+        return { output: { passed: data === "approved", evidence: { inspected: artifact.files[0].digest, attempt: input.attempt } } };
+      };
+    `);
+    const state = store instanceof SqliteStore ? syncAuthoredMachineState(store.db) : asyncAuthoredMachineState(store.db);
+    const runtime = new AuthoredMachineRuntime({ state, provider: () => new LocalProvider(), reviewBlob: blob,
+      prepareSources: async project => ({ facts: [], mounts: [{ source: project.sources[0].fileRef === reviewRef ? review : production, index: 1 }], close() {} }),
+    });
+    const op = (await store.getBusinessUnit("extract"))!;
+    arch.units = arch.units.slice(0, 1);
+    arch.conversions = [];
+    arch.systemOutputs = [];
+    const acceptance = { requiredFiles: ["rows.csv"], criteria: "approved invoice", reviewMachineId };
+    arch.units[0].outputs = [output("table", "rows.csv", { ...acceptance, reviewTool: "inspect" })];
+    await publish();
+
+    const begin = async (runId?: string) => {
+      const id = runId ?? (await start({ source: "input" })).id;
+      const token = crypto.randomUUID();
+      const attempt = (store instanceof SqliteStore
+        ? store.claimUnitRun(id, op.id, token, { token, pid: process.pid, scope: "production-review" })
+        : await store.claimUnitRun(id, op.id, token))!;
+      let refs: string[] = [];
+      const call = operatorMachines(runtime, store, op, attempt, token, () => true, () => {}, undefined,
+        async ({ machine, products, result }) => {
+          refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: op.id, runId: id,
+            unitRunId: attempt.id, attempt: attempt.attempt, callId: result.callId, products });
+        })!;
+      const produce = async (text: string) => {
+        const bytes = new TextEncoder().encode(text);
+        const digest = await blob.put(bytes);
+        const file = { digest, path: "rows.csv", ref: "cas://" + digest, size: bytes.length };
+        const result = await call("machine.call", { machineId: "mach-extract", tool: "export", requestId: "export", input: { file } }, token) as {
+          callId: string; replayed: boolean; reviews: { artifactId: string; machineId: string; callId: string; passed: boolean }[];
+        };
+        expect(refs).toHaveLength(1);
+        expect(result.reviews).toHaveLength(1);
+        const [decision] = result.reviews;
+        expect(decision).toMatchObject({ machineId: reviewMachineId, artifactId: refs[0].slice("material://".length) });
+        expect(decision.callId).toMatch(/^sha256:[a-f0-9]{64}$/);
+        expect(decision.callId).not.toBe(result.callId);
+        return { decision, digest, result, refs };
+      };
+      const task = async () => await call("operator.task.get", {}, token) as { outstanding?: string; receipts: unknown[] };
+      const finish = (status: "completed" | "failed" = "completed", outputs = refs) =>
+        store.completeUnitRun(attempt.id, status, outputs, status === "failed" ? "worker-failed" : undefined, token);
+      return { attempt, produce, task, finish };
+    };
+
+    const rejected = await begin();
+    const bad = await rejected.produce("rejected");
+    expect(bad.decision.passed).toBe(false);
+    const replay = await rejected.produce("rejected");
+    expect(replay.result.replayed).toBe(true);
+    expect(replay.decision).toEqual(bad.decision);
+    expect((await state.read(reviewMachineId))?.revision).toBe(1);
+    expect((await rejected.task()).outstanding).toContain("independent-review-rejected");
+    expect((await rejected.finish())?.status).toBe("failed");
+
+    const interrupted = await begin();
+    const previous = await interrupted.produce("approved");
+    expect(previous.decision.passed).toBe(true);
+    expect((await interrupted.finish("failed"))?.status).toBe("failed");
+    await store.retryBusinessRun(interrupted.attempt.runId);
+    const retry = await begin(interrupted.attempt.runId);
+    expect(retry.attempt.attempt).toBe(2);
+    // Re-registering a prior Machine product alone cannot authorize the new attempt.
+    const original = await state.replay(previous.result.callId);
+    const reused = await store.recordMachineOutputs({ machineId: "mach-extract", operatorId: op.id,
+      runId: retry.attempt.runId, unitRunId: retry.attempt.id, attempt: retry.attempt.attempt,
+      callId: previous.result.callId, products: JSON.parse(original!.output).products });
+    expect(reused).toEqual(previous.refs);
+    const pending = await retry.task();
+    expect(pending.receipts).toEqual([]);
+    expect(pending.outstanding).toContain("independent-review-required");
+    // A stale association must also fail when the original decision is still a genuine pass.
+    await store.db.query("UPDATE unit_product_reviews SET attempt=? WHERE call_id=?")
+      .run(retry.attempt.attempt, previous.decision.callId);
+    expect((await retry.task()).outstanding).toContain("independent-review-invalid");
+    expect((await retry.finish("completed", reused))?.status).toBe("failed");
+
+    const changed = await begin();
+    const accepted = await changed.produce("approved");
+    expect(accepted.decision.passed).toBe(true);
+    const row = await store.db.query<{ metadata: string }>("SELECT metadata FROM artifacts WHERE id=?").get(accepted.decision.artifactId);
+    const stored = JSON.parse(row!.metadata);
+    (stored.metadata ?? stored).document = "changed after review";
+    await store.db.query("UPDATE artifacts SET metadata=? WHERE id=?").run(JSON.stringify(stored), accepted.decision.artifactId);
+    expect((await changed.task()).outstanding).toContain("independent-review-invalid");
+    expect((await changed.finish())?.status).toBe("failed");
+
+    arch.units[0].outputs[0].acceptance = acceptance;
+    await publish();
+    const valid = await begin();
+    const good = await valid.produce("approved");
+    expect(good.decision.passed).toBe(true);
+    expect((await valid.produce("approved")).decision).toEqual(good.decision);
+    expect((await state.read(reviewMachineId))?.revision).toBe(4);
+    expect((await valid.finish())?.status).toBe("completed");
+    const receipt = await store.db.query<{ production_receipt: string }>("SELECT production_receipt FROM unit_runs WHERE id=?").get(valid.attempt.id);
+    expect(JSON.parse(receipt!.production_receipt).accepted).toMatchObject([{ portId: "table", ref: good.refs[0],
+      review: { machineId: reviewMachineId, callId: good.decision.callId,
+        evidenceDigest: digestBytes(canonicalBytes({ inspected: good.digest, attempt: valid.attempt.attempt })) } }]);
+    expect((await store.getBusinessRun(valid.attempt.runId))?.status).toBe("completed");
+    expect(await store.listArtifacts(machine.projectId)).toHaveLength(4);
+  } finally {
+    await store.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 }
 
 test("architecture rejects conflicting required flags and malformed file criteria before publication", () => {

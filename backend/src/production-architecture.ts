@@ -1,4 +1,5 @@
 import type { BusinessSystem, BusinessUnit } from "./models";
+import { productionQuality, reviewerBinding } from "./production-quality";
 
 export const productionLifecycleStates = ["staged", "produced", "validated", "archived", "superseded", "rejected"] as const;
 export type ProductionLifecycleState = typeof productionLifecycleStates[number];
@@ -114,6 +115,7 @@ export const businessArchitectureSchema = {
   automationRequired: ["preferredMode", "replacementMode", "replaceable", "deterministicInput"],
   inputPortRequired: ["portId", "materialKind", "schema"],
   outputPortRequired: ["portId", "artifactKind", "phaseKey", "schema", "acceptance"],
+  quality: { numeric: { criteria: "total >= 100" }, subjective: { criteria: "表述专业", reviewMachineId: "machine:review", reviewTool: "check" } },
   conversionRequired: ["sourceUnitId", "sourcePortId", "targetUnitId", "targetPortId", "materialKind"],
 } as const;
 
@@ -515,7 +517,16 @@ export function validateBusinessArchitecture(
     if (output.acceptance === undefined) errors.push(`system output requires acceptance: ${output.portId}`);
   }
 
-  errors.push(...resolveArchitecturePorts(architecture).errors);
+  const resolved = resolveArchitecturePorts(architecture);
+  errors.push(...resolved.errors);
+  for (const { unit, port, systemPorts } of resolved.outputs) {
+    const quality = productionQuality([port, ...systemPorts], unit.primaryMachineId);
+    const reviewer = quality.policy?.reviewer;
+    if (reviewer && !reviewerBinding(reviewer, byId.get(reviewer.machineId), architecture.systemId)) {
+      quality.errors.push("请厂长配置本系统已就绪的独立质检 Machine 并核对 reviewTool");
+    }
+    for (const message of quality.errors) errors.push(`quality: ${unit.unitId}.${port.portId} ${message}`);
+  }
   const edges = new Map<string, string[]>();
   for (const item of architecture.conversions) {
     const source = unitById.get(item.sourceUnitId);
