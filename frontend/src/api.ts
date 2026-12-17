@@ -23,6 +23,7 @@ import type {
   DeliverySummaryRecord,
   DeliveryWebhookRecord,
   EventRecord,
+  ForemanHistoryItem,
   ForemanPlan,
   ForemanTurn,
   Graph,
@@ -224,7 +225,7 @@ export const installHarnessAdapter = (runtime: string) =>
     method: "POST",
   });
 export const resetForemanSessions = () =>
-  api<{ ok: boolean; cleared: number }>("/api/v1/foreman/sessions/reset", { method: "POST" });
+  api<{ ok: boolean; cleared: number; resetAt: string }>("/api/v1/foreman/sessions/reset", { method: "POST" });
 export const setForemanPlanMode = (enabled: boolean) =>
   api<{ enabled: boolean }>("/api/v1/foreman/plan-mode", {
     method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
@@ -282,10 +283,9 @@ export const continueForemanSession = (id: string, scope?: WebScope) =>
   api<{ foremanTurn: ForemanTurn; message: TalkMessage }>(
     `/api/web/foreman/inbox/${encodeURIComponent(id)}/continue${scopeQuery(scope).replace(/^&/, "?")}`, { method: "POST" });
 
-export type CancelledForemanSession = { foremanTurn: ForemanTurn; message: TalkMessage; retryAvailable: boolean; retryReason?: string };
-export const getCancelledForemanSessions = (scope: WebScope | undefined, cursor?: string, signal?: AbortSignal) =>
-  api<{ items: CancelledForemanSession[]; nextCursor: string | null }>(
-    `/api/web/foreman/cancelled?limit=30${scopeQuery(scope)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { signal });
+export const getForemanHistory = (scope: WebScope | undefined, cursor?: string, signal?: AbortSignal) =>
+  api<{ items: ForemanHistoryItem[]; nextCursor: string | null }>(
+    `/api/web/foreman/history?limit=30${scopeQuery(scope)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { signal });
 export const retryCancelledForemanSession = (id: string, scope?: WebScope) =>
   api<{ foremanTurn: ForemanTurn; message: TalkMessage; duplicate: boolean }>(
     `/api/web/foreman/cancelled/${encodeURIComponent(id)}/retry${scopeQuery(scope).replace(/^&/, "?")}`, { method: "POST" });

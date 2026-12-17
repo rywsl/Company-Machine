@@ -1,4 +1,5 @@
-import type { ContextReference } from "./types";
+import type { ContextReference, ForemanHistoryItem } from "./types";
+import type { ForemanBoundary } from "./foreman-talk-history";
 
 interface Draft {
   input: { text: string; mentionQuery: string | null };
@@ -7,12 +8,28 @@ interface Draft {
   references: ContextReference[];
   sending: boolean;
   startingNewSession: boolean;
+  boundary: ForemanBoundary;
+  history?: ForemanHistoryItem;
 }
 
 const emptyInput = { text: "", mentionQuery: null };
 
-function createDraft() {
-  let draft: Draft = { input: emptyInput, attachments: [], references: [], sending: false, startingNewSession: false };
+function readBoundary(key: string): ForemanBoundary {
+  try {
+    const stored = JSON.parse(localStorage.getItem(key) ?? "null");
+    if (stored && typeof stored.resetAt === "string" && Array.isArray(stored.inboxes) && Array.isArray(stored.messages)) {
+      return { resetAt: stored.resetAt, inboxes: new Set(stored.inboxes), messages: new Set(stored.messages) };
+    }
+    const hidden = JSON.parse(localStorage.getItem("mao.foreman.hidden.全局工厂") ?? "[]");
+    return { resetAt: "", inboxes: new Set(), messages: new Set(Array.isArray(hidden) ? hidden : []) };
+  } catch {
+    return { resetAt: "", inboxes: new Set(), messages: new Set() };
+  }
+}
+
+function createDraft(scope: string) {
+  const key = `mao.foreman.session.${JSON.stringify(scope)}`;
+  let draft: Draft = { input: emptyInput, attachments: [], references: [], sending: false, startingNewSession: false, boundary: readBoundary(key) };
   const listeners = new Set<() => void>();
   const update = (patch: Partial<Draft>) => {
     draft = { ...draft, ...patch };
@@ -25,6 +42,13 @@ function createDraft() {
       return () => { listeners.delete(listener); };
     },
     update,
+    newSession(boundary: ForemanBoundary, submitted: Draft) {
+      try {
+        localStorage.setItem(key, JSON.stringify({ resetAt: boundary.resetAt, inboxes: [...boundary.inboxes], messages: [...boundary.messages] }));
+      } catch { /* Keep the new session in memory when storage is unavailable. */ }
+      this.sent(submitted);
+      update({ history: undefined, boundary });
+    },
     addReference(ref: ContextReference) {
       if (draft.references.some(item => item.id === ref.id && item.kind === ref.kind)) return;
       update({ references: [...draft.references, { ...ref }] });
@@ -50,7 +74,7 @@ export function createForemanDrafts() {
   return (scope: string) => {
     let draft = drafts.get(scope);
     if (!draft) {
-      draft = createDraft();
+      draft = createDraft(scope);
       drafts.set(scope, draft);
     }
     return draft;

@@ -3,6 +3,29 @@ import { createForemanDrafts } from "../src/foreman-draft";
 
 const source = { kind: "workarea", id: "a", label: "生产单元 A" };
 
+test("starting a new session releases the selected history and clears only the original scope's draft", () => {
+  const drafts = createForemanDrafts();
+  const draft = drafts("a");
+  const other = drafts("b");
+  const file = new File(["content"], "one.txt");
+  const message = { id: "first", role: "user", body: "旧对话" };
+  const history = { foremanTurn: { id: "old", messageId: "first", status: "done" as const, cancellable: false },
+    message, messages: [message], retryAvailable: false };
+  draft.update({ history, input: { text: "内容", mentionQuery: null }, target: { id: "old" }, attachments: [file], references: [source] });
+  other.update({ input: { text: "其他草稿", mentionQuery: null } });
+  const submitted = draft.getSnapshot();
+  draft.sent(submitted);
+  expect(draft.getSnapshot().history).toBe(history);
+  draft.update(submitted);
+  const boundary = { resetAt: "2026-01-01T00:00:00.000Z", inboxes: new Set(["old"]), messages: new Set<string>() };
+  draft.newSession(boundary, submitted);
+  expect(drafts("a").getSnapshot()).toMatchObject({ input: { text: "" }, attachments: [], references: [], boundary });
+  expect(draft.getSnapshot().history).toBeUndefined();
+  expect(draft.getSnapshot().target).toBeUndefined();
+  expect(other.getSnapshot().input.text).toBe("其他草稿");
+  expect(other.getSnapshot().boundary.inboxes.size).toBe(0);
+});
+
 test("closing the composer preserves its draft, with isolated drafts by scope and app", () => {
   const drafts = createForemanDrafts();
   const a = drafts("a");

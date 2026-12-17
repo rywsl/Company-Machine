@@ -814,6 +814,16 @@ export interface ForemanPlan {
   nativeReview: boolean;
 }
 
+export interface ForemanHistoryItem {
+  foremanTurn: ForemanTurn;
+  executionTurn?: ForemanTurn;
+  plan?: ForemanPlan;
+  message: TalkMessage;
+  messages: TalkMessage[];
+  retryAvailable: boolean;
+  retryReason?: string;
+}
+
 export interface ForemanTurn {
   id: string;
   messageId: string;

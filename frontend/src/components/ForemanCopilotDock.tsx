@@ -1,4 +1,4 @@
-import { groupForemanTalk, talkInboxId } from "../foreman-talk-history";
+import { foremanConversation, groupForemanTalk, newForemanBoundary, talkInboxId } from "../foreman-talk-history";
 import { orderCatalogModels } from "../model-catalog-order";
 import { foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
@@ -19,9 +19,9 @@ import { isProjectUploadCard } from "../project-upload";
 import { ReferenceChipBar } from "./ReferenceChipBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { MentionPicker } from "./MentionPicker";
-import { ApiError, continueForemanSession, getForemanTimeline, pauseForemanTurn, resumeForemanTurn } from "../api";
+import { ApiError, continueForemanSession, getForemanTimeline, pauseForemanTurn, resumeForemanTurn, retryCancelledForemanSession } from "../api";
 import type { WebScope } from "../api";
-import { CancelledForemanSessions } from "./CancelledForemanSessions";
+import { ForemanHistoryList } from "./ForemanHistoryList";
 import { t } from "../i18n";
 import { ForemanPlanCard, ForemanPlanIcon } from "./ForemanPlanCard";
 import { ForemanTrace, timelineClock, type ForemanTraceDetail, type ForemanTraceItem } from "./ForemanTrace";
@@ -60,10 +60,16 @@ function businessOutcomeLabel(status?: string): string {
 
 export function orderTalkMessages(messages: TalkMessage[], turns: Record<string, ForemanTurn>): TalkMessage[] {
   const turnsByInbox = new Map(Object.values(turns).map((turn) => [turn.id, turn]));
-  const savedReplyInboxes = new Set(messages.flatMap((message) =>
-    isForemanReply(message) && !message.id?.startsWith("live-") ? talkInboxId(message, turns) ?? [] : []));
+  // A saved reply from before a follow-up must not hide the next streaming reply.
+  const lastSaved = new Map<string, TalkMessage>();
+  for (const message of messages) {
+    const id = talkInboxId(message, turns);
+    if (!id || message.id?.startsWith("live-")) continue;
+    const prior = lastSaved.get(id);
+    if (!prior || (message.createdAt ?? message.at ?? "") >= (prior.createdAt ?? prior.at ?? "")) lastSaved.set(id, message);
+  }
   const order = messages.filter((message) =>
-    !message.id?.startsWith("live-") || !savedReplyInboxes.has(talkInboxId(message, turns) ?? "")).map((message, index) => {
+    !message.id?.startsWith("live-") || lastSaved.get(talkInboxId(message, turns) ?? "")?.role !== "foreman").map((message, index) => {
     const inboxId = talkInboxId(message, turns);
     const turn = inboxId ? turnsByInbox.get(inboxId) : undefined;
     const timestamp = Date.parse(String(message.createdAt ?? message.at ?? turn?.queuedAt ?? turn?.startedAt ?? ""));
@@ -73,16 +79,13 @@ export function orderTalkMessages(messages: TalkMessage[], turns: Record<string,
   return order
     .map((item) => {
       const source = item.inboxId ? sourceMessages.get(item.inboxId) : undefined;
-      const time = item.timestamp ?? source?.timestamp ?? item.index;
+      const time = item.message.id?.startsWith("live-") ? Number.MAX_SAFE_INTEGER : item.timestamp ?? source?.timestamp ?? item.index;
       return { ...item, time };
     })
     .sort((left, right) => left.time - right.time || Number(right.human) - Number(left.human) || left.index - right.index)
     .map(({ message }) => message);
 }
 
-function talkMessageKey(message: TalkMessage, index: number): string {
-  return message.id ?? `${message.role}:${message.createdAt ?? message.at ?? index}:${index}`;
-}
 
 type ForemanTimelineItem = (ForemanTraceItem | {
   id: string;
@@ -271,8 +274,8 @@ export function ForemanCopilotDock({
   scopeTitle,
   scope,
   bootstrap,
-  talk,
-  turns,
+  talk: liveTalk,
+  turns: liveTurns,
   draft,
   onConfigureForeman,
   onOpenRun,
@@ -280,7 +283,6 @@ export function ForemanCopilotDock({
   onOpenCard,
   onOpenSettings,
   onRefresh,
-  onClearAllCards,
   onNewSession,
   onSetPlanMode,
   onExecutePlan,
@@ -304,8 +306,7 @@ export function ForemanCopilotDock({
   onOpenCard: (id: string) => void;
   onOpenSettings: (section?: string) => void;
   onRefresh: () => Promise<void>;
-  onClearAllCards?: () => void;
-  onNewSession: () => Promise<void>;
+  onNewSession: () => Promise<string>;
   onSetPlanMode: (enabled: boolean) => Promise<void>;
   onExecutePlan: (plan: ForemanPlan) => Promise<void>;
   onClose: () => void;
@@ -317,7 +318,6 @@ export function ForemanCopilotDock({
 }): ReactElement | null {
   const snapshot = useSyncExternalStore(draft.subscribe, draft.getSnapshot, draft.getSnapshot);
   const { input: { text, mentionQuery }, attachments, references, sending, startingNewSession } = snapshot;
-  const appendToInboxId = snapshot.target?.id;
   const setAppendToInboxId = (id?: string) => draft.update({ target: id ? { id } : undefined });
   const [cancelling, setCancelling] = useState<string>();
   const [pausing, setPausing] = useState<string>();
@@ -331,19 +331,8 @@ export function ForemanCopilotDock({
   const [inlineMessage, setInlineMessage] = useState("");
   const [planAction, setPlanAction] = useState<{ inboxId?: string }>();
   const [planError, setPlanError] = useState<{ inboxId?: string; version?: number; message: string }>();
-  const [clearMenuOpen, setClearMenuOpen] = useState(false);
-  const [confirmClearAll, setConfirmClearAll] = useState(false);
-  const [showCancelled, setShowCancelled] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const [hiddenMessageIds, setHiddenMessageIds] = useState<Set<string>>(() => {
-    try {
-      const stored = window.localStorage.getItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`);
-      const values = stored ? JSON.parse(stored) : [];
-      return new Set(Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []);
-    } catch {
-      return new Set();
-    }
-  });
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const historyViewport = useRef<HTMLDivElement>(null);
 
@@ -353,24 +342,18 @@ export function ForemanCopilotDock({
     return () => window.clearInterval(timer);
   }, [open]);
 
-  const orderedTalk = useMemo(() => orderTalkMessages(talk, turns), [talk, turns]);
-  useEffect(() => {
-    try {
-      const stored = window.localStorage.getItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`);
-      const values = stored ? JSON.parse(stored) : [];
-      setHiddenMessageIds(new Set(Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []));
-    } catch {
-      setHiddenMessageIds(new Set());
-    }
-  }, [scopeTitle]);
+  const { talk, turns, plans } = useMemo(() => foremanConversation(liveTalk, liveTurns, bootstrap.foremanPlans ?? [],
+    snapshot.boundary, snapshot.history), [liveTalk, liveTurns, bootstrap.foremanPlans, snapshot.boundary, snapshot.history]);
+  const visibleTalk = useMemo(() => orderTalkMessages(talk, turns), [talk, turns]);
   const turnList = Object.values(turns);
   const runningIds = new Set(turnList.filter(({ status }) => status === "claimed" || status === "processing").map(({ id }) => id));
-  const queuedIds = new Set(turnList.filter(({ status }) => status === "queued").map(({ id }) => id));
-  const cancelledIds = new Set(turnList.filter(({ status }) => status === "cancelled").map(({ id }) => id));
-  const visibleTalk = orderedTalk.filter((message, index) => {
-    const id = talkInboxId(message, turns) ?? "";
-    return !cancelledIds.has(id) && (!hiddenMessageIds.has(talkMessageKey(message, index)) || runningIds.has(id) || queuedIds.has(id));
-  });
+  const selected = snapshot.history;
+  const selectedId = selected?.foremanTurn.id;
+  const selectedPlan = plans.find(plan => plan.inboxId === selectedId);
+  const selectedTarget = selectedPlan?.executionInboxId ?? selected?.executionTurn?.id ?? selectedId;
+  const selectedTurn = turnList.find(turn => turn.id === selectedTarget);
+  const historyCancelled = selectedTurn?.status === "cancelled";
+  const appendToInboxId = snapshot.target?.id ?? (historyCancelled ? undefined : selectedTarget);
   const historyInboxes = new Set(visibleTalk.flatMap((message) => {
     const id = talkInboxId(message, turns);
     return id ? [id] : [];
@@ -379,7 +362,7 @@ export function ForemanCopilotDock({
   const systemId = scope?.business_system_id;
   const projectId = scope?.project_id;
   const timelineKey = JSON.stringify([systemId, projectId, inboxKey]);
-  const activeTimeline = runningIds.size > 0;
+  const activeTimeline = [...runningIds].some(id => historyInboxes.has(id));
   const [timeline, setTimeline] = useState<{ key: string; events: EventRecord[] }>({ key: "", events: [] });
   const lastPage = useRef<{ key: string; events: EventRecord[]; cursor: number } | null>(null);
   useEffect(() => {
@@ -506,7 +489,7 @@ export function ForemanCopilotDock({
     }
   };
 
-  const canSubmit = chatReady && Boolean(text.trim() || attachments.length) && !sending && !startingNewSession && !planAction;
+  const canSubmit = chatReady && !historyCancelled && !showHistory && Boolean(text.trim() || attachments.length) && !sending && !startingNewSession && !planAction;
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
@@ -524,8 +507,13 @@ export function ForemanCopilotDock({
     setInlineMessage("");
     draft.update({ startingNewSession: true });
     try {
-      await onNewSession();
-      if (draft.getSnapshot().target === snapshot.target) setAppendToInboxId(undefined);
+      const resetAt = await onNewSession();
+      draft.newSession(newForemanBoundary(resetAt, liveTalk, liveTurns, bootstrap.foremanPlans ?? []), snapshot);
+      setShowHistory(false);
+      setPlanError(undefined);
+      setContinueError(undefined);
+      setComposerMenu(null);
+      composerInputRef.current?.focus();
     } catch (cause) {
       setInlineMessage(cause instanceof Error ? cause.message : "新建会话失败");
     } finally {
@@ -682,22 +670,13 @@ export function ForemanCopilotDock({
     isProjectUploadCard(card) && card.sourceRef && (card.status === "open" || card.status === "claimed")
       ? [[card.sourceRef, card] as const] : []));
 
-  const failedInboxIds = new Set(Object.values(turns).filter((turn) => turn.status === "failed").map((turn) => turn.id));
-  const failedMessageIds = new Set(
-    orderedTalk
-      .map((message, index) => {
-        const inboxId = talkInboxId(message, turns);
-        return inboxId && failedInboxIds.has(inboxId) ? talkMessageKey(message, index) : undefined;
-      })
-      .filter((value): value is string => Boolean(value)),
-  );
   const respondingInboxId = Object.values(turns)
     .filter((turn) => historyInboxes.has(turn.id) && runningIds.has(turn.id))
     .sort((left, right) => (left.startedAt ?? left.queuedAt ?? "").localeCompare(right.startedAt ?? right.queuedAt ?? ""))
     .at(-1)?.id;
-  const plansByInbox = new Map((bootstrap.foremanPlans ?? []).map(plan => [plan.inboxId, plan]));
+  const plansByInbox = new Map(plans.map(plan => [plan.inboxId, plan]));
   const executionPlanSources = Object.fromEntries(
-    (bootstrap.foremanPlans ?? []).flatMap((plan) => plan.executionInboxId ? [[plan.executionInboxId, plan.inboxId] as const] : []),
+    plans.flatMap((plan) => plan.executionInboxId ? [[plan.executionInboxId, plan.inboxId] as const] : []),
   );
   const workareaNames = new Map(bootstrap.graph.factory.nodes.filter(node => node.type === "workarea").map(node => [node.id, node.label]));
   const groups = groupForemanTalk(visibleTalk, turns, executionPlanSources).map(group => {
@@ -710,9 +689,8 @@ export function ForemanCopilotDock({
   });
   const runningGroups = groups.filter(({ inboxId }) => inboxId && runningIds.has(inboxId));
   const queuedGroups = groups.filter(({ turn }) => turn?.status === "queued");
-  const historyGroups = groups;
-  const appendTargetLabel = appendToInboxId
-    ? groups.find(({ inboxId }) => inboxId === appendToInboxId)?.view.title ?? "当前会话"
+  const appendTargetLabel = snapshot.target
+    ? groups.find(({ inboxIds }) => inboxIds.includes(appendToInboxId ?? ""))?.view.title ?? "当前会话"
     : "";
   const cancelButton = (turn: ForemanTurn) => (turn.cancellable || turn.status === "paused") && (
     <button type="button" className="text-button" disabled={Boolean(cancelling)} onClick={() => void cancel(turn.id)}>
@@ -744,25 +722,6 @@ export function ForemanCopilotDock({
     history.scrollTop += group.getBoundingClientRect().top - history.getBoundingClientRect().top - 22;
     group.focus({ preventScroll: true });
   };
-  const clearMessages = (mode: "all" | "failed") => {
-    if (mode === "all") {
-      setConfirmClearAll(true);
-      setClearMenuOpen(false);
-      return;
-    }
-    const ids = [...failedMessageIds];
-    if (!ids.length) {
-      setClearMenuOpen(false);
-      return;
-    }
-    setHiddenMessageIds((current) => {
-      const next = new Set(current);
-      ids.forEach((id) => next.add(id));
-      try { window.localStorage.setItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`, JSON.stringify([...next])); } catch { /* local view can still be cleared for this render */ }
-      return next;
-    });
-    setClearMenuOpen(false);
-  };
   const copyMessage = async (id: string, body: string) => {
     try {
       await navigator.clipboard.writeText(body);
@@ -772,15 +731,20 @@ export function ForemanCopilotDock({
       setInlineMessage("复制失败，请重试");
     }
   };
-  const confirmClearAllMessages = () => {
-    const messageIds = orderedTalk.map((message, index) => talkMessageKey(message, index));
-    setHiddenMessageIds((current) => {
-      const next = new Set([...current, ...messageIds]);
-      try { window.localStorage.setItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`, JSON.stringify([...next])); } catch { /* keep the in-memory view cleared */ }
-      return next;
-    });
-    onClearAllCards?.();
-    setConfirmClearAll(false);
+  const retryCancelled = async (id: string) => {
+    setContinuing(id);
+    setContinueError(undefined);
+    try {
+      const result = await retryCancelledForemanSession(id, scope);
+      onRetried(result.foremanTurn, result.message);
+      if (draft.getSnapshot().history === selected) {
+        draft.update({ history: { foremanTurn: result.foremanTurn, message: result.message, messages: [result.message], retryAvailable: false } });
+      }
+    } catch (cause) {
+      setContinueError({ id, message: cause instanceof Error ? cause.message : "重试失败" });
+    } finally {
+      setContinuing(undefined);
+    }
   };
 
   return (
@@ -796,24 +760,16 @@ export function ForemanCopilotDock({
           <h2>厂长</h2>
         </div>
         <div className="foreman-panel-head-actions">
-          <div className="foreman-clear-menu-wrap">
-            <button type="button" className="text-button" onClick={() => setClearMenuOpen((open) => !open)} aria-expanded={clearMenuOpen} aria-haspopup="menu">
-              清空消息
-            </button>
-            {clearMenuOpen && (
-              <div className="foreman-clear-menu" role="menu">
-                <button type="button" role="menuitem" onClick={() => clearMessages("all")}>清空全部消息</button>
-                <button type="button" role="menuitem" onClick={() => clearMessages("failed")}>只清空失败信息</button>
-              </div>
-            )}
-          </div>
-          <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setShowCancelled(true)}>查看已取消的会话</button>
+          <button type="button" className="text-button foreman-history-toggle" aria-expanded={showHistory}
+            aria-controls={showHistory ? "foreman-history" : undefined} disabled={startingNewSession || sending}
+            onClick={() => setShowHistory(value => !value)}>
+            历史对话
+          </button>
           <button
             type="button"
             className="text-button"
-            disabled={startingNewSession || sending}
+            disabled={startingNewSession || sending || Boolean(continuing)}
             onClick={() => void startNewSession()}
-            title="清除当前官方会话游标，下一条消息从新会话开始"
           >
             {startingNewSession ? "新建中…" : "新建会话"}
           </button>
@@ -866,7 +822,25 @@ export function ForemanCopilotDock({
         </div>
       )}
 
-      {runningGroups.length > 0 && (
+      {showHistory && (
+        <ForemanHistoryList scope={scope} selectedId={selectedId}
+          statusLabel={turn => foremanTurnStatus[turn.status]?.label ?? turn.status}
+          onSelect={item => {
+            draft.update({ history: item, target: undefined });
+            setContinueError(undefined);
+            setInlineMessage("");
+            setShowHistory(false);
+            composerInputRef.current?.focus();
+          }} />
+      )}
+      {!showHistory && selected && (
+        <div className="foreman-history-navigation">
+          <button type="button" className="text-button" onClick={() => draft.update({ history: undefined, target: undefined })}>
+            ← 返回当前对话
+          </button>
+        </div>
+      )}
+      {!showHistory && !selected && runningGroups.length > 0 && (
         <details className="foreman-running-sessions">
           <summary>正在运行的会话 <span>{runningGroups.length}</span></summary>
           <ul>
@@ -877,7 +851,7 @@ export function ForemanCopilotDock({
         </details>
       )}
 
-      {queuedGroups.length > 0 && (
+      {!showHistory && !selected && queuedGroups.length > 0 && (
         <details className="foreman-running-sessions foreman-queued-sessions">
           <summary>排队中的会话 <span>{queuedGroups.length}</span></summary>
           <ul>
@@ -902,8 +876,8 @@ export function ForemanCopilotDock({
         </details>
       )}
 
-      <TalkHistory key={scopeTitle} viewport={historyViewport}>
-        {historyGroups.map(group => {
+      {!showHistory && <TalkHistory key={selectedId ?? scopeTitle} viewport={historyViewport}>
+        {groups.map(group => {
           const { key, inboxId, source, turn, view, runTarget } = group;
           const pendingUpload = turn?.status === "paused" ? uploadsByInbox.get(turn.id) : undefined;
           const turnPlan = inboxId ? plansByInbox.get(inboxId) : undefined;
@@ -1084,7 +1058,14 @@ export function ForemanCopilotDock({
                 <footer className="talk-turn-footer">
                   {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : pendingUpload ? "等待上传" : turn ? turnStatusLine(turn, lastMessage, group) : lastMessage.state}
                   {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
-                  {turn && appendButton(turn)}
+                  {turn && !selected && appendButton(turn)}
+                  {turn?.status === "cancelled" && selected && <>
+                    {selected.retryAvailable
+                      ? <button type="button" className="text-button" disabled={Boolean(continuing)}
+                          onClick={() => void retryCancelled(turn.id)}>{continuing ? "重试中…" : "重试"}</button>
+                      : selected.retryReason}
+                    {continueError?.id === turn.id && <span className="talk-turn-action-error" role="alert">{continueError.message}</span>}
+                  </>}
                   {turn && continueButton(turn, lastMessage)}
                   {active && pauseButton(turn)}
                   {turn && !pendingUpload && resumeButton(turn)}
@@ -1095,7 +1076,7 @@ export function ForemanCopilotDock({
           );
         })}
 
-      </TalkHistory>
+      </TalkHistory>}
 
       <form
         className={`talk-form ${dragActive ? "is-drag-active" : ""}`}
@@ -1111,7 +1092,7 @@ export function ForemanCopilotDock({
           onClear={() => draft.update({ references: [] })}
         />
         <div className="talk-composer-shell">
-          {appendToInboxId && (
+          {snapshot.target && (
             <div className="composer-append-state" role="status" aria-live="polite">
               <span>附加会话：<strong>{appendTargetLabel}</strong></span>
               <button type="button" onClick={() => setAppendToInboxId(undefined)} aria-label="取消附加会话">
@@ -1139,10 +1120,10 @@ export function ForemanCopilotDock({
             <textarea
               ref={composerInputRef}
               value={text}
-              disabled={!chatReady}
+              disabled={!chatReady || historyCancelled}
               onChange={(event) => handleTextChange(event.target.value)}
               onKeyDown={handleInputKeyDown}
-              placeholder={chatReady ? (appendToInboxId ? "补充当前会话的信息" : "和 Foreman 一起工作") : "先配置厂长 Harness"}
+              placeholder={historyCancelled ? "会话已取消" : chatReady ? (appendToInboxId ? "补充当前会话的信息" : "和 Foreman 一起工作") : "先配置厂长 Harness"}
               rows={3}
             />
             {mentionQuery !== null && <MentionPicker query={mentionQuery} scope={scope} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => draft.update({ input: { text, mentionQuery: null } })} />}
@@ -1247,20 +1228,6 @@ export function ForemanCopilotDock({
           {planError && !planError.inboxId && <div className="composer-inline-message" role="alert">{planError.message}</div>}
         </div>
       </form>
-      {showCancelled && <CancelledForemanSessions key={JSON.stringify(scope ?? {})} scope={scope} now={clock}
-        onRetried={onRetried} onClose={() => setShowCancelled(false)} />}
-      {confirmClearAll && (
-        <div className="foreman-clear-confirm-backdrop" role="presentation">
-          <section className="foreman-clear-confirm" role="dialog" aria-modal="true" aria-labelledby="foreman-clear-confirm-title">
-            <h3 id="foreman-clear-confirm-title">清空全部消息？</h3>
-            <p>这会从当前浏览器的厂长对话视图中移除全部消息，并隐藏对应的待处理卡片。</p>
-            <div className="foreman-clear-confirm-actions">
-              <button type="button" className="secondary-button" onClick={() => setConfirmClearAll(false)}>取消</button>
-              <button type="button" className="primary-button" onClick={confirmClearAllMessages}>确定清空</button>
-            </div>
-          </section>
-        </div>
-      )}
     </aside>
   );
 }

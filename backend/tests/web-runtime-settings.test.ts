@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "rebrowser-puppeteer-core";
+import type { BackendApp } from "../src/server";
 import type { Bootstrap } from "../../frontend/src/types";
 import { basicConstitutionText } from "../src/constitution-text";
 import { defaultPlatformSettings, type PlatformContainerRuntime, type PlatformLocale } from "../src/platform-settings";
@@ -75,7 +76,7 @@ test("keeps runtime controls in one panel and explains the selected execution bo
 
 const chrome = process.env.MAO_TEST_CHROME;
 if (chrome) {
-  const withPage = async (run: (page: Page, url: string) => Promise<void>) => {
+  const withPage = async (run: (page: Page, url: string, app: BackendApp) => Promise<void>) => {
     const { startServer } = await import("../src/server");
     const puppeteer = fromWeb("rebrowser-puppeteer-core").default;
     const root = mkdtempSync(join(tmpdir(), "mao-settings-ui-"));
@@ -84,7 +85,7 @@ if (chrome) {
     try {
       const browser = await puppeteer.launch({ executablePath: chrome, headless: true, userDataDir: join(root, "chrome") });
       try {
-        await run(await browser.newPage(), String(app.server.url));
+        await run(await browser.newPage(), String(app.server.url), app);
       } finally {
         await browser.close();
       }
@@ -193,6 +194,80 @@ if (chrome) {
     expect(await page.$eval(human + " .reference-chip", el => el.textContent)).toContain("宪法");
     expect(writes).toEqual(["/api/web/talk", "/api/web/talk"]);
     expect(await page.$eval(panel + " .constitution-text", el => el.textContent)).toBe(basicConstitutionText);
+  }));
+
+  test("Foreman history reopens one conversation inline and new sessions stay empty after reload", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    const enqueue = (body: string) => app.store.enqueueForemanTalk({ body }, true).envelope.id;
+    const finish = (id: string, body: string) => {
+      expect(app.store.claimForemanMessage(id)?.status).toBe("claimed");
+      const events = app.store.finishForemanTurn(id, { reply: { body, metadata: {} } });
+      for (const event of events) app.events.notifyCommitted(event);
+    };
+    const completed = enqueue("整理昨日交付");
+    finish(completed, "昨日交付已整理。");
+    const queued = enqueue("统计今日产量");
+    const cancelled = enqueue("取消的报表");
+    expect(app.foreman.cancel(cancelled).cancelled).toBe(true);
+
+    // Only the browser sees a configured profile. History, append and reset use the local server.
+    await page.setRequestInterception(true);
+    page.on("request", async request => {
+      const path = new URL(request.url()).pathname;
+      if (path === "/api/web/harnesses/thinking") return request.respond({ contentType: "application/json", body: '{"options":[]}' });
+      if (path !== "/api/web/bootstrap") return request.continue();
+      const snapshot = await (await app.fetch(new Request(request.url()))).json() as Bootstrap;
+      const foreman = { configured: true, runtime: "codex", model: "fixture", profile: { runtime: "codex", model: "fixture", local_configured: true } };
+      return request.respond({ contentType: "application/json", body: JSON.stringify({ ...snapshot, foreman }) });
+    });
+    const toggle = ".global-foreman-overlay .foreman-history-toggle";
+    const list = ".global-foreman-overlay .foreman-history-list";
+    const row = (id: string) => `${list} button.foreman-history-row[data-inbox-id="${id}"]`;
+    const turns = ".global-foreman-overlay .talk-list .talk-turn";
+    const openDock = async () => {
+      await page.waitForSelector(".metric-card");
+      await page.click('[aria-label="打开厂长副驾"]');
+      await page.waitForSelector(toggle, { visible: true });
+    };
+    const selectCompleted = async () => {
+      await page.click(toggle);
+      for (const id of [completed, queued, cancelled]) await page.waitForSelector(row(id));
+      expect(await page.$('[role="dialog"], [aria-modal="true"]')).toBeNull();
+      await page.click(row(completed));
+      await page.waitForFunction((selector, id) => {
+        const groups = document.querySelectorAll(selector);
+        return groups.length === 1 && groups[0].getAttribute("data-inbox-id") === id &&
+          groups[0].textContent?.includes("昨日交付已整理。");
+      }, {}, turns, completed);
+    };
+    await page.setViewport({ width: 1366, height: 768 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await openDock();
+    expect(await page.$eval(toggle, button => button.textContent)).toContain("历史对话");
+    expect(await page.$eval(".foreman-panel-head-actions", head => head.textContent)).not.toMatch(/清空消息|查看已取消的会话/);
+    await selectCompleted();
+    await page.type(".talk-form textarea", "export CSV");
+    const sent = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/web/talk");
+    await page.click(".talk-form .composer-submit");
+    const response = await sent;
+    expect(response.ok()).toBe(true);
+    expect(JSON.parse(response.request().postData()!)).toMatchObject({ text: "export CSV", append_to_inbox_id: completed });
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes("export CSV"), {}, turns);
+
+    await page.waitForFunction(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".foreman-panel-head-actions button"))
+      .some(button => button.textContent === "新建会话" && !button.disabled));
+    const reset = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/foreman/sessions/reset");
+    await page.evaluate(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".foreman-panel-head-actions button"))
+      .find(button => button.textContent === "新建会话")!.click());
+    expect((await reset).ok()).toBe(true);
+    await page.waitForSelector(turns, { hidden: true });
+    expect(await page.$(".composer-append-state, .foreman-running-sessions")).toBeNull();
+    expect(app.store.getForemanMessage(queued)?.status).toBe("queued");
+    finish(queued, "新建会话后才到达的回复");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openDock();
+    expect(await page.$(turns)).toBeNull();
+    await selectCompleted();
+    expect(await page.$eval(turns, group => group.textContent)).toContain("export CSV");
   }));
 
   test("closing Foreman settings preserves the runtime draft without opening chat", { timeout: 45_000 }, () => withPage(async (page, url) => {
