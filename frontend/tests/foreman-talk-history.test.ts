@@ -1,11 +1,49 @@
 import { expect, test } from "bun:test";
-import { groupForemanTalk } from "../src/foreman-talk-history";
+import { foremanConversation, groupForemanTalk, newForemanBoundary } from "../src/foreman-talk-history";
 import { foremanTimelineForInboxes, orderTalkMessages, planInsertAfterIndex } from "../src/components/ForemanCopilotDock";
 import type { ForemanTurn, TalkMessage } from "../src/types";
 
 function turn(id: string, messageId: string, status: ForemanTurn["status"]): ForemanTurn {
   return { id, messageId, status, cancellable: status === "queued", createdAt: "2026-01-01T00:00:00.000Z" };
 }
+
+test("a new session excludes late replies, older pages and linked plan execution without hiding new work", () => {
+  const old = { id: "old", role: "user", body: "旧问题", metadata: { inbox_id: "before" } };
+  const before = turn("before", old.id, "processing");
+  const boundary = newForemanBoundary("2026-01-02T00:00:00.000Z", [old], { old: before }, []);
+  const createdAt = "2026-01-02T00:01:00.000Z";
+  const messages = [
+    old,
+    { id: "older", role: "user", createdAt: before.createdAt, metadata: { inbox_id: "older" } },
+    { id: "late", role: "foreman", createdAt, metadata: { turn_id: "before" } },
+    { id: "live-before", role: "foreman", metadata: { inbox_id: "before" } },
+    { id: "execution", role: "user", createdAt, metadata: { inbox_id: "execution", foreman_plan_source: "before" } },
+    { id: "new", role: "user", createdAt, metadata: { inbox_id: "new" } },
+  ];
+  const current = foremanConversation(messages, {}, [], boundary);
+  expect(current.talk.map(message => message.id)).toEqual(["new"]);
+  const active = { ...turn("before", old.id, "done"), cancellable: false };
+  const restored = foremanConversation(messages, { old: active }, [], boundary,
+    { message: old, messages: [old], foremanTurn: before, retryAvailable: false });
+  expect(restored.talk.map(message => message.id)).toEqual(["old", "late", "live-before"]);
+  expect(restored.turns.old.status).toBe("done");
+  expect(orderTalkMessages(restored.talk, restored.turns).map(message => message.id)).toEqual(["old", "late"]);
+});
+
+test("a reopened conversation merges old replies and streams only the current follow-up", () => {
+  const metadata = { inbox_id: "a" };
+  const user = { id: "question", role: "user", createdAt: "2026-01-01T00:00:00.000Z", metadata };
+  const reply = { id: "reply", role: "foreman", createdAt: "2026-01-01T00:00:01.000Z", metadata };
+  const follow = { id: "follow", role: "user", createdAt: "2026-01-02T00:00:00.000Z", metadata };
+  const live = { id: "live-a", role: "foreman", metadata };
+  const item = { message: user, messages: [user, reply], foremanTurn: turn("a", user.id, "done"), retryAvailable: false };
+  const boundary = newForemanBoundary("2026-01-01T01:00:00.000Z", [], {}, []);
+  const other = { ...user, id: "other", metadata: { inbox_id: "b" } };
+  const result = foremanConversation([reply, other, follow, live], { question: turn("a", user.id, "processing") }, [], boundary, item);
+  expect(orderTalkMessages(result.talk, result.turns).map(({ id }) => id)).toEqual(["question", "reply", "follow", "live-a"]);
+  const final = { ...reply, id: "final", createdAt: "2026-01-02T00:00:01.000Z" };
+  expect(orderTalkMessages([...result.talk, final], result.turns).map(({ id }) => id)).toEqual(["question", "reply", "follow", "final"]);
+});
 
 test("merges a confirmed plan execution into the original conversation", () => {
   const planSource: TalkMessage = {

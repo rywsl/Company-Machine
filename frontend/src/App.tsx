@@ -5154,8 +5154,8 @@ export function App(): ReactElement {
   };
 
   const startNewForemanSession = async () => {
-    await resetForemanSessions();
-    await retry();
+    const { resetAt } = await resetForemanSessions();
+    return resetAt;
   };
 
   const changePlanMode = async (requested: boolean) => {
@@ -5195,10 +5195,17 @@ export function App(): ReactElement {
     try {
       const referencedScopes = new Set((attachedRefs ?? []).map((reference) => reference.businessSystemId).filter(Boolean));
       const refScope = referencedScopes.size === 1 ? [...referencedScopes][0] : undefined;
-      const targetScope = referencedScopes.size > 1 ? undefined : refScope ? { business_system_id: refScope } : activeWebScope();
+      const selected = foremanDraft.getSnapshot().history;
+      const source = appendToInboxId && selected
+        ? (selected.messages.find(message => message.metadata?.inbox_id === appendToInboxId) ?? selected.message).metadata
+        : undefined;
+      const targetScope = source ? {
+        business_system_id: typeof source.business_system_id === "string" ? source.business_system_id : undefined,
+        project_id: typeof source.project_id === "string" ? source.project_id : undefined,
+      } : referencedScopes.size > 1 ? undefined : refScope ? { business_system_id: refScope } : activeWebScope();
       const response = await sendTalk(text, targetScope, attachedRefs, appendToInboxId, attachments);
       if (liveEventCursor.current?.scopeKey !== scopeKey) return;
-      if (response.foremanTurn) rememberTurn(response.foremanTurn);
+      if (response.foremanTurn) rememberTurn(response.foremanTurn, Boolean(appendToInboxId && response.foremanTurn.status === "queued"));
       setTalk((items) => (items.some((item) => item.id === response.message.id) ? items : [...items, response.message]));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Foreman 对话不可用");
@@ -5208,6 +5215,7 @@ export function App(): ReactElement {
 
   const sendAssetFeedback = async (text: string, ref: string, assetScope?: WebScope) => {
     const result = await sendArtifactFeedback(text, ref, assetScope);
+    foremanDraft.update({ history: undefined });
     if (result.foremanTurn) rememberTurn(result.foremanTurn);
     setTalk((items) => (items.some((item) => item.id === result.message.id) ? items : [...items, result.message]));
   };
@@ -5477,12 +5485,6 @@ export function App(): ReactElement {
             onOpenCard={openActionCard}
             onOpenSettings={openSettingsSection}
             onRefresh={retry}
-            onClearAllCards={() => {
-              for (const card of bootstrap.human_action_cards ?? []) {
-                if (card.status === "open" || card.status === "claimed") dismissedActionCards.current.add(card.id);
-              }
-              setActiveActionCardId(null);
-            }}
             onNewSession={startNewForemanSession}
             onSetPlanMode={changePlanMode}
             onExecutePlan={runForemanPlan}
@@ -5603,6 +5605,7 @@ export function App(): ReactElement {
           currentText={bootstrap.constitution.naturalText || basicConstitutionText}
           onClose={() => setConstitutionOpen(false)}
           onSent={({ message, foremanTurn }) => {
+            foremanDraft.update({ history: undefined });
             if (foremanTurn) rememberTurn(foremanTurn);
             if (message) setTalk((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
             else void retry();

@@ -1,9 +1,67 @@
-import type { ForemanTurn, TalkMessage } from "./types";
+import type { ForemanHistoryItem, ForemanPlan, ForemanTurn, TalkMessage } from "./types";
 import { isForemanReply } from "./foreman-turn-presentation";
 
 export function talkInboxId(message: TalkMessage, turns: Record<string, ForemanTurn>): string | undefined {
-  const explicit = message.metadata?.inbox_id;
+  const explicit = message.metadata?.inbox_id ?? message.metadata?.turn_id;
   return typeof explicit === "string" ? explicit : message.id ? turns[message.id]?.id : undefined;
+}
+
+export interface ForemanBoundary {
+  resetAt: string;
+  inboxes: Set<string>;
+  messages: Set<string>;
+}
+
+export function newForemanBoundary(resetAt: string, talk: TalkMessage[], turns: Record<string, ForemanTurn>, plans: ForemanPlan[]): ForemanBoundary {
+  const inboxes = new Set(Object.values(turns).map(turn => turn.id));
+  const messages = new Set<string>();
+  for (const message of talk) {
+    const id = talkInboxId(message, turns);
+    if (id) inboxes.add(id);
+    else if (message.id) messages.add(message.id);
+  }
+  for (const plan of plans) {
+    inboxes.add(plan.inboxId);
+    if (plan.executionInboxId) inboxes.add(plan.executionInboxId);
+  }
+  return { resetAt, inboxes, messages };
+}
+
+export function foremanConversation(talk: TalkMessage[], turns: Record<string, ForemanTurn>, plans: ForemanPlan[],
+  boundary: ForemanBoundary, selected?: ForemanHistoryItem) {
+  if (selected) {
+    const root = selected.foremanTurn.id;
+    const plan = plans.find(item => item.inboxId === root) ?? selected.plan;
+    const ids = new Set([root, plan?.executionInboxId, selected.executionTurn?.id].filter((id): id is string => Boolean(id)));
+    const related = Object.values(turns).filter(turn => ids.has(turn.id));
+    const combined: Record<string, ForemanTurn> = {};
+    for (const turn of [selected.foremanTurn, selected.executionTurn, ...related]) {
+      if (turn) combined[turn.messageId] = turn;
+    }
+    // The live window can omit older messages, even the start of the selected conversation.
+    const messages = new Map(selected.messages.map(message => [message.id, message]));
+    for (const message of talk) {
+      if (ids.has(talkInboxId(message, combined) ?? "")) messages.set(message.id, message);
+    }
+    return { talk: [...messages.values()], turns: combined, plans: plan ? [plan] : [] };
+  }
+
+  const excluded = new Set(boundary.inboxes);
+  const beforeReset = (at?: string) => Boolean(boundary.resetAt && at && at < boundary.resetAt);
+  for (const turn of Object.values(turns)) {
+    if (turn.status === "cancelled" || beforeReset(turn.createdAt ?? turn.queuedAt)) excluded.add(turn.id);
+  }
+  for (const message of talk) {
+    const id = talkInboxId(message, turns);
+    const planId = message.metadata?.foreman_plan_source;
+    if (id && (beforeReset(message.createdAt ?? message.at) || (typeof planId === "string" && excluded.has(planId)))) excluded.add(id);
+  }
+  for (const plan of plans) {
+    if (plan.executionInboxId && excluded.has(plan.inboxId)) excluded.add(plan.executionInboxId);
+  }
+  const visible = talk.filter(message => !excluded.has(talkInboxId(message, turns) ?? "")
+    && !boundary.messages.has(message.id ?? "") && !beforeReset(message.createdAt ?? message.at));
+  return { talk: visible, turns, plans };
 }
 
 export type TalkTurnGroup = {
@@ -30,6 +88,7 @@ function time(value?: string) {
 }
 
 function messageTime(message: TalkMessage): number | undefined {
+  if (message.id?.startsWith("live-")) return Number.MAX_SAFE_INTEGER;
   return time(message.createdAt) ?? time(message.at);
 }
 
