@@ -434,6 +434,14 @@ export async function getBusinessRuns(systemId: string, signal?: AbortSignal): P
   const result = await api<BusinessRunSummary[] | { items: BusinessRunSummary[] }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs`, { signal });
   return Array.isArray(result) ? result : result.items;
 }
+export async function getRecentBusinessRuns(systemId: string, pinned?: string, signal?: AbortSignal) {
+  const query = new URLSearchParams({ limit: "8" });
+  if (pinned) query.set("pinned", pinned);
+  const result = await api<BusinessRunSummary[] | { items: BusinessRunSummary[]; total?: number; pinned?: BusinessRunSummary }>(
+    `/api/v1/business-systems/${encodeURIComponent(systemId)}/runs?${query}`, { signal });
+  const page = Array.isArray(result) ? { items: result } : result;
+  return { items: page.items, total: page.total ?? page.items.length, pinned: page.pinned };
+}
 export const getRunInputCandidates = (systemId: string, signal?: AbortSignal) =>
   api<{ items: RunInputCandidate[]; raw_inputs: AssetRecord[] }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/run-input-candidates`, { signal });
 export const getBusinessRun = (runId: string, signal?: AbortSignal) =>

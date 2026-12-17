@@ -535,6 +535,70 @@ spec:
   }
 });
 
+test("Registry graphs aggregate mapped and legacy history and resolve latest ties without loading runs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-registry-activity-"));
+  cpSync(resolve("spec/examples/registry"), join(root, "registry"), { recursive: true });
+  writeFileSync(join(root, "factory.json"), JSON.stringify({ governance: { registry: "registry" } }));
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
+  try {
+    const { db } = app.store;
+    const short = "explainer-multilang@5";
+    const line = "Line:" + short;
+    for (const [id, ref] of [["one", line], ["two", short], ["gone", line], ["other", "elsewhere"]]) {
+      app.store.createBusinessSystem({ id, name: id, metadata: { kernel: { line: ref } } });
+    }
+    db.exec(`INSERT INTO business_recycle_bin VALUES ('gone','active','business',0,'2026','2999');
+      CREATE TABLE runs (id TEXT PRIMARY KEY,line TEXT,state TEXT,created_at TEXT,updated_at TEXT);
+      CREATE TABLE run_nodes (run_id TEXT,node_id TEXT,job_id TEXT,state TEXT);
+      CREATE TABLE jobs (id TEXT PRIMARY KEY,state TEXT);
+      INSERT INTO jobs VALUES ('job','RUNNING');
+      INSERT INTO run_nodes VALUES ('l1','same','job','SUBMITTED'),('l2','same','job','SUBMITTED');
+      WITH RECURSIVE history(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM history WHERE n<250)
+      INSERT INTO business_runs(id,business_system_id,status,trigger,metadata,created_at,updated_at)
+        SELECT 'old-'||n,'one','failed','manual',json_object('body',printf('%02048d',n)),'2024','2099' FROM history`);
+    db.query("INSERT INTO runs VALUES ('l1',?,'FAILING','2024','2030'),('l2',?,'SUCCEEDED','2025','2030')").run(short, line);
+    const [first, last] = ["z", "Z"].sort((a, b) => a.localeCompare(b));
+    const insert = db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,created_at,updated_at) VALUES (?,?,?,'manual',?,'2025')");
+    insert.run("other-run", "other", "failed", "2030");
+    insert.run("gone-run", "gone", "failed", "2031");
+    insert.run("one-run", "one", "completed", "2025");
+    insert.run(first, "two", "failed", "2026");
+    insert.run(last, "two", "queued", "2026");
+    app.store.init();
+    const statements: string[] = [];
+    const query = db.query.bind(db);
+    db.query = <T,>(sql: string) => { statements.push(sql); return query<T>(sql); };
+    const graph = async (scope: string) => {
+      const result = await app.fetch(new Request("http://localhost/api/web/graph?scope=" + scope));
+      expect(result.status).toBe(200);
+      return result.json();
+    };
+    const factory = await graph("factory");
+    expect(factory.nodes.find((node: { id: string }) => node.id === line)).toMatchObject({
+      status: "waiting", metadata: { runs: 255, exception: 252, latest: last, active: 1 },
+    });
+    const counts = statements.filter(sql => /FROM business_runs WHERE business_system_id IN/.test(sql));
+    expect(counts).toHaveLength(1);
+    expect(counts[0]).toContain("COUNT(*)");
+    const plan = query("EXPLAIN QUERY PLAN " + counts[0]).all('["one","two"]').map(row => row.detail).join("\n");
+    expect(plan).toContain("business_runs_system_status");
+    expect(plan).toContain("business_runs_system (business_system_id=? AND created_at=?)");
+    expect(statements.some(sql => /SELECT \* FROM business_runs/i.test(sql))).toBe(false);
+    statements.length = 0;
+    const workarea = await graph("workarea&workarea=" + line);
+    expect(workarea.nodes[0]).toMatchObject({ status: "waiting", metadata: { recent_status: "queued" } });
+    expect(statements.filter(sql => /FROM (business_runs|runs) WHERE/i.test(sql)).every(sql =>
+      /MAX\(created_at\)/i.test(sql) && !/COUNT\(|metadata|SELECT \*/i.test(sql))).toBe(true);
+    db.query("UPDATE runs SET state='RUNNING',created_at='2027' WHERE id='l2'").run();
+    const next = await graph("workarea&workarea=" + line);
+    expect(next.nodes[0]).toMatchObject({ status: "running", metadata: { recent_status: "RUNNING" } });
+    expect(app.store.listBusinessRuns("one")).toHaveLength(251);
+  } finally {
+    app.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("public business projections redact metadata secrets and keep platform runtime admin-only", async () => {
   const previousScopes = process.env.MAO_AUTH_SCOPES_JSON;
   process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ viewer: { role: "viewer", business_systems: ["system"] } });

@@ -6,6 +6,7 @@ import { attachedPlanNodes } from "./dynamic-plan";
 import { RunPlan, type CoordinationSpec } from "./runplan";
 import { ensureColumn } from "./schema";
 import { insertIgnore } from "../sql";
+import { ensureRegistryRunIndexes } from "../sqlite-business-indexes";
 
 type JsonObject = Record<string, unknown>;
 type PortIds = Record<string, string[]>;
@@ -185,6 +186,7 @@ export class RunStore {
       ensureColumn(db, "runs", "coordination", "TEXT");
       ensureColumn(db, "events", "run_id", "TEXT");
       db.exec("CREATE INDEX IF NOT EXISTS events_run ON events(run_id, seq)");
+      ensureRegistryRunIndexes(db);
     }).immediate();
   }
 

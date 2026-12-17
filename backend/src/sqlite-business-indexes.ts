@@ -1,5 +1,27 @@
+import type { StateDatabase } from "./state-database";
+import { hasTable, tableColumns } from "./legacy/schema";
+
+// Legacy run tables can predate the business store or be created by the
+// first local RunStore later. Never migrate a separate read-only legacy DB.
+export function ensureRegistryRunIndexes(db: StateDatabase) {
+  if ((db.dialect ?? "sqlite") !== "sqlite") return;
+  if (hasTable(db, "runs")) {
+    const columns = tableColumns(db, "runs");
+    if (["line", "created_at", "id", "state"].every(name => columns.has(name))) {
+      db.exec("CREATE INDEX IF NOT EXISTS runs_line_history ON runs(line,created_at,id,state)");
+    }
+  }
+  if (hasTable(db, "run_nodes")) {
+    const columns = tableColumns(db, "run_nodes");
+    if (["job_id", "run_id", "node_id", "state"].every(name => columns.has(name))) {
+      db.exec("CREATE INDEX IF NOT EXISTS run_nodes_submitted ON run_nodes(job_id,run_id,node_id) WHERE state='SUBMITTED'");
+    }
+  }
+}
+
 // Execute only after the additive column migrations in both repositories.
 export const sqliteBusinessIndexes = [
+  "CREATE INDEX IF NOT EXISTS business_runs_system_status ON business_runs(business_system_id,status)",
   "DROP INDEX IF EXISTS unit_runs_pending_dispatch",
   "DROP INDEX IF EXISTS unit_runs_waiting_resources",
   "DROP INDEX IF EXISTS unit_runs_unfinished",

@@ -12,6 +12,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/App.tsx#HarnessConfigPanel`
 - 实现：`frontend/src/types.ts#Graph`
 - 实现：`frontend/src/api.ts#authHeaders`
+- 实现：`frontend/src/api.ts#getRecentBusinessRuns`
+- 实现：`backend/src/web-windows.ts#assetWindowQueries`
+- 实现：`backend/src/web-windows.ts#runWindowQueries`
+- 实现：`backend/src/web-windows.ts#runStatusQuery`
 - 实现：`frontend/src/api.ts#subscribeToEvents`
 - 实现：`frontend/src/components/ForemanCopilotDock.tsx#ForemanCopilotDock`
 - 实现：`frontend/src/components/ActionCardModal.tsx#ActionCardModal`
@@ -31,6 +35,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/MachineGatewaySettings.tsx#MachineGatewaySettings`
 - 实现：`frontend/src/components/ScheduledTasks.tsx#ScheduledTasks`
 - 实现：`backend/src/server.ts#createApp`
+- 实现：`backend/src/registry-line-activity.ts#registryLineActivity`
+- 实现：`backend/src/sqlite-business-indexes.ts#ensureRegistryRunIndexes`
 - 实现：`backend/src/async-server.ts#createAsyncApp`
 - 实现：`backend/src/event-stream.ts#eventStreamResponse`
 
@@ -67,6 +73,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 1. 看板、编排、资产、日志和设置构成主要导航。厂长和浏览器工作台可从全局入口打开。收起侧栏后保留可拖动的 MAO 按钮，按停靠侧展开。桌面侧栏从左右任一侧打开时主内容随之让位。浏览器保存主题、展开状态、停靠侧和按钮位置。
 2. 工厂卡片按权限统计关联项目，并按工位去重统计处于 `running` 的 Operator 或 Machine。看板的当前运行汇总可见工位。选择运行中或未运行筛选时同步过滤连线。单击看摘要，双击进入生产单元，通过返回操作切回工厂。两个层级互斥。
 3. 拖动按缩放比例换算。节点位置、平移和缩放按画布独立保存。仅整理布局不会改变依赖。用户可在版本编辑中明确采纳布局。业务系统图来自已保存的业务记录，受治理的 Registry 产线按 Line、Station 和实际绑定投影。
+   Registry 工厂图按产线全名和短名合并旧运行与未回收的关联业务运行。总数和异常数在数据库分组统计，单条产线详情只读最近状态。最新运行按创建时间和原有 ID 地区排序决定；同一时间的候选不重复计数。工厂图权限范围和完整历史接口保持不变。
 4. 版本列表通过 `canEdit` 控制编辑入口。只读用户、工厂总览和 Registry 产线保持浏览模式。可编辑用户可新增依赖或重连端点。新边默认传递物料，重连保留边类型与条件。拒绝重复和循环依赖。保存草案保留原生效版本。发布验证基线和依赖，回滚从历史版本建立新版本。既有运行保留创建时的工位和依赖。
 
 ### 项目、配置与厂长
@@ -78,6 +85,10 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 5. 项目请求按项目和资源标识区分，标明用途、范围、检查及状态。密钥经校验写入保险箱，按绑定注入需要它的执行。已配置的值只有显式替换才更新。来源工具需实际准备后再标为可用。关联请求满足后恢复原工位，保留处理回执。
 
 ### 运行、资产和交付
+
+运行面板请求 `GET /api/v1/business-systems/{id}/runs?limit=8`。接口接受 1 到 100 的整数，`items` 按创建时间和标识升序给出最近的记录，`total` 统计当前权限范围内的全部运行。带上 `pinned` 时，范围内且已移出列表的展开项单独返回在 `pinned` 字段。省略 `limit` 保留原有完整历史响应。首页按可见范围在数据库内汇总运行状态。
+
+工区资产分页在数据库内限定可见项目并排除回收站，按创建时间和标识倒序读取。游标仅影响当页记录，计数覆盖该范围内的全部资产。同步服务批量读取当页项目与需要展示的项目来源。异步服务的业务系统详情保留完整可见运行历史，仅有项目权限时，数据库根据本系统内属于授权项目的工位判断每次运行是否可见。
 
 1. 运行输入允许同时选择原始物料和直接上游已生成的产物。候选标明来源，排除本单元、间接上游和未连接的单元。创建时服务端再次检查权限、来源和连线。断线后旧选择失效。已创建的运行保留选定输入及血缘。
 2. 调试只执行当前单元。启动依据本轮冻结的工厂连线，在当前单元成功后触发直接下游。各单元仍各自确定输入。可调用的 Machine 由 Operator 经工具驱动，独立调度的 Machine 单独记录工位状态。所有必需的并行工位结束前不得显示整体成功。
@@ -112,6 +123,9 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/api.test.ts#scoped assets and recent runs page in SQL and retain visible pinned details`
+- 验收：`backend/tests/async-server.test.ts#async web windows apply project visibility before counts and cursors`
+
 Web 回归 `frontend/tests/project-upload.test.tsx` 检查上传卡的可用状态、文件过滤和提交内容。
 
 - 验收：`backend/tests/foreman-project-upload.test.ts#sync and async local project cards archive only uploaded sources and resume the same inbox once`
@@ -126,6 +140,7 @@ Web 回归 `frontend/tests/project-upload.test.tsx` 检查上传卡的可用状�
 - 验收：`backend/tests/web-contract.test.ts#web graph validates scope, workarea and edge kinds`
 - 验收：`backend/tests/web-contract.test.ts#factory counts distinct running workstations and applies project-only permissions`
 - 验收：`backend/tests/web-contract.test.ts#factory graph projects governed Registry Lines, explicit material edges, and legacy run status`
+- 验收：`backend/tests/web-contract.test.ts#Registry graphs aggregate mapped and legacy history and resolve latest ties without loading runs`
 - 验收：`backend/tests/web-contract.test.ts#local web graph releases publish, reject stale drafts, and roll back without changing prior runs`
 - 验收：`backend/tests/web-contract.test.ts#workarea projects published run parameters and carries them alongside selected materials`
 - 验收：`backend/tests/async-server.test.ts#async workareas validate declared typed run parameters and use the existing worker inputs`

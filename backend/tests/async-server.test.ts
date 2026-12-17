@@ -15,6 +15,63 @@ test("production defaults to the complete control loop and opts into async worke
   expect(controlPlaneMode({ MAO_STORAGE_MODE: "production", MAO_ASYNC_SQL: "1" })).toBe("async");
 });
 
+test("async web windows apply project visibility before counts and cursors", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-windows-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Windows" });
+    const one = await store.createProject({ name: "A", businessSystemId: system.id });
+    const two = await store.createProject({ name: "B", businessSystemId: system.id });
+    const get = async (path: string) => {
+      const response = await app.fetch(new Request("http://localhost" + path));
+      expect(response.status).toBe(200);
+      return await response.json() as any;
+    };
+    for (const [id, projectId] of [["a", one.id], ["b", two.id], ["c", one.id], ["d", two.id]]) {
+      await store.createBusinessUnit({ id: "u-" + id, businessSystemId: system.id, projectId, kind: "operator", name: id, status: "ready", metadata: {} });
+      await store.db.query("INSERT INTO artifacts(id,project_id,kind,ref,metadata,created_at) VALUES(?,?,'report',?,?,'t')")
+        .run(id, projectId, "mao://" + id, JSON.stringify({ metadata: {} }));
+      await store.db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,created_at,updated_at) VALUES(?,?,?,'manual','t','t')")
+        .run(id, system.id, projectId === one.id ? "completed" : "failed");
+      await store.db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,created_at,updated_at) VALUES(?,?,?,'completed','t','t')")
+        .run("ur-" + id, id, "u-" + id);
+    }
+    const filter = "&project_id=" + one.id;
+    const path = "/api/v1/business-systems/" + system.id + "/runs";
+    const legacy = await get(path);
+    expect(legacy.items.map((item: any) => item.id)).toEqual(["a", "b", "c", "d"]);
+    expect(legacy.items[0].units).toBeUndefined();
+    store.listUnitRuns = async () => { throw new Error("unexpected per-run query"); };
+    const prior = process.env.MAO_AUTH_SCOPES_JSON;
+    try {
+      process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ viewer: { role: "viewer", projects: [one.id] } });
+      const response = await app.fetch(new Request("http://remote.example/api/v1/business-systems/" + system.id,
+        { headers: { authorization: "Bearer viewer" } }));
+      expect(response.status).toBe(200);
+      const detail = await response.json() as { runs: unknown[]; projects: { id: string }[] };
+      expect(detail.projects.map(project => project.id)).toEqual([one.id]);
+      expect(detail.runs).toEqual([legacy.items[0], legacy.items[2]]);
+    } finally {
+      if (prior === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+      else process.env.MAO_AUTH_SCOPES_JSON = prior;
+    }
+    store.listBusinessSystemArtifacts = async () => { throw new Error("unexpected full asset history"); };
+    store.listBusinessRuns = async () => { throw new Error("unexpected full run history"); };
+    const first = await get("/api/web/bootstrap?assetLimit=1" + filter);
+    expect(first.status.runs).toEqual({ completed: 2 });
+    expect(first.assetTotal).toBe(2);
+    expect(first.assets.map((item: any) => item.id)).toEqual(["c"]);
+    const older = await get("/api/web/assets/page?limit=1&cursor=" + first.assetOlderCursor + filter);
+    expect(older).toMatchObject({ items: [{ id: "a" }], total: 2, olderCursor: null });
+    expect(await get(path + "?limit=1&pinned=a" + filter)).toMatchObject({
+      items: [{ id: "c", units: [{ id: "ur-c" }] }], total: 2, pinned: { id: "a", units: [{ id: "ur-a" }] },
+    });
+    expect((await get(path + "?limit=1&pinned=d" + filter)).pinned).toBeUndefined();
+    expect(await get(path + "?limit=2&pinned=a")).toMatchObject({ total: 4, items: [{ id: "c" }, { id: "d" }], pinned: { id: "a" } });
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("async readiness probes SQL every time and refreshes runtime health after five seconds", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-ready-"));
   const runtime = new PodmanProvider();
