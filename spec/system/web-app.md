@@ -14,6 +14,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/App.tsx#ConstitutionDrawer`
 - 实现：`frontend/src/api.ts#sendConstitutionToForeman`
 - 实现：`frontend/src/App.tsx#HarnessConfigPanel`
+- 实现：`frontend/src/components/PassiveActionCard.tsx#PassiveActionCard`
+- 实现：`frontend/src/harness-settings.ts#harnessKeyChoice`
+- 实现：`frontend/src/harness-settings.ts#harnessCredentialAnswer`
+- 实现：`frontend/src/api.ts#getHarnessCredentialOptions`
 - 实现：`backend/src/harness-credential-card.ts#harnessCredentialPrompt`
 - 实现：`backend/src/harness-credential-card.ts#harnessCredentialOptions`
 - 实现：`backend/src/harness-credential-card.ts#prepareHarnessCredential`
@@ -207,6 +211,8 @@ Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `reopening streamed
 - 验收：`backend/tests/harness-credential-target.test.ts#Vault rotation targets the shared role and runtime without modifying a named Operator profile`
 - 验收：`backend/tests/harness-credential-target.test.ts#credential cards reuse only matching Harness keys and isolate subsequent rotation`
 - 验收：`backend/tests/harness-credential-target.test.ts#credential cards delegate a matching Foreman key only to the selected bound Operator`
+
+Web 回归 `frontend/tests/harness-credential.test.tsx` 检查弹窗目标、来源选项和答复字段。构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `Harness card switches saved keys and delegates the Foreman key to one Operator`，验证切换来源清空输入、复用时锁定地址、授权时锁定模型及指定工位实际获得委托。
 - 验收：`backend/tests/foreman-talk-attachments.test.ts#sync Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
 - 验收：`backend/tests/foreman-talk-attachments.test.ts#async Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
 

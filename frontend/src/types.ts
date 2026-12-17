@@ -415,6 +415,19 @@ export interface OperatorSignal {
   createdAt: string;
 }
 
+export interface HarnessCredentialOption {
+  profile_id: string;
+  base_url: string;
+  model: string;
+  delegation?: {
+    system_id: string;
+    system_name: string;
+    unit_id: string;
+    unit_name: string;
+    profile_id: string;
+  };
+}
+
 export interface HumanActionCard {
   id: string;
   correlationId?: string;

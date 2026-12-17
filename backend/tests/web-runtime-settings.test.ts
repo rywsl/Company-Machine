@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "rebrowser-puppeteer-core";
 import type { BackendApp } from "../src/server";
+import { operatorCredentialKey } from "../src/operator-credential-delegation";
 import type { Bootstrap } from "../../frontend/src/types";
 import { basicConstitutionText } from "../src/constitution-text";
 import { defaultPlatformSettings, type PlatformContainerRuntime, type PlatformLocale } from "../src/platform-settings";
@@ -405,6 +406,83 @@ if (chrome) {
     expect(await page.$(turns)).toBeNull();
     await selectCompleted();
     expect(await page.$eval(turns, group => group.textContent)).toContain("export CSV");
+  }));
+
+  test("Harness card switches saved keys and delegates the Foreman key to one Operator", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    const post = async (path: string, body: Record<string, unknown>) => {
+      const response = await app.fetch(new Request(new URL(path, url), {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      }));
+      expect(response.ok).toBe(true);
+      return response;
+    };
+    const connection = { runtime: "codex", model: "fixture-model", base_url: "https://fixture.example/v1" };
+    const operator = { ...connection, role: "operator" };
+    const target = "operator:codex:collector";
+    const configure = (profile: Record<string, unknown>) => post("/api/web/harnesses/configure", {
+      ...operator, execution_mode: "native_host", ...profile,
+    });
+    await configure({ role: "foreman", api_key: "fixture-foreman-key" });
+    await configure({ api_key: "fixture-operator-key", model: "shared-model" });
+    await configure({ profile_id: target });
+    const profile = (id: string) => app.store.listHarnessProfiles().find(item => item.id === id)!;
+    const shared = profile("operator:codex");
+    expect(shared.secretRef).toBeTruthy();
+    const system = app.store.createBusinessSystem({ name: "主题采集" });
+    const unit = app.store.createBusinessUnit({ id: "collector", businessSystemId: system.id, kind: "operator",
+      name: "采集员", harnessRuntime: connection.runtime, profileId: target, status: "ready", metadata: {} });
+
+    const card = '.action-modal [data-card-kind="harness_credential"]';
+    const select = card + " select";
+    const input = card + ' input[name="project-secret-value"]';
+    const address = card + ' input[name="project-service-base-url"]';
+    const open = async (profile_id: string) => {
+      const prompt = await post("/api/v1/harnesses/credential-prompts", { ...operator, profile_id });
+      const { id } = await prompt.json() as { id: string };
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector(select, { visible: true });
+      expect(await page.$eval(card + " .passive-card-summary", el => el.textContent)).toContain(profile_id);
+      return id;
+    };
+    const submit = async (id: string) => {
+      const sent = page.waitForResponse(res => new URL(res.url()).pathname === `/api/v1/human-actions/${id}/answer`);
+      await page.click(card + " .primary-button");
+      const response = await sent;
+      expect(response.ok()).toBe(true);
+      const { answer } = JSON.parse(response.request().postData()!);
+      expect(answer).not.toHaveProperty("value");
+      await page.waitForSelector(card, { hidden: true });
+      return answer;
+    };
+    await page.setViewport({ width: 1366, height: 768 });
+    const copy = "operator:codex:review";
+    const first = await open(copy);
+    await page.type(input, "discard-this-key");
+    await page.select(select, shared.id);
+    expect(await page.$(input)).toBeNull();
+    expect(await page.$eval(address, el => (el as HTMLInputElement).readOnly)).toBe(true);
+    await page.select(select, "");
+    expect(await page.$eval(input, el => (el as HTMLInputElement).value)).toBe("");
+    expect(await page.$eval(address, el => (el as HTMLInputElement).readOnly)).toBe(false);
+    await page.select(select, shared.id);
+    expect(await submit(first)).toMatchObject({ api_key_profile_id: shared.id, model: connection.model, base_url: connection.base_url });
+    expect(profile(copy).secretRef).toBe(shared.secretRef);
+
+    const second = await open(target);
+    const grant = await page.$eval(select, el => Array.from((el as HTMLSelectElement).options)
+      .find(option => option.text.includes("授权厂长 Key") && option.text.includes("采集员"))?.value);
+    expect(grant).toBeTruthy();
+    await page.select(select, grant!);
+    expect(await page.$(input)).toBeNull();
+    expect(await page.$$eval(card + " .config-grid input", inputs => inputs.map(el => (el as HTMLInputElement).readOnly))).toEqual([true, true]);
+    expect(await page.$eval(card + " .primary-button", el => el.textContent)).toContain("授权给指定 Operator");
+    expect(await submit(second)).toMatchObject({ api_key_profile_id: "foreman:codex", model: connection.model,
+      base_url: connection.base_url, delegate_unit_id: unit.id, delegate_profile_id: target });
+    expect(app.store.getPlatformRecord(operatorCredentialKey(target))?.value).toMatchObject({
+      status: "active", systemId: system.id, unitId: unit.id, profileId: target, sourceProfileId: "foreman:codex",
+    });
+    expect(profile(target).secretRef).toBeUndefined();
+    expect(profile(shared.id)).toEqual(shared);
   }));
 
   test("closing Foreman settings preserves the runtime draft without opening chat", { timeout: 45_000 }, () => withPage(async (page, url) => {
