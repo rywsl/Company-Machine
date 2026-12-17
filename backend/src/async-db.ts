@@ -64,6 +64,8 @@ import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, due
   futurePatrolStart, initialPatrolSchedule, insertPatrolCancellation, lastSkippedExperienceReview, legacyExperienceReviewOccurrence,
   parsePatrolOccurrenceId, patrolCancellation, patrolCancellationReceipt, patrolInterval, patrolOccurrence, pendingExperienceReview,
   foremanPatrolEnabled, isForemanPatrolKind, patrolTurnPaused, queuedSystemTurns, readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
+import { checkFaultRetryBinding, checkRebuiltUnits, rebuildLink, rebuildOwner, rebuildPlan, rebuildReceipt, rebuildUnits, rebuildWrites, replayRisk,
+  RunRebuildError, verifiedRebuild, type RebuildLink, type RebuildOwner, type RebuildSource, type RebuildUnit } from "./operator-run-rebuild";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
@@ -2228,6 +2230,35 @@ export class AsyncBusinessStore {
     if (!idempotencyKey?.startsWith(`foreman:${inboxId}:`)) return undefined;
     const run = await this.findBusinessRun({ businessSystemId, idempotencyKey });
     return run?.trigger === "foreman" && run.idempotencyKey === idempotencyKey ? run : undefined;
+  }
+
+  async rebuildBusinessRun(systemId: string, source: RebuildSource) {
+    return this.atomic(async (db) => {
+      const system = await this.lockAvailableBusinessSystem(db, systemId);
+      const original = await this.lockBusinessRun(db, source.runId);
+      const owner = await db.query<RebuildOwner>(rebuildOwner)
+        .get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
+      if (!system || !original || original.businessSystemId !== systemId || !owner) throw new RunRebuildError("UNAVAILABLE");
+      const prior = await db.query<RebuildLink>(rebuildLink).get(source.runId);
+      if (prior) {
+        const existing = await this.lockBusinessRun(db, prior.run_id);
+        const receipt = rebuildReceipt(source, existing, prior, source.projectId, owner);
+        return receipt;
+      }
+      const before = await db.query<RebuildUnit>(rebuildUnits).all(original.id);
+      const attempts = (await asyncTableColumns(db, "machine_attempts")).size > 0;
+      const risk = await db.query(replayRisk(this.dbDialect, attempts)).get(original.id);
+      const plan = rebuildPlan(system, original, source, owner, before, Boolean(risk));
+      const run = await this.insertBusinessRun(db, plan);
+      const after = await db.query<RebuildUnit>(rebuildUnits).all(run.id);
+      const contract = checkRebuiltUnits(source, before, after);
+      const receipt = rebuildReceipt(source, run);
+      const at = this.timestamp();
+      for (const [sql, ...values] of rebuildWrites(source, owner, run, contract.digest, at)) await db.query(sql).run(...values);
+      await this.recordActionReceiptIn(db, `action:${owner.signal_id}`, "applied", receipt, "operator-resource-rebuilt", at);
+      await this.appendEventWith(db, "run.rebuilt", { ...receipt, runId: run.id, businessSystemId: systemId });
+      return receipt;
+    });
   }
 
   async createBusinessRunResult(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[]; parameters?: unknown; dispatch?: boolean; factory?: FactoryRunRequest; upstream?: FactoryInputSelection; rawInputs?: string[]; mailboxProjectId?: string; verificationFor?: OperatorFaultVerification }, foremanInboxId?: string): Promise<{ run: BusinessRun; duplicate: boolean }> {
@@ -4642,6 +4673,7 @@ export class AsyncBusinessStore {
       const fault = await db.query<{ unit_id: string }>(operatorFaultVerificationSource)
         .get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
       if (!fault) return;
+      checkFaultRetryBinding(system, await db.query<FrozenRow>(selectFrozen).get(source.unitRunId));
       const at = this.timestamp();
       await db.query(retryFaultedUnit).run(at, run.id, source.unitRunId);
       for (const [sql, ...params] of retireOperatorWaits(false, true, at, run.id)) await db.query(sql).run(...params);
@@ -4657,6 +4689,7 @@ export class AsyncBusinessStore {
 
   private async retryBusinessRunIn(transaction: AsyncStateDatabase, run: BusinessRun): Promise<boolean> {
     if (run.status !== "failed" && run.status !== "cancelled" && run.status !== "running") return false;
+    if (await transaction.query(rebuildLink).get(run.id)) return false;
     const at = this.timestamp();
     const activeProjects = await transaction.query<{ project_id: string | null }>(runningUnitActivityProjects).all(run.id);
     const predicate = run.status === "running" ? `status='waiting_resources' AND error IN (${operatorHarnessWaitClause.sql})`
@@ -4916,6 +4949,22 @@ export class AsyncBusinessStore {
       ...(await db.query<Fault & { details: string; accepted_output_contract: string }>(verifiedOperatorFaults).all(runId)).filter(hasMatchingOperatorFaultContract),
       ...await db.query<Fault>(linkedVerifiedOperatorFaults).all(runId),
     ];
+    // A replacement is not a successful repair until its own frozen output was accepted.
+    let target = runId;
+    while (true) {
+      const link = await db.query<RebuildLink>(verifiedRebuild).get(target);
+      if (!link) break;
+      const changed = await db.query("UPDATE operator_run_rebuilds SET verified_at=? WHERE run_id=? AND verified_at IS NULL").run(at, target);
+      if (!changed.changes) break;
+      await db.query("UPDATE operator_faults SET status='resolved',updated_at=? WHERE signal_id=? AND status IN ('open','waiting_human')")
+        .run(at, link.source_signal_id);
+      await db.query(verifiedFaultEnvelope).run(link.source_signal_id);
+      await db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, link.source_signal_id);
+      await this.recordActionReceiptIn(db, `action:${link.source_signal_id}`, "returned", {
+        runId, sourceRunId: link.source_run_id, unitRunId: link.source_unit_run_id, attempt: Number(link.source_attempt),
+      }, "operator-fault-verified", at);
+      target = link.source_run_id;
+    }
     for (const fault of faults) {
       const closed = await db.query("UPDATE operator_faults SET status='resolved',updated_at=? WHERE unit_run_id=? AND attempt=? AND status IN ('open','waiting_human')")
         .run(at, fault.unit_run_id, fault.attempt);
