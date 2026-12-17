@@ -451,7 +451,7 @@ export function ForemanCopilotDock({
   const harnessOptions = useMemo(() => bootstrap.harnesses.filter((item) => item.enabled && item.roles?.includes("foreman")), [bootstrap.harnesses]);
   const modelOptions = useMemo(() => {
     if (composerMenu !== "model") return [];
-    let storedModels: { id: string; displayName?: string; releasedAt?: string }[] = [];
+    let storedModels: { id: string; displayName?: string; releasedAt?: string; interfaceType?: string }[] = [];
     try {
       const value = window.localStorage.getItem("mao.harness.model-catalog");
       const parsed = value && JSON.parse(value);
@@ -462,11 +462,9 @@ export function ForemanCopilotDock({
       .filter(item => item.role === "foreman" && (!runtime || item.runtime === runtime))
       .map(item => ({ id: item.model }));
     if (foreman.model) configured.push({ id: foreman.model });
-    return orderCatalogModels(storedModels, configured).filter((item) => {
-      const candidates = (item as { candidates?: Array<{ runtime?: string }> }).candidates;
-      return !runtime || !candidates?.length || candidates.some(candidate => candidate.runtime === runtime);
-    });
-  }, [composerMenu, bootstrap.harness_profiles, foreman.model, profile?.runtime]);
+    const protocol = profile?.interface_type ?? (runtime === "claude-code" ? "anthropic" : runtime === "antigravity-cli" ? "gemini" : "openai");
+    return orderCatalogModels(storedModels.filter(item => !runtime || !item.interfaceType || item.interfaceType === protocol), configured);
+  }, [composerMenu, bootstrap.harness_profiles, foreman.model, profile?.runtime, profile?.interface_type]);
   const cancel = async (id: string) => {
     setCancelling(id);
     try {

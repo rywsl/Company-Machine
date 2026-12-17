@@ -1276,9 +1276,8 @@ function HarnessConfigPanel({
       setCatalog(result);
       try { window.localStorage.setItem("mao.harness.model-catalog", JSON.stringify(result.models)); } catch { /* model choices remain available in this panel */ }
       const first = orderCatalogModels(result.models)[0];
-      if (first && !result.models.some(item => item.id === form.model)) {
+      if (first && (!form.model || form.model === "default")) {
         update("model", first.id);
-        update("runtime", first.candidates.find(candidate => runtimes.some(h => h.id === candidate.runtime))?.runtime ?? form.runtime);
       }
       setMessage(`已发现 ${result.models.length} 个模型，请选择要使用的模型`);
     } catch (error) {
@@ -1329,7 +1328,7 @@ function HarnessConfigPanel({
   })();
   const modelOptions = orderCatalogModels<ModelCatalogEntry>(catalog?.models ?? storedModelOptions,
     catalog ? [] : models.map(id => ({ id, displayName: id, interfaceType: form.interface_type, candidates: [] })))
-    .filter((item) => item.candidates.length === 0 || item.candidates.some((candidate) => candidate.runtime === form.runtime));
+    .filter(item => item.interfaceType === form.interface_type || !item.candidates.length);
   const normalizedModelQuery = modelQuery.trim().toLowerCase();
   const filteredModelOptions = normalizedModelQuery
     ? modelOptions.filter((item) => `${item.displayName} ${item.id}`.toLowerCase().includes(normalizedModelQuery))
@@ -1503,14 +1502,14 @@ function HarnessConfigPanel({
                       <code>{item.id}</code>
                     </span>
                     <span className="model-picker-option-meta">
-                      {item.candidates.length > 0 ? item.candidates.map((candidate) => candidate.runtime).join(" · ") : item.interfaceType}
+                      {item.interfaceType}
                     </span>
                   </button>
                 )) : <div className="model-picker-empty">没有匹配的模型</div>}
               </div>
             )}
           </div>
-          <small className="field-hint">当前 Harness 下有 {modelOptions.length} 个模型，可搜索模型 ID 或显示名称。</small>
+          <small className="field-hint">共 {modelOptions.length} 个候选模型，可搜索或输入完整模型 ID。</small>
         </div>
         <div className="context-note">项目缺少密钥时，Foreman 会创建项目资源请求并在此处显示状态。</div>
         <details className="config-advanced">
