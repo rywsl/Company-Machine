@@ -2,7 +2,8 @@ import { groupForemanTalk, talkInboxId } from "../foreman-talk-history";
 import { orderCatalogModels } from "../model-catalog-order";
 import { foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode, type RefObject } from "react";
+import type { ForemanDraft } from "../foreman-draft";
 import type {
   Bootstrap,
   ContextReference,
@@ -272,9 +273,7 @@ export function ForemanCopilotDock({
   bootstrap,
   talk,
   turns,
-  references,
-  onRemoveReference,
-  onClearReferences,
+  draft,
   onConfigureForeman,
   onOpenRun,
   onOpenSecret,
@@ -298,9 +297,7 @@ export function ForemanCopilotDock({
   bootstrap: Bootstrap;
   talk: TalkMessage[];
   turns: Record<string, ForemanTurn>;
-  references: ContextReference[];
-  onRemoveReference: (id: string, kind: string) => void;
-  onClearReferences: () => void;
+  draft: ForemanDraft;
   onConfigureForeman: () => void;
   onOpenRun: (target: { systemId: string; runId: string; unitRunId?: string }) => void;
   onOpenSecret: (request: SecretRecord) => void;
@@ -312,22 +309,22 @@ export function ForemanCopilotDock({
   onSetPlanMode: (enabled: boolean) => Promise<void>;
   onExecutePlan: (plan: ForemanPlan) => Promise<void>;
   onClose: () => void;
-  onSend: (text: string, refs?: ContextReference[], appendToInboxId?: string) => Promise<void>;
+  onSend: (text: string, refs: ContextReference[], appendToInboxId: string | undefined, attachments: File[]) => Promise<void>;
   onAddReference: (ref: ContextReference) => void;
   onCancel: (id: string) => Promise<void>;
   onRetried: (turn: ForemanTurn, message: TalkMessage) => void;
   onUpdateForeman: (patch: { runtime?: string; model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => Promise<void>;
 }): ReactElement | null {
-  const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
+  const snapshot = useSyncExternalStore(draft.subscribe, draft.getSnapshot, draft.getSnapshot);
+  const { input: { text, mentionQuery }, attachments, references, sending, startingNewSession } = snapshot;
+  const appendToInboxId = snapshot.target?.id;
+  const setAppendToInboxId = (id?: string) => draft.update({ target: id ? { id } : undefined });
   const [cancelling, setCancelling] = useState<string>();
   const [pausing, setPausing] = useState<string>();
   const [continuing, setContinuing] = useState<string>();
   const [continueError, setContinueError] = useState<{ id: string; message: string }>();
   const [clock, setClock] = useState(() => Date.now());
   const [copiedMessageId, setCopiedMessageId] = useState<string>();
-  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
-  const [attachments, setAttachments] = useState<File[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const [composerMenu, setComposerMenu] = useState<"permission" | "harness" | "model" | "thinking" | null>(null);
   const [inlineSaving, setInlineSaving] = useState(false);
@@ -337,8 +334,6 @@ export function ForemanCopilotDock({
   const [clearMenuOpen, setClearMenuOpen] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [showCancelled, setShowCancelled] = useState(false);
-  const [startingNewSession, setStartingNewSession] = useState(false);
-  const [appendToInboxId, setAppendToInboxId] = useState<string>();
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [hiddenMessageIds, setHiddenMessageIds] = useState<Set<string>>(() => {
     try {
@@ -511,21 +506,30 @@ export function ForemanCopilotDock({
     }
   };
 
+  const canSubmit = chatReady && Boolean(text.trim() || attachments.length) && !sending && !startingNewSession && !planAction;
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!chatReady || (!text.trim() && attachments.length === 0) || sending || planAction) return;
-    setSending(true);
+    if (!canSubmit) return;
+    draft.update({ sending: true });
     try {
-      const attachmentNote = attachments.length
-        ? `\n\n附件：${attachments.map((file) => file.name).join("、")}`
-        : "";
-      await onSend(`${text.trim()}${attachmentNote}`.trim(), references, appendToInboxId);
-      setText("");
-      setAttachments([]);
-      setAppendToInboxId(undefined);
-      onClearReferences();
+      await onSend(text.trim(), references, appendToInboxId, attachments);
+      draft.sent(snapshot);
+    } catch {
+      // The App displays the send error. Leave the current draft intact for retry.
+      draft.update({ sending: false });
+    }
+  };
+
+  const startNewSession = async () => {
+    setInlineMessage("");
+    draft.update({ startingNewSession: true });
+    try {
+      await onNewSession();
+      if (draft.getSnapshot().target === snapshot.target) setAppendToInboxId(undefined);
+    } catch (cause) {
+      setInlineMessage(cause instanceof Error ? cause.message : "新建会话失败");
     } finally {
-      setSending(false);
+      draft.update({ startingNewSession: false });
     }
   };
 
@@ -573,8 +577,11 @@ export function ForemanCopilotDock({
   };
 
   const addAttachments = (files: File[]) => {
-    const accepted = files.filter((file) => file.size > 0 && !attachments.some((item) => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified));
-    if (accepted.length) setAttachments((current) => [...current, ...accepted]);
+    const next = [...attachments];
+    for (const file of files) {
+      if (file.size > 0 && !next.some(item => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified)) next.push(file);
+    }
+    if (next.length !== attachments.length) draft.update({ attachments: next });
   };
 
   const updateInline = async (patch: { runtime?: string; model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
@@ -597,15 +604,13 @@ export function ForemanCopilotDock({
   };
 
   const handleTextChange = (value: string) => {
-    setText(value);
     const match = value.match(/(?:^|\s)@([^\s@]*)$/);
-    setMentionQuery(match ? match[1] : null);
+    draft.update({ input: { text: value, mentionQuery: match ? match[1] : null } });
   };
   const selectMention = (ref: ContextReference) => {
     const match = text.match(/(?:^|\s)@([^\s@]*)$/);
     const next = match ? `${text.slice(0, match.index!)} @${ref.label} ` : `${text} @${ref.label} `;
-    setText(next);
-    setMentionQuery(null);
+    draft.update({ input: { text: next, mentionQuery: null } });
     onAddReference(ref);
   };
 
@@ -806,11 +811,8 @@ export function ForemanCopilotDock({
           <button
             type="button"
             className="text-button"
-            disabled={startingNewSession}
-            onClick={() => {
-              setStartingNewSession(true);
-              void onNewSession().finally(() => setStartingNewSession(false));
-            }}
+            disabled={startingNewSession || sending}
+            onClick={() => void startNewSession()}
             title="清除当前官方会话游标，下一条消息从新会话开始"
           >
             {startingNewSession ? "新建中…" : "新建会话"}
@@ -1103,7 +1105,11 @@ export function ForemanCopilotDock({
         onDragLeave={(event) => { if (event.currentTarget === event.target) setDragActive(false); }}
         onDrop={(event) => { event.preventDefault(); setDragActive(false); addAttachments(Array.from(event.dataTransfer.files)); }}
       >
-        <ReferenceChipBar references={references} onRemove={onRemoveReference} onClear={onClearReferences} />
+        <ReferenceChipBar
+          references={references}
+          onRemove={(id, kind) => draft.update({ references: references.filter(item => item.id !== id || item.kind !== kind) })}
+          onClear={() => draft.update({ references: [] })}
+        />
         <div className="talk-composer-shell">
           {appendToInboxId && (
             <div className="composer-append-state" role="status" aria-live="polite">
@@ -1121,7 +1127,7 @@ export function ForemanCopilotDock({
                   <button
                     type="button"
                     aria-label={`移除附件 ${file.name}`}
-                    onClick={() => setAttachments((current) => current.filter((item) => item !== file))}
+                    onClick={() => draft.update({ attachments: attachments.filter(item => item !== file) })}
                   >
                     ×
                   </button>
@@ -1139,7 +1145,7 @@ export function ForemanCopilotDock({
               placeholder={chatReady ? (appendToInboxId ? "补充当前会话的信息" : "和 Foreman 一起工作") : "先配置厂长 Harness"}
               rows={3}
             />
-            {mentionQuery !== null && <MentionPicker query={mentionQuery} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => setMentionQuery(null)} />}
+            {mentionQuery !== null && <MentionPicker query={mentionQuery} scope={scope} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => draft.update({ input: { text, mentionQuery: null } })} />}
           </div>
           <div className="talk-composer-bar">
             <button
@@ -1164,74 +1170,76 @@ export function ForemanCopilotDock({
                 event.currentTarget.value = "";
               }}
             />
-            <div className="composer-setting">
-              <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "permission" ? null : "permission")} disabled={inlineSaving || foreman.runtime_provider === "local"}>
-                {permissionLabel}
+            <div className="composer-settings">
+              <div className="composer-setting">
+                <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "permission" ? null : "permission")} disabled={inlineSaving || foreman.runtime_provider === "local"}>
+                  {permissionLabel}
+                </button>
+                {composerMenu === "permission" && (
+                  <div className="composer-settings-menu permission-menu">
+                    {foreman.runtime_provider !== "local" && <button type="button" className={executionMode === "trusted_container" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "trusted_container" })}>可信容器</button>}
+                    <button type="button" className={executionMode === "native_host" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "native_host" })}>本机 Harness</button>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                className="composer-setting-button composer-mode-button"
+                title={t(locale, planMode ? "foremanSwitchToExecution" : "foremanSwitchToPlan")}
+                disabled={Boolean(planAction || sending)}
+                onClick={() => void togglePlanMode()}
+              >
+                {planMode ? <ForemanPlanIcon /> : <span aria-hidden="true">▷</span>}
+                {t(locale, planMode ? "foremanPlanMode" : "foremanExecutionMode")}
               </button>
-              {composerMenu === "permission" && (
-                <div className="composer-settings-menu permission-menu">
-                  {foreman.runtime_provider !== "local" && <button type="button" className={executionMode === "trusted_container" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "trusted_container" })}>可信容器</button>}
-                  <button type="button" className={executionMode === "native_host" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "native_host" })}>本机 Harness</button>
-                </div>
-              )}
+              <div className="composer-setting composer-harness">
+                <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "harness" ? null : "harness")} disabled={inlineSaving}>
+                  {harnessOptions.find((item) => item.id === profile?.runtime)?.name ?? profile?.runtime ?? "Harness"}
+                </button>
+                {composerMenu === "harness" && (
+                  <div className="composer-settings-menu harness-menu">
+                    <div className="composer-settings-heading">已启用 Harness</div>
+                    {harnessOptions.length ? harnessOptions.map((item) => (
+                      <button type="button" className={profile?.runtime === item.id ? "is-selected" : ""} key={item.id}
+                        onClick={() => {
+                          const selected = bootstrap.harness_profiles?.find((candidate) => candidate.role === "foreman" && candidate.runtime === item.id);
+                          void updateInline({ runtime: item.id, model: selected?.model ?? profile?.model ?? "" });
+                        }}>
+                        <strong>{item.name}</strong>
+                        <small>{item.id}</small>
+                      </button>
+                    )) : <span className="composer-settings-empty">没有启用的 Foreman Harness</span>}
+                  </div>
+                )}
+              </div>
+              <div className="composer-setting composer-model">
+                <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "model" ? null : "model")} disabled={inlineSaving}>
+                  <strong>{foreman.model ?? profile?.model ?? "默认模型"}</strong>
+                </button>
+                {composerMenu === "model" && (
+                  <div className="composer-settings-menu model-menu">
+                    <div className="composer-settings-heading">已同步模型</div>
+                    {modelOptions.length ? modelOptions.map((item) => (
+                      <button type="button" className={(foreman.model ?? profile?.model) === item.id ? "is-selected" : ""} key={item.id} onClick={() => void updateInline({ model: item.id })}>
+                        <strong>{item.displayName ?? item.id}</strong>
+                        <small>{item.id}</small>
+                      </button>
+                    )) : <span className="composer-settings-empty">请先在 Harness 配置中同步模型</span>}
+                  </div>
+                )}
+              </div>
+              {Boolean(thinkingOptions?.length) && <div className="composer-setting composer-thinking">
+                <button type="button" className="composer-setting-button composer-thinking-button" onClick={() => setComposerMenu(composerMenu === "thinking" ? null : "thinking")} disabled={inlineSaving}>{thinkingLabel(thinkingEffort)}</button>
+                {composerMenu === "thinking" && (
+                  <div className="composer-settings-menu thinking-menu">
+                    {["", ...(thinkingOptions ?? [])].map((item) => (
+                      <button type="button" className={thinkingEffort === item ? "is-selected" : ""} key={item} onClick={() => void updateInline({ thinking_effort: item })}>{thinkingLabel(item)}</button>
+                    ))}
+                  </div>
+                )}
+              </div>}
             </div>
-            <button
-              type="button"
-              className="composer-setting-button composer-mode-button"
-              title={t(locale, planMode ? "foremanSwitchToExecution" : "foremanSwitchToPlan")}
-              disabled={Boolean(planAction || sending)}
-              onClick={() => void togglePlanMode()}
-            >
-              {planMode ? <ForemanPlanIcon /> : <span aria-hidden="true">▷</span>}
-              {t(locale, planMode ? "foremanPlanMode" : "foremanExecutionMode")}
-            </button>
-            <div className="composer-setting composer-harness">
-              <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "harness" ? null : "harness")} disabled={inlineSaving}>
-                {harnessOptions.find((item) => item.id === profile?.runtime)?.name ?? profile?.runtime ?? "Harness"}
-              </button>
-              {composerMenu === "harness" && (
-                <div className="composer-settings-menu harness-menu">
-                  <div className="composer-settings-heading">已启用 Harness</div>
-                  {harnessOptions.length ? harnessOptions.map((item) => (
-                    <button type="button" className={profile?.runtime === item.id ? "is-selected" : ""} key={item.id}
-                      onClick={() => {
-                        const selected = bootstrap.harness_profiles?.find((candidate) => candidate.role === "foreman" && candidate.runtime === item.id);
-                        void updateInline({ runtime: item.id, model: selected?.model ?? profile?.model ?? "" });
-                      }}>
-                      <strong>{item.name}</strong>
-                      <small>{item.id}</small>
-                    </button>
-                  )) : <span className="composer-settings-empty">没有启用的 Foreman Harness</span>}
-                </div>
-              )}
-            </div>
-            <div className="composer-setting composer-model">
-              <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "model" ? null : "model")} disabled={inlineSaving}>
-                <strong>{foreman.model ?? profile?.model ?? "默认模型"}</strong>
-              </button>
-              {composerMenu === "model" && (
-                <div className="composer-settings-menu model-menu">
-                  <div className="composer-settings-heading">已同步模型</div>
-                  {modelOptions.length ? modelOptions.map((item) => (
-                    <button type="button" className={(foreman.model ?? profile?.model) === item.id ? "is-selected" : ""} key={item.id} onClick={() => void updateInline({ model: item.id })}>
-                      <strong>{item.displayName ?? item.id}</strong>
-                      <small>{item.id}</small>
-                    </button>
-                  )) : <span className="composer-settings-empty">请先在 Harness 配置中同步模型</span>}
-                </div>
-              )}
-            </div>
-            {Boolean(thinkingOptions?.length) && <div className="composer-setting composer-thinking">
-              <button type="button" className="composer-setting-button composer-thinking-button" onClick={() => setComposerMenu(composerMenu === "thinking" ? null : "thinking")} disabled={inlineSaving}>{thinkingLabel(thinkingEffort)}</button>
-              {composerMenu === "thinking" && (
-                <div className="composer-settings-menu thinking-menu">
-                  {["", ...(thinkingOptions ?? [])].map((item) => (
-                    <button type="button" className={thinkingEffort === item ? "is-selected" : ""} key={item} onClick={() => void updateInline({ thinking_effort: item })}>{thinkingLabel(item)}</button>
-                  ))}
-                </div>
-              )}
-            </div>}
-            <button className="composer-submit" type="submit" disabled={!chatReady || (!text.trim() && attachments.length === 0) || sending || Boolean(planAction)} aria-label="发送给 Foreman">
+            <button className="composer-submit" type="submit" disabled={!canSubmit} aria-label="发送给 Foreman">
               {sending ? "…" : "↑"}
             </button>
           </div>

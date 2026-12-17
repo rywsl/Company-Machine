@@ -82,6 +82,7 @@ import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienc
 import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { canManageProjectUpload, isProjectUploadCard, readProjectUploadAnswer } from "./foreman-project-upload";
+import { readWebTalk, saveTalkFiles } from "./foreman-attachments";
 import { runProjectSecretValidator } from "./secret-validator";
 import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
@@ -280,7 +281,7 @@ export interface AsyncDispatchers {
   /** External workers own official Harness execution. The async control plane only persists and dispatches durable IDs. */
   foreman?: (inboxId: string, store: AsyncBusinessStore) => Promise<void> | void;
   retryForeman?: (inboxId: string, store: AsyncBusinessStore) => Promise<void> | void;
-  appendForeman?: (inboxId: string, body: string, metadata: Record<string, unknown>, store: AsyncBusinessStore) => Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined>;
+  appendForeman?: (inboxId: string, body: string, metadata: Record<string, unknown>, store: AsyncBusinessStore, attachmentDigest?: string) => Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined>;
   operator?: (runId: string, store: AsyncBusinessStore) => Promise<void> | void;
   machine?: AsyncCoordinatorOptions["machine"];
   cancelRun?: (runId: string) => Promise<void> | void;
@@ -1531,8 +1532,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (url.pathname === "/api/web/talk" && method === "POST") {
         const denied = roleDenied("foreman", "operator");
         if (denied) return denied;
-        const input = await body();
-        if (typeof input.text !== "string" || !input.text.trim()) return response({ error: "text is required" }, 400);
+        const talk = await readWebTalk(request);
+        if (talk instanceof Response) return talk;
+        const { input, files } = talk;
+        if (typeof input.text !== "string" || !input.text.trim() && !files.length) return response({ error: "text is required" }, 400);
         const feedback = typeof input.feedback === "string" && input.feedback.trim() ? input.feedback.trim() : undefined;
         const businessSystemId = typeof input.business_system_id === "string" ? input.business_system_id : undefined;
         const projectId = typeof input.project_id === "string" ? input.project_id : undefined;
@@ -1555,13 +1558,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if ((businessSystemId && targetSystemId !== businessSystemId) || (projectId && targetProjectId !== projectId)) {
             return response({ code: "SCOPE_INVALID", message: "附加会话不属于当前范围" }, 400);
           }
-          if (targetProjectId ? !(await visibleAsyncProject(targetProjectId)) : !targetSystemId || !hasWholeSystemScope(targetSystemId)) {
+          if (targetProjectId ? !(await visibleAsyncProject(targetProjectId))
+            : targetSystemId ? !hasWholeSystemScope(targetSystemId) : principal?.scoped && principal.role !== "admin") {
             return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该会话权限" }, 403);
           }
         }
         if (principal?.scoped && principal.role !== "admin" && !explicitSystemScope(principal, businessSystemId ?? "")) {
           if (!businessSystemId || !projectId) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据必须指定自己的项目" }, 403);
         }
+        if (files.length && businessSystemId && !(await visibleAsyncSystem(businessSystemId))) {
+          return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+        }
+        const upload = await saveTalkFiles(files, input.text.trim(), storage.blob);
+        if (upload instanceof Response) return upload;
         const references = Array.isArray(input.references)
           ? input.references
             .filter((item: unknown): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
@@ -1577,20 +1586,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (appendToInboxId) {
           const append = (await dispatchersPromise).appendForeman;
           if (!append) return response({ code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "目标厂长会话当前不能附加对话" }, 409);
-          const appended = await append(appendToInboxId, input.text.trim(), metadata, business);
+          const appended = await append(appendToInboxId, upload.text, metadata, business, upload.digest);
           if (!appended) return response({ code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "目标厂长会话当前不能附加对话" }, 409);
           const foremanProfile = (await business.listHarnessProfiles()).find((profile) => profile.role === "foreman");
           return response({ state: foremanProfile ? "accepted" : "waiting_foreman", setup_required: !foremanProfile, message: appended.message,
             foremanTurn: { id: appended.envelope.id, messageId: appended.message.id, status: appended.envelope.status, cancellable: appended.envelope.status === "queued", queuedAt: appended.envelope.queuedAt, businessStatus: appended.envelope.businessStatus } }, 202);
         }
-        const queued = await business.enqueueForemanTalk({ body: input.text.trim(), role: "user", metadata }, feedback && businessSystemId ? {
+        const queued = await business.enqueueForemanTalk({ body: upload.text, role: "user", metadata }, feedback && businessSystemId ? {
           businessSystemId,
           projectId,
           sourceRunId: typeof input.run_id === "string" ? input.run_id : undefined,
           artifactRefs: Array.isArray(input.artifact_refs) ? input.artifact_refs.filter((value): value is string => typeof value === "string") : [],
           materialRefs: Array.isArray(input.material_refs) ? input.material_refs.filter((value): value is string => typeof value === "string") : [],
           feedback,
-        } : undefined, true);
+        } : undefined, true, upload.digest);
         const foremanProfile = (await business.listHarnessProfiles()).find((profile) => profile.role === "foreman");
         if (!foremanProfile && foremanUnavailableGraceSeconds() === 0) await business.ensureForemanUnavailableCard(queued.envelope.id, 0);
         dispatch("foreman", queued.envelope.id, business, dispatchers);

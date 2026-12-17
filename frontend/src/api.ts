@@ -252,11 +252,18 @@ export const ensureRuntime = () => api<{ dependency: { state: string; message?: 
   method: "POST",
   headers: { "Content-Type": "application/json" },
 });
-export const sendTalk = (text: string, scope?: WebScope, references?: ContextReference[], appendToInboxId?: string) => api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ text, ...scope, ...(references?.length ? { references } : {}), ...(appendToInboxId ? { append_to_inbox_id: appendToInboxId } : {}) }),
-});
+export function sendTalk(text: string, scope?: WebScope, references?: ContextReference[], appendToInboxId?: string, files: readonly File[] = []) {
+  const message = JSON.stringify({ text, ...scope, ...(references?.length ? { references } : {}), ...(appendToInboxId ? { append_to_inbox_id: appendToInboxId } : {}) });
+  const form = files.length ? new FormData() : undefined;
+  if (form) {
+    form.set("message", message);
+    for (const file of files) form.append("files", file, file.name);
+  }
+  return api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
+    method: "POST",
+    ...(form ? { body: form } : { headers: { "Content-Type": "application/json" }, body: message }),
+  });
+}
 export const sendArtifactFeedback = (text: string, artifactRef: string, scope?: WebScope) => api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
   method: "POST",
   headers: { "Content-Type": "application/json" },

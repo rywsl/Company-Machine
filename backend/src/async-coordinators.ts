@@ -360,14 +360,14 @@ export class AsyncForemanCoordinator {
     await this.dispatch(id);
   }
 
-  async append(id: string, body: string, metadata: Record<string, unknown> = {}) {
+  async append(id: string, body: string, metadata: Record<string, unknown> = {}, attachmentDigest?: string) {
     const current = await this.options.store.getForemanMessage(id);
     if (!current || current.status === "cancelled") return undefined;
     if (["claimed", "processing"].includes(current.status)) {
       await this.options.store.pauseForemanMessage(id);
       await this.turns.get(id)?.close();
     }
-    const appended = await this.options.store.appendForemanConversation(id, body, metadata);
+    const appended = await this.options.store.appendForemanConversation(id, body, metadata, "user", attachmentDigest);
     if (!appended) return undefined;
     if (appended.envelope.status === "queued") void this.dispatchRetry(id);
     return appended;
@@ -1496,7 +1496,7 @@ export function createAsyncDispatchers(options: AsyncCoordinatorOptions) {
   return {
     foreman: (id: string) => foreman.dispatch(id),
     retryForeman: (id: string) => foreman.dispatchRetry(id),
-    appendForeman: (id: string, body: string, metadata: Record<string, unknown>) => foreman.append(id, body, metadata),
+    appendForeman: (id: string, body: string, metadata: Record<string, unknown>, _store: AsyncBusinessStore, digest?: string) => foreman.append(id, body, metadata, digest),
     cancelForeman: (id: string) => foreman.cancel(id),
     operator: (runId: string) => operator.dispatch(runId),
     cancelRun: (runId: string) => operator.cancelRun(runId),

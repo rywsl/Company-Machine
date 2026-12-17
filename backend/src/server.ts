@@ -91,6 +91,7 @@ import { IngressService } from "./ingress";
 import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryEventType } from "./delivery-webhooks";
 import { foremanUnavailableGraceSeconds, validateHumanActionAnswer } from "./human-action-cards";
 import { canManageProjectUpload, isProjectUploadCard, readProjectUploadAnswer } from "./foreman-project-upload";
+import { readWebTalk, saveTalkFiles } from "./foreman-attachments";
 import { runProjectSecretValidator } from "./secret-validator";
 import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
@@ -3797,21 +3798,26 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }));
     }
     if (url.pathname === "/api/web/talk" && request.method === "POST") {
-      const body = await readJson(request);
-      const text = typeof body.text === "string" ? body.text : body.body;
-      if (typeof text !== "string" || text.length === 0) return response({ error: "text is required" }, 400);
+      const talk = await readWebTalk(request);
+      if (talk instanceof Response) return talk;
+      const { input: body, files } = talk;
+      const content = typeof body.text === "string" ? body.text : body.body;
+      if (typeof content !== "string" || !content.trim() && !files.length) return response({ error: "text is required" }, 400);
       const scope = talkScopeMetadata(body, principal, store);
       if (scope.error) return response(scope.error, scope.status);
+      const upload = await saveTalkFiles(files, content, storage.blob);
+      if (upload instanceof Response) return upload;
+      const text = redactText(upload.text);
       const metadata = { ...(scope.metadata ?? {}) };
       const appendToInboxId = typeof metadata.append_to_inbox_id === "string" ? metadata.append_to_inbox_id : undefined;
       if (appendToInboxId) {
-        const appended = foreman.append(appendToInboxId, redactText(text), metadata);
+        const appended = foreman.append(appendToInboxId, text, metadata, upload.digest);
         if (!appended) return response({ code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "目标厂长会话当前不能附加对话" }, 409);
         return response({ ...foremanQueueState(), message: appended.message, eventCursor: store.latestEventSequence(), foremanTurn: foreman.turnState(appended.envelope) }, 202);
       }
       const improvement = improvementFromTalk(metadata);
       if (improvement) metadata.improvement_id = improvement.id;
-      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata }, true);
+      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: text, metadata }, true, upload.digest);
       for (const event of committed) events.notifyCommitted(event);
       if (improvement) events.publish("improvement.requested", { ...improvement, talk_id: message.id, foreman_inbox_id: envelope.id });
       dispatchForemanIfConfigured(envelope.id);

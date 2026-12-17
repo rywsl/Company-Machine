@@ -69,6 +69,7 @@ import { BusinessBundleExport, BusinessPackageExport, BusinessPackagePanel } fro
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
+import { createForemanDrafts } from "./foreman-draft";
 import { isProjectUploadCard } from "./project-upload";
 import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
@@ -4418,7 +4419,7 @@ export function App(): ReactElement {
     if (page === "browser" && browserPreferences.status && !(browserAuthorization ? browserPreferences.status.enabled : showBrowserWorkbench)) setPage(priorPage.current);
   }, [page, browserPreferences.status, showBrowserWorkbench, browserAuthorization]);
   const [talk, setTalk] = useState<TalkMessage[]>([]);
-  const [references, setReferences] = useState<ContextReference[]>([]);
+  const [draftForScope] = useState(createForemanDrafts);
   const [settingsSection, setSettingsSection] = useState<string>();
   const [logCategory, setLogCategory] = useState<WebLogCategory>("all");
   const [harnessConfigRole, setHarnessConfigRole] = useState<"operator" | "foreman" | null>(null);
@@ -4450,6 +4451,7 @@ export function App(): ReactElement {
   const bootstrapRequest = useRef<AbortController | null>(null);
   const logCursor = useRef<number | undefined>(undefined);
   const scopeKey = scope === "workarea" ? workarea ?? "" : "";
+  const foremanDraft = draftForScope(scopeKey);
   const registryWorkarea = Boolean(
     bootstrap?.graph.factory.nodes.find((node) => node.id === scopeKey)?.metadata?.line,
   );
@@ -5125,22 +5127,12 @@ export function App(): ReactElement {
   };
 
   const handleAskForeman = useCallback((ref: ContextReference) => {
-    setReferences((current) =>
-      current.some((item) => item.id === ref.id && item.kind === ref.kind) ? current : [...current, ref],
-    );
+    foremanDraft.addReference(ref);
     setForemanOpen(true);
     if (activeActionCardId) dismissedActionCards.current.add(activeActionCardId);
     setActiveActionCardId(null);
     setActiveSecret(null);
-  }, [activeActionCardId]);
-
-  const handleRemoveReference = useCallback((id: string, kind: string) => {
-    setReferences((current) => current.filter((item) => !(item.id === id && item.kind === kind)));
-  }, []);
-
-  const handleClearReferences = useCallback(() => {
-    setReferences([]);
-  }, []);
+  }, [activeActionCardId, foremanDraft]);
 
   const updateHarnessProfile = (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => {
     setBootstrap((current) => {
@@ -5239,12 +5231,13 @@ export function App(): ReactElement {
     [layout],
   );
 
-  const sendToForeman = async (text: string, attachedRefs?: ContextReference[], appendToInboxId?: string) => {
+  const sendToForeman = async (text: string, attachedRefs?: ContextReference[], appendToInboxId?: string, attachments?: File[]) => {
     try {
       const referencedScopes = new Set((attachedRefs ?? []).map((reference) => reference.businessSystemId).filter(Boolean));
       const refScope = referencedScopes.size === 1 ? [...referencedScopes][0] : undefined;
       const targetScope = referencedScopes.size > 1 ? undefined : refScope ? { business_system_id: refScope } : activeWebScope();
-      const response = await sendTalk(text, targetScope, attachedRefs, appendToInboxId);
+      const response = await sendTalk(text, targetScope, attachedRefs, appendToInboxId, attachments);
+      if (liveEventCursor.current?.scopeKey !== scopeKey) return;
       if (response.foremanTurn) rememberTurn(response.foremanTurn);
       setTalk((items) => (items.some((item) => item.id === response.message.id) ? items : [...items, response.message]));
     } catch (cause) {
@@ -5499,16 +5492,15 @@ export function App(): ReactElement {
       {foremanOpen && bootstrap && (
         <div className="global-foreman-overlay">
           <ForemanCopilotDock
+            key={scopeKey}
             open={foremanOpen}
             scopeTitle="全局工厂"
             scope={activeWebScope()}
             bootstrap={bootstrap}
             talk={scopeReady ? [...talk, ...Object.values(liveReplies)] : []}
             turns={scopeReady ? foremanTurns : {}}
-            references={references}
+            draft={foremanDraft}
             onOpenRun={setForemanRun}
-            onRemoveReference={handleRemoveReference}
-            onClearReferences={handleClearReferences}
             onAddReference={handleAskForeman}
             onConfigureForeman={openForemanConfig}
             onOpenSecret={setActiveSecret}

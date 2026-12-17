@@ -1,7 +1,8 @@
 import { sqliteEventIndexes } from "./sqlite-event-log";
+import { addAttachment, attachmentKey } from "./foreman-attachments";
 import { localProfileOverride } from "./platform-settings";
 import { buildInClause } from "./sql";
-import { assetWindowQueries, runUnitQuery, runWindowQueries, runWindowResult, type RunWindow } from "./web-windows";
+import { assetTypeCondition, assetWindowQueries, runUnitQuery, runWindowQueries, runWindowResult, type AssetFilter, type RunWindow } from "./web-windows";
 import { callRegistration, verifyRegistration, originalReceipt, confirmExisting, sharedFileGrant, permittedInputFile, type RegistrationRow } from "./machine-call-receipt";
 import { claimedCapability, policyChangeCard, pauseActiveUnits, readyAfterWait, resumePausedRun, resumePausedUnits, currentPermissionWait, retireOperatorWaits } from "./permission-wait";
 import { answersForAttempt, pendingQuestion, questionAnswer, questionByInbox, questionCardInput, questionHistory, questionPayload,
@@ -3661,7 +3662,7 @@ export class SqliteStore {
     }).immediate();
   }
 
-  enqueueForemanTalk(input: Parameters<SqliteStore["addTalkMessage"]>[0], humanChat = false): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } {
+  enqueueForemanTalk(input: Parameters<SqliteStore["addTalkMessage"]>[0], humanChat = false, attachmentDigest?: string): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } {
     return this.db.transaction(() => {
       const reviewEvents: Event[] = [];
       if (humanChat) {
@@ -3677,6 +3678,7 @@ export class SqliteStore {
       const message = this.addTalkMessage(input);
       this.bridgeHumanTalk(message.id, message.body, "human");
       const envelope = this.queueForemanMessage(message.id, message.body);
+      if (attachmentDigest) this.setPlatformRecord(attachmentKey(envelope.id), addAttachment(attachmentDigest));
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
       this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
       const events = [
@@ -3708,12 +3710,21 @@ export class SqliteStore {
     this.appendForemanConversation(link.origin_id, setupReviewReceipt(link.stage_key, outcome), { setup_review_id: reviewId }, "system");
   }
 
-  appendForemanConversation(id: string, body: string, metadata: Record<string, unknown> = {}, role: "user" | "system" = "user"): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined {
+  private inheritTalkAttachments(from: string, to: string) {
+    const grant = this.getPlatformRecord(attachmentKey(from));
+    if (grant) this.setPlatformRecord(attachmentKey(to), grant.value);
+  }
+
+  appendForemanConversation(id: string, body: string, metadata: Record<string, unknown> = {}, role: "user" | "system" = "user", attachmentDigest?: string): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } | undefined {
     return this.db.transaction(() => {
       const current = this.db.query<{ id: string; message_id: string; text: string; status: ForemanEnvelope["status"] }>(
         "SELECT id,message_id,text,status FROM foreman_outbox WHERE id=?",
       ).get(id);
       if (!current || current.status === "cancelled") return undefined;
+      if (attachmentDigest) {
+        const key = attachmentKey(id);
+        this.setPlatformRecord(key, addAttachment(attachmentDigest, this.getPlatformRecord(key)?.value));
+      }
       const original = this.db.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const sourceMetadata = parseJson(original?.metadata);
       const message: TalkMessage = {
@@ -3967,6 +3978,7 @@ export class SqliteStore {
       const failure = cancelledRetryFailure(id, message, context, run && this.db.query<RetryResultContext>(retryResultContext).get(run.id));
       if (failure) return failure;
       const queued = this.enqueueForemanTalk(retryCancelledInput(message, id));
+      this.inheritTalkAttachments(id, queued.envelope.id);
       if (signal) {
         const next = queued.envelope.id;
         const at = this.timestamp();
@@ -4974,6 +4986,7 @@ export class SqliteStore {
       }
       const metadata = parseJson(owner.metadata);
       const queued = live ? undefined : this.enqueueForemanTalk(planExecutionInput(plan, metadata));
+      if (queued) this.inheritTalkAttachments(inboxId, queued.envelope.id);
       const retired: Event[] = [];
       if (queued && owner.status === "queued") {
         // The replacement owns execution. A disconnected source must leave the dispatch queue atomically.

@@ -177,11 +177,11 @@ export class ForemanCoordinator {
     return this.turnState(resumed.foremanTurn);
   }
 
-  append(id: string, body: string, metadata: Record<string, unknown> = {}) {
+  append(id: string, body: string, metadata: Record<string, unknown> = {}, attachmentDigest?: string) {
     const current = this.options.store.getForemanMessage(id);
     if (!current || current.status === "cancelled") return undefined;
     if (current.status === "claimed" && this.turns.has(id)) this.pause(id);
-    const appended = this.options.store.appendForemanConversation(id, body, metadata);
+    const appended = this.options.store.appendForemanConversation(id, body, metadata, "user", attachmentDigest);
     if (!appended) return undefined;
     for (const event of appended.events) this.options.events.notifyCommitted(event);
     if (appended.envelope.status === "queued") void this.dispatchRetry(id);
