@@ -497,7 +497,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const eventStreams = new AbortController();
   let uploadWarehouse: Warehouse | undefined;
   const uploads = () => uploadWarehouse ??= new Warehouse(storageRoot, store.db, store.clock, new RandomIds(), storage.blob);
-  let runtime = options.runtime ?? selectedContainerProvider();
+  let runtime: RuntimeProbe | ContainerProvider = options.runtime ?? selectedContainerProvider();
   const machineWeb = new MachineWebPlatform({root:storageRoot, store, blob:storage.blob, provider:() => {
     if (!("open" in runtime)) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE","当前环境缺少 Machine 容器运行时");
     return runtime as ContainerProvider;

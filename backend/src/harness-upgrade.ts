@@ -44,7 +44,7 @@ async function publish(store: Store, runtime: OfficialHarnessName, env: NodeJS.P
   if ("sync" in store) {
     const db = store.sync.db;
     return db.transaction(() => {
-      const rows = db.query<Row, [string]>(selectProfiles).all(runtime);
+      const rows = db.query<Row>(selectProfiles).all(runtime);
       const selected = targets(runtime, rows, store.sync.getPlatformRecord("platform_settings")?.value, env);
       check();
       if (!result) return [];

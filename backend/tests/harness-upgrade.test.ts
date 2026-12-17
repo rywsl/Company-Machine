@@ -16,6 +16,12 @@ const image = repository + ":upgrade-fixture@sha256:" + "2".repeat(64);
 const custom = "private.invalid/foreman-codex@sha256:" + "3".repeat(64);
 const versions = { "codex-acp": "1.2.3", "@openai/codex": "4.5.6" };
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 function fixture(mode: "sync" | "async", buildHarnessImage: HarnessImageBuilder, acpSpawn?: AcpSpawn) {
   const root = mkdtempSync(join(tmpdir(), "mao-harness-upgrade-test-"));
   const db = join(root, "factory.db");
@@ -51,8 +57,8 @@ function fixture(mode: "sync" | "async", buildHarnessImage: HarnessImageBuilder,
 for (const mode of ["sync", "async"] as const) describe(mode, () => {
   test("upgrades only managed container profiles and coalesces concurrent requests", async () => {
     let calls = 0;
-    const started = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
+    const started = deferred();
+    const release = deferred();
     const f = fixture(mode, async (provider, runtime) => {
       calls++;
       started.resolve();
@@ -108,7 +114,8 @@ for (const mode of ["sync", "async"] as const) describe(mode, () => {
   });
 
   test("cancels obsolete verification probes only after a successful upgrade", async () => {
-    const start = Promise.withResolvers<void>();
+    const start = deferred();
+    const killed = deferred();
     const probe = replay("codex", (rpc, ctx) => {
       if (rpc.method !== "session/prompt") return;
       expect(ctx.options.containerImage).toBe(old);
@@ -119,7 +126,10 @@ for (const mode of ["sync", "async"] as const) describe(mode, () => {
     const f = fixture(mode, async () => {
       if (!attempts++) throw new Error("simulated build failure");
       return { image, versions };
-    }, probe.acpSpawn);
+    }, async (...args) => {
+      const child = await probe.acpSpawn(...args);
+      return { ...child, async kill() { await child.kill(); killed.resolve(); } };
+    });
     try {
       await f.scope("container");
       await f.configure("operator", { image: old });
@@ -131,7 +141,7 @@ for (const mode of ["sync", "async"] as const) describe(mode, () => {
       expect((await f.upgrade()).status).toBe(502);
       expect(probe.launches[0].killed).toBe(false);
       expect((await f.upgrade()).status).toBe(200);
-      await Bun.sleep(0);
+      await killed.promise;
       probe.check(true);
       if ("claimForemanExecution" in store) {
         const requestedAt = (prior.verification as { checkedAt: string }).checkedAt;
