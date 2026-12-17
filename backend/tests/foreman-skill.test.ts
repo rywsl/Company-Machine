@@ -45,6 +45,17 @@ test("the Foreman mailbox helper uses the exact id/op protocol and reads its rec
   }
 });
 
+test("local project requests require an explicit upload input without choices or operator linkage", () => {
+  const request = { kind: "question", summary: "请提供原始脚本", input: "project_upload", requestId: "scripts" };
+  expect(foremanQuestionFromSignal(request)).toEqual({ summary: request.summary, input: request.input,
+    requestId: request.requestId, options: [], allowCustomInput: false });
+  for (const extra of [{ input: "folder" }, { allow_custom: true }, { signalId: "signal" }, { decisionKey: "choice" },
+    { options: [{ value: "one", label: "一个" }] }]) {
+    expect(foremanQuestionFromSignal({ ...request, ...extra })).toBeUndefined();
+  }
+  expect(foremanQuestionFromSignal({ kind: "question", summary: "上传本地项目" })).toBeUndefined();
+});
+
 test("the Foreman mailbox accepts structured operator questions and unwraps nested signal metadata", async () => {
   let question: unknown;
   let accepted = false;

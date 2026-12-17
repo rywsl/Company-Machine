@@ -51,7 +51,7 @@ export interface ForemanPlanRow {
   review_token: string | null; execution_id: string | null;
 }
 
-export const planOwnerQuery = `SELECT t.claim_token,t.status,t.queue_seq,m.metadata
+export const planOwnerQuery = `SELECT t.claim_token,t.status,t.business_reason,t.queue_seq,m.metadata
   FROM foreman_outbox t JOIN business_talk_messages m ON t.message_id=m.id WHERE t.id=?`;
 
 // Once paused or reclaimed, the original turn resumes from the approved plan

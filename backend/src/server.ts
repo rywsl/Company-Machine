@@ -86,6 +86,7 @@ import { RuntimeRevisionStore, validateOperatorSandboxGrant } from "./runtime-re
 import { IngressService } from "./ingress";
 import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryEventType } from "./delivery-webhooks";
 import { foremanUnavailableGraceSeconds, validateHumanActionAnswer } from "./human-action-cards";
+import { canManageProjectUpload, isProjectUploadCard, readProjectUploadAnswer } from "./foreman-project-upload";
 import { runProjectSecretValidator } from "./secret-validator";
 import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
@@ -714,6 +715,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     research: foremanResearch,
     prepareSources: options.foreman?.prepareSources ?? prepareSources,
     foremanWorkspaceRoot: join(storageRoot, "foreman", "workspaces"),
+    projectUploadBlob: storage.blob,
     registerRepository,
     captureProjectSource: (workspace, directory, container, repoUrl) => captureAuthoredProjectSource(storage.blob, workspace, directory, container, repoUrl),
     checkoutAuthoredProject: async (workspace, container, id, input) => {
@@ -2738,9 +2740,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (humanActionPath && request.method === "POST" && humanActionPath[1]) {
       const card = store.listHumanActionCards(500).find((item) => item.id === humanActionPath[1]);
       if (!card) return response({ error: "human action card was not found" }, 404);
-      if (principal?.scoped && card.businessSystemId && !canAccessSystem(principal, card.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
+      const uploadCard = isProjectUploadCard(card);
+      if (uploadCard ? !canManageProjectUpload(card, foremanMailboxRequests.has(request), principal)
+        : principal?.scoped && card.businessSystemId && !canAccessSystem(principal, card.businessSystemId)) {
+        return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
+      }
       const action = humanActionPath[2];
-      const input = await readJson(request);
+      const upload = uploadCard && action === "answer"
+        ? await readProjectUploadAnswer(request, card, store.timestamp(), storage.blob, response) : undefined;
+      if (upload instanceof Response) return upload;
+      const input = upload ?? await readJson(request);
       const constitutionCard = card.kind === "constitution_proposal";
       if (constitutionCard && (principal?.role !== "admin" || !authenticatedConstitutionAdministrator(request) || foremanMailboxRequests.has(request))) {
         return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
@@ -2810,7 +2819,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           return response({ error: "capability card claim is invalid or expired" }, 409);
         }
         let safeAnswer: Record<string, unknown>;
-        try { safeAnswer = validateHumanActionAnswer(card, input.answer); }
+        try { safeAnswer = upload?.answer ?? validateHumanActionAnswer(card, input.answer); }
         catch (error) { return response({ code: error instanceof Error ? error.message : "HUMAN_ACTION_ANSWER_INVALID", message: "人工事项回答格式无效" }, 400); }
         if (safeAnswer.action === "defer" || card.kind === "foreman_unavailable" && safeAnswer.action === "acknowledge") {
           const deferred = store.deferHumanActionCard(card.id, token, by);

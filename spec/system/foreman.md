@@ -11,6 +11,9 @@
 - 实现：`backend/src/db.ts#retryCancelledForemanTurn`
 - 实现：`backend/src/async-db.ts#retryCancelledForemanTurn`
 - 实现：`backend/src/operator-question.ts#questionCardInput`
+- 实现：`backend/src/foreman-mailbox.ts#foremanQuestionFromSignal`
+- 实现：`backend/src/foreman-project-upload.ts#readProjectUploadAnswer`
+- 实现：`backend/src/authored-project-source.ts#archiveUploadedProject`
 - 实现：`backend/src/db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/async-db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
@@ -23,6 +26,8 @@
 ## 3. 接口
 
 厂长读取 `MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md`，使用 `foreman-mailbox.mjs` 提交操作。源码工作区由 `MAO_FOREMAN_WORKSPACE` 指定。`project.register` 登记项目，`project.source.checkout` 与 `project.source.publish` 管理源码版本。
+
+厂长先根据用户目标判断是否需要本地项目。仅在需要时调用 `operator.signal`，传入 `kind=question`、`input=project_upload` 和说明用途的 `summary`，可附 `detail`、`requestId`。上传请求不与选择题、工位信号或决定键混用。收到暂停回执后等待用户。
 
 ## 4. 数据格式
 
@@ -40,6 +45,8 @@
 6. 两个控制面都按项目列明脱敏仓库和可用的只读来源。计划轮不指示下载。容器会话只获得挂载路径，异步接入按来源和上传摘要核对文件，无法核对时仅报告来源不可用。退出和取消时释放临时目录。
 7. 单独取消厂长轮次时，撤销原领取权、未决卡片和专属会话，保留待处理的工位等待。取消结果和最近取消列表均返回 `retryAvailable`。可重试时通过 `POST` 请求 `retryPath`，否则读取 `retryReason`。重试再次核验身份、原运行、工位尝试和等待，沿用同一信号与动作并关联新收件箱。重复提交复用新轮次。业务暂停期间仍可重试绑定原工位的等待并办理答复，办理成功的信号立即结清，工位等业务继续后才能派发。已经执行成功的业务操作回执保留，已作废卡片的待处理回执不再复用。
 
+8. 上传答复必须来自有效领取人提交的文件。控制面检查相对路径、排除私密文件和依赖目录，归档后把摘要和文件数关联到原卡。重复提交同一归档只恢复一次，内容冲突时拒绝替换。仅原轮次及经审批移交的执行轮次可以读取，须匹配业务系统和项目，并核验归档摘要。解包目录由本轮使用，容器只读挂载，退出时清理。上传不登记项目，不改变计划授权。执行获准后由厂长按需将源码复制到工作区子目录并登记或发布。
+
 本机厂长执行时，可为当前项目登记的公开 HTTPS GitHub 仓库准备源码。先复用已缓存的来源。仅在缺少 Git 和本地缓存时，读取 GitHub 默认分支并下载 ZIP。计划轮、容器轮、其他仓库和仅检查来源可用性的调用不触发此下载。下载随轮次取消，失败时在来源事实中报告原因，仍允许厂长协调其他来源。
 
 Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万个条目。拒绝跨目录、重复路径、链接、特殊文件、Git 内部目录和平台缓存元数据。只有解压和校验成功后才发布缓存。归档来源以 `archive:sha256:` 标记版本，本机账号可用实际目录，容器只获得挂载位置。
@@ -55,7 +62,10 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 - 验收：`backend/tests/foreman-cancelled.test.ts#cancelling a Foreman wait revokes old claims and retries the same question or permission in a new inbox`
 - 验收：`backend/tests/operator-handoff.test.ts#question cards separate identical text across rounds and replay the same named request`
 - 验收：`backend/tests/foreman-skill.test.ts#the Foreman mailbox helper uses the exact id/op protocol and reads its receipt`
+- 验收：`backend/tests/foreman-skill.test.ts#local project requests require an explicit upload input without choices or operator linkage`
 - 验收：`backend/tests/foreman.test.ts#applies a container Foreman mailbox request within its intake scope`
+- 验收：`backend/tests/foreman-project-upload.test.ts#sync and async local project cards archive only uploaded sources and resume the same inbox once`
+- 验收：`backend/tests/foreman.test.ts#Foreman uploads stay with the requesting conversation and its approved plan`
 - 验收：`backend/tests/foreman-plan-turn.test.ts#native approval unlocks mailbox writes while preserving reads during planning`
 - 验收：`backend/tests/foreman-sources.test.ts#async intake supplies scoped repository facts and only mounts authenticated uploads`
 - 验收：`backend/tests/foreman-sources.test.ts#Foreman source preparation redacts credentials and releases mounts even after cancellation`

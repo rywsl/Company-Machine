@@ -92,6 +92,7 @@ export interface AsyncCoordinatorOptions {
   registerAuthoredProject?: RegisterAuthoredProject;
   publishAuthoredProject?: PublishAuthoredProject;
   prepareSources?: PrepareProjectSources;
+  projectUploadBlob?: Pick<BlobProvider, "get">;
   foremanWorkspaceRoot?: string;
   factoryRoot?: string;
   research?: ForemanResearchGateway;
@@ -470,9 +471,12 @@ export class AsyncForemanCoordinator {
       // ordinary execution mode instead of reopening a stale plan review.
       const planMode = planning && !plan.isExecuting;
       const sourceProject = !readOnlyResult && projectId ? projects.find(project => project.id === projectId) : undefined;
+      const locale = getActivePlatformSettings().promptLocale;
       const sourceTask = await turn.wait(sources.prepare(
         sourceProject && { ...sourceProject, sources: await store.listForemanSources(sourceProject.id) }, systemId,
-        Boolean(profile.image), planMode, this.options.prepareSources, getActivePlatformSettings().promptLocale, credential?.value));
+        Boolean(profile.image), planMode, this.options.prepareSources, locale, credential?.value))
+        + (readOnlyResult ? "" : await turn.wait(sources.prepareUploads(store.db, this.options.projectUploadBlob,
+          { inboxId: id, systemId, projectId }, Boolean(profile.image), locale)));
       const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
       const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
@@ -481,6 +485,7 @@ export class AsyncForemanCoordinator {
       const originalQuestion = typeof metadata.signal_id === "string" && metadata.signal_kind === "question"
         ? await store.getPendingOperatorQuestion(id, metadata.signal_id) : undefined;
       const createQuestionCard = async (question: ForemanQuestion) => {
+        if (question.input === "project_upload" && (readOnlyResult || !this.options.projectUploadBlob)) throw new Error("FOREMAN_QUESTION_UPLOAD_UNAVAILABLE");
         if (question.signalId && (!plan.canWrite || readOnlyResult || question.signalId !== metadata.signal_id)) {
           throw new Error("OPERATOR_QUESTION_UNAVAILABLE");
         }
@@ -570,7 +575,6 @@ export class AsyncForemanCoordinator {
       const recovering = envelope.businessReason === "worker-stale-recovered";
       const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId }))
         .map(({ role, body }) => ({ role, body: redactForemanText(body, credential?.value) }));
-      const locale = getActivePlatformSettings().promptLocale;
       const system = systemId ? await store.getBusinessSystem(systemId) : undefined;
       const decisionRows = await store.listForemanDecisions(foremanPlanScope({ business_system_id: systemId, project_id: projectId }));
       const decisionState = foremanDecisionContext(decisionRows);

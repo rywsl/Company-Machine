@@ -84,8 +84,11 @@ export function questionCardInput(inboxId: string, question: ForemanQuestion, hi
   businessSystemId?: string, projectId?: string, row?: QuestionRow | null) {
   const { summary, detail, options, decisionKey, signalId, requestId } = question;
   const linked = pendingQuestion(row);
-  const allowCustomInput = question.allowCustomInput ?? linked?.allowCustomInput ?? true;
-  const content = digestBytes(canonicalBytes([summary, detail ?? null, options, allowCustomInput, signalId ?? null]));
+  const upload = question.input === "project_upload";
+  if (upload && (options.length || question.allowCustomInput || signalId || decisionKey)) throw new Error("FOREMAN_QUESTION_UPLOAD_INVALID");
+  const allowCustomInput = upload ? false : question.allowCustomInput ?? linked?.allowCustomInput ?? true;
+  // Preserve the digest of existing choice cards across upgrades.
+  const content = digestBytes(canonicalBytes([summary, detail ?? null, options, allowCustomInput, signalId ?? null, ...(upload ? [question.input] : [])]));
   const previous = history.find(card => requestId && card.payload.requestId === requestId && card.status === "answered");
   if (previous) {
     if (previous.payload.content !== content) throw new Error("FOREMAN_QUESTION_REQUEST_CONFLICT");
@@ -102,9 +105,11 @@ export function questionCardInput(inboxId: string, question: ForemanQuestion, hi
   const round = active ? Number(active.payload.round) : history.length + 1;
   const key = digestBytes(canonicalBytes([inboxId, round, requestId ?? content]));
   return { input: { kind: "foreman_question" as const, title: summary, summary, detail, businessSystemId, projectId, sourceRef: inboxId,
-    payload: { options, allowCustomInput, round, content, ...(requestId && { requestId }), ...(decisionKey && { decisionKey }),
+    payload: { options, allowCustomInput, round, content, ...(upload && { input: question.input }), ...(requestId && { requestId }), ...(decisionKey && { decisionKey }),
       ...(linked && { operatorSignalId: linked.signalId, operatorAttempt: linked.attempt }) },
-    answerSchema: { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
+    answerSchema: upload
+      ? { type: "object", required: ["files", "paths"], properties: { files: { type: "array", items: { type: "string", format: "binary" } }, paths: { type: "array", items: { type: "string" } } } }
+      : { type: "object", required: ["action", "value"], properties: { action: { enum: ["select"] }, value: { type: "string" } } },
     idempotencyKey: "foreman-question:" + key } };
 }
 
