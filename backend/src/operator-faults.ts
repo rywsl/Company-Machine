@@ -260,6 +260,8 @@ export function operatorFaultSignal(unit: BusinessUnit, run: UnitRun, details: O
 }
 
 function faultSummary(reason: string): string {
+  if (reason === "codex-acp-missing-openai-api-key") return "Codex 会话缺少 OPENAI_API_KEY";
+  if (reason === "codex-acp-system-error") return "Codex 会话报告系统错误";
   if (reason.startsWith("operator-output-gate-")) return "Operator 产出未通过业务验收";
   if (reason.startsWith("machine-")) return "Machine 运行需要处理";
   if (reason === "operator-runtime-unavailable" || reason === "operator-image-unavailable") return "Operator 执行环境暂不可用";
@@ -272,6 +274,7 @@ export function unitFaultDetails(unit: BusinessUnit, run: UnitRun): OperatorFaul
   const error = run.error;
   if (!error || error === "predecessor-failed") return;
   const known = waitingFaultReasons.some((reason) => reason === error)
+    || error === "codex-acp-missing-openai-api-key" || error === "codex-acp-system-error"
     || error === "worker-stale-recovered" || error === "CONTROL_PLANE_RESTART"
     || /^operator-output-gate-(invalid|kind-mismatch|file-required)$/.test(error);
   if (!known && run.status !== "failed" && run.status !== "blocked") return;
