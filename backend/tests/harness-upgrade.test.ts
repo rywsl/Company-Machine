@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,8 @@ import { createAsyncApp } from "../src/async-server";
 import { createApp } from "../src/server";
 import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { upgradedImageKey, type HarnessImageBuilder } from "../src/harness-upgrade";
+import { replay } from "./harness-matrix/replay";
+import type { AcpSpawn } from "../src/acp";
 
 const repository = "localhost/mao-managed/foreman-codex";
 const old = repository + "@sha256:" + "1".repeat(64);
@@ -14,21 +16,22 @@ const image = repository + ":upgrade-fixture@sha256:" + "2".repeat(64);
 const custom = "private.invalid/foreman-codex@sha256:" + "3".repeat(64);
 const versions = { "codex-acp": "1.2.3", "@openai/codex": "4.5.6" };
 
-function fixture(mode: "sync" | "async", buildHarnessImage: HarnessImageBuilder) {
+function fixture(mode: "sync" | "async", buildHarnessImage: HarnessImageBuilder, acpSpawn?: AcpSpawn) {
   const root = mkdtempSync(join(tmpdir(), "mao-harness-upgrade-test-"));
   const db = join(root, "factory.db");
   const health = async () => ({ available: true, executable: "test", platform: "linux", machine: null, rootless: true });
   const runtime = Object.assign(new PodmanProvider({ runner: async () => { throw new Error("unexpected container command"); } }),
-    { ensureReady: health, health });
+    { ensureReady: health, health, async findLocalImageWithExecutable(candidate: string) { return candidate; } });
   const open = () => mode === "sync"
-    ? createApp({ dbPath: db, legacyPath: db, storageRoot: root, dispatchWork: false, runtime, buildHarnessImage })
+    ? createApp({ dbPath: db, legacyPath: db, storageRoot: root, dispatchWork: false, runtime, buildHarnessImage, operator: { acpSpawn } })
     : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://" + db },
-        runtime, buildHarnessImage, dispatchers: {} });
+        runtime, buildHarnessImage, acpSpawn, dispatchers: {} });
   let app = open();
   const call = (path: string, body: object, method = "POST", headers: Record<string, string> = {}) =>
     app.fetch(new Request("http://localhost" + path, { method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...headers } }));
   return {
     get store() { return app.store; },
+    verify: () => call("/api/web/harnesses/verify", { profile_id: "operator:codex" }),
     scope: (codex: "container" | "local") => call("/api/v1/platform/settings", { runtime: { provider: "podman" }, acp: { scope: { codex } } }, "PATCH"),
     configure: async (role: string, fields: Record<string, unknown>) => {
       const result = await call("/api/web/harnesses/configure", { runtime: "codex", role, model: "fixture", execution_mode: "trusted_container", ...fields });
@@ -45,8 +48,8 @@ function fixture(mode: "sync" | "async", buildHarnessImage: HarnessImageBuilder)
   };
 }
 
-for (const mode of ["sync", "async"] as const) {
-  test(`${mode} upgrades only managed container profiles and coalesces concurrent requests`, async () => {
+for (const mode of ["sync", "async"] as const) describe(mode, () => {
+  test("upgrades only managed container profiles and coalesces concurrent requests", async () => {
     let calls = 0;
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -95,13 +98,54 @@ for (const mode of ["sync", "async"] as const) {
         }
       }
       if (inbox && "getForemanExecution" in store) expect((await store.getForemanExecution(inbox))?.profile.image).toBe(old);
+      expect(await f.configure("operator", { profile_id: "operator:codex:custom", model: "changed" })).toMatchObject({ image: custom });
+      expect(await f.configure("operator", { model: "changed", harness_access: "full_container" })).toMatchObject({ image, harness_access: "full_container" });
+      expect(await f.configure("operator", { model: "next" })).toMatchObject({ image, harness_access: "full_container" });
     } finally {
       release.resolve();
       await f.close();
     }
   });
 
-  test(`${mode} preserves the previous deployment on failure and refuses unsafe upgrades`, async () => {
+  test("cancels obsolete verification probes only after a successful upgrade", async () => {
+    const start = Promise.withResolvers<void>();
+    const probe = replay("codex", (rpc, ctx) => {
+      if (rpc.method !== "session/prompt") return;
+      expect(ctx.options.containerImage).toBe(old);
+      start.resolve();
+      return true;
+    });
+    let attempts = 0;
+    const f = fixture(mode, async () => {
+      if (!attempts++) throw new Error("simulated build failure");
+      return { image, versions };
+    }, probe.acpSpawn);
+    try {
+      await f.scope("container");
+      await f.configure("operator", { image: old });
+      expect((await f.verify()).status).toBe(202);
+      await start.promise;
+      const store = await f.store;
+      const prior = (await store.listHarnessProfiles())[0];
+      expect(prior.verification).toMatchObject({ state: "requested" });
+      expect((await f.upgrade()).status).toBe(502);
+      expect(probe.launches[0].killed).toBe(false);
+      expect((await f.upgrade()).status).toBe(200);
+      await Bun.sleep(0);
+      probe.check(true);
+      if ("claimForemanExecution" in store) {
+        const requestedAt = (prior.verification as { checkedAt: string }).checkedAt;
+        expect(await store.markHarnessVerification(prior.id, "verified", "late result", undefined, { requestedAt })).toBeUndefined();
+      }
+      const latest = (await store.listHarnessProfiles())[0];
+      expect(latest.image).toBe(image);
+      expect((latest.verification as { state?: string } | undefined)?.state).toBeUndefined();
+    } finally {
+      await f.close();
+    }
+  });
+
+  test("preserves the previous deployment on failure and refuses unsafe upgrades", async () => {
     let calls = 0;
     const f = fixture(mode, async () => {
       calls++;
@@ -138,7 +182,7 @@ for (const mode of ["sync", "async"] as const) {
     }
   });
 
-  test(`${mode} persists a preinstalled Harness digest across restart`, async () => {
+  test("persists a preinstalled Harness digest across restart", async () => {
     let calls = 0;
     const f = fixture(mode, async () => ({ image: calls++ ? old : image, versions }));
     try {
@@ -161,4 +205,4 @@ for (const mode of ["sync", "async"] as const) {
       await f.close();
     }
   });
-}
+});

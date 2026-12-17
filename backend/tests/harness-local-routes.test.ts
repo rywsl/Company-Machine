@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,8 +30,8 @@ function localFixture(mode: "sync" | "async") {
   };
 }
 
-for (const mode of ["sync", "async"] as const) {
-  test(`${mode} detects local Harnesses and verifies adapter installation without exposing paths`, async () => {
+for (const mode of ["sync", "async"] as const) describe(mode, () => {
+  test("detects local Harnesses and verifies adapter installation without exposing paths", async () => {
     const f = localFixture(mode);
     try {
       const executable = join(f.root, "cli.mjs");
@@ -70,7 +70,7 @@ for (const mode of ["sync", "async"] as const) {
     }
   });
 
-  test(`${mode} restricts local Harness inspection and installation to administrators`, async () => {
+  test("restricts local Harness inspection and installation to administrators", async () => {
     const f = localFixture(mode);
     const prev = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };
     try {
@@ -89,4 +89,4 @@ for (const mode of ["sync", "async"] as const) {
       await f.close();
     }
   });
-}
+});

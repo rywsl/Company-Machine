@@ -573,10 +573,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (!health.available) throw new Error(`${provider} runtime unavailable: ${health.reason ?? "unknown"}`);
   };
   let stopped = false;
-  const upgradeHarness = createHarnessUpgrade({
-    provider: () => !stopped && "resolveImage" in runtime ? runtime : undefined,
-    ensureRuntime, build: options.buildHarnessImage, response,
-  });
   const managedDefault = (id: string) => upgradedImage(id, store.getPlatformRecord(upgradedImageKey(id))?.value.image);
   let imageRetry: ReturnType<typeof setTimeout> | undefined;
   const imageResolvers = new WeakMap<ContainerProvider, ManagedHarnessImageResolver>();
@@ -634,6 +630,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const imagePreparation = (transport?: { spawn?: OfficialSpawn; acpSpawn?: AcpSpawn }) =>
     options.runtime && "resolveImage" in options.runtime || !(transport?.spawn || transport?.acpSpawn) ? prepareHarnessImage : undefined;
   const verificationJobs = new Map<string, AbortController>();
+  const upgradeHarness = createHarnessUpgrade({
+    provider: () => !stopped && "resolveImage" in runtime ? runtime : undefined,
+    ensureRuntime, build: options.buildHarnessImage, response, verificationJobs,
+  });
   const databasePath = (path: string) => path === ":memory:" ? path : resolve(path);
   const archiveRoutesAvailable = store.dbPath !== ":memory:" && storage.config.state === "sqlite";
   let archiveApp: Promise<import("./async-server").AsyncBusinessApp> | undefined;
@@ -744,6 +744,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   };
   const operator = new OperatorCoordinator({
+    factoryRoot: storageRoot,
     skills: operatorSkills,
     machineDevelopment:machineWeb.development,
     authoredMachines: new AuthoredMachineRuntime({ provider: () => {
@@ -3566,19 +3567,20 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const currentProfile = previousProfiles.find((item) => item.id === profileId);
       if (currentProfile && (currentProfile.role !== body.role || currentProfile.runtime !== definition.id)) return response({ error: "profile_id belongs to a different role or runtime" }, 409);
       const deploymentImage = body.role === "foreman" ? defaultTrustedForemanImage() : undefined;
-      const image = executionMode === "native_host" ? undefined : requestedImage || deploymentImage;
+      const binding = requestedImage || (body.image === undefined ? currentProfile?.image : undefined) || deploymentImage;
+      const image = executionMode === "native_host" ? undefined : binding || managedDefault(definition.id);
       const requestedHarnessAccess = body.harness_access === undefined ? undefined : body.harness_access;
       if (requestedHarnessAccess !== undefined && requestedHarnessAccess !== "standard" && requestedHarnessAccess !== "full_container") {
         return response({ error: "harness_access must be standard or full_container" }, 400);
       }
       const harnessAccess = body.role === "operator" && executionMode === "trusted_container"
-        ? requestedHarnessAccess ?? currentProfile?.harnessAccess ?? (image ? "full_container" : "standard")
+        ? requestedHarnessAccess ?? currentProfile?.harnessAccess ?? (binding ? "full_container" : "standard")
         : "standard";
       if (harnessAccess === "full_container" && (!image || executionMode !== "trusted_container")) {
         return response({ error: "full_container requires a trusted container image" }, 400);
       }
-      const imageOrigin = executionMode === "native_host" ? undefined : !image ? "managed"
-        : requestedImage && currentProfile?.image === image && isManagedHarnessImageProfile(currentProfile) ? "managed" : "pinned";
+      const imageOrigin = executionMode === "native_host" ? undefined : !binding ? "managed"
+        : currentProfile && currentProfile.image === image && isManagedHarnessImageProfile(currentProfile) ? "managed" : "pinned";
 
       if (image && !/^[^\s@]+@sha256:[0-9a-f]{64}$/.test(image)) return response({ error: "Harness image must be pinned by digest" }, 400);
       const target = { runtime: definition.id, model, base_url: baseUrl, execution_mode: executionMode, image };
@@ -3612,7 +3614,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         mode: typeof body.mode === "string" ? body.mode : currentProfile?.mode ?? (body.role === "foreman" ? "resident" : "session"), executionMode,
         thinkingEffort, contextTokens, maxTurns,
         secretRef,
-        image: image ?? (executionMode === "trusted_container" ? managedDefault(definition.id) : undefined), imageOrigin,
+        image, imageOrigin,
         harnessAccess,
         network: executionMode === "trusted_container"
           ? body.role === "foreman" ? "bridge" : operatorContainerNetwork(body.network ?? (currentProfile?.executionMode === "trusted_container" ? currentProfile.network : undefined))
@@ -3645,7 +3647,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         const candidate = { ...configuration, updatedAt: store.timestamp() };
         const prepare = executionMode === "trusted_container" && imagePreparation(options.foreman);
         let preparedImage = image;
-        const verified = await verifyHarness(candidate, { ...options.foreman, ensureRuntime, signal: request.signal,
+        const verified = await verifyHarness(candidate, { ...options.foreman, factoryRoot: storageRoot, ensureRuntime, signal: request.signal,
           timeoutMs: options.harnessVerificationTimeoutMs, readSecret: (ref) => storage.secret.get(ref),
           prepareHarnessImage: prepare ? async () => {
             preparedImage = (await prepare(candidate, request.signal, true))?.image;
@@ -3704,7 +3706,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const transportOptions = profile.role === "operator" ? options.operator : options.foreman;
       const prepare = profile.executionMode === "trusted_container" || profile.image ? imagePreparation(transportOptions) : undefined;
       const prepareImage = prepare && (async () => (await prepare(profile, controller.signal))?.image);
-      void verifyHarness(profile, { ...transportOptions, ensureRuntime, prepareHarnessImage: prepareImage, readSecret: (ref) => storage.secret.get(ref), signal: controller.signal, timeoutMs: options.harnessVerificationTimeoutMs }).then(async ({ state, reason, reasonCode, responseKind, responseText }) => {
+      void verifyHarness(profile, { ...transportOptions, factoryRoot: storageRoot, ensureRuntime, prepareHarnessImage: prepareImage, readSecret: (ref) => storage.secret.get(ref), signal: controller.signal, timeoutMs: options.harnessVerificationTimeoutMs }).then(async ({ state, reason, reasonCode, responseKind, responseText }) => {
         if (verificationJobs.get(profile.id) !== controller) return;
         verificationJobs.delete(profile.id);
         const current = store.listHarnessProfiles().find((item) => item.id === profile.id);

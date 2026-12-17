@@ -596,10 +596,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
   }));
   let stopped = false;
-  const upgradeHarness = createHarnessUpgrade({
-    provider: () => stopped ? undefined : runtime,
-    ensureRuntime, build: options.buildHarnessImage, env, response,
-  });
   let recovery: Promise<void> | undefined;
   let objectiveDiscovery: ObjectiveDiscovery | undefined;
   const dispatch = (kind: "operator" | "foreman", itemId: string, business: AsyncBusinessStore, dispatchers: AsyncDispatchers, retry = false) => {
@@ -739,7 +735,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
               signal.throwIfAborted();
               await turn.wait(ensureRuntime());
               return await runOfflineObjectiveHarness(turn, currentProfile, canonicalJson(request),
-                '按给定案例和候选 Job 选择证据。只输出 JSON 对象，键为案例名称，值为 {"kind":"job","id":"候选 Job ID"}。', options);
+                '按给定案例和候选 Job 选择证据。只输出 JSON 对象，键为案例名称，值为 {"kind":"job","id":"候选 Job ID"}。', { ...options, factoryRoot: asyncRoot });
             } finally {
               signal.removeEventListener("abort", cancel);
               await turn.close();
@@ -788,6 +784,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
   })().finally(() => { recovery = undefined; });
   const verificationJobs = new Map<string, AbortController>();
+  const upgradeHarness = createHarnessUpgrade({
+    provider: () => stopped ? undefined : runtime,
+    ensureRuntime, build: options.buildHarnessImage, env, response, verificationJobs,
+  });
 
   const fetch = (request: Request): Promise<Response> => serveRequest(request);
   const serveRequest = async (request: Request, mailboxTransaction?: MailboxTransaction): Promise<Response> => {
@@ -1689,21 +1689,22 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const existing = previousProfiles.find((profile) => profile.id === profileId);
         if (existing && (existing.role !== input.role || existing.runtime !== definition.id)) return response({ error: "profile_id belongs to a different role or runtime" }, 409);
         const platformImage = input.role === "foreman" ? defaultTrustedForemanImage(env) : undefined;
-        const image = executionMode === "native_host" ? undefined : requestedImage || platformImage;
+        const binding = requestedImage || (input.image === undefined ? existing?.image : undefined) || platformImage;
+        const image = executionMode === "native_host" ? undefined : binding || await managedDefault(business, definition.id);
         const requestedHarnessAccess = input.harness_access === undefined ? undefined : input.harness_access;
         if (requestedHarnessAccess !== undefined && requestedHarnessAccess !== "standard" && requestedHarnessAccess !== "full_container") {
           return response({ error: "harness_access must be standard or full_container" }, 400);
         }
         const harnessAccess = input.role === "operator" && executionMode === "trusted_container"
-          ? requestedHarnessAccess ?? (existing?.harness_access ?? (image ? "full_container" : "standard"))
+          ? requestedHarnessAccess ?? (existing?.harness_access ?? (binding ? "full_container" : "standard"))
           : "standard";
         if (harnessAccess === "full_container" && (!image || executionMode !== "trusted_container")) {
           return response({ error: "full_container requires a trusted container image" }, 400);
         }
         const imageOrigin = executionMode === "native_host" ? undefined
-          : requestedImage && requestedImage === existing?.image
+          : binding && binding === existing?.image
             ? existing.image_origin ?? (isManagedHarnessImageProfile({ runtime: definition.id, image, verification: existing.verification }) ? "managed" : "pinned")
-            : image ? "pinned" : "managed";
+            : binding ? "pinned" : "managed";
         const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
         try { harnessEndpointEnv(definition, baseUrl); }
         catch { return response({ error: "invalid Harness base URL" }, 400); }
@@ -1734,7 +1735,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           role: input.role,
           runtime: definition.id,
           interface_type: interfaceType as HarnessInterfaceType,
-          image: image ?? (executionMode === "trusted_container" ? await managedDefault(business, definition.id) : undefined),
+          image,
           image_origin: imageOrigin,
           execution_mode: executionMode,
           base_url: baseUrl,
@@ -1781,6 +1782,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           };
           let preparedImage = image;
           const verified = await verifyHarness(candidate, {
+            factoryRoot: asyncRoot,
             spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime, signal: request.signal,
             timeoutMs: options.harnessVerificationTimeoutMs, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
             prepareHarnessImage: !options.spawn && !options.acpSpawn && executionMode === "trusted_container" ? async () => {
@@ -1849,12 +1851,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           secretRef, verification: existing.verification && typeof existing.verification === "object" ? existing.verification as HarnessProfile["verification"] : undefined,
           updatedAt: String(existing.updated_at ?? ""),
         };
-        const requested = await business.markHarnessVerification(profileId, "requested", "正在验证官方 Harness 连通性");
-        if (!requested) return response({ error: "profile was not found" }, 404);
+        const requested = await business.markHarnessVerification(profileId, "requested", "正在验证官方 Harness 连通性", undefined, { profile: existing });
+        if (!requested) return response({ code: "HARNESS_PROFILE_CHANGED", message: "Harness 配置已变化，请重新验证" }, 409);
+        const guard = { requestedAt: (requested.verification as { checkedAt: string }).checkedAt };
         const controller = new AbortController();
         verificationJobs.set(profileId, controller);
         await business.appendEvent("harness.profile.verification.requested", { id: profileId, runtime: profile.runtime, role: profile.role });
         void verifyHarness(profile, {
+          factoryRoot: asyncRoot,
           spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime,
           prepareHarnessImage: !options.spawn && !options.acpSpawn && (existing.image || existing.execution_mode === "trusted_container")
             ? async () => {
@@ -1867,12 +1871,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }).then(async ({ state, reason, reasonCode, responseKind, responseText }) => {
           if (verificationJobs.get(profileId) !== controller) return;
           verificationJobs.delete(profileId);
-          const completed = await business.markHarnessVerification(profileId, state, reason, { reasonCode, responseKind, responseText });
+          const completed = await business.markHarnessVerification(profileId, state, reason, { reasonCode, responseKind, responseText }, guard);
           if (completed) await business.appendEvent("harness.profile.verification.completed", { id: profileId, runtime: profile.runtime, role: profile.role, verification: completed.verification });
         }).catch(async (error) => {
           if (verificationJobs.get(profileId) !== controller) return;
           verificationJobs.delete(profileId);
-          const completed = await business.markHarnessVerification(profileId, "failed", error instanceof Error ? error.message : "Harness verification failed");
+          const completed = await business.markHarnessVerification(profileId, "failed", error instanceof Error ? error.message : "Harness verification failed", undefined, guard);
           if (completed) await business.appendEvent("harness.profile.verification.completed", { id: profileId, runtime: profile.runtime, role: profile.role, verification: completed.verification });
         });
         return response({ profile: requested, state: "requested" }, 202);
