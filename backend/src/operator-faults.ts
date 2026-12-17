@@ -88,7 +88,9 @@ export const unattendedFaults = `
     AND inbox.status IN ('done','failed') AND inbox.completed_at<=?
     AND action.status IN ('open','waiting_human') AND fault_signal.status IN ('queued','acknowledged')
     AND NOT EXISTS (SELECT 1 FROM human_action_cards card WHERE card.status IN ('open','claimed')
-      AND (card.source_ref IN (fault.signal_id,inbox.id) OR card.correlation_id=action.correlation_id))
+      AND card.source_ref IN (fault.signal_id,inbox.id))
+    AND NOT EXISTS (SELECT 1 FROM human_action_cards card WHERE card.status IN ('open','claimed')
+      AND card.correlation_id=action.correlation_id)
     AND NOT EXISTS (SELECT 1 FROM operator_fault_verifications proof JOIN business_runs verifying ON verifying.id=proof.run_id
       WHERE proof.fault_unit_run_id=unit.id AND proof.fault_attempt=unit.attempt AND verifying.status IN ('queued','running'))
 `;

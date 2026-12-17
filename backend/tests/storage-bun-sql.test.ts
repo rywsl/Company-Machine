@@ -8,6 +8,7 @@ import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-f
 import { AsyncRunRepository } from "../src/legacy/async-runs";
 import { AsyncWarehouse } from "../src/legacy/async-warehouse";
 import { CounterIds, FakeClock } from "../src/legacy/foundation";
+import { AsyncBusinessStore } from "../src/async-db";
 
 class FakeSql implements BunSqlClient {
   readonly options = { max: 4, idleTimeout: 30_000 };
@@ -249,6 +250,26 @@ test("Bun SQLite provider uses the Promise-only SQL boundary and idempotent migr
     expect(await provider.query<{ id: number; value: string }>("SELECT id, value FROM async_probe")).toEqual([{ id: 1, value: "ready" }]);
     expect((await provider.status()).available).toBe(true);
   } finally { await provider.close(); }
+});
+
+test("Bun SQLite upgrades mixed conversion rows and installs fault indexes on reopen", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider), { uuid: () => "z" });
+  try {
+    const input = { businessSystemId: "system", kind: "review", summary: "review", inputs: [], outputs: [], status: "planned" as const, metadata: {} };
+    await store.createBusinessConversion(input);
+    await provider.execute(`INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,created_at,updated_at)
+      SELECT 'a',business_system_id,kind,summary,status,inputs,outputs,created_at,updated_at FROM business_conversions WHERE id='z'`);
+    await provider.execute("CREATE INDEX IF NOT EXISTS unit_runs_unfinished ON unit_runs(run_id,status)");
+    await store.init();
+    await store.init();
+    expect((await store.createBusinessConversion(input)).id).toBe("a");
+    expect(await store.listBusinessConversions("system")).toHaveLength(1);
+    const indexes = (await provider.query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='index'")).map(row => row.name);
+    expect(indexes).not.toContain("unit_runs_unfinished");
+    for (const name of ["unit_runs_run", "operator_fault_attempt", "human_action_cards_correlation", "human_action_cards_source",
+      "operator_foreman_signals_inbox"]) expect(indexes).toContain(name);
+  } finally { await store.close(); }
 });
 
 test("Bun SQLite provider derives a local DSN without reading remote SQL configuration", async () => {

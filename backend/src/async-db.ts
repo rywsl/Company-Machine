@@ -66,6 +66,8 @@ import type { CtlResponse } from "./legacy/factoryctl";
 import type { HarnessCostReceipt } from "./harness";
 import type { DeepSeekCheckpointReceipt, DeepSeekCheckpointSource, DeepSeekCheckpointWriter } from "./deepseek-checkpoint-handoff";
 import { humanActionCardTtlSeconds, humanActionClaimTimeoutSeconds, redactHumanActionText, type HumanActionCard, type HumanActionCardKind } from "./human-action-cards";
+import { businessConversionIdentity, conversionRowsById, planConversionUpgrade, sqliteConversionsNeedUpgrade, uniqueConversionIndex, type ConversionIdentityRow } from "./business-conversions";
+import { sqliteBusinessIndexes } from "./sqlite-business-indexes";
 
 export const operatorHarnessWaitReasons: readonly string[] = operatorBindingFaultReasons;
 const operatorHarnessWaitClause = buildInClause(operatorHarnessWaitReasons);
@@ -170,9 +172,7 @@ function businessGraph(value: unknown) {
   return { nodes, edges };
 }
 
-export function businessConversionIdentity(businessSystemId: string, kind: string, summary: string, inputs: string, outputs: string): string {
-  return createHash("sha256").update(JSON.stringify([businessSystemId, kind, summary, inputs, outputs])).digest("hex");
-}
+export { businessConversionIdentity };
 
 function mergedConversionStatus(current: BusinessConversion["status"], incoming: BusinessConversion["status"]): BusinessConversion["status"] {
   const rank: Record<BusinessConversion["status"], number> = { planned: 0, running: 1, failed: 2, completed: 3 };
@@ -636,25 +636,22 @@ export class AsyncBusinessStore {
         await this.db.query("UPDATE operator_foreman_signals SET updated_at=? WHERE id=?").run(row.created_at, row.id);
       }
     }
-    const conversions = await this.db.query<{ id: string; business_system_id: string; kind: string; summary: string; inputs: string; outputs: string; identity_digest?: string | null }>(
-      "SELECT id,business_system_id,kind,summary,inputs,outputs,identity_digest FROM business_conversions ORDER BY id",
-    ).all();
-    const seenConversions = new Map<string, string>();
-    for (const row of conversions) {
-      const identity = businessConversionIdentity(row.business_system_id, row.kind, row.summary, row.inputs, row.outputs);
-      const duplicate = seenConversions.get(identity);
-      if (duplicate && duplicate !== row.id) {
-        await this.db.query("DELETE FROM business_conversions WHERE id=?").run(row.id);
-        continue;
+    const upgradeConversions = async (db: AsyncStateDatabase) => {
+      const { duplicates, updates } = planConversionUpgrade(await db.query<ConversionIdentityRow>(conversionRowsById).all());
+      for (const id of duplicates) await db.query("DELETE FROM business_conversions WHERE id=?").run(id);
+      for (const { id, digest } of updates) await db.query("UPDATE business_conversions SET identity_digest=? WHERE id=?").run(digest, id);
+      try {
+        await db.exec(this.dbDialect === "mysql" ? uniqueConversionIndex.replace(" IF NOT EXISTS", "") : uniqueConversionIndex);
+      } catch (error) {
+        if (!isAlreadyApplied(error, "index")) throw error;
       }
-      seenConversions.set(identity, row.id);
-      if (row.identity_digest !== identity) await this.db.query("UPDATE business_conversions SET identity_digest=? WHERE id=?").run(identity, row.id);
-    }
-    try {
-      const conversionIndex = "CREATE UNIQUE INDEX IF NOT EXISTS business_conversions_identity ON business_conversions(identity_digest)";
-      await this.db.exec(this.dbDialect === "mysql" ? conversionIndex.replace(" IF NOT EXISTS", "") : conversionIndex);
-    } catch (error) {
-      if (!isAlreadyApplied(error, "index")) throw error;
+    };
+    if (this.dbDialect === "sqlite") {
+      await this.db.exec("CREATE INDEX IF NOT EXISTS unit_runs_run ON unit_runs(run_id,status,created_at,id)");
+      for (const statement of sqliteBusinessIndexes) await this.db.exec(statement);
+      if (await this.db.query(sqliteConversionsNeedUpgrade).get()) await this.db.transaction(upgradeConversions);
+    } else {
+      await upgradeConversions(this.db);
     }
     try {
       const index = "CREATE UNIQUE INDEX IF NOT EXISTS async_signal_dedupe ON operator_foreman_signals(dedupe_key)";
