@@ -100,6 +100,7 @@ import { handleRecycleRequest, isRecycled, purgeExpiredBusinessSystems } from ".
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
 import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { defaultTrustedForemanImage, isManagedHarnessImageProfile, isManagedHarnessImageReference, ManagedHarnessImageResolver, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { createHarnessUpgrade, harnessUpgradePath, upgradedImage, upgradedImageKey, type HarnessImageBuilder } from "./harness-upgrade";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
 function defaultHeaders(): Record<string, string> {
@@ -436,6 +437,7 @@ interface BackendAppOptions {
   foreman?: { cwd?: string; spawn?: OfficialSpawn; acpSpawn?: AcpSpawn; prepareSources?: PrepareProjectSources };
   operator?: Pick<OperatorCoordinatorOptions, "cwd" | "spawn" | "acpSpawn" | "materialStage" | "prepareSources" | "platformContractRoot" | "operatorMailbox">;
   harnessVerificationTimeoutMs?: number;
+  buildHarnessImage?: HarnessImageBuilder;
   dispatchWork?: boolean;
   clock?: Clock;
   uuid?: () => string;
@@ -571,6 +573,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (!health.available) throw new Error(`${provider} runtime unavailable: ${health.reason ?? "unknown"}`);
   };
   let stopped = false;
+  const upgradeHarness = createHarnessUpgrade({
+    provider: () => !stopped && "resolveImage" in runtime ? runtime : undefined,
+    ensureRuntime, build: options.buildHarnessImage, response,
+  });
+  const managedDefault = (id: string) => upgradedImage(id, store.getPlatformRecord(upgradedImageKey(id))?.value.image);
   let imageRetry: ReturnType<typeof setTimeout> | undefined;
   const imageResolvers = new WeakMap<ContainerProvider, ManagedHarnessImageResolver>();
   const scheduleImageRetry = (delay = 5_000) => {
@@ -591,7 +598,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       await ensureRuntime();
       let resolver = imageResolvers.get(containerProvider);
       if (!resolver) imageResolvers.set(containerProvider, resolver = new ManagedHarnessImageResolver(containerProvider));
-      const image = await resolver.resolve(profile, definition.acpExecutable ?? definition.executable);
+      const preferred = managed && !profile.image ? managedDefault(profile.runtime) : undefined;
+      const image = await resolver.resolve(preferred ? { ...profile, image: preferred, imageOrigin: "managed" } : profile,
+        definition.acpExecutable ?? definition.executable);
       if (stopped || signal?.aborted) return;
       if (runtime !== currentRuntime) {
         scheduleImageRetry(0);
@@ -3528,6 +3537,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (url.pathname === "/api/web/harnesses/thinking" && request.method === "GET") {
       return response(thinkingCapabilities(Object.fromEntries(url.searchParams)));
     }
+    if (url.pathname === harnessUpgradePath && request.method === "POST") {
+      if (principal?.role !== "admin" || foremanMailboxRequests.has(request)) return response({ code: "FORBIDDEN_ROLE" }, 403);
+      return upgradeHarness(await readJson(request), { sync: store });
+    }
     if (url.pathname === "/api/web/harnesses/configure" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员凭据可以配置 Harness" }, 403);
       const body = await readJson(request);
@@ -3602,7 +3615,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         mode: typeof body.mode === "string" ? body.mode : currentProfile?.mode ?? (body.role === "foreman" ? "resident" : "session"), executionMode,
         thinkingEffort, contextTokens, maxTurns,
         secretRef,
-        image, imageOrigin,
+        image: image ?? (executionMode === "trusted_container" ? managedDefault(definition.id) : undefined), imageOrigin,
         harnessAccess,
         network: executionMode === "trusted_container"
           ? body.role === "foreman" ? "bridge" : operatorContainerNetwork(body.network ?? (currentProfile?.executionMode === "trusted_container" ? currentProfile.network : undefined))
@@ -4963,7 +4976,8 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
         if (proxied.matched) return proxied.response;
         const path = new URL(request.url).pathname;
         if (workbenchSocketPath.test(path)) return app.browserWorkbench.sockets.upgrade(request,server);
-        if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path))) || isArchiveRoute(path)) server.timeout(request, 0);
+        if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path)))
+          || (request.method === "POST" && path === harnessUpgradePath) || isArchiveRoute(path)) server.timeout(request, 0);
         return app.fetch(request);
       },
     });
