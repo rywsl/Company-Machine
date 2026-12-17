@@ -45,6 +45,56 @@ async function awaitDelivery(manager: AsyncDeliveryWebhookManager, subscriptionI
 
 const runEvents = ["run.created", "run.started", "run.completed", "run.failed"];
 
+test("Foreman block and deliveries roll back together and survive restart before notification", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-foreman-delivery-"));
+  const file = join(root, "business.db");
+  const sent: string[] = [];
+  const open = () => {
+    const store = new SqliteStore(file, file);
+    const manager = new DeliveryWebhookManager(store, new EventBus(store), secret, async (_, init) => {
+      sent.push(JSON.parse(String(init?.body)).event_id);
+      return new Response("ok");
+    });
+    return { store, manager, close() { manager.close(); store.close(); } };
+  };
+  let service = open();
+  try {
+    const { store, manager } = service;
+    const system = store.createBusinessSystem({ name: "A" });
+    const project = store.createIntake({ name: "P", business_system_id: system.id });
+    const turn = store.enqueueForemanTalk({ body: "Original", metadata: { project_id: project.id } }).envelope;
+    for (const projectId of [undefined, project.id]) manager.create({ businessSystemId: system.id, projectId,
+      targetUrl: "https://receiver.example/hook", eventTypes: ["foreman.failed"], secretRef: "secret://fixture" });
+    const block = () => service.store.recordForemanRuntimeBlock(turn.id, "offline", "trusted_container");
+    // Fail the second insert with a constraint error. Only an existing (subscription, event) is a duplicate.
+    store.db.exec(`CREATE TEMP TRIGGER fail_block_delivery BEFORE INSERT ON deliveries
+      WHEN NEW.event_type='foreman.failed' AND EXISTS (SELECT 1 FROM deliveries WHERE event_id=NEW.event_id)
+      BEGIN SELECT RAISE(ABORT,'fixture constraint failure'); END`);
+    expect(block).toThrow("Foreman block delivery was not persisted");
+    expect(store.getForemanMessage(turn.id)?.businessStatus).toBe("not_started");
+    expect(store.getForemanMessage(turn.id)?.runtimeBlock).toBeUndefined();
+    expect(store.eventsAfter().some(event => event.type === "foreman.runtime.blocked")).toBe(false);
+    expect(manager.listDeliveries()).toHaveLength(0);
+    store.db.exec("DROP TRIGGER fail_block_delivery");
+    const committed = block()!;
+    expect(manager.listDeliveries().map(row => row.status)).toEqual(["queued", "queued"]);
+    await delay(5);
+    expect(sent).toEqual([]);
+    // Simulate exiting before the coordinator calls notifyCommitted.
+    service.close();
+    service = open();
+    expect(block()).toBeUndefined();
+    expect(service.store.getForemanMessage(turn.id)?.runtimeBlock?.count).toBe(2);
+    for (let i = 0; i < 100 && service.manager.listDeliveries().some(row => row.status !== "delivered"); i++) await delay(10);
+    expect(service.manager.listDeliveries().map(row => row.status)).toEqual(["delivered", "delivered"]);
+    expect(sent).toEqual([committed.id, committed.id]);
+    expect(service.store.eventsAfter().filter(event => event.type === "foreman.runtime.blocked")).toHaveLength(1);
+  } finally {
+    service.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 });
+  }
+});
+
 test("Foreman runtime blocks notify only verified subscriptions once per state change", async () => {
   let reason = "private runtime error";
   const health = async () => ({ available: false, platform: "linux", executable: "fixture", machine: null, rootless: null, reason });
@@ -70,8 +120,11 @@ test("Foreman runtime blocks notify only verified subscriptions once per state c
     const counts = () => watches.map(sub => manager.listDeliveries(sub.id).length);
     const queue = (metadata: Record<string, unknown>) => store.enqueueForemanTalk({ body: "private source", metadata }).envelope.id;
     const id = queue({ project_id: project.id });
+    const live: string[] = [];
+    app.events.subscribe(event => { if (event.type === "foreman.runtime.blocked") live.push(event.id); });
     await app.foreman.dispatch(id);
     await app.foreman.dispatch(id);
+    expect(live).toHaveLength(1);
     expect(counts()).toEqual([1, 1, 0, 0]);
     reason = "private environment changed";
     await app.foreman.dispatch(id);

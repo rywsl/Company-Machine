@@ -228,6 +228,13 @@ test("async image preparation retries after 60 seconds and coalesces identical w
     await app.recoverQueuedWork();
     expect(await waits()).toHaveLength(3);
     expect(probes).toBe(5);
+    for (const digest of ["c", "c", "d"]) {
+      await store.setPlatformRecord("harness-image:codex", { image: "localhost/mao-managed/foreman-codex@sha256:" + digest.repeat(64) });
+      clock.advance(60);
+      await app.recoverQueuedWork();
+    }
+    expect(await waits()).toHaveLength(5);
+    expect(probes).toBe(8);
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });

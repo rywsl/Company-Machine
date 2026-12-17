@@ -5,6 +5,7 @@ import { harnessControlPlaneRoot, officialHarness } from "./harness";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { SystemClock } from "./legacy/foundation";
+import type { PlatformSettings } from "./platform-settings";
 
 const pinnedImagePattern = /^[^\s@]+@sha256:[0-9a-f]{64}$/i;
 
@@ -186,16 +187,29 @@ export class ManagedHarnessImageResolver {
 export class HarnessImageWaits {
   private readonly pending = new Map<string, string>();
 
-  changed(profile: { id: string; runtime: string; role: string; image?: string }, error: unknown) {
+  constructor(private runtime: PlatformSettings["runtime"]) {}
+
+  refresh(runtime: PlatformSettings["runtime"]) {
+    const previous = this.runtime;
+    this.runtime = runtime;
+    if (previous.provider !== runtime.provider
+      || runtime.provider !== "local" && previous.dockerhubMirror !== runtime.dockerhubMirror
+      || runtime.provider === "podman" && previous.podmanExecutable !== runtime.podmanExecutable
+      || runtime.provider === "kiri" && (previous.kiriMode !== runtime.kiriMode || previous.kiriSocket !== runtime.kiriSocket)) {
+      this.pending.clear();
+    }
+  }
+
+  changed(profile: { id: string; runtime: string; role: string; image?: string }, error: unknown, preferred?: string, candidate = false) {
+    const key = JSON.stringify([profile.id, candidate]);
     const reason = error instanceof Error ? error.message : String(error);
-    const signature = createHash("sha256").update(JSON.stringify([profile.runtime, profile.role, profile.image, reason])).digest("hex");
-    if (this.pending.get(profile.id) === signature) return false;
-    this.pending.set(profile.id, signature);
+    const signature = createHash("sha256").update(JSON.stringify([profile.runtime, profile.role, preferred ?? profile.image, reason])).digest("hex");
+    if (this.pending.get(key) === signature) return false;
+    this.pending.set(key, signature);
     return true;
   }
 
-  ready(id: string) { this.pending.delete(id); }
-  clear() { this.pending.clear(); }
+  ready(id: string, candidate = false) { this.pending.delete(JSON.stringify([id, candidate])); }
 }
 
 // Recovery polls call this for profiles awaiting their first image. Coalesce

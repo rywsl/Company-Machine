@@ -35,6 +35,29 @@ async function waitFor(condition: () => boolean, timeout = 2_000) {
 
 const healthyRuntime = { available: true, platform: "linux", executable: "fixture", machine: null, rootless: true };
 
+test("unrelated platform settings do not reissue a waiting image event", async () => {
+  const previous = process.env.MAO_CONTAINER_RUNTIME;
+  delete process.env.MAO_CONTAINER_RUNTIME;
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    // LocalProvider cannot build the requested image. No container client or Harness is launched.
+    app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session",
+      imageOrigin: "managed", executionMode: "trusted_container" });
+    const { envelope } = app.store.enqueueForemanTalk({ body: "Waiting" });
+    await app.foreman.dispatch(envelope.id);
+    const settings = await app.fetch(new Request("http://localhost/api/v1/platform/settings", {
+      method: "PATCH", body: JSON.stringify({ uiLocale: "en-US" }),
+    }));
+    expect(settings.status).toBe(200);
+    await app.foreman.dispatch(envelope.id);
+    expect(app.store.getForemanMessage(envelope.id)?.runtimeBlock?.count).toBe(2);
+    expect(app.store.eventsAfter().filter(event => event.type === "harness.image.waiting")).toHaveLength(1);
+  } finally {
+    if (previous !== undefined) process.env.MAO_CONTAINER_RUNTIME = previous;
+    await app.shutdown();
+  }
+});
+
 test("image waiting keeps probing and emits only on a new wait or changed reason", async () => {
   const image = "localhost/mao-managed/foreman-codex@sha256:" + "a".repeat(64);
   let reason = "private runtime error";
@@ -69,6 +92,12 @@ test("image waiting keeps probing and emits only on a new wait or changed reason
     await app.foreman.dispatch(other.id);
     expect(waits()).toHaveLength(3);
     expect(probes).toBe(6);
+    app.store.saveHarnessProfile({ ...profile, image: undefined, imageOrigin: "managed" });
+    for (const digest of ["b", "b", "c"]) {
+      app.store.setPlatformRecord("harness-image:codex", { image: "localhost/mao-managed/foreman-codex@sha256:" + digest.repeat(64) });
+      await app.foreman.dispatch(other.id);
+    }
+    expect(waits()).toHaveLength(5);
   } finally { await app.shutdown(); }
 });
 

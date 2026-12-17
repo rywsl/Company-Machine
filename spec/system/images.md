@@ -31,7 +31,7 @@
 1. 优先采用有效的显式默认摘要。测试环境跳过本机自动发现。其他环境只检查目标 Runtime 对应的托管候选，从检查结果提取固定摘要。
 2. 准备可更新的托管镜像时，Podman 和 Kiri 在断网容器中验证声明的可执行程序、`/usr/local/bin/bun` 和 PATH 中没有 `node`。对旧摘要和原有标签执行同一检查，旧镜像不符合要求时由提供方重新构建，构建后再次验证。相同并发准备请求可共享解析工作。
 3. 托管配置可在镜像轮换后重新解析。显式固定或已冻结的引用须精确匹配，不能静默指向另一个摘要。
-4. 同一服务实例按配置区分镜像等待状态。首次失败、镜像或原因变化、恢复后再次失败时写入 `harness.image.waiting`。重复检查不追加相同事件。等待原因仅在内存中按摘要比较。服务重启或切换运行环境后重新判断。
+4. 同一服务实例按配置区分镜像等待状态。首次失败、实际采用的镜像或原因变化、恢复后再次失败时写入 `harness.image.waiting`。配置未指定镜像时，也比较本次选用的托管默认摘要。重复检查不追加相同事件。等待原因仅在内存中按摘要比较。候选验证与正式派发的等待状态相互独立。服务重启或当前运行环境的有效配置改变后重新判断，修改界面语言不会清除状态。
 5. 同步派发仍保留 5 秒重试。异步控制面通过恢复轮询为尚无镜像的受管配置预热。同一配置只允许一个在途准备任务，失败后按单调时钟等待 60 秒，到期后的下一次轮询可以重试。预热不限制业务派发时的镜像检查。
 
 ## 6. 错误
@@ -56,6 +56,8 @@
 - 验收：`backend/tests/server-recovery.test.ts#image waiting keeps probing and emits only on a new wait or changed reason`
 - 验收：`backend/tests/server-recovery.test.ts#retries a missing local Foreman pin and runs the original turn once after exact recovery`
 - 验收：`backend/tests/async-coordinators.test.ts#async image preparation retries after 60 seconds and coalesces identical wait events`
+- 验收：`backend/tests/trusted-foreman-image.test.ts#image waits separate candidate probes and reset only for effective runtime changes`
+- 验收：`backend/tests/server-recovery.test.ts#unrelated platform settings do not reissue a waiting image event`
 
 覆盖测试镜像隔离、安装后能力探测、托管摘要变更及显式固定引用不漂移。单元验收使用模拟提供方，不代表本机已成功构建镜像。
 

@@ -509,11 +509,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     store.reconcileForemanUnavailableCards();
   }
-  const imageWaits = new HarnessImageWaits();
+  const imageWaits = new HarnessImageWaits(getActivePlatformSettings().runtime);
   const refreshRuntimeFromSettings = () => {
     if (options.runtime) return;
     runtime = selectedContainerProvider();
-    imageWaits.clear();
+    imageWaits.refresh(getActivePlatformSettings().runtime);
     provider = runtimeProvider(runtime);
     runtimeHealthPromise = undefined;
     runtimeReadyPromise = undefined;
@@ -590,11 +590,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const currentRuntime = runtime;
     if (!definition || !("resolveImage" in currentRuntime)) return profile;
     const containerProvider = currentRuntime as ContainerProvider;
+    let preferred: string | undefined;
     try {
+      preferred = managed && !profile.image ? managedDefault(profile.runtime) : undefined;
       await ensureRuntime();
       let resolver = imageResolvers.get(containerProvider);
       if (!resolver) imageResolvers.set(containerProvider, resolver = new ManagedHarnessImageResolver(containerProvider));
-      const preferred = managed && !profile.image ? managedDefault(profile.runtime) : undefined;
       const image = await resolver.resolve(preferred ? { ...profile, image: preferred, imageOrigin: "managed" } : profile,
         definition.acpExecutable ?? definition.executable);
       if (stopped || signal?.aborted) return;
@@ -603,7 +604,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return;
       }
       if (!image) throw new Error("正在准备 Harness 容器镜像");
-      imageWaits.ready(profile.id);
+      imageWaits.ready(profile.id, candidate);
       if (candidate) return { ...profile, image };
       const current = store.listHarnessProfiles().find(({ id }) => id === profile.id);
       if (!managed) {
@@ -623,9 +624,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     } catch (error) {
       if (!stopped && !signal?.aborted) {
         scheduleImageRetry();
-        if (imageWaits.changed(profile, error)) {
+        if (imageWaits.changed(profile, error, preferred, candidate)) {
           try { events.publish("harness.image.waiting", { id: profile.id, runtime: definition.id, role: profile.role }); }
-          catch (failure) { imageWaits.ready(profile.id); throw failure; }
+          catch (failure) { imageWaits.ready(profile.id, candidate); throw failure; }
         }
       }
       throw new Error(redactText(error instanceof Error ? error.message : "Harness 容器镜像暂不可用"));
