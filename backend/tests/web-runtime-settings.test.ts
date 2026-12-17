@@ -144,6 +144,64 @@ if (chrome) {
     expect(await page.$(".mao-float")).not.toBeNull();
   }));
 
+  test("dashboard scrolling stops at the last visible panel after folding completed actions", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    await page.setRequestInterception(true);
+    page.on("request", async request => {
+      if (new URL(request.url()).pathname !== "/api/web/bootstrap") return request.continue();
+      const snapshot = await (await app.fetch(new Request(request.url()))).json() as Bootstrap;
+      const cards = Array.from({ length: 8 }, (_, i) => ({
+        id: `done-${i}`, kind: "foreman_question", status: "answered", title: `已处理事项 ${i}`,
+        summary: "已核对交付记录。", answer: { value: "确认" }, payload: {}, answerSchema: {},
+        createdAt: "2026-12-17T01:00:00.000Z", updatedAt: "2026-12-17T01:00:00.000Z",
+      }));
+      return request.respond({ contentType: "application/json", body: JSON.stringify({ ...snapshot, human_action_cards: cards }) });
+    });
+    await page.setViewport({ width: 1495, height: 792, deviceScaleFactor: 1.25 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".dashboard-page .recent-panel");
+    await page.evaluate(() => document.fonts.ready);
+    const atEnd = async () => {
+      const bounds = await page.evaluate(async () => {
+        window.scrollTo(0, document.documentElement.scrollHeight);
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        const last = document.querySelector(".dashboard-page .recent-panel")!.getBoundingClientRect();
+        return { scroll: window.scrollY, bottom: last.bottom, height: innerHeight };
+      });
+      expect(bounds.bottom).toBeLessThanOrEqual(bounds.height + 1);
+      if (bounds.scroll > 0) expect(bounds.height - bounds.bottom).toBeLessThanOrEqual(17);
+      return bounds.scroll;
+    };
+    await openSidebar(page);
+    for (const [width, height] of [[1495, 792], [390, 844]]) {
+      await page.setViewport({ width, height, deviceScaleFactor: 1.25 });
+      if (width <= 720) {
+        await page.click(".sidebar-brand button");
+        await page.waitForFunction(() => !document.querySelector(".sidebar")!.getAnimations().length);
+      }
+      const initial = await atEnd();
+      expect(initial).toBeGreaterThan(0);
+      const toggle = ".human-actions-history > summary";
+      await page.$eval(toggle, el => el.scrollIntoView({ block: "center" }));
+      await page.click(toggle);
+      await page.waitForSelector(".human-actions-history[open] .passive-card", { visible: true });
+      expect(await atEnd()).toBeGreaterThan(initial + height);
+      await page.$eval(toggle, el => el.scrollIntoView({ block: "center" }));
+      await page.click(toggle);
+      await page.waitForSelector(".human-actions-history:not([open])");
+      expect(await page.$eval(".human-actions-history-list", el => el.getBoundingClientRect().height)).toBe(0);
+      expect(await atEnd()).toBeCloseTo(initial, 0);
+      // A hidden, out-of-flow layer below the last panel must not extend the page.
+      const overflow = await page.addStyleTag({ content: `
+        .recent-panel { position: relative; }
+        .recent-panel::after { content: ""; position: absolute; top: 100%; width: 1px; height: 100vh; visibility: hidden; }
+      ` });
+      expect(await atEnd()).toBeCloseTo(initial, 0);
+      await overflow.evaluate(style => style.remove());
+    }
+    await page.setViewport({ width: 1600, height: 1400 });
+    expect(await atEnd()).toBe(0);
+  }));
+
   test("local constitution editor retries in Foreman chat without creating a governance request", { timeout: 45_000 }, () => withPage(async (page, url) => {
     await page.setViewport({ width: 1366, height: 768 });
     const writes: string[] = [];
