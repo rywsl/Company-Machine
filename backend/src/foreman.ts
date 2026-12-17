@@ -13,7 +13,7 @@ import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics
 import { foremanTraceCapture } from "./foreman-trace-detail";
 import type { MachineDevelopment } from "./machine-development";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepository } from "./project-registration";
-import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
+import { AcpTransport, acpSpawnForRoot, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, harnessEventOfficialFailure, harnessEventTransportFailure, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
@@ -530,7 +530,7 @@ export class ForemanCoordinator {
       const executeAttempt = async (attemptResumeId?: string) => {
         const attemptUsesAcp = useAcp;
         const transport = attemptUsesAcp
-          ? new AcpTransport(definition, turn.ownProcess(this.options.acpSpawn ?? defaultAcpSpawn))
+          ? new AcpTransport(definition, turn.ownProcess(this.options.acpSpawn ?? acpSpawnForRoot(this.options.factoryEnv?.FACTORY_ROOT)))
           : new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
         let session: Awaited<ReturnType<typeof turn.start>>;
         try {

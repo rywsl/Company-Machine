@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
+import { AcpTransport, acpSpawnForRoot, type AcpSpawn } from "./acp";
 import type { AsyncBusinessStore, AsyncHarnessProfile } from "./async-db";
 import {
   harnessCredentialVariable, harnessEndpointEnv, harnessEventOfficialFailure, harnessEventTerminal, resolveOfficialHarness,
@@ -140,7 +140,7 @@ async function runArchiveReviewHarness(context: ArchiveReviewContext, request: A
   try {
     request.signal?.throwIfAborted();
     const transport = useAcpProcess(context.spawn, context.acpSpawn)
-      ? new AcpTransport(definition, turn.ownProcess(context.acpSpawn ?? defaultAcpSpawn))
+      ? new AcpTransport(definition, turn.ownProcess(context.acpSpawn ?? acpSpawnForRoot(context.root)))
       : new OfficialCliTransport(definition, turn.ownCliProcess(context.spawn));
     const network = profile.image ? operatorContainerNetwork(profile.network) : "none";
     const baseUrl = profile.base_url ?? "";

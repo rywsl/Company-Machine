@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
+import { AcpTransport, acpSpawnForRoot, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessCredentialVariable, harnessEndpointEnv, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
@@ -17,6 +17,7 @@ type Outcome = { state: "verified" | "failed"; reason: string; reasonCode: Harne
 interface VerificationOptions {
   spawn?: OfficialSpawn;
   acpSpawn?: AcpSpawn;
+  factoryRoot?: string;
   ensureRuntime: () => Promise<void>;
   prepareHarnessImage?: () => Promise<string | undefined>;
   signal: AbortSignal;
@@ -72,12 +73,13 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   const abort = () => interrupt("官方 Harness 验证已取消", "CANCELLED");
   if (options.signal.aborted) abort();
   options.signal.addEventListener("abort", abort, { once: true });
-  const acpSpawn = options.acpSpawn ?? (profile.role === "operator" ? options.spawn : undefined) ?? defaultAcpSpawn;
+  const injected = options.acpSpawn ?? (profile.role === "operator" ? options.spawn : undefined);
+  const acpSpawn = injected ?? acpSpawnForRoot(options.factoryRoot);
   // Native provisioning has its own bounded download attempts. A cold install
   // must not consume the default time allowed for an actual ACP session.
   const timeoutMs = options.timeoutMs ?? (definition.id === "deepseek-harness" ? 180_000 : 45_000);
   const armTimer = () => setTimeout(() => interrupt("官方 Harness 验证超时", "TIMEOUT"), timeoutMs);
-  const deferred = useAcp && acpSpawn === defaultAcpSpawn && options.timeoutMs === undefined
+  const deferred = useAcp && (!injected || injected === defaultAcpSpawn) && options.timeoutMs === undefined
     && !profile.image && !options.prepareHarnessImage;
   let timer = deferred ? undefined : armTimer();
   const cli = new OfficialCliTransport(definition, options.spawn);

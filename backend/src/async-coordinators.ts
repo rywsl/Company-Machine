@@ -2,7 +2,7 @@ import { questionPrompt } from "./operator-question";
 import { operatorSignalForTurn } from "./operator-signal";
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile } from "./async-db";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
-import { AcpTransport, defaultAcpSpawn } from "./acp";
+import { AcpTransport, acpSpawnForRoot } from "./acp";
 import { HarnessTurn } from "./harness-turn";
 import { operatorMachines, operatorTask } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
@@ -246,14 +246,14 @@ export async function executeAsyncMachine(runId: string, unitRunId: string, stor
   await store.completeUnitRun(unitRun.id, "completed", [], undefined, claimId, [artifact]);
 }
 
-function transportFor(profile: Profile, spawn?: OfficialSpawn, acpSpawn?: AcpSpawn, turn?: HarnessTurn) {
+function transportFor(profile: Profile, spawn?: OfficialSpawn, acpSpawn?: AcpSpawn, turn?: HarnessTurn, factoryRoot?: string) {
   const definition = resolveOfficialHarness(profile.runtime);
   if (!definition) throw new Error(`unknown official Harness: ${profile.runtime}`);
   if (!spawn && !acpSpawn && !(getActivePlatformSettings().acp.enabled[definition.id] ?? definition.id === "codex")) {
     throw new Error(`${definition.displayName} 尚未启用`);
   }
   if (useAcpProcess(spawn, acpSpawn)) {
-    const start = acpSpawn ?? defaultAcpSpawn;
+    const start = acpSpawn ?? acpSpawnForRoot(factoryRoot);
     return { definition, transport: new AcpTransport(definition, turn ? turn.ownProcess(start) : start) };
   }
   return { definition, transport: new OfficialCliTransport(definition, turn ? turn.ownCliProcess(spawn) : spawn) };
@@ -276,7 +276,7 @@ export function offlineObjectiveProfileDigest(profile: Profile): string {
 
 export async function runOfflineObjectiveHarness(
   turn: HarnessTurn, profile: Profile, task: string, contract: string,
-  options: Pick<AsyncCoordinatorOptions, "cwd" | "spawn" | "acpSpawn">,
+  options: Pick<AsyncCoordinatorOptions, "cwd" | "spawn" | "acpSpawn" | "factoryRoot">,
   objectiveWorkerMcp?: ObjectiveWorkerMcp,
 ): Promise<unknown> {
   const local = isLocalObjectiveProfile(profile);
@@ -293,10 +293,10 @@ export async function runOfflineObjectiveHarness(
 
 async function runObjectiveSession(
   turn: HarnessTurn, profile: Profile, task: string, contract: string,
-  options: Pick<AsyncCoordinatorOptions, "cwd" | "spawn" | "acpSpawn">, workspace?: string,
+  options: Pick<AsyncCoordinatorOptions, "cwd" | "spawn" | "acpSpawn" | "factoryRoot">, workspace?: string,
   objectiveWorkerMcp?: ObjectiveWorkerMcp,
 ) {
-  const { transport } = transportFor(profile, options.spawn, options.acpSpawn, turn);
+  const { transport } = transportFor(profile, options.spawn, options.acpSpawn, turn, options.factoryRoot);
   const session = await turn.start(transport, {
     task, contract, model: profileText(profile, "model", ""), containerImage: profile.image,
     cwd: workspace ?? options.cwd ?? harnessControlPlaneRoot, network: "none", ...(workspace ? {} : { pullPolicy: "never" as const }), env: {},
@@ -453,7 +453,7 @@ export class AsyncForemanCoordinator {
       const projects = await store.listProjects();
       const projectSystem = new Map(projects.map((project) => [project.id, project.businessSystemId]));
       const profile = execution.profile;
-      const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
+      const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn, this.options.factoryRoot);
       const useAcp = transport instanceof AcpTransport;
       credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", executionMode: profile.execution_mode === "native_host" ? "native_host" : undefined, secretRef: execution.credentialRef }, this.options.readSecret);
       const redactor = new ForemanReplyRedactor(credential?.value);
@@ -1263,7 +1263,7 @@ export class AsyncOperatorCoordinator {
         }),
       } : { ref });
       const environment = Object.values(credentials);
-      const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
+      const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn, this.options.factoryRoot);
       const providerBase = delegation?.baseUrl ?? profile.base_url ?? "";
       const receipt = await store.getUnitCheckpointReceipt(claimed.id);
       const checkpointRoot = this.options.deepSeekCheckpointRoot;
