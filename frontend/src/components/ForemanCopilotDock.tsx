@@ -14,6 +14,7 @@ import type {
   TalkMessage,
 } from "../types";
 import { humanActionLabel } from "./PassiveActionCard";
+import { isProjectUploadCard } from "../project-upload";
 import { ReferenceChipBar } from "./ReferenceChipBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { MentionPicker } from "./MentionPicker";
@@ -277,6 +278,7 @@ export function ForemanCopilotDock({
   onConfigureForeman,
   onOpenRun,
   onOpenSecret,
+  onOpenCard,
   onOpenSettings,
   onRefresh,
   onClearAllCards,
@@ -302,6 +304,7 @@ export function ForemanCopilotDock({
   onConfigureForeman: () => void;
   onOpenRun: (target: { systemId: string; runId: string; unitRunId?: string }) => void;
   onOpenSecret: (request: SecretRecord) => void;
+  onOpenCard: (id: string) => void;
   onOpenSettings: (section?: string) => void;
   onRefresh: () => Promise<void>;
   onClearAllCards?: () => void;
@@ -661,6 +664,9 @@ export function ForemanCopilotDock({
   };
 
   const cardsById = new Map((bootstrap.human_action_cards ?? []).map((card) => [card.id, card]));
+  const uploadsByInbox = new Map((bootstrap.human_action_cards ?? []).flatMap(card =>
+    isProjectUploadCard(card) && card.sourceRef && (card.status === "open" || card.status === "claimed")
+      ? [[card.sourceRef, card] as const] : []));
 
   const failedInboxIds = new Set(Object.values(turns).filter((turn) => turn.status === "failed").map((turn) => turn.id));
   const failedMessageIds = new Set(
@@ -768,7 +774,7 @@ export function ForemanCopilotDock({
       <div className="foreman-context-bar">
         <span className="foreman-context-machine">▱ 此计算机</span>
         <span className="foreman-context-divider">/</span>
-        <span className="foreman-context-scope">{scopeTitle || "全局工厂"}</span>
+        <span className="foreman-context-scope">{(scope?.business_system_id && workareaNames.get(scope.business_system_id)) || scopeTitle || "全局工厂"}</span>
       </div>
       <div className="panel-head">
         <div>
@@ -888,6 +894,7 @@ export function ForemanCopilotDock({
       <TalkHistory key={scopeTitle} viewport={historyViewport}>
         {historyGroups.map(group => {
           const { key, inboxId, source, turn, view, runTarget } = group;
+          const pendingUpload = turn?.status === "paused" ? uploadsByInbox.get(turn.id) : undefined;
           const turnPlan = inboxId ? plansByInbox.get(inboxId) : undefined;
           const events = foremanTimelineForInboxes(group.inboxIds, timelineByInbox);
           const visibleMessages = group.messages.filter((item) => !(view.systemBody && item === source) && (!item.id || !group.hiddenMessageIds.includes(item.id)));
@@ -940,7 +947,7 @@ export function ForemanCopilotDock({
               <Fragment key={messageId}>
                 {human && questionCard?.kind === "foreman_question" && (
                   <div className="talk-question-prompt">
-                    <span className="talk-role">Foreman 问题</span>
+                    <span className="talk-role">{isProjectUploadCard(questionCard) ? "厂长请求" : "Foreman 问题"}</span>
                     <MarkdownRenderer source={questionCard.title || questionCard.summary} />
                     {questionCard.detail && <small>{questionCard.detail}</small>}
                   </div>
@@ -1055,14 +1062,21 @@ export function ForemanCopilotDock({
                 </Fragment>
               ))}
               {plan && messageItems.length === 0 && renderPlanCard()}
+              {pendingUpload && (
+                <div className="talk-question-prompt">
+                  <span className="talk-role">厂长请求</span>
+                  <MarkdownRenderer source={pendingUpload.summary} />
+                  <button type="button" className="secondary-button" onClick={() => onOpenCard(pendingUpload.id)}>上传本地项目</button>
+                </div>
+              )}
               {lastMessage && (
                 <footer className="talk-turn-footer">
-                  {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : turn ? turnStatusLine(turn, lastMessage, group) : lastMessage.state}
+                  {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : pendingUpload ? "等待上传" : turn ? turnStatusLine(turn, lastMessage, group) : lastMessage.state}
                   {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
                   {turn && appendButton(turn)}
                   {turn && continueButton(turn, lastMessage)}
                   {active && pauseButton(turn)}
-                  {turn && resumeButton(turn)}
+                  {turn && !pendingUpload && resumeButton(turn)}
                   {turn && cancelButton(turn)}
                 </footer>
               )}

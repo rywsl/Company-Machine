@@ -14,6 +14,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/api.ts#authHeaders`
 - 实现：`frontend/src/api.ts#subscribeToEvents`
 - 实现：`frontend/src/components/ForemanCopilotDock.tsx#ForemanCopilotDock`
+- 实现：`frontend/src/components/ActionCardModal.tsx#ActionCardModal`
+- 实现：`frontend/src/components/ProjectUploadPicker.tsx#ProjectUploadPicker`
+- 实现：`frontend/src/project-upload.ts#projectUploadFiles`
+- 实现：`frontend/src/api.ts#answerProjectUpload`
 - 实现：`frontend/src/components/ForemanPlanCard.tsx#ForemanPlanCard`
 - 实现：`frontend/src/WorkareaGraphReleases.tsx#WorkareaGraphReleases`
 - 实现：`frontend/src/App.tsx#BusinessRunsPanel`
@@ -40,7 +44,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 | 事件和历史 | `GET /api/v1/events?cursor={seq}`、`GET /api/web/foreman/timeline`、`GET /api/web/assets/page`、`GET /api/web/logs/page` |
 | 厂长消息与引用 | `GET /api/web/mentions`、`GET /api/web/talk`、`POST /api/web/talk`。受限对话提交 `business_system_id` 或 `project_id` 及授权范围内的 `references`。 |
 | 计划和会话 | `PATCH /api/v1/foreman/plan-mode`，在 `/api/v1/foreman/inbox/{id}` 下读取 `plan`、提交 `plan/execute` 或操作 `pause`、`resume`、`cancel`。 |
-| 项目及绑定 | `POST /api/v1/projects/intake`、`PATCH /api/v1/business-systems/{id}/units/{unit}/binding`。项目密钥写入和来源工具就绪分别使用 `/api/v1/secrets/requests/{id}/value`、`/api/v1/secrets/requests/{id}/ready`。 |
+| 项目及绑定 | 厂长上传卡使用 `POST /api/v1/human-actions/{id}/claim` 和 `POST /api/v1/human-actions/{id}/answer`。工位绑定使用 `PATCH /api/v1/business-systems/{id}/units/{unit}/binding`。项目密钥写入和来源工具就绪分别使用 `/api/v1/secrets/requests/{id}/value`、`/api/v1/secrets/requests/{id}/ready`。 |
 | 图和运行 | 在 `/api/v1/business-systems/{id}` 下使用 `graph/releases`、`run-input-candidates`、`runs`、`runs/{run}/diagnosis` 和 `runs/{run}/work-log`。在 `/api/v1/runs/{run}` 下调用 `dispatch`、`pause`、`resume`、`cancel` 或 `retry`。 |
 | 设置与维护 | `/api/web/harnesses` 及其 `configure`、`discover-models`、`verify` 子路由，`/api/v1/platform/settings`、`/api/web/settings/scheduled-tasks`、`/api/v1/foreman/sessions/reset`。 |
 | 回收与恢复 | `DELETE /api/v1/business-systems/{id}`、`GET /api/v1/recycle-bin`、`POST /api/v1/business-systems/{id}/restore`。 |
@@ -51,6 +55,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 边包含 `id`、`source`、`target`、`kind` 和可选的条件、状态与元数据。只渲染有事实依据且两端可见的边。工厂连线与单元内依赖分开处理。
 - 创建运行时分别提交 `parameters`、`raw_inputs` 和 `upstream_inputs`。参数按生效图声明的类型与约束校验。模式为 `debug` 或 `start`。详情按运行、工位、尝试和会话关联输入、输出、错误及等待记录。
 - 计划卡按 `inboxId` 和 `version` 识别计划。提交执行请求带当前版本。消息和时间线通过收件轮次关联。状态、时间与文本增量来自服务端记录。
+- 本地项目请求为 `foreman_question`，带 `payload.input=project_upload`。答复采用 `multipart/form-data`，包含 `claim_token`、逐个上传的 `files` 和顺序对应的相对路径 `paths`。拒绝直接提交摘要、宿主路径或文本答案。
 - 资产按实际的物料与产物类型展示摘要、文件引用、来源、血缘和可用的验证信息。公开字段隐藏宿主路径、凭据及私有元数据。项目和业务引用须在当前授权范围内可解析。
 
 ## 5. 行为
@@ -66,7 +71,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ### 项目、配置与厂长
 
-1. 导入表单接受仓库、文件或本地文件夹，向已有单元添加时携带目标系统。仓库地址排除凭据、查询串与片段，上传文件保存摘要和内容引用。项目登记、业务关系和厂长任务需保持一致，提交成功后才通知页面。纯需求项目可由厂长登记。移除最后的仓库来源时必须保留有效需求。版本化来源发布校验当前摘要，保留历史，激活前检查归档。
+1. 看板和生产单元不提供直接接入项目的按钮。用户在厂长对话中说明目标，可附仓库链接。已有生产单元沿用当前范围。只有厂长请求本地项目时弹出上传卡，用户可选择文件夹或多个文件，暂时关闭后可从原对话或待处理事项重开。浏览器过滤私密配置和依赖目录，保留项目内的相对路径。「上传并继续」只答复原请求，按原授权继续。业务包导入独立保留。项目登记时仓库地址排除凭据、查询串与片段，项目、业务关系和厂长任务需保持一致。移除最后的仓库来源时必须保留有效需求。版本化来源发布校验当前摘要，保留历史，激活前检查归档。
 2. 厂长和 Operator 分别保存 Harness、模型及适用的效果与上下文设置。本机模式可选「使用本机登录」或「配置 API Key」，本机登录不注入部署密钥，已有端点和密钥的本机配置重新打开时保留其凭据来源。托管连接可配置接口类型、地址、密钥来源和模型。用户可复用已有凭据、主动写入保险箱或等待资源卡。只展示脱敏状态。保存、同步模型、验证和真实调用分别报告结果。Operator 详情区分要求的绑定和实际生效的配置。脚本只读，修改交给厂长处理。
 3. 节点、资产、运行及日志可通过引用加入对话。输入 `@` 时从可访问实体中选择。提交消息只确认入队。未配置厂长时给出配置入口。队列、运行中会话和历史记录按轮次展示。回复增长时跟随底部，用户上滚时保留阅读位置。工具记录按需展开，并仅展示经过处理的参数、结果和变更证据。
 4. 计划模式中先呈现草稿。计划可执行时允许提出修改意见或按版本执行。已发起的请求显示执行状态，暂停后仅从关联的轮次恢复。用户可单独暂停、继续或取消厂长会话。已取消轮次退出正文和活动队列，最近 24 小时可在权限范围内分页查看及按条件重试。清理当前浏览器会话视图与取消执行相互独立。
@@ -106,6 +111,11 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+Web 回归 `frontend/tests/project-upload.test.tsx` 检查上传卡的可用状态、文件过滤和提交内容。
+
+- 验收：`backend/tests/foreman-project-upload.test.ts#sync and async local project cards archive only uploaded sources and resume the same inbox once`
+- 验收：`backend/tests/foreman.test.ts#Foreman uploads stay with the requesting conversation and its approved plan`
 
 构建 Web 后设置 `MAO_TEST_CHROME` 指向 Chrome 可执行文件，额外运行 `backend/tests/web-runtime-settings.test.ts` 的 `closing Foreman settings preserves the runtime draft without opening chat`。在独立工厂选择尚未保存的运行模式，打开、关闭厂长配置，检查原设置草稿和对话状态。
 

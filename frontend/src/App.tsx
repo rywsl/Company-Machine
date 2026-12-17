@@ -55,7 +55,6 @@ import {
   sendArtifactFeedback,
   sendTalk,
   setForemanPlanMode,
-  submitProjectIntake,
   subscribeToEvents,
   updateBusinessSystemControl,
   updateProjectSource,
@@ -69,6 +68,7 @@ import { BusinessBundleExport, BusinessPackageExport, BusinessPackagePanel } fro
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
+import { isProjectUploadCard } from "./project-upload";
 import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
 import { PassiveActionCard, PassiveSecretRequestCard } from "./components/PassiveActionCard";
@@ -576,7 +576,7 @@ function HumanActionCardsPanel({
   onConfigureForeman: () => void;
   onOpenSettings?: (section?: string) => void;
   onAskForeman?: (ref: ContextReference) => void;
-  onOpenCard?: (id: string) => void;
+  onOpenCard: (id: string) => void;
 }): ReactElement | null {
   const { active, standaloneSecrets, count } = pendingActions(cards, secrets);
   const history = cards
@@ -596,9 +596,9 @@ function HumanActionCardsPanel({
       {(active.length > 0 || standaloneSecrets.length > 0) && (
         <div className="human-actions-list human-actions-summary-list">
           {active.map((card) => (
-            <button type="button" className="human-action-summary" key={card.id} onClick={() => onOpenCard?.(card.id)}>
+            <button type="button" className="human-action-summary" key={card.id} onClick={() => onOpenCard(card.id)}>
               <span className={`status-badge ${card.priority === "blocking" ? "bad" : "warn"}`}>{card.priority === "blocking" ? "阻塞" : "待处理"}</span>
-              <div><strong>{card.title}</strong><small>{card.summary}</small></div>
+              <div><strong>{isProjectUploadCard(card) ? "上传本地项目" : card.title}</strong><small>{card.summary}</small></div>
               <span className="chevron">›</span>
             </button>
           ))}
@@ -631,7 +631,6 @@ function HumanActionCardsPanel({
 function Dashboard({
   bootstrap,
   onCompose,
-  onIntake,
   onImportPackage,
   onSecrets,
   onConstitution,
@@ -648,7 +647,6 @@ function Dashboard({
 }: {
   bootstrap: Bootstrap;
   onCompose: () => void;
-  onIntake: () => void;
   onImportPackage: () => void;
   onSecrets: () => void;
   onConstitution: () => void;
@@ -686,9 +684,6 @@ function Dashboard({
               导入业务包
             </button>
           )}
-          <button className="secondary-button" onClick={onIntake}>
-            导入项目
-          </button>
           <ConnectionState state={bootstrap.connection.state} message={bootstrap.connection.message} />
         </div>
       </div>
@@ -2953,7 +2948,7 @@ function ComposePage({
   onOpenAsset,
   onOpenSettings,
   onRefresh,
-  onAddProject,
+  onOpenCard,
   onGraphPublished,
   onAcceptPackage,
   materialConversions,
@@ -2991,7 +2986,7 @@ function ComposePage({
   onOpenAsset: (asset: AssetRecord) => void;
   onOpenSettings: (section?: string) => void;
   onRefresh: () => Promise<void>;
-  onAddProject: () => void;
+  onOpenCard: (id: string) => void;
   onGraphPublished: () => void;
   onAcceptPackage: () => void;
   materialConversions: ReactNode;
@@ -3092,9 +3087,6 @@ function ComposePage({
           )}
           {isBusinessSystem && (
             <>
-              <button className="secondary-button" onClick={onAddProject}>
-                添加项目
-              </button>
               {materialConversions}
               <button
                 type="button"
@@ -3126,6 +3118,7 @@ function ComposePage({
       {isBusinessSystem && workareaCards.length > 0 && (
         <HumanActionCardsPanel
           cards={workareaCards}
+          onOpenCard={onOpenCard}
           onChanged={onRefresh}
           onConfigureForeman={onConfigureForeman}
           onOpenSettings={onOpenSettings}
@@ -3207,125 +3200,6 @@ function ComposePage({
     </WorkareaGraphReleases>
   ) : (
     renderPage()
-  );
-}
-
-function IntakePanel({
-  system,
-  onClose,
-  onSaved,
-}: {
-  system?: { id: string; title: string };
-  onClose: () => void;
-  onSaved: () => Promise<void>;
-}): ReactElement {
-  const [name, setName] = useState("");
-  const [repoUrl, setRepoUrl] = useState("");
-  const [localFolder, setLocalFolder] = useState("");
-  const [fileRef, setFileRef] = useState("");
-  const [projectFiles, setProjectFiles] = useState<File[]>([]);
-  const [message, setMessage] = useState("");
-  const [saving, setSaving] = useState(false);
-  const directoryInput = useRef<HTMLInputElement>(null);
-  const chooseFiles = (files: FileList | null) => setProjectFiles(Array.from(files ?? []));
-  const chooseDirectory = async () => {
-    const picker = (window as Window & { showDirectoryPicker?: () => Promise<any> }).showDirectoryPicker;
-    if (!picker) {
-      directoryInput.current?.click();
-      return;
-    }
-    try {
-      const handle = await picker();
-      const files: File[] = [];
-      const visit = async (directory: any, prefix: string): Promise<void> => {
-        for await (const entry of directory.values()) {
-          if (entry.kind === "file") {
-            const file = await entry.getFile();
-            Object.defineProperty(file, "webkitRelativePath", { value: `${prefix}/${file.name}` });
-            files.push(file);
-          } else if (entry.kind === "directory") {
-            await visit(entry, `${prefix}/${entry.name}`);
-          }
-        }
-      };
-      await visit(handle, handle.name);
-      setProjectFiles(files);
-      setLocalFolder(handle.name);
-    } catch (error) {
-      if ((error as { name?: string }).name !== "AbortError") setMessage("无法读取所选文件夹，请重试。");
-    }
-  };
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (saving || (!repoUrl.trim() && !localFolder.trim() && !fileRef.trim() && !projectFiles.length)) {
-      setMessage("提供仓库链接、项目文件或本地文件夹中的一项。");
-      return;
-    }
-    setSaving(true);
-    setMessage("");
-    try {
-      await submitProjectIntake(
-        {
-          business_system_id: system?.id,
-          name: name.trim() || undefined,
-          repo_url: repoUrl.trim() || undefined,
-          local_folder: localFolder.trim() || undefined,
-          files: fileRef.trim() ? [{ name: fileRef.trim(), ref: fileRef.trim() }] : undefined,
-        },
-        projectFiles,
-      );
-      await onSaved();
-      setName("");
-      setRepoUrl("");
-      setLocalFolder("");
-      setFileRef("");
-      setProjectFiles([]);
-      onClose();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "项目导入失败");
-    } finally {
-      setSaving(false);
-    }
-  };
-  return (
-    <DetailDrawer title={system ? "向生产单元添加项目" : "导入项目"} eyebrow="PROJECT INTAKE" onClose={onClose}>
-      {system && (
-        <div className="context-line">
-          <span>目标生产单元</span>
-          <strong>{system.title}</strong>
-        </div>
-      )}
-      <p>提供一个来源，Foreman 会继续识别项目、创建 Machine、绑定 Operator 并搭建业务产线。</p>
-      <form className="intake-form" onSubmit={submit}>
-        <label className="config-field">
-          <span>项目名称</span>
-          <input value={name} onChange={(event) => setName(event.target.value)} placeholder="例如 视频生产系统" />
-        </label>
-        <label className="config-field">
-          <span>仓库链接</span>
-          <input value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} placeholder="https://..." />
-        </label>
-        <div className="file-picker-card" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); chooseFiles(event.dataTransfer.files); }}>
-          <div><strong>本地项目文件</strong><small>{projectFiles.length ? `已选择 ${projectFiles.length} 个文件` : "拖入文件，或点击选择"}</small></div>
-          <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" multiple onChange={(event) => chooseFiles(event.currentTarget.files)} /></label>
-          <button type="button" className="secondary-button file-picker-button" onClick={() => void chooseDirectory()}>选择文件夹</button>
-          <input ref={directoryInput} className="directory-input" type="file" multiple {...({ webkitdirectory: "true", directory: "" } as Record<string, string>)} onChange={(event) => { chooseFiles(event.currentTarget.files); setLocalFolder(Array.from(event.currentTarget.files ?? [])[0]?.webkitRelativePath?.split("/")[0] ?? "本地文件夹"); }} />
-        </div>
-        <label className="config-field advanced-reference-field">
-          <span>已有文件引用</span>
-          <input
-            value={fileRef}
-            onChange={(event) => setFileRef(event.target.value)}
-            placeholder="CAS 或上传引用"
-            disabled={projectFiles.length > 0}
-          />
-        </label>
-        <button className="primary-button" type="submit" disabled={saving}>
-          {saving ? "提交中…" : "交给 Foreman 搭建"}
-        </button>
-      </form>
-      {message && <div className="context-note">{message}</div>}
-    </DetailDrawer>
   );
 }
 
@@ -4625,7 +4499,6 @@ export function App(): ReactElement {
   const [activeActionCardId, setActiveActionCardId] = useState<string | null>(null);
   const dismissedActionCards = useRef(new Set<string>());
   const [constitutionOpen, setConstitutionOpen] = useState(false);
-  const [intake, setIntake] = useState<{ system?: { id: string; title: string } } | null>(null);
   const [packagePanel, setPackagePanel] = useState<{ action: "import" | "accept"; systemId?: string } | null>(null);
   const [liveReplies, setLiveReplies] = useState<Record<string, TalkMessage>>({});
   const [foremanTurns, setForemanTurns] = useState<Record<string, ForemanTurn>>({});
@@ -4675,7 +4548,7 @@ export function App(): ReactElement {
   useEffect(() => {
     const timer = window.setTimeout(() => translateDom(locale), 0);
     return () => window.clearTimeout(timer);
-  }, [locale, page, settingsSection, bootstrap?.eventCursor, bootstrap?.logs.length]);
+  }, [locale, page, settingsSection, activeActionCardId, bootstrap?.eventCursor, bootstrap?.logs.length]);
 
   useEffect(() => {
     if (connection !== "connected") {
@@ -5479,6 +5352,10 @@ export function App(): ReactElement {
 
   const pendingActionCount = pendingActions(bootstrap?.human_action_cards ?? [], bootstrap?.secrets ?? []).count;
   const activeActionCard = bootstrap?.human_action_cards?.find((card) => card.id === activeActionCardId && (card.status === "open" || card.status === "claimed"));
+  const openActionCard = (id: string) => {
+    dismissedActionCards.current.delete(id);
+    setActiveActionCardId(id);
+  };
   const dismissActiveActionCard = () => {
     if (activeActionCard) dismissedActionCards.current.add(activeActionCard.id);
     setActiveActionCardId(null);
@@ -5561,7 +5438,6 @@ export function App(): ReactElement {
           <Dashboard
             bootstrap={bootstrap}
             onCompose={() => navigate("compose")}
-            onIntake={() => setIntake({})}
             onImportPackage={() => setPackagePanel({ action: "import" })}
             onSecrets={() => setActiveSecret(bootstrap.secrets.find((item) => !item.configured) ?? bootstrap.secrets[0] ?? null)}
             onConstitution={() => setConstitutionOpen(true)}
@@ -5574,7 +5450,7 @@ export function App(): ReactElement {
             onOpenRunning={() => openDashboardRoute("running")}
             onOpenCompleted={() => openDashboardRoute("completed")}
             onOpenWorkareas={() => openDashboardRoute("workareas")}
-            onOpenCard={(id) => { dismissedActionCards.current.delete(id); setActiveActionCardId(id); }}
+            onOpenCard={openActionCard}
           />
         )}
         {page === "compose" && bootstrap && activeGraph && (
@@ -5629,9 +5505,7 @@ export function App(): ReactElement {
                 <WorkareaConversions key={activeGraph.id} businessSystemId={activeGraph.id} revision={conversionRevision} />
               )
             }
-            onAddProject={() => {
-              if (workarea === activeGraph.id) setIntake({ system: { id: activeGraph.id, title: activeGraph.title } });
-            }}
+            onOpenCard={openActionCard}
           />
         )}
         {page === "settings" && scopeReady && bootstrap && (
@@ -5706,6 +5580,7 @@ export function App(): ReactElement {
             onAddReference={handleAskForeman}
             onConfigureForeman={openForemanConfig}
             onOpenSecret={setActiveSecret}
+            onOpenCard={openActionCard}
             onOpenSettings={openSettingsSection}
             onRefresh={retry}
             onClearAllCards={() => {
@@ -5763,7 +5638,9 @@ export function App(): ReactElement {
         </div>
       ) : activeActionCard && (
         <ActionCardModal
+          key={activeActionCard.id}
           card={activeActionCard}
+          onProjectUploaded={() => setForemanOpen(true)}
           onClose={dismissActiveActionCard}
           onChanged={retry}
           onConfigureForeman={openForemanConfig}
@@ -5805,7 +5682,6 @@ export function App(): ReactElement {
           }}
         />
       )}
-      {intake && <IntakePanel system={intake.system} onClose={() => setIntake(null)} onSaved={retry} />}
       {activeSecret && (
         <SecretDrawer
           key={activeSecret.id}

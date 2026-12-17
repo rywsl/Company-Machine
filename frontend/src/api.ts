@@ -1,5 +1,6 @@
 import type { WebLogCategory } from "../../backend/src/web-log-category";
 import { archiveSha256 } from "./archive-sha256";
+import type { ProjectUploadFile } from "./project-upload";
 import type {
   RunWorkLogPage,
   AssetPageData,
@@ -294,6 +295,17 @@ export const answerHumanActionCard = (id: string, claimToken: string, answer: Re
   api<HumanActionCard>(`/api/v1/human-actions/${encodeURIComponent(id)}/answer`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ claim_token: claimToken, answer, by }),
   });
+
+export function answerProjectUpload(id: string, claimToken: string, entries: ProjectUploadFile[]) {
+  if (!entries.length) throw new Error("请选择项目文件或文件夹。");
+  const body = new FormData();
+  body.set("claim_token", claimToken);
+  for (const { file, path } of entries) {
+    body.append("files", file, file.name);
+    body.append("paths", path);
+  }
+  return api<HumanActionCard>(`/api/v1/human-actions/${encodeURIComponent(id)}/answer`, { method: "POST", body });
+}
 
 export const cancelHumanActionCard = (id: string, by = "human") =>
   api<HumanActionCard>(`/api/v1/human-actions/${encodeURIComponent(id)}/cancel`, {
@@ -717,29 +729,6 @@ export const resumeBusinessRun = (runId: string) =>
 
 export const retryBusinessRun = (runId: string) =>
   api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}/retry`, { method: "POST" });
-
-export function submitProjectIntake(payload: {
-  business_system_id?: string;
-  name?: string;
-  repo_url?: string;
-  files?: Array<{ name: string; digest?: string; ref?: string }>;
-  local_folder?: string;
-}, uploads: File[] = []) {
-  if (uploads.length) {
-    const form = new FormData();
-    for (const field of ["business_system_id", "name", "repo_url", "local_folder"] as const) {
-      const value = payload[field];
-      if (value) form.set(field, value);
-    }
-    for (const file of uploads) form.append("files", file, file.name);
-    return api<{ project_id: string; state: string }>("/api/v1/projects/intake", { method: "POST", body: form });
-  }
-  return api<{ project_id: string; state: string }>("/api/v1/projects/intake", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
 
 export const requestProjectSecret = (payload: { project_id: string; name: string; purpose?: string; scope?: string }) =>
   api<{ request_id: string; state: string }>("/api/v1/secrets/requests", {
