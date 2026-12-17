@@ -7,9 +7,43 @@ import { businessPackageBlob, createBusinessPackage } from "../../backend/src/bu
 import { writeBusinessTar } from "../../backend/src/business-archive-files";
 import { CompositionCredentials } from "../../backend/src/archive-linked-credentials";
 import { LocalBlobProvider } from "../../backend/src/providers";
-import { importBusinessArchive, submitArchiveCredential } from "../src/api";
+import { acceptanceSnapshot, acceptBusinessPackage, importBusinessArchive, submitArchiveCredential } from "../src/api";
 import { createHash } from "node:crypto";
 import { archiveSha256 } from "../src/archive-sha256";
+
+test("Web package checks replay the started key and parameters even after the form changes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-acceptance-"));
+  const app = createAsyncApp({ root, dispatchers: {} });
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = (async (path, init) => app.fetch(new Request("http://localhost" + path, init))) as typeof fetch;
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Parameterized", metadata: { portability: { state: "needs_acceptance" },
+      graph: { nodes: [{ id: "formatter" }], edges: [], inputSchema: { type: "object", required: ["count"], properties: { count: { type: "integer" } } } },
+    } });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Project" });
+    await store.createBusinessUnit({ id: "formatter", businessSystemId: system.id, projectId: project.id, kind: "operator",
+      name: "Formatter", status: "ready", metadata: {} });
+    await store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "fixture" });
+    await store.updateOperatorBinding(system.id, "formatter", { harnessRuntime: "claude-code", model: "fixture" });
+    const started = acceptanceSnapshot(true, undefined, () => ({ parameters: { count: 3 } }));
+    expect(started.run_key).toBeTruthy();
+    const pending = await acceptBusinessPackage(system.id, started);
+    if (pending.state !== "needs_acceptance" || !pending.runId) throw new Error("expected a queued Run");
+    const [unit] = await store.listUnitRuns(pending.runId);
+    expect(unit.inputs).toContain("count=3");
+    await store.completeUnitRun(unit.id, "completed");
+    const check = acceptanceSnapshot(false, started, () => { throw new Error("edited form must not be read"); });
+    expect(check).toEqual(started);
+    expect(await acceptBusinessPackage(system.id, check)).toMatchObject({ state: "accepted", acceptanceRunId: pending.runId });
+    expect(acceptanceSnapshot(false, undefined, () => ({ parameters: { count: 3 } }))).toEqual({ parameters: { count: 3 } });
+    expect(await store.listBusinessRuns(system.id)).toHaveLength(1);
+  } finally {
+    globalThis.fetch = previousFetch;
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 test("Web fingerprints cover every byte and the incremental digest handles SHA-256 padding across slices", async () => {
   const bytes = new Uint8Array(8 * 1024 * 1024 + 64);

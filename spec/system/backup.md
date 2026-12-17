@@ -14,6 +14,11 @@
 - 实现：`backend/src/platform-backup.ts#restorePlatformBackup`
 - 实现：`backend/src/archive-transfer.ts#handleArchiveUpload`
 - 实现：`backend/src/archive-transfer.ts#handleArchiveCredentials`
+- 实现：`backend/src/business-bundle-installation.ts#registerBundleInstallation`
+- 实现：`backend/src/business-bundle-installation.ts#commitBundleAcceptance`
+- 实现：`backend/src/business-bundle-installation.ts#rollbackBundleInstallation`
+- 实现：`backend/src/business-bundle-installation.ts#recoverBundleStops`
+- 实现：`backend/src/async-portability.ts#acceptAsyncBusinessSystem`
 
 ## 3. 接口
 
@@ -52,6 +57,14 @@
 
 Web 保留普通业务正文，已关联保险箱的依赖用随机标识代替源引用或值。安装时回填目标值，检查正文及 JSON、JSONL、NDJSON 附件的字段名冲突。涉及凭据的重名会重新打开相关卡片，保留其他已验证输入，未完成的安装不能启用。过期清理只移除尚未归属成功安装的暂存值。
 
+ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archive_bundle_installations`。旧库首次读取时优先用导入回执重建成员集合，没有回执时使用同一安装 ID 的现有成员。全部成员已通过则恢复为 `accepted`，其余成员全部归档且隐藏时识别为旧回退，其余为 `needs_acceptance`。存在回执但成员缺失时拒绝缩小验收范围。
+
+单业务和整包的 Web 验收都在当前面板保留本次运行键、参数、输入与 Registry 绑定。检查结果复用启动快照。重开面板可用原参数和绑定检查最近一次运行。工作区投影提供验收状态和适用的安装 ID，多成员 ZIP 只能经整包入口验收。单成员 ZIP 也可以经单业务入口提交，沿用同一安装记录。重新导入时由目标安装分配身份，不沿用源端安装 ID。两种服务均在普通运行入口和创建事务内检查验收状态，省略运行模式也须通过验收。
+
+成员验收运行可以先后完成。整包提交先锁定安装记录，再按 ID 顺序锁定全部成员并复核执行配置。只有全部通过时，才在同一事务内启用原先开启的连接器、记录各成员的 `business.system.accepted` 和安装终态 `accepted`。重复检查不重复写入事件，任一成员失败则整个提交回滚。
+
+管理员只能回退尚未验收的安装。回退在同一事务内取消未结束的运行，撤销派发和工位认领，关闭连接器，归档隐藏成员，记录 `rolled_back` 和待停止的运行 ID。提交后通知使用中的调度器停止执行，失败的停止请求保留在 `archive_bundle_stops`，重启或重试回退时再处理。已完成的外部操作不会自动撤销。两种终态均不可切换到另一终态。
+
 ## 6. 错误
 
 - 远程状态库不能走本地检查点，返回 `BACKUP_UNSUPPORTED`。活动 Job、未停服务实例、有效的计划、派发或收尾认领可导致目标备份返回 `BACKUP_BUSY`。
@@ -70,6 +83,13 @@ Web 保留普通业务正文，已关联保险箱的依赖用随机标识代替�
 - 验收：`backend/tests/archive-transfer.test.ts#archive tickets check the full digest before resuming, installing and replaying a receipt`
 - 验收：`backend/tests/archive-transfer.test.ts#archive upload replays only pending credentials and then the successful installation receipt`
 - 验收：`backend/tests/archive-linked-credentials.test.ts#linked credentials cannot clobber keys or corrupt the linking IDs and schema`
+- 验收：`backend/tests/business-package.test.ts#bundle acceptance commits all member events and connectors once across concurrent checks`
+- 验收：`backend/tests/business-package.test.ts#bundle rollback revokes pending and running claims and retries failed worker stops after restart`
+- 验收：`backend/tests/business-package.test.ts#bundle acceptance and rollback have one terminal winner and reject incomplete historical receipts`
+- 验收：`backend/tests/business-package.test.ts#default Web archive bridge retains bundle rollback and blocks delayed synchronous claims`
+- 验收：`backend/tests/business-package.test.ts#sync Web archives carry executable contracts and verify with the buyer's local Harness`
+
+Web 回归 `frontend/tests/archive-import.test.ts` 的 `Web package checks replay the started key and parameters even after the form changes` 使用进程内接口检查验收参数与运行键的复用。
 
 核验目标恢复前置条件、独立库文件、Git 身份、跨系统事务、共享内容保留、连接重新验收，以及同一上传的完整性、凭据补填和回执幂等。
 

@@ -60,6 +60,10 @@ In **Assets**, choose **Products** (产物) to find outputs or **Materials** (�
 
 Open the output and check its contents, project, inputs and production record. For the sample, compare group subtotals and the grand total. Check all parallel steps and the final run status. To include downstream units, inspect the factory links and choose **Start**. Connected units are triggered after the current unit succeeds.
 
+Set the join policy in the link details. It applies to all incoming links for that destination starting with the next launch. By default each successful source run triggers a separate run. For example, two branches feeding one reporting unit produce two reports. To produce a single report, choose whether to wait for all upstream units to succeed or to start as soon as any one succeeds.
+
+Links trigger work. If the destination needs inputs, open its run history, check the source and supply the required parameters or materials to continue. If an upstream run fails, fix it and retry that run to keep the work in the same launch.
+
 For external integration, open the inbound and delivery panel to configure an ingress route or delivery subscription. Check the destination, events, authentication and signing secret reference. Inspect recent deliveries for status, attempts and response codes, and confirm receipt with the destination. If only delivery failed, check for prior processing before fixing and retrying that delivery.
 
 [Guides](README.md) · [Runtime](runtime.md) · [CLI](cli.md)

@@ -12,6 +12,7 @@ import type { BlobProvider } from "./providers";
 import { businessPackageBlob, createBusinessPackage, publishBusinessDirectory, readBusinessPackage } from "./business-package";
 import { importedOperatorOutputReference, portableOperatorBinding, portableUnitMetadata, withoutRunGraphRelease } from "./business-portability";
 import { businessRunInputs } from "./business-run-parameters";
+import { bundleInstallation, commitBundleAcceptance, type AcceptanceCommit } from "./business-bundle-installation";
 import { projectCredentialName } from "./operator";
 import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
@@ -311,8 +312,9 @@ export async function exportAsyncBusinessSystem(
       if (value) vaultValues.set(ref, value);
       return composition.register(ref, value, name, system.name);
     });
+  for (const key of ["bundleInstallationId", "bundleMemberKind", "bundleSourceId", "packageInstallationId"]) delete metadata[key];
   if (composition) {
-    for (const key of ["archiveReview", "archiveReviewMissing", "bundleInstallationId", "bundleMemberKind", "bundleSourceId", "packageInstallationId"]) delete metadata[key];
+    for (const key of ["archiveReview", "archiveReviewMissing"]) delete metadata[key];
     if (object(metadata.kernel)) {
       const { registry_root, factory_root, ...kernel } = metadata.kernel as Json;
       metadata.kernel = kernel;
@@ -354,6 +356,7 @@ export async function importAsyncBusinessSystem(
   store: AsyncBusinessStore,
   document: Json,
   options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateDatabase; appendEvent?: boolean; registryRoot?: string; requireAcceptance?: boolean; archiveInstallation?: ArchiveInstallation;
+    installation?: { packageInstallationId: string } | { bundleInstallationId: string; bundleMemberKind: string; bundleSourceId: string };
     reservedRecordIds?: ReadonlyMap<string, string>; upstreamRecordIds?: ReadonlyMap<string, string>; credentials?: ArchiveCredentials } = {},
 ): Promise<{ id: string; name: string }> {
   validatePortableBusinessDocument(document, options.validateGraph);
@@ -447,6 +450,7 @@ export async function importAsyncBusinessSystem(
   }
   const importRows = async (database: AsyncStateDatabase) => {
     const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, portability: _oldPortability,
+      bundleInstallationId: _oldBundle, bundleMemberKind: _oldMember, bundleSourceId: _oldSource, packageInstallationId: _oldPackage,
       archiveReviewMissing: _oldReviewMissing, kernel, ...restMetadata } = sourceMetadata;
     const kernelFields = object(importValue(kernel));
     const portableKernel = kernelFields && { ...kernelFields };
@@ -461,6 +465,7 @@ export async function importAsyncBusinessSystem(
     await database.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : source.status === "disabled" ? "disabled" : "active", JSON.stringify({
         ...(rewrite(importValue(restMetadata), ids) as Json),
+        ...options.installation,
         ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }),
         ...(rewrittenKernel && options.registryRoot ? { kernel: { ...rewrittenKernel, registry_root: options.registryRoot } } : {}),
         ...(registryRequired ? { portable_registry_binding: rewrittenKernel } : {}),
@@ -597,9 +602,15 @@ export async function acceptAsyncBusinessSystem(
   secrets: SecretProvider,
   validate: (system: BusinessSystem, admitInputs: boolean) => Promise<PackageAcceptanceValidation>,
   bindings: PackageAcceptanceBindings = {},
+  bundle?: { installationId: string; commits: Map<string, AcceptanceCommit> },
 ): Promise<Json> {
   const system = await store.getBusinessSystem(id);
   if (!system) throw new Error("business system was not found");
+  const installationId = system.metadata.bundleInstallationId;
+  if (bundle && bundle.installationId !== installationId) throw new Error("business bundle members changed");
+  const singleton = !bundle && typeof installationId === "string" ? await bundleInstallation(store, installationId) : undefined;
+  if (singleton?.state === "rolled_back") throw new Error("business bundle rolled back");
+  if (singleton && (singleton.ids.length !== 1 || singleton.ids[0] !== id)) throw new Error("business bundle acceptance required");
   const state = object(system.metadata.portability);
   if (state?.state === "accepted") return state;
   if (state?.state !== "needs_acceptance") throw new Error("business system does not have a pending package acceptance");
@@ -630,7 +641,7 @@ export async function acceptAsyncBusinessSystem(
   const materialInputs = [...new Set(bindings.inputs ?? [])];
   const invalid = await store.invalidBusinessInputRefs(id, materialInputs);
   if (invalid.length) throw new Error("package acceptance input is outside the buyer business system");
-  const inputs = businessRunInputs(metadata.graph, materialInputs, bindings.parameters);
+  const inputs = businessRunInputs(system.productionArchitecture ?? metadata.graph, materialInputs, bindings.parameters);
   const { kernel: execution, epoch, admitted } = await validate({ ...system, metadata: buyerMetadata }, !previous);
   if (kernel && execution?.execution !== "legacy") throw new Error("bind executable buyer Registry inputs before accepting this business system");
   const { registry_route: _route, ...executionBinding } = execution ?? {};
@@ -647,7 +658,7 @@ export async function acceptAsyncBusinessSystem(
   if (previous.metadata.packageAcceptanceContext !== context) throw new Error("buyer bindings changed during acceptance");
   const accepted = { state: "accepted", acceptedAt: store.timestamp(), acceptanceRunId: previous.id,
     admitted: previous.metadata.packageAdmittedMaterials, ...(epoch ? { epoch } : {}) };
-  return store.transaction(async (db) => {
+  const commit: AcceptanceCommit = async (db) => {
     await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(id);
     const row = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(id);
     const current = row && JSON.parse(row.metadata) as Json;
@@ -667,7 +678,13 @@ export async function acceptAsyncBusinessSystem(
     await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(JSON.stringify({ ...buyerMetadata, portability: accepted }), store.timestamp(), id);
     await store.appendEventInTransaction(db, "business.system.accepted", { businessSystemId: id, ...accepted });
     return accepted;
-  });
+  };
+  if (bundle) {
+    bundle.commits.set(id, commit);
+    return pendingPackageAcceptance(previous);
+  }
+  if (singleton) return (await commitBundleAcceptance(store, singleton, new Map([[id, commit]]))).get(id)!;
+  return store.transaction(commit);
 }
 
 export { businessPackageBlob, readBusinessPackage };

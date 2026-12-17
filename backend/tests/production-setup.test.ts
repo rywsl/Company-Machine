@@ -8,6 +8,7 @@ import { createAsyncApp } from "../src/async-server";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { productionArguments } from "../src/production-arguments";
 import { readBusinessArchitecture } from "../src/production-architecture";
+import { inspectDeliveryHistory } from "../src/production-history";
 
 function client(root: string) {
   let index = 0;
@@ -28,6 +29,93 @@ function unit(stageKey: string, primaryOperatorId: string, primaryMachineId: str
     automation: { preferredMode: "script", replacementMode: "script", replaceable: true, deterministicInput: true },
     retryBoundary: "unit", archivePolicy: "retain" };
 }
+
+test("both stores bind runs to the declared architecture and reject stale graph editors", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-graph-authority-"));
+    const local = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const app = local ?? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      const { id: systemId } = await store.createBusinessSystem({ name: "graph scope" });
+      const base = "http://localhost/api/v1/business-systems/" + systemId;
+      const request = async (path: string, body?: object) => {
+        const response = await app.fetch(new Request(base + path, body && {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        }));
+        return { status: response.status, data: await response.json() as Record<string, any> };
+      };
+      const releases = "/graph/releases";
+      const graph = { nodes: [{ id: "a", type: "operator" }, { id: "b", type: "operator" }], edges: [] };
+      for (const id of ["a", "b", "m"]) await store.createBusinessUnit({
+        businessSystemId: systemId, name: id, id, kind: id === "m" ? "machine" : "operator", status: "ready", metadata: {},
+      });
+      const firstRevision = (await request(releases)).data.baseRevision;
+      expect(firstRevision).toMatch(/^[a-f0-9]{64}$/);
+      expect((await request("/graph", { graph, expectedRevision: firstRevision })).status).toBe(200);
+      const initial = (await request(releases)).data;
+      expect(initial.canEdit).toBe(true);
+      const expectedRevision = initial.baseRevision;
+      const candidate = { nodes: graph.nodes.slice(0, 1), edges: [] };
+      const draft = await request(releases, { graph: candidate, expectedRevision });
+      expect(draft).toMatchObject({ status: 201, data: { baseRevision: expectedRevision } });
+      expect((await request(releases + "/" + draft.data.id + "/publish", {})).status).toBe(200);
+      for (const path of [releases, "/graph", releases + "/" + initial.activeReleaseId + "/rollback"]) {
+        expect(await request(path, { graph, expectedRevision })).toMatchObject({ status: 409, data: { code: "GRAPH_RELEASE_STALE" } });
+      }
+      const priorDraft = await request(releases, { graph, offlineSamples: [{
+        unitId: "a", profileId: "operator:claude-code", runtime: "claude-code", model: "fixture-model",
+        image: "local/offline@sha256:" + "a".repeat(64), network: "none", task: "offline", outputDigests: ["sha256:" + "b".repeat(64)],
+      }] });
+      expect(priorDraft.status).toBe(201);
+      const claim = await store.claimGraphOfflineShadow(systemId, priorDraft.data.id);
+      if (!claim.plan) throw new Error("expected an offline plan");
+      const architecture = { schemaVersion: "mao.business-architecture/1", revisionId: "v1", systemId,
+        units: [unit("first", "a", "m"), unit("second", "b", "m")], conversions: [], systemInputs: [], systemOutputs: [] };
+      const declared = await request("/graph", { architecture });
+      expect(declared.status).toBe(200);
+      const late = await store.saveGraphOfflineShadow(systemId, priorDraft.data.id, claim.attemptId, {
+        digest: claim.plan.digest, state: "passed", cases: [],
+      });
+      expect(Boolean(late)).toBe(false);
+      const list = (await request(releases)).data;
+      expect(list.canEdit).toBe(false);
+      expect(list.activeReleaseId).not.toBe(draft.data.id);
+      const active = list.items.find((entry: { id: string }) => entry.id === list.activeReleaseId);
+      expect(active.graph.productionArchitecture.revisionId).toBe("v1");
+      expect(active.graph.nodes).toEqual((await request("/graph")).data.nodes);
+      for (const path of [releases, "/graph", releases + "/" + priorDraft.data.id + "/publish",
+        releases + "/" + draft.data.id + "/rollback", releases + "/" + priorDraft.data.id + "/shadow"]) {
+        expect(await request(path, { graph: candidate })).toMatchObject({ status: 409, data: { code: "GRAPH_MANAGED_BY_ARCHITECTURE" } });
+      }
+      const run = (await request("/runs", {})).data;
+      expect(run.metadata.graphReleaseId).toBe(active.id);
+      expect((await store.listUnitRuns(run.id)).map(u => u.unitId).sort()).toEqual(["a", "b"]);
+      const updated = await request("/graph", { architecture: { ...architecture, revisionId: "v2", units: architecture.units.slice(0, 1) },
+        expectedRevision: declared.data.baseRevision });
+      expect(updated.status).toBe(200);
+      const nextId = (await request(releases)).data.activeReleaseId;
+      expect(nextId).not.toBe(active.id);
+      const next = (await request("/runs", {})).data;
+      expect(next.metadata.graphReleaseId).toBe(nextId);
+      expect((await store.listUnitRuns(next.id)).map(u => u.unitId)).toEqual(["a"]);
+      expect((await store.getBusinessRun(run.id))?.metadata.graphReleaseId).toBe(active.id);
+      expect((await store.listUnitRuns(run.id)).map(u => u.unitId).sort()).toEqual(["a", "b"]);
+      // A migrated pre-contract run may only use its own frozen publication.
+      await store.db.query("UPDATE unit_runs SET production_contract=NULL WHERE run_id=?").run(next.id);
+      expect(await inspectDeliveryHistory(store, systemId)).toMatchObject([{ runId: next.id, reason: "recoverable" }]);
+      // Legacy data could still point to an unrelated graph after an architecture change.
+      await store.updateBusinessSystemMetadata(systemId, { productionArchitecture: architecture });
+      expect((await request(releases)).data.activeReleaseId).toBeNull();
+      const historical = (await request("/runs", {})).data;
+      expect(historical.metadata.graphReleaseId).toBeUndefined();
+      expect((await store.listUnitRuns(historical.id)).map(u => u.unitId).sort()).toEqual(["a", "b"]);
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
 
 test("sync Foreman reserves and commits dependent stages atomically", { timeout: 20000 }, () => scenario("sync"));
 test("async Foreman reserves and commits dependent stages atomically", { timeout: 20000 }, () => scenario("async"));

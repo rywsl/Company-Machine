@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   ApiError,
+  acceptanceSnapshot,
   acceptBusinessBundle,
   acceptBusinessPackage,
   downloadBusinessBundle,
   downloadBusinessPackage,
+  getBusinessBundleInstallation,
   getGraph,
   importBusinessArchive,
   rollbackBusinessBundle,
@@ -19,6 +21,7 @@ import { t, type Locale } from "./i18n";
 type PackagePanelProps = {
   action: "import" | "accept";
   systemId?: string;
+  bundleId?: string;
   allowRegistryOverride?: boolean;
   materials?: AssetRecord[];
   unconfiguredSecretCount?: number;
@@ -32,6 +35,7 @@ type PackagePanelProps = {
 export function BusinessPackagePanel({
   action,
   systemId,
+  bundleId,
   allowRegistryOverride,
   materials = [],
   unconfiguredSecretCount = 0,
@@ -56,11 +60,12 @@ export function BusinessPackagePanel({
   const [bundleInputs, setBundleInputs] = useState<Record<string, string>>({});
   const [bundleRefs, setBundleRefs] = useState<Record<string, string>>({});
   const [bundleAcceptance, setBundleAcceptance] = useState<BundleAcceptanceBindings>();
+  const [packageAcceptance, setPackageAcceptance] = useState<Parameters<typeof acceptBusinessPackage>[1]>();
   const [parameterFields, setParameterFields] = useState<Record<string, BusinessRunParameter[]>>({});
   const [parameterValues, setParameterValues] = useState<Record<string, Record<string, string>>>({});
   const [parameterError, setParameterError] = useState("");
   const [parameterReload, setParameterReload] = useState(0);
-  const importing = action === "import";
+  const importing = action === "import" || Boolean(bundleId);
   const credential = pendingCredentials?.credentials[0];
   const bundleFinished = installation?.state === "accepted" || installation?.state === "rolled_back";
   const members = installation?.members;
@@ -69,6 +74,17 @@ export function BusinessPackagePanel({
     return systemId ? [systemId] : [];
   }, [importing, members, systemId]);
   const parametersPending = parameterSystemIds.some((id) => !Object.hasOwn(parameterFields, id));
+
+  useEffect(() => {
+    if (!bundleId) return;
+    const controller = new AbortController();
+    void getBusinessBundleInstallation(bundleId, controller.signal).then(value => {
+      if (!controller.signal.aborted) setInstallation(value);
+    }).catch(error => {
+      if (!controller.signal.aborted) setMessage(error instanceof Error ? error.message : "无法读取业务包");
+    });
+    return () => controller.abort();
+  }, [bundleId]);
 
   useEffect(() => {
     if (!parameterSystemIds.length) return;
@@ -137,6 +153,22 @@ export function BusinessPackagePanel({
       throw error;
     }
   }
+  function packageBindings(id: string) {
+    let kernelInputs: unknown;
+    if (inputs.trim()) {
+      try { kernelInputs = JSON.parse(inputs); }
+      catch { throw new Error("端口物料须为有效的 JSON 对象"); }
+    }
+    const manualRefs = businessInputs.split("\n").map(ref => ref.trim()).filter(Boolean);
+    const refs = [...new Set([...selectedRefs, ...manualRefs])];
+    const parameters = acceptanceParameters(id, refs);
+    return {
+      ...(registry.trim() ? { registry_root: registry.trim() } : {}),
+      ...(kernelInputs === undefined ? {} : { kernel_inputs: kernelInputs }),
+      ...(refs.length ? { inputs: refs } : {}),
+      ...(parameters && { parameters }),
+    };
+  }
   const submit = async (start: boolean) => {
     setMessage("");
     setBusy(true);
@@ -145,28 +177,9 @@ export function BusinessPackagePanel({
         const progress = (offset: number, size: number) => setUpload({ offset, size });
         showImportResult(await importBusinessArchive(file, progress));
       } else if (!importing && systemId) {
-        let kernelInputs: unknown;
-        if (inputs.trim()) {
-          try {
-            kernelInputs = JSON.parse(inputs);
-          } catch {
-            setMessage("端口物料须为有效的 JSON 对象");
-            return;
-          }
-        }
-        const manualRefs = businessInputs
-          .split("\n")
-          .map((ref) => ref.trim())
-          .filter(Boolean);
-        const refs = [...new Set([...selectedRefs, ...manualRefs])];
-        const parameters = start ? acceptanceParameters(systemId, refs) : undefined;
-        const result = await acceptBusinessPackage(systemId, {
-          ...(registry.trim() ? { registry_root: registry.trim() } : {}),
-          ...(kernelInputs === undefined ? {} : { kernel_inputs: kernelInputs }),
-          ...(refs.length ? { inputs: refs } : {}),
-          ...(parameters && { parameters }),
-          ...(start ? { run_key: crypto.randomUUID() } : {}),
-        });
+        const bindings = acceptanceSnapshot(start, packageAcceptance, () => packageBindings(systemId));
+        if (start) setPackageAcceptance(bindings);
+        const result = await acceptBusinessPackage(systemId, bindings);
         if (result.state === "accepted") {
           setMessage(`验收通过，已准入 ${result.admitted} 项物料`);
           onAccepted();
@@ -182,7 +195,6 @@ export function BusinessPackagePanel({
   };
   function buildBundleBindings(installation: BusinessBundleInstallation): BundleAcceptanceBindings {
     return {
-      run_key: crypto.randomUUID(),
       members: Object.fromEntries(installation.members.map((member) => {
         let kernelInputs: unknown;
         const rawInputs = bundleInputs[member.id]?.trim();
@@ -209,8 +221,7 @@ export function BusinessPackagePanel({
     setMessage("");
     setBusy(true);
     try {
-      const bindings = start ? buildBundleBindings(installation) : bundleAcceptance;
-      if (!bindings) return;
+      const bindings = acceptanceSnapshot(start, bundleAcceptance, () => buildBundleBindings(installation));
       if (start) setBundleAcceptance(bindings);
       const result = await acceptBusinessBundle(installation.installationId, bindings);
       setInstallation(result);
@@ -241,7 +252,7 @@ export function BusinessPackagePanel({
     if (importing && installation) void submitBundle(true);
     else void submit(!importing);
   };
-  const title = importing ? "导入业务包" : "买方验收";
+  const title = action === "import" ? "导入业务包" : "买方验收";
   return (
     <aside className="context-drawer" aria-label={title}>
       <button className="icon-button" onClick={onClose} aria-label="关闭详情">
@@ -278,7 +289,7 @@ export function BusinessPackagePanel({
             {parameterError} <button type="button" className="text-button" onClick={() => setParameterReload((version) => version + 1)}>重试</button>
           </div>
         ) : <div className="context-note" role="status">正在读取验收参数…</div>)}
-        {importing && !installation ? (
+        {bundleId && !installation ? (!message && <div role="status">正在读取业务包…</div>) : importing && !installation ? (
           <>
             <div className="file-picker-card package-file-picker">
               <div><strong>业务包 ZIP / TAR</strong>{file && <small>{file.name} · {(file.size / 1024 / 1024).toFixed(1)} MiB</small>}</div>
@@ -323,7 +334,7 @@ export function BusinessPackagePanel({
               ))}
             </div>
             {unconfiguredSecretCount > 0 && onOpenSecrets && <button type="button" className="text-button" onClick={onOpenSecrets}>打开项目资源配置（{unconfiguredSecretCount} 项待补充）</button>}
-            {installation.installationId && installation.rollbackAvailable !== false && <button type="button" className="secondary-button" disabled={busy} onClick={() => void rollback()}>回退本次导入</button>}
+            {allowRegistryOverride && installation.installationId && installation.rollbackAvailable !== false && <button type="button" className="secondary-button" disabled={busy} onClick={() => void rollback()}>回退本次导入</button>}
           </>
         ) : (
           <>
@@ -390,10 +401,10 @@ export function BusinessPackagePanel({
           {busy ? "处理中…" : importing && installation ? "启动整包验收运行" : importing ? title : "启动验收运行"}
         </button>
         {importing && installation && (
-          <button type="button" className="secondary-button" disabled={busy || bundleFinished || !bundleAcceptance} onClick={() => void submitBundle(false)}>检查验收结果</button>
+          <button type="button" className="secondary-button" disabled={busy || bundleFinished || parametersPending} onClick={() => void submitBundle(false)}>检查验收结果</button>
         )}
         {!importing && (
-          <button type="button" className="secondary-button" disabled={busy} onClick={() => void submit(false)}>
+          <button type="button" className="secondary-button" disabled={busy || parametersPending} onClick={() => void submit(false)}>
             检查验收结果
           </button>
         )}

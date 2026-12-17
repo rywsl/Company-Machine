@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
 import { createApp } from "../src/server";
+import { createAsyncApp } from "../src/async-server";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { freezeProduction, productionInputs } from "../src/production-delivery";
+import { setupProjection } from "../src/production-setup";
 import { businessRunParameterContract } from "../src/business-run-parameters";
 import {
   architectureGraph,
@@ -7,6 +13,7 @@ import {
   parseBusinessArchitecture,
   parseProductionUnitContract,
   validateBusinessArchitecture,
+  visibleBusinessArchitecture,
   type BusinessArchitecture,
   type ProductionUnitContract,
 } from "../src/production-architecture";
@@ -21,6 +28,107 @@ function unit(systemId: string, unitId: string, stageKey: string, operatorId: st
     automation: { preferredMode: "script", replacementMode: "script", replaceable: true, deterministicInput: true },
   };
 }
+
+function scopedPorts(systemId: string): BusinessArchitecture {
+  const architecture = emptyBusinessArchitecture(systemId);
+  architecture.units = ["a", "b"].map(id => ({
+    ...unit(systemId, id, id, "op-" + id, "m-" + id),
+    inputs: [{ portId: "client", materialKind: "customer", schema: { type: "string" } }],
+  }));
+  architecture.systemInputs = architecture.units.map(({ unitId, inputs }) => ({
+    ...inputs[0], portId: unitId === "a" ? "client" : "otherClient", targetUnitId: unitId, targetPortId: "client",
+  }));
+  architecture.systemOutputs = [{ ...architecture.units[0].outputs[0], targetUnitId: "a", targetPortId: "out" }];
+  return architecture;
+}
+
+test("explicit system ports stay scoped through validation, projection and frozen input binding", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-port-contracts-"));
+    const app = mode === "sync"
+      ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      const { id } = await store.createBusinessSystem({ name: "ports" });
+      const architecture = scopedPorts(id);
+      for (const stage of architecture.units) {
+        for (const kind of ["machine", "operator"] as const) await store.createBusinessUnit({
+          businessSystemId: id, kind, id: kind === "machine" ? stage.primaryMachineId : stage.primaryOperatorId,
+          name: stage.name, status: "ready", metadata: {},
+        });
+      }
+      const post = (path: string, body: object) => app.fetch(new Request("http://localhost/api/v1/business-systems/" + id + "/" + path, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      }));
+      const invalid = { ...architecture, systemOutputs: [{ ...architecture.systemOutputs[0], artifactKind: "report.pdf" }] };
+      expect((await post("graph", { architecture: invalid })).status).toBe(400);
+      expect(() => freezeProduction(invalid, [])).toThrow("artifactKind");
+      expect((await post("graph", { architecture })).status).toBe(200);
+      const response = await post("runs", { parameters: { client: "Alice", otherClient: "Bob" } });
+      expect(response.ok).toBe(true);
+      const run = await response.json() as { id: string };
+      const rows = await store.listUnitRuns(run.id);
+      expect(rows.find(row => row.unitId === "op-a")?.inputs).toEqual(["client=Alice"]);
+      expect(rows.find(row => row.unitId === "op-b")?.inputs).toEqual(["otherClient=Bob"]);
+      const visible = (await store.listBusinessUnits(id)).filter(item => item.id.endsWith("-b"));
+      for (const projected of [visibleBusinessArchitecture(architecture, new Set(visible.map(item => item.id))), setupProjection(architecture, visible)]) {
+        expect(projected.systemInputs.map(input => input.portId)).toEqual(["otherClient"]);
+        expect(projected.systemOutputs).toEqual([]);
+      }
+      await store.updateBusinessSystemMetadata(id, { productionArchitecture: invalid });
+      expect((await post("runs", { parameters: { client: "Alice", otherClient: "Bob" } })).status).toBe(400);
+      expect(await store.listBusinessRuns(id)).toHaveLength(1);
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
+test("same-name and same-kind inputs require unambiguous mapping without implicit fan-out", () => {
+  const architecture = scopedPorts("system");
+  const material = { ref: "material://bob", record: { kind: "customer" } };
+  expect(() => freezeProduction(architecture, [material])).toThrow("同类物料");
+  const frozen = freezeProduction(architecture, [material, { ref: "client=Alice", record: { kind: "customer" } }]);
+  expect(frozen.get("op-a")?.external).toEqual([{ portId: "client", refs: ["client=Alice"] }]);
+  expect(frozen.get("op-b")?.external).toEqual([{ portId: "client", refs: ["material://bob"] }]);
+  const byKey = { ...architecture, systemInputs: architecture.systemInputs.map((input, index) =>
+    ({ ...input, portId: index ? "b:client" : "a:client", targetUnitId: undefined, targetPortId: undefined })) };
+  expect(freezeProduction(byKey, [{ ref: "a:client=Alice" }, { ref: "b:client=Bob" }]).get("op-a")?.external[0].refs).toEqual(["a:client=Alice"]);
+  expect(() => freezeProduction({ ...architecture, systemInputs: [architecture.units[0].inputs[0]] }, [])).toThrow("ambiguous target");
+  expect(() => freezeProduction({ ...architecture, systemOutputs: [architecture.units[0].outputs[0]] }, [])).toThrow("ambiguous target");
+  expect(() => freezeProduction({ ...architecture, systemInputs: [architecture.systemInputs[0]] }, [])).toThrow("b.client");
+});
+
+test("port schemas and material kinds must be compatible in the direction of delivery", () => {
+  const architecture = scopedPorts("system");
+  const [a, b] = architecture.units;
+  architecture.systemInputs.pop();
+  b.inputs[0] = { portId: "client", materialKind: "value", schema: { type: "number" } };
+  a.outputs[0].schema = { type: "integer" };
+  architecture.systemOutputs[0].schema = { type: "number" };
+  architecture.conversions = [{ sourceUnitId: "a", sourcePortId: "out", targetUnitId: "b", targetPortId: "client", materialKind: "value" }];
+  const bound = architecture.units.flatMap(u => [
+    { id: u.primaryOperatorId, businessSystemId: "system", kind: "operator" as const },
+    { id: u.primaryMachineId, businessSystemId: "system", kind: "machine" as const },
+  ]);
+  const validate = () => validateBusinessArchitecture(architecture, bound).errors;
+  expect(validate()).toEqual([]);
+  const frozen = freezeProduction(architecture, [{ ref: "client=Alice" }]).get("op-b")!;
+  expect(productionInputs(frozen, [{ status: "completed", attempt: 1, unit_id: "op-a",
+    production_receipt: JSON.stringify({ attempt: 1, accepted: [{ portId: "out", kind: "wrong", ref: "artifact://wrong" }] }) }])).toBeUndefined();
+  for (const port of [architecture.systemInputs[0], architecture.systemOutputs[0], b.inputs[0]]) {
+    const saved = port.schema;
+    port.schema = { type: "boolean" };
+    expect(validate().join(" ")).toContain("schema type does not match");
+    expect(() => freezeProduction(architecture, [])).toThrow("schema type does not match");
+    port.schema = saved;
+  }
+  architecture.conversions[0].materialKind = "unexpected";
+  expect(validate().join(" ")).toContain("conversion material kind does not match");
+  expect(() => freezeProduction(architecture, [])).toThrow("conversion material kind does not match");
+});
 
 test("production architecture uses value boundaries and warns on hidden multi-stage value", () => {
   const architecture: BusinessArchitecture = {

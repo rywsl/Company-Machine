@@ -74,6 +74,25 @@ test("keeps runtime controls in one panel and explains the selected execution bo
   expect(english).toContain("built-in browser runs independently on the MAO host");
 });
 
+test("factory run history offers input only for the waiting source in both languages", () => {
+  const { FactoryRunRecords } = fromWeb("./src/components/FactoryJoin.tsx");
+  const item = { rootRunId: "origin", policy: "all_success", sourceSystemId: "reports", sourceRunIds: ["first", "second"] };
+  for (const locale of ["zh-CN", "en-US"]) {
+    const html = renderToStaticMarkup(createElement(FactoryRunRecords, { locale, nodes: [{ id: "reports", label: "Reports" }], items: [
+      { ...item, sourceRunId: "first", status: "waiting_inputs" },
+      { ...item, sourceRunId: "second", status: "skipped" },
+      { ...item, sourceRunId: "third", status: "waiting_join" },
+      { ...item, sourceRunId: "fourth", status: "failed", reason: "FACTORY_SOURCE_FAILED" },
+    ] }));
+    expect(html).toContain("Reports");
+    expect(html).toContain("first, second");
+    expect(html).toContain(locale === "zh-CN" ? "补充输入" : "Supply inputs");
+    expect(html).toContain(locale === "zh-CN" ? "等待其他上游" : "Waiting for other sources");
+    expect(html).toContain(locale === "zh-CN" ? "上游运行失败" : "Upstream run failed");
+    expect(html.match(/<button/g)).toHaveLength(1);
+  }
+});
+
 const chrome = process.env.MAO_TEST_CHROME;
 if (chrome) {
   const withPage = async (run: (page: Page, url: string, app: BackendApp) => Promise<void>) => {

@@ -13,6 +13,18 @@
 | Business and unit runs | A `BusinessRun` tracks the overall outcome. A `UnitRun` records an individual step’s attempt, session, inputs, outputs and errors. |
 | Materials and products | Materials are inputs you can reference. Business products carry production evidence and can serve as inputs in a later run. |
 
+## Checking which graph a run uses
+
+Open the graph version list to see the active graph. If the version changes before you save or roll back, record your edits, reopen the list and merge your edits into the latest graph. For systems with a declared production architecture, the list is read-only. Ask the Foreman to update the architecture. New runs use the updated graph and contracts. Existing runs keep their original versions.
+
+When you resume a paused Foreman conversation in another tab, connected tabs follow its return to the queue and subsequent processing.
+
+## Routing inputs with the same port name
+
+If two units both have a `client` port, declare separate system parameters such as `client` and `otherClient`. Set each parameter’s `targetUnitId` to its intended unit and `targetPortId` to `client`. Each unit then receives its own customer data. A material can fill a single unassigned input of the matching kind. Use named parameters if several inputs match.
+
+Match the system output’s `artifactKind` to the selected unit output. Check that each conversion connects matching product and material kinds and that the declared schema types are compatible.
+
 ## Why a downstream stage is still waiting after the Operator says it is done
 
 Check the run for missing ports, product types and files. For a declared production stage, run `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.task.get` within the current claim to review inputs, the assigned Machine, receipts and outstanding outputs. Follow the returned request instructions if the Machine is unavailable.

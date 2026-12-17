@@ -21,6 +21,12 @@
 - 实现：`backend/src/production-history.ts#inspectDeliveryHistory`
 - 实现：`backend/src/production-history.ts#restoreDeliveryHistory`
 - 实现：`backend/src/production-history.ts#restoreAsyncDeliveryHistory`
+- 实现：`backend/src/business-graph-authority.ts#architectureRelease`
+- 实现：`backend/src/production-architecture.ts#resolveArchitecturePorts`
+- 实现：`backend/src/production-architecture.ts#systemInputMatches`
+- 实现：`backend/src/production-setup.ts#setupProjection`
+- 实现：`backend/src/business-graph-authority.ts#activeGraphReleaseId`
+- 实现：`backend/src/business-graph-authority.ts#graphRevision`
 - 实现：`backend/src/business-graph-shadow.ts#runBusinessGraphShadow`
 - 实现：`backend/src/business-graph-harness-shadow.ts#readGraphShadowCases`
 - 实现：`backend/src/business-graph-harness-shadow.ts#graphShadowFixtureDigest`
@@ -28,6 +34,7 @@
 
 ## 3. 接口
 
+- 普通图的 `GET /api/v1/business-systems/{id}/graph/releases` 返回生效版本和 `baseRevision`。保存草案、直接写图和回滚可携带 `expectedRevision`。服务端在写事务内比较版本与原图摘要，过期返回 `409 GRAPH_RELEASE_STALE`。未传此字段的旧客户端沿用提交时的基线。发布仍检查已保存草案的原始版本与图。
 - `POST /api/v1/business-systems/{id}/graph/releases` 保存候选图和可选 `offlineSamples`，`POST /api/v1/business-systems/{id}/graph/releases/{releaseId}/shadow` 执行合成验收。发布、回滚时核对候选和验收结果。
 - `POST /api/v1/business-systems/{id}/improvements` 用稳定的 `artifact://` 或 `material://` 引用、可选运行和反馈建单。通过请求的 `PATCH` 或厂长邮箱 `business.improvement.plan` 选择重试、新运行、补丁或组合方案。
 - 厂长用 `business.revision.create`、`business.control.request` 和 `business.control.apply` 变更实施版本和运行状态。操作记录目标、原因、范围、状态与生效时间。
@@ -66,6 +73,16 @@
 
 ### 5.4 生产架构变更
 
+系统端口首先遵守 `targetUnitId` 和 `targetPortId` 的限定。可按同名端口或 `unitId:portId` 唯一定位。只指定单元且名称不同的别名，要求对应方向仅有一个候选端口。系统输入只绑定没有上游转换的输入。范围投影保留实际指向可见工位的端口。多个候选、无目标或重复系统端口名均拒绝。
+
+发布与冻结运行时核对系统输入的 `materialKind`、系统输出的 `artifactKind`，以及转换上游产物、转换声明和下游物料的类型。数据流两端同时声明 Schema 类型时，来源类型须被目标接受，允许整数流入数值端口。递归比较同名属性和数组项的类型，保留未指定类型的既有契约。此检查不执行完整 JSON Schema 实例验证。
+
+具名参数只进入其绑定端口。普通物料按类别匹配仍未填值的根输入，仅有一个候选时自动分配。多个候选返回参数错误。领取下游工位时，还核对上游回执的产物类型与目标物料类型。
+
+声明架构后，工位、端口与转换统一由架构生成。实际变更在同一事务中保存完整架构、对应图和版本，并在架构事件与新运行中记录同一 `graphReleaseId`。幂等提交保留版本，已创建运行保留原图和契约。历史版本指向与架构不符时，读取和新运行忽略该指针。
+
+架构管理的系统在版本列表返回 `architectureManaged=true`、`canEdit=false`。普通图草案、发布、回滚、替换和影子执行返回 `409 GRAPH_MANAGED_BY_ARCHITECTURE`。架构生效前已经领取的影子任务不能写回通过结果。尚无匹配版本的历史架构允许登记一份与现有架构及图完全相同的快照。
+
 项目厂长执行轮用 `business.operator.ensure` 按业务系统和 `stageKey` 预留普通工位，复用已有匹配工位。预留不创建开发角色、不复制其他工位授权、不参加默认图运行。`business.architecture.validate` 在计划轮也可预检，`valid` 表示架构是否有效，`errors`、`fields` 和 `nextAction` 指导纠正。预检和幂等重放不计业务变更。
 
 阶段键发生跨项目冲突时，默认返回范围错误和可选办理入口。只有当前系统、项目和活动领取记录一致，且项目执行轮显式设置 `requestSystemReview=true`，才可创建同一业务系统的厂长协调轮。每个原轮的同一阶段仅投递一次。系统轮结束后只把处理状态和复核指引回送原轮，保留原项目权限，不传递系统轮的对话或其他项目资源。项目调试在运行创建事务内复核所有执行工位、架构绑定和关联物料的项目归属。
@@ -92,6 +109,10 @@
 - 验收：`backend/tests/business-runtime.test.ts#dispatches a join once all predecessors complete in a historical frozen graph`
 - 验收：`backend/tests/business-graph-shadow.test.ts#async graph publishing records coverage and keeps replay out of the production queue`
 - 验收：`backend/tests/web-contract.test.ts#local web graph releases publish, reject stale drafts, and roll back without changing prior runs`
+- 验收：`backend/tests/production-setup.test.ts#both stores bind runs to the declared architecture and reject stale graph editors`
+- 验收：`backend/tests/production-architecture.test.ts#explicit system ports stay scoped through validation, projection and frozen input binding`
+- 验收：`backend/tests/production-architecture.test.ts#same-name and same-kind inputs require unambiguous mapping without implicit fan-out`
+- 验收：`backend/tests/production-architecture.test.ts#port schemas and material kinds must be compatible in the direction of delivery`
 - 验收：`backend/tests/async-foreman-control.test.ts#a runtime revision preserves the target identity and restarts only its old claim`
 - 验收：`backend/tests/async-server.test.ts#the async Foreman replays a committed business update after another control plane takes over`
 

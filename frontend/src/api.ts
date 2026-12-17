@@ -23,6 +23,8 @@ import type {
   DeliverySummaryRecord,
   DeliveryWebhookRecord,
   EventRecord,
+  FactoryContinuation,
+  FactoryJoin,
   ForemanHistoryItem,
   ForemanPlan,
   ForemanTurn,
@@ -127,7 +129,9 @@ export const getMentions = (query = "", scope?: WebScope, signal?: AbortSignal) 
 };
 export const getGraph = (scope: "factory" | "workarea", workarea?: string, signal?: AbortSignal) =>
   api<Graph>(`/api/web/graph?scope=${scope}${workarea ? `&workarea=${encodeURIComponent(workarea)}` : ""}`, { signal });
-export const updateBusinessSystemControl = (systemId: string, patch: { status?: "active" | "disabled" | "archived"; hidden?: boolean }) =>
+export const getFactoryContinuations = (systemId: string, signal?: AbortSignal) =>
+  api<{ factory_join: FactoryJoin; items: FactoryContinuation[] }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/continuations`, { signal });
+export const updateBusinessSystemControl = (systemId: string, patch: { status?: "active" | "disabled" | "archived"; hidden?: boolean; factory_join?: FactoryJoin }) =>
   api<{ id: string; status: string; hidden?: boolean; disabled?: boolean }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -691,7 +695,7 @@ export const submitArchiveCredential = async (file: File, installationId: string
 export const getBusinessBundleInstallation = (installationId: string, signal?: AbortSignal) =>
   api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}`, { signal });
 export type BundleAcceptanceBindings = {
-  run_key: string;
+  run_key?: string;
   members: Record<string, {
     registry_root?: string;
     kernel_inputs?: unknown;
@@ -699,6 +703,13 @@ export type BundleAcceptanceBindings = {
     parameters?: Record<string, BusinessRunParameterValue>;
   }>;
 };
+/** Checking an existing attempt must not parse edits made after it started. */
+export function acceptanceSnapshot<T extends object>(start: boolean, previous: (T & { run_key?: string }) | undefined,
+  readForm: () => T): T & { run_key?: string } {
+  if (!start && previous) return previous;
+  const bindings = readForm();
+  return start ? { ...bindings, run_key: crypto.randomUUID() } : bindings;
+}
 export const acceptBusinessBundle = (installationId: string, bindings: BundleAcceptanceBindings) =>
   api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/accept`, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bindings),
@@ -719,6 +730,7 @@ export const acceptBusinessPackage = (systemId: string, bindings: {
 
 export const createBusinessRun = (systemId: string, options: {
   mode: BusinessRunMode;
+  continuation?: { sourceRunId: string };
   rawInputs?: string[];
   upstreamInputs?: string[];
   parameters?: Record<string, BusinessRunParameterValue>;
@@ -729,6 +741,7 @@ export const createBusinessRun = (systemId: string, options: {
     body: JSON.stringify({
       trigger: "web",
       mode: options.mode,
+      continuation: options.continuation,
       parameters: options.parameters,
       raw_inputs: options.rawInputs,
       upstream_inputs: options.upstreamInputs,

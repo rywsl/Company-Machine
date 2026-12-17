@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { mergeForemanTurn } from "../src/foreman-turn-presentation";
 import { foremanConversation, groupForemanTalk, newForemanBoundary } from "../src/foreman-talk-history";
 import { foremanTimelineForInboxes, orderTalkMessages, planInsertAfterIndex, timelinesForReplies } from "../src/components/ForemanCopilotDock";
 import type { ForemanTurn, TalkMessage } from "../src/types";
@@ -6,6 +7,22 @@ import type { ForemanTurn, TalkMessage } from "../src/types";
 function turn(id: string, messageId: string, status: ForemanTurn["status"]): ForemanTurn {
   return { id, messageId, status, cancellable: status === "queued", createdAt: "2026-01-01T00:00:00.000Z" };
 }
+
+test("an observing tab resumes a paused Foreman turn without regressing terminal turns", () => {
+  const event = (status: ForemanTurn["status"]) => turn("same-inbox", "source", status);
+  const paused = mergeForemanTurn({}, event("paused"), "foreman.message.paused");
+  expect(mergeForemanTurn(paused, event("queued"))).toBe(paused);
+  const resumed = mergeForemanTurn(paused, event("queued"), "foreman.message.resumed");
+  expect(resumed.source.status).toBe("queued");
+  const claimed = mergeForemanTurn(resumed, event("claimed"), "foreman.message.claimed");
+  expect(claimed.source.status).toBe("claimed");
+  expect(mergeForemanTurn(claimed, event("queued"), "foreman.message.resumed")).toBe(claimed);
+  for (const terminal of ["cancelled", "done", "failed"] as const) {
+    const completed = mergeForemanTurn(claimed, event(terminal));
+    expect(mergeForemanTurn(completed, event("queued"), "foreman.message.resumed")).toBe(completed);
+    expect(mergeForemanTurn(completed, event("queued"), "foreman.message.requeued").source.status).toBe("queued");
+  }
+});
 
 test("a new session excludes late replies, older pages and linked plan execution without hiding new work", () => {
   const old = { id: "old", role: "user", body: "旧问题", metadata: { inbox_id: "before" } };

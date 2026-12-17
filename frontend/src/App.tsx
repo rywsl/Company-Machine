@@ -40,6 +40,7 @@ import {
   getBusinessRun,
   getBusinessRunDiagnosis,
   getRecentBusinessRuns,
+  getFactoryContinuations,
   getForemanPlan,
   getGraph,
   getLogs,
@@ -71,6 +72,7 @@ import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./oper
 import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
 import { createForemanDrafts } from "./foreman-draft";
+import { foremanTurnStatus, mergeForemanTurn } from "./foreman-turn-presentation";
 import { isProjectUploadCard } from "./project-upload";
 import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
@@ -84,6 +86,7 @@ import { WorkareaDelete } from "./components/WorkareaRecycle";
 import { LoadingIndicator } from "./components/LoadingIndicator";
 import { RunWorkLog } from "./components/RunWorkLog";
 import { BusinessRunParameters, readBusinessRunParameters } from "./components/BusinessRunParameters";
+import { FactoryJoinSettings, FactoryRunRecords } from "./components/FactoryJoin";
 import type {
   AssetPageData,
   AssetRecord,
@@ -97,6 +100,7 @@ import type {
   BusinessRunWait,
   ContextReference,
   EventRecord,
+  FactoryContinuation,
   ForemanPlan,
   ForemanTurn,
   Graph,
@@ -257,7 +261,7 @@ function edgeColor(kind: string): string {
   if (kind === "aggregate") return "#a7b6be";
   return "#6390c8";
 }
-function makeFlowEdges(graph: Graph): Edge[] {
+function makeFlowEdges(graph: Graph, locale: Locale, openLink: (id: string) => void): Edge[] {
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   return graph.edges.map((edge) => {
     const factoryLink = graph.scope === "factory" && edge.metadata?.factory_link === true;
@@ -274,7 +278,11 @@ function makeFlowEdges(graph: Graph): Edge[] {
       animated: edge.status === "running",
       ...(factoryLink && {
         markerEnd: { type: MarkerType.ArrowClosed, color, width: 16, height: 16, markerUnits: "userSpaceOnUse" },
-        ariaLabel: `${sourceNode?.label ?? edge.source} 完成后启动 ${targetNode?.label ?? edge.target}`,
+        ariaLabel: `${t(locale, "factoryLinkDetails")} · ${sourceNode?.label ?? edge.source} → ${targetNode?.label ?? edge.target}`,
+        ariaRole: "button" as const,
+        domAttributes: { onKeyDown: (event: React.KeyboardEvent<SVGGElement>) => {
+          if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openLink(edge.id); }
+        } },
       }),
       label: edge.condition || undefined,
       labelStyle: { fill: "#6c7a84", fontSize: 10, fontWeight: 600 },
@@ -862,6 +870,7 @@ function InitialCanvasLoading({ label }: { label: string }): ReactElement | null
 
 function CanvasView({
   graph,
+  locale,
   layout,
   onLayout,
   onSelect,
@@ -888,8 +897,12 @@ function CanvasView({
   visibleNodeIds?: ReadonlySet<string>;
   emptyText?: string;
   loadingLabel: string;
+  locale: Locale;
 }): ReactElement {
   const saved = graphLayout(layout, graph);
+  const [linkId, setLinkId] = useState<string>();
+  const link = !editor && graph.scope === "factory" && linkId
+    ? graph.edges.find(edge => edge.id === linkId && edge.metadata?.factory_link === true) : undefined;
   const selection = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
   const [nodes, setNodes] = useState<FlowNode[]>(() => makeFlowNodes(graph, layout).map((node) => ({ ...node, selected: selection.has(node.id) })));
   const [flow, setFlow] = useState<ReactFlowInstance<FlowNode, Edge> | null>(null);
@@ -909,8 +922,8 @@ function CanvasView({
   const visibleNodes = useMemo(() => visibleNodeIds
     ? nodes.map((node) => ({ ...node, hidden: !visibleNodeIds.has(node.id) }))
     : nodes, [nodes, visibleNodeIds]);
-  const edges = useMemo(() => makeFlowEdges(graph).filter((edge) =>
-    !visibleNodeIds || visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target)), [graph, visibleNodeIds]);
+  const edges = useMemo(() => makeFlowEdges(graph, locale, setLinkId).filter((edge) =>
+    !visibleNodeIds || visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target)), [graph, locale, visibleNodeIds]);
   const handleNodesChange: OnNodesChange<FlowNode> = useCallback((changes) => {
     setNodes((current) => changes.applyTo(current));
   }, []);
@@ -977,6 +990,7 @@ function CanvasView({
             onNodeDragStop={handleNodeDragStop}
             onMoveEnd={handleMoveEnd}
             onNodeClick={editor ? undefined : handleNodeClick}
+            onEdgeClick={!editor && graph.scope === "factory" ? (_, edge) => setLinkId(edge.id) : undefined}
             onNodeDoubleClick={handleNodeDoubleClick}
             defaultViewport={saved.viewport}
             minZoom={0.35}
@@ -1005,6 +1019,12 @@ function CanvasView({
           <div className="canvas-empty-state"><EmptyState text={emptyText} /></div>
         )}
       </div>
+      {link && createPortal(
+        <DetailDrawer title={t(locale, "factoryLinkDetails")} onClose={() => setLinkId(undefined)}>
+          <FactoryJoinSettings key={link.id} targetId={link.target} locale={locale}
+            source={graph.nodes.find(node => node.id === link.source)?.label ?? link.source}
+            target={graph.nodes.find(node => node.id === link.target)?.label ?? link.target} />
+        </DetailDrawer>, document.body)}
       <div className="canvas-legend">
         <span>
           <i className="legend-dot good" />
@@ -1470,19 +1490,6 @@ function HarnessConfigPanel({
   );
 }
 
-const foremanTurnStatus = {
-  queued: { rank: 0, label: "排队中" },
-  claimed: { rank: 1, label: "处理中" },
-  processing: { rank: 1, label: "处理中" },
-  paused: { rank: 2, label: "已暂停" },
-  done: { rank: 2, label: "已完成" },
-  completed: { rank: 2, label: "已完成" },
-  failed: { rank: 2, label: "会话失败" },
-  cancelled: { rank: 2, label: "已取消" },
-  blocked: { rank: 2, label: "环境阻塞" },
-  waiting_foreman: { rank: 0, label: "等待厂长处理" },
-  waiting_foreman_runtime: { rank: 0, label: "等待 Foreman 运行环境" },
-} satisfies Record<ForemanTurn["status"], { rank: number; label: string }>;
 
 function readForemanTurn(input: unknown): ForemanTurn | undefined {
   if (!input || typeof input !== "object") return;
@@ -2055,6 +2062,11 @@ function BusinessRunsPanel({
   onAskForeman: (ref: ContextReference) => void;
 }): ReactElement {
   const [runs, setRuns] = useState<BusinessRunSummary[]>([]);
+  const [continuations, setContinuations] = useState<FactoryContinuation[]>([]);
+  const [continuationError, setContinuationError] = useState(false);
+  const [resumeSource, setResumeSource] = useState<string>();
+  const inputPanel = useRef<HTMLDivElement>(null);
+  const pendingSource = continuations.find(item => item.sourceRunId === resumeSource && item.status === "waiting_inputs");
   const [runCount, setRunCount] = useState(0);
   const [pinnedRun, setPinnedRun] = useState<BusinessRunSummary>();
   const [openRunId, setOpenRunId] = useState<string>();
@@ -2138,8 +2150,13 @@ function BusinessRunsPanel({
       const { signal } = controller;
       runsRequest.current = controller;
       try {
-        const next = await getRecentBusinessRuns(businessSystemId, openRunId, signal);
+        const [next, links] = await Promise.all([
+          getRecentBusinessRuns(businessSystemId, openRunId, signal),
+          getFactoryContinuations(businessSystemId, signal).catch(error => error instanceof ApiError && error.status === 403 ? { items: [] } : undefined),
+        ]);
         if (!signal.aborted) {
+          setContinuationError(!links);
+          if (links) setContinuations(links.items);
           setRuns(next.items);
           setRunCount(next.total);
           setPinnedRun(next.pinned);
@@ -2192,26 +2209,33 @@ function BusinessRunsPanel({
 
   const create = async (mode: BusinessRunMode) => {
     if (creatingMode || checkingSelectedUpstream) return;
+    if (resumeSource && (mode !== "start" || !pendingSource)) return;
     setCreatingMode(mode);
     setMessage("");
     setExpanded(true);
     try {
       const inputs = selectedInputs.filter((ref) => materials.some(({ inputRef }) => inputRef === ref));
-      const parameters = readBusinessRunParameters(inputParameters ?? [], parameterValues, inputs.length > 0);
+      const parameters = readBusinessRunParameters(inputParameters ?? [], parameterValues, inputs.length > 0 || Boolean(resumeSource && selectedUpstream.length));
       await createBusinessRun(businessSystemId, {
         mode,
+        continuation: resumeSource ? { sourceRunId: resumeSource } : undefined,
         parameters,
         rawInputs: inputs.length ? inputs : undefined,
         upstreamInputs: selectedUpstream.length ? selectedUpstream : undefined,
       });
       setSelectedInputs([]);
+      setResumeSource(undefined);
       setUpstream((current) => current && { ...current, selected: [], selectionCleared: false });
       setParameterValues({});
       await refresh(true);
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
         const code = (error.payload as { code?: string } | null)?.code;
-        if (code === "UPSTREAM_INPUT_UNAVAILABLE") {
+        if (code === "FACTORY_CONTINUATION_CHANGED") {
+          await refresh(true);
+          setMessage(t(locale, "factoryJoinChanged"));
+          return;
+        } else if (code === "UPSTREAM_INPUT_UNAVAILABLE") {
           setUpstream((current) => current && { ...current, revision: -1 });
           setUpstreamReload((current) => current + 1);
         } else if (code === "RAW_INPUT_UNAVAILABLE") {
@@ -2231,7 +2255,19 @@ function BusinessRunsPanel({
   const signals = (bootstrap.operator_signals ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-5).reverse();
   const openRun = runs.find(({ id }) => id === openRunId) ?? (pinnedRun?.id === openRunId ? pinnedRun : undefined);
   const launchDisabled = creatingMode !== null || checkingSelectedUpstream;
-  const launchActions = (
+  const launchActions = resumeSource ? (
+    <div className="compose-actions business-run-launch">
+      <small className="business-run-id" title={resumeSource}>
+        {pendingSource ? `${t(locale, "factoryJoinSource")} · ${resumeSource}` : t(locale, "factoryJoinChanged")}
+      </small>
+      <button type="button" className="secondary-button" disabled={creatingMode !== null} onClick={() => { setResumeSource(undefined); setMessage(""); }}>
+        {t(locale, "factoryJoinCancel")}
+      </button>
+      <button type="button" className="primary-button" disabled={launchDisabled || !pendingSource} onClick={() => void create("start")}>
+        {t(locale, creatingMode ? "factoryJoinResuming" : "factoryJoinResume")}
+      </button>
+    </div>
+  ) : (
     <div className="compose-actions business-run-launch">
       <button type="button" className="secondary-button" title="仅运行当前生产单元" onClick={() => void create("debug")} disabled={launchDisabled}>
         {creatingMode === "debug" ? "调试中…" : "调试"}
@@ -2256,7 +2292,7 @@ function BusinessRunsPanel({
 
       {expanded && (
         <div className="business-run-console has-setup">
-          <div className="business-run-setup" role="region" aria-label="运行输入" tabIndex={0}>
+          <div className="business-run-setup" role="region" aria-label="运行输入" tabIndex={0} ref={inputPanel}>
             {inputParameters && inputParameters.length > 0 && (
               <BusinessRunParameters
                 fields={inputParameters}
@@ -2349,7 +2385,18 @@ function BusinessRunsPanel({
                 {message || loadError}
               </div>
             )}
-            {runs.length === 0 && !loading ? (
+            {continuationError && <p className="context-note" role="status">{t(locale, "factoryJoinError")}</p>}
+            <FactoryRunRecords items={continuations} nodes={bootstrap.graph.factory.nodes} locale={locale}
+              disabled={Boolean(resumeSource || creatingMode)} onSelect={item => {
+                setResumeSource(item.sourceRunId);
+                setMessage("");
+                const panel = inputPanel.current;
+                if (panel) {
+                  panel.scrollTop = 0;
+                  (panel.querySelector<HTMLElement>(".business-run-parameters input, .business-run-parameters select") ?? panel).focus();
+                }
+              }} />
+            {runs.length === 0 && !loading && !continuations.some(item => item.status === "waiting_inputs") ? (
               <EmptyState text="当前生产单元还没有运行记录。" />
             ) : (
               <div className="business-run-list">
@@ -3018,6 +3065,7 @@ function ComposePage({
       <div className="compose-body">
         <CanvasView
           key={graphKey(graph)}
+          locale={locale}
           loadingLabel={t(locale, "canvasLoading")}
           graph={editor?.graph ?? graph}
           layout={layout}
@@ -4388,7 +4436,7 @@ export function App(): ReactElement {
   const [activeActionCardId, setActiveActionCardId] = useState<string | null>(null);
   const dismissedActionCards = useRef(new Set<string>());
   const [constitutionOpen, setConstitutionOpen] = useState(false);
-  const [packagePanel, setPackagePanel] = useState<{ action: "import" | "accept"; systemId?: string } | null>(null);
+  const [packagePanel, setPackagePanel] = useState<{ action: "import" | "accept"; systemId?: string; bundleId?: string } | null>(null);
   const [liveReplies, setLiveReplies] = useState<Record<string, TalkMessage>>({});
   const [foremanTurns, setForemanTurns] = useState<Record<string, ForemanTurn>>({});
   const cancelledTurns = useRef(new Set<string>());
@@ -4466,17 +4514,13 @@ export function App(): ReactElement {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const rememberTurn = useCallback((turn: ForemanTurn, requeued = false) => {
-    if (requeued) cancelledTurns.current.delete(turn.id);
+  const rememberTurn = useCallback((turn: ForemanTurn, event?: string) => {
+    if (event === "foreman.message.requeued") cancelledTurns.current.delete(turn.id);
     if (turn.status === "cancelled") {
       cancelledTurns.current.add(turn.id);
       setLiveReplies((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== turn.id)));
     }
-    setForemanTurns((current) => {
-      const previous = current[turn.messageId];
-      if (!requeued && previous && foremanTurnStatus[previous.status].rank > foremanTurnStatus[turn.status].rank) return current;
-      return { ...current, [turn.messageId]: { ...turn, createdAt: previous?.createdAt ?? turn.createdAt } };
-    });
+    setForemanTurns((current) => mergeForemanTurn(current, turn, event));
   }, []);
 
   const rememberPlan = useCallback((inboxId: string, plan: ForemanPlan | null) => {
@@ -4612,10 +4656,10 @@ export function App(): ReactElement {
         return;
       }
       if (type.startsWith("foreman.message.")) {
-        const requeued = type === "foreman.message.requeued";
+        const requeued = type === "foreman.message.requeued" || type === "foreman.message.resumed";
         const turn = readForemanTurn(requeued ? { ...eventData, status: "queued" } : eventData);
         if (turn) {
-          rememberTurn(turn, requeued);
+          rememberTurn(turn, type);
           if (requeued) {
             setLiveReplies((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== turn.id)));
           } else if (turn.status === "claimed" || turn.status === "processing") {
@@ -4677,7 +4721,7 @@ export function App(): ReactElement {
         if (eventData?.businessSystemId === activeWorkarea.current) setConversionRevision((revision) => revision + 1);
         return;
       }
-      if (type === "business-system.graph.updated" || type === "business.graph.published") {
+      if (type === "business-system.graph.updated" || type === "business.graph.published" || type === "business.architecture.updated") {
         if ((eventData?.businessSystemId ?? eventData?.id) === activeWorkarea.current)
           setWorkareaRevision((revision) => revision + 1);
         return;
@@ -5205,7 +5249,8 @@ export function App(): ReactElement {
       } : referencedScopes.size > 1 ? undefined : refScope ? { business_system_id: refScope } : activeWebScope();
       const response = await sendTalk(text, targetScope, attachedRefs, appendToInboxId, attachments);
       if (liveEventCursor.current?.scopeKey !== scopeKey) return;
-      if (response.foremanTurn) rememberTurn(response.foremanTurn, Boolean(appendToInboxId && response.foremanTurn.status === "queued"));
+      if (response.foremanTurn) rememberTurn(response.foremanTurn,
+        appendToInboxId && response.foremanTurn.status === "queued" ? "foreman.message.requeued" : undefined);
       setTalk((items) => (items.some((item) => item.id === response.message.id) ? items : [...items, response.message]));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Foreman 对话不可用");
@@ -5395,7 +5440,8 @@ export function App(): ReactElement {
             onOpenAsset={setActiveAsset}
             onOpenSettings={openSettingsSection}
             onRefresh={retry}
-            onAcceptPackage={() => setPackagePanel({ action: "accept", systemId: activeGraph.id })}
+            onAcceptPackage={() => setPackagePanel({ action: "accept", systemId: activeGraph.id,
+              bundleId: typeof activeGraph.metadata?.bundleInstallationId === "string" ? activeGraph.metadata.bundleInstallationId : undefined })}
             onGraphPublished={() => {
               const key = graphKey(activeGraph);
               const saved = layout.graphs?.[key];
@@ -5492,7 +5538,7 @@ export function App(): ReactElement {
             onSend={sendToForeman}
             onCancel={cancelTalk}
             onRetried={(turn, message) => {
-              rememberTurn(turn, true);
+              rememberTurn(turn, "foreman.message.requeued");
               setTalk(current => [...current.filter(item => item.id !== message.id), message]);
             }}
             onUpdateForeman={updateForemanInline}
@@ -5550,6 +5596,7 @@ export function App(): ReactElement {
           key={packagePanel.systemId ?? "import"}
           action={packagePanel.action}
           systemId={packagePanel.systemId}
+          bundleId={packagePanel.bundleId}
           allowRegistryOverride={bootstrap?.businessPackages?.import}
           materials={
             packagePanel.systemId

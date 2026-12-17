@@ -327,7 +327,9 @@ test("local web graph releases publish, reject stale drafts, and roll back witho
     expect(imported.status).toBe(201);
     const copy = await imported.json() as { system: { id: string } };
     expect(JSON.stringify(app.store.getBusinessSystem(copy.system.id)?.metadata)).not.toContain(restored.id);
-    expect(app.store.listGraphReleases(copy.system.id)).toEqual({ items: [], activeReleaseId: null });
+    const { baseRevision, ...importedReleases } = (app.store.listGraphReleases(copy.system.id))!;
+    expect(baseRevision).toMatch(/^[0-9a-f]{64}$/);
+    expect(importedReleases).toEqual({ items: [], activeReleaseId: null, architectureManaged: false });
   } finally { app.stop(); }
 });
 

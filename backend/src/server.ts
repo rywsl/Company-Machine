@@ -30,11 +30,13 @@ import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, unitActivityChangedEvent, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
+import { packageProjection } from "./business-bundle-installation";
 import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture,
   productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
 import { isDeploymentVaultReference, UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
+import { architectureGraphConflict, staleGraphConflict } from "./business-graph-authority";
 import { executeOfflineGraphPlan, readGraphShadowCases } from "./business-graph-harness-shadow";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -60,6 +62,7 @@ import { publicFaultExternalWait } from "./operator-faults";
 import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienceReview, readScheduledTasks,
   scheduledPatrolId, scheduledPatrolLimit, scheduledTaskAccessDenied, scheduledTasksPath, skipExperienceReviewPath } from "./scheduled-tasks";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "./business-resource-grants";
+import { continuationChanged, continuationSource, factoryAdmissionFailure, factoryJoin, invalidContinuation, invalidFactoryJoin, isFactoryJoin } from "./factory-run";
 import { factoryTargetUnavailable, type FactoryRunContinuation } from "./factory-run";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import { repositoryReference } from "./project-sources";
@@ -649,7 +652,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const databasePath = (path: string) => path === ":memory:" ? path : resolve(path);
   const archiveRoutesAvailable = store.dbPath !== ":memory:" && storage.config.state === "sqlite";
   let archiveApp: Promise<import("./async-server").AsyncBusinessApp> | undefined;
-  const archiveRequest = (request: Request) => {
+  const archiveService = () => {
     archiveApp ??= import("./async-server").then(({ createAsyncApp }) => createAsyncApp({
       root: storageRoot, browserOwner: { managedBrowser, workbench: browserWorkbench, researchBrowser },
       env: { ...process.env, FACTORY_DB_PATH: databasePath(store.dbPath), MAO_SQLITE_DSN: "sqlite://" + databasePath(store.dbPath) },
@@ -663,9 +666,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         updated_at: profile.updatedAt, api_key_configured: Boolean(profile.secretRef),
       })),
       archiveHarnessSecretRef: async (id) => store.listHarnessProfiles().find(profile => profile.id === id)?.secretRef,
+      stopArchiveRun: async id => { await Promise.all([operator.cancelRun(id), machineExecutor.cancelRun(id), stopKernelRun(id)]); },
     }));
-    return archiveApp.then((app) => app.fetch(request));
+    return archiveApp;
   };
+  const archiveRequest = (request: Request) => archiveService().then(app => app.fetch(request));
   const registerProject = ({ name, repoUrl, requirements, systemId }: Parameters<RegisterRepository>[0], snapshot?: AuthoredProjectSnapshot) => {
     const recorded = store.db.transaction(() => {
       const system = systemId === undefined
@@ -1174,7 +1179,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
     }
     if (stopped) return;
-    const resolved = store.resolveFactoryRunContinuation(sourceRunId, targetSystemId, result);
+    let resolved;
+    try {
+      resolved = store.resolveFactoryRunContinuation(sourceRunId, targetSystemId, result);
+    } catch (error) {
+      resolved = store.resolveFactoryRunContinuation(sourceRunId, targetSystemId, factoryAdmissionFailure(error));
+    }
     if (!resolved) return;
     for (const event of resolved.events) events.notifyCommitted(event);
     if (resolved.run?.status === "queued") dispatchOperatorRun(resolved.run.id);
@@ -1206,6 +1216,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   });
   const recoverQueuedWork = () => {
     if (stopped || options.dispatchWork === false) return;
+    if (archiveRoutesAvailable && store.db.query("SELECT 1 FROM archive_bundle_stops LIMIT 1").get()) {
+      runInBackground(archiveService().then(app => app.recoverArchiveStops()));
+    }
     recoverStaleForemanClaims();
     store.settleInformationalForemanTurns();
     store.recoverForemanPlanApprovals((event) => events.notifyCommitted(event));
@@ -1434,10 +1447,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const body = await readJson(request);
       const status = body.status === "active" || body.status === "disabled" || body.status === "archived" ? body.status : undefined;
       const hidden = typeof body.hidden === "boolean" ? body.hidden : undefined;
-      if (body.status !== undefined && status === undefined || body.hidden !== undefined && hidden === undefined || status === undefined && hidden === undefined) {
+      const join = body.factory_join;
+      if (join !== undefined && !isFactoryJoin(join)) return response(invalidFactoryJoin, 400);
+      if (body.status !== undefined && status === undefined || body.hidden !== undefined && hidden === undefined || status === undefined && hidden === undefined && join === undefined) {
         return response({ code: "BUSINESS_SYSTEM_CONTROL_INVALID", message: "生产单元状态或隐藏设置无效" }, 400);
       }
-      const updated = store.updateBusinessSystemControl(businessSystemMatch[1], { status, hidden });
+      const updated = store.updateBusinessSystemControl(businessSystemMatch[1], { status, hidden, factoryJoin: join });
       if (!updated) return response({ error: "business system was not found" }, 404);
       events.publish("business-system.updated", { id: updated.id, status: updated.status, hidden: businessSystemHidden(updated) });
       return response(publicBusinessSystem(updated));
@@ -1525,12 +1540,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const canEdit = !principal?.scoped || canMutate(principal);
       if (request.method === "GET" && !releaseId) {
         const releases = store.listGraphReleases(systemId);
-        return releases ? response(portableValue({ ...releases, canEdit })) : response({ error: "business system was not found" }, 404);
+        return releases ? response(portableValue({ ...releases, canEdit: canEdit && !releases.architectureManaged })) : response({ error: "business system was not found" }, 404);
       }
       if (request.method !== "POST") return response({ error: "route not found" }, 404);
       if (!canEdit) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据不能管理图版本" }, 403);
       if (releaseId && graphReleaseMatch[3] === "shadow") {
         const claim = store.claimGraphOfflineShadow(systemId, releaseId);
+        if (claim.error === "architecture") return response(architectureGraphConflict, 409);
         if (claim.error === "release") return response({ error: "business graph release was not found" }, 404);
         if (claim.error === "samples") return response({ code: "GRAPH_OFFLINE_SAMPLES_REQUIRED", message: "该版本没有声明离线样本" }, 409);
         if (claim.error === "running") return response({ code: "GRAPH_OFFLINE_SHADOW_RUNNING", message: "离线样本正在执行" }, 409);
@@ -1549,7 +1565,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           if (!expectedInputChanges) return response({ code: "GRAPH_SHADOW_EXPECTATION_INVALID", message: "预期物料变化格式无效" }, 400);
           result = store.changeGraphRelease(systemId, { kind: "publish", id: releaseId, expectedInputChanges });
         } else {
-          result = store.changeGraphRelease(systemId, { kind: "rollback", id: releaseId });
+          result = store.changeGraphRelease(systemId, { kind: "rollback", id: releaseId, expectedRevision: (await readJson(request)).expectedRevision });
         }
       } else {
         const body = await readJson(request);
@@ -1557,13 +1573,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         if (graphError) return response({ error: graphError }, store.getBusinessSystem(systemId) ? 400 : 404);
         const offlineSamples = readGraphShadowCases(body.offlineSamples);
         if (!offlineSamples) return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本格式无效" }, 400);
-        result = store.changeGraphRelease(systemId, { kind: "draft", graph: body.graph, offlineSamples });
+        result = store.changeGraphRelease(systemId, { kind: "draft", graph: body.graph, offlineSamples, expectedRevision: body.expectedRevision });
       }
       if (result.release) {
         if (result.event) events.notifyCommitted(result.event);
         return response(portableValue(result.release), releaseId ? 200 : 201);
       }
-      if (result.error === "stale") return response({ code: "GRAPH_RELEASE_STALE", message: "当前生效图已经变化，请根据最新版本重新保存草稿" }, 409);
+      if (result.error === "architecture") return response(architectureGraphConflict, 409);
+      if (result.error === "stale") return response(staleGraphConflict, 409);
       if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行" }, 409);
       if (result.error === "offline-samples") return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本必须关联本图的 Operator" }, 400);
       if (result.error === "shadow") {
@@ -1733,7 +1750,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!body.graph || typeof body.graph !== "object") return response({ error: "graph is required" }, 400);
       const graphError = validateBusinessGraph(store, graphMatch[1], body.graph);
       if (graphError) return response({ error: graphError }, 400);
-      const result = store.changeGraphRelease(graphMatch[1], { kind: "apply", graph: body.graph, updatedBy: body.by ?? "foreman", publicGraph: portableValue(body.graph) });
+      const result = store.changeGraphRelease(graphMatch[1], { kind: "apply", expectedRevision: body.expectedRevision, graph: body.graph, updatedBy: body.by ?? "foreman", publicGraph: portableValue(body.graph) });
+      if (result.error === "architecture") return response(architectureGraphConflict, 409);
+      if (result.error === "stale") return response(staleGraphConflict, 409);
       if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行，请使用图版本发布入口" }, 409);
       if (result.error === "shadow") {
         events.notifyCommitted(result.event);
@@ -2182,6 +2201,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response(publicFactoryInputCandidates(candidates,
         projectWebAssets(store, candidates.map(({ record }) => record), []), projectWebAssets(store, store.rawRunInputs(systemId), [])));
     }
+    const continuationsMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/continuations$/);
+    if (continuationsMatch && request.method === "GET") {
+      const target = decodeURIComponent(continuationsMatch[1]);
+      const canRead = (systemId: string) => !principal || canAccessSystem(principal, systemId);
+      if (!canRead(target)) return response({ code: "FORBIDDEN_SCOPE" }, 403);
+      const system = store.getBusinessSystem(target);
+      if (!system) return response({ error: "business system was not found" }, 404);
+      return response({ factory_join: factoryJoin(system.metadata), items: store.factoryContinuations(target, canRead) });
+    }
     const runsMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs$/);
     if (runsMatch && request.method === "GET") {
       const systemId = decodeURIComponent(runsMatch[1]);
@@ -2205,6 +2233,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const body = await readJson(request);
       const systemId = decodeURIComponent(runsMatch[1]);
       const mode = body.mode;
+      const join = body.factory_join;
+      if (join !== undefined && (mode !== "start" || !isFactoryJoin(join))) return response(invalidFactoryJoin, 400);
+      const sourceRunId = continuationSource(body);
+      if (sourceRunId === null || (sourceRunId && trustedMailbox)) return response(invalidContinuation, 400);
       if (mode !== undefined && mode !== "debug" && mode !== "start") return response({ code: "FACTORY_RUN_MODE_INVALID", message: "运行模式须为 debug 或 start" }, 400);
       const mailboxSystems = foremanMailboxRunSystems(request);
       const canStartTarget = (targetId: string) => (!principal || canAccessSystem(principal, targetId)) && (!mailboxSystems || mailboxSystems.has(targetId));
@@ -2221,7 +2253,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const system = store.getBusinessSystem(systemId);
       if (!system) return response({ error: "business system was not found" }, 404);
       if (businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能启动新的业务运行" }, 409);
-      const admission = mode && store.businessRunAcceptanceFailure(system);
+      const admission = store.businessRunAcceptanceFailure(system);
       if (admission) return response(admission, 409);
       const externalId = typeof body.external_id === "string" && body.external_id.trim() ? body.external_id.trim() : undefined;
       const idempotencyKey = typeof body.idempotency_key === "string" && body.idempotency_key.trim() ? body.idempotency_key.trim() : undefined;
@@ -2243,11 +2275,21 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       let run;
       const createdEvents: Event[] = [];
       try {
-        run = store.createBusinessRun(systemId, typeof body.trigger === "string" ? body.trigger : "manual", metadata, materialInputs, dispatch, { externalId, idempotencyKey },
-          mode ? { mode, canStartTarget } : undefined, { createdEvents, parameters: body.parameters, rawInputs: rawRefs,
-            mailboxProjectId: setupScope?.projectId, verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
-            canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
+        if (sourceRunId) {
+          const resolution = store.resolveFactoryRunContinuation(sourceRunId, systemId, { metadata, resume: {
+            canStartTarget, parameters: body.parameters, dispatch, inputs: materialInputs, rawInputs: rawRefs,
+            upstream: { refs: upstreamRefs, canRead: canReadUpstream },
           } });
+          if (!resolution?.run) return response(continuationChanged, 409);
+          createdEvents.push(...resolution.events);
+          run = resolution.run;
+        } else {
+          run = store.createBusinessRun(systemId, typeof body.trigger === "string" ? body.trigger : "manual", metadata, materialInputs, dispatch, { externalId, idempotencyKey },
+            mode ? { mode, canStartTarget, join } : undefined, { createdEvents, parameters: body.parameters, rawInputs: rawRefs,
+              mailboxProjectId: setupScope?.projectId, verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
+              canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
+            } });
+        }
       } catch (error) {
         if (error instanceof BusinessRunParameterError) return response(error.toJSON(), 400);
         if (error instanceof Error && error.message === operatorFaultVerificationUnavailable) {
@@ -2265,7 +2307,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       if (!run) return response({ error: "business system was not found" }, 404);
       for (const event of createdEvents) events.notifyCommitted(event);
-      if (kernel && !existing) events.publish("business-run.kernel.bound", { runId: run.id, ...kernelRunMetadata(kernel).kernel });
+      if (kernel && !existing && !sourceRunId) events.publish("business-run.kernel.bound", { runId: run.id, ...kernelRunMetadata(kernel).kernel });
       if (run.status === "queued" && dispatch && !existing) dispatchOperatorRun(run.id);
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun), duplicate: Boolean(existing) }, existing ? 200 : 201);
     }
@@ -4570,6 +4612,7 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
         scope: "workarea", id: workarea, title: selectedSystem.name, nodes,
         edges: architectureGraph(architecture).edges,
         metadata: {
+          ...packageProjection(selectedSystem),
           productionArchitecture: architecture,
           productionUnitCount: architecture.units.length,
           visibility: { hidden: businessSystemHidden(selectedSystem), hiddenReason: selectedSystem.metadata.hiddenReason ?? (businessSystemHidden(selectedSystem) ? "system-control" : undefined) },
@@ -4642,6 +4685,7 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
     const edges = authoredEdges ? storedEdges.map((edge) => ({ id: typeof edge.id === "string" ? edge.id : `${edge.source}:${edge.target}`, source: edge.source, target: edge.target, kind: edge.kind ?? "material", condition: edge.condition, status: edge.status ?? "ready" })) : operatorUnits.length ? operatorUnits.map((unit) => ({ id: `${unit.id}:machine-to-operator`, source: `${unit.projectId}:machine`, target: unit.id, kind: "material", condition: "项目物料", status: "ready" })) : selectedProjects.map((project) => ({ id: `${project.id}:machine-to-operator`, source: `${project.id}:machine`, target: `${project.id}:operator`, kind: "material", condition: "项目物料", status: "ready" }));
     const inputParameters = businessRunParameters(storedGraph);
     const workareaMetadata = selectedSystem ? {
+      ...packageProjection(selectedSystem),
       ...(selectedSystem.status !== "active" ? { workarea_status: selectedSystem.status } : {}),
       ...(businessSystemHidden(selectedSystem) ? { hidden: true } : {}),
       ...(selectedSystem ? { visibility: { hidden: businessSystemHidden(selectedSystem), hiddenReason: selectedSystem.metadata.hiddenReason ?? (businessSystemHidden(selectedSystem) ? "system-control" : undefined) } } : {}),

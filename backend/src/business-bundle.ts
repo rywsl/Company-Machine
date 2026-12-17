@@ -1,4 +1,5 @@
 import { canonicalJson } from "./legacy/foundation";
+import { registerBundleInstallation } from "./business-bundle-installation";
 import { mkdtempSync } from "node:fs";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -325,8 +326,8 @@ export async function importBusinessBundleDirectory(context: BundleContext, dire
             upstreamRecordIds.set(oldId, newId);
           }
         }
-        if (source) source.metadata = { ...object(source.metadata), bundleInstallationId: installationId, bundleMemberKind: manifest.systems[index].kind, bundleSourceId: manifest.systems[index].sourceId };
         const system = await importAsyncBusinessSystem(snapshot, document, {
+          installation: { bundleInstallationId: installationId, bundleMemberKind: manifest.systems[index].kind, bundleSourceId: manifest.systems[index].sourceId },
           blobSizes, validateGraph, registryRoot: registries[index], requireAcceptance: true,
           transaction, appendEvent: false, archiveInstallation: installations[index], credentials,
           reservedRecordIds: recordsByMember.get(sourceId), upstreamRecordIds,
@@ -336,6 +337,7 @@ export async function importBusinessBundleDirectory(context: BundleContext, dire
         results.push({ ...system, sourceId: member.sourceId, kind: member.kind });
       }
       await restoreArchiveLinks(transaction, documents, results.map(({ id }) => id), links);
+      await registerBundleInstallation(transaction, installationId, results, context.store.timestamp());
       return results;
     })));
   return { installationId, systems: imported, manifest };

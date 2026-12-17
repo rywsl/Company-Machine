@@ -12,7 +12,7 @@ type HistoricalUnit = {
 type Release = { id: string; business_system_id: string; published_at: string; graph: string };
 type Update = { data: string; created_at: string };
 const releases = "SELECT id,business_system_id,published_at,graph FROM business_graph_releases WHERE published_at IS NOT NULL AND graph LIKE '%mao.business-architecture/1%'";
-const updates = "SELECT data,created_at FROM business_events WHERE type='business.architecture.updated' ORDER BY created_at DESC";
+const updates = "SELECT data,created_at FROM business_events WHERE type='business.architecture.updated' ORDER BY created_at DESC,seq DESC";
 const restore = `UPDATE unit_runs SET production_contract=? WHERE id=? AND production_contract IS NULL
   AND status NOT IN ('completed','cancelled') AND EXISTS (
     SELECT 1 FROM business_runs r WHERE r.id=unit_runs.run_id AND r.status NOT IN ('completed','cancelled'))`;
@@ -57,7 +57,10 @@ function inspect(rows: HistoricalUnit[], published: Release[], changes: Update[]
   }
   try {
     const arch = parseBusinessArchitecture(declared, systemId, { allowLegacy: true });
-    if (!release || !arch || !first.edges || update && update.created_at >= release.published_at) {
+    // Setup commits the revision event and snapshot in the same transaction.
+    // Unlinked historical updates still require strictly older evidence.
+    if (!release || !arch || !first.edges || update && update.created_at >= release.published_at
+      && parse(update.data)?.graphReleaseId !== release.id) {
       return { ...review, reason: "original-architecture-unproven" };
     }
     const projection = architectureGraph(arch);

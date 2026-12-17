@@ -245,6 +245,164 @@ test("async factory start wakes successors after commit and records target admis
   }
 });
 
+test("sync factory joins freeze per target, record failed sources and resume missing inputs only once", () => checkJoins("sync"));
+test("async factory joins freeze per target, record failed sources and resume missing inputs only once", () => checkJoins("async"));
+
+async function checkJoins(provider: "sync" | "async") {
+  const root = mkdtempSync(join(tmpdir(), "mao-factory-joins-"));
+  const sync = provider === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false }) : undefined;
+  const app = sync ?? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: { operator() {} } });
+  const store = await app.store;
+  try {
+    const make = async (name: string) => {
+      const system = await store.createBusinessSystem({ name });
+      await store.createBusinessUnit({ id: name, name, businessSystemId: system.id, kind: "operator", status: "ready", metadata: {} });
+      return system.id;
+    };
+    const start = async (source: string, policy?: string) => {
+      const response = await launch(app, source, { mode: "start", factory_join: policy });
+      expect(response.status).toBe(sync ? 201 : 202);
+      return (await response.json() as { id: string }).id;
+    };
+    const finish = async (runId: string, status: "completed" | "failed" = "completed") => {
+      const [unit] = await store.listUnitRuns(runId);
+      expect((await store.completeUnitRun(unit.id, status))?.status).toBe(status);
+      // Simulate the recovery loop competing with a committed-event notification.
+      for (const row of await store.listPendingFactoryRunContinuations(runId)) {
+        await store.resolveFactoryRunContinuation(runId, row.targetSystemId, { metadata: {} });
+      }
+    };
+    const a = await make("first"), b = await make("left"), c = await make("right"), d = await make("destination");
+    for (const [sourceSystemId, targetSystemId] of [[a, b], [a, c], [b, d], [c, d]]) {
+      await store.mutateFactoryLink({ sourceSystemId, targetSystemId }, true);
+    }
+    const setJoin = (factory_join: string) => app.fetch(new Request("http://localhost/api/v1/business-systems/" + d, {
+      method: "PATCH", body: JSON.stringify({ factory_join }), headers: { "content-type": "application/json" },
+    }));
+    const history = async () => {
+      const response = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + d + "/continuations"));
+      expect(response.status).toBe(200);
+      return await response.json() as { factory_join: string; items: { rootRunId: string; sourceRunId: string; status: string; policy: string; sourceRunIds: string[] }[] };
+    };
+    expect((await setJoin("invalid")).status).toBe(400);
+    expect((await history()).factory_join).toBe("per_source");
+    expect((await setJoin("all_success")).status).toBe(200);
+    const all = await start(a);
+    expect((await setJoin("any_success")).status).toBe(200);
+    await finish(all);
+    const [left] = await store.listBusinessRuns(b), [right] = await store.listBusinessRuns(c);
+    await finish(left.id);
+    expect(await store.listBusinessRuns(d)).toHaveLength(0);
+    expect((await history()).items.find(row => row.sourceRunId === left.id)).toMatchObject({ status: "waiting_join", policy: "all_success" });
+    await finish(right.id, "failed");
+    expect((await history()).items.find(row => row.sourceRunId === right.id)).toMatchObject({ status: "failed", reason: "FACTORY_SOURCE_FAILED" });
+    expect(await store.listBusinessRuns(d)).toHaveLength(0);
+    await store.retryBusinessRun(right.id);
+    await finish(right.id);
+    expect(await store.listBusinessRuns(d)).toHaveLength(1);
+    const joined = (await history()).items.find(row => row.status === "started")!;
+    expect(joined.policy).toBe("all_success");
+    expect(joined.sourceRunIds.sort()).toEqual([left.id, right.id].sort());
+    expect(await store.factoryContinuations(d, systemId => systemId !== b)).toEqual([]);
+
+    const branches = async (rootRunId: string) => {
+      await finish(rootRunId);
+      const rows = (await history()).items.filter(row => row.rootRunId === rootRunId);
+      expect(rows).toHaveLength(2);
+      return rows.map(row => row.sourceRunId);
+    };
+    const [x, y] = await branches(await start(a));
+    await finish(x);
+    expect(await store.listBusinessRuns(d)).toHaveLength(2);
+    await finish(y);
+    expect(await store.listBusinessRuns(d)).toHaveLength(2);
+    const [v, w] = await branches(await start(a, "per_source"));
+    await finish(v);
+    await finish(w);
+    expect(await store.listBusinessRuns(d)).toHaveLength(4);
+
+    await store.updateBusinessSystemMetadata(d, { graph: { nodes: [{ id: "destination" }],
+      inputSchema: { properties: { count: { type: "integer", minimum: 1 } }, required: ["count"] } } });
+    const waiting = await start(a);
+    const [first, second] = await branches(waiting);
+    await finish(first);
+    await finish(second);
+    const blocked = (await history()).items.filter(row => row.rootRunId === waiting && row.status === "waiting_inputs");
+    expect(blocked).toHaveLength(1);
+    expect(blocked[0]).toMatchObject({ sourceRunId: first, policy: "any_success", reason: "FACTORY_INPUT_REQUIRED" });
+    expect(await store.listPendingFactoryRunContinuations(first)).toEqual([]);
+    const resume = (count?: number) => launch(app, d, { mode: "start", continuation: { sourceRunId: first },
+      parameters: count === undefined ? undefined : { count } });
+    expect((await resume()).status).toBe(400);
+    expect((await resume(0)).status).toBe(400);
+    const resumed = await Promise.all([resume(2), resume(3)]);
+    expect(resumed.map(result => result.status).sort()).toEqual([sync ? 201 : 202, 409]);
+    const child = await resumed.find(result => result.ok)!.json() as { id: string };
+    expect((await store.listUnitRuns(child.id))[0].inputs).toEqual([resumed[0].ok ? "count=2" : "count=3"]);
+    expect((await history()).items.find(row => row.sourceRunId === first)).toMatchObject({ childRunId: child.id, status: "started" });
+    expect(await store.listBusinessRuns(d)).toHaveLength(5);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("factory input waits survive recovery and resume after restart with the original plan", { timeout: 30_000 }, async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "mao-factory-input-restart-"));
+    const dbPath = join(root, "factory.db");
+    const open = () => mode === "sync"
+      ? createApp({ dbPath, legacyPath: ":memory:", storageRoot: root })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://" + dbPath }, dispatchers: { operator() {} } });
+    let app = open();
+    try {
+      const store = await app.store;
+      const a = await store.createBusinessSystem({ name: "A" });
+      const b = await store.createBusinessSystem({ name: "B" });
+      const c = await store.createBusinessSystem({ name: "C" });
+      for (const unit of [a, b, c]) {
+        await store.createBusinessUnit({ id: unit.name, name: unit.name, kind: "operator", businessSystemId: unit.id, status: "ready", metadata: {} });
+      }
+      await store.createBusinessUnit({ id: "machineB", name: "machineB", kind: "machine", businessSystemId: b.id, status: "ready", metadata: {} });
+      const inputs = [{ portId: "source", materialKind: "text", schema: { type: "string" } }];
+      const outputs = [{ portId: "report", artifactKind: "report", phaseKey: "report", schema: {}, acceptance: { required: true } }];
+      await store.updateBusinessSystemMetadata(b.id, { productionArchitecture: {
+        schemaVersion: "mao.business-architecture/1", systemId: b.id, revisionId: "v1", systemInputs: inputs, systemOutputs: outputs, conversions: [],
+        units: [{ systemId: b.id, unitId: "report", stageKey: "report", name: "B", purpose: "report", primaryOperatorId: "B",
+          primaryMachineId: "machineB", inputs, outputs, retryBoundary: "unit", archivePolicy: "retain",
+          automation: { preferredMode: "script", replacementMode: "script", replaceable: true, deterministicInput: true } }],
+      } });
+      await store.mutateFactoryLink({ sourceSystemId: a.id, targetSystemId: b.id }, true);
+      const tail = { sourceSystemId: b.id, targetSystemId: c.id };
+      await store.mutateFactoryLink(tail, true);
+      const source = await (await launch(app, a.id, { mode: "start", factory_join: "all_success" })).json() as { id: string };
+      await store.completeUnitRun((await store.listUnitRuns(source.id))[0].id, "completed");
+      await app.recoverQueuedWork();
+      await eventually(() => store.factoryContinuations(b.id, () => true), rows => rows[0]?.status === "waiting_inputs");
+      await store.mutateFactoryLink(tail, false);
+      await app.shutdown();
+      app = open();
+      const reopened = await app.store;
+      for (let iteration = 0; iteration < 3; iteration++) await app.recoverQueuedWork();
+      expect(await reopened.listPendingFactoryRunContinuations(source.id)).toHaveLength(0);
+      expect(await reopened.listBusinessRuns(b.id)).toHaveLength(0);
+      const receipts = (await reopened.eventsAfter(0)).filter(event => event.type === factoryRunDispatchEvent);
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0].data).toMatchObject({ sourceRunId: source.id, status: "waiting_inputs" });
+      const response = await launch(app, b.id, { mode: "start", continuation: { sourceRunId: source.id }, parameters: { source: "sample" } });
+      expect(response.status).toBe(mode === "sync" ? 201 : 202);
+      const child = await response.json() as { id: string };
+      expect((await reopened.listUnitRuns(child.id))[0].inputs).toEqual(["source=sample"]);
+      expect((await reopened.factoryContinuations(c.id, () => true))[0]).toMatchObject({
+        rootRunId: source.id, sourceRunId: child.id, policy: "all_success",
+      });
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("async recovery persists the successor and receipt across repeated control-plane startups", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-factory-restart-"));
   const env = { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: `sqlite://${join(root, "factory.db")}` };
