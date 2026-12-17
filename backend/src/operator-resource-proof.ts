@@ -8,12 +8,14 @@ import { primaryMachineReadiness } from "./production-machine";
 import { resourceTurnReply } from "./foreman-resource-reply";
 
 export function operatorResourceRequest(signal: PermissionSignalRow) {
-  return signal.requires_action && signal.kind === "resource_request" && signal.required_resource !== "project-source"
+  return signal.unit_kind === "operator" && signal.requires_action && signal.kind === "resource_request" && signal.required_resource !== "project-source"
     && ["harness", "script"].includes(signal.source);
 }
 
 const resourceRequestPredicate = `signal.kind='resource_request' AND signal.source IN ('harness','script') AND signal.requires_action=1
-  AND (signal.required_resource IS NULL OR signal.required_resource<>'project-source')`;
+  AND (signal.required_resource IS NULL OR signal.required_resource<>'project-source')
+  AND EXISTS (SELECT 1 FROM business_units definition WHERE definition.id=signal.unit_id
+    AND definition.business_system_id=signal.business_system_id AND definition.kind='operator')`;
 
 // All the ordinary resource fences share one fixed predicate. Runtime values are bound by the stores.
 export const resourceWaitFence = `SELECT 1 FROM operator_foreman_signals signal WHERE signal.unit_run_id=? AND ${resourceRequestPredicate}
