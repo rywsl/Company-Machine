@@ -6,6 +6,7 @@ import type { Page } from "rebrowser-puppeteer-core";
 import type { BackendApp } from "../src/server";
 import { operatorCredentialKey } from "../src/operator-credential-delegation";
 import type { Bootstrap } from "../../frontend/src/types";
+import { chromeFramePoint, fitChromeFrame } from "../../frontend/src/components/chrome-projection";
 import { basicConstitutionText } from "../src/constitution-text";
 import { defaultPlatformSettings, type PlatformContainerRuntime, type PlatformLocale } from "../src/platform-settings";
 
@@ -16,6 +17,35 @@ const { createElement } = fromWeb("react");
 const { renderToStaticMarkup } = fromWeb("react-dom/server");
 const { SettingsPage } = fromWeb("./src/components/SettingsPage.tsx");
 const { BrowserPreferences } = fromWeb("./src/components/BrowserWorkbench.tsx");
+
+test("workbench fits the full Chrome frame without stretching or resizing its backing pixels", () => {
+  const canvas = { width: 1600, height: 900, style: {} } as HTMLCanvasElement;
+  for (const [width, height, expectedWidth, expectedHeight] of [
+    [2000, 720, 1280, 720], [720, 1280, 720, 405], [1920, 1080, 1920, 1080],
+    [373, 500, 373, 209.8125], [1979, 480, 480 * 16 / 9, 480],
+  ]) {
+    fitChromeFrame(canvas, width, height);
+    expect(parseFloat(canvas.style.width)).toBeCloseTo(expectedWidth, 6);
+    expect(parseFloat(canvas.style.height)).toBeCloseTo(expectedHeight, 6);
+    expect([canvas.width, canvas.height]).toEqual([1600, 900]);
+  }
+  canvas.width = 900;
+  canvas.height = 1600;
+  fitChromeFrame(canvas, 2000, 720);
+  expect(canvas.style).toEqual({ width: "405px", height: "720px" });
+});
+
+test("workbench pointer coordinates follow the fitted frame and captured drags stop at its edges", () => {
+  const box = { left: 370, top: 100, width: 1280, height: 720 };
+  const canvas = { getBoundingClientRect: () => box } as HTMLCanvasElement;
+  expect(chromeFramePoint(canvas, 690, 640)).toEqual({ normalized: true, x: 0.25, y: 0.75 });
+  expect(chromeFramePoint(canvas, 40, 460)).toEqual({ normalized: true, x: 0, y: 0.5 });
+  Object.assign(box, { left: 10, top: 311.5, width: 720, height: 405 });
+  expect(chromeFramePoint(canvas, 370, 514)).toEqual({ normalized: true, x: 0.5, y: 0.5 });
+  expect(chromeFramePoint(canvas, 370, 940)?.y).toBe(404 / 405);
+  box.height = 0;
+  expect(chromeFramePoint(canvas, 55, 70)).toBeUndefined();
+});
 
 function renderSettings(provider: PlatformContainerRuntime, locale: PlatformLocale): string {
   const bootstrap: Pick<Bootstrap, "harnesses" | "foreman" | "dependencies" | "constitution" | "platform_settings"> = {

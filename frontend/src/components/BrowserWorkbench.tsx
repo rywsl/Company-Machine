@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { WorkbenchConnection, verificationLabel, type BrowserDialog, type Snapshot, type Tab, type Status } from "./workbench-connection";
 import { api } from "../api";
-import { displayChromeFrame } from "./chrome-projection";
+import { chromeFramePoint, displayChromeFrame } from "./chrome-projection";
 import "./browser-workbench.css";
 
 const message = (reason: unknown) => reason instanceof Error ? reason.message : "操作未完成";
@@ -123,7 +123,7 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
       key=next;
       painter?.close();
       if (!next) { link.hide(); return; }
-      painter=displayChromeFrame(image.current!,()=>setConnected(true),onError);
+      painter=displayChromeFrame(image.current!,width,height,()=>setConnected(true),onError);
       link.display({account:tab.accountId,tab:tab.id,width,height,scale},painter.receive);
     };
     const resize=new ResizeObserver(connect);
@@ -143,30 +143,29 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
   const send = useCallback((input:unknown, hold = false) => {
     void act(path,"input",{input},hold).catch(()=>{});
   },[path,act]);
-  const coords = (x:number,y:number) => {
-    const box=image.current!.getBoundingClientRect();
-    return {normalized:true,x:Math.max(0,Math.min(box.width-1,x-box.left))/box.width,
-      y:Math.max(0,Math.min(box.height-1,y-box.top))/box.height};
-  };
   const lastMove = useRef(0);
   const pointer = (event:PointerEvent<HTMLCanvasElement>,action:"down"|"move"|"up") => {
+    if (action!=="down" && !event.currentTarget.hasPointerCapture(event.pointerId)) return;
     if (action==="move" && (!event.buttons || performance.now()-lastMove.current<45)) return;
+    const point=chromeFramePoint(event.currentTarget,event.clientX,event.clientY);
+    if (!point) return;
     event.preventDefault();
     if (action==="down") { event.currentTarget.setPointerCapture(event.pointerId); keyboard.current?.focus({preventScroll:true}); }
     if (action==="move") lastMove.current=performance.now();
-    send({type:"mouse",action,...coords(event.clientX,event.clientY),button:["left","middle","right"][event.button] ?? "left",
+    send({type:"mouse",action,...point,button:["left","middle","right"][event.button] ?? "left",
       buttons:event.buttons,clickCount:event.detail||1}, Boolean(event.buttons));
   };
   useEffect(() => {
-    const box=viewport.current!;
+    const canvas=image.current!;
     const wheel = (event:WheelEvent) => {
-      if (!image.current) return;
+      const point=chromeFramePoint(canvas,event.clientX,event.clientY);
+      if (!point) return;
       event.preventDefault();
-      const factor = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? box.clientHeight : 1;
-      send({type:"mouse",action:"wheel",...coords(event.clientX,event.clientY),deltaX:event.deltaX*factor,deltaY:event.deltaY*factor});
+      const factor = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+      send({type:"mouse",action:"wheel",...point,deltaX:event.deltaX*factor,deltaY:event.deltaY*factor});
     };
-    box.addEventListener("wheel",wheel,{passive:false});
-    return () => box.removeEventListener("wheel",wheel);
+    canvas.addEventListener("wheel",wheel,{passive:false});
+    return () => canvas.removeEventListener("wheel",wheel);
   },[send]);
   const key = (e:KeyboardEvent<HTMLTextAreaElement>,action:"down"|"up") => {
     if (e.nativeEvent.isComposing || e.keyCode===229 || e.key==="Process") return;
