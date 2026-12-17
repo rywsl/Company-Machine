@@ -36,6 +36,7 @@ import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProj
 import { adoptForemanCheckouts, projectSourceRoot, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
+import { operatorResourceTurn } from "./operator-resource-proof";
 import type { ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
 import { ForemanExperience } from "./foreman-experience";
@@ -392,6 +393,9 @@ export class AsyncForemanCoordinator {
     const planning = message?.role === "user" && metadata.foreman_mode === "plan";
     const executingPlan = message?.role === "user" && typeof metadata.foreman_plan_source === "string";
     const sourceWait = metadata.signal_kind === "resource_request" && metadata.required_resource === "project-source";
+    const handlingResourceRequest = metadata.signal_kind === "resource_request" && !sourceWait
+      && typeof metadata.signal_id === "string" && typeof metadata.run_id === "string" && typeof metadata.unit_run_id === "string"
+      && Boolean(await store.db.query(operatorResourceTurn).get(id, metadata.signal_id, metadata.run_id, metadata.unit_run_id));
     if (sourceWait && projectId && typeof metadata.run_id === "string" && typeof metadata.unit_run_id === "string"
       && typeof metadata.signal_id === "string") {
       const project = await store.getProject(projectId);
@@ -512,6 +516,7 @@ export class AsyncForemanCoordinator {
               ? new ForemanExperience(store.db, { systemId, projectId }, { inboxId: id, claimToken },
                 () => store.clock.now().toISOString(), value => redactForemanText(value, credential?.value)) : undefined,
             configurationTargetIds: configurationFaultTargets(metadata),
+            handlingResourceRequest,
             handlingRunFault: typeof metadata.signal_id === "string" && Boolean(await store.db.query(
               "SELECT 1 FROM operator_faults WHERE signal_id=?").get(metadata.signal_id)),
             onConfigurationChecked: async (unitId, readiness) => { await store.appendEvent("operator.configuration.checked", { inboxId: id, unitId, readiness }); },
@@ -697,7 +702,9 @@ export class AsyncForemanCoordinator {
             if (delta) {
               text += delta;
               await plan.observeText(text);
-              await this.options.store.appendEvent("foreman.reply.delta", { inboxId: id, sessionId: session.id, businessSystemId: systemId, projectId, text: delta });
+              // Persist Harness prose for diagnostics. Only settlement can publish a resource outcome.
+              await store.appendEvent(handlingResourceRequest ? "foreman.session.text.delta" : "foreman.reply.delta",
+                { inboxId: id, sessionId: session.id, businessSystemId: systemId, projectId, text: delta });
             }
           }
           if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
@@ -717,18 +724,17 @@ export class AsyncForemanCoordinator {
         failure = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
       }
       if (failure === "foreman-question") return;
-      if (mailbox?.faultRetryAccepted) failure = undefined;
+      if (mailbox?.faultRetryAccepted || mailbox?.rebuildAccepted) failure = undefined;
       if (session?.reportedCost && !await store.recordHarnessCostReceipt("foreman", id, claimToken, session.reportedCost)) return;
       await turn.close();
       if (failure) {
         await this.options.store.failForemanMessage(id, failure, claimToken, Boolean(persistentSession && definition.supportsResume && (officialSessionId ?? resumeId)));
         return;
       }
-      if (mailbox?.faultRetryAccepted) text = "已重新调度原任务，平台将跟进业务验收结果。";
-      else {
-        text += redactor.finish();
-        await mailbox?.flush();
-      }
+      if (!mailbox?.faultRetryAccepted && !mailbox?.rebuildAccepted) await mailbox?.flush();
+      if (mailbox?.rebuildAccepted) text = "已受理运行重建，等待业务验收。";
+      else if (mailbox?.faultRetryAccepted) text = "已重新调度原任务，平台将跟进业务验收结果。";
+      else text += redactor.finish();
       await plan.complete(text);
       let projectSourceReady = false;
       if (plan.canWrite && sourceWait && projectId && this.options.prepareSources) {
@@ -750,6 +756,12 @@ export class AsyncForemanCoordinator {
         applied ? "applied" : sourceWait ? "blocked_input" : "no_change", persistentSession ? officialSessionId : undefined, projectSourceReady);
       const runId = message?.metadata.run_id;
       const unitRunId = message?.metadata.unit_run_id;
+      if (handlingResourceRequest || mailbox?.rebuildAccepted) {
+        if (reply?.envelope.businessReason === "operator-resource-queued" && typeof runId === "string") {
+          void this.onProgress?.(runId).catch(() => undefined);
+        }
+        return;
+      }
       if (plan.canWrite && reply && (applied || message?.metadata.signal_kind === "permission_request")
         && message?.metadata.signal_id && typeof runId === "string" && typeof unitRunId === "string") {
         const resumed = await this.options.store.resumeForemanAction(runId, unitRunId, id);

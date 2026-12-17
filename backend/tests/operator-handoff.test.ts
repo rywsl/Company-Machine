@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { resourceTurnReply } from "../src/foreman-resource-reply";
 import { RuntimeRevisionStore } from "../src/runtime-revisions";
 import { SqliteStore } from "../src/db";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -694,4 +695,115 @@ test("signal normalization separates attempts, notifications, resources and ques
     ];
     expect(new Set(variants.map(x => x.dedupeKey)).size).toBe(variants.length);
   } finally { await f.close(); }
+});
+
+test("Foreman reports only the committed resource disposition even when the Harness claims success", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const f = await ordinaryWait(mode, "DATA_SOURCE");
+    const wakes: string[] = [];
+    const claim = "资源已绑定，业务验收已通过。";
+    const foreman = await foremanFixture(f, () => output(
+      { type: "assistant", message: { content: [{ type: "text", text: claim }] } },
+      { type: "result", text: claim }), wakes);
+    try {
+      const inboxId = f.inbox;
+      await foreman.dispatch(inboxId);
+      expect(await f.store.getForemanMessage(inboxId)).toMatchObject({
+        status: "done", businessStatus: "blocked_input", businessReason: "operator-resource-unverified",
+      });
+      const replies = (await f.store.listTalkMessages()).filter(item => item.role === "foreman" && item.metadata.inbox_id === inboxId);
+      expect(replies).toHaveLength(1);
+      expect(replies[0].body).toContain("仍在等待资源");
+      expect(replies[0].body).not.toContain(claim);
+      const events = (await f.store.eventsAfter()).filter(event => (event.data as { inboxId?: string }).inboxId === inboxId);
+      expect(events.some(event => event.type === "foreman.session.text.delta" && JSON.stringify(event.data).includes(claim))).toBe(true);
+      expect(events.filter(event => event.type === "foreman.reply.delta").map(event => (event.data as { text: string }).text))
+        .toEqual([replies[0].body]);
+      expect(await f.row()).toMatchObject({ status: "waiting_resources", attempt: 1 });
+      expect(wakes).toEqual([]);
+    } finally { await foreman.close(); await f.close(); }
+  }
+});
+
+test("Foreman wakes the resource owner once after a committed grant unless the run is paused", async () => {
+  for (const mode of ["sync", "async"] as const) for (const paused of [false, true]) {
+    const f = await ordinaryWait(mode, "render");
+    const wakes: string[] = [];
+    const foreman = await foremanFixture(f, async () => {
+      await f.grant("resolve", "render");
+      return output({ type: "assistant", text: "资源仍未就绪。" }, done);
+    }, wakes);
+    try {
+      await f.publish("render");
+      if (paused) await f.store.pauseBusinessRun(f.run.id);
+      await foreman.dispatch(f.inbox);
+      await foreman.dispatch(f.inbox);
+      expect(wakes).toEqual(paused ? [] : [f.run.id]);
+      expect(await f.row()).toMatchObject({ status: paused ? "paused" : "queued", attempt: 1 });
+      const replies = (await f.store.listTalkMessages()).filter(item => item.role === "foreman" && item.metadata.inbox_id === f.inbox);
+      expect(replies).toHaveLength(1);
+      expect(replies[0].body).toContain(paused ? "仍处于暂停状态" : "已重新排队");
+    } finally { await foreman.close(); await f.close(); }
+  }
+});
+
+test("accepted resource rebuild releases the Foreman and reports the persisted replacement without waking the source", { timeout: 15000 }, async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const f = await ordinaryWait(mode, "old-machine");
+    const wakes: string[] = [];
+    let killed = false;
+    let replacementId = "";
+    const foreman = await foremanFixture(f, (_argv, opts) => {
+      const stdout = new ReadableStream<Uint8Array>({ start(controller) {
+        // Leave stdout open so only a valid rebuild receipt can release this turn.
+        controller.enqueue(new TextEncoder().encode('{"type":"thread.started","thread_id":"rebuild"}\n'));
+        void request("business.run.rebuild", { systemId: f.system.id, runId: f.run.id, unitRunId: f.id, attempt: 1 },
+          { ctl: opts.foremanMailbox!, timeoutMs: 2500, pollIntervalMs: 5 }).catch(() => {});
+      } });
+      return { stdout, kill() { killed = true; } };
+    }, wakes, async req => {
+      const source = foremanMailboxRunVerification(req)!;
+      const db = f.store.db;
+      const replacement = f.sync ? f.sync.createBusinessRun(f.system.id)!
+        : await f.asyncStore!.createBusinessRun({ businessSystemId: f.system.id });
+      replacementId = replacement.id;
+      // Simulate the accepted route's persisted link before the mailbox returns.
+      await db.query(`INSERT INTO operator_run_rebuilds
+        (source_run_id,source_unit_run_id,source_attempt,source_inbox_id,source_signal_id,run_id,unit_id,contract,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(source.runId, source.unitRunId, source.attempt, source.inboxId,
+        f.signalId, replacementId, f.unit.id, "contract", new Date().toISOString());
+      await db.query("UPDATE business_runs SET status='cancelled' WHERE id=?").run(source.runId);
+      await db.query("UPDATE unit_runs SET status='cancelled',waiting_foreman_id=NULL WHERE run_id=?").run(source.runId);
+      // A fast dispatch can finish before the Foreman records its reply.
+      await db.query("UPDATE business_runs SET status='completed' WHERE id=?").run(replacementId);
+      return Response.json({ id: replacementId, status: "queued", sourceRunId: f.run.id, sourceUnitRunId: f.id,
+        sourceAttempt: 1, graphReleaseId: "release", idempotent: false }, { status: 202 });
+    });
+    try {
+      const inboxId = f.inbox;
+      await foreman.dispatch(inboxId);
+      expect(killed).toBe(true);
+      expect(wakes).toEqual([]);
+      expect(await f.row()).toMatchObject({ status: "cancelled", attempt: 1 });
+      expect(await f.store.getForemanMessage(inboxId)).toMatchObject({
+        status: "done", businessStatus: "verification_pending", businessReason: "operator-resource-rebuilt",
+      });
+      const replies = (await f.store.listTalkMessages()).filter(item => item.role === "foreman" && item.metadata.inbox_id === inboxId);
+      expect(replies).toHaveLength(1);
+      expect(replies[0].body).toContain(replacementId);
+      expect(replies[0].body).toContain("新运行已结束");
+      expect(replies[0].body).not.toContain("业务验收已通过");
+    } finally { await foreman.close(); await f.close(); }
+  }
+});
+
+test("resource replies distinguish pause, queue, changed Machine, and verified replacement", () => {
+  expect(resourceTurnReply({ status: "paused" })).toContain("仍处于暂停状态");
+  expect(resourceTurnReply({ status: "queued" })).toContain("已重新排队");
+  expect(resourceTurnReply({ status: "waiting", reason: "operator-resource-rebuild-required" })).toContain("重建运行");
+  const replacement = { status: "rebuilt", replacementRunId: "replacement" } as const;
+  for (const replacementStatus of ["queued", "running", "failed", "cancelled", "paused", "completed"]) {
+    expect(resourceTurnReply({ ...replacement, replacementStatus })).not.toContain("业务验收已通过");
+  }
+  expect(resourceTurnReply({ ...replacement, verified: true })).toContain("业务验收已通过");
 });
