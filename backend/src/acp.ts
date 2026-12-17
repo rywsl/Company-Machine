@@ -70,7 +70,7 @@ function isTransportFailureText(text: string | undefined): boolean {
   return typeof text === "string" && /stream disconnected|service unavailable|servers are currently overloaded|response stream|\b503\b/i.test(text);
 }
 
-function mergeCodexProviderConfig(raw: string | undefined, baseUrl: string): string {
+function mergeCodexProviderConfig(raw: string | undefined, baseUrl: string | undefined, model?: string, effort?: string): string {
   let config: Record<string, unknown> = {};
   if (raw !== undefined) {
     try {
@@ -82,6 +82,11 @@ function mergeCodexProviderConfig(raw: string | undefined, baseUrl: string): str
       throw new Error("CODEX_CONFIG must be a JSON object");
     }
   }
+  if (model) {
+    config.model = model;
+    if (effort) config.model_reasoning_effort = effort;
+  }
+  if (!baseUrl) return JSON.stringify(config);
   const providers = object(config.model_providers) ?? {};
   const existing = object(providers.mao_openai) ?? {};
   return JSON.stringify({
@@ -100,10 +105,52 @@ function mergeCodexProviderConfig(raw: string | undefined, baseUrl: string): str
   });
 }
 
+// A provider may roll out a model before the adapter bundles its metadata.
+// Seed the official process *before* session creation, then check the ACP state.
+function configureAcpModel(definition: HarnessDefinition, request: HarnessSessionRequest, env: Record<string, string>) {
+  const model = request.model && request.model !== "default" ? request.model : undefined;
+  if (definition.id === "codex" && (env.OPENAI_BASE_URL || model)) {
+    if (env.OPENAI_BASE_URL) env.MODEL_PROVIDER = "mao_openai";
+    env.CODEX_CONFIG = mergeCodexProviderConfig(env.CODEX_CONFIG, env.OPENAI_BASE_URL, model, request.thinkingEffort);
+  }
+  if (!model) return;
+  switch (definition.id) {
+    case "claude-code":
+      env.ANTHROPIC_MODEL = model;
+      if (env.ANTHROPIC_BASE_URL) env.ANTHROPIC_CUSTOM_MODEL_OPTION = model;
+      break;
+    case "deepseek-harness":
+      if (env.DEEPSEEK_BASE_URL) {
+        env.DSH_MODEL = model;
+        if (request.thinkingEffort) env.DSH_REASONING_EFFORT = request.thinkingEffort;
+      }
+      break;
+    case "pi":
+      if (env.MAO_PI_BASE_URL) env.PI_ACP_MODEL = model;
+      break;
+    case "qwen-code":
+      if (env.OPENAI_BASE_URL) env.OPENAI_MODEL = model;
+      break;
+    case "antigravity-cli":
+      if (env.GOOGLE_GEMINI_BASE_URL) env.MAO_ANTIGRAVITY_MODEL = model;
+      break;
+    // Kimi and ZCode receive the model via argv and the private provider file.
+  }
+}
+
+function hasUpstreamModel(request: HarnessSessionRequest): boolean {
+  const env = request.env;
+  return Boolean(request.model && request.model !== "default" && (
+    request.egressBaseUrl || env?.OPENAI_BASE_URL || env?.ANTHROPIC_BASE_URL || env?.DEEPSEEK_BASE_URL ||
+    env?.KIMI_CODE_BASE_URL || env?.MAO_PI_BASE_URL || env?.MAO_ZCODE_BASE_URL || env?.GOOGLE_GEMINI_BASE_URL
+  ));
+}
+
 function modelOption(state: Record<string, unknown>): Record<string, unknown> | undefined {
   return configOptions(state).find((option) => {
     const category = typeof option.category === "string" ? option.category.toLowerCase() : "";
-    return category === "model" && (option.type === "select" || option.type === undefined);
+    return (category === "model" || !category && option.id === "model" && typeof option.type === "string")
+      && (option.type === "select" || option.type === undefined || option.type === "string" || option.type === "text");
   });
 }
 
@@ -114,7 +161,7 @@ function configOptions(state: Record<string, unknown>): Record<string, unknown>[
 
 function optionFor(state: Record<string, unknown>, parameter: ExecutionParameter): Record<string, unknown> | undefined {
   const aliases: Record<ExecutionParameter, readonly string[]> = {
-    thinkingEffort: ["thinking", "thinking_effort", "reasoning_effort", "effort"],
+    thinkingEffort: ["thinking", "thinking_effort", "reasoning_effort", "effort", "thought_level"],
     contextTokens: ["context", "context_tokens", "context_window", "max_context", "max_context_tokens"],
     maxTurns: ["max_turns", "max_turns_per_session", "turns"],
   };
@@ -259,7 +306,7 @@ function modelParts(value: string): [string | undefined, string] {
   return separator < 0 ? [undefined, value] : [value.slice(0, separator), value.slice(separator + 2)];
 }
 
-function resolveRequestedModel(option: Record<string, unknown>, requested: string, preferredReasoning?: string): string | undefined {
+function resolveRequestedModel(option: Record<string, unknown>, requested: string, preferredReasoning?: string, upstream = false): string | undefined {
   const values = optionValues(option.options);
   if (values.includes(requested)) return requested;
   const current = option.currentValue ?? option.current_value;
@@ -270,8 +317,12 @@ function resolveRequestedModel(option: Record<string, unknown>, requested: strin
   const requestedVersion = modelVersion(requested);
   const matches = exact.length ? exact : candidates.filter((value) => {
     const candidateVersion = modelVersion(value);
-    return modelKey(value) === modelKey(requested) && (!requestedVersion || !candidateVersion || requestedVersion === candidateVersion);
+    return modelKey(value) === modelKey(requested) && (upstream ? requestedVersion === candidateVersion
+      : !requestedVersion || !candidateVersion || requestedVersion === candidateVersion);
   });
+  // A select list can be a stale snapshot. Ask the adapter for the precise
+  // provider ID once, without guessing between ambiguous namespaced matches.
+  if (!matches.length && upstream) return requested;
   if (matches.length > 1 && preferredReasoning) {
     const preferred = matches.filter((value) => {
       const suffix = value.match(/\[([^\]]+)\]$/)?.[1]?.toLowerCase();
@@ -543,24 +594,26 @@ class AcpSession implements HarnessSession {
       throw new Error("此官方 Harness 未提供 ACP 模型选择");
     }
     const current = option?.currentValue ?? option?.current_value;
+    const upstream = hasUpstreamModel(request);
     const selectedModel = inherit ? (typeof current === "string" ? current : undefined)
-      : option ? resolveRequestedModel(option, request.model, request.thinkingEffort) : undefined;
+      : option ? resolveRequestedModel(option, request.model, request.thinkingEffort, upstream) : undefined;
     if (!inherit && option && (current !== selectedModel || selectedModel === undefined)) {
       if (!selectedModel || (configuredModel && typeof option.id !== "string")) {
         const available = optionValues(option.options).slice(0, 12).join(",");
         throw new Error(`此官方 Harness 未提供配置的模型${available ? `（可选: ${available}）` : ""}`);
       }
       if (configuredModel) {
-        const updated = await this.request(requestId(), "session/set_config_option", {
+        const updated = mergeConfigState(await this.request(requestId(), "session/set_config_option", {
           sessionId: this.id, configId: option.id, value: selectedModel,
-        });
+        }), this.takeConfiguration());
         const selectedModelOption = modelOption(updated);
         const selectedModelValue = selectedModelOption?.currentValue ?? selectedModelOption?.current_value;
         if (String(selectedModelValue) !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
         sessionState = mergeConfigState(sessionState, updated);
       } else {
-        const updated = await this.request(requestId(), "session/set_model", { sessionId: this.id, modelId: selectedModel });
-        const confirmed = legacyModelOption(updated)?.currentValue;
+        const updated = mergeConfigState(await this.request(requestId(), "session/set_model", { sessionId: this.id, modelId: selectedModel }), this.takeConfiguration());
+        const updatedModel = modelOption(updated);
+        const confirmed = updatedModel?.currentValue ?? updatedModel?.current_value ?? object(updated.models)?.currentModelId ?? updated.currentModelId;
         if (confirmed !== undefined && confirmed !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
         sessionState = mergeConfigState(sessionState, updated);
       }
@@ -581,6 +634,9 @@ class AcpSession implements HarnessSession {
       if (!executionOption) {
         if (parameter === "thinkingEffort") {
           if (selectedModel?.endsWith(`[${requested}]`)) continue;
+          // Codex omits reasoning_effort for models not yet in its catalog.
+          // CODEX_CONFIG still forwards the requested effort to the provider.
+          if (definition.id === "codex" && !inherit && selectedModel === request.model && request.model !== "default") continue;
           throw new Error("官方 Harness 未提供执行参数能力: thinking_effort");
         }
         unsupported.push(executionParameterLabel(parameter));
@@ -1013,14 +1069,8 @@ export class AcpTransport implements HarnessTransport {
       : nativeModel ? [...(inheritModel(request) ? [] : ["--model", request.model]), ...(request.trustedForeman ? ["--auto"] : []), "acp"] : [];
     const command = this.argvSuffix.length ? [this.definition.executable, ...this.argvSuffix] : [...officialAcpExecutable(this.definition, request.containerImage), ...args];
     const launchEnv = { ...request.env };
-    if (!request.containerImage && this.definition.id === "pi" && launchEnv.MAO_PI_BASE_URL && !inheritModel(request)) {
-      launchEnv.PI_ACP_MODEL = request.model;
-    }
+    configureAcpModel(this.definition, request, launchEnv);
     if (this.definition.id === "codex" && unattendedCodexForeman(request)) launchEnv.INITIAL_AGENT_MODE = "agent-full-access";
-    if (this.definition.id === "codex" && launchEnv.OPENAI_BASE_URL) {
-      launchEnv.MODEL_PROVIDER = "mao_openai";
-      launchEnv.CODEX_CONFIG = mergeCodexProviderConfig(launchEnv.CODEX_CONFIG, launchEnv.OPENAI_BASE_URL);
-    }
     const process = await this.spawn(command, {
       runtimeId: this.definition.id,
       ...(this.definition.id === "zcode" ? { zcodeModel: request.model } : {}),
@@ -1045,13 +1095,17 @@ export class AcpTransport implements HarnessTransport {
   }
 }
 
-export async function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpawn>[1]): Promise<AcpProcess> {
+export function acpSpawnForRoot(root?: string): AcpSpawn {
+  return root ? (argv, options) => defaultAcpSpawn(argv, options, root) : defaultAcpSpawn;
+}
+
+export async function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpawn>[1], factoryRoot?: string): Promise<AcpProcess> {
   const definition = officialHarness(options.runtimeId ?? "");
   if (!definition) throw new Error("Harness 未配置");
   if (!getActivePlatformSettings().acp.enabled[definition.id]) throw new Error(definition.displayName + " 尚未启用");
   if (!options.containerImage) {
     const host = hostHarness(definition);
-    const root = await ensureHarnessAdapter(definition, undefined, host);
+    const root = await ensureHarnessAdapter(definition, factoryRoot, host);
     const env: Record<string, string> = { ...options.env, ...host.bindings };
     const configHome = definition.id === "codex" ? "CODEX_HOME" : definition.id === "claude-code" ? "CLAUDE_CONFIG_DIR" : undefined;
     if (configHome && !options.egressBaseUrl && process.env[configHome]) env[configHome] ??= process.env[configHome]!;
