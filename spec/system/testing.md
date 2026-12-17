@@ -102,7 +102,7 @@
 | `backend/tests/objective-worker-mcp.test.ts` | 经离线 Worker 注册 MCP，按 ACP 会话及工具消耗单次授权，拒绝越权参数与其他 Run，重放开单并读取已持久化终态 |
 | `backend/tests/objective-evaluation.test.ts` | 受控 Job 证据、实际脚本和 Gate、来源链与事实校验、收尾租约接管和原子结算 |
 | `backend/tests/objective-worker.test.ts` | 两个异步入口的离线发现、Worker 开单、Registry 实际脚本工位、唯一 Run 及 Foreman 契约结案 |
-| `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、缺失 Harness 时 queued waiting 以及配置后的自动恢复 |
+| `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、新建会话时保留在途任务并隔离历史续聊、缺失 Harness 时 queued waiting 以及配置后的自动恢复 |
 | `backend/tests/async-foreman-control.test.ts` | 反馈与厂长轮次关联、幂等创建改进运行、修订生效、精确终止和重派 |
 | `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS、文件下载和 AsyncIngressService Repository 边界 |
 | `backend/tests/delivery-webhooks.test.ts` | 项目范围、回执防递归、Webhook HMAC 签名、状态持久化、失败重试和取消，以及 AsyncDeliveryWebhookManager 通过 AsyncBusinessStore Repository 访问 SQL 的边界 |
@@ -152,7 +152,7 @@
 | `backend/tests/foreman-project-upload.test.ts` | 两套控制面核验本地项目上传卡权限、文件路径和摘要，排除私密文件，检查原会话只恢复一次 |
 | `backend/tests/foreman-talk-attachments.test.ts` | 同步和异步厂长对话的实际文件提交、追加、范围校验、伪造引用拒绝、挂载字节及临时目录清理 |
 | `backend/tests/harness-credential-target.test.ts` | 按角色和 Harness 更新共享密钥，保护具名 Operator 配置 |
-| `backend/tests/foreman.test.ts` | 厂长队列、跨重开状态库的队列序号、运行中取消、官方 Harness 回复与完成事务、容器邮箱的业务持久化、生产单元登记、单个项目密钥请求、项目来源交接和暂存文件清理 |
+| `backend/tests/foreman.test.ts` | 厂长队列、跨重开状态库的队列序号、运行中取消、新建会话及历史续聊的上下文隔离、官方 Harness 回复与完成事务、容器邮箱的业务持久化、生产单元登记、单个项目密钥请求、项目来源交接和暂存文件清理 |
 | `backend/tests/foreman-action-context.test.ts` | 同步和异步存储按项目、运行、工位引用解析等待请求、信号和回执，包括旧版等待记录 |
 | `backend/tests/foreman-plan-turn.test.ts` | 厂长计划正文、澄清回复、原生审核和只读业务邮箱 |
 | `backend/tests/foreman-talk-source.test.ts` | 同步及异步对话历史和 SSE 按项目范围投影触发消息，恢复在最近窗口之外有回复或正在运行的轮次来源 |
@@ -236,7 +236,7 @@
 
 `frontend/tests/project-upload.test.tsx` 检查只有待处理的厂长上传卡提供本地项目选择，以及浏览器端的私密文件过滤、相对路径和答复内容。
 
-`frontend/tests/foreman-draft.test.ts` 覆盖作用域隔离、收起重开与在途编辑。`frontend/tests/harness-settings.test.ts` 覆盖角色和 Harness 切换、网络控件及验证状态。
+`frontend/tests/foreman-draft.test.ts` 覆盖作用域隔离、收起重开、在途编辑及新建会话后的草稿清理。`frontend/tests/foreman-talk-history.test.ts` 覆盖历史对话续聊、计划执行合并、增量回复和新旧会话隔离。`frontend/tests/harness-settings.test.ts` 覆盖角色和 Harness 切换、网络控件及验证状态。
 
 ## 8. 错误示范与正确示范
 

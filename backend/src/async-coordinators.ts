@@ -574,7 +574,7 @@ export class AsyncForemanCoordinator {
         ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(projectId ?? "general")), "foreman", getActivePlatformSettings().promptLocale)
         : undefined;
       const recovering = envelope.businessReason === "worker-stale-recovered";
-      const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId }))
+      const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId, inboxId: id }))
         .map(({ role, body }) => ({ role, body: redactForemanText(body, credential?.value) }));
       const system = systemId ? await store.getBusinessSystem(systemId) : undefined;
       const decisionRows = await store.listForemanDecisions(foremanPlanScope({ business_system_id: systemId, project_id: projectId }));

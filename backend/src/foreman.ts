@@ -322,13 +322,15 @@ export class ForemanCoordinator {
       this.options.events.publish("foreman.session.started", { inboxId: id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli" });
       if (stopped()) return;
       const persistent = definition.supportsResume && !(definition.id === "kimi-code" && Boolean(credential?.value && profile.baseUrl));
-      const resumeId = persistent && !this.activeProfiles.has(profile.id) ? this.options.store.foremanSession(profile.id) : undefined;
+      const historical = this.options.store.isPreviousForemanSession(id);
+      const resumeId = persistent && !historical && !this.activeProfiles.has(profile.id) ? this.options.store.foremanSession(profile.id) : undefined;
       if (persistent) {
         persistentProfile = true;
         this.activeProfiles.add(profile.id);
       }
       const intake = message.source === "project-intake";
-      const history = this.options.store.previousForemanTurns(id).map(({ user, foreman }) => ({
+      const prior = historical ? this.options.store.previousInboxReplies(id) : this.options.store.previousForemanTurns(id);
+      const history = prior.map(({ user, foreman }) => ({
         user: redactForemanText(user, credential?.value),
         foreman: foreman === undefined ? undefined : redactForemanText(foreman, credential?.value),
       }));

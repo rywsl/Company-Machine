@@ -1324,6 +1324,45 @@ for (const mode of ["sync", "async"] as const) {
   });
 }
 
+test("async Foreman session reset keeps active claims and isolates historical follow-ups", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock: new FakeClock() });
+  const calls: string[][] = [];
+  const foreman = new AsyncForemanCoordinator({ store, spawn: argv => {
+    calls.push(argv);
+    return processFor([JSON.stringify({ type: "result", result: "回复-" + calls.length, session_id: "cursor-" + calls.length })]);
+  } });
+  try {
+    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", foreman_session_id: "legacy-factory" });
+    const profile = (await store.listHarnessProfiles())[0];
+    const old = (await store.enqueueForemanTalk({ body: "原对话请求" })).envelope;
+    expect((await store.claimForemanExecution(old.id, "claim", {}, profile))?.execution.resumeId).toBe("legacy-factory");
+    await store.clearForemanSessions();
+    const fresh = (await store.enqueueForemanTalk({ body: "新对话请求" })).envelope;
+    expect(await store.claimForemanExecution(fresh.id, "blocked", {}, profile)).toBeUndefined();
+    await store.replyForemanMessage(old.id, "原对话迟到回复", {}, "claim", "applied", "legacy-factory");
+    await foreman.dispatch(fresh.id);
+    expect(calls[0]).not.toContain("--resume");
+    expect(calls[0].at(-1)).not.toContain("原对话");
+    expect((await store.appendForemanConversation(old.id, "继续原任务"))?.envelope.status).toBe("queued");
+    await foreman.dispatch(old.id);
+    expect(calls[1]).not.toContain("--resume");
+    expect(calls[1].at(-1)).toContain("原对话请求");
+    expect(calls[1].at(-1)).toContain("原对话迟到回复");
+    expect(calls[1].at(-1)).toContain("继续原任务");
+    expect(calls[1].at(-1)).not.toContain("新对话请求");
+    const next = (await store.enqueueForemanTalk({ body: "再次提问" })).envelope;
+    await foreman.dispatch(next.id);
+    expect(calls[2]).toContain("--resume");
+    expect(calls[2]).toContain("cursor-1");
+    expect(calls[2].at(-1)).toContain("新对话请求");
+    expect(calls[2].at(-1)).not.toContain("原对话");
+    expect(calls[2].at(-1)).not.toContain("继续原任务");
+  } finally {
+    await foreman.close();
+    await store.close();
+  }
+});
+
 test("native Foreman resumes the exact scoped session after a coordinator restart", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-scoped-foreman-"));
   const dsn = "sqlite://" + join(root, "state.db");
