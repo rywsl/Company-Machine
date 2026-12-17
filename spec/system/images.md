@@ -6,12 +6,16 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/harness-image-upgrade.ts#buildLatestHarnessImage`
+- 实现：`backend/src/harness-upgrade.ts#createHarnessUpgrade`
 - 实现：`backend/src/trusted-foreman-image.ts#defaultTrustedForemanImage`
 - 实现：`backend/src/trusted-foreman-image.ts#managedForemanImageCandidate`
 - 实现：`backend/src/trusted-foreman-image.ts#ensureManagedForemanImage`
 - 实现：`backend/src/trusted-foreman-image.ts#ManagedHarnessImageResolver`
 
 ## 3. 接口
+
+管理员通过 `POST /api/web/harnesses/upgrade` 传入官方 `runtime`。仅容器中的 Harness 可升级。同一服务内相同运行时的并发请求合并。按发行源的稳定版本生成独立构建上下文，校验安装包、构建候选镜像并检查入口。成功后在事务中更新受管配置和后续安装使用的默认摘要，返回 `image`、`versions` 和受影响的配置数 `updated`。受管仓库中已固定的摘要也可由管理员主动升级。外部自备镜像、本机配置和冻结的执行记录保留原值。失败保留原配置，连通性需另行验证。
 
 `discoverTrustedForemanImage(env, runtime)` 查询可信默认值。`ensureManagedForemanImage(provider, runtime, requiredExecutable?)` 检查或构建所选 Harness 的托管镜像。`ManagedHarnessImageResolver.resolve` 按配置来源决定能否更新摘要。测试镜像由 `bun run build:test-images` 单独准备。
 
@@ -32,6 +36,15 @@
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/harness-upgrade.test.ts#cancels obsolete verification probes only after a successful upgrade`
+- 验收：`backend/tests/harness-image-upgrade.test.ts#stages stable CLI and ACP packages in an isolated upgrade context`
+- 验收：`backend/tests/harness-image-upgrade.test.ts#checks native Linux release archives for both container architectures`
+- 验收：`backend/tests/harness-image-upgrade.test.ts#the ZCode upgrade launcher verifies archives before extracting the CLI and provider catalog`
+- 验收：`backend/tests/harness-image-upgrade.test.ts#rejects unstable or inconsistent package metadata before building`
+- 验收：`backend/tests/harness-image-upgrade.test.ts#rejects unverified upgrade digests and cleans temporary contexts`
+- 验收：`backend/tests/harness-upgrade.test.ts#upgrades only managed container profiles and coalesces concurrent requests`
+- 验收：`backend/tests/harness-upgrade.test.ts#preserves the previous deployment on failure and refuses unsafe upgrades`
+- 验收：`backend/tests/harness-upgrade.test.ts#persists a preinstalled Harness digest across restart`
 - 验收：`backend/tests/trusted-foreman-image.test.ts#rejects a test fixture even when supplied as the default image`
 - 验收：`backend/tests/trusted-foreman-image.test.ts#reuses an installed managed image only when it contains the declared ACP executable`
 - 验收：`backend/tests/trusted-foreman-image.test.ts#resolves a rotated managed pin once per concurrent dispatch and keeps explicit or frozen pins exact`

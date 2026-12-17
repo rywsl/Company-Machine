@@ -19,6 +19,7 @@ import type {
   StorageProviderStatus,
 } from "../types";
 import { AskForemanButton } from "./ReferenceChipBar";
+import { HarnessMaintenance, useLocalHarnesses } from "./HarnessMaintenance";
 import { BrowserSettings } from "./BrowserWorkbench";
 import { MachineGatewaySettings } from "./MachineGatewaySettings";
 import { ScheduledTasks } from "./ScheduledTasks";
@@ -162,6 +163,9 @@ export function SettingsPage({
   const enabledHarnesses = harnessStatuses.filter(item => platform?.acp.enabled[item.id] ?? item.enabled);
   const selectedProvider = platform?.runtime.provider;
   const local = selectedProvider === "local";
+  const localHarnesses = useLocalHarnesses(harnessStatuses.filter(item =>
+    local || (platform?.acp.scope?.[item.id] ?? item.execution_scope) === "local"
+  ).map(item => item.id).join(","));
   const runtime = (local ? dependencies.local : selectedProvider === "kiri" ? dependencies.kiri : selectedProvider === "podman" ? dependencies.podman : undefined)
     ?? [dependencies.local, dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive")
     ?? { state: "unknown", message: "尚未读取" };
@@ -512,9 +516,9 @@ export function SettingsPage({
           </div>
           {harnessStatuses.length ? (
             <table className="harness-table" aria-labelledby="harness-heading" aria-busy={savingSection === "harness"}>
-              <colgroup><col /><col className="harness-location-col" /><col className="harness-state-col" /></colgroup>
+              <colgroup><col /><col className="harness-location-col" /><col className="harness-state-col" /><col className="harness-maintenance-col" /></colgroup>
               <thead>
-                <tr><th scope="col">名称</th><th scope="col">运行位置</th><th scope="col">状态</th></tr>
+                <tr><th scope="col">名称</th><th scope="col">运行位置</th><th scope="col">状态</th><th scope="col">安装与升级</th></tr>
               </thead>
               <tbody>{harnessStatuses.map(item => {
                 const enabled = platform?.acp.enabled[item.id] ?? item.enabled ?? false;
@@ -537,6 +541,11 @@ export function SettingsPage({
                         }}>
                         <i aria-hidden="true" />{enabled ? "已启用" : "未启用"}
                       </button>
+                    </td>
+                    <td>
+                      <HarnessMaintenance key={local ? "local" : scope} runtime={item.id} name={item.name}
+                        local={local || scope === "local"} inspection={localHarnesses}
+                        disabled={!platform || Boolean(savingSection)} onUpgraded={onRuntimeReady} />
                     </td>
                   </tr>
                 );

@@ -204,8 +204,20 @@ export const promptHarnessCredential = (payload: { role: "foreman" | "operator";
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+export type LocalHarnessStatus = {
+  runtime: string;
+  state: "ready" | "missing" | "missing_adapter" | "blocked";
+  source?: "host" | "managed" | "mixed";
+  message?: string;
+};
+export const getLocalHarnesses = (signal?: AbortSignal) =>
+  api<{ harnesses: LocalHarnessStatus[] }>("/api/web/harnesses/local-status", { signal, cache: "no-store" });
+export const upgradeHarness = (runtime: string) =>
+  api<{ ok: true; runtime: string; image: string; versions: Record<string, string>; updated: number }>("/api/web/harnesses/upgrade", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ runtime }),
+  });
 export const installHarnessAdapter = (runtime: string) =>
-  api<{ ok: boolean; builtIn?: boolean; message?: string; receipt?: { runtime: string; package: string; version: string } }>(`/api/v1/harnesses/${encodeURIComponent(runtime)}/install-adapter`, {
+  api<{ ok: boolean; status?: LocalHarnessStatus; builtIn?: boolean; message?: string; receipt?: { runtime: string; package: string; version: string } }>(`/api/v1/harnesses/${encodeURIComponent(runtime)}/install-adapter`, {
     method: "POST",
   });
 export const resetForemanSessions = () =>

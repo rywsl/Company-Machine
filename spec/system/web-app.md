@@ -19,6 +19,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/App.tsx#AssetFilePreview`
 - 实现：`frontend/src/WorkareaBusinessPackage.tsx#BusinessPackagePanel`
 - 实现：`frontend/src/components/SettingsPage.tsx#SettingsPage`
+- 实现：`frontend/src/components/HarnessMaintenance.tsx#HarnessMaintenance`
+- 实现：`frontend/src/components/HarnessMaintenance.tsx#useLocalHarnesses`
+- 实现：`frontend/src/api.ts#getLocalHarnesses`
+- 实现：`frontend/src/api.ts#upgradeHarness`
 - 实现：`frontend/src/components/ScheduledTasks.tsx#ScheduledTasks`
 - 实现：`backend/src/server.ts#createApp`
 - 实现：`backend/src/async-server.ts#createAsyncApp`
@@ -48,6 +52,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 资产按实际的物料与产物类型展示摘要、文件引用、来源、血缘和可用的验证信息。公开字段隐藏宿主路径、凭据及私有元数据。项目和业务引用须在当前授权范围内可解析。
 
 ## 5. 行为
+
+设置中的 Harness 表格按有效运行位置显示操作。本机行自动检查安装情况，可以重新检测和下载缺少的组件。容器行可以直接升级，显示进度与结果。未启用的程序也可检查和安装，下载不改变启用状态。同步供应商目录时保留所选 Harness 和已填写的模型 ID，同协议的候选模型不按名称推断结果隐藏。连通性检查仍由正式 Harness 执行。
 
 ### 导航、图与布局
 
@@ -96,6 +102,9 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/harness-local-routes.test.ts#detects local Harnesses and verifies adapter installation without exposing paths`
+- 验收：`backend/tests/harness-upgrade.test.ts#preserves the previous deployment on failure and refuses unsafe upgrades`
 
 - 验收：`backend/tests/web-contract.test.ts#web graph validates scope, workarea and edge kinds`
 - 验收：`backend/tests/web-contract.test.ts#factory counts distinct running workstations and applies project-only permissions`
