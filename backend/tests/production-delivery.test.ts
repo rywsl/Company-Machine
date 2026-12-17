@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
+import type { OfficialSpawn } from "../src/harness";
+import { request } from "../src/legacy/factoryctl";
 import type { AcpSpawn } from "../src/acp";
 import { AsyncOperatorCoordinator } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -76,6 +78,171 @@ async function fixture(mode: string, existing?: SqliteStore | AsyncBusinessStore
     ? store.completeUnitRun(attempt.id, "completed", refs) : await store.completeUnitRun(attempt.id, "completed", refs, undefined, "claim");
   return { store, system, machine, arch, publish, start, claim, produce, finish };
 }
+
+async function replacementFixture(mode: string, existing?: SqliteStore | AsyncBusinessStore) {
+  const f = await fixture(mode, existing);
+  const { store, system, arch, machine } = f;
+  arch.units = arch.units.slice(0, 1);
+  arch.systemOutputs = [arch.units[0].outputs[0]];
+  arch.conversions = [];
+  const publish = async (primaryMachineId: string) => {
+    arch.units[0].primaryMachineId = primaryMachineId;
+    arch.revisionId = crypto.randomUUID();
+    const current = (await store.getBusinessSystem(system.id))!;
+    const result = await store.applyProductionSetup({ action: "graph", systemId: system.id,
+      input: { expectedRevision: setupRevision(current), architecture: arch } });
+    expect(result.body).toMatchObject({ validation: { errors: [] } });
+  };
+  await publish("mach-extract");
+  const blocked = async (resource = false) => {
+    const run = await f.start({ source: "上海火锅" });
+    const attempt = store instanceof SqliteStore
+      ? store.claimUnitRun(run.id, "extract", "claim", { token: "claim", scope: "fixture", pid: process.pid })!
+      : (await f.claim(run.id))!;
+    if (resource) {
+      const signal = { runId: run.id, unitRunId: attempt.id, unitId: attempt.unitId, businessSystemId: system.id,
+        projectId: machine.projectId, kind: "resource_request", severity: "blocking", summary: "主 Machine 未就绪",
+        requiredResource: arch.units[0].primaryMachineId, refs: [], source: "harness", requiresAction: true, dedupeKey: attempt.id } as const;
+      if (store instanceof SqliteStore) store.waitForOperatorPermission({ ...signal, refs: [] }, [], "claim");
+      else await store.recordOperatorSignalAndWake(signal, "claim", "waiting-foreman-action");
+    } else {
+      const failed = store instanceof SqliteStore ? store.completeUnitRun(attempt.id, "completed", [], undefined, "claim") : await f.finish(attempt);
+      expect(failed?.status).toBe("failed");
+    }
+    const action = (await store.db.query<{ id: string; foreman_inbox_id: string }>(
+      "SELECT id,foreman_inbox_id FROM action_requests WHERE unit_run_id=?").get(attempt.id))!;
+    const source = { runId: run.id, unitRunId: attempt.id, attempt: attempt.attempt, projectId: machine.projectId, inboxId: action.foreman_inbox_id };
+    return { source, actionId: action.id };
+  };
+  return { ...f, publish, blocked };
+}
+
+test("rebuilding a replaced primary preserves inputs and verifies only the replacement's accepted output", async () => {
+  for (const mode of ["sync", "async"]) for (const resource of [false, true]) {
+    const { store, system, publish, blocked, claim, produce, finish } = await replacementFixture(mode);
+    try {
+      const { source, actionId } = await blocked(resource);
+      const recover = async (input = source) => {
+        const result = await store.rebuildBusinessRun(system.id, input);
+        return "receipt" in result ? result.receipt : result;
+      };
+      await expect(recover()).rejects.toMatchObject({ code: "RUN_REBUILD_UNAVAILABLE" });
+      expect(await store.claimForemanMessage(source.inboxId, "repair")).toBeDefined();
+      await expect(recover()).rejects.toMatchObject({ code: "RUN_REBUILD_UNCHANGED" });
+      await publish("mach-parallel");
+      await expect(recover({ ...source, projectId: "other" })).rejects.toMatchObject({ code: "RUN_REBUILD_UNAVAILABLE" });
+      await expect(recover({ ...source, attempt: 2 })).rejects.toMatchObject({ code: "RUN_REBUILD_UNAVAILABLE" });
+      if (!resource) {
+        const retryOld = async () => store.retryUnitFault(system.id, source);
+        await expect(retryOld()).rejects.toMatchObject({ code: "RUN_REBUILD_REQUIRED" });
+      }
+      const result = await recover();
+      expect(result).toMatchObject({ sourceRunId: source.runId, sourceAttempt: 1, status: "queued", idempotent: false });
+      expect(await recover()).toMatchObject({ id: result.id, idempotent: true });
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(2);
+      if (store instanceof SqliteStore) store.finishForemanTurn(source.inboxId, { claimToken: "repair", businessStatus: "applied" });
+      else await store.replyForemanMessage(source.inboxId, "done", {}, "repair", "applied");
+      expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ status: "done", businessStatus: "verification_pending" });
+      expect((await store.retryBusinessRun(source.runId))?.status).toBe("cancelled");
+      const original = await store.db.query<{ production_contract: string }>("SELECT production_contract FROM unit_runs WHERE id=?").get(source.unitRunId);
+      expect(JSON.parse(original!.production_contract).primaryMachineId).toBe("mach-extract");
+      const first = (await claim(result.id))!;
+      expect(first.inputs).toEqual(["source=上海火锅"]);
+      expect((await finish(first))?.status).toBe("failed");
+      expect((await store.getActionRequest(actionId))?.status).not.toBe("resolved");
+      expect((await store.getForemanMessage(source.inboxId))?.businessStatus).toBe("verification_pending");
+      await store.retryBusinessRun(result.id);
+      const retry = (await claim(result.id))!;
+      expect((await finish(retry, await produce(retry, [csv], "mach-parallel")))?.status).toBe("completed");
+      expect((await store.getActionRequest(actionId))?.status).toBe("resolved");
+      expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ businessStatus: "verified" });
+      expect((await store.getBusinessRun(source.runId))?.status).toBe("cancelled");
+    } finally { await store.close(); }
+  }
+});
+
+test("unsafe replay or changed acceptance rolls back the replacement and preserves the old wait", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, arch, publish, blocked } = await replacementFixture(mode);
+    try {
+      const { source } = await blocked(true);
+      expect(await store.claimForemanMessage(source.inboxId, "repair")).toBeDefined();
+      const recover = async () => store.rebuildBusinessRun(system.id, source);
+      arch.units[0].outputs[0].acceptance = { requiredFiles: ["changed.csv"] };
+      await publish("mach-parallel");
+      await expect(recover()).rejects.toMatchObject({ code: "RUN_REBUILD_INCOMPATIBLE" });
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(1);
+      arch.units[0].outputs[0].acceptance = { requiredFiles: ["rows.csv"] };
+      await publish("mach-parallel");
+      await store.appendEvent(mode === "sync" ? "operator.machine.call.started" : "operator.machine.exec.started", { runId: source.runId, unitRunId: source.unitRunId });
+      await expect(recover()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(1);
+      expect((await store.getUnitRun(source.runId, source.unitRunId))?.status).toBe("waiting_resources");
+      await store.pauseBusinessRun(source.runId);
+      await expect(recover()).rejects.toMatchObject({ code: "RUN_REBUILD_UNAVAILABLE" });
+    } finally { await store.close(); }
+  }
+});
+
+test("the Foreman mailbox rebuilds only the claimed Machine request and returns the frozen binding in diagnosis", { timeout: 20000 }, async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-rebuild-"));
+    let target: { systemId: string; runId: string; unitRunId: string; attempt: number };
+    const replies: unknown[] = [];
+    let tried = false;
+    const spawn: OfficialSpawn = async (_args, options) => {
+      if (options.foremanMailbox && !tried) {
+        tried = true;
+        const ctl = { ctl: options.foremanMailbox, timeoutMs: 2500, pollIntervalMs: 5 };
+        replies.push(await request("business.run.show", target, ctl));
+        replies.push(await request("business.run.rebuild", { ...target, attempt: 2 }, ctl));
+        // The coordinator may close the mailbox as soon as MAO commits the new run.
+        await request("business.run.rebuild", target, ctl).catch(() => {});
+      }
+      return { stdout: new ReadableStream({ start(c) {
+        c.enqueue(new TextEncoder().encode('{"type":"result","result":"checked"}\\n'));
+        c.close();
+      } }), kill() {} };
+    };
+    const app = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+        ensureRuntime: async () => {}, spawn });
+    try {
+      const { store, system, blocked, publish } = await replacementFixture(mode, await app.store);
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "session",
+        baseUrl: "", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      const { source } = await blocked(true);
+      await publish("mach-parallel");
+      target = { systemId: system.id, runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt };
+      const prefix = mode === "sync" ? "/api/v1" : "/api/async";
+      const path = "http://localhost" + prefix + "/business-systems/" + system.id + "/runs/" + source.runId;
+      expect((await app.fetch(new Request(path + "/rebuild", { method: "POST", body: JSON.stringify(target) }))).status).toBe(403);
+      if ("foreman" in app) await app.foreman.dispatch(source.inboxId);
+      else await app.recoverQueuedWork();
+      for (let i = 0; i < 500; ++i) {
+        const state = (await store.getForemanMessage(source.inboxId))?.status;
+        if (state === "done" || state === "failed") break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(replies).toMatchObject([{ ok: true, result: { units: [{ frozenPrimaryMachineId: "mach-extract" }] } },
+        { ok: false, error: { code: "RUN_REBUILD_UNAVAILABLE" } }]);
+      expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ status: "done", businessStatus: "verification_pending" });
+      const runs = await store.listBusinessRuns(system.id);
+      expect(runs).toHaveLength(2);
+      const next = runs.find(r => r.id !== source.runId)!;
+      expect(next.metadata).toMatchObject({ rebuiltFrom: source.runId });
+      const diagnosis = await (await app.fetch(new Request(path + "/diagnosis"))).json();
+      expect(diagnosis).toMatchObject({ status: "cancelled", units: [{ replacementRunId: next.id, frozenPrimaryMachineId: "mach-extract" }] });
+      const retry = await app.fetch(new Request("http://localhost" + prefix + "/runs/" + source.runId + "/retry", { method: "POST" }));
+      expect(retry.status).toBe(409);
+      expect(await retry.json()).toMatchObject({ code: "RUN_ALREADY_REBUILT", replacementRunId: next.id });
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
 
 test("mixed manual values and required material ports bind together and still reject missing materials", async () => {
   for (const mode of ["sync", "async"]) {

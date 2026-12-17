@@ -23,6 +23,8 @@ import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkF
 import { cancelForemanActions, cancelForemanFaults, cancelForemanSignals, waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
 import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
+import { checkFaultRetryBinding, checkRebuiltUnits, rebuildLink, rebuildOwner, rebuildPlan, rebuildReceipt, rebuildUnits, rebuildWrites, replayRisk,
+  RunRebuildError, verifiedRebuild, type RebuildLink, type RebuildOwner, type RebuildSource, type RebuildUnit } from "./operator-run-rebuild";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { operatorSkillSchema } from "./operator-skills";
 import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, duePatrol, experienceReviewStateKey,
@@ -1526,6 +1528,37 @@ export class SqliteStore {
     else if (!changed.changes) this.db.query("UPDATE business_runs SET updated_at=? WHERE id=? AND status=?").run(at, runId, status);
   }
 
+  rebuildBusinessRun(systemId: string, source: RebuildSource) {
+    return this.db.transaction(() => {
+      const system = this.getBusinessSystem(systemId);
+      const original = this.getBusinessRun(source.runId);
+      const owner = this.db.query<RebuildOwner>(rebuildOwner)
+        .get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
+      if (!system || !original || original.businessSystemId !== systemId || !owner) throw new RunRebuildError("UNAVAILABLE");
+      const prior = this.db.query<RebuildLink>(rebuildLink).get(source.runId);
+      if (prior) {
+        const existing = this.getBusinessRun(prior.run_id);
+        const receipt = rebuildReceipt(source, existing, prior, source.projectId, owner);
+        return { receipt, events: [] as Event[] };
+      }
+      const before = this.db.query<RebuildUnit>(rebuildUnits).all(original.id);
+      const risk = this.db.query(replayRisk()).get(original.id);
+      const plan = rebuildPlan(system, original, source, owner, before, Boolean(risk));
+      const events: Event[] = [];
+      const run = this.createBusinessRun(systemId, plan.trigger, plan.metadata, plan.inputs, plan.dispatch, {}, plan.factory,
+        { mailboxProjectId: plan.mailboxProjectId, createdEvents: events });
+      if (!run) throw new RunRebuildError("UNAVAILABLE");
+      const after = this.db.query<RebuildUnit>(rebuildUnits).all(run.id);
+      const contract = checkRebuiltUnits(source, before, after);
+      const receipt = rebuildReceipt(source, run);
+      const at = this.timestamp();
+      for (const [sql, ...values] of rebuildWrites(source, owner, run, contract.digest, at)) this.db.query(sql).run(...values);
+      this.recordActionReceiptInTransaction(`action:${owner.signal_id}`, "applied", receipt, "operator-resource-rebuilt", at);
+      events.push(this.appendEvent("run.rebuilt", { ...receipt, runId: run.id, businessSystemId: systemId }));
+      return { receipt, events };
+    }).immediate();
+  }
+
   createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}, factory?: FactoryRunRequest, options?: { factoryRootRunId?: string; parameters?: unknown; upstream?: FactoryInputSelection; rawInputs?: string[]; mailboxProjectId?: string; verificationFor?: OperatorFaultVerification; createdEvents?: Event[]; creationDetails?: Record<string, unknown> }): BusinessRun | undefined {
     const externalId = identity.externalId?.trim() || undefined;
     const idempotencyKey = identity.idempotencyKey?.trim() || undefined;
@@ -1801,7 +1834,7 @@ export class SqliteStore {
   retryBusinessRun(runId: string): BusinessRun | undefined {
     return this.db.transaction(() => {
       const run = this.getBusinessRun(runId);
-      if (!run || !["failed", "cancelled"].includes(run.status)) return run;
+      if (!run || !["failed", "cancelled"].includes(run.status) || this.db.query(rebuildLink).get(runId)) return run;
       const timestamp = this.timestamp();
       const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
@@ -1833,6 +1866,7 @@ export class SqliteStore {
       if (!system || businessSystemDisabled(system)) return;
       const fault = this.db.query(operatorFaultVerificationSource).get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
       if (!fault) return;
+      checkFaultRetryBinding(system, this.db.query<FrozenRow>(selectFrozen).get(source.unitRunId));
       const at = this.timestamp();
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(source.unitRunId);
       this.db.query("UPDATE machine_attempts SET status='failed',error='run-retried',finished_at=? WHERE unit_run_id=? AND status='running'")
@@ -2798,6 +2832,22 @@ export class SqliteStore {
       ...this.db.query<Fault & { details: string; accepted_output_contract: string }>(verifiedOperatorFaults).all(runId).filter(hasMatchingOperatorFaultContract),
       ...this.db.query<Fault>(linkedVerifiedOperatorFaults).all(runId),
     ];
+    // A replacement is not a successful repair until its own frozen output was accepted.
+    let target = runId;
+    while (true) {
+      const link = this.db.query<RebuildLink>(verifiedRebuild).get(target);
+      if (!link) break;
+      const changed = this.db.query("UPDATE operator_run_rebuilds SET verified_at=? WHERE run_id=? AND verified_at IS NULL").run(at, target);
+      if (!changed.changes) break;
+      this.db.query("UPDATE operator_faults SET status='resolved',updated_at=? WHERE signal_id=? AND status IN ('open','waiting_human')")
+        .run(at, link.source_signal_id);
+      this.db.query(verifiedFaultEnvelope).run(link.source_signal_id);
+      this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, link.source_signal_id);
+      this.recordActionReceiptInTransaction(`action:${link.source_signal_id}`, "returned", {
+        runId, sourceRunId: link.source_run_id, unitRunId: link.source_unit_run_id, attempt: Number(link.source_attempt),
+      }, "operator-fault-verified", at);
+      target = link.source_run_id;
+    }
     for (const fault of faults) {
       this.db.query("UPDATE operator_faults SET status='resolved',updated_at=? WHERE unit_run_id=? AND attempt=?")
         .run(at, fault.unit_run_id, fault.attempt);

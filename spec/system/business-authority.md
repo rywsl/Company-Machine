@@ -9,6 +9,15 @@
 - 实现：`backend/src/production-setup.ts#planSetup`
 - 实现：`backend/src/production-setup.ts#setupReadiness`
 - 实现：`backend/src/production-machine.ts#primaryMachineReadiness`
+- 实现：`backend/src/operator-run-rebuild.ts#rebuildPlan`
+- 实现：`backend/src/operator-run-rebuild.ts#checkRebuiltUnits`
+- 实现：`backend/src/operator-run-rebuild.ts#replayRisk`
+- 实现：`backend/src/operator-run-rebuild.ts#checkFaultRetryBinding`
+- 实现：`backend/src/operator-run-rebuild.ts#readRunBindings`
+- 实现：`backend/src/db.ts#rebuildBusinessRun`
+- 实现：`backend/src/async-db.ts#rebuildBusinessRun`
+- 实现：`backend/src/db.ts#verifyOperatorFaults`
+- 实现：`backend/src/async-db.ts#verifyOperatorFaults`
 - 实现：`backend/src/production-architecture.ts#machinePublicationProblem`
 - 实现：`backend/src/production-delivery.ts#requireProductionMachines`
 - 实现：`backend/src/operator-machines.ts#operatorDispatchTask`
@@ -95,6 +104,10 @@
 
 工作区图对已就绪 Operator 所绑定的不可交付主 Machine 显示阻塞。再次发布同一 Machine 时，若新定义不支持现有单元的必交产物，拒绝替换并保留旧版本。创建可派发的生产或调试运行时，在事务内按冻结输出检查主 Machine，失败返回 `BUSINESS_RUN_CONTRACT_INVALID`，不留运行记录。`dispatch=false` 允许保存静态计划。脚本和 Harness 执行前均按原运行冻结的 Machine 标识重新检查实时可调用性，覆盖延迟派发、恢复与重试。重新绑定其他 Machine 后须新建运行，原运行保留原标识。
 
+工位诊断返回 `frozenPrimaryMachineId`。主 Machine 已更换时，厂长原地重试返回 `RUN_REBUILD_REQUIRED`。已领取的对应故障或主 Machine 申请轮次可以发起 `business.run.rebuild`，由平台核对项目、尝试、冻结输入及当前发布版本。自动重建限于独立运行。发现 Machine 调用、终端执行、交付、其他正在处理的工位、未结人工事项、跨系统产线或上游授权等重放风险时拒绝。暂停、取消、过期的申请不得重建。
+
+两种存储均在同一事务中按原端口复用输入，走正常运行准入并核对工位、用途、端口、上下游关系和验收约束，仅允许目标主 Machine 的绑定更换。任一检查失败保留原等待。成功后持久化唯一的 `operator_run_rebuilds` 关联，取消旧运行，提交后派发新运行。诊断用 `replacementRunId` 与 `rebuiltFrom` 双向追溯。重复请求不重复派发，旧运行的通用重试返回 `RUN_ALREADY_REBUILT`。新运行完成且目标工位的实际验收回执与新冻结契约一致时，才核销原申请并把原轮次改为 `verified`。
+
 系统端口首先遵守 `targetUnitId` 和 `targetPortId` 的限定。可按同名端口或 `unitId:portId` 唯一定位。只指定单元且名称不同的别名，要求对应方向仅有一个候选端口。系统输入只绑定没有上游转换的输入。范围投影保留实际指向可见工位的端口。多个候选、无目标或重复系统端口名均拒绝。
 
 发布与冻结运行时核对系统输入的 `materialKind`、系统输出的 `artifactKind`，以及转换上游产物、转换声明和下游物料的类型。数据流两端同时声明 Schema 类型时，来源类型须被目标接受，允许整数流入数值端口。递归比较同名属性和数组项的类型，保留未指定类型的既有契约。此检查不执行完整 JSON Schema 实例验证。
@@ -133,6 +146,9 @@
 
 - 验收：`backend/tests/production-setup.test.ts#project intake only reports a business change after the architecture commits`
 - 验收：`backend/tests/production-setup.test.ts#Foreman can replace an intake placeholder but cannot republish a primary Machine without its required products`
+- 验收：`backend/tests/production-delivery.test.ts#rebuilding a replaced primary preserves inputs and verifies only the replacement's accepted output`
+- 验收：`backend/tests/production-delivery.test.ts#unsafe replay or changed acceptance rolls back the replacement and preserves the old wait`
+- 验收：`backend/tests/production-delivery.test.ts#the Foreman mailbox rebuilds only the claimed Machine request and returns the frozen binding in diagnosis`
 - 验收：`backend/tests/production-delivery.test.ts#a primary Machine must support every required product at admission and retain its frozen identity on retry`
 - 验收：`backend/tests/production-setup.test.ts#Foreman previews and publishes the same manual fields and cannot silently drop an input`
 - 验收：`backend/tests/production-setup.test.ts#manual port checks reject unusable forms and preserve unchanged historical material inputs`

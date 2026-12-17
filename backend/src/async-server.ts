@@ -79,6 +79,7 @@ import { readBusinessRunEvidence } from "./run-evidence";
 import { readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxOperation, foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { readRunBindings, rebuildRejection, replacedRunConflict } from "./operator-run-rebuild";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultSource, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
@@ -3381,12 +3382,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           canCancelExternalWait: !mailboxRequest && roleAllowed("foreman") });
         const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
         const unitIds = units.map(unit => unit.id);
-        const [evidence, skillHistory] = await Promise.all([
+        const [evidence, skillHistory, bindings] = await Promise.all([
           readDispatchEvidence(business.db, run.id, unitIds),
           readOperatorSkillHistory(business.db, unitIds),
+          readRunBindings(business.db, run.id, unitIds),
         ]);
         return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
-          id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
+          id, unitId, status, error, attempt, ...bindings.get(id), wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
            ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
         })) });
       }
@@ -3408,6 +3410,25 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const wait = await business.cancelFaultExternalWait(systemId, { ...target, projectId });
         return wait ? response({ status: "cancelled", wait: publicFaultExternalWait(wait) }) : response(faultWaitNotCancellable, 409);
       }
+      const rebuildPath = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/rebuild$/);
+      if (rebuildPath && method === "POST") {
+        const [systemId, runId] = rebuildPath.slice(1).map(id);
+        const source = foremanMailboxRunVerification(request);
+        const scope = foremanMailboxBindingScope(request);
+        if (!source || !scope || scope.inboxId !== source.inboxId || source.runId !== runId ||
+            mailboxTransaction?.inboxId !== source.inboxId || foremanMailboxOperation(request) !== "business.run.rebuild" ||
+            (!scope.projectId && !foremanMailboxRunSystems(request)?.has(systemId))) {
+          return response({ code: "FORBIDDEN_SCOPE", message: "只能由当前故障或资源申请轮次重建关联运行" }, 403);
+        }
+        try {
+          const result = await business.rebuildBusinessRun(systemId, { ...source, projectId: scope.projectId });
+          if (!result.idempotent) mailboxTransaction.afterCommit.push(() => dispatch("operator", result.id, baseStore, dispatchers));
+          return response(result, 202);
+        } catch (error) {
+          const { code, message } = rebuildRejection(error);
+          return response({ code, message }, 409);
+        }
+      }
       const faultExternalWait = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait$/);
       if (faultExternalWait && method === "POST") {
         const source = foremanMailboxRunVerification(request);
@@ -3421,7 +3442,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (faultRetry && method === "POST") {
         const source = foremanMailboxRunVerification(request);
         const [systemId, runId] = faultRetry.slice(1).map(id);
-        const run = source?.runId === runId ? await business.retryUnitFault(systemId, source) : undefined;
+        let run;
+        try {
+          run = source?.runId === runId ? await business.retryUnitFault(systemId, source) : undefined;
+        } catch (error) {
+          const { code, message } = rebuildRejection(error);
+          return response({ code, message }, 409);
+        }
         if (!run) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法重试这个执行故障" }, 409);
         const start = () => dispatch("operator", runId, baseStore, dispatchers, true);
         if (mailboxTransaction) mailboxTransaction.afterCommit.push(start);
@@ -3495,6 +3522,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           : runAction[2] === "cancel" ? await business.cancelBusinessRun(runId)
           : await business.retryBusinessRun(runId);
         if (!run) return response({ error: "run was not found" }, 404);
+        if (runAction[2] === "retry" && run.status === "cancelled") {
+          const conflict = await replacedRunConflict(business.db, run.id);
+          if (conflict) return response(conflict, 409);
+        }
          if (runAction[2] === "cancel" && run.status === "cancelled") await cancelRun(runId);
          if (runAction[2] === "pause" && run.status === "paused") await cancelRun(runId);
          if (runAction[2] === "dispatch" && ["running", "queued"].includes(run.status)) dispatch("operator", runId, business, dispatchers);

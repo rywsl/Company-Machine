@@ -56,6 +56,7 @@ import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { createForemanResearchGateway } from "./foreman-research";
 import { ResearchBrowserRuntime } from "./research-browser";
+import { readRunBindings, rebuildRejection, replacedRunConflict } from "./operator-run-rebuild";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
@@ -2351,12 +2352,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         limit: 32, canCancelExternalWait: Boolean(!foremanMailboxRequests.has(request) && principal && canMutate(principal, "foreman")) });
       const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
       const unitIds = units.map(unit => unit.id);
-      const [evidence, skillHistory] = await Promise.all([
+      const [evidence, skillHistory, bindings] = await Promise.all([
         readDispatchEvidence(store.db, run.id, unitIds),
         readOperatorSkillHistory(store.db, unitIds),
+        readRunBindings(store.db, run.id, unitIds),
       ]);
       return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
-          id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
+          id, unitId, status, error, attempt, ...bindings.get(id), wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
            ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
         })) });
     }
@@ -2384,6 +2386,26 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       for (const event of result.events) events.notifyCommitted(event);
       return response({ status: "cancelled", wait: publicFaultExternalWait(result.wait) });
     }
+    const rebuildPath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/rebuild$/);
+    if (rebuildPath && request.method === "POST") {
+      const [systemId, runId] = rebuildPath.slice(1).map(decodeURIComponent);
+      const source = foremanMailboxRunVerification(request);
+      const scope = foremanMailboxBindingScope(request);
+      if (!source || !scope || scope.inboxId !== source.inboxId || source.runId !== runId ||
+          !foremanMailboxRequests.has(request) || foremanMailboxOperation(request) !== "business.run.rebuild" ||
+          (!scope.projectId && !foremanMailboxRunSystems(request)?.has(systemId))) {
+        return response({ code: "FORBIDDEN_SCOPE", message: "只能由当前故障或资源申请轮次重建关联运行" }, 403);
+      }
+      try {
+        const result = store.rebuildBusinessRun(systemId, { ...source, projectId: scope.projectId });
+        for (const event of result.events) events.notifyCommitted(event);
+        if (!result.receipt.idempotent) dispatchOperatorRun(result.receipt.id);
+        return response(result.receipt, 202);
+      } catch (error) {
+        const { code, message } = rebuildRejection(error);
+        return response({ code, message }, 409);
+      }
+    }
     const faultExternalWait = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait$/);
     if (faultExternalWait && request.method === "POST") {
       const source = foremanMailboxRunVerification(request);
@@ -2397,7 +2419,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (faultRetry && request.method === "POST") {
       const source = foremanMailboxRunVerification(request);
       const [systemId, runId] = faultRetry.slice(1).map(decodeURIComponent);
-      const run = source?.runId === runId ? store.retryUnitFault(systemId, source) : undefined;
+      let run;
+      try {
+        run = source?.runId === runId ? store.retryUnitFault(systemId, source) : undefined;
+      } catch (error) {
+        const { code, message } = rebuildRejection(error);
+        return response({ code, message }, 409);
+      }
       if (!run) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法重试这个执行故障" }, 409);
       dispatchOperatorRun(runId);
       return response({ id: run.id, status: run.status }, 202);
@@ -2455,6 +2483,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         run = store.retryBusinessRun(cancelRunMatch[1]);
       }
       if (!run) return response({ error: "business run was not found" }, 404);
+      if (cancelRunMatch[2] === "retry" && run.status === "cancelled") {
+        const conflict = await replacedRunConflict(store.db, run.id);
+        if (conflict) return response(conflict, 409);
+      }
       events.publish(cancelRunMatch[2] === "cancel" ? "business-run.cancelled" : cancelRunMatch[2] === "pause" ? "business-run.paused" : cancelRunMatch[2] === "resume" ? "business-run.resumed" : "business-run.retried", { ...run, units: store.listUnitRuns(run.id) });
       if ((cancelRunMatch[2] === "retry" || cancelRunMatch[2] === "resume") && run.status !== "paused") dispatchOperatorRun(run.id);
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun) }, 200);
