@@ -1,4 +1,5 @@
 import { thinkingLabel } from "../useThinkingOptions";
+import { credentialDraft } from "../harness-settings";
 import { useEffect, useState, type ReactElement } from "react";
 import {
   ensureRuntime,
@@ -185,14 +186,20 @@ export function SettingsPage({
   const [runtimeMessage, setRuntimeMessage] = useState("");
 
   // Quick Vault API Key binding for Harnesses
-  const [credRole, setCredRole] = useState<"foreman" | "operator">("foreman");
-  const [credRuntime, setCredRuntime] = useState(bootstrap.harnesses.find(item => item.enabled)?.id ?? "");
-  const [credModel, setCredModel] = useState(bootstrap.foreman.model ?? "");
-  const [credBaseUrl, setCredBaseUrl] = useState(bootstrap.foreman.profile?.base_url ?? "");
-  const [credValue, setCredValue] = useState("");
+  const [credential, setCredential] = useState(() => {
+    const active = bootstrap.foreman.runtime ?? bootstrap.foreman.profile?.runtime;
+    const runtime = enabledHarnesses.find(item => item.id === active)?.id ?? enabledHarnesses[0]?.id ?? "";
+    return credentialDraft(bootstrap, "foreman", runtime);
+  });
   const [savingCred, setSavingCred] = useState(false);
   const [credMessage, setCredMessage] = useState("");
-  const selectedCredRuntime = enabledHarnesses.some(item => item.id === credRuntime) ? credRuntime : "";
+  const selectCredential = (role: "foreman" | "operator", runtime: string) => {
+    setCredential(credentialDraft(bootstrap, role, runtime));
+    setCredMessage("");
+  };
+  if (credential.runtime && !enabledHarnesses.some(item => item.id === credential.runtime)) {
+    selectCredential(credential.role, "");
+  }
 
   // Constitution natural-language draft state
   const [constitutionDraft, setConstitutionDraft] = useState<ConstitutionDraft>(bootstrap.constitution.draft ?? {
@@ -314,22 +321,22 @@ export function SettingsPage({
 
   const handleSaveCredential = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!selectedCredRuntime || !credValue.trim() || savingCred) return;
+    const { role, runtime, value, baseUrl, model } = credential;
+    if (!runtime || !value.trim() || savingCred) return;
     setSavingCred(true);
     setCredMessage("");
     try {
-      await setHarnessCredential({
-        role: credRole,
-        runtime: selectedCredRuntime,
-        value: credValue.trim(),
-        ...(credModel.trim() ? { model: credModel.trim() } : {}),
-        ...(credBaseUrl.trim() ? { base_url: credBaseUrl.trim() } : {}),
+      const { profile } = await setHarnessCredential({
+        role, runtime, value: value.trim(), base_url: baseUrl.trim(),
+        ...(model.trim() ? { model: model.trim() } : {}),
       });
-      setCredValue((current) => current === credValue ? "" : current);
-      setCredMessage(`已将 ${selectedCredRuntime} (${credRole}) API Key 加密写入本地 Vault 保险箱并即时生效。`);
+      setCredential(current => current === credential
+        ? { ...current, model: profile.model, baseUrl: profile.base_url, value: "" }
+        : current);
+      setCredMessage(t(locale, "harnessKeySaved").replace("{target}", `${runtime} (${role})`));
       await onRuntimeReady();
     } catch (error) {
-      setCredMessage(error instanceof Error ? error.message : "保险箱凭据写入失败");
+      setCredMessage(error instanceof Error ? error.message : t(locale, "harnessKeyFailed"));
     } finally {
       setSavingCred(false);
     }
@@ -384,7 +391,7 @@ export function SettingsPage({
           ["Operator 上下文窗口", 256000],
         ]),
     ["厂长运行位置", foremanProfile ? local || foremanProfile.execution_mode === "native_host" ? "本机" : "容器" : "未配置"],
-    ["网络权限", !foremanProfile ? "未配置" : local || foremanProfile.execution_mode === "native_host" ? "本机网络" : foremanProfile.network || "bridge"],
+    ["网络权限", !foremanProfile ? "未配置" : t(locale, local || foremanProfile.execution_mode === "native_host" ? "harnessHostNetwork" : "harnessBridged")],
     ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
   ];
   const storage = dependencies.storage;
@@ -664,19 +671,19 @@ export function SettingsPage({
 
         <details className="detail-collapse" open={initialSection === "harness"}>
           <summary>{t(locale, "runtimeVault")}</summary>
-          <form className="floor-form" onSubmit={handleSaveCredential} autoComplete="off">
+          <form className="floor-form" onSubmit={handleSaveCredential} autoComplete="off" onChange={() => setCredMessage("")}>
             <div className="config-grid">
               <label className="config-field">
-                <span>目标角色</span>
-                <select value={credRole} onChange={(e) => setCredRole(e.target.value as "foreman" | "operator")}>
-                  <option value="foreman">厂长 (Foreman)</option>
-                  <option value="operator">操作工 (Operator)</option>
+                <span>{t(locale, "harnessRole")}</span>
+                <select value={credential.role} disabled={savingCred} onChange={(e) => selectCredential(e.target.value as "foreman" | "operator", credential.runtime)}>
+                  <option value="foreman">{t(locale, "harnessForeman")}</option>
+                  <option value="operator">{t(locale, "harnessOperator")}</option>
                 </select>
               </label>
               <label className="config-field">
-                <span>官方 Harness</span>
-                <select value={selectedCredRuntime} onChange={(e) => setCredRuntime(e.target.value)}>
-                  <option value="" disabled>选择已启用的 Harness</option>
+                <span>{t(locale, "harnessTarget")}</span>
+                <select value={credential.runtime} disabled={savingCred} onChange={(e) => selectCredential(credential.role, e.target.value)}>
+                  <option value="" disabled>{t(locale, "harnessChoose")}</option>
                   {enabledHarnesses.map((h) => (
                     <option key={h.id} value={h.id}>
                       {h.name} ({h.id})
@@ -685,40 +692,43 @@ export function SettingsPage({
                 </select>
               </label>
               <label className="config-field">
-                <span>默认模型</span>
-                <input value={credModel} onChange={(e) => setCredModel(e.target.value)} placeholder="例如 claude-sonnet-4-5 / deepseek-chat" />
+                <span>{t(locale, "harnessDefaultModel")}</span>
+                <input disabled={savingCred || !credential.runtime} value={credential.model}
+                  onChange={(e) => setCredential({ ...credential, model: e.target.value })} placeholder="claude-sonnet-4-5 / deepseek-chat" />
               </label>
               <label className="config-field">
-                <span>自定义 Base URL（可选）</span>
+                <span>{t(locale, "harnessBaseUrl")}</span>
                 <input
                   name="harness-base-url"
                   autoComplete="off"
                   data-form-type="other"
                   data-lpignore="true"
                   data-1p-ignore="true"
-                  value={credBaseUrl}
-                  onChange={(e) => setCredBaseUrl(e.target.value)}
-                  placeholder="留空使用官方默认地址"
+                  disabled={savingCred || !credential.runtime}
+                  value={credential.baseUrl}
+                  onChange={(e) => setCredential({ ...credential, baseUrl: e.target.value })}
+                  placeholder={t(locale, "harnessBaseUrlHint")}
                 />
               </label>
             </div>
             <label className="config-field">
-              <span>API Key 明文（仅单向加密写入本地 Vault）</span>
+              <span>{t(locale, "harnessKey")}</span>
               <div className="password-input-row">
                 <input
                   type="password"
                   name="harness-api-key"
-                  value={credValue}
+                  disabled={savingCred || !credential.runtime}
+                  value={credential.value}
                   autoComplete="new-password"
                   data-form-type="other"
                   data-lpignore="true"
                   data-1p-ignore="true"
                   data-bwignore="true"
-                  placeholder="输入对应官方 Harness 的 API Key…"
-                  onChange={(e) => setCredValue(e.target.value)}
+                  placeholder={t(locale, "harnessKeyHint")}
+                  onChange={(e) => setCredential({ ...credential, value: e.target.value })}
                 />
-                <button type="submit" className="primary-button" disabled={!selectedCredRuntime || !credValue.trim() || savingCred}>
-                  {savingCred ? "加密写入中…" : "写入保险箱并绑定"}
+                <button type="submit" className="primary-button" disabled={!credential.runtime || !credential.value.trim() || savingCred}>
+                  {t(locale, savingCred ? "harnessKeySaving" : "harnessKeySave")}
                 </button>
               </div>
             </label>
