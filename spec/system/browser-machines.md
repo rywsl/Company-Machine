@@ -18,6 +18,10 @@
 - 实现：`backend/src/browser-vision.ts#AttemptBrowserVision`
 - 实现：`backend/src/browser-card-actions.ts#BrowserCardActions`
 - 实现：`backend/src/browser-socket.ts#WorkbenchSockets`
+- 实现：`backend/src/browser-authorization.ts#BrowserAuthorizations`
+- 实现：`backend/src/operator-login-cancel.ts#cancelledLoginWait`
+- 实现：`backend/src/db.ts#cancelOperatorLogin`
+- 实现：`backend/src/async-db.ts#cancelOperatorLogin`
 - 实现：`backend/src/research-browser.ts#ResearchBrowserRuntime`
 
 ## 3. 接口
@@ -60,6 +64,9 @@
 
 ### 5.2 授权、图形监听与研究
 
+- 厂长首次发起登录授权时写入 `human-action.created`，同一申请的幂等重放不会重复通知。事件只携带卡片标识、类型、状态及项目范围。
+- 取消 Operator 直接申请的登录卡后，按登录票据、信号、当前等待和尝试号终止对应工位及其厂长待办。合并申请中的 Machine 处置不能唤醒该尝试。若取消过程中服务重启，清理任务继续终结原等待。工位记录 `BROWSER_AUTHORIZATION_CANCELLED`，保留其他工位的执行和独立暂停状态。用户可在运行失败后手动重试，平台不为主动取消派发自动诊断。
+
 - 授权卡只接收唯一可见的真实控件。点击前重新核验事项、标签、文档和控件，同一修订仅消费一次。授权卡可用一次性同源票据打开原标签及关联窗口。工作台入口的显示与 Chrome 启用状态独立。
 - Operator 可从 `machine.mjs` 使用 `mountVisualWatcher(target, handler)`。`screenshot()` 按需获取画面，`notify` 与 `watch.notices()` 传递通知，`watch.close()` 释放监听。邮箱支持 `browser.session.watch`、`machine.browser.watch` 和 `browser.watch.*`。按序号等待变化，授权撤销或最后一名订阅者离开时停止对应采集。
 - 研究会话优先复用工作台浏览器。显式选择 `accountId` 时使用该档案，未选择时用匿名档案。创建独立浏览器的回退路径使用临时档案。公开页面入口和显式导航检查目标地址。同一所有者新开会话前关闭原会话，关闭共享标签时保留共享浏览器。
@@ -75,6 +82,9 @@
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/browser-authorization.test.ts#generic card cancellation uses the authorization lifecycle in both control planes`
+- 验收：`backend/tests/browser-authorization.test.ts#cancelling a direct login closes only its waiting attempt and preserves an independent pause`
 
 - 验收：`backend/tests/browser-machine.test.ts#keeps an already dispatched action uncertain across a captcha pause and resumes after the receipt`
 - 验收：`backend/tests/browser-machine.test.ts#hands over a page change, verifies the agent's actual steps, promotes the recipe, and replays success without clicking again`

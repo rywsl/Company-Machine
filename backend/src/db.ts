@@ -40,6 +40,7 @@ import { operatorCredentialWait, wakeCredentialDiagnosis } from "./harness-crede
 import { cancelOperatorCredentialCards } from "./operator-faults";
 import { browserAuthorizationSchema } from "./browser-authorization";
 import { operatorLoginTicket, type OperatorLogin } from "./operator-browser-login";
+import { cancelledLoginWait } from "./operator-login-cancel";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -2656,6 +2657,21 @@ export class SqliteStore {
       }
       queued.events.push(this.appendEvent("operator.run.waiting_foreman", waiting));
       return queued;
+    }).immediate();
+  }
+
+  cancelOperatorLogin(wait: BusinessResourceWait) {
+    this.db.transaction(() => {
+      const run = this.getBusinessRun(wait.run_id);
+      if (!run || run.status === "cancelled" || run.status === "completed") return;
+      const at = this.timestamp();
+      const plan = cancelledLoginWait(wait, at);
+      if (!this.db.query(plan.transition).run(...plan.params).changes) return;
+      for (const [sql, ...values] of plan.writes) this.db.query(sql).run(...values);
+      this.db.query("DELETE FROM business_foreman_sessions WHERE source_inbox_id=?").run(wait.foreman_inbox_id);
+      this.appendEvent("foreman.message.cancelled", { id: wait.foreman_inbox_id, status: "cancelled", cancellable: false });
+      this.appendEvent("run.unit.blocked", plan.event);
+      if (run.status !== "paused" && !this.db.query(plan.remaining).get(run.id)) this.updateRunProgress(run.id, "failed", at);
     }).immediate();
   }
 

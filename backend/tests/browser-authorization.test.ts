@@ -204,6 +204,10 @@ test("generic card cancellation uses the authorization lifecycle in both control
     ];
     for (const {app,workbench,project} of fixtures) {
       const ticket = await workbench.auth.start(provider("pkce",{projectId:project.id,accountId:account,signalId:"pending-signal",name:"CRM_OAUTH"}));
+      const replay = await workbench.auth.start(provider("pkce",{projectId:project.id,accountId:account,signalId:"pending-signal",name:"CRM_OAUTH"}));
+      expect(replay.cardId).toBe(ticket.cardId);
+      const created = (await (await app.store).eventsAfter()).filter(event => event.type === "human-action.created");
+      expect(created.map(event => event.data)).toEqual([{id:ticket.cardId,kind:"browser_authorization",status:"open",projectId:project.id}]);
       const result = await app.fetch(new Request(origin + "/api/v1/human-actions/" + ticket.cardId + "/cancel",{
         method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({by:"fixture-admin"}),
       }));
@@ -213,6 +217,59 @@ test("generic card cancellation uses the authorization lifecycle in both control
     }
   } finally {
     await Promise.all([sync.shutdown(),async.shutdown()]);
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test("cancelling a direct login closes only its waiting attempt and preserves an independent pause", async () => {
+  const root = mkdtempSync(join(tmpdir(),"mao-login-cancel-"));
+  const sync = createApp({dbPath:":memory:",legacyPath:":memory:",storageRoot:join(root,"sync"),dispatchWork:false});
+  const asyncApp = createAsyncApp({root:join(root,"async"),env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"}});
+  const asyncStore = await asyncApp.store;
+  try {
+    for (const mode of ["sync","async"] as const) for (const paused of [false,true]) {
+      const app = mode === "sync" ? sync : asyncApp;
+      const store = await app.store;
+      const workbench = await app.browserWorkbench;
+      const system = await store.createBusinessSystem({name:"Direct login cancellation"});
+      const project = await store.createIntake({business_system_id:system.id,name:"Customer",skip_default_units:true});
+      const unit = await store.createBusinessUnit({id:"op-" + Number(paused),businessSystemId:system.id,projectId:project.id,
+        kind:"operator",name:"Operator",status:"ready",metadata:{}});
+      const run = mode === "sync" ? sync.store.createBusinessRun(system.id)! : await asyncStore.createBusinessRun({businessSystemId:system.id});
+      const owner = createUnitRunOwner();
+      const attempt = mode === "sync" ? sync.store.claimUnitRun(run.id,unit.id,"test",owner)!
+        : (await asyncStore.claimUnitRun(run.id,unit.id,owner.token))!;
+      const login = operatorLoginSignal(unit,attempt,{name:"SITE_LOGIN",entry:"https://example.com/login",purpose:"Read",
+        ...(paused && {machineId:"publish"})});
+      const pending = mode === "sync" ? sync.store.waitForOperatorPermission(login,[],owner.token)!
+        : await asyncStore.recordOperatorSignalAndWake(login,owner.token,"waiting-foreman-action");
+      const id = String(pending.signal.id);
+      if (paused) await store.pauseBusinessRun(run.id);
+      const cancel = () => workbench.auth.cancel(id,project.id,"admin");
+      if (!paused) {
+        expect(await cancel()).toBe("cancelled");
+      } else {
+        // Simulate a restart between persisting ticket cancellation and closing the wait.
+        await store.db.query("UPDATE browser_authorizations SET status='cancelled',next_poll=1 WHERE id=?").run(id);
+        await workbench.auth.tick();
+      }
+      expect((await store.getUnitRun(run.id,attempt.id))?.error).toBe("BROWSER_AUTHORIZATION_CANCELLED");
+      expect(await store.getActionRequest("action:"+id)).toMatchObject({status:"cancelled"});
+      expect(await store.getForemanMessage(pending.envelope!.id)).toMatchObject({status:"cancelled"});
+      expect(await store.db.query("SELECT status FROM operator_foreman_signals WHERE id=?").get(id)).toEqual({status:"cancelled"});
+      expect(await store.db.query("SELECT status FROM human_action_cards WHERE source_ref=? AND kind='browser_authorization'").get(id)).toEqual({status:"cancelled"});
+      expect((await store.getBusinessRun(run.id))?.status).toBe(paused ? "paused" : "failed");
+      if (paused) expect((await store.resumeBusinessRun(run.id))?.status).toBe("failed");
+      await store.recoverOperatorFaults();
+      expect(await store.db.query("SELECT * FROM operator_faults WHERE unit_run_id=?").all(attempt.id)).toHaveLength(0);
+      await store.retryBusinessRun(run.id);
+      expect(await cancel()).toBe("cancelled");
+      expect(await store.getUnitRun(run.id,attempt.id)).toMatchObject({status:"queued",attempt:2});
+      expect(await workbench.auth.confirmLogin(id,project.id)).toBe("conflict");
+      expect(await store.db.query("SELECT * FROM business_resource_grants WHERE unit_id=?").all(unit.id)).toHaveLength(0);
+    }
+  } finally {
+    await Promise.all([sync.shutdown(),asyncApp.shutdown()]);
     rmSync(root,{recursive:true,force:true});
   }
 });
