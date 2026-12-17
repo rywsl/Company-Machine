@@ -29,6 +29,8 @@ export type ProductionAutomationContract = {
 
 export type ProductionPort = {
   portId: string;
+  /** How a system input is offered in the run console. */
+  inputMode?: "manual" | "material";
   materialKind?: string;
   artifactKind?: string;
   phaseKey?: string;
@@ -114,6 +116,7 @@ export const businessArchitectureSchema = {
   unitRequired: ["unitId", "stageKey", "name", "purpose", "primaryOperatorId", "primaryMachineId", "inputs", "outputs", "automation"],
   automationRequired: ["preferredMode", "replacementMode", "replaceable", "deterministicInput"],
   inputPortRequired: ["portId", "materialKind", "schema"],
+  systemInputModes: { manual: "One form field per scalar port", material: "Select a material by materialKind" },
   outputPortRequired: ["portId", "artifactKind", "phaseKey", "schema", "acceptance"],
   quality: { numeric: { criteria: "total >= 100" }, subjective: { criteria: "表述专业", reviewMachineId: "machine:review", reviewTool: "check" } },
   conversionRequired: ["sourceUnitId", "sourcePortId", "targetUnitId", "targetPortId", "materialKind"],
@@ -127,14 +130,15 @@ export function emptyBusinessArchitecture(systemId: string, revisionId = `archit
 }
 
 export function architectureSchemaHelp() {
+  const topic = { portId: "topic", materialKind: "search.topic", schema: { type: "string", title: "采集主题", minLength: 1 }, required: true };
   return { schema: businessArchitectureSchema, example: {
     schemaVersion: "mao.business-architecture/1", revisionId: "architecture:revision",
     units: [{ unitId: "unit:collect", systemId: "system", stageKey: "collect", name: "采集", purpose: "形成可归档采集物料",
       primaryOperatorId: "operator:collect", primaryMachineId: "machine:collect", retryBoundary: "unit", archivePolicy: "retain",
-      inputs: [{ portId: "source", materialKind: "external.source", schema: { type: "object" }, required: true }],
+      inputs: [topic],
       outputs: [{ portId: "captured", artifactKind: "captured.material", phaseKey: "captured", boundaryReasons: ["archive", "phase", "reuse"], schema: { type: "object" }, acceptance: { required: true } }],
       automation: { preferredMode: "script", replacementMode: "script", replaceable: true, deterministicInput: true } }],
-    conversions: [], systemInputs: [{ portId: "source", materialKind: "external.source", schema: { type: "object" }, required: true }], systemOutputs: [],
+    conversions: [], systemInputs: [{ ...topic, inputMode: "manual" }], systemOutputs: [],
   } };
 }
 
@@ -157,6 +161,10 @@ export function initialArchitectureProblem(metadata: unknown) {
 function port(value: unknown, direction: "input" | "output"): ProductionPort | undefined {
   if (!object(value) || !text(value.portId)) return undefined;
   const result: ProductionPort = { portId: value.portId };
+  if (value.inputMode !== undefined) {
+    if (direction !== "input" || (value.inputMode !== "manual" && value.inputMode !== "material")) return undefined;
+    result.inputMode = value.inputMode;
+  }
   if (text(value.materialKind)) result.materialKind = value.materialKind;
   if (text(value.artifactKind)) result.artifactKind = value.artifactKind;
   if (text(value.phaseKey)) result.phaseKey = value.phaseKey;
@@ -474,6 +482,9 @@ export function resolveArchitecturePorts(architecture: BusinessArchitecture) {
   }
   for (const { unit, port, systemPorts } of roots) {
     if (port.required !== false && !systemPorts.length) errors.push("required root input has no system input contract: " + unit.unitId + "." + port.portId);
+    if (port.required === false && port.inputMode === "manual" && !systemPorts.length) {
+      errors.push("manual input has no system input contract: " + unit.unitId + "." + port.portId);
+    }
   }
   return { roots, outputs, errors };
 }
@@ -595,10 +606,11 @@ export function validateBusinessArchitecture(
 }
 
 export function architectureInputGraph(architecture: BusinessArchitecture): ArchitectureInputGraph {
+  const fields = architecture.systemInputs.filter(item => item.inputMode !== "material");
   const inputSchema = {
     type: "object" as const,
-    properties: Object.fromEntries(architecture.systemInputs.map((item) => [item.portId, item.schema ?? { type: "string", title: item.portId }])),
-    required: architecture.systemInputs.filter((item) => item.required !== false).map((item) => item.portId),
+    properties: Object.fromEntries(fields.map((item) => [item.portId, item.schema ?? { type: "string", title: item.portId }])),
+    required: fields.filter((item) => item.required !== false).map((item) => item.portId),
   };
   const rootInputs = resolveArchitecturePorts(architecture).roots.map(({ unit, port, systemPorts }) =>
     ({ unitId: unit.unitId, stageKey: unit.stageKey, ...port, external: systemPorts.length > 0 }));

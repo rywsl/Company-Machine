@@ -19,6 +19,9 @@
 - 实现：`backend/src/production-delivery.ts#freezeProduction`
 - 实现：`backend/src/business-run-parameters.ts#businessRunParameterContract`
 - 实现：`backend/src/business-run-parameters.ts#businessRunInputs`
+- 实现：`backend/src/business-run-parameters.ts#previewRunInputs`
+- 实现：`backend/src/business-run-parameters.ts#usableRunParameter`
+- 实现：`backend/src/production-setup.ts#checkRunInputs`
 - 实现：`backend/src/production-delivery.ts#productionInputs`
 - 实现：`backend/src/production-history.ts#inspectDeliveryHistory`
 - 实现：`backend/src/production-history.ts#restoreDeliveryHistory`
@@ -89,6 +92,10 @@
 
 工作区和厂长按同一份生产架构列出手填参数。若系统输入对象只声明一个与端口同名的可填写标量，且不要求其他属性，表单沿用该属性的标题、类型和取值约束，必填性取自系统端口。提交时校验标量，再按原对象结构编码为端口值。例如 `parameters={"topic":"春游"}` 交付为 `topic={"topic":"春游"}`。直接声明的文本端口仍交付 `topic=春游`。多属性对象和未声明属性的物料不展开为表单。
 
+预检和正式提交均检查新增或修改的系统输入。手填端口使用 `inputMode=manual`，可填写的标量允许省略。只接受所选物料的端口声明 `inputMode=material`，按物料类别绑定，拒绝用表单参数或普通键值字符串代替物料。历史物料端口未指定模式时，保持原声明和目标可继续使用。有效回执的 `parameters` 和 `materialInputs` 仅列出本次权限范围内的输入。
+
+无法生成手填字段、无可用候选值、上下界冲突、必填根端口仅有可选来源时，预检返回 `valid=false` 并标明字段及修正建议。未预检直接提交也返回 `BUSINESS_ARCHITECTURE_INVALID`，保留原版本及工位绑定。显式手填的根输入即使可选也须有系统入口。
+
 声明架构后，工位、端口与转换统一由架构生成。实际变更在同一事务中保存完整架构、对应图和版本，并在架构事件与新运行中记录同一 `graphReleaseId`。幂等提交保留版本，已创建运行保留原图和契约。历史版本指向与架构不符时，读取和新运行忽略该指针。
 
 创建业务系统时丢弃调用方提供的 `graphReleaseId`。普通图和架构图均须核对当前版本属于本系统、已发布且图内容一致。缺失版本、草案、其他系统版本或图内容不符时，系统详情、版本列表和新运行均不引用该版本。核对不改写历史运行。
@@ -114,6 +121,9 @@
 - 验收：`backend/tests/operator-handoff.test.ts#secret and capability resolutions stay paused while active sessions still resume from their checkpoint`
 
 - 验收：`backend/tests/production-setup.test.ts#project intake only reports a business change after the architecture commits`
+- 验收：`backend/tests/production-setup.test.ts#Foreman previews and publishes the same manual fields and cannot silently drop an input`
+- 验收：`backend/tests/production-setup.test.ts#manual port checks reject unusable forms and preserve unchanged historical material inputs`
+- 验收：`backend/tests/production-delivery.test.ts#mixed manual values and required material ports bind together and still reject missing materials`
 - 验收：`backend/tests/production-setup.test.ts#sync Foreman reserves and commits dependent stages atomically`
 - 验收：`backend/tests/production-setup.test.ts#async Foreman reserves and commits dependent stages atomically`
 - 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`

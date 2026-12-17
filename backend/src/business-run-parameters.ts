@@ -18,6 +18,7 @@ export type BusinessRunParameter = {
 export type BusinessRunParameterContract = {
   declared: boolean;
   parameters: BusinessRunParameter[];
+  materialInputs: Array<{ portId: string; materialKind?: string; required: boolean }>;
   rootInputs: Array<ProductionPort & { unitId: string; stageKey: string; external: boolean }>;
   missingExternalInputs: Array<ProductionPort & { unitId: string; stageKey: string; external: boolean }>;
   architectureWarnings: string[];
@@ -70,6 +71,18 @@ export function preserveBusinessRunParameters(current: unknown, replacement: Rec
 
 export function businessRunParameters(graph: unknown): BusinessRunParameter[] {
   return runForm(graph).parameters;
+}
+
+function materialInputsFor(architecture: BusinessArchitecture | undefined, parameters: BusinessRunParameter[]) {
+  const keys = new Set(parameters.map(field => field.key));
+  return (architecture?.systemInputs ?? []).filter(port => !keys.has(port.portId))
+    .map(({ portId, materialKind, required }) => ({ portId, materialKind, required: required !== false }));
+}
+
+/** The same fields that the published workarea will display, within the caller's scope. */
+export function previewRunInputs(architecture: BusinessArchitecture) {
+  const parameters = businessRunParameters(architecture);
+  return { parameters, materialInputs: materialInputsFor(architecture, parameters) };
 }
 
 function runForm(graph: unknown) {
@@ -126,6 +139,7 @@ export function businessRunParameterContract(graph: unknown): BusinessRunParamet
   return {
     declared,
     parameters,
+    materialInputs: materialInputsFor(architecture, parameters),
     rootInputs,
     missingExternalInputs,
     architectureWarnings,
@@ -175,17 +189,28 @@ function parameterProblem(field: BusinessRunParameter, value: unknown): string |
   if (field.choices && !field.choices.includes(value as ParameterValue)) return "须填写可选值";
 }
 
+export function usableRunParameter(field: BusinessRunParameter) {
+  if (field.choices) return field.choices.some(value =>
+    (typeof value !== "string" || value.trim() !== "") && !parameterProblem(field, value));
+  if (field.type === "date") return (field.minLength ?? 0) <= 10 && (field.maxLength ?? 10) >= 10;
+  if (field.type === "string") return Math.max(1, field.minLength ?? 0) <= (field.maxLength ?? Infinity);
+  const min = field.minimum ?? -Infinity, max = field.maximum ?? Infinity;
+  if (field.type === "integer") return Math.ceil(min) <= Math.floor(max);
+  return field.type !== "number" || min <= max;
+}
+
 export function businessRunInputs(graph: unknown, materialInputs: string[], value: unknown): string[] {
   if (value === undefined) return materialInputs;
   const parameters = record(value);
   if (!parameters) throw new BusinessRunParameterError("运行参数须为对象");
-  const { parameters: fields, required, wrapped } = runForm(graph);
+  const { architecture, parameters: fields, required, wrapped } = runForm(graph);
   if (!fields.length) {
     if (Object.keys(parameters).length === 0) return materialInputs;
     throw new BusinessRunParameterError("此业务系统已声明无外部运行参数，不能传入额外参数");
   }
   const keys = new Set(fields.map(({ key }) => key));
-  if ([...required].some((key) => typeof key !== "string" || !keys.has(key))) {
+  // Production roots also accept materials, checked after binding by externalInputs.
+  if (!architecture && [...required].some((key) => typeof key !== "string" || !keys.has(key))) {
     throw new BusinessRunParameterError("此生产单元声明了当前运行表单无法填写的必填参数");
   }
   if (Object.keys(parameters).some((key) => !keys.has(key))) throw new BusinessRunParameterError("包含未声明的运行参数");
