@@ -398,6 +398,7 @@ export class ForemanCoordinator {
           },
           onQuestion: createQuestionCard,
           onQuestionAccepted: closeQuestionTurn,
+          onFaultRetryAccepted: () => { void turn.close(); },
           onQuestionAnswer: originalQuestion && (async (signalId, value) => {
             if (signalId !== originalQuestion.signalId) throw new Error("OPERATOR_QUESTION_STALE");
             const result = this.options.store.answerOperatorQuestion(id, claimToken, signalId, value);
@@ -648,14 +649,18 @@ export class ForemanCoordinator {
         return { reply, failure, officialId: attemptOfficialId, sideEffect };
       };
       if (resumeId) owner.resume = { profileId: profile.id, sessionId: resumeId };
-      let result = await executeAttempt(resumeId);
+      let result = await executeAttempt(resumeId).catch(error => {
+        if (!mailbox?.faultRetryAccepted) throw error;
+        return { reply: "", failure: undefined, officialId: owner.resume?.sessionId, sideEffect: true };
+      });
       if (stopped()) return;
+      if (mailbox?.faultRetryAccepted) result = { ...result, reply: "已重新调度原任务，平台将跟进业务验收结果。", failure: undefined };
       officialId = result.officialId ?? resumeId;
       if (result.failure) {
         fail(result.failure);
         return;
       }
-      if (mailbox) await turn.wait(mailbox.flush());
+      if (mailbox && !mailbox.faultRetryAccepted) await turn.wait(mailbox.flush());
       if (stopped()) return;
       await plan.complete(result.reply);
       const latestProject = project && this.options.store.getProject(project.id);

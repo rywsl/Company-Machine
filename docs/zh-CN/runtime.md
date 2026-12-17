@@ -86,6 +86,8 @@ Operator 的原生工具只能对当前领取且已有权限的操作申请单�
 
 故障需要等待外部条件时，厂长可在当前故障轮通过 `management.help` 查询 `business.run.wait_external`，填写依赖、唤醒时间与证据变化条件，并核对返回的等待记录。
 
+在自动故障会话中，`business.run.retry` 受理后平台立即释放厂长会话，后续按业务回执更新验收状态。重试被拒绝时仍可在当前会话修正参数。需要看实际交付情况时，打开关联运行查看对应尝试的产物。
+
 Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查询 `browser.session.capabilities`。网页 Machine 则用 `machineId` 查询 `machine.browser.capabilities`。按 `actions` 中的完整操作名和 `required` 调用。恢复暂停的 Machine 时请沿用原请求编号和输入。
 
 ## 重试 Machine 调用
