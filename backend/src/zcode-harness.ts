@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { harnessBunCommand, harnessBunFlags } from "./harness-local";
@@ -27,22 +27,30 @@ export function zcodeBackendEnv() {
   };
 }
 
-export function stageZCodeProfile(model: string, env: Record<string, string>, defaultRoot: string) {
+const containerBase = "/tmp";
+export const zcodeContainerProviderFile = containerBase + "/.zcode/v2/provider_config.json";
+
+export function stageZCodeProfile(model: string, env: Record<string, string>, defaultRoot: string, container = false) {
   const endpoint = env.MAO_ZCODE_BASE_URL;
   const key = env.OPENAI_API_KEY;
   if (!endpoint || !key || !model) throw new Error("ZCode requires a Base URL, model, and OpenAI-compatible API key");
   const entry = env.ZCODE_BIN ?? process.env.MAO_ZCODE_CLI_ENTRY;
-  const catalog = process.env.MAO_ZCODE_BUILTIN_PROVIDER_FILE ?? (entry && join(dirname(entry), "..", "config", "provider", "zcode-builtin.json"));
-  if (!catalog || !regularFile(catalog)) throw new Error("ZCode requires the official zcode-builtin.json provider catalog");
+  const catalog = container ? "/opt/mao-harness/config/provider/zcode-builtin.json"
+    : process.env.MAO_ZCODE_BUILTIN_PROVIDER_FILE ?? (entry && join(dirname(entry), "..", "config", "provider", "zcode-builtin.json"));
+  if (!catalog || (!container && !regularFile(catalog))) throw new Error("ZCode requires the official zcode-builtin.json provider catalog");
   const baseUrl = new URL(endpoint);
   if (baseUrl.pathname === "/") baseUrl.pathname = "/v1";
-  const sessions = resolve(process.env.FACTORY_ROOT ?? defaultRoot, "harness", "zcode", "sessions");
-  mkdirSync(sessions, { recursive: true, mode: 0o700 });
-  const configRoot = mkdtempSync(join(tmpdir(), "mao-zcode-config-"));
+  const sessions = container ? containerBase + "/.zcode/sessions" : resolve(defaultRoot, "harness", "zcode", "sessions");
+  if (!container) mkdirSync(sessions, { recursive: true, mode: 0o700 });
+  const configRoot = mkdtempSync(join(realpathSync(tmpdir()), "mao-zcode-config-"));
   const cleanup = () => rmSync(configRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-  const providerFile = join(configRoot, "provider_config.json");
+  // The ACP bridge recomputes the personal provider path from ZCODE_HOME
+  // when it locates a bundled catalog. Keep both sides on the same tree.
+  const home = join(configRoot, ".zcode");
+  const providerFile = join(home, "v2", "provider_config.json");
   const providerId = "mao";
   try {
+    mkdirSync(dirname(providerFile), { recursive: true, mode: 0o700 });
     writeFileSync(providerFile, JSON.stringify({
       schemaVersion: 1,
       config: {
@@ -63,13 +71,19 @@ export function stageZCodeProfile(model: string, env: Record<string, string>, de
           }, optionSpecs: { reasoningLevel: { values: ["disabled"], map: "{}" }, maxOutputTokens: { max: 16384 } } },
         }] },
       },
-    }), { encoding: "utf8", mode: 0o600 });
+    }), { encoding: "utf8", mode: container ? 0o644 : 0o600 });
   } catch (error) {
     cleanup();
     throw error;
   }
-  return { env: {
-    ZCODE_DATA_BASE_DIR: configRoot, ZCODE_STORAGE_DIR: sessions, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: catalog,
-    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: providerFile,
-  }, cleanup };
+  return {
+    env: {
+      ZCODE_HOME: container ? containerBase + "/.zcode" : home,
+      ZCODE_DATA_BASE_DIR: container ? containerBase : configRoot,
+      ZCODE_STORAGE_DIR: sessions, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: catalog,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: container ? zcodeContainerProviderFile : providerFile,
+    },
+    ...(container ? { zcodeProviderFile: providerFile } : {}),
+    redactions: [key], cleanup,
+  };
 }
