@@ -9,6 +9,7 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 - 实现：`backend/src/models.ts#OperatorSignal`
 - 实现：`backend/src/operator-signal.ts#operatorSignalForTurn`
 - 实现：`backend/src/operator-browser-login.ts#operatorLoginSignal`
+- 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
 - 实现：`backend/src/operator-browser-login.ts#operatorLoginTicket`
 - 实现：`backend/src/business-resource-grants.ts#completeBrowserResource`
 - 实现：`backend/src/browser-authorization.ts#BrowserAuthorizations`
@@ -51,7 +52,7 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 
 ## 6. 错误
 
-网页登录申请和工位等待、授权票据、人工卡在同一事务提交。平台按项目和工位建立隔离的浏览器账号，登录卡无须等待厂长会话。管理员在原标签或关联窗口确认对应站点后，平台再次核对申请、工位、尝试和票据，持久化账号绑定。附带的 Machine 只能由厂长按申请的 ID 单独绑定。两项都齐备才恢复，业务暂停期间仅保存结果。取消或替换尝试后旧卡失效，迟到的确认不能留下授权。
+单独申请网页登录时，邮箱先从当前工位的授权会话中按绑定名和站点来源匹配，命中时返回 `status=available` 和 `sessionId`，工位继续运行。站点登录过期时传 `reauthorize=true` 和新请求标识。需要用户介入时，网页登录申请和工位等待、授权票据、人工卡在同一事务提交。平台按项目和工位建立隔离的浏览器账号，登录卡无须等待厂长会话。管理员在原标签或关联窗口确认对应站点后，平台再次核对申请、工位、尝试和票据，持久化账号绑定。附带的 Machine 只能由厂长按申请的 ID 单独绑定。两项都齐备才恢复，业务暂停期间仅保存结果。取消或替换尝试后旧卡失效，迟到的确认不能留下授权。
 
 授权与能力预检共同核对运行、工位、尝试、信号、待办和当前等待。历史信号缺少尝试号时须精确匹配当前收件箱。取消或替换尝试时撤销未处理申请、关联卡片和领取权。过期申请返回 `PERMISSION_GRANT_SIGNAL_INVALID`。重复批准已生效申请只返回原回执，不能再次派发。未来授权仅用于当前未暂停的工位，不能用于解除等待。
 

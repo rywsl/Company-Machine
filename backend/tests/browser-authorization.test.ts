@@ -19,6 +19,8 @@ import { createApp } from "../src/server";
 import { createUnitRunOwner } from "../src/unit-run-owner";
 import { operatorLoginSignal } from "../src/operator-browser-login";
 import { BrowserMachineRuntime } from "../src/browser-machine";
+import { openOperatorMailbox } from "../src/platform-contract";
+import { request as mailboxRequest } from "../src/legacy/factoryctl";
 
 const origin = "http://127.0.0.1:36170";
 const callback = origin + "/api/v1/browser/oauth/callback";
@@ -460,6 +462,19 @@ test("an Operator login survives restart, confirms only the requested site and r
     expect(f.store.getUnitRun(run.id,attempt.id)).toMatchObject({status:"queued",attempt:1,outputs:["partial"]});
     expect(await list(unit.id)).toMatchObject({items:[{id,name:"SEARCH_BROWSER",origin:"https://service.example"}]});
     expect(await list("another-unit")).toMatchObject({items:[]});
+    expect(f.store.getForemanMessage(wait.envelope.id)?.businessStatus).toBe("applied");
+    let requests = 0, stops = 0;
+    const mailbox = openOperatorMailbox(()=>{requests++;},async (op,args)=>runtime.operatorSession(op,args,
+      {unitId:unit.id,unitRunId:attempt.id,runId:run.id,businessSystemId:system.id},async()=>true),undefined,undefined,()=>{stops++;});
+    try {
+      const ask = (extra:Record<string,unknown>) => mailboxRequest("browser.authorization.request",
+        {name:"SEARCH_BROWSER",entry,purpose:"搜索主题",...extra},{ctl:mailbox.root,timeoutMs:3000,pollIntervalMs:5});
+      expect(await ask({})).toMatchObject({ok:true,result:{status:"available",sessionId:id}});
+      expect([requests,stops]).toEqual([0,0]);
+      expect(await ask({entry:"https://unrelated.example/login"})).toMatchObject({ok:true,result:{status:"waiting_human"}});
+      expect(await ask({reauthorize:true,requestId:"expired"})).toMatchObject({ok:true,result:{status:"waiting_human"}});
+      expect([requests,stops]).toEqual([2,2]);
+    } finally {await mailbox.stop(); mailbox.remove();}
     expect(f.store.listHumanActionCards().filter(c=>c.kind==="browser_authorization")).toHaveLength(1);
   } finally { await workbench.close(); f.store.close(); }
 });
