@@ -8,6 +8,7 @@ import { BrowserAuthorizations, loginSpec } from "./browser-authorization";
 import { performBrowserCapability } from "./browser-capabilities";
 import { completeBrowserResource, getPendingBusinessResourceSignal } from "./business-resource-grants";
 import { webBusinessOrigin } from "./browser-verification";
+import { resourceArgumentError } from "./resource-arguments";
 
 type Store = SqliteStore | AsyncBusinessStore;
 type Access = { transaction?: AsyncBusinessStore; afterCommit?: (wake: () => void) => void; admin: boolean; mailbox: boolean; inboxId?: string; canProject: (id: string) => Promise<boolean> | boolean };
@@ -63,7 +64,7 @@ export class BrowserWorkbench {
   onBusinessEvent(event: { type: string; data: unknown }) {
     if (this.stopped) return;
     if (["business-run.cancelled","business.run.cancelled","business.resource.revoked"].includes(event.type) ||
-      (event.type === "human-action.updated" && (event.data as {kind?:string} | null)?.kind === "browser_authorization")) {
+      (["human-action.created","human-action.updated"].includes(event.type) && (event.data as {kind?:string} | null)?.kind === "browser_authorization")) {
       this.sockets.changed();
       this.auth.startWatching();
     }
@@ -129,11 +130,22 @@ export class BrowserWorkbench {
           const stored = await (access.transaction ?? this.store).getPlatformRecord("browser.workbench");
           const origin = this.options.publicOrigin ?? (access.mailbox && typeof stored?.value.origin === "string" ? stored.value.origin : url.origin);
           const payload = await body();
-          const spec = loginSpec(payload,new URL(browserCallbackPath,origin).href,this.options.localTest);
+          const invalid = resourceArgumentError("browser.authorization.start", payload);
+          if (invalid) return json(invalid,400);
+          let spec;
+          try {
+            spec = loginSpec(payload,new URL(browserCallbackPath,origin).href,this.options.localTest);
+          } catch {
+            return json({code:"BROWSER_AUTHORIZATION_INVALID",error:"请检查授权地址和登录验证规则"},400);
+          }
           const signal = await getPendingBusinessResourceSignal((access.transaction ?? this.store).db,spec.signalId);
-          if (!signal || (access.inboxId && signal.foreman_inbox_id !== access.inboxId) || signal.project_id !== spec.projectId || !signal.names.includes(spec.name) || !await access.canProject(spec.projectId)) return denied();
+          if (!signal || ((access.mailbox || access.inboxId) && signal.foreman_inbox_id !== access.inboxId) || signal.project_id !== spec.projectId || !await access.canProject(spec.projectId)) {
+            return access.mailbox ? json({code:"RESOURCE_SIGNAL_UNAVAILABLE",error:"本轮没有此资源申请"},403) : denied();
+          }
+          if (!signal.names.includes(spec.name)) return access.mailbox ? json({code:"RESOURCE_NAME_INVALID",error:"资源名与本轮申请不匹配"},403) : denied();
+          if (signal.operatorLogin) return json({code:"BROWSER_AUTHORIZATION_ALREADY_REQUESTED",error:"本次申请已有浏览器授权卡"},409);
           if (!this.chrome.hasAccount(spec.accountId)) {
-            if (typeof payload.accountName !== "string" || !payload.accountName.trim()) return json({error:"新账号需要提供名称"},400);
+            if (typeof payload.accountName !== "string" || !payload.accountName.trim()) return json({code:"BROWSER_ACCOUNT_NAME_REQUIRED",error:"新账号需要提供名称"},400);
             this.chrome.createAccount({id:spec.accountId,name:payload.accountName});
           }
           return json(await this.auth.start(spec,access.transaction,access.afterCommit),201);
@@ -446,6 +458,7 @@ export class BrowserWorkbench {
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+      if (code === "BROWSER_ACCOUNT_INVALID") return json({error:"浏览器账号名称或标识无效",code},400);
       if (code === "BROWSER_NATIVE_DESKTOP_UNAVAILABLE" || code === "BROWSER_NATIVE_AUTHORIZATION_DEFERRED" ||
           code === "BROWSER_NATIVE_AUTHORIZATION_ACTIVE") return json({error:message,code},409);
       // Transport diagnostics can contain navigated URLs and short-lived OAuth parameters.

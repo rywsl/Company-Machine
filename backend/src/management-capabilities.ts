@@ -1,4 +1,5 @@
 import { productionArguments } from "./production-arguments";
+import { authorizationSchema, resolutionSchema } from "./resource-arguments";
 type Scope = "platform" | "factory" | "system" | "project" | "unit" | "run" | "signal" | "authorization" | "turn" | "workspace" | "maintenance" | "experience";
 type Effect = "read" | "write";
 type Channel = "mailbox" | "machine-development" | "maintenance";
@@ -24,7 +25,7 @@ type Capability = {
   scope: Scope;
   authorization: string[];
   parameters: { required: string[]; optional: string[] };
-  parameterSchema?: { type: "object"; properties: Record<string, Record<string, unknown>>; required: string[] };
+  parameterSchema?: { type: "object"; properties: Record<string, Record<string, unknown>>; required: string[]; oneOf?: Record<string, unknown>[] };
   examples?: Array<Record<string, unknown>>;
   description?: string;
   readBack: string[];
@@ -44,6 +45,15 @@ const machine = (op: string, effect: Effect, required = "systemId machineId", op
 const maintenance = (op: string, effect: Effect, required = "", readBack = "", mailbox = true) =>
   capability(op, effect, "maintenance", required, mailbox && op === "maintenance.repair" ? "requestId" : "", readBack, "maintenance",
     mailbox ? ["foreman", "local-maintainer"] : ["local-maintainer"]);
+
+function resolution(op: string, list: string): Capability {
+  return {
+    ...capability(op, "write", "signal", resolutionSchema.required.join(" "), "resourceId purpose", "business.run.show " + list),
+    description: "仅限当前资源申请。name 取自原信号。secret、machine、browser_account 必须传资源目录返回的 resourceId。request_human 仅用于人工提供密钥。缺少已登录账号时用 browser.authorization.start。",
+    parameterSchema: resolutionSchema,
+    examples: [{ signalId: "signal-1", name: "SITE_LOGIN", kind: "browser_account", resourceId: "site-account" }],
+  };
+}
 
 const entries: Capability[] = [
   capability("management.capabilities", "read", "turn", "", "prefix"),
@@ -104,7 +114,7 @@ const entries: Capability[] = [
   capability("business.operator.skill.list", "read", "system", "systemId", "unitId"),
   capability("business.operator.skill.read", "read", "unit", "systemId unitId versionId path"),
   capability("business.operator.skill.publish", "write", "unit", "systemId unitId versionId targetSystemId", "", "business.operator.skill.list"),
-  capability("business.machine.publish", "write", "project", "systemId projectId sourceId name entrypoint", "usage access unitId", "business.units"),
+  capability("business.machine.publish", "write", "project", "systemId projectId sourceId name entrypoint", "usage access unitId tools usesPostgres", "business.units"),
   capability("business.machine.browser.publish", "write", "project", "systemId projectId accountId entryUrl name", "usage access recipe unitId", "business.units"),
   capability("business.machine.browser.rollback", "write", "project", "systemId projectId unitId", "", "business.units"),
   capability("business.artifact", "write", "project", "projectId kind ref summary", "recordType files phaseKey status version supersedes", "business.artifacts business.materials"),
@@ -161,10 +171,10 @@ const entries: Capability[] = [
   capability("business.control.apply", "write", "system", "systemId controlId", "", "business.controls business.runs"),
   capability("business.permission.grant", "write", "signal", "systemId grant", "targetId signalId unitRunId reason scope patchSummary", "business.run.show"),
   capability("business.permission.respond", "write", "signal", "systemId runId unitRunId signalId decision reason nextStep", "", "business.run.show"),
-  capability("business.resource.resolve", "write", "signal", "signalId name kind", "resourceId purpose", "business.run.show factory.resources"),
+  resolution("business.resource.resolve", "factory.resources"),
   capability("business.resource.bind", "write", "unit", "systemId unitId kind resourceId", "name", "factory.resources"),
   capability("business.resource.revoke", "write", "unit", "systemId unitId kind resourceId", "name", "factory.resources"),
-  capability("external.resource.resolve", "write", "signal", "signalId name kind", "resourceId purpose", "business.run.show external.resources"),
+  resolution("external.resource.resolve", "external.resources"),
   capability("external.resource.bind", "write", "unit", "systemId unitId kind resourceId", "name", "external.resources"),
   capability("external.resource.revoke", "write", "unit", "systemId unitId kind resourceId", "name", "external.resources"),
   capability("project.register", "write", "project", "", "repoUrl requirements workspaceDir name systemId"),
@@ -172,8 +182,14 @@ const entries: Capability[] = [
   capability("project.source.checkout", "write", "workspace", "projectId workspaceDir", "sourceId sourceDigest"),
   capability("project.resource.ready", "write", "project", "projectId requestId", "", "business.run.show"),
   capability("project.secret.request", "write", "project", "projectId name", "purpose scope", "factory.resources"),
-  capability("browser.authorization.start", "write", "authorization", "projectId signalId accountId",
-    "name accountName mode entry businessOrigin match codeSelector authorizeUrl tokenUrl clientId scope"),
+  {
+    ...capability("browser.authorization.start", "write", "authorization", authorizationSchema.required.join(" "),
+      "accountName entry businessOrigin match codeSelector authorizeUrl tokenUrl clientId scope", "browser.authorization.step business.run.show"),
+    authorization: ["activeForemanTurn", "projectScope", "currentSignalScope"],
+    description: "仅在原资源申请轮次发卡，name 使用信号中的资源名。扫码、验证码等网页登录均用 mode=web 和官方 HTTPS entry，新账号还需 accountName。pkce 和 device 需要 clientId、authorizeUrl 和 tokenUrl。回执中的 cardId 是授权事项，登录后再验证业务结果。",
+    parameterSchema: authorizationSchema,
+    examples: [{ projectId: "project-1", signalId: "signal-1", name: "SITE_LOGIN", accountId: "site-account", accountName: "业务账号", mode: "web", entry: "https://example.com/login" }],
+  },
   capability("browser.authorization.present", "write", "authorization", "projectId authorizationId actions", "", "browser.authorization.step"),
   capability("browser.authorization.step", "write", "authorization", "projectId authorizationId operation", "selector text resourceId", "browser.authorization.step"),
   capability("browser.authorization.verification", "write", "authorization", "projectId authorizationId origin pathPrefix selector", "", "browser.authorization.step"),
