@@ -19,7 +19,7 @@ export function primaryMachineReadiness(systemId: string, contract: Delivery, ma
   const definition = bound && authoredMachineForCaller(bound, systemId);
   const browser = bound && browserMachineDefinition(bound);
   if (!definition && !browser) {
-    return unavailable("primary-machine-unavailable", "没有就绪的可调用定义。请发布 Machine，并将已发布的标识绑定到 primaryMachineId。");
+    return unavailable("primary-machine-unavailable", "没有就绪的可调用定义。新建时请用 business.machine.publish 省略 unitId，再用 business.graph 将返回的 unitId 绑定到 primaryMachineId，并发起新运行。");
   }
   // Browser calls return page observations. Only authored calls record products.
   // Older same-system entrypoints can return products without a productKinds restriction.

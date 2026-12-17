@@ -54,7 +54,7 @@ import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinks
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { restoreDeliveryHistory } from "./production-history";
-import { deliveryAvailable, evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectArtifactGate, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
+import { deliveryAvailable, evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, requireProductionMachines, selectArtifactGate, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
 import { architectureGraph, architectureInputGraph, containsProductionArchitecture, readBusinessArchitecture, validateBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, runInputFileFromRow, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, selectRunUpstreamInputFiles, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunInputFileRow, type RunMaterialReference } from "./factory-run-inputs";
 import { foremanExperienceSchema } from "./foreman-experience";
@@ -1569,8 +1569,9 @@ export class SqliteStore {
       this.db.query("INSERT INTO business_run_graphs (run_id, edges, nodes) VALUES (?,?,?)")
         .run(run.id, json(edges), graph.nodes ? json([...graph.nodes]) : null);
       this.indexRunEdges(run.id, edges);
-      const contracts = freezeProduction(architecture, architecture ? this.resolveBusinessRunMaterialRefs(businessSystemId, run.id, runInputs) : [],
-        new Map(availableUnits.map(unit => [unit.id, unit])));
+      const definitions = new Map(availableUnits.map(unit => [unit.id, unit]));
+      const contracts = freezeProduction(architecture, architecture ? this.resolveBusinessRunMaterialRefs(businessSystemId, run.id, runInputs) : [], definitions);
+      if (dispatch) requireProductionMachines(businessSystemId, contracts.values(), definitions);
       const insert = this.db.query("INSERT INTO unit_runs (id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at,production_contract) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?,?)");
       for (const unit of executionUnits) {
         const contract = contracts.get(unit.id);

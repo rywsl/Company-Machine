@@ -1,5 +1,4 @@
 import { sqliteEventIndexes } from "./sqlite-event-log";
-import { qualityReviewerIds } from "./production-quality";
 import { countRecentIngress, ingressIdentity } from "./ingress-policy";
 import { addAttachment, attachmentKey } from "./foreman-attachments";
 import { localProfileOverride } from "./platform-settings";
@@ -37,7 +36,7 @@ import { foremanExperienceSchema } from "./foreman-experience";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { restoreAsyncDeliveryHistory } from "./production-history";
-import { deliveryAvailable, evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, selectArtifactGate, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
+import { deliveryAvailable, evaluateDelivery, externalInputs, freezeProduction, frozenProduction, productionDeliverySchema, productionInputs, productPortId, productReceiptInsert, productReceiptValues, requireProductionMachines, selectArtifactGate, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type SourceRow, type ProductionReceipt } from "./production-delivery";
 import { architectureGraph, architectureInputGraph, containsProductionArchitecture, parseBusinessArchitecture, readBusinessArchitecture, validateBusinessArchitecture, type BusinessArchitecture } from "./production-architecture";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
@@ -2365,10 +2364,14 @@ export class AsyncBusinessStore {
       if (input.rawInputs.some((ref) => !raw.has(ref))) throw new Error(rawInputUnavailable.code);
     }
     const architecture = readBusinessArchitecture({ id: input.businessSystemId, metadata } as BusinessSystem);
-    const reviewers = new Map<string, BusinessUnit>();
-    for (const id of qualityReviewerIds(architecture)) {
-      const unit = await this.getExecutionUnit(transaction, id);
-      if (unit) reviewers.set(id, unit);
+    const machines = new Map<string, BusinessUnit>();
+    if (architecture) {
+      const rows = await transaction.query("SELECT * FROM business_units WHERE business_system_id=? AND kind='machine'")
+        .all(input.businessSystemId);
+      for (const row of rows) {
+        const unit = this.businessUnitFromRow(row);
+        machines.set(unit.id, unit);
+      }
     }
     const inputGraph = architecture ? architectureInputGraph(architecture) : metadata.graph;
     if (architecture) {
@@ -2393,7 +2396,7 @@ export class AsyncBusinessStore {
         .get(input.businessSystemId, verification.runId, verification.unitRunId, verification.attempt, verification.inboxId);
       const unit = fault && await this.getExecutionUnit(transaction, fault.unit_id);
       const contract = fault && (JSON.parse(fault.details) as OperatorFaultDetails).outputContract;
-      if (input.factory?.mode !== "debug" || !unit || !unitIds.has(unit.id) || contract === undefined || (freezeProduction(architecture, [], reviewers).get(unit.id)?.digest ?? operatorFaultContract(unit)) !== contract) {
+      if (input.factory?.mode !== "debug" || !unit || !unitIds.has(unit.id) || contract === undefined || (freezeProduction(architecture, [], machines).get(unit.id)?.digest ?? operatorFaultContract(unit)) !== contract) {
         throw new Error(operatorFaultVerificationUnavailable);
       }
       verifiedUnit = { id: unit.id, contract };
@@ -2426,7 +2429,8 @@ export class AsyncBusinessStore {
     await transaction.query("INSERT INTO async_business_run_plans(run_id,edges,dispatch_allowed) VALUES (?,?,?)")
       .run(value.id, json(edges), input.dispatch === false ? 0 : 1);
     if (input.factory?.mode === "start" && value.status === "queued") await this.planFactoryRunContinuations(transaction, value, factoryRootRunId, input.factory.canStartTarget, input.factory.join);
-    const contracts = freezeProduction(architecture, architecture ? await this.resolveBusinessRunMaterialRefs(input.businessSystemId, value.id, runInputs, transaction) : [], reviewers);
+    const contracts = freezeProduction(architecture, architecture ? await this.resolveBusinessRunMaterialRefs(input.businessSystemId, value.id, runInputs, transaction) : [], machines);
+    if (input.dispatch !== false) requireProductionMachines(input.businessSystemId, contracts.values(), machines);
     for (const unit of executionUnits) {
       const unitRunId = this.uuid();
       const contract = contracts.get(unit.id);

@@ -32,7 +32,7 @@ import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkarea
 import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
 import { packageProjection } from "./business-bundle-installation";
 import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture, initialArchitectureProblem,
-  productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
+  machinePublicationProblem, productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
 import { isDeploymentVaultReference, UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
@@ -2132,6 +2132,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const unitId = previous?.id ?? store.uuid();
       const metadata = { ...previous?.metadata, authoredMachine: definition };
       if (previous) {
+        const problem = machinePublicationProblem(store.getBusinessSystem(systemId),
+          { ...previous, metadata, machineRef: definition.sourceRef, status: "ready" });
+        if (problem) return response({ code: "BUSINESS_RUN_CONTRACT_INVALID", message: problem }, 409);
         const updated = store.db.query("UPDATE business_units SET name=?,machine_ref=?,metadata=?,status='ready',updated_at=? WHERE id=? AND updated_at=?")
           .run(input.name, definition.sourceRef, JSON.stringify(metadata), store.timestamp(), unitId, previous.updatedAt);
         if (!updated.changes) return response({ error: "Machine 已变更，请重试发布" }, 409);
@@ -4573,11 +4576,12 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
       const operatorById = new Map(units.filter((unit) => unit.kind === "operator").map((unit) => [unit.id, unit]));
       const nodes = architectureGraph(architecture).nodes.map((node, index) => {
         const unit = operatorById.get(String(node.id));
+        const machine = validation.machineReadiness[index];
         return {
           ...node,
           group: selectedSystem.id,
           position: { x: 170, y: 130 + index * 180 },
-          status: unit?.status === "pending" ? "waiting" : unit?.status ?? "ready",
+          status: !unit || unit.status === "ready" && !machine.ready ? "blocked" : unit.status === "pending" ? "waiting" : unit.status,
           metadata: { productionUnitId: node.productionUnitId, stageKey: node.stageKey, primaryMachineId: node.primaryMachineId, visibility: { hidden: businessSystemHidden(selectedSystem), hiddenReason: selectedSystem.metadata.hiddenReason ?? (businessSystemHidden(selectedSystem) ? "system-control" : undefined) } },
           ...(unit ? { operatorBinding: operatorBindingView(unit, profiles) } : {}),
         };

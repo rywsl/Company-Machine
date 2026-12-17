@@ -39,6 +39,8 @@
 
 搭建时可以先登记生产单元。请厂长在启动前核对 `business.architecture.validate` 返回的 `machineReadiness`。如果提示主 Machine 不可用，请先发布自编 Machine，再将发布返回的标识填入单元的 `primaryMachineId`。如果提示缺少产物类型，请核对生产工具实际返回的产物和 `productKinds`。仅能操作网页的 Machine 可以协助采集，业务产物仍需由主 Machine 登记交付。
 
+项目自动登记的 Machine 可能仅用于准备来源。首次发布自编 Machine 时，厂长调用 `business.machine.publish` 并省略 `unitId`，再用 `business.graph` 绑定返回的标识。改绑后请发起新运行，重试旧运行会继续使用原来的主 Machine。更新已发布的同一台 Machine 时，可传入原标识，保留各单元仍需的产物类型。
+
 运行中先查看缺失端口、产物类型和文件要求。Operator 可在当前任务中运行 `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.task.get` 核对输入、主 Machine、已收到的产物和缺项。主 Machine 不可用时，按返回的申请说明联系厂长。
 
 同一类型对应多个端口时，由 Machine 在每个产品上指定 `portId`。厂长修复后重试原工位，由主 Machine 重新生产。下游只收到对应连接上的合格产物。业务成功后，系统按新生产证明核销匹配的故障。
