@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { foremanConversation, groupForemanTalk, newForemanBoundary } from "../src/foreman-talk-history";
-import { foremanTimelineForInboxes, orderTalkMessages, planInsertAfterIndex } from "../src/components/ForemanCopilotDock";
+import { foremanTimelineForInboxes, orderTalkMessages, planInsertAfterIndex, timelinesForReplies } from "../src/components/ForemanCopilotDock";
 import type { ForemanTurn, TalkMessage } from "../src/types";
 
 function turn(id: string, messageId: string, status: ForemanTurn["status"]): ForemanTurn {
@@ -136,6 +136,22 @@ test("keeps tool and mailbox traces from every inbox in a merged plan conversati
   ]);
   expect(foremanTimelineForInboxes(["plan-inbox", "execution-inbox"], events).map(({ id }) => id))
     .toEqual(["plan-tool", "execution-tool"]);
+});
+
+test("reopening streamed replies shows each answer once with its own tool and mailbox traces", () => {
+  const first = { id: "reply", role: "foreman", body: "整理完成", createdAt: "2026-01-01T00:00:02.000Z" };
+  const second = { id: "reply2", role: "foreman", body: "已导出", createdAt: "2026-01-01T00:00:05.000Z" };
+  const events = [
+    { kind: "tool" as const, id: "read", title: "读取", status: "已完成", at: "2026-01-01T00:00:01.000Z" },
+    { kind: "output" as const, id: "delta", body: "整理完成已导出", title: "输出", status: "输出中" },
+    { kind: "mailbox" as const, id: "export", title: "导出", status: "已完成", at: "2026-01-01T00:00:04.000Z" },
+  ];
+  for (const latest of [second, { ...second, id: "live-a", createdAt: undefined }]) {
+    const timelines = timelinesForReplies([first, { role: "user", body: "导出" }, latest], events);
+    expect(timelines.get(first)).toEqual([events[0]]);
+    expect(timelines.get(latest)).toEqual([events[2]]);
+  }
+  expect(timelinesForReplies([first], events).get(first)).toEqual(events);
 });
 
 test("keeps a follow-up after the existing Foreman reply in one inbox", () => {
