@@ -39,6 +39,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/types.ts#Graph`
 - 实现：`frontend/src/api.ts#authHeaders`
 - 实现：`frontend/src/api.ts#getRecentBusinessRuns`
+- 实现：`frontend/src/components/BusinessRunParameters.tsx#BusinessRunParameters`
+- 实现：`backend/src/business-run-parameters.ts#businessRunParameters`
 - 实现：`backend/src/web-windows.ts#assetWindowQueries`
 - 实现：`backend/src/web-windows.ts#runWindowQueries`
 - 实现：`backend/src/web-windows.ts#runStatusQuery`
@@ -131,6 +133,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ### 运行、资产和交付
 
+「调试」与「启动」共用工作区图的 `metadata.inputParameters`。系统输入对象仅包装同名标量时，运行参数区直接显示该字段，用户填写标量值。服务端按[生产架构](business-authority.md)恢复端口的对象结构。
+
 运行面板请求 `GET /api/v1/business-systems/{id}/runs?limit=8`。接口接受 1 到 100 的整数，`items` 按创建时间和标识升序给出最近的记录，`total` 统计当前权限范围内的全部运行。带上 `pinned` 时，范围内且已移出列表的展开项单独返回在 `pinned` 字段。省略 `limit` 保留原有完整历史响应。首页按可见范围在数据库内汇总运行状态。
 
 工区资产分页在数据库内限定可见项目并排除回收站，按创建时间和标识倒序读取。游标仅影响当页记录，计数覆盖该范围内的全部资产。同步服务批量读取当页项目与需要展示的项目来源。异步服务的业务系统详情保留完整可见运行历史，仅有项目权限时，数据库根据本系统内属于授权项目的工位判断每次运行是否可见。
@@ -174,6 +178,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/production-architecture.test.ts#Web and Foreman expose a wrapped topic and both manual modes deliver the declared object`
 
 构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `dashboard scrolling stops at the last visible panel after folding completed actions`，验证桌面、窄屏和高屏下看板的末端位置，以及事项开合和隐藏浮层对滚动范围的影响。
 

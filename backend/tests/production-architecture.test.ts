@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { freezeProduction, productionInputs } from "../src/production-delivery";
 import { setupProjection } from "../src/production-setup";
-import { businessRunParameterContract } from "../src/business-run-parameters";
+import { businessRunInputs, businessRunParameterContract } from "../src/business-run-parameters";
 import {
   architectureGraph,
   emptyBusinessArchitecture,
@@ -200,6 +200,77 @@ test("declared empty input contract is different from missing input contract", (
   expect(businessRunParameterContract({ architecture: declared })).toMatchObject({ declared: true, parameters: [], rootInputs: [], missingExternalInputs: [] });
   const missing = { ...declared, units: [{ ...declared.units[0], inputs: [{ portId: "source", materialKind: "external", schema: { type: "string" }, required: true }] }], systemInputs: [] };
   expect(businessRunParameterContract({ architecture: missing })).toMatchObject({ declared: true, parameters: [], missingExternalInputs: [{ unitId: "u1", portId: "source" }] });
+});
+
+test("Web and Foreman expose a wrapped topic and both manual modes deliver the declared object", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-manual-parameters-"));
+    const app = mode === "sync"
+      ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      const { id } = await store.createBusinessSystem({ name: "主题采集" });
+      for (const kind of ["machine", "operator"] as const) await store.createBusinessUnit({
+        businessSystemId: id, id: kind, name: kind, kind, status: "ready", metadata: {},
+      });
+      const topic = { portId: "topic", materialKind: "xhs.topic", required: true, schema: {
+        type: "object", properties: { topic: { type: "string", minLength: 1, title: "采集主题" } }, required: ["topic"],
+      } };
+      const architecture = emptyBusinessArchitecture(id);
+      architecture.units = [{ ...unit(id, "collector", "collect", "operator", "machine"), inputs: [topic] }];
+      architecture.systemInputs = [topic];
+      const base = "http://localhost/api/v1/business-systems/" + id;
+      const post = (path: string, body: object) => app.fetch(new Request(base + path, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      }));
+      expect((await post("/graph", { architecture })).status).toBe(200);
+      const graph = await app.fetch(new Request("http://localhost/api/web/graph?scope=workarea&workarea=" + id));
+      const expected = [{ key: "topic", label: "采集主题", type: "string", required: true, minLength: 1 }];
+      expect(await graph.json()).toMatchObject({ metadata: { inputParameters: expected } });
+      const published = await (await app.fetch(new Request(base + "/graph"))).json();
+      expect(businessRunParameterContract(published).parameters).toMatchObject(expected);
+      for (const parameters of [undefined, {}, { topic: "" }, { topic: "  " }, { topic: 1 }]) {
+        const invalid = await post("/runs", { trigger: "web", mode: "debug", dispatch: false, parameters });
+        expect(invalid.status).toBe(400);
+        expect(await invalid.json()).toMatchObject({ code: "BUSINESS_RUN_PARAMETERS_INVALID" });
+      }
+      expect(await store.listBusinessRuns(id)).toHaveLength(0);
+      for (const launch of ["debug", "start"]) {
+        const parameters = { topic: '春日="露营"' };
+        const response = await post("/runs", { trigger: "web", mode: launch, dispatch: false, parameters });
+        expect(response.ok).toBe(true);
+        const run = await response.json() as { id: string };
+        expect(await store.listUnitRuns(run.id)).toMatchObject([{ unitId: "operator", inputs: ["topic=" + JSON.stringify(parameters)] }]);
+      }
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
+test("wrapped scalar constraints preserve port optionality and complex materials stay intact", () => {
+  const arch = emptyBusinessArchitecture("system");
+  const schema = { type: "object", properties: { count: { type: "integer", minimum: 1, enum: [1, 2] } }, required: ["count"] };
+  arch.systemInputs = [{ portId: "count", materialKind: "quantity", schema, required: false }];
+  arch.units = [{ ...unit("system", "u", "collect", "op", "m"), inputs: arch.systemInputs }];
+  expect(businessRunParameterContract(arch).parameters).toMatchObject([
+    { key: "count", type: "integer", minimum: 1, choices: [1, 2], required: false },
+  ]);
+  expect(businessRunInputs(arch, [], {})).toEqual([]);
+  expect(businessRunInputs(arch, [], { count: 2 })).toEqual(['count={"count":2}']);
+  expect(() => businessRunInputs(arch, [], { count: 0 })).toThrow("不能小于");
+  expect(() => businessRunInputs(arch, [], { count: 3 })).toThrow("可选值");
+  expect(() => businessRunInputs(arch, ["count=1"], { count: 2 })).toThrow("已通过普通输入提供");
+  for (const other of [{ type: "object" }, { ...schema, required: ["missing"] },
+    { ...schema, properties: { name: { type: "string" } } },
+    { ...schema, properties: { ...schema.properties, name: { type: "string" } } }]) {
+    arch.systemInputs[0].schema = other;
+    expect(businessRunParameterContract(arch).parameters).toEqual([]);
+    const material = { ref: "material://quantity", record: { kind: "quantity" } };
+    expect(freezeProduction(arch, [material]).get("op")?.external[0].refs).toEqual([material.ref]);
+  }
 });
 
 test("sync architecture projection records units and preserves superseded artifacts", async () => {

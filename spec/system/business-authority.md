@@ -17,6 +17,8 @@
 - 实现：`backend/src/db.ts#completeUnitRun`
 - 实现：`backend/src/async-db.ts#completeUnitRun`
 - 实现：`backend/src/production-delivery.ts#freezeProduction`
+- 实现：`backend/src/business-run-parameters.ts#businessRunParameterContract`
+- 实现：`backend/src/business-run-parameters.ts#businessRunInputs`
 - 实现：`backend/src/production-delivery.ts#productionInputs`
 - 实现：`backend/src/production-history.ts#inspectDeliveryHistory`
 - 实现：`backend/src/production-history.ts#restoreDeliveryHistory`
@@ -85,6 +87,8 @@
 
 具名参数只进入其绑定端口。普通物料按类别匹配仍未填值的根输入，仅有一个候选时自动分配。多个候选返回参数错误。领取下游工位时，还核对上游回执的产物类型与目标物料类型。
 
+工作区和厂长按同一份生产架构列出手填参数。若系统输入对象只声明一个与端口同名的可填写标量，且不要求其他属性，表单沿用该属性的标题、类型和取值约束，必填性取自系统端口。提交时校验标量，再按原对象结构编码为端口值。例如 `parameters={"topic":"春游"}` 交付为 `topic={"topic":"春游"}`。直接声明的文本端口仍交付 `topic=春游`。多属性对象和未声明属性的物料不展开为表单。
+
 声明架构后，工位、端口与转换统一由架构生成。实际变更在同一事务中保存完整架构、对应图和版本，并在架构事件与新运行中记录同一 `graphReleaseId`。幂等提交保留版本，已创建运行保留原图和契约。历史版本指向与架构不符时，读取和新运行忽略该指针。
 
 创建业务系统时丢弃调用方提供的 `graphReleaseId`。普通图和架构图均须核对当前版本属于本系统、已发布且图内容一致。缺失版本、草案、其他系统版本或图内容不符时，系统详情、版本列表和新运行均不引用该版本。核对不改写历史运行。
@@ -124,6 +128,8 @@
 - 验收：`backend/tests/production-setup.test.ts#both stores bind ordinary runs only to their own matching published graph`
 - 验收：`backend/tests/production-setup.test.ts#project intake preserves published input contracts and shadow-controlled graph versions`
 - 验收：`backend/tests/production-architecture.test.ts#explicit system ports stay scoped through validation, projection and frozen input binding`
+- 验收：`backend/tests/production-architecture.test.ts#Web and Foreman expose a wrapped topic and both manual modes deliver the declared object`
+- 验收：`backend/tests/production-architecture.test.ts#wrapped scalar constraints preserve port optionality and complex materials stay intact`
 - 验收：`backend/tests/production-architecture.test.ts#public creation and plain graph releases cannot bypass quality publication`
 - 验收：`backend/tests/production-architecture.test.ts#same-name and same-kind inputs require unambiguous mapping without implicit fan-out`
 - 验收：`backend/tests/production-architecture.test.ts#port schemas and material kinds must be compatible in the direction of delivery`

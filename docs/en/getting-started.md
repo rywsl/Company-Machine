@@ -44,7 +44,9 @@ Open the production unit and inspect the project, Operator, callable Machines, d
 
 ## 4. Debug before starting downstream work
 
-Expand the business run console. Fill in parameters and review the selected input materials and upstream products. **Debug** runs only the current production unit. It performs real work, so use test destinations for external actions. Keep the run ID and open its details to inspect each step.
+Expand the business run console and fill in the required parameters. For example, enter a topic such as “spring hikes” directly in the topic field. The console handles JSON formatting. **Debug** and **Start** use the same fields. Review the selected input materials and upstream products.
+
+**Debug** runs only the current production unit. It performs real work, so use test destinations for external actions. Keep the run ID and open its details to inspect each step.
 
 | What you see | What to do |
 | --- | --- |
