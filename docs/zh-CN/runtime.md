@@ -17,11 +17,14 @@
 
 在仓库根目录执行 `bun start`。首次启动使用 `bun.lock` 准备缺少的浏览器驱动，在 `.factory` 初始化 SQLite、文件存储和本地保险箱。已有 Web 构建时无需全量安装开发依赖。受限网络可以在启动前设置 `BUN_CONFIG_REGISTRY`。切换运行模式无需重新初始化数据。
 
-- 「设置 → 运行环境 → 运行模式」默认选「本机」。选择「容器 · Podman」或「容器 · Kiri」并保存后，后续任务使用所选引擎。原有本机 Harness 可以单独选择运行位置。切回本机时，已存的容器镜像仍可供以后切回使用。新工厂也可通过 `MAO_CONTAINER_RUNTIME` 指定 `local`、`podman` 或 `kiri`。已保存的选择优先。
+- 在「设置 → 运行环境」选择本机、Podman 或 Kiri。新工厂默认使用本机，也可通过 `MAO_CONTAINER_RUNTIME` 指定 `local`、`podman` 或 `kiri`。保存后，新启动的源码 Machine、Web Machine 和 Registry 工位使用所选环境，已运行的应用不会自动迁移。已保存的选择优先于环境变量。
+- 在选择器下方可管理 Harness 的运行位置、安装和升级，配置厂长与 Operator 的参数和凭据，以及设置 [Machine 应用网关](machine-web-gateway.md)。选择 Podman 或 Kiri 时还会显示对应的引擎和出网设置。
+- 全局切回本机时，已有 Harness 临时在本机执行，原镜像绑定保留。容器模式下可以单独更改某种 Harness 的运行位置。将该行改为本机会同时更新使用它的厂长和 Operator 配置，并清除这些配置的原镜像绑定。
+- 脚本 Operator 默认在 MAO 所在主机上执行。启用异步控制面（`MAO_ASYNC_SQL=1`）后，脚本才跟随所选运行环境。
 - 本机模式按系统账号权限启动子进程。工位使用独立工作目录、临时文件和邮箱，源码副本与凭据按任务准备。Web Machine 使用本机回环端口。程序仍有该系统账号的文件和网络权限。只运行可信代码。需要硬性网络、文件或资源隔离时，应使用支持这些限制的容器并单独验收。
 - 选择 Codex 或 Claude Code 时优先复用已有 ACP 程序和 CLI。缺少适配器或 CLI 时按所选 Harness 准备锁定的受管包，JavaScript 入口使用 Bun，无需安装 Node.js。首次安装需要网络。登录、密钥和模型服务需自行提供。仅有镜像的业务需要提供本机可执行入口。自备启动器与业务程序仍可能要求其他运行时。
 - DeepSeek 受管 ACP 的可选 PTC 工具使用独立 Bun 进程，无需安装 Node.js。支持逐次执行（`per-call`）、保留内存状态（`persistent-in-memory`）和脚本（`vm-script`）三种模式。所选文件沙箱不可用时，执行会失败。全权限模式下程序拥有当前系统账号的权限。内存预算按进程常驻内存增量定期检查，严格限额请在容器或操作系统中配置。
-- 在设置中启用内置浏览器时，优先复用本机 Chrome 或 Chromium。各账号使用独立资料目录。可用 `MAO_CHROME_EXECUTABLE` 指定程序，按需用 `MAO_CHROME_MAJOR` 固定主版本。缺少浏览器时独立安装 Chrome for Testing，`MAO_CHROME_CFT_VERSION` 只指定下载版本。Linux 还需要浏览器所需的系统库和可用的沙箱。安装包取决于平台与架构。
+- 内置浏览器在设置中单独管理，始终在 MAO 所在主机上运行。浏览器工作台、调研和浏览器 Machine 都使用这个浏览器。平台优先复用本机 Chrome 或 Chromium。各账号使用独立资料目录。可用 `MAO_CHROME_EXECUTABLE` 指定程序，按需用 `MAO_CHROME_MAJOR` 固定主版本。缺少浏览器时独立安装 Chrome for Testing，`MAO_CHROME_CFT_VERSION` 只指定下载版本。Linux 还需要浏览器所需的系统库和可用的沙箱。安装包取决于平台与架构。
 - Machine 自带源码版本管理可在没有 Git 的环境运行。未装 Git 时，厂长执行轮可下载已登记的公开 GitHub 仓库归档。私有源、其他 Git 主机或外部 Registry 操作可能需要 Git 和相应授权。
 
 ## 容器运行时
@@ -49,7 +52,7 @@ Kiri 可发现 `/run/kiri/docker.sock` 或 `/var/lib/kiri-daemon/.kiri/run/docke
 
 ## Harness 与网络边界
 
-在「设置 → Harness」中，运行位置为「本机」的行会自动检测当前机器上的程序和受管安装包。点击刷新可重新检查。显示「缺少 ACP」时点「下载」补齐适配器，显示「未安装」时下载所需运行包。检测和下载不会启用 Harness，也不会调用模型。指定路径无效时请先修正路径。
+在「设置 → 运行环境 → Harness」中，运行位置为「本机」的行会自动检测当前机器上的程序和受管安装包。点击刷新可重新检查。显示「缺少 ACP」时点「下载」补齐适配器，显示「未安装」时下载所需运行包。检测和下载不会启用 Harness，也不会调用模型。指定路径无效时请先修正路径。
 
 容器行的「升级到最新版」会获取稳定发行版，构建并检查新镜像。升级成功后，后续任务和同一 Harness 的受管厂长、Operator 配置使用新镜像。失败时保留旧镜像。正在执行和已冻结的任务不切换镜像。自备镜像请自行更新摘要。升级后可在配置中点击「验证连通性」。
 

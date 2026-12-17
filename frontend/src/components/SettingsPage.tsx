@@ -169,7 +169,15 @@ export function SettingsPage({
   const runtime = (local ? dependencies.local : selectedProvider === "kiri" ? dependencies.kiri : selectedProvider === "podman" ? dependencies.podman : undefined)
     ?? [dependencies.local, dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive")
     ?? { state: "unknown", message: "尚未读取" };
-  const runtimeLabel = local ? "本机" : selectedProvider === "kiri" || runtime.provider === "kiri" ? "Kiri" : "Podman";
+  const runtimeNames = { local: t(locale, "runtimeLocal"), podman: "Podman", kiri: "Kiri" };
+  const runtimeLabel = selectedProvider ? runtimeNames[selectedProvider] : runtime.provider ?? "—";
+  const providerChanged = runtimeDraft && runtimeDraft.provider !== selectedProvider;
+  const containerDraft = runtimeDraft && runtimeDraft.provider !== "local";
+  const enginePath = runtimeDraft?.provider === "kiri" ? "kiriSocket" : "podmanExecutable";
+  const hasRuntimeEdits = providerChanged || (containerDraft && (
+    runtimeEdits[enginePath] !== undefined || runtimeEdits.dockerhubMirror !== undefined ||
+    egressHostsEdit !== undefined || Object.keys(sandboxEdits).length > 0
+  ));
   const [checkingRuntime, setCheckingRuntime] = useState(false);
   const [runtimeMessage, setRuntimeMessage] = useState("");
 
@@ -231,10 +239,18 @@ export function SettingsPage({
     return () => controller.abort();
   }, []);
 
+  useEffect(() => {
+    const target = initialSection === "runtime" ? "runtime-heading"
+      : initialSection === "machine-gateway" ? "machine-gateway-heading"
+      : initialSection === "harness" ? "harness-heading" : undefined;
+    if (target) document.getElementById(target)?.scrollIntoView({ block: "start" });
+  }, [initialSection]);
+
   const startRuntime = async () => {
     if (checkingRuntime) return;
     setCheckingRuntime(true);
     setRuntimeMessage("");
+    setSaveMessages(current => ({ ...current, runtime: "" }));
     try {
       await ensureRuntime();
       await onRuntimeReady();
@@ -265,14 +281,31 @@ export function SettingsPage({
   };
 
   const handleSaveRuntimeSettings = async () => {
+    if (!runtimeDraft || !hasRuntimeEdits) return;
+    const runtime = {
+      ...(providerChanged && { provider: runtimeDraft.provider }),
+      ...(containerDraft && { [enginePath]: runtimeEdits[enginePath], dockerhubMirror: runtimeEdits.dockerhubMirror }),
+    };
     const sandbox = egressHostsEdit === undefined ? sandboxEdits : {
       ...sandboxEdits,
-      egressAllowedHosts: egressHostsEdit.split(",").map((host) => host.trim()).filter(Boolean),
+      egressAllowedHosts: egressHostsEdit.split(",").map(host => host.trim()).filter(Boolean),
     };
-    if (!await handleSavePlatform("runtime", { runtime: runtimeEdits, sandbox }, "运行环境已保存")) return;
-    setRuntimeEdits((current) => current === runtimeEdits ? {} : current);
-    setSandboxEdits((current) => current === sandboxEdits ? {} : current);
-    setEgressHostsEdit((current) => current === egressHostsEdit ? undefined : current);
+    setRuntimeMessage("");
+    if (!await handleSavePlatform("runtime", { runtime, ...(containerDraft && { sandbox }) }, t(locale, "runtimeSaved"))) return;
+    // Keep unsaved paths for engines that were hidden when the user saved.
+    setRuntimeEdits(current => {
+      const remaining = { ...current };
+      delete remaining.provider;
+      if (containerDraft) {
+        delete remaining[enginePath];
+        delete remaining.dockerhubMirror;
+      }
+      return remaining;
+    });
+    if (containerDraft) {
+      setSandboxEdits({});
+      setEgressHostsEdit(undefined);
+    }
     await onRuntimeReady();
   };
 
@@ -339,16 +372,16 @@ export function SettingsPage({
     ["厂长效果", thinkingLabel(foremanProfile?.thinking_effort)],
     ["厂长上下文窗口", foremanProfile?.context ?? 500000],
     ...(operatorProfiles.length
-      ? operatorProfiles.flatMap((profile) => [
-          [`Operator ${profile.runtime} 效果`, thinkingLabel(profile.thinking_effort)],
-          [`Operator ${profile.runtime} 上下文窗口`, profile.context ?? 256000],
+      ? operatorProfiles.flatMap((profile, index) => [
+          [`Operator ${index + 1} · ${profile.runtime} 效果`, thinkingLabel(profile.thinking_effort)],
+          [`Operator ${index + 1} · ${profile.runtime} 上下文窗口`, profile.context ?? 256000],
         ])
       : [
           ["Operator 效果", "模型默认"],
           ["Operator 上下文窗口", 256000],
         ]),
-    ["厂长运行位置", foremanProfile ? foremanProfile.execution_mode === "native_host" ? "本机" : "容器" : "未配置"],
-    ["网络权限", local || foremanProfile?.execution_mode === "native_host" ? "本机网络" : foremanProfile?.network || "bridge"],
+    ["厂长运行位置", foremanProfile ? local || foremanProfile.execution_mode === "native_host" ? "本机" : "容器" : "未配置"],
+    ["网络权限", !foremanProfile ? "未配置" : local || foremanProfile.execution_mode === "native_host" ? "本机网络" : foremanProfile.network || "bridge"],
     ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
   ];
   const storage = dependencies.storage;
@@ -372,7 +405,6 @@ export function SettingsPage({
             />
             <h1>设置</h1>
           </div>
-          <p>先查看核心就绪状态，再按需调整 Harness、容器沙箱、出网和宪法编译设置。修改会即时生效。</p>
         </div>
         <div className="compose-actions" />
       </div>
@@ -409,7 +441,6 @@ export function SettingsPage({
         </div>
       </ScheduledTasks>
       <section className="panel shared-settings-card"><BrowserSettings /></section>
-      <MachineGatewaySettings locale={locale} expanded={initialSection === "machine-gateway"} />
       <section className="panel shared-settings-card">
         <div className="panel-head"><div><span className="eyebrow">Language</span><h2>{t(locale, "settings")}</h2></div></div>
         <div className="config-grid">
@@ -444,162 +475,169 @@ export function SettingsPage({
       </section>
 
 
-      {/* L0 Summary Cards */}
-      <div className="dependency-grid">
-        <section className="panel dependency-card">
-          <div className="panel-head">
-            <div>
-              <span className="eyebrow">运行环境</span>
-              <div className="inline-reference-title">
-                <AskForemanButton
-                  compact
-                  title="引用运行环境配置"
-                  reference={{ kind: "setting", id: "platform:runtime", label: `${runtimeLabel} 运行环境`, summary: runtime.message || statusLabel(runtime.state) }}
-                  onAsk={onAskForeman}
-                />
-                <h2>{runtimeLabel}</h2>
-              </div>
-            </div>
-            <div className="compose-actions">
-              <DependencyState item={runtime} />
-            </div>
-          </div>
-          <div className="context-line">
-            <span>状态</span>
-            <strong>{runtime.message || "待检查"}</strong>
-          </div>
-          <div className="context-line">
-            <span>版本</span>
-            <strong className="mono">{runtime.version ?? "—"}</strong>
-          </div>
-          {runtimeDraft && (
-            <label className="config-field runtime-choice-field">
-              <span>运行模式</span>
-              <select
-                value={runtimeDraft.provider}
-                onChange={(event) => setRuntimeEdits({ ...runtimeEdits, provider: event.target.value as PlatformSettings["runtime"]["provider"] })}
-              >
-                <option value="local">本机</option>
-                <option value="podman">容器 · Podman</option>
-                <option value="kiri">容器 · Kiri</option>
-              </select>
-              {runtimeDraft.provider === "local" && <small className="field-hint">任务使用当前系统账号运行，请仅执行可信项目。</small>}
-            </label>
-          )}
-          {runtimeDraft?.provider !== selectedProvider ? (
-            <button type="button" className="primary-button" disabled={Boolean(savingSection)} onClick={() => void handleSaveRuntimeSettings()}>
-              {savingSection === "runtime" ? "保存中…" : "保存运行模式"}
-            </button>
-          ) : (
-            <button className="secondary-button" onClick={() => void startRuntime()} disabled={checkingRuntime}>
-              {checkingRuntime ? "检查中…" : local ? "检查本机环境" : `尝试启动 ${runtimeLabel}`}
-            </button>
-          )}
-          <SaveStatus message={saveMessages.runtime} />
-          <SaveStatus message={runtimeMessage} />
-        </section>
-
-        <section className="panel dependency-card harness-card" aria-labelledby="harness-heading">
-          <div className="panel-head">
-            <div className="inline-reference-title">
-              <AskForemanButton
-                compact
-                title="引用全部 Harness 状态"
-                reference={{ kind: "harness", id: "harness:catalog", label: "Agent Harness 状态", summary: `${harnessStatuses.length} 个 Harness` }}
-                onAsk={onAskForeman}
-              />
-              <h2 id="harness-heading">Harness</h2>
-            </div>
-            <span className="harness-count">
-              已启用 {enabledHarnesses.length} / {harnessStatuses.length}
-            </span>
-          </div>
-          {harnessStatuses.length ? (
-            <table className="harness-table" aria-labelledby="harness-heading" aria-busy={savingSection === "harness"}>
-              <colgroup><col /><col className="harness-location-col" /><col className="harness-state-col" /><col className="harness-maintenance-col" /></colgroup>
-              <thead>
-                <tr><th scope="col">名称</th><th scope="col">运行位置</th><th scope="col">状态</th><th scope="col">安装与升级</th></tr>
-              </thead>
-              <tbody>{harnessStatuses.map(item => {
-                const enabled = platform?.acp.enabled[item.id] ?? item.enabled ?? false;
-                const scope = platform?.acp.scope?.[item.id] ?? item.execution_scope ?? "container";
-                return (
-                  <tr key={item.id}>
-                    <th scope="row">{item.name}</th>
-                    <td>
-                      <select aria-label={item.name + " 默认运行位置"} value={local ? "local" : scope} disabled={local || !platform || Boolean(savingSection)}
-                        onChange={event => void handleSavePlatform("harness", { acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置")}>
-                        <option value="container">容器</option>
-                        <option value="local">本机</option>
-                      </select>
-                    </td>
-                    <td>
-                      <button type="button" role="switch" aria-checked={enabled} aria-label={item.name + " 启用状态"}
-                        className="harness-switch" aria-disabled={!platform || Boolean(savingSection)}
-                        onClick={() => {
-                          if (platform) void handleSavePlatform("harness", { acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " 已停用" : " 已启用"));
-                        }}>
-                        <i aria-hidden="true" />{enabled ? "已启用" : "未启用"}
-                      </button>
-                    </td>
-                    <td>
-                      <HarnessMaintenance key={local ? "local" : scope} runtime={item.id} name={item.name}
-                        local={local || scope === "local"} inspection={localHarnesses}
-                        disabled={!platform || Boolean(savingSection)} onUpgraded={onRuntimeReady} />
-                    </td>
-                  </tr>
-                );
-              })}</tbody>
-            </table>
-          ) : (
-            <div className="empty-state">暂无 Harness</div>
-          )}
-          <SaveStatus message={saveMessages.harness} />
-        </section>
-
-        {storage && (
-          <section className="panel dependency-card">
-            <div className="panel-head">
-              <div>
-                <span className="eyebrow">存储与密钥</span>
-              <div className="inline-reference-title">
-                <AskForemanButton
-                  compact
-                  title="引用存储与密钥状态"
-                  reference={{ kind: "setting", id: "platform:storage", label: "存储与密钥", summary: `模式 ${storage.mode || "local"}` }}
-                  onAsk={onAskForeman}
-                />
-                <h2>存储与密钥</h2>
-              </div>
-              </div>
-              <div className="compose-actions">
-                <span className="count-badge">{storage.mode || "local"}</span>
-              </div>
-            </div>
-            <div className="dependency-list">
-              <StorageState label="状态库" item={storage.state} />
-              <StorageState label="对象存储" item={storage.blob} />
-              <StorageState label="密钥" item={storage.secret} />
-              <StorageState label="KMS" item={storage.kms} />
-            </div>
-          </section>
-        )}
-      </div>
-
-      {/* Layer 1: Official Harness & Direct Vault Credential Binding */}
-      <section className="panel shared-settings-card">
+      <section className="panel shared-settings-card runtime-settings" aria-labelledby="runtime-heading">
         <div className="panel-head">
-          <div>
-            <span className="eyebrow">Harness 与 Vault 凭据</span>
-            <div className="inline-reference-title">
-              <AskForemanButton
-                compact
-                title="引用 Harness 与 Vault 运行参数"
-                reference={{ kind: "setting", id: "platform:harness-vault", label: "Harness 与 Vault 运行参数", summary: "厂长、Operator 和 Vault 凭据绑定" }}
-                onAsk={onAskForeman}
-              />
-              <h2>运行参数</h2>
+          <div className="inline-reference-title">
+            <AskForemanButton
+              compact
+              title="引用运行环境配置"
+              reference={{ kind: "setting", id: "platform:runtime", label: `${runtimeLabel} 运行环境`, summary: runtime.message || statusLabel(runtime.state) }}
+              onAsk={onAskForeman}
+            />
+            <h2 id="runtime-heading">{t(locale, "runtimeTitle")}</h2>
+          </div>
+          <div className="runtime-state">
+            <span>{t(locale, "runtimeCurrent").replace("{name}", runtimeLabel)}</span>
+            {runtime.version && <span className="mono">{runtime.version}</span>}
+            <DependencyState item={runtime} />
+          </div>
+        </div>
+        {runtimeDraft && (
+          <div className="runtime-choice">
+            <label className="config-field" htmlFor="runtime-provider">
+              <span>{t(locale, "runtimeMode")}</span>
+              <select id="runtime-provider" value={runtimeDraft.provider} aria-describedby="runtime-description"
+                disabled={savingSection === "runtime" || checkingRuntime}
+                onChange={event => {
+                  setRuntimeMessage("");
+                  setSaveMessages(current => ({ ...current, runtime: "" }));
+                  setRuntimeEdits({ ...runtimeEdits, provider: event.target.value as PlatformSettings["runtime"]["provider"] });
+                }}>
+                <option value="local">{runtimeNames.local}</option>
+                <option value="podman">{t(locale, "runtimeContainer")} · Podman</option>
+                <option value="kiri">{t(locale, "runtimeContainer")} · Kiri</option>
+              </select>
+            </label>
+            {hasRuntimeEdits ? (
+              <button type="button" className="primary-button" disabled={Boolean(savingSection) || checkingRuntime}
+                onClick={() => void handleSaveRuntimeSettings()}>
+                {t(locale, savingSection === "runtime" ? "runtimeSaving" : "runtimeSave")}
+              </button>
+            ) : (
+              <button type="button" className="secondary-button" onClick={() => void startRuntime()} disabled={checkingRuntime}>
+                {t(locale, checkingRuntime ? "runtimeChecking" : local ? "runtimeCheck" : "runtimeStart").replace("{name}", runtimeLabel)}
+              </button>
+            )}
+          </div>
+        )}
+        <div id="runtime-description" aria-live="polite">
+          {providerChanged && <strong>{t(locale, "runtimePending")}</strong>}
+          {runtimeDraft && <p>{t(locale, containerDraft ? "runtimeContainerHint" : "runtimeLocalHint").replace("{name}", runtimeNames[runtimeDraft.provider])}</p>}
+          <p>{t(locale, "runtimeBoundary")}{containerDraft && " " + t(locale, "runtimeScriptHint")}</p>
+        </div>
+        {runtime.message && <p className="settings-help">{runtimeLabel} · {runtime.message}</p>}
+        <SaveStatus message={runtimeMessage || saveMessages.runtime} />
+
+        {containerDraft && runtimeDraft && sandboxDraft && (
+          <fieldset className="runtime-engine" disabled={savingSection === "runtime"}
+            onChange={() => {
+              setRuntimeMessage("");
+              setSaveMessages(current => ({ ...current, runtime: "" }));
+            }}>
+            <div className="config-field">
+              <div className="inline-reference-title">
+                <AskForemanButton compact title="引用容器引擎与沙箱配置"
+                  reference={{ kind: "setting", id: "platform:acp-sandbox", label: "容器引擎与沙箱出网",
+                    summary: `容器引擎=${runtimeDraft.provider}，出网白名单=${egressHostsText}` }}
+                  onAsk={onAskForeman} />
+                <label htmlFor="runtime-engine-path">{t(locale, enginePath === "kiriSocket" ? "runtimeKiriPath" : "runtimePodmanPath")}</label>
+              </div>
+              <input id="runtime-engine-path" value={runtimeDraft[enginePath] ?? ""}
+                placeholder={enginePath === "kiriSocket" ? "/run/kiri/docker.sock" : t(locale, "runtimeAutoPath")}
+                onChange={event => setRuntimeEdits({ ...runtimeEdits, [enginePath]: event.target.value })} />
             </div>
+            <label className="config-field">
+              <span>{t(locale, "runtimeMirror")}</span>
+              <input value={runtimeDraft.dockerhubMirror ?? ""} placeholder="https://mirror.example.com"
+                onChange={event => setRuntimeEdits({ ...runtimeEdits, dockerhubMirror: event.target.value })} />
+            </label>
+            <label className="config-field">
+              <span>{t(locale, "runtimeRelay")}</span>
+              <input value={sandboxDraft.egressRelayImage ?? ""} placeholder="registry.example/egress-relay@sha256:..."
+                onChange={event => setSandboxEdits({ ...sandboxEdits, egressRelayImage: event.target.value })} />
+            </label>
+            <label className="config-field">
+              <span>{t(locale, "runtimeHosts")}</span>
+              <input value={egressHostsText} placeholder="api.anthropic.com, api.openai.com, api.deepseek.com"
+                onChange={event => setEgressHostsEdit(event.target.value)} />
+            </label>
+            <label className="config-field">
+              <span>{t(locale, "runtimeGrace")}</span>
+              <input type="number" min={0} max={86400} value={sandboxDraft.foremanUnavailableGraceSeconds}
+                onChange={event => setSandboxEdits({ ...sandboxEdits, foremanUnavailableGraceSeconds: Number(event.target.value) })} />
+            </label>
+          </fieldset>
+        )}
+
+        <div className="panel-head">
+          <div className="inline-reference-title">
+            <AskForemanButton
+              compact
+              title="引用全部 Harness 状态"
+              reference={{ kind: "harness", id: "harness:catalog", label: "Agent Harness 状态", summary: `${harnessStatuses.length} 个 Harness` }}
+              onAsk={onAskForeman}
+            />
+            <h3 id="harness-heading">Harness</h3>
+          </div>
+          <span className="harness-count">
+            已启用 {enabledHarnesses.length} / {harnessStatuses.length}
+          </span>
+        </div>
+        <p className="settings-help">{t(locale, local ? "runtimeHarnessLocal" : "runtimeHarnessLocation")}</p>
+        {harnessStatuses.length ? (
+          <table className="harness-table" aria-labelledby="harness-heading" aria-busy={savingSection === "harness"}>
+            <colgroup><col /><col className="harness-location-col" /><col className="harness-state-col" /><col className="harness-maintenance-col" /></colgroup>
+            <thead>
+              <tr><th scope="col">名称</th><th scope="col">运行位置</th><th scope="col">状态</th><th scope="col">安装与升级</th></tr>
+            </thead>
+            <tbody>{harnessStatuses.map(item => {
+              const enabled = platform?.acp.enabled[item.id] ?? item.enabled ?? false;
+              const scope = platform?.acp.scope?.[item.id] ?? item.execution_scope ?? "container";
+              return (
+                <tr key={item.id}>
+                  <th scope="row">{item.name}</th>
+                  <td>
+                    <select aria-label={item.name + " 默认运行位置"} value={local ? "local" : scope} disabled={local || !platform || Boolean(savingSection)}
+                      onChange={async event => {
+                        const saved = await handleSavePlatform("harness", { acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置");
+                        if (saved) await onRuntimeReady();
+                      }}>
+                      <option value="container">容器</option>
+                      <option value="local">本机</option>
+                    </select>
+                  </td>
+                  <td>
+                    <button type="button" role="switch" aria-checked={enabled} aria-label={item.name + " 启用状态"}
+                      className="harness-switch" aria-disabled={!platform || Boolean(savingSection)}
+                      onClick={() => {
+                        if (platform) void handleSavePlatform("harness", { acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " 已停用" : " 已启用"));
+                      }}>
+                      <i aria-hidden="true" />{enabled ? "已启用" : "未启用"}
+                    </button>
+                  </td>
+                  <td>
+                    <HarnessMaintenance key={local ? "local" : scope} runtime={item.id} name={item.name}
+                      local={local || scope === "local"} inspection={localHarnesses}
+                      disabled={!platform || Boolean(savingSection)} onUpgraded={onRuntimeReady} />
+                  </td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        ) : (
+          <div className="empty-state">暂无 Harness</div>
+        )}
+        <SaveStatus message={saveMessages.harness} />
+
+        <div className="panel-head">
+          <div className="inline-reference-title">
+            <AskForemanButton
+              compact
+              title="引用 Harness 与 Vault 运行参数"
+              reference={{ kind: "setting", id: "platform:harness-vault", label: "Harness 与 Vault 运行参数", summary: "厂长、Operator 和 Vault 凭据绑定" }}
+              onAsk={onAskForeman}
+            />
+            <h3>{t(locale, "runtimeProfiles")}</h3>
           </div>
           <div className="compose-actions">
             <span className="count-badge">
@@ -613,20 +651,17 @@ export function SettingsPage({
             </button>
           </div>
         </div>
-        <p className="settings-help">
-          厂长与 Operator 分别保存官方 Harness 的效果、上下文窗口。会话终态、失败语义和重试语义由官方 Harness 直接决定。你也可以在下方直接向本地 Vault 写入官方 Harness 的 API Key。
-        </p>
-        <div className="shared-settings-grid">
+        <dl className="runtime-profiles">
           {sharedDefaults.map(([label, value]) => (
-            <div className="shared-setting" key={label}>
-              <span>{label}</span>
-              <strong>{String(value)}</strong>
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>{String(value)}</dd>
             </div>
           ))}
-        </div>
+        </dl>
 
         <details className="detail-collapse" open={initialSection === "harness"}>
-          <summary>底层直配：向 Vault 保险箱写入或轮换官方 Harness API Key（免环境变量重启）</summary>
+          <summary>{t(locale, "runtimeVault")}</summary>
           <form className="floor-form" onSubmit={handleSaveCredential} autoComplete="off">
             <div className="config-grid">
               <label className="config-field">
@@ -698,102 +733,35 @@ export function SettingsPage({
           </div>
           <SaveStatus message={resetMessage} />
         </details>
+
+        <MachineGatewaySettings locale={locale} expanded={initialSection === "machine-gateway"} />
       </section>
 
-      {/* Layer 2 & Layer 3: Container Sandbox / Egress Floor */}
-      {runtimeDraft && runtimeDraft.provider !== "local" && sandboxDraft && (
+      {storage && (
         <section className="panel shared-settings-card">
           <div className="panel-head">
             <div>
-              <span className="eyebrow">容器引擎与沙箱出网</span>
-              <div className="inline-reference-title">
-                <AskForemanButton
-                  compact
-                  reference={{
-                    kind: "setting",
-                    id: "platform:acp-sandbox",
-                    label: "容器与沙箱底层配置",
-                    summary: `容器引擎=${runtimeDraft.provider}，出网白名单=${egressHostsText}`,
-                  }}
-                  onAsk={onAskForeman}
-                />
-                <h2>容器引擎与沙箱出网底层</h2>
-              </div>
+              <span className="eyebrow">存储与密钥</span>
+            <div className="inline-reference-title">
+              <AskForemanButton
+                compact
+                title="引用存储与密钥状态"
+                reference={{ kind: "setting", id: "platform:storage", label: "存储与密钥", summary: `模式 ${storage.mode || "local"}` }}
+                onAsk={onAskForeman}
+              />
+              <h2>存储与密钥</h2>
+            </div>
+            </div>
+            <div className="compose-actions">
+              <span className="count-badge">{storage.mode || "local"}</span>
             </div>
           </div>
-          <p className="settings-help">
-            配置容器引擎、镜像源和出网白名单。
-          </p>
-
-          <details className="detail-collapse" open={initialSection === "runtime"}>
-            <summary>容器运行时与沙箱出网白名单（Podman / Kiri / Egress Relay）</summary>
-            <div className="config-grid">
-              <label className="config-field">
-                <span>Podman 可执行文件路径覆盖</span>
-                <input
-                  value={runtimeDraft.podmanExecutable ?? ""}
-                  placeholder="默认从 PATH 解析 podman"
-                  onChange={(event) => setRuntimeEdits({ ...runtimeEdits, podmanExecutable: event.target.value })}
-                />
-              </label>
-              <label className="config-field">
-                <span>Kiri Unix Socket 路径覆盖</span>
-                <input
-                  value={runtimeDraft.kiriSocket ?? ""}
-                  placeholder="/run/kiri/docker.sock"
-                  onChange={(event) => setRuntimeEdits({ ...runtimeEdits, kiriSocket: event.target.value })}
-                />
-              </label>
-              <label className="config-field">
-                <span>DockerHub 镜像源加速地址</span>
-                <input
-                  value={runtimeDraft.dockerhubMirror ?? ""}
-                  placeholder="https://mirror.example.com"
-                  onChange={(event) => setRuntimeEdits({ ...runtimeEdits, dockerhubMirror: event.target.value })}
-                />
-              </label>
-            </div>
-            <div className="config-grid">
-              <label className="config-field">
-                <span>Egress 隔离代理镜像（固定 sha256 digest）</span>
-                <input
-                  value={sandboxDraft.egressRelayImage ?? ""}
-                  placeholder="registry.example/egress-relay@sha256:..."
-                  onChange={(event) => setSandboxEdits({ ...sandboxEdits, egressRelayImage: event.target.value })}
-                />
-              </label>
-              <label className="config-field">
-                <span>出网域名白名单（逗号分隔）</span>
-                <input
-                  value={egressHostsText}
-                  placeholder="api.anthropic.com, api.openai.com, api.deepseek.com"
-                  onChange={(e) => setEgressHostsEdit(e.target.value)}
-                />
-              </label>
-              <label className="config-field">
-                <span>厂长未配置宽限期（秒，0 为立即弹卡）</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={86400}
-                  value={sandboxDraft.foremanUnavailableGraceSeconds}
-                  onChange={(event) => setSandboxEdits({ ...sandboxEdits, foremanUnavailableGraceSeconds: Number(event.target.value) })}
-                />
-              </label>
-            </div>
-            <div className="passive-card-actions">
-              <button
-                type="button"
-                className="primary-button"
-                disabled={Boolean(savingSection)}
-                onClick={() => void handleSaveRuntimeSettings()}
-              >
-                {savingSection === "runtime" ? "保存中…" : "热更新容器与沙箱配置"}
-              </button>
-            </div>
-            <SaveStatus message={saveMessages.runtime} />
-          </details>
-
+          <div className="dependency-list">
+            <StorageState label="状态库" item={storage.state} />
+            <StorageState label="对象存储" item={storage.blob} />
+            <StorageState label="密钥" item={storage.secret} />
+            <StorageState label="KMS" item={storage.kms} />
+          </div>
         </section>
       )}
 

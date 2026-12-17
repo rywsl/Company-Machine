@@ -64,14 +64,15 @@ export function MachineGatewaySettings({ locale, expanded = false }: { locale: L
   }
 
   return (
-    <section className="panel shared-settings-card machine-gateway-settings" aria-labelledby="machine-gateway-heading">
+    <div className="machine-gateway-settings" role="group" aria-labelledby="machine-gateway-heading">
       <div className="panel-head">
-        <h2 id="machine-gateway-heading">{t(locale, "gatewaySettingsTitle")}</h2>
+        <h3 id="machine-gateway-heading">{t(locale, "gatewaySettingsTitle")}</h3>
         <button type="button" className="secondary-button" onClick={() => {
           setMessage("");
           void load().catch(error => setMessage(errorMessage(error)));
         }}>{t(locale, "gatewayRefresh")}</button>
       </div>
+      <p className="settings-help">{t(locale, "runtimeGatewayHint")}</p>
       <div className="machine-gateway-modes" role="radiogroup" aria-label={t(locale, "gatewayMappingMode")}>
         {(["port", "path"] as const).map(value => (
           <label key={value}>
@@ -94,7 +95,7 @@ export function MachineGatewaySettings({ locale, expanded = false }: { locale: L
         {view.items.map((item, index) => <MachineGatewayRow key={item.machineId} item={item} mode={mode} locale={locale}
           refresh={load} expanded={index === 0 && (expanded || view.items.length === 1)} />)}
       </div>}
-    </section>
+    </div>
   );
 }
 
