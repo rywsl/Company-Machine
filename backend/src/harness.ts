@@ -4,7 +4,7 @@
  * provider authentication remain inside the official Harness.
  */
 
-import { basename, isAbsolute, join, posix, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { PodmanError, resolveContainerImage, runCommand } from "../runtime/podman";
@@ -1027,8 +1027,8 @@ function processCommand(
     // Binding a single file creates root-owned parent directories. Operators
     // also need to write adjacent session state without changing that file.
     if (!options.trustedForeman) {
-      const parent = posix.dirname(target);
-      for (const dir of [posix.dirname(parent), parent]) {
+      const parent = target.slice(0, target.lastIndexOf("/"));
+      for (const dir of [parent.slice(0, parent.lastIndexOf("/")), parent]) {
         mounts.push("--tmpfs", dir + ":rw,nosuid,nodev,mode=1777");
       }
     }

@@ -45,7 +45,7 @@ test("isolates ZCode provider models for native and container ACP", () => {
   } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
-test("stages the requested Antigravity model in a private ACP home", async () => {
+test("stages the requested Antigravity model in a private ACP home", { timeout: 15_000 }, async () => {
   const inspect = `const home = process.env.HOME;
     const settings = await Bun.file(home + "/.gemini/antigravity-cli/settings.json").json();
     console.log(JSON.stringify({ home, settings, override: process.env.MAO_ANTIGRAVITY_MODEL }));`;
@@ -61,7 +61,7 @@ test("stages the requested Antigravity model in a private ACP home", async () =>
     expect(await child.exited).toBe(0);
     expect(existsSync(result.home)).toBe(false);
   } finally { await child.kill(); }
-}, 15_000);
+});
 
 test("mounts provider files under the effective Harness home without exposing credentials", () => {
   const profile = stageZCodeProfile(model, { MAO_ZCODE_BASE_URL: "https://provider.invalid", OPENAI_API_KEY: key }, tmpdir(), true);
