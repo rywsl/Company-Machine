@@ -3093,12 +3093,13 @@ export class AsyncBusinessStore {
     });
   }
 
-  async answerHumanActionCard(id: string, claimToken: string, answer: Record<string, unknown>, by: string): Promise<HumanActionCard | undefined> {
+  async answerHumanActionCard(id: string, claimToken: string, answer: Record<string, unknown>, by: string, options?: { requireClaim: boolean }): Promise<HumanActionCard | undefined> {
     const at = this.timestamp();
     const existing = await this.db.query(`SELECT * FROM human_action_cards WHERE id=? AND ${visibleActionCard}`).get(id) as any;
     if (existing?.status === "answered" || existing?.status === "validated" || existing?.status === "applied") {
-      return existing.claim_token === claimToken ? this.humanActionCardFromRow(existing) : undefined;
+      return !options?.requireClaim && existing.claim_token === claimToken ? this.humanActionCardFromRow(existing) : undefined;
     }
+    if (options?.requireClaim && ((existing?.expires_at && existing.expires_at <= at) || (existing?.claim_expires_at && existing.claim_expires_at <= at))) return;
     const changed = await this.db.query(`UPDATE human_action_cards SET status='answered',answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=? AND ${visibleActionCard}`).run(json(answer), by, at, id, claimToken);
     if (!changed.changes) return undefined;
     await this.db.query("INSERT INTO human_action_answers(id,card_id,claim_token,answer,answered_by,created_at) VALUES (?,?,?,?,?,?)")
@@ -5457,9 +5458,9 @@ export class AsyncBusinessStore {
     return { ...result, ...effects };
   }
 
-  async listHarnessProfiles(db = this.db): Promise<AsyncHarnessProfile[]> {
+  async listHarnessProfiles(db = this.db, applyLocalOverride = true): Promise<AsyncHarnessProfile[]> {
     if (this.harnessDirectory) return this.harnessDirectory.profiles();
-    const local = localProfileOverride((await this.getPlatformRecord("platform_settings", db))?.value);
+    const local = applyLocalOverride && localProfileOverride((await this.getPlatformRecord("platform_settings", db))?.value);
     const active = (await this.getPlatformRecord(activeForemanProfileKey, db))?.value.id;
     const rows = await db.query("SELECT * FROM async_harness_profiles ORDER BY role,CASE WHEN id=? THEN 0 ELSE 1 END,runtime,id").all(active ?? null);
     return rows.map((row: any) => {
@@ -5485,6 +5486,13 @@ export class AsyncBusinessStore {
     return this.db.query<{ id: string; role: string; runtime: string; model: string; interface_type: string; base_url: string; secret_ref: string | null }>(
       "SELECT id,role,runtime,model,interface_type,base_url,secret_ref FROM async_harness_profiles WHERE id=? AND role='foreman'",
     ).get(id);
+  }
+
+  // Read each endpoint and its Vault reference from the same stored revision.
+  async harnessCredentialBindings(runtime: string) {
+    return this.db.query<{ id: string; role: string; runtime: string; model: string; interface_type: string; base_url: string; secret_ref: string | null }>(
+      "SELECT id,role,runtime,model,interface_type,base_url,secret_ref FROM async_harness_profiles WHERE runtime=?",
+    ).all(runtime);
   }
 
   async saveHarnessProfile(input: Record<string, unknown>, db = this.db): Promise<Record<string, unknown>> {
@@ -5732,6 +5740,11 @@ export class AsyncBusinessStore {
       ? await this.db.query("SELECT * FROM business_events WHERE seq>? ORDER BY seq").all(seq)
       : await this.db.query("SELECT * FROM business_events WHERE seq>? ORDER BY seq LIMIT ?").all(seq, limit);
     return rows.map((row: any) => ({ id: row.id, seq: Number(row.seq), type: row.type, data: JSON.parse(row.data), createdAt: row.created_at }));
+  }
+
+  async clearOperatorCredentialDelegation(profileId: string) {
+    const kCol = this.dbDialect === "mysql" ? "`key`" : "key";
+    await this.db.query(`DELETE FROM platform_kv WHERE ${kCol}=?`).run(operatorCredentialKey(profileId));
   }
 
   async getPlatformRecord(key: string, db = this.db, lock = false): Promise<{ value: Record<string, unknown>; updatedAt: string } | undefined> {

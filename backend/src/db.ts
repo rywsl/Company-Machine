@@ -1279,8 +1279,8 @@ export class SqliteStore {
     return runBusinessGraphShadow(graph, samples, materials, expectedInputChanges);
   }
 
-  listHarnessProfiles(): HarnessProfile[] {
-    const local = localProfileOverride(this.getPlatformRecord("platform_settings")?.value);
+  listHarnessProfiles(applyLocalOverride = true): HarnessProfile[] {
+    const local = applyLocalOverride && localProfileOverride(this.getPlatformRecord("platform_settings")?.value);
     const active = this.getPlatformRecord(activeForemanProfileKey)?.value.id;
     return this.db.query("SELECT * FROM harness_profiles ORDER BY role, CASE WHEN id=? THEN 0 ELSE 1 END, runtime").all(active ?? null).map((row: any) => ({
       id: row.id,
@@ -4608,12 +4608,13 @@ export class SqliteStore {
     }).immediate();
   }
 
-  answerHumanActionCard(id: string, claimToken: string, answer: Record<string, unknown>, by: string): HumanActionCard | undefined {
+  answerHumanActionCard(id: string, claimToken: string, answer: Record<string, unknown>, by: string, options?: { requireClaim: boolean }): HumanActionCard | undefined {
     const at = this.timestamp();
     const existing = this.db.query(`SELECT * FROM human_action_cards WHERE id=? AND ${visibleActionCard}`).get(id) as any;
     if (existing?.status === "answered" || existing?.status === "validated" || existing?.status === "applied") {
-      return existing.claim_token === claimToken ? this.humanActionCardFromRow(existing) : undefined;
+      return !options?.requireClaim && existing.claim_token === claimToken ? this.humanActionCardFromRow(existing) : undefined;
     }
+    if (options?.requireClaim && ((existing?.expires_at && existing.expires_at <= at) || (existing?.claim_expires_at && existing.claim_expires_at <= at))) return;
     const changed = this.db.query(`UPDATE human_action_cards SET status='answered',answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=? AND ${visibleActionCard}`)
       .run(json(answer), by, at, id, claimToken);
     if (!changed.changes) return undefined;
@@ -4975,6 +4976,10 @@ export class SqliteStore {
 
   private hasLegacyTable(name: string) {
     return hasTable(this.legacy ?? this.db, name);
+  }
+
+  clearOperatorCredentialDelegation(profileId: string) {
+    this.db.query("DELETE FROM platform_kv WHERE key=?").run(operatorCredentialKey(profileId));
   }
 
   getPlatformRecord(key: string): { value: Record<string, unknown>; updatedAt: string } | undefined {
