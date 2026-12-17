@@ -323,13 +323,15 @@ export class ForemanCoordinator {
       if (stopped()) return;
       const persistent = definition.supportsResume && !(definition.id === "kimi-code" && Boolean(credential?.value && profile.baseUrl));
       const historical = this.options.store.isPreviousForemanSession(id);
-      const resumeId = persistent && !historical && !this.activeProfiles.has(profile.id) ? this.options.store.foremanSession(profile.id) : undefined;
+      const followUp = envelope.businessReason === "appended";
+      const resumeId = persistent && !historical && !this.activeProfiles.has(profile.id)
+        ? this.options.store.foremanSession(profile.id, followUp ? id : undefined) : undefined;
       if (persistent) {
         persistentProfile = true;
         this.activeProfiles.add(profile.id);
       }
       const intake = message.source === "project-intake";
-      const prior = historical ? this.options.store.previousInboxReplies(id) : this.options.store.previousForemanTurns(id);
+      const prior = historical || followUp ? this.options.store.previousInboxReplies(id) : this.options.store.previousForemanTurns(id);
       const history = prior.map(({ user, foreman }) => ({
         user: redactForemanText(user, credential?.value),
         foreman: foreman === undefined ? undefined : redactForemanText(foreman, credential?.value),

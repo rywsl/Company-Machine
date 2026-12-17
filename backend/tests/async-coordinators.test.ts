@@ -1329,7 +1329,12 @@ test("async Foreman session reset keeps active claims and isolates historical fo
   const calls: string[][] = [];
   const foreman = new AsyncForemanCoordinator({ store, spawn: argv => {
     calls.push(argv);
-    return processFor([JSON.stringify({ type: "result", result: "回复-" + calls.length, session_id: "cursor-" + calls.length })]);
+    const reply = "回复-" + calls.length;
+    const session = argv.includes("--resume") ? argv[argv.indexOf("--resume") + 1] : "cursor-" + calls.length;
+    return processFor([
+      JSON.stringify({ role: "assistant", content: reply }),
+      JSON.stringify({ type: "result", result: reply, session_id: session }),
+    ]);
   } });
   try {
     await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", foreman_session_id: "legacy-factory" });
@@ -1357,6 +1362,12 @@ test("async Foreman session reset keeps active claims and isolates historical fo
     expect(calls[2].at(-1)).toContain("新对话请求");
     expect(calls[2].at(-1)).not.toContain("原对话");
     expect(calls[2].at(-1)).not.toContain("继续原任务");
+    expect((await store.appendForemanConversation(fresh.id, "按第一条回复继续"))?.envelope.status).toBe("queued");
+    await foreman.dispatch(fresh.id);
+    expect(calls[3]).not.toContain("--resume");
+    expect(calls[3].at(-1)).toContain("回复-1");
+    expect(calls[3].at(-1)).toContain("按第一条回复继续");
+    expect(calls[3].at(-1)).not.toContain("再次提问");
   } finally {
     await foreman.close();
     await store.close();

@@ -3422,14 +3422,17 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ id: row.id, role: row.role, body: row.body, metadata: parseJson(row.metadata), createdAt: row.created_at }));
   }
 
-  async listForemanTalkHistory(scope: { projectId?: string; systemId?: string; excludeMessageId: string; inboxId?: string }): Promise<Array<Pick<TalkMessage, "role" | "body">>> {
+  async listForemanTalkHistory(scope: { projectId?: string; systemId?: string; excludeMessageId: string; inboxId?: string; followUp?: boolean }): Promise<Array<Pick<TalkMessage, "role" | "body">>> {
     type TalkHistoryRow = { id: string; created_at: string; metadata: string; role: string; body: string };
     const history: Array<Pick<TalkMessage, "role" | "body">> = [];
     const pageSize = 64;
     const reset = await this.getPlatformRecord("foreman_session_reset");
     let filter = "id<>?";
     const args: Array<string | number> = [scope.excludeMessageId];
-    if (reset) {
+    if (scope.followUp && scope.inboxId) {
+      filter += ` AND ${inboxExpression(this.dbDialect)}=?`;
+      args.push(scope.inboxId);
+    } else if (reset) {
       const cutoff = Number(reset.value.queueSeq);
       const inbox = inboxExpression(this.dbDialect);
       const current = await this.db.query<{ id: string; queue_seq: number }>(scope.inboxId
@@ -4016,23 +4019,25 @@ export class AsyncBusinessStore {
       if (expectPinned !== undefined && (Boolean(prior) !== expectPinned || (prior && prior.profile.image !== profile.image))) return undefined;
       const installed = await db.query(insertIgnore(this.dbDialect, "async_foreman_sessions", ["scope_key"], ["scope_key"])).run(scopeKey);
       await db.query("UPDATE async_foreman_sessions SET inbox_id=inbox_id WHERE scope_key=?").run(scopeKey);
-      const scopeRow = await db.query<{ inbox_id: string | null; profile_key: string | null; official_session_id: string | null }>(
-        "SELECT inbox_id,profile_key,official_session_id FROM async_foreman_sessions WHERE scope_key=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"),
+      const scopeRow = await db.query<{ inbox_id: string | null; source_inbox_id: string | null; profile_key: string | null; official_session_id: string | null }>(
+        "SELECT inbox_id,source_inbox_id,profile_key,official_session_id FROM async_foreman_sessions WHERE scope_key=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"),
       ).get(scopeKey);
       if (scopeRow?.inbox_id && scopeRow.inbox_id !== id) {
         const owner = await db.query<{ status: string }>("SELECT status FROM foreman_outbox WHERE id=?").get(scopeRow.inbox_id);
         if (owner?.status === "claimed" || owner?.status === "queued") return;
       }
       const reset = await this.getPlatformRecord("foreman_session_reset", db, this.dbDialect === "mysql");
-      const historical = reset && queued.queue_seq <= Number(reset.value.queueSeq);
-      const legacySession = !reset && installed.changes && !scope.systemId && !scope.projectId && typeof profile.foreman_session_id === "string"
+      const followUp = queued.business_reason === "appended";
+      const historical = (reset && queued.queue_seq <= Number(reset.value.queueSeq))
+        || (followUp && scopeRow?.source_inbox_id != null && scopeRow.source_inbox_id !== id);
+      const legacySession = !reset && !followUp && installed.changes && !scope.systemId && !scope.projectId && typeof profile.foreman_session_id === "string"
         ? profile.foreman_session_id : undefined;
       const resumeId = !historical && scopeRow?.profile_key === profileKey ? scopeRow?.official_session_id ?? undefined : legacySession;
       const execution = prior ?? { profile, credentialRef, scopeKey, profileKey, resumeId };
       if (!prior) {
         await db.query("INSERT INTO async_foreman_execution(inbox_id,scope_key,profile_key,binding,official_session_id) VALUES (?,?,?,?,?)")
           .run(id, scopeKey, profileKey, json({ profile, credentialRef }), resumeId ?? null);
-      } else if (historical && queued.business_reason === "appended" && prior.resumeId) {
+      } else if (historical && followUp && prior.resumeId) {
         // A shared native session may have acquired unrelated turns since this
         // inbox finished. Rebuild a follow-up from its own transcript instead.
         execution.resumeId = undefined;
