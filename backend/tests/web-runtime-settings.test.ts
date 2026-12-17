@@ -202,6 +202,64 @@ if (chrome) {
     expect(await atEnd()).toBe(0);
   }));
 
+  test("page scrolling stays within current content after closing overlays and switching workspaces", { timeout: 45_000 }, () => withPage(async (page, url) => {
+    await page.setViewport({ width: 1366, height: 768 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".metric-card");
+    await openSidebar(page);
+    const visit = async (label: string, selector: string) => {
+      await page.evaluate(name => Array.from(document.querySelectorAll<HTMLButtonElement>(".sidebar .nav-item"))
+        .find(button => button.textContent?.includes(name))!.click(), label);
+      await page.waitForSelector(selector, { visible: true });
+    };
+    const bounds = () => page.evaluate(async () => {
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      const last = document.querySelector("main > .page, main > .compose-page")!.getBoundingClientRect();
+      return { bottomGap: Math.round(innerHeight - last.bottom), scroll: window.scrollY, max: document.documentElement.scrollHeight - innerHeight };
+    });
+    await visit("设置", "#runtime-provider");
+    await page.evaluate(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".runtime-settings button"))
+      .find(button => button.textContent === "编辑厂长参数")!.click());
+    await page.waitForSelector('[aria-label="关闭 Harness 配置"]');
+    await page.click('[aria-label="关闭 Harness 配置"]');
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => Math.abs(document.documentElement.scrollHeight - innerHeight - window.scrollY) < 1);
+    const settings = await bounds();
+    expect(settings.scroll).toBeGreaterThan(0);
+    expect(settings.bottomGap).toBe(16);
+    await page.waitForSelector(".top-bar.scrolled");
+    // An overlay may retain a coordinate from a longer page after navigation.
+    await page.evaluate(() => {
+      const layer = document.createElement("div");
+      layer.style.cssText = "position:absolute; visibility:hidden; height:300px; width:1px";
+      layer.style.top = document.getElementById("root")!.scrollHeight + "px";
+      document.body.append(layer);
+    });
+    await visit("资产", ".list-head");
+    await page.waitForSelector(".top-bar:not(.scrolled)");
+    expect(await bounds()).toMatchObject({ scroll: 0, max: 0 });
+    await visit("日志", ".log-list");
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    const logs = await bounds();
+    expect(logs.bottomGap).toBeGreaterThanOrEqual(0);
+    if (logs.scroll) expect(logs.bottomGap).toBe(16);
+    await visit("编排", ".compose-page");
+    expect(await bounds()).toEqual({ scroll: 0, max: 0, bottomGap: 0 });
+    await visit("看板", ".recent-panel");
+    await page.click('[aria-label="打开厂长副驾"]');
+    await page.waitForSelector(".foreman-history-toggle");
+    await page.click(".foreman-history-toggle");
+    await page.waitForSelector(".foreman-history-list");
+    await page.click('[aria-label="关闭厂长对话"]');
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    const dashboard = await bounds();
+    expect(dashboard.bottomGap).toBe(16);
+    await page.mouse.move(950, 620);
+    await page.mouse.wheel({ deltaY: 3000 });
+    expect(await bounds()).toEqual(dashboard);
+    expect(dashboard.scroll).toBe(dashboard.max);
+  }));
+
   test("local constitution editor retries in Foreman chat without creating a governance request", { timeout: 45_000 }, () => withPage(async (page, url) => {
     await page.setViewport({ width: 1366, height: 768 });
     const writes: string[] = [];

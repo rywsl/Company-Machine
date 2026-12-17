@@ -12,6 +12,8 @@
   box-sizing: border-box;
 }
 html {
+  /* Keep native page scrolling while the body clips out-of-flow overlays. */
+  overflow: hidden auto;
   scrollbar-gutter: stable;
   scroll-padding-top: 72px;
 }
@@ -19,7 +21,7 @@ html,
 body,
 #root {
   min-width: 320px;
-  min-height: 100%;
+  min-height: 100dvh;
   margin: 0;
   font-family: var(--font-sans);
   color: var(--ink);
@@ -27,8 +29,8 @@ body,
   font-synthesis: auto;
 }
 body {
-  min-height: 100vh;
-  overflow-x: hidden;
+  position: relative;
+  overflow: clip;
   background: var(--bg-app);
   background-image: var(--bg-app-gradient);
   background-attachment: fixed;
@@ -61,6 +63,7 @@ body:has(.app-shell.sidebar-open.dock-right)::before {
 }
 #root {
   position: relative;
+  overflow: clip;
   z-index: 1;
   background: transparent;
 }
@@ -95,18 +98,14 @@ button:disabled {
 }
 .app-shell {
   --top-bar-height: 72px;
-  min-height: 100vh;
+  min-height: 100dvh;
 }
 .app-main {
-  min-height: 100vh;
-  padding: 40px clamp(24px, 4.5vw, 68px) 72px;
-  transition: margin 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-/* Let only in-flow dashboard content extend the document's scroll range. */
-.app-main:has(> .dashboard-page) {
   position: relative;
+  min-height: 100dvh;
   overflow: clip;
-  padding-bottom: 16px;
+  padding: 40px clamp(24px, 4.5vw, 68px) 16px;
+  transition: margin 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .app-shell.sidebar-open.dock-left .app-main {
   margin-left: 304px;
@@ -116,8 +115,7 @@ button:disabled {
 }
 .app-main-compose {
   padding: 0;
-  height: 100vh;
-  min-height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 .app-main-compose .compose-page {
@@ -3853,7 +3851,7 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   margin-top: 14px;
 }
 .boot-screen {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: grid;
   place-content: center;
   justify-items: center;
@@ -5055,7 +5053,7 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
     background-position: center;
   }
   .app-main {
-    padding: 68px 16px 48px;
+    padding: 68px 16px 16px;
   }
   .mao-float:not(.is-dragging) {
     --mao-compact-top: 34px;
