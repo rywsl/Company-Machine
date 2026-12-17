@@ -428,6 +428,53 @@ if (chrome) {
     expect(await page.$eval(turn, el => el.textContent)).toContain("export records");
   }));
 
+  test("Foreman pause and resume survive navigation while the event stream is offline", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    const { id } = app.store.enqueueForemanTalk({ body: "保留队列中的任务" }, true).envelope;
+    const system = app.store.createBusinessSystem({ name: "离线操作" });
+    app.store.createIntake({ business_system_id: system.id, name: "操作项目" });
+    const turn = `.talk-turn[data-inbox-id="${id}"]`;
+    let releaseResume!: () => void;
+    let requestStarted!: () => void;
+    const resume = new Promise<void>(resolve => { releaseResume = resolve; });
+    const pending = new Promise<void>(resolve => { requestStarted = resolve; });
+    let unitLoads = 0;
+    await page.setRequestInterception(true);
+    page.on("request", async request => {
+      const { pathname, searchParams } = new URL(request.url());
+      if (pathname === "/api/v1/events") return request.respond({ status: 503 });
+      if (pathname === "/api/web/bootstrap" && searchParams.has("business_system_id")) unitLoads++;
+      if (pathname.endsWith(`/${id}/resume`)) {
+        requestStarted();
+        await resume;
+      }
+      return request.continue();
+    });
+    await page.setViewport({ width: 1440, height: 900 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".workarea-row");
+    await page.click(".workarea-row");
+    await page.waitForSelector(".workarea-compose-page .compose-head-context");
+    await page.click('[aria-label="打开厂长副驾"]');
+    const act = (label: string) => page.$eval(turn, (el, name) => {
+      const button = [...el.querySelectorAll("button")].find(item => item.textContent === name);
+      if (!button || button.disabled) throw new Error("missing control " + name);
+      button.click();
+    }, label);
+    await page.waitForSelector(`${turn}[data-turn-status="queued"]`);
+    await act("暂停会话");
+    await page.waitForSelector(`${turn}[data-turn-status="paused"]`);
+    expect(app.store.getForemanMessage(id)?.status).toBe("paused");
+    await act("继续会话");
+    await pending;
+    await page.click(".workarea-compose-page .compose-head .text-button");
+    await page.waitForSelector(".factory-compose-page");
+    releaseResume();
+    await page.waitForSelector(`${turn}[data-turn-status="queued"]`);
+    expect(app.store.getForemanMessage(id)?.status).toBe("queued");
+    expect(await page.$(".factory-compose-page")).not.toBeNull();
+    expect(unitLoads).toBe(1);
+  }));
+
   test("Foreman history reopens one conversation inline and new sessions stay empty after reload", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
     const enqueue = (body: string) => app.store.enqueueForemanTalk({ body }, true).envelope.id;
     const finish = (id: string, body: string) => {

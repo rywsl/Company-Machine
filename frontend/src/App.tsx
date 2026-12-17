@@ -4542,15 +4542,22 @@ export function App(): ReactElement {
   // Workarea snapshots describe the canvas. Only a factory snapshot can
   // replace the shared conversation, including its plans and active turns.
   const applySnapshot = useCallback((next: Bootstrap, keepLogs: boolean) => {
-    const currentConversation = !activeWebScope() && Number(next.eventCursor ?? 0) >= (foremanCursor.current ?? 0);
+    const unit = activeWebScope()?.business_system_id;
+    const fresh = Number(next.eventCursor ?? 0) >= (foremanCursor.current ?? 0);
+    const currentConversation = !unit && fresh;
     setBootstrap((current) => {
       if (!current) return next;
+      const cards = next.human_action_cards ?? [];
+      const cardIds = new Set(cards.map(card => card.id));
+      const outsideQuestions = (current.human_action_cards ?? []).filter(card =>
+        card.kind === "foreman_question" && card.businessSystemId && card.businessSystemId !== unit && !cardIds.has(card.id));
       return {
         ...next,
         logs: keepLogs ? current.logs : next.logs,
         ...(!currentConversation && {
           talk: current.talk, foremanTurns: current.foremanTurns, foremanPlans: current.foremanPlans,
           pendingForemanReplies: current.pendingForemanReplies,
+          human_action_cards: fresh ? [...cards, ...outsideQuestions] : current.human_action_cards,
           foreman: { ...next.foreman, planMode: current.foreman.planMode },
         }),
       };
@@ -4824,6 +4831,13 @@ export function App(): ReactElement {
       }
       const normalized = `${type} ${String(eventData?.kind ?? "")}`.toLowerCase();
       try {
+        if (type.startsWith("human-action.") && activeWebScope()) {
+          // A paused conversation may need an upload or an answer for another
+          // unit. Use the same authorized set of cards as the factory drawer.
+          const next = await getBootstrap(undefined, signal);
+          if (!signal.aborted) setBootstrap(current => current ? { ...current, human_action_cards: next.human_action_cards } : current);
+          return;
+        }
         if (type === "harness.profile.saved" && eventData?.role === "operator") {
           if (activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
           const next = await getBootstrap(activeWebScope(), signal);
@@ -5536,7 +5550,7 @@ export function App(): ReactElement {
             onOpenSecret={setActiveSecret}
             onOpenCard={openActionCard}
             onOpenSettings={openSettingsSection}
-            onRefresh={retry}
+            onTurnChanged={rememberTurn}
             onNewSession={startNewForemanSession}
             onSetPlanMode={changePlanMode}
             onExecutePlan={runForemanPlan}

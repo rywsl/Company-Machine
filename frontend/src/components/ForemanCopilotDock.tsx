@@ -291,7 +291,7 @@ export function ForemanCopilotDock({
   onOpenSecret,
   onOpenCard,
   onOpenSettings,
-  onRefresh,
+  onTurnChanged,
   onNewSession,
   onSetPlanMode,
   onExecutePlan,
@@ -314,7 +314,7 @@ export function ForemanCopilotDock({
   onOpenSecret: (request: SecretRecord) => void;
   onOpenCard: (id: string) => void;
   onOpenSettings: (section?: string) => void;
-  onRefresh: () => Promise<void>;
+  onTurnChanged: (turn: ForemanTurn, event: string) => void;
   onNewSession: () => Promise<string>;
   onSetPlanMode: (enabled: boolean) => Promise<void>;
   onExecutePlan: (plan: ForemanPlan) => Promise<void>;
@@ -473,13 +473,13 @@ export function ForemanCopilotDock({
 
   const pause = async (id: string) => {
     setPausing(id);
-    try { await pauseForemanTurn(id); await onRefresh(); }
+    try { onTurnChanged((await pauseForemanTurn(id)).foremanTurn, "foreman.message.paused"); }
     finally { setPausing(undefined); }
   };
 
   const resume = async (id: string) => {
     setPausing(id);
-    try { await resumeForemanTurn(id); await onRefresh(); }
+    try { onTurnChanged((await resumeForemanTurn(id)).foremanTurn, "foreman.message.resumed"); }
     finally { setPausing(undefined); }
   };
 
