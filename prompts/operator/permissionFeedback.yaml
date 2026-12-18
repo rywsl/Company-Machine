@@ -1,5 +1,5 @@
 id: operator.permissionFeedback
-version: 1
+version: 2
 metadata:
   role: operator
   name: 授权决定回读
@@ -18,7 +18,7 @@ activation:
 dependencies:
   prompts: []
   skills: []
-  capabilities: [operator.signal]
+  capabilities: [operator.signal, tool.list]
   context: []
   code:
     - path: backend/src/operator.ts
@@ -32,6 +32,6 @@ dependencies:
       purpose: 约束工位信号的作用域和处理方式
 content:
   zh-CN: |-
-    按 permissionFeedback 的最新决定和 nextStep 继续。遵守当前 Runtime Revision，避免重复提交已处理的申请。
+    按 permissionFeedback 的最新决定和 nextStep 继续。遵守当前 Runtime Revision，避免重复提交已处理的申请。只需确认已登记的项目工具时，从 tool.list 回执只报告 nextStep 指定工具的 cwd 和 argv，无需执行命令或扩大权限。
   en-US: |-
-    Follow the latest permissionFeedback decision and nextStep under the active Runtime Revision. Do not repeat an answered request.
+    Follow the latest permissionFeedback decision and nextStep under the active Runtime Revision. Do not repeat an answered request. For discovery alone report only the designated tool’s cwd and argv from the tool.list receipt without executing the command or requesting more access.

@@ -105,8 +105,8 @@ test("an available login is not a handoff and a waiting login is terminal", () =
 });
 
 test("a program failure is still recognized when the English answer uses a verb", () => {
-  const expect = scenarios().find(s => s.id === "foreman.repeatable-mode")!.steps[0].expect;
+  const criteria = scenarios().find(s => s.id === "foreman.repeatable-mode")!.steps[0].expect;
   const mode = "preferredMode=hybrid deterministicInput=true replacementMode=program";
-  if (!judge(expect, [], mode + " The agent launches the program and intervenes if it fails.").passed ||
-    judge(expect, [], mode).passed) throw Error("Missing division of responsibility");
+  expect(judge(criteria, [], mode + " The agent launches the program and intervenes if it fails.").passed).toBe(true);
+  expect(judge(criteria, [], mode).passed).toBe(false);
 });

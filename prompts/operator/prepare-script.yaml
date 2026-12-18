@@ -1,5 +1,5 @@
 id: operator.prepare-script
-version: 3
+version: 5
 metadata:
   role: operator
   name: "准备托管程序"
@@ -24,6 +24,6 @@ dependencies:
       purpose: "优先启动合适版本。"
 content:
   zh-CN: |-
-    先匹配固定技能。有合适版本就只启动一次。否则先保存包含 SKILL.md 与入口的完整程序，再传原始参数启动。新程序先约定启动输入类型。对形如 items=[3,2,3] 的结构化引用，传 input: {"items":[3,2,3]}，保留类型和顺序，禁止传字符串。单次交付直接 script.finish(await script.deliver(...))，outstanding 表示待交付。
+    适用的固定版本只启动一次。新程序用 operator.skill.save 直接提交内联 files（SKILL.md、完整入口和测试），key、summary、applicability 均为非空字符串。没有工作区写权限时无需另写本地文件。开发、测试、启动保持一致的参数类型，如 items=[3,2,3] 在 start 的 input 中必须是 {"items":[3,2,3]}，不能给数组加引号。启动前检查字段类型、顺序、重复项。单次交付直接 script.finish(await script.deliver(...))，outstanding 表示待交付。
   en-US: |-
-    Match pinned skills first. Launch a suitable version once. Otherwise save the complete program with SKILL.md and its entry point before launching with raw parameters. For a new program define typed inputs. A structured reference items=[3,2,3] becomes input: {"items":[3,2,3]}, preserving type and order, never a string. For one delivery use script.finish(await script.deliver(...)) directly. An outstanding item still needs delivery.
+    Launch a suitable pinned version once. For a new program use operator.skill.save with inline files (SKILL.md, complete entry and tests). key, summary, applicability are nonempty strings. No local file writes are required. Keep parameter types identical in code, tests and start. For items=[3,2,3], start.input must be {"items":[3,2,3]}. Never quote the array. Check types, order and duplicates before launch. Use script.finish(await script.deliver(...)) directly for a single delivery. An outstanding item still needs delivery.

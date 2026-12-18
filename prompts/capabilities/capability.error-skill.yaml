@@ -1,5 +1,5 @@
 id: capability.error-skill
-version: 1
+version: 2
 metadata:
   role: operator
   name: 技能请求失败
@@ -26,6 +26,8 @@ dependencies:
       purpose: 读取工具请求并返回结构化回执
 content:
   zh-CN: |-
+    保存时 key、summary、applicability 均须为非空字符串，files 为 path 和 content 组成的对象数组。
     无法完成本次工位技能操作，请核对错误码和当前工位的技能权限。
   en-US: |-
+    For save, key, summary and applicability must be nonempty strings. files is an array of objects with path and content.
     Could not complete the skill operation. Check the error code and this Operator's skill permissions.
