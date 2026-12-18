@@ -21,6 +21,10 @@ test("stages the Foreman skill index, fragments and mailbox helper only for Fore
     expect(business).toMatch(/platform\.credential\.prompt.*profileId/);
     expect(business).toMatch(/browser\.authorization\.request.*already creates/);
     expect(business).toMatch(/browser\.authorization\.start.*mode=web.*accountName/);
+    for (const guide of [business, ...(["en-US", "zh-CN"] as const).flatMap(locale =>
+      [promptText(locale, "foreman.nativeBusinessContract"), promptText(locale, "foreman.businessSequence")])]) {
+      expect(guide).toMatch(/preferredMode=hybrid.*deterministicInput=true.*preferredMode=agent.*agentOnlyReason/);
+    }
     for (const guide of [business, promptText("en-US", "foreman.nativeBusinessContract"), promptText("zh-CN", "foreman.nativeBusinessContract")]) {
       expect(guide).toMatch(/systemInputs.*inputs.*schema\.type=string/);
       expect(guide).toMatch(/inputMode=manual.*inputMode=material.*parameters.*materialInputs/);
