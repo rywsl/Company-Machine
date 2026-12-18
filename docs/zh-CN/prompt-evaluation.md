@@ -24,6 +24,16 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 
 [角色清单](../../prompts/manifest.yaml)定义契约顺序和条件。[提示词规格](../../spec/system/prompts.md)说明双语字段、变量及依赖。修改提示词时在同一条 YAML 中维护 `zh-CN` 和 `en-US`，更新关联情景和版本。运行 `bun run prompt:index` 同步源码索引和三个外部技能镜像，再复查审计。请直接修改 YAML 源文件，生成的 `SKILL.md` 会被覆盖。提示词随 MAO 代码发布。
 
+### 离线核对网站分析指引
+
+```bash
+bun run prompt:inspect --id shared.site-review
+bun run prompt:dependencies --id shared.site-review
+bun test --no-env-file ./backend/tests/foreman-skill.test.ts
+```
+
+检查新建和优化工位的厂长指引是否都要求先用小样验证，按屏去重，再由 Operator 结合关注点逐条选读。测试还会检查两种语言下的实际挂载内容、任务来源、浏览器证据和登录回执说明。离线通过只说明指引已写入对应入口，无法证明模型会遵守、目标网站可用或业务已通过验收。
+
 ## 选择情景与断言
 
 | 等级 | 观察内容 | 示例情景 |

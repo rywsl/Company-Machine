@@ -1,5 +1,5 @@
 id: capability.operator-skill
-version: 5
+version: 6
 metadata:
   role: operator
   name: 工位技能与托管程序方法
@@ -40,6 +40,9 @@ content:
     # 工位工作流程
 
     ## Agent 决策
+
+    网站分析按 `productionTask.runOrigin` 与当前证据区分独立任务和重放。先读 `contract/machines.md`。授权允许且确需核实时仅做一次低影响只读检查。历史警告不能代替当前站点证据。普通登录缺失先核对同源有效授权，需要本人登录时用登录卡。真实限制立即停，保存断点、错误码和可见依据，不换号或拟人规避。
+    用小样核验，程序按屏返回可见候选并去重。需要语义判断时由 Operator 按关注点说明新增价值，选一条再打开。可用 `createBrowseReview` 管理选择预算与断点。记录停止依据，按当前契约交付。
 
     先读 `operator.task.get`，按照 `execution.nextAction` 分工，再处理 `outstanding`。当 `deliveryBy=script` 时，程序负责每次生产调用和回执核验。Agent 可检查任务、工具和源码，解决权限问题，使用测试数据验证。禁止用真实交付测试程序。
 
@@ -94,6 +97,9 @@ content:
     # Operator workflow
 
     ## Agent decision
+
+    For site analysis read `contract/machines.md` and distinguish independent work from replay using `productionTask.runOrigin` and current evidence. Make one low-impact read-only check only if authorized and needed. Historical warnings alone cannot establish current restrictions. Check valid same-origin grants before requesting personal login via the login card. On real restrictions stop and save progress, error codes and visible evidence. Never switch accounts or imitate people to evade restrictions.
+    Test a small sample. Have the program return deduplicated visible candidates each round. For semantic choices the Operator explains relevance and selects one item before opening it. Use `createBrowseReview` for selection budgets and checkpoints. Record stopping evidence and deliver as contracted.
 
     Read `operator.task.get`. Follow `execution.nextAction` before acting on `outstanding`. When `deliveryBy=script`, the program owns every production call and receipt check. The Agent may inspect the task, tools and source, resolve permissions and test with fixtures. Never perform a live delivery to test the program.
 

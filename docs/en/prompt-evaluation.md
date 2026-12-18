@@ -24,6 +24,16 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 
 The [role manifest](../../prompts/manifest.yaml) sets contract order and conditions. The [prompt specification](../../spec/system/prompts.md) describes fields, variables and dependencies. Maintain `zh-CN` and `en-US` together in each YAML record, updating the version and related scenarios. Run `bun run prompt:index` to regenerate the import index and three published skill files, then repeat the audit. Edit the YAML sources because generation overwrites `SKILL.md`. MAO ships prompts with its code.
 
+### Check site analysis guidance offline
+
+```bash
+bun run prompt:inspect --id shared.site-review
+bun run prompt:dependencies --id shared.site-review
+bun test --no-env-file ./backend/tests/foreman-skill.test.ts
+```
+
+Check that the Foreman tests new and revised units on small samples, with deduplication per view and one relevant selection at a time by the Operator. The test checks mounted instructions in both languages, including run origin, browser evidence and login receipts. Passing confirms where the guidance appears. Model behavior, site availability and business acceptance require separate evidence.
+
 ## Select scenarios and assertions
 
 | Level | What to observe | Example |

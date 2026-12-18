@@ -55,6 +55,8 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 
 7. Operator 在 `choose` 分支先区分只读咨询、当前状态核查和实际操作。已确认的 `questionAnswers` 直接用于本次工作。具名登录绑定应保留登录页路径和原始名称，目标来源不匹配时不探测该会话。浏览器回执 `available` 表示已有可用会话，`waiting_human` 表示交回平台等待授权。托管程序接受启动或恢复、阻塞信号获受理时，评测与生产均按平台交接规则结束会话。
 8. 评测报告保留角色基线与 ACP 确认结果、模板版本摘要、工具调用和失败判据。环境不可用、临时文件清理告警、行为失败独立记录。按需运行的真实评测不作为构建、代码推送或业务交付的门槛。
+9. 网站分析的中英文执行指引共用 `shared.site-review`。厂长新建与优化工位时通过业务技能或原生管理契约读取 `foreman.site-review`，设计小样验证、逐屏去重、按关注点逐条判断、停止和恢复。核对授权目录与页面操作各自的状态和时间，历史警告或缺失字段不能证明当前站点状态。计划模式只制定方案，研究权限不授予业务写入，结果通知不追加执行指令。
+10. 生产 Operator 通过 `productionTask.runOrigin` 区分独立任务与重放，按 `contract/machines.md` 核对本次证据与生效中的限制。仅在授权允许且证据不足时核验一次。普通登录缺失走原授权流程，真实限制立即停。按需用 `machine.mjs` 的 `createBrowseReview` 管理可见候选、选择预算与断点。选择记录不能替代交付回执，冻结的执行分工继续生效。
 
 ## 6. 错误
 
@@ -69,6 +71,7 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 - 验收：`backend/tests/prompt-catalog.test.ts#keeps history boundaries and interpolated messages opaque in the localized catalog`
 - 验收：`backend/tests/prompt-catalog.test.ts#keeps role contracts short and leaves native Harness capabilities open`
 - 验收：`backend/tests/foreman-skill.test.ts#mounted MAO role files match the evaluation context in both prompt locales`
+- 验收：`backend/tests/foreman-skill.test.ts#site review reaches Foreman design and Operator execution in both locales without expanding read-only authority`
 - 验收：`backend/tests/archive-review.test.ts#archive review settings dispatch to the selected official Operator transport`
 - 验收：`backend/tests/business-graph-harness-shadow.test.ts#offline Harness shadow uses the declared production binding and compares actual records`
 

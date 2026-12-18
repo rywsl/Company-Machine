@@ -7,6 +7,9 @@ description: Turn repeatable work into tested station skills. Launch once, recov
 
 ## Agent decision
 
+For site analysis read `contract/machines.md` and distinguish independent work from replay using `productionTask.runOrigin` and current evidence. Make one low-impact read-only check only if authorized and needed. Historical warnings alone cannot establish current restrictions. Check valid same-origin grants before requesting personal login via the login card. On real restrictions stop and save progress, error codes and visible evidence. Never switch accounts or imitate people to evade restrictions.
+Test a small sample. Have the program return deduplicated visible candidates each round. For semantic choices the Operator explains relevance and selects one item before opening it. Use `createBrowseReview` for selection budgets and checkpoints. Record stopping evidence and deliver as contracted.
+
 Read `operator.task.get`. Follow `execution.nextAction` before acting on `outstanding`. When `deliveryBy=script`, the program owns every production call and receipt check. The Agent may inspect the task, tools and source, resolve permissions and test with fixtures. Never perform a live delivery to test the program.
 
 - `finish` — report verified receipts. Do not deliver or launch again.

@@ -138,102 +138,104 @@ import p135 from "../../prompts/foreman/publish-sequence.yaml" with { type: "tex
 import p136 from "../../prompts/foreman/question.yaml" with { type: "text" };
 import p137 from "../../prompts/foreman/readOnlyContract.yaml" with { type: "text" };
 import p138 from "../../prompts/foreman/referenceContext.yaml" with { type: "text" };
-import p139 from "../../prompts/foreman/sourceTask.yaml" with { type: "text" };
-import p140 from "../../prompts/foreman/staleConstitutionDraft.yaml" with { type: "text" };
-import p141 from "../../prompts/foreman/systemSummary.yaml" with { type: "text" };
-import p142 from "../../prompts/foreman/task-layout.yaml" with { type: "text" };
-import p143 from "../../prompts/foreman/trustedContainer.yaml" with { type: "text" };
-import p144 from "../../prompts/foreman/uploadTask.yaml" with { type: "text" };
-import p145 from "../../prompts/foreman/workspace.yaml" with { type: "text" };
-import p146 from "../../prompts/management/browser.authorization.account-invalid.yaml" with { type: "text" };
-import p147 from "../../prompts/management/browser.authorization.account-name-required.yaml" with { type: "text" };
-import p148 from "../../prompts/management/browser.authorization.accountName.yaml" with { type: "text" };
-import p149 from "../../prompts/management/browser.authorization.already-requested.yaml" with { type: "text" };
-import p150 from "../../prompts/management/browser.authorization.arguments.yaml" with { type: "text" };
-import p151 from "../../prompts/management/browser.authorization.endpoint.yaml" with { type: "text" };
-import p152 from "../../prompts/management/browser.authorization.invalid.yaml" with { type: "text" };
-import p153 from "../../prompts/management/browser.authorization.name.yaml" with { type: "text" };
-import p154 from "../../prompts/management/browser.authorization.start.yaml" with { type: "text" };
-import p155 from "../../prompts/management/business.architecture.validate.architecture.yaml" with { type: "text" };
-import p156 from "../../prompts/management/business.architecture.validate.yaml" with { type: "text" };
-import p157 from "../../prompts/management/business.artifact.record.yaml" with { type: "text" };
-import p158 from "../../prompts/management/business.graph.architecture.yaml" with { type: "text" };
-import p159 from "../../prompts/management/business.graph.expectedRevision.yaml" with { type: "text" };
-import p160 from "../../prompts/management/business.graph.graph.yaml" with { type: "text" };
-import p161 from "../../prompts/management/business.graph.yaml" with { type: "text" };
-import p162 from "../../prompts/management/business.material.register.yaml" with { type: "text" };
-import p163 from "../../prompts/management/business.operator.ensure.yaml" with { type: "text" };
-import p164 from "../../prompts/management/business.question.answer.yaml" with { type: "text" };
-import p165 from "../../prompts/management/business.run.parameters.yaml" with { type: "text" };
-import p166 from "../../prompts/management/business.run.rebuild.yaml" with { type: "text" };
-import p167 from "../../prompts/management/business.run.yaml" with { type: "text" };
-import p168 from "../../prompts/management/business.unit.declare.yaml" with { type: "text" };
-import p169 from "../../prompts/management/example.browser.authorization.start.accountName.yaml" with { type: "text" };
-import p170 from "../../prompts/management/example.business.artifact.record.summary.yaml" with { type: "text" };
-import p171 from "../../prompts/management/example.business.material.register.summary.yaml" with { type: "text" };
-import p172 from "../../prompts/management/example.business.operator.ensure.name.yaml" with { type: "text" };
-import p173 from "../../prompts/management/example.business.unit.declare.name.yaml" with { type: "text" };
-import p174 from "../../prompts/management/example.business.unit.declare.purpose.yaml" with { type: "text" };
-import p175 from "../../prompts/management/machine.dev.request.yaml" with { type: "text" };
-import p176 from "../../prompts/management/machine.gateway.settings.configure.yaml" with { type: "text" };
-import p177 from "../../prompts/management/machine.gateway.settings.get.yaml" with { type: "text" };
-import p178 from "../../prompts/management/operator.signal.yaml" with { type: "text" };
-import p179 from "../../prompts/management/platform.credential.prompt.yaml" with { type: "text" };
-import p180 from "../../prompts/management/production.error.yaml" with { type: "text" };
-import p181 from "../../prompts/management/production.format.yaml" with { type: "text" };
-import p182 from "../../prompts/management/research.browser.open.yaml" with { type: "text" };
-import p183 from "../../prompts/management/resource.account-unavailable.yaml" with { type: "text" };
-import p184 from "../../prompts/management/resource.arguments.yaml" with { type: "text" };
-import p185 from "../../prompts/management/resource.machine-unavailable.yaml" with { type: "text" };
-import p186 from "../../prompts/management/resource.name-invalid.yaml" with { type: "text" };
-import p187 from "../../prompts/management/resource.name.yaml" with { type: "text" };
-import p188 from "../../prompts/management/resource.request-invalid.yaml" with { type: "text" };
-import p189 from "../../prompts/management/resource.resolve.yaml" with { type: "text" };
-import p190 from "../../prompts/management/resource.secret-unavailable.yaml" with { type: "text" };
-import p191 from "../../prompts/management/resource.signal-unavailable.yaml" with { type: "text" };
-import p192 from "../../prompts/management/resource.target-unavailable.yaml" with { type: "text" };
-import p193 from "../../prompts/manifest.yaml" with { type: "text" };
-import p194 from "../../prompts/operator/already-delivered.yaml" with { type: "text" };
-import p195 from "../../prompts/operator/choose.yaml" with { type: "text" };
-import p196 from "../../prompts/operator/complete.yaml" with { type: "text" };
-import p197 from "../../prompts/operator/contract.yaml" with { type: "text" };
-import p198 from "../../prompts/operator/developerContract.yaml" with { type: "text" };
-import p199 from "../../prompts/operator/developerTask.yaml" with { type: "text" };
-import p200 from "../../prompts/operator/diagnose.yaml" with { type: "text" };
-import p201 from "../../prompts/operator/experience.yaml" with { type: "text" };
-import p202 from "../../prompts/operator/inputs.yaml" with { type: "text" };
-import p203 from "../../prompts/operator/invalid-login.yaml" with { type: "text" };
-import p204 from "../../prompts/operator/invalid-signal.yaml" with { type: "text" };
-import p205 from "../../prompts/operator/kernelBound.yaml" with { type: "text" };
-import p206 from "../../prompts/operator/kernelUnbound.yaml" with { type: "text" };
-import p207 from "../../prompts/operator/login-machine.yaml" with { type: "text" };
-import p208 from "../../prompts/operator/machine-account.yaml" with { type: "text" };
-import p209 from "../../prompts/operator/machine-binding.yaml" with { type: "text" };
-import p210 from "../../prompts/operator/machine-help.yaml" with { type: "text" };
-import p211 from "../../prompts/operator/machine-products.yaml" with { type: "text" };
-import p212 from "../../prompts/operator/machine-publish.yaml" with { type: "text" };
-import p213 from "../../prompts/operator/machine-runtime.yaml" with { type: "text" };
-import p214 from "../../prompts/operator/outputGate.yaml" with { type: "text" };
-import p215 from "../../prompts/operator/permissionFeedback.yaml" with { type: "text" };
-import p216 from "../../prompts/operator/pinned.yaml" with { type: "text" };
-import p217 from "../../prompts/operator/prepare-script.yaml" with { type: "text" };
-import p218 from "../../prompts/operator/program-blocked.yaml" with { type: "text" };
-import p219 from "../../prompts/operator/program-invalid.yaml" with { type: "text" };
-import p220 from "../../prompts/operator/receipts-missing.yaml" with { type: "text" };
-import p221 from "../../prompts/operator/received.yaml" with { type: "text" };
-import p222 from "../../prompts/operator/repair-required.yaml" with { type: "text" };
-import p223 from "../../prompts/operator/requirements.yaml" with { type: "text" };
-import p224 from "../../prompts/operator/resume.yaml" with { type: "text" };
-import p225 from "../../prompts/operator/review-rejected.yaml" with { type: "text" };
-import p226 from "../../prompts/operator/script-repair.yaml" with { type: "text" };
-import p227 from "../../prompts/operator/script-required.yaml" with { type: "text" };
-import p228 from "../../prompts/operator/skillTrial.yaml" with { type: "text" };
-import p229 from "../../prompts/operator/stage.yaml" with { type: "text" };
-import p230 from "../../prompts/operator/task-layout.yaml" with { type: "text" };
-import p231 from "../../prompts/operator/task.yaml" with { type: "text" };
-import p232 from "../../prompts/shared/continue.yaml" with { type: "text" };
-import p233 from "../../prompts/shared/harness.yaml" with { type: "text" };
-import p234 from "../../prompts/shared/run-already-rebuilt.yaml" with { type: "text" };
+import p139 from "../../prompts/foreman/site-review.yaml" with { type: "text" };
+import p140 from "../../prompts/foreman/sourceTask.yaml" with { type: "text" };
+import p141 from "../../prompts/foreman/staleConstitutionDraft.yaml" with { type: "text" };
+import p142 from "../../prompts/foreman/systemSummary.yaml" with { type: "text" };
+import p143 from "../../prompts/foreman/task-layout.yaml" with { type: "text" };
+import p144 from "../../prompts/foreman/trustedContainer.yaml" with { type: "text" };
+import p145 from "../../prompts/foreman/uploadTask.yaml" with { type: "text" };
+import p146 from "../../prompts/foreman/workspace.yaml" with { type: "text" };
+import p147 from "../../prompts/management/browser.authorization.account-invalid.yaml" with { type: "text" };
+import p148 from "../../prompts/management/browser.authorization.account-name-required.yaml" with { type: "text" };
+import p149 from "../../prompts/management/browser.authorization.accountName.yaml" with { type: "text" };
+import p150 from "../../prompts/management/browser.authorization.already-requested.yaml" with { type: "text" };
+import p151 from "../../prompts/management/browser.authorization.arguments.yaml" with { type: "text" };
+import p152 from "../../prompts/management/browser.authorization.endpoint.yaml" with { type: "text" };
+import p153 from "../../prompts/management/browser.authorization.invalid.yaml" with { type: "text" };
+import p154 from "../../prompts/management/browser.authorization.name.yaml" with { type: "text" };
+import p155 from "../../prompts/management/browser.authorization.start.yaml" with { type: "text" };
+import p156 from "../../prompts/management/business.architecture.validate.architecture.yaml" with { type: "text" };
+import p157 from "../../prompts/management/business.architecture.validate.yaml" with { type: "text" };
+import p158 from "../../prompts/management/business.artifact.record.yaml" with { type: "text" };
+import p159 from "../../prompts/management/business.graph.architecture.yaml" with { type: "text" };
+import p160 from "../../prompts/management/business.graph.expectedRevision.yaml" with { type: "text" };
+import p161 from "../../prompts/management/business.graph.graph.yaml" with { type: "text" };
+import p162 from "../../prompts/management/business.graph.yaml" with { type: "text" };
+import p163 from "../../prompts/management/business.material.register.yaml" with { type: "text" };
+import p164 from "../../prompts/management/business.operator.ensure.yaml" with { type: "text" };
+import p165 from "../../prompts/management/business.question.answer.yaml" with { type: "text" };
+import p166 from "../../prompts/management/business.run.parameters.yaml" with { type: "text" };
+import p167 from "../../prompts/management/business.run.rebuild.yaml" with { type: "text" };
+import p168 from "../../prompts/management/business.run.yaml" with { type: "text" };
+import p169 from "../../prompts/management/business.unit.declare.yaml" with { type: "text" };
+import p170 from "../../prompts/management/example.browser.authorization.start.accountName.yaml" with { type: "text" };
+import p171 from "../../prompts/management/example.business.artifact.record.summary.yaml" with { type: "text" };
+import p172 from "../../prompts/management/example.business.material.register.summary.yaml" with { type: "text" };
+import p173 from "../../prompts/management/example.business.operator.ensure.name.yaml" with { type: "text" };
+import p174 from "../../prompts/management/example.business.unit.declare.name.yaml" with { type: "text" };
+import p175 from "../../prompts/management/example.business.unit.declare.purpose.yaml" with { type: "text" };
+import p176 from "../../prompts/management/machine.dev.request.yaml" with { type: "text" };
+import p177 from "../../prompts/management/machine.gateway.settings.configure.yaml" with { type: "text" };
+import p178 from "../../prompts/management/machine.gateway.settings.get.yaml" with { type: "text" };
+import p179 from "../../prompts/management/operator.signal.yaml" with { type: "text" };
+import p180 from "../../prompts/management/platform.credential.prompt.yaml" with { type: "text" };
+import p181 from "../../prompts/management/production.error.yaml" with { type: "text" };
+import p182 from "../../prompts/management/production.format.yaml" with { type: "text" };
+import p183 from "../../prompts/management/research.browser.open.yaml" with { type: "text" };
+import p184 from "../../prompts/management/resource.account-unavailable.yaml" with { type: "text" };
+import p185 from "../../prompts/management/resource.arguments.yaml" with { type: "text" };
+import p186 from "../../prompts/management/resource.machine-unavailable.yaml" with { type: "text" };
+import p187 from "../../prompts/management/resource.name-invalid.yaml" with { type: "text" };
+import p188 from "../../prompts/management/resource.name.yaml" with { type: "text" };
+import p189 from "../../prompts/management/resource.request-invalid.yaml" with { type: "text" };
+import p190 from "../../prompts/management/resource.resolve.yaml" with { type: "text" };
+import p191 from "../../prompts/management/resource.secret-unavailable.yaml" with { type: "text" };
+import p192 from "../../prompts/management/resource.signal-unavailable.yaml" with { type: "text" };
+import p193 from "../../prompts/management/resource.target-unavailable.yaml" with { type: "text" };
+import p194 from "../../prompts/manifest.yaml" with { type: "text" };
+import p195 from "../../prompts/operator/already-delivered.yaml" with { type: "text" };
+import p196 from "../../prompts/operator/choose.yaml" with { type: "text" };
+import p197 from "../../prompts/operator/complete.yaml" with { type: "text" };
+import p198 from "../../prompts/operator/contract.yaml" with { type: "text" };
+import p199 from "../../prompts/operator/developerContract.yaml" with { type: "text" };
+import p200 from "../../prompts/operator/developerTask.yaml" with { type: "text" };
+import p201 from "../../prompts/operator/diagnose.yaml" with { type: "text" };
+import p202 from "../../prompts/operator/experience.yaml" with { type: "text" };
+import p203 from "../../prompts/operator/inputs.yaml" with { type: "text" };
+import p204 from "../../prompts/operator/invalid-login.yaml" with { type: "text" };
+import p205 from "../../prompts/operator/invalid-signal.yaml" with { type: "text" };
+import p206 from "../../prompts/operator/kernelBound.yaml" with { type: "text" };
+import p207 from "../../prompts/operator/kernelUnbound.yaml" with { type: "text" };
+import p208 from "../../prompts/operator/login-machine.yaml" with { type: "text" };
+import p209 from "../../prompts/operator/machine-account.yaml" with { type: "text" };
+import p210 from "../../prompts/operator/machine-binding.yaml" with { type: "text" };
+import p211 from "../../prompts/operator/machine-help.yaml" with { type: "text" };
+import p212 from "../../prompts/operator/machine-products.yaml" with { type: "text" };
+import p213 from "../../prompts/operator/machine-publish.yaml" with { type: "text" };
+import p214 from "../../prompts/operator/machine-runtime.yaml" with { type: "text" };
+import p215 from "../../prompts/operator/outputGate.yaml" with { type: "text" };
+import p216 from "../../prompts/operator/permissionFeedback.yaml" with { type: "text" };
+import p217 from "../../prompts/operator/pinned.yaml" with { type: "text" };
+import p218 from "../../prompts/operator/prepare-script.yaml" with { type: "text" };
+import p219 from "../../prompts/operator/program-blocked.yaml" with { type: "text" };
+import p220 from "../../prompts/operator/program-invalid.yaml" with { type: "text" };
+import p221 from "../../prompts/operator/receipts-missing.yaml" with { type: "text" };
+import p222 from "../../prompts/operator/received.yaml" with { type: "text" };
+import p223 from "../../prompts/operator/repair-required.yaml" with { type: "text" };
+import p224 from "../../prompts/operator/requirements.yaml" with { type: "text" };
+import p225 from "../../prompts/operator/resume.yaml" with { type: "text" };
+import p226 from "../../prompts/operator/review-rejected.yaml" with { type: "text" };
+import p227 from "../../prompts/operator/script-repair.yaml" with { type: "text" };
+import p228 from "../../prompts/operator/script-required.yaml" with { type: "text" };
+import p229 from "../../prompts/operator/skillTrial.yaml" with { type: "text" };
+import p230 from "../../prompts/operator/stage.yaml" with { type: "text" };
+import p231 from "../../prompts/operator/task-layout.yaml" with { type: "text" };
+import p232 from "../../prompts/operator/task.yaml" with { type: "text" };
+import p233 from "../../prompts/shared/continue.yaml" with { type: "text" };
+import p234 from "../../prompts/shared/harness.yaml" with { type: "text" };
+import p235 from "../../prompts/shared/run-already-rebuilt.yaml" with { type: "text" };
+import p236 from "../../prompts/shared/site-review.yaml" with { type: "text" };
 export const promptResources: Record<string, string> = {
   "prompts/auxiliary/archive-review.yaml": p0,
   "prompts/auxiliary/change-review-mailbox.yaml": p1,
@@ -374,100 +376,102 @@ export const promptResources: Record<string, string> = {
   "prompts/foreman/question.yaml": p136,
   "prompts/foreman/readOnlyContract.yaml": p137,
   "prompts/foreman/referenceContext.yaml": p138,
-  "prompts/foreman/sourceTask.yaml": p139,
-  "prompts/foreman/staleConstitutionDraft.yaml": p140,
-  "prompts/foreman/systemSummary.yaml": p141,
-  "prompts/foreman/task-layout.yaml": p142,
-  "prompts/foreman/trustedContainer.yaml": p143,
-  "prompts/foreman/uploadTask.yaml": p144,
-  "prompts/foreman/workspace.yaml": p145,
-  "prompts/management/browser.authorization.account-invalid.yaml": p146,
-  "prompts/management/browser.authorization.account-name-required.yaml": p147,
-  "prompts/management/browser.authorization.accountName.yaml": p148,
-  "prompts/management/browser.authorization.already-requested.yaml": p149,
-  "prompts/management/browser.authorization.arguments.yaml": p150,
-  "prompts/management/browser.authorization.endpoint.yaml": p151,
-  "prompts/management/browser.authorization.invalid.yaml": p152,
-  "prompts/management/browser.authorization.name.yaml": p153,
-  "prompts/management/browser.authorization.start.yaml": p154,
-  "prompts/management/business.architecture.validate.architecture.yaml": p155,
-  "prompts/management/business.architecture.validate.yaml": p156,
-  "prompts/management/business.artifact.record.yaml": p157,
-  "prompts/management/business.graph.architecture.yaml": p158,
-  "prompts/management/business.graph.expectedRevision.yaml": p159,
-  "prompts/management/business.graph.graph.yaml": p160,
-  "prompts/management/business.graph.yaml": p161,
-  "prompts/management/business.material.register.yaml": p162,
-  "prompts/management/business.operator.ensure.yaml": p163,
-  "prompts/management/business.question.answer.yaml": p164,
-  "prompts/management/business.run.parameters.yaml": p165,
-  "prompts/management/business.run.rebuild.yaml": p166,
-  "prompts/management/business.run.yaml": p167,
-  "prompts/management/business.unit.declare.yaml": p168,
-  "prompts/management/example.browser.authorization.start.accountName.yaml": p169,
-  "prompts/management/example.business.artifact.record.summary.yaml": p170,
-  "prompts/management/example.business.material.register.summary.yaml": p171,
-  "prompts/management/example.business.operator.ensure.name.yaml": p172,
-  "prompts/management/example.business.unit.declare.name.yaml": p173,
-  "prompts/management/example.business.unit.declare.purpose.yaml": p174,
-  "prompts/management/machine.dev.request.yaml": p175,
-  "prompts/management/machine.gateway.settings.configure.yaml": p176,
-  "prompts/management/machine.gateway.settings.get.yaml": p177,
-  "prompts/management/operator.signal.yaml": p178,
-  "prompts/management/platform.credential.prompt.yaml": p179,
-  "prompts/management/production.error.yaml": p180,
-  "prompts/management/production.format.yaml": p181,
-  "prompts/management/research.browser.open.yaml": p182,
-  "prompts/management/resource.account-unavailable.yaml": p183,
-  "prompts/management/resource.arguments.yaml": p184,
-  "prompts/management/resource.machine-unavailable.yaml": p185,
-  "prompts/management/resource.name-invalid.yaml": p186,
-  "prompts/management/resource.name.yaml": p187,
-  "prompts/management/resource.request-invalid.yaml": p188,
-  "prompts/management/resource.resolve.yaml": p189,
-  "prompts/management/resource.secret-unavailable.yaml": p190,
-  "prompts/management/resource.signal-unavailable.yaml": p191,
-  "prompts/management/resource.target-unavailable.yaml": p192,
-  "prompts/manifest.yaml": p193,
-  "prompts/operator/already-delivered.yaml": p194,
-  "prompts/operator/choose.yaml": p195,
-  "prompts/operator/complete.yaml": p196,
-  "prompts/operator/contract.yaml": p197,
-  "prompts/operator/developerContract.yaml": p198,
-  "prompts/operator/developerTask.yaml": p199,
-  "prompts/operator/diagnose.yaml": p200,
-  "prompts/operator/experience.yaml": p201,
-  "prompts/operator/inputs.yaml": p202,
-  "prompts/operator/invalid-login.yaml": p203,
-  "prompts/operator/invalid-signal.yaml": p204,
-  "prompts/operator/kernelBound.yaml": p205,
-  "prompts/operator/kernelUnbound.yaml": p206,
-  "prompts/operator/login-machine.yaml": p207,
-  "prompts/operator/machine-account.yaml": p208,
-  "prompts/operator/machine-binding.yaml": p209,
-  "prompts/operator/machine-help.yaml": p210,
-  "prompts/operator/machine-products.yaml": p211,
-  "prompts/operator/machine-publish.yaml": p212,
-  "prompts/operator/machine-runtime.yaml": p213,
-  "prompts/operator/outputGate.yaml": p214,
-  "prompts/operator/permissionFeedback.yaml": p215,
-  "prompts/operator/pinned.yaml": p216,
-  "prompts/operator/prepare-script.yaml": p217,
-  "prompts/operator/program-blocked.yaml": p218,
-  "prompts/operator/program-invalid.yaml": p219,
-  "prompts/operator/receipts-missing.yaml": p220,
-  "prompts/operator/received.yaml": p221,
-  "prompts/operator/repair-required.yaml": p222,
-  "prompts/operator/requirements.yaml": p223,
-  "prompts/operator/resume.yaml": p224,
-  "prompts/operator/review-rejected.yaml": p225,
-  "prompts/operator/script-repair.yaml": p226,
-  "prompts/operator/script-required.yaml": p227,
-  "prompts/operator/skillTrial.yaml": p228,
-  "prompts/operator/stage.yaml": p229,
-  "prompts/operator/task-layout.yaml": p230,
-  "prompts/operator/task.yaml": p231,
-  "prompts/shared/continue.yaml": p232,
-  "prompts/shared/harness.yaml": p233,
-  "prompts/shared/run-already-rebuilt.yaml": p234,
+  "prompts/foreman/site-review.yaml": p139,
+  "prompts/foreman/sourceTask.yaml": p140,
+  "prompts/foreman/staleConstitutionDraft.yaml": p141,
+  "prompts/foreman/systemSummary.yaml": p142,
+  "prompts/foreman/task-layout.yaml": p143,
+  "prompts/foreman/trustedContainer.yaml": p144,
+  "prompts/foreman/uploadTask.yaml": p145,
+  "prompts/foreman/workspace.yaml": p146,
+  "prompts/management/browser.authorization.account-invalid.yaml": p147,
+  "prompts/management/browser.authorization.account-name-required.yaml": p148,
+  "prompts/management/browser.authorization.accountName.yaml": p149,
+  "prompts/management/browser.authorization.already-requested.yaml": p150,
+  "prompts/management/browser.authorization.arguments.yaml": p151,
+  "prompts/management/browser.authorization.endpoint.yaml": p152,
+  "prompts/management/browser.authorization.invalid.yaml": p153,
+  "prompts/management/browser.authorization.name.yaml": p154,
+  "prompts/management/browser.authorization.start.yaml": p155,
+  "prompts/management/business.architecture.validate.architecture.yaml": p156,
+  "prompts/management/business.architecture.validate.yaml": p157,
+  "prompts/management/business.artifact.record.yaml": p158,
+  "prompts/management/business.graph.architecture.yaml": p159,
+  "prompts/management/business.graph.expectedRevision.yaml": p160,
+  "prompts/management/business.graph.graph.yaml": p161,
+  "prompts/management/business.graph.yaml": p162,
+  "prompts/management/business.material.register.yaml": p163,
+  "prompts/management/business.operator.ensure.yaml": p164,
+  "prompts/management/business.question.answer.yaml": p165,
+  "prompts/management/business.run.parameters.yaml": p166,
+  "prompts/management/business.run.rebuild.yaml": p167,
+  "prompts/management/business.run.yaml": p168,
+  "prompts/management/business.unit.declare.yaml": p169,
+  "prompts/management/example.browser.authorization.start.accountName.yaml": p170,
+  "prompts/management/example.business.artifact.record.summary.yaml": p171,
+  "prompts/management/example.business.material.register.summary.yaml": p172,
+  "prompts/management/example.business.operator.ensure.name.yaml": p173,
+  "prompts/management/example.business.unit.declare.name.yaml": p174,
+  "prompts/management/example.business.unit.declare.purpose.yaml": p175,
+  "prompts/management/machine.dev.request.yaml": p176,
+  "prompts/management/machine.gateway.settings.configure.yaml": p177,
+  "prompts/management/machine.gateway.settings.get.yaml": p178,
+  "prompts/management/operator.signal.yaml": p179,
+  "prompts/management/platform.credential.prompt.yaml": p180,
+  "prompts/management/production.error.yaml": p181,
+  "prompts/management/production.format.yaml": p182,
+  "prompts/management/research.browser.open.yaml": p183,
+  "prompts/management/resource.account-unavailable.yaml": p184,
+  "prompts/management/resource.arguments.yaml": p185,
+  "prompts/management/resource.machine-unavailable.yaml": p186,
+  "prompts/management/resource.name-invalid.yaml": p187,
+  "prompts/management/resource.name.yaml": p188,
+  "prompts/management/resource.request-invalid.yaml": p189,
+  "prompts/management/resource.resolve.yaml": p190,
+  "prompts/management/resource.secret-unavailable.yaml": p191,
+  "prompts/management/resource.signal-unavailable.yaml": p192,
+  "prompts/management/resource.target-unavailable.yaml": p193,
+  "prompts/manifest.yaml": p194,
+  "prompts/operator/already-delivered.yaml": p195,
+  "prompts/operator/choose.yaml": p196,
+  "prompts/operator/complete.yaml": p197,
+  "prompts/operator/contract.yaml": p198,
+  "prompts/operator/developerContract.yaml": p199,
+  "prompts/operator/developerTask.yaml": p200,
+  "prompts/operator/diagnose.yaml": p201,
+  "prompts/operator/experience.yaml": p202,
+  "prompts/operator/inputs.yaml": p203,
+  "prompts/operator/invalid-login.yaml": p204,
+  "prompts/operator/invalid-signal.yaml": p205,
+  "prompts/operator/kernelBound.yaml": p206,
+  "prompts/operator/kernelUnbound.yaml": p207,
+  "prompts/operator/login-machine.yaml": p208,
+  "prompts/operator/machine-account.yaml": p209,
+  "prompts/operator/machine-binding.yaml": p210,
+  "prompts/operator/machine-help.yaml": p211,
+  "prompts/operator/machine-products.yaml": p212,
+  "prompts/operator/machine-publish.yaml": p213,
+  "prompts/operator/machine-runtime.yaml": p214,
+  "prompts/operator/outputGate.yaml": p215,
+  "prompts/operator/permissionFeedback.yaml": p216,
+  "prompts/operator/pinned.yaml": p217,
+  "prompts/operator/prepare-script.yaml": p218,
+  "prompts/operator/program-blocked.yaml": p219,
+  "prompts/operator/program-invalid.yaml": p220,
+  "prompts/operator/receipts-missing.yaml": p221,
+  "prompts/operator/received.yaml": p222,
+  "prompts/operator/repair-required.yaml": p223,
+  "prompts/operator/requirements.yaml": p224,
+  "prompts/operator/resume.yaml": p225,
+  "prompts/operator/review-rejected.yaml": p226,
+  "prompts/operator/script-repair.yaml": p227,
+  "prompts/operator/script-required.yaml": p228,
+  "prompts/operator/skillTrial.yaml": p229,
+  "prompts/operator/stage.yaml": p230,
+  "prompts/operator/task-layout.yaml": p231,
+  "prompts/operator/task.yaml": p232,
+  "prompts/shared/continue.yaml": p233,
+  "prompts/shared/harness.yaml": p234,
+  "prompts/shared/run-already-rebuilt.yaml": p235,
+  "prompts/shared/site-review.yaml": p236,
 };

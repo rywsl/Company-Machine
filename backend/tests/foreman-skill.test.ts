@@ -5,6 +5,8 @@ import { expect, test } from "bun:test";
 import { foremanQuestionFromSignal, openForemanMailbox } from "../src/foreman-mailbox";
 import { platformPromptFiles, writePlatformContract } from "../src/platform-contract";
 import { promptText } from "../src/prompt-catalog";
+import { foremanContract, operatorContract } from "../src/prompt-composition";
+import { renderPrompt } from "../src/prompt-library";
 
 test("stages the Foreman skill index, fragments and mailbox helper only for Foreman", () => {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-skill-"));
@@ -64,6 +66,56 @@ test("mounted MAO role files match the evaluation context in both prompt locales
         expect(existsSync(join(directory, "machine.mjs"))).toBe(role !== "foreman");
         expect(existsSync(join(directory, "contract", "foreman"))).toBe(role === "foreman");
       }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("site review reaches Foreman design and Operator execution in both locales without expanding read-only authority", () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-site-review-"));
+  try {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const zh = locale === "zh-CN";
+      const shared = renderPrompt("shared.site-review", locale);
+      expect(shared).toContain(zh ? "选一条再打开" : "selects one before opening");
+      expect(shared).toContain(zh ? "一次低影响只读检查" : "one low-impact read-only check");
+      expect(shared).toContain(zh ? "立即停止访问" : "Stop access on real restrictions");
+      const facts = { mailbox: true, mounted: true, container: false, intake: true, authored: true, development: false };
+      const execute = foremanContract(locale, { ...facts, mode: "execute" });
+      expect(execute).toContain("contract/foreman/business.md");
+      expect(execute).toContain(zh ? "新建或优化网站分析工位" : "new or revised site analyzers");
+      const files = platformPromptFiles("foreman", locale);
+      const native = foremanContract(locale, { ...facts, mode: "execute", mailbox: false, mounted: false });
+      for (const guide of [native, files["contract/foreman/business.md"]]) {
+        expect(guide).toContain(shared);
+        expect(guide).toContain(zh ? "新建或优化已有网站分析工位" : "new and existing site analyzers");
+        expect(guide).toMatch(/preferredMode=agent.*agentOnlyReason/);
+        expect(guide).toMatch(/evidence\.browser\.directory.*evidence\.browser\.page.*status.*error/);
+        expect(guide).toContain(zh ? "字段缺失不能证明未访问" : "Missing fields cannot prove no access");
+      }
+      const plan = foremanContract(locale, { ...facts, mode: "plan" });
+      expect(plan).toContain(zh ? "只读" : "read-only");
+      expect(plan).toContain(zh ? "小样验证" : "samples");
+      expect(plan).toContain("<proposed_plan>");
+      const result = foremanContract(locale, { ...facts, mode: "result" });
+      expect(result).not.toContain("contract/foreman/business.md");
+      for (const guide of [plan, result, files["contract/foreman/research.md"]]) expect(guide).not.toContain(shared);
+      const operator = operatorContract(locale, { mode: "production", mailbox: true, machines: true, skills: true,
+        pinned: false, trial: false, feedback: false, resuming: false });
+      expect(operator).toContain("productionTask.runOrigin");
+      expect(operator).toContain("contract/machines.md");
+      expect(operator).toContain("execution.deliveryBy=script");
+      const directory = writePlatformContract(join(root, locale), "operator", locale);
+      const machines = readFileSync(join(directory, "contract", "machines.md"), "utf8");
+      expect(machines).toContain(shared);
+      expect(machines).toMatch(/kind=independent.*trigger=web.*retry.*rebuild.*verification.*unknown/);
+      expect(machines).toMatch(/createBrowseReview.*review\.offer.*review\.choose.*review\.checkpoint\(\)/);
+      expect(machines).toContain("status=waiting_human");
+      expect(machines).toMatch(/status=available.*sessionId.*reauthorize:true/);
+      expect(readFileSync(join(directory, "machine.mjs"), "utf8")).toContain("export function createBrowseReview");
+      expect(files["contract/skills.md"]).toContain("createBrowseReview");
+      expect(renderPrompt("foreman.external-skill", locale)).toContain("evidence.browser.page");
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

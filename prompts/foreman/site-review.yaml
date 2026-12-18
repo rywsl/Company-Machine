@@ -1,0 +1,33 @@
+id: foreman.site-review
+version: 1
+metadata:
+  role: foreman
+  name: 网站分析工位设计与证据
+  category: guidance
+description:
+  scenario: 厂长在邮箱或原生管理模式下新建、调整或排查网站分析工位。
+  purpose: 在两种管理入口保持相同的逐轮决策、交付和证据要求。
+  expected_effect: 厂长按任务与授权设计分工，按当前回执判断风险。
+behavior:
+  expected: ["使用小样验证去重、停止与恢复。"]
+  prohibited: ["把查询授权目录或历史警告当作本次站点限制的证明。"]
+activation:
+  all: []
+dependencies:
+  prompts: [shared.site-review]
+  skills: []
+  capabilities: [business.run.show]
+  context: []
+  code:
+    - path: backend/src/run-work-log.ts
+      symbol: readOperatorEvidence
+      purpose: 提供本次尝试中授权目录和页面操作的独立回执
+content:
+  zh-CN: |-
+    新建或优化已有网站分析工位时，先读现有设计、实现、技能和最近一次证据，缺失时从需求建立基线。让 Machine 分步返回候选、读取选中详情并交付。每轮需要语义判断时声明 preferredMode=agent 并写明 agentOnlyReason。保留原输入与验收，先用离线样本验证去重、停止与恢复。
+    {{>shared.site-review}}
+    区分独立新任务与重试、重建、验证。依据本次授权、回执和仍生效的限制判断。历史警告不能代替当前证据。evidence.browser.directory 记录授权目录查询，evidence.browser.page 记录页面操作尝试。核对 at、tool、status、error 和本次可见提示。目录查询或失败的页面操作都不能证明已读到页面，字段缺失不能证明未访问。
+  en-US: |-
+    For new and existing site analyzers inspect the design, implementation, skills and latest evidence where available. Start from requirements when absent. Design separate Machine steps to return candidates, read a selected detail and deliver. For per-round semantic judgment use preferredMode=agent and explain agentOnlyReason. Preserve inputs and acceptance. Test deduplication, stopping and recovery on offline samples first.
+    {{>shared.site-review}}
+    Distinguish independent work from retries, rebuilds and verification. Respect current authorization and active limits. Historical warnings alone cannot establish present risk. evidence.browser.directory records a grant lookup and evidence.browser.page a page operation attempt. Check at, tool, status, error and current notices. A lookup or failed operation cannot establish a successful page read. Missing fields cannot prove no access occurred.
