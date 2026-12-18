@@ -2469,7 +2469,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (runMatch && request.method === "GET") {
       const run = store.getBusinessRun(runMatch[1]);
       if (!run) return response({ error: "business run was not found" }, 404);
-      return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun) });
+      const recovery = (await runRecoveryWindow(store.db, { items: [run] })).get(run.id);
+      return response({ ...publicBusinessRun(run), recovery, units: store.listUnitRuns(run.id).map(publicUnitRun) });
     }
     const dispatchRunMatch = url.pathname.match(/^\/api\/v1\/runs\/([^/]+)\/dispatch$/);
     if (dispatchRunMatch && request.method === "POST") {
