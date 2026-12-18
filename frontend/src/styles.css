@@ -1542,42 +1542,17 @@ button:disabled {
 }
 .production-card {
   position: relative;
-  display: flex;
-  align-items: center;
-  width: 356px;
 }
-.production-machine { flex-direction: row-reverse; }
-.production-role { width: 216px; flex: none; }
+.production-role { width: 232px; min-height: 126px; }
 .production-card.is-selected .graph-node { border-color: var(--blue); }
 .production-role .node-type { text-transform: none; font-size: 11px; }
-.production-role .node-title, .production-port strong {
+.production-role .node-title {
+  font-size: 14px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 .production-role .node-secondary, .production-role .node-meta { font-size: 11px; }
-.production-arrow { flex: 0 0 32px; text-align: center; color: var(--blue); font-size: 20px; }
-.production-port {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 5px;
-  width: 108px;
-  padding: 12px;
-  background: var(--bg-glass-raised);
-  border: 1px solid var(--line);
-  border-radius: 11px;
-  color: var(--ink);
-  font-size: 12px;
-}
-.production-port small, .production-stats { font-size: 11px; color: var(--muted); }
-.production-stats {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  border-top: 1px solid var(--line-soft);
-  padding-top: 9px;
-  margin-top: 10px;
-}
 .production-details {
   font-size: 12px;
   line-height: 1.6;
@@ -1601,6 +1576,14 @@ button:disabled {
   background: var(--bg-surface-subtle);
 }
 .production-details summary { font-weight: 600; cursor: pointer; }
+.production-details .production-version {
+  padding: 0;
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  background: none;
+  border: none;
+}
 .graph-node:hover {
   border-color: var(--border-strong);
 }
@@ -5165,8 +5148,8 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   .app-main.app-main-compose { padding: 68px 0 0; }
   .app-main.app-main-compose:has(.production-canvas) { height: auto; overflow: visible; }
   .app-main-compose .workarea-compose-page:has(.production-canvas) { height: auto; min-height: calc(100dvh - 68px); }
-  .app-main-compose .compose-body:has(.production-canvas) { min-height: 490px; }
-  .production-canvas { height: 490px; }
+  .app-main-compose .compose-body:has(.production-canvas) { min-height: 410px; }
+  .production-canvas { height: 410px; }
   .production-canvas .react-flow__controls { display: none; }
   .production-canvas .canvas-legend { gap: 10px; flex-wrap: wrap; }
   .app-shell .app-main:has(.browser-page) { padding-top: 68px; }

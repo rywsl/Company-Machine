@@ -34,11 +34,11 @@ export function productionCanvas(graph: Graph, stacked = false): Graph {
     const col = level.get(operator.id) ?? 0;
     const row = rows.get(col) ?? 0;
     rows.set(col, row + 1);
-    const x = stacked ? 60 : 60 + col * 880, y = 60 + (stacked ? nodes.length * 206 : row * 222);
+    const x = stacked ? 60 : 60 + col * 614, y = 60 + (stacked ? nodes.length * 169 : row * 182);
     const occurrence = JSON.stringify(["machine", station.id, station.machineId]);
     nodes.push({ ...operator, production, position: { x, y }, status: station.operatorStatus ?? operator.status },
       { type: "machine", id: occurrence, group: graph.id, label: machine?.name ?? station.machineId,
-        production, position: stacked ? { x, y: y + 206 } : { x: x + 410, y }, status: station.ready ? machine?.status : "blocked" });
+        production, position: stacked ? { x, y: y + 169 } : { x: x + 292, y }, status: station.ready ? machine?.status : "blocked" });
     bindings.push({ id: "binding:" + occurrence, source: operator.id, target: occurrence, kind: "binding" });
     outgoing.set(operator.id, occurrence);
   }
@@ -61,21 +61,12 @@ export function useProductionCanvas(graph: Graph | null) {
 export function ProductionCard({ node, tone }: { node: GraphNode; tone: string }) {
   const { station, machine } = node.production!;
   const operator = node.type === "operator";
-  const ports = operator ? station.inputs : station.outputs;
   const binding = node.operatorBinding;
   const title = operator ? station.operatorName ?? node.label : node.label;
-  const purpose = operator ? station.purpose : station.problem ?? machine?.usage ?? station.machineId;
+  const purpose = operator ? station.purpose : station.problem ?? machine?.usage;
   const subtitle = operator ? [binding?.harnessRuntime, binding?.effectiveModel ?? binding?.model].filter(Boolean).join(" · ")
-    : machine?.tools.join(" · ") || (machine?.kind === "browser" ? "网页工具" : station.machineId);
-  const required = station.outputs.filter(port => port.required);
-  return <>
-    <div className="production-port">
-      <small>{operator ? "输入" : "输出"}</small>
-      {ports.slice(0, 2).map(port => <strong key={port.id} title={port.label}>{port.label}</strong>)}
-      {!ports.length && <strong>{operator ? "无需输入" : "无输出声明"}</strong>}
-      {ports.length > 2 && <small>另有 {ports.length - 2} 项</small>}
-    </div>
-    <div className="production-arrow" aria-hidden="true">→</div>
+    : machine?.tools.join(" · ") || (machine?.kind === "browser" ? "网页工具" : "");
+  return (
     <div className={`graph-node graph-node-${node.type} production-role`}>
       <div className="node-cap">
         <span className={`node-icon ${node.type}`}>{operator ? "O" : "M"}</span>
@@ -83,14 +74,10 @@ export function ProductionCard({ node, tone }: { node: GraphNode; tone: string }
         <span className={`status-dot ${tone}`} />
       </div>
       <strong className="node-title" title={title}>{title}</strong>
-      <span className="node-secondary" title={purpose}>{purpose}</span>
-      <div className="node-meta" title={subtitle}>{subtitle || node.label}</div>
-      <div className="production-stats">
-        {operator ? <><span>技能 {station.skills.length}</span><span>资源 {station.resources.length}</span></>
-          : <><span>资源 {machine?.resources.length ?? 0}</span><span>验收 · 必交 {required.length} 项</span></>}
-      </div>
+      {purpose && <span className="node-secondary" title={purpose}>{purpose}</span>}
+      {subtitle && <div className="node-meta" title={subtitle}>{subtitle}</div>}
     </div>
-  </>;
+  );
 }
 
 const resourceLabels = { machine: "Machine", browser_account: "浏览器账号", secret: "凭据" };
@@ -106,7 +93,7 @@ function MachineInfo({ machine, locale }: { machine: ProductionMachine; locale: 
     <small>{machine.id}</small>
     {machine.usage && <p>{machine.usage}</p>}
     {!!machine.tools.length && <p>工具 · {machine.tools.join("、")}</p>}
-    {machine.version && <small>当前源码 · {machine.version}</small>}
+    {machine.version && <details className="production-version"><summary>源码版本</summary><small>{machine.version}</small></details>}
     <Resources items={machine.resources} />
   </div>;
 }
@@ -143,7 +130,7 @@ function History({ systemId, station }: { systemId: string; station: ProductionS
     {error ? <p role="status">无法读取历史版本，请重新展开。</p> : !history ? <p>正在读取…</p> :
       !history.length ? <p>暂无该工位的历史发布版本。</p> : history.map(item => <section key={item.id}>
         <strong>{new Date(item.publishedAt).toLocaleString()}</strong>
-        <small>版本 · {item.id}</small><p>{item.design?.changeNote ?? item.purpose}</p>
+        <small>版本 · {item.id}</small><p>{item.purpose}</p>
         <small>Operator · {item.primaryOperatorId}</small><small>当时的主 Machine · {item.primaryMachineId}</small>
         {item.design && <Design design={item.design} />}
       </section>)}
@@ -203,11 +190,11 @@ export function ProductionDetails({ graph, view, node, locale }: {
       <small>{output.id} · {output.kind} · {output.phaseKey}</small>
       {acceptanceRules(output.acceptance).map(rule => <p key={rule}>{rule}</p>)}
     </li>)}</ul>
-    <h3>生效技能与 Operator 资源</h3>
-    {!station.skills.length && !station.resources.length && <p>暂无绑定</p>}
-    {!!station.skills.length && <ul>{station.skills.map(skill => <li key={skill.name}>
-      {skill.name}<small>{skill.version}</small></li>)}</ul>}
-    <Resources items={station.resources} />
+    <h3>生效技能</h3>
+    {station.skills.length ? <ul>{station.skills.map(skill => <li key={skill.name}>
+      {skill.name}<small>{skill.version}</small></li>)}</ul> : <p>暂无生效技能</p>}
+    <h3>Operator 资源</h3>
+    {station.resources.length ? <Resources items={station.resources} /> : <p>暂无资源绑定</p>}
     {others.length > 0 && <details><summary>系统内其他 Machine · {others.length}</summary>
       {others.map(item => <MachineInfo key={item.id} machine={item} locale={locale} />)}
     </details>}
