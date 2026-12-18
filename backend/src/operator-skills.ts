@@ -396,14 +396,16 @@ export class OperatorSkills {
     const evidence = JSON.stringify(proof);
     const managed = proof.kind === "managed-script";
     // A successful shell probe cannot override the supervisor's failed execution.
-    const update = managed ? "" : " AND evidence NOT LIKE '%\"kind\":\"managed-script\"%'";
+    const managedPattern = '%"kind":"managed-script"%';
     await this.db.query(insertIgnore(this.db.dialect ?? "sqlite", "operator_skill_attempt_uses", ["unit_run_id", "attempt", "version_id", "evidence"]))
       .run(scope.unitRunId, scope.attempt, selection.version.id, evidence);
-    if (managed || proof.success) await this.db.query("UPDATE operator_skill_attempt_uses SET evidence=? WHERE unit_run_id=? AND attempt=? AND version_id=?" + update)
-      .run(evidence, scope.unitRunId, scope.attempt, selection.version.id);
+    if (managed || proof.success) await this.db.query(`UPDATE operator_skill_attempt_uses SET evidence=?
+      WHERE unit_run_id=? AND attempt=? AND version_id=? AND (?=1 OR evidence NOT LIKE ?)`)
+      .run(evidence, scope.unitRunId, scope.attempt, selection.version.id, managed ? 1 : 0, managedPattern);
     if (selection.trial) await this.db.query(`UPDATE operator_skill_attempts SET evidence=?
-      WHERE unit_run_id=? AND attempt=? AND trial_version_id=? AND outcome IS NULL AND (evidence IS NULL OR (?=1${update}))`)
-      .run(evidence, scope.unitRunId, scope.attempt, selection.version.id, managed || proof.success ? 1 : 0);
+      WHERE unit_run_id=? AND attempt=? AND trial_version_id=? AND outcome IS NULL
+        AND (evidence IS NULL OR ?=1 OR (?=1 AND evidence NOT LIKE ?))`)
+      .run(evidence, scope.unitRunId, scope.attempt, selection.version.id, managed ? 1 : 0, proof.success ? 1 : 0, managedPattern);
   }
 
   async finish(scope: Scope): Promise<void> { await this.finishTrials(scope.unitId); }
