@@ -1867,7 +1867,8 @@ export class SqliteStore {
     return this.db.transaction(() => {
       const system = this.getBusinessSystem(systemId);
       if (!system || businessSystemDisabled(system)) return;
-      const fault = this.db.query(operatorFaultVerificationSource).get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
+      const fault = this.db.query<{ details: string; signal_id: string }>(operatorFaultVerificationSource)
+        .get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
       if (!fault) return;
       checkFaultRetryBinding(system, this.db.query<FrozenRow>(selectFrozen).get(source.unitRunId));
       if (this.db.query(retryRisk()).get(source.unitRunId)) throw new RunRebuildError("UNSAFE");
@@ -1876,6 +1877,8 @@ export class SqliteStore {
       this.db.query("UPDATE machine_attempts SET status='failed',error='run-retried',finished_at=? WHERE unit_run_id=? AND status='running'")
         .run(at, source.unitRunId);
       this.db.query(retryFaultedUnit).run(at, source.runId, source.unitRunId);
+      this.db.query("UPDATE operator_faults SET details=? WHERE signal_id=?").run(
+        json({ ...parseJson(fault.details), foremanRetryTo: source.attempt + 1 }), fault.signal_id);
       for (const [sql, ...params] of retireOperatorWaits(false, false, at, source.runId)) this.db.query(sql).run(...params);
       this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='failed'").run(at, source.runId);
       this.authorizeBusinessRunDispatch(source.runId);

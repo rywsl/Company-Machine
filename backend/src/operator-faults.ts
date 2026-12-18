@@ -254,7 +254,8 @@ export const scheduledFaultExternalWaits = `
     AND action.payload LIKE ?
 `;
 
-export type OperatorFaultDetails = { reason: string; requiredRuntime?: string; configuredRuntimes?: readonly string[]; outputContract?: string; execution?: ExecutionFault; evidence?: string };
+export type OperatorFaultDetails = { reason: string; requiredRuntime?: string; configuredRuntimes?: readonly string[];
+  outputContract?: string; execution?: ExecutionFault; evidence?: string; foremanRetryTo?: number };
 
 export type OperatorFaultVerification = { runId: string; unitRunId: string; attempt: number; inboxId: string };
 export const operatorFaultVerificationUnavailable = "OPERATOR_FAULT_VERIFICATION_UNAVAILABLE";

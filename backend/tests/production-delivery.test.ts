@@ -9,6 +9,7 @@ import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { request } from "../src/legacy/factoryctl";
 import { operatorLoginTicket } from "../src/operator-browser-login";
 import { readFaultRepair } from "../src/operator-run-rebuild";
+import { projectForemanTalkSources } from "../src/foreman-talk-source";
 import type { ResearchBrowserRuntime } from "../src/research-browser";
 import { completeBrowserResource } from "../src/business-resource-grants";
 import type { AcpSpawn } from "../src/acp";
@@ -162,6 +163,65 @@ test("rebuilding a replaced primary preserves inputs and verifies only the repla
       expect((await store.getActionRequest(actionId))?.status).toBe("resolved");
       expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ businessStatus: "verified" });
       expect((await store.getBusinessRun(source.runId))?.status).toBe("cancelled");
+    } finally { await store.close(); }
+  }
+});
+
+test("only linked Foreman repairs share one fault thread across failures and verified delivery", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, blocked, publish, claim, finish, produce } = await replacementFixture(mode);
+    try {
+      const { source, actionId } = await blocked();
+      const root = (await store.getActionRequest(actionId))!.sourceId;
+      const messages = async () => projectForemanTalkSources(store.db, (await store.listTalkMessages()).filter(m => m.role === "operator"));
+      const close = async (id: string) => {
+        if (store instanceof SqliteStore) store.finishForemanTurn(id, { claimToken: "repair", businessStatus: "applied" });
+        else await store.replyForemanMessage(id, "done", {}, "repair", "applied");
+      };
+      expect(await store.claimForemanMessage(source.inboxId, "repair")).toBeDefined();
+      await publish("mach-parallel");
+      const result = await store.rebuildBusinessRun(system.id, source);
+      const runId = "receipt" in result ? result.receipt.id : result.id;
+      await close(source.inboxId);
+      for (const attempt of [1, 2]) {
+        const unit = (await claim(runId))!;
+        expect((await finish(unit))?.status).toBe("failed");
+        const [inboxId] = await store.listQueuedForemanMessageIds();
+        const page = (await store.listTalkMessages()).filter(m => m.metadata.inbox_id === inboxId);
+        const [item] = await projectForemanTalkSources(store.db, page);
+        expect(item.metadata).toMatchObject({ fault_attempt: attempt, fault_thread_id: root, fault_recovery: { phase: "processing" } });
+        const [spoof] = await projectForemanTalkSources(store.db, [{ ...item, metadata: { ...item.metadata,
+          project_id: "another-project", fault_thread_id: root } }]);
+        expect(spoof.metadata).not.toHaveProperty("fault_thread_id");
+        const [foreign] = await projectForemanTalkSources(store.db, [{ ...item, metadata: { ...item.metadata,
+          business_system_id: "another-system", fault_thread_id: root } }]);
+        expect(foreign.metadata).not.toHaveProperty("fault_thread_id");
+        expect(await store.claimForemanMessage(inboxId, "repair")).toBeDefined();
+        expect(await store.retryUnitFault(system.id, { runId, unitRunId: unit.id, attempt, inboxId })).toBeDefined();
+        await close(inboxId);
+      }
+      const retry = (await claim(runId))!;
+      expect((await finish(retry, await produce(retry, [csv], "mach-parallel")))?.status).toBe("completed");
+      const verified = await messages();
+      expect(verified).toHaveLength(3);
+      for (const item of verified) expect(item.metadata).toMatchObject({ fault_thread_id: root, fault_recovery: { phase: "verified" } });
+      if (mode === "async") {
+        const parent = await store.db.query<{ details: string }>("SELECT details FROM operator_faults WHERE unit_run_id=? AND attempt=1").get(retry.id);
+        const { foremanRetryTo, ...old } = JSON.parse(parent!.details);
+        expect(foremanRetryTo).toBe(2);
+        await store.db.query("UPDATE operator_faults SET details=? WHERE unit_run_id=? AND attempt=1").run(JSON.stringify(old), retry.id);
+        expect((await messages()).find(m => m.metadata.fault_attempt === 2)?.metadata.fault_thread_id).toBe(root);
+      }
+      const other = await blocked();
+      await store.retryBusinessRun(other.source.runId);
+      expect((await finish((await claim(other.source.runId))!))?.status).toBe("failed");
+      const manual = (await messages()).filter(m => m.metadata.run_id === other.source.runId);
+      expect(manual).toHaveLength(2);
+      expect(new Set(manual.map(m => m.metadata.fault_thread_id)).size).toBe(2);
+      for (const item of manual) {
+        expect(item.metadata.fault_thread_id).toBe(item.metadata.signal_id);
+        expect(item.metadata.fault_thread_id).not.toBe(root);
+      }
     } finally { await store.close(); }
   }
 });
