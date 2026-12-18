@@ -1,11 +1,11 @@
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-// Preserve the published entry language of each external skill. Runtime mounts
+// Publish external skills in English. Runtime mounts
 // select the requested locale from the same bilingual records.
 export const skillMirrors = [
-  { name: "mao-foreman", id: "foreman.external-skill", source: "prompts/auxiliary/foreman-skill.yaml", locale: "zh-CN" },
-  { name: "mao-factory", id: "shared.factory-skill", source: "prompts/auxiliary/factory-skill.yaml", locale: "zh-CN" },
+  { name: "mao-foreman", id: "foreman.external-skill", source: "prompts/auxiliary/foreman-skill.yaml", locale: "en-US" },
+  { name: "mao-factory", id: "shared.factory-skill", source: "prompts/auxiliary/factory-skill.yaml", locale: "en-US" },
   { name: "mao-operator", id: "capability.operator-skill", source: "prompts/capabilities/capability.operator-skill.yaml", locale: "en-US" },
 ] as const;
 

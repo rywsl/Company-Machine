@@ -48,7 +48,7 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 
 1. 界面语言和提示词语言独立设置，默认均为简体中文。当前轮次选择一种提示词语言，并用于[厂长](foreman.md)或 [Operator](operator.md) 的契约、任务、[平台文件](platform-contract.md)和 [Harness](runtimes.md) 共享前缀。操作名、请求字段及错误码保留原协议拼写。
 2. 按角色清单的 `when` 及模板的 `activation.all` 筛选契约。列表条件表示任选其一，比较保留类型。要嵌入 `{{>foreman.project-system}}`，父模板必须声明对 `foreman.project-system` 的依赖。片段条件从本次渲染参数读取。普通变量 `{{field}}` 只替换一次，消息、历史和项目资料里的同形文本原样保留。
-3. 运行时从静态导入的 YAML 生成角色文件。外部 `skills/mao-foreman/SKILL.md`、`skills/mao-factory/SKILL.md` 保持中文入口，`skills/mao-operator/SKILL.md` 保持英文入口，三者均从各自的双语源生成。修改源文件后同步索引和镜像，部署时使用同一版本。
+3. 运行时从静态导入的 YAML 生成角色文件。外部 `skills/mao-foreman/SKILL.md`、`skills/mao-factory/SKILL.md`、`skills/mao-operator/SKILL.md` 均从各自的双语源生成英文入口。修改源文件后同步索引和镜像，部署时使用同一版本。
 4. 静态审计核对代码声明、工具注册、技能、角色条件、上下文字段和模板依赖。声明某个工具不会授予调用权限，邮箱仍按本轮实际授权检查操作。
 5. [目标规划](autonomy.md)、归档审查、Registry 工位及变更复核、[影子验证](corrections.md)和 Harness 连通性检查也从 YAML 读取对应指令。每个入口继续使用自己的输入、授权、回执格式和成功条件。
 6. 按需评测按角色、情景、语言、等级或提示词筛选。工具操作使用合成邮箱及预设回执。脚本题还在禁网容器中核实程序行为，跨角色题以实际成功操作和回执进行交接。比较某次提交时只读取其提示词 YAML，两组使用当前执行器、场景与断言。报告分别记录符合预期、违反断言和环境不可用的样本。
