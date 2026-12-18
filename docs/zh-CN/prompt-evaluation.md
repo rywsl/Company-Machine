@@ -26,6 +26,8 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 
 ### 离线核对网站分析指引
 
+在测试样本中放入标题与链接不符、回复指向错误父评论、同一回复重复出现等情况。核对 Operator 能保留原页记录并按实际证据计数。验收时抽查引用与原始记录，不能只看输出格式或流程完成标志。
+
 ```bash
 bun run prompt:inspect --id shared.site-review
 bun run prompt:dependencies --id shared.site-review

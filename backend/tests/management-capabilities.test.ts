@@ -61,7 +61,7 @@ test("management help localizes descriptions and examples without changing tool 
   for (const doc of [zh, en]) {
     expect(doc.items.find(({ op }) => op === "business.unit.declare")).toMatchObject({
       parameterSchema: { properties: { automation: { properties: {
-        preferredMode: { enum: expect.arrayContaining(["agent"]) },
+        preferredMode: { enum: ["agent", "script", "program", "hybrid"] },
         agentOnlyReason: { type: "string" },
       } } } },
     });
