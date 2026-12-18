@@ -20,6 +20,7 @@ import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { operatorDispatchTask, operatorMachines, operatorTask } from "../src/operator-machines";
 import { AuthoredMachineRuntime, asyncAuthoredMachineState, syncAuthoredMachineState } from "../src/authored-machine";
+import { captureAuthoredProjectSource } from "../src/authored-project-source";
 import { authoredProjectSourceFormat } from "../src/authored-project-source";
 import { canonicalBytes, digestBytes } from "../src/legacy/foundation";
 import { LocalProvider } from "../src/legacy/sandbox";
@@ -425,6 +426,73 @@ test("Foreman closes a repair with original inputs and blocks replay after Machi
       expect((await finish(active, await produce(active, [csv], operation === "graph" ? "mach-parallel" : "mach-extract")))?.status).toBe("completed");
       expect((await store.getActionRequest(actionId))?.status).toBe("resolved");
       expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ businessStatus: "verified" });
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
+test("only a changed callable primary published in its fault turn can retry the original inputs", { timeout: 20000 }, async () => {
+  for (const mode of ["sync", "async"]) for (const scenario of ["repair", "effect", "same", "other"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-primary-repair-"));
+    const dispatches: string[] = [];
+    let publication: Record<string, unknown>;
+    let reply: unknown;
+    const spawn: OfficialSpawn = async (_args, options) => {
+      if (options.foremanMailbox) reply = await request("business.machine.publish", publication,
+        { ctl: options.foremanMailbox, timeoutMs: 2500, pollIntervalMs: 5 });
+      return { stdout: new Response('{"type":"result","result":"published"}\n').body!, kill() {} };
+    };
+    const app = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+        ensureRuntime: async () => {}, spawn });
+    try {
+      const { store, system, machine, blocked, claim, finish, produce } = await replacementFixture(mode, await app.store);
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "session",
+        baseUrl: "", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      await Bun.write(join(root, "source", "main.ts"), "export default () => ({ output: { ready: true } })");
+      const snapshot = await captureAuthoredProjectSource(app.storage.blob, root, "source", false);
+      const projectId = machine.projectId;
+      const uploaded = (await store.publishAuthoredProjectSource({ projectId }, snapshot))!;
+      const unitId = scenario === "other" ? "mach-parallel" : "mach-extract";
+      const tools = machine.metadata.authoredMachine.tools;
+      if (scenario === "same") await store.db.query("UPDATE business_units SET machine_ref=?,metadata=? WHERE id=?")
+        .run(snapshot.ref, JSON.stringify({ authoredMachine: { ...machine.metadata.authoredMachine, sourceRef: snapshot.ref } }), unitId);
+      publication = { unitId, projectId, systemId: system.id, sourceId: uploaded.sourceId, name: "renamed", usage: "Updated notes", entrypoint: "main.ts", tools };
+      const { source, actionId } = await blocked();
+      if (scenario === "effect") await store.appendEvent("operator.machine.call.started",
+        { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt });
+      if (store instanceof AsyncBusinessStore) {
+        const plan = store.getBusinessRunPlan.bind(store);
+        store.getBusinessRunPlan = async id => {
+          const result = await plan(id);
+          if (result.dispatchAllowed) dispatches.push(id);
+          return { ...result, dispatchAllowed: false };
+        };
+      }
+      if ("foreman" in app) await app.foreman.dispatch(source.inboxId);
+      else await app.recoverQueuedWork();
+      for (let i = 0; i < 500 && (await store.getForemanMessage(source.inboxId))?.status !== "done"; i++)
+        await new Promise(resolve => setTimeout(resolve, 10));
+      expect(reply).toMatchObject({ ok: true, result: { unitId, sourceRef: snapshot.ref } });
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(1);
+      const envelope = await store.getForemanMessage(source.inboxId);
+      if (scenario !== "repair") {
+        expect(dispatches).toEqual([]);
+        expect((await store.listUnitRuns(source.runId))[0]).toMatchObject({ attempt: 1, status: "failed" });
+        expect(envelope?.businessStatus).toBe("diagnosis_pending");
+        if (scenario === "effect") expect(envelope?.businessReason).toBe("RUN_REBUILD_UNSAFE");
+      } else {
+        expect(envelope?.businessStatus).toBe("verification_pending");
+        if (mode === "async") expect(dispatches).toEqual([source.runId]);
+        const active = (await claim(source.runId))!;
+        expect(active).toMatchObject({ id: source.unitRunId, attempt: 2, inputs: ["source=上海火锅"] });
+        expect((await finish(active, await produce(active, [csv])))?.status).toBe("completed");
+        expect((await store.getActionRequest(actionId))?.status).toBe("resolved");
+        expect((await store.getForemanMessage(source.inboxId))?.businessStatus).toBe("verified");
+      }
     } finally {
       await app.shutdown();
       rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

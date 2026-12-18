@@ -1,4 +1,5 @@
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import { authoredMachineForCaller } from "./authored-machine";
 import { BusinessRunContractError, BusinessRunParameterError } from "./business-run-parameters";
 import type { BusinessRun, BusinessSystem } from "./models";
 import { operatorImplementation, type OperatorFaultVerification } from "./operator-faults";
@@ -104,10 +105,10 @@ export async function readRunBindings(db: StateDatabase | AsyncStateDatabase, ru
 // A fallback belongs to the currently claimed fault. A failed replacement or retry
 // requires a new decision and must never start a self-sustaining repair loop.
 export async function readFaultRepair(store: SqliteStore | AsyncBusinessStore, inboxId: string) {
-  const row = await store.db.query<FrozenRow & { run_id: string; unit_run_id: string; unit_id: string; business_system_id: string }>(`
-    SELECT s.run_id,s.unit_run_id,s.unit_id,s.business_system_id,u.production_contract
+  const row = await store.db.query<FrozenRow & { run_id: string; unit_run_id: string; unit_id: string; business_system_id: string; project_id: string | null }>(`
+    SELECT s.run_id,s.unit_run_id,s.unit_id,s.business_system_id,s.project_id,u.production_contract
     FROM operator_foreman_signals s JOIN operator_faults f ON f.signal_id=s.id
-    JOIN unit_runs u ON u.id=f.unit_run_id AND u.attempt=f.attempt AND u.run_id=s.run_id
+    JOIN unit_runs u ON u.id=f.unit_run_id AND u.attempt=f.attempt AND u.run_id=s.run_id AND u.id=s.unit_run_id AND u.unit_id=s.unit_id
     JOIN foreman_outbox i ON i.id=s.foreman_inbox_id
     JOIN action_requests a ON a.source='operator_signal' AND a.source_id=s.id AND a.foreman_inbox_id=i.id
     WHERE i.id=? AND i.status='claimed' AND f.status='open' AND a.status='open' AND u.attempt=1
@@ -125,7 +126,22 @@ export async function readFaultRepair(store: SqliteStore | AsyncBusinessStore, i
   const primary = active && intentDigest(active);
   const frozen = previous && intentDigest(previous);
   if (Boolean(primary) !== Boolean(frozen)) return;
-  return { unitId: unit.id, primary, frozen, implementation: operatorImplementation(unit),
+  // Only a change to the code the failed unit can actually invoke qualifies. A Web release,
+  // source upload, timestamp, display name or usage description alone does not change that code.
+  const machine = active && active.primaryMachineId === previous?.primaryMachineId && row.project_id
+    && row.project_id === unit.projectId && unit.businessSystemId === system.id
+    ? await store.getBusinessUnit(active.primaryMachineId) : undefined;
+  const definition = machine && machine.projectId === row.project_id && machine.businessSystemId === system.id
+    ? authoredMachineForCaller(machine, system.id) : undefined;
+  const callable = definition && machine ? {
+    unitId: machine.id, projectId: machine.projectId, sourceRef: definition.sourceRef, entrypoint: definition.entrypoint,
+    digest: digestBytes(canonicalBytes([definition.sourceRef, definition.entrypoint, Boolean(definition.usesPostgres),
+      [...(definition.tools ?? [])].sort((a, b) => a.name.localeCompare(b.name)).map(tool => [
+        tool.name, tool.entrypoint, tool.inputSchema ?? null, tool.outputSchema ?? null,
+        [...(tool.effects ?? [])].sort(), [...(tool.productKinds ?? [])].sort(),
+      ])])),
+  } : undefined;
+  return { unitId: unit.id, primary, frozen, implementation: operatorImplementation(unit), callable,
     args: { runId: row.run_id, unitRunId: row.unit_run_id, systemId: system.id, attempt: 1 } };
 }
 
