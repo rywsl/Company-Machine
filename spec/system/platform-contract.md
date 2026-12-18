@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/operator-machines.ts#authorizedProgramFiles`
+
 - 实现：`backend/src/machine-call-receipt.ts#verifyRegistration`
 
 - 实现：`backend/src/platform-contract.ts#writePlatformContract`
@@ -18,7 +20,7 @@
 - 实现：`backend/src/run-work-log.ts#readRunWorkLog`
 - 实现：`backend/src/run-work-log.ts#readRunWorkLogAsync`
 - 实现：`backend/src/authored-machine.ts#authoredMachineForCaller`
-- 实现：`backend/src/authored-machine.ts#stageReviewFiles`
+- 实现：`backend/src/authored-machine.ts#stageMachineFiles`
 - 实现：`backend/src/authored-machine.ts#productReviewCallId`
 - 实现：`backend/src/authored-machine-state.ts#reviewAuthorization`
 - 实现：`backend/src/authored-machine-state.ts#syncAuthoredMachineState`
@@ -31,6 +33,8 @@
 契约根由 `MAO_PLATFORM_CONTRACT_ROOT` 指定，在容器内只读挂载到 `/factory/ctl/platform`。入口为 `AGENTS.md`，按需读取 `contract/`。厂长使用[受信邮箱](foreman.md)。Operator 通过 `MAO_OPERATOR_MAILBOX` 访问 `operator.signal`、`operator.task.get`、`machine.list`、`machine.call`、`machine.exec` 和授权工具。
 
 ## 4. 数据格式
+
+同一业务系统内对已发布 Machine 的普通 `machine.call` 可附 `programFiles`，按顺序列出当前工位运行保存的 `{digest,size}`。一次允许 1 至 64 片，每片不超过 512 KiB。平台检查归属、大小和摘要，将只读副本路径交给 Machine，按顺序将分片清单计入请求摘要。外部共享、试运行、浏览器和质检入口均不能借此读取文件。业务交付仍走 Machine 的生产和验收协议。
 
 - `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list` 返回当前运行环境及挂载项目的脚本、CLI、工作目录和版本。`MAO_OPERATOR_TOOL_MANIFEST` 指向生效授权下的 MCP 和 Service 清单。存在 `operator-skills.json` 时读取固定的技能版本。
 - `operator.task.get` 无参数，只返回当前工位的任务和收货进度。`machine.list` 可按 `machineId` 在授权范围内查询，主 Machine 带 `primary=true`。
@@ -69,6 +73,8 @@
 质检授权、尝试或独立性核对失败返回 `AUTHORED_MACHINE_REVIEW_FORBIDDEN`。质检返回业务产物时拒绝提交并报告 `AUTHORED_MACHINE_REVIEW_PRODUCTS`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/authored-machine.test.ts#program files are scoped to one UnitRun and bind ordered verified inputs to Machine calls`
 
 - 验收：`backend/tests/management-capabilities.test.ts#run rebuild requires an active writable fault or resource turn and immutable original attempt`
 - 验收：`backend/tests/management-capabilities.test.ts#run rebuild preserves scope and errors and closes the turn only after a committed linked receipt`
