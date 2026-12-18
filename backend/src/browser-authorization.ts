@@ -392,6 +392,8 @@ export class BrowserAuthorizations {
       ...(humanVerification && { humanVerification }),
       ...(canOpenVerification && { canOpenVerification }),
       ...(canConfirmLogin && { canConfirmLogin }),
+      ...(showDeviceCode && pending && spec.mode === "web" && !spec.match && !current && !canConfirmLogin
+        && chrome.state === "ready" && { needsLoginPage: true }),
       ...(verification && { verification }),
       ...(showDeviceCode && dialog && { dialog }),
       ...(showDeviceCode && userCode && /^[A-Z0-9 -]{4,32}$/i.test(userCode) && { userCode }) };

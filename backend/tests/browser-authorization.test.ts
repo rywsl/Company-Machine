@@ -528,6 +528,17 @@ test("an Operator login survives restart, confirms only the requested site and r
     const list = (unitId:string) => runtime.operatorSession("browser.session.list",{},
       {unitId,unitRunId:attempt.id,runId:run.id,businessSystemId:system.id},async()=>true);
     expect(await list(unit.id)).toMatchObject({items:[]});
+    const original = f.tabs.get(id)!;
+    f.tabs.delete(id);
+    const pending = await workbench.auth.cardStatus(id, () => true, true);
+    expect(pending).toMatchObject({ stage: "waiting", mode: "web", needsLoginPage: true });
+    expect(pending?.canConfirmLogin).toBeUndefined();
+    expect((await workbench.auth.cardStatus(id, () => true, false))?.needsLoginPage).toBeUndefined();
+    expect(dispatched).toEqual([]);
+    f.tabs.set(id, original);
+    const ready = await workbench.auth.cardStatus(id, () => true, true);
+    expect(ready?.canConfirmLogin).toBe(true);
+    expect(ready?.needsLoginPage).toBeUndefined();
     f.tabs.get(id)!.url = "https://other.example/account";
     expect(await workbench.auth.confirmLogin(id,project.id)).toBe("conflict");
     f.tabs.get(id)!.url = "https://service.example/search";

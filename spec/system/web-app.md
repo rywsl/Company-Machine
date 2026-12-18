@@ -66,6 +66,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/api.ts#subscribeToEvents`
 - 实现：`frontend/src/components/ForemanCopilotDock.tsx#ForemanCopilotDock`
 - 实现：`frontend/src/components/ActionCardModal.tsx#ActionCardModal`
+- 实现：`frontend/src/components/BrowserAuthorizationCard.tsx#authorizationStageLabel`
+- 实现：`backend/src/browser-authorization.ts#BrowserAuthorizations`
 - 实现：`frontend/src/components/ProjectUploadPicker.tsx#ProjectUploadPicker`
 - 实现：`frontend/src/project-upload.ts#projectUploadFiles`
 - 实现：`frontend/src/api.ts#answerProjectUpload`
@@ -201,6 +203,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
    - 浏览器工作台与授权页按收到的图像宽高比等比缩放，居中显示完整画面。调整窗口和切换不同尺寸的帧时只改变画布的显示尺寸。订阅沿用外层显示区的宽、高和设备像素比，画布像素与原始图像一致。
    - 点击和滚轮按画面实际边界定位。留白区域不发起鼠标操作，在画面内开始的拖动移出画面后可在最近的边缘释放。
 3. 网页、PKCE 和设备码授权关联具体资源请求。网页授权校验预期页面及登录后标记，OAuth 使用 `/api/v1/browser/oauth/callback`。核验后记录回执，全部依赖满足后恢复原运行。取消和迟到的授权结果按当前状态处理，保留无关标签。
+   普通手动网页登录等待本人确认，浏览器已就绪但没有关联的活动标签页时，授权卡提示本人打开登录页。打开对应页面后按原流程确认。仅向有操作权限的用户下发 `needsLoginPage`，不改变自动验证、OAuth 或设备码的状态。
 4. 内置浏览器与网关监听始终在宿主机运行，Web Machine 启动时采用已保存的环境，切换不会迁移运行中的应用。Machine 应用网关区分独立端口和共享路径。切换视图保留编辑，提交限于明确更改的属性。应用入口审批及来源隔离见[网关指南](../../docs/zh-CN/machine-web-gateway.md)。宪法草案、签批与生效版本分开显示，浏览器不能替代独立签名授权。
 
 ### 业务包和回收
@@ -300,6 +303,9 @@ Web 回归 `frontend/tests/project-upload.test.tsx` 检查上传卡的可用状�
 - 验收：`backend/tests/web-contract.test.ts#public business projections redact local source and execution references`
 - 验收：`backend/tests/security-boundary.test.ts#scoped SSE filters foreign events and redacts event payloads`
 - 验收：`backend/tests/browser-authorization.test.ts#OAuth callback cannot commit when cancellation wins the active exchange`
+- 验收：`backend/tests/browser-authorization.test.ts#an Operator login survives restart, confirms only the requested site and reuses its tab once`
+
+Web 回归 `frontend/tests/browser-authorization.test.ts` 核对普通登录页缺失、可确认、站点验证、设备码、OAuth 和终态文案。
 - 验收：`backend/tests/archive-transfer.test.ts#archive tickets check the full digest before resuming, installing and replaying a receipt`
 - 验收：`backend/tests/async-business-recycle.test.ts#recycling preserves projected terminal ingress history and cancels only unfinished work`
 
