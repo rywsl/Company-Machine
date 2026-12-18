@@ -163,6 +163,7 @@ export interface RunWorkLogPage {
 
 export interface BusinessRun {
   id: string;
+  recovery?: { phase: "processing" | "verifying" | "waiting" | "needs_input" | "verified" | "unresolved" | "cancelled"; replacementRunId?: string };
   businessSystemId: string;
   status: BusinessRunStatus;
   trigger: string;
@@ -238,6 +239,7 @@ export interface BusinessRunWait {
 
 export interface BusinessRunDiagnosis {
   units: Array<{ id: string; attempt?: number; frozenPrimaryMachineId?: string; currentPrimaryMachineId?: string;
+    evidence?: { attempt: number; risks: string[]; truncated: boolean; lastFailure?: { name?: string; output?: unknown; exitCode?: number; seq: number } };
     replacementRunId?: string; rebuiltFrom?: string; frozenDesign?: FrozenDesign; wait?: BusinessRunWait; dispatchHistory?: Array<{ seq?: number; type: string; status?: string; phase?: string;
     attempt?: number | null; requestedRuntime?: string; selectedProfileId?: string | null; effectiveModel?: string; reason?: string; officialSessionId?: string; credentialGrant?: string }> }>;
 }

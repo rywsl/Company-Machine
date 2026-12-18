@@ -4,6 +4,7 @@ import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } 
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
 import { readAssetFilter, readRunWindow, runStatusQuery, type AssetFilter } from "./web-windows";
+import { runRecoveryWindow } from "./web-run-recovery";
 import { registryLineActivity } from "./registry-line-activity";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { foremanMailboxOperation } from "./foreman-mailbox";
@@ -2240,8 +2241,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const window = readRunWindow(url);
       if (window === null) return response({ error: "invalid run limit" }, 400);
       const page = store.businessRunWindow(systemId, projectId === null ? undefined : [projectId], window);
+      const recovery = window ? await runRecoveryWindow(store.db, page, projectId === null ? undefined : [projectId]) : undefined;
       const projectRun = (run: typeof page.items[number]) => ({
         ...(projectId === null ? publicBusinessRun(run) : { id: run.id, status: run.status, trigger: run.trigger }),
+        recovery: recovery?.get(run.id),
         units: run.units.map(publicUnitRun),
       });
       const items = page.items.map(projectRun);

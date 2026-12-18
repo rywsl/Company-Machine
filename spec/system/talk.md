@@ -6,6 +6,9 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/web-run-recovery.ts#recoveryState`
+- 实现：`backend/src/web-run-recovery.ts#runRecoveryWindow`
+
 - 实现：`backend/src/foreman-plans.ts#nextForemanPlan`
 - 实现：`backend/src/foreman-plan-turn.ts#ForemanPlanTurn`
 - 实现：`backend/src/foreman-timeline.ts#projectForemanTimeline`
@@ -22,6 +25,8 @@
 
 ## 5. 行为
 
+同一工位尝试的故障跟进按信号归并，保留每轮回复和操作记录。当前会话默认收起内部处理、有效等待、验证与已验收的跟进，待处理和未解决的事项仍可见。历史对话和运行详情保留排查入口。任务列表根据正在处理的收件箱、有效复查、关联验证运行和验收证明显示业务进展。原运行的失败或取消状态保留在详情里，单独的会话完成回执不表示业务成功。
+
 1. 按轮次开始时间显示对话。保留暂停轮次及轨迹，普通窗口排除已取消的来源与回复。
 2. 方案可以是 `draft`、`ready` 或 `withdrawn`。评审撤回后清理原评审凭据，只有新提案才能再次就绪。已确认的候选方案进入 `executing`，恢复时检查执行归属。
 3. 时间线批量核对轮次的原始消息及可见范围，按序号升序读取授权轮次的回复增量、工具开始与结束、邮箱操作。兼容历史 `inbox_id`。Web 每页最多读取 1000 条，轮次集合或范围改变时重新加载。
@@ -31,6 +36,9 @@
 过期评审不能覆盖已批准的方案，也不能执行已转交给其他轮次的批准。无效时间线参数无法形成查询。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/foreman-talk-source.test.ts#sync projects only safe fault codes belonging to the originating Operator attempt`
+- 验收：`backend/tests/foreman-talk-source.test.ts#async projects only safe fault codes belonging to the originating Operator attempt`
 
 - 验收：`backend/tests/foreman-plan-turn.test.ts#orders Foreman turns by when they began while their replies and status change`
 - 验收：`backend/tests/foreman-plan-turn.test.ts#recovering the original planning turn cannot execute a transferred approval`

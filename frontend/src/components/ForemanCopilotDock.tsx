@@ -1,6 +1,6 @@
 import { foremanConversation, groupForemanTalk, newForemanBoundary, talkInboxId } from "../foreman-talk-history";
 import { orderCatalogModels } from "../model-catalog-order";
-import { foremanReasonLabel, foremanTurnPresentation, foremanTurnStatus, isForemanReply } from "../foreman-turn-presentation";
+import { faultPresentation, foremanReasonLabel, foremanTurnPresentation, foremanTurnStatus, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode, type RefObject } from "react";
 import type { ForemanDraft } from "../foreman-draft";
@@ -650,14 +650,15 @@ export function ForemanCopilotDock({
     const plan = plansByInbox.get(group?.inboxId ?? turn.id);
     const planning = plan?.status !== "executing" && (plan || message.metadata?.foreman_mode === "plan");
     const active = turn.status === "claimed" || turn.status === "processing";
-    const parts = [plan?.status === "ready" && active ? t(locale, "foremanPlanReview")
+    const recovery = faultPresentation(group?.source, turn);
+    const parts = [recovery ? recovery.label : plan?.status === "ready" && active ? t(locale, "foremanPlanReview")
       : planning && active ? t(locale, "foremanPlanDraft")
         : foremanTurnStatus[turn.status]?.label ?? turn.status];
     const elapsedText = conversationElapsed(group ?? {
       inboxIds: [turn.id], turn, key: turn.id, sources: [], replies: [], messages: [], hiddenMessageIds: [],
     }, message);
     if (elapsedText) parts.push(`已用时 ${elapsedText}`);
-    if (turn.businessStatus && !(planning && ["not_started", "in_progress", "no_change"].includes(turn.businessStatus))) {
+    if (!recovery && turn.businessStatus && !(planning && ["not_started", "in_progress", "no_change"].includes(turn.businessStatus))) {
       parts.push(businessOutcomeLabel(turn.businessStatus));
     }
     for (const value of [turn.businessReason, turn.status === "failed" && turn.error]) {
@@ -682,7 +683,10 @@ export function ForemanCopilotDock({
     plans.flatMap((plan) => plan.executionInboxId ? [[plan.executionInboxId, plan.inboxId] as const] : []),
   );
   const workareaNames = new Map(bootstrap.graph.factory.nodes.filter(node => node.type === "workarea").map(node => [node.id, node.label]));
-  const groups = groupForemanTalk(visibleTalk, turns, executionPlanSources).map(group => {
+  const groups = groupForemanTalk(visibleTalk, turns, executionPlanSources).filter(group =>
+    selected || !faultPresentation(group.source, group.turn)?.quiet ||
+    group.sources.some(item => item.role === "user" || item.role === "human") ||
+    group.replies.some(item => item.metadata?.foreman_question_id)).map(group => {
     const { source } = group;
     const systemId = source?.metadata?.business_system_id;
     const businessName = typeof systemId === "string" && workareaNames.get(systemId);
@@ -891,7 +895,7 @@ export function ForemanCopilotDock({
             : [{ id: `timeline-${key}`, role: "foreman", body: "" } as TalkMessage];
           const replyTimelines = timelinesForReplies(messageItems, events);
           const active = turn && foremanTurnStatus[turn.status].rank < 2;
-          const status = turn && foremanTurnStatus[turn.status].label;
+          const status = faultPresentation(source, turn)?.label ?? (turn && foremanTurnStatus[turn.status].label);
           const lastMessage = [...messageItems].reverse().find((item) => isForemanReply(item)) ?? [...messageItems].at(-1) ?? source;
           const historicalOrphan = lastMessage?.metadata?.historical_orphan === true || lastMessage?.metadata?.historicalOrphan === true;
           const plan = turnPlan?.body || turnPlan?.entries.length ? turnPlan : undefined;

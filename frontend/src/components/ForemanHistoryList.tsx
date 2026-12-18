@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getForemanHistory } from "../api";
-import { foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
+import { faultPresentation, foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
+import { mergeFaultHistory } from "../foreman-talk-history";
 import type { ForemanHistoryItem, ForemanTurn } from "../types";
 
 interface Props {
@@ -46,7 +47,7 @@ export function ForemanHistoryList({ selectedId, statusLabel, onSelect }: Props)
   return (
     <section className="foreman-history-list" id="foreman-history" aria-label="历史对话" aria-busy={loading}>
       <ul>
-        {items.map(item => {
+        {mergeFaultHistory(items).map(item => {
           const turn = item.executionTurn ?? item.foremanTurn;
           const { title } = foremanTurnPresentation(item.message, item.messages.filter(isForemanReply).at(-1), turn);
           const at = item.foremanTurn.createdAt ?? item.message.createdAt ?? item.foremanTurn.queuedAt;
@@ -56,7 +57,7 @@ export function ForemanHistoryList({ selectedId, statusLabel, onSelect }: Props)
               <button type="button" className="foreman-history-row" data-inbox-id={id} data-status={turn.status}
                 aria-current={selectedId === id ? "true" : undefined} onClick={() => onSelect(item)}>
                 <strong title={title}>{title}</strong>
-                <span>{statusLabel(turn)}</span>
+                <span>{faultPresentation(item.message, turn)?.label ?? statusLabel(turn)}</span>
                 <time dateTime={at}>{at && new Date(at).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}</time>
               </button>
             </li>
