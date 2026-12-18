@@ -152,6 +152,7 @@ type Scope = {
   resultRunId?: string;
   resultDiagnosisSystemId?: string;
   handlingRunFault?: boolean;
+  faultOperatorId?: string;
   faultRepair?: () => ReturnType<typeof readFaultRepair>;
   handlingExecutionFault?: boolean;
   handlingResourceRequest?: boolean;
@@ -503,7 +504,8 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     return { method: "PATCH", path: unitPath, body: { language: "javascript", source: args.source } };
   }
   if (op === "business.operator.skill.list" || op === "business.operator.skill.read" || op === "business.operator.skill.publish") {
-    if (scope.projectId) return;
+    if (scope.projectId && (op === "business.operator.skill.publish" || !scope.ownsClaim || !scope.handlingRunFault
+      || !scope.faultOperatorId || unitId !== scope.faultOperatorId || scope.projectSystem(scope.projectId) !== systemId)) return;
     const skillsPath = path + "/operator-skills";
     const versionId = args.versionId;
     if (op === "business.operator.skill.list") {
@@ -1037,6 +1039,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (scope.projectId && (entry.op.startsWith("maintenance.source.") || ["maintenance.releases", "maintenance.release", "maintenance.rollback"].includes(entry.op))) return false;
             if (entry.op === "foreman.diagnostics.get") return Boolean(scope.diagnostics);
             if (entry.op === "business.run.wait_external") return Boolean(scope.handlingRunFault);
+            if (scope.projectId && entry.op.startsWith("business.operator.skill.")) return entry.effect === "read"
+              && Boolean(scope.ownsClaim && scope.handlingRunFault && scope.faultOperatorId);
             if (entry.op === "business.run.rebuild") return canRebuild(scope);
             if (entry.op === "business.run" && scope.handlingResourceRequest) return false;
             if (entry.op === "business.operator.ensure" && (!scope.projectId || !scope.ownsClaim)) return false;
@@ -1337,7 +1341,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             runVerifications.set(businessRequest, { runId, unitRunId, attempt, inboxId: scope.inboxId });
           }
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
-          if (setupOperations.has(op) || op === "business.run" || op === "business.run.rebuild" || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update") {
+          if (setupOperations.has(op) || op === "business.run" || op === "business.run.rebuild" || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update"
+            || op === "business.operator.skill.list" || op === "business.operator.skill.read") {
             bindingScopes.set(businessRequest, { inboxId: scope.inboxId, projectId: scope.projectId, foremanProfileId: scope.foremanProfileId });
           }
           if (scope.configurationTargetIds && (op === "platform.harness.configure" || op === "platform.harness.preview")) {

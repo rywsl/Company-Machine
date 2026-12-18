@@ -27,6 +27,7 @@ import { getActivePlatformSettings } from "./platform-settings";
 import { foremanConstitutionPrompt, promptText } from "./prompt-catalog";
 import { constitutionDraftKey } from "./constitution-governance";
 import { foremanActionContext } from "./foreman-action-context";
+import { foremanFaultEvidence } from "./run-work-log";
 import { readBusinessArchitecture, validateBusinessArchitecture } from "./production-architecture";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import { foremanResultRun } from "./foreman-cancelled";
@@ -364,6 +365,7 @@ export class ForemanCoordinator {
         ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman", locale)
         : undefined;
       const scopedSystem = referencedSystemId ? this.options.store.getBusinessSystem(referencedSystemId) : undefined;
+      const fault = await foremanFaultEvidence(this.options.store.db, id, referencedSystemId, projectId, message);
       const systems = scopedSystem ? [scopedSystem] : intake || referencedSystemId ? [] : this.options.store.listBusinessSystems();
       const originalQuestion = typeof message.signal_id === "string" && message.signal_kind === "question"
         ? this.options.store.getPendingOperatorQuestion(id, message.signal_id) : undefined;
@@ -395,6 +397,7 @@ export class ForemanCoordinator {
             ? new ForemanExperience(this.options.store.db, { systemId: scopedSystem?.id, projectId }, { inboxId: id, claimToken },
               () => this.options.store.clock.now().toISOString(), value => redactForemanText(value, credential?.value)) : undefined,
           configurationTargetIds: configurationFaultTargets(message),
+          faultOperatorId: fault?.unitId,
           readOnly: Boolean(resultNotification),
           resultRunId: resultNotification?.id,
           resultDiagnosisSystemId: resultNotification && scopedSystem?.id,
@@ -455,10 +458,12 @@ export class ForemanCoordinator {
           ref, record: record ? { id: record.id, kind: record.kind, record_type: record.recordType, summary: record.summary, files: record.files, inputs: record.inputs, outputs: record.outputs, lineage: record.lineage, created_at: record.createdAt } : undefined,
         })) : [];
       const referencedRun = typeof message.run_id === "string" ? this.options.store.getBusinessRun(message.run_id) : undefined;
-      const runContext = referencedRun ? {
+      const runContext = referencedRun && referencedRun.businessSystemId === referencedSystemId ? {
         id: referencedRun.id, business_system_id: referencedRun.businessSystemId, status: referencedRun.status,
         trigger: referencedRun.trigger, metadata: referencedRun.metadata,
-        units: this.options.store.listUnitRuns(referencedRun.id).map((unit) => ({ id: unit.id, unit_id: unit.unitId, status: unit.status, inputs: unit.inputs, outputs: unit.outputs, error: unit.error })),
+        units: this.options.store.listUnitRuns(referencedRun.id)
+          .filter(unit => !projectId || this.options.store.getBusinessUnit(unit.unitId)?.projectId === projectId)
+          .map((unit) => ({ id: unit.id, unit_id: unit.unitId, status: unit.status, inputs: unit.inputs, outputs: unit.outputs, error: unit.error })),
       } : undefined;
       const runtimeContext = referencedSystemId ? this.options.runtimeContext?.(referencedSystemId) : undefined;
       const explicitRefs = Array.isArray(message.references)
@@ -477,7 +482,7 @@ export class ForemanCoordinator {
         architectureWarnings: JSON.stringify([...architectureValidation.warnings, ...(architecture ? [] : ["PRODUCTION_ARCHITECTURE_UNDECLARED"]) ]), executionState,
       });
       const referenceContext = referencedRecords.length || runContext || runtimeContext || explicitRefs.length || waits.length
-        ? promptText(locale, "foreman.referenceContext", { context: JSON.stringify({ businessSystemId: referencedSystemId, artifacts: referencedRecords, run: runContext, runtime: runtimeContext, references: explicitRefs, waits }) }) : "";
+        ? promptText(locale, "foreman.referenceContext", { context: JSON.stringify({ businessSystemId: referencedSystemId, artifacts: referencedRecords, run: runContext, runtime: runtimeContext, references: explicitRefs, waits, fault }) }) : "";
       const projectContext = project
         ? promptText(locale, "foreman.projectContext", { projectId: project.id, systemId: project.businessSystemId ?? "" })
         : "";
