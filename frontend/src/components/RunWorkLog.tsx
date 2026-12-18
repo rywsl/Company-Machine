@@ -3,18 +3,37 @@ import { getRunWorkLog } from "../api";
 import type { RunWorkEvent, UnitRun } from "../types";
 import { LoadingIndicator } from "./LoadingIndicator";
 
-function groupCalls(events: RunWorkEvent[]) {
-  const calls = new Map<string, { first: RunWorkEvent; last: RunWorkEvent }>();
+// The API supplies events in descending sequence order, even across page boundaries.
+export function groupCalls(events: RunWorkEvent[]) {
+  type Call = { key: string; first: RunWorkEvent; last: RunWorkEvent };
+  const calls = new Map<string, Call>();
+  const result: Call[] = [];
   for (const event of events) {
-    const key = event.callId ? JSON.stringify([event.unitRunId, event.sessionId, event.callId]) : event.id;
-    const call = calls.get(key);
-    if (call) call.first = event;
-    else calls.set(key, { first: event, last: event });
+    const previous = result.at(-1);
+    if (event.type === "message" && previous?.last.type === "message" && event.status === "completed"
+      && previous.last.status === event.status && previous.last.unitRunId === event.unitRunId
+      && previous.last.sessionId === event.sessionId && previous.last.attempt === event.attempt
+      && typeof event.output === "string" && typeof previous.last.output === "string") {
+      previous.first = event;
+      previous.last = { ...previous.last, output: event.output + previous.last.output };
+      continue;
+    }
+    const id = event.callId && event.type !== "message"
+      ? JSON.stringify([event.unitRunId, event.attempt, event.sessionId, event.type, event.callId]) : undefined;
+    const call = id && calls.get(id);
+    if (call && event.phase === "started") {
+      call.first = event;
+      if (call.last.output == null && event.output != null) call.last = { ...call.last, output: event.output };
+    } else {
+      const item = { key: event.id, first: event, last: event };
+      if (id) calls.set(id, item);
+      result.push(item);
+    }
   }
-  return Array.from(calls, ([key, call]) => ({ key, ...call }));
+  return result;
 }
 
-const callLabels = { script: "脚本调用 Machine", machine: "Machine 工位", tool: "Operator 工具" };
+const callLabels = { script: "脚本调用 Machine", machine: "Machine", tool: "Operator 工具", message: "Operator 发言" };
 const statusLabels = { running: "执行中", completed: "已完成", failed: "失败" };
 const detailText = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
 const timeText = (at: string) => new Date(at).toLocaleString();
@@ -99,12 +118,21 @@ export function RunWorkLog({ systemId, runId, units, active }: {
         <div className="run-work-log-list">
           {loading && <LoadingIndicator label="正在读取工作日志…" />}
           {error && <div className="context-note" role="status">{error} <button className="text-button" onClick={() => setRetry((value) => value + 1)}>重试</button></div>}
-          {!events.length && !loading && !error && <div className="context-note">暂无工具或 Machine 调用记录。</div>}
+          {!events.length && !loading && !error && <div className="context-note">暂无可见发言或调用记录。</div>}
           {groupCalls(events).map(({ key, first, last }) => {
             const unit = unitsById.get(last.unitRunId);
+            const source = [unit?.unitId ?? last.unitRunId, last.attempt && `第 ${last.attempt} 次尝试`].filter(Boolean).join(" · ");
+            if (last.type === "message") return (
+              <article className="run-work-message" key={key}>
+                <strong>{last.status === "failed" ? "Operator 会话异常" : "Operator 发言"}</strong>
+                <small>{source} · <time dateTime={first.at}>{timeText(first.at)}</time></small>
+                <p>{detailText(last.output)}</p>
+              </article>
+            );
             const input = first.input ?? last.input;
             const output = last.output ?? first.output;
-            const interrupted = last.status === "running" && unit && ["failed", "cancelled", "completed"].includes(unit.status);
+            const interrupted = last.status === "running" && unit && (["failed", "cancelled", "completed", "blocked", "waiting_resources"].includes(unit.status)
+              || (unit.attempt && last.attempt && unit.attempt > last.attempt));
             return (
               <details className="run-work-call" key={key}>
                 <summary>
@@ -116,8 +144,9 @@ export function RunWorkLog({ systemId, runId, units, active }: {
                     {interrupted ? "未记录结束" : statusLabels[last.status]}
                   </span>
                 </summary>
-                {last.machineId && <div className="context-line"><span>Machine</span><strong className="breakable">{last.machineId}</strong></div>}
-                {first !== last && <div className="context-line"><span>结束时间</span><time dateTime={last.at}>{timeText(last.at)}</time></div>}
+                <div className="context-line"><span>工位</span><strong className="breakable">{source}</strong></div>
+                {(last.machineId || first.machineId) && <div className="context-line"><span>Machine</span><strong className="breakable">{last.machineId ?? first.machineId}</strong></div>}
+                {last.phase === "finished" && first !== last && <div className="context-line"><span>结束时间</span><time dateTime={last.at}>{timeText(last.at)}</time></div>}
                 {last.exitCode !== undefined && <div className="context-line"><span>退出码</span><strong>{last.exitCode}</strong></div>}
                 {input !== undefined && <div><strong>调用参数</strong><pre className="markdown-code">{detailText(input)}</pre></div>}
                 {output !== undefined && <div><strong>返回结果</strong><pre className="markdown-code">{detailText(output)}</pre></div>}

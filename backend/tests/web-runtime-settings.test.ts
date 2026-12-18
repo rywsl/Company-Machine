@@ -18,6 +18,54 @@ const { renderToStaticMarkup } = fromWeb("react-dom/server");
 const { SettingsPage } = fromWeb("./src/components/SettingsPage.tsx");
 const { BrowserPreferences } = fromWeb("./src/components/BrowserWorkbench.tsx");
 
+test("production canvas shows the bound Machine and contract without changing released edges or mixing versions", () => {
+  const { ProductionCard, ProductionDetails, RunDesign, stationHistory, productionCanvas } = fromWeb("./src/components/ProductionGraph.tsx");
+  const design = { rationale: "选择规则引擎", failurePolicy: "遇到验证时停止", validation: "回放样本", changeNote: "修正交付" };
+  const stage = { id: "collect", operatorId: "op", operatorName: "采集员", operatorStatus: "ready", machineId: "producer", ready: true,
+    purpose: "采集主题", design, skills: [{ name: "dedup", version: "v1" }], resources: [{ name: "login", kind: "browser_account" }],
+    inputs: [{ id: "topic", label: "主题", required: true }],
+    outputs: [{ id: "dataset", label: "数据集", kind: "table", phaseKey: "capture", required: true, acceptance: [{ criteria: "count >= 1" }] }] };
+  const view = { revisionId: "v2", stations: [stage, { ...stage, id: "check", operatorId: "check" }],
+    machines: [{ id: "producer", name: "采集器", status: "ready", tools: ["collect"], resources: [] },
+      { id: "helper", name: "辅助工具", status: "ready", tools: [], resources: [] }] };
+  const graph = { id: "system", scope: "workarea", metadata: { productionView: view },
+    nodes: [{ id: "op", type: "operator" }, { id: "check", type: "operator" }], edges: [{ source: "op", target: "check", kind: "material" }] };
+  const canvas = productionCanvas(graph);
+  expect(graph.nodes).toHaveLength(2);
+  expect(graph.edges[0].source).toBe("op");
+  expect(canvas.nodes).toHaveLength(4);
+  expect(canvas.nodes[1].id).not.toBe(canvas.nodes[3].id);
+  expect(canvas.nodes[1].position.x).toBeLessThan(canvas.nodes[2].position.x);
+  expect(canvas.edges[2]).toMatchObject({ source: canvas.nodes[1].id, target: "check", kind: "material" });
+  const html = canvas.nodes.slice(0, 2).map((node: unknown) => renderToStaticMarkup(createElement(ProductionCard, { node, tone: "good" }))).join("");
+  for (const label of ["采集员", "主题", "主 Machine", "采集器", "数据集", "技能", "资源", "验收"]) expect(html).toContain(label);
+  const detail = renderToStaticMarkup(createElement(ProductionDetails, { graph, view, node: canvas.nodes[0], locale: "zh-CN" }));
+  for (const label of ["采集主题", "辅助工具", "login", "dedup", "必交", "count &gt;= 1", ...Object.values(design)]) expect(detail).toContain(label);
+  const past = { unitId: "collect", primaryMachineId: "old", purpose: "旧版职责" };
+  const published = { id: "before", publishedAt: "2026-02-01", graph: { productionArchitecture: { units: [past] } } };
+  expect(stationHistory({ activeReleaseId: "now", items: [published, { ...published, id: "now" },
+    { ...published, id: "draft", publishedAt: undefined }] }, "collect")).toEqual([{ ...past, id: "before", publishedAt: "2026-02-01" }]);
+  const run = renderToStaticMarkup(createElement(RunDesign, { summary: { ...past, inputs: [], outputs: [], revisionId: "v1" } }));
+  expect(run).toContain("旧版职责");
+  expect(run).not.toContain("修正交付");
+  expect(productionCanvas({ ...graph, metadata: {} }).nodes).toBe(graph.nodes);
+});
+
+test("work log orders visible Operator speech and separates calls by attempt and session", () => {
+  const { groupCalls } = fromWeb("./src/components/RunWorkLog.tsx");
+  const message = { unitRunId: "u", sessionId: "s", type: "message", attempt: 2, status: "completed", phase: "finished" };
+  const tool = { ...message, type: "tool", callId: "call" };
+  const calls = groupCalls([{ ...message, id: "6", output: "付" }, { ...message, id: "5", output: "交" },
+    { ...tool, id: "4", output: "done" }, { ...tool, id: "3", phase: "started", input: "run" },
+    { ...message, id: "2", output: "检查" }, { ...tool, id: "1", attempt: 1, phase: "started" },
+    { ...tool, id: "0", attempt: 1, sessionId: "another", phase: "started" }]);
+  expect(calls).toHaveLength(5);
+  expect(calls[0].last.output).toBe("交付");
+  expect(calls[1].first.input).toBe("run");
+  expect(calls[1].last.output).toBe("done");
+  expect(calls[2].last.output).toBe("检查");
+});
+
 test("workbench fits the full Chrome frame without stretching or resizing its backing pixels", () => {
   const canvas = { width: 1600, height: 900, style: {} } as HTMLCanvasElement;
   for (const [width, height, expectedWidth, expectedHeight] of [

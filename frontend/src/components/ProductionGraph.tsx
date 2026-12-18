@@ -1,0 +1,207 @@
+import { useEffect, useState } from "react";
+import { api } from "../api";
+import type { Locale } from "../i18n";
+import { statusLabel } from "../status-labels";
+import type { FrozenDesign, Graph, GraphEdge, GraphNode, ProductionMachine, ProductionStation, ProductionView } from "../types";
+
+/** Keep visual bindings separate from the graph used for editing, releases and runs.
+ * A shared Machine has one visual occurrence per station, but one real ID. */
+export function productionCanvas(graph: Graph): Graph {
+  const view = graph.metadata?.productionView;
+  if (graph.scope !== "workarea" || !view?.stations.length) return graph;
+  const nodes: GraphNode[] = [];
+  const bindings: GraphEdge[] = [];
+  const outgoing = new Map<string, string>();
+  const machines = new Map(view.machines.map(machine => [machine.id, machine]));
+  const operators = new Map(graph.nodes.map(node => [node.id, node]));
+  const level = new Map<string, number>();
+  const rows = new Map<number, number>();
+  // Dependencies, not declaration order, determine the stage columns.
+  for (let i = 0; i < graph.nodes.length; i++) {
+    let changed = false;
+    for (const edge of graph.edges) {
+      const next = (level.get(edge.source) ?? 0) + 1;
+      if (next > (level.get(edge.target) ?? 0)) { level.set(edge.target, next); changed = true; }
+    }
+    if (!changed) break;
+  }
+  for (const station of view.stations) {
+    const operator = operators.get(station.operatorId);
+    if (!operator) continue;
+    const machine = machines.get(station.machineId);
+    const production = { station, machine };
+    const col = level.get(operator.id) ?? 0;
+    const row = rows.get(col) ?? 0;
+    rows.set(col, row + 1);
+    const x = 60 + col * 880, y = 60 + row * 222;
+    const occurrence = JSON.stringify(["machine", station.id, station.machineId]);
+    nodes.push({ ...operator, production, position: { x, y }, status: station.operatorStatus ?? operator.status },
+      { type: "machine", id: occurrence, group: graph.id, label: machine?.name ?? station.machineId,
+        production, position: { x: x + 410, y }, status: station.ready ? machine?.status : "blocked" });
+    bindings.push({ id: "binding:" + occurrence, source: operator.id, target: occurrence, kind: "binding" });
+    outgoing.set(operator.id, occurrence);
+  }
+  return { ...graph, nodes, edges: [...bindings, ...graph.edges.map(edge => ({
+    ...edge, source: outgoing.get(edge.source) ?? edge.source,
+  }))] };
+}
+
+export function ProductionCard({ node, tone }: { node: GraphNode; tone: string }) {
+  const { station, machine } = node.production!;
+  const operator = node.type === "operator";
+  const ports = operator ? station.inputs : station.outputs;
+  const binding = node.operatorBinding;
+  const title = operator ? station.operatorName ?? node.label : node.label;
+  const purpose = operator ? station.purpose : station.problem ?? machine?.usage ?? station.machineId;
+  const subtitle = operator ? [binding?.harnessRuntime, binding?.effectiveModel ?? binding?.model].filter(Boolean).join(" · ")
+    : machine?.tools.join(" · ") || (machine?.kind === "browser" ? "网页工具" : station.machineId);
+  const required = station.outputs.filter(port => port.required);
+  return <>
+    <div className="production-port">
+      <small>{operator ? "输入" : "输出"}</small>
+      {ports.slice(0, 2).map(port => <strong key={port.id} title={port.label}>{port.label}</strong>)}
+      {!ports.length && <strong>{operator ? "无需输入" : "无输出声明"}</strong>}
+      {ports.length > 2 && <small>另有 {ports.length - 2} 项</small>}
+    </div>
+    <div className="production-arrow" aria-hidden="true">→</div>
+    <div className={`graph-node graph-node-${node.type} production-role`}>
+      <div className="node-cap">
+        <span className={`node-icon ${node.type}`}>{operator ? "O" : "M"}</span>
+        <span className="node-type">{operator ? "Operator" : "主 Machine"}</span>
+        <span className={`status-dot ${tone}`} />
+      </div>
+      <strong className="node-title" title={title}>{title}</strong>
+      <span className="node-secondary" title={purpose}>{purpose}</span>
+      <div className="node-meta" title={subtitle}>{subtitle || node.label}</div>
+      <div className="production-stats">
+        {operator ? <><span>技能 {station.skills.length}</span><span>资源 {station.resources.length}</span></>
+          : <><span>资源 {machine?.resources.length ?? 0}</span><span>验收 · 必交 {required.length} 项</span></>}
+      </div>
+    </div>
+  </>;
+}
+
+const resourceLabels = { machine: "Machine", browser_account: "浏览器账号", secret: "凭据" };
+function Resources({ items }: { items: ProductionStation["resources"] }) {
+  if (!items.length) return null;
+  return <ul>{items.map(item => <li key={item.name}>{resourceLabels[item.kind]} · {item.name}
+    {item.machineId && <small>{item.machineId}</small>}</li>)}</ul>;
+}
+
+function MachineInfo({ machine, locale }: { machine: ProductionMachine; locale: Locale }) {
+  return <div className="production-machine-info">
+    <strong>{machine.name} · {statusLabel(machine.status, locale)}</strong>
+    <small>{machine.id}</small>
+    {machine.usage && <p>{machine.usage}</p>}
+    {!!machine.tools.length && <p>工具 · {machine.tools.join("、")}</p>}
+    {machine.version && <small>当前源码 · {machine.version}</small>}
+    <Resources items={machine.resources} />
+  </div>;
+}
+
+type HistoricalStation = { unitId: string; primaryMachineId: string; primaryOperatorId: string;
+  purpose: string; design?: ProductionStation["design"] };
+type Releases = { activeReleaseId?: string; items: Array<{ id: string; publishedAt?: string;
+  graph?: { productionArchitecture?: { units?: HistoricalStation[] } } }> };
+
+export function stationHistory(releases: Releases, stationId: string) {
+  return releases.items.flatMap(release => {
+    if (!release.publishedAt || release.id === releases.activeReleaseId) return [];
+    const unit = release.graph?.productionArchitecture?.units?.find(item => item.unitId === stationId);
+    return unit ? [{ ...unit, id: release.id, publishedAt: release.publishedAt }] : [];
+  });
+}
+
+function History({ systemId, station }: { systemId: string; station: ProductionStation }) {
+  const [open, setOpen] = useState(false);
+  const [history, setHistory] = useState<ReturnType<typeof stationHistory>>();
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setHistory(undefined);
+    setError(false);
+    void api<Releases>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/graph/releases`, { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setHistory(stationHistory(data, station.id)); })
+      .catch(() => { if (!controller.signal.aborted) setError(true); });
+    return () => controller.abort();
+  }, [open, systemId, station.id]);
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>历史发布版本</summary>
+    {error ? <p role="status">无法读取历史版本，请重新展开。</p> : !history ? <p>正在读取…</p> :
+      !history.length ? <p>暂无该工位的历史发布版本。</p> : history.map(item => <section key={item.id}>
+        <strong>{new Date(item.publishedAt).toLocaleString()}</strong>
+        <small>版本 · {item.id}</small><p>{item.design?.changeNote ?? item.purpose}</p>
+        <small>Operator · {item.primaryOperatorId}</small><small>当时的主 Machine · {item.primaryMachineId}</small>
+        {item.design && <Design design={item.design} />}
+      </section>)}
+  </details>;
+}
+
+export function RunDesign({ summary }: { summary: FrozenDesign }) {
+  return <details className="production-details">
+    <summary>运行时的工位设计 · {summary.name}</summary>
+    <small>架构 · {summary.revisionId}</small>
+    <p>{summary.purpose}</p>
+    {summary.design ? <Design design={summary.design} /> : <p>{summary.automation?.agentOnlyReason}</p>}
+    <p>输入 · {summary.inputs.map(input => input.portId).join("、") || "无需输入"}</p>
+    {summary.outputs.map(output => <p key={output.portId}>{output.required ? "必交" : "选交"} · {output.portId}
+      {output.requiredFiles?.length ? " · " + output.requiredFiles.join("、") : ""}</p>)}
+  </details>;
+}
+
+function Design({ design }: { design: NonNullable<ProductionStation["design"]> }) {
+  return <dl>
+    <dt>设计理由</dt><dd>{design.rationale}</dd>
+    <dt>异常处理</dt><dd>{design.failurePolicy}</dd>
+    <dt>验证方式</dt><dd>{design.validation}</dd>
+    <dt>本版改动</dt><dd>{design.changeNote}</dd>
+  </dl>;
+}
+
+export function acceptanceRules(rules: unknown[]) {
+  const labels: Record<string, string> = { criteria: "验收条件", requiredFiles: "必交文件", required_files: "必交文件",
+    reviewMachineId: "质检 Machine", reviewTool: "质检工具", quality: "质量" };
+  const entries = rules.flatMap(rule => rule && typeof rule === "object" && !Array.isArray(rule)
+    ? Object.entries(rule).filter(([key]) => key !== "required")
+    : [["criteria", rule] as [string, unknown]]);
+  return [...new Set(entries.map(([key, value]) =>
+    `${labels[key] ?? key} · ${typeof value === "string" ? value : JSON.stringify(value)}`))];
+}
+
+export function ProductionDetails({ graph, view, node, locale }: {
+  graph: Graph; view: ProductionView; node: GraphNode; locale: Locale;
+}) {
+  const { station, machine } = node.production!;
+  const others = view.machines.filter(item => !view.stations.some(s => s.machineId === item.id));
+  return <section className="production-details">
+    <h3>工位职责</h3>
+    <p>{station.purpose}</p>
+    <small>Operator · {station.operatorName ?? station.operatorId}</small>
+    {station.problem && <p className="context-note" role="status">{station.problem}</p>}
+    <h3>当前主 Machine</h3>
+    {machine ? <MachineInfo machine={machine} locale={locale} /> : <p>{station.machineId} · 无可见定义</p>}
+    <h3>输入</h3>
+    {station.inputs.length ? <ul>{station.inputs.map(input => <li key={input.id}>
+      {input.label} · {input.required ? "必填" : "选填"}<small>{input.id} · {input.kind}</small>
+    </li>)}</ul> : <p>无需输入</p>}
+    <h3>输出与验收</h3>
+    <ul>{station.outputs.map(output => <li key={output.id}>
+      <strong>{output.label} · {output.required ? "必交" : "选交"}</strong>
+      <small>{output.id} · {output.kind} · {output.phaseKey}</small>
+      {acceptanceRules(output.acceptance).map(rule => <p key={rule}>{rule}</p>)}
+    </li>)}</ul>
+    <h3>生效技能与 Operator 资源</h3>
+    {!station.skills.length && !station.resources.length && <p>暂无绑定</p>}
+    {!!station.skills.length && <ul>{station.skills.map(skill => <li key={skill.name}>
+      {skill.name}<small>{skill.version}</small></li>)}</ul>}
+    <Resources items={station.resources} />
+    {others.length > 0 && <details><summary>系统内其他 Machine · {others.length}</summary>
+      {others.map(item => <MachineInfo key={item.id} machine={item} locale={locale} />)}
+    </details>}
+    <h3>工位设计</h3>
+    <small>当前架构 · {view.revisionId}</small>
+    {station.design ? <Design design={station.design} /> : <p>{station.agentOnlyReason ?? "此版本未记录设计说明。"}</p>}
+    <History key={String(graph.metadata?.graphReleaseId ?? view.revisionId) + station.id} systemId={graph.id} station={station} />
+  </section>;
+}
