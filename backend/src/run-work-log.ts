@@ -15,6 +15,7 @@ const actionEvents = [
   "operator.script.call.started", "operator.script.call.finished",
   "operator.machine.exec.started", "operator.machine.exec.finished", "operator.machine.review.finished",
   "operator.machine.call.started", "operator.machine.call.finished", "operator.browser.captcha",
+  "operator.browser.action.started", "operator.browser.action.finished",
   "machine.run.claimed", "machine.run.completed", "machine.run.failed",
 ];
 const object = (value: unknown): Record<string, unknown> =>
@@ -66,9 +67,11 @@ export function scriptMachineCall(value: unknown, machines: ReadonlySet<string>)
 
 function safeDetail(value: unknown, depth = 0): unknown {
   if (typeof value === "string") {
-    if (depth < 5 && /^\s*[[{]/.test(value)) {
+    if (depth < 5 && /^\s*[\[{]/.test(value)) {
       try { return JSON.stringify(safeDetail(JSON.parse(value), depth + 1)).slice(0, 4000); } catch { /* plain text */ }
     }
+    // A truncated terminal record may no longer parse as JSON. Never fall back to its private payload.
+    if (/["'](?:thinking|reasoning|thought|analysis|chain[_-]?of[_-]?thought|screenshot|base64|credentials?|headers|cookies|env(?:ironment)?)["']\s*:/i.test(value)) return REDACTED;
     return value.replace(/(?:cookie|authorization)\s*:\s*[^\r\n]+/gi, REDACTED)
       .replace(/<(think|thinking|reasoning)>[\s\S]*?(?:<\/\1>|$)/gi, REDACTED).slice(0, 4000);
   }
@@ -104,7 +107,9 @@ function entry(row: WorkRow, captures: Captures) {
   const machine = row.type.startsWith("machine.run.") || row.type.startsWith("operator.machine.");
   const message = row.type === "operator.session.text.delta" || row.type === "operator.message.delta" || row.type.endsWith("session.failed");
   const delta = row.type === "operator.session.raw" || row.type === "operator.session.tool.delta";
-  const phase = row.type.endsWith(".claimed") || row.type.endsWith(".started") || (delta && !("exit_code" in terminalExit)) ? "started" : "finished";
+  // ACP can emit a terminal exit update followed by a separate final tool status.
+  // Keep both updates on the same call so its output and original input remain associated.
+  const phase = row.type.endsWith(".claimed") || row.type.endsWith(".started") || delta ? "started" : "finished";
   const callId = text(data.callId, tool.toolCallId, tool.tool_call_id, tool.id, meta.callId, meta.toolCallId)
     ?? (row.type.startsWith("machine.run.") && (typeof data.attempt === "number" || typeof data.legacyRunId === "string") ? String(data.attempt ?? data.legacyRunId) : undefined);
   const status = text(data.status, tool.status, meta.status);
@@ -133,7 +138,8 @@ function entry(row: WorkRow, captures: Captures) {
   return {
     id: row.id, seq: Number(row.seq), unitRunId: String(data.unitRunId), at: row.created_at, phase, attempt,
     type: message ? "message" : script ? "script" : machine ? "machine" : "tool",
-    sessionId, callId,
+    sessionId: sessionId && String(workLogDetail(sessionId)).slice(0, 256),
+    callId: callId && String(workLogDetail(callId)).slice(0, 256),
     name: message ? "Operator" : workLogDetail(text(data.tool, data.name, tool.title, tool.name, meta.toolName, meta.tool, tool.kind, tool.type)),
     status: failure ? "failed" : phase === "finished" ? "completed" : "running",
     input: workLogDetail(input), output: workLogDetail(output),
@@ -205,8 +211,30 @@ export async function readRunWorkLogAsync(db: AsyncStateDatabase, runId: string,
   return workLogPage(await db.query<WorkRow>(sql).all(...params), high, before, after);
 }
 
-type EvidenceUnit = { id: string; attempt: number; error?: string };
-type OperatorEvidence = { attempt: number; items: WorkItem[]; truncated: boolean; risks: string[]; error?: string };
+type EvidenceUnit = { id: string; attempt: number; status: string; error?: string };
+type LastFailure = { seq: number; name?: string; output?: unknown; exitCode?: number };
+type OperatorEvidence = { attempt: number; items: WorkItem[]; truncated: boolean; risks: string[]; error?: string; lastFailure?: LastFailure };
+
+// A failed tool is useful evidence, but is not necessarily the cause of the failed run.
+function lastToolFailure(items: WorkItem[]): LastFailure | undefined {
+  let index = items.length - 1;
+  while (index >= 0 && (items[index].status !== "failed" || items[index].type === "message")) index--;
+  if (index < 0) return;
+  const failed = items[index];
+  let { name, output, exitCode } = failed;
+  for (let i = index - 1; failed.callId && i >= 0; i--) {
+    const prior = items[i];
+    if (prior.type !== failed.type || prior.callId !== failed.callId || prior.sessionId !== failed.sessionId
+      || prior.machineId !== failed.machineId || prior.attempt !== failed.attempt) continue;
+    if (prior.phase === "finished") break;
+    name ??= prior.name;
+    if (output == null || output === "" || output === "failed") output = prior.output;
+    exitCode ??= prior.exitCode;
+  }
+  const display = typeof output === "string" ? output : JSON.stringify(output);
+  return { seq: failed.seq, name: typeof name === "string" ? name.slice(0, 160) : undefined,
+    output: display?.length > 2000 ? display.slice(0, 2000) + "…" : output, exitCode };
+}
 
 // The caller passes only authorized unit runs. Bound the whole reply as well as each unit.
 // Unknown historical attempts are usable only when the unit has never been retried.
@@ -245,6 +273,7 @@ export async function readOperatorEvidence(db: StateDatabase | AsyncStateDatabas
         last.output = workLogDetail(last.output + item.output);
       } else items.push(item);
     }
+    const lastFailure = unit.status === "failed" || unit.status === "blocked" ? lastToolFailure(items) : undefined;
     const selected: WorkItem[] = [];
     let budget = Math.min(remaining, 16_000);
     for (const item of items.reverse()) {
@@ -255,7 +284,7 @@ export async function readOperatorEvidence(db: StateDatabase | AsyncStateDatabas
       remaining -= size;
     }
     if (items.length || unit.error || truncated) results.set(unit.id, {
-      attempt, items: selected.reverse(), truncated, risks: [...risks],
+      attempt, items: selected.reverse(), truncated, risks: [...risks], lastFailure,
       error: unit.error ? String(workLogDetail(unit.error)) : undefined,
     });
   }
@@ -266,8 +295,8 @@ export async function readOperatorEvidence(db: StateDatabase | AsyncStateDatabas
 export async function foremanFaultEvidence(db: StateDatabase | AsyncStateDatabase, inboxId: string,
   systemId: string | undefined, projectId: string | undefined, metadata: Record<string, unknown>) {
   if (!systemId || typeof metadata.signal_id !== "string") return;
-  const fault = await db.query<FrozenRow & { id: string; attempt: number; error: string | null; unit_id: string; run_id: string; project_id: string | null }>(`
-    SELECT u.id,u.attempt,u.error,u.unit_id,u.run_id,u.production_contract,b.project_id FROM operator_faults f
+  const fault = await db.query<FrozenRow & { id: string; attempt: number; status: string; error: string | null; unit_id: string; run_id: string; project_id: string | null }>(`
+    SELECT u.id,u.attempt,u.status,u.error,u.unit_id,u.run_id,u.production_contract,b.project_id FROM operator_faults f
     JOIN operator_foreman_signals s ON s.id=f.signal_id AND s.unit_run_id=f.unit_run_id
     JOIN unit_runs u ON u.id=f.unit_run_id AND u.attempt=f.attempt AND s.run_id=u.run_id AND s.unit_id=u.unit_id
     JOIN business_units b ON b.id=u.unit_id AND b.business_system_id=s.business_system_id

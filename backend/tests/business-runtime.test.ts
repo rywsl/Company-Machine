@@ -61,23 +61,28 @@ describe("Bun business execution loop", () => {
         await put("session.text.delta", { runId: "another-run", text: "never-other-run" });
         await put("session.raw", { metadata: { update: { sessionUpdate: "agent_thought_chunk", content: { text: "never-thought" } } } });
         await put("session.text.delta", { metadata: { type: "reasoning" }, text: "never-reasoning" });
+        await put("session.tool.finished", { metadata: { update: { rawOutput: 'error: {"reasoning":"never-expose","password":"never-password"}' } } });
         await put("session.tool.started", { metadata: { update: { toolCall: { toolCallId: "login", title: "check",
           rawInput: { command: "check session", token: "never-token", reasoning: "never-private" } } } } });
         const terminal = (toolCallId: string, data: string) => put("session.raw", {
           metadata: { update: { sessionUpdate: "tool_call_update", toolCallId, _meta: { terminal_output_delta: { data } } } },
         });
         await terminal("login", "BROWSER_SESSION_UNAVAILABLE 当前 Operator 没有有效授权");
-        await put("session.tool.finished", { metadata: { update: { toolCallId: "login", status: "failed" } } });
-        await put("machine.call.started", { machineId: "machine", tool: "collect", callId: " collect" });
+        await put("session.raw", { metadata: { update: { sessionUpdate: "tool_call_update", toolCallId: "login", _meta: { terminal_exit: { exit_code: 1 } } } } });
+        await put("session.tool.started", { sessionId: "other", metadata: { update: { toolCallId: "login", rawOutput: "different session" } } });
+        const failed = await put("session.tool.finished", { metadata: { update: { toolCallId: "login", status: "failed" } } });
+        await put("machine.call.started", { machineId: "machine", tool: "collect", callId: "collect" });
         await terminal("collect", JSON.stringify({ output: { stop: true, reason: "risk", delivered: false, count: 0, cookie: "never-cookie" } }));
         for (const fragment of "可见回复" + "片".repeat(150)) await put(store === asyncStore ? "message.delta" : "session.text.delta", { text: fragment });
         await put("session.text.delta", { attempt: 2, text: "next-attempt" });
-        const evidence = (await readOperatorEvidence(store.db, run.id, [unit])).get(unit.id)!;
+        const evidence = (await readOperatorEvidence(store.db, run.id, [{ ...unit, status: "failed" }])).get(unit.id)!;
+        expect(evidence.lastFailure).toEqual({ name: "check", output: "BROWSER_SESSION_UNAVAILABLE 当前 Operator 没有有效授权", seq: failed.seq, exitCode: 1 });
+        expect((await readOperatorEvidence(store.db, run.id, [{ ...unit, status: "completed" }])).get(unit.id)?.lastFailure).toBeUndefined();
         expect(JSON.stringify(evidence)).not.toContain("never-");
         expect(JSON.stringify(evidence)).not.toContain("next-attempt");
         expect(evidence.items.map(i => i.output)).toContain("BROWSER_SESSION_UNAVAILABLE 当前 Operator 没有有效授权");
         expect(evidence.items.at(-1)?.output).toBe("可见回复" + "片".repeat(150));
-        expect(evidence.items[0]).toMatchObject({ callId: "login", input: { command: "check session", token: "[REDACTED]" } });
+        expect(evidence.items.find(item => item.callId === "login")).toMatchObject({ input: { command: "check session", token: "[REDACTED]" } });
         expect(evidence.risks).toContain("工具返回风险停止或不确定结果");
         const retry = (await readOperatorEvidence(store.db, run.id, [{ ...unit, attempt: 2 }])).get(unit.id)!;
         expect(retry.items.map(i => i.output)).toEqual(["next-attempt"]);
@@ -90,7 +95,7 @@ describe("Bun business execution loop", () => {
       expect(result).toContain("BROWSER_SESSION_UNAVAILABLE");
       expect(result).not.toContain("never-");
       const queued = app.store.enqueueOperatorSignal({ ...scope, unitId: unit.unitId, businessSystemId: system.id, projectId: project.id,
-        source: "harness", kind: "failed", severity: "error", summary: "failure", requiresAction: true, dedupeKey: "trace-failure" });
+        source: "harness", kind: "failed", severity: "error", summary: "failure", requiresAction: true, refs: [], dedupeKey: "trace-failure" });
       app.store.db.query("INSERT INTO operator_faults(unit_run_id,attempt,reason,details,status,signal_id,created_at,updated_at) VALUES(?,?,'operator-execution-fault','{}','open',?,'now','now')")
         .run(unit.id, unit.attempt, queued.signal.id);
       const metadata = { signal_id: queued.signal.id, run_id: run.id, unit_run_id: unit.id };
