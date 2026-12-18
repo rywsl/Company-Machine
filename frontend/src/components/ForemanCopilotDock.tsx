@@ -662,7 +662,7 @@ export function ForemanCopilotDock({
     if (!recovery && turn.businessStatus && !(planning && ["not_started", "in_progress", "no_change"].includes(turn.businessStatus))) {
       parts.push(businessOutcomeLabel(turn.businessStatus));
     }
-    for (const value of [turn.businessReason, turn.status === "failed" && turn.error]) {
+    for (const value of [!recovery && turn.businessReason, turn.status === "failed" && turn.error]) {
       if (!value) continue;
       const label = foremanReasonLabel(value);
       if (!parts.includes(label)) parts.push(label);

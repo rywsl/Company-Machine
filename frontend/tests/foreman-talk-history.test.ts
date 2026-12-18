@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { faultPresentation, foremanTurnPresentation, mergeForemanTurn } from "../src/foreman-turn-presentation";
+import { faultPresentation, foremanTurnPresentation, mergeForemanTurn, runRecoveryLabel, waitActionReason } from "../src/foreman-turn-presentation";
 import { foremanAppendScope, foremanConversation, groupForemanTalk, mergeFaultHistory, newForemanBoundary } from "../src/foreman-talk-history";
 import { foremanTimelineForInboxes, orderTalkMessages, planInsertAfterIndex, timelinesForReplies } from "../src/components/ForemanCopilotDock";
 import type { ForemanTurn, TalkMessage } from "../src/types";
@@ -40,6 +40,27 @@ test("one fault shows repair, restart and acceptance in a single conversation wi
     foremanTurn: message === first ? turns.a : turns.b, retryAvailable: false })));
   expect(history).toHaveLength(1);
   expect(history[0].messages.map(m => m.id)).toEqual(["a", "reply-a", "b", "reply-b"]);
+});
+
+test("current recovery evidence supersedes a stale recheck receipt without implying acceptance", () => {
+  const source = (phase: string, cancelled = false): TalkMessage => ({
+    id: "source", role: "operator", metadata: { business_system_id: "system", run_id: "run", unit_run_id: "unit", signal_id: "signal",
+      inbox_id: "original", fault_attempt: 1, fault_inbox_id: "current", fault_recovery: { phase, recheckCancelled: cancelled } },
+  });
+  const reason = "operator-fault-waiting-external";
+  const previous = { ...turn("original", "source", "done"), businessReason: reason };
+  const cancelled = faultPresentation(source("unresolved", true), previous);
+  expect(cancelled).toMatchObject({ phase: "unresolved", progress: "复查已取消，业务尚未恢复", automatic: false });
+  expect(runRecoveryLabel({ phase: "unresolved", recheckCancelled: true })).toBe("已取消复查 · 尚未恢复");
+  expect(faultPresentation(source("processing"), previous)?.phase).toBe("processing");
+  expect(faultPresentation(source("verifying"), { ...previous, businessStatus: "blocked_input" })?.phase).toBe("verifying");
+  expect(faultPresentation(source("verified"), { ...previous, status: "failed" })?.phase).toBe("verified");
+  expect(faultPresentation(source("waiting"), previous)?.phase).toBe("waiting");
+  const wait = { registeredAt: "now", wakeAt: "after", dependency: "login", responsible: "owner", wakeOnEvidenceChange: true };
+  expect(waitActionReason({ foremanReason: reason })).toBeUndefined();
+  expect(waitActionReason({ foremanReason: reason, externalWait: wait })).toBe("已登记复查");
+  expect(waitActionReason({ receipt: { outcome: "no_change", reason }, externalWait: { ...wait, cancelledAt: "now" } })).toBe("已取消复查");
+  expect(waitActionReason({ foremanReason: reason, externalWait: { ...wait, status: "woken" } })).toBe("已唤醒复查");
 });
 
 test("an append follows the original inbox across workareas, including a selected plan execution", () => {

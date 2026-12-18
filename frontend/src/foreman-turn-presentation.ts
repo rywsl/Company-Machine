@@ -1,4 +1,4 @@
-import type { ForemanTurn, TalkMessage } from "./types";
+import type { BusinessRun, BusinessRunWaitAction, ForemanTurn, TalkMessage } from "./types";
 
 const foremanReasons: Record<string, string> = {
   SESSION_TIMEOUT: "会话超时",
@@ -66,6 +66,15 @@ const foremanReasons: Record<string, string> = {
 
 export function foremanReasonLabel(reason: string): string {
   return Object.hasOwn(foremanReasons, reason) ? foremanReasons[reason] : reason;
+}
+
+export function waitActionReason(action: BusinessRunWaitAction) {
+  const reason = action.receipt?.reason ?? action.foremanReason;
+  if (reason !== "operator-fault-waiting-external") return reason && foremanReasonLabel(reason);
+  const wait = action.externalWait;
+  if (wait?.cancelledAt || wait?.status === "cancelled") return "已取消复查";
+  if (wait?.wokenAt || wait?.status === "woken") return "已唤醒复查";
+  return wait ? foremanReasonLabel(reason) : undefined;
 }
 
 export const foremanTurnStatus = {
@@ -153,6 +162,10 @@ export const recoveryLabels = {
   verified: "已通过验收", cancelled: "已取消", unresolved: "尚未恢复",
 };
 
+export function runRecoveryLabel(recovery: NonNullable<BusinessRun["recovery"]>) {
+  return recovery.recheckCancelled && recovery.phase === "unresolved" ? "已取消复查 · 尚未恢复" : recoveryLabels[recovery.phase];
+}
+
 const recoveryProgress = {
   processing: "厂长正在核对执行记录并处理故障",
   verifying: "已重新启动，正在等待业务验收",
@@ -165,20 +178,22 @@ const recoveryProgress = {
 
 export function faultPresentation(source?: TalkMessage, turn?: ForemanTurn) {
   if (!faultThreadKey(source)) return;
-  const recovery = source?.metadata?.fault_recovery as { phase?: keyof typeof recoveryLabels } | undefined;
+  const recovery = source?.metadata?.fault_recovery as BusinessRun["recovery"];
   if (!recovery?.phase || !Object.hasOwn(recoveryLabels, recovery.phase)) return;
   let phase = recovery.phase;
-  if (turn?.businessStatus === "verified") phase = "verified";
-  else if (turn?.status === "cancelled") phase = "cancelled";
-  else if (turn?.status === "paused" || turn?.businessStatus === "blocked_input") phase = "needs_input";
-  else if (turn?.status === "failed" || turn?.businessStatus === "blocked_environment") phase = "unresolved";
-  else if ((turn?.status === "done" || turn?.status === "completed") && phase === "processing") {
-    phase = turn.businessReason === "operator-fault-waiting-external" ? "waiting"
-      : turn.businessStatus === "verification_pending" ? "verifying" : "unresolved";
+  // A historical inbox can be done while the current owner is already repairing or verifying.
+  // Older servers without an owner can still provide terminal turn evidence. A reason alone
+  // never establishes a pending recheck.
+  if (!source?.metadata?.fault_inbox_id && !recovery.recheckCancelled && phase !== "verified") {
+    if (turn?.businessStatus === "verified") phase = "verified";
+    else if (turn?.status === "cancelled") phase = "cancelled";
+    else if (turn?.status === "paused" || turn?.businessStatus === "blocked_input") phase = "needs_input";
+    else if (turn?.status === "failed" || turn?.businessStatus === "blocked_environment") phase = "unresolved";
   }
   const automatic = phase === "processing" || phase === "verifying";
   const label = automatic ? "正在自动恢复" : recoveryLabels[phase];
-  const progress = phase === "unresolved" && turn?.businessReason === "RUN_REBUILD_UNSAFE"
+  const progress = phase === "unresolved" && recovery.recheckCancelled ? "复查已取消，业务尚未恢复"
+    : phase === "unresolved" && turn?.businessReason === "RUN_REBUILD_UNSAFE"
     ? "原操作可能已生效，已停止自动重放" : recoveryProgress[phase];
   return { phase, label, progress, automatic };
 }
