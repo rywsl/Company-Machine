@@ -53,7 +53,7 @@ type DeliveryPort = ProductionPort & {
 
 type Intake = { portId: string; refs: string[] };
 type Link = { operatorId: string; sourcePortId: string; targetPortId: string };
-export type FrozenProduction = Pick<ProductionUnitContract, "unitId" | "stageKey" | "purpose" | "name" | "primaryMachineId" | "primaryOperatorId" | "inputs"> & {
+export type FrozenProduction = Pick<ProductionUnitContract, "unitId" | "stageKey" | "purpose" | "name" | "primaryMachineId" | "primaryOperatorId" | "inputs" | "automation"> & {
   revisionId: string;
   outputs: DeliveryPort[];
   incoming: Link[];
@@ -115,7 +115,9 @@ export function freezeProduction(architecture: BusinessArchitecture | undefined,
       deliveryPort(port, required, systemPorts, unit, reviewers));
     const { unitId, stageKey, name, purpose, primaryMachineId, primaryOperatorId } = unit;
     const digest = digestBytes(canonicalBytes(JSON.parse(JSON.stringify({ unitId, primaryMachineId, outputs }))));
+    // Execution intent is frozen with the run. The digest still identifies only the delivery contract.
     result.set(primaryOperatorId, { unitId, stageKey, name, purpose, primaryMachineId, primaryOperatorId, inputs: unit.inputs,
+      ...(unit.automation && { automation: { ...unit.automation } }),
       outputs, incoming, external, digest, revisionId: architecture.revisionId });
   }
   return result;
@@ -323,7 +325,7 @@ export function evaluateDelivery(run: UnitRun, unit: BusinessUnit, contract: Fro
       received: preview ? accepted.map(p => p.ref) : run.outputs, rejected,
       nextStep: rejected.some(r => r.includes(":independent-review-") || r.includes(":quality-"))
         ? "请厂长核对验收条件和独立质检 Machine。修正后重新生产，检查数值证据与质检回执。"
-        : "请调用主 Machine 补齐缺少的产物并核实回执。相同类型的多个端口需要分别指定 portId。",
+        : "缺少的产物须有主 Machine 回执。相同类型的多个端口需要分别指定 portId。",
     });
   } else if (accepted.some(p => !p.reused) && required.every(port => accepted.some(p => p.portId === port.portId && !p.reused))) {
     receipt.outputContract = contract?.digest ?? (unit.kind === "machine" ? "machine" : operatorFaultContract(unit));

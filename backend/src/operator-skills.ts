@@ -52,7 +52,7 @@ type Database = StateDatabase | AsyncStateDatabase;
 export type OperatorSkillScope = { runId: string; unitRunId: string; attempt: number; unitId: string; businessSystemId: string };
 type Scope = OperatorSkillScope;
 export type OperatorScriptBundle = {
-  key: string; versionId: string; entry: string; trial: boolean;
+  key: string; versionId: string; entry: string; trial: boolean; codeDigest: string;
   files: Array<{ path: string; content: string }>;
 };
 type SkillFile = { path: string; digest: string; size: number };
@@ -63,7 +63,7 @@ type VersionRow = { id: string; business_system_id: string; unit_id: string; ski
 type AttemptRow = { versions: string; trial_version_id: string | null; evidence: string | null; outcome: string | null };
 type TerminalTrialRow = AttemptRow & { unit_run_id: string; attempt: number; status: string; accepted_output_contract: string | null;
   outputs: string; program_status: string | null };
-type SkillAccess = { path: string; digest: string; kind: "bun-execution" | "read" | "managed-script" };
+type SkillAccess = { path: string; digest: string; kind: "bun-execution" | "read" | "managed-script"; repairRequired?: true };
 export type OperatorSkillSelection = { version: SkillVersion; trial: boolean };
 
 function version(row: VersionRow): SkillVersion {
@@ -83,6 +83,9 @@ function skillKey(value: unknown): string {
 }
 
 const executableFile = (path: string) => /\.(?:m?js|ts)$/.test(path);
+// A new description, skill key or file order does not repair executable code.
+const codeDigest = (document: SkillDocument) => digest(JSON.stringify(document.files
+  .filter(file => executableFile(file.path)).map(file => file.digest).sort()));
 const validSkillPath = (path: string) => typeof path === "string" && (path === "SKILL.md" || skillFilePath.test(path))
   && !path.split("/").some(part => part.includes("..") || windowsDevice.test(part));
 
@@ -280,15 +283,7 @@ export class OperatorSkills {
       SELECT v.id,v.skill_key FROM operator_skill_heads AS h JOIN operator_skill_versions AS v ON h.version_id=v.id
       WHERE v.business_system_id=? AND v.unit_id=? ORDER BY v.skill_key
     `).all(scope.businessSystemId, scope.unitId);
-    const pending = await this.db.query<{ id: string; skill_key: string }>(`
-      SELECT v.id,v.skill_key FROM operator_skill_versions AS v
-      JOIN operator_skill_heads AS h ON h.unit_id=v.unit_id AND h.skill_key=v.skill_key
-      WHERE v.business_system_id=? AND v.unit_id=? AND (v.source_unit_run_id<>? OR v.source_attempt<>?)
-        AND v.base_generation=h.generation
-        AND NOT EXISTS (SELECT 1 FROM operator_skill_attempts AS a WHERE a.trial_version_id=v.id AND (a.outcome IS NULL OR a.outcome<>'skipped'))
-        AND NOT EXISTS (SELECT 1 FROM operator_skill_attempts AS a WHERE a.unit_id=v.unit_id AND a.trial_version_id IS NOT NULL AND a.outcome IS NULL)
-      ORDER BY (SELECT COUNT(*) FROM operator_skill_attempts AS a WHERE a.trial_version_id=v.id),v.created_at DESC,v.id DESC LIMIT 1`)
-      .get(scope.businessSystemId, scope.unitId, scope.unitRunId, scope.attempt);
+    const pending = await this.trialCandidate(scope);
     const insert = this.db.query(insertIgnore(this.db.dialect ?? "sqlite", "operator_skill_attempts", columns));
     if (pending) {
       const versions = [...active.filter(row => row.skill_key !== pending.skill_key).map(row => row.id), pending.id];
@@ -298,6 +293,34 @@ export class OperatorSkills {
     const pinned = await statement.get(scope.unitRunId, scope.attempt);
     if (!pinned) throw new Error("OPERATOR_SKILL_SELECTION_UNAVAILABLE");
     return this.selection(scope, pinned);
+  }
+
+  private async trialCandidate(scope: Scope) {
+    const candidates = this.db.query<VersionRow>(`
+      SELECT v.* FROM operator_skill_versions AS v
+      JOIN operator_skill_heads AS h ON h.unit_id=v.unit_id AND h.skill_key=v.skill_key
+      WHERE v.business_system_id=? AND v.unit_id=? AND (v.source_unit_run_id<>? OR v.source_attempt<>?)
+        AND v.base_generation=h.generation
+        AND NOT EXISTS (SELECT 1 FROM operator_skill_attempts AS a WHERE a.trial_version_id=v.id AND (a.outcome IS NULL OR a.outcome<>'skipped'))
+        AND NOT EXISTS (SELECT 1 FROM operator_skill_attempts AS a WHERE a.unit_id=v.unit_id AND a.trial_version_id IS NOT NULL AND a.outcome IS NULL)
+      ORDER BY (SELECT COUNT(*) FROM operator_skill_attempts AS a WHERE a.trial_version_id=v.id),v.created_at DESC,v.id DESC LIMIT 16 OFFSET ?`);
+    // Include documentation-only rewrites of a broken draft, without recording a fictitious execution.
+    const rejected = this.db.query<{ document: string }>(`
+      SELECT v.document FROM operator_skill_attempt_uses bad JOIN operator_skill_versions v ON v.id=bad.version_id
+      WHERE bad.unit_run_id=? AND bad.attempt=? AND v.unit_id=? AND v.business_system_id=? AND bad.evidence LIKE ?`);
+    const failures = new Map<string, Set<string>>();
+    for (let offset = 0; ; offset += 16) {
+      const rows = await candidates.all(scope.businessSystemId, scope.unitId, scope.unitRunId, scope.attempt, offset);
+      for (const row of rows) {
+        const source = row.source_unit_run_id + ":" + row.source_attempt;
+        if (!failures.has(source)) {
+          const broken = await rejected.all(row.source_unit_run_id, row.source_attempt, scope.unitId, scope.businessSystemId, '%"repairRequired":true%');
+          failures.set(source, new Set(broken.map(item => codeDigest(JSON.parse(item.document)))));
+        }
+        if (!failures.get(source)!.has(codeDigest(JSON.parse(row.document)))) return row;
+      }
+      if (rows.length < 16) return;
+    }
   }
 
   private async selection(scope: Scope, row: AttemptRow): Promise<OperatorSkillSelection[]> {
@@ -339,13 +362,25 @@ export class OperatorSkills {
     const files = await Promise.all(selection.version.document.files.map(async source => ({
       path: source.path, content: decoder.decode(await this.readFile(source)),
     })));
-    return { key: selection.version.key, versionId, entry: file.path, trial: selection.trial, files };
+    return { key: selection.version.key, versionId, entry: file.path, trial: selection.trial,
+      codeDigest: codeDigest(selection.version.document), files };
+  }
+
+  /** Recover the code identity of older snapshots without granting execution of a past draft. */
+  async priorCodeDigest(scope: Scope, versionId: string) {
+    const row = await this.db.query<VersionRow>("SELECT * FROM operator_skill_versions WHERE business_system_id=? AND unit_id=? AND id=?")
+      .get(scope.businessSystemId, scope.unitId, versionId);
+    if (!row) throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+    const prior = version(row);
+    checkVersion(prior);
+    return codeDigest(prior.document);
   }
 
   /** Only the supervisor may attest execution. The business gate still decides promotion. */
-  async recordScriptUse(scope: Scope, versionId: string, entry: string, success: boolean) {
+  async recordScriptUse(scope: Scope, versionId: string, entry: string, success: boolean, repairRequired = false) {
     const { file, selection } = await this.program(scope, versionId, entry);
-    await this.recordUse(scope, selection, { path: file.path, digest: file.digest, kind: "managed-script", success });
+    await this.recordUse(scope, selection, { path: file.path, digest: file.digest, kind: "managed-script", success,
+      ...(!success && repairRequired && { repairRequired: true as const }) });
   }
 
   async observe(scope: Scope, selections: OperatorSkillSelection[], event: HarnessEvent, root: string): Promise<void> {

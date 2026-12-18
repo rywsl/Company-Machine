@@ -7,6 +7,9 @@
 ## 2. 依赖
 
 - 实现：`backend/src/operator-program.ts#OperatorProgram`
+- 实现：`backend/src/operator-program.ts#operatorExecution`
+- 实现：`backend/src/operator-machine-client.mjs#deliver`
+- 实现：`backend/src/production-delivery.ts#freezeProduction`
 - 实现：`backend/src/operator-program.ts#readOperatorPrograms`
 - 实现：`backend/src/operator-program-runtime.ts#runManagedProgram`
 - 实现：`backend/src/operator-program-schema.ts#operatorProgramSchema`
@@ -35,7 +38,17 @@
 
 `operator.script.start` 指定版本、可选入口、输入和逻辑请求标识，受理后交回 Harness 控制权。运行中的程序可使用 `checkpoint` 和 `progress` 记录状态。工位通过同一接口组的 `status`、`result`、`logs`、`pause`、`resume` 和 `stop` 检查或控制程序。生产运行的整体暂停、恢复和取消继续走原有运行控制。
 
-脚本输入和官方 Harness 的动态任务均包含 `productionTask`。当前领取者可无参数请求 `operator.task.get` 查看本阶段目的、主 Machine、可用工具、授权文件、待交端口和本次回执。用 `machine.list` 的 `machineId` 参数可直接查询主 Machine，结果标记 `primary=true`。主 Machine 不可用时，按任务中的申请说明联系厂长。
+独立脚本输入和官方 Harness 的动态任务包含 `productionTask`，托管程序通过 `script.readInput()` 读取 `task`。当前领取者可无参数请求 `operator.task.get` 查看本阶段目的、主 Machine、可用工具、授权文件、待交端口和本次回执。用 `machine.list` 的 `machineId` 参数可直接查询主 Machine，结果标记 `primary=true`。主 Machine 不可用时，按任务中的申请说明联系厂长。
+
+具备托管能力的 Agent 在初始任务和 `operator.task.get` 中读取 `execution`。`deliveryBy` 为 `operator` 或 `script`。
+
+| execution.nextAction | Agent 职责 |
+| --- | --- |
+| `prepare_script` | 启动适用的固定版本，缺少程序时先保存技能和代码再启动 |
+| `repair_script` | 读取故障版本，修复交付逻辑，保存并启动新代码 |
+| `diagnose` | 核查异常和断点，外部条件恢复后才可安全续跑 |
+| `finish` | 核对已满足必交端口的回执，结束本轮 |
+| `choose` | 可复用工作优先脚本化，判断型工作按授权执行 |
 
 脚本和官方 Harness 通过邮箱 `machine.call` 请求工具。脚本输出的 `mao.machine_call` 只记录调用过程。`operator.signal` 将问题和执行状态交给厂长。Registry 用 `renderBrief` 渲染任务，`buildInvocation` 生成参数与环境，`parseTranscript` 读取执行摘要。
 
@@ -43,7 +56,7 @@
 
 `script.readInput()` 读取运行身份、任务、参数和断点。最终输出由 `script.finish` 写入，状态为 `completed`、`waiting`、`retrying`、`needs_agent` 或 `failed`。断点限 512 KiB，进度限 8 KiB，参数和结果各限 128 KiB。较大内容用 `script.writeChunks` 分片，每片至多 512 KiB，按所属工位运行记录摘要和大小，读取时校验。平台仅在运行诊断的 `programHistory` 中展示执行版本、状态、尝试、等待与介入计数等运行信息，不返回脚本输入、断点内容或文件。
 
-程序快照按 UnitRun 和尝试编号索引。脚本与模型共享本次授权邮箱，脚本进程不继承模型凭据。脚本接管后按工位运行条件在本机或独立容器启动，同步和异步控制面执行相同协议。
+程序快照按 UnitRun 和尝试编号索引。脚本与模型使用同一领取权和不同的邮箱目录。交接时先关闭模型邮箱，排队中的旧请求不能取得程序的交付权限。脚本进程不继承模型凭据。脚本接管后按工位运行条件在本机或独立容器启动，同步和异步控制面执行相同协议。
 
 Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可为 `artifact` 或 `material`，省略时按 `material` 处理。来源证明关联 Machine、可选 Operator、`runId`、`unitRunId`、`attempt`、`callId`，并按实际来源附带 `revisionId` 与 `ownershipDigest`。
 
@@ -51,9 +64,15 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ### 技能程序的调度
 
+运行冻结单元的 `automation`，产物契约摘要仍按原有字段计算。有必交端口、`deterministicInput=true`、无 `agentOnlyReason` 且 `preferredMode` 为 `hybrid`、`script` 或 `program` 时，具备托管能力的 Agent 必须把已发布主 Machine 的生产调用交给程序。保留清单查询、私有修订试运行、浏览器和独立授权流程。旧快照缺少自动化声明时不从现行架构推断。独立脚本仍按原协议执行。
+
+程序报告完成后平台重读回执。缺交付触发 `delivery_incomplete`。本次 UnitRun 保存失败程序的可执行文件摘要集合，修复时仅改说明、键名、文件顺序或请求编号都不能恢复执行。原尝试已确认缺交付的草稿和同一尝试仅改文案的副本不参与后续独立试用。外部故障不作此标记。所有必交端口已有回执时，恢复该尝试的产物引用并阻止 Agent 再次启动或恢复程序。程序失败后已有的合格产物仍可收货，失败程序不能据此晋升。
+
 平台从已固定版本或本次尝试自行保存的草稿加载程序，核验内容摘要。运行时先确认领取权再提交快照，更新时复查版本号和领取权。等待会释放脚本进程，保留定时唤醒与运行领取权。服务重启或暂停后重读原程序、已确认断点和同一尝试的 Machine 回执。相同版本和参数可复用上次进度，修复后的程序用 `resumeFrom` 明确标识兼容的前一个脚本。程序对可能重复的操作须用稳定请求标识核对回执。
 
 暂时性错误按未来的 `resumeAt` 恢复，缺省时采用指数退避。最多连续自动等待五轮，仍需处理时唤醒工位 Agent。明确报告 `needs_agent`、退出异常、缺少有效结果或交付不全也交回工位。无人解决的执行故障由厂长接管。托管进程每次运行上限 24 小时，连续 5 分钟无邮箱活动时由看护定时器中止并交给工位诊断。已有独立脚本模式仍使用原执行约束。
+
+同一尝试内相同暂时性错误、`script_failed`、`delivery_incomplete`、`retry_exhausted` 或 `machine_call_failed` 连续三次需要介入时，平台在两次修复机会后直接登记厂长执行故障。自动等待本身不计入介入次数。登录授权和业务决策维持各自通道。
 
 ### 产物登记与验收
 
@@ -70,6 +89,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ## 6. 错误
 
+Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED`。缺交付后代交、原样续跑或启动已判失败的代码返回 `OPERATOR_SCRIPT_REPAIR_REQUIRED`。必交回执已齐时重复启动或恢复返回 `OPERATOR_SCRIPT_ALREADY_DELIVERED`。
+
 脚本请求标识与内容不符时拒绝重用。失去领取权的执行者不能推进进度，损坏的快照不能作为有效断点启动。脚本的成功结果只表示程序退出，最终交付以 Machine 回执和原验收条件为准。
 
 直接输出 `mao.record` 触发 `operator-direct-product-forbidden`。运行上下文不匹配时报 `MACHINE_OUTPUT_CONTEXT_INVALID`。缺少必要字段或类型非法时报 `MACHINE_PRODUCT_INVALID`。
@@ -77,6 +98,14 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-program.test.ts#script-first routing respects frozen intent, judgment work and prior execution evidence`
+- 验收：`backend/tests/operator-program.test.ts#repeated execution faults stop the repair loop and reach the Foreman without a user card`
+- 验收：`backend/tests/operator-program-delivery.test.ts#a missing delivery requires changed code and the repaired script delivers once from its checkpoint on both stores`
+- 验收：`backend/tests/operator-program-delivery.test.ts#a program fault after acceptance preserves receipts and refuses both restart and resume`
+- 验收：`backend/tests/operator-program-delivery.test.ts#an Agent can deliver judgment work but cannot launch a second production after acceptance on either store`
+- 验收：`backend/tests/operator-skills.test.ts#a draft with a confirmed delivery defect is skipped but an external interruption remains eligible for trial`
+- 验收：`backend/tests/operator-machine-client.test.ts#single delivery checks receipts before and after calling the primary Machine and respects retry hints`
 
 - 验收：`backend/tests/operator-skills.test.ts#local and container Operators share verified script bundles and promote only independent accepted trials`
 - 验收：`backend/tests/operator-skills.test.ts#a repaired draft cannot promote a failed managed program or bypass the business gate`

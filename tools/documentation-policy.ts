@@ -85,7 +85,8 @@ export function inspectComponents(root: string, files: string[], mapped: Set<str
         }
         const [, , file, name] = parts;
         const valid = test ? mapped.has(file)
-          : /^(?:(?:backend\/(?:src|runtime|mrl)|frontend\/src|tools)\/[\w./-]+\.tsx?|deploy\/harness\/[\w-]+\.mjs)$/.test(file)
+          : (file === "backend/src/operator-machine-client.mjs"
+            || /^(?:(?:backend\/(?:src|runtime|mrl)|frontend\/src|tools)\/[\w./-]+\.tsx?|deploy\/harness\/[\w-]+\.mjs)$/.test(file))
             && !/\.test\.tsx?$/.test(file) && /^[a-zA-Z_$][\w$]*$/.test(name);
         if (!valid || local(root, resolve(root, file)) !== file || !existsSync(join(root, file))) {
           problems.push(spec + ": 无效的" + parts[1] + "文件 " + file);

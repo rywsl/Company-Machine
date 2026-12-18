@@ -203,6 +203,28 @@ test("a repaired draft cannot promote a failed managed program or bypass the bus
   } finally { close(); }
 });
 
+test("a draft with a confirmed delivery defect is skipped but an external interruption remains eligible for trial", async () => {
+  const { skills, run, save, finish, close } = programFixture();
+  try {
+    const source = run("author");
+    await skills.select(source, false);
+    const incomplete = await save(source, 1);
+    await skills.recordScriptUse(source, incomplete, "main.ts", false, true);
+    await skills.mailbox(source, "operator.skill.save", {
+      key: "renamed", summary: "New description", applicability: "Numeric inputs",
+      files: [{ path: "other.ts", content: 'import { value } from "./lib/value.ts"; console.log(value);' },
+        { path: "lib/value.ts", content: "export const value = 1" }],
+    }, async () => {}, value => value);
+    await finish(source, false);
+    const next = run("next");
+    expect(await skills.select(next, true)).toEqual([]);
+    const corrected = await save(next, 2);
+    await skills.recordScriptUse(next, corrected, "main.ts", false);
+    await finish(next, false);
+    expect(await skills.select(run("trial"), false)).toMatchObject([{ trial: true, version: { id: corrected } }]);
+  } finally { close(); }
+});
+
 test("Operator methodology and script receipts support event-driven handoff", async () => {
   let yielded = 0;
   const mailbox = openOperatorMailbox(undefined, async (op, args) => {
@@ -212,7 +234,8 @@ test("Operator methodology and script receipts support event-driven handoff", as
   try {
     const contract = writePlatformContract(join(mailbox.root, "platform"), "operator");
     const methodology = readFileSync(join(contract, "contract", "skills.md"), "utf8");
-    for (const term of ["name: mao-operator", "operator.skill.save", "operator.script.start", "needs_agent", "rate_limit", "resumeFrom"]) {
+    for (const term of ["name: mao-operator", "operator.skill.save", "operator.script.start", "needs_agent", "rate_limit", "resumeFrom",
+      "prepare_script", "repair_script", "script.deliver", "delivery_incomplete", "execution.nextAction"]) {
       expect(methodology).toContain(term);
     }
     const call = (op: string, args: Record<string, unknown> = {}) =>
@@ -224,6 +247,10 @@ test("Operator methodology and script receipts support event-driven handoff", as
     expect(await call("start", { versionId: "fixture" })).toMatchObject({ ok: true, result: { accepted: true } });
     expect(await call("resume")).toMatchObject({ ok: true, result: { accepted: true } });
     expect(yielded).toBe(2);
+    const scriptRoot = await mailbox.handoff();
+    expect(scriptRoot).not.toBe(mailbox.root);
+    expect(await request("operator.script.checkpoint", { state: 1 }, { ctl: scriptRoot, pollIntervalMs: 10, timeoutMs: 3000 }))
+      .toMatchObject({ ok: true, result: { op: "operator.script.checkpoint" } });
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 

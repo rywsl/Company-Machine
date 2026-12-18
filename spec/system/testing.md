@@ -73,9 +73,9 @@
 | `backend/tests/operator-faults.test.ts` | 故障去重、丢失通知补建、显式重试和产物验证 |
 | `backend/tests/fault-wait-api.test.ts` | 定时复查的取消回执、访问权限、CSRF、过期请求和幂等性，以及历史复查日志的项目隔离、游标分页与 SSE |
 | `backend/tests/operator-experience-review.test.ts` | 厂长巡检开关与恢复、逐次取消、空闲跳过、业务变更唤醒与打印产物回执 |
-| `backend/tests/operator-machine-client.test.ts` | 已安装 SDK 的分片校验、浏览器会话和批处理调用 |
-| `backend/tests/operator-program.test.ts` | 托管脚本接管、断点、限流、失联恢复、升级与领取权 |
-| `backend/tests/operator-program-delivery.test.ts` | 双控制面下技能独立试用、Machine 交付、暂停恢复及幂等 |
+| `backend/tests/operator-machine-client.test.ts` | 已安装 SDK 的单次交付、回执和退避、分片校验、浏览器会话和批处理调用 |
+| `backend/tests/operator-program.test.ts` | 托管脚本接管、自动化声明、断点、限流、失联恢复、连续故障升级与领取权 |
+| `backend/tests/operator-program-delivery.test.ts` | 双控制面下技能独立试用、漏交后修复、拒绝重复执行、Machine 交付、暂停恢复及幂等 |
 | `backend/tests/operator-skills.test.ts` | 工位自存技能、独立运行验证、并发试用与授权分享 |
 | `backend/tests/bun-runtime.test.ts` | 核对根包、前端和全部受管 Harness 的清单、锁定依赖及候选发布文件，防止重新附带 Node 运行程序 |
 | `backend/tests/deepseek-ptc.test.ts` | DeepSeek PTC 的 Bun 类型擦除、末表达式、异步函数体、禁用宏、受管子进程启动及私有管道多轮收发 |

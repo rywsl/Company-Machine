@@ -13,7 +13,8 @@ import { AsyncOperatorCoordinator } from "../src/async-coordinators";
 import { EventBus } from "../src/event-bus";
 import type { OfficialSpawn } from "../src/harness";
 import { request } from "../src/legacy/factoryctl";
-import { OperatorProgram } from "../src/operator-program";
+import { OperatorProgram, operatorExecution } from "../src/operator-program";
+import type { FrozenProduction } from "../src/production-delivery";
 
 const imports = `
 import { pathToFileURL } from "node:url";
@@ -209,5 +210,40 @@ test("an unresolved Agent repair goes to the Foreman even if the Harness ends si
       expect(JSON.parse(fault!.details)).toMatchObject({execution:{cause:"rate_limit"}});
       expect(await f.store.listHumanActionCards()).toHaveLength(0);
     } finally {await f.close();}
+  }
+});
+
+test("script-first routing respects frozen intent, judgment work and prior execution evidence", () => {
+  const base = { outputs: [{ required: true }], automation: { preferredMode: "hybrid", deterministicInput: true,
+    replacementMode: "script", replaceable: true } } as FrozenProduction;
+  for (const preferredMode of ["hybrid", "script", "program"] as const) {
+    expect(operatorExecution({ ...base, automation: { ...base.automation!, preferredMode } })).toEqual({
+      nextAction: "prepare_script", deliveryBy: "script",
+    });
+  }
+  for (const contract of [undefined, { ...base, automation: undefined }, { ...base, outputs: [] },
+    { ...base, automation: { ...base.automation!, deterministicInput: false } },
+    { ...base, automation: { ...base.automation!, agentOnlyReason: "judgment" } },
+    { ...base, automation: { ...base.automation!, preferredMode: "agent" as const } }]) {
+    expect(operatorExecution(contract)).toEqual({ nextAction: "choose", deliveryBy: "operator" });
+  }
+  expect(operatorExecution(base, { status: "needs_agent", reason: "rate_limit" }).nextAction).toBe("diagnose");
+  expect(operatorExecution(base, { status: "needs_agent", reason: "delivery_incomplete" }).nextAction).toBe("repair_script");
+  expect(operatorExecution(base, { status: "needs_agent", reason: "script_failed" }, true).nextAction).toBe("finish");
+});
+
+test("repeated execution faults stop the repair loop and reach the Foreman without a user card", { timeout: 30_000 }, async () => {
+  for (const mode of ["sync","async"] as const) {
+    const f = await setup(mode, [1,2,3].map(n =>
+      'script.finish({status:"needs_agent",reason:"script_failed",checkpoint:{round:' + n + '}});'));
+    try {
+      await f.dispatch();
+      if (mode === "sync") { await f.dispatch(); await f.dispatch(); }
+      expect(f.launches()).toBe(3);
+      expect(await f.snapshot()).toMatchObject({ interventions: 3, checkpoint: { round: 3 }, lastFault: { reason: "script_failed", count: 3 } });
+      expect(await f.row()).toMatchObject({ status: "waiting_resources", error: "operator-execution-fault" });
+      expect(await f.store.db.query("SELECT * FROM operator_faults WHERE unit_run_id=?").all(f.scope.unitRunId)).toHaveLength(1);
+      expect(await f.store.listHumanActionCards()).toHaveLength(0);
+    } finally { await f.close(); }
   }
 });

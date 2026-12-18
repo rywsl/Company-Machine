@@ -67,6 +67,19 @@ test("binds managed Harness preload declarations without accepting arbitrary dep
   expect(check().problems.join("\n")).toContain("无效的实现文件");
 });
 
+test("binds the shipped Operator SDK and validates its declaration without allowing unrelated modules", () => {
+  const { text, check, write } = fixture();
+  const sdk = "backend/src/operator-machine-client.mjs";
+  write(sdk, "async function finish() {}");
+  write(doc, text.replace(impl, sdk));
+  expect(check().problems).toEqual([]);
+  write(sdk, "async function renamed() {}");
+  expect(check().problems.join("\n")).toContain("找不到实现声明");
+  write("backend/src/other.mjs", "function finish() {}");
+  write(doc, text.replace(impl, "backend/src/other.mjs"));
+  expect(check().problems.join("\n")).toContain("无效的实现文件");
+});
+
 test("rejects wrong chapters, illustrative bindings and tests outside the mapped suite", () => {
   const { text, check, write } = fixture();
   for (const invalid of [

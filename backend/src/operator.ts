@@ -641,11 +641,9 @@ export class OperatorCoordinator {
       const inputStage = materialStage ?? nativeInputStage;
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: !profile.image })) : undefined;
       taskContext.files = materialInputs?.files;
-      const productionTask = { ...await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext),
-        program: program?.describe() };
-      if (productionTask.program && !productionTask.program.previousAttempt) {
-        for (const receipt of productionTask.receipts) outputIds.add(receipt.ref);
-      }
+      const assignment = await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext);
+      const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined };
+      for (const receipt of productionTask.receipts) outputIds.add(receipt.ref);
       const resourceBindings = await listBusinessResourceGrants(this.options.store.db, unit.id);
       if (!program?.ready && !program?.finished) {
         const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
@@ -844,11 +842,15 @@ export class OperatorCoordinator {
         delegation = undefined;
         taskContext.script = true;
         const status = await runManagedProgram(program, control.signal, {
-          container: Boolean(profile.image), provider: this.options.scriptProvider, mailbox: operatorMailbox.root,
+          container: Boolean(profile.image), provider: this.options.scriptProvider, mailbox: await operatorMailbox.handoff(),
           contract: platformContractRoot, sources: sourceMounts?.mounts, materials: materialInputs?.mounts,
-          projectId: unit.projectId, task: { ...productionTask, projectSources: sources, permissionFeedback, questionAnswers },
+          projectId: unit.projectId, task: { ...assignment, projectSources: sources, permissionFeedback, questionAnswers },
         });
         if (status !== "completed") {
+          if (program.escalation) {
+            foremanActionRequested = this.reportSignal(unit, claimed, program.escalation, "script", owner.token, outputIds);
+            return null;
+          }
           restart.ready = Boolean(this.options.store.db.transaction(() => {
             if (this.options.store.ownsRunningUnitRun(unitRunId, owner.token)) return this.options.store.requeueUnitRun(unitRunId);
           }).immediate());

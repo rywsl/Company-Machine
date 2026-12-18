@@ -24,10 +24,33 @@ export async function request(op, args = {}, {signal} = {}) {
       await delay(100, undefined, {signal});
       continue;
     }
-    if (!response.ok) throw Object.assign(new Error(response.error.message), { code: response.error.code });
+    if (!response.ok) throw Object.assign(new Error(response.error.message), { code: response.error.code, resumeAt: response.error.resumeAt });
     return response.result;
   }
-  throw new Error("Machine response timed out. Retry a call using its original requestId.");
+  throw Object.assign(new Error("Machine response timed out. Retry a call using its original requestId."), { code: "MAILBOX_TIMEOUT" });
+}
+
+// One logical delivery. Multi-stage programs retain control of their own batching and checkpoints.
+async function deliver({ tool, input, requestId, programFiles }) {
+  if (typeof requestId !== "string" || !/^[\w.:-]{1,128}$/.test(requestId)) throw new TypeError("Use a stable Machine requestId");
+  try {
+    let task = await request("operator.task.get");
+    if (task.problem || !task.primaryMachineId) return { status: "needs_agent", reason: "machine_unavailable" };
+    if (task.outstanding) {
+      await request("machine.call", { machineId: task.primaryMachineId, tool, input, requestId, programFiles });
+      task = await request("operator.task.get");
+    }
+    if (task.outstanding || !task.receipts?.length) return { status: "needs_agent", reason: "delivery_incomplete",
+      diagnostics: { outstanding: String(task.outstanding ?? "missing_receipt").slice(0, 3000) } };
+    return { status: "completed", result: { count: task.receipts.length } };
+  } catch (error) {
+    const code = String(error.code ?? "").toUpperCase();
+    const reason = ["RATE_LIMIT", "RATE_LIMITED", "HTTP_429", "429"].includes(code) ? "rate_limit"
+      : ["AUTHORED_MACHINE_TIMEOUT", "MAILBOX_TIMEOUT", "TIMEOUT"].includes(code) ? "timeout"
+      : ["DEPENDENCY_UNAVAILABLE", "TEMPORARY_UNAVAILABLE"].includes(code) ? code.toLowerCase() : undefined;
+    if (reason) return { status: "waiting", reason, resumeAt: error.resumeAt };
+    return { status: "needs_agent", reason: "machine_call_failed", diagnostics: { code: code.slice(0, 100) } };
+  }
 }
 
 const chunkBytes = 512 * 1024;
@@ -57,6 +80,7 @@ async function* chunks(refs) {
 }
 
 export const script = Object.freeze({
+  deliver,
   start: options => request("operator.script.start", options),
   status: () => request("operator.script.status"),
   logs: () => request("operator.script.logs"),
