@@ -1,10 +1,12 @@
 import type { ReactElement } from "react";
+import type { Locale } from "../i18n";
 import type { ContextReference, HumanActionCard, SecretRecord } from "../types";
 import { isProjectUploadCard } from "../project-upload";
 import { PassiveActionCard, PassiveSecretRequestCard } from "./PassiveActionCard";
 
 export function ActionCardModal({
   card,
+  locale,
   secret,
   onClose,
   onChanged,
@@ -14,6 +16,7 @@ export function ActionCardModal({
   onAskForeman,
 }: {
   card?: HumanActionCard;
+  locale?: Locale;
   secret?: SecretRecord;
   onClose: () => void;
   onChanged: () => Promise<void>;
@@ -38,6 +41,7 @@ export function ActionCardModal({
         <p className="action-modal-summary">{card?.summary ?? secret?.request?.purpose ?? "该事项会暂停关联流程，处理后系统会自动继续。"}</p>
         {card ? (
           <PassiveActionCard
+            locale={locale}
             card={card}
             inline
             onProjectUploaded={onProjectUploaded}

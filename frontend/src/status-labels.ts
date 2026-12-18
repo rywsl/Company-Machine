@@ -1,7 +1,9 @@
 import type { Locale } from "./i18n";
 
-// Only translate structured status fields. Commands, summaries and event payloads stay verbatim.
-const labels: Record<string, [zh: string, en: string]> = {
+type Labels = Record<string, [zh: string, en: string]>;
+
+// Only translate structured fields. Commands, summaries and event payloads stay verbatim.
+const statuses: Labels = {
   pending: ["待处理", "Pending"],
   queued: ["排队中", "Queued"],
   claimed: ["处理中", "Claimed"],
@@ -73,8 +75,39 @@ const labels: Record<string, [zh: string, en: string]> = {
   accepted: ["验收通过", "Accepted"],
 };
 
+const triggers: Labels = {
+  manual: ["手动触发", "Manual"],
+  web: ["网页启动", "Web"],
+  foreman: ["厂长启动", "Foreman"],
+  "foreman-rebuild": ["厂长重建", "Foreman rebuild"],
+  "factory-line": ["上游产线触发", "Upstream production line"],
+  "package-acceptance": ["业务包验收", "Package acceptance"],
+  improvement: ["产物反馈", "Feedback"],
+  ingress: ["入站请求", "Inbound request"],
+  "ingress-retry": ["入站请求重试", "Inbound request retry"],
+};
+
+const decisions: Labels = {
+  retry: ["重试", "Retry"],
+  new_run: ["重新运行", "Start a new run"],
+  patch_machine: ["调整机器", "Update Machine"],
+  patch_operator: ["调整 Operator", "Update Operator"],
+  combined: ["组合调整", "Combined changes"],
+};
+
+function labelFor(labels: Labels, key: string, locale: Locale, fallback = key): string {
+  return Object.hasOwn(labels, key) ? labels[key][locale === "en-US" ? 1 : 0] : fallback;
+}
+
+export function runTriggerLabel(trigger: string, locale: Locale): string {
+  return labelFor(triggers, trigger, locale);
+}
+
+export function improvementDecisionLabel(decision: string, locale: Locale): string {
+  return labelFor(decisions, decision, locale);
+}
+
 export function statusLabel(status: unknown, locale: Locale, fallback = locale === "en-US" ? "Unknown" : "未知"): string {
   if (typeof status !== "string" || !status) return fallback;
-  const key = status.toLowerCase();
-  return Object.hasOwn(labels, key) ? labels[key][locale === "en-US" ? 1 : 0] : status;
+  return labelFor(statuses, status.toLowerCase(), locale, status);
 }

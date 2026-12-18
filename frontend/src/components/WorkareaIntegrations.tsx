@@ -15,6 +15,8 @@ import {
   updateDeliveryWebhook,
   updateIngressRoute,
 } from "../api";
+import type { Locale } from "../i18n";
+import { statusLabel } from "../status-labels";
 import type {
   ContextReference,
   DeliverySummaryRecord,
@@ -41,11 +43,13 @@ const DELIVERY_EVENTS = [
 
 export function WorkareaIntegrations({
   businessSystemId,
+  locale = "zh-CN",
   secrets,
   revision,
   onAskForeman,
 }: {
   businessSystemId: string;
+  locale?: Locale;
   secrets: SecretRecord[];
   revision: number;
   onAskForeman?: (ref: ContextReference) => void;
@@ -294,7 +298,7 @@ export function WorkareaIntegrations({
             {requests.slice(0, 6).map((req) => (
               <div className="runtime-row" key={req.id}>
                 <span>
-                  <strong className="mono">{req.status}</strong> · {req.materialRef ?? req.id}
+                  <strong className="mono">{statusLabel(req.status, locale)}</strong> · {req.materialRef ?? req.id}
                 </span>
                 <span className="business-run-actions">
                   {["failed", "rejected", "cancelled"].includes(req.status) && (
@@ -395,7 +399,7 @@ export function WorkareaIntegrations({
                 <div className="runtime-row">
                   <div>
                     <strong>
-                      {del.eventType} · {del.status}
+                      {del.eventType} · {statusLabel(del.status, locale)}
                     </strong>
                     <small>
                       尝试 {del.attempts} 次{del.responseStatus ? ` · HTTP ${del.responseStatus}` : ""}

@@ -159,6 +159,41 @@ test("Foreman traces localize tool and mailbox states without changing call iden
   expect(mailbox({ ok: false, code: "FOREMAN_PLAN_READ_ONLY" })).toContain('class="trace-status failed" title="FOREMAN_PLAN_READ_ONLY">失败<');
 });
 
+test("Web status labels cover actions, runs, packages and deliveries while preserving identifiers", () => {
+  const { statusLabel, runTriggerLabel, improvementDecisionLabel } = fromWeb("./src/status-labels.ts");
+  const { foremanReasonLabel } = fromWeb("./src/foreman-turn-presentation.ts");
+  const { PassiveActionCard } = fromWeb("./src/components/PassiveActionCard.tsx");
+  const render = (status: string, locale = "zh-CN") => renderToStaticMarkup(createElement(PassiveActionCard, {
+    locale, card: { id: "card", kind: "foreman_question", status, title: "completed", summary: "原始内容", payload: {},
+      answer: { action: "auto_resolved" }, answeredBy: "platform" },
+  }));
+  for (const [state, label] of Object.entries({
+    answered: "已答复", validated: "已验证", applied: "已应用", cancelled: "已取消", rejected: "已拒绝", expired: "已过期",
+  })) {
+    const html = render(state);
+    expect(html).toContain(`class="status-badge good">${label}<`);
+    expect(html).toContain("由 系统 处理");
+    expect(html).toContain("<strong>completed</strong>");
+  }
+  expect(render("cancelled", "en-US")).toContain(">Cancelled<");
+  expect(renderSettings("local", "zh-CN")).toContain(">本地存储<");
+  expect(renderSettings("local", "en-US")).toContain(">Local storage<");
+  for (const [state, label] of Object.entries({
+    completed: "已完成", SUCCEEDED: "已成功", waiting_resources: "等待资源", active: "已启用", acknowledged: "已确认",
+    needs_acceptance: "待验收", accepted: "验收通过", rolled_back: "已回滚", authenticated: "认证通过",
+    materializing: "正在生成物料", delivering: "投递中", delivered: "已投递", inconclusive: "无法判定",
+  })) expect(statusLabel(state, "zh-CN")).toBe(label);
+  expect(statusLabel("needs_acceptance", "en-US")).toBe("Awaiting acceptance");
+  expect(statusLabel("Custom_State", "zh-CN")).toBe("Custom_State");
+  expect(statusLabel(undefined, "zh-CN", "待配置")).toBe("待配置");
+  expect(runTriggerLabel("factory-line", "zh-CN")).toBe("上游产线触发");
+  expect(runTriggerLabel("Import.A", "zh-CN")).toBe("Import.A");
+  expect(improvementDecisionLabel("new_run", "zh-CN")).toBe("重新运行");
+  expect(foremanReasonLabel("waiting-question")).toBe("等待答复");
+  expect(foremanReasonLabel("operator-execution-fault")).toBe("工位执行故障");
+  expect(foremanReasonLabel("custom error: completed")).toBe("custom error: completed");
+});
+
 const chrome = process.env.MAO_TEST_CHROME;
 if (chrome) {
   const withPage = async (run: (page: Page, url: string, app: BackendApp) => Promise<void>) => {
@@ -269,6 +304,7 @@ if (chrome) {
       await page.$eval(toggle, el => el.scrollIntoView({ block: "center" }));
       await page.click(toggle);
       await page.waitForSelector(".human-actions-history[open] .passive-card", { visible: true });
+      expect(await page.$eval(".human-actions-history .status-badge", el => el.textContent)).toBe("已答复");
       expect(await atEnd()).toBeGreaterThan(initial + height);
       await page.$eval(toggle, el => el.scrollIntoView({ block: "center" }));
       await page.click(toggle);
@@ -583,6 +619,9 @@ if (chrome) {
     await act("暂停会话");
     await page.waitForSelector(`${turn}[data-turn-status="paused"]`);
     expect(app.store.getForemanMessage(id)?.status).toBe("paused");
+    const footer = () => page.$eval(`${turn} .talk-turn-footer`, el => el.textContent ?? "");
+    expect(await footer()).not.toContain("paused");
+    expect((await footer()).match(/已暂停/g)).toHaveLength(1);
     await act("继续会话");
     await pending;
     await page.click(".workarea-compose-page .compose-head .text-button");
@@ -590,6 +629,7 @@ if (chrome) {
     releaseResume();
     await page.waitForSelector(`${turn}[data-turn-status="queued"]`);
     expect(app.store.getForemanMessage(id)?.status).toBe("queued");
+    expect(await footer()).toContain("已继续会话");
     expect(await page.$(".factory-compose-page")).not.toBeNull();
     expect(unitLoads).toBe(1);
   }));

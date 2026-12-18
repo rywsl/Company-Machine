@@ -1,6 +1,6 @@
 import { foremanConversation, groupForemanTalk, newForemanBoundary, talkInboxId } from "../foreman-talk-history";
 import { orderCatalogModels } from "../model-catalog-order";
-import { foremanTurnPresentation, foremanTurnStatus, isForemanReply } from "../foreman-turn-presentation";
+import { foremanReasonLabel, foremanTurnPresentation, foremanTurnStatus, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode, type RefObject } from "react";
 import type { ForemanDraft } from "../foreman-draft";
@@ -188,31 +188,6 @@ function linkedRun(source?: TalkMessage) {
     return { systemId: business_system_id, runId: run_id, unitRunId: typeof unit_run_id === "string" ? unit_run_id : undefined };
   }
 }
-
-const queueFaultLabels: Record<string, string> = {
-  SESSION_TIMEOUT: "会话超时",
-  CONTROL_PLANE_RESTART: "控制面重启",
-  SANDBOX_GRANT_UNSUPPORTED: "沙箱不支持所申请的权限",
-  "official-harness-failed": "Harness 执行失败",
-  "official-harness-did-not-finish": "Harness 未完成执行",
-  "official-harness-produced-no-record": "工位未产出记录",
-  "operator-execution-fault": "工位执行故障",
-  "operator-output-gate-ref-unavailable": "工位产出校验引用不可用",
-  "operator-codex-credential-required": "缺少 Codex 凭据",
-  "operator-profile-credential-unavailable": "工位凭据不可用",
-  "operator-credential-delegation-unavailable": "凭据授权不可用",
-  "operator-runtime-unavailable": "工位运行环境不可用",
-  "operator-image-unavailable": "工位镜像不可用",
-  "machine-dispatcher-not-configured": "未配置 Machine 调度器",
-  "operator-harness-not-configured": "缺少 Harness 配置",
-  "operator-harness-mismatch": "Harness 不匹配",
-  "operator-harness-unsupported": "不支持此 Harness",
-  "operator-harness-ambiguous": "需指定 Harness",
-  "operator-model-invalid": "模型配置无效",
-  "operator-profile-not-configured": "未配置工位参数",
-  "operator-profile-role-mismatch": "配置与工位角色不匹配",
-  "operator-profile-runtime-mismatch": "配置与 Harness 不匹配",
-};
 
 function groupForemanTimeline(items: ForemanTimelineItem[]): ForemanTimelineItem[][] {
   const groups: ForemanTimelineItem[][] = [];
@@ -685,8 +660,11 @@ export function ForemanCopilotDock({
     if (turn.businessStatus && !(planning && ["not_started", "in_progress", "no_change"].includes(turn.businessStatus))) {
       parts.push(businessOutcomeLabel(turn.businessStatus));
     }
-    if (turn.businessReason) parts.push(turn.businessReason);
-    if (turn.status === "failed" && turn.error) parts.push(turn.error);
+    for (const value of [turn.businessReason, turn.status === "failed" && turn.error]) {
+      if (!value) continue;
+      const label = foremanReasonLabel(value);
+      if (!parts.includes(label)) parts.push(label);
+    }
     return parts.join(" · ");
   };
 
@@ -825,7 +803,7 @@ export function ForemanCopilotDock({
           <strong>
             Foreman 环境阻塞
           </strong>
-          {runtimeReason && <small>{runtimeReason}</small>}
+          {runtimeReason && <small>{foremanReasonLabel(runtimeReason)}</small>}
         </div>
       )}
 
@@ -884,7 +862,7 @@ export function ForemanCopilotDock({
               const metadata = source?.metadata;
               const code = typeof metadata?.fault_code === "string" ? metadata.fault_code : undefined;
               const at = timelineClock(turn?.queuedAt ?? source?.createdAt);
-              const context = [view.systemBody ? "系统" : "你", code && (queueFaultLabels[code] ?? code),
+              const context = [view.systemBody ? "系统" : "你", code && foremanReasonLabel(code),
                 typeof metadata?.fault_attempt === "number" && `第 ${metadata.fault_attempt} 次尝试`, at && `${at} 入队`].filter(Boolean).join(" · ");
               return <li key={key} data-inbox-id={turn?.id}>
                 <div className="queued-session-info">
