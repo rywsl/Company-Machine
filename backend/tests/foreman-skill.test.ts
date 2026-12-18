@@ -129,6 +129,10 @@ test("site analysis preserves Operator choice over discussions, counterevidence 
     const operator = platformPromptFiles("operator", locale);
     const files = [foreman["contract/foreman/business.md"], promptText(locale, "foreman.nativeBusinessContract"),
       renderPrompt("foreman.external-skill", locale), operator["contract/machines.md"], operator["contract/skills.md"]];
+    for (const guide of [files[0], files[1], files[3]]) {
+      expect(guide).toContain(zh ? "来源错配和错误父项" : "mismatched sources and incorrect parents");
+      expect(guide).toContain(zh ? "搜索摘要、记忆和拼接的链接不能代替原页" : "Search snippets, memory and guessed links");
+    }
     const production = operatorContract(locale, { mode: "production", mailbox: true, machines: true, skills: true,
       pinned: true, trial: false, feedback: false, resuming: false, execution: { nextAction: "choose" } });
     for (const guide of [...files, foreman["contract/foreman/research.md"], production]) {
