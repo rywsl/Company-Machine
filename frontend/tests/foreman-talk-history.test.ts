@@ -8,7 +8,7 @@ function turn(id: string, messageId: string, status: ForemanTurn["status"]): For
   return { id, messageId, status, cancellable: status === "queued", createdAt: "2026-01-01T00:00:00.000Z" };
 }
 
-test("one fault keeps all replies and traces, while only unresolved work needs attention", () => {
+test("one fault shows repair, restart and acceptance in a single conversation with all traces", () => {
   const source = (id: string, attempt: number, phase: string): TalkMessage => ({
     id, role: "operator", body: "未能交付", metadata: { business_system_id: "b", project_id: "p",
       signal_id: "s", unit_run_id: "unit", run_id: "run", inbox_id: id, fault_attempt: attempt,
@@ -23,11 +23,18 @@ test("one fault keeps all replies and traces, while only unresolved work needs a
   expect(groups).toHaveLength(2);
   expect(groups[0]).toMatchObject({ inboxId: "b", inboxIds: ["a", "b"], hiddenMessageIds: ["a"] });
   expect(groups[0].replies.map(m => m.id)).toEqual(["reply-a", "reply-b"]);
-  expect(faultPresentation(second, turns.b)).toMatchObject({ label: "尚未恢复", quiet: false });
+  expect(faultPresentation(second, turns.b)).toMatchObject({ label: "尚未恢复", automatic: false });
   expect(foremanTurnPresentation(second, undefined, turns.b).title).not.toContain("已完成");
-  expect(faultPresentation(other, turns.c)?.quiet).toBe(true);
-  expect(faultPresentation(other, { ...turns.c, status: "paused" })?.quiet).toBe(false);
-  expect(faultPresentation(second, { ...turns.b, businessStatus: "verified" })).toMatchObject({ label: "已通过验收", quiet: true });
+  expect(faultPresentation(other, turns.c)).toMatchObject({ label: "正在自动恢复", automatic: true });
+  expect(faultPresentation(source("b", 1, "verifying"), turns.b)?.progress).toContain("已重新启动");
+  expect(faultPresentation(other, { ...turns.c, status: "paused" })?.automatic).toBe(false);
+  expect(faultPresentation(second, { ...turns.b, businessStatus: "verified" })).toMatchObject({ label: "已通过验收", automatic: false });
+  const linked = [first, second, other].map((message, idx) => ({ ...message, metadata: { ...message.metadata,
+    fault_thread_id: "root", ...(idx === 2 && { run_id: "replacement", signal_id: "child" }) } }));
+  expect(groupForemanTalk(linked, turns)).toHaveLength(1);
+  expect(groupForemanTalk(linked, turns)[0].key).toEqual(groupForemanTalk(linked.slice(0, 1), turns)[0].key);
+  expect(groupForemanTalk([...linked, { ...other, id: "foreign", metadata: { ...linked[2].metadata,
+    inbox_id: "foreign", project_id: "unrelated" } }], turns)).toHaveLength(2);
   expect(faultPresentation({ ...second, role: "user" }, turns.b)).toBeUndefined();
   const history = mergeFaultHistory([second, first].map(message => ({ message, messages: [message, reply(message.id!)],
     foremanTurn: message === first ? turns.a : turns.b, retryAvailable: false })));

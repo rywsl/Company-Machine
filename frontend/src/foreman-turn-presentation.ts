@@ -142,12 +142,25 @@ export function faultThreadKey(source?: TalkMessage) {
   const m = source?.metadata;
   if (source?.role !== "operator" || !m || typeof m.signal_id !== "string" || typeof m.fault_attempt !== "number"
     || typeof m.run_id !== "string" || typeof m.unit_run_id !== "string" || typeof m.business_system_id !== "string") return;
+  if (typeof m.fault_thread_id === "string" && m.fault_thread_id) {
+    return JSON.stringify([m.business_system_id, m.project_id, m.fault_thread_id]);
+  }
   return JSON.stringify([m.business_system_id, m.project_id, m.run_id, m.unit_run_id, m.fault_attempt, m.signal_id]);
 }
 
 export const recoveryLabels = {
   processing: "处理中", verifying: "正在验证", waiting: "等待依赖恢复", needs_input: "等待处理",
   verified: "已通过验收", cancelled: "已取消", unresolved: "尚未恢复",
+};
+
+const recoveryProgress = {
+  processing: "厂长正在核对执行记录并处理故障",
+  verifying: "已重新启动，正在等待业务验收",
+  waiting: "已登记复查，依赖恢复后继续处理",
+  verified: "恢复后的运行已通过业务验收",
+  cancelled: "本次恢复已取消",
+  needs_input: "需要确认后才能继续",
+  unresolved: "自动恢复尚未完成，可以查看运行详情",
 };
 
 export function faultPresentation(source?: TalkMessage, turn?: ForemanTurn) {
@@ -163,7 +176,11 @@ export function faultPresentation(source?: TalkMessage, turn?: ForemanTurn) {
     phase = turn.businessReason === "operator-fault-waiting-external" ? "waiting"
       : turn.businessStatus === "verification_pending" ? "verifying" : "unresolved";
   }
-  return { phase, label: recoveryLabels[phase], quiet: ["processing", "verifying", "waiting", "verified"].includes(phase) };
+  const automatic = phase === "processing" || phase === "verifying";
+  const label = automatic ? "正在自动恢复" : recoveryLabels[phase];
+  const progress = phase === "unresolved" && turn?.businessReason === "RUN_REBUILD_UNSAFE"
+    ? "原操作可能已生效，已停止自动重放" : recoveryProgress[phase];
+  return { phase, label, progress, automatic };
 }
 
 export function foremanTurnPresentation(source: TalkMessage | undefined, reply: TalkMessage | undefined, turn?: ForemanTurn): {
@@ -176,7 +193,7 @@ export function foremanTurnPresentation(source: TalkMessage | undefined, reply: 
   const scope = project ?? business;
   const recovery = faultPresentation(source, turn);
   if (recovery) {
-    const title = (scope || safeSummary(metadataText(metadata, "unit_name"), 40) || "业务运行") + " · " + recovery.label;
+    const title = scope || safeSummary(metadataText(metadata, "unit_name"), 40) || "业务运行";
     return { title, systemBody: safeSummary(source?.body, 120) ?? "业务运行记录" };
   }
   const kind = metadataText(metadata, "kind");

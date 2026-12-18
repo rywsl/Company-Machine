@@ -337,6 +337,7 @@ export function ForemanCopilotDock({
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const historyViewport = useRef<HTMLDivElement>(null);
+  const [expandedFaults, setExpandedFaults] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (!open) return;
@@ -683,19 +684,17 @@ export function ForemanCopilotDock({
     plans.flatMap((plan) => plan.executionInboxId ? [[plan.executionInboxId, plan.inboxId] as const] : []),
   );
   const workareaNames = new Map(bootstrap.graph.factory.nodes.filter(node => node.type === "workarea").map(node => [node.id, node.label]));
-  const groups = groupForemanTalk(visibleTalk, turns, executionPlanSources).filter(group =>
-    selected || !faultPresentation(group.source, group.turn)?.quiet ||
-    group.sources.some(item => item.role === "user" || item.role === "human") ||
-    group.replies.some(item => item.metadata?.foreman_question_id)).map(group => {
+  const groups = groupForemanTalk(visibleTalk, turns, executionPlanSources).map(group => {
     const { source } = group;
     const systemId = source?.metadata?.business_system_id;
     const businessName = typeof systemId === "string" && workareaNames.get(systemId);
     const trigger = source && businessName && !source.metadata?.business_system_name
       ? { ...source, metadata: { ...source.metadata, business_system_name: businessName } } : source;
-    return { ...group, view: foremanTurnPresentation(trigger, group.replies.at(-1), group.turn), runTarget: linkedRun(source) };
+    return { ...group, recovery: faultPresentation(trigger, group.turn),
+      view: foremanTurnPresentation(trigger, group.replies.at(-1), group.turn), runTarget: linkedRun(source) };
   });
-  const runningGroups = groups.filter(({ inboxId }) => inboxId && runningIds.has(inboxId));
-  const queuedGroups = groups.filter(({ turn }) => turn?.status === "queued");
+  const runningGroups = groups.filter(({ inboxId, recovery }) => !recovery && inboxId && runningIds.has(inboxId));
+  const queuedGroups = groups.filter(({ turn, recovery }) => !recovery && turn?.status === "queued");
   const appendTargetLabel = snapshot.target
     ? groups.find(({ inboxIds }) => inboxIds.includes(appendToInboxId ?? ""))?.view.title ?? "当前会话"
     : "";
@@ -885,7 +884,10 @@ export function ForemanCopilotDock({
 
       {!showHistory && <TalkHistory key={selectedId} viewport={historyViewport}>
         {groups.map(group => {
-          const { key, inboxId, source, turn, view, runTarget } = group;
+          const { key, inboxId, source, turn, view, runTarget, recovery } = group;
+          const forceOpen = recovery?.phase === "needs_input" || group.sources.some(item => item.role === "user" || item.role === "human")
+            || group.messages.some(item => item.metadata?.foreman_question_id);
+          const showRecord = !recovery || forceOpen || (expandedFaults[key] ?? Boolean(selected));
           const pendingUpload = turn?.status === "paused" ? uploadsByInbox.get(turn.id) : undefined;
           const turnPlan = inboxId ? plansByInbox.get(inboxId) : undefined;
           const events = foremanTimelineForInboxes(group.inboxIds, timelineByInbox);
@@ -895,7 +897,7 @@ export function ForemanCopilotDock({
             : [{ id: `timeline-${key}`, role: "foreman", body: "" } as TalkMessage];
           const replyTimelines = timelinesForReplies(messageItems, events);
           const active = turn && foremanTurnStatus[turn.status].rank < 2;
-          const status = faultPresentation(source, turn)?.label ?? (turn && foremanTurnStatus[turn.status].label);
+          const status = recovery?.label ?? (turn && foremanTurnStatus[turn.status].label);
           const lastMessage = [...messageItems].reverse().find((item) => isForemanReply(item)) ?? [...messageItems].at(-1) ?? source;
           const historicalOrphan = lastMessage?.metadata?.historical_orphan === true || lastMessage?.metadata?.historicalOrphan === true;
           const plan = turnPlan?.body || turnPlan?.entries.length ? turnPlan : undefined;
@@ -1038,8 +1040,18 @@ export function ForemanCopilotDock({
             <section className="talk-turn" key={key} data-inbox-id={inboxId} data-turn-status={turn?.status} aria-label={view.title} tabIndex={-1}>
               <header className="talk-turn-heading">
                 <h3>{view.title}</h3>
-                {status && <span className="talk-turn-status" data-active={Boolean(active)}>{status}</span>}
+                {status && <span className="talk-turn-status" aria-live={recovery ? "polite" : undefined}
+                  data-active={recovery?.automatic ?? Boolean(active)}>{status}</span>}
               </header>
+              {recovery && <div className="talk-turn-footer" data-recovery={recovery.phase}>
+                <span role="status">{recovery.progress}</span>
+                {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
+                {!forceOpen && <button type="button" className="text-button" aria-expanded={showRecord}
+                  onClick={() => setExpandedFaults(previous => ({ ...previous, [key]: !showRecord }))}>
+                  {showRecord ? "收起处理记录" : "查看处理记录"}
+                </button>}
+              </div>}
+              {showRecord && <>
               {view.systemBody && (
                 <div className="talk-message system">
                   <span className="talk-role">系统</span>
@@ -1064,7 +1076,7 @@ export function ForemanCopilotDock({
               {lastMessage && (
                 <footer className="talk-turn-footer">
                   {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : pendingUpload ? "等待上传" : turn ? turnStatusLine(turn, lastMessage, group) : statusLabel(lastMessage.state, locale, "")}
-                  {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
+                  {runTarget && !recovery && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
                   {turn && !selected && appendButton(turn)}
                   {turn?.status === "cancelled" && selected && <>
                     {selected.retryAvailable
@@ -1079,6 +1091,7 @@ export function ForemanCopilotDock({
                   {turn && cancelButton(turn)}
                 </footer>
               )}
+              </>}
             </section>
           );
         })}

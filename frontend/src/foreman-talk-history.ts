@@ -157,7 +157,10 @@ function mergeFaultThreads(ordered: TalkTurnGroup[]) {
     const key = faultThreadKey(group.source);
     const previous = key && current.get(key);
     if (!key || !previous) {
-      if (key) current.set(key, group);
+      if (key) {
+        group.key = "fault:" + key;
+        current.set(key, group);
+      }
       result.push(group);
       continue;
     }
