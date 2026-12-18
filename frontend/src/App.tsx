@@ -3,7 +3,7 @@ import { containerNetwork, harnessChanged, harnessDraft, visibleVerification, ty
 import { pendingActions } from "../../backend/src/pending-actions";
 import { basicConstitutionText } from "../../backend/src/constitution-text";
 import { faultReviewEvent, faultReviewLocation, webLogCategories, type WebLogCategory } from "../../backend/src/web-log-category";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -41,6 +41,7 @@ import {
   getBusinessRunDiagnosis,
   getRecentBusinessRuns,
   getFactoryContinuations,
+  getForemanHistory,
   getForemanPlan,
   getGraph,
   getLogs,
@@ -72,8 +73,8 @@ import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./oper
 import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
 import { createForemanDraft } from "./foreman-draft";
-import { foremanAppendScope } from "./foreman-talk-history";
-import { foremanReasonLabel, foremanTurnStatus, mergeForemanTurn, runRecoveryLabel, waitActionReason } from "./foreman-turn-presentation";
+import { FaultRefresh, faultUpdates, foremanAppendScope, recoveryEvent } from "./foreman-talk-history";
+import { faultThreadKey, foremanReasonLabel, foremanTurnStatus, mergeForemanTurn, runRecoveryLabel, waitActionReason } from "./foreman-turn-presentation";
 import { isProjectUploadCard } from "./project-upload";
 import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
@@ -1572,6 +1573,7 @@ function RunFaultRecheck({ wait, systemId, runId, unitRunId, attempt, locale, on
   const [busy, setBusy] = useState(false);
   const [receipt, setReceipt] = useState<BusinessRunFaultRecheck>();
   const [invalidated, setInvalidated] = useState<BusinessRunFaultRecheck>();
+  const refreshRecovery = useContext(FaultRefresh);
   const [error, setError] = useState("");
   const pending = useRef(false);
   const current = receipt ?? wait;
@@ -1587,11 +1589,13 @@ function RunFaultRecheck({ wait, systemId, runId, unitRunId, attempt, locale, on
     try {
       const result = await cancelBusinessRunFaultRecheck(systemId, runId, { unitRunId, attempt, waitId });
       setReceipt(result.wait);
+      refreshRecovery();
       onRefresh();
     } catch (cause) {
       const conflict = cause instanceof ApiError && (cause.status === 409 || cause.status === 404);
       if (conflict || (cause instanceof ApiError && cause.status === 403)) {
         setInvalidated(wait);
+        refreshRecovery();
         onRefresh();
       }
       setError(conflict ? t(locale, "faultRecheckChanged") : cause instanceof Error ? cause.message : t(locale, "faultRecheckCancelError"));
@@ -4492,9 +4496,9 @@ export function App(): ReactElement {
     if (page === "browser" && browserPreferences.status && !(browserAuthorization ? browserPreferences.status.enabled : showBrowserWorkbench)) setPage(priorPage.current);
   }, [page, browserPreferences.status, showBrowserWorkbench, browserAuthorization]);
   const [talk, setTalk] = useState<TalkMessage[]>([]);
-  const hasFaults = useRef(false);
-  hasFaults.current = talk.some(message => Boolean(message.metadata?.fault_recovery));
-  const faultRefresh = useRef(0);
+  const [recoveryRevision, setRecoveryRevision] = useState(0);
+  const talkRef = useRef(talk);
+  talkRef.current = talk;
   const [foremanDraft] = useState(createForemanDraft);
   const [settingsSection, setSettingsSection] = useState<string>();
   const [logCategory, setLogCategory] = useState<WebLogCategory>("all");
@@ -4518,6 +4522,36 @@ export function App(): ReactElement {
   const [factoryGraphRevision, setFactoryGraphRevision] = useState(0);
   const [runRevision, setRunRevision] = useState(0);
   const [scheduledTaskRevision, setScheduledTaskRevision] = useState(0);
+  const refreshRecovery = useCallback(() => {
+    setRecoveryRevision(value => value + 1);
+    setRunRevision(value => value + 1);
+    setScheduledTaskRevision(value => value + 1);
+  }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = window.setTimeout(async () => {
+      const history = foremanDraft.getSnapshot().history;
+      const sources = talkRef.current.filter(item => faultThreadKey(item));
+      const selected = history && faultThreadKey(history.message) ? history : undefined;
+      if (!sources.length && !selected) return;
+      try {
+        const recent = await getTalk(signal);
+        if (signal.aborted) return;
+        const load = (cursor?: string) => getForemanHistory(cursor, signal);
+        const updates = await faultUpdates(sources, recent, load);
+        if (signal.aborted) return;
+        if (updates.size) setTalk(current => current.map(item => item.id && updates.get(item.id) || item));
+        if (!selected || !selected.message.id) return;
+        const saved = updates.get(selected.message.id) ??
+          (await faultUpdates([selected.message], recent, load, selected.pageCursor)).get(selected.message.id);
+        if (signal.aborted || !saved || foremanDraft.getSnapshot().history !== selected) return;
+        foremanDraft.update({ history: { ...selected, message: saved,
+          messages: selected.messages.map(item => item.id === saved.id ? saved : item) } });
+      } catch { /* A later event or reopening the conversation retries the same authorized read. */ }
+    }, 80);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [recoveryRevision, foremanOpen, foremanDraft]);
   const [recycleRevision, setRecycleRevision] = useState(0);
   const [stopPending, setStopPending] = useState(false);
   const [upstreamRevision, setUpstreamRevision] = useState(0);
@@ -4724,14 +4758,7 @@ export function App(): ReactElement {
         setScheduledTaskRevision((revision) => revision + 1);
         return;
       }
-      if (hasFaults.current && /^(?:operator\.fault\.external_|foreman\.message\.(?:done|completed|failed|cancelled)|(?:operator\.)?run\.(?:completed|failed|cancelled|retried))/.test(type)) {
-        const request = ++faultRefresh.current;
-        void getTalk(signal).then(messages => {
-          if (signal.aborted || request !== faultRefresh.current) return;
-          const updates = new Map(messages.filter(m => m.metadata?.fault_recovery).map(m => [m.id, m]));
-          setTalk(current => current.map(m => updates.get(m.id) ?? m));
-        }).catch(() => { /* Reconnect restores the authoritative projection. */ });
-      }
+      if (recoveryEvent(type)) setRecoveryRevision(value => value + 1);
       if (type.startsWith("operator.fault.external_")) {
         setScheduledTaskRevision((revision) => revision + 1);
         setRunRevision((revision) => revision + 1);
@@ -5039,6 +5066,7 @@ export function App(): ReactElement {
       },
       () => {
         setConnection("connected");
+        setRecoveryRevision(value => value + 1);
         setScheduledTaskRevision((revision) => revision + 1);
         setRecycleRevision((revision) => revision + 1);
       },
@@ -5415,6 +5443,7 @@ export function App(): ReactElement {
     setActiveActionCardId(null);
   };
   return (
+    <FaultRefresh.Provider value={refreshRecovery}>
     <BrowserPreferences.Provider value={browserPreferences}><BrowserNavigation.Provider value={openBrowser}><div className={`app-shell dock-${sidebarDock} theme-${theme} ${sidebarOpen ? "sidebar-open" : ""}`}>
       {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
       {stopPending && <ErrorBanner message={t(locale, "recycleStopPending")} onDismiss={() => setStopPending(false)} />}
@@ -5622,6 +5651,7 @@ export function App(): ReactElement {
         <div className="global-foreman-overlay">
           <ForemanCopilotDock
             open={foremanOpen}
+            recoveryRevision={recoveryRevision}
             scopeTitle="全局工厂"
             scope={activeWebScope()}
             bootstrap={bootstrap}
@@ -5678,7 +5708,7 @@ export function App(): ReactElement {
               card={activeActionCard}
               inline
               inBrowserModal
-              onChanged={async () => { dismissActiveActionCard(); await retry(); }}
+              onChanged={async () => { dismissActiveActionCard(); refreshRecovery(); await retry(); }}
               onAskForeman={handleAskForeman}
             />
           </section>
@@ -5690,7 +5720,7 @@ export function App(): ReactElement {
           card={activeActionCard}
           onProjectUploaded={() => setForemanOpen(true)}
           onClose={dismissActiveActionCard}
-          onChanged={retry}
+          onChanged={async () => { refreshRecovery(); await retry(); }}
           onConfigureForeman={openForemanConfig}
           onOpenSettings={openSettingsSection}
           onAskForeman={handleAskForeman}
@@ -5770,5 +5800,6 @@ export function App(): ReactElement {
         />
       )}
     </div></BrowserNavigation.Provider></BrowserPreferences.Provider>
+    </FaultRefresh.Provider>
   );
 }

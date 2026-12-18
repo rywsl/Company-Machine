@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { FaultRefresh } from "../foreman-talk-history";
 import { ApiError, cancelBusinessRunFaultRecheck, cancelScheduledPatrol, getScheduledTasks } from "../api";
 import { t, type Locale, type TranslationKey } from "../i18n";
 import type { ScheduledTask } from "../types";
@@ -20,6 +21,7 @@ export function ScheduledTasks({ locale, revision, patrolEnabled, onOpenRun, chi
   const [patrolLimit, setPatrolLimit] = useState(3);
   const [resultsHeight, setResultsHeight] = useState<number>();
   const pending = useRef(false);
+  const refreshRecovery = useContext(FaultRefresh);
   const results = useRef<HTMLDivElement>(null);
   const confirmedCancellation = useRef<string>(undefined);
 
@@ -70,6 +72,7 @@ export function ScheduledTasks({ locale, revision, patrolEnabled, onOpenRun, chi
       if (task.kind === "fault_followup") {
         const { systemId, runId, unitRunId, attempt, id } = task;
         await cancelBusinessRunFaultRecheck(systemId, runId, { unitRunId, attempt, waitId: id });
+        refreshRecovery();
         setFeedback({ message: "faultRecheckCancelled" });
       } else {
         await cancelScheduledPatrol(task.id);
@@ -79,6 +82,7 @@ export function ScheduledTasks({ locale, revision, patrolEnabled, onOpenRun, chi
     } catch (cause) {
       const status = cause instanceof ApiError ? cause.status : undefined;
       if (status === 404 || status === 409) {
+        if (task.kind === "fault_followup") refreshRecovery();
         setFeedback({ message: "scheduledTasksChanged" });
       } else {
         const message = status === 401 || status === 403 ? "scheduledTasksForbidden"

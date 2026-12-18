@@ -6,16 +6,18 @@ import type { ForemanHistoryItem, ForemanTurn } from "../types";
 
 interface Props {
   selectedId?: string;
+  recoveryRevision?: number;
   statusLabel: (turn: ForemanTurn) => string;
   onSelect: (item: ForemanHistoryItem) => void;
 }
 
-export function ForemanHistoryList({ selectedId, statusLabel, onSelect }: Props) {
+export function ForemanHistoryList({ selectedId, statusLabel, onSelect, recoveryRevision }: Props) {
   const request = useRef<AbortController | null>(null);
   const [items, setItems] = useState<ForemanHistoryItem[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const loaded = useRef(0);
 
   const load = useCallback(async (after?: string) => {
     request.current?.abort();
@@ -24,14 +26,26 @@ export function ForemanHistoryList({ selectedId, statusLabel, onSelect }: Props)
     setLoading(true);
     setError("");
     try {
-      const page = await getForemanHistory(after, controller.signal);
+      // Retain already-open pages during a background refresh, including their
+      // cursor positions for an older selected conversation.
+      const refreshed: ForemanHistoryItem[] = [];
+      let next: string | null | undefined = after;
+      do {
+        const pageCursor: string | undefined = next ?? undefined;
+        const page = await getForemanHistory(pageCursor, controller.signal);
+        if (controller.signal.aborted) return;
+        refreshed.push(...page.items.map(item => ({ ...item, pageCursor })));
+        next = page.nextCursor;
+        if (next === pageCursor || !page.items.length) break;
+      } while (!after && next && refreshed.length < loaded.current);
       if (controller.signal.aborted) return;
+      loaded.current = after ? loaded.current + refreshed.length : refreshed.length;
       setItems(current => {
-        if (!after) return page.items;
+        if (!after) return refreshed;
         const known = new Set(current.map(item => item.foremanTurn.id));
-        return [...current, ...page.items.filter(item => !known.has(item.foremanTurn.id))];
+        return [...current, ...refreshed.filter(item => !known.has(item.foremanTurn.id))];
       });
-      setCursor(page.nextCursor);
+      setCursor(next ?? null);
     } catch (cause) {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "读取历史对话失败");
     } finally {
@@ -40,9 +54,9 @@ export function ForemanHistoryList({ selectedId, statusLabel, onSelect }: Props)
   }, []);
 
   useEffect(() => {
-    void load();
-    return () => request.current?.abort();
-  }, [load]);
+    const timer = window.setTimeout(() => void load(), loaded.current ? 100 : 0);
+    return () => { window.clearTimeout(timer); request.current?.abort(); };
+  }, [load, recoveryRevision]);
 
   return (
     <section className="foreman-history-list" id="foreman-history" aria-label="历史对话" aria-busy={loading}>

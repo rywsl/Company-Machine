@@ -792,6 +792,8 @@ const conversationEvents = new Set([
   "foreman.message.done", "foreman.message.completed", "foreman.message.failed", "foreman.message.cancelled",
   "foreman.runtime.blocked", "foreman.session.failed", "foreman.plan.updated", "foreman.plan-mode.updated",
   "human-action.created", "human-action.updated", "human-action.resolved",
+  "operator.fault.external_wait", "operator.fault.external_wait_cancelled", "operator.fault.external_woke",
+  "operator.signal.recovered", "operator.permission.responded", "business.resource.bound", "business.resource.revoked",
 ]);
 
 export function subscribeToWorkspaceEvents(

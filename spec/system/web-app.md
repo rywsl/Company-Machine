@@ -188,6 +188,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
    运行详情展示该次冻结的主 Machine、工位设计和输入输出约定。绑定变化时另外标明当前主 Machine，有重建记录时标明原运行或替代运行。工作日志按事件顺序合并同一工位、尝试、会话连续的公开发言，工具和 Machine 调用保留独立明细。
    从厂长对话打开「查看关联运行」时，单条运行接口与运行列表按相同授权范围和尝试投影业务恢复状态。详情同时保留原执行状态，有替代运行时提供「查看恢复运行」。直达面板每五秒刷新，关闭时停止。
    恢复卡使用当前故障投影，旧轮次的结束原因不能改变当前进展。只有有效复查才显示等待依赖恢复。取消复查且业务仍未恢复时，运行和对话分别说明复查已取消和业务尚未恢复。详情按实际复查状态显示登记、唤醒或取消，隐藏过期的登记原因。
+   取消复查、完成人工授权和收到恢复事件时刷新当前对话与已打开的历史。历史消息超出最近对话窗口时，按授权分页取回相同项目、故障与消息的最新进展。
 4. 业务产物和转换由 Machine 生成，保留生产 Machine、操作 Operator 及可核验的版本证明。资产接口在可见范围内先按 `record_type` 筛选，再计数和分页。可选值为 `all`（默认）、`artifact` 和 `material`，其他值返回 400。Web 默认每页 50 项。切换类别回到最新页，区分分类空结果与请求失败。新事件刷新匹配总数和最新页，同时保留当前历史页。附件仅在用户明确请求时获取预览内容。下载及 HTML 内关联资源都要核对授权引用。
 5. 日志按范围和类别展示记录。看板的异常入口定位到异常分类，详情保留来源、时间、原因和运行标识。通过「入站与交付」管理[入站路由](ingress.md)及[交付订阅](egress.md)，分别显示业务运行和投递结果。投递失败可查看尝试次数、响应码及脱敏错误。
 
@@ -233,6 +234,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 验收：`backend/tests/web-runtime-settings.test.ts#production canvas shows the bound Machine and contract without changing released edges or mixing versions`
 - 验收：`backend/tests/web-runtime-settings.test.ts#work log orders visible Operator speech and separates calls by attempt and session`
 Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `current recovery evidence supersedes a stale recheck receipt without implying acceptance` 核对当前故障证据和复查回执。
+Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `a cancelled review refreshes the matching fault even outside the recent conversation window` 核对跨页刷新与项目隔离。
 
 构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `dashboard scrolling stops at the last visible panel after folding completed actions`，验证桌面、窄屏和高屏下看板的末端位置，以及事项开合和隐藏浮层对滚动范围的影响。
 

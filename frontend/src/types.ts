@@ -872,6 +872,8 @@ export interface ForemanPlan {
 }
 
 export interface ForemanHistoryItem {
+  /** Browser-only cursor for refreshing an older selected page. */
+  pageCursor?: string;
   foremanTurn: ForemanTurn;
   executionTurn?: ForemanTurn;
   plan?: ForemanPlan;
