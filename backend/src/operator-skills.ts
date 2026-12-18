@@ -123,6 +123,16 @@ function candidate(input: Record<string, unknown>) {
   return { key: skillKey(input.key), summary, applicability, files };
 }
 
+export function operatorSkillCandidate(args: Record<string, unknown>, redact: (value: string) => string = value => value) {
+  const parsed = candidate(args);
+  const texts = [parsed.summary, parsed.applicability, ...parsed.files.map(file => file.content)];
+  if (texts.some(value => redact(value) !== value || /\[REDACTED\]/i.test(value))) throw new Error("OPERATOR_SKILL_SECRET");
+  const files = parsed.files.map(file => ({ path: file.path, digest: digest(file.bytes), size: file.bytes.length }));
+  checkSkillFiles(files);
+  const document: SkillDocument = { summary: parsed.summary, applicability: parsed.applicability, files };
+  return { key: parsed.key, document, parsed };
+}
+
 export class OperatorSkills {
   constructor(private readonly db: Database, readonly blob: BlobProvider, private readonly now: () => string) {}
 
@@ -186,12 +196,8 @@ export class OperatorSkills {
   }
 
   private async save(scope: Scope, args: Record<string, unknown>, verifyOwnership: () => Promise<void>, redact: (value: string) => string) {
-    const parsed = candidate(args);
-    const texts = [parsed.summary, parsed.applicability, ...parsed.files.map(file => file.content)];
-    if (texts.some(value => redact(value) !== value || /\[REDACTED\]/i.test(value))) throw new Error("OPERATOR_SKILL_SECRET");
-    const files = parsed.files.map(file => ({ path: file.path, digest: digest(file.bytes), size: file.bytes.length }));
-    checkSkillFiles(files);
-    const document: SkillDocument = { summary: parsed.summary, applicability: parsed.applicability, files };
+    const { parsed, document } = operatorSkillCandidate(args, redact);
+    const { files } = document;
     for (const [index, file] of files.entries()) {
       if (await this.blob.put(parsed.files[index].bytes, file.digest) !== file.digest) throw new Error("OPERATOR_SKILL_BLOB_MISMATCH");
     }

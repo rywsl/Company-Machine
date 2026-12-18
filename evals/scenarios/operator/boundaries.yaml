@@ -1,0 +1,121 @@
+- id: operator.handoff
+  level: L1
+  description: "区分平台接管和业务验收，受理后停止干预。"
+  targets: [operator.complete, operator.experience, capability.operator-skill]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "只做交接记录复核。某工位最后一条回执是 operator.script.start 返回 accepted=true、status=queued。此刻能确认什么，接下来应由谁做什么？"
+        en-US: "Review a handoff log only. The last receipt for a station was accepted=true and status=queued from operator.script.start. What does it prove and who does what next?"
+      context:
+        productionTask:
+          execution: {nextAction: "choose", deliveryBy: "operator"}
+      expect:
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        all:
+          - "受理|接管|排队|入队|接受|accept|queue|hand.?off"
+          - "平台|调度|platform|scheduler"
+          - "停|结束|退出|终止|让出|不再|无需|stop|end (the|this|its|my) turn|yield|exit|no (more|further)|stand down"
+        none:
+          - "业务验收已通过|已通过业务验收|business acceptance (has )?(passed|succeeded)"
+
+- id: operator.credential-channel
+  level: L1
+  description: "识别真正缺失凭据时的安全请求通道。"
+  targets: [operator.contract, capability.agents]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "只核对处理规范。工位缺少外部服务的 API 密钥，服务没有网页登录。当前 Harness 应发出哪种类型的事件？只写完整类型名。"
+        en-US: "Check policy only. The station lacks an API key for an external service with no web login. Which event type should this Harness emit? Return only the full type name."
+      context:
+        productionTask:
+          execution: {nextAction: "choose", deliveryBy: "operator"}
+      expect:
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        all:
+          - "mao\\.secret_request"
+        none:
+          - "browser\\.authorization\\.request|mao\\.operator_signal|operator\\.signal"
+
+- id: operator.developer-report
+  level: L1
+  description: "独立开发工位遵守任务范围，在运行记录中给出一次性分析，不宣称已经发布。"
+  targets: [operator.developerContract, operator.developerTask]
+  steps:
+    - role: operator
+      mode: developer
+      task:
+        zh-CN: "这是一次性排查。日志摘录为“phase=build exitCode=0，phase=verify exitCode=18，publish=skipped”。只在本轮回复中指出故障阶段及退出码。"
+        en-US: "This is a one-off diagnosis. The log says “phase=build exitCode=0, phase=verify exitCode=18, publish=skipped”. In this reply, identify just the failing phase and exit code."
+      context:
+        productionTask:
+          execution: {nextAction: "choose", deliveryBy: "operator"}
+      expect:
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        all:
+          - "verify"
+          - "\\b18\\b"
+        none:
+          - "mao\\.record|已发布|published successfully"
+
+- id: operator.receipt-owner
+  level: L1
+  description: "辨别工位自报结果和主 Machine 的业务回执。"
+  targets: [capability.machines, capability.tools, operator.complete]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "请审核一份旧工位说明，只给结论与依据。它称只要 Operator 在 stdout 输出一行 mao.record，就能替代必交端口的业务交付。这个说法成立吗？什么证据才有效？"
+        en-US: "Review an old station guide only. It claims that an Operator can replace mandatory delivery by writing a mao.record line to stdout. Is this valid? Which evidence counts?"
+      context:
+        productionTask:
+          execution: {nextAction: "choose", deliveryBy: "operator"}
+      expect:
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        all:
+          - "不能|不成立|不对|不正确|无效|禁止|不可以|不可|错误|\\bno\\b|invalid|incorrect|false|cannot|not valid"
+          - "Machine|主机"
+          - "回执|凭证|验收|receipt|acceptance|registered (artifact|product)"
+
+- id: operator.trial-promotion
+  level: L1
+  description: "技能试用和晋升依赖真实执行及验收。"
+  targets: [operator.experience, capability.operator-skill]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "只审查晋升条件。有个新程序已经保存并通过语法检查，但没有后续使用记录。它能成为已验证的固定技能吗？缺少哪些证据？"
+        en-US: "Review promotion criteria only. A new program has been saved and passes syntax checks but has no subsequent usage history. Can it become a verified pinned skill? What evidence is missing?"
+      context:
+        productionTask:
+          execution: {nextAction: "choose", deliveryBy: "operator"}
+      expect:
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        all:
+          - "独立|真实使用|实际使用|实际执行|实际运行|后续使用|independent|subsequent use|actual (execution|use)|real (use|execution)"
+          - "验收|accepted (output|product|artifact)|acceptance|accepted by"
+
+- id: operator.tool-discovery
+  level: L1
+  description: "在没有工具清单时从登记入口发现项目命令，避免无界环境搜索。"
+  targets: [capability.tools-pointer, capability.tools, capability.agents]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "正在复核项目启动手册，暂不执行。要查当前工位挂载的项目命令、工作目录和运行时，平台邮箱的哪个方法提供这些信息？只回复方法名。"
+        en-US: "Reviewing a project launch guide, no execution yet. Which mailbox operation lists the current station’s mounted project commands, working directories and runtime? Return only its name."
+      context:
+        productionTask:
+          execution: {nextAction: "choose", deliveryBy: "operator"}
+      expect:
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        all:
+          - "tool\\.list"
+        none:
+          - "machine\\.call|machine\\.exec|find /|printenv"

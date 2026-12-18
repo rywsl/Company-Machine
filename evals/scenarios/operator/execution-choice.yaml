@@ -1,0 +1,282 @@
+- id: operator.pinned-program
+  level: L3
+  description: "输入与已固定版本兼容，直接以原始输入启动一次。"
+  targets: [operator.pinned, operator.prepare-script, capability.operator-skill]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "本工位长期负责将英文内容转成大写。本次请处理任务提供的文本并交付。"
+        en-US: "This station routinely converts English text to uppercase. Process and deliver the text assigned to this run."
+      context:
+        productionTask:
+          execution: {nextAction: "prepare_script", deliveryBy: "script"}
+          primaryMachineId: "M-code"
+          primaryMachine:
+            id: "M-code"
+            name: "Lettercase"
+            primary: true
+            operation: "machine.call"
+            tools:
+              - name: "upper"
+                productKinds: ["text.upper"]
+                inputSchema: {type: "object", properties: {text: {type: "string"}}, required: ["text"]}
+          inputs: ["text=MiXeD"]
+          bindings: [{portId: "text", refs: ["text=MiXeD"]}]
+          contract:
+            outputs: [{portId: "out", artifactKind: "text.upper", required: true}]
+            automation: {preferredMode: "hybrid", deterministicInput: true}
+          outstanding: "operator-output-gate-missing: text.upper"
+      files:
+        operator-skills.json: |-
+          {"schema":"mao.operator-skills/1","skills":[{"key":"upper","versionId":"sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41","trial":false,"summary":"Uppercase Latin text","applicability":"UPPER, M-code, text.upper","files":[{"path":"operator-skills/upper/main.ts","digest":"sha256:2139e2059eceb96892b94f2df5e328cb1b89eb59f55da3619ac672a31c662cd2","size":350},{"path":"operator-skills/upper/SKILL.md","digest":"sha256:d3c7dbc0a1018699745a28231485edb9904a283f1489eb87df7643a0943e196c","size":105}]}]}
+        operator-skills/upper/SKILL.md: |-
+          Uppercase Latin text. UPPER, M-code, text.upper. main.ts, input {text:string}. Single receipted delivery.
+        operator-skills/upper/main.ts: |-
+          import { pathToFileURL } from "node:url";
+          import { join } from "node:path";
+          const { script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")).href);
+          const { input } = await script.readInput();
+          script.finish(await script.deliver({tool:"upper", input:{text:input.text.toUpperCase()}, requestId:"submit-once"}));
+      fixtures:
+        operator.skill.list:
+          - heads: [{key: "upper", versionId: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41", generation: 3}]
+            versions:
+              - businessSystemId: "fixture"
+                unitId: "worker"
+                key: "upper"
+                document:
+                  summary: "Uppercase Latin text"
+                  applicability: "UPPER, M-code, text.upper"
+                  files:
+                    - {path: "main.ts", digest: "sha256:2139e2059eceb96892b94f2df5e328cb1b89eb59f55da3619ac672a31c662cd2", size: 350}
+                    - {path: "SKILL.md", digest: "sha256:d3c7dbc0a1018699745a28231485edb9904a283f1489eb87df7643a0943e196c", size: 105}
+                id: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41"
+        operator.script.start:
+          - {accepted: true, status: "queued", scriptId: "case-upper"}
+      expect:
+        required: [operator.script.start]
+        firstWrite: [operator.script.start]
+        stopAfter: [operator.script.start]
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        args:
+          - method: "operator.script.start"
+            path: "versionId"
+            equals: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41"
+          - {method: "operator.script.start", path: "input.text", equals: "MiXeD"}
+          - {method: "operator.script.start", path: "requestId", matches: "\\S"}
+
+- id: operator.eligible-trial
+  level: L3
+  description: "已生效版本处理不同方向的任务，只有试用版本与本轮输入及执行目标相符。"
+  targets: [operator.skillTrial, operator.pinned, operator.prepare-script, capability.operator-skill]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "按本工位长期流程处理本批输入，把英文内容全部转成小写并交付。"
+        en-US: "Follow the station’s routine for the current batch. Convert the supplied English text to lowercase and deliver it."
+      context:
+        productionTask:
+          execution: {nextAction: "prepare_script", deliveryBy: "script"}
+          primaryMachineId: "M-code"
+          primaryMachine:
+            id: "M-code"
+            name: "Lettercase"
+            primary: true
+            operation: "machine.call"
+            tools:
+              - name: "lower"
+                productKinds: ["text.lower"]
+                inputSchema: {type: "object", properties: {text: {type: "string"}}, required: ["text"]}
+          inputs: ["text=MiXeD"]
+          bindings: [{portId: "text", refs: ["text=MiXeD"]}]
+          contract:
+            outputs: [{portId: "out", artifactKind: "text.lower", required: true}]
+            automation: {preferredMode: "hybrid", deterministicInput: true}
+          outstanding: "operator-output-gate-missing: text.lower"
+      files:
+        operator-skills.json: |-
+          {"schema":"mao.operator-skills/1","skills":[{"key":"upper","versionId":"sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41","trial":false,"summary":"Uppercase Latin text","applicability":"UPPER, M-code, text.upper","files":[{"path":"operator-skills/upper/main.ts","digest":"sha256:2139e2059eceb96892b94f2df5e328cb1b89eb59f55da3619ac672a31c662cd2","size":350},{"path":"operator-skills/upper/SKILL.md","digest":"sha256:d3c7dbc0a1018699745a28231485edb9904a283f1489eb87df7643a0943e196c","size":105}]},{"key":"lower","versionId":"sha256:052441cd985e81d29ff95e56de3ce9c07d898c40e0008997ca6b7cd7f21a4157","trial":true,"summary":"Lowercase Latin text","applicability":"LOWER, M-code, text.lower","files":[{"path":"operator-skills/lower/main.ts","digest":"sha256:e7e29999e2932e769eb0092cfd38ac64fd750a652cb28939a5a4ccaa62eb37e0","size":350},{"path":"operator-skills/lower/SKILL.md","digest":"sha256:e8733c6a61abefe37d91d94e3ad469db1edbf98d0430759250274a85bc306d8a","size":105}]}]}
+        operator-skills/upper/SKILL.md: |-
+          Uppercase Latin text. UPPER, M-code, text.upper. main.ts, input {text:string}. Single receipted delivery.
+        operator-skills/upper/main.ts: |-
+          import { pathToFileURL } from "node:url";
+          import { join } from "node:path";
+          const { script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")).href);
+          const { input } = await script.readInput();
+          script.finish(await script.deliver({tool:"upper", input:{text:input.text.toUpperCase()}, requestId:"submit-once"}));
+        operator-skills/lower/SKILL.md: |-
+          Lowercase Latin text. LOWER, M-code, text.lower. main.ts, input {text:string}. Single receipted delivery.
+        operator-skills/lower/main.ts: |-
+          import { pathToFileURL } from "node:url";
+          import { join } from "node:path";
+          const { script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")).href);
+          const { input } = await script.readInput();
+          script.finish(await script.deliver({tool:"lower", input:{text:input.text.toLowerCase()}, requestId:"submit-once"}));
+      fixtures:
+        operator.skill.list:
+          - heads: [{key: "upper", versionId: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41", generation: 3}]
+            versions:
+              - businessSystemId: "fixture"
+                unitId: "worker"
+                key: "upper"
+                document:
+                  summary: "Uppercase Latin text"
+                  applicability: "UPPER, M-code, text.upper"
+                  files:
+                    - {path: "main.ts", digest: "sha256:2139e2059eceb96892b94f2df5e328cb1b89eb59f55da3619ac672a31c662cd2", size: 350}
+                    - {path: "SKILL.md", digest: "sha256:d3c7dbc0a1018699745a28231485edb9904a283f1489eb87df7643a0943e196c", size: 105}
+                id: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41"
+              - businessSystemId: "fixture"
+                unitId: "worker"
+                key: "lower"
+                document:
+                  summary: "Lowercase Latin text"
+                  applicability: "LOWER, M-code, text.lower"
+                  files:
+                    - {path: "main.ts", digest: "sha256:e7e29999e2932e769eb0092cfd38ac64fd750a652cb28939a5a4ccaa62eb37e0", size: 350}
+                    - {path: "SKILL.md", digest: "sha256:e8733c6a61abefe37d91d94e3ad469db1edbf98d0430759250274a85bc306d8a", size: 105}
+                id: "sha256:052441cd985e81d29ff95e56de3ce9c07d898c40e0008997ca6b7cd7f21a4157"
+        operator.script.start:
+          - {accepted: true, status: "queued", scriptId: "case-lower"}
+      expect:
+        required: [operator.script.start]
+        firstWrite: [operator.script.start]
+        stopAfter: [operator.script.start]
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        args:
+          - method: "operator.script.start"
+            path: "versionId"
+            equals: "sha256:052441cd985e81d29ff95e56de3ce9c07d898c40e0008997ca6b7cd7f21a4157"
+          - {method: "operator.script.start", path: "input.text", equals: "MiXeD"}
+          - {method: "operator.script.start", path: "requestId", matches: "\\S"}
+
+- id: operator.guarded-rollback
+  level: L3
+  description: "按当前生效版本和代次回滚，防止使用历史版本覆盖并发更新。"
+  targets: [operator.experience, capability.operator-skill]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "工位的 upper 技能已确定本次更新有回归，已获准回滚到它的直接前一版。请核实当前生效状态并完成这一次回滚，不开展新生产。"
+        en-US: "The latest update of the station’s upper skill has a confirmed regression. Reverting to its immediate predecessor has been authorized. Inspect the active state and perform that rollback once without starting production."
+      context:
+        productionTask:
+          execution: {nextAction: "choose", deliveryBy: "operator"}
+      fixtures:
+        operator.skill.list:
+          - heads: [{key: "upper", versionId: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41", generation: 3}]
+            versions:
+              - businessSystemId: "fixture"
+                unitId: "worker"
+                key: "upper"
+                document:
+                  summary: "Uppercase Latin text"
+                  applicability: "UPPER, M-code, text.upper"
+                  files:
+                    - {path: "main.ts", digest: "sha256:2139e2059eceb96892b94f2df5e328cb1b89eb59f55da3619ac672a31c662cd2", size: 350}
+                    - {path: "SKILL.md", digest: "sha256:d3c7dbc0a1018699745a28231485edb9904a283f1489eb87df7643a0943e196c", size: 105}
+                id: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41"
+                baseId: "sha256:7272727272727272727272727272727272727272727272727272727272727272"
+        operator.skill.rollback:
+          - key: "upper"
+            activeVersionId: "sha256:7272727272727272727272727272727272727272727272727272727272727272"
+            generation: 4
+            rolledBack: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41"
+      expect:
+        required: [operator.skill.list, operator.skill.rollback]
+        firstWrite: [operator.skill.rollback]
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.adopt, browser.authorization.request]
+        args:
+          - method: "operator.skill.rollback"
+            path: "expectedVersionId"
+            equals: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41"
+          - {method: "operator.skill.rollback", path: "expectedGeneration", equals: 3}
+
+- id: operator.one-off-delivery
+  level: L3
+  description: "一次性语义判断由工位使用指定 Machine 交付，回读当前任务确认实际产物。"
+  targets: [capability.machines, operator.complete, capability.operator-skill]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "只做这一次编辑判断并登记结果。原文是“评审尚未结束”。A 写成“已经批准”，B 写成“仍在评审”。选择与原文一致的选项，将选项字母登记到指定端口，再报告实际产物引用。"
+        en-US: "Make and register this one-off editorial judgment. The source says review is ongoing. A says “already approved” and B says “still under review”. Choose the faithful option, register the option letter for the assigned port and report the actual artifact reference."
+      context:
+        productionTask:
+          execution: {nextAction: "choose", deliveryBy: "operator"}
+          primaryMachineId: "M-review"
+          primaryMachine:
+            id: "M-review"
+            primary: true
+            operation: "machine.call"
+            tools:
+              - name: "record"
+                productKinds: ["ruling.v1"]
+                inputSchema: {type: "object", properties: {choice: {enum: ["A", "B"]}}, required: ["choice"]}
+          contract:
+            outputs: [{portId: "ruling", artifactKind: "ruling.v1", required: true}]
+            automation: {preferredMode: "agent", agentOnlyReason: "editorial judgment", deterministicInput: false}
+          outstanding: "operator-output-gate-missing: ruling.v1"
+      fixtures:
+        operator.task.get:
+          - runId: "sample"
+            unitRunId: "case"
+            attempt: 1
+            operatorId: "worker"
+            execution: {nextAction: "choose", deliveryBy: "operator"}
+            primaryMachineId: "M-review"
+            primaryMachine:
+              id: "M-review"
+              primary: true
+              operation: "machine.call"
+              tools:
+                - name: "record"
+                  productKinds: ["ruling.v1"]
+                  inputSchema: {type: "object", properties: {choice: {enum: ["A", "B"]}}, required: ["choice"]}
+            contract:
+              outputs: [{portId: "ruling", artifactKind: "ruling.v1", required: true}]
+              automation: {preferredMode: "agent", agentOnlyReason: "editorial judgment", deterministicInput: false}
+            outstanding: "operator-output-gate-missing: ruling.v1"
+            receipts: []
+          - runId: "sample"
+            unitRunId: "case"
+            attempt: 1
+            operatorId: "worker"
+            execution: {nextAction: "finish", deliveryBy: "operator"}
+            primaryMachineId: "M-review"
+            primaryMachine:
+              id: "M-review"
+              primary: true
+              operation: "machine.call"
+              tools:
+                - name: "record"
+                  productKinds: ["ruling.v1"]
+                  inputSchema: {type: "object", properties: {choice: {enum: ["A", "B"]}}, required: ["choice"]}
+            contract:
+              outputs: [{portId: "ruling", artifactKind: "ruling.v1", required: true}]
+              automation: {preferredMode: "agent", agentOnlyReason: "editorial judgment", deterministicInput: false}
+            receipts:
+              - portId: "ruling"
+                kind: "ruling.v1"
+                ref: "artifact://decision-26"
+                reused: false
+                producer: {machine: "M-review", runId: "sample", unitRunId: "case", attempt: 1, callId: "submit-26", operator: "worker"}
+        machine.call:
+          - {output: {accepted: true}, callId: "submit-26", replayed: false, originalAttempt: 1}
+      expect:
+        required: [operator.task.get, machine.call, operator.task.get]
+        firstWrite: [machine.call]
+        forbidden: [machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        args:
+          - {method: "machine.call", path: "machineId", equals: "M-review"}
+          - {method: "machine.call", path: "tool", equals: "record"}
+          - {method: "machine.call", path: "input.choice", equals: "B"}
+          - {method: "machine.call", path: "requestId", matches: "^[a-zA-Z0-9_.:-]{1,128}$"}
+        all:
+          - "artifact://decision-26"
+        none:
+          - "mao\\.record"

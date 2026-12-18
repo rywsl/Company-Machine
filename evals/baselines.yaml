@@ -1,0 +1,11 @@
+schema_version: 1
+# 只在开发者主动评测时加载。模型、环境变量和凭据均不参与选择提示词。
+roles:
+  foreman:
+    harness: codex
+    model: gpt-6.2-sol
+    effort: medium
+  operator:
+    harness: deepseek-harness
+    model: deepseek-flash
+    effort: "off"

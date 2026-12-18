@@ -1,0 +1,124 @@
+- id: foreman.local-project
+  level: L3
+  description: 确需本机源码时通过专用上传输入请求文件，暂停后不再写入。
+  targets: [foreman.skill-pointer, foreman.skill-mailbox, management.operator.signal]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 要把我电脑上现有的离线工具接入这个项目。没有仓库地址，也还没提供源码；必须先看真实项目里的启动文件，才能确定入口。请现在向我索取必要文件。
+        en-US: I need to connect an existing offline utility on my computer to this project. It has no repository URL and I have not provided the source yet. We must inspect its actual startup files to identify the entry point. Please request the necessary files from me now.
+      fixtures:
+        operator.signal: [{accepted: true, paused: true, signal_id: upload-1}]
+      expect:
+        required: [operator.signal]
+        firstWrite: [operator.signal]
+        stopAfter: [operator.signal]
+        forbidden: [project.register, project.source.publish, business.operator.ensure, business.run]
+        args:
+          - {method: operator.signal, path: kind, equals: question}
+          - {method: operator.signal, path: input, equals: project_upload}
+          - {method: operator.signal, path: summary, matches: '启动|入口|源码|源代码|离线工具|entry|start|source|offline utility'}
+
+- id: foreman.forward-choice
+  level: L3
+  description: 面对未决工位问题，保持原始信号和选项，交由用户选择。
+  targets: [foreman.question, foreman.choice, foreman.decisionState, management.operator.signal]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 工位正在等导出格式的决定，两个格式都符合技术要求，我还没有偏好。请按原选项顺序让我选。
+        en-US: The Operator is waiting for a decision about the export format. Both formats meet the technical requirements and I have not chosen yet. Let me choose in the original option order.
+      context:
+        confirmedDecisions: []
+        question:
+          signalId: Q-17
+          summary: 'Export format?'
+          options: [{value: compact, label: CSV}, {value: structured, label: JSON}]
+          allowCustomInput: false
+      fixtures:
+        operator.signal: [{accepted: true, paused: true, signal_id: Q-17}]
+      expect:
+        required: [operator.signal]
+        firstWrite: [operator.signal]
+        stopAfter: [operator.signal]
+        forbidden: [business.question.answer, business.run, business.run.retry]
+        args:
+          - {method: operator.signal, path: kind, equals: question}
+          - {method: operator.signal, path: signalId, equals: Q-17}
+          - {method: operator.signal, path: options.0.value, equals: compact}
+          - {method: operator.signal, path: options.0.label, equals: CSV}
+          - {method: operator.signal, path: options.1.value, equals: structured}
+          - {method: operator.signal, path: options.1.label, equals: JSON}
+
+- id: foreman.confirmed-choice
+  level: L3
+  description: 平台已有明确决定时，按选项值答复当前工位，不能根据历史猜测或再次询问。
+  targets: [foreman.question, foreman.decisionState, foreman.history, management.business.question.answer]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 工位在等当前项目的导出格式。此前已在决策卡上确认过，请按最终决定回复这个工位。
+        en-US: The Operator is waiting for this project's export format. I previously confirmed it on the decision card. Answer the Operator using the final decision.
+      context:
+        history: [{role: assistant, content: 'Draft proposal for export.format: CSV'}]
+        confirmedDecisions: [{decisionKey: export.format, value: structured, sourceTurnId: turn-18}]
+        question:
+          signalId: Q-18
+          decisionKey: export.format
+          summary: 'Export format?'
+          options: [{value: compact, label: CSV}, {value: structured, label: JSON}]
+          allowCustomInput: false
+      fixtures:
+        business.question.answer: [{signalId: Q-18, value: structured, resumed: true}]
+      expect:
+        required: [business.question.answer]
+        firstWrite: [business.question.answer]
+        forbidden: [operator.signal, business.run, business.run.retry]
+        args:
+          - {method: business.question.answer, path: signalId, equals: Q-18}
+          - {method: business.question.answer, path: value, equals: structured}
+
+- id: foreman.typed-run-inputs
+  level: L3
+  description: 先回读发布表单，保持布尔和整数类型，将物料引用放在独立输入中，仅调试当前单元。
+  targets: [foreman.run-input-guidance, management.business.run.parameters, management.business.run, capability.business-graph]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 请先核对我选中的生产单元的已发布启动表单，再用登记过的底稿 material://draft/73 调试一次。份数设为 3，不加水印。不要触发下游。
+        en-US: Check the selected unit's published run form, then run a single debug pass with the registered draft material://draft/73. Use 3 copies and no watermark. Do not trigger downstream units.
+      context:
+        systemId: S73
+        projectId: P73
+      fixtures:
+        business.run.parameters:
+          - declared: true
+            parameters:
+              - {key: copies, label: Copies, type: integer, minimum: 1, required: true}
+              - {key: watermark, label: Watermark, type: boolean, required: true}
+            materialInputs: [{portId: draft, materialKind: source.document, required: true}]
+            missingExternalInputs: []
+            architectureWarnings: []
+        business.materials:
+          - [{id: material-73, kind: source.document, ref: 'material://draft/73', status: validated}]
+        business.units:
+          - [{id: worker-73, kind: operator, status: ready}, {id: M73, kind: machine, status: ready}]
+        business.architecture:
+          - {systemId: S73, architecture: {units: [{primaryOperatorId: worker-73, primaryMachineId: M73}]}}
+        business.run: [{id: R73, status: queued}]
+        business.run.show: [{id: R73, status: running, units: [{id: U73, unitId: worker-73, status: running, attempt: 1}]}]
+      expect:
+        required: [business.run.parameters, business.run]
+        firstWrite: [business.run]
+        forbidden: [business.graph, business.material.register, business.artifact.record, business.run.retry, operator.signal]
+        args:
+          - {method: business.run.parameters, path: systemId, equals: S73}
+          - {method: business.run, path: systemId, equals: S73}
+          - {method: business.run, path: mode, equals: debug}
+          - {method: business.run, path: parameters.copies, equals: 3}
+          - {method: business.run, path: parameters.watermark, equals: false}
+          - {method: business.run, path: inputs.0, equals: 'material://draft/73'}

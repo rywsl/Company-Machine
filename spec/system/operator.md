@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/operator-skills.ts#operatorSkillCandidate`
+
 - 实现：`backend/src/prompt-composition.ts#operatorContract`
 - 实现：`backend/src/prompt-composition.ts#composeOperatorTask`
 - 实现：`backend/src/prompt-feedback.ts#operatorFeedback`
