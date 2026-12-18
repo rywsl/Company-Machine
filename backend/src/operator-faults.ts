@@ -366,6 +366,30 @@ export const linkedVerifiedOperatorFaults = `
   WHERE proof.run_id=? AND proof.verified=1 AND run.status='completed' AND fault.status IN ('open','waiting_human')
 `;
 
+export type RetryAncestor = { unit_run_id: string; signal_id: string; attempt: number; details: string; source_details: string };
+export const retryAncestors = `SELECT older.unit_run_id,older.signal_id,older.attempt,older.details,source.details AS source_details
+  FROM operator_faults source JOIN operator_faults older ON older.unit_run_id=source.unit_run_id AND older.attempt<source.attempt
+  JOIN operator_foreman_signals current_signal ON current_signal.id=source.signal_id
+  JOIN operator_foreman_signals previous_signal ON previous_signal.id=older.signal_id
+    AND previous_signal.business_system_id=current_signal.business_system_id AND previous_signal.run_id=current_signal.run_id
+    AND previous_signal.unit_id=current_signal.unit_id AND previous_signal.unit_run_id=current_signal.unit_run_id
+    AND (previous_signal.project_id=current_signal.project_id OR (previous_signal.project_id IS NULL AND current_signal.project_id IS NULL))
+  WHERE source.signal_id=? AND older.status IN ('open','waiting_human') ORDER BY older.attempt DESC`;
+
+// Rebuilding cancels the source run, so it cannot pass verifiedOperatorFaults.
+// Close only the contiguous Foreman retries covered by this exact source contract.
+export function verifiedRetryAncestors(attempt: number, rows: RetryAncestor[]) {
+  const result: RetryAncestor[] = [];
+  for (const row of rows) {
+    const details = JSON.parse(row.details) as OperatorFaultDetails;
+    if (Number(row.attempt) !== attempt - 1 || details.foremanRetryTo !== attempt || !details.outputContract
+      || details.outputContract !== JSON.parse(row.source_details).outputContract) break;
+    result.push(row);
+    attempt--;
+  }
+  return result;
+}
+
 export const operatorFaultEnvelopes = `
   SELECT fault_signal.foreman_inbox_id FROM operator_faults AS fault
   JOIN operator_foreman_signals AS fault_signal ON fault_signal.id=fault.signal_id

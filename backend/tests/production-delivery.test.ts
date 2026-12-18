@@ -227,6 +227,41 @@ test("only linked Foreman repairs share one fault thread across failures and ver
   }
 });
 
+test("verified replacement closes only its contiguous Foreman retry ancestors", async () => {
+  for (const mode of ["sync", "async"]) for (const manual of [false, true]) {
+    const { store, system, blocked, publish, claim, produce, finish } = await replacementFixture(mode);
+    try {
+      const { source, actionId } = await blocked();
+      const close = async (id: string) => {
+        if (store instanceof SqliteStore) store.finishForemanTurn(id, { claimToken: "repair", businessStatus: "applied" });
+        else await store.replyForemanMessage(id, "repair", {}, "repair", "applied");
+      };
+      expect(await store.claimForemanMessage(source.inboxId, "repair")).toBeDefined();
+      if (!manual) expect(await store.retryUnitFault(system.id, source)).toBeDefined();
+      await close(source.inboxId);
+      if (manual) await store.retryBusinessRun(source.runId);
+      const previous = (await claim(source.runId))!;
+      expect(previous.attempt).toBe(2);
+      expect((await finish(previous))?.status).toBe("failed");
+      const [inboxId] = await store.listQueuedForemanMessageIds();
+      expect(await store.claimForemanMessage(inboxId, "repair")).toBeDefined();
+      await publish("mach-parallel");
+      const result = await store.rebuildBusinessRun(system.id, { ...source, attempt: 2, inboxId });
+      await close(inboxId);
+      expect((await store.getActionRequest(actionId))?.status).not.toBe("resolved");
+      const current = (await claim("receipt" in result ? result.receipt.id : result.id))!;
+      expect((await finish(current, await produce(current, [csv], "mach-parallel")))?.status).toBe("completed");
+      expect((await store.getForemanMessage(inboxId))?.businessStatus).toBe("verified");
+      const original = await store.getActionRequest(actionId);
+      expect(original?.status === "resolved").toBe(!manual);
+      expect((await store.getForemanMessage(source.inboxId))?.businessStatus === "verified").toBe(!manual);
+      const items = await projectForemanTalkSources(store.db, (await store.listTalkMessages()).filter(m => m.role === "operator"));
+      expect(items.filter(m => m.metadata.fault_thread_id === original?.sourceId)).toHaveLength(manual ? 1 : 2);
+      if (!manual) for (const item of items) expect(item.metadata.fault_recovery).toMatchObject({ phase: "verified" });
+    } finally { await store.close(); }
+  }
+});
+
 test("a login request may rebuild a changed primary only after the same card is applied and the browser grant is live", async () => {
   for (const mode of ["sync", "async"]) {
     const { store, system, blocked, publish } = await replacementFixture(mode);

@@ -71,6 +71,7 @@ import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, link
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { executionFaultInbox, executionFaultReason, recordExecutionFault, resumableProgram, type ExecutionFault } from "./operator-faults";
 import { faultTurnOutcome, faultVerificationStarted, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
+import { retryAncestors, verifiedRetryAncestors, type RetryAncestor } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
   type FaultExternalAction, type FaultExternalWait, type FaultExternalWaitCancellation } from "./operator-faults";
@@ -5017,6 +5018,8 @@ export class AsyncBusinessStore {
       if (!link) break;
       const changed = await db.query("UPDATE operator_run_rebuilds SET verified_at=? WHERE run_id=? AND verified_at IS NULL").run(at, target);
       if (!changed.changes) break;
+      if (Number(link.source_attempt) > 1) faults.push(...verifiedRetryAncestors(Number(link.source_attempt),
+        await db.query<RetryAncestor>(retryAncestors).all(link.source_signal_id)));
       await db.query("UPDATE operator_faults SET status='resolved',updated_at=? WHERE signal_id=? AND status IN ('open','waiting_human')")
         .run(at, link.source_signal_id);
       await db.query(verifiedFaultEnvelope).run(link.source_signal_id);
