@@ -11,7 +11,7 @@ const runtime = "OperatorRuntime:script@1";
 
 function disposableProject(root: string) {
   const projectRoot = join(root, "platform");
-  for (const path of ["backend/mrl", "backend/runtime", "backend/src", "spec", "deploy/harness", "deploy/mao-foreman.Containerfile"]) {
+  for (const path of ["backend/mrl", "backend/runtime", "backend/src", "skills/mao-operator", "spec", "deploy/harness", "deploy/mao-foreman.Containerfile"]) {
     cpSync(resolve(path), join(projectRoot, path), { recursive: true });
   }
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
@@ -24,7 +24,7 @@ function disposableProject(root: string) {
     return new TextDecoder().decode(result.stdout).trim();
   };
   git("init", "--quiet", "--initial-branch=main", "--template=");
-  git("add", "backend", "spec", "deploy");
+  git("add", "backend", "skills/mao-operator", "spec", "deploy");
   git("commit", "--quiet", "-m", "Freeze witness source fixture");
   return { projectRoot, commit: git("rev-parse", "HEAD") };
 }
