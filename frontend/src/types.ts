@@ -35,7 +35,7 @@ export interface GraphNode {
   status?: string;
   metadata?: Record<string, unknown>;
   operatorBinding?: OperatorBindingView;
-  production?: { station: ProductionStation; machine?: ProductionMachine };
+  production?: { station: ProductionStation; machine?: ProductionMachine; stacked: boolean };
 }
 
 type ProductionResource = { name: string; kind: "browser_account" | "secret" | "machine"; machineId?: string };
