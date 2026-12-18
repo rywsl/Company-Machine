@@ -1,12 +1,36 @@
 import { expect, test } from "bun:test";
 import { faultPresentation, foremanTurnPresentation, mergeForemanTurn, runRecoveryLabel, waitActionReason } from "../src/foreman-turn-presentation";
-import { foremanAppendScope, foremanConversation, groupForemanTalk, mergeFaultHistory, newForemanBoundary } from "../src/foreman-talk-history";
+import { faultUpdates, recoveryEvent, foremanAppendScope, foremanConversation, groupForemanTalk, mergeFaultHistory, newForemanBoundary } from "../src/foreman-talk-history";
 import { foremanTimelineForInboxes, orderTalkMessages, planInsertAfterIndex, timelinesForReplies } from "../src/components/ForemanCopilotDock";
 import type { ForemanTurn, TalkMessage } from "../src/types";
 
 function turn(id: string, messageId: string, status: ForemanTurn["status"]): ForemanTurn {
   return { id, messageId, status, cancellable: status === "queued", createdAt: "2026-01-01T00:00:00.000Z" };
 }
+
+test("a cancelled review refreshes the matching fault even outside the recent conversation window", async () => {
+  for (const name of ["operator.fault.external_wait_cancelled", "human-action.answered", "operator.signal.recovered"]) {
+    expect(recoveryEvent(name)).toBe(true);
+  }
+  expect(recoveryEvent("foreman.reply.delta")).toBe(false);
+  const original: TalkMessage = { id: "old", role: "operator", createdAt: "2026-01-01T00:00:00Z",
+    metadata: { business_system_id: "s", project_id: "p", unit_run_id: "u", run_id: "run", fault_attempt: 1,
+      signal_id: "fault", fault_inbox_id: "inbox", fault_recovery: {phase: "waiting"} } };
+  const cancelled = { ...original, metadata: { ...original.metadata, fault_recovery: {phase:"unresolved",recheckCancelled:true} } };
+  const unrelated = { ...original, metadata: { ...original.metadata, project_id: "other" } };
+  const calls: (string | undefined)[] = [];
+  const fetchPage = async (cursor?: string) => {
+    calls.push(cursor);
+    const message = cursor === "older" ? cancelled : unrelated;
+    return { items: [{ message, messages:[message], foremanTurn:turn("inbox","old","done"),retryAvailable:false }],
+      nextCursor: cursor === "older" ? null : "older" };
+  };
+  const updated = await faultUpdates([original], [unrelated], fetchPage, "saved");
+  expect(calls).toEqual(["saved", "older"]);
+  expect(faultPresentation(updated.get("old"), turn("inbox","old","done"))?.progress).toBe("复查已取消，业务尚未恢复");
+  expect((await faultUpdates([original], [cancelled], fetchPage)).get("old")).toEqual(cancelled);
+  expect(calls).toHaveLength(2);
+});
 
 test("one fault shows repair, restart and acceptance in a single conversation with all traces", () => {
   const source = (id: string, attempt: number, phase: string): TalkMessage => ({

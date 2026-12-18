@@ -1,5 +1,38 @@
 import type { ForemanHistoryItem, ForemanPlan, ForemanTurn, TalkMessage } from "./types";
+import { createContext } from "react";
 import { faultThreadKey, isForemanReply } from "./foreman-turn-presentation";
+
+export const FaultRefresh = createContext<() => void>(() => {});
+
+export function recoveryEvent(type: string) {
+  return /^(?:operator\.fault\.external_|foreman\.message\.(?:done|completed|failed|cancelled|paused|resumed|requeued)|(?:operator\.|business[.-])?run\.(?:completed|failed|cancelled|retried|rebuilt|resumed)|human-action\.|business\.resource\.(?:bound|revoked)|operator\.permission\.responded|operator\.signal\.recovered)/.test(type);
+}
+
+// The live endpoint returns a limited message window. A selected history page can
+// precede it. Resolve only matching operator sources, never substitute another run.
+export async function faultUpdates(sources: TalkMessage[], recent: TalkMessage[],
+  loadPage: (cursor?: string) => Promise<{ items: ForemanHistoryItem[]; nextCursor: string | null }>,
+  initialCursor?: string) {
+  const remaining = new Map(sources.filter(item => item.id && faultThreadKey(item)).map(item => [item.id!, item]));
+  const updates = new Map<string, TalkMessage>();
+  const collect = (message: TalkMessage) => {
+    const source = message.id && remaining.get(message.id);
+    if (!source || faultThreadKey(source) !== faultThreadKey(message)) return;
+    remaining.delete(message.id!);
+    updates.set(message.id!, message);
+  };
+  for (const message of recent) collect(message);
+  let cursor = initialCursor;
+  while (remaining.size) {
+    const page = await loadPage(cursor);
+    for (const item of page.items) collect(item.message);
+    if (!page.nextCursor || cursor === page.nextCursor || !page.items.length) break;
+    const oldest = page.items.at(-1)?.message.createdAt;
+    if (oldest && [...remaining.values()].every(source => !source.createdAt || source.createdAt > oldest)) break;
+    cursor = page.nextCursor;
+  }
+  return updates;
+}
 
 export function talkInboxId(message: TalkMessage, turns: Record<string, ForemanTurn>): string | undefined {
   const explicit = message.metadata?.inbox_id ?? message.metadata?.turn_id;

@@ -273,6 +273,7 @@ function TalkHistory({ children, viewport }: { children: ReactNode; viewport: Re
 
 export function ForemanCopilotDock({
   open,
+  recoveryRevision,
   scopeTitle,
   scope,
   bootstrap,
@@ -296,6 +297,7 @@ export function ForemanCopilotDock({
   onUpdateForeman,
 }: {
   open: boolean;
+  recoveryRevision?: number;
   scopeTitle?: string;
   scope?: WebScope;
   bootstrap: Bootstrap;
@@ -829,7 +831,7 @@ export function ForemanCopilotDock({
       )}
 
       {showHistory && (
-        <ForemanHistoryList selectedId={selectedId}
+        <ForemanHistoryList selectedId={selectedId} recoveryRevision={recoveryRevision}
           statusLabel={turn => foremanTurnStatus[turn.status]?.label ?? turn.status}
           onSelect={item => {
             draft.update({ history: item, target: undefined });
