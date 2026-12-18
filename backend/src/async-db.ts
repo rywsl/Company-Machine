@@ -4233,10 +4233,12 @@ export class AsyncBusinessStore {
     return Boolean(await this.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(id, claimToken));
   }
 
-  async recordHarnessCostReceipt(role: "foreman" | "operator", ownerId: string, claimId: string, receipt: HarnessCostReceipt): Promise<boolean> {
+  async recordHarnessCostReceipt(role: "foreman" | "operator", ownerId: string, claimId: string, receipt: HarnessCostReceipt, repairRound = 0): Promise<boolean> {
     if (receipt.source !== "claude-cli-result" || !/^[a-z0-9_-]{1,128}$/i.test(receipt.sessionId)
       || !Number.isSafeInteger(receipt.amountMicrousd) || receipt.amountMicrousd < 0) throw new Error("harness-cost-receipt-invalid");
-    const invocationId = createHash("sha256").update(json([role, ownerId, claimId])).digest("hex");
+    // The same claim can host multiple independent Agent turns during program repair.
+    const identity = repairRound > 0 ? [role, ownerId, claimId, repairRound] : [role, ownerId, claimId];
+    const invocationId = createHash("sha256").update(json(identity)).digest("hex");
     return this.atomic(async (db) => {
       const local = this.dbDialect === "sqlite";
       if (this.dbDialect === "sqlite") {
