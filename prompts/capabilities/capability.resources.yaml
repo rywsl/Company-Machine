@@ -1,0 +1,45 @@
+id: capability.resources
+version: 1
+metadata:
+  role: shared
+  name: 工位资源请求
+  category: capability
+description:
+  scenario: 站点要求登录或工位缺少凭据、工具和权限。
+  purpose: 将网页登录与普通资源请求分别送入对应通道。
+  expected_effect: 登录卡和权限反馈能够送达，敏感值留在安全入口。
+behavior:
+  expected:
+    - 使用专用登录申请或工位消息端口。
+  prohibited:
+    - 通过消息、文件或日志传递密钥。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.authorization.request, operator.signal, business.permission.grant, business.permission.respond]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 按角色和提示词语言挂载契约
+    - path: backend/src/platform-contract.ts
+      symbol: openOperatorMailbox
+      purpose: 读取工具请求并返回结构化回执
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 校验厂长本轮获准的操作和请求参数
+content:
+  zh-CN: |-
+    # 资源
+
+    网站登录按 machines.md 中的说明使用 browser.authorization.request。独立脚本也可输出 mao.signal，设置 kind=resource_request，并在 browserAuthorization 中填写 name、entry 和 purpose。其他缺少的凭据、工具或权限通过工位消息端口报告。
+    请求会成为持久化的厂长任务。禁止在消息、文件或日志中包含密钥值。
+    厂长通过 business.permission.grant 批准工位请求。退回修改或拒绝时调用 business.permission.respond 并填写 reason 和 nextStep。
+  en-US: |-
+    # Resources
+
+    For website login use browser.authorization.request as documented in machines.md. Scripts can also emit mao.signal with kind=resource_request and browserAuthorization containing name, entry and purpose. Report other missing credentials, tools and permissions through the Operator message port.
+    A request becomes a durable Foreman task. Do not place secret values in messages, files or logs.
+    Foreman uses business.permission.grant when approving an Operator request and business.permission.respond with reason and nextStep when returning it for revision or denying it.

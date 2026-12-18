@@ -1,4 +1,5 @@
-import { questionPrompt } from "./operator-question";
+import { renderPrompt } from "./prompt-library";
+import { composeForemanTask, foremanContract } from "./prompt-composition";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { EventBus } from "./event-bus";
@@ -10,7 +11,7 @@ import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProject
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
 import { operatorResourceTurn } from "./operator-resource-proof";
-import { configurationFaultTargets, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, foremanQuestionFromSignal, openForemanMailbox, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
+import { configurationFaultTargets, foremanPermissionSignalQuery, foremanQuestionFromSignal, openForemanMailbox, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
 import type { MachineDevelopment } from "./machine-development";
@@ -359,7 +360,7 @@ export class ForemanCoordinator {
       // container sees it as a read-only mount while project files remain
       // ordinary business input under /workspace or /factory/in.
       const platformContractRoot = this.options.foremanWorkspaceRoot
-        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman", getActivePlatformSettings().promptLocale)
+        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman", locale)
         : undefined;
       const scopedSystem = referencedSystemId ? this.options.store.getBusinessSystem(referencedSystemId) : undefined;
       const systems = scopedSystem ? [scopedSystem] : intake || referencedSystemId ? [] : this.options.store.listBusinessSystems();
@@ -387,6 +388,7 @@ export class ForemanCoordinator {
             : null;
         }
         mailbox = openForemanMailbox({
+          promptLocale: locale,
           inboxId: id, foremanProfileId: profile.id, systems: new Set(systems.map(({ id }) => id)), projectId, permissionSignal,
           experience: (!referencedSystemId || scopedSystem) && (!projectId || (project && project.businessSystemId === scopedSystem?.id))
             ? new ForemanExperience(this.options.store.db, { systemId: scopedSystem?.id, projectId }, { inboxId: id, claimToken },
@@ -477,30 +479,25 @@ export class ForemanCoordinator {
       const projectContext = project
         ? promptText(locale, "foreman.projectContext", { projectId: project.id, systemId: project.businessSystemId ?? "" })
         : "";
-      const summary = systems.map((system) => `- ${system.id} ${system.name} (${system.status}${businessSystemHidden(system) ? ", hidden" : ""})`).join("\n") || (locale === "en-US" ? "- No business systems" : "- 尚未建立业务系统");
+      const summary = systems.map((system) => `- ${system.id} ${system.name} (${system.status}${businessSystemHidden(system) ? ", hidden" : ""})`).join("\n") || renderPrompt("foreman.empty", locale);
       const appendToInboxId = typeof message.append_to_inbox_id === "string" ? message.append_to_inbox_id : undefined;
       const appendedSession = appendToInboxId ? this.options.store.getForemanMessage(appendToInboxId) : undefined;
-      const appendedContext = appendedSession
-        ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
-        : "";
       const currentMessage = message.constitution_draft === true && mailbox && !planMode && !resultNotification
         ? redactForemanText(foremanConstitutionPrompt(locale, id, claimed.text, this.options.store.getPlatformRecord(constitutionDraftKey)?.value), credential?.value)
         : promptText(locale, "foreman.currentMessage", { message: claimed.text });
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${currentMessage}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}${decisionPrompt}${questionPrompt(originalQuestion)}`;
-      const contract = resultNotification ? promptText(locale, "foreman.readOnlyContract") : planMode
-        ? promptText(locale, "foreman.planContract") + (mailbox ? " " + promptText(locale, "foreman.mailboxContract") : "")
-        : promptText(locale, "foreman.contract")
-        + " " + promptText(locale, "foreman.diagnosis")
-        + (profile.image ? ` ${promptText(locale, "foreman.trustedContainer")}` : "")
-        + (platformContractRoot ? ` ${promptText(locale, "foreman.platformContract")}` : "")
-        + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : ` ${promptText(locale, "foreman.nativeBusinessContract")} ${intake ? promptText(locale, "foreman.businessSequence") : promptText(locale, "foreman.nativeRegistrationContract")}`)
-        + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "")
-        + (mailbox && this.options.machineDevelopment ? ` ${foremanMachineDevelopmentContract}` : "");
+      const task = composeForemanTask(locale, {
+        history, appended: appendedSession ? redactForemanText(appendedSession.text, credential?.value) : undefined,
+        current: currentMessage, project: projectContext, reference: referenceContext, summary, source: sourceTask, decision: decisionPrompt, question: originalQuestion,
+      });
+      const contract = foremanContract(locale, {
+        mode: resultNotification ? "result" : planMode ? "plan" : "execute",
+        mailbox: !!mailbox, mounted: !!platformContractRoot, container: !!profile.image, intake: intake,
+        authored: !!(workspace && this.options.captureProjectSource), development: !!this.options.machineDevelopment,
+      });
       const priorMode = resumeId ? this.options.store.getPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, resumeId))?.value.mode : undefined;
       const request = (attemptResumeId?: string): HarnessSessionRequest => ({
         task,
-        contract: contract + (mailbox ? ` ${promptText(locale, "foreman.diagnosticsContract")}` : "")
-          + (mailbox && !resultNotification ? ` ${promptText(locale, "foreman.experience")}` : ""),
+        contract, promptLocale: locale,
         model: profile.model,
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: profile.thinkingEffort,

@@ -1,0 +1,31 @@
+id: management.business.material.register
+version: 1
+metadata:
+  role: foreman
+  name: 登记项目材料
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.material.register 的用法。
+  purpose: 说明如何登记项目材料。
+  expected_effect: 使用合法业务引用登记材料。
+behavior:
+  expected:
+    - 使用合法业务引用登记材料
+  prohibited:
+    - 将本机路径或秘密引用写入材料
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.material.register]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    登记项目材料，ref 可以是 material://source/1 等业务引用，禁止本机路径和秘密引用。
+  en-US: |-
+    Register project material. ref may be a business reference such as material://source/1. Local paths and secret references are forbidden.

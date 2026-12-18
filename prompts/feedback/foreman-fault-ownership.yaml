@@ -1,0 +1,29 @@
+id: foreman.feedback-fault-ownership
+version: 1
+metadata:
+  role: foreman
+  name: "执行故障归属"
+  category: feedback
+description:
+  scenario: "厂长试图把执行故障转为用户操作。"
+  purpose: "说明执行故障归属涉及的操作约束和后续处理。"
+  expected_effect: "自行修复并重试原任务，或登记外部等待。"
+behavior:
+  expected: ["自行修复并重试原任务，或登记外部等待。"]
+  prohibited: ["要求用户处理限流、暂时不可用或重试耗尽。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run.retry", "business.run.wait_external"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    执行故障由厂长处理。修复后重试原任务，或用 business.run.wait_external 登记复查。
+  en-US: |-
+    The Foreman owns this execution fault. Retry the original task after repair, or schedule a review with business.run.wait_external.

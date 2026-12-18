@@ -1,0 +1,31 @@
+id: management.production.error
+version: 1
+metadata:
+  role: foreman
+  name: 生产请求错误字段
+  category: diagnostic
+description:
+  scenario: 生产操作请求未通过参数预检。
+  purpose: 说明错误字段。
+  expected_effect: 按原操作修正列出的字段。
+behavior:
+  expected:
+    - 按原操作修正列出的字段
+  prohibited:
+    - 原样重试无效请求
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.operator.ensure, business.artifact.record, business.material.register, business.conversion.register]
+  context: [op, fields]
+  code:
+    - path: backend/src/production-arguments.ts
+      symbol: productionArgumentError
+      purpose: 返回字段错误及对应示例
+content:
+  zh-CN: |-
+    {{op}} 缺少参数或格式无效 {{fields}}
+  en-US: |-
+    {{op}} has missing or invalid fields {{fields}}

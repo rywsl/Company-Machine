@@ -1,0 +1,31 @@
+id: foreman.experience
+version: 1
+metadata:
+  role: foreman
+  name: 厂长经验复用
+  category: knowledge
+description:
+  scenario: 厂长可查询或沉淀已经验证的操作经验。
+  purpose: 复用有效处理方法并保护用户私密信息。
+  expected_effect: 经验可用于同一范围内的后续任务。
+behavior:
+  expected:
+    - 保存验证后的通用方法
+  prohibited:
+    - 保存凭据、私密数据或宿主机路径
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [foreman.experience.list, foreman.experience.save]
+  context: []
+  code:
+    - path: backend/src/foreman-experience.ts
+      symbol: ForemanExperience
+      purpose: 按作用域保存和检索厂长经验
+content:
+  zh-CN: |-
+    需要时读取经验。验证出可复用方法后，主动以 foreman.experience.save 保存，省略凭据、私密值和本机路径。
+  en-US: |-
+    Read reusable experience when useful. After validation, save it with foreman.experience.save. Omit credentials, private values and host paths.

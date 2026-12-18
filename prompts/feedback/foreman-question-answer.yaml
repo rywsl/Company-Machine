@@ -1,0 +1,29 @@
+id: foreman.feedback-question-answer
+version: 1
+metadata:
+  role: foreman
+  name: "工位答复被拒绝"
+  category: feedback
+description:
+  scenario: "答复工位问题时收到错误回执。"
+  purpose: "说明工位答复被拒绝涉及的操作约束和后续处理。"
+  expected_effect: "检查当前问题、有效选项与已有答案。"
+behavior:
+  expected: ["检查当前问题、有效选项与已有答案。"]
+  prohibited: ["在未核对前覆盖已有选择。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.question.answer"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    请检查当前问题、有效选项及既有答案
+  en-US: |-
+    Check the current question, its valid options and any existing answer.

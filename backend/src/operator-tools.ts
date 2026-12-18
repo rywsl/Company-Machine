@@ -1,12 +1,17 @@
+import { getActivePlatformSettings, type PlatformLocale } from "./platform-settings";
+import { renderPrompt } from "./prompt-library";
 import { FactoryError } from "./legacy/errors";
 import type { Clock } from "./legacy/foundation";
 import { printOperatorHtml, type OperatorPrintReceipt } from "./operator-print";
 import { mountedProjectTools, type PreparedProjectSources } from "./project-source-mounts";
 
 export const operatorOutputDirectoryEnv = "MAO_OPERATOR_OUTPUT_DIR";
-export const operatorToolsContract = "Read contract/tools.md when needed. Use Bun, existing project tools and declared Machines according to the task. Follow platform receipts and current grants.";
+export function operatorToolsContract(locale: PlatformLocale): string {
+  return renderPrompt("capability.tools-pointer", locale);
+}
 
 interface ToolOptions {
+  locale?: PlatformLocale;
   clock: Clock;
   container: boolean;
   managedImage?: boolean;
@@ -19,6 +24,7 @@ interface ToolOptions {
 }
 
 export function createOperatorTools(options: ToolOptions) {
+  const locale = options.locale ?? getActivePlatformSettings().promptLocale;
   const printReceipts = new Map<string, OperatorPrintReceipt>();
   const lifetime = new AbortController();
   let printing = false;
@@ -39,9 +45,9 @@ export function createOperatorTools(options: ToolOptions) {
           items: [],
           unavailable: [{ id: "tool.html.print", reason: "MACHINE_ONLY_OUTPUT" }] };
       }
-      if (op === "tool.html.print") throw new FactoryError("OPERATOR_TOOL_FORBIDDEN", "业务产物必须由 Machine 生成");
-      if (!directory) throw new FactoryError("OPERATOR_TOOL_UNAVAILABLE", "本次尝试没有产物暂存目录");
-      if (printing) throw new FactoryError("OPERATOR_TOOL_BUSY", "本次尝试已有 PDF 渲染在执行");
+      if (op === "tool.html.print") throw new FactoryError("OPERATOR_TOOL_FORBIDDEN", renderPrompt("capability.error-tool-forbidden", locale));
+      if (!directory) throw new FactoryError("OPERATOR_TOOL_UNAVAILABLE", renderPrompt("capability.error-tool-unavailable", locale));
+      if (printing) throw new FactoryError("OPERATOR_TOOL_BUSY", renderPrompt("capability.error-tool-busy", locale));
       printing = true;
       try {
         const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(45_000)]);
@@ -55,7 +61,7 @@ export function createOperatorTools(options: ToolOptions) {
         return { file: { staged: pdf, path: pdf }, size, verifiedTextCount: receipt.checks.length, htmlDigest, pdfDigest };
       } catch (error) {
         if (error instanceof FactoryError) throw error;
-        throw new FactoryError("OPERATOR_PRINT_FAILED", "无法生成 PDF，请检查本次尝试的暂存文件与 Chrome 环境");
+        throw new FactoryError("OPERATOR_PRINT_FAILED", renderPrompt("capability.error-print", locale));
       } finally {
         printing = false;
       }

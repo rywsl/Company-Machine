@@ -1,0 +1,31 @@
+id: management.resource.request-invalid
+version: 1
+metadata:
+  role: foreman
+  name: 资源请求无效
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告资源请求无效。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 按资源类型修正参数。
+behavior:
+  expected:
+    - 按资源类型修正参数
+  prohibited:
+    - 沿用其他资源类型的参数
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.resource.resolve, external.resource.resolve, business.resource.bind, external.resource.bind, business.resource.revoke, external.resource.revoke, factory.resources, browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceResponseError
+      purpose: 将已知资源错误码映射为不含敏感数据的说明
+content:
+  zh-CN: |-
+    请核对资源类型及对应的参数。
+  en-US: |-
+    Check the resource kind and its corresponding parameters.

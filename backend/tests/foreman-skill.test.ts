@@ -3,13 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { foremanQuestionFromSignal, openForemanMailbox } from "../src/foreman-mailbox";
-import { writePlatformContract } from "../src/platform-contract";
+import { platformPromptFiles, writePlatformContract } from "../src/platform-contract";
 import { promptText } from "../src/prompt-catalog";
 
 test("stages the Foreman skill index, fragments and mailbox helper only for Foreman", () => {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-skill-"));
   try {
-    const foreman = writePlatformContract(join(root, "foreman"), "foreman");
+    const foreman = writePlatformContract(join(root, "foreman"), "foreman", "en-US");
     expect(existsSync(join(foreman, "contract", "foreman", "index.md"))).toBe(true);
     expect(readFileSync(join(foreman, "contract", "foreman", "mailbox.md"), "utf8")).toContain('"id":"r-<32 lowercase hex>"');
     expect(readFileSync(join(foreman, "contract", "foreman", "research.md"), "utf8")).toContain("is optional");
@@ -21,11 +21,12 @@ test("stages the Foreman skill index, fragments and mailbox helper only for Fore
     expect(business).toMatch(/platform\.credential\.prompt.*profileId/);
     expect(business).toMatch(/browser\.authorization\.request.*already creates/);
     expect(business).toMatch(/browser\.authorization\.start.*mode=web.*accountName/);
-    for (const guide of [business, ...(["en-US", "zh-CN"] as const).flatMap(locale =>
+    const chinese = platformPromptFiles("foreman", "zh-CN")["contract/foreman/business.md"];
+    for (const guide of [business, chinese, ...(["en-US", "zh-CN"] as const).flatMap(locale =>
       [promptText(locale, "foreman.nativeBusinessContract"), promptText(locale, "foreman.businessSequence")])]) {
       expect(guide).toMatch(/preferredMode=hybrid.*deterministicInput=true.*preferredMode=agent.*agentOnlyReason/);
     }
-    for (const guide of [business, promptText("en-US", "foreman.nativeBusinessContract"), promptText("zh-CN", "foreman.nativeBusinessContract")]) {
+    for (const guide of [business, chinese, promptText("en-US", "foreman.nativeBusinessContract"), promptText("zh-CN", "foreman.nativeBusinessContract")]) {
       expect(guide).toMatch(/systemInputs.*inputs.*schema\.type=string/);
       expect(guide).toMatch(/inputMode=manual.*inputMode=material.*parameters.*materialInputs/);
       expect(guide).toMatch(/business\.graph[^.。]*business\.run\.parameters.*parameters.*key.*type.*required/);
@@ -35,6 +36,30 @@ test("stages the Foreman skill index, fragments and mailbox helper only for Fore
     const operator = writePlatformContract(join(root, "operator"), "operator");
     expect(existsSync(join(operator, "contract", "foreman"))).toBe(false);
     expect(existsSync(join(operator, "foreman-mailbox.mjs"))).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mounted MAO role files match the evaluation context in both prompt locales", () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-role-files-"));
+  try {
+    for (const role of ["foreman", "operator", "script"] as const) {
+      for (const locale of ["zh-CN", "en-US"] as const) {
+        const directory = writePlatformContract(join(root, role, locale), role, locale);
+        const files = platformPromptFiles(role, locale);
+        for (const [path, contents] of Object.entries(files)) {
+          expect(readFileSync(join(directory, path), "utf8")).toBe(contents);
+          expect(contents).not.toContain("{{");
+          expect(/\p{Script=Han}/u.test(contents)).toBe(locale === "zh-CN");
+        }
+        expect(files["AGENTS.md"]).toContain(role);
+        expect(files["contract/machines.md"]).toContain("browser.session.");
+        expect(existsSync(join(directory, "foreman-mailbox.mjs"))).toBe(role === "foreman");
+        expect(existsSync(join(directory, "machine.mjs"))).toBe(role !== "foreman");
+        expect(existsSync(join(directory, "contract", "foreman"))).toBe(role === "foreman");
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

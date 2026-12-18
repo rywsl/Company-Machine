@@ -1,0 +1,49 @@
+id: foreman.decisionState
+version: 1
+metadata:
+  role: foreman
+  name: 持久化决策与执行状态
+  category: context
+description:
+  scenario: 平台已读取当前范围内的确认项、待决项、架构警告和执行状态。
+  purpose: 区分真实平台记录和历史对话中的推测。
+  expected_effect: 厂长恢复已确认的决定并据此推进未完成事项。
+behavior:
+  expected:
+    - 核对未决事项和架构警告
+  prohibited:
+    - 重复询问已经确认的决策
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [confirmedDecisions, pendingDecisions, architectureWarnings, executionState]
+  code:
+    - path: backend/src/foreman-plans.ts
+      symbol: foremanDecisionContext
+      purpose: 从平台记录提取已确认及待决事项
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+    - path: backend/src/async-coordinators.ts
+      symbol: AsyncForemanCoordinator
+      purpose: 异步厂长任务的上下文和执行入口
+content:
+  zh-CN: |-
+
+
+    平台持久化状态（不是对话猜测）
+    confirmedDecisions={{confirmedDecisions}}
+    pendingDecisions={{pendingDecisions}}
+    architectureWarnings={{architectureWarnings}}
+    executionState={{executionState}}
+  en-US: |-
+
+
+    Persisted platform state (not conversational inference)
+    confirmedDecisions={{confirmedDecisions}}
+    pendingDecisions={{pendingDecisions}}
+    architectureWarnings={{architectureWarnings}}
+    executionState={{executionState}}

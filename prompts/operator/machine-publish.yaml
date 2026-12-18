@@ -1,0 +1,29 @@
+id: operator.machine-publish
+version: 1
+metadata:
+  role: operator
+  name: "主机没有就绪版本"
+  category: feedback
+description:
+  scenario: "平台检测到主机没有就绪版本。"
+  purpose: "为当前工位或厂长提供具体的恢复建议。"
+  expected_effect: "依据回执处理主机没有就绪版本，保持原有授权范围。"
+behavior:
+  expected: ["依据回执处理主机没有就绪版本，保持原有授权范围。"]
+  prohibited: ["忽略平台的拒绝或重复执行失败动作。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/production-machine.ts
+      symbol: primaryMachineReadiness
+      purpose: "为当前工位或厂长提供具体的恢复建议。"
+content:
+  zh-CN: |-
+    没有就绪的可调用定义。新建时请用 business.machine.publish 省略 unitId，再用 business.graph 将返回的 unitId 绑定到 primaryMachineId。原故障或主 Machine 资源申请轮次内，请用 business.run.rebuild 安全重建。
+  en-US: |-
+    has no callable release. For a new Machine, omit unitId in business.machine.publish, then bind the returned unitId as primaryMachineId with business.graph. In the original fault or primary Machine resource turn use business.run.rebuild to rebuild safely.

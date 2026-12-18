@@ -10,6 +10,8 @@ import type { Snapshot } from "./legacy/snapshot";
 import { isLocalObjectiveProfile, isOfflineObjectiveProfile } from "./objective-discovery";
 import { ObjectiveTaskDispatchStore, type ObjectiveWorkerBinding } from "./objective-dispatch";
 import { objectiveWorkerMcpFormat, openObjectiveWorkerMcp } from "./objective-worker-mcp";
+import { getActivePlatformSettings } from "./platform-settings";
+import { renderPrompt } from "./prompt-library";
 import type { BlobProvider } from "./providers";
 
 const leaseSeconds = 610;
@@ -92,7 +94,7 @@ export class OfflineObjectiveWorkers {
           });
           try {
             await runOfflineObjectiveHarness(turn, profile, task,
-              "你正在处理已授权的目标任务。确认开工时调用 factory 的 run_start，无须传参。工具会使用当前任务的固定产线和物料。可用 run_get 查询本轮返回的 Run ID。无法开工时直接说明原因。",
+              renderPrompt("shared.objective-worker-mcp", getActivePlatformSettings().promptLocale),
               this.options, mailbox);
           } finally {
             await mailbox.close();
@@ -101,7 +103,7 @@ export class OfflineObjectiveWorkers {
           return;
         }
         const output = await runOfflineObjectiveHarness(turn, profile, task,
-          "你正在处理已授权的目标任务。读取任务中的固定产线和物料。确认按原参数提交时仅输出 {\"action\":\"run_start\"}。无法执行时仅输出 {\"action\":\"blocked\"}。", this.options);
+          renderPrompt("shared.objective-worker-json", getActivePlatformSettings().promptLocale), this.options);
         if (this.closed || !await enabled()) return;
         if (canonicalJson(output) !== '{"action":"run_start"}') {
           await dispatches.fail(snapshot, claim);

@@ -1,0 +1,29 @@
+id: foreman.feedback-run-unchanged
+version: 1
+metadata:
+  role: foreman
+  name: 主 Machine 未更换
+  category: diagnostic
+description:
+  scenario: 处理运行恢复请求时发现主 Machine 未更换。
+  purpose: 说明本次操作的限制及后续处理范围。
+  expected_effect: 根据绑定变化决定是否重建。
+behavior:
+  expected: [根据绑定变化决定是否重建]
+  prohibited: [对同一绑定重复重建]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.rebuild, business.run.retry]
+  context: []
+  code:
+    - path: backend/src/operator-run-rebuild.ts
+      symbol: RunRebuildError
+      purpose: 将重建错误映射到稳定代码及本地化反馈
+content:
+  zh-CN: |-
+    主 Machine 尚未更换。请在发布并绑定新的主 Machine 后重建，同一版本的执行故障可使用原运行重试。
+  en-US: |-
+    The primary Machine has not changed. Rebuild only after publishing and binding a new primary Machine. For an execution fault on the same version, retry the original run.

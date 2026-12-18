@@ -1,0 +1,36 @@
+id: operator.stage
+version: 1
+metadata:
+  role: operator
+  name: 旧版暂存输出示例
+  category: legacy
+description:
+  scenario: 兼容入口显式请求暂存文件格式示例时使用。
+  purpose: 保留既有暂存格式的双语渲染能力，普通生产不加载。
+  expected_effect: 调用方获取与原协议一致的示例和路径。
+behavior:
+  expected:
+    - 替换示例中的交付物信息
+  prohibited:
+    - 将旧版自报格式用于需要 Machine 回执的生产任务
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [path]
+  code:
+    - path: backend/src/prompt-catalog.ts
+      symbol: promptText
+      purpose: 按兼容键和指定语言渲染模板
+    - path: backend/src/operator-output-gate.ts
+      symbol: operatorOutputGate
+      purpose: 解析兼容的输出类型和必要文件要求
+content:
+  zh-CN: |+
+    使用 containerPath 读取已授权输入，生成的文件写入 {{path}} 后通过 staged 文件名声明。以此结构输出单行 JSON，并把示例中的值换成已生成的交付物信息。
+    {"type":"mao.record","record_type":"artifact","kind":"report.html","ref":"report.html","summary":"HTML 报告","files":[{"staged":"report.html","path":"report.html"}]}
+  en-US: |+
+    Read authorized inputs through containerPath. Write generated files to {{path}} and declare them by staged filename. Use this single-line JSON structure with the values from your actual deliverable.
+    {"type":"mao.record","record_type":"artifact","kind":"report.html","ref":"report.html","summary":"HTML report","files":[{"staged":"report.html","path":"report.html"}]}

@@ -1,0 +1,29 @@
+id: foreman.feedback-artifact-retired
+version: 1
+metadata:
+  role: foreman
+  name: "停用产物操作"
+  category: feedback
+description:
+  scenario: "调用了旧版 business.artifact 操作。"
+  purpose: "说明停用产物操作涉及的操作约束和后续处理。"
+  expected_effect: "按用途区分已有产物查询与授权归档。"
+behavior:
+  expected: ["按用途区分已有产物查询与授权归档。"]
+  prohibited: ["用人工记录代替正式任务的 Machine 交付证明。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.artifact.record", "business.artifacts"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    business.artifact 已停用。通过 business.artifacts 查询产物，获准登记时使用 business.artifact.record。登记不能替代 Machine 交付。
+  en-US: |-
+    business.artifact is retired. Use business.artifacts to query artifacts or business.artifact.record for authorized registration. A record cannot replace a Machine delivery.

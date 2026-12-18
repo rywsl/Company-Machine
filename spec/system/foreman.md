@@ -24,14 +24,20 @@
 - 实现：`backend/src/db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/async-db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
+- 实现：`backend/src/foreman-mailbox.ts#foremanMailboxPromptLocale`
+- 实现：`backend/src/operator-run-rebuild.ts#rebuildRejection`
 - 实现：`backend/src/foreman.ts#ForemanCoordinator`
 - 实现：`backend/src/async-coordinators.ts#AsyncForemanCoordinator`
 - 实现：`backend/src/management-capabilities.ts#managementCapabilityDocument`
+- 实现：`backend/src/production-arguments.ts#productionExamples`
+- 实现：`backend/src/production-arguments.ts#productionArgumentError`
+- 实现：`backend/src/resource-arguments.ts#resourceSchemas`
 - 实现：`backend/src/resource-arguments.ts#resourceArgumentError`
 - 实现：`backend/src/resource-arguments.ts#resourceResponseError`
 - 实现：`backend/src/browser-workbench.ts#BrowserWorkbench`
-- 实现：`backend/src/foreman.ts#ForemanCoordinator`
-- 实现：`backend/src/async-coordinators.ts#AsyncForemanCoordinator`
+- 实现：`backend/src/prompt-composition.ts#foremanContract`
+- 实现：`backend/src/prompt-composition.ts#composeForemanTask`
+- 实现：`backend/src/foreman-mailbox.ts#researchNextAction`
 - 实现：`backend/src/prompt-catalog.ts#foremanConstitutionPrompt`
 - 实现：`backend/src/prompt-catalog.ts#promptText`
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxRunSystems`
@@ -44,7 +50,7 @@
 
 ## 3. 接口
 
-登录授权和资源绑定的条件必填项通过 `management.help` 的 `parameterSchema.oneOf` 公布。厂长用 `business.resource.resolve` 绑定已有资源时，须提供本轮申请的 `signalId`、资源绑定名 `name` 和资源目录中的 `kind`、`resourceId`。人工提供密钥使用 `kind=request_human`。用户需扫码时，`browser.authorization.start` 要求 `projectId`、`signalId`、`name`、`accountId`、`mode=web` 和官方 HTTPS 地址 `entry`，新账号还要 `accountName`。另两种授权模式 `pkce` 和 `device` 要求 `clientId`、`authorizeUrl`、`tokenUrl`。
+登录授权和资源绑定的条件必填项通过 `management.help` 的 `parameterSchema.oneOf` 公布。厂长用 `business.resource.resolve` 绑定已有资源时，须提供本轮申请的 `signalId`、资源绑定名 `name` 和资源类型 `kind`。将 `factory.resources` 返回的匹配项 `items[].id` 填入 `resourceId`。若用已授权账号打开研究浏览器，则把该账号的 `items[].id` 填入 `research.browser.open` 的 `accountId`。人工提供密钥使用 `kind=request_human`。用户需扫码时，`browser.authorization.start` 要求 `projectId`、`signalId`、`name`、`accountId`、`mode=web` 和官方 HTTPS 地址 `entry`，新账号还要 `accountName`。另两种授权模式 `pkce` 和 `device` 要求 `clientId`、`authorizeUrl`、`tokenUrl`。
 
 厂长读取 `MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md`，使用 `foreman-mailbox.mjs` 提交操作。源码工作区由 `MAO_FOREMAN_WORKSPACE` 指定。`project.register` 登记项目，`project.source.checkout` 与 `project.source.publish` 管理源码版本。
 
@@ -55,6 +61,8 @@
 请求为 `{id,op,args}`。按相同 `id` 读取 `responses/<id>.json`。后续操作沿用返回的 `projectId`、`sourceId` 和 `digest`。经验按当前轮次范围保存 `key`、`appliesWhen` 和 `guidance`。
 
 ## 5. 行为
+
+同步、异步厂长共用[角色提示词](prompts.md)。协调器以执行、计划或结果通知模式和当前邮箱、挂载、容器、工作区等事实选择契约。任务按布局组合历史记录、当前来信、项目、来源、系统摘要、已有决定和原问题。计划和结果通知各自保留只读边界。工具帮助、参数示例和研究失败后的下一步指引按提示词语言渲染，授权和字段校验仍在邮箱内执行。
 
 管理员新建会话时，控制面以当时的厂长队列序号划分新旧对话，清除共享会话游标，保留对话记录和正在处理的任务。新轮次只自动加载分界后的对话。分界前的会话仍可按原权限查看和追加，旧轮次完成时不得覆盖新会话的共享游标。显式续聊时加载所选轮次的记录，即使尚未新建会话，也要避免复用已转到其他对话的共享游标。
 
@@ -87,11 +95,20 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 
 ## 6. 错误
 
+邮箱创建时固定本轮提示词语言。参数诊断、资源错误和原任务重建反馈沿用该语言，即使平台设置在轮次中改变也不切换。同步和异步入口按内部请求对象识别邮箱来源，缺少该关联的普通 HTTP 请求使用界面语言返回相应重建提示。错误码、授权范围与重试条件保持一致。
+
 邮箱通过 `BROWSER_AUTHORIZATION_INVALID` 或 `RESOURCE_REQUEST_INVALID` 指出缺少或不合规的字段，错误详情包含帮助入口。跨轮申请返回 `RESOURCE_SIGNAL_UNAVAILABLE`，已有直接登录卡返回 `BROWSER_AUTHORIZATION_ALREADY_REQUESTED`，新账号缺少名称返回 `BROWSER_ACCOUNT_NAME_REQUIRED`。错误回执不包含登录地址和授权码。
 
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/prompt-catalog.test.ts#uses structured Foreman questions for user choices`
+- 验收：`backend/tests/prompt-catalog.test.ts#keeps Foreman mailbox instructions as a compact on-demand skill pointer`
+- 验收：`backend/tests/management-capabilities.test.ts#management help localizes descriptions and examples without changing tool contracts`
+- 验收：`backend/tests/management-capabilities.test.ts#management help and static argument diagnostics follow the active prompt locale at request time`
+- 验收：`backend/tests/management-capabilities.test.ts#an active Foreman mailbox retains its prompt locale for argument, resource and rebuild diagnostics`
+- 验收：`backend/tests/management-capabilities.test.ts#Foreman resource guidance maps catalog IDs to binding and research parameters in both languages`
 
 - 验收：`backend/tests/operator-handoff.test.ts#an accepted fault retry releases the Foreman scope before the Operator finishes`
 - 验收：`backend/tests/operator-handoff.test.ts#Foreman reports only the committed resource disposition even when the Harness claims success`

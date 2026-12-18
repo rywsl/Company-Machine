@@ -1,3 +1,4 @@
+import { operatorFeedback } from "./prompt-feedback";
 import { loginSpec, webDeadline } from "./browser-authorization";
 import type { OperatorSignalInput } from "./db";
 import { FactoryError } from "./legacy/errors";
@@ -10,7 +11,7 @@ export type OperatorLogin = { name: string; entry: string; purpose: string; mach
 
 function invalid(field: string): never {
   throw new FactoryError("OPERATOR_SIGNAL_INVALID",
-    `browser.authorization.request 参数 ${field} 无效。请提供资源标识 name、无查询参数的 HTTPS 登录页 entry 和用途 purpose。账号与工位由平台确定。`, { field });
+    operatorFeedback("invalid-login", { field }), { field });
 }
 
 /** An Operator can request a fresh login, never choose another user's browser profile or its login proof. */
@@ -43,7 +44,7 @@ export function operatorLoginSignal(unit: BusinessUnit, run: UnitRun, args: unkn
     kind: "resource_request", source: "resource_dispatch", requiresAction: true, severity: "blocking",
     requiredResource: name, refs: machineId ? [name, machineId] : [name], requestedAction: operatorLoginOperation,
     summary: `需要登录 ${origin} · ${purpose.trim()}`,
-    detail: machineId ? `浏览器授权卡由平台处理。请核实 Machine ${machineId} 已发布，使用 business.resource.resolve 绑定 kind=machine，name 和 resourceId 均为该 Machine ID。` : purpose.trim(),
+    detail: machineId ? operatorFeedback("login-machine", { machineId }) : purpose.trim(),
     dedupeKey: digestBytes(canonicalBytes([run.id, run.attempt, operatorLoginOperation, requestId ?? null, name, entry, machineId ?? null, !!reauthorize])),
     browserAuthorization,
   };

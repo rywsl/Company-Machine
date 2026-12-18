@@ -1,0 +1,29 @@
+id: operator.program-invalid
+version: 1
+metadata:
+  role: operator
+  name: "程序状态不符"
+  category: feedback
+description:
+  scenario: "平台检测到程序状态不符。"
+  purpose: "为当前工位或厂长提供具体的恢复建议。"
+  expected_effect: "依据回执处理程序状态不符，保持原有授权范围。"
+behavior:
+  expected: ["依据回执处理程序状态不符，保持原有授权范围。"]
+  prohibited: ["忽略平台的拒绝或重复执行失败动作。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: "为当前工位或厂长提供具体的恢复建议。"
+content:
+  zh-CN: |-
+    请检查当前运行的脚本版本、参数与执行状态
+  en-US: |-
+    Check the version, parameters and execution state of the program in this run.

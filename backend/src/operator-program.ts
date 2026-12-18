@@ -1,3 +1,4 @@
+import { operatorFeedback } from "./prompt-feedback";
 import { randomUuid } from "./legacy/foundation";
 import { createHash } from "node:crypto";
 import { FactoryError } from "./legacy/errors";
@@ -30,13 +31,13 @@ type Options = {
 type Execute = (bundle: OperatorScriptBundle, payload: Data, signal: AbortSignal) => Promise<string>;
 const limit = 512 * 1024;
 const digest = (v: Uint8Array | string) => "sha256:" + createHash("sha256").update(v).digest("hex");
-const error = (code = "OPERATOR_SCRIPT_INVALID") => new FactoryError(code, "请检查当前运行的脚本版本、参数与执行状态");
+const error = (code = "OPERATOR_SCRIPT_INVALID") => new FactoryError(code, operatorFeedback("program-invalid"));
 const transient = new Set(["rate_limit", "timeout", "temporary_unavailable", "dependency_unavailable"]);
 const code = (value: unknown) => typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : "script_failed";
 const runnable = (s?: State) => s?.status === "queued" || s?.status === "running" || s?.status === "waiting";
 const repairRequired = (s?: Pick<State, "status" | "reason">) => s?.status === "needs_agent" && s.reason === "delivery_incomplete";
 const repairError = () => new FactoryError("OPERATOR_SCRIPT_REPAIR_REQUIRED",
-  "请用 operator.script.status 和 operator.skill.read 查看原程序，修复交付逻辑并用 operator.skill.save 保存新代码，再用新 requestId 调用 operator.script.start。禁止代交或原样恢复。");
+  operatorFeedback("repair-required"));
 
 /** The prompt and the mailbox use the same frozen intent and supervisor evidence. */
 export function operatorExecution(contract?: FrozenProduction, program?: Pick<State, "status" | "reason">, delivered = false) {
@@ -76,7 +77,7 @@ export class OperatorProgram {
   get unresolved() {
     const s = this.state;
     if (!s || s.status !== "needs_agent") return;
-    return { kind: "blocked", reason: s.reason, summary: "脚本恢复仍需厂长处理",
+    return { kind: "blocked", reason: s.reason, summary: operatorFeedback("program-blocked"),
       detail: JSON.stringify({ reason: s.reason, executions: s.executions, interventions: s.interventions,
         hasCheckpoint: s.checkpoint !== undefined }), refs: [s.scriptId, s.versionId] };
   }
@@ -119,7 +120,7 @@ export class OperatorProgram {
 
   private async checkOutstanding() {
     if (this.delivery && this.contract?.outputs.some(port => port.required) && this.delivered(await this.delivery())) {
-      throw new FactoryError("OPERATOR_SCRIPT_ALREADY_DELIVERED", "本次必交端口已有验收回执。请核对 operator.task.get 并结束本轮，禁止重复启动。");
+      throw new FactoryError("OPERATOR_SCRIPT_ALREADY_DELIVERED", operatorFeedback("already-delivered"));
     }
   }
 
@@ -209,7 +210,7 @@ export class OperatorProgram {
         const plan = operatorExecution(this.contract, this.state ?? this.previous);
         if (plan.nextAction === "repair_script") throw repairError();
         if (plan.deliveryBy === "script") throw new FactoryError("OPERATOR_SCRIPT_REQUIRED",
-          "由托管程序调用主 Machine 并检查回执。复用适用版本，或先用 operator.skill.save 保存 SKILL.md 和程序。调用 operator.script.start 受理后立即结束本轮。");
+          operatorFeedback("script-required"));
       }
       const result = await calls(op, args, id, vision);
       if (op !== "operator.task.get" || !result) return result;

@@ -1,0 +1,29 @@
+id: foreman.feedback-question-scope
+version: 1
+metadata:
+  role: foreman
+  name: "工位答复授权"
+  category: feedback
+description:
+  scenario: "当前轮次没有可答的工位问题或写入权限。"
+  purpose: "说明工位答复授权涉及的操作约束和后续处理。"
+  expected_effect: "仅在获权且存在原问题的轮次回答。"
+behavior:
+  expected: ["仅在获权且存在原问题的轮次回答。"]
+  prohibited: ["在其他轮次提交答案。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.question.answer"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    当前轮次没有可回答的工位问题或未获写入授权
+  en-US: |-
+    There is no Operator question to answer in this turn, or this turn lacks write authorization.

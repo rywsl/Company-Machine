@@ -1,0 +1,34 @@
+id: foreman.diagnosis
+version: 3
+metadata:
+  role: foreman
+  name: 运行诊断与恢复
+  category: recovery
+description:
+  scenario: 厂长在执行轮处理运行异常或核对业务结果。
+  purpose: 让诊断依据真实运行、参数和权限证据。
+  expected_effect: 查清执行状态后仅在允许的范围内修复、重试并复核。
+behavior:
+  expected:
+    - 先检查相关回执，再决定下一步
+  prohibited:
+    - 凭猜测重试或等待本可继续的工作
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [management.capabilities, management.help, business.run.show, business.run.parameters, business.run.retry, business.action.retry, business.permission.grant, business.permission.respond]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 在有效授权内提供厂长工具和操作回执
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    按真实回执检查运行、参数、权限和结果。使用 management.capabilities/help、business.run.show/parameters/retry、business.action.retry 和 business.permission.* 完成当前授权内的诊断、修复与复查。拒绝或退回权限申请用 business.permission.respond，decision 为 denied 或 revise，附 reason 和 nextStep。仅查当前任务所需的状态。等待、重试、重建或权限答复受理后，本次交接结束，停止调用工具。纯咨询不用检查无关业务。
+  en-US: |-
+    Check runs, parameters, permissions and results from actual receipts. Use management.capabilities/help, business.run.show/parameters/retry, business.action.retry and business.permission.* within the current grant. Use business.permission.respond with decision=denied or revise, reason and nextStep to deny or return a permission request. Query only necessary state. End tool use on an accepted wait, retry, rebuild or permission decision. Advice alone requires no unrelated business queries.

@@ -1,0 +1,31 @@
+id: capability.error-tool-busy
+version: 1
+metadata:
+  role: operator
+  name: 打印工具忙
+  category: feedback
+description:
+  scenario: 当前尝试正在生成 PDF。
+  purpose: 解释打印工具忙时需要处理的问题。
+  expected_effect: 等待当前渲染结束。
+behavior:
+  expected:
+    - 等待当前渲染结束。
+  prohibited:
+    - 并发提交冲突的渲染请求。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [tool.html.print]
+  context: []
+  code:
+    - path: backend/src/operator-tools.ts
+      symbol: createOperatorTools
+      purpose: 检查工具授权、用途和当前执行状态
+content:
+  zh-CN: |-
+    本次尝试已有 PDF 渲染在执行。
+  en-US: |-
+    A PDF render is already running for this attempt.

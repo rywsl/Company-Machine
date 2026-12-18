@@ -1,0 +1,29 @@
+id: foreman.feedback-run-input-invalid
+version: 1
+metadata:
+  role: foreman
+  name: 原始输入无法重放
+  category: diagnostic
+description:
+  scenario: 处理运行恢复请求时发现原始输入无法重放。
+  purpose: 说明本次操作的限制及后续处理范围。
+  expected_effect: 复查原物料及输入契约。
+behavior:
+  expected: [复查原物料及输入契约]
+  prohibited: [自行覆盖原运行输入]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.rebuild, business.run.retry]
+  context: []
+  code:
+    - path: backend/src/operator-run-rebuild.ts
+      symbol: RunRebuildError
+      purpose: 将重建错误映射到稳定代码及本地化反馈
+content:
+  zh-CN: |-
+    原始输入缺失、已失效或无法按原端口绑定，请核对物料与输入契约。
+  en-US: |-
+    The original inputs are missing, expired or cannot bind to the original ports. Check the materials and input contract.

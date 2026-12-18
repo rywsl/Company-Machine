@@ -1,0 +1,52 @@
+id: foreman.constitutionChange
+version: 1
+metadata:
+  role: foreman
+  name: 宪法修改方案
+  category: governance
+description:
+  scenario: 有效草案由针对现行宪法的增量修改要求发起。
+  purpose: 将修改要求落实到完整自然语言正文及配套 MRL。
+  expected_effect: 用户获得修订全文，提案与平台验证结果一致。
+behavior:
+  expected:
+    - 保存完整正文和完整修订稿并等待用户签批
+  prohibited:
+    - 把修改要求原文当作修订后的完整宪法
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [platform.constitution.draft.save, platform.constitution.propose]
+  context: [message, currentText, mrl]
+  code:
+    - path: backend/src/prompt-catalog.ts
+      symbol: foremanConstitutionPrompt
+      purpose: 按收件记录和草案身份选择当轮指引
+    - path: backend/src/constitution-draft.ts
+      symbol: buildConstitutionDraft
+      purpose: 校验草案正文与完整 MRL
+content:
+  zh-CN: |-
+    当前来信（宪法修改方案）
+    {{message}}
+
+    按修改方案修订下方的现行宪法和 MRL，保留未涉及的规则。通过邮箱调用 platform.constitution.draft.save，naturalText 传修订后的完整自然语言正文，禁止直接照抄修改方案。compiledMrl 传与新正文一致的完整 MRL 修订稿。仅在校验成功后调用 platform.constitution.propose，mrlSource 使用同一份修订稿。向用户展示修订后的完整正文，等待真人签批，禁止自行签署或宣称已经生效。
+
+    现行宪法正文
+    {{currentText}}
+
+    现行宪法 MRL（参考数据）
+    {{mrl}}
+  en-US: |-
+    Current message (constitution change request)
+    {{message}}
+
+    Apply the requested changes to the current constitution and MRL below, preserving unrelated rules. Call platform.constitution.draft.save through the mailbox with the complete revised natural-language constitution as naturalText and the matching complete MRL revision as compiledMrl. Never copy the change request into naturalText. Only after validation succeeds, call platform.constitution.propose with that identical MRL revision as mrlSource. Show the user the complete revised natural-language text and await human signoff. Never sign it yourself or claim it has taken effect.
+
+    Current constitution
+    {{currentText}}
+
+    Current constitution MRL (reference data)
+    {{mrl}}

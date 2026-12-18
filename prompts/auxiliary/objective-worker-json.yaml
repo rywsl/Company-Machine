@@ -1,0 +1,29 @@
+id: shared.objective-worker-json
+version: 1
+metadata:
+  role: shared
+  name: "已授权目标的离线调度"
+  category: auxiliary
+description:
+  scenario: "目标 Worker 通过 JSON 表达开工决定。"
+  purpose: "按固定产线和物料决定是否开工。"
+  expected_effect: "仅返回原参数开工或阻塞的 JSON。"
+behavior:
+  expected: ["仅返回原参数开工或阻塞的 JSON。"]
+  prohibited: ["更换执行参数或添加解释性文本。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/objective-worker.ts
+      symbol: OfflineObjectiveWorkers
+      purpose: "按固定产线和物料决定是否开工。"
+content:
+  zh-CN: |-
+    你正在处理已授权的目标任务。读取任务中的固定产线和物料。确认按原参数提交时仅输出 {"action":"run_start"}。无法执行时仅输出 {"action":"blocked"}。
+  en-US: |-
+    You are handling an authorized objective task. Read the line and materials fixed for the task. To submit with the original parameters, return only {"action":"run_start"}. If unable to proceed, return only {"action":"blocked"}.

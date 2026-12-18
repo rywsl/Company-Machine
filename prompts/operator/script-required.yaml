@@ -1,0 +1,29 @@
+id: operator.script-required
+version: 1
+metadata:
+  role: operator
+  name: "模型尝试代替程序调用主机"
+  category: feedback
+description:
+  scenario: "平台检测到模型尝试代替程序调用主机。"
+  purpose: "为当前工位或厂长提供具体的恢复建议。"
+  expected_effect: "依据回执处理模型尝试代替程序调用主机，保持原有授权范围。"
+behavior:
+  expected: ["依据回执处理模型尝试代替程序调用主机，保持原有授权范围。"]
+  prohibited: ["忽略平台的拒绝或重复执行失败动作。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: "为当前工位或厂长提供具体的恢复建议。"
+content:
+  zh-CN: |-
+    由托管程序调用主 Machine 并检查回执。复用适用版本，或先用 operator.skill.save 保存 SKILL.md 和程序。调用 operator.script.start 受理后立即结束本轮。
+  en-US: |-
+    The managed program calls the primary Machine and checks receipts. Reuse a suitable version or save SKILL.md and executable code via operator.skill.save. End the turn immediately on accepted operator.script.start.

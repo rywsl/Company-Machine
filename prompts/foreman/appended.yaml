@@ -1,0 +1,27 @@
+id: foreman.appended
+version: 1
+metadata:
+  role: foreman
+  name: "补充来信"
+  category: guidance
+description:
+  scenario: "当前消息是对既有会话的补充。"
+  purpose: "保留原始目标。"
+  expected_effect: "结合上下文理解补充要求。"
+behavior:
+  expected: ["结合上下文理解补充要求。"]
+  prohibited: ["丢失原目标。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: ["message"]
+  code:
+    - path: backend/src/prompt-composition.ts
+      symbol: composeForemanTask
+      purpose: "保留原始目标。"
+content:
+  zh-CN: "\n\n这是对已有厂长会话的补充。原会话用户消息如下\n{{message}}\n请结合该上下文处理当前补充消息。"
+  en-US: "\n\nThis is a follow-up to an existing Foreman session. Original user message\n{{message}}\nUse this context when handling the follow-up."

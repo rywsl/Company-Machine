@@ -1,0 +1,34 @@
+id: foreman.run-input-guidance
+version: 1
+metadata:
+  role: foreman
+  name: 手填参数与物料端口
+  category: architecture
+description:
+  scenario: 厂长预检或发布需要外部输入的生产单元。
+  purpose: 区分手填参数和已有物料，防止表单缺项。
+  expected_effect: 业务图发布后再次读取参数，确认用户可以提交所需输入。
+behavior:
+  expected:
+    - 逐个核对手填值的键、类型与必填标志。
+  prohibited:
+    - 仅凭已声明或空参数表判定手填入口可用。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.architecture.validate, business.graph, business.run.parameters]
+  context: []
+  code:
+    - path: backend/src/foreman-skill.ts
+      symbol: writeForemanSkill
+      purpose: 按需挂载厂长技能文件
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 校验厂长本轮获准的操作和请求参数
+content:
+  zh-CN: |-
+    在 systemInputs 和对应单元的 inputs 中为每个手填值声明独立的标量端口（文本用 schema.type=string）。表单字段用 inputMode=manual，仅通过物料提供的输入用 inputMode=material。预检时对照需求检查 parameters 和 materialInputs。发布 business.graph 后读取 business.run.parameters，逐项核对 parameters 中预期的 key、type 和 required，匹配后才能确认可手填。有差异时修正契约并复查。declared=true 且 parameters 为空不能证明可手填或必需物料已满足。
+  en-US: |-
+    Give each manual value its own scalar port in systemInputs and the matching unit inputs (schema.type=string for text). Use inputMode=manual for form fields and inputMode=material only for selected materials. Compare the preview parameters and materialInputs with the requested inputs. After publishing business.graph, read business.run.parameters and check the returned parameters for each expected key, type and required flag before reporting manual entry is available. If fields differ, correct the contract and recheck. An empty parameters list with declared=true proves neither manual entry nor fulfillment of required materials.

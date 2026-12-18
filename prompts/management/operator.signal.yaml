@@ -1,0 +1,31 @@
+id: management.operator.signal
+version: 1
+metadata:
+  role: foreman
+  name: 发起用户问题
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 operator.signal 的用法。
+  purpose: 说明如何发起用户问题。
+  expected_effect: 用结构化选项或项目上传入口承接用户回答。
+behavior:
+  expected:
+    - 用结构化选项或项目上传入口承接用户回答
+  prohibited:
+    - 用选项替代上传入口或关联无关信号
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [operator.signal]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    提交 kind=question 和 summary。需要用户选择时提供 options[{value,label}]，自由回答可加 allow_custom=true。仅在需要用户本地项目时使用 input=project_upload，说明用途，省略选项和 signalId。暂停后用户回答或上传会续接原会话。
+  en-US: |-
+    Send kind=question and summary. For a choice, include options[{value,label}]. For free-form answers, add allow_custom=true. Only use input=project_upload when the user's local project is needed. Explain why and omit options and signalId. The answer or upload resumes the paused session.

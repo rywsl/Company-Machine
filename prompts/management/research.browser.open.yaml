@@ -1,0 +1,31 @@
+id: management.research.browser.open
+version: 1
+metadata:
+  role: foreman
+  name: 打开研究浏览器
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 research.browser.open 的用法。
+  purpose: 说明如何打开研究浏览器。
+  expected_effect: 根据授权使用匿名环境或已登记账号。
+behavior:
+  expected:
+    - 根据授权使用匿名环境或已登记账号
+  prohibited:
+    - 自行编造登录账号标识
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [research.browser.open, factory.resources]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    url 必须指向公开 HTTPS 地址，调用助手时传纯文本网址。accountId 可省略，省略时使用无登录的匿名研究浏览器 profile。需要复用已登录账号时，查询 factory.resources，将匹配的 browser_account 的 items[].id 填入 accountId。
+  en-US: |-
+    Use a public HTTPS URL for url and pass it to the helper as plain text. Omit accountId for an anonymous research browser profile with no login. To reuse a signed-in account, query factory.resources and copy the matching browser_account items[].id into accountId.

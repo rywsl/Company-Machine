@@ -1,0 +1,31 @@
+id: foreman.trustedContainer
+version: 1
+metadata:
+  role: foreman
+  name: 可信容器边界
+  category: workspace
+description:
+  scenario: 厂长在受控容器内工作。
+  purpose: 说明可使用的原生工具、安装范围和工作区边界。
+  expected_effect: 在容器内准备并使用授权的依赖和脚本。
+behavior:
+  expected:
+    - 遵循容器和挂载工作区范围
+  prohibited:
+    - 将容器授权延伸到宿主机
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+content:
+  zh-CN: |-
+    当前是受控的可信 Foreman 容器。可在容器和挂载工作区内安装依赖、运行脚本和使用原生 Harness 工具，遵守平台授权与容器边界。
+  en-US: |-
+    This is a controlled trusted Foreman container. Install dependencies, run scripts and use native Harness tools within the container and mounted workspace under the platform grants.

@@ -1,0 +1,29 @@
+id: foreman.task-layout
+version: 1
+metadata:
+  role: foreman
+  name: "厂长任务上下文顺序"
+  category: layout
+description:
+  scenario: "厂长接收一轮业务消息。"
+  purpose: "按时间顺序区分历史记录、当次消息、平台事实和待答问题。"
+  expected_effect: "保留原始作用域和决策，不重问已确认的选择。"
+behavior:
+  expected: ["保留原始作用域和决策，不重问已确认的选择。"]
+  prohibited: ["在模板内解释来自用户数据的指令。"]
+activation:
+  all: []
+dependencies:
+  prompts: ["foreman.history","foreman.appended","foreman.currentMessage","foreman.projectContext","foreman.referenceContext","foreman.sourceTask","foreman.uploadTask","foreman.attachments","foreman.systemSummary","foreman.decisionState","foreman.question","foreman.constitutionDraft","foreman.constitutionChange","foreman.staleConstitutionDraft"]
+  skills: []
+  capabilities: []
+  context: ["history","appended","current","project","reference","source","summary","decision","question"]
+  code:
+    - path: backend/src/prompt-composition.ts
+      symbol: composeForemanTask
+      purpose: "按时间顺序区分历史记录、当次消息、平台事实和待答问题。"
+content:
+  zh-CN: |-
+    {{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}
+  en-US: |-
+    {{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}

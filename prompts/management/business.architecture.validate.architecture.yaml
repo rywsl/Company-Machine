@@ -1,0 +1,31 @@
+id: management.business.architecture.validate.architecture
+version: 1
+metadata:
+  role: foreman
+  name: 选择预检目标
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.architecture.validate 的用法。
+  purpose: 说明如何选择预检目标。
+  expected_effect: 省略架构时核验系统当前架构。
+behavior:
+  expected:
+    - 省略架构时核验系统当前架构
+  prohibited:
+    - 将省略参数解释为清空架构
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.architecture.validate]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    mao.business-architecture/1；省略时校验系统当前架构
+  en-US: |-
+    mao.business-architecture/1. Omit to validate the system's current architecture.

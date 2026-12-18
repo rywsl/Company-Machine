@@ -1,3 +1,4 @@
+import { prompts } from "./prompt-library";
 import { rememberThinkingOptions } from "./thinking-capabilities";
 import { operatorAcpPermission } from "./operator-acp-permission";
 import { delimiter, dirname, join } from "node:path";
@@ -518,6 +519,8 @@ class AcpSession implements HarnessSession {
   private nativeToolPassthrough = false;
   private operatorPermission?: ReturnType<typeof operatorAcpPermission>;
   private permissionEvent?: HarnessEvent;
+  private promptLibrary = prompts;
+  private locale = getActivePlatformSettings().promptLocale;
   private mayContinueText = false;
   private foremanMode?: HarnessSessionRequest["foremanMode"];
 
@@ -685,13 +688,26 @@ class AcpSession implements HarnessSession {
     }
     if (request.foremanMode) await this.configureForemanMode(request, state, requestId);
     if (request.foremanMode === "plan") this.reviewPlan = request.onForemanPlanReview;
+    if (request.onAcpConfiguration) {
+      const agent = object(initialized.agentInfo);
+      const effort = optionFor(state, "thinkingEffort");
+      const currentEffort = effort?.currentValue ?? effort?.current_value;
+      request.onAcpConfiguration({
+        model: selectedModel, agent: typeof agent?.name === "string" ? agent.name : undefined,
+        version: typeof agent?.version === "string" ? agent.version : undefined,
+        effort: typeof currentEffort === "string" ? currentEffort : undefined,
+        efforts: optionValues(effort?.options),
+      });
+    }
     this.receivedConfiguration.clear();
     this.workerMcp?.bind(this.id);
     this.promptStarted = true;
+    this.promptLibrary = request.promptLibrary ?? prompts;
+    this.locale = request.promptLocale ?? getActivePlatformSettings().promptLocale;
     this.mayContinueText = request.continueTruncatedText === true && !request.resumeId && !this.workerMcp;
     await this.write({ jsonrpc: "2.0", id: PROMPT_ID, method: "session/prompt", params: {
       sessionId: this.id,
-      prompt: [{ type: "text", text: harnessPrompt(request.contract, request.task) }],
+      prompt: [{ type: "text", text: harnessPrompt(request.contract, request.task, request.promptLocale, request.promptLibrary) }],
     } });
     await request.onOfficialSession?.(this.id);
   }
@@ -987,7 +1003,7 @@ class AcpSession implements HarnessSession {
             if (this.closed) return;
             promptId = "continue-text";
             await this.write({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: {
-              sessionId: this.id, prompt: [{ type: "text", text: "Continue your interrupted response from where it stopped. Preserve completed work. Check receipts and do not repeat external actions." }],
+              sessionId: this.id, prompt: [{ type: "text", text: this.promptLibrary.render("shared.continue", this.locale) }],
             } });
             continue;
           }

@@ -1,0 +1,31 @@
+id: management.business.architecture.validate
+version: 1
+metadata:
+  role: foreman
+  name: 预检生产架构
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.architecture.validate 的用法。
+  purpose: 说明如何预检生产架构。
+  expected_effect: 区分手填端口和物料端口并配置独立验收证据。
+behavior:
+  expected:
+    - 区分手填端口和物料端口并配置独立验收证据
+  prohibited:
+    - 让主 Machine 自行完成主观验收
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.architecture.validate]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    校验生产单元、端口、转换 DAG 和 AI 可替换实现契约。核对预检返回的手填字段 parameters 与物料 materialInputs。systemInputs 每个手填值声明独立标量端口（inputMode=manual），仅通过物料提供时声明 inputMode=material。拆分不足只返回 warning。数值条件写入 acceptance.criteria，例如 total >= 100。主观条件必须配置不同于主 Machine 的已发布质检 Machine（acceptance.reviewMachineId，可选 reviewTool），由它返回 passed 和非空 evidence。
+  en-US: |-
+    Validate units, ports, the conversion DAG and replaceable AI implementation contracts. Check form parameters and materialInputs in the preflight result. In systemInputs, give each manual value its own scalar port with inputMode=manual. For material-only inputs, set inputMode=material. Insufficient decomposition produces only a warning. Put numeric conditions such as total >= 100 in acceptance.criteria. Subjective conditions require a published review Machine distinct from the primary Machine. Set acceptance.reviewMachineId and optionally reviewTool. The reviewer must return passed and nonempty evidence.

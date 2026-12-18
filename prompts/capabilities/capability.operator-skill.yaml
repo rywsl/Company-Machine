@@ -1,0 +1,141 @@
+id: capability.operator-skill
+version: 2
+metadata:
+  role: operator
+  name: 工位技能与托管程序方法
+  category: skill
+description:
+  scenario: 工位处理首次执行、复用、断点恢复、程序故障或交付异常。
+  purpose: 将重复工作沉淀为独立可验证的程序和技能。
+  expected_effect: 程序完成常规工作并维护断点，模型在启动及必要异常时介入。
+behavior:
+  expected:
+    - 核对回执和当前可用版本，授权交接后立即停止本轮。
+  prohibited:
+    - 手动代交、原样重启故障代码、新建副作用重复的请求或让用户处理限流。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: [mao-operator]
+  capabilities: [operator.task.get, operator.skill.save, operator.skill.read, operator.skill.list, operator.skill.rollback, operator.skill.catalog, operator.skill.adopt, operator.script.start, operator.script.status, operator.script.logs, operator.script.result, operator.script.resume, operator.script.progress, operator.script.checkpoint, operator.signal, machine.call]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 按角色和提示词语言挂载契约
+    - path: backend/src/operator-skills.ts
+      symbol: OperatorSkills
+      purpose: 管理版本、独立试用和真实执行证据
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: 保存进度并监督交接、等待、修复和验收
+content:
+  zh-CN: |-
+    ---
+    name: mao-operator
+    description: 将重复工作沉淀为经过验证的工位技能。启动一次，从断点恢复，仅在异常时介入。
+    ---
+
+    # 工位工作流程
+
+    ## Agent 决策
+
+    先读 `operator.task.get`，按照 `execution.nextAction` 分工，再处理 `outstanding`。当 `deliveryBy=script` 时，程序负责每次生产调用和回执核验。Agent 可检查任务、工具和源码，解决权限问题，使用测试数据验证。禁止用真实交付测试程序。
+
+    - `finish` 表示报告已核实的回执，不要再次交付或启动。
+    - `repair_script` 或 `delivery_incomplete` 表示按下文步骤修复。禁止手动补交、恢复缺陷程序或仅更换请求标识重启原代码。
+    - `diagnose` 表示检查断点和证据。仅当外部条件已变更、原代码可安全继续时恢复。
+    - `prepare_script` 表示若存在 `$MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json`，按适用条件、输入和权限匹配合适的固定版本并启动一次。无合适版本时，**在首次执行前**保存程序。
+    - `choose` 或未给出指令时，若支持托管程序，优先用本流程处理重复工作。获得授权后可直接完成一次性判断，为判断型工作保留仅含方法的技能。
+
+    运行 `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.script.start '<json>'`，参数为 `{versionId,entry,input,requestId}`。准确复制固定版本或新保存的 `versionId`，使用相对技能目录的入口（如 `main.ts`）、本次运行参数及稳定的启动请求标识。**启动或恢复返回 accepted=true 后立即结束本轮 Agent 工作。** 不要轮询、二次启动或宣称已完成。平台负责运行程序并检查交付。
+
+    ## 沉淀可复用工作
+
+    用 Bun 编写重复操作、校验、交付和恢复逻辑。启动时传入原始参数。遵守已选技能的 input 契约。新程序按声明的类型传参，例如 items=[3,2,3] 必须解码为 {"items":[3,2,3]}，不得重复序列化或先行加工。使用有代表性的输入和中断场景测试，避免外部副作用。调用 `operator.skill.save` 并传入 `{key,summary,applicability,files:[{path,content}]}`。提供说明输入、入口、副作用和恢复方法的 `SKILL.md`，包含完整可执行程序、辅助模块及必要的回归测试。除 `SKILL.md` 外一律使用小写相对路径。禁止在技能中保存运行数据、本机路径或凭据。技能晋升需要独立使用和通过验收的生产产物。
+
+    ## 程序协议
+
+    向主 Machine 单次交付时优先使用 `script.deliver`，将其结果直接传给 `script.finish`。它会读取当前回执，仅在缺少交付时调用 Machine，核实交付，遇到明确的限流或超时时返回 `waiting`。outstanding 非空表示仍欠交付。不要在调用前自行判定完成或封装第二套回执逻辑。下例将输入透传给唯一已声明的工具。实际任务由程序完成处理，将处理结果作为 `input` 传入。
+
+    ```ts
+    import { pathToFileURL } from "node:url"
+    import { join } from "node:path"
+    const { script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT!, "machine.mjs")).href)
+    const { input, task } = await script.readInput()
+    script.finish(await script.deliver({ tool: task.primaryMachine.tools[0].name, input, requestId: "deliver-once" }))
+    ```
+
+    - `await script.readInput()` 从 `MAO_OPERATOR_SCRIPT_INPUT` 读取 `input, checkpoint, task, scriptId, attempt, unitRunId, runId`。工作前恢复兼容状态。
+    - 多步或多批次任务从同一 SDK 导入 `request`。每次写入前通过 `await request("operator.task.get")` 读取任务。跳过已有回执的操作，对未完成部分用 `await request("machine.call", {machineId,tool,input,requestId})`，随后复查回执。捕获限流和超时错误并返回 `waiting`。详见 `contract/machines.md`。
+    - 重试时保持请求标识稳定。副作用是否发生尚不明确时先核实。取得持久回执后才用 `await script.checkpoint(state)` 推进断点。用 `await script.progress(progress)` 报告简洁进度，长时间工作时也要更新。
+    - 二进制数据通过 `script.putBlob(bytes)` 写入，每片最多 512 KiB，返回摘要和大小。`script.getBlob(digest)` 读取校验过的分片。大数据用 `script.writeChunks(bytes)`，在断点中按顺序保存分片引用。通过 `script.chunks(refs)` 或 `script.readChunks(refs)` 恢复。这些文件属于当前 UnitRun。
+    - 对本业务系统已发布且支持文件的代码 Machine，在 `machine.call` 中将 `programFiles` 与 `machineId,requestId,input` 一同传入。每次调用发送当前 UnitRun 的 1 至 64 个有序 `{digest,size}` 回执。Machine 收到经校验的只读副本 `programFiles`，包含生成的 `localPath`、摘要和大小。重试时文件与顺序必须一致。新批次使用新的请求标识。
+    - 用 `script.finish({status,reason,resumeAt,checkpoint,result,diagnostics})` 向标准输出写入唯一一份最终 JSON，省略未用字段。该方法写入 JSON 后返回，调用后必须立即退出或返回，错误分支也一样。完成交付后才使用 `completed`。日志和诊断信息保持简短，禁止包含敏感值。
+
+    ## 恢复与改进
+
+    遇到限流时保存进度，调用 `script.finish({status:"waiting",reason:"rate_limit",resumeAt})` 并退出。将服务给出的恢复时间转换为 ISO 格式，或省略 `resumeAt` 以使用平台退避策略。暂时不可用和超时也按此方式处理，填写对应原因。平台会唤醒程序。意外状态使用 `needs_agent` 并附证据。
+
+    1. 通过 `operator.script.status` 读取输入、断点、入口和版本。重复执行副作用不确定的操作前，检查 `operator.script.logs`、`operator.script.result` 和回执。
+    2. 确认程序缺陷后，用实际版本及入口调用 `operator.skill.read`，传入 `{versionId,path}`，未挂载草稿也可读取。用 `operator.skill.list` 查找辅助文件。修复可执行代码。缺少单次交付时使用上述 `script.deliver`。验证失败场景，在相同键下保存完整新版本。
+    3. 使用新的启动请求标识和原始输入启动修复版。仅在断点兼容时将 `resumeFrom` 设为前一个 `scriptId`。重复相同副作用时保留原 Machine 请求标识。`operator.script.resume` 仅适用于当前尝试内可安全继续的正确程序。若 `previousAttempt=true`，用 `start` 启动当前固定版本或新保存的版本。
+
+    工位无法自行处理执行故障时，调用 `operator.signal` 并传入 `{kind:"blocked",reason,summary,detail,refs,requestId}`。向厂长报告已尝试的修复、剩余限制和断点引用。根据情况选择 `rate_limit`、`timeout`、`dependency_unavailable`、`temporary_unavailable`、`script_failed` 或 `retry_exhausted`。受理后停止。禁止让用户处理执行等待或重试耗尽。只有确需用户本人操作的独立授权或决策才走对应用户流程。
+
+    用 `operator.skill.list` 查阅版本历史。回滚回归问题时，通过 `operator.skill.rollback` 传入当前生效版本的 `expectedVersionId` 和 `expectedGeneration`。通过 `operator.skill.catalog` 发现已发布技能，调用 `operator.skill.adopt` 并传入 `versionId` 和可选本地 `key`，提议在本工位试用。
+  en-US: |-
+    ---
+    name: mao-operator
+    description: Turn repeatable work into tested station skills. Launch once, recover from checkpoints and intervene on exceptions.
+    ---
+
+    # Operator workflow
+
+    ## Agent decision
+
+    Read `operator.task.get`. Follow `execution.nextAction` before acting on `outstanding`. When `deliveryBy=script`, the program owns every production call and receipt check. The Agent may inspect the task, tools and source, resolve permissions and test with fixtures. Never perform a live delivery to test the program.
+
+    - `finish` — report verified receipts. Do not deliver or launch again.
+    - `repair_script` or `delivery_incomplete` — follow the repair steps below. Never patch the result manually, resume the defect or relaunch unchanged code under a new ID.
+    - `diagnose` — inspect the checkpoint and evidence. Resume only after an external condition has changed and the same code can safely continue.
+    - `prepare_script` — match applicability, inputs and permissions in `$MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json` when present. Start a suitable pinned program once. If none fits, save the program **before the first execution**.
+    - `choose` or no directive — prefer this workflow for repeatable work when managed scripts are available. Handle one-off judgment directly when authorized. Keep guidance-only skills for judgment.
+
+    Launch via `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.script.start '<json>'` with `{versionId,entry,input,requestId}`. Copy the exact pinned or newly saved `versionId`. Use a skill-relative entry such as `main.ts`, this run's parameters and a stable launch ID. **End the Agent turn immediately when start or resume returns accepted=true.** No polling, second launch or completion claim. The platform runs the program and checks delivery.
+
+    ## Create reusable work
+
+    Implement the repeated operations, validation, delivery and recovery in Bun. Pass raw parameters at launch. Honor the selected skill input schema. For a new program, decode structured field references into typed inputs, e.g. items=[3,2,3] becomes {"items":[3,2,3]}. Never double encode or preprocess. Test representative inputs and interruptions without external effects. Call `operator.skill.save` with `{key,summary,applicability,files:[{path,content}]}`. Include `SKILL.md` describing inputs, entry, effects and recovery, the complete executable, helpers and regression tests as needed. Use lowercase relative paths except for `SKILL.md`. Keep run data, local paths and credentials out of skills. Promotion requires independent use and accepted production output.
+
+    ## Program protocol
+
+    For a single delivery to the primary Machine prefer `script.deliver`. Pass its outcome directly to `script.finish`. It checks current receipts, calls only for outstanding work, verifies delivery and returns `waiting` for known throttling or timeouts. A nonempty outstanding field means delivery is still due. Do not preempt the helper with a separate receipt check or early exit. This example forwards input to a single declared tool. Implement the actual work in the program and pass its result as `input`.
+
+    ```ts
+    import { pathToFileURL } from "node:url"
+    import { join } from "node:path"
+    const { script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT!, "machine.mjs")).href)
+    const { input, task } = await script.readInput()
+    script.finish(await script.deliver({ tool: task.primaryMachine.tools[0].name, input, requestId: "deliver-once" }))
+    ```
+
+    - `await script.readInput()` reads `MAO_OPERATOR_SCRIPT_INPUT` with `input, checkpoint, task, scriptId, attempt, unitRunId, runId`. Restore compatible state before doing work.
+    - For multiple steps or batches import `request` from the same SDK. Read `await request("operator.task.get")` before each write. Skip receipted effects, use `await request("machine.call", {machineId,tool,input,requestId})` for missing work and recheck receipts. Catch throttling and timeouts and return `waiting`. See `contract/machines.md`.
+    - Use stable request IDs for retried operations. Verify uncertain effects before repeating them. Advance `await script.checkpoint(state)` only after durable receipts. Use `await script.progress(progress)` for compact updates, including during extended work.
+    - For binary data, `script.putBlob(bytes)` accepts at most 512 KiB and returns a digest and size. `script.getBlob(digest)` reads a verified block. For larger data use `script.writeChunks(bytes)` and save its ordered references in a checkpoint. Restore with `script.chunks(refs)` or `script.readChunks(refs)`. These files belong to the UnitRun.
+    - For a published code Machine in this business system that supports files, pass `programFiles` alongside `machineId,requestId,input` in `machine.call`. Send 1–64 ordered `{digest,size}` receipts from this UnitRun per call. The Machine receives verified read-only copies as `programFiles` with generated `localPath`, digest and size. Keep files and order unchanged on retries. Use a new request ID for a new batch.
+    - Write only one final JSON object to stdout via `script.finish({status,reason,resumeAt,checkpoint,result,diagnostics})`, omitting unused fields. It writes JSON and returns. Exit or return immediately, including on error branches. Use `completed` after delivery. Keep logs and diagnostics compact and free of secrets.
+
+    ## Recover and improve
+
+    For rate limits save progress, call `script.finish({status:"waiting",reason:"rate_limit",resumeAt})` and exit. Use the service's recovery time in ISO format or omit `resumeAt` for platform backoff. Do likewise for temporary outages and timeouts with the corresponding reason. The platform wakes the program. Use `needs_agent` with evidence for unexpected states.
+
+    1. Read `operator.script.status` for the input, checkpoint, entry and version. Check `operator.script.logs`, `operator.script.result` and receipts before repeating uncertain effects.
+    2. For a defect, read `operator.skill.read` with `{versionId,path}` using that version and entry, even for an unmounted draft. Use `operator.skill.list` to locate supporting files. Fix the executable. For missing single delivery use `script.deliver` above. Test the failed case. Save the complete new version under the same key.
+    3. Start the repaired version with a new launch request ID and the original input. Set `resumeFrom` to the prior `scriptId` only for a compatible checkpoint. Preserve Machine request IDs for identical effects. Reserve `operator.script.resume` for a safe continuation of sound code within this attempt. For `previousAttempt=true` use `start` with a currently pinned or newly saved version.
+
+    If the Operator cannot resolve an execution problem, use `operator.signal` with `{kind:"blocked",reason,summary,detail,refs,requestId}`. Report attempted fixes, remaining constraint and checkpoint reference to the Foreman. Use an applicable reason from `rate_limit`, `timeout`, `dependency_unavailable`, `temporary_unavailable`, `script_failed`, `retry_exhausted`. Stop on acceptance. Never ask a human to handle operational waits or retry exhaustion. Only independent user-only authorization or decisions belong in the corresponding user flow.
+
+    Use `operator.skill.list` for version history. Roll back a regression with `operator.skill.rollback` using the current head's `expectedVersionId` and `expectedGeneration`. Discover published skills via `operator.skill.catalog` and propose a local trial using `operator.skill.adopt` with `versionId` and an optional local `key`.

@@ -1,0 +1,31 @@
+id: management.resource.resolve
+version: 1
+metadata:
+  role: foreman
+  name: 处理资源申请
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.resource.resolve 的用法。
+  purpose: 说明如何处理资源申请。
+  expected_effect: 按原信号的名称绑定目录资源或发起专用授权。
+behavior:
+  expected:
+    - 按原信号的名称绑定目录资源或发起专用授权
+  prohibited:
+    - 把网页登录当成普通密钥申请
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.resource.resolve, external.resource.resolve, factory.resources, external.resources, browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    仅限当前资源申请。name 取自原信号。secret、machine、browser_account 均将资源目录中匹配项的 items[].id 填入 resourceId。request_human 仅用于人工提供密钥。缺少已登录账号且尚无授权卡时用 browser.authorization.start。
+  en-US: |-
+    Only resolve the current resource request. Use name from the original signal. For secret, machine and browser_account, copy the matching items[].id from the resource catalog into resourceId. Use request_human only for a person to supply a secret. If no signed-in account or authorization card is available, use browser.authorization.start.

@@ -1,0 +1,31 @@
+id: foreman.diagnosticsContract
+version: 1
+metadata:
+  role: foreman
+  name: 工具错误归因
+  category: diagnostics
+description:
+  scenario: 本轮工具失败且厂长可访问邮箱诊断。
+  purpose: 区分自动审核、邮箱拒绝和普通工具故障。
+  expected_effect: 根据诊断回执定位失败层次。
+behavior:
+  expected:
+    - 使用空参数读取本轮诊断
+  prohibited:
+    - 把所有工具错误归因于平台权限
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [foreman.diagnostics.get]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 在有效授权内提供厂长工具和操作回执
+content:
+  zh-CN: |-
+    工具失败时可用 foreman.diagnostics.get 和空 args 查询本轮的诊断。根据回执区分 Codex 自动审核、MAO 邮箱拒绝与普通工具失败。
+  en-US: |-
+    If a tool fails, use foreman.diagnostics.get with empty args to read this turn's diagnostics. Use its receipts to distinguish Codex automated review, MAO mailbox denial, and ordinary tool failure.

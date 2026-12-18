@@ -321,10 +321,16 @@ test("extracts the selected Harness file from an XZ release or Windows ZIP regar
 test("Foreman platform contract prioritizes declared business operations over environment discovery", async () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-platform-contract-"));
   try {
-    writePlatformContract(root, "foreman");
+    writePlatformContract(root, "foreman", "zh-CN");
+    const chinese = await Bun.file(join(root, "AGENTS.md")).text();
+    expect(chinese).toContain("你是本工厂的最高运营管理员");
+    expect(chinese).toContain("继续跟进故障");
+    expect(chinese).toContain("优先使用挂载的平台邮箱或已声明的业务 API");
+    expect(chinese).toContain("避免大范围环境探测");
+    expect(chinese).toContain("只读下一次业务操作所需的契约主题");
+    writePlatformContract(root, "foreman", "en-US");
     const instructions = await Bun.file(join(root, "AGENTS.md")).text();
-    expect(instructions).toContain("你是本工厂的最高运营管理员");
-    expect(instructions).toContain("继续跟进故障");
+    expect(instructions).toContain("highest operational administrator");
     expect(instructions).toContain("use the mounted platform mailbox or declared business API first");
     expect(instructions).toContain("Do not run broad environment discovery");
     expect(instructions).toContain("Read only the contract topic needed");
@@ -334,7 +340,7 @@ test("Foreman platform contract prioritizes declared business operations over en
 });
 
 test("preserves the official Harness prompt prefix and appends MAO context", () => {
-  const prompt = harnessPrompt("MAO contract", "user task");
+  const prompt = harnessPrompt("MAO contract", "user task", "en-US");
   expect(prompt).toMatch(/^Keep the official Harness default system prompt, native tool instructions, and session capabilities active\./);
   expect(prompt).toContain("MAO contract");
   expect(prompt.endsWith("user task")).toBe(true);

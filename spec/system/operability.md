@@ -6,6 +6,10 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/factory-source-candidates.ts#candidatePath`
+- 实现：`backend/src/factory-source-candidates.ts#FactorySourceCandidates`
+- 实现：`tools/verify-local.ts#startup`
+
 - 实现：`backend/src/factory-maintenance.ts#maintenanceRegistration`
 - 实现：`backend/src/factory-maintenance.ts#FactoryMaintenance`
 - 实现：`backend/src/factory-maintenance.ts#verifyReleaseProbes`
@@ -27,6 +31,8 @@
 2. 启动候选前核验清单、目录和文件。切换后核对 `/healthz` 的构建修订及宪法版本、`/readyz` 和代表性只读业务探针。失败回滚后再次核验恢复结果。
 3. 容器诊断使用 `bun run factory runtime doctor`。Harness 版本、ACP 会话、官方 CLI、厂长轮次和真实业务见证分开记录，相关命令见[开发与验证](../../docs/zh-CN/development.md)。
 4. 构建新源码发布时，检查暂存清单中没有名为 `node`、`nodejs` 及其 Windows 可执行文件的条目，并核对受管 Harness 安装器和兼容脚本齐全。原有版本仍按原登记清单验证，保留可用的回滚目标。
+5. 主机维护服务的候选工作区禁止访问 `prompts/`、`evals/`、`tools/` 以及后端的 `prompt-*.ts` 提示词模块。即使候选目录覆盖 `backend/src`，厂长也不能经维护邮箱改写自己的指令来源。提示词随仓库正常修订发布。
+6. `bun run verify:local --install` 将后端源码、`prompts/` 和整个 `skills/` 复制到隔离目录，在该副本中检查同步和异步入口启动。安装自检不需要访问模型提供方。
 
 ## 6. 错误
 

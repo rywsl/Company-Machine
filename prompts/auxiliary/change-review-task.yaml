@@ -1,0 +1,29 @@
+id: shared.change-review-task
+version: 1
+metadata:
+  role: shared
+  name: "Registry 候选变更复核"
+  category: auxiliary
+description:
+  scenario: "独立复核者被派发变更。"
+  purpose: "指定唯一的候选提交、基线和挂载目录。"
+  expected_effect: "比对两份 Registry 并仅复核指定变更。"
+behavior:
+  expected: ["比对两份 Registry 并仅复核指定变更。"]
+  prohibited: ["更换候选提交或基线。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: ["change","candidate","baseline","root"]
+  code:
+    - path: backend/src/legacy/change-review.ts
+      symbol: ChangeSetReviewer
+      purpose: "指定唯一的候选提交、基线和挂载目录。"
+content:
+  zh-CN: |-
+    复核 ChangeSet {{change}} 的候选提交 {{candidate}}。基线为 {{baseline}}，读取 {{root}}/1 与 {{root}}/2 比较 Registry。
+  en-US: |-
+    Review candidate commit {{candidate}} for ChangeSet {{change}}. The baseline is {{baseline}}. Compare the Registry at {{root}}/1 and {{root}}/2.

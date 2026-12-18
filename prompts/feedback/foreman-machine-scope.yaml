@@ -1,0 +1,29 @@
+id: foreman.feedback-machine-scope
+version: 1
+metadata:
+  role: foreman
+  name: "Machine 开发授权"
+  category: feedback
+description:
+  scenario: "Machine 开发操作缺少本轮身份或范围。"
+  purpose: "说明Machine 开发授权涉及的操作约束和后续处理。"
+  expected_effect: "在当前业务范围内使用厂长身份。"
+behavior:
+  expected: ["在当前业务范围内使用厂长身份。"]
+  prohibited: ["以其他项目或身份修改 Machine。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["machine.dev.list"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    Machine 开发需要当前业务范围内的厂长身份
+  en-US: |-
+    Machine development requires the Foreman identity within the current business scope.

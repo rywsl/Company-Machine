@@ -1,0 +1,31 @@
+id: management.browser.authorization.account-name-required
+version: 1
+metadata:
+  role: foreman
+  name: 缺少新账号名称
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告缺少新账号名称。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 补充新账号显示名称。
+behavior:
+  expected:
+    - 补充新账号显示名称
+  prohibited:
+    - 遗漏 accountName 重复发起失败请求
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceResponseError
+      purpose: 将已知资源错误码映射为不含敏感数据的说明
+content:
+  zh-CN: |-
+    创建新的浏览器账号需要提供 accountName。
+  en-US: |-
+    Creating a new browser account requires accountName.

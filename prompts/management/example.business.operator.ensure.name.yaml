@@ -1,0 +1,37 @@
+id: management.example.business.operator.ensure.name
+version: 1
+metadata:
+  role: foreman
+  name: 示例工位名称
+  category: example
+description:
+  scenario: 查看 business.operator.ensure 的请求示例。
+  purpose: 展示示例工位名称的写法。
+  expected_effect: 厂长掌握字段含义并使用实际任务提供的值。
+behavior:
+  expected:
+    - 结合实际上下文填写对应字段
+  prohibited:
+    - 将示例值当作真实输入
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.operator.ensure]
+  context: []
+  code:
+    - path: backend/src/production-arguments.ts
+      symbol: productionExamples
+      purpose: 生成本地化示例并保留参数名称和业务引用
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+    - path: backend/src/production-arguments.ts
+      symbol: productionArgumentError
+      purpose: 返回字段错误及对应示例
+content:
+  zh-CN: |-
+    复核
+  en-US: |-
+    Review

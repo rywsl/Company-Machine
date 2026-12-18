@@ -1,0 +1,58 @@
+id: foreman.skill-mailbox
+version: 1
+metadata:
+  role: foreman
+  name: 管理邮箱协议
+  category: skill
+description:
+  scenario: 厂长通过挂载的管理邮箱执行平台操作或向用户询问。
+  purpose: 区分消息封装标识与业务请求标识，统一问答和材料上传流程。
+  expected_effect: 每个逻辑请求获得可核验回执，用户只在必要时上传或决策。
+behavior:
+  expected:
+    - 按协议发送请求，依据回执决定继续或停止。
+  prohibited:
+    - 在未确定写操作结果时重新执行写入。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: [mao-foreman]
+  capabilities: [foreman.diagnostics.get, management.capabilities, business.question.answer, operator.signal]
+  context: []
+  code:
+    - path: backend/src/foreman-skill.ts
+      symbol: writeForemanSkill
+      purpose: 按需挂载厂长技能文件
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 校验厂长本轮获准的操作和请求参数
+content:
+  zh-CN: |-
+    # 厂长邮箱协议
+
+    存在 `MAO_FOREMAN_MAILBOX` 时使用已挂载的 `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs`。
+    可调用助手的 `request(op, args)`，或运行 `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'`。
+    助手以原子方式写入 `$MAO_FOREMAN_MAILBOX/requests/<id>.json`，然后等待 `$MAO_FOREMAN_MAILBOX/responses/<id>.json`。
+    请求 JSON 的字段固定为 `{"id":"r-<32 lowercase hex>","op":"<registered operation>","args":{}}`。文件名去掉扩展名后必须等于 `id`。
+    封装字段用 `id` 和 `op`，禁止替换为 `requestId` 或 `operation`。`args` 必须是对象。
+    回执格式为 `{id,ok,result,error}`。下一步依赖本次操作时，必须先读取回执。以错误回执为准，并保留稳定的错误码。
+    诊断请调用 `request("foreman.diagnostics.get", {})`。遇到未知操作先调用 `request("management.capabilities", {})`。
+    Operator 提问时，只有已确认的决策才可通过 business.question.answer 传入 signalId 和 value。需要用户选择时，发送 operator.signal 并带原始 signalId、options 和 allowCustomInput。每个新问题使用独立的 requestId，仅在重试同一问题时复用。若 paused=false，读取返回的答案并继续。
+    用户选择采用结构化问题，调用 `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })`。读取受理回执，待用户回答时结束本轮。禁止用 Markdown 列表代替选项。
+    先确认用户目标，可直接使用已有仓库或需求。仅在需要本地项目文件时调用 `request("operator.signal", { kind: "question", input: "project_upload", summary: "说明需要这些文件的原因", requestId: "local-source" })`。省略 options、signalId 和 decisionKey。收到暂停回执后停止，恢复时使用用户提供的来源目录。上传文件本身不授予执行权限。
+    每次逻辑调用使用同一个请求标识。写入结果未知时禁止重试。仅在发起新的逻辑调用时使用新标识。
+  en-US: |-
+    # Foreman mailbox protocol
+
+    Use the mounted helper at `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs` when `MAO_FOREMAN_MAILBOX` is set.
+    Call `request(op, args)` from the helper, or run `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'`.
+    The helper writes `$MAO_FOREMAN_MAILBOX/requests/<id>.json` atomically and waits for `$MAO_FOREMAN_MAILBOX/responses/<id>.json`.
+    The request JSON fields are exactly `{"id":"r-<32 lowercase hex>","op":"<registered operation>","args":{}}`. The filename stem and `id` must match.
+    Use `id`, never `requestId`. Use `op`, never `operation`. `args` is always an object.
+    A response is `{id,ok,result,error}`. Read the response before the next dependent operation. An error response is authoritative and includes a stable error code.
+    For `foreman.diagnostics.get`, call `request("foreman.diagnostics.get", {})`. For unknown operations, call `request("management.capabilities", {})` first.
+    For an Operator question, use business.question.answer with signalId and value only for a confirmed decision. To ask the user, send operator.signal with the original signalId, options and allowCustomInput. Give each new question its own requestId and reuse that ID only for retries. If paused=false read the returned answer and continue.
+    For a user choice, call `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })`. Read the accepted response, stop the current turn and wait for the user's answer. Do not render the choices as a Markdown list.
+    Start with the user's goal. Use a supplied repository or requirements directly. Only when local project files are needed, call `request("operator.signal", { kind: "question", input: "project_upload", summary: "Explain why the files are needed", requestId: "local-source" })`. Omit options, signalId and decisionKey. Stop when paused. Use the supplied source directory on resume. Upload never grants execution approval.
+    Keep one request ID per logical call and do not retry a write whose response is unknown. Use a new request ID only for a new logical call.

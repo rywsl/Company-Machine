@@ -1,0 +1,29 @@
+id: shared.harness-reply
+version: 1
+metadata:
+  role: shared
+  name: "连接验证应答"
+  category: auxiliary
+description:
+  scenario: "连接验证给出本次固定应答。"
+  purpose: "按原样检查应答文本。"
+  expected_effect: "只回复指定文本。"
+behavior:
+  expected: ["只回复指定文本。"]
+  prohibited: ["附加解释或标点。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: ["reply"]
+  code:
+    - path: backend/src/harness-verification.ts
+      symbol: verifyHarness
+      purpose: "按原样检查应答文本。"
+content:
+  zh-CN: |-
+    请仅回复 {{reply}}。
+  en-US: |-
+    Reply with exactly {{reply}}.

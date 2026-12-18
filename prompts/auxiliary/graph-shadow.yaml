@@ -1,0 +1,29 @@
+id: shared.graph-shadow
+version: 1
+metadata:
+  role: shared
+  name: "业务图合成样本"
+  category: auxiliary
+description:
+  scenario: "在隔离工位执行合成验收样本。"
+  purpose: "约束结果为可核对的记录。"
+  expected_effect: "每项结果输出含四项必需字段的 mao.record。"
+behavior:
+  expected: ["每项结果输出含四项必需字段的 mao.record。"]
+  prohibited: ["使用本轮样本之外的数据。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: ["mao.record"]
+  context: []
+  code:
+    - path: backend/src/business-graph-harness-shadow.ts
+      symbol: runBusinessGraphHarnessShadow
+      purpose: "约束结果为可核对的记录。"
+content:
+  zh-CN: |-
+    执行合成验收样本。每个结果输出 mao.record，填写 kind、ref、record_type 和 summary。使用本轮提供的样本数据。
+  en-US: |-
+    Run the synthetic acceptance sample using the sample data supplied for this turn. Emit one mao.record for each result with kind, ref, record_type and summary.

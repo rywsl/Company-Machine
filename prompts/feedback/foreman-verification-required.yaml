@@ -1,0 +1,29 @@
+id: foreman.feedback-verification-required
+version: 1
+metadata:
+  role: foreman
+  name: "故障验证关联"
+  category: feedback
+description:
+  scenario: "处理执行故障时，拟启动的运行未关联原任务。"
+  purpose: "说明故障验证关联涉及的操作约束和后续处理。"
+  expected_effect: "重试原故障或在调试运行中明确关联原尝试。"
+behavior:
+  expected: ["重试原故障或在调试运行中明确关联原尝试。"]
+  prohibited: ["以独立新运行作为原任务的验证依据。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run.retry", "business.run"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    请使用 business.run.retry 重试原故障，或在 debug 运行的 verificationFor 中关联原运行、工位和尝试编号
+  en-US: |-
+    Use business.run.retry for the original fault, or link the original run, UnitRun and attempt in verificationFor on a debug run.

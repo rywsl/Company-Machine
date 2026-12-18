@@ -1,0 +1,31 @@
+id: foreman.platformContract
+version: 1
+metadata:
+  role: foreman
+  name: 平台角色契约入口
+  category: guidance
+description:
+  scenario: 本轮挂载了平台角色文件。
+  purpose: 向厂长提供角色契约和主题说明的入口。
+  expected_effect: 需要特定协议时能定位相应分片。
+behavior:
+  expected:
+    - 按需读取主题文件
+  prohibited:
+    - 以项目文档代替平台授权
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 分发与角色匹配的平台文件
+content:
+  zh-CN: |-
+    平台角色契约位于 $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md；按需读取其 contract/ 下的主题文件。
+  en-US: |-
+    The platform role contract is at $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md. Read topic files under contract/ only when needed.

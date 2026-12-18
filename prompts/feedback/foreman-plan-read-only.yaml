@@ -1,0 +1,29 @@
+id: foreman.feedback-plan-read-only
+version: 1
+metadata:
+  role: foreman
+  name: "计划阶段写入限制"
+  category: feedback
+description:
+  scenario: "计划未经批准时调用了写操作。"
+  purpose: "说明计划阶段写入限制涉及的操作约束和后续处理。"
+  expected_effect: "在批准前保持只读。"
+behavior:
+  expected: ["在批准前保持只读。"]
+  prohibited: ["将写入限制误认为参数错误并重复提交。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["management.capabilities"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    计划模式只允许查询，批准计划后可执行操作
+  en-US: |-
+    Plan mode allows queries only. Perform changes after the plan is approved.

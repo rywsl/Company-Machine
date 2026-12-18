@@ -1,0 +1,31 @@
+id: capability.error-skill-entry
+version: 1
+metadata:
+  role: operator
+  name: 技能入口不可用
+  category: feedback
+description:
+  scenario: 托管程序请求的技能版本或入口不适用。
+  purpose: 解释技能入口不可用时需要处理的问题。
+  expected_effect: 核对本次固定版本或已保存的程序和入口。
+behavior:
+  expected:
+    - 核对本次固定版本或已保存的程序和入口。
+  prohibited:
+    - 猜测未分配的版本和入口。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [operator.script.start]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: openOperatorMailbox
+      purpose: 读取工具请求并返回结构化回执
+content:
+  zh-CN: |-
+    请检查本次工位固定的技能版本、已保存的程序和入口。
+  en-US: |-
+    Check this attempt's pinned skill version, saved program and entry point.

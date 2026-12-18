@@ -1,0 +1,46 @@
+id: foreman.skill-research
+version: 1
+metadata:
+  role: foreman
+  name: 外部调研
+  category: skill
+description:
+  scenario: 厂长需要用调研工具获取资料或在浏览器中核实外部信息。
+  purpose: 按来源和授权选择匿名浏览器或已有账号。
+  expected_effect: 保留请求证据和失败后的可用替代路径。
+behavior:
+  expected:
+    - 检查授权资源并按原始协议传递网址。
+  prohibited:
+    - 把来源访问失败当作调研完成。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: [mao-foreman]
+  capabilities: [research.fetch, research.search, research.browser.open, factory.resources]
+  context: []
+  code:
+    - path: backend/src/foreman-skill.ts
+      symbol: writeForemanSkill
+      purpose: 按需挂载厂长技能文件
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 校验厂长本轮获准的操作和请求参数
+content:
+  zh-CN: |-
+    # 厂长调研
+
+    调用 `research.fetch`、`research.search` 或 `research.browser.*` 前阅读本文件。
+    `research.browser.open` 接受纯文本 HTTPS 网址。`accountId` 可选，省略时使用匿名配置。需要登录状态时先查 `factory.resources`，将匹配的 `browser_account` 的 items[].id 填入 accountId。
+    运行 `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` 或调用助手 API。禁止传入 Markdown 链接或通过无关的 CLI 调用。
+    通过邮箱助手使用已登记的调研操作，保留每次回执中的来源、状态、错误码、能否重试和替代路径。
+    来源不可用时按回执的替代路径继续。不可重试的错误必须先修正参数。来源访问失败不代表调研完成。
+  en-US: |-
+    # Foreman research
+
+    Read this file before `research.fetch`, `research.search` or `research.browser.*`.
+    For `research.browser.open`, pass a plain HTTPS URL. `accountId` is optional. Omit it for an anonymous browser profile. When a logged-in profile is required, read `factory.resources` and copy the matching `browser_account` items[].id into accountId.
+    Use `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` or the helper API. Do not send a Markdown link or invoke the operation through an unrelated CLI.
+    Use the registered research operation through the mailbox helper. Preserve the source, status, error code, retryability and fallback path from each response.
+    When a source fails, follow the returned fallback path. A non-retryable error requires corrected arguments before another call. Do not treat a source failure as a completed research result.

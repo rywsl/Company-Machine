@@ -19,11 +19,11 @@ Launch via `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.script.start 
 
 ## Create reusable work
 
-Implement the repeated operations, validation, delivery and recovery in Bun. Pass raw parameters at launch. Test representative inputs and interruptions without external effects. Call `operator.skill.save` with `{key,summary,applicability,files:[{path,content}]}`. Include `SKILL.md` describing inputs, entry, effects and recovery, the complete executable, helpers and regression tests as needed. Use lowercase relative paths except for `SKILL.md`. Keep run data, local paths and credentials out of skills. Promotion requires independent use and accepted production output.
+Implement the repeated operations, validation, delivery and recovery in Bun. Pass raw parameters at launch. Honor the selected skill input schema. For a new program, decode structured field references into typed inputs, e.g. items=[3,2,3] becomes {"items":[3,2,3]}. Never double encode or preprocess. Test representative inputs and interruptions without external effects. Call `operator.skill.save` with `{key,summary,applicability,files:[{path,content}]}`. Include `SKILL.md` describing inputs, entry, effects and recovery, the complete executable, helpers and regression tests as needed. Use lowercase relative paths except for `SKILL.md`. Keep run data, local paths and credentials out of skills. Promotion requires independent use and accepted production output.
 
 ## Program protocol
 
-For a single delivery to the primary Machine prefer `script.deliver`. Pass its outcome directly to `script.finish`. It checks current receipts, calls only for outstanding work, verifies delivery and returns `waiting` for known throttling or timeouts. This example forwards input to a single declared tool. Implement the actual work in the program and pass its result as `input`.
+For a single delivery to the primary Machine prefer `script.deliver`. Pass its outcome directly to `script.finish`. It checks current receipts, calls only for outstanding work, verifies delivery and returns `waiting` for known throttling or timeouts. A nonempty outstanding field means delivery is still due. Do not preempt the helper with a separate receipt check or early exit. This example forwards input to a single declared tool. Implement the actual work in the program and pass its result as `input`.
 
 ```ts
 import { pathToFileURL } from "node:url"

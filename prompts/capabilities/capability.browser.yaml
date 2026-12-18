@@ -1,0 +1,74 @@
+id: capability.browser
+version: 2
+metadata:
+  role: operator
+  name: 浏览器会话与浏览器 Machine
+  category: capability
+description:
+  scenario: 工位需要操作授权网页、申请登录、处理暂停中的浏览器调用或观察页面状态。
+  purpose: 区分会话、暂停中的 Machine、独立调研和登录授权。
+  expected_effect: 按授权范围继续原调用，保留跨步骤回执，避免重复申请和重复操作。
+behavior:
+  expected:
+    - 先核对来源与现有授权，再选择本轮可用操作。
+  prohibited:
+    - 用文本索取登录信息，或者在未核实回执前重复有副作用的操作。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.session.list, browser.session.observe, browser.session.step, browser.session.captcha, browser.session.capabilities, browser.authorization.request, machine.browser.observe, machine.browser.step, machine.browser.repair, machine.browser.captcha, machine.browser.capabilities, machine.call, browser.research.open, browser.research.observe, browser.research.step, browser.research.screenshot, browser.research.close, browser.session.watch, machine.browser.watch, browser.watch.next, browser.watch.nextNotice, browser.watch.frame, browser.watch.notify, browser.watch.unmount]
+  context: [machineActions, sessionActions]
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 按角色和提示词语言挂载契约
+    - path: backend/src/operator-machines.ts
+      symbol: operatorMachines
+      purpose: 在当前工位领取权范围内执行 Machine 和浏览器请求
+    - path: backend/src/operator-browser-login.ts
+      symbol: operatorLoginArguments
+      purpose: 校验网页授权申请
+    - path: backend/src/browser-capabilities.ts
+      symbol: browserCapabilities
+      purpose: 返回浏览器能力、批次限制和操作参数
+content:
+  zh-CN: |-
+    先筛选 browser.session.list 中 origin 与目标完全一致的授权。禁止对其他来源的 sessionId 发起任何探测。已有同源会话显示登录页时，使用 reauthorize:true 和新的 requestId 重新申请。
+    kind=browser 的 Machine 使用已授权的 Chrome 账号。machine.call 返回 status=completed 或 status=needs_agent。遇到 needs_agent 时保留原 machineId、requestId、input 和 UnitRun。先用 machine.browser.observe 检查现有标签页，再用 machine.browser.step 传入 step 继续，成功后用 machine.browser.repair 和 verify 将观察到的有效步骤保存为修订。
+    浏览器 Machine 因 reason=captcha 暂停时，在同一次工位尝试中处理。用 machine.browser.captcha 的 action {type:'scan'} 读取可见验证，再用 {type:'look'} 读取裁剪图片与 coordinateSpace。用 cssPerImagePixel 换算图片像素，captcha-region 截图还要加上 origin。验证已过期或重新验证入口用 {type:'open'}，点选用 {type:'clickAt'}，滑块用 {type:'drag'}，图片验证码用 {type:'fill'}，确认用 {type:'commit'}。失败后重新扫描、观察和操作。动作仅限可见验证区域，不写入操作配方。
+    验证消失后，用原 UnitRun、machineId、requestId 和 input 再次调用 machine.call 继续。不要新建 UnitRun 或省略 input，平台将不同 UnitRun 视为新调用，原输入缺失时返回 BROWSER_MACHINE_CALL_CONFLICT。uncertainStep 为 true 时保留待确认的业务回执，核实后再继续。平台不会自动转交给人。
+    已核验的工位会话出现验证码时，用 browser.session.captcha 和相同动作结构。操作仅限可见验证区域，登录授权卡的路径不变。
+    步骤示例包括 {"type":"click","selector":"#submit","receipt":{"origin":"https://service.example","selector":"#receipt"}}、{"type":"fill","selector":"#name","input":"name"}、{"type":"press","key":"Enter","selector":"#name"}、{"type":"navigate","url":"https://service.example/form"} 和 {"type":"waitFor","selector":"#ready"}。fill 从原 input 中读取指定字段。验证条件包含 origin、selector 和可选的 pathPrefix、text。有副作用的操作要设置业务回执。
+    先查 browser.session.list。复用来源完全一致的已授权会话。通过 browser.session.observe 和 {"sessionId":"<返回的标识>"} 检查对应页面。用 browser.session.step 传入 sessionId 和 action，在获批站点内导航、点击、填写文本、按键、等待选择器或读取可见文本。
+    需要登录且没有有效授权会话时，立即调用 browser.authorization.request，参数示例为 {"name":"SITE_BROWSER","entry":"https://example.org/login","purpose":"读取用户要求的结果"}。使用实际站点、稳定的 ASCII 绑定名和不含查询参数及片段的 HTTPS 网址。若还需授权 Machine，附上 machineId。受理后停止，平台直接打开登录卡。恢复时使用 browser.session.list。禁止通过文本索取 Cookie、二维码内容或凭据。
+    若回执为 status=available，直接使用返回的 sessionId。若会话仍呈现登录页，加上 reauthorize:true 和新的 requestId 再次申请。传输重试须复用相同 requestId。
+    用 browser.session.list 返回的 sessionId 调用 browser.session.capabilities，或用 machineId 调用 machine.browser.capabilities。按回执中的操作和必填字段执行。处理暂停中的 Machine 时保留 machine.call 的 requestId 和 input。
+    会话操作包括 {{sessionActions}}
+    Machine 操作包括 {{machineActions}}
+    从 machine.mjs 导入 browserPage。已授权会话使用 browserPage({sessionId})，暂停的 Machine 使用 browserPage({machineId,requestId,input})。页面支持 capabilities()、step(action)、snapshot()、evaluate(expression)、waitFor(selector,{timeoutMs})、screenshot() 和 watch(handler)。
+    page.batch(actions) 在同一目标上执行 1 至 16 个操作，返回 {results,durationsMs,durationMs}。派发窗口为 30 秒，结果最多 768 KiB。按需包含 {type:'snapshot'} 或 {type:'script',expression}。保持对应会话或 Machine 的步骤格式与回执。遇错停止批次。重试不确定的写操作前先核对回执。
+    调研时用公开的 HTTPS 网址调用 browser.research.open。需要已登录的工作台账号时可传入 factory.resources 中的 accountId。将返回的 sessionId 用于 browser.research.observe、browser.research.step 和 browser.research.screenshot。除常规操作外，允许在公开来源范围内使用 CDP 和脚本。完成后用 browser.research.close 关闭。调研复用浏览器工作台的 Chrome 实例和选定账号配置，标签页由工位租约保护。
+    需要原始分辨率图片时，调用 browser.session.observe 或 machine.browser.observe 并传入 screenshot:true。以 MAO_OPERATOR_MAILBOX 为根读取 attachment.path。图片仅属于当前尝试。完整视口截图还会返回 coordinateSpace。
+    在沙箱中从 machine.mjs 导入 mountVisualWatcher。传入 {sessionId} 或 {machineId,requestId,input} 和自己的异步处理函数。处理函数接收 {screenshot,notify,request,watchId,sequence}，可加载已挂载的项目代码、保留状态、检查图片或调用获授权的 Machine。screenshot() 返回本地 PNG 路径，notify(message) 写入工位私有通知。用 watch.notices({signal}) 接收通知，用 await watch.close() 解除挂载。
+    任何语言的程序都能调用 browser.session.watch 或 machine.browser.watch。使用 browser.watch.next 和 watchId、after（初值 0）等待变化，下次等待传回收到的 seq。browser.watch.nextNotice 使用独立通知游标。browser.watch.frame、browser.watch.notify 和 browser.watch.unmount 使用同一 watchId。各次尝试的文件也可供原生目录监听器使用。
+  en-US: |-
+    Filter browser.session.list by exact target origin before any session operation. Never probe another origin. If an existing matching session shows a login page, request authorization with reauthorize:true and a new requestId.
+    A Machine with kind=browser uses an authorized Chrome account. machine.call returns status=completed or status=needs_agent. For needs_agent, keep the original machineId, requestId, input and UnitRun. Use machine.browser.observe to inspect the existing tab, machine.browser.step with a step to continue, then machine.browser.repair with verify to save the observed successful steps as a revision.
+    When a browser Machine pauses with reason=captcha, solve it from this same Operator attempt. Use machine.browser.captcha with action {type:'scan'} to read the visible challenge, then {type:'look'} for a cropped CAPTCHA image and coordinateSpace. Convert image pixels with cssPerImagePixel (and add origin for a captcha-region image). Use {type:'open'} for an expired verification or revalidation gate, {type:'clickAt'} for point selection, {type:'drag'} for a slider, {type:'fill'} for an image code, and {type:'commit'} to confirm. Repeat scan/look/actions after a failed attempt. Captcha actions are bounded to the visible CAPTCHA area and are not recorded in the recipe.
+    After the CAPTCHA is gone, resume by calling machine.call again with the same UnitRun, machineId, requestId and input. Do not start a new UnitRun and do not omit input: the platform treats a different UnitRun as a new call and returns BROWSER_MACHINE_CALL_CONFLICT when the original input is missing. When uncertainStep is true, keep the pending business receipt and confirm it before continuing. The platform never escalates to a person automatically.
+    Use browser.session.captcha with the same action shape when a verified Operator session shows a CAPTCHA. It only acts on the visible challenge area and does not change the login authorization card path.
+    Steps include {"type":"click","selector":"#submit","receipt":{"origin":"https://service.example","selector":"#receipt"}}, {"type":"fill","selector":"#name","input":"name"}, {"type":"press","key":"Enter","selector":"#name"}, {"type":"navigate","url":"https://service.example/form"}, and {"type":"waitFor","selector":"#ready"}. A fill step reads the named field from the original input. A verification condition contains origin, selector, and optional pathPrefix and text. Use a business receipt for side effects.
+    Check browser.session.list first. Reuse an authorized session for the exact origin. Use browser.session.observe with {"sessionId":"<returned id>"} to inspect its tab. Use browser.session.step with sessionId and an action to navigate within the approved site, click, fill with text, press a key, wait for a selector, or read visible text.
+    When login is required and no working authorized session exists, immediately call browser.authorization.request with {"name":"SITE_BROWSER","entry":"https://example.org/login","purpose":"Read the requested results"}. Use the real site, a stable ASCII binding name and a clean HTTPS URL without query or fragment. If an additional Machine grant is required include machineId. Stop on acceptance. The platform opens a login card directly. On resume use browser.session.list. Never ask for cookies, QR contents or credentials in text.
+    If the response has status=available, use its sessionId now. If that session still shows the login page, repeat the request with reauthorize:true and a new requestId. Reuse the same requestId on transport retries.
+    Call browser.session.capabilities with sessionId from browser.session.list, or machine.browser.capabilities with machineId. Follow the returned actions and required fields. For a paused Machine keep requestId and input from machine.call.
+    Session operations: {{sessionActions}}
+    Machine operations: {{machineActions}}
+    Import browserPage from machine.mjs. Use browserPage({sessionId}) for an authorized session or browserPage({machineId,requestId,input}) for a paused Machine. The page supports capabilities(), step(action), snapshot(), evaluate(expression), waitFor(selector,{timeoutMs}), screenshot() and watch(handler).
+    page.batch(actions) runs 1 to 16 actions on the same target and returns {results,durationsMs,durationMs}. Dispatch window 30s, results up to 768 KiB. Include {type:'snapshot'} or {type:'script',expression} where useful. Keep the correct session or Machine step shape and receipts. Batches stop on errors. Check receipts before repeating any uncertain write.
+    For research, call browser.research.open with a public HTTPS url and optionally accountId from factory.resources when a logged-in workbench account is required. Use the returned sessionId with browser.research.observe, browser.research.step and browser.research.screenshot. Supported steps include the common actions plus CDP and script commands within the public origin scope. Close the session with browser.research.close when finished. Research reuses the Browser Workbench Chrome instance and selected account profile, while its tab remains protected by an Operator lease.
+    For a native-resolution image, pass screenshot:true to browser.session.observe or machine.browser.observe. Read attachment.path relative to MAO_OPERATOR_MAILBOX. Images are private to this attempt. The response also includes coordinateSpace for full-viewport screenshots.
+    Import mountVisualWatcher from machine.mjs in your sandbox. Pass {sessionId} or {machineId,requestId,input}, and your own async handler. The handler receives {screenshot,notify,request,watchId,sequence}. It may load code from a mounted version of a project, retain state, inspect the image, or call a granted Machine. screenshot() returns a local PNG path. notify(message) writes a private notice for the Operator. Use watch.notices({signal}) to receive notifications and await watch.close() to detach.
+    Programs in any language can call browser.session.watch or machine.browser.watch. Wait for a change using browser.watch.next with watchId and after (initially 0); pass the returned seq in the next wait. browser.watch.nextNotice uses an independent notice cursor. Use browser.watch.frame, browser.watch.notify and browser.watch.unmount for the same watchId. The per-attempt files are also available to native directory watchers.

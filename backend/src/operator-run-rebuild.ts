@@ -7,30 +7,32 @@ import { buildInClause, type SqlDialect } from "./sql";
 import type { StateDatabase, AsyncStateDatabase } from "./state-database";
 import { sqliteEventRunId } from "./sqlite-event-log";
 import { readBusinessArchitecture } from "./production-architecture";
+import { getActivePlatformSettings, type PlatformLocale } from "./platform-settings";
+import { renderPrompt } from "./prompt-library";
 
 const messages = {
-  REQUIRED: "主 Machine 绑定已更换，原运行仍绑定旧版本。请在本轮使用 business.run.rebuild，沿用原运行、工位和尝试编号。",
-  UNAVAILABLE: "请在当前仍待处理的故障、主 Machine 申请或已授权登录的资源轮次中操作，核对项目、运行和尝试编号。",
-  UNCHANGED: "主 Machine 尚未更换。请在发布并绑定新的主 Machine 后重建，同一版本的执行故障可使用原运行重试。",
-  UNSAFE: "原运行已有执行或外部交付记录，或关联其他生产任务。请先核对影响，不能自动重建。",
-  INCOMPATIBLE: "新旧生产单元、端口或验收要求不兼容，或新的主 Machine 尚未就绪。请核对已发布架构。",
-  INPUT_INVALID: "原始输入缺失、已失效或无法按原端口绑定，请核对物料与输入契约。",
+  REQUIRED: "foreman.feedback-run-required",
+  UNAVAILABLE: "foreman.feedback-run-unavailable",
+  UNCHANGED: "foreman.feedback-run-unchanged",
+  UNSAFE: "foreman.feedback-run-unsafe",
+  INCOMPATIBLE: "foreman.feedback-run-incompatible",
+  INPUT_INVALID: "foreman.feedback-run-input-invalid",
 };
 
 export class RunRebuildError extends Error {
   readonly code: string;
-  constructor(reason: keyof typeof messages) {
-    super(messages[reason]);
+  constructor(readonly reason: keyof typeof messages, locale: PlatformLocale = getActivePlatformSettings().promptLocale) {
+    super(renderPrompt(messages[reason], locale));
     this.code = "RUN_REBUILD_" + reason;
   }
 }
 
-export function rebuildRejection(error: unknown) {
-  if (error instanceof RunRebuildError) return error;
-  if (error instanceof BusinessRunContractError) return new RunRebuildError("INCOMPATIBLE");
-  if (error instanceof BusinessRunParameterError) return new RunRebuildError("INPUT_INVALID");
+export function rebuildRejection(error: unknown, locale?: PlatformLocale) {
+  if (error instanceof RunRebuildError) return locale ? new RunRebuildError(error.reason, locale) : error;
+  if (error instanceof BusinessRunContractError) return new RunRebuildError("INCOMPATIBLE", locale);
+  if (error instanceof BusinessRunParameterError) return new RunRebuildError("INPUT_INVALID", locale);
   if (error instanceof Error && ["FACTORY_LINE_SCOPE_REQUIRED", "BUSINESS_SYSTEM_DISABLED", "BUSINESS_ACCEPTANCE_REQUIRED",
-    "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED", "BUSINESS_INPUT_CONTRACT_MISSING"].includes(error.message)) return new RunRebuildError("UNAVAILABLE");
+    "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED", "BUSINESS_INPUT_CONTRACT_MISSING"].includes(error.message)) return new RunRebuildError("UNAVAILABLE", locale);
   throw error;
 }
 
@@ -71,7 +73,8 @@ export const rebuildUnits = "SELECT * FROM unit_runs WHERE run_id=? ORDER BY uni
 export const rebuildLink = "SELECT * FROM operator_run_rebuilds WHERE source_run_id=?";
 export async function replacedRunConflict(db: StateDatabase | AsyncStateDatabase, id: string) {
   const link = await db.query<RebuildLink>(rebuildLink).get(id);
-  if (link) return { code: "RUN_ALREADY_REBUILT", replacementRunId: link.run_id, message: "该运行已重建，请在关联的新运行中继续处理。" };
+  if (link) return { code: "RUN_ALREADY_REBUILT", replacementRunId: link.run_id,
+    message: renderPrompt("shared.run-already-rebuilt", getActivePlatformSettings().uiLocale) };
 }
 
 export async function readRunBindings(db: StateDatabase | AsyncStateDatabase, runId: string, unitIds: string[]) {

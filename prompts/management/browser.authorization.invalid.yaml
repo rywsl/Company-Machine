@@ -1,0 +1,31 @@
+id: management.browser.authorization.invalid
+version: 1
+metadata:
+  role: foreman
+  name: 授权参数或规则无效
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告授权参数或规则无效。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 复查授权模式、HTTPS 地址和验证规则。
+behavior:
+  expected:
+    - 复查授权模式、HTTPS 地址和验证规则
+  prohibited:
+    - 使用不存在的扫码模式
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceResponseError
+      purpose: 将已知资源错误码映射为不含敏感数据的说明
+content:
+  zh-CN: |-
+    请核对授权类型、官方 HTTPS 地址和验证规则。扫码登录使用 mode=web 和 entry。
+  en-US: |-
+    Check the authorization mode, official HTTPS URL and verification rules. For QR login use mode=web and entry.

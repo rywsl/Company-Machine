@@ -1,0 +1,42 @@
+id: foreman.skill-diagnostics
+version: 1
+metadata:
+  role: foreman
+  name: 核验工具故障
+  category: skill
+description:
+  scenario: Harness 工具、管理邮箱或外部调研操作失败。
+  purpose: 从本轮诊断记录中确定故障发生的位置。
+  expected_effect: 区分 Harness 审核、平台拒绝和普通工具故障。
+behavior:
+  expected:
+    - 查阅诊断回执后再作判断。
+  prohibited:
+    - 依据进程退出码或缺失的响应文件推断成功。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: [mao-foreman]
+  capabilities: [foreman.diagnostics.get]
+  context: []
+  code:
+    - path: backend/src/foreman-skill.ts
+      symbol: writeForemanSkill
+      purpose: 按需挂载厂长技能文件
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 校验厂长本轮获准的操作和请求参数
+content:
+  zh-CN: |-
+    # 厂长诊断
+
+    Harness 工具、邮箱操作或外部调研调用失败时读取本文件。
+    用空对象调用 `foreman.diagnostics.get`，依据回执区分 Harness 审核、MAO 邮箱拒绝和普通工具故障。
+    不要从进程退出码或缺失的响应文件推断操作成功。
+  en-US: |-
+    # Foreman diagnostics
+
+    Read this file when a Harness tool, mailbox operation or external research call fails.
+    Call `foreman.diagnostics.get` with an empty object. Use its receipts to distinguish Harness review, MAO mailbox denial and ordinary tool failure.
+    Do not infer a successful operation from a process exit code or from a missing response file.

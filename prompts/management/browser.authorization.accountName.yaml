@@ -1,0 +1,34 @@
+id: management.browser.authorization.accountName
+version: 1
+metadata:
+  role: foreman
+  name: 新浏览器账号名称
+  category: parameter
+description:
+  scenario: 厂长查看资源工具参数时需要确认新浏览器账号名称。
+  purpose: 说明字段用途及取值范围。
+  expected_effect: 创建新账号时提供显示名。
+behavior:
+  expected:
+    - 创建新账号时提供显示名
+  prohibited:
+    - 漏填新账号名称
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceSchemas
+      purpose: 按语言生成资源参数说明并沿用条件约束
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    创建新账号时必填
+  en-US: |-
+    Required when creating a new account

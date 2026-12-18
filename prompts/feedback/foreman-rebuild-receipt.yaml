@@ -1,0 +1,29 @@
+id: foreman.feedback-rebuild-receipt
+version: 1
+metadata:
+  role: foreman
+  name: "重建回执缺失"
+  category: feedback
+description:
+  scenario: "平台未能核对重建回执中的原尝试、替换运行或业务图。"
+  purpose: "说明重建回执缺失涉及的操作约束和后续处理。"
+  expected_effect: "先检查运行记录，保留重建状态待核对。"
+behavior:
+  expected: ["先检查运行记录，保留重建状态待核对。"]
+  prohibited: ["将不完整回执作为重建成功证据。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run.rebuild", "business.run.show"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    重建回执缺少原尝试、新运行或业务图标识，须先核对运行记录。
+  en-US: |-
+    The rebuild receipt lacks the original attempt, new run or business graph identifier. Check the run records first.

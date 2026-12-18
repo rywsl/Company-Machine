@@ -1,0 +1,29 @@
+id: foreman.feedback-resource-rebuild
+version: 1
+metadata:
+  role: foreman
+  name: "原资源申请重建"
+  category: feedback
+description:
+  scenario: "处理资源申请时试图启动独立运行。"
+  purpose: "说明原资源申请重建涉及的操作约束和后续处理。"
+  expected_effect: "绑定变更后，按原任务关联信息安全重建。"
+behavior:
+  expected: ["绑定变更后，按原任务关联信息安全重建。"]
+  prohibited: ["新开运行绕开重放限制。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run.rebuild"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    资源申请轮次只能处理原申请。若主 Machine 绑定已更换，请用 business.run.rebuild 关联原运行、工位和尝试编号。
+  en-US: |-
+    A resource request turn can handle only its original request. If the primary Machine binding changed, use business.run.rebuild with the original run, UnitRun and attempt.

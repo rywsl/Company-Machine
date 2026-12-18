@@ -6,7 +6,7 @@ import type { SourceReleaseRegistration } from "./factory-release-builder";
 import type { ManagedDatabase } from "./sqlite";
 
 const pathPattern = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,220}$/;
-const forbidden = /^(?:deploy\/|tools\/|spec\/mrl\/constitution\/|\.github\/|package\.json$|bun\.lock$|frontend\/package\.json$|backend\/src\/(?:factory-(?:source-candidates|maintenance|release-builder|releases)|constitution-(?:authority|governance)|cli|management-capabilities|foreman-mailbox)\.ts$)/i;
+const forbidden = /^(?:deploy\/|prompts\/|evals\/|tools\/|spec\/mrl\/constitution\/|\.github\/|package\.json$|bun\.lock$|frontend\/package\.json$|backend\/src\/(?:prompt-[a-z-]+|factory-(?:source-candidates|maintenance|release-builder|releases)|constitution-(?:authority|governance)|cli|management-capabilities|foreman-mailbox)\.ts$)/i;
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}$/;
 const encoder = new TextEncoder();
 const digestPattern = /^sha256:[a-f0-9]{64}$/;

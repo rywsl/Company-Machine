@@ -11,6 +11,10 @@
 - 实现：`backend/src/machine-call-receipt.ts#verifyRegistration`
 
 - 实现：`backend/src/platform-contract.ts#writePlatformContract`
+- 实现：`backend/src/platform-contract.ts#platformPromptFiles`
+- 实现：`backend/src/platform-contract.ts#platformPromptIds`
+- 实现：`backend/src/platform-contract.ts#platformAuthorityId`
+- 实现：`backend/src/foreman-skill.ts#writeForemanSkill`
 - 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
 - 实现：`backend/src/operator-machine-client.mjs#deliver`
 - 实现：`backend/src/operator-program.ts#operatorExecution`
@@ -47,6 +51,8 @@
 
 ## 5. 行为
 
+`platformPromptFiles` 根据角色与提示词语言生成相对路径和文件正文，动态写入该角色的权限说明以及当前支持的浏览器操作名。实际挂载和按需评测共用同一渲染入口。厂长另获 `contract/foreman/` 与邮箱助手，Operator 和脚本使用 `machine.mjs`。脚本接管后沿用工位邮箱的语言设置，原邮箱不再具有交付权。平台提供的文字说明不替代工具授权或业务回执。
+
 主 Machine 绑定更换后，重建回执返回新运行 `id`、`status`、`graphReleaseId`、`idempotent` 以及原尝试的 `sourceRunId`、`sourceUnitRunId`、`sourceAttempt`。同一尝试的重复请求复用关联运行。邮箱写出已提交且来源匹配的回执后结束本轮，后续验收交回平台。调度受理不代表业务产物已经通过验收。
 
 1. 厂长用 `business.machine.publish` 指定 `systemId`、`projectId`、`sourceId`、`name` 和相对 `entrypoint`，可声明 `tools` 和 `usage`。发布固定源码，指定同一 `unitId` 更新时沿用共享状态。
@@ -76,6 +82,9 @@
 质检授权、尝试或独立性核对失败返回 `AUTHORED_MACHINE_REVIEW_FORBIDDEN`。质检返回业务产物时拒绝提交并报告 `AUTHORED_MACHINE_REVIEW_PRODUCTS`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/foreman-skill.test.ts#mounted MAO role files match the evaluation context in both prompt locales`
+- 验收：`backend/tests/harness.test.ts#Foreman platform contract prioritizes declared business operations over environment discovery`
 
 - 验收：`backend/tests/operator-machine-client.test.ts#single delivery checks receipts before and after calling the primary Machine and respects retry hints`
 - 验收：`backend/tests/operator-skills.test.ts#Operator methodology and script receipts support event-driven handoff`

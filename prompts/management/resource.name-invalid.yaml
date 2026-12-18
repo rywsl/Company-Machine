@@ -1,0 +1,31 @@
+id: management.resource.name-invalid
+version: 1
+metadata:
+  role: foreman
+  name: 绑定名无效
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告绑定名无效。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 使用信号中的资源绑定名。
+behavior:
+  expected:
+    - 使用信号中的资源绑定名
+  prohibited:
+    - 猜测资源名称
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.resource.resolve, external.resource.resolve, business.resource.bind, external.resource.bind, business.resource.revoke, external.resource.revoke, factory.resources, browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceResponseError
+      purpose: 将已知资源错误码映射为不含敏感数据的说明
+content:
+  zh-CN: |-
+    请使用该信号申请的资源绑定名。
+  en-US: |-
+    Use the resource binding name requested by this signal.

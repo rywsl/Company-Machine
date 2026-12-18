@@ -1,0 +1,46 @@
+schema_version: 1
+locales:
+  default: zh-CN
+  supported: [zh-CN, en-US]
+
+# 按声明顺序组装角色正文。when 条件取交接时的平台事实，列表值为任选其一。
+# 各文件的 activation.all 继续约束上下文，省略条件表示始终启用。
+# 只有已授权的角色能使用对应工具。这里的声明不授予工具权限。
+roles:
+  foreman:
+    description: 厂长根据授权进行规划、执行、诊断或只读汇报。
+    facts: [mode, mailbox, container, mounted, intake, authored, development]
+    task: foreman.task-layout
+    contract:
+      - {id: foreman.readOnlyContract, when: {mode: result}}
+      - {id: foreman.planContract, when: {mode: plan}}
+      - {id: foreman.contract, when: {mode: execute}}
+      - {id: foreman.diagnosis, when: {mode: execute}}
+      - {id: foreman.trustedContainer, when: {mode: execute, container: true}}
+      - {id: foreman.platformContract, when: {mode: execute, mounted: true}}
+      - {id: foreman.mailboxContract, when: {mode: [execute, plan], mailbox: true}}
+      - {id: foreman.nativeBusinessContract, when: {mode: execute, mailbox: false}}
+      - {id: foreman.businessSequence, when: {mode: execute, mailbox: false, intake: true}}
+      - {id: foreman.nativeRegistrationContract, when: {mode: execute, mailbox: false, intake: false}}
+      - {id: foreman.workspace, when: {mode: execute, mailbox: true, authored: true}}
+      - {id: foreman.machine-development, when: {mode: execute, mailbox: true, development: true}}
+      - {id: foreman.diagnosticsContract, when: {mailbox: true}}
+      - {id: foreman.experience, when: {mode: [execute, plan], mailbox: true}}
+  operator:
+    description: 工位按本次任务、托管能力、回执和程序状态选择执行路径。
+    facts: [mode, mailbox, machines, skills, pinned, trial, feedback, resuming, execution.nextAction]
+    task: operator.task-layout
+    contract:
+      - {id: operator.contract, when: {mode: production}}
+      - {id: operator.developerContract, when: {mode: developer}}
+      - {id: capability.machine-pointer, when: {mailbox: true, machines: true}}
+      - {id: capability.tools-pointer, when: {mailbox: true}}
+      - {id: operator.experience, when: {skills: true}}
+      - {id: operator.pinned, when: {skills: true, pinned: true}}
+      - {id: operator.skillTrial, when: {skills: true, trial: true}}
+      - {id: operator.permissionFeedback, when: {feedback: true}}
+      - {id: operator.resume, when: {resuming: true}}
+      - {id: operator.prepare-script, when: {skills: true}}
+      - {id: operator.script-repair, when: {skills: true}}
+      - {id: operator.diagnose, when: {skills: true}}
+      - {id: operator.received, when: {skills: true}}

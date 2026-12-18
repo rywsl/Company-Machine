@@ -1,0 +1,31 @@
+id: capability.error-mailbox
+version: 1
+metadata:
+  role: operator
+  name: 工位邮箱操作不可用
+  category: feedback
+description:
+  scenario: 当前工位邮箱没有请求的操作。
+  purpose: 解释工位邮箱操作不可用时需要处理的问题。
+  expected_effect: 检查本轮可用的角色和能力。
+behavior:
+  expected:
+    - 检查本轮可用的角色和能力。
+  prohibited:
+    - 把未知操作当作已经受理。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: openOperatorMailbox
+      purpose: 读取工具请求并返回结构化回执
+content:
+  zh-CN: |-
+    工位不支持此操作。
+  en-US: |-
+    This Operator does not support this operation.

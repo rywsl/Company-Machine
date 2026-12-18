@@ -1,0 +1,29 @@
+id: foreman.feedback-project-publish
+version: 1
+metadata:
+  role: foreman
+  name: "发布项目源码"
+  category: feedback
+description:
+  scenario: "发布项目时参数缺失或项目不在当前轮范围。"
+  purpose: "说明发布项目源码涉及的操作约束和后续处理。"
+  expected_effect: "核对授权项目、工作区目录和源码参数。"
+behavior:
+  expected: ["核对授权项目、工作区目录和源码参数。"]
+  prohibited: ["跨范围发布项目或覆盖错误版本。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["project.source.publish"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    发布需要当前轮范围内的项目、工作区源码目录与有效的来源参数
+  en-US: |-
+    Publishing requires an in-scope project, a workspace source directory and valid source parameters.

@@ -1,0 +1,29 @@
+id: foreman.feedback-run-required
+version: 1
+metadata:
+  role: foreman
+  name: 主 Machine 已换绑
+  category: diagnostic
+description:
+  scenario: 处理运行恢复请求时发现主 Machine 已换绑。
+  purpose: 说明本次操作的限制及后续处理范围。
+  expected_effect: 按原尝试重建运行。
+behavior:
+  expected: [按原尝试重建运行]
+  prohibited: [重复调度冻结的旧绑定]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.rebuild, business.run.retry]
+  context: []
+  code:
+    - path: backend/src/operator-run-rebuild.ts
+      symbol: RunRebuildError
+      purpose: 将重建错误映射到稳定代码及本地化反馈
+content:
+  zh-CN: |-
+    主 Machine 绑定已更换，原运行仍绑定旧版本。请在本轮使用 business.run.rebuild，沿用原运行、工位和尝试编号。
+  en-US: |-
+    The primary Machine binding changed. The original run is still bound to the old version. Use business.run.rebuild in this turn with the original runId, unitRunId and attempt.

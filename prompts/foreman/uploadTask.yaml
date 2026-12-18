@@ -1,0 +1,42 @@
+id: foreman.uploadTask
+version: 1
+metadata:
+  role: foreman
+  name: 已上传本地项目
+  category: workspace
+description:
+  scenario: 用户已经通过本地项目请求上传项目文件。
+  purpose: 让厂长读取临时项目并在批准后登记选定源码。
+  expected_effect: 保留用户原有目标，使用独立的源码工作区完成登记。
+behavior:
+  expected:
+    - 检查文件并遵守本轮已有授权
+  prohibited:
+    - 计划阶段未经批准发布源码
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [project.register, project.source.publish]
+  context: [sources]
+  code:
+    - path: backend/src/foreman-sources.ts
+      symbol: ForemanSources
+      purpose: 准备已授权来源并生成安全的项目事实
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 在有效授权内提供厂长工具和操作回执
+content:
+  zh-CN: |-
+
+
+    用户已在本次对话上传本地项目（临时只读目录）
+    {{sources}}
+    直接检查这些文件，沿用原需求和授权。获准搭建时，将需要的源码复制到 MAO_FOREMAN_WORKSPACE 的独立子目录，以该子目录为 workspaceDir 调用 project.register 或 project.source.publish。计划模式下等待批准。
+  en-US: |-
+
+
+    Local projects uploaded in this conversation (temporary read-only directories)
+    {{sources}}
+    Inspect the files and continue the original request within its grants. When authorized, copy the needed sources into a separate subdirectory of MAO_FOREMAN_WORKSPACE and use it as workspaceDir for project.register or project.source.publish. In plan mode, await approval.

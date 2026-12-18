@@ -1,0 +1,29 @@
+id: foreman.feedback-run-unavailable
+version: 1
+metadata:
+  role: foreman
+  name: 重建申请不可用
+  category: diagnostic
+description:
+  scenario: 处理运行恢复请求时发现重建申请不可用。
+  purpose: 说明本次操作的限制及后续处理范围。
+  expected_effect: 核对原轮次和项目范围。
+behavior:
+  expected: [核对原轮次和项目范围]
+  prohibited: [在无关轮次重建运行]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.rebuild, business.run.retry]
+  context: []
+  code:
+    - path: backend/src/operator-run-rebuild.ts
+      symbol: RunRebuildError
+      purpose: 将重建错误映射到稳定代码及本地化反馈
+content:
+  zh-CN: |-
+    请在当前仍待处理的故障、主 Machine 申请或已授权登录的资源轮次中操作，核对项目、运行和尝试编号。
+  en-US: |-
+    Check the project, run and attempt. Act only in the pending fault turn, primary Machine request turn or resource turn with confirmed login authorization.

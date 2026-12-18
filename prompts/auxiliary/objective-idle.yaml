@@ -1,0 +1,32 @@
+id: foreman.objective-idle
+version: 1
+metadata:
+  role: foreman
+  name: 禁止派发任务的目标计划
+  category: auxiliary
+description:
+  scenario: 当前目标周期仅允许观察和报告。
+  purpose: 约束计划中的决定与派发内容。
+  expected_effect: 厂长不生成新的候选或工作任务。
+behavior:
+  expected: [选择 idle 或 blocked]
+  prohibited: [创建或派发工作任务]
+activation:
+  all: [{field: workEnabled, equals: 'false'}]
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/async-coordinators.ts
+      symbol: runObjectivePlan
+      purpose: 根据工作区和授权选择目标规划指令
+    - path: backend/src/objective-plan.ts
+      symbol: validateObjectivePlan
+      purpose: 校验目标计划、输入引用及任务授权
+content:
+  zh-CN: |-
+    disposition 只能为 idle 或 blocked，candidates、selected 和 tasks 均为空数组。
+  en-US: |-
+    Set disposition to idle or blocked only. Use empty arrays for candidates, selected and tasks.

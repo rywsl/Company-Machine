@@ -1,0 +1,31 @@
+id: management.resource.signal-unavailable
+version: 1
+metadata:
+  role: foreman
+  name: 原资源信号不可用
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告原资源信号不可用。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 回到仍在等待的原资源申请轮次处理。
+behavior:
+  expected:
+    - 回到仍在等待的原资源申请轮次处理
+  prohibited:
+    - 在普通消息或其他轮次办理
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.resource.resolve, external.resource.resolve, business.resource.bind, external.resource.bind, business.resource.revoke, external.resource.revoke, factory.resources, browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceResponseError
+      purpose: 将已知资源错误码映射为不含敏感数据的说明
+content:
+  zh-CN: |-
+    请在原资源申请所属的厂长轮次处理仍在等待的申请。普通消息和其他轮次无法代办。
+  en-US: |-
+    Handle the pending request in its original Foreman resource request turn. Ordinary messages and other turns cannot handle it.

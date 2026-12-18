@@ -1,0 +1,40 @@
+id: capability.feedback
+version: 1
+metadata:
+  role: foreman
+  name: 产物反馈与修订
+  category: capability
+description:
+  scenario: 用户引用不满意的产物或物料。
+  purpose: 按反馈选择重试、改进运行或修订现有工位。
+  expected_effect: 内部版本变更可追溯，保留面向用户的业务身份。
+behavior:
+  expected:
+    - 记录修订目标、原因、范围和版本。
+  prohibited:
+    - 仅因内部实现变更而替换业务身份。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.retry]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 按角色和提示词语言挂载契约
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 校验厂长本轮获准的操作和请求参数
+content:
+  zh-CN: |-
+    # 产物反馈
+
+    用户引用不满意的产物或物料时，厂长可以重试原运行、创建改进运行、修订 Machine 或修订 Operator。
+    修订需记录目标、原因、范围和版本。内部版本变化时保持用户可见的业务 Machine 和 Operator 身份稳定。
+  en-US: |-
+    # Artifact feedback
+
+    When a person references an unsatisfactory artifact or material, the Foreman may retry the run, create an improvement run, patch a Machine or patch an Operator.
+    A patch records its target, reason, scope and revision. Keep the visible business Machine and Operator identity stable while their internal revisions change.

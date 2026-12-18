@@ -1,0 +1,34 @@
+id: foreman.businessSequence
+version: 1
+metadata:
+  role: foreman
+  name: 已登记项目的生产组织
+  category: architecture
+description:
+  scenario: 厂长在已登记项目中安排生产单元与工位。
+  purpose: 以物料和产物的独立价值划分单元，保留程序化替换能力。
+  expected_effect: 可复用步骤由程序执行，需判断的工作仅在必要处引入 Agent。
+behavior:
+  expected:
+    - 恢复已确认决策，定义可独立验收的产物边界
+  prohibited:
+    - 按 Agent 数量拆分或合并生产单元
+activation:
+  all: []
+dependencies:
+  prompts: [foreman.publish-sequence, foreman.automation-guidance]
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/production-architecture.ts
+      symbol: validateBusinessArchitecture
+      purpose: 检查单元、端口和转换关系
+    - path: backend/src/foreman-plans.ts
+      symbol: foremanDecisionContext
+      purpose: 从平台记录提取已确认及待决事项
+content:
+  zh-CN: |-
+    使用本次项目和业务系统 ID 处理已经登记的项目。先恢复 confirmedDecisions 和 pendingDecisions，已确认的选择不得重复询问。{{>foreman.publish-sequence}}一个业务系统由多个生产单元组成；生产单元必须以物料和产物的价值边界划分：若生成物在目标系统环境中有归档、阶段、复用或分叉价值，尤其是沿相同后续分支也可能产生不同结果，它必须登记为产物并成为单元边界，不能只在系统内部循环。只有没有独立物料/产物价值、没有独立重试或替换价值的紧耦合微步骤才留在 Machine 内。每个单元绑定一个主要 Operator 和一个主要 Machine，并显式填写 retryBoundary=unit、archivePolicy=retain|supersede 及 automation 的 preferredMode/replacementMode/replaceable/deterministicInput；Operator 是可替换的 AI 执行员工，不是系统架构依赖。为完成相同任务尽量减少 AI agent：先复用已有 script/program，再为价值边界实现最小的确定性 script/program；agent 负责启动、异常处理及尚未能程序化的判断，不为编排、审批或不清晰的契约增加 agent，也不得通过合并/拆分单元操纵 agent 数量。若以 agent 启动，必须声明 replacementMode=script 或 program，并保持输入、输出、验收和血缘契约稳定。首次成功运行就是可用业务，不得把目标描述成“搭建框架”或“MVP”；后续通过厂长巡检或用户明确需求逐单元演进。{{>foreman.automation-guidance}}
+  en-US: |-
+    Use the project and business system IDs from this turn to process the registered project. Restore confirmedDecisions and pendingDecisions first; never re-ask a confirmed choice. {{>foreman.publish-sequence}} A business system contains multiple production units. Boundaries are defined by material and artifact value: if a generated result has archival, phase, reuse or branching value in the target system, especially if the same downstream branch could later produce a different result, record it as an artifact and make it a unit boundary rather than an internal loop. Keep only tightly coupled micro-steps with no independent material/artifact, retry or replacement value inside the Machine. Each unit owns one primary Operator and one primary Machine and must explicitly provide retryBoundary=unit, archivePolicy=retain|supersede and automation.preferredMode/replacementMode/replaceable/deterministicInput. An Operator is a replaceable AI execution employee, not an architectural dependency. Minimize AI agents: reuse an existing script/program first, then create the smallest deterministic script/program for the value boundary; reserve the agent for launch, exceptions and judgment that cannot be automated. Do not add agents for orchestration or approval, and do not merge or split units merely to change the agent count. If an agent bootstraps a unit, declare replacementMode=script or program and keep inputs, outputs, acceptance and lineage stable. The first successful run is usable business; never describe the work as building a framework or an MVP. Later evolution comes from Foreman inspection or an explicit user request. {{>foreman.automation-guidance}}

@@ -58,7 +58,8 @@ import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foreman
 import { createForemanResearchGateway } from "./foreman-research";
 import { ResearchBrowserRuntime } from "./research-browser";
 import { readRunBindings, rebuildRejection, replacedRunConflict } from "./operator-run-rebuild";
-import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
+import { foremanMailboxHarnessConfigurer, foremanMailboxPromptLocale, foremanMailboxRunVerification } from "./foreman-mailbox";
+import { renderPrompt } from "./prompt-library";
 import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
 import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienceReview, readScheduledTasks,
@@ -2398,7 +2399,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!source || !scope || scope.inboxId !== source.inboxId || source.runId !== runId ||
           !foremanMailboxRequests.has(request) || foremanMailboxOperation(request) !== "business.run.rebuild" ||
           (!scope.projectId && !foremanMailboxRunSystems(request)?.has(systemId))) {
-        return response({ code: "FORBIDDEN_SCOPE", message: "只能由当前故障或资源申请轮次重建关联运行" }, 403);
+        return response({ code: "FORBIDDEN_SCOPE", message: renderPrompt("foreman.feedback-run-rebuild-scope", foremanMailboxPromptLocale(request)) }, 403);
       }
       try {
         const result = store.rebuildBusinessRun(systemId, { ...source, projectId: scope.projectId });
@@ -2406,7 +2407,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         if (!result.receipt.idempotent) dispatchOperatorRun(result.receipt.id);
         return response(result.receipt, 202);
       } catch (error) {
-        const { code, message } = rebuildRejection(error);
+        const { code, message } = rebuildRejection(error, foremanMailboxPromptLocale(request));
         return response({ code, message }, 409);
       }
     }
@@ -2415,7 +2416,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const source = foremanMailboxRunVerification(request);
       const [systemId, runId] = faultExternalWait.slice(1).map(decodeURIComponent);
       const result = source?.runId === runId ? store.waitForExternalFault(systemId, source, await readJson(request)) : undefined;
-      if (!result) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法登记这个外部等待" }, 409);
+      if (!result) return response({ code: operatorFaultVerificationUnavailable, message: renderPrompt("foreman.feedback-run-wait-unavailable", foremanMailboxPromptLocale(request)) }, 409);
       for (const event of result.events) events.notifyCommitted(event);
       return response({ status: "waiting_external", wait: publicFaultExternalWait(result.wait) }, 202);
     }
@@ -2427,10 +2428,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       try {
         run = source?.runId === runId ? store.retryUnitFault(systemId, source) : undefined;
       } catch (error) {
-        const { code, message } = rebuildRejection(error);
+        const { code, message } = rebuildRejection(error, foremanMailboxPromptLocale(request));
         return response({ code, message }, 409);
       }
-      if (!run) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法重试这个执行故障" }, 409);
+      if (!run) return response({ code: operatorFaultVerificationUnavailable, message: renderPrompt("foreman.feedback-run-retry-unavailable", foremanMailboxPromptLocale(request)) }, 409);
       dispatchOperatorRun(runId);
       return response({ id: run.id, status: run.status }, 202);
     }

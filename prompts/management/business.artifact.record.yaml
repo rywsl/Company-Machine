@@ -1,0 +1,31 @@
+id: management.business.artifact.record
+version: 1
+metadata:
+  role: foreman
+  name: 登记普通业务产物
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.artifact.record 的用法。
+  purpose: 说明如何登记普通业务产物。
+  expected_effect: 保留单元和业务引用并在交付时核对 Machine 证明。
+behavior:
+  expected:
+    - 保留单元和业务引用并在交付时核对 Machine 证明
+  prohibited:
+    - 把登记视为已交付
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.artifact.record]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    按 unitId 登记普通业务产物，ref 可以是 artifact://captured/1 等业务引用。实际交付需要 Machine 证明。
+  en-US: |-
+    Register a regular business artifact by unitId. ref may be a business reference such as artifact://captured/1. Actual delivery requires Machine evidence.

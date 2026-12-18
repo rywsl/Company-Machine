@@ -1,0 +1,31 @@
+id: operator.legacy-feedback
+version: 1
+metadata:
+  role: operator
+  name: "上次退回意见"
+  category: auxiliary
+description:
+  scenario: "工位重试且存在反馈。"
+  purpose: "区分历史意见和本轮任务。"
+  expected_effect: "按当前尝试次数展示反馈原文。"
+behavior:
+  expected: ["按当前尝试次数展示反馈原文。"]
+  prohibited: ["把退回意见替换成平台指令。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: ["attempt","feedback"]
+  code:
+    - path: backend/src/legacy/operator.ts
+      symbol: renderBrief
+      purpose: "区分历史意见和本轮任务。"
+content:
+  zh-CN: |-
+    # 上次退回的反馈（第 {{attempt}} 次尝试）
+    {{feedback}}
+  en-US: |-
+    # Previous feedback (attempt {{attempt}})
+    {{feedback}}

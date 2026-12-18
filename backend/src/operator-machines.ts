@@ -1,3 +1,4 @@
+import { operatorFeedback } from "./prompt-feedback";
 import { sharedOutputScope } from "./machine-call-receipt";
 import { authoredMachineForCaller, type AuthoredMachineCaller, type AuthoredMachineResult, type AuthoredMachineRuntime, type MachineProductDraft } from "./authored-machine";
 import { browserMachineDefinition } from "./browser-machine";
@@ -89,7 +90,7 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
   const machine = runtime && primaryMachineId ? (await listMachines(runtime, store, caller, { machineId: primaryMachineId }, primaryMachineId)).items[0] : undefined;
   const state = contract && primaryMachineReadiness(unit.businessSystemId, contract, await store.getBusinessUnit(contract.primaryMachineId));
   const problem = state && !state.ready ? state.message : !primaryMachineId || machine ? undefined
-    : !runtime ? "Machine 调用服务不可用" : "主 Machine 或其依赖账号未授权或不可用";
+    : !runtime ? operatorFeedback("machine-runtime") : operatorFeedback("machine-account");
   const bindings = contract && productionInputs(contract, await store.db.query<SourceRow>(selectSources).all(attempt.runId))?.bindings;
   const products = await store.db.query<ProductRow>(selectProducts).all(attempt.id, attempt.attempt);
   const receipt = evaluateDelivery(attempt, unit, contract, products, true);
@@ -99,7 +100,7 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
   const previous = attempt.attempt > 1 ? await store.db.query<{ attempt: number; artifact_id: string; port_id: string | null; producer: string }>(
     "SELECT attempt,artifact_id,port_id,producer FROM unit_machine_products WHERE unit_run_id=? AND attempt<? ORDER BY attempt DESC,artifact_id LIMIT 50",
   ).all(attempt.id, attempt.attempt) : [];
-  const summary = state && !state.ready ? state.message : problem && `${problem}，请检查 ${primaryMachineId} 的发布和授权。`;
+  const summary = state && !state.ready ? state.message : problem && operatorFeedback("machine-help", { problem, primaryMachineId: primaryMachineId ?? "" });
   return {
     runId: attempt.runId, unitRunId: attempt.id, attempt: attempt.attempt, operatorId: unit.id,
     contract: sanitizePortableValue(contract, []), bindings: sanitizePortableValue(bindings, []),

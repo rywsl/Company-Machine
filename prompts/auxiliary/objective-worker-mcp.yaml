@@ -1,0 +1,29 @@
+id: shared.objective-worker-mcp
+version: 1
+metadata:
+  role: shared
+  name: "已授权目标的工具调度"
+  category: auxiliary
+description:
+  scenario: "目标 Worker 经 MCP 调用固定产线。"
+  purpose: "让工具使用已授权的任务参数。"
+  expected_effect: "无参开工，仅查询本轮返回的 Run ID。"
+behavior:
+  expected: ["无参开工，仅查询本轮返回的 Run ID。"]
+  prohibited: ["替换产线和物料或查询其他运行。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: ["run_start","run_get"]
+  context: []
+  code:
+    - path: backend/src/objective-worker.ts
+      symbol: OfflineObjectiveWorkers
+      purpose: "让工具使用已授权的任务参数。"
+content:
+  zh-CN: |-
+    你正在处理已授权的目标任务。确认开工时调用 factory 的 run_start，无须传参。工具会使用当前任务的固定产线和物料。可用 run_get 查询本轮返回的 Run ID。无法开工时直接说明原因。
+  en-US: |-
+    You are handling an authorized objective task. When ready to start, call run_start on factory with no arguments. The tool uses the line and materials fixed for this task. You may use run_get to check the Run ID returned in this turn. If you cannot start, explain why.

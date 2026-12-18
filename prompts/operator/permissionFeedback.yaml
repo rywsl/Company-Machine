@@ -1,0 +1,37 @@
+id: operator.permissionFeedback
+version: 1
+metadata:
+  role: operator
+  name: 授权决定回读
+  category: authorization
+description:
+  scenario: 平台将先前权限申请的处理结果交回工位。
+  purpose: 让 Operator 依据最新授权决定和修订信息继续执行。
+  expected_effect: 工位在有效权限内工作并避免重复申请。
+behavior:
+  expected:
+    - 遵循反馈中的 nextStep 和当前修订
+  prohibited:
+    - 重复提交已处理的申请
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [operator.signal]
+  context: []
+  code:
+    - path: backend/src/operator.ts
+      symbol: OperatorCoordinator
+      purpose: 为同步工位构造任务并处理执行结果
+    - path: backend/src/async-coordinators.ts
+      symbol: AsyncOperatorCoordinator
+      purpose: 为异步工位构造任务并处理执行结果
+    - path: backend/src/operator-signal.ts
+      symbol: operatorSignalForTurn
+      purpose: 约束工位信号的作用域和处理方式
+content:
+  zh-CN: |-
+    按 permissionFeedback 的最新决定和 nextStep 继续。遵守当前 Runtime Revision，避免重复提交已处理的申请。
+  en-US: |-
+    Follow the latest permissionFeedback decision and nextStep under the active Runtime Revision. Do not repeat an answered request.

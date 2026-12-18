@@ -1,0 +1,34 @@
+id: operator.skillTrial
+version: 1
+metadata:
+  role: operator
+  name: 候选技能试用
+  category: automation
+description:
+  scenario: 平台为本轮固定了尚在验证的技能版本。
+  purpose: 说明候选版本的适用条件和独立验证要求。
+  expected_effect: 适用且无需修复的程序交给平台执行并依据验收结果验证。
+behavior:
+  expected:
+    - 按本轮条件判断候选是否适用
+  prohibited:
+    - 仅靠读取说明或启动受理宣称技能已验证
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: [mao-operator]
+  capabilities: [operator.script.start]
+  context: []
+  code:
+    - path: backend/src/operator-skills.ts
+      symbol: OperatorSkills
+      purpose: 保存、固定并验证工位技能版本
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: 负责程序交接、恢复和回执检查
+content:
+  zh-CN: |-
+    本轮有候选技能。仅在适用且无需修复时使用该版本，程序交给平台执行，按真实使用记录和业务验收验证。
+  en-US: |-
+    Use the candidate only when applicable and no repair is required. The platform records program execution and checks business acceptance before promotion.

@@ -11,6 +11,8 @@
 - 实现：`tools/spec-consistency.ts#inspectSpecifications`
 - 实现：`tools/spec-consistency.ts#acceptanceProblems`
 - 实现：`tools/documentation-policy.ts#inspectComponents`
+- 实现：`tools/prompt-audit.ts#auditPrompts`
+- 实现：`tools/prompt-index.ts#syncPromptFiles`
 - 实现：`tools/mrl-conformance.ts#runMrlConformance`
 
 ## 3. 接口
@@ -32,12 +34,15 @@
 5. `bun run test:harness-matrix` 执行离线 ACP 矩阵。标准验收按 `ACP/运行时/角色/组/场景` 核对 JUnit，每个组合须恰好成功一次。清单和运行时注册表不匹配、缺项、重复或跳过均阻止通过。
 6. 两工位交付用例按下游任务声明的容器路径匹配暂存文件，核对实际字节。在支持本地挂载的环境还检查启动命令将同一文件只读挂到该路径。
 7. 验收入口把测试项目的占位 Git 地址定向到临时仓库。直接交付拦截用例的 `https://example.test/producer` 没有 `.git` 后缀，也需要单独映射，确保能走到产物校验。
+8. [角色提示词](prompts.md)的离线测试比较双语模板、条件分支、角色文件、工具帮助和错误回执。工具测试还检查 YAML 依赖、代码声明、资源索引与技能镜像。真实模型评测单独按需发起，不列入活动验收、离线 ACP 矩阵或推送前校验，离线通过也不代表真实模型已对齐。
 
 ## 6. 错误
 
 失败、跳过、空报告、漏跑已登记文件或绑定用例、未知验收文件以及 `.only` 均会阻止通过。部分外部验证按条件注册。未启用时，不能据此声称已验证对应环境。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/prompt-catalog.test.ts#keeps history boundaries and interpolated messages opaque in the localized catalog`
 
 - 验收：`backend/tests/harness-matrix.test.ts#covers every official Harness and role with unique offline ACP scenarios`
 - 验收：`backend/tests/harness-matrix.test.ts#rejects incomplete or inconsistent static ACP dialogues`
@@ -56,7 +61,7 @@
 |---|---|
 | `backend/tests/sqlite-event-log.test.ts` | 同步、异步 SQLite 的事件索引升级、稀疏历史、分类、作用域、当前归属与游标翻页 |
 | `backend/tests/api.test.ts` | 业务系统和项目接收、密钥保险箱与资源恢复、source-tool 资源就绪后的 UnitRun 恢复、资产限量与归档排序、对话入队及取消、SSE 分页回放与跨进程写入 |
-| `backend/tests/prompt-catalog.test.ts` | 独立 UI/提示词语言默认值、校验和英文提示词渲染 |
+| `backend/tests/prompt-catalog.test.ts` | 界面和提示词语言独立设置、双语角色与项目条件、历史边界、用户文本不重复展开及按需技能入口 |
 | `backend/tests/storage-providers.test.ts` | 默认本地 provider 选择、远程生产状态的同步 `createApp` 拒绝、OpenBao KV/Transit HTTP 边界、S3 凭据错误、幂等读写与回滚删除、同步生产状态 provider 注入兼容，以及本地应用 provider 状态投影 |
 | `backend/tests/storage-bun-sql.test.ts` | Bun 原生 SQLite/PostgreSQL/MySQL 连接池、Promise-only 异步数据库边界、异步事务、占位符转换、MySQL 保留标识符转义、迁移、provider fail-closed，以及异步工厂不构造同步 CLI SQL provider 的静态门禁 |
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务。覆盖厂长开单的可信来源、终态事件绑定和两个连接恢复同一封结果 |
@@ -65,9 +70,9 @@
 | `backend/tests/capability-resolution.test.ts` | 同步和异步 SANDBOX_GRANT_UNSUPPORTED capability resolution 的结构化动作、运行恢复和无镜像权限边界 |
 | `backend/tests/constitution-action.test.ts` | 同步和异步 Constitution 修改申请卡片、结构化选项和治理边界，不直接写入 Registry |
 | `backend/tests/constitution-governance.test.ts` | 核对默认正文、修改方案与完整草案的厂长对话、发起人、原子签批、生效基线及历史记录迁移 |
-| `backend/tests/factory-maintenance.test.ts` | 独立宿主日志、受管服务恢复与发布探针 |
-| `backend/tests/management-capabilities.test.ts` | 厂长邮箱、CLI 和 Web 管理能力目录与实际操作契约一致 |
-| `backend/tests/foreman-skill.test.ts` | Foreman 专属按需 skill 分片、精确邮箱请求协议、原子请求 helper 及 Foreman/Operator skill 隔离 |
+| `backend/tests/factory-maintenance.test.ts` | 独立宿主日志、受管服务恢复、候选工作区路径限制与发布探针 |
+| `backend/tests/management-capabilities.test.ts` | 厂长邮箱、CLI 和 Web 的管理契约，双语帮助、示例、资源目录标识映射及轮次内参数、资源和重建诊断的语言一致性 |
+| `backend/tests/foreman-skill.test.ts` | 厂长专用技能、邮箱协议、请求助手、角色隔离，双语挂载文件与评测上下文逐文件一致 |
 | `backend/tests/operator-configuration-preflight.test.ts` | 同步与异步服务在无运行时检测共享配置影响，派发受影响工位，核对修复结果 |
 | `backend/tests/operator-credential-delegation.test.ts` | 具名工位分配、端点及模型授权与撤销 |
 | `backend/tests/operator-faults.test.ts` | 故障去重、丢失通知补建、显式重试和产物验证 |
@@ -79,7 +84,7 @@
 | `backend/tests/operator-skills.test.ts` | 工位自存技能、独立运行验证、并发试用与授权分享 |
 | `backend/tests/bun-runtime.test.ts` | 核对根包、前端和全部受管 Harness 的清单、锁定依赖及候选发布文件，防止重新附带 Node 运行程序 |
 | `backend/tests/deepseek-ptc.test.ts` | DeepSeek PTC 的 Bun 类型擦除、末表达式、异步函数体、禁用宏、受管子进程启动及私有管道多轮收发 |
-| `backend/tests/operator-tools.test.ts` | Bun 工具发现、离线打印与尝试所有权 |
+| `backend/tests/operator-tools.test.ts` | Bun 工具发现、直接打印禁令、尝试所有权和托管程序交接前后的邮箱反馈语言 |
 | `backend/tests/legacy-async.test.ts` | Promise-only AsyncJobRepository 的 Job 创建、状态迁移、领域错误恢复和并发事件序号 |
 | `backend/tests/legacy-async-runs.test.ts` | Promise-only AsyncRunRepository 的计划摘要、Run/Node 读取、状态迁移、事件和并发序号 |
 | `backend/tests/legacy-async-warehouse.test.ts` | Promise-only AsyncWarehouse 的 CAS Bean 登记、封存幂等与 facts 冲突、血缘遍历、文件物化和 SQLite provider 校验 |
@@ -99,12 +104,12 @@
 | `backend/tests/objective-source-release.test.ts` | 远程目标源端释放、暂停及未收尾检查、移交标识重放、并发放行和独立目标恢复代次 |
 | `backend/tests/job-evidence-assets.test.ts` | 工位证据资产登记和读取、Job Gate 封存与物料引用、重复登记、密钥与缺引用拒绝 |
 | `backend/tests/objective-plan.test.ts` | 目标计划结构、资产与执行来源、Registry 授权交集、已封存物料、认领围栏、重复提交及阻塞周期结案 |
-| `backend/tests/m17-witness.test.ts` | M17 配置预检、终态见证的输入范围和固定镜像、真实 Bun 子进程证据、事件水位和协议快照校验 |
+| `backend/tests/m17-witness.test.ts` | M17 配置预检、终态输入与固定镜像、含 YAML 和技能目录的隔离源码、真实 Bun 子进程证据、事件水位与协议快照 |
 | `backend/tests/m17-live-resources.test.ts` | 固定提交的见证资源清单、单格与四格的产线依赖、资格凭据引用、缺资源及拒绝结果中的私密值 |
 | `backend/tests/objective-dispatch.test.ts` | 固定 Worker 运行时、跨连接认领、单次 Run 绑定、Job 来源、预算保留和结算、终态及撤销拒绝 |
 | `backend/tests/objective-worker-mcp.test.ts` | 经离线 Worker 注册 MCP，按 ACP 会话及工具消耗单次授权，拒绝越权参数与其他 Run，重放开单并读取已持久化终态 |
 | `backend/tests/objective-evaluation.test.ts` | 受控 Job 证据、实际脚本和 Gate、来源链与事实校验、收尾租约接管和原子结算 |
-| `backend/tests/objective-worker.test.ts` | 两个异步入口的离线发现、Worker 开单、Registry 实际脚本工位、唯一 Run 及 Foreman 契约结案 |
+| `backend/tests/objective-worker.test.ts` | 双语目标规划和证据选择的环境与授权分支、两个异步入口的离线发现、Worker 开单、Registry 实际脚本工位、唯一 Run 及 Foreman 契约结案 |
 | `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、新建会话时保留在途任务并隔离历史续聊、缺失 Harness 时 queued waiting 以及配置后的自动恢复 |
 | `backend/tests/async-foreman-control.test.ts` | 反馈与厂长轮次关联、幂等创建改进运行、修订生效、精确终止和重派 |
 | `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS、文件下载和 AsyncIngressService Repository 边界、事务内并发限流、重启与同键异文冲突 |
@@ -123,7 +128,7 @@
 | `backend/tests/recycle-executions.test.ts` | 删除正在运行的生产单元时中止脚本和 Registry 沙箱，恢复后保持旧运行已取消 |
 | `backend/tests/business-graph-shadow.test.ts` | 同步和异步发布回放已封存物料，校验输入变化、未覆盖工位、预期改线与拒绝时的生效版本 |
 | `backend/tests/production-setup.test.ts` | 两套控制面的架构预检、工位预留、项目隔离、版本冲突与引用校验、发布版本与实际执行一致、旧画布冲突 |
-| `backend/tests/production-delivery.test.ts` | 两种控制面按端口收货、数值条件、独立质检发布与文件复核、篡改和旧回执拒绝、手动物料筛选、ACP 空交付拦截、主 Machine 查询、替换后受控重建及新旧运行验收关联、领取权、血缘校验、重试、故障核销、历史契约升级和只读待核对清单 |
+| `backend/tests/production-delivery.test.ts` | 两种控制面按端口收货、数值条件、独立质检发布与文件复核、篡改和旧回执拒绝、手动物料筛选、ACP 空交付拦截、主 Machine 查询、替换后受控重建、邮箱重建反馈语言及新旧运行验收关联、领取权、血缘校验、重试、故障核销、历史契约升级和只读待核对清单 |
 | `backend/tests/production-architecture.test.ts` | 以物料/产物价值边界划分生产单元、隐含多阶段与多价值产物警告、空输入契约、AI bootstrap 的 script/program 替换目标、同步架构投影及产物 supersedes 血缘、显式端口隔离、类型与结构兼容校验 |
 | `backend/tests/business-graph-harness-shadow.test.ts` | 同步和异步发布的离线 Harness 样本、固定启动配置、输出摘要、重复执行、绑定变化后的证据失效及异步外部合成样本的授权和凭据隔离 |
 | `backend/tests/material-files.test.ts` | 验证暂存普通文件、按摘要复用输入挂载、跨读取边界的密钥检测及临时文件清理 |
@@ -177,13 +182,13 @@
 | `backend/tests/operator-handoff.test.ts` | 两种控制面的 Operator 信号默认值、阻塞升级、非法请求、问题处理，以及业务暂停期间的答复、授权、资源和取消重试 |
 | `backend/tests/operator-signals.test.ts` | Operator → Foreman 信号去重、Harness 事件解码和统一消息链路 |
 | `backend/tests/harness-matrix.test.ts` | 八种 Harness 的离线 ACP 矩阵，160 个双角色通用检查、80 个厂长和 80 个 Operator 业务检查。对不支持的能力验证明确拒绝及无副作用。 |
-| `backend/tests/acp-upstream-model.test.ts` | 八个官方 Harness 的上游模型传入、新建与恢复、现代和旧版 ACP 协商及拒绝时阻止提示发送 |
+| `backend/tests/acp-upstream-model.test.ts` | 八个官方 Harness 的上游模型传入、新建与恢复、现代和旧版 ACP 协商、配置回调中的模型标识及拒绝时阻止提示发送 |
 | `backend/tests/harness-provider-model.test.ts` | ZCode、Antigravity 的本机与容器模型配置和隔离挂载 |
 | `backend/tests/harness-local-routes.test.ts` | 本机探测、管理员下载、复检和路径保密 |
 | `backend/tests/harness-local-status.test.ts` | 本机完整受管包和仅补齐适配器的检测与缓存复用 |
 | `backend/tests/harness-image-upgrade.test.ts` | 动态发行包解析、校验与隔离构建 |
 | `backend/tests/harness-upgrade.test.ts` | 同步和异步容器升级、并发合并、失败回滚、冻结任务及重启后默认摘要 |
-| `backend/tests/harness.test.ts` | 八个官方 Harness 的目录、Claude/Codex 思考与预算参数、可信 Foreman 官方无人值守参数、Pi 与 Qwen Code CLI 参数、Windows 原生 Claude Code 路径、ACP 会话和执行参数协商、事件流、有界脱敏 stderr，以及可信 Foreman 的 root 工作区和隔离 bridge 网络边界 |
+| `backend/tests/harness.test.ts` | 八个官方 Harness 的目录、双语角色文件、共享提示前缀、Claude/Codex 思考与预算参数、可信 Foreman 官方无人值守参数、Pi 与 Qwen Code CLI 参数、Windows 原生 Claude Code 路径、ACP 会话和执行参数协商、事件流、有界脱敏 stderr，以及可信 Foreman 的 root 工作区和隔离 bridge 网络边界 |
 | `backend/tests/thinking-capabilities.test.ts` | Harness、模型和思考效果选项的能力映射与端点过滤 |
 | `backend/tests/trusted-foreman-image.test.ts` | 受管 Foreman 镜像按 Harness runtime 选择、拒绝 `mao-test/operator` 测试夹具，并清理历史错误镜像 |
 | `backend/tests/harness-verification.test.ts` | Harness 配置通过官方 CLI 和 ACP 验证，检查结果投影、运行时就绪、超时和配置更新 |

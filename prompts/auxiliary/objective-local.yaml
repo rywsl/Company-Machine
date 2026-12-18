@@ -1,0 +1,32 @@
+id: foreman.objective-local
+version: 1
+metadata:
+  role: foreman
+  name: 目标规划所在的本机环境
+  category: auxiliary
+description:
+  scenario: 目标计划使用本机工作区执行。
+  purpose: 标明当前目标规划的工作区类型。
+  expected_effect: 厂长按本机环境理解任务。
+behavior:
+  expected: [只使用本次任务的工作区]
+  prohibited: [扩大本机访问范围]
+activation:
+  all: [{field: environment, equals: 'local'}]
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/async-coordinators.ts
+      symbol: runObjectivePlan
+      purpose: 根据工作区和授权选择目标规划指令
+    - path: backend/src/objective-plan.ts
+      symbol: validateObjectivePlan
+      purpose: 校验目标计划、输入引用及任务授权
+content:
+  zh-CN: |
+    你正在本机工作区执行目标规划。
+  en-US: |
+    You are planning in a local workspace.

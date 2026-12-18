@@ -1,0 +1,31 @@
+id: management.production.format
+version: 1
+metadata:
+  role: foreman
+  name: 生产请求引用格式
+  category: diagnostic
+description:
+  scenario: 生产操作请求未通过参数预检。
+  purpose: 说明引用格式。
+  expected_effect: 用合法 ID 及业务引用修正请求。
+behavior:
+  expected:
+    - 用合法 ID 及业务引用修正请求
+  prohibited:
+    - 原样重试无效请求
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.operator.ensure, business.artifact.record, business.material.register, business.conversion.register]
+  context: []
+  code:
+    - path: backend/src/production-arguments.ts
+      symbol: productionArgumentError
+      purpose: 返回字段错误及对应示例
+content:
+  zh-CN: |-
+    实体 ID 用字母或数字开头，可含 . _ : @ - 。物料引用可用 material://source/1、artifact://captured/1 或业务引用，禁止本地路径及秘密引用。
+  en-US: |-
+    Start entity IDs with a letter or digit. They may include . _ : @ - . Use material://source/1, artifact://captured/1 or another business reference for materials. Local paths and secret references are forbidden.

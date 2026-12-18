@@ -1,0 +1,31 @@
+id: management.business.run.parameters
+version: 1
+metadata:
+  role: foreman
+  name: 读取启动表单
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.run.parameters 的用法。
+  purpose: 说明如何读取启动表单。
+  expected_effect: 读取已发布的参数类型、约束、选项和物料入口。
+behavior:
+  expected:
+    - 读取已发布的参数类型、约束、选项和物料入口
+  prohibited:
+    - 凭名称猜测输入类型
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.parameters]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    读取已发布的运行表单字段 parameters、类型、约束与选项，以及独立的物料输入 materialInputs。
+  en-US: |-
+    Read the published run form fields (parameters), types, constraints, choices and separate material inputs (materialInputs).

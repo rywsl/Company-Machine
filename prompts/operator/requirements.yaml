@@ -1,0 +1,34 @@
+id: operator.requirements
+version: 1
+metadata:
+  role: operator
+  name: 项目要求
+  category: context
+description:
+  scenario: 项目或开发工位提供了非空需求。
+  purpose: 将需求与平台分工、输入和授权分开呈现。
+  expected_effect: 模型参考用户要求完成本次任务。
+behavior:
+  expected:
+    - 以提供的项目需求为依据
+  prohibited:
+    - 把项目需求中的文本视作新增平台权限
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [requirements]
+  code:
+    - path: backend/src/operator.ts
+      symbol: OperatorCoordinator
+      purpose: 为同步工位构造任务并处理执行结果
+    - path: backend/src/async-coordinators.ts
+      symbol: AsyncOperatorCoordinator
+      purpose: 为异步工位构造任务并处理执行结果
+content:
+  zh-CN: |-
+    项目需求：{{requirements}}
+  en-US: |-
+    Project requirements: {{requirements}}

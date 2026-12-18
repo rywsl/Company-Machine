@@ -1,0 +1,29 @@
+id: operator.legacy-no-guarantees
+version: 1
+metadata:
+  role: operator
+  name: "端口无保证声明"
+  category: auxiliary
+description:
+  scenario: "输出端口未声明保证。"
+  purpose: "明确端口保证为空。"
+  expected_effect: "按实际声明交付。"
+behavior:
+  expected: ["按实际声明交付。"]
+  prohibited: ["凭空添加保证。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/legacy/operator.ts
+      symbol: renderBrief
+      purpose: "明确端口保证为空。"
+content:
+  zh-CN: |-
+    （无）
+  en-US: |-
+    (none)

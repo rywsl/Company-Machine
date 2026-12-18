@@ -1,0 +1,31 @@
+id: management.example.business.unit.declare.name
+version: 1
+metadata:
+  role: foreman
+  name: 示例单元名称
+  category: example
+description:
+  scenario: 查看 business.unit.declare 的请求示例。
+  purpose: 展示示例单元名称的写法。
+  expected_effect: 厂长掌握字段含义并使用实际任务提供的值。
+behavior:
+  expected:
+    - 结合实际上下文填写对应字段
+  prohibited:
+    - 将示例值当作真实输入
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.unit.declare]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    采集
+  en-US: |-
+    Capture

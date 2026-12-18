@@ -1,0 +1,34 @@
+id: management.resource.name
+version: 1
+metadata:
+  role: foreman
+  name: 资源绑定名
+  category: parameter
+description:
+  scenario: 厂长查看资源工具参数时需要确认资源绑定名。
+  purpose: 说明字段用途及取值范围。
+  expected_effect: 使用原信号申请的绑定名。
+behavior:
+  expected:
+    - 使用原信号申请的绑定名
+  prohibited:
+    - 使用业务显示名
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.resource.resolve, external.resource.resolve, factory.resources, browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceSchemas
+      purpose: 按语言生成资源参数说明并沿用条件约束
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    原申请中的绑定名，不能填业务显示名
+  en-US: |-
+    Binding name from the original request. Do not use the business display name.

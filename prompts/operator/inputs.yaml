@@ -1,0 +1,34 @@
+id: operator.inputs
+version: 1
+metadata:
+  role: operator
+  name: 来源与输入物料
+  category: context
+description:
+  scenario: 工位收到项目来源、输入材料和平台任务的结构化信息。
+  purpose: 在动态 JSON 前说明其用途。
+  expected_effect: 模型按平台提供的数据执行任务。
+behavior:
+  expected:
+    - 核对来源和已授权输入
+  prohibited:
+    - 凭空构造业务物料
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/operator.ts
+      symbol: OperatorCoordinator
+      purpose: 为同步工位构造任务并处理执行结果
+    - path: backend/src/operator-machines.ts
+      symbol: operatorTask
+      purpose: 提供当前工位任务、授权文件和已有回执
+content:
+  zh-CN: |-
+    以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。
+  en-US: |-
+    The following JSON describes project sources and input materials. Use it to complete this task.

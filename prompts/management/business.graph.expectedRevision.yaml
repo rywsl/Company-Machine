@@ -1,0 +1,31 @@
+id: management.business.graph.expectedRevision
+version: 1
+metadata:
+  role: foreman
+  name: 传递预检版本
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.graph 的用法。
+  purpose: 说明如何传递预检版本。
+  expected_effect: 覆盖已有架构前提供读取或预检的版本。
+behavior:
+  expected:
+    - 覆盖已有架构前提供读取或预检的版本
+  prohibited:
+    - 猜测版本号或遗漏覆盖条件
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.graph, business.architecture.validate]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    读取或预检返回的 baseRevision，覆盖已有架构时必填
+  en-US: |-
+    Use baseRevision from the read or preflight result. Required when replacing an existing architecture.

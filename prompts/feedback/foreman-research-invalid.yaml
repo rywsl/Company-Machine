@@ -1,0 +1,29 @@
+id: foreman.feedback-research-invalid
+version: 1
+metadata:
+  role: foreman
+  name: "研究请求无效"
+  category: feedback
+description:
+  scenario: "研究请求结构不符合调用要求。"
+  purpose: "说明研究请求无效涉及的操作约束和后续处理。"
+  expected_effect: "先修正请求再继续。"
+behavior:
+  expected: ["先修正请求再继续。"]
+  prohibited: ["原样重复无效请求。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["research.fetch", "research.search"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: researchNextAction
+      purpose: "给出研究失败后的下一步操作"
+content:
+  zh-CN: |-
+    修正研究请求后继续
+  en-US: |-
+    Correct the research request before continuing.

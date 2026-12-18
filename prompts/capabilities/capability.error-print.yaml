@@ -1,0 +1,31 @@
+id: capability.error-print
+version: 1
+metadata:
+  role: operator
+  name: PDF 渲染失败
+  category: feedback
+description:
+  scenario: 工位渲染 PDF 时遇到执行错误。
+  purpose: 解释PDF 渲染失败时需要处理的问题。
+  expected_effect: 检查本次尝试的暂存文件和 Chrome 环境。
+behavior:
+  expected:
+    - 检查本次尝试的暂存文件和 Chrome 环境。
+  prohibited:
+    - 把失败的渲染结果标记为可用。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [tool.html.print]
+  context: []
+  code:
+    - path: backend/src/operator-tools.ts
+      symbol: createOperatorTools
+      purpose: 检查工具授权、用途和当前执行状态
+content:
+  zh-CN: |-
+    无法生成 PDF，请检查本次尝试的暂存文件与 Chrome 环境。
+  en-US: |-
+    Could not generate the PDF. Check the staged files and Chrome environment for this attempt.

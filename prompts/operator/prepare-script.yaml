@@ -1,0 +1,29 @@
+id: operator.prepare-script
+version: 3
+metadata:
+  role: operator
+  name: "准备托管程序"
+  category: guidance
+description:
+  scenario: "可重复工作需要首次执行或复用。"
+  purpose: "优先启动合适版本。"
+  expected_effect: "先保存可执行程序再生产。"
+behavior:
+  expected: ["先保存可执行程序再生产。"]
+  prohibited: ["直接代交。"]
+activation:
+  all: [{"field":"execution.nextAction","equals":"prepare_script"}]
+dependencies:
+  prompts: []
+  skills: ["mao-operator"]
+  capabilities: ["operator.skill.save","operator.script.start"]
+  context: []
+  code:
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: "优先启动合适版本。"
+content:
+  zh-CN: |-
+    先匹配固定技能。有合适版本就只启动一次。否则先保存包含 SKILL.md 与入口的完整程序，再传原始参数启动。新程序先约定启动输入类型。对形如 items=[3,2,3] 的结构化引用，传 input: {"items":[3,2,3]}，保留类型和顺序，禁止传字符串。单次交付直接 script.finish(await script.deliver(...))，outstanding 表示待交付。
+  en-US: |-
+    Match pinned skills first. Launch a suitable version once. Otherwise save the complete program with SKILL.md and its entry point before launching with raw parameters. For a new program define typed inputs. A structured reference items=[3,2,3] becomes input: {"items":[3,2,3]}, preserving type and order, never a string. For one delivery use script.finish(await script.deliver(...)) directly. An outstanding item still needs delivery.

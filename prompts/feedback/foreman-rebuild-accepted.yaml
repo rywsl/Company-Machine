@@ -1,0 +1,29 @@
+id: foreman.feedback-rebuild-accepted
+version: 1
+metadata:
+  role: foreman
+  name: "重建已受理"
+  category: feedback
+description:
+  scenario: "平台已根据修改后的业务图建立替换运行。"
+  purpose: "说明重建已受理涉及的操作约束和后续处理。"
+  expected_effect: "由平台继续跟进新运行的验收结果。"
+behavior:
+  expected: ["由平台继续跟进新运行的验收结果。"]
+  prohibited: ["继续修改或重复重建同一任务。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run.rebuild"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    已按新业务图重建运行，由平台跟进验收结果。
+  en-US: |-
+    The run was rebuilt using the new business graph. MAO will follow up on acceptance.

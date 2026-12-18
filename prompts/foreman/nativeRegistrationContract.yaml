@@ -1,0 +1,34 @@
+id: foreman.nativeRegistrationContract
+version: 1
+metadata:
+  role: foreman
+  name: 原生项目登记
+  category: registration
+description:
+  scenario: 通过官方 CLI 登记尚未注册的仓库或原始需求。
+  purpose: 登记项目并把返回的身份用于后续搭建。
+  expected_effect: 项目按独立生产单元分工配置实现。
+behavior:
+  expected:
+    - 沿用返回的 projectId 和 systemId
+  prohibited:
+    - 将所有复杂任务塞进默认工位
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [project.register]
+  context: []
+  code:
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    使用官方 CLI 的 project register 登记仓库或原始需求，沿用返回的 projectId 和 systemId。登记后不要把完整复杂系统塞入默认 Machine/Operator；先创建生产单元架构，再按单元绑定实现。
+  en-US: |-
+    Use the official CLI project register command for a repository or original requirements, then reuse its projectId and systemId. Do not put a complete multi-stage system into the default Machine/Operator; declare the production-unit architecture first and bind implementations per unit.

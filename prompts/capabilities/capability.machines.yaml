@@ -1,0 +1,57 @@
+id: capability.machines
+version: 1
+metadata:
+  role: operator
+  name: 工位调用 Machine
+  category: capability
+description:
+  scenario: 工位查询主 Machine、执行已声明工具、核对回执或在获准范围内试运行。
+  purpose: 明确任务分工、工具参数、生产证明和幂等重试规则。
+  expected_effect: 交付经指定 Machine 产出，经平台验证后才报告成功。
+behavior:
+  expected:
+    - 核对工具声明、产物端口、请求标识和交付回执。
+  prohibited:
+    - 把试运行或代码执行成功当成正式交付。
+activation:
+  all: []
+dependencies:
+  prompts: [capability.browser]
+  skills: [mao-operator]
+  capabilities: [operator.task.get, machine.list, machine.call, machine.exec, machine.dev.create, machine.dev.list, machine.dev.status, machine.dev.checkout, machine.dev.commit, machine.dev.branch, machine.dev.history, machine.dev.diff, machine.dev.request]
+  context: [sessionActions, machineActions]
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 按角色和提示词语言挂载契约
+    - path: backend/src/operator-machines.ts
+      symbol: operatorMachines
+      purpose: 在当前工位领取权范围内执行 Machine 和浏览器请求
+    - path: backend/src/machine-development.ts
+      symbol: machineDevelopmentOperations
+      purpose: 识别可申请与试用的 Machine 修订
+content:
+  zh-CN: |-
+    # 调用已发布的 Machine
+    运行 bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.task.get，无需参数，检查执行分工、输入、文件、回执、缺少的产物和主 Machine。用 machine.list 和 {"machineId":"<primaryMachineId>"} 直接查询主 Machine，以 primary:true 为准。不可用时使用返回的 request 申请帮助。独立脚本工位输出 type=mao.signal 的单行 JSON，并将 args 展开到顶层。
+    先查 execution.nextAction。若 execution.deliveryBy=script，Agent 按 contract/skills.md 准备、启动或修复程序。只有该程序可以交付，首次运行缺少产物也由程序处理。启动或恢复受理后 Agent 立即停止。
+    执行方通过指定的 Machine 产出全部必交结果。多端口共用同一 artifactKind 时，Machine 必须为产物指定 portId。包含 requiredFiles 并保留输入血缘。平台依据产物证据核验数值标准，将主观标准交给指定的独立质检 Machine。执行方报告完成前须检查 reviews，再读 operator.task.get 核实回执并处理缺交付。
+    重试登记时保持 machineId、requestId、tool 和 input 不变。检查 originalAttempt 和 replayed。共享工具的 productScope 为 caller-project 时需要绑定 Operator 项目。查询使用只返回结果的工具。
+    运行 bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" machine.list。用 JSON 参数 {"after":"<nextCursor>"} 翻页。
+    依据返回的 id 和 usage 操作。已声明的旧式工具用 machine.call，原生命令用 machine.exec。machine.exec 接收 argv 和可选的 cwd、stdin、env、timeoutMs，返回原始 exitCode、stdout 和 stderr。使用同一客户端调用 machine.call，JSON 参数包括 machineId、目录声明的 tool、input 和 requestId。每次逻辑调用使用独立的 requestId，同一工位运行中重试时复用原标识。Machine 可在内部生成业务产物，由平台登记，Operator 禁止输出 mao.record。
+    在托管 Bun 程序中，从 MAO_PLATFORM_CONTRACT_ROOT/machine.mjs 的文件 URL 导入 { request, script }。向主 Machine 单次交付时优先使用 script.finish(await script.deliver({tool,input,requestId}))，由它核对回执并处理限流，详见 contract/skills.md。多步骤任务在写入前后调用 await request('operator.task.get')，跳过已确认的副作用，捕获限流或超时错误并返回 waiting。代码 Machine 的 await request('machine.call',{machineId,tool,input,requestId}) 返回 {output}，已登记产物另含 callId 和重放信息。
+    Machine 收到经平台验证的调用方身份，可在多次调用间维护共享 JSON 状态。
+    拥有 MAO_MACHINE_WORKSPACE 的开发工位可使用 machine.dev.create、list、status、checkout、commit、branch、history、diff 和 request。检出和提交使用相对路径 workspaceDir。提交时传入检出或历史记录中的 expectedHead，新分支传 null。未匹配的源码路径归厂长所有。工位自有变更返回私有 revisionId，涉及厂长所有路径的变更保留为草稿并生成代码申请。厂长通过 machine.dev.decide 使用 codeRequestId 和 approve 或 reject 决定。revisionId 仅用于 machine.call 隔离试运行，试运行结果不能用作生产交付。共享发布、归属和运行时变更由厂长管理。
+    {{>capability.browser}}
+  en-US: |-
+    # Calling a published Machine
+    Run bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" operator.task.get without arguments to check execution, inputs, files, receipts, outstanding outputs and primary Machine. Use machine.list with {"machineId":"<primaryMachineId>"} to query it directly. Follow primary:true. If unavailable, request help using the returned request. Standalone script Operators emit a JSON line with type=mao.signal and its args as top-level fields.
+    Check execution.nextAction first. When execution.deliveryBy=script, the Agent prepares, starts or repairs the program per contract/skills.md. Only that program may deliver. An outstanding output is work for the program even on its first run. After start or resume is accepted the Agent stops immediately.
+    The responsible executor produces each required output through the assigned Machine. When multiple output ports share one artifactKind the Machine product must specify portId. Include requiredFiles and preserve input lineage. The platform evaluates numeric criteria against product evidence and sends subjective criteria to the assigned independent review Machine. The executor checks reviews and reads operator.task.get again to confirm receipts and resolve outstanding outputs before reporting completion.
+    For a registration retry keep machineId, requestId, tool and input unchanged. Check originalAttempt and replayed. For shared tools, productScope caller-project requires a bound Operator project. Use output-only tools for queries.
+    Run bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" machine.list. Use {"after":"<nextCursor>"} as the JSON argument for another page.
+    Use the returned id and usage. Run machine.call for legacy declared tools or machine.exec for direct native commands. machine.exec accepts argv, optional cwd, stdin, env and timeoutMs and returns raw exitCode, stdout and stderr. Run the same client with machine.call and a JSON argument containing machineId, tool when the catalog declares one, input and requestId. Choose a distinct requestId per logical call and reuse it on retry within this unit run. A Machine may create business products internally. The platform records those products and the Operator never emits mao.record.
+    In a managed Bun program, import { request, script } from the file URL for MAO_PLATFORM_CONTRACT_ROOT/machine.mjs. For a single delivery to the primary Machine prefer script.finish(await script.deliver({tool,input,requestId})). It checks receipts and handles throttling. See contract/skills.md. For multi-step work call await request('operator.task.get') before and after writes, skip receipted effects and catch throttling or timeout errors to return waiting. For code Machines, await request('machine.call',{machineId,tool,input,requestId}) returns {output} plus callId and replay information for registered products.
+    A Machine receives the platform-verified caller and can maintain shared JSON state across calls.
+    A Developer with MAO_MACHINE_WORKSPACE may use machine.dev.create, list, status, checkout, commit, branch, history, diff and request. Use a relative workspaceDir for checkout and commit. Commit requires expectedHead from checkout or history, or null for a new branch. Unmatched source paths belong to Foreman. Operator-owned changes return a private revisionId. Changes to Foreman-owned paths remain a draft and create a code change request. Foreman decides it with machine.dev.decide using codeRequestId and approve or reject. Use revisionId with machine.call only for isolated trials. Trial results cannot satisfy production delivery. Foreman controls shared publication, ownership and runtime changes.
+    {{>capability.browser}}

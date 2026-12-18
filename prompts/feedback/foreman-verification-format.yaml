@@ -1,0 +1,29 @@
+id: foreman.feedback-verification-format
+version: 1
+metadata:
+  role: foreman
+  name: "故障验证参数"
+  category: feedback
+description:
+  scenario: "运行中的故障验证参数无效。"
+  purpose: "说明故障验证参数涉及的操作约束和后续处理。"
+  expected_effect: "仅在调试模式填写原运行、工位和正整数尝试编号。"
+behavior:
+  expected: ["仅在调试模式填写原运行、工位和正整数尝试编号。"]
+  prohibited: ["在启动模式使用 verificationFor 或编造编号。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    verificationFor 仅用于 debug 模式，须提供 runId、unitRunId 和正整数 attempt
+  en-US: |-
+    Use verificationFor only in debug mode. Supply runId, unitRunId and a positive integer attempt.

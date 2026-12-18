@@ -1,0 +1,29 @@
+id: operator.machine-account
+version: 1
+metadata:
+  role: operator
+  name: "主机或账号不可用"
+  category: feedback
+description:
+  scenario: "平台检测到主机或账号不可用。"
+  purpose: "为当前工位或厂长提供具体的恢复建议。"
+  expected_effect: "依据回执处理主机或账号不可用，保持原有授权范围。"
+behavior:
+  expected: ["依据回执处理主机或账号不可用，保持原有授权范围。"]
+  prohibited: ["忽略平台的拒绝或重复执行失败动作。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/operator-machines.ts
+      symbol: operatorTask
+      purpose: "为当前工位或厂长提供具体的恢复建议。"
+content:
+  zh-CN: |-
+    主 Machine 或其依赖账号未授权或不可用
+  en-US: |-
+    Primary Machine or required account unavailable or unauthorized

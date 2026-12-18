@@ -1,0 +1,31 @@
+id: management.resource.machine-unavailable
+version: 1
+metadata:
+  role: foreman
+  name: 缺少可用 Machine
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告缺少可用 Machine。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 核对发布及就绪状态。
+behavior:
+  expected:
+    - 核对发布及就绪状态
+  prohibited:
+    - 绑定未就绪的 Machine
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.resource.resolve, external.resource.resolve, business.resource.bind, external.resource.bind, business.resource.revoke, external.resource.revoke, factory.resources, browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceResponseError
+      purpose: 将已知资源错误码映射为不含敏感数据的说明
+content:
+  zh-CN: |-
+    请查询 factory.resources 并核对 Machine 已发布且就绪。
+  en-US: |-
+    Check factory.resources and verify that the Machine is published and ready.

@@ -1,0 +1,35 @@
+id: foreman.project-system
+version: 1
+metadata:
+  role: foreman
+  name: 项目所属业务系统
+  category: context
+description:
+  scenario: 已绑定项目同时关联业务系统。
+  purpose: 在项目标识后追加所属业务系统标识。
+  expected_effect: 厂长可在正确的系统范围内处理项目。
+behavior:
+  expected:
+    - 沿用项目所属系统 ID
+  prohibited:
+    - 选择同名的其他业务系统
+activation:
+  all:
+    - field: systemId
+      exists: true
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [systemId]
+  code:
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+content:
+  zh-CN: |-
+
+    本次业务系统 ID {{systemId}}
+  en-US: |-
+
+    Business system ID {{systemId}}

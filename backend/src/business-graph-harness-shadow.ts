@@ -1,6 +1,8 @@
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { harnessCredentialVariable, harnessEndpointEnv, OfficialCliTransport, resolveOfficialHarness, supportsContainerMounts, type HarnessDefinition, type HarnessEvent, type HarnessTransport, type OfficialSpawn } from "./harness";
 import { harnessEgressPlan } from "./harness-sandbox";
+import { getActivePlatformSettings } from "./platform-settings";
+import { renderPrompt } from "./prompt-library";
 import { FactoryError } from "./legacy/errors";
 import { HarnessTurn } from "./harness-turn";
 import { canonicalBytes, digestBytes, SystemClock, type Clock } from "./legacy/foundation";
@@ -241,7 +243,7 @@ export async function runBusinessGraphHarnessShadow(binding: ShadowOperatorBindi
   try {
     const session = await turn.start(options.openTransport(definition, turn), {
       task: sample.task,
-      contract: "执行合成验收样本。每个结果输出 mao.record，填写 kind、ref、record_type 和 summary。使用本轮提供的样本数据。",
+      contract: renderPrompt("shared.graph-shadow", getActivePlatformSettings().promptLocale),
       model,
       requireModelSelection: true,
       cwd: options.cwd,

@@ -1,0 +1,29 @@
+id: shared.harness-check
+version: 1
+metadata:
+  role: shared
+  name: "连接验证范围"
+  category: auxiliary
+description:
+  scenario: "运行官方 Harness 连接验证。"
+  purpose: "限定探测为纯文本应答。"
+  expected_effect: "验证仅返回指定文本。"
+behavior:
+  expected: ["验证仅返回指定文本。"]
+  prohibited: ["调用工具、文件或项目资源。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/harness-verification.ts
+      symbol: verifyHarness
+      purpose: "限定探测为纯文本应答。"
+content:
+  zh-CN: |-
+    本次仅验证纯文本连通性。禁止使用工具、文件或项目资源。
+  en-US: |-
+    This is a text-only connectivity check. Do not use tools, files, or project resources.

@@ -1,0 +1,32 @@
+id: foreman.objective-evidence
+version: 1
+metadata:
+  role: foreman
+  name: 目标收尾证据选择
+  category: auxiliary
+description:
+  scenario: 目标收尾时厂长收到待核验案例和候选 Job。
+  purpose: 为每个案例选择当前周期可验证的证据。
+  expected_effect: 输出从案例名到候选 Job 引用的 JSON 对象。
+behavior:
+  expected: [只引用任务提供的候选 Job 标识]
+  prohibited: [用任务标识或运行标识代替 Job 标识]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/async-server.ts
+      symbol: createAsyncApp
+      purpose: 将冻结的案例和候选证据交给厂长
+    - path: backend/src/objective-evaluation.ts
+      symbol: evaluateObjectiveContract
+      purpose: 核验证据引用和案例结果
+content:
+  zh-CN: |-
+    按给定案例和候选 Job 选择证据。只输出一个 JSON 对象，键为案例名称，值为 {"kind":"job","id":"候选 Job ID"}。
+  en-US: |-
+    Choose evidence for each supplied case from the candidate Jobs. Return only a JSON object keyed by case name, with each value in the form {"kind":"job","id":"candidate Job ID"}.

@@ -1,0 +1,32 @@
+id: foreman.feedback-run-rebuild-scope
+version: 1
+metadata:
+  role: foreman
+  name: 运行重建权限不足
+  category: diagnostic
+description:
+  scenario: 处理运行恢复请求时发现运行重建权限不足。
+  purpose: 说明本次操作的限制及后续处理范围。
+  expected_effect: 在原故障或资源轮次处理对应运行。
+behavior:
+  expected: [在原故障或资源轮次处理对应运行]
+  prohibited: [跨轮次重建其他运行]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.rebuild, business.run.retry]
+  context: []
+  code:
+    - path: backend/src/server.ts
+      symbol: createApp
+      purpose: 同步入口返回本轮操作未受理的原因
+    - path: backend/src/async-server.ts
+      symbol: createAsyncApp
+      purpose: 异步入口返回本轮操作未受理的原因
+content:
+  zh-CN: |-
+    只能由当前故障或资源申请轮次重建关联运行
+  en-US: |-
+    Only the current fault or resource request turn may rebuild the associated run.
