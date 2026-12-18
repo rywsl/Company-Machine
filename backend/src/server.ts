@@ -1,3 +1,4 @@
+import { readOperatorPrograms } from "./operator-program";
 import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
@@ -766,6 +767,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const operator = new OperatorCoordinator({
     factoryRoot: storageRoot,
     skills: operatorSkills,
+    scriptProvider: () => runtime as ContainerProvider,
     machineDevelopment:machineWeb.development,
     authoredMachines: new AuthoredMachineRuntime({ provider: () => {
       const provider = runtime as Partial<ContainerProvider>;
@@ -2352,14 +2354,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         limit: 32, canCancelExternalWait: Boolean(!foremanMailboxRequests.has(request) && principal && canMutate(principal, "foreman")) });
       const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
       const unitIds = units.map(unit => unit.id);
-      const [evidence, skillHistory, bindings] = await Promise.all([
+      const [evidence, skillHistory, bindings, programs] = await Promise.all([
         readDispatchEvidence(store.db, run.id, unitIds),
         readOperatorSkillHistory(store.db, unitIds),
         readRunBindings(store.db, run.id, unitIds),
+          readOperatorPrograms(store.db, unitIds),
       ]);
       return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
           id, unitId, status, error, attempt, ...bindings.get(id), wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
            ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
+           ...(programs.has(id) && { programHistory: programs.get(id) }),
         })) });
     }
     if (cancelFaultWaitPath && request.method === "POST") {
