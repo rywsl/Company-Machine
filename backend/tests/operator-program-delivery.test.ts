@@ -24,17 +24,27 @@ const program = `
   import { verify } from "./verify.ts";
   const { request, script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")).href);
   const { input, task, checkpoint } = await script.readInput();
-  if (checkpoint || task.primaryMachineId !== "producer") throw Error("Wrong task or leaked checkpoint");
-  const refs = await script.writeChunks(Buffer.alloc(512 * 1024 + 3, input.round));
-  await script.checkpoint({ refs });
-  await script.progress({ step: 1 });
-  const restored = await script.readChunks((await script.status()).checkpoint.refs);
-  verify(restored, input.round);
-  const args = { machineId: task.primaryMachineId, tool: "build", requestId: "build", input };
-  const first = await request("machine.call", args);
-  const replay = await request("machine.call", args);
-  if (!first.callId || first.callId !== replay.callId || !replay.replayed) throw Error("Invalid receipt");
-  script.finish({ status: "completed", result: first.output });
+  if (task.primaryMachineId !== "producer") throw Error("Wrong task");
+  if (checkpoint) {
+    if (input.round !== 3 || task.receipts.length !== 1 || task.receipts[0].producer.callId !== checkpoint.callId)
+      throw Error("Missing receipt or leaked checkpoint");
+    verify(await script.readChunks(checkpoint.refs), input.round);
+    script.finish({ status: "completed", result: { restored: true } });
+  } else {
+    const refs = await script.writeChunks(Buffer.alloc(512 * 1024 + 3, input.round));
+    await script.checkpoint({ refs });
+    await script.progress({ step: 1 });
+    const restored = await script.readChunks((await script.status()).checkpoint.refs);
+    verify(restored, input.round);
+    const args = { machineId: task.primaryMachineId, tool: "build", requestId: "build", input };
+    const first = await request("machine.call", args);
+    const replay = await request("machine.call", args);
+    if (!first.callId || first.callId !== replay.callId || !replay.replayed) throw Error("Invalid receipt");
+    if (input.round === 3) {
+      await script.checkpoint({ refs, callId: first.callId });
+      script.finish({ status: "waiting", reason: "rate_limit", resumeAt: new Date(Date.now() + 3000).toISOString() });
+    } else script.finish({ status: "completed", result: first.output });
+  }
 `;
 
 async function verifyDelivery(asynchronous: boolean) {
@@ -106,13 +116,25 @@ async function verifyDelivery(asynchronous: boolean) {
         { method: "POST", body: JSON.stringify({ dispatch: true }) }));
       if (response.status !== (asynchronous ? 202 : 201)) throw Error(await response.text());
       const { id } = await response.json() as { id: string };
-      const end = Date.now() + 20_000;
+      const end = Date.now() + 22_000;
+      const control = (action: string) => app.fetch(new Request("http://localhost/api/v1/runs/" + id + "/" + action, { method: "POST" }));
+      let interrupted = false;
       while (Date.now() < end && !failures.length) {
         const status = (await store.getBusinessRun(id))?.status;
         if (status !== "running" && status !== "queued") break;
+        if (round === 3 && !interrupted && await store.db.query(`SELECT 1 FROM operator_programs p
+          JOIN unit_runs u ON u.id=p.unit_run_id WHERE u.run_id=? AND p.status='waiting'`).get(id)) {
+          // Pause the real dispatcher after the product exists but before the delivery gate.
+          expect((await control("pause")).status).toBe(200);
+          expect((await store.getBusinessRun(id))?.status).toBe("paused");
+          expect(await store.listArtifacts(project.id)).toHaveLength(round);
+          expect((await control("resume")).status).toBe(200);
+          interrupted = true;
+        }
         await new Promise(resolve => setTimeout(resolve, 30));
       }
       expect(failures).toEqual([]);
+      expect(interrupted).toBe(round === 3);
       const [run] = await store.listUnitRuns(id);
       expect(run).toMatchObject({ unitId: "worker", status: "completed", attempt: 1 });
       expect(launches).toHaveLength(round);
@@ -125,7 +147,12 @@ async function verifyDelivery(asynchronous: boolean) {
       const events = (await store.eventsAfter(0)).filter(event => event.type === "operator.program.completed"
         && (event.data as { runId: string }).runId === id);
       expect(events).toHaveLength(1);
-      expect(events[0].data).toMatchObject({ executions: 1, interventions: 0, versionId: saved });
+      const executions = interrupted ? 2 : 1;
+      expect(events[0].data).toMatchObject({ executions, interventions: 0, versionId: saved });
+      const diagnosis = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + businessSystemId + "/runs/" + id + "/diagnosis"));
+      expect(diagnosis.status).toBe(200);
+      expect(await diagnosis.json()).toMatchObject({ units: [{ programHistory: [{ agentStarts: 1, executions, interventions: 0,
+        versionId: saved, status: "completed", reused: round > 1, trial: round === 2, waitCount: interrupted ? 1 : 0 }] }] });
     }
     expect(launches).toEqual([{ versionId: saved }, { versionId: saved, trial: true }, { versionId: saved, trial: false }]);
     expect(await store.db.query("SELECT * FROM human_action_cards").all()).toHaveLength(0);
