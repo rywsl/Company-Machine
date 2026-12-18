@@ -263,7 +263,12 @@ for (const mode of ["sync", "async"] as const) {
     }
   });
 
-  test(`${mode} projects only safe fault codes belonging to the originating Operator attempt`, async () => {
+}
+
+test("sync projects only safe fault codes belonging to the originating Operator attempt", () => checkFaultProjection("sync"));
+test("async projects only safe fault codes belonging to the originating Operator attempt", () => checkFaultProjection("async"));
+
+async function checkFaultProjection(mode: "sync" | "async") {
     const root = mkdtempSync(join(tmpdir(), "mao-talk-fault-code-"));
     const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
     const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
@@ -305,5 +310,4 @@ for (const mode of ["sync", "async"] as const) {
       await app.shutdown();
       await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
-  });
 }
