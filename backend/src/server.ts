@@ -21,7 +21,7 @@ import { webStaticResponse } from "./web-static";
 import { allowsManagementWrite } from "./management-origin";
 import { MachineWebPlatform } from "./machine-web-platform";
 import { handleMachineWebApi, machineWebApiPath, managementActor } from "./machine-web-http";
-import { readRunWorkLog, workLogBefore } from "./run-work-log";
+import { readOperatorEvidence, readRunWorkLog, workLogBefore } from "./run-work-log";
 import { EventBus } from "./event-bus";
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
@@ -2179,9 +2179,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!principal || !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE" }, 403);
       const systemId = decodeURIComponent(skillsMatch[1]);
       if (!store.getBusinessSystem(systemId)) return response({ code: "BUSINESS_SYSTEM_NOT_FOUND" }, 404);
+      const project = foremanMailboxBindingScope(request)?.projectId;
+      if (project && (request.method !== "GET" || !url.searchParams.get("unit_id"))) return response({ code: "FORBIDDEN_SCOPE" }, 403);
       return handleOperatorSkillManagement(request, operatorSkills, systemId, unitId => {
         const unit = store.getBusinessUnit(unitId);
-        return unit?.kind === "operator" && unit.businessSystemId === systemId;
+        return unit?.kind === "operator" && unit.businessSystemId === systemId && (!project || unit.projectId === project);
       }, (targetId) => Boolean(canAccessSystem(principal, targetId) && store.getBusinessSystem(targetId)));
     }
     const scriptMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
@@ -2356,14 +2358,22 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         limit: 32, canCancelExternalWait: Boolean(!foremanMailboxRequests.has(request) && principal && canMutate(principal, "foreman")) });
       const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
       const unitIds = units.map(unit => unit.id);
-      const [evidence, skillHistory, bindings, programs] = await Promise.all([
+      const system = store.getBusinessSystem(systemId);
+      const architecture = system && readBusinessArchitecture(system);
+      const visibleUnitIds = scoped ? new Set(store.listBusinessUnits(systemId).filter(unit => unit.projectId
+        && (projectId === null || unit.projectId === projectId) && (!principal || canAccessProject(principal, store, unit.projectId))).map(unit => unit.id)) : undefined;
+      const current = new Map(architecture && visibleBusinessArchitecture(architecture, visibleUnitIds).units
+        .filter(unit => !visibleUnitIds || visibleUnitIds.has(unit.primaryMachineId)).map(unit => [unit.primaryOperatorId, unit.primaryMachineId]));
+      const [activity, evidence, skillHistory, bindings, programs] = await Promise.all([
+        readOperatorEvidence(store.db, run.id, units),
         readDispatchEvidence(store.db, run.id, unitIds),
         readOperatorSkillHistory(store.db, unitIds),
         readRunBindings(store.db, run.id, unitIds),
           readOperatorPrograms(store.db, unitIds),
       ]);
       return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
-          id, unitId, status, error, attempt, ...bindings.get(id), wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
+          id, unitId, status, error: activity.get(id)?.error ?? error, attempt, ...bindings.get(id),
+          currentPrimaryMachineId: current.get(unitId), evidence: activity.get(id), wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
            ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
            ...(programs.has(id) && { programHistory: programs.get(id) }),
         })) });

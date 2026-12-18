@@ -25,6 +25,8 @@
 - 实现：`backend/src/run-work-log.ts#scriptMachineCall`
 - 实现：`backend/src/run-work-log.ts#readRunWorkLog`
 - 实现：`backend/src/run-work-log.ts#readRunWorkLogAsync`
+- 实现：`backend/src/run-work-log.ts#readOperatorEvidence`
+- 实现：`backend/src/run-work-log.ts#foremanFaultEvidence`
 - 实现：`backend/src/authored-machine.ts#authoredMachineForCaller`
 - 实现：`backend/src/authored-machine.ts#stageMachineFiles`
 - 实现：`backend/src/authored-machine.ts#productReviewCallId`
@@ -60,6 +62,8 @@
 3. 共享状态初始为 `null`，省略 `state` 时保留原值。成功提交前检查领取权，相同请求和输入可重取原回执。控制面接收 `products` 并记录生产证明，调用方读取公开结果。
 4. 业务交付物只能由 Machine 产生。Operator 不能写 `MAO_OPERATOR_OUTPUT_DIR`、发送 `mao.record` 或直接登记业务产物。改进、修订与运行时控制见 [business-authority.md](business-authority.md)。
 5. 运行工作日志按运行与授权工位过滤。首次或带 `before` 时按序号倒序返回至多 50 条，用 `olderCursor` 回查更早的记录。首次和带 `after` 的请求返回增量游标 `cursor`。增量按序号升序，每页至多 50 条，`hasMore` 为真时从本页末行继续。读完增量或未找到记录时推进到查询开始时的序号上限，保留之后追加的事件。
+6. 工作日志记录 Operator 可见发言、工具输入与输出、ACP 终端增量、脚本与 Machine 的调用状态。新事件携带尝试编号。只投影允许的字段，过滤推理内容和凭据，限制文本和嵌套对象大小。Machine 只记录结果摘要，不复制内部状态、页面正文或产物内容。
+7. `business.run.show` 的 `units[].evidence` 只汇总当前尝试的近期活动、原始错误和风险提示。无尝试编号的历史事件只可归入首次尝试。受窗口限制或无法确认旧事件归属时标记 `truncated`。可按 `unitRunId` 单独查询。工具回执和发言只用于诊断，不能替代验收凭据或批准重放。
 
 共享生产工具在执行前校验调用工位的项目和 `productKinds`。接收方只能是当前调用工位绑定的项目，文件限该工位已授权输入。产物登记时重查授权、来源、工具和冻结契约。无项目或未声明产物的旧查询只能返回普通结果。
 
@@ -99,6 +103,7 @@
 - 验收：`backend/tests/operator-tools.test.ts#Operator tooling is discoverable through its real Bun client and fenced to one active claim`
 - 验收：`backend/tests/business-runtime.test.ts#shows script Machine calls and historical Harness details in the original run's work log`
 - 验收：`backend/tests/business-runtime.test.ts#work log polls advance across empty ranges without skipping the next matching unit`
+- 验收：`backend/tests/business-runtime.test.ts#operator evidence retains terminal failures and risk stops across streamed replies without mixing projects or attempts`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine pins an archived source and commits shared state and idempotent replies`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine tools return product drafts through the receipt while the public invoke hides them`
 - 验收：`backend/tests/authored-machine.test.ts#local review Machines read verified copies without exposing the blob store or trusting input paths`
