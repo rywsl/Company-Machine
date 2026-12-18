@@ -129,7 +129,9 @@ export async function readFaultRepair(store: SqliteStore | AsyncBusinessStore, i
     args: { runId: row.run_id, unitRunId: row.unit_run_id, systemId: system.id, attempt: 1 } };
 }
 
-const machineEvents = "('operator.machine.call.started','operator.machine.call.finished','operator.machine.exec.started','operator.machine.exec.finished','operator.machine.review.finished')";
+const effectEvents = `('operator.machine.call.started','operator.machine.call.finished','operator.machine.exec.started',
+  'operator.machine.exec.finished','operator.machine.review.finished','operator.machine.development.started',
+  'operator.browser.action.started','operator.browser.action.finished','operator.script.call.started','operator.script.call.finished')`;
 
 // Retrying just one unit keeps successful siblings. Their receipts do not authorize
 // repeating an effect in this unit. Treat missing event attribution as unsafe.
@@ -137,7 +139,7 @@ export function retryRisk(dialect: SqlDialect = "sqlite", withMachineAttempts = 
   const key = (field: string) => dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(e.data,'$.${field}'))`
     : dialect === "postgres" ? `e.data::jsonb ->> '${field}'` : `json_extract(e.data,'$.${field}')`;
   return `SELECT u.id FROM unit_runs u WHERE u.id=? AND (
-    EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ${machineEvents}
+    EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ${effectEvents}
       AND ${dialect === "sqlite" ? sqliteEventRunId : key("runId")}=${dialect === "sqlite" ? "+u.run_id" : "u.run_id"}
       AND COALESCE(${key("unitRunId")},u.id)=u.id)
     OR EXISTS (SELECT 1 FROM unit_machine_products p WHERE p.unit_run_id=u.id)
@@ -154,7 +156,7 @@ export function replayRisk(dialect: SqlDialect = "sqlite", withMachineAttempts =
   const run = dialect === "mysql" ? "JSON_UNQUOTE(JSON_EXTRACT(e.data,'$.runId'))"
     : dialect === "postgres" ? "e.data::jsonb ->> 'runId'" : sqliteEventRunId;
   return `SELECT r.id FROM business_runs r WHERE r.id=? AND (
-    EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ${machineEvents} AND ${run}=${dialect === "sqlite" ? "+r.id" : "r.id"})
+    EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ${effectEvents} AND ${run}=${dialect === "sqlite" ? "+r.id" : "r.id"})
     OR EXISTS (SELECT 1 FROM unit_machine_products p JOIN unit_runs u ON p.unit_run_id=u.id WHERE u.run_id=r.id)
     ${withMachineAttempts ? "OR EXISTS (SELECT 1 FROM machine_attempts m JOIN unit_runs u ON m.unit_run_id=u.id WHERE u.run_id=r.id)" : ""}
     OR EXISTS (SELECT 1 FROM business_run_upstream_inputs x WHERE x.run_id=r.id)

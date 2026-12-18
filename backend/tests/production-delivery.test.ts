@@ -9,6 +9,7 @@ import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { request } from "../src/legacy/factoryctl";
 import { operatorLoginTicket } from "../src/operator-browser-login";
 import { readFaultRepair } from "../src/operator-run-rebuild";
+import type { ResearchBrowserRuntime } from "../src/research-browser";
 import { completeBrowserResource } from "../src/business-resource-grants";
 import type { AcpSpawn } from "../src/acp";
 import { AsyncOperatorCoordinator } from "../src/async-coordinators";
@@ -388,6 +389,55 @@ test("a scoped Foreman retry also rejects uncertain effects and never loops a fa
       await expect(retry()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
       expect((await store.getUnitRun(runId, active.id))?.attempt).toBe(1);
       expect(await store.listBusinessRuns(system.id)).toHaveLength(2);
+    } finally { await store.close(); }
+  }
+});
+
+test("browser actions fence retry and rebuild before dispatch while observations remain repeatable", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, start, claim, finish, publish } = await replacementFixture(mode);
+    try {
+      const run = await start({ source: "input" });
+      const active = (await claim(run.id))!;
+      const unit = (await store.getBusinessUnit(active.unitId))!;
+      const logged: Record<string, unknown>[] = [];
+      let effects = 0;
+      const effect = async () => {
+        expect(logged.at(-1)?.type).toBe("operator.browser.action.started");
+        effects++;
+        throw new Error("uncertain browser outcome");
+      };
+      const runtime = { browser: { operatorSession: async (op: string) =>
+        ["browser.session.list", "browser.session.observe", "browser.session.capabilities"].includes(op) ? {} : effect() } } as unknown as AuthoredMachineRuntime;
+      const call = operatorMachines(runtime, store, unit, active, "claim", () => true, async (type, data) => {
+        logged.push({ type, ...data });
+        await store.appendEvent(type, data);
+      }, undefined, undefined, { open: effect, step: effect } as unknown as ResearchBrowserRuntime)!;
+      for (const op of ["browser.session.list", "browser.session.observe", "browser.capabilities"]) {
+        await call(op, { sessionId: "test" }, "read");
+      }
+      expect(logged).toHaveLength(0);
+      const actions = ["browser.session.step", "browser.session.batch", "browser.script.evaluate", "browser.session.cdp.send",
+        "browser.session.file.upload", "browser.session.captcha", "browser.research.open", "browser.research.step"];
+      for (const op of actions) {
+        const action = { type: "fill", text: "private-input" };
+        await expect(call(op, { sessionId: "private-session", url: "https://example.org/", action, actions: [action] }, "op-" + effects))
+          .rejects.toThrow("uncertain browser outcome");
+      }
+      expect(effects).toBe(actions.length);
+      expect(logged).toHaveLength(actions.length * 2);
+      expect(JSON.stringify(logged)).not.toContain("private-");
+      expect((await finish(active))?.status).toBe("failed");
+      const [inboxId] = await store.listQueuedForemanMessageIds();
+      await store.claimForemanMessage(inboxId, "repair");
+      const source = { runId: run.id, unitRunId: active.id, attempt: 1, inboxId };
+      const retry = async () => store.retryUnitFault(system.id, source);
+      await expect(retry()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      await publish("mach-parallel");
+      const rebuild = async () => store.rebuildBusinessRun(system.id, source);
+      await expect(rebuild()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(1);
+      expect(await store.getUnitRun(run.id, active.id)).toMatchObject({ attempt: 1, status: "failed" });
     } finally { await store.close(); }
   }
 });

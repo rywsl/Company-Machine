@@ -32,7 +32,9 @@ bun run factory archive --help
 | `management help business.resource.resolve` | 查看如何使用原资源申请绑定已有账号、Machine 或密钥。 |
 | `management help business.run.rebuild` | 查看厂长按新业务图重建原任务所需的运行、工位和尝试编号。 |
 
-运行会保留启动时的主 Machine 绑定。若修复后更换了主 Machine，厂长可在原故障或资源申请轮次内调用 `business.run.rebuild`。平台检查能否安全重放，再沿用原输入创建关联运行并取消旧运行。重复申请只返回已关联的运行。运行诊断中，旧工位的 `replacementRunId` 指向新运行，新工位的 `rebuiltFrom` 指向原运行。旧运行已重建后，请在新运行中继续处理。若返回 `RUN_REBUILD_UNSAFE`，请先核对既有执行和交付记录，避免重复执行。重建后仍需单独完成网站登录和业务验收。
+运行会保留启动时的主 Machine、工位职责与设计。仅变更脚本或 Harness 绑定时，厂长可在故障轮调用 `business.run.retry`。如果主 Machine 或职责设计已变化，厂长需在原故障或符合条件的资源申请轮次内调用 `business.run.rebuild`。平台检查能否安全重放，再沿用原输入创建关联运行并取消旧运行。重复申请只返回已关联的运行。运行诊断中，旧工位的 `replacementRunId` 指向新运行，新工位的 `rebuiltFrom` 指向原运行。旧运行已重建后，请在新运行中继续处理。
+
+若返回 `RUN_REBUILD_UNSAFE`，请停止重放，核对原尝试的 Machine、浏览器操作和交付记录。重试也会检查目标工位的执行风险。已授权的网站仍须具备可用会话，重建后仍须通过业务验收。
 
 需要扫码登录时，厂长在原申请轮次使用 `mode=web` 和站点官方 HTTPS 入口。收到浏览器授权卡后，在 MAO 浏览器打开登录页，按站点提示扫码。若页面无法自动识别登录状态，管理员可在关联业务页确认。请勿将 Cookie 或验证码粘贴到对话中。授权完成后，平台在所需资源就绪时恢复任务，实际产物仍须通过业务验收。
 
