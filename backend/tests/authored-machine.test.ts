@@ -558,6 +558,12 @@ test("authored Machine tools return product drafts through the receipt while the
     expect(result).toMatchObject({ tool: "write", products: [{ kind: "note", record_type: "material" }] });
     await expect(runtime.invoke({ machine: toolMachine, project, caller: caller("a"), requestId: "tool-1", tool: "write", input: { note: "tool" } })).resolves.toEqual(expected([{ note: "tool", by: "operator-a" }]));
     await expect(runtime.invoke({ machine: toolMachine, project, caller: caller("a"), requestId: "tool-1", tool: "other", input: {} })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_TOOL");
+    await expect(runtime.invoke({ machine: toolMachine, project, caller: caller("a"), requestId: "file", tool: "entry.ts", input: {} }))
+      .rejects.toMatchObject({ code: "AUTHORED_MACHINE_TOOL", message: expect.stringContaining("tools[].name") });
+    const unnamed = { machine, project, caller: caller("a"), requestId: "unnamed", input: {} };
+    await expect(runtime.invoke({ ...unnamed, tool: "entry.ts" }))
+      .rejects.toMatchObject({ code: "AUTHORED_MACHINE_TOOL", message: expect.stringContaining("省略 tool") });
+    await expect(runtime.invoke(unnamed)).resolves.toEqual(expected([{ note: "tool", by: "operator-a" }]));
   } finally {
     store.close();
     files.close();
