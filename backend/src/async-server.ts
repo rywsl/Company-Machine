@@ -79,7 +79,7 @@ import { commitObjectivePlan } from "./objective-plan-store";
 import { OfflineObjectiveWorkers, offlineObjectiveWorkerProfile } from "./objective-worker";
 import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
-import { readRunWorkLogAsync, workLogBefore } from "./run-work-log";
+import { readOperatorEvidence, readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxOperation, foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { readRunBindings, rebuildRejection, replacedRunConflict } from "./operator-run-rebuild";
@@ -2227,9 +2227,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE" }, 403);
         if (!await business.getBusinessSystem(systemId)) return response({ code: "BUSINESS_SYSTEM_NOT_FOUND" }, 404);
         const skills = new OperatorSkills(business.db, storage.blob, () => business.clock.now().toISOString());
+        const project = foremanMailboxBindingScope(request)?.projectId;
+        if (project && (request.method !== "GET" || !url.searchParams.get("unit_id"))) return response({ code: "FORBIDDEN_SCOPE" }, 403);
         return handleOperatorSkillManagement(request, skills, systemId, async unitId => {
           const unit = await business.getBusinessUnit(unitId);
-          return unit?.kind === "operator" && unit.businessSystemId === systemId;
+          return unit?.kind === "operator" && unit.businessSystemId === systemId && (!project || unit.projectId === project);
         }, async targetId => Boolean(hasWholeSystemScope(targetId) && await business.getBusinessSystem(targetId)));
       }
       const scriptMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
@@ -3386,14 +3388,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           canCancelExternalWait: !mailboxRequest && roleAllowed("foreman") });
         const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
         const unitIds = units.map(unit => unit.id);
-        const [evidence, skillHistory, bindings, programs] = await Promise.all([
+        const system = await business.getBusinessSystem(systemId);
+        const architecture = system && readBusinessArchitecture(system);
+        const current = new Map(architecture && visibleBusinessArchitecture(architecture, visibleUnitIds).units
+          .filter(unit => !visibleUnitIds || visibleUnitIds.has(unit.primaryMachineId)).map(unit => [unit.primaryOperatorId, unit.primaryMachineId]));
+        const [activity, evidence, skillHistory, bindings, programs] = await Promise.all([
+          readOperatorEvidence(business.db, run.id, units),
           readDispatchEvidence(business.db, run.id, unitIds),
           readOperatorSkillHistory(business.db, unitIds),
           readRunBindings(business.db, run.id, unitIds),
           readOperatorPrograms(business.db, unitIds),
         ]);
         return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
-          id, unitId, status, error, attempt, ...bindings.get(id), wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
+          id, unitId, status, error: activity.get(id)?.error ?? error, attempt, ...bindings.get(id),
+          currentPrimaryMachineId: current.get(unitId), evidence: activity.get(id), wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
            ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
            ...(programs.has(id) && { programHistory: programs.get(id) }),
         })) });

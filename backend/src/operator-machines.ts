@@ -1,4 +1,5 @@
 import { operatorFeedback } from "./prompt-feedback";
+import { workLogDetail } from "./run-work-log";
 import { sharedOutputScope } from "./machine-call-receipt";
 import { authoredMachineForCaller, type AuthoredMachineCaller, type AuthoredMachineResult, type AuthoredMachineRuntime, type MachineProductDraft } from "./authored-machine";
 import { browserMachineDefinition } from "./browser-machine";
@@ -123,6 +124,15 @@ export async function operatorDispatchTask(...args: Parameters<typeof operatorTa
   return task;
 }
 
+// Machine state, arbitrary payloads, terminal environment, browser content and product bytes stay private.
+function machineOutcome(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const fields = value as Record<string, unknown>;
+  return Object.fromEntries(["status", "reason", "code", "stopReason", "stop", "count", "delivered", "allowed", "risk", "completed", "success"]
+    .filter(key => ["string", "number", "boolean"].includes(typeof fields[key]))
+    .map(key => [key, workLogDetail(fields[key])]));
+}
+
 type ReviewSummary = { artifactId: string; machineId: string; callId: string; passed: boolean };
 async function reviewProducts(runtime: AuthoredMachineRuntime, store: OperatorStore, unit: BusinessUnit,
   attempt: UnitRun, caller: AuthoredMachineCaller, result: AuthoredMachineResult, active: () => boolean | Promise<boolean>,
@@ -169,6 +179,7 @@ export function operatorMachines(
 ) {
   if (!runtime && !development && !researchBrowser && !task) return;
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
+  const eventScope = { ...caller, attempt: attempt.attempt };
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
     if (browserCapabilityOperations.has(op)) {
@@ -220,7 +231,7 @@ export function operatorMachines(
       const result = await runtime.browser.operatorSession(op, args, caller, async () => await active(),vision);
       if (op === "browser.session.captcha") {
         const captcha = (result as { captcha?: { found?: boolean; kind?: string; label?: string } } | null)?.captcha;
-        await log("operator.browser.captcha", { ...caller, sessionId: args.sessionId,
+        await log("operator.browser.captcha", { ...eventScope, sessionId: args.sessionId,
           action: objectAction(args.action), found: captcha?.found === true, kind: captcha?.kind ?? "" });
       }
       return result;
@@ -259,7 +270,7 @@ export function operatorMachines(
           && (machine.businessSystemId === caller.businessSystemId || await grant())
           && await hasBusinessResourceGrant(store.db, machineId, "browser_account", browser.accountId);
       };
-      const detail = { ...caller, machineId, callId: envelopeId, name: machine.name, ...(tool && { tool }), ...(revisionId && { revisionId }) };
+      const detail = { ...eventScope, machineId, callId: envelopeId, name: machine.name, ...(tool && { tool }), ...(revisionId && { revisionId }) };
       await log("operator.machine.call.started", detail);
       try {
         const result = await runtime.browser.invoke(op, args, { machine, caller, requestId, active: allowed, vision });
@@ -292,7 +303,7 @@ export function operatorMachines(
     const project = system?.status === "active" && machine?.projectId ? await store.getProject(machine.projectId) : undefined;
     if ((op !== "machine.call" && op !== "machine.exec") || !machine || !project) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
     if (!project.sources.length && "listProjectSources" in store) project.sources = await store.listProjectSources(project.id);
-    const detail = { ...caller, machineId, callId: envelopeId, name: machine.name, ...(tool && { tool }), ...(revisionId && { revisionId }) };
+    const detail = { ...eventScope, machineId, callId: envelopeId, name: machine.name, ...(tool && { tool }), ...(revisionId && { revisionId }) };
     if (op === "machine.exec") {
       if (!runtime) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 没有 Machine 运行时");
       if (!Array.isArray(args.argv) || args.argv.length < 1 || args.argv.length > 64
@@ -359,7 +370,9 @@ export function operatorMachines(
         }
         reviews = await reviewProducts(runtime, store, unit, attempt, invocation, result, active, log);
       }
-      await log("operator.machine.call.finished", { ...detail, status: "completed", ...(result.ownershipDigest && { ownershipDigest: result.ownershipDigest }) });
+      await log("operator.machine.call.finished", { ...detail, status: "completed",
+        output: { ...machineOutcome(result.output), productCount: result.products.length, replayed: result.replayed === true },
+        ...(result.ownershipDigest && { ownershipDigest: result.ownershipDigest }) });
       if (trial) return { output: result.output, trial: true, revisionId, ownershipDigest,
         sourceRef: trial.sourceRef, publishedSourceRef: trial.publishedSourceRef };
       return { output: result.output, ...(reviews.length && { reviews }), ...(result.products.length && { callId: result.callId, requestId, replayed: result.replayed === true,

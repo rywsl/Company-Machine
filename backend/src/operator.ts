@@ -31,7 +31,8 @@ import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runti
 import { getActivePlatformSettings } from "./platform-settings";
 import { composeOperatorTask, operatorContract } from "./prompt-composition";
 import type { OperatorPermissionFeedback } from "./operator-permission-feedback";
-import { scriptMachineCall } from "./run-work-log";
+import { operatorVisibleText, scriptMachineCall } from "./run-work-log";
+import { ForemanReplyRedactor } from "./foreman-credentials";
 import { randomUuid } from "./legacy/foundation";
 import { businessResourceSignal, isBusinessCredentialName, listBusinessResourceGrants, readBoundBusinessSecrets, type BusinessResourceBinding } from "./business-resource-grants";
 import type { ResearchBrowserRuntime } from "./research-browser";
@@ -412,7 +413,7 @@ export class OperatorCoordinator {
           if (call && !this.closed && !this.cancelledRuns.has(runId)) {
             const { phase, ...detail } = call;
             this.options.events.publish(`operator.script.call.${phase}`, {
-              ...detail, runId, unitRunId: unitRun.id, unitId: unit.id,
+              ...detail, runId, unitRunId: unitRun.id, unitId: unit.id, attempt: claimed.attempt,
               businessSystemId: unit.businessSystemId, projectId, sessionId: logSessionId,
             });
           }
@@ -765,6 +766,7 @@ export class OperatorCoordinator {
           recordedSessionId = session.id;
         }
         const secretValues = Object.values(credentials);
+        const redactors = secretValues.map(value => new ForemanReplyRedactor(value));
         let finished = false;
         let recordsProduced = false;
         for await (const emitted of turn.events(session)) {
@@ -799,14 +801,24 @@ export class OperatorCoordinator {
             break;
           }
           const source = harnessEventTransportFailure(event) ? "transport" : event.type === "session.failed" || harnessEventOfficialFailure(event) ? "official" : event.metadata?.processExit === true ? "process" : undefined;
-          const payload = { runId, unitRunId, unitId: unit.id, sessionId: event.sessionId ?? session.id, harness: definition.id, text: event.text, metadata: event.metadata, ...(source ? { source } : {}), ...(event.raw ? { raw: event.raw } : {}) };
-          this.options.events.publish(`operator.session.${event.type}`, payload);
+          const identity = { runId, unitRunId, unitId: unit.id, attempt: claimed!.attempt, sessionId: event.sessionId ?? session.id, harness: definition.id };
+          if (event.type === "text.delta") {
+            const visible = operatorVisibleText(emitted);
+            const text = visible && redactors.reduce((value, redactor) => redactor.write(value), visible);
+            if (text) this.options.events.publish("operator.session.text.delta", { ...identity, text });
+          } else {
+            const payload = { ...identity, text: event.text, metadata: event.metadata, ...(source ? { source } : {}), ...(event.raw ? { raw: event.raw } : {}) };
+            this.options.events.publish(`operator.session.${event.type}`, payload);
+          }
           if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
             failed = true;
             failureReason = harnessFailurePayload(event);
           }
           if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
         }
+        const tail = redactors.reduce((value, redactor) => redactor.write(value) + redactor.finish(), "");
+        if (tail) this.options.events.publish("operator.session.text.delta",
+          { runId, unitRunId, unitId: unit.id, attempt: claimed!.attempt, sessionId: recordedSessionId ?? session.id, harness: definition.id, text: tail });
         if (this.closed || this.cancelledRuns.has(runId)) return;
         if (foremanActionRequested || program?.yielding) return;
         if (requested.size) {
