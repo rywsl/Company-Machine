@@ -33,6 +33,7 @@ import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, due
   parsePatrolOccurrenceId, patrolCancellation, patrolCancellationReceipt, patrolInterval, patrolOccurrence, pendingExperienceReview,
   foremanPatrolEnabled, isForemanPatrolKind, patrolTurnPaused, queuedSystemTurns, readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
+import { executionFaultInbox, executionFaultReason, recordExecutionFault, type ExecutionFault } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
@@ -185,7 +186,7 @@ export interface IntakeInput {
   secret_requests?: Array<{ name: string; metadata?: Record<string, unknown> }>;
 }
 
-export type OperatorSignalInput = Omit<OperatorSignal, "id" | "status" | "createdAt"> & { browserAuthorization?: OperatorLogin };
+export type OperatorSignalInput = Omit<OperatorSignal, "id" | "status" | "createdAt"> & { browserAuthorization?: OperatorLogin; execution?: ExecutionFault };
 
 type BusinessRunEdge = { source: string; target: string };
 export type ArtifactFileGrant = { artifactId: string; position: number; digest: string; size: number };
@@ -2614,6 +2615,8 @@ export class SqliteStore {
         const run = this.getUnitRun(fault.run_id, fault.unit_run_id)!;
         const input = operatorFaultSignal(unit, run, JSON.parse(fault.details));
         const queued = this.enqueueOperatorSignal(input, fault.signal_id, fault.inbox_id);
+        if (input.execution) this.db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=? AND waiting_foreman_id=?")
+          .run(queued.envelope.id, run.id, fault.inbox_id);
         if (wait && wakeReason) {
           this.db.query("UPDATE action_requests SET payload=? WHERE id=?")
             .run(json({ ...payload, externalWait: { ...wait, wakeReason, wokenAt: at } }), `action:${fault.signal_id}`);
@@ -2683,7 +2686,14 @@ export class SqliteStore {
         || !this.db.query("SELECT 1 FROM action_requests WHERE source_id=? AND foreman_inbox_id=? AND status IN ('open','waiting_human')").get(queued.signal.id, queued.envelope.id)) {
         throw new Error("operator-signal-missing-action");
       }
-      const waiting = this.writeUnitRunOutcome(input.unitRunId, "waiting_resources", outputs, "waiting-foreman-action", ownerToken)!;
+      const waiting = this.writeUnitRunOutcome(input.unitRunId, "waiting_resources", outputs,
+        input.execution ? executionFaultReason : "waiting-foreman-action", ownerToken, false, input.execution !== undefined)!;
+      if (input.execution) {
+        const unit = this.getBusinessUnit(waiting.unitId)!;
+        const proof = frozenProduction(this.db.query<FrozenRow>(selectFrozen).get(waiting.id))?.digest ?? operatorFaultContract(unit);
+        const write = recordExecutionFault(this.db.dialect ?? "sqlite", waiting.id, waiting.attempt, queued.signal.id, this.timestamp(), input.execution, proof);
+        this.db.query(write.sql).run(...write.params);
+      }
       this.db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=?").run(queued.envelope.id, waiting.id);
       if (input.browserAuthorization && !queued.duplicate) {
         const ticket = operatorLoginTicket(queued.signal, input.browserAuthorization);
@@ -2787,7 +2797,7 @@ export class SqliteStore {
     }).immediate();
   }
 
-  private writeUnitRunOutcome(id: string, status: UnitRun["status"], outputs: string[] | undefined, error?: string, token?: string, interrupted = false): UnitRun | undefined {
+  private writeUnitRunOutcome(id: string, status: UnitRun["status"], outputs: string[] | undefined, error?: string, token?: string, interrupted = false, faultReported = false): UnitRun | undefined {
     const timestamp = this.timestamp();
     const current = this.db.query(`
       SELECT * FROM unit_runs WHERE id=? AND (
@@ -2832,7 +2842,7 @@ export class SqliteStore {
     if (status === "completed") {
       if (receipt?.outputContract) this.db.query(markOperatorFaultVerification).run(unit.runId, unit.unitId, receipt.outputContract);
       this.verifyOperatorFaults(unit.runId, timestamp);
-    } else if (definition && !operatorBindingFaultReasons.some((reason) => reason === unit.error)) {
+    } else if (definition && !faultReported && !operatorBindingFaultReasons.some((reason) => reason === unit.error)) {
       const details = unitFaultDetails(definition, unit);
       if (details) this.queueOperatorFault(unit, definition, details);
     }
@@ -3834,6 +3844,7 @@ export class SqliteStore {
           signal.dedupeKey, signal.status, createdAt, createdAt, signal.unitRunId, signal.runId);
       const message = this.addTalkMessage({ role: "operator", body: signal.summary, metadata: {
         source: "operator", signal_id: signal.id, signal_kind: signal.kind, severity: signal.severity,
+        ...(input.execution && { execution_fault: true }),
         run_id: signal.runId, unit_run_id: signal.unitRunId, unit_id: signal.unitId,
         business_system_id: signal.businessSystemId, project_id: signal.projectId, refs: signal.refs,
         detail: signal.detail, required_resource: signal.requiredResource, requested_action: signal.requestedAction,
@@ -4644,6 +4655,7 @@ export class SqliteStore {
     const queuedAt = envelope.queuedAt ?? envelope.createdAt;
     if (graceSeconds > 0 && Date.parse(this.timestamp()) < Date.parse(queuedAt) + graceSeconds * 1_000) return undefined;
     const metadata = this.talkMessageMetadata(envelope.messageId);
+    if (metadata.execution_fault === true) return;
     return this.createHumanActionCard({ kind: "foreman_unavailable", title: "Foreman 运行环境待处理", summary: "尚未配置 Foreman Harness", detail: graceSeconds > 0 ? `Foreman 在 ${graceSeconds} 秒等待窗口后仍不可用。` : "配置官方 Harness 后可继续处理本轮。",
       businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
       projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined, sourceRef: inboxId,
@@ -4713,6 +4725,7 @@ export class SqliteStore {
     return this.db.transaction(() => {
       const owned = this.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(inboxId, claimToken);
       if (!owned) throw new Error("FOREMAN_QUESTION_CLAIM_LOST");
+      if (this.db.query(executionFaultInbox).get(inboxId)) throw new Error("FOREMAN_QUESTION_EXECUTION_FAULT");
       const row = question.signalId ? this.db.query<QuestionRow>(questionByInbox).get(inboxId, question.signalId) : undefined;
       const history = (this.db.query(questionHistory).all(inboxId)).map(card => this.humanActionCardFromRow(card));
       const { previous, input } = questionCardInput(inboxId, question, history, this.timestamp(), businessSystemId, projectId, row);
@@ -4865,7 +4878,7 @@ export class SqliteStore {
         recoverable: failure?.recoverable === true,
       };
       const metadata = this.talkMessageMetadata(current.message_id);
-      const directContinue = safeFailure.recoverable || /stream disconnected|servers are currently overloaded/i.test(safeFailure.reason);
+      const directContinue = metadata.execution_fault === true || safeFailure.recoverable || /stream disconnected|servers are currently overloaded/i.test(safeFailure.reason);
       if (!directContinue) this.db.query("INSERT OR IGNORE INTO human_action_cards(id,kind,status,business_system_id,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(this.uuid(), "foreman_failed", "open", typeof metadata.business_system_id === "string" ? metadata.business_system_id : null,
           typeof metadata.project_id === "string" ? metadata.project_id : null, id, "Foreman 本轮处理失败", "Foreman 未能完成本轮处理", safeFailure.reason,

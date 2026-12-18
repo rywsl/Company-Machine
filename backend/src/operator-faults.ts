@@ -4,6 +4,7 @@ import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
 import type { BusinessUnit, UnitRun } from "./models";
 import { operatorOutputGate } from "./operator-output-gate";
 import { sanitizePortableText } from "./portable-sanitizer";
+import { upsert, type SqlDialect } from "./sql";
 
 export const operatorBindingFaultReasons: readonly OperatorBindingFailure["reason"][] = [
   "operator-harness-not-configured", "operator-harness-mismatch", "operator-harness-unsupported",
@@ -12,6 +13,25 @@ export const operatorBindingFaultReasons: readonly OperatorBindingFailure["reaso
 ];
 
 export const operatorFaultSource = "operator-binding-fault";
+export const executionFaultReason = "operator-execution-fault";
+export type ExecutionFault = { cause: string; summary: string; detail?: string; refs: string[] };
+export const resumableProgram = `SELECT 1 FROM operator_programs p WHERE p.unit_run_id=unit.id AND p.attempt=unit.attempt
+  AND p.status IN ('queued','waiting','running','needs_agent','completed')`;
+export function recordExecutionFault(dialect: SqlDialect, id: string, attempt: number, signalId: string, at: string,
+  execution: ExecutionFault, outputContract?: string) {
+  const details: OperatorFaultDetails = { reason: executionFaultReason, execution, outputContract };
+  return {
+    sql: upsert(dialect, "operator_faults", ["unit_run_id", "attempt", "reason", "details", "status", "signal_id", "created_at", "updated_at"],
+      ["unit_run_id", "attempt"], ["reason", "details", "status", "signal_id", "updated_at"]),
+    params: [id, attempt, details.reason, JSON.stringify(details), "open", signalId, at, at],
+  };
+}
+// Keep the execution issue in the existing fault lifecycle. A timed wake must reconstruct
+// the same signal and its evidence even if the original Harness and workspace are gone.
+export const executionFaultInbox = `
+  SELECT 1 FROM operator_faults fault JOIN operator_foreman_signals signal ON signal.id=fault.signal_id
+  WHERE signal.foreman_inbox_id=? AND fault.reason='operator-execution-fault'
+`;
 const waitingFaultReasons = [
   "operator-codex-credential-required",
   ...operatorBindingFaultReasons, "operator-runtime-unavailable", "operator-image-unavailable", "machine-dispatcher-not-configured",
@@ -51,8 +71,9 @@ export const recoverableOperatorFaults = `
   LEFT JOIN action_requests AS fault_action ON fault_action.source_id=fault_signal.id AND fault_action.source='operator_signal'
   WHERE run.status IN ('queued','running','failed') AND definition.status<>'archived'
     AND ((unit.status IN ('failed','blocked') AND unit.error IS NOT NULL AND unit.error NOT IN ('predecessor-failed','BROWSER_AUTHORIZATION_CANCELLED'))
-      OR (unit.status='waiting_resources' AND unit.error IN (${waitingFaultReasons.map(() => "?").join(",")}))
-      OR (unit.status='queued' AND unit.error IN ('operator-image-unavailable','worker-stale-recovered')))
+      OR (unit.status='waiting_resources' AND unit.error IN ('operator-execution-fault',${waitingFaultReasons.map(() => "?").join(",")}))
+      OR (unit.status='queued' AND (unit.error='operator-image-unavailable'
+        OR (unit.error='worker-stale-recovered' AND NOT EXISTS (${resumableProgram})))))
     AND (fault.signal_id IS NULL OR (fault.status IN ('open','waiting_human')
       AND (fault_signal.status IS NULL OR fault_signal.status<>'cancelled')
       AND (envelope.status IS NULL OR envelope.status<>'cancelled')
@@ -214,7 +235,7 @@ export const scheduledFaultExternalWaits = `
     AND action.payload LIKE ?
 `;
 
-export type OperatorFaultDetails = { reason: string; requiredRuntime?: string; configuredRuntimes?: readonly string[]; outputContract?: string };
+export type OperatorFaultDetails = { reason: string; requiredRuntime?: string; configuredRuntimes?: readonly string[]; outputContract?: string; execution?: ExecutionFault };
 
 export type OperatorFaultVerification = { runId: string; unitRunId: string; attempt: number; inboxId: string };
 export const operatorFaultVerificationUnavailable = "OPERATOR_FAULT_VERIFICATION_UNAVAILABLE";
@@ -255,6 +276,15 @@ export const markOperatorFaultVerification = `
 `;
 
 export function operatorFaultSignal(unit: BusinessUnit, run: UnitRun, details: OperatorFaultDetails) {
+  const execution = details.execution;
+  if (execution) return {
+    runId: run.runId, unitRunId: run.id, unitId: unit.id, businessSystemId: unit.businessSystemId,
+    projectId: unit.projectId, kind: "blocked" as const, severity: "blocking" as const, summary: execution.summary,
+    detail: [execution.cause, execution.detail].filter(Boolean).join("\n"),
+    source: operatorFaultSource as typeof operatorFaultSource, requiresAction: true,
+    refs: [`unit-run:${run.id}:attempt:${run.attempt}`, ...execution.refs],
+    dedupeKey: `${run.id}:execution-fault:${run.attempt}`, execution,
+  };
   const summary = details.requiredRuntime && details.configuredRuntimes
     ? `此 Operator 需要 ${details.requiredRuntime}，已配置 ${details.configuredRuntimes.join("、")}`
     : faultSummary(details.reason);
@@ -282,6 +312,8 @@ function faultSummary(reason: string): string {
 export function unitFaultDetails(unit: BusinessUnit, run: UnitRun): OperatorFaultDetails | undefined {
   const error = run.error;
   if (!error || error === "predecessor-failed" || error === "BROWSER_AUTHORIZATION_CANCELLED") return;
+  if (error === executionFaultReason) return { reason: error, outputContract: operatorFaultContract(unit),
+    execution: { cause: "script_failed", summary: "Operator 已上报执行故障", refs: [] } };
   const known = waitingFaultReasons.some((reason) => reason === error)
     || error === "codex-acp-missing-openai-api-key" || error === "codex-acp-system-error"
     || error === "worker-stale-recovered" || error === "CONTROL_PLANE_RESTART"

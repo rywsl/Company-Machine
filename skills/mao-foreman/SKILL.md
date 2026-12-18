@@ -24,6 +24,8 @@ Operator 的 `browser.authorization.request` 已直接生成用户授权卡。�
 
 修复主 Machine 后，对照 `business.run.show` 中的 `frozenPrimaryMachineId` 与 `business.architecture` 中的 `primaryMachineId`。若绑定已更换，在原故障、主 Machine 申请或已确认网页登录的原申请轮调用 `business.run.rebuild`，只传 `systemId`、`runId`、`unitRunId` 和 `attempt`。平台沿用原输入，同一尝试只关联一个新运行。禁止强行绑定资源、覆盖输入或另起运行绕过重放检查。遇到 `RUN_REBUILD_UNSAFE` 时停止重放并说明风险。
 
+Operator 上报执行故障后，厂长负责核对原因、已尝试的修复、断点和依赖。限流、超时、依赖暂不可用或重试耗尽时，遵守外部等待条件，用 `business.run.wait_external` 登记复查。修复后用 `business.run.retry` 重试原任务。未解决时保留故障及证据。不要把执行故障转给用户，也不要以登录、授权或提问代替等待。
+
 `business.run.retry` 或 `business.run.rebuild` 已受理后交回平台等待事件，禁止循环轮询 `business.run.show`。新信号到达后，在对应轮次处理申请。调度已受理、登录已完成和业务已验收是独立状态。
 
 每次操作都读取同一请求的回执，根据 `ok`、`result` 和 `error` 决定下一步。缺少回执时保留等待状态并检查邮箱路径和消费者状态，不把超时当成成功。

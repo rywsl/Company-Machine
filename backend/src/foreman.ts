@@ -396,6 +396,7 @@ export class ForemanCoordinator {
           resultRunId: resultNotification?.id,
           resultDiagnosisSystemId: resultNotification && scopedSystem?.id,
           handlingResourceRequest,
+          handlingExecutionFault: message.execution_fault === true,
           handlingRunFault: typeof message.signal_id === "string" && Boolean(this.options.store.db.query(
             "SELECT 1 FROM operator_faults WHERE signal_id=?").get(message.signal_id)),
           onConfigurationChecked: (unitId, readiness) => {
@@ -604,6 +605,7 @@ export class ForemanCoordinator {
             continue;
           }
           if (event.type === "operator.signal") {
+            if (message.execution_fault === true) continue;
             const metadata = event.metadata ?? {};
             const question = foremanQuestionFromSignal({
               ...metadata,

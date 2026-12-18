@@ -4,11 +4,14 @@ import type { BusinessUnit, OperatorSignalKind, OperatorSignalSeverity, UnitRun 
 import type { OperatorSignalInput } from "./db";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { operatorLoginSignal } from "./operator-browser-login";
+import { executionFaultReason, operatorFaultSignal } from "./operator-faults";
+import { sanitizePortableText } from "./portable-sanitizer";
 
 const signalKinds = new Set<OperatorSignalKind>([
   "permission_request", "secret_request", "resource_request", "blocked", "failed", "artifact_produced", "completed", "question",
 ]);
 const severities = new Set<OperatorSignalSeverity>(["info", "warning", "blocking", "error"]);
+const executionReasons = new Set(["rate_limit", "timeout", "dependency_unavailable", "temporary_unavailable", "script_failed", "retry_exhausted"]);
 
 function invalid(field: string): never {
   throw new FactoryError("OPERATOR_SIGNAL_INVALID",
@@ -35,7 +38,7 @@ function choices(raw: unknown) {
 }
 
 export function operatorSignalForTurn(unit: BusinessUnit, run: UnitRun, source: "harness" | "script",
-  value: Record<string, unknown>, questionRound = 0): OperatorSignalInput {
+  value: Record<string, unknown>, questionRound = 0, programReason?: string): OperatorSignalInput {
   const nested = value.metadata;
   const raw = nested && typeof nested === "object" && !Array.isArray(nested) ? { ...value, ...nested } : value;
   const field = (snake: string, camel: string) => {
@@ -67,6 +70,17 @@ export function operatorSignalForTurn(unit: BusinessUnit, run: UnitRun, source: 
   if (requested !== undefined && requiresAction !== requested) invalid("severity/requires_action");
   const refs = raw.refs ?? [];
   if (!Array.isArray(refs) || refs.some(ref => typeof ref !== "string" || !ref.trim())) invalid("refs");
+  // Use the durable program cause ahead of model wording. An independent login,
+  // permission or resource request keeps its own authorization flow.
+  const reported = typeof raw.reason === "string" && executionReasons.has(raw.reason) ? raw.reason : undefined;
+  if (requiresAction && (kind === "blocked" || kind === "failed" || kind === "question" && (reported || programReason))) {
+    const cause = programReason ?? reported ?? "script_failed";
+    const detail = text(raw.detail, "detail");
+    return operatorFaultSignal(unit, run, { reason: executionFaultReason, execution: {
+      cause, summary: sanitizePortableText(summary), detail: detail && sanitizePortableText(detail),
+      refs: refs.map(ref => sanitizePortableText(ref)),
+    } });
+  }
   const permission = field("permission_request", "permissionRequest");
   if (permission !== undefined && kind !== "permission_request") invalid("permission_request");
   let permissionRequest;

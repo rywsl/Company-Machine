@@ -69,6 +69,7 @@ import { checkFaultRetryBinding, checkRebuiltUnits, rebuildLink, rebuildOwner, r
   RunRebuildError, verifiedRebuild, type RebuildLink, type RebuildOwner, type RebuildSource, type RebuildUnit } from "./operator-run-rebuild";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
+import { executionFaultInbox, executionFaultReason, recordExecutionFault, resumableProgram, type ExecutionFault } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
@@ -2777,6 +2778,7 @@ export class AsyncBusinessStore {
           recovered.push(row.id);
           await this.appendUnitActivityByDefinition(transaction, row.unit_id);
           await this.appendEventWith(transaction, "run.unit.recovered", { runId: row.run_id, unitRunId: row.id, reason: "WORKER_STALE_RECOVERED" });
+          if (await transaction.query(`SELECT 1 FROM unit_runs unit WHERE unit.id=? AND EXISTS (${resumableProgram})`).get(row.id)) continue;
           const unit = (await this.getUnitExecution(row.id, transaction))?.unit ?? await this.getExecutionUnit(transaction, row.unit_id);
           if (unit) {
             const pending = this.unitRunFromRow({ ...row, status: "queued", error: "worker-stale-recovered" });
@@ -2990,6 +2992,7 @@ export class AsyncBusinessStore {
     if (graceSeconds > 0 && Date.parse(this.timestamp()) < Date.parse(queuedAt) + graceSeconds * 1_000) return undefined;
     const message = await this.getTalkMessage(envelope.messageId);
     const metadata = message?.metadata ?? {};
+    if (metadata.execution_fault === true) return;
     return this.createHumanActionCard({ kind: "foreman_unavailable", title: "Foreman 运行环境待处理", summary: "尚未配置 Foreman Harness", detail: graceSeconds > 0 ? `Foreman 在 ${graceSeconds} 秒等待窗口后仍不可用。` : "配置官方 Harness 后可继续处理本轮。",
       businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
       projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined, sourceRef: inboxId,
@@ -3069,6 +3072,7 @@ export class AsyncBusinessStore {
       await this.lockQuestionRun(db, inboxId);
       const owned = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId, claimToken);
       if (!owned) throw new Error("FOREMAN_QUESTION_CLAIM_LOST");
+      if (await db.query(executionFaultInbox).get(inboxId)) throw new Error("FOREMAN_QUESTION_EXECUTION_FAULT");
       const row = question.signalId ? await db.query<QuestionRow>(questionByInbox).get(inboxId, question.signalId) : undefined;
       const history = (await db.query(questionHistory).all(inboxId)).map(card => this.humanActionCardFromRow(card));
       const { previous, input } = questionCardInput(inboxId, question, history, this.timestamp(), businessSystemId, projectId, row);
@@ -4904,7 +4908,9 @@ export class AsyncBusinessStore {
       await db.query("INSERT INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)").run(fault.signal_id, digest, at);
       const row = await db.query("SELECT * FROM unit_runs WHERE id=?").get(fault.unit_run_id);
       const input = operatorFaultSignal(unit, this.unitRunFromRow(row), JSON.parse(fault.details));
-      await this.recordOperatorSignalAndWakeIn(db, input, undefined, undefined, fault.signal_id, fault.inbox_id);
+      const queued = await this.recordOperatorSignalAndWakeIn(db, input, undefined, undefined, fault.signal_id, fault.inbox_id);
+      if (input.execution && queued.envelope) await db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=? AND waiting_foreman_id=?")
+        .run(queued.envelope.id, fault.unit_run_id, fault.inbox_id);
       if (wait && wakeReason) {
         await db.query("UPDATE action_requests SET payload=? WHERE id=?")
           .run(json({ ...payload, externalWait: { ...wait, wakeReason, wokenAt: at } }), `action:${fault.signal_id}`);
@@ -5013,7 +5019,7 @@ export class AsyncBusinessStore {
       const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const metadata = parseJson(original?.metadata);
       if (metadata.source === "production-stage-review") await this.returnSetupReview(transaction, id, "failed");
-      if (!(recoverable || /stream disconnected|servers are currently overloaded/i.test(safeReason))) await this.insertHumanActionCard(transaction, {
+      if (!(metadata.execution_fault === true || recoverable || /stream disconnected|servers are currently overloaded/i.test(safeReason))) await this.insertHumanActionCard(transaction, {
         kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理", detail: safeReason,
         businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
         projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined,
@@ -5044,6 +5050,7 @@ export class AsyncBusinessStore {
       const runId = String(input.runId ?? input.run_id ?? "");
       const unitRunId = String(input.unitRunId ?? input.unit_run_id ?? "");
       const kind = String(input.kind ?? "question");
+      const execution = input.source === operatorFaultSource ? input.execution as ExecutionFault | undefined : undefined;
       const permissionRequest = input.permissionRequest ?? input.permission_request;
       const normalizedPermissionRequest = permissionRequest === undefined ? undefined : validateOperatorSandboxGrant(permissionRequest);
       if (normalizedPermissionRequest && kind !== "permission_request") throw new Error("PERMISSION_REQUEST_INVALID:kind");
@@ -5054,8 +5061,9 @@ export class AsyncBusinessStore {
       let pause: ((inboxId: string) => Promise<void>) | undefined;
       if (expectedSessionId) {
         const run = await this.lockBusinessRun(transaction, runId);
-        const claim = run && await transaction.query<{ unit_id: string }>("SELECT unit_id FROM unit_runs WHERE id=? AND run_id=? AND status='running' AND session_id=? AND (error IS NULL OR error<>'project-secret-updated')").get(unitRunId, runId, expectedSessionId);
+        const claim = run && await transaction.query<{ unit_id: string; attempt: number }>("SELECT unit_id,attempt FROM unit_runs WHERE id=? AND run_id=? AND status='running' AND session_id=? AND (error IS NULL OR error<>'project-secret-updated')").get(unitRunId, runId, expectedSessionId);
         if (!claim) return { signal: {}, duplicate: true };
+        if (execution) pauseReason = executionFaultReason;
         if (pauseReason) pause = async (inboxId) => {
           if (!await transaction.query("SELECT 1 FROM action_requests WHERE run_id=? AND unit_run_id=? AND foreman_inbox_id=? AND status IN ('open','waiting_human')").get(runId, unitRunId, inboxId)) {
             throw new Error("operator-signal-missing-action");
@@ -5064,6 +5072,15 @@ export class AsyncBusinessStore {
           const updated = await transaction.query("UPDATE unit_runs SET status='waiting_resources',error=?,waiting_foreman_id=?,outputs=coalesce(?,outputs),updated_at=? WHERE id=? AND status='running' AND session_id=?")
             .run(pauseReason, inboxId, outputs ? json(outputs) : null, at, unitRunId, expectedSessionId);
           if (!updated.changes) throw new Error("operator-signal-claim-lost");
+          if (execution) {
+            const unit = (await this.getUnitExecution(unitRunId, transaction))?.unit ?? await this.getExecutionUnit(transaction, claim.unit_id);
+            const proof = frozenProduction(await transaction.query<FrozenRow>(selectFrozen).get(unitRunId))?.digest ?? (unit && operatorFaultContract(unit));
+            const signal = await transaction.query<{ id: string }>("SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND unit_run_id=?")
+              .get(inboxId, unitRunId);
+            if (!signal) throw new Error("operator-signal-missing-inbox");
+            const write = recordExecutionFault(this.dbDialect, unitRunId, Number(claim.attempt), signal.id, at, execution, proof);
+            await transaction.query(write.sql).run(...write.params);
+          }
           await this.appendUnitActivityByDefinition(transaction, claim.unit_id);
           await transaction.query("UPDATE business_units SET status='blocked',updated_at=? WHERE id=? AND status<>'archived'").run(at, claim.unit_id);
           await this.appendEventWith(transaction, "run.unit.waiting_resources", { runId, unitRunId, businessSystemId: run.businessSystemId, error: pauseReason });
@@ -5112,6 +5129,7 @@ export class AsyncBusinessStore {
         return { signal: value, duplicate: false };
       }
       const message: TalkMessage = { id: this.uuid(), role: "operator", body: value.summary, metadata: { source: "operator", signal_id: value.id, signal_kind: value.kind, run_id: value.runId, unit_run_id: value.unitRunId, business_system_id: value.businessSystemId, project_id: value.projectId, refs: value.refs, detail: value.detail, required_resource: value.requiredResource, requested_action: value.requestedAction, permission_request: value.permissionRequest, requires_action: value.requiresAction,
+        ...(execution && { execution_fault: true }),
         ...(value.question && { question: value.question, options: value.question.options, allow_custom: value.question.allowCustomInput }) }, createdAt: value.createdAt };
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)").run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
       const queueSeq = await this.nextSequence(transaction, "foreman_outbox");
