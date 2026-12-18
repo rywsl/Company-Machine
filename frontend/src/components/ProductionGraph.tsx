@@ -193,6 +193,12 @@ export function ProductionDetails({ graph, view, node, locale }: {
     <h3>生效技能</h3>
     {station.skills.length ? <ul>{station.skills.map(skill => <li key={skill.name}>
       {skill.name}<small>{skill.version}</small></li>)}</ul> : <p>暂无生效技能</p>}
+    {!!station.inactiveSkills?.length && <details>
+      <summary>其他技能版本 · 未生效</summary>
+      <ul>{station.inactiveSkills.map(skill => <li key={skill.version}>
+        {skill.name}<small>{new Date(skill.createdAt).toLocaleString(locale)}</small><small>{skill.version}</small>
+      </li>)}</ul>
+    </details>}
     <h3>Operator 资源</h3>
     {station.resources.length ? <Resources items={station.resources} /> : <p>暂无资源绑定</p>}
     {others.length > 0 && <details><summary>系统内其他 Machine · {others.length}</summary>

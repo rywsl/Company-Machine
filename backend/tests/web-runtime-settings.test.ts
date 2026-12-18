@@ -23,6 +23,7 @@ test("production canvas shows the bound Machine and contract without changing re
   const design = { rationale: "选择规则引擎", failurePolicy: "遇到验证时停止", validation: "回放样本", changeNote: "修正交付" };
   const stage = { id: "collect", operatorId: "op", operatorName: "采集员", operatorStatus: "ready", machineId: "producer", ready: true,
     purpose: "采集主题", design, skills: [{ name: "dedup", version: "v1" }], resources: [{ name: "login", kind: "browser_account" }],
+    inactiveSkills: [{ name: "candidate", version: "v2", createdAt: "2026-12-18T12:00:00Z" }],
     inputs: [{ id: "topic", label: "主题", required: true }],
     outputs: [{ id: "dataset", label: "数据集", kind: "table", phaseKey: "capture", required: true, acceptance: [{ criteria: "count >= 1" }] }] };
   const view = { revisionId: "v2", stations: [stage, { ...stage, id: "check", operatorId: "check" }],
@@ -48,7 +49,7 @@ test("production canvas shows the bound Machine and contract without changing re
   for (const node of canvas.nodes.slice(0, 2)) {
     const detail = renderToStaticMarkup(createElement(ProductionDetails, { graph, view, node, locale: "zh-CN" }));
     for (const label of ["采集主题", "辅助工具", "输入", "主题 · 必填", "数据集", "输出与验收", "login", "dedup", "必交", "count &gt;= 1",
-      "生效技能", "Operator 资源", "历史发布版本", ...Object.values(design)]) expect(detail).toContain(label);
+      "生效技能", "其他技能版本 · 未生效", "candidate", "Operator 资源", "历史发布版本", ...Object.values(design)]) expect(detail).toContain(label);
   }
   const past = { unitId: "collect", primaryMachineId: "old", purpose: "旧版职责" };
   const published = { id: "before", publishedAt: "2026-02-01", graph: { productionArchitecture: { units: [past] } } };
