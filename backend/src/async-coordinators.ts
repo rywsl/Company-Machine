@@ -1440,7 +1440,7 @@ export class AsyncOperatorCoordinator {
           }, claimId, "waiting-foreman-action");
           if (!outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
         });
-        if (!session || signalWaiting || program?.yielding) return;
+        if (!session || signalWaiting) return;
         if (session.officialSessionId) await store.appendEvent("operator.harness.opened", { runId: claimed.runId,
           unitRunId: claimed.id, attempt: claimed.attempt, transport: transport instanceof AcpTransport ? "acp" : "official-cli", officialSessionId: session.officialSessionId });
         if (definition.supportsResume && session.officialSessionId) {
@@ -1450,54 +1450,59 @@ export class AsyncOperatorCoordinator {
         const redactors = environment.map((credential) => new ForemanReplyRedactor(credential));
         let finished = false;
         let failure: string | undefined;
-        for await (const emitted of turn.events(session)) {
-          await verifyOwnership();
-          if (definition.supportsResume && emitted.sessionId && emitted.sessionId !== execution.resumeId) {
-            await store.saveUnitOfficialSession(claimed.id, claimId, emitted.sessionId);
-            execution.resumeId = emitted.sessionId;
+        try {
+          for await (const emitted of turn.events(session)) {
+            await verifyOwnership();
+            if (definition.supportsResume && emitted.sessionId && emitted.sessionId !== execution.resumeId) {
+              await store.saveUnitOfficialSession(claimed.id, claimId, emitted.sessionId);
+              execution.resumeId = emitted.sessionId;
+            }
+            const event = redactCredentialValues(emitted, environment) as HarnessEvent;
+            if (skills && selectedSkills.length && platformContractRoot) {
+              await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
+            }
+            if (event.type === "tool.started" || event.type === "tool.finished") {
+              await store.appendEvent(`operator.session.${event.type}`, {
+                runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId,
+                unitRunId: claimed.id, unitId: unit.id, sessionId: session.id,
+                metadata: event.metadata, text: event.text,
+              });
+            }
+            if (emitted.type === "text.delta" && emitted.text) {
+              const safe = redactForemanText(redactors.reduce((text, redactor) => redactor.write(text), emitted.text));
+              if (safe) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: safe });
+            }
+            if (event.type === "record") {
+              failure = "operator-direct-product-forbidden";
+              break;
+            }
+            if (event.type === "secret.request") {
+              if (!projectId) { failure = "developer-operator-secret-requires-project"; break; }
+              const metadata = event.metadata ?? {};
+              const name = metadata.name;
+              if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) failure = "official-harness-secret-request-invalid";
+              else if (requested.size < 32) requested.set(name, typeof metadata.purpose === "string" ? metadata.purpose : undefined);
+            }
+            if (event.type === "operator.signal"
+              && await this.reportSignal(unit, claimed, { text: event.text, ...event.metadata }, "harness", claimId, machineOutputs)) {
+              await turn.close();
+              return;
+            }
+            if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
+              failure = harnessFailurePayload(event);
+              break;
+            }
+            if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
           }
-          const event = redactCredentialValues(emitted, environment) as HarnessEvent;
-          if (skills && selectedSkills.length && platformContractRoot) {
-            await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
-          }
-          if (event.type === "tool.started" || event.type === "tool.finished") {
-            await store.appendEvent(`operator.session.${event.type}`, {
-              runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId,
-              unitRunId: claimed.id, unitId: unit.id, sessionId: session.id,
-              metadata: event.metadata, text: event.text,
-            });
-          }
-          if (emitted.type === "text.delta" && emitted.text) {
-            const safe = redactForemanText(redactors.reduce((text, redactor) => redactor.write(text), emitted.text));
-            if (safe) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: safe });
-          }
-          if (event.type === "record") {
-            failure = "operator-direct-product-forbidden";
-            break;
-          }
-          if (event.type === "secret.request") {
-            if (!projectId) { failure = "developer-operator-secret-requires-project"; break; }
-            const metadata = event.metadata ?? {};
-            const name = metadata.name;
-            if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) failure = "official-harness-secret-request-invalid";
-            else if (requested.size < 32) requested.set(name, typeof metadata.purpose === "string" ? metadata.purpose : undefined);
-          }
-          if (event.type === "operator.signal"
-            && await this.reportSignal(unit, claimed, { text: event.text, ...event.metadata }, "harness", claimId, machineOutputs)) {
-            await turn.close();
-            return;
-          }
-          if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
-            failure = harnessFailurePayload(event);
-            break;
-          }
-          if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
+        } catch (cause) {
+          if (!program?.yielding) throw cause;
         }
-        if (program?.yielding) return;
         await verifyOwnership();
-        if (session.reportedCost && !await store.recordHarnessCostReceipt("operator", claimed.id, claimId, session.reportedCost)) return;
+        if (session.reportedCost && !await store.recordHarnessCostReceipt("operator", claimed.id, claimId,
+          session.reportedCost, productionTask.program?.interventions)) return;
         const tail = redactors.reduce((text, redactor) => redactor.write(text) + redactor.finish(), "");
         if (tail) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: tail });
+        if (program?.yielding) return;
         const drainedSessionId = requested.size && finished && !failure ? execution.resumeId : undefined;
         if (handoff && drainedSessionId) await handoff.markDrained(drainedSessionId);
         await turn.close();
