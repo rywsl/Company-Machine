@@ -49,6 +49,13 @@
 
 独立脚本输入和官方 Harness 的动态任务包含 `productionTask`，托管程序通过 `script.readInput()` 读取 `task`。当前领取者可无参数请求 `operator.task.get` 查看本阶段目的、主 Machine、可用工具、授权文件、待交端口和本次回执。用 `machine.list` 的 `machineId` 参数可直接查询主 Machine，结果标记 `primary=true`。主 Machine 不可用时，按任务中的申请说明联系厂长。
 
+初始任务的 `productionTask.runOrigin`、托管程序的 `script.readInput().task.runOrigin` 和 `operator.task.get` 返回的 `runOrigin` 使用相同的运行记录。平台核对项目、业务系统、工位、运行和尝试次数。过期尝试不能读取新尝试的任务。来源字段的含义如下。
+
+- `kind=independent` 表示独立发起的 Web、手动或厂长运行。单凭 `attempt=1` 无法识别独立运行。
+- `kind=rebuild` 或 `verification` 表示平台登记了有效的重建或故障验证关联。只有目标工位收到原运行的 `sourceRunId`、`sourceUnitRunId` 和 `sourceAttempt`。
+- `kind=retry` 表示同一工位运行进入下一次尝试，`initialKind` 保留首次运行的来源。无法确认的来源记为 `unknown`。
+- `trigger` 只标明登记的触发渠道，未识别的值归为 `other`。渠道和调用者传入的元数据均不能证明重建关系或授予访问权限。历史风险记录不能证明本次已访问或已遇到相同风险。
+
 具备托管能力的 Agent 在初始任务和 `operator.task.get` 中读取 `execution`。`deliveryBy` 为 `operator` 或 `script`。
 
 | execution.nextAction | Agent 职责 |
@@ -132,6 +139,9 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 - 验收：`backend/tests/operator-program.test.ts#an unresolved Agent repair goes to the Foreman even if the Harness ends silently`
 - 验收：`backend/tests/operator-program-delivery.test.ts#one Agent launch hands off to a reusable script and delivers verified Machine products on both stores`
 
+- 验收：`backend/tests/production-delivery.test.ts#operator run origin distinguishes a new Web run from retries and ignores untrusted recovery labels`
+- 验收：`backend/tests/production-delivery.test.ts#rebuilding a replaced primary preserves inputs and verifies only the replacement's accepted output`
+- 验收：`backend/tests/production-delivery.test.ts#a linked verification fences concurrent launches and retains effects after it fails`
 - 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`
 - 验收：`backend/tests/production-delivery.test.ts#quality publication rejects missing, self, unpublished, foreign and conflicting reviewers with a Foreman hint`
 - 验收：`backend/tests/production-delivery.test.ts#numeric evidence must meet every frozen unit and system condition before downstream or manual selection`
