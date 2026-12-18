@@ -176,6 +176,7 @@ test("site analysis preserves Operator choice over discussions, counterevidence 
     }
     expect(operator["contract/machines.md"]).toContain(zh ? "默认无数量上限" : "no default cap");
     expect(operator["contract/machines.md"]).toMatch(/review\.remaining.*limit:null/);
+    expect(operator["contract/machines.md"]).toContain('{"type":"fill","selector":"#search","text":"example"}');
     expect(production).toContain("operator-skills.json");
     expect(production).toContain(zh ? "仅复用匹配的版本" : "before reuse");
     expect(production).toContain(zh ? "私有程序和技能" : "private programs and skills");

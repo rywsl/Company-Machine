@@ -36,6 +36,8 @@
 
 ## 3. 接口
 
+已授权的 `browser.session.step` 和 `browser.session.batch` 通过 `{type:"fill",selector:"#search",text:"example"}` 填写文字。兼容字面量 `value`，冲突值、缺失选择器、超过 8192 个字符或混入配方字段 `input` 均在执行前拒绝。批次内任一填写参数错误，整批不执行。Machine 配方仍从原始输入按 `input` 字段名取值。
+
 工位可从随附的 `machine.mjs` 导入 `createBrowseReview({scope,checkpoint})`，按项目、站点、主题和关注点划定范围。`offer` 对当前可见候选按稳定字符串 id、去除常见推广参数的链接及同一事实 key 去重，保留业务查询参数及片段路由。带 parentId 的评论或回复按父项与子项标识区分，同一页面的不同讨论可分别选读。
 
 Operator 根据问题和证据缺口调用 `choose(id, reason, parentId?)`，同一批可连续选择。用 `duplicates()` 保留供复核的相似项，`revisit(item, reason)` 按当前已提供的原始条目返回，允许核实反例及新证据。下一次 `offer` 替换可选条目。默认无篇数、页数、排名和评论数限制。`checkpoint()` 保留范围摘要及已选标识摘要，恢复拒绝不同范围。兼容操作要求中显式指定的 `limit` 和旧断点的明确预算。`remaining` 为零表示预算已用尽，不能视为页面结束。恢复时省略 `limit` 保留原预算。仅在新操作要求已取消旧预算时传 `limit:null`，保留范围校验和去重历史，后续断点不再携带旧上限。交付数量不决定阅读范围。选择记录不代表已访问、获得授权或已交付。辅助方法不访问站点，调用方仍须核验当前授权、限制和回执。
@@ -121,6 +123,7 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 - 验收：`backend/tests/browser-machine.test.ts#hands over a page change, verifies the agent's actual steps, promotes the recipe, and replays success without clicking again`
 - 验收：`backend/tests/browser-machine.test.ts#Operator resumes the exact verified tab and loses that session after revocation`
 - 验收：`backend/tests/browser-machine.test.ts#Operator uses a manually confirmed business tab without a verification selector`
+- 验收：`backend/tests/browser-machine.test.ts#authorized session fill accepts literal text and value without mixing in Machine input bindings`
 - 验收：`backend/tests/browser-machine.test.ts#async Operator mailbox lists and calls a cross-system browser Machine only with both bindings`
 - 验收：`backend/tests/browser-authorization.test.ts#an Agent's semantic card binds observed controls to one document and a single click`
 - 验收：`backend/tests/browser-captcha.test.ts#captcha scan normalization keeps CSS geometry and redacts page copy`
