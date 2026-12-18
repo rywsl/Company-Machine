@@ -119,9 +119,9 @@ export function createBrowseReview({ scope, limit, checkpoint } = {}) {
   const required = value => typeof value === "string" && value.trim().length > 0;
   const hash = (kind, value) => digestOf(JSON.stringify([kind, value]));
   const validLimit = value => value === undefined || Number.isSafeInteger(value) && value > 0;
-  if (!required(scope) || !validLimit(limit)) throw TypeError("Expected a scope and an optional positive limit");
+  if (!required(scope) || (limit !== null && !validLimit(limit))) throw TypeError("Expected a scope and an optional positive limit");
   const scopeId = hash("scope", scope);
-  const saved = checkpoint ?? { version: 1, scopeId, limit, selections: [] };
+  const saved = checkpoint ?? { version: 1, scopeId, selections: [] };
   if (saved.version !== 1 || saved.scopeId !== scopeId || !validLimit(saved.limit) ||
       !Array.isArray(saved.selections) || saved.selections.length > (saved.limit ?? Infinity) ||
       !saved.selections.every(keys => Array.isArray(keys) && keys.length >= 1 && keys.length <= 3 &&
@@ -130,9 +130,9 @@ export function createBrowseReview({ scope, limit, checkpoint } = {}) {
   }
   const selections = structuredClone(saved.selections);
   const seen = new Set(selections.flat());
-  // The output count is not a reading budget. Preserve only explicit caller
-  // limits and the limits of checkpoints created under the previous contract.
-  const budget = Math.min(limit ?? Infinity, saved.limit ?? Infinity);
+  // Omission resumes the previous instructions. Explicit null retires a
+  // superseded reading limit without dropping the deduplication history.
+  const budget = limit === null ? Infinity : Math.min(limit ?? Infinity, saved.limit ?? Infinity);
   const candidates = new Map();
   const duplicates = new Map();
   function identities(item) {
@@ -160,6 +160,9 @@ export function createBrowseReview({ scope, limit, checkpoint } = {}) {
       ...(Number.isFinite(budget) && { remaining: budget - selections.length }) };
   }
   return Object.freeze({
+    get remaining() {
+      return Number.isFinite(budget) ? Math.max(0, budget - selections.length) : undefined;
+    },
     offer(items) {
       candidates.clear();
       duplicates.clear();

@@ -6,7 +6,7 @@
 
 告诉厂长阅读目标和证据要求。例如「关注影响升级的兼容性变化。结合文章、评论和作者回复，找出升级后的真实问题与反例，选两条最值得开发者处理的发现」。交付两条并不限定阅读篇数。用户指定的范围写在 Operator 操作要求中，Operator 根据证据缺口判断阅读哪些线索、是否继续、何时停止。已有分析器也应一并核对工位说明、技能和主 Machine 的旧规则。
 
-Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己的技能中。通过 `machine.mjs` 调用 `createBrowseReview({scope})`，用 `offer` 提供可见条目。每项提供稳定的字符串 `id`，可以附 `url`、同一事实的 `key`，评论和回复还可附 `parentId`。同一批可以连续调用 `choose(id, reason, parentId)`。用 `duplicates()` 查看相似项，必要时用 `revisit(item, reason)` 复核不同来源、更新或相反证据。保存 `checkpoint()` 后，在同一范围恢复时可以跳过已选内容。实际访问、来源核对和交付要单独确认。
+Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己的技能中。通过 `machine.mjs` 调用 `createBrowseReview({scope})`，用 `offer` 提供可见条目。每项提供稳定的字符串 `id`，可以附 `url`、同一事实的 `key`，评论和回复还可附 `parentId`。同一批可以连续调用 `choose(id, reason, parentId)`。用 `duplicates()` 查看相似项，必要时用 `revisit(item, reason)` 复核不同来源、更新或相反证据。保存 `checkpoint()` 后，在同一范围恢复时可以跳过已选内容。若 `review.remaining` 为零，说明旧预算已用完。只有操作要求已取消该预算时，才用 `createBrowseReview({scope, checkpoint, limit:null})` 恢复，保留已选内容和重复提示。实际访问、来源核对和交付要单独确认。
 
 需要反复判断线索的工位可由厂长在 `business.unit.declare` 中声明 `automation.preferredMode=agent`，并在 `agentOnlyReason` 写明哪些判断由 Operator 负责。Operator 可保存私有程序和技能，主 Machine 的正式发布仍走现有授权流程。
 
