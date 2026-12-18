@@ -43,9 +43,13 @@ test("production canvas shows the bound Machine and contract without changing re
   expect(stacked.nodes[1].position.y).toBeLessThan(stacked.nodes[2].position.y);
   expect(stacked.edges).toEqual(canvas.edges);
   const html = canvas.nodes.slice(0, 2).map((node: unknown) => renderToStaticMarkup(createElement(ProductionCard, { node, tone: "good" }))).join("");
-  for (const label of ["采集员", "主题", "主 Machine", "采集器", "数据集", "技能", "资源", "验收"]) expect(html).toContain(label);
-  const detail = renderToStaticMarkup(createElement(ProductionDetails, { graph, view, node: canvas.nodes[0], locale: "zh-CN" }));
-  for (const label of ["采集主题", "辅助工具", "login", "dedup", "必交", "count &gt;= 1", ...Object.values(design)]) expect(detail).toContain(label);
+  for (const label of ["采集员", "Operator", "主 Machine", "采集器"]) expect(html).toContain(label);
+  for (const label of ["输入", "输出", "数据集", "技能", "资源", "验收", "辅助工具", "历史发布版本"]) expect(html).not.toContain(label);
+  for (const node of canvas.nodes.slice(0, 2)) {
+    const detail = renderToStaticMarkup(createElement(ProductionDetails, { graph, view, node, locale: "zh-CN" }));
+    for (const label of ["采集主题", "辅助工具", "输入", "主题 · 必填", "数据集", "输出与验收", "login", "dedup", "必交", "count &gt;= 1",
+      "生效技能", "Operator 资源", "历史发布版本", ...Object.values(design)]) expect(detail).toContain(label);
+  }
   const past = { unitId: "collect", primaryMachineId: "old", purpose: "旧版职责" };
   const published = { id: "before", publishedAt: "2026-02-01", graph: { productionArchitecture: { units: [past] } } };
   expect(stationHistory({ activeReleaseId: "now", items: [published, { ...published, id: "now" },
