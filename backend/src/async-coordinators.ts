@@ -1,4 +1,4 @@
-import { composeOperatorTask, operatorContract } from "./prompt-composition";
+import { composeOperatorTask, effectiveOperatorRequirements, operatorContract } from "./prompt-composition";
 import { OperatorProgram } from "./operator-program";
 import { runManagedProgram } from "./operator-program-runtime";
 import { composeForemanTask, foremanContract } from "./prompt-composition";
@@ -991,7 +991,7 @@ export class AsyncOperatorCoordinator {
         await this.options.machine(claimed.runId, claimed.id, store, claimId, controller.signal);
         await store.completeUnitRun(claimed.id, "failed", [], "machine-dispatcher-produced-no-outcome", claimId);
       } else if (unit.kind === "operator" && unit.metadata.operator_mode === "script") {
-        await this.executeScript(claimed, unit, claimId, controller.signal, verifyOwnership);
+        await this.executeScript(claimed, unit, claimId, controller.signal, verifyOwnership, execution.revision);
       } else if (profile) {
         let restore = recovering;
         while (await this.executeOperator(claimed, execution, claimId, profile, controller.signal, restore, verifyOwnership) === "repair") {
@@ -1038,7 +1038,7 @@ export class AsyncOperatorCoordinator {
     return true;
   }
 
-  private async executeScript(claimed: UnitRun, unit: BusinessUnit, claimId: string, signal: AbortSignal, verifyOwnership: () => Promise<void>) {
+  private async executeScript(claimed: UnitRun, unit: BusinessUnit, claimId: string, signal: AbortSignal, verifyOwnership: () => Promise<void>, revision?: UnitExecution["revision"]) {
     const { store } = this.options;
     const script = unit.metadata.script as { source?: unknown } | undefined;
     if (typeof script?.source !== "string" || !script.source.trim()) throw new Error("operator-script-not-configured");
@@ -1116,7 +1116,7 @@ export class AsyncOperatorCoordinator {
       const questionAnswers = await store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
       const input = {
         version: 1, runId, unit: { id: unitId, name: unit.name, projectId, businessSystemId },
-        ...(project ? { project: { id: project.id, name: project.name, requirements: project.metadata.requirements,
+        ...(project ? { project: { id: project.id, name: project.name, requirements: effectiveOperatorRequirements(project.metadata.requirements, revision),
           sources: prepared?.facts ?? projectSourceFacts({ ...project, sources }, false) } } : { requirements: unit.metadata.requirements }),
         productionTask: await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files, script: true }),
         inputs: claimed.inputs, machines, ...(permissionFeedback.length ? { permissionFeedback } : {}),
