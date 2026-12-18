@@ -1,6 +1,7 @@
 import type { TalkMessage } from "./models";
 import { recoveryColumns, recoveryJoins, recoveryState, type RecoveryEvidence } from "./web-run-recovery";
 import { buildInClause, type SqlDialect } from "./sql";
+import { sqliteEventRunId } from "./sqlite-event-log";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 
 type Database = StateDatabase | AsyncStateDatabase;
@@ -72,6 +73,76 @@ export async function restoreForemanTalkSources(db: Database, messages: TalkMess
     .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id)) : messages;
 }
 
+type FaultParent = {
+  child: string; parent: string; business_system_id: string; run_id: string; unit_run_id: string;
+  attempt: number | string | bigint; details: string; rebuilt: number | string | bigint;
+};
+
+// Older async installations recorded the exact unit and prior attempt only on the
+// scoped retry event. A manual retry has neither and must start a separate thread.
+async function historicalRetries(db: Database, rows: FaultParent[]) {
+  const scope = buildInClause([...new Set(rows.map(row => row.run_id))]);
+  const matches = new Set<string>();
+  if (!scope.params.length) return matches;
+  const run = db.dialect === "mysql" ? "JSON_UNQUOTE(JSON_EXTRACT(data,'$.runId'))"
+    : db.dialect === "postgres" ? "data::jsonb ->> 'runId'" : sqliteEventRunId;
+  const events = await db.query<{ data: string }>(`SELECT data FROM business_events WHERE type='business.run.retried'
+    AND ${run} IN (${scope.sql})`).all(...scope.params);
+  for (const row of events) {
+    const { businessSystemId, runId, unitRunId, previousAttempt } = JSON.parse(row.data);
+    if (unitRunId && Number.isSafeInteger(previousAttempt)) matches.add(JSON.stringify([businessSystemId, runId, unitRunId, previousAttempt]));
+  }
+  return matches;
+}
+
+// Walk persisted links even if the original inbox was outside this cursor page.
+// Never infer continuity from the work unit name, consecutive attempts or input text.
+export async function faultThreadRoots(db: Database, signals: string[]) {
+  const parent = new Map<string, string>();
+  const visited = new Set<string>();
+  let pending = [...new Set(signals)];
+  while (pending.length) {
+    const batch = pending.splice(0, 200);
+    for (const item of batch) visited.add(item);
+    const scope = buildInClause(batch);
+    const rows = await db.query<FaultParent>(`SELECT f.signal_id AS child, prior.signal_id AS parent,
+      origin.business_system_id,origin.run_id,origin.unit_run_id,prior.attempt,prior.details,
+      CASE WHEN link.source_run_id IS NULL THEN 0 ELSE 1 END AS rebuilt
+      FROM operator_faults f JOIN operator_foreman_signals s ON s.id=f.signal_id
+        AND s.unit_run_id=f.unit_run_id AND s.attempt=f.attempt
+      JOIN unit_runs u ON u.id=f.unit_run_id AND u.run_id=s.run_id AND u.unit_id=s.unit_id
+      LEFT JOIN operator_run_rebuilds link ON link.run_id=u.run_id AND link.unit_id=u.unit_id AND f.attempt=1
+      JOIN operator_faults prior ON prior.unit_run_id=COALESCE(link.source_unit_run_id,u.id)
+        AND prior.attempt=COALESCE(link.source_attempt,f.attempt-1)
+      JOIN operator_foreman_signals origin ON origin.id=prior.signal_id AND origin.unit_run_id=prior.unit_run_id
+        AND origin.attempt=prior.attempt AND origin.run_id=COALESCE(link.source_run_id,u.run_id)
+        AND origin.unit_id=u.unit_id AND origin.business_system_id=s.business_system_id
+        AND (origin.project_id=s.project_id OR (origin.project_id IS NULL AND s.project_id IS NULL))
+      WHERE f.signal_id IN (${scope.sql}) AND (link.source_signal_id=origin.id OR f.attempt>1)`).all(...scope.params);
+    const legacy = rows.filter(row => !Number(row.rebuilt) && JSON.parse(row.details).foremanRetryTo === undefined);
+    const retries = await historicalRetries(db, legacy);
+    for (const row of rows) {
+      const next = JSON.parse(row.details).foremanRetryTo;
+      if (!Number(row.rebuilt) && (next === undefined
+        ? !retries.has(JSON.stringify([row.business_system_id, row.run_id, row.unit_run_id, Number(row.attempt)]))
+        : next !== Number(row.attempt) + 1)) continue;
+      parent.set(row.child, row.parent);
+      if (!visited.has(row.parent) && !pending.includes(row.parent)) pending.push(row.parent);
+    }
+  }
+  const roots = new Map<string, string>();
+  for (const signal of signals) {
+    const chain = new Set<string>();
+    let root = signal;
+    while (parent.has(root) && !chain.has(root)) {
+      chain.add(root);
+      root = parent.get(root)!;
+    }
+    roots.set(signal, chain.has(root) ? signal : root);
+  }
+  return roots;
+}
+
 export async function projectForemanTalkSources<T extends TalkMessage>(db: Database, messages: T[]): Promise<T[]> {
   const sources = messages.filter(isBackgroundSource);
   if (!sources.length) return messages;
@@ -97,6 +168,7 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
   const projectById = new Map(projects.map(project => [project.id, project]));
   const unitByMessage = new Map(units.map(unit => [unit.id, unit]));
   const faultBySignal = new Map(faults.map(fault => [fault.signal_id, fault]));
+  const threads = await faultThreadRoots(db, [...faultBySignal.keys()]);
   const sourceSystem = (metadata: TalkMessage["metadata"]) => {
     const projectId = id(metadata.project_id);
     return projectId ? projectById.get(projectId)?.business_system_id : id(metadata.business_system_id);
@@ -113,6 +185,7 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
     delete metadata.project_name;
     delete metadata.business_system_name;
     delete metadata.fault_attempt;
+    delete metadata.fault_thread_id;
     delete metadata.fault_code;
     delete metadata.fault_recovery;
     delete metadata.fault_inbox_id;
@@ -125,7 +198,8 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
     if (project) metadata.project_name = project.name;
     if (systemName) metadata.business_system_name = systemName;
     const fault = faultBySignal.get(id(metadata.signal_id) ?? "");
-    if (message.role === "operator" && fault && fault.business_system_id === systemId && (fault.project_id ?? undefined) === projectId &&
+    if (message.role === "operator" && fault && fault.business_system_id === systemId && metadata.business_system_id === systemId
+      && (fault.project_id ?? undefined) === projectId &&
       fault.run_id === metadata.run_id && fault.unit_run_id === metadata.unit_run_id) {
       if (fault.unit_name) metadata.unit_name = fault.unit_name;
       metadata.fault_recovery = recoveryState(fault);
@@ -133,6 +207,7 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
       const attempt = Number(fault.attempt);
       if (Number.isSafeInteger(attempt) && attempt > 0) {
         metadata.fault_attempt = attempt;
+        metadata.fault_thread_id = threads.get(fault.signal_id);
         const code = Number(fault.current_attempt) === attempt && fault.current_error && stableUnitErrors.has(fault.current_error)
           ? fault.current_error : fault.reason;
         if (/^[a-z][a-z0-9_-]{0,63}$/i.test(code)) metadata.fault_code = code;

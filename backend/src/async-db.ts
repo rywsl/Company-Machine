@@ -4711,7 +4711,7 @@ export class AsyncBusinessStore {
       const row = await db.query("SELECT * FROM business_systems WHERE id=?").get(systemId);
       const system = row ? this.businessSystemFromRow(row) : undefined;
       if (!run || !system || businessSystemDisabled(system) || run.trigger === packageAcceptanceTrigger) return;
-      const fault = await db.query<{ unit_id: string }>(operatorFaultVerificationSource)
+      const fault = await db.query<{ unit_id: string; details: string; signal_id: string }>(operatorFaultVerificationSource)
         .get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
       if (!fault) return;
       checkFaultRetryBinding(system, await db.query<FrozenRow>(selectFrozen).get(source.unitRunId));
@@ -4719,6 +4719,8 @@ export class AsyncBusinessStore {
       if (await db.query(retryRisk(this.dbDialect, attempts)).get(source.unitRunId)) throw new RunRebuildError("UNSAFE");
       const at = this.timestamp();
       await db.query(retryFaultedUnit).run(at, run.id, source.unitRunId);
+      await db.query("UPDATE operator_faults SET details=? WHERE signal_id=?").run(
+        json({ ...parseJson(fault.details), foremanRetryTo: source.attempt + 1 }), fault.signal_id);
       for (const [sql, ...params] of retireOperatorWaits(false, true, at, run.id)) await db.query(sql).run(...params);
       const unit = await this.getExecutionUnit(db, fault.unit_id);
       if (unit?.kind === "operator") await this.resetOperatorExecution(db, source.unitRunId, unit);
