@@ -1355,7 +1355,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!systemId) {
           const [allSystems, rows, links] = await Promise.all([
             business.listBusinessSystems(),
-            business.db.query<FactoryWorkareaCountRow>(factoryWorkareaCountsQuery).all(),
+            business.db.query<FactoryWorkareaCountRow>(factoryWorkareaCountsQuery(business.db.dialect)).all(),
             business.listFactoryLinks(),
           ]);
           const counts = factoryWorkareaCounts(rows, (id, projectId) => (!webProjectFilter || projectId === webProjectFilter)

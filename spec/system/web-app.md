@@ -11,6 +11,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/App.tsx#App`
 - 实现：`frontend/src/App.tsx#Dashboard`
 - 实现：`frontend/src/App.tsx#ComposePage`
+- 实现：`backend/src/factory-workarea-counts.ts#factoryWorkareaCountsQuery`
+- 实现：`backend/src/factory-workarea-counts.ts#factoryWorkareaCounts`
 - 实现：`frontend/src/components/ReferenceChipBar.tsx#AskForemanButton`
 - 实现：`frontend/src/App.tsx#HumanActionCardsPanel`
 - 实现：`frontend/src/App.tsx#ConstitutionDrawer`
@@ -147,6 +149,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 1. 看板、编排、资产、日志和设置构成主要导航。厂长和浏览器工作台可从全局入口打开。桌面侧栏按 MAO 按钮的停靠侧展开，主内容随之让位。浏览器保存主题、展开状态、停靠侧和按钮位置。首次打开、拖动结束和调整窗口时将按钮限制在可见区域。宽度不超过 720 像素时，按钮固定在左上角，选择页面后自动收起。收起的侧栏不接收键盘焦点。展开时聚焦当前菜单，侧栏内按 Esc 或点击关闭时焦点回到 MAO。看板项目资源为空时显示「暂无资源请求」，有请求时才提供详情入口。
 2. 工厂卡片按权限统计关联项目，并按工位去重统计处于 `running` 的 Operator 或 Machine。看板的当前运行汇总可见工位。选择运行中或未运行筛选时同步过滤连线。单击看摘要，双击进入生产单元，通过返回操作切回工厂。两个层级互斥。
+   工厂总图和初始化数据共用同一查询。业务系统节点按可见项目分别取最新运行和最新正式产物，均按创建时间及标识降序确定。仅当最新运行处于 `running` 且所有可见工位均在等待资源时，`recent_status` 显示 `waiting_resources`。已完成工位的同项目 `artifact://` 输出才可用于 `latest`，已冻结生产契约还需当次 Machine 产物登记和生产回执。排除输入物料、项目源码和未交付草稿。仅返回脱敏后的标题、摘要或产物类型，最多 200 字符。无对应记录时保留原空值展示。Registry 产线的既有信息不受影响。
 3. 拖动按缩放比例换算。节点位置、平移和缩放按画布独立保存。仅整理布局不会改变依赖。用户可在版本编辑中明确采纳布局。业务系统图来自已保存的业务记录，受治理的 Registry 产线按 Line、Station 和实际绑定投影。
    已声明生产架构时，工作区图通过 `metadata.productionView` 补充可见工位的当前主 Machine、其他 Machine、实际生效的技能、未撤销的资源绑定、职责、设计与端口。输出必交条件合并系统、工位及下游要求。资源仅展示绑定名与类别，可见机器绑定可带标识，不公开凭据值、浏览器账号标识或技能文件。展示数据不写入执行依赖、发布快照或导出包。
    生产架构画布仅显示 Operator 和主 Machine 节点，按依赖顺序连接。点击任一节点后在侧栏查看输入、输出、验收条件、生效技能、资源、工位设计和历史。宽度不超过 720 像素时工位纵向排列，窄屏与宽屏分别保存位置和缩放。共享同一 Machine 的工位各自显示绑定，引用时使用真实 Machine 标识。侧栏区分当前主 Machine 与系统其他 Machine，展开历史版本仅列出同一工位已发布的旧版记录，缺少设计的历史版本不借用当前说明。
@@ -285,6 +288,7 @@ Web 回归 `frontend/tests/project-upload.test.tsx` 检查上传卡的可用状�
 - 验收：`backend/tests/web-runtime-settings.test.ts#keeps runtime controls in one panel and explains the selected execution boundary`
 - 验收：`backend/tests/web-contract.test.ts#web graph validates scope, workarea and edge kinds`
 - 验收：`backend/tests/web-contract.test.ts#factory counts distinct running workstations and applies project-only permissions`
+- 验收：`backend/tests/web-contract.test.ts#factory details select the latest visible run and completed artifact independently on both stores`
 - 验收：`backend/tests/factory-run.test.ts#sync factory joins freeze per target, record failed sources and resume missing inputs only once`
 - 验收：`backend/tests/factory-run.test.ts#async factory joins freeze per target, record failed sources and resume missing inputs only once`
 - 验收：`backend/tests/factory-run.test.ts#factory input waits survive recovery and resume after restart with the original plan`

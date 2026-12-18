@@ -3,6 +3,7 @@ import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
+import { createAsyncApp } from "../src/async-server";
 import { foremanDiagnosticQueries, foremanTurnDiagnostics } from "../src/foreman-tool-diagnostics";
 
 test("Foreman question answers can append to a completed session", async () => {
@@ -115,6 +116,95 @@ test("web graph validates scope, workarea and edge kinds", async () => {
     }));
     expect(result.status).toBe(400);
   } finally { app.stop(); }
+});
+
+test("factory details select the latest visible run and completed artifact independently on both stores", async () => {
+  const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
+  for (const asynchronous of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-factory-details-"));
+    const app = asynchronous ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" } })
+      : createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    try {
+      const store = await app.store;
+      const { db } = store;
+      const system = await store.createBusinessSystem({ name: "Visible results" });
+      const project = async (name: string) => {
+        const record = "createProject" in store ? await store.createProject({ businessSystemId: system.id, name })
+          : store.createIntake({ business_system_id: system.id, name, skip_default_units: true });
+        await store.createBusinessUnit({ id: name, businessSystemId: system.id, kind: "operator", projectId: record.id,
+          name, status: "ready", metadata: {} });
+        return record.id;
+      };
+      const own = await project("own");
+      const other = await project("sibling");
+      process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+        whole: { role: "viewer", business_systems: [system.id] }, viewer: { role: "viewer", projects: [own] },
+      });
+      const metadata = async (token: string, path = "/api/web/graph?scope=factory") => {
+        const response = await app.fetch(new Request("http://localhost" + path, { headers: { authorization: "Bearer " + token } }));
+        expect(response.status).toBe(200);
+        const result = await response.json();
+        return (result.graph?.factory ?? result).nodes[0].metadata;
+      };
+      const at = (day: number) => `2026-01-${String(day).padStart(2, "0")}T00:00:00.000Z`;
+      const run = async (id: string, day: number, status: string) => {
+        await db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,created_at,updated_at) VALUES (?,?,?,'web',?,?)")
+          .run(id, system.id, status, at(day), at(20-day));
+      };
+      const unit = async (runId: string, unitId: string, status: string, outputs: string[] = []) => {
+        await db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,outputs,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
+          .run(runId + ":" + unitId, runId, unitId, status, JSON.stringify(outputs), at(1), at(1));
+      };
+      const artifact = async (id: string, projectId: string, day: number, fields: Record<string, unknown>) => {
+        await db.query("INSERT INTO artifacts(id,project_id,kind,ref,metadata,created_at) VALUES (?,?,'report',?,?,?)")
+          .run(id, projectId, "private://" + id, JSON.stringify(fields), at(day));
+        return "artifact://" + id;
+      };
+      expect(await metadata("whole")).not.toHaveProperty("recent_status");
+      expect(await metadata("viewer")).not.toHaveProperty("latest");
+      await run("first", 1, "completed");
+      await unit("first", "own", "completed", [
+        await artifact("old", own, 1, { title: "Older" }),
+        await artifact("report", own, 2, { record_type: "artifact", title: 4, summary: "Results token=private-token" }),
+        await artifact("draft", own, 4, { status: "draft", title: "Draft" }),
+        await artifact("input", own, 5, { recordType: "material", title: "Input" }),
+      ]);
+      await artifact("unclaimed", own, 7, { title: "Unclaimed" });
+      await unit("first", "sibling", "completed", [
+        await artifact("other", other, 3, { recordType: "artifact", title: "Sibling", summary: "Hidden summary" }),
+      ]);
+      const completed = await metadata("viewer", "/api/web/bootstrap");
+      expect(completed).toMatchObject({ recent_status: "completed", latest: "Results token=[REDACTED]" });
+      expect(JSON.stringify(completed)).not.toContain("private");
+      expect(await metadata("whole")).toMatchObject({ recent_status: "completed", latest: "Sibling" });
+      await run("waiting", 2, "running");
+      await unit("waiting", "own", "waiting_resources");
+      await unit("waiting", "sibling", "running");
+      expect(await metadata("whole")).toMatchObject({ recent_status: "running", latest: "Sibling" });
+      expect(await metadata("viewer")).toMatchObject({ recent_status: "waiting_resources", latest: completed.latest });
+      await db.query("UPDATE unit_runs SET status='waiting_resources' WHERE run_id=?").run("waiting");
+      expect(await metadata("whole", "/api/web/bootstrap")).toMatchObject({ recent_status: "waiting_resources" });
+      await run("failure", 3, "failed");
+      await unit("failure", "sibling", "failed", [await artifact("rejected", other, 9, { title: "Rejected" })]);
+      expect(await metadata("whole")).toMatchObject({ recent_status: "failed", latest: "Sibling" });
+      expect(await metadata("whole", "/api/web/bootstrap?project_id=" + own)).toMatchObject({
+        recent_status: "waiting_resources", latest: completed.latest,
+      });
+      expect(await metadata("viewer")).toMatchObject({ recent_status: "waiting_resources", latest: completed.latest });
+      await run("structured", 4, "completed");
+      await unit("structured", "own", "completed", [await artifact("receipt", own, 10, { title: {}, summary: false })]);
+      await db.query("UPDATE unit_runs SET production_contract='{}',production_receipt=? WHERE id='structured:own'")
+        .run(JSON.stringify({ attempt: 1, accepted: [{ ref: "artifact://receipt" }] }));
+      expect(await metadata("viewer")).toMatchObject({ recent_status: "completed", latest: completed.latest });
+      await db.query("INSERT INTO unit_machine_products(unit_run_id,attempt,artifact_id,producer,reused) VALUES ('structured:own',1,'receipt','{}',0)").run();
+      expect(await metadata("viewer")).toMatchObject({ recent_status: "completed", latest: "report" });
+    } finally {
+      if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+      else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 });
 
 test("factory counts distinct running workstations and applies project-only permissions", async () => {
