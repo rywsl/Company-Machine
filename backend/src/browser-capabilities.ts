@@ -55,7 +55,7 @@ function checkCdpScope(method: string, params: unknown, origins: readonly string
   }
 }
 
-function scriptAction(args: Record<string, unknown>): BrowserAction {
+export function scriptAction(args: Record<string, unknown>): BrowserAction {
   if (!boundedText(args.expression, 256 * 1024)) throw invalid("脚本内容无效");
   const context = args.context === undefined ? "isolated" : args.context;
   if (context !== "isolated" && context !== "main") throw invalid("脚本上下文无效");
@@ -78,12 +78,14 @@ function targetAction(op: string, args: Record<string, unknown>): BrowserAction 
 }
 
 type BrowserScope = "browser" | "browser.session" | "machine.browser";
+export const browserBatchLimits = { maxActions: 16, maxResultBytes: 768 * 1024, dispatchWindowMs: 30_000 } as const;
 export const scopedBrowserActions = (scope: BrowserScope) =>
-  [...browserCapabilityOperations].map(op => scope + op.slice("browser".length)).sort();
+  [...browserCapabilityOperations, ...(scope === "browser" ? [] : ["browser.batch"])].map(op => scope + op.slice("browser".length)).sort();
 export const sessionBrowserActions = new Set(scopedBrowserActions("browser.session"));
 export const machineBrowserActions = new Set(scopedBrowserActions("machine.browser"));
 
 const requiredFields: Record<string, string[]> = {
+  "browser.batch": ["actions"],
   "browser.cdp.send": ["method"], "browser.script.evaluate": ["expression"],
   "browser.target.activate": ["targetId"], "browser.target.close": ["targetId"],
   "browser.clipboard.write": ["text"], "browser.permission.get": ["name"],
@@ -108,6 +110,7 @@ export function browserCapabilities(browser: ManagedBrowser, scope: BrowserScope
     chrome: status.version ?? null,
     state: status.state,
     actions, required,
+    ...(scope !== "browser" && { batch: browserBatchLimits }),
     ...(scope === "machine.browser" && { context: "Use the same requestId and input as the paused machine.call." }),
     cdp: { send: true, subscribe: typeof (browser as unknown as { cdpSubscribe?: unknown }).cdpSubscribe === "function" },
     script: { isolatedWorld: true, mainWorld: true },

@@ -1,0 +1,126 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CtlServer, type CtlRequest } from "../src/legacy/factoryctl";
+import { digestBytes } from "../src/legacy/foundation";
+import { writePlatformContract } from "../src/platform-contract";
+
+// Execute the exact portable module shipped to scripts, over a real file mailbox.
+async function guest(source: string, handle: (request: CtlRequest) => unknown) {
+  const root = mkdtempSync(join(tmpdir(), "mao-machine-client-"));
+  const server = new CtlServer(root, { async handle(request) {
+    return { id: request.id, ok: true, result: await handle(request), error: null };
+  } });
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    mkdirSync(join(root, "requests"));
+    mkdirSync(join(root, "responses"));
+    const guestRoot = writePlatformContract(join(root, "platform"), "script");
+    const path = join(guestRoot, "guest.mjs");
+    const input = join(root, "input.json");
+    await Bun.write(path, 'import { browserPage, script } from "./machine.mjs";\n' + source);
+    await Bun.write(input, JSON.stringify({ input: { amount: 1 }, checkpoint: { next: 3 } }));
+    void server.start(10);
+    child = Bun.spawn([process.execPath, "--no-env-file", path], {
+      env: { ...process.env, MAO_OPERATOR_MAILBOX: root, MAO_OPERATOR_SCRIPT_INPUT: input },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const timer = setTimeout(() => child?.kill(), 12_000);
+    try {
+      const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      if (exit) throw Error("Script guest failed: " + stderr);
+      return JSON.parse(stdout);
+    } finally { clearTimeout(timer); }
+  } finally {
+    if (child?.exitCode === null) child.kill();
+    await server.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("shipped script SDK checks chunk receipts and resumes through the Operator mailbox", { timeout: 15_000 }, async () => {
+  const blobs = new Map<string, string>();
+  const calls: string[] = [];
+  const payloads: Record<string, unknown> = {};
+  const output = await guest(`
+    import { strict as assert } from "node:assert";
+    const { input, checkpoint } = await script.readInput();
+    await script.start({ versionId: "v", input, requestId: "first" });
+    const bytes = Buffer.alloc(512 * 1024 + 1, 33);
+    bytes[bytes.length - 1] = 13;
+    await assert.rejects(script.putBlob(bytes), /512 KiB/);
+    const refs = await script.writeChunks(bytes);
+    await script.checkpoint({ refs, next: checkpoint.next + 1 });
+    await script.progress({ done: 1 });
+    await script.pause();
+    await script.resume();
+    const state = await script.status();
+    const restored = await script.readChunks(state.checkpoint.refs);
+    assert.ok(bytes.equals(restored));
+    await assert.rejects(script.getBlob(refs[0].digest), /digest mismatch/);
+    await assert.rejects(script.putBlob(new Uint8Array(3)), /receipt mismatch/);
+    await script.logs();
+    await script.result();
+    await script.stop();
+    script.finish({ status: "waiting", reason: "temporary_unavailable", checkpoint: { next: state.checkpoint.next } });
+  `, ({ op, args }) => {
+    calls.push(op);
+    payloads[op] = args;
+    if (op === "operator.script.put") {
+      const bytes = Buffer.from(args.data as string, "base64");
+      if (bytes.length === 3) return { digest: "wrong", size: 3 };
+      const digest = digestBytes(bytes);
+      blobs.set(digest, args.data as string);
+      return { digest, size: bytes.length };
+    }
+    if (op === "operator.script.get") {
+      const data = blobs.get(args.digest as string);
+      blobs.delete(args.digest as string);
+      return { data: data ?? "d3Jvbmc=" };
+    }
+    if (op === "operator.script.status") return { checkpoint: (payloads["operator.script.checkpoint"] as { state: unknown }).state };
+    return { accepted: true };
+  });
+  expect(payloads["operator.script.start"]).toEqual({ versionId: "v", input: { amount: 1 }, requestId: "first" });
+  expect(payloads["operator.script.progress"]).toEqual({ progress: { done: 1 } });
+  expect(calls).toEqual(["start", "put", "put", "checkpoint", "progress", "pause", "resume", "status", "get", "get", "get", "put",
+    "logs", "result", "stop"].map(op => "operator.script." + op));
+  expect(output).toEqual({ status: "waiting", reason: "temporary_unavailable", checkpoint: { next: 4 } });
+});
+
+test("browser SDK keeps the session or paused call fixed across compact operations", { timeout: 15_000 }, async () => {
+  const seen: CtlRequest[] = [];
+  const output = await guest(`
+    import { strict as assert } from "node:assert";
+    assert.throws(() => browserPage({ sessionId: "a", machineId: "b" }));
+    assert.throws(() => browserPage({ machineId: "b" }));
+    const tab = browserPage({ sessionId: "authorized" });
+    const snapshot = await tab.snapshot();
+    await tab.waitFor(snapshot.elements[0].selector, { timeoutMs: 500 });
+    const a = await tab.evaluate("document.title", { sessionId: "other" });
+    const batch = await tab.batch([{ type: "snapshot" }, { type: "read", selector: "#label" }]);
+    const target = { machineId: "m", requestId: "r", input: { original: true } };
+    const machine = browserPage(target);
+    target.input.original = false;
+    await machine.step({ type: "click", selector: "#ok" });
+    const b = await machine.evaluate("document.title");
+    await assert.rejects(machine.snapshot(), /no longer paused/);
+    script.finish({ status: "completed", result: { a, b, batch } });
+  `, request => {
+    seen.push(request);
+    if (request.op === "browser.session.observe") return { page: { elements: [{ selector: "#ok" }] } };
+    if (request.op === "browser.session.script.evaluate") return { value: "one" };
+    if (request.op === "browser.session.batch") return { batch: { results: [{}, { text: "label" }], durationsMs: [1, 2] } };
+    if (request.op === "machine.browser.script.evaluate") return { result: { value: "two" } };
+    if (request.op === "machine.browser.observe") return { status: "completed" };
+    return { page: {} };
+  });
+  expect(seen).toHaveLength(7);
+  for (const call of seen.slice(0, 4)) expect(call.args.sessionId).toBe("authorized");
+  for (const call of seen.slice(4)) expect(call.args).toMatchObject({ machineId: "m", requestId: "r", input: { original: true } });
+  expect(seen[1].args.action).toEqual({ type: "waitFor", selector: "#ok", timeoutMs: 500 });
+  expect(seen[3].args.actions).toHaveLength(2);
+  expect(seen[4].args.step).toEqual({ type: "click", selector: "#ok" });
+  expect(output.result).toMatchObject({ a: "one", b: "two", batch: { durationsMs: [1, 2] } });
+});

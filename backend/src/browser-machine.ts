@@ -5,7 +5,7 @@ import { adminLoginConfirmation, relatedAuthorizationTabs, verificationPage, web
 import type { AttemptBrowserVision, BrowserScreenshot } from "./browser-vision";
 import type { BrowserAction, BrowserActionResult, BrowserCondition, ManagedBrowser } from "./managed-browser";
 import type { CaptchaScan } from "./browser-captcha";
-import { browserCapabilities, browserCapabilityOperations, performBrowserCapability } from "./browser-capabilities";
+import { browserBatchLimits, browserCapabilities, browserCapabilityOperations, performBrowserCapability, scriptAction } from "./browser-capabilities";
 import type { BusinessUnit } from "./models";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 
@@ -175,6 +175,54 @@ function sessionAction(value: unknown, origin: string): BrowserAction | undefine
   if (value.type === "read" && bounded(value.selector, 512)) return { type: "read", selector: value.selector };
   const step = parseStep(value, origin);
   if (step && step.type !== "fill") return actionFor(step, null);
+}
+
+// Validate the whole list before any dispatch. A Machine step must still go through
+// the recipe writer so that click/press receipts and uncertain-step state survive.
+type BatchItem = { action: BrowserAction } | { step: Step };
+function batchItems(value: unknown, origin: string, machine?: { input: unknown; available: number }): BatchItem[] {
+  if (!Array.isArray(value) || !value.length || value.length > browserBatchLimits.maxActions) throw invalid();
+  let steps = 0;
+  return value.map(item => {
+    if (!object(item)) throw invalid();
+    if (item.type === "snapshot") return { action: { type: "snapshot" } };
+    if (item.type === "script") return { action: scriptAction(item) };
+    if (machine) {
+      const step = parseStep(item, origin);
+      if (!step || ++steps > machine.available) throw invalid();
+      actionFor(step, machine.input);
+      return { step };
+    }
+    const action = sessionAction(item, origin);
+    if (!action || item.receipt !== undefined) throw invalid();
+    return { action };
+  });
+}
+
+async function runBatch(items: BatchItem[], clock: Clock, check: () => Promise<void>,
+  perform: (action: BrowserAction) => Promise<BrowserActionResult>, step?: (value: Step) => Promise<BrowserActionResult>) {
+  const started = clock.monotonic();
+  const elapsed = () => Math.round((clock.monotonic() - started) * 1000);
+  const results: BrowserActionResult[] = [];
+  const durationsMs: number[] = [];
+  let bytes = 0;
+  for (const item of items) {
+    const before = elapsed();
+    await check();
+    if (elapsed() >= browserBatchLimits.dispatchWindowMs) throw failed("BROWSER_BATCH_TIMEOUT", `批次已完成 ${results.length} 步，剩余步骤未执行`);
+    try {
+      const result = "step" in item ? await step!(item.step) : await perform(item.action);
+      await check();
+      bytes += Buffer.byteLength(JSON.stringify(result));
+      if (bytes > browserBatchLimits.maxResultBytes) throw failed("BROWSER_RESULT_TOO_LARGE", "浏览器批次结果过大");
+      results.push(result);
+      durationsMs.push(elapsed() - before);
+    } catch (error) {
+      if (!(error instanceof FactoryError)) throw error;
+      throw new FactoryError(error.code, `批次在第 ${results.length + 1} 步停止，请先核对该步执行结果。${error.message}`, error.detail);
+    }
+  }
+  return { results, durationsMs, durationMs: elapsed() };
 }
 
 function insertOnce(db: StateDatabase | AsyncStateDatabase, table: string, columns: string, params: string, key: string) {
@@ -408,6 +456,16 @@ export class BrowserMachineRuntime {
       if (op === "browser.session.watch") return vision.mount(source);
       const shot=await vision.screenshot(source,undefined,undefined,{captcha:true});
       return {attachment:shot, ...(shot.captcha ? {captcha:shot.captcha} : {}), ...(shot.coordinateSpace ? {coordinateSpace:shot.coordinateSpace} : {})};
+    }
+    if (op === "browser.session.batch") {
+      const items = batchItems(args.actions, origin);
+      const lease = await this.browser.claim(accountId, tabId, { id: randomUuid(), kind: "script", origins: [origin] });
+      try {
+        const batch = await runBatch(items, this.clock, check, action => this.browser.perform(accountId, tabId, lease.token, action));
+        return { batch };
+      } finally {
+        await this.browser.release(accountId, tabId, lease.token);
+      }
     }
     const action: BrowserAction | undefined = op === "browser.session.observe" ? { type: "snapshot" } : sessionAction(args.action, origin);
     if (!action) throw invalid();
@@ -651,6 +709,14 @@ export class BrowserMachineRuntime {
           return halted("tab-restarted");
         }
         await save({ ...state, tabIncarnation, entered: false });
+      }
+      if (op === "machine.browser.batch") {
+        if (state.pending) throw failed("BROWSER_MACHINE_RECEIPT_REQUIRED", "上一操作结果尚未确认，请先核验业务回执");
+        const items = batchItems(args.actions, origin, { input: rawInput, available: 60 - state.steps.length });
+        const batch = await runBatch(items, this.clock, async () => {
+          if (!await callAllowed()) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更");
+        }, perform, step);
+        return { ...halted(state.reason ?? "page-change"), batch };
       }
       if (op === "machine.browser.observe") {
         const page = await perform({ type: "snapshot" });
