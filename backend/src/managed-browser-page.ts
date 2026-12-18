@@ -8,6 +8,7 @@ import {
 
 export type BrowserCondition = { origin: string; pathPrefix?: string; selector?: string; text?: string; exactText?: boolean };
 export type BrowserCheckedState = boolean | "mixed";
+export type BrowserDocumentCheck = (frame: { url: string; urlFragment?: string; loaderId: string }) => Promise<void>;
 export type CardControl = { id: string; name: string; role?: "button" | "link" | "tab" | "checkbox" | "radio"; selector?: string; expectedChecked?: BrowserCheckedState };
 export type BrowserAction =
   | { type: "navigate"; url: string }
@@ -654,13 +655,14 @@ async function dragPath(chrome: ChromeSession, sessionId: string, action: Extrac
 
 export async function browserPageAction(
   chrome: ChromeSession, sessionId: string, action: PageAction, origins?: readonly string[],
-  scale = 1, allowChallenge = false, humanInspection = false,
+  scale = 1, allowChallenge = false, humanInspection = false, checkDocument?: BrowserDocumentCheck,
 ): Promise<BrowserActionResult> {
   checkPageAction(action);
   if (["clickAt", "drag", "captchaOpen", "captchaCommit", "captchaFill"].includes(action.type) && !allowChallenge) {
     throw new FactoryError("BROWSER_TAB_BUSY", "验证码操作需要验证码租约");
   }
-  const { frameTree } = await chrome.send<{ frameTree: { frame: { id: string; loaderId: string } } }>("Page.getFrameTree", {}, sessionId);
+  const { frameTree } = await chrome.send<{ frameTree: { frame: { id: string; loaderId: string; url: string; urlFragment?: string } } }>("Page.getFrameTree", {}, sessionId);
+  if (checkDocument) await checkDocument(frameTree.frame);
   if (action.type === "cardControl" && action.documentId && action.documentId !== frameTree.frame.loaderId) {
     throw elementFailure("登录页面已经改变，请重新观察");
   }
@@ -752,6 +754,9 @@ export async function browserPageAction(
   const expression = `(${inspectPage.toString()})(${JSON.stringify(action)}, `
     + `${JSON.stringify(origins)}, (${scanCaptchaInPage.toString()}), ${JSON.stringify(CAPTCHA_PATTERNS)}, 0, ${JSON.stringify(allowChallenge)}, ${JSON.stringify(CAPTCHA_GATE_TEXTS)})`;
   const response = await evaluate(expression);
+  if (checkDocument && response.url !== frameTree.frame.url + (frameTree.frame.urlFragment ?? "")) {
+    await checkDocument({ url: response.url, loaderId: frameTree.frame.loaderId });
+  }
   const captcha = response.captcha ? caption(response.captcha) : undefined;
   if (response.failure === "captcha") throw humanVerification(captcha);
   if ((action.type === "click" || action.type === "cardControl" && action.activate) && response.point) {

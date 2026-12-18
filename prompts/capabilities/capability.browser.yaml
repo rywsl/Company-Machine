@@ -1,5 +1,5 @@
 id: capability.browser
-version: 4
+version: 5
 metadata:
   role: operator
   name: 浏览器会话与浏览器 Machine
@@ -33,6 +33,9 @@ dependencies:
     - path: backend/src/operator-machines.ts
       symbol: operatorMachines
       purpose: 在当前工位领取权范围内执行 Machine 和浏览器请求
+    - path: backend/src/research-browser.ts
+      symbol: ResearchBrowserRuntime
+      purpose: 在匿名公开调研时返回本次顶层页面脚本的值
     - path: backend/src/operator-browser-login.ts
       symbol: operatorLoginArguments
       purpose: 校验网页授权申请
@@ -59,7 +62,8 @@ content:
     Machine 操作包括 {{machineActions}}
     从 machine.mjs 导入 browserPage。已授权会话使用 browserPage({sessionId})，暂停的 Machine 使用 browserPage({machineId,requestId,input})。页面支持 capabilities()、step(action)、snapshot()、evaluate(expression)、waitFor(selector,{timeoutMs})、screenshot() 和 watch(handler)。
     page.batch(actions) 在同一目标上执行 1 至 16 个操作，返回 {results,durationsMs,durationMs}。派发窗口为 30 秒，结果最多 768 KiB。按需包含 {type:'snapshot'} 或 {type:'script',expression}。保持对应会话或 Machine 的步骤格式与回执。遇错停止批次。重试不确定的写操作前先核对回执。
-    调研时用公开的 HTTPS 网址调用 browser.research.open。需要已登录的工作台账号时可传入 factory.resources 中的 accountId。将返回的 sessionId 用于 browser.research.observe、browser.research.step 和 browser.research.screenshot。除常规操作外，允许在公开来源范围内使用 CDP 和脚本。完成后用 browser.research.close 关闭。调研复用浏览器工作台的 Chrome 实例和选定账号配置，标签页由工位租约保护。
+    调研时用公开 HTTPS 网址调用 browser.research.open。将返回的 id 作为 sessionId 传给 browser.research.observe、browser.research.step、browser.research.screenshot 和 browser.research.close。调研复用工作台 Chrome，标签页受工位租约保护。仅在已获授权时指定 accountId。
+    匿名公开调研省略 accountId。用 browser.research.step 的 action={type:"script",expression:"…"} 按需提取顶层页面的可见内容，从 value 读取本次结果。快照可能已更新，脚本须同时返回来源网址、条目稳定 ID 和可核对的链接。评论和回复只按页面明确显示的关系记录 parentId，无法确认时标明未知。只提取所需字段，默认限 512 KiB。指定账号、指定 frameId 或使用页面级 CDP 时只返回快照。结束时关闭会话。
     需要原始分辨率图片时，调用 browser.session.observe 或 machine.browser.observe 并传入 screenshot:true。以 MAO_OPERATOR_MAILBOX 为根读取 attachment.path。图片仅属于当前尝试。完整视口截图还会返回 coordinateSpace。
     在沙箱中从 machine.mjs 导入 mountVisualWatcher。传入 {sessionId} 或 {machineId,requestId,input} 和自己的异步处理函数。处理函数接收 {screenshot,notify,request,watchId,sequence}，可加载已挂载的项目代码、保留状态、检查图片或调用获授权的 Machine。screenshot() 返回本地 PNG 路径，notify(message) 写入工位私有通知。用 watch.notices({signal}) 接收通知，用 await watch.close() 解除挂载。
     任何语言的程序都能调用 browser.session.watch 或 machine.browser.watch。使用 browser.watch.next 和 watchId、after（初值 0）等待变化，下次等待传回收到的 seq。browser.watch.nextNotice 使用独立通知游标。browser.watch.frame、browser.watch.notify 和 browser.watch.unmount 使用同一 watchId。各次尝试的文件也可供原生目录监听器使用。
@@ -82,7 +86,8 @@ content:
     Machine operations: {{machineActions}}
     Import browserPage from machine.mjs. Use browserPage({sessionId}) for an authorized session or browserPage({machineId,requestId,input}) for a paused Machine. The page supports capabilities(), step(action), snapshot(), evaluate(expression), waitFor(selector,{timeoutMs}), screenshot() and watch(handler).
     page.batch(actions) runs 1 to 16 actions on the same target and returns {results,durationsMs,durationMs}. Dispatch window 30s, results up to 768 KiB. Include {type:'snapshot'} or {type:'script',expression} where useful. Keep the correct session or Machine step shape and receipts. Batches stop on errors. Check receipts before repeating any uncertain write.
-    For research, call browser.research.open with a public HTTPS url and optionally accountId from factory.resources when a logged-in workbench account is required. Use the returned sessionId with browser.research.observe, browser.research.step and browser.research.screenshot. Supported steps include the common actions plus CDP and script commands within the public origin scope. Close the session with browser.research.close when finished. Research reuses the Browser Workbench Chrome instance and selected account profile, while its tab remains protected by an Operator lease.
+    For public HTTPS research, call browser.research.open. Pass its returned id as sessionId to browser.research.observe, browser.research.step, browser.research.screenshot and browser.research.close. Research uses Workbench Chrome with an Operator lease on the tab. Supply accountId only when authorized.
+    Omit accountId for anonymous public research. Use browser.research.step with action={type:"script",expression:"…"} to extract visible content from the top-level page and read the result from value. The later snapshot may differ. Return the source URL, stable item IDs and available links in the same script. Record parentId only for explicit comment or reply relationships and mark uncertain links as unknown. Extract only necessary fields within the default 512 KiB limit. Explicit accounts, explicit frameId and page-level CDP steps return snapshots only. Close the session when finished.
     For a native-resolution image, pass screenshot:true to browser.session.observe or machine.browser.observe. Read attachment.path relative to MAO_OPERATOR_MAILBOX. Images are private to this attempt. The response also includes coordinateSpace for full-viewport screenshots.
     Import mountVisualWatcher from machine.mjs in your sandbox. Pass {sessionId} or {machineId,requestId,input}, and your own async handler. The handler receives {screenshot,notify,request,watchId,sequence}. It may load code from a mounted version of a project, retain state, inspect the image, or call a granted Machine. screenshot() returns a local PNG path. notify(message) writes a private notice for the Operator. Use watch.notices({signal}) to receive notifications and await watch.close() to detach.
     Programs in any language can call browser.session.watch or machine.browser.watch. Wait for a change using browser.watch.next with watchId and after (initially 0); pass the returned seq in the next wait. browser.watch.nextNotice uses an independent notice cursor. Use browser.watch.frame, browser.watch.notify and browser.watch.unmount for the same watchId. The per-attempt files are also available to native directory watchers.

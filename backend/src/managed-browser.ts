@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { chromeFullVersion } from "./chrome-locate";
 import { resolveChrome } from "./chrome-install";
 import { ChromeSession, type ChromeDialogType, type ChromeTarget } from "./chrome-session";
-import { browserInput, browserPageAction, browserCdpMethodScope, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserInput } from "./managed-browser-page";
+import { browserInput, browserPageAction, browserCdpMethodScope, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserDocumentCheck, type BrowserInput } from "./managed-browser-page";
 import { type CaptchaScan } from "./browser-captcha";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
@@ -1133,7 +1133,7 @@ export class ManagedBrowser {
     return { chrome: running.chrome, sessionId: live.sessionId, info, slot, live };
   }
 
-  async perform(accountId: string, tabId: string, token: string, action: BrowserAction): Promise<BrowserActionResult> {
+  async perform(accountId: string, tabId: string, token: string, action: BrowserAction, checkDocument?: BrowserDocumentCheck): Promise<BrowserActionResult> {
     const execute = () => this.serial(accountId, tabId, async () => {
       const lease = this.lease(accountId, tabId, token);
       const origins = lease.owner.kind === "human" ? undefined : lease.owner.origins;
@@ -1166,7 +1166,7 @@ export class ManagedBrowser {
         this.save();
         return { url: slot.url, title: "" };
       }
-      const response = await browserPageAction(chrome, sessionId, action, origins, live.inputScale, lease.owner.kind === "captcha");
+      const response = await browserPageAction(chrome, sessionId, action, origins, live.inputScale, lease.owner.kind === "captcha", false, checkDocument);
       return { ...response, url: publicAddress(response.url) };
     });
     if (action.type !== "waitFor") return execute();

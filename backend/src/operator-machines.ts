@@ -298,7 +298,13 @@ export function operatorMachines(
       }
       if (typeof args.sessionId !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器需要 sessionId");
       if (op === "browser.research.observe") return browserAction(() => researchBrowser.observe(owner, args.sessionId as string));
-      if (op === "browser.research.step") return browserAction(() => researchBrowser.step(owner, args.sessionId as string, args.action));
+      if (op === "browser.research.step") return browserAction(async () => {
+        const page = await researchBrowser.step(owner, args.sessionId as string, args.action);
+        if (Object.hasOwn(page, "value") && !await active()) {
+          throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+        }
+        return page;
+      });
       if (op === "browser.research.screenshot") {
         if (!vision) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器截图能力");
         return { attachment: await vision.screenshot(await researchBrowser.screenshotSource(owner, args.sessionId)) };

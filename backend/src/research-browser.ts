@@ -5,6 +5,7 @@ import { defaultResearchLookup, resolvePublicResearchUrl, type ResearchLookup } 
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, type Clock } from "./legacy/foundation";
 import { browserCdpMethodScope } from "./browser-capabilities";
+import type { BrowserDocumentCheck } from "./managed-browser-page";
 
 export const FOREMAN_RESEARCH_BROWSER_START_TIMEOUT_MS = 120_000;
 const RESEARCH_BROWSER_PAGE_TIMEOUT_MS = 30_000;
@@ -32,6 +33,7 @@ export type ResearchBrowserOptions = {
 type Session = {
   id: string;
   owner: string;
+  anonymousOperator: boolean;
   root: string;
   ownsBrowser: boolean;
   accountId: string;
@@ -126,12 +128,12 @@ export class ResearchBrowserRuntime {
     return browser.createAccount({ id: anonymousId, name: "研究浏览器（无登录账号）" }).id;
   }
 
-  private async snapshot(session: Session): Promise<ResearchBrowserSession> {
+  private async snapshot(session: Session, checkDocument?: BrowserDocumentCheck): Promise<ResearchBrowserSession> {
     await session.browser.perform(session.accountId, session.tabId, session.lease, {
       type: "waitFor", selector: "body", timeoutMs: RESEARCH_BROWSER_PAGE_TIMEOUT_MS,
-    });
-    const snapshot = await session.browser.perform(session.accountId, session.tabId, session.lease, { type: "snapshot" });
-    const text = await session.browser.perform(session.accountId, session.tabId, session.lease, { type: "read", selector: "body" });
+    }, checkDocument);
+    const snapshot = await session.browser.perform(session.accountId, session.tabId, session.lease, { type: "snapshot" }, checkDocument);
+    const text = await session.browser.perform(session.accountId, session.tabId, session.lease, { type: "read", selector: "body" }, checkDocument);
     const result = pageResult(snapshot, text);
     return { ...result, id: session.id, accountId: session.accountId };
   }
@@ -165,7 +167,8 @@ export class ResearchBrowserRuntime {
       tabId = tab.id;
       const lease = await browser.claim(accountId, tab.id, { kind: "agent", id: owner + ":" + id, origins: ["*"] });
       leaseToken = lease.token;
-      const session: Session = { id, owner, root, ownsBrowser: !shared, accountId, tabId: tab.id, browser, lease: lease.token };
+      const session: Session = { id, owner, root, ownsBrowser: !shared, accountId, tabId: tab.id, browser, lease: lease.token,
+        anonymousOperator: owner.startsWith("operator:") && requestedAccountId === undefined };
       this.sessions.set(id, session);
       this.owners.set(owner, id);
       return await this.snapshot(session);
@@ -188,11 +191,33 @@ export class ResearchBrowserRuntime {
     return this.snapshot(this.session(owner, id));
   }
 
-  async step(owner: string, id: string, value: unknown): Promise<ResearchBrowserSession> {
+  async step(owner: string, id: string, value: unknown): Promise<ResearchBrowserSession & { value?: unknown }> {
     const session = this.session(owner, id);
     const action = browserAction(value);
-    await this.perform(session, action);
-    return this.snapshot(session);
+    // Only the top-level document is covered by the public URL check. Explicit
+    // account selection (even by the anonymous profile's ID) stays snapshot-only.
+    if (!session.anonymousOperator || action.type !== "script" || action.frameId !== undefined) {
+      await this.perform(session, action);
+      return this.snapshot(session);
+    }
+    if (action.maxBytes !== undefined && (!Number.isSafeInteger(action.maxBytes)
+      || action.maxBytes < 1024 || action.maxBytes > 4 * 1024 * 1024)) throw unsupported();
+    // The Chrome frame is trusted here, unlike a URL or ID supplied by the page script.
+    // Check the same document across the script, wait, snapshot and body read.
+    let source: { url: string; loaderId: string } | undefined;
+    const changed = () => new FactoryError("BROWSER_DOCUMENT_CHANGED", "调研页面已改变，请重新观察并核对上次操作");
+    const checkDocument: BrowserDocumentCheck = async frame => {
+      const url = frame.url + (frame.urlFragment ?? "");
+      if (!source || source.url !== url) await this.publicUrl(url);
+      this.session(owner, id);
+      if (!frame.loaderId || source && (source.url !== url || source.loaderId !== frame.loaderId)) throw changed();
+      source ??= { url, loaderId: frame.loaderId };
+    };
+    const result = await session.browser.perform(session.accountId, session.tabId, session.lease, action, checkDocument);
+    if (!source) throw changed();
+    const page = await this.snapshot(session, checkDocument);
+    this.session(owner, id);
+    return result.value === undefined ? page : { ...page, value: result.value };
   }
 
   async screenshotSource(owner: string, id: string) {
