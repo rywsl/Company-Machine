@@ -64,6 +64,7 @@
 5. 运行工作日志按运行与授权工位过滤。首次或带 `before` 时按序号倒序返回至多 50 条，用 `olderCursor` 回查更早的记录。首次和带 `after` 的请求返回增量游标 `cursor`。增量按序号升序，每页至多 50 条，`hasMore` 为真时从本页末行继续。读完增量或未找到记录时推进到查询开始时的序号上限，保留之后追加的事件。
 6. 工作日志记录 Operator 可见发言、工具输入与输出、ACP 终端增量、脚本与 Machine 的调用状态。新事件携带尝试编号。只投影允许的字段，过滤推理内容和凭据，限制文本和嵌套对象大小。Machine 只记录结果摘要，不复制内部状态、页面正文或产物内容。
 7. `business.run.show` 的 `units[].evidence` 只汇总当前尝试的近期活动、原始错误和风险提示。无尝试编号的历史事件只可归入首次尝试。受窗口限制或无法确认旧事件归属时标记 `truncated`。可按 `unitRunId` 单独查询。工具回执和发言只用于诊断，不能替代验收凭据或批准重放。
+8. 厂长处理故障时，平台核对收件轮次、信号、项目、运行、工位及当前尝试，将冻结设计和活动证据提供给厂长。项目故障轮可按工位读取本次故障所属 Operator 的技能清单和版本文件，不能跨工位读取或发布。
 
 共享生产工具在执行前校验调用工位的项目和 `productKinds`。接收方只能是当前调用工位绑定的项目，文件限该工位已授权输入。产物登记时重查授权、来源、工具和冻结契约。无项目或未声明产物的旧查询只能返回普通结果。
 
@@ -104,6 +105,7 @@
 - 验收：`backend/tests/business-runtime.test.ts#shows script Machine calls and historical Harness details in the original run's work log`
 - 验收：`backend/tests/business-runtime.test.ts#work log polls advance across empty ranges without skipping the next matching unit`
 - 验收：`backend/tests/business-runtime.test.ts#operator evidence retains terminal failures and risk stops across streamed replies without mixing projects or attempts`
+- 验收：`backend/tests/foreman.test.ts#a project fault permits only read access to the operator identified by the current fault`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine pins an archived source and commits shared state and idempotent replies`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine tools return product drafts through the receipt while the public invoke hides them`
 - 验收：`backend/tests/authored-machine.test.ts#local review Machines read verified copies without exposing the blob store or trusting input paths`

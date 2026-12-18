@@ -67,7 +67,7 @@ import type { RunPlan } from "./legacy/runplan";
 import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./deepseek-checkpoint-handoff";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { businessResourceSignal, listBusinessResourceGrants, readBoundBusinessSecrets } from "./business-resource-grants";
-import { scriptMachineCall } from "./run-work-log";
+import { foremanFaultEvidence, operatorTerminalDelta, operatorVisibleText, scriptMachineCall } from "./run-work-log";
 import type { ResearchBrowserRuntime } from "./research-browser";
 
 export interface AsyncCoordinatorOptions {
@@ -493,6 +493,7 @@ export class AsyncForemanCoordinator {
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
         : undefined;
       if (workspace) mkdirSync(workspace, { recursive: true });
+      const fault = await foremanFaultEvidence(store.db, id, systemId, projectId, metadata);
       const originalQuestion = typeof metadata.signal_id === "string" && metadata.signal_kind === "question"
         ? await store.getPendingOperatorQuestion(id, metadata.signal_id) : undefined;
       const createQuestionCard = async (question: ForemanQuestion) => {
@@ -522,6 +523,7 @@ export class AsyncForemanCoordinator {
               ? new ForemanExperience(store.db, { systemId, projectId }, { inboxId: id, claimToken },
                 () => store.clock.now().toISOString(), value => redactForemanText(value, credential?.value)) : undefined,
             configurationTargetIds: configurationFaultTargets(metadata),
+            faultOperatorId: fault?.unitId,
             handlingResourceRequest,
             handlingExecutionFault: metadata.execution_fault === true,
             faultRepair: () => readFaultRepair(store, id),
@@ -607,7 +609,7 @@ export class AsyncForemanCoordinator {
       }) : [];
       const references = Array.isArray(metadata.references) ? metadata.references.slice(0, 16) : [];
       const context = systemId || projectId || references.length ? promptText(locale, "foreman.referenceContext", {
-        context: redactForemanText(JSON.stringify({ businessSystemId: systemId, projectId, references, runId: metadata.run_id, unitRunId: metadata.unit_run_id, waits }), credential?.value),
+        context: redactForemanText(JSON.stringify({ businessSystemId: systemId, projectId, references, runId: metadata.run_id, unitRunId: metadata.unit_run_id, waits, fault }), credential?.value),
       }) : "";
       const appendToInboxId = typeof metadata.append_to_inbox_id === "string" ? metadata.append_to_inbox_id : undefined;
       const appendedSession = appendToInboxId ? await store.getForemanMessage(appendToInboxId) : undefined;
@@ -1147,7 +1149,7 @@ export class AsyncOperatorCoordinator {
             const { phase, ...detail } = call;
             await verifyOwnership();
             await store.appendEvent(`operator.script.call.${phase}`, {
-              ...detail, runId, unitRunId, unitId, businessSystemId, projectId, sessionId: claimId,
+              ...detail, runId, unitRunId, unitId, businessSystemId, projectId, sessionId: claimId, attempt: claimed.attempt,
             });
           }
           continue;
@@ -1449,6 +1451,8 @@ export class AsyncOperatorCoordinator {
           execution.resumeId = session.officialSessionId;
         }
         const redactors = environment.map((credential) => new ForemanReplyRedactor(credential));
+        const activity = { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId,
+          unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, attempt: claimed.attempt };
         let finished = false;
         let failure: string | undefined;
         try {
@@ -1462,16 +1466,14 @@ export class AsyncOperatorCoordinator {
             if (skills && selectedSkills.length && platformContractRoot) {
               await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
             }
-            if (event.type === "tool.started" || event.type === "tool.finished") {
-              await store.appendEvent(`operator.session.${event.type}`, {
-                runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId,
-                unitRunId: claimed.id, unitId: unit.id, sessionId: session.id,
-                metadata: event.metadata, text: event.text,
-              });
+            if (event.type === "tool.started" || event.type === "tool.finished" || operatorTerminalDelta(event)) {
+              await store.appendEvent(event.type === "raw" ? "operator.session.tool.delta" : `operator.session.${event.type}`,
+                { ...activity, metadata: event.metadata, text: event.text });
             }
-            if (emitted.type === "text.delta" && emitted.text) {
-              const safe = redactForemanText(redactors.reduce((text, redactor) => redactor.write(text), emitted.text));
-              if (safe) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: safe });
+            const visible = emitted.type === "text.delta" && operatorVisibleText(emitted);
+            if (visible) {
+              const safe = redactForemanText(redactors.reduce((text, redactor) => redactor.write(text), visible));
+              if (safe) await store.appendEvent("operator.message.delta", { ...activity, text: safe });
             }
             if (event.type === "record") {
               failure = "operator-direct-product-forbidden";
@@ -1491,6 +1493,7 @@ export class AsyncOperatorCoordinator {
             }
             if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
               failure = harnessFailurePayload(event);
+              await store.appendEvent("operator.session.failed", { ...activity, text: failure });
               break;
             }
             if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
@@ -1502,7 +1505,7 @@ export class AsyncOperatorCoordinator {
         if (session.reportedCost && !await store.recordHarnessCostReceipt("operator", claimed.id, claimId,
           session.reportedCost, productionTask.program?.interventions)) return;
         const tail = redactors.reduce((text, redactor) => redactor.write(text) + redactor.finish(), "");
-        if (tail) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: tail });
+        if (tail) await store.appendEvent("operator.message.delta", { ...activity, text: tail });
         if (program?.yielding) return;
         const drainedSessionId = requested.size && finished && !failure ? execution.resumeId : undefined;
         if (handoff && drainedSessionId) await handoff.markDrained(drainedSessionId);

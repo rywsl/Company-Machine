@@ -13,6 +13,7 @@ import { FakeClock } from "../src/legacy/foundation";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { createAsyncApp } from "../src/async-server";
 import { ForemanExperience } from "../src/foreman-experience";
+import { OperatorSkills } from "../src/operator-skills";
 import { readForemanTimeline } from "../src/foreman-timeline";
 import type { MachineDevelopmentRecord } from "../src/machine-development";
 
@@ -274,6 +275,8 @@ for (const mode of ["sync", "async"] as const) {
       expect(argv.at(-1)).toContain("你是本工厂厂长");
       expect(argv.at(-1)).toContain("按真实回执检查运行");
       expect(argv.at(-1)).toContain("需要人或外部依赖时登记请求");
+      expect(argv.at(-1)).toContain("failure-visible-at-dispatch");
+      expect(argv.at(-1)).not.toContain("ignore-other-attempt");
       const ask = (index: number, op: string, args: Record<string, unknown>) => askMailbox(options.foremanMailbox!, index, op, { systemId, ...args });
       const args = { mode: "debug", verificationFor };
       replies.push(await ask(1, "business.run.parameters", {}));
@@ -304,6 +307,8 @@ for (const mode of ["sync", "async"] as const) {
       const original = sync ? sync.store.createBusinessRun(systemId)! : await (await asynchronous!.store).createBusinessRun({ businessSystemId: systemId });
       const [attempt] = await store.listUnitRuns(original.id);
       verificationFor = { runId: original.id, unitRunId: attempt.id, attempt: attempt.attempt };
+      await store.appendEvent("operator.session.text.delta", { ...verificationFor, text: "failure-visible-at-dispatch" });
+      await store.appendEvent("operator.session.text.delta", { ...verificationFor, attempt: 2, text: "ignore-other-attempt" });
       const failure = "official-harness-produced-no-record";
       let inboxId: string;
       if (sync) {
@@ -696,6 +701,52 @@ for (const mode of ["sync", "async"] as const) {
     }
   });
 }
+
+test("a project fault permits only read access to the operator identified by the current fault", async () => {
+  const storageRoot = mkdtempSync(join(tmpdir(), "mao-fault-skills-"));
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot, dispatchWork: false });
+  const system = app.store.createBusinessSystem({ name: "Fault skill" });
+  const project = app.store.createIntake({ name: "Owned", business_system_id: system.id });
+  const sibling = app.store.createIntake({ name: "Sibling", business_system_id: system.id });
+  const unitId = project.id + ":operator";
+  const requests: string[] = [];
+  let owns = true;
+  const open = (faultOperatorId?: string) => openForemanMailbox({ inboxId: randomUUID(), systems: new Set([system.id]),
+    projectId: project.id, projectSystem: id => app.store.getProject(id)?.businessSystemId,
+    faultOperatorId, handlingRunFault: true, ownsClaim: () => owns,
+  }, async request => {
+    requests.push(request.method + " " + new URL(request.url).searchParams.get("unit_id"));
+    return app.fetch(request);
+  });
+  const active = open(unitId);
+  const stale = open();
+  const wrongProject = open(sibling.id + ":operator");
+  const args = { systemId: system.id, unitId };
+  try {
+    const run = app.store.createBusinessRun(system.id)!;
+    const unit = app.store.listUnitRuns(run.id).find(unit => unit.unitId === unitId)!;
+    const skills = new OperatorSkills(app.store.db, app.storage.blob, () => app.store.timestamp());
+    const saved = await skills.mailbox({ businessSystemId: system.id, unitId, runId: run.id, unitRunId: unit.id, attempt: unit.attempt },
+      "operator.skill.save", { key: "collect", summary: "Collect results", applicability: "Topic search",
+        files: [{ path: "main.ts", content: "export const limit = 12" }] }, async () => {}, value => value) as { versionId: string };
+    const read = { ...args, versionId: saved.versionId, path: "main.ts" };
+    expect(await askMailbox(active.root, 1, "business.operator.skill.list", args)).toMatchObject({ ok: true });
+    expect(await askMailbox(active.root, 2, "business.operator.skill.read", read)).toMatchObject({ ok: true, result: { content: "export const limit = 12" } });
+    expect(await askMailbox(active.root, 3, "business.operator.skill.read", { ...read, unitId: sibling.id + ":operator" })).toMatchObject({ ok: false });
+    expect(await askMailbox(active.root, 4, "business.operator.skill.publish", { ...read, targetSystemId: system.id })).toMatchObject({ ok: false });
+    expect(await askMailbox(active.root, 5, "business.operator.skill.list", { systemId: system.id })).toMatchObject({ ok: false });
+    expect(await askMailbox(stale.root, 1, "business.operator.skill.list", args)).toMatchObject({ ok: false });
+    expect(requests).toEqual(["GET " + unitId, "GET " + unitId]);
+    expect(await askMailbox(wrongProject.root, 1, "business.operator.skill.list", { ...args, unitId: sibling.id + ":operator" })).toMatchObject({ ok: false });
+    owns = false;
+    expect(await askMailbox(active.root, 6, "business.operator.skill.list", args)).toMatchObject({ ok: false });
+    expect(requests).toHaveLength(3);
+  } finally {
+    for (const mailbox of [active, stale, wrongProject]) { await mailbox.stop(); mailbox.remove(); }
+    await app.shutdown();
+    rmSync(storageRoot, { recursive: true, force: true });
+  }
+});
 
 test("scoped Foreman mailbox diagnoses and requeues the exact historical Machine request", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
