@@ -182,6 +182,11 @@ test("a repaired draft cannot promote a failed managed program or bypass the bus
     const selected = await skills.select(trial, false);
     await skills.recordScriptUse(trial, initial, "main.ts", false);
     const repair = await save(trial, 2);
+    const read = (unitId: string, path: string) => skills.mailbox({ ...trial, unitId }, "operator.skill.read",
+      { versionId: repair, path }, async () => {}, value => value);
+    expect(await read(trial.unitId, "lib/value.ts")).toMatchObject({ versionId: repair, content: "export const value = 2" });
+    await expect(read("different-unit", "lib/value.ts")).rejects.toThrow("OPERATOR_SKILL_FILE_UNAVAILABLE");
+    await expect(read(trial.unitId, "../main.ts")).rejects.toThrow("OPERATOR_SKILL_FILE_UNAVAILABLE");
     await skills.recordScriptUse(trial, repair, "main.ts", true);
     const attempt = (await skills.list(trial)).versions.find(v => v.id === initial);
     expect(attempt?.trial?.evidence).toMatchObject({ kind: "managed-script", success: false });

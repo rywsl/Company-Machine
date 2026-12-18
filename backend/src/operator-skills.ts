@@ -40,7 +40,7 @@ export const operatorSkillSchema = `
   );
 `;
 
-export const operatorSkillOperations = new Set(["operator.skill.list", "operator.skill.save", "operator.skill.rollback", "operator.skill.catalog", "operator.skill.adopt"]);
+export const operatorSkillOperations = new Set(["operator.skill.list", "operator.skill.read", "operator.skill.save", "operator.skill.rollback", "operator.skill.catalog", "operator.skill.adopt"]);
 export const operatorSkillManifest = "operator-skills.json";
 export type OperatorSkillMailbox = (op: string, args: Record<string, unknown>) => Promise<unknown>;
 const skillFolder = "operator-skills";
@@ -211,6 +211,11 @@ export class OperatorSkills {
   async mailbox(scope: Scope, op: string, args: Record<string, unknown>, verifyOwnership: () => Promise<void>, redact: (value: string) => string) {
     await verifyOwnership();
     if (op === "operator.skill.list") return this.list(scope);
+    if (op === "operator.skill.read") {
+      const file = await this.read(scope, field(args.versionId, 71), field(args.path, 330));
+      await verifyOwnership();
+      return file;
+    }
     if (op === "operator.skill.save") return this.save(scope, args, verifyOwnership, redact);
     if (op === "operator.skill.catalog") return this.catalog(scope.businessSystemId);
     if (op === "operator.skill.adopt") {
