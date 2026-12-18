@@ -6,6 +6,9 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/production-architecture.ts#parseProductionDesign`
+- 实现：`backend/src/production-delivery.ts#frozenUnitDesign`
+
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxPromptLocale`
 - 实现：`backend/src/operator-run-rebuild.ts#rebuildRejection`
 
@@ -60,6 +63,8 @@
 - 实现：`backend/src/async-db.ts#answerForemanQuestion`
 
 ## 3. 接口
+
+厂长随生产单元版本维护 `design`，记录分工与取舍、异常与恢复边界、验证方式和本次变更。四项各为 1 至 2048 字符。旧版本缺失时预检给出 `UNIT_DESIGN_MISSING`，诊断仍可从当次冻结契约读取职责、自动化依据、输入输出与绑定。设计摘要的指纹与交付验收摘要独立，诊断不把运行参数或自定义元数据带入设计说明。
 
 - 普通图的 `GET /api/v1/business-systems/{id}/graph/releases` 返回生效版本和 `baseRevision`。普通图未发布时，同一响应还提供经脱敏的 `baseGraph`，只包含编辑用的工位和连线字段。只有输入契约的图也将实际工位与依赖纳入版本摘要。保存草案、直接写图和回滚可携带 `expectedRevision`。服务端在写事务内比较版本与原图摘要，过期返回 `409 GRAPH_RELEASE_STALE`。未传此字段的旧客户端沿用提交时的基线。发布仍检查已保存草案的原始版本与图。
 - `POST /api/v1/business-systems/{id}/graph/releases` 保存候选图和可选 `offlineSamples`，`POST /api/v1/business-systems/{id}/graph/releases/{releaseId}/shadow` 执行合成验收。发布、回滚时核对候选和验收结果。
@@ -144,6 +149,8 @@
 未确认的输入变化返回 `GRAPH_SHADOW_FAILED`。试图直接更新已声明样本的图时返回 `GRAPH_OFFLINE_SHADOW_REQUIRED`。同一邮箱请求编号改换参数时应报告冲突。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/production-architecture.test.ts#unit design is frozen per release independently of delivery and excludes runtime values`
 
 - 验收：`backend/tests/operator-handoff.test.ts#business pause preserves unresolved waits and holds accepted answers until an explicit resume`
 - 验收：`backend/tests/operator-handoff.test.ts#a permission grant during business pause settles the exact wait without dispatching`

@@ -46,12 +46,20 @@ export type ProductionPort = {
   targetPortId?: string;
 };
 
+export type ProductionUnitDesign = {
+  rationale: string;
+  failurePolicy: string;
+  validation: string;
+  changeNote: string;
+};
+
 export type ProductionUnitContract = {
   unitId: string;
   systemId: string;
   stageKey: string;
   name: string;
   purpose: string;
+  design?: ProductionUnitDesign;
   primaryOperatorId: string;
   primaryMachineId: string;
   inputs: ProductionPort[];
@@ -117,6 +125,7 @@ export const businessArchitectureSchema = {
   required: ["schemaVersion", "systemId", "revisionId", "units", "conversions", "systemInputs", "systemOutputs"],
   unitRequired: ["unitId", "stageKey", "name", "purpose", "primaryOperatorId", "primaryMachineId", "inputs", "outputs", "automation"],
   automationRequired: ["preferredMode", "replacementMode", "replaceable", "deterministicInput"],
+  designFields: ["rationale", "failurePolicy", "validation", "changeNote"],
   inputPortRequired: ["portId", "materialKind", "schema"],
   systemInputModes: { manual: "One form field per scalar port", material: "Select a material by materialKind" },
   outputPortRequired: ["portId", "artifactKind", "phaseKey", "schema", "acceptance"],
@@ -136,6 +145,8 @@ export function architectureSchemaHelp() {
   return { schema: businessArchitectureSchema, example: {
     schemaVersion: "mao.business-architecture/1", revisionId: "architecture:revision",
     units: [{ unitId: "unit:collect", systemId: "system", stageKey: "collect", name: "采集", purpose: "形成可归档采集物料",
+      design: { rationale: "Operator 判断相关性，Machine 去重并归档", failurePolicy: "来源不可用时保留进度并停止",
+        validation: "核对来源、去重结果和 captured 的产物回执", changeNote: "首次发布主题采集" },
       primaryOperatorId: "operator:collect", primaryMachineId: "machine:collect", retryBoundary: "unit", archivePolicy: "retain",
       inputs: [topic],
       outputs: [{ portId: "captured", artifactKind: "captured.material", phaseKey: "captured", boundaryReasons: ["archive", "phase", "reuse"], schema: { type: "object" }, acceptance: { required: true } }],
@@ -190,6 +201,17 @@ function port(value: unknown, direction: "input" | "output"): ProductionPort | u
   return result;
 }
 
+export function parseProductionDesign(value: unknown): ProductionUnitDesign | undefined {
+  if (!object(value)) return;
+  const design = {} as ProductionUnitDesign;
+  for (const field of businessArchitectureSchema.designFields) {
+    const entry = value[field];
+    if (!text(entry) || entry.length > 2048 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(entry)) return;
+    design[field] = entry.trim();
+  }
+  return design;
+}
+
 function unit(value: unknown, systemId: string, options: { allowLegacy?: boolean } = {}): ProductionUnitContract | undefined {
   if (!object(value) || !text(value.unitId) || !text(value.stageKey) || !text(value.name)
     || !text(value.purpose) || !text(value.primaryOperatorId) || !text(value.primaryMachineId)) return undefined;
@@ -202,12 +224,15 @@ function unit(value: unknown, systemId: string, options: { allowLegacy?: boolean
   if (inputs.some((item) => !item) || outputs.some((item) => !item) || !object(value.automation)) return undefined;
   const automation = parseAutomationContract(value.automation, options);
   if (!automation) return undefined;
+  const design = parseProductionDesign(value.design);
+  if (value.design !== undefined && !design) return undefined;
   return {
     unitId: value.unitId,
     systemId,
     stageKey: value.stageKey,
     name: value.name,
     purpose: value.purpose,
+    ...(design && { design }),
     primaryOperatorId: value.primaryOperatorId,
     primaryMachineId: value.primaryMachineId,
     inputs: inputs as ProductionPort[],
@@ -626,6 +651,8 @@ export function validateBusinessArchitecture(
   if (architecture.units.some((item) => item.automation?.preferredMode === "agent" && !item.automation.agentOnlyReason)) {
     warnings.push("AGENT_IMPLEMENTATION_WITHOUT_REPLACEMENT_REASON: record why an AI Operator is still needed and keep a program/script replacement contract");
   }
+  const undocumented = architecture.units.filter(item => !item.design).map(item => item.stageKey);
+  if (undocumented.length) warnings.push("UNIT_DESIGN_MISSING: " + undocumented.join(", ") + " (rationale, failurePolicy, validation, changeNote)");
   if (architecture.units.some((item) => (item.automation?.preferredMode === "agent" || item.automation?.preferredMode === "hybrid") && item.automation.deterministicInput === false)) {
     warnings.push("AGENT_NON_DETERMINISTIC_INPUT: stabilize the unit input contract before replacing the AI Operator");
   }
