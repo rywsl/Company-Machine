@@ -5,7 +5,7 @@ import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./p
 import { productionArgumentError } from "./production-arguments";
 import { renderPrompt } from "./prompt-library";
 import { readAssetFilter, readRunWindow, runStatusQuery } from "./web-windows";
-import { runRecoveryWindow } from "./web-run-recovery";
+import { operatorAttention, runRecoveryWindow } from "./web-run-recovery";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
 import { faultReviewEvent, faultReviewLocation, isExceptionEvent, isWebLogCategory, selectFaultReviewScope, webLogCategoryMatches,
@@ -1430,7 +1430,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const visibleProjectIds = new Set(selectedProjects.map(project => project.id));
         const systemIds = new Set(systems.map(system => system.id));
         const assetProjects = selectedProjects.filter(project => project.businessSystemId && systemIds.has(project.businessSystemId));
-        const [assets, recentTalk, events, signals, profiles, secrets, inbox, humanActionCards, runStatus] = await Promise.all([
+        const [assets, recentTalk, events, recentSignals, profiles, secrets, inbox, humanActionCards, runStatus] = await Promise.all([
           business.projectAssetWindow(assetProjects.map(project => project.id), assetLimit),
           business.listTalkMessages(80, { excludeCancelled: true }).then(async (items) => (await Promise.all(items.map(async (item) => await visibleTalk(item) ? item : undefined)))
             .filter((item): item is NonNullable<typeof item> => Boolean(item))),
@@ -1442,6 +1442,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           business.listWorkbenchCards().then((items) => items.filter((item) => !item.businessSystemId || systems.some((system) => system.id === item.businessSystemId) && (!item.projectId || visibleProjectIds.has(item.projectId)))),
           dashboardRuns([...systemIds], [...visibleProjectIds]),
         ]);
+        const { signals, exceptions } = await operatorAttention(business.db, recentSignals, Number(runStatus.failed ?? 0));
         const projectedProfiles = await Promise.all(profiles.map((profile) => projectAsyncHarnessProfile(profile, business, (ref) => storage.secret.get(ref))));
         const foremanProfile = projectedProfiles.find((profile) => profile.role === "foreman");
         const completeTalk = await restoreForemanTalkSources(business.db, recentTalk, visibleTalk);
@@ -1480,7 +1481,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           }))),
           completed: Number(runStatus.completed ?? 0),
           workareas: systems.length,
-          exceptions: Number(runStatus.failed ?? 0) + signals.filter((signal) => signal.severity === "error" || signal.severity === "blocking").length,
+          exceptions,
           pendingActions,
           routes: { running: { page: "compose", filter: "running" }, completed: { page: "assets" }, workareas: { page: "compose" }, exceptions: { page: "logs", filter: "exception" } },
         };

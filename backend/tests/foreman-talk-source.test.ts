@@ -293,6 +293,8 @@ async function checkFaultProjection(mode: "sync" | "async") {
       expect(await read()).toMatchObject({ fault_attempt: 1, fault_code: "SESSION_TIMEOUT",
         fault_recovery: { phase: "processing" }, unit_name: "Fixture" });
       const page = { items: [{ id: run.id, status: "failed" }] };
+      const dashboard = async () => (await app.fetch(new Request("http://localhost/api/web/bootstrap"))).json();
+      expect(await dashboard()).toMatchObject({ dashboard: { exceptions: 0 }, operator_signals: [{ id: signal.id, internal: true }] });
       const listed = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + system.id + "/runs?limit=8"));
       expect((await listed.json()).items[0]).toMatchObject({ status: "failed", recovery: { phase: "processing" } });
       const linked = async () => {
@@ -307,6 +309,9 @@ async function checkFaultProjection(mode: "sync" | "async") {
         WHERE id=(SELECT foreman_inbox_id FROM operator_foreman_signals WHERE id=?)`).run(signal.id);
       expect((await runRecoveryWindow(store.db, page)).get(run.id)).toEqual({ phase: "unresolved" });
       expect(await read()).toMatchObject({ fault_recovery: { phase: "unresolved" } });
+      const unresolved = await dashboard();
+      expect(unresolved.dashboard.exceptions).toBe(1);
+      expect(unresolved.operator_signals.find((item: { id: string }) => item.id === signal.id)?.internal).toBeUndefined();
       expect(await linked()).toMatchObject({ status: "failed", recovery: { phase: "unresolved" } });
       await store.db.query("UPDATE operator_faults SET status='resolved' WHERE signal_id=?").run(signal.id);
       expect(await linked()).toMatchObject({ status: "failed", recovery: { phase: "verified" } });

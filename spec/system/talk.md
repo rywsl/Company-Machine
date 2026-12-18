@@ -8,6 +8,7 @@
 
 - 实现：`backend/src/web-run-recovery.ts#recoveryState`
 - 实现：`backend/src/web-run-recovery.ts#runRecoveryWindow`
+- 实现：`backend/src/web-run-recovery.ts#operatorAttention`
 
 - 实现：`backend/src/foreman-plans.ts#nextForemanPlan`
 - 实现：`backend/src/foreman-plan-turn.ts#ForemanPlanTurn`
@@ -32,6 +33,8 @@
 3. 时间线批量核对轮次的原始消息及可见范围，按序号升序读取授权轮次的回复增量、工具开始与结束、邮箱操作。兼容历史 `inbox_id`。Web 每页最多读取 1000 条，轮次集合或范围改变时重新加载。
 
 ## 6. 错误
+
+仪表盘将当前失败及其阻塞信号按运行去重。自动恢复期间与已关闭的阻塞信号留在日志，产线调整区不重复告警。若同一运行还有未解决的其他阻塞，仍计为异常。
 
 过期评审不能覆盖已批准的方案，也不能执行已转交给其他轮次的批准。无效时间线参数无法形成查询。
 
