@@ -24,6 +24,6 @@ dependencies:
       purpose: "区分暂时故障与代码缺陷。"
 content:
   zh-CN: |-
-    先核实断点和外部恢复证据。只有当前尝试、程序正确且阻塞解除才能 resume。退避已耗尽且故障仍在时禁止试探性恢复，立即用 operator.signal 向厂长提交 kind=blocked、reason、summary 和 refs（程序标识），受理即停。
+    读取 operator.script.status 核对断点。外部故障仍在且已无可行的本地恢复方案时，唯一下一步是 operator.signal，向厂长传 kind=blocked、reason、summary、refs（程序标识）及已知恢复时间，受理即停。不得用 resume 或 machine.call 探测恢复，未来的 resumeAt 不代表故障已解除。只有当前尝试、程序正确且已有外部恢复证据时才可 resume。
   en-US: |-
-    Check the checkpoint and evidence of external recovery. Resume only a sound program from this attempt after recovery. Never try resume to probe a persistent outage. When backoff is exhausted, immediately send operator.signal to the Foreman with kind=blocked, reason, summary and refs (program ID), then stop.
+    Check the checkpoint with operator.script.status. If the outage persists and local options are exhausted, the only next action is operator.signal to the Foreman with kind=blocked, reason, summary, refs (script ID) and any known recovery time. End on acceptance. Never probe recovery by resume or machine.call. A future resumeAt is not proof of recovery. Resume only a sound current-attempt program after confirmed recovery.
