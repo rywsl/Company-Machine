@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { Locale } from "../i18n";
 import { statusLabel } from "../status-labels";
@@ -6,7 +6,7 @@ import type { FrozenDesign, Graph, GraphEdge, GraphNode, ProductionMachine, Prod
 
 /** Keep visual bindings separate from the graph used for editing, releases and runs.
  * A shared Machine has one visual occurrence per station, but one real ID. */
-export function productionCanvas(graph: Graph): Graph {
+export function productionCanvas(graph: Graph, stacked = false): Graph {
   const view = graph.metadata?.productionView;
   if (graph.scope !== "workarea" || !view?.stations.length) return graph;
   const nodes: GraphNode[] = [];
@@ -25,25 +25,37 @@ export function productionCanvas(graph: Graph): Graph {
     }
     if (!changed) break;
   }
-  for (const station of view.stations) {
+  const ordered = stacked ? [...view.stations].sort((a, b) => (level.get(a.operatorId) ?? 0) - (level.get(b.operatorId) ?? 0)) : view.stations;
+  for (const station of ordered) {
     const operator = operators.get(station.operatorId);
     if (!operator) continue;
     const machine = machines.get(station.machineId);
-    const production = { station, machine };
+    const production = { station, machine, stacked };
     const col = level.get(operator.id) ?? 0;
     const row = rows.get(col) ?? 0;
     rows.set(col, row + 1);
-    const x = 60 + col * 880, y = 60 + row * 222;
+    const x = stacked ? 60 : 60 + col * 880, y = 60 + (stacked ? nodes.length * 206 : row * 222);
     const occurrence = JSON.stringify(["machine", station.id, station.machineId]);
     nodes.push({ ...operator, production, position: { x, y }, status: station.operatorStatus ?? operator.status },
       { type: "machine", id: occurrence, group: graph.id, label: machine?.name ?? station.machineId,
-        production, position: { x: x + 410, y }, status: station.ready ? machine?.status : "blocked" });
+        production, position: stacked ? { x, y: y + 206 } : { x: x + 410, y }, status: station.ready ? machine?.status : "blocked" });
     bindings.push({ id: "binding:" + occurrence, source: operator.id, target: occurrence, kind: "binding" });
     outgoing.set(operator.id, occurrence);
   }
   return { ...graph, nodes, edges: [...bindings, ...graph.edges.map(edge => ({
     ...edge, source: outgoing.get(edge.source) ?? edge.source,
   }))] };
+}
+
+export function useProductionCanvas(graph: Graph | null) {
+  const [stacked, setStacked] = useState(() => window.matchMedia("(max-width: 720px)").matches);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 720px)");
+    const refresh = () => setStacked(media.matches);
+    media.addEventListener("change", refresh);
+    return () => media.removeEventListener("change", refresh);
+  }, []);
+  return useMemo(() => graph && productionCanvas(graph, stacked), [graph, stacked]);
 }
 
 export function ProductionCard({ node, tone }: { node: GraphNode; tone: string }) {

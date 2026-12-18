@@ -37,6 +37,11 @@ test("production canvas shows the bound Machine and contract without changing re
   expect(canvas.nodes[1].id).not.toBe(canvas.nodes[3].id);
   expect(canvas.nodes[1].position.x).toBeLessThan(canvas.nodes[2].position.x);
   expect(canvas.edges[2]).toMatchObject({ source: canvas.nodes[1].id, target: "check", kind: "material" });
+  const stacked = productionCanvas(graph, true);
+  expect(stacked.nodes[1].position.x).toBe(stacked.nodes[0].position.x);
+  expect(stacked.nodes[1].position.y).toBeGreaterThan(stacked.nodes[0].position.y);
+  expect(stacked.nodes[1].position.y).toBeLessThan(stacked.nodes[2].position.y);
+  expect(stacked.edges).toEqual(canvas.edges);
   const html = canvas.nodes.slice(0, 2).map((node: unknown) => renderToStaticMarkup(createElement(ProductionCard, { node, tone: "good" }))).join("");
   for (const label of ["采集员", "主题", "主 Machine", "采集器", "数据集", "技能", "资源", "验收"]) expect(html).toContain(label);
   const detail = renderToStaticMarkup(createElement(ProductionDetails, { graph, view, node: canvas.nodes[0], locale: "zh-CN" }));

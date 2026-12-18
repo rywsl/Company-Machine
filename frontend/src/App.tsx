@@ -86,7 +86,7 @@ import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
 import { WorkareaDelete } from "./components/WorkareaRecycle";
 import { LoadingIndicator } from "./components/LoadingIndicator";
 import { RunWorkLog } from "./components/RunWorkLog";
-import { ProductionCard, ProductionDetails, RunDesign, productionCanvas } from "./components/ProductionGraph";
+import { ProductionCard, ProductionDetails, RunDesign, useProductionCanvas } from "./components/ProductionGraph";
 import { BusinessRunParameters, readBusinessRunParameters } from "./components/BusinessRunParameters";
 import { FactoryJoinSettings, FactoryRunRecords } from "./components/FactoryJoin";
 import type {
@@ -193,7 +193,8 @@ function runningWorkstationCount(node: GraphNode): number {
 }
 
 function graphKey(graph: Graph | null): string {
-  return graph ? `${graph.scope}:${graph.id}${graph.metadata?.productionView ? ":production" : ""}` : "factory:factory";
+  const suffix = graph?.nodes[0]?.production?.stacked ? ":production:stacked" : graph?.metadata?.productionView ? ":production" : "";
+  return graph ? `${graph.scope}:${graph.id}${suffix}` : "factory:factory";
 }
 function graphLayout(layout: LayoutState, graph: Graph): LayoutGraph {
   return layout.graphs?.[graphKey(graph)] ?? { nodes: {}, viewport: { x: 0, y: 0, zoom: 1 } };
@@ -288,9 +289,9 @@ function GraphNodeCard({ data, selected }: NodeProps<FlowNode>): ReactElement {
   const node = data.source;
   if (node.production) return (
     <div className={`production-card production-${node.type} ${selected ? "is-selected" : ""}`}>
-      <Handle type="target" position={Position.Left} className="flow-handle" />
+      <Handle type="target" position={node.production.stacked ? Position.Top : Position.Left} className="flow-handle" />
       <ProductionCard node={node} tone={statusTone(node.status)} />
-      <Handle type="source" position={Position.Right} className="flow-handle" />
+      <Handle type="source" position={node.production.stacked ? Position.Bottom : Position.Right} className="flow-handle" />
     </div>
   );
   const metadata = node.metadata ?? {};
@@ -958,7 +959,7 @@ function CanvasView({
     [graph.scope, onOpenWorkarea],
   );
   return (
-    <div className={editor ? "canvas-panel canvas-editing" : "canvas-panel"}>
+    <div className={editor ? "canvas-panel canvas-editing" : graph.metadata?.productionView ? "canvas-panel production-canvas" : "canvas-panel"}>
       <div className="canvas-tools">
         {editor && (
           <button type="button" onClick={editor.onReturn}>
@@ -3081,7 +3082,7 @@ function ComposePage({
                 入站与交付
               </button>
               {bootstrap.businessPackages?.export.includes(graph.id) && (
-                <BusinessPackageExport key={graph.id} systemId={graph.id} />
+                <BusinessPackageExport key={`package:${graph.id}`} systemId={graph.id} />
               )}
               {(graph.metadata?.portability as { state?: string } | undefined)?.state === "needs_acceptance" && (
                 <>
@@ -3113,7 +3114,7 @@ function ComposePage({
 
       <div className="compose-body">
         <CanvasView
-          key={graphKey(graph)}
+          key={graphKey(canvasGraph)}
           locale={locale}
           loadingLabel={t(locale, "canvasLoading")}
           graph={editor?.graph ?? canvasGraph}
@@ -5120,7 +5121,7 @@ export function App(): ReactElement {
   // A workarea bootstrap contains only that unit's slice of the factory.
   const factoryGraph = scope === "factory" && !scopeReady ? null : bootstrap?.graph.factory ?? null;
   const activeGraph = scope === "factory" ? factoryGraph : workareaGraph?.id === workarea ? workareaGraph : null;
-  const canvasGraph = useMemo(() => activeGraph && productionCanvas(activeGraph), [activeGraph]);
+  const canvasGraph = useProductionCanvas(activeGraph);
   const canvasLoadError = scope === "factory" ? error : workareaLoadError;
   const visibleFactoryNodeIds = useMemo(() => {
     if (!factoryGraph || scope !== "factory" || factoryRunFilter === "all") return undefined;

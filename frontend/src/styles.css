@@ -5163,6 +5163,12 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   .mao-cat { bottom: 3px; width: 10px; height: 10px; }
   .top-bar-wordmark { display: none; }
   .app-main.app-main-compose { padding: 68px 0 0; }
+  .app-main.app-main-compose:has(.production-canvas) { height: auto; overflow: visible; }
+  .app-main-compose .workarea-compose-page:has(.production-canvas) { height: auto; min-height: calc(100dvh - 68px); }
+  .app-main-compose .compose-body:has(.production-canvas) { min-height: 490px; }
+  .production-canvas { height: 490px; }
+  .production-canvas .react-flow__controls { display: none; }
+  .production-canvas .canvas-legend { gap: 10px; flex-wrap: wrap; }
   .app-shell .app-main:has(.browser-page) { padding-top: 68px; }
   .app-shell .browser-titlebar { height: 38px; padding-right: 0; }
   .global-foreman-overlay .foreman-panel { width: 100%; }
