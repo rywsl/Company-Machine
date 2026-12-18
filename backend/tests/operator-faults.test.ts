@@ -516,9 +516,23 @@ for (const backend of ["sync", "async"] as const) {
       await finish(first);
       expect((await store.getForemanMessage(first))?.businessStatus).toBe("verification_pending");
       await store.recoverOperatorFaults();
+      await store.recoverOperatorFaults();
+      expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+      const signal = (await store.listOperatorSignals(system.id))[0];
+      const details = await store.db.query<{ details: string }>("SELECT details FROM operator_faults WHERE signal_id=?").get(String(signal.id));
+      expect(JSON.parse(details!.details).evidence).toMatch(/^[a-f0-9]{64}$/);
+      const { evidence, ...legacy } = JSON.parse(details!.details);
+      await store.db.query("UPDATE operator_faults SET details=? WHERE signal_id=?").run(JSON.stringify(legacy), String(signal.id));
+      await store.recoverOperatorFaults();
+      expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+      await store.updateOperatorBinding(system.id, unit.id, { harnessRuntime: "codex", model: "repaired" });
+      await store.recoverOperatorFaults();
       const [followup] = await store.listQueuedForemanMessageIds();
       expect(followup).toBeTruthy();
       expect(followup).not.toEqual(first);
+      const linked = await store.getForemanMessage(followup);
+      expect(store instanceof SqliteStore ? store.talkMessageMetadata(linked!.messageId) : (await store.getTalkMessage(linked!.messageId))!.metadata)
+        .toMatchObject({ signal_id: signal.id, previous_inbox_id: first, unit_id: unit.id });
       expect((await store.getForemanMessage(first))?.status).toBe("done");
       await finish(followup);
       await store.recoverOperatorFaults();

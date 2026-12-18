@@ -4836,12 +4836,21 @@ export class AsyncBusinessStore {
     });
   }
 
+  private async faultEvidence(db: AsyncStateDatabase, unit: BusinessUnit, lastCardChange: string | null, legacy = false) {
+    const grant = unit.profileId ? (await this.getPlatformRecord(operatorCredentialKey(unit.profileId), db))?.value : undefined;
+    const system = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(unit.businessSystemId);
+    const primary = system && readBusinessArchitecture({ id: unit.businessSystemId, metadata: parseJson(system.metadata) })
+      ?.units.find(item => item.primaryOperatorId === unit.id)?.primaryMachineId;
+    return followupEvidence(unit, await this.listHarnessProfiles(db), grant, lastCardChange, legacy ? undefined : primary ?? null);
+  }
+
   private async queueOperatorFault(db: AsyncStateDatabase, run: UnitRun, unit: BusinessUnit, details: OperatorFaultDetails) {
     const fault = await db.query<{ details: string; signal_id: string }>(
       "SELECT details,signal_id FROM operator_faults WHERE unit_run_id=? AND attempt=?",
     ).get(run.id, run.attempt);
     const contract = frozenProduction(await db.query<FrozenRow>(selectFrozen).get(run.id));
     if (contract) details = { ...details, outputContract: contract.digest };
+    if (!fault) details = { ...details, evidence: await this.faultEvidence(db, await this.getExecutionUnit(db, unit.id) ?? unit, null) };
     const input = operatorFaultSignal(unit, run, fault ? JSON.parse(fault.details) as OperatorFaultDetails : details);
     const queued = await this.recordOperatorSignalAndWakeIn(db, input, undefined, undefined, fault?.signal_id);
     const at = this.timestamp();
@@ -4899,17 +4908,23 @@ export class AsyncBusinessStore {
       if (wait?.cancelledAt) return;
       const unit = await this.getExecutionUnit(db, fault.unit_id);
       if (!unit) return;
-      const grant = unit.profileId ? (await this.getPlatformRecord(operatorCredentialKey(unit.profileId), db))?.value : undefined;
-      const evidence = followupEvidence(unit, await this.listHarnessProfiles(db), grant, fault.last_card_change);
+      const details = JSON.parse(fault.details) as OperatorFaultDetails;
+      const evidence = await this.faultEvidence(db, unit, fault.last_card_change);
+      if (!details.evidence) {
+        // Older installations have no dispatch baseline. Learn it without paging the Foreman.
+        details.evidence = evidence;
+        await db.query("UPDATE operator_faults SET details=? WHERE signal_id=?").run(json(details), fault.signal_id);
+      }
       const at = this.timestamp();
       const pendingWait = wait && !wait.wokenAt && wait.inboxId === fault.inbox_id;
-      const wakeReason = pendingWait ? faultExternalWake(wait, at, evidence) : undefined;
-      if (pendingWait && !wakeReason) return;
+      const compared = pendingWait && !wait.evidenceVersion ? await this.faultEvidence(db, unit, fault.last_card_change, true) : evidence;
+      const wakeReason = pendingWait ? faultExternalWake(wait, at, compared) : undefined;
+      if (pendingWait ? !wakeReason : details.evidence === evidence) return;
       const digest = wait && wakeReason ? wakeDigest(evidence, { ...wait, wakeReason }) : evidence;
       if (await db.query("SELECT 1 FROM operator_fault_followups WHERE signal_id=? AND evidence_digest=?").get(fault.signal_id, digest)) return;
       await db.query("INSERT INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)").run(fault.signal_id, digest, at);
       const row = await db.query("SELECT * FROM unit_runs WHERE id=?").get(fault.unit_run_id);
-      const input = operatorFaultSignal(unit, this.unitRunFromRow(row), JSON.parse(fault.details));
+      const input = operatorFaultSignal(unit, this.unitRunFromRow(row), details);
       const queued = await this.recordOperatorSignalAndWakeIn(db, input, undefined, undefined, fault.signal_id, fault.inbox_id);
       if (input.execution && queued.envelope) await db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=? AND waiting_foreman_id=?")
         .run(queued.envelope.id, fault.unit_run_id, fault.inbox_id);
@@ -4940,9 +4955,8 @@ export class AsyncBusinessStore {
       const payload = parseJson(action.payload);
       const prior = payload.externalWait as FaultExternalWait | undefined;
       if (isSameFaultExternalWait(prior, source.inboxId, wait)) return prior;
-      const grant = unit.profileId ? (await this.getPlatformRecord(operatorCredentialKey(unit.profileId), db))?.value : undefined;
       const externalWait = { ...wait, waitId: this.uuid(), responsible: faultFollowUpOwner, inboxId: source.inboxId,
-        evidence: followupEvidence(unit, await this.listHarnessProfiles(db), grant, action.last_card_change), registeredAt: now };
+        evidence: await this.faultEvidence(db, unit, action.last_card_change), evidenceVersion: 2, registeredAt: now };
       await db.query("UPDATE action_requests SET payload=?,updated_at=? WHERE id=?").run(json({ ...payload, externalWait }), now, action.id);
       await this.appendEventWith(db, "operator.fault.external_wait", { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt, ...wait, responsible: faultFollowUpOwner });
       return externalWait;
@@ -5080,7 +5094,9 @@ export class AsyncBusinessStore {
             const signal = await transaction.query<{ id: string }>("SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND unit_run_id=?")
               .get(inboxId, unitRunId);
             if (!signal) throw new Error("operator-signal-missing-inbox");
-            const write = recordExecutionFault(this.dbDialect, unitRunId, Number(claim.attempt), signal.id, at, execution, proof);
+            const current = await this.getExecutionUnit(transaction, claim.unit_id) ?? unit;
+            const write = recordExecutionFault(this.dbDialect, unitRunId, Number(claim.attempt), signal.id, at, execution, proof,
+              current && await this.faultEvidence(transaction, current, null));
             await transaction.query(write.sql).run(...write.params);
           }
           await this.appendUnitActivityByDefinition(transaction, claim.unit_id);
@@ -5131,6 +5147,7 @@ export class AsyncBusinessStore {
         return { signal: value, duplicate: false };
       }
       const message: TalkMessage = { id: this.uuid(), role: "operator", body: value.summary, metadata: { source: "operator", signal_id: value.id, signal_kind: value.kind, run_id: value.runId, unit_run_id: value.unitRunId, business_system_id: value.businessSystemId, project_id: value.projectId, refs: value.refs, detail: value.detail, required_resource: value.requiredResource, requested_action: value.requestedAction, permission_request: value.permissionRequest, requires_action: value.requiresAction,
+        unit_id: value.unitId, ...(previousInboxId && { previous_inbox_id: previousInboxId }),
         ...(execution && { execution_fault: true }),
         ...(value.question && { question: value.question, options: value.question.options, allow_custom: value.question.allowCustomInput }) }, createdAt: value.createdAt };
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)").run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
