@@ -14,10 +14,86 @@ import { FakeClock } from "../src/legacy/foundation";
 import { foremanActionContext } from "../src/foreman-action-context";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { request } from "../src/legacy/factoryctl";
+import { operatorSignalForTurn } from "../src/operator-signal";
 
 const mismatch: OperatorBindingFailure = {
   reason: "operator-harness-mismatch", requiredRuntime: "codex", configuredRuntimes: ["kimi-code"],
 };
+
+test("execution fault mailbox keeps operational decisions with the Foreman", async () => {
+  let forwarded = 0;
+  const box = openForemanMailbox({ inboxId: "fault", systems: new Set(["test"]), projectSystem: () => undefined,
+    handlingRunFault: true, handlingExecutionFault: true, onQuestion: () => { forwarded++; } },
+    async () => { forwarded++; return Response.json({}); });
+  try {
+    const query = (op: string, args: Record<string, unknown>) => request(op, args, { ctl: box.root, timeoutMs: 5_000 });
+    for (const op of ["operator.signal", "browser.authorization.start", "business.resource.resolve", "platform.credential.prompt", "project.secret.request"]) {
+      expect(await query(op, op === "operator.signal" ? { kind: "question", summary: "Retry?", options: [{ value: "yes", label: "yes" }] }
+        : { kind: "request_human" })).toMatchObject({ ok: false, error: { code: "FOREMAN_EXECUTION_FAULT_OWNED" } });
+    }
+    expect(forwarded).toBe(0);
+    expect(box.questionPending).toBe(false);
+    expect(await query("management.help", { op: "operator.signal" })).toMatchObject({ result: { items: [{ available: false }] } });
+    expect(await query("management.help", { op: "business.run.wait_external" })).toMatchObject({ result: { items: [{ available: true }] } });
+  } finally { await box.stop(); box.remove(); }
+});
+
+test("unresolved execution waits retain their evidence across wake and retry without a human card", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const clock = new FakeClock();
+    const store = mode === "sync" ? new SqliteStore(":memory:", ":memory:", { clock })
+      : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock });
+    try {
+      const system = await store.createBusinessSystem({ name: "Execution" });
+      const unit = await store.createBusinessUnit({ id: "operator", businessSystemId: system.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+      const run = store instanceof SqliteStore ? store.createBusinessRun(system.id, "manual", {}, [], true)!
+        : await store.createBusinessRun({ businessSystemId: system.id });
+      const token = "claim";
+      const active = store instanceof SqliteStore ? store.claimUnitRun(run.id, unit.id, token, { token, scope: "test", pid: process.pid })!
+        : (await store.claimUnitRun(run.id, unit.id, token))!;
+      const report = { kind: "question", summary: "Still waiting", options: ["Wait", "Retry"], detail: "Tried recovery", refs: ["checkpoint-2"] };
+      const signal = operatorSignalForTurn(unit, active, "harness", report, 0, "rate_limit");
+      expect(signal).toMatchObject({ kind: "blocked", detail: "rate_limit\nTried recovery", requiresAction: true });
+      expect(signal.question).toBeUndefined();
+      expect(operatorSignalForTurn(unit, active, "script", { ...report, reason: "rate_limit" }).dedupeKey).toBe(signal.dedupeKey);
+      expect(operatorSignalForTurn(unit, active, "harness", report).kind).toBe("question");
+      expect(operatorSignalForTurn({ ...unit, projectId: "p" }, active, "harness",
+        { kind: "resource_request", browserAuthorization: { name: "SIGN_IN", purpose: "Login", entry: "https://example.org/" } },
+        0, "script_failed").browserAuthorization).toBeDefined();
+      const pending = store instanceof SqliteStore ? store.waitForOperatorPermission(signal, ["saved"], token)!
+        : await store.recordOperatorSignalAndWake({ ...signal }, token, "waiting-foreman-action", ["saved"]);
+      const source = { runId: run.id, unitRunId: active.id, attempt: active.attempt, inboxId: pending.envelope!.id };
+      const id = String(pending.signal.id);
+      expect(await store.getUnitRun(run.id, active.id)).toMatchObject({ status: "waiting_resources", error: "operator-execution-fault", outputs: ["saved"] });
+      expect(await store.ensureForemanUnavailableCard(source.inboxId, 0)).toBeUndefined();
+      expect(await store.claimForemanMessage(source.inboxId, token)).toBeDefined();
+      const ask = async () => store.pauseForForemanQuestion(source.inboxId, token, { summary: "Retry?", options: [{ value: "yes", label: "Yes" }] });
+      await expect(ask()).rejects.toThrow("FOREMAN_QUESTION_EXECUTION_FAULT");
+      expect(await store.waitForExternalFault(system.id, source, { dependency: "provider", wakeAt: new Date(clock.now().getTime() + 90_000).toISOString(), wakeOnEvidenceChange: false })).toBeDefined();
+      if (store instanceof SqliteStore) store.finishForemanTurn(source.inboxId, { businessStatus: "applied", claimToken: token });
+      else await store.replyForemanMessage(source.inboxId, "Scheduled", {}, token, "applied");
+      expect(await store.getActionRequest("action:" + id)).toMatchObject({ status: "open" });
+      expect(await store.resumeForemanAction(run.id, active.id, source.inboxId)).toBeUndefined();
+      clock.advance(65);
+      await store.recoverOperatorFaults();
+      expect(await store.listQueuedForemanMessageIds()).toHaveLength(0);
+      clock.advance(26);
+      await store.recoverOperatorFaults();
+      await store.recoverOperatorFaults();
+      const [next] = await store.listQueuedForemanMessageIds();
+      expect(next).toBeDefined();
+      expect(next).not.toBe(source.inboxId);
+      expect(await store.listOperatorSignals(system.id)).toMatchObject([{ id, detail: "rate_limit\nTried recovery" }]);
+      const messageId = (await store.getForemanMessage(next))!.messageId;
+      expect(store instanceof SqliteStore ? store.talkMessageMetadata(messageId) : (await store.getTalkMessage(messageId))!.metadata)
+        .toMatchObject({ signal_id: id, execution_fault: true, refs: [`unit-run:${active.id}:attempt:1`, "checkpoint-2"] });
+      expect(await store.claimForemanMessage(next, token)).toBeDefined();
+      expect(await store.retryUnitFault(system.id, { ...source, inboxId: next })).toBeDefined();
+      expect(await store.getUnitRun(run.id, active.id)).toMatchObject({ status: "queued", attempt: 2 });
+      expect(await store.db.query("SELECT COUNT(*) AS n FROM human_action_cards").get()).toEqual({ n: 0 });
+    } finally { await store.close(); }
+  }
+});
 
 test("the mailbox accepts a concrete external dependency without delegating fault ownership", async () => {
   const args = { systemId: "fixture", runId: "run", unitRunId: "unit-run", attempt: 1, dependency: "Provider completes credential rotation",

@@ -157,6 +157,7 @@ type Scope = {
   resultRunId?: string;
   resultDiagnosisSystemId?: string;
   handlingRunFault?: boolean;
+  handlingExecutionFault?: boolean;
   handlingResourceRequest?: boolean;
   configurationTargetIds?: ReadonlySet<string>;
   onConfigurationChecked?: (unitId: string, readiness: Record<string, unknown>) => void | Promise<void>;
@@ -178,6 +179,14 @@ export function configurationFaultTargets(metadata: Record<string, unknown>): Re
   return new Set(metadata.configuration_targets.filter(object).flatMap(({ unitId }) => typeof unitId === "string" ? [unitId] : []));
 }
 const identifier = productionId;
+// These entries can open a user card. A program fault can only be handed back
+// to the Operator, investigated, or deferred. A real authorization owns its own turn.
+const executionCardOperations = new Set(["operator.signal", "browser.authorization.start", "platform.credential.prompt",
+  "project.secret.request", "business.permission.grant", "platform.constitution.propose"]);
+function opensExecutionCard(op: string, args: Record<string, unknown>) {
+  return executionCardOperations.has(op)
+    || (op === "business.resource.resolve" || op === "external.resource.resolve") && args.kind === "request_human";
+}
 function canRebuild(scope: Scope) {
   return Boolean(scope.ownsClaim && (scope.handlingRunFault || scope.handlingResourceRequest) && scope.canWrite?.());
 }
@@ -967,6 +976,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (faultRetryAccepted) return denied(id, "FOREMAN_RETRY_ACCEPTED", "原任务已重新调度，由平台跟进验收结果。");
         if (rebuildAccepted) return denied(id, "FOREMAN_REBUILD_ACCEPTED", "已按新业务图重建运行，由平台跟进验收结果。");
         if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
+        if (scope.handlingExecutionFault && opensExecutionCard(op, args)) {
+          return denied(id, "FOREMAN_EXECUTION_FAULT_OWNED", "执行故障由厂长处理。修复后重试原任务，或用 business.run.wait_external 登记复查。");
+        }
         if (op === "business.question.answer") {
           if (!scope.onQuestionAnswer || scope.readOnly || !scope.canWrite?.()) return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", "当前轮次没有可回答的工位问题或未获写入授权");
           if (!identifier(args.signalId) || typeof args.value !== "string" || Object.keys(args).some(key => !["signalId", "value"].includes(key))) {
@@ -1010,6 +1022,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           }
           const result = managementCapabilityDocument(typeof filter === "string" ? { [key]: filter } : {}, (entry) => {
             if (!entry.execution.identities.includes("foreman")) return false;
+            if (scope.handlingExecutionFault && executionCardOperations.has(entry.op)) return false;
             if (entry.op === "business.question.answer") return Boolean(!scope.readOnly && scope.onQuestionAnswer && scope.canWrite?.());
             if (scope.readOnly) return entry.op === "business.run.show" || entry.scope === "turn";
             if (entry.op === "operator.signal") return Boolean(scope.onQuestion);
