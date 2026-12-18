@@ -1624,6 +1624,7 @@ export class SqliteStore {
         if (factory?.mode !== "debug" || !unit || contract === undefined || (contracts.get(unit.id)?.digest ?? operatorFaultContract(unit)) !== contract) {
           throw new Error(operatorFaultVerificationUnavailable);
         }
+        if (this.db.query(replayRisk()).get(source.runId)) throw new RunRebuildError("UNSAFE");
         this.db.query(insertOperatorFaultVerification).run(run.id, source.unitRunId, source.attempt, unit.id, contract);
       }
       if (factory?.mode === "start" && run.status === "queued") this.planFactoryRunContinuations(run, options?.factoryRootRunId, factory.canStartTarget, factory.join);

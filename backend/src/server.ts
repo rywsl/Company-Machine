@@ -59,7 +59,7 @@ import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { createForemanResearchGateway } from "./foreman-research";
 import { ResearchBrowserRuntime } from "./research-browser";
-import { readRunBindings, rebuildRejection, replacedRunConflict } from "./operator-run-rebuild";
+import { readRunBindings, rebuildRejection, replacedRunConflict, RunRebuildError } from "./operator-run-rebuild";
 import { foremanMailboxHarnessConfigurer, foremanMailboxPromptLocale, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { renderPrompt } from "./prompt-library";
 import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
@@ -2314,6 +2314,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         }
       } catch (error) {
         if (error instanceof BusinessRunParameterError) return response(error.toJSON(), 400);
+        if (error instanceof RunRebuildError) {
+          const { code, message } = rebuildRejection(error, foremanMailboxPromptLocale(request));
+          return response({ code, message }, 409);
+        }
         if (error instanceof Error && error.message === operatorFaultVerificationUnavailable) {
           return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法验证这个 Operator 故障" }, 409);
         }

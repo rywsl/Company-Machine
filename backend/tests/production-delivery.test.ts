@@ -288,14 +288,14 @@ test("the Foreman mailbox rebuilds only the claimed Machine request and returns 
 });
 
 test("Foreman closes a repair with original inputs and blocks replay after Machine activity", { timeout: 25000 }, async () => {
-  for (const mode of ["sync", "async"]) for (const operation of ["graph", "intent", "script", "unsafe"]) {
+  for (const mode of ["sync", "async"]) for (const operation of ["graph", "intent", "script", "unsafe", "unsafe-debug"]) {
     const root = mkdtempSync(join(tmpdir(), "mao-fault-repair-"));
     let args: Record<string, unknown>;
     const replies: unknown[] = [];
     const dispatched: string[] = [];
     const spawn: OfficialSpawn = async (_args, options) => {
       if (options.foremanMailbox) {
-        replies.push(await request(operation === "script" ? "business.script.update" : "business.graph", args,
+        replies.push(await request(operation === "unsafe-debug" ? "business.run" : operation === "script" ? "business.script.update" : "business.graph", args,
           { ctl: options.foremanMailbox, timeoutMs: 2500, pollIntervalMs: 5 }));
       }
       return { stdout: new ReadableStream({ start(c) {
@@ -321,7 +321,7 @@ test("Foreman closes a repair with original inputs and blocks replay after Machi
           return { ...result, dispatchAllowed: false };
         };
       }
-      if (operation === "unsafe") {
+      if (operation === "unsafe" || operation === "unsafe-debug") {
         await store.appendEvent("operator.machine.call.started", { runId: source.runId, unitRunId: source.unitRunId });
         await store.appendEvent("operator.machine.call.finished", { runId: source.runId, unitRunId: source.unitRunId,
           status: "completed", result: { delivered: false, reason: "risk", count: 0 } });
@@ -330,7 +330,9 @@ test("Foreman closes a repair with original inputs and blocks replay after Machi
       if (operation !== "intent") arch.units[0].primaryMachineId = "mach-parallel";
       arch.units[0].purpose = "repair delivery when the stop condition is reached";
       arch.revisionId = crypto.randomUUID();
-      args = operation === "script" ? { systemId: system.id, unitId: "extract", source: "console.log('repaired')" }
+      args = operation === "unsafe-debug" ? { systemId: system.id, mode: "debug", parameters: { source: "修正的参数" },
+        verificationFor: { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt } }
+        : operation === "script" ? { systemId: system.id, unitId: "extract", source: "console.log('repaired')" }
         : { systemId: system.id, expectedRevision: setupRevision(current), architecture: arch };
       if ("foreman" in app) await app.foreman.dispatch(source.inboxId);
       else await app.recoverQueuedWork();
@@ -338,9 +340,9 @@ test("Foreman closes a repair with original inputs and blocks replay after Machi
         if (["done", "failed"].includes((await store.getForemanMessage(source.inboxId))!.status)) break;
         await new Promise(resolve => setTimeout(resolve, 10));
       }
-      expect(replies).toMatchObject([{ ok: true }]);
+      expect(replies).toMatchObject(operation === "unsafe-debug" ? [{ ok: false, error: { code: "RUN_REBUILD_UNSAFE" } }] : [{ ok: true }]);
       const runs = await store.listBusinessRuns(system.id);
-      if (operation === "unsafe") {
+      if (operation === "unsafe" || operation === "unsafe-debug") {
         expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ status: "done", businessStatus: "diagnosis_pending", businessReason: "RUN_REBUILD_UNSAFE" });
         expect(runs).toHaveLength(1);
         expect(dispatched).toEqual([]);
@@ -367,6 +369,36 @@ test("Foreman closes a repair with original inputs and blocks replay after Machi
       await app.shutdown();
       rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
+  }
+});
+
+test("a linked verification fences concurrent launches and retains effects after it fails", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, blocked, claim, finish, publish } = await replacementFixture(mode);
+    try {
+      const { source, actionId } = await blocked();
+      await store.claimForemanMessage(source.inboxId, "repair");
+      const verify = async (value: string) => store instanceof SqliteStore
+        ? store.createBusinessRun(system.id, "foreman", {}, [], true, {}, { mode: "debug" },
+          { verificationFor: source, parameters: { source: value } })!
+        : store.createBusinessRun({ businessSystemId: system.id, trigger: "foreman", factory: { mode: "debug" },
+          verificationFor: source, parameters: { source: value } });
+      const verification = await verify("验证新参数");
+      const retry = async () => store.retryUnitFault(system.id, source);
+      await expect(verify("第二次调试")).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      await expect(retry()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      const active = (await claim(verification.id))!;
+      await store.appendEvent("operator.browser.action.started", { runId: verification.id, unitRunId: active.id, attempt: active.attempt });
+      expect((await finish(active))?.status).toBe("failed");
+      await expect(verify("再次调试")).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      await expect(retry()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      await publish("mach-parallel");
+      const rebuild = async () => store.rebuildBusinessRun(system.id, source);
+      await expect(rebuild()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(2);
+      expect((await store.getActionRequest(actionId))?.status).toBe("open");
+      expect(await store.db.query("SELECT run_id FROM operator_fault_verifications").all()).toEqual([{ run_id: verification.id }]);
+    } finally { await store.close(); }
   }
 });
 
