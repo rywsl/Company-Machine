@@ -1363,11 +1363,9 @@ export class AsyncOperatorCoordinator {
       if (skills && selectedSkills.length && platformContractRoot) {
         await skills.stage(platformContractRoot, selectedSkills, Boolean(profile.image));
       }
-      const productionTask = { ...await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
-        program: program?.describe() };
-      if (productionTask.program && !productionTask.program.previousAttempt) {
-        for (const receipt of productionTask.receipts) machineOutputs.add(receipt.ref);
-      }
+      const assignment = await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files });
+      const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined };
+      for (const receipt of productionTask.receipts) machineOutputs.add(receipt.ref);
       const driveAgent = async () => {
         const session = await turn.start(transport, {
           task: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerTask" : "operator.task", { runId: claimed.runId, operator: unit.name, projectId: projectId ?? "" })
@@ -1543,10 +1541,14 @@ export class AsyncOperatorCoordinator {
       delegation = undefined;
       if (!program.finished) {
         const status = await runManagedProgram(program, signal, {
-          container: Boolean(profile.image), provider: this.options.scriptProvider, mailbox: mailbox.root,
+          container: Boolean(profile.image), provider: this.options.scriptProvider, mailbox: await mailbox.handoff(),
           contract: platformContractRoot, sources: sourceMounts?.mounts, materials: mounted?.mounts,
-          projectId, task: { ...productionTask, projectSources: sourceMounts?.facts, permissionFeedback, questionAnswers },
+          projectId, task: { ...assignment, projectSources: sourceMounts?.facts, permissionFeedback, questionAnswers },
         });
+        if (program.escalation) {
+          signalWaiting = await this.reportSignal(unit, claimed, program.escalation, "script", claimId, machineOutputs);
+          return;
+        }
         if (status !== "completed") return "repair";
       }
       await verifyOwnership();

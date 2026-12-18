@@ -131,4 +131,8 @@ An Operator can save its procedure, entry point and supporting files as a privat
 
 For a stable task the Agent selects and starts the program once. The platform releases the Harness, supervises the process and restores its last confirmed checkpoint on resumption. Use the existing run controls to pause, resume or cancel. Run diagnostics expose `programHistory` with version, execution, wait and intervention counts. Timings accumulate on status changes. Check Machine acceptance separately.
 
+New runs retain each unit's automation settings. When managed programs are available, deterministic units with required outputs in hybrid, script or program mode use a saved program from the first run unless the unit declares a need for Agent judgment. The Agent ends its turn on accepted launch. Keep Agent mode for work that requires judgment every time. Existing runs keep their frozen settings.
+
+After an incomplete delivery the Operator must correct the code before restarting. For a single delivery, `script.deliver` checks current receipts, calls the primary Machine only for outstanding work and verifies the result. The platform refuses another Agent launch once all required outputs are accepted. The Foreman takes over if the same execution fault persists after two repair turns.
+
 Temporary outages and rate limits trigger scheduled retries. The Operator handles unresolved problems and can repair its program. The Foreman owns unresolved execution faults. Only independent user actions such as an interactive sign-in require user input. Programs should confirm receipts before advancing checkpoints and report progress during lengthy calculations. Five minutes without mailbox activity triggers a check for a stalled process.

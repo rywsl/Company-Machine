@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CtlServer, type CtlRequest } from "../src/legacy/factoryctl";
+import { FactoryError } from "../src/legacy/errors";
 import { digestBytes } from "../src/legacy/foundation";
 import { writePlatformContract } from "../src/platform-contract";
 
@@ -10,7 +11,10 @@ import { writePlatformContract } from "../src/platform-contract";
 async function guest(source: string, handle: (request: CtlRequest) => unknown) {
   const root = mkdtempSync(join(tmpdir(), "mao-machine-client-"));
   const server = new CtlServer(root, { async handle(request) {
-    return { id: request.id, ok: true, result: await handle(request), error: null };
+    const result = await handle(request);
+    if (result instanceof FactoryError) return { id: request.id, ok: false, result: null,
+      error: { code: result.code, message: result.message, ...result.detail } };
+    return { id: request.id, ok: true, result, error: null };
   } });
   let child: ReturnType<typeof Bun.spawn> | undefined;
   try {
@@ -87,6 +91,39 @@ test("shipped script SDK checks chunk receipts and resumes through the Operator 
   expect(calls).toEqual(["start", "put", "put", "checkpoint", "progress", "pause", "resume", "status", "get", "get", "get", "put",
     "logs", "result", "stop"].map(op => "operator.script." + op));
   expect(output).toEqual({ status: "waiting", reason: "temporary_unavailable", checkpoint: { next: 4 } });
+});
+
+test("single delivery checks receipts before and after calling the primary Machine and respects retry hints", { timeout: 15_000 }, async () => {
+  const calls: string[] = [];
+  let accepted = false;
+  const resumeAt = "2030-03-01T12:00:00.000Z";
+  const output = await guest(`
+    import { strict as assert } from "node:assert";
+    await assert.rejects(script.deliver({ input: 1 }), /requestId/);
+    const results = [];
+    for (const requestId of ["limit","timeout","denied","missing","valid","already"]) {
+      results.push(await script.deliver({ requestId, input: { n: 1 }, tool: "build", programFiles: [{ digest: "test", size: 1 }] }));
+    }
+    script.finish({ status: "completed", result: results });
+  `, ({ op, args }) => {
+    if (op === "operator.task.get") return { primaryMachineId: "primary", receipts: accepted ? [{ portId: "out" }] : [],
+      outstanding: accepted ? undefined : "missing" };
+    expect(op).toBe("machine.call");
+    expect(args).toMatchObject({ machineId: "primary", tool: "build", input: { n: 1 }, programFiles: [{ digest: "test", size: 1 }] });
+    calls.push(String(args.requestId));
+    if (args.requestId === "limit") return new FactoryError("RATE_LIMIT", "busy", { resumeAt });
+    if (args.requestId === "timeout") return new FactoryError("AUTHORED_MACHINE_TIMEOUT", "timeout");
+    if (args.requestId === "denied") return new FactoryError("FORBIDDEN", "429 is not a typed error here");
+    accepted = args.requestId === "valid";
+    return { callId: "receipt" };
+  });
+  expect(calls).toEqual(["limit","timeout","denied","missing","valid"]);
+  expect(output.result).toEqual([
+    { status: "waiting", reason: "rate_limit", resumeAt }, { status: "waiting", reason: "timeout" },
+    { status: "needs_agent", reason: "machine_call_failed", diagnostics: { code: "FORBIDDEN" } },
+    { status: "needs_agent", reason: "delivery_incomplete", diagnostics: { outstanding: "missing" } },
+    { status: "completed", result: { count: 1 } }, { status: "completed", result: { count: 1 } },
+  ]);
 });
 
 test("browser SDK keeps the session or paused call fixed across compact operations", { timeout: 15_000 }, async () => {

@@ -47,35 +47,28 @@ const program = `
   }
 `;
 
-async function verifyDelivery(asynchronous: boolean) {
+function mailbox(ctl: string) {
+  const send = (op: string, args: Record<string, unknown>) => request(op, args, { ctl, timeoutMs: 5000, pollIntervalMs: 10 });
+  return {
+    async call(op: string, args: Record<string, unknown> = {}) {
+      const reply = await send(op, args);
+      if (!reply.ok) throw Error(op + ": " + JSON.stringify(reply.error));
+      return reply.result as Record<string, unknown>;
+    },
+    async denied(op: string, args: Record<string, unknown>, code: string) {
+      expect(await send(op, args)).toMatchObject({ ok: false, error: { code } });
+    },
+  };
+}
+
+async function deliveryFixture(asynchronous: boolean, agent: (api: ReturnType<typeof mailbox>, root: string) => Promise<void>,
+  preferredMode: "agent" | "hybrid" = "hybrid") {
   const root = await mkdtemp(join(tmpdir(), "mao-managed-delivery-"));
-  const launches: Array<{ versionId: string; trial?: boolean }> = [];
   const failures: string[] = [];
-  let saved = "";
   const spawn: OfficialSpawn = async (_argv, options) => {
     try {
       if (!options.operatorMailbox || !options.platformContractRoot) throw Error("Unexpected harness launch");
-      const call = async (op: string, args: Record<string, unknown>) => {
-        const reply = await request(op, args, { ctl: options.operatorMailbox, timeoutMs: 5000, pollIntervalMs: 10 });
-        if (!reply.ok) throw Error(op + ": " + JSON.stringify(reply.error));
-        return reply.result as { versionId: string; accepted: boolean };
-      };
-      const round = launches.length + 1;
-      if (round === 1) {
-        const result = await call("operator.skill.save", {
-          key: "build", summary: "Produce evidence", applicability: "Repeatable builds",
-          files: [{ path: "SKILL.md", content: "Run main.ts to produce evidence." }, { path: "main.ts", content: program },
-            { path: "verify.ts", content: "export function verify(bytes, value) { if(bytes.length !== 524291 || bytes.at(-1) !== value) throw Error('Bad checkpoint'); }" }],
-        });
-        saved = result.versionId;
-        launches.push({ versionId: saved });
-      } else {
-        const manifest = await Bun.file(join(options.platformContractRoot, operatorSkillManifest)).json() as { skills: typeof launches };
-        const { versionId, trial } = manifest.skills[0];
-        launches.push({ versionId, trial });
-      }
-      const started = await call("operator.script.start", { versionId: launches.at(-1)!.versionId, requestId: "first", input: { round } });
-      if (!started.accepted) throw Error("Handoff refused");
+      await agent(mailbox(options.operatorMailbox), options.platformContractRoot);
     } catch (error) {
       failures.push(String(error));
       throw error;
@@ -86,6 +79,10 @@ async function verifyDelivery(asynchronous: boolean) {
     ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:", MAO_CONTAINER_RUNTIME: "local" },
       spawn, ensureRuntime: async () => {} })
     : createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", operator: { spawn } });
+  const close = async () => {
+    await app.shutdown();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  };
   try {
     const store = await app.store;
     const { id: businessSystemId } = await store.createBusinessSystem({ name: "Managed handoff" });
@@ -109,9 +106,9 @@ async function verifyDelivery(asynchronous: boolean) {
       systemId: businessSystemId, schemaVersion: "mao.business-architecture/1", revisionId: "v1", systemInputs: [], systemOutputs: outputs,
       units: [{ unitId: "unit", stageKey: "build", systemId: businessSystemId, primaryOperatorId: "worker", primaryMachineId: "producer",
         name: "Build", purpose: "Produce proof", inputs: [], outputs, retryBoundary: "unit", archivePolicy: "retain",
-        automation: { preferredMode: "hybrid", replacementMode: "script", replaceable: true, deterministicInput: true } }], conversions: [],
+        automation: { preferredMode, replacementMode: "script", replaceable: true, deterministicInput: true } }], conversions: [],
     } });
-    for (const round of [1, 2, 3]) {
+    const runRound = async (round: number, pauseAfterDelivery = false, completedPrograms = preferredMode === "agent" ? 0 : 1) => {
       const response = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + businessSystemId + "/runs",
         { method: "POST", body: JSON.stringify({ dispatch: true }) }));
       if (response.status !== (asynchronous ? 202 : 201)) throw Error(await response.text());
@@ -122,7 +119,7 @@ async function verifyDelivery(asynchronous: boolean) {
       while (Date.now() < end && !failures.length) {
         const status = (await store.getBusinessRun(id))?.status;
         if (status !== "running" && status !== "queued") break;
-        if (round === 3 && !interrupted && await store.db.query(`SELECT 1 FROM operator_programs p
+        if (pauseAfterDelivery && !interrupted && await store.db.query(`SELECT 1 FROM operator_programs p
           JOIN unit_runs u ON u.id=p.unit_run_id WHERE u.run_id=? AND p.status='waiting'`).get(id)) {
           // Pause the real dispatcher after the product exists but before the delivery gate.
           expect((await control("pause")).status).toBe(200);
@@ -134,10 +131,9 @@ async function verifyDelivery(asynchronous: boolean) {
         await new Promise(resolve => setTimeout(resolve, 30));
       }
       expect(failures).toEqual([]);
-      expect(interrupted).toBe(round === 3);
+      expect(interrupted).toBe(pauseAfterDelivery);
       const [run] = await store.listUnitRuns(id);
       expect(run).toMatchObject({ unitId: "worker", status: "completed", attempt: 1 });
-      expect(launches).toHaveLength(round);
       const artifacts = await store.listArtifacts(project.id);
       expect(artifacts).toHaveLength(round);
       const artifact = artifacts.find(item => item.producer?.runId === id)!;
@@ -146,32 +142,191 @@ async function verifyDelivery(asynchronous: boolean) {
       expect(run.outputs).toEqual(["artifact://" + artifact.id]);
       const events = (await store.eventsAfter(0)).filter(event => event.type === "operator.program.completed"
         && (event.data as { runId: string }).runId === id);
-      expect(events).toHaveLength(1);
-      const executions = interrupted ? 2 : 1;
-      expect(events[0].data).toMatchObject({ executions, interventions: 0, versionId: saved });
+      expect(events).toHaveLength(completedPrograms);
       const diagnosis = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + businessSystemId + "/runs/" + id + "/diagnosis"));
       expect(diagnosis.status).toBe(200);
-      expect(await diagnosis.json()).toMatchObject({ units: [{ programHistory: [{ agentStarts: 1, executions, interventions: 0,
-        versionId: saved, status: "completed", reused: round > 1, trial: round === 2, waitCount: interrupted ? 1 : 0 }] }] });
-    }
-    expect(launches).toEqual([{ versionId: saved }, { versionId: saved, trial: true }, { versionId: saved, trial: false }]);
-    expect(await store.db.query("SELECT * FROM human_action_cards").all()).toHaveLength(0);
-    expect(await store.db.query("SELECT id FROM authored_machine_calls").all()).toHaveLength(3);
-    expect(await store.db.query("SELECT version_id FROM operator_skill_heads WHERE unit_id='worker'").get()).toMatchObject({ version_id: saved });
-  } finally {
-    await app.shutdown();
-    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+      expect(await store.db.query("SELECT * FROM human_action_cards").all()).toHaveLength(0);
+      expect(await store.db.query("SELECT id FROM authored_machine_calls").all()).toHaveLength(round);
+      return { completed: events[0]?.data, diagnosis: await diagnosis.json() };
+    };
+    return { runRound, store, close };
+  } catch (error) {
+    await close();
+    throw error;
   }
 }
 
-test("one Agent launch hands off to a reusable script and delivers verified Machine products on both stores", { timeout: 150_000 }, async () => {
+async function verifyDelivery(asynchronous: boolean) {
+  const launches: Array<{ versionId: string; trial?: boolean }> = [];
+  let saved = "";
+  const fixture = await deliveryFixture(asynchronous, async ({ call }, root) => {
+    const round = launches.length + 1;
+    if (round === 1) {
+      const result = await call("operator.skill.save", {
+        key: "build", summary: "Produce evidence", applicability: "Repeatable builds",
+        files: [{ path: "SKILL.md", content: "Run main.ts to produce evidence." }, { path: "main.ts", content: program },
+          { path: "verify.ts", content: "export function verify(bytes, value) { if(bytes.length !== 524291 || bytes.at(-1) !== value) throw Error('Bad checkpoint'); }" }],
+      });
+      saved = result.versionId as string;
+      launches.push({ versionId: saved });
+    } else {
+      const manifest = await Bun.file(join(root, operatorSkillManifest)).json() as { skills: typeof launches };
+      const { versionId, trial } = manifest.skills[0];
+      launches.push({ versionId, trial });
+    }
+    const started = await call("operator.script.start", { versionId: launches.at(-1)!.versionId, requestId: "first", input: { round } });
+    if (!started.accepted) throw Error("Handoff refused");
+  });
+  try {
+    for (const round of [1, 2, 3]) {
+      const interrupted = round === 3;
+      const { completed, diagnosis } = await fixture.runRound(round, interrupted);
+      expect(launches).toHaveLength(round);
+      const executions = interrupted ? 2 : 1;
+      expect(completed).toMatchObject({ executions, interventions: 0, versionId: saved });
+      expect(diagnosis).toMatchObject({ units: [{ programHistory: [{ agentStarts: 1, executions, interventions: 0,
+        versionId: saved, status: "completed", reused: round > 1, trial: round === 2, waitCount: interrupted ? 1 : 0 }] }] });
+    }
+    expect(launches).toEqual([{ versionId: saved }, { versionId: saved, trial: true }, { versionId: saved, trial: false }]);
+    expect(await fixture.store.db.query("SELECT version_id FROM operator_skill_heads WHERE unit_id='worker'").get()).toMatchObject({ version_id: saved });
+  } finally {
+    await fixture.close();
+  }
+}
+
+async function bothStores(verify: (asynchronous: boolean) => Promise<void>) {
   const previous = process.env.MAO_CONTAINER_RUNTIME;
   try {
     process.env.MAO_CONTAINER_RUNTIME = "local";
-    await verifyDelivery(false);
-    await verifyDelivery(true);
+    await verify(false);
+    await verify(true);
   } finally {
     if (previous === undefined) delete process.env.MAO_CONTAINER_RUNTIME;
     else process.env.MAO_CONTAINER_RUNTIME = previous;
   }
-});
+}
+
+test("one Agent launch hands off to a reusable script and delivers verified Machine products on both stores", { timeout: 150_000 },
+  () => bothStores(verifyDelivery));
+
+async function verifyRepair(asynchronous: boolean) {
+  const imports = `
+    import { join } from "node:path";
+    import { pathToFileURL } from "node:url";
+    const { request, script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")).href);
+    const { task, input, checkpoint } = await script.readInput();
+  `;
+  const defective = imports + `
+    await script.checkpoint({ prepared: input });
+    script.finish({ status: "completed" });
+  `;
+  const repaired = imports + `
+    const payload = checkpoint?.prepared ?? input;
+    const outcome = await script.deliver({ tool: "build", requestId: "build", input: payload });
+    if (outcome.status !== "completed" || (await request("operator.task.get")).outstanding) throw Error("Missing delivery");
+    script.finish(outcome);
+  `;
+  let turns = 0;
+  let original = "";
+  let replacement = "";
+  const fixture = await deliveryFixture(asynchronous, async ({ call, denied }) => {
+    if (++turns > 2) throw Error("Unexpected extra intervention");
+    const save = async (code: string, guidance = "Build evidence.") => {
+      const saved = await call("operator.skill.save", {
+        key: "build", summary: "Produce evidence", applicability: "Repeatable builds",
+        files: [{ path: "SKILL.md", content: guidance }, { path: "main.ts", content: code }],
+      });
+      return saved.versionId as string;
+    };
+    const task = await call("operator.task.get");
+    const input = { round: 1 };
+    const direct = { machineId: "producer", tool: "build", requestId: "manual", input };
+    if (turns === 1) {
+      expect(task).toMatchObject({ execution: { nextAction: "prepare_script", deliveryBy: "script" }, receipts: [] });
+      await denied("machine.call", direct, "OPERATOR_SCRIPT_REQUIRED");
+      original = await save(defective);
+      expect(await call("operator.script.start", { versionId: original, requestId: "initial", input })).toMatchObject({ accepted: true });
+      return;
+    }
+    expect(task).toMatchObject({ execution: { nextAction: "repair_script", deliveryBy: "script" }, receipts: [],
+      program: { versionId: original, status: "needs_agent", reason: "delivery_incomplete", hasCheckpoint: true } });
+    const status = await call("operator.script.status");
+    expect(status).toMatchObject({ checkpoint: { prepared: input }, executions: 1, interventions: 1 });
+    const source = await call("operator.skill.read", { versionId: original, path: "main.ts" });
+    expect(source.content).toBe(defective);
+    const required = "OPERATOR_SCRIPT_REPAIR_REQUIRED";
+    await denied("machine.call", direct, required);
+    await denied("operator.script.resume", {}, required);
+    await denied("operator.script.start", { versionId: original, requestId: "restart", input }, required);
+    const docsOnly = await save(source.content as string, "Changed instructions without repairing the program.");
+    expect(docsOnly).not.toBe(original);
+    await denied("operator.script.start", { versionId: docsOnly, requestId: "docs", input }, required);
+    replacement = await save(repaired);
+    // Only the original checkpoint contains the prepared payload. A fresh start would fail inside the Machine.
+    expect(await call("operator.script.start", { versionId: replacement, requestId: "repaired", resumeFrom: status.scriptId }))
+      .toMatchObject({ accepted: true });
+  });
+  try {
+    const { completed, diagnosis } = await fixture.runRound(1);
+    expect(turns).toBe(2);
+    expect(completed).toMatchObject({ executions: 2, interventions: 1, versionId: replacement });
+    const used = [original, replacement].sort().map(versionId => ({
+      versionId, evidence: { kind: "managed-script", success: versionId === replacement },
+    }));
+    expect(diagnosis).toMatchObject({ units: [{
+      programHistory: [{ attempt: 1, agentStarts: 2, executions: 2, interventions: 1, versionId: replacement, status: "completed" }],
+      skillHistory: [{ attempt: 1, used }],
+    }] });
+  } finally {
+    await fixture.close();
+  }
+}
+
+test("a missing delivery requires changed code and the repaired script delivers once from its checkpoint on both stores",
+  { timeout: 60_000 }, () => bothStores(verifyRepair));
+
+test("a program fault after acceptance preserves receipts and refuses both restart and resume",
+  { timeout: 60_000 }, () => bothStores(async asynchronous => {
+    let turns = 0;
+    const fixture = await deliveryFixture(asynchronous, async ({ call, denied }) => {
+      if (++turns === 1) {
+        const source = `
+          import { join } from "node:path";
+          import { pathToFileURL } from "node:url";
+          const { script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")).href);
+          await script.deliver({ tool: "build", input: { round: 1 }, requestId: "build" });
+          throw Error("post-delivery error");
+        `;
+        const { versionId } = await call("operator.skill.save", { key: "one", summary: "One", applicability: "Build",
+          files: [{ path: "main.ts", content: source }] });
+        await call("operator.script.start", { versionId, requestId: "first" });
+        return;
+      }
+      if (turns > 2) throw Error("Repeated accepted work");
+      expect(await call("operator.task.get")).toMatchObject({ execution: { nextAction: "finish" },
+        program: { reason: "script_failed" }, receipts: [{ portId: "proof" }] });
+      const { versionId } = await call("operator.script.status");
+      await denied("operator.script.start", { versionId, requestId: "again" }, "OPERATOR_SCRIPT_ALREADY_DELIVERED");
+      await denied("operator.script.resume", {}, "OPERATOR_SCRIPT_ALREADY_DELIVERED");
+    });
+    try {
+      const { diagnosis } = await fixture.runRound(1, false, 0);
+      expect(turns).toBe(2);
+      expect(diagnosis).toMatchObject({ units: [{ programHistory: [{ status: "needs_agent", reason: "script_failed" }] }] });
+    } finally { await fixture.close(); }
+  }));
+
+test("an Agent can deliver judgment work but cannot launch a second production after acceptance on either store",
+  { timeout: 60_000 }, () => bothStores(async asynchronous => {
+    const fixture = await deliveryFixture(asynchronous, async ({ call, denied }) => {
+      expect(await call("operator.task.get")).toMatchObject({ execution: { nextAction: "choose", deliveryBy: "operator" } });
+      const args = { machineId: "producer", tool: "build", requestId: "judgment", input: { round: 1 } };
+      const receipt = await call("machine.call", args);
+      expect(await call("machine.call", args)).toMatchObject({ callId: receipt.callId, replayed: true });
+      expect(await call("operator.task.get")).toMatchObject({ execution: { nextAction: "finish" }, receipts: [{ portId: "proof" }] });
+      const saved = await call("operator.skill.save", { key: "followup", summary: "Follow-up", applicability: "Next run",
+        files: [{ path: "main.ts", content: "throw Error('Already delivered')" }] });
+      await denied("operator.script.start", { versionId: saved.versionId, requestId: "duplicate" }, "OPERATOR_SCRIPT_ALREADY_DELIVERED");
+    }, "agent");
+    try { await fixture.runRound(1); } finally { await fixture.close(); }
+  }));

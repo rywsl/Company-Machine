@@ -18,7 +18,7 @@ export const platformContractTarget = "/factory/ctl/platform";
 export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
 export const operatorMailboxTarget = "/factory/operator";
 export const operatorMailboxEnv = "MAO_OPERATOR_MAILBOX";
-export const operatorMachineContract = "Read contract/machines.md when needed. Use declared Machines and approved browser sessions through the Operator mailbox. Native Harness browser and research capabilities remain available.";
+export const operatorMachineContract = "Read contract/machines.md when needed. Use declared Machines and approved sessions through the Operator mailbox. When execution.deliveryBy=script, put delivery calls inside the managed program. Native Harness browser and research capabilities remain available.";
 export const operatorToolManifestTarget = platformContractTarget + "/tool-manifest.json";
 export const operatorToolManifestEnv = "MAO_OPERATOR_TOOL_MANIFEST";
 
@@ -40,12 +40,13 @@ export function writeOperatorToolManifest(root: string, manifest: OperatorToolMa
 const CONTRACTS: Record<string, string> = {
   "machines.md": [
     "# Calling a published Machine",
-    "Run bun \"$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs\" operator.task.get without arguments to check the current stage, inputs, files, receipts, remaining outputs and primary Machine. Use machine.list with {\"machineId\":\"<primaryMachineId>\"} to query it directly. Follow primary:true. If unavailable, request help using the returned request. For scripts emit a JSON line with type=mao.signal and its args as top-level fields.",
-    "Produce each required output through the assigned Machine. When multiple output ports share one artifactKind the Machine product must specify portId. Include requiredFiles and preserve input lineage. The platform evaluates numeric criteria against product evidence and sends subjective criteria to the assigned independent review Machine. Check reviews and read operator.task.get again before finishing.",
+    "Run bun \"$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs\" operator.task.get without arguments to check execution, inputs, files, receipts, outstanding outputs and primary Machine. Use machine.list with {\"machineId\":\"<primaryMachineId>\"} to query it directly. Follow primary:true. If unavailable, request help using the returned request. Standalone script Operators emit a JSON line with type=mao.signal and its args as top-level fields.",
+    "Check execution.nextAction first. When execution.deliveryBy=script, the Agent prepares, starts or repairs the program per contract/skills.md. Only that program may deliver. An outstanding output is work for the program even on its first run. After start or resume is accepted the Agent stops immediately.",
+    "The responsible executor produces each required output through the assigned Machine. When multiple output ports share one artifactKind the Machine product must specify portId. Include requiredFiles and preserve input lineage. The platform evaluates numeric criteria against product evidence and sends subjective criteria to the assigned independent review Machine. The executor checks reviews and reads operator.task.get again to confirm receipts and resolve outstanding outputs before reporting completion.",
     "For a registration retry keep machineId, requestId, tool and input unchanged. Check originalAttempt and replayed. For shared tools, productScope caller-project requires a bound Operator project. Use output-only tools for queries.",
     "Run bun \"$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs\" machine.list. Use {\"after\":\"<nextCursor>\"} as the JSON argument for another page.",
     "Use the returned id and usage. Run machine.call for legacy declared tools or machine.exec for direct native commands. machine.exec accepts argv, optional cwd, stdin, env and timeoutMs and returns raw exitCode, stdout and stderr. Run the same client with machine.call and a JSON argument containing machineId, tool when the catalog declares one, input and requestId. Choose a distinct requestId per logical call and reuse it on retry within this unit run. A Machine may create business products internally. The platform records those products and the Operator never emits mao.record.",
-    "In a Bun script, import { request } from the file URL for MAO_PLATFORM_CONTRACT_ROOT/machine.mjs. await request('machine.list') returns {items,nextCursor}. await request('machine.call',{machineId,input,requestId}) returns {output}.",
+    "In a managed Bun program, import { request, script } from the file URL for MAO_PLATFORM_CONTRACT_ROOT/machine.mjs. For a single delivery to the primary Machine prefer script.finish(await script.deliver({tool,input,requestId})). It checks receipts and handles throttling. See contract/skills.md. For multi-step work call await request('operator.task.get') before and after writes, skip receipted effects and catch throttling or timeout errors to return waiting. For code Machines, await request('machine.call',{machineId,tool,input,requestId}) returns {output} plus callId and replay information for registered products.",
     "A Machine receives the platform-verified caller and can maintain shared JSON state across calls.",
     "A Developer with MAO_MACHINE_WORKSPACE may use machine.dev.create, list, status, checkout, commit, branch, history, diff and request. Use a relative workspaceDir for checkout and commit. Commit requires expectedHead from checkout or history, or null for a new branch. Unmatched source paths belong to Foreman. Operator-owned changes return a private revisionId. Changes to Foreman-owned paths remain a draft and create a code change request. Foreman decides it with machine.dev.decide using codeRequestId and approve or reject. Use revisionId with machine.call only for isolated trials. Trial results cannot satisfy production delivery. Foreman controls shared publication, ownership and runtime changes.",
     "A Machine with kind=browser uses an authorized Chrome account. machine.call returns status=completed or status=needs_agent. For needs_agent, keep the original machineId, requestId, input and UnitRun. Use machine.browser.observe to inspect the existing tab, machine.browser.step with a step to continue, then machine.browser.repair with verify to save the observed successful steps as a revision.",
@@ -81,7 +82,8 @@ const CONTRACTS: Record<string, string> = {
     "Use the platform mailbox to report a capability boundary, missing resource, permission request, failure or completed result.",
     "Use `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]` when the factoryctl command is available.",
     'Call operator.signal with {"kind":"question","summary":"Choose a currency","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]}. Use a unique requestId per logical request and reuse it on transport retries. Stop after the waiting request is accepted.',
-    "Scripts may emit mao.signal and Harness sessions may emit mao.operator_signal with the same fields. A question blocks by default. Use requires_action:false for an informational notice.",
+    "Standalone script Operators may emit mao.signal and Harness sessions may emit mao.operator_signal with the same fields. Managed programs started by operator.script.start use the mailbox and script.finish per skills.md. A question blocks by default. Use requires_action:false for an informational notice.",
+    "For throttling or transient failures, checkpoint and return waiting with a reason and any known resumeAt. If recovery fails, send operator.signal with kind=blocked and the execution reason to the Foreman. Never turn operational retries into user questions.",
     "The Foreman receives the message as a durable business event and decides whether to retry, reconfigure or restart the unit.",
     "Use permissionFeedback in the task or script input to inspect permission decisions for this unit run. Follow nextStep and revise the request only when existing permissions are insufficient.",
     "Keep summaries human-readable. Use references for files and records. Never include secret values.",
@@ -176,6 +178,7 @@ export function writePlatformContract(root: string, role: PlatformContractRole, 
 export interface OperatorMailbox {
   root: string;
   server: CtlServer;
+  handoff(): Promise<string>;
   stop(): Promise<void>;
   remove(): void;
 }
@@ -210,6 +213,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
   mkdirSync(join(root, "responses"), { recursive: true, mode: 0o755 });
   const vision = new AttemptBrowserVision(root);
   let active = true;
+  let scriptMailbox: OperatorMailbox | undefined;
   const server = new CtlServer(root, {
     handle: async ({ id, op, args }) => {
       if (active && skills && operatorSkillOperations.has(op)) {
@@ -244,7 +248,9 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
             return { id, ok: false, result: null, error: { code: error.message, message: "请检查本次工位固定的技能版本、已保存的程序和入口" } };
           }
           if (!(error instanceof FactoryError)) throw error;
-          return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
+          const hint = error.detail.resumeAt;
+          const resumeAt = typeof hint === "string" && Number.isFinite(Date.parse(hint)) ? new Date(hint).toISOString() : undefined;
+          return { id, ok: false, result: null, error: { code: error.code, message: error.message, resumeAt } };
         }
       }
       if (!active || (op !== "operator.signal" && op !== operatorLoginOperation) || !onSignal) return { id, ok: false, result: null, error: { code: "OPERATOR_MAILBOX_INVALID", message: "工位不支持此操作" } };
@@ -276,7 +282,15 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
   return {
     root,
     server,
-    stop: async () => { active = false; tools?.close(); vision.close(); await server.stop(); },
-    remove: () => { tools?.close(); vision.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
+    // Requests left in the Harness queue must never acquire the running program's delivery rights.
+    async handoff() {
+      active = false;
+      vision.close();
+      await server.stop();
+      scriptMailbox ??= openOperatorMailbox(onSignal, machines, tools, skills, afterSignal);
+      return scriptMailbox.root;
+    },
+    stop: async () => { active = false; tools?.close(); vision.close(); await scriptMailbox?.stop(); await server.stop(); },
+    remove: () => { scriptMailbox?.remove(); tools?.close(); vision.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
   };
 }

@@ -4,14 +4,18 @@ import { FactoryError } from "./legacy/errors";
 import { buildInClause, insertIgnore } from "./sql";
 import type { StateDatabase, AsyncStateDatabase } from "./state-database";
 import type { OperatorSkills, OperatorSkillScope, OperatorScriptBundle } from "./operator-skills";
-import type { operatorMachines } from "./operator-machines";
+import type { operatorMachines, operatorTask } from "./operator-machines";
+import { frozenProduction, selectFrozen, type FrozenProduction, type FrozenRow } from "./production-delivery";
 
 type Db = StateDatabase | AsyncStateDatabase;
 type Row = { attempt: number; revision: number; snapshot: string; status: string; reason?: string };
 type Data = Record<string, unknown>;
+type Task = Awaited<ReturnType<typeof operatorTask>>;
 type State = {
   status: "queued" | "running" | "waiting" | "paused" | "stopped" | "needs_agent" | "completed";
   scriptId: string; requestId: string; versionId: string; entry: string; fingerprint: string;
+  codeDigest?: string; failedCode?: string[];
+  lastFault?: { reason: string; count: number };
   activeMs: number; waitingMs: number; agentStarts: number; reused: boolean; trial: boolean;
   input: unknown; checkpoint?: unknown; progress?: unknown; diagnostics?: unknown; result?: unknown;
   resumeAt?: string; reason?: string; waitCount: number; executions: number; interventions: number;
@@ -30,6 +34,22 @@ const error = (code = "OPERATOR_SCRIPT_INVALID") => new FactoryError(code, "请�
 const transient = new Set(["rate_limit", "timeout", "temporary_unavailable", "dependency_unavailable"]);
 const code = (value: unknown) => typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : "script_failed";
 const runnable = (s?: State) => s?.status === "queued" || s?.status === "running" || s?.status === "waiting";
+const repairRequired = (s?: Pick<State, "status" | "reason">) => s?.status === "needs_agent" && s.reason === "delivery_incomplete";
+const repairError = () => new FactoryError("OPERATOR_SCRIPT_REPAIR_REQUIRED",
+  "请用 operator.script.status 和 operator.skill.read 查看原程序，修复交付逻辑并用 operator.skill.save 保存新代码，再用新 requestId 调用 operator.script.start。禁止代交或原样恢复。");
+
+/** The prompt and the mailbox use the same frozen intent and supervisor evidence. */
+export function operatorExecution(contract?: FrozenProduction, program?: Pick<State, "status" | "reason">, delivered = false) {
+  const intent = contract?.automation;
+  const required = contract?.outputs.some(port => port.required);
+  const scriptFirst = required && intent?.deterministicInput === true && !intent.agentOnlyReason
+    && ["hybrid", "script", "program"].includes(intent.preferredMode);
+  const repair = repairRequired(program);
+  const deliveryBy = scriptFirst || repair || required && program?.status === "needs_agent" ? "script" : "operator";
+  const nextAction = delivered ? "finish" : repair ? "repair_script" : program?.status === "needs_agent" || program?.status === "paused"
+    ? "diagnose" : scriptFirst ? "prepare_script" : "choose";
+  return { nextAction, deliveryBy } as const;
+}
 const bounded = (value: unknown, bytes = limit) => {
   if (value !== undefined && Buffer.byteLength(JSON.stringify(value)) > bytes) throw error("OPERATOR_SCRIPT_USE_CHUNKS");
   return value;
@@ -45,7 +65,8 @@ export class OperatorProgram {
   private pending: Promise<unknown> = Promise.resolve();
   private heartbeat = 0;
   private launching = false;
-  private delivery?: () => Promise<unknown>;
+  private contract?: FrozenProduction;
+  private delivery?: () => Promise<Task>;
   constructor(private opts: Options) {}
 
   get ready() { return runnable(this.state); }
@@ -60,15 +81,23 @@ export class OperatorProgram {
         hasCheckpoint: s.checkpoint !== undefined }), refs: [s.scriptId, s.versionId] };
   }
   get yielding() { return this.launching; }
+  // Two repair turns are enough to distinguish a recurring execution fault from a single exception.
+  get escalation() {
+    const fault = this.state?.lastFault;
+    if (fault && fault.count >= 3 && (transient.has(fault.reason)
+      || ["script_failed", "delivery_incomplete", "retry_exhausted", "machine_call_failed"].includes(fault.reason))) return this.unresolved;
+  }
 
   async restore() {
     const { scope, db, skills } = this.opts;
+    this.contract = frozenProduction(await db.query<FrozenRow>(selectFrozen).get(scope.unitRunId));
     const row = await db.query<Row>("SELECT * FROM operator_programs WHERE unit_run_id=? AND attempt<=? ORDER BY attempt DESC LIMIT 1")
       .get(scope.unitRunId, scope.attempt);
     if (!row) return;
     const raw = await skills.blob.get(row.snapshot);
     if (digest(raw) !== row.snapshot) throw error("OPERATOR_SCRIPT_SNAPSHOT_CORRUPT");
     const state = JSON.parse(new TextDecoder().decode(raw)) as State;
+    if (repairRequired(state) && !state.codeDigest) state.codeDigest = await skills.priorCodeDigest(scope, state.versionId);
     if (Number(row.attempt) === scope.attempt) {
       this.state = state;
       this.revision = Number(row.revision);
@@ -82,6 +111,21 @@ export class OperatorProgram {
       waitCount, executions, interventions } = state;
     return { scriptId, versionId, entry, status, reason, resumeAt, updatedAt, progress, diagnostics,
       waitCount, executions, interventions, previousAttempt: !this.state, hasCheckpoint: state.checkpoint !== undefined };
+  }
+
+  private delivered(task: Task) {
+    return !!this.contract?.outputs.some(port => port.required) && !task.outstanding && task.receipts.length > 0;
+  }
+
+  private async checkOutstanding() {
+    if (this.delivery && this.contract?.outputs.some(port => port.required) && this.delivered(await this.delivery())) {
+      throw new FactoryError("OPERATOR_SCRIPT_ALREADY_DELIVERED", "本次必交端口已有验收回执。请核对 operator.task.get 并结束本轮，禁止重复启动。");
+    }
+  }
+
+  agentTask(task: Task) {
+    return { ...task, program: this.describe(),
+      execution: operatorExecution(this.contract, this.state ?? this.previous, this.delivered(task)) };
   }
 
   private async persist(next: State, event: string) {
@@ -149,10 +193,7 @@ export class OperatorProgram {
   }
 
   wrap(calls: ReturnType<typeof operatorMachines>): NonNullable<ReturnType<typeof operatorMachines>> {
-    if (calls) this.delivery = async () => {
-      const task = await calls("operator.task.get", {}, randomUuid()) as { outstanding?: string };
-      return task?.outstanding;
-    };
+    if (calls) this.delivery = async () => await calls("operator.task.get", {}, randomUuid()) as Task;
     return async (op, args, id, vision) => {
       this.heartbeat = this.opts.now().getTime();
       if (op.startsWith("operator.script.")) {
@@ -161,8 +202,18 @@ export class OperatorProgram {
         return work;
       }
       if (!calls || (this.launching && !this.active)) throw error("OPERATOR_SCRIPT_HANDOFF");
+      // Only published primary calls can register the required products. Keep private trials,
+      // browser operations, machine inspection and other authorized capabilities available.
+      if (!this.active && op === "machine.call" && this.contract && args.machineId === this.contract.primaryMachineId
+        && args.revisionId === undefined) {
+        const plan = operatorExecution(this.contract, this.state ?? this.previous);
+        if (plan.nextAction === "repair_script") throw repairError();
+        if (plan.deliveryBy === "script") throw new FactoryError("OPERATOR_SCRIPT_REQUIRED",
+          "由托管程序调用主 Machine 并检查回执。复用适用版本，或先用 operator.skill.save 保存 SKILL.md 和程序。调用 operator.script.start 受理后立即结束本轮。");
+      }
       const result = await calls(op, args, id, vision);
-      return op === "operator.task.get" && result && this.describe() ? { ...result, program: this.describe() } : result;
+      if (op !== "operator.task.get" || !result) return result;
+      return this.active ? { ...result, program: this.describe() } : this.agentTask(result as Task);
     };
   }
 
@@ -172,6 +223,8 @@ export class OperatorProgram {
     if (op === "put" || op === "get") return this.file(op, raw);
     const args = redact(raw) as Data;
     const state = this.state;
+    const prior = state ?? this.previous;
+    if (op === "resume" && repairRequired(prior)) throw repairError();
     if (op === "status") {
       const saved = state ?? this.previous;
       return { ...this.describe(), checkpoint: saved?.checkpoint, input: saved?.input };
@@ -181,7 +234,10 @@ export class OperatorProgram {
     if (op === "start") {
       if (this.active || typeof args.versionId !== "string" || typeof args.requestId !== "string"
         || !args.requestId.trim() || args.requestId.length > 192 || args.entry !== undefined && typeof args.entry !== "string") throw error();
+      if (repairRequired(prior) && prior?.versionId === args.versionId) throw repairError();
       const bundle = await skills.scriptBundle(scope, args.versionId, args.entry as string | undefined);
+      const failedCode = prior?.failedCode ?? [];
+      if (failedCode.includes(bundle.codeDigest) || repairRequired(prior) && prior?.codeDigest === bundle.codeDigest) throw repairError();
       const input = bounded(args.input ?? null, 128 * 1024);
       const fingerprint = digest(JSON.stringify([bundle.versionId, bundle.entry, input]));
       if (state?.requestId === args.requestId) {
@@ -189,13 +245,14 @@ export class OperatorProgram {
         return { accepted: this.ready, scriptId: state.scriptId, status: state.status, replayed: true };
       }
       if (this.ready || state?.status === "completed" || state?.status === "paused") throw error("OPERATOR_SCRIPT_ALREADY_STARTED");
-      const prior = state ?? this.previous;
+      await this.checkOutstanding();
       const keep = prior && (args.resumeFrom === prior.scriptId || (prior.fingerprint === fingerprint && args.resumeFrom !== false));
       if (args.resumeFrom && args.resumeFrom !== prior?.scriptId) throw error();
       const at = now().toISOString();
       const next = { scriptId: randomUuid(), versionId: bundle.versionId, entry: bundle.entry, requestId: args.requestId,
         status: "queued" as const, input, fingerprint, checkpoint: keep ? prior.checkpoint : undefined,
-        executions: state?.executions ?? 0, waitCount: 0, interventions: state?.interventions ?? 0,
+        codeDigest: bundle.codeDigest, failedCode: repairRequired(prior) && prior?.codeDigest ? [...failedCode, prior.codeDigest] : failedCode,
+        executions: state?.executions ?? 0, waitCount: 0, interventions: state?.interventions ?? 0, lastFault: state?.lastFault,
         activeMs: state?.activeMs ?? 0, waitingMs: state?.waitingMs ?? 0, agentStarts: (state?.agentStarts ?? 0) + 1,
         reused: bundle.trial || !(await this.opts.db.query("SELECT 1 FROM operator_skill_versions WHERE id=? AND source_unit_run_id=? AND source_attempt=?")
           .get(bundle.versionId, scope.unitRunId, scope.attempt)), trial: bundle.trial,
@@ -212,6 +269,7 @@ export class OperatorProgram {
       return { saved: true, revision: this.revision };
     }
     if (op === "resume" && !this.active && ["paused","needs_agent"].includes(state.status)) {
+      await this.checkOutstanding();
       await this.persist({ ...state, status: "queued", reason: undefined, waitCount: 0, agentStarts: state.agentStarts + 1, resumeAt: undefined }, "resumed");
       this.launching = true;
       return { accepted: true, scriptId: state.scriptId, status: "queued" };
@@ -285,7 +343,7 @@ export class OperatorProgram {
       await verify();
       if (!this.ready) return this.state!.status;
       if (output.status === "completed" && this.delivery) {
-        const missing = await this.delivery();
+        const missing = (await this.delivery()).outstanding;
         if (missing) output = { ...output, status: "needs_agent", reason: "delivery_incomplete",
           diagnostics: { outstanding: String(missing).slice(0, 3000) } };
       }
@@ -298,8 +356,8 @@ export class OperatorProgram {
         return "completed";
       }
       const reason = code(output.reason);
-      const wait = output.status === "waiting" || output.status === "retrying"
-        || (output.status === "failed" && transient.has(reason));
+      const wait = reason !== "delivery_incomplete" && (output.status === "waiting" || output.status === "retrying"
+        || (output.status === "failed" && transient.has(reason)));
       if (wait && state.waitCount < 5) {
         const hint = typeof output.resumeAt === "string" ? Date.parse(output.resumeAt) : NaN;
         const time = now().getTime();
@@ -309,8 +367,10 @@ export class OperatorProgram {
           resumeAt: new Date(wake).toISOString() }, "waiting");
         continue;
       }
-      await skills.recordScriptUse(scope, saved.versionId, saved.entry, false);
-      await this.persist({ ...next, status: "needs_agent", reason: wait && !transient.has(reason) ? "retry_exhausted" : reason,
+      await skills.recordScriptUse(scope, saved.versionId, saved.entry, false, reason === "delivery_incomplete");
+      const fault = wait && !transient.has(reason) ? "retry_exhausted" : reason;
+      const lastFault = { reason: fault, count: state.lastFault?.reason === fault ? state.lastFault.count + 1 : 1 };
+      await this.persist({ ...next, status: "needs_agent", reason: fault, lastFault,
         interventions: state.interventions + 1 }, "needs_agent");
       return "needs_agent";
     }

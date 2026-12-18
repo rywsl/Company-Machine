@@ -12,6 +12,8 @@
 
 - 实现：`backend/src/platform-contract.ts#writePlatformContract`
 - 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
+- 实现：`backend/src/operator-machine-client.mjs#deliver`
+- 实现：`backend/src/operator-program.ts#operatorExecution`
 - 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
 - 实现：`backend/src/management-capabilities.ts#managementCapabilityDocument`
 - 实现：`backend/src/operator-machines.ts#operatorTask`
@@ -37,7 +39,8 @@
 同一业务系统内对已发布 Machine 的普通 `machine.call` 可附 `programFiles`，按顺序列出当前工位运行保存的 `{digest,size}`。一次允许 1 至 64 片，每片不超过 512 KiB。平台检查归属、大小和摘要，将只读副本路径交给 Machine，按顺序将分片清单计入请求摘要。外部共享、试运行、浏览器和质检入口均不能借此读取文件。业务交付仍走 Machine 的生产和验收协议。
 
 - `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list` 返回当前运行环境及挂载项目的脚本、CLI、工作目录和版本。`MAO_OPERATOR_TOOL_MANIFEST` 指向生效授权下的 MCP 和 Service 清单。存在 `operator-skills.json` 时读取固定的技能版本。
-- `operator.task.get` 无参数，只返回当前工位的任务和收货进度。`machine.list` 可按 `machineId` 在授权范围内查询，主 Machine 带 `primary=true`。
+- `operator.task.get` 无参数，只返回当前工位的任务和收货进度。具备程序托管能力的 Agent 同时收到 `execution.nextAction` 和 `execution.deliveryBy`，含义见 [Operator 执行](operator.md)。`machine.list` 可按 `machineId` 在授权范围内查询，主 Machine 带 `primary=true`。
+- 托管程序的一次性交付使用 `script.finish(await script.deliver({tool,input,requestId,programFiles}))`。工具和文件可省略。SDK 从最新任务选择主 Machine，缺少交付时才用稳定请求标识调用，随后复查回执。交付不全返回 `needs_agent`，明确的限流、超时和暂时不可用错误返回 `waiting`，有有效恢复时间时传递 `resumeAt`。多批次程序按自身的分批和断点协议使用 `request`。
 - 脚本从 `MAO_SCRIPT_INPUT_FILE` 读取 `productionTask` 和本次可用的 `machines`。独立的 `mao.machine_call` JSON 行以 `phase=started|finished` 和相同的 `callId`、`machineId` 记录过程，可带 `input`、`output`、`exitCode` 与失败状态。
 - Bun Machine 默认导出函数接收 `input`、`state`、`caller` 等调用上下文，返回 `{output,products,state}`。业务记录可带 `evidence`，保存来源 URL、采集时间、访问情况等经脱敏的证据。
 - 独立质检 Machine 可在默认导出函数中通过 `reviewFiles` 读取本次送审附件。每项包含原始路径标签 `path`、运行时可读路径 `localPath`、SHA-256 摘要 `digest` 和字节数 `size`。没有附件时省略该字段。普通调用传入的 `input.reviewFiles` 只属于业务输入，不能获得文件访问权。
@@ -73,6 +76,9 @@
 质检授权、尝试或独立性核对失败返回 `AUTHORED_MACHINE_REVIEW_FORBIDDEN`。质检返回业务产物时拒绝提交并报告 `AUTHORED_MACHINE_REVIEW_PRODUCTS`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-machine-client.test.ts#single delivery checks receipts before and after calling the primary Machine and respects retry hints`
+- 验收：`backend/tests/operator-skills.test.ts#Operator methodology and script receipts support event-driven handoff`
 
 - 验收：`backend/tests/authored-machine.test.ts#program files are scoped to one UnitRun and bind ordered verified inputs to Machine calls`
 
