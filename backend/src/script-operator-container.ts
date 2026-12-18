@@ -1,7 +1,8 @@
-import { chmodSync, mkdtempSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import type { OperatorScriptBundle } from "./operator-skills";
+import { dirname, join } from "node:path";
 import type { ContainerProvider, Mount } from "../runtime/podman";
 import { machineBaseImage } from "../runtime/machine-service-ports";
 import { randomUuid } from "./legacy/foundation";
@@ -14,7 +15,7 @@ export const operatorScriptInputPath = runnerPath + "/input.json";
 
 export async function runOperatorScript(
   provider: ContainerProvider,
-  source: string,
+  source: string | OperatorScriptBundle,
   input: unknown,
   env: Record<string, string>,
   mounts: Mount[],
@@ -24,9 +25,22 @@ export async function runOperatorScript(
   const root = mkdtempSync(join(tmpdir(), "mao-operator-script-"));
   try {
     if (!local) chmodSync(root, 0o755);
-    const runner = join(root, "operator.mjs");
+    const managed = typeof source !== "string";
+    const relative = managed ? "skill/" + source.entry : "operator.mjs";
+    const runner = join(root, relative);
     const payload = join(root, "input.json");
-    await Bun.write(runner, source);
+    if (managed) {
+      for (const file of source.files) {
+        if (!file.path.split("/").every(segment => /^[a-z0-9][a-z0-9_.-]*$/i.test(segment) && !segment.includes(".."))) {
+          throw new Error("operator-script-invalid-bundle");
+        }
+        const path = join(root, "skill", file.path);
+        mkdirSync(dirname(path), { recursive: true });
+        await Bun.write(path, file.content);
+        chmodSync(path, 0o444);
+      }
+      if (!source.files.some(file => file.path === source.entry)) throw new Error("operator-script-invalid-bundle");
+    } else await Bun.write(runner, source);
     await Bun.write(payload, JSON.stringify(input));
     if (!local) {
       chmodSync(runner, 0o644);
@@ -44,7 +58,7 @@ export async function runOperatorScript(
       memoryMb: 256,
       pids: 32,
       tmpMb: 16,
-      command: local ? undefined : ["sleep", "180"],
+      command: local ? undefined : ["sleep", managed ? "86460" : "180"],
       mounts: [{ source: root, target: runnerPath, readonly: true }, ...mounts],
     });
     let closing: Promise<void> | undefined;
@@ -55,7 +69,7 @@ export async function runOperatorScript(
       signal.throwIfAborted();
       const logs = { stdout: join(root, "stdout"), stderr: join(root, "stderr") };
       const execution = await sandbox.exec(local ? [process.execPath, "--no-env-file", runner] : ["/bin/sh", "-c",
-        "exec bun --no-env-file run " + runnerPath + "/operator.mjs >" + resultPath + " 2>/dev/null"], { ...logs, timeoutMs: 30_000 });
+        "exec bun --no-env-file run " + runnerPath + "/" + relative + " >" + resultPath + " 2>/dev/null"], { ...logs, timeoutMs: managed ? 86_400_000 : 30_000 });
       signal.throwIfAborted();
       if (execution.timedOut) throw new Error("operator-script-timeout");
       if (execution.exitCode !== 0) throw new Error("operator-script-execution-failed");

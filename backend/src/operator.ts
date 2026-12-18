@@ -1,3 +1,6 @@
+import { OperatorProgram } from "./operator-program";
+import { runManagedProgram } from "./operator-program-runtime";
+import type { ContainerProvider } from "../runtime/podman";
 import { operatorSignalForTurn } from "./operator-signal";
 import type { EventBus } from "./event-bus";
 import type { ArtifactFileGrant, SqliteStore } from "./db";
@@ -50,6 +53,7 @@ export interface OperatorCoordinatorOptions {
   materialStage?: (target?: "native") => ReturnType<typeof createMaterialFileStage> | undefined;
   chrome?: { chromeRoot: string; chromeExecutable?: string };
   skills?: OperatorSkills;
+  scriptProvider?: () => ContainerProvider;
   onForemanSignal?: (signal: OperatorSignalInput) => void;
   onForemanWait?: (inboxId: string) => void;
   /** Read-only platform role contract directory for container Operators. */
@@ -131,6 +135,7 @@ function sandboxMountsForGrant(
 export class OperatorCoordinator {
   private readonly active = new Map<string, Promise<void>>();
   private readonly turns = new Map<string, HarnessTurn>();
+  private readonly programs = new Map<string, AbortController>();
   private readonly scriptProcesses = new Map<string, ReturnType<typeof Bun.spawn>>();
   private readonly awaitingRuntime = new Map<string, string>();
   private readonly cancelledRuns = new Set<string>();
@@ -172,7 +177,8 @@ export class OperatorCoordinator {
   private reportSignal(unit: BusinessUnit, claimed: UnitRun, data: Record<string, unknown>,
     source: "harness" | "script", token: string, outputs: Set<string>): boolean {
     const prior = this.options.store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
-    const input = operatorSignalForTurn(unit, claimed, source, data, prior.length);
+    const input = operatorSignalForTurn(unit, claimed, source, data, prior.length,
+      this.options.store.db.query<{ reason: string }>("SELECT reason FROM operator_programs WHERE unit_run_id=? AND attempt=? AND status='needs_agent'").get(claimed.id, claimed.attempt)?.reason);
     const queued = input.requiresAction
       ? this.options.store.waitForOperatorPermission(input, [...outputs], token)
       : this.options.store.ownsRunningUnitRun(claimed.id, token) && this.options.store.enqueueOperatorSignal(input);
@@ -222,6 +228,14 @@ export class OperatorCoordinator {
       // persisted PID directly and only recover owners whose process exited.
       if (unitRunProcessScope && !unitRunOwnerExited(owner, unitRunProcessScope)) continue;
       if (!unitRunProcessScope && (owner.scope !== null || !unitRunOwnerExited(owner, null))) continue;
+      const resumed = store.db.transaction(() => {
+        if (store.getUnitRunOwnerToken(owner.unitRunId) !== owner.token) return;
+        if (store.db.query(`SELECT 1 FROM operator_programs p JOIN unit_runs r ON r.id=p.unit_run_id AND r.attempt=p.attempt
+          WHERE r.id=? AND p.status IN ('queued','waiting','running','completed','needs_agent')`).get(owner.unitRunId)) {
+          return store.requeueUnitRun(owner.unitRunId);
+        }
+      }).immediate();
+      if (resumed) { this.options.onProgress?.(resumed.runId); continue; }
       const failed = store.interruptUnitRun(owner.unitRunId, owner.token);
       if (failed) events.notifyCommitted(failed);
     }
@@ -237,6 +251,7 @@ export class OperatorCoordinator {
   stop(): void {
     this.closed = true;
     this.awaitingRuntime.clear();
+    for (const program of this.programs.values()) program.abort();
     for (const turn of this.turns.values()) void turn.close();
     for (const child of this.scriptProcesses.values()) {
       try { child.kill("SIGKILL"); } catch { /* process already exited */ }
@@ -247,6 +262,7 @@ export class OperatorCoordinator {
     this.cancelledRuns.add(runId);
     const unitRuns = this.options.store.listUnitRuns(runId);
     for (const unitRun of unitRuns) {
+      this.programs.get(unitRun.id)?.abort();
       try { this.scriptProcesses.get(unitRun.id)?.kill("SIGKILL"); } catch { /* process already exited */ }
     }
     await Promise.all(unitRuns.map((unitRun) => this.turns.get(unitRun.id)?.close()));
@@ -261,6 +277,7 @@ export class OperatorCoordinator {
     for (const run of this.options.store.listBusinessRuns(unit.businessSystemId)) {
       for (const unitRun of this.options.store.listUnitRuns(run.id).filter((item) => item.unitId === unitId)) {
         const owner = owners.find((item) => item.unitRunId === unitRun.id);
+        this.programs.get(unitRun.id)?.abort();
         if (owner) this.options.store.interruptUnitRun(unitRun.id, owner.token);
         await this.turns.get(unitRun.id)?.close();
         await this.active.get(unitRun.id);
@@ -271,6 +288,7 @@ export class OperatorCoordinator {
 
   async stopUnitsForSecretUpdate(claims: ReadonlyArray<{ id: string; ownerToken: string }>): Promise<void> {
     const stopping = claims.filter(({ id, ownerToken }) => this.turns.has(id) && this.options.store.unitSecretRestartPending(id, ownerToken));
+    for (const { id } of stopping) this.programs.get(id)?.abort();
     const work = stopping.map(({ id }) => this.active.get(id));
     await Promise.all(stopping.map(({ id }) => this.turns.get(id)?.closeForRestart()));
     await Promise.allSettled(work);
@@ -558,7 +576,10 @@ export class OperatorCoordinator {
       claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner, unitRun.attempt);
       if (!claimed) return;
       secretRestartTimer = setInterval(() => {
-        if (secretRestartPending()) void turn.closeForRestart();
+        if (secretRestartPending() || !this.options.store.ownsRunningUnitRun(unitRun.id, owner.token)) {
+          this.programs.get(unitRun.id)?.abort();
+          void turn.closeForRestart();
+        }
       }, 1_000);
       this.options.events.publish("operator.run.claimed", { runId, unitRunId, unitId: unit.id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli", model });
       const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
@@ -580,16 +601,28 @@ export class OperatorCoordinator {
         if (profile.image) chmodSync(machineWorkspace, 0o777);
       }
       const taskContext: OperatorTaskContext = {};
+      const program = skills && new OperatorProgram({ scope: skillScope, claim: { owner: owner.token }, skills, db: this.options.store.db,
+        now: () => this.options.store.clock.now(),
+        verify: async () => {
+          if (this.closed || this.cancelledRuns.has(runId) || !this.options.store.ownsRunningUnitRun(unitRun.id, owner.token) || secretRestartPending()) {
+            throw new FactoryError("OPERATOR_SCRIPT_CLAIM_LOST", "本次脚本执行已结束");
+          }
+        },
+        event: (type, data) => this.options.events.publish(type, data),
+        redact: value => redactCredentialValues(value, Object.values(credentials)),
+      });
+      await program?.restore();
       if (!this.options.operatorMailbox) {
+        const calls = this.machineCalls(unit, claimed, owner.token, taskContext, machineWorkspace ? {
+          root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined,
+        } : undefined, (refs) => refs.forEach((ref) => outputIds.add(ref)));
         operatorMailbox = openOperatorMailbox(async (args) => {
           const visible = redactCredentialValues(args, Object.values(credentials)) as Record<string, unknown>;
-          foremanActionRequested = this.reportSignal(unit, claimed!, visible, "harness", owner.token, outputIds);
-        }, this.machineCalls(unit, claimed, owner.token, taskContext, machineWorkspace ? {
-          root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined,
-         } : undefined, (refs) => refs.forEach((ref) => outputIds.add(ref))), tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, async () => {
+          foremanActionRequested = this.reportSignal(unit, claimed!, visible, program?.active ? "script" : "harness", owner.token, outputIds);
+        }, program ? program.wrap(calls) : calls, tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, async () => {
            if (!this.options.store.ownsRunningUnitRun(unitRun.id, owner.token)) throw new Error("OPERATOR_SKILL_CLAIM_LOST");
          }, (value) => redactCredentialValues(value, Object.values(credentials)) as string)),
-          () => { if (foremanActionRequested) void turn.close(); });
+          () => { if (foremanActionRequested || program?.yielding) void turn.close(); if (foremanActionRequested) this.programs.get(unitRun.id)?.abort(); });
       }
       if (!this.options.platformContractRoot && operatorMailbox) {
         platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", getActivePlatformSettings().promptLocale);
@@ -608,63 +641,69 @@ export class OperatorCoordinator {
       const inputStage = materialStage ?? nativeInputStage;
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: !profile.image })) : undefined;
       taskContext.files = materialInputs?.files;
-      const productionTask = await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext);
-      const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
-      const credentialName = harnessCredentialVariable(definition);
-      delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.baseUrl, Boolean(profile.image), {
-        observe: state => { this.options.events.publish("operator.credential.checked", { runId, unitRunId,
-          attempt: unitRun.attempt, selectedProfileId: profile.id, credentialGrant: state }); },
-        record: async (id) => this.options.store.getPlatformRecord(operatorCredentialKey(id))?.value,
-        unit: async () => this.options.store.getBusinessUnit(unit.id), profiles: async () => this.options.store.listHarnessProfiles(),
-        secret: async (grant) => {
-          const ref = this.options.store.listHarnessProfiles().find((source) => operatorCredentialSourceMatches(grant, source))?.secretRef;
-          return ref ? this.options.readSecret?.(ref) : undefined;
-        },
-        ownsClaim: async () => this.options.store.ownsRunningUnitRun(unitRun.id, owner.token),
-      });
-      if (delegation && !credentialName) throw new Error("operator-credential-delegation-runtime-unsupported");
-      const requiredResources = delegation ? resources.filter(({ name }) => name !== credentialName) : resources;
-      if (!delegation && credentialName && !requiredResources.some(({ name }) => name === credentialName)) {
-        const deploymentResource = ownProject?.secretRequests.find(({ name, status }) => name === credentialName && status === "available")
-          ?? ownProject?.secretRequests.find(({ name, status }) => name === credentialName && status === "requested");
-        if (deploymentResource) {
-          this.options.store.linkUnitSecret(unitRun.id, deploymentResource.id);
-          requiredResources.push(deploymentResource);
-        }
-      }
-      if (requiredResources.some(({ status }) => status === "requested")) {
-        this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-project-secrets", owner.token);
-        return null;
-      }
-      for (const resource of requiredResources) {
-        if (resource.projectId !== unit.projectId || resource.status !== "available" || !projectCredentialName(resource.name)) continue;
-        const value = await this.options.readSecret?.(resource.vaultRef);
-        if (!value) throw new Error("project-credential-vault-entry-missing");
-        credentials[resource.name] = value;
+      const productionTask = { ...await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext),
+        program: program?.describe() };
+      if (productionTask.program && !productionTask.program.previousAttempt) {
+        for (const receipt of productionTask.receipts) outputIds.add(receipt.ref);
       }
       const resourceBindings = await listBusinessResourceGrants(this.options.store.db, unit.id);
-      for (const { name, secret } of await readBoundBusinessSecrets(this.options.store, unitRun.id, owner.token, resourceBindings)) {
-        if (!projectCredentialName(name) || (delegation && name === credentialName) || Object.hasOwn(credentials, name)) continue;
-        const value = secret?.status === "available" && await this.options.readSecret?.(secret.vaultRef);
-        if (value) credentials[name] = value;
-        else requested.set(name, typeof secret?.metadata.purpose === "string" ? secret.metadata.purpose : undefined);
-      }
-      if (requested.size) {
-        waitForResources();
-        return;
-      }
-      // A project can use the automatically provisioned Foreman profile when
-      // no separate Operator profile exists. Reuse that profile's stored
-      // Harness credential so the Operator receives the same configured
-      // provider without requiring a second manual secret setup.
-      if (credentialName && delegation) credentials[credentialName] = delegation.token;
-      else if (credentialName && !credentials[credentialName] && profile.secretRef && this.options.readSecret) {
-        const value = await this.options.readSecret(profile.secretRef);
-        if (value) credentials[credentialName] = value;
-      }
-      if (missingNamedCodexCredential(profile, profile.baseUrl, credentials)) {
-        this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "operator-codex-credential-required", owner.token);
-        return null;
+      if (!program?.ready && !program?.finished) {
+        const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
+        const credentialName = harnessCredentialVariable(definition);
+        delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.baseUrl, Boolean(profile.image), {
+          observe: state => { this.options.events.publish("operator.credential.checked", { runId, unitRunId,
+            attempt: unitRun.attempt, selectedProfileId: profile.id, credentialGrant: state }); },
+          record: async (id) => this.options.store.getPlatformRecord(operatorCredentialKey(id))?.value,
+          unit: async () => this.options.store.getBusinessUnit(unit.id), profiles: async () => this.options.store.listHarnessProfiles(),
+          secret: async (grant) => {
+            const ref = this.options.store.listHarnessProfiles().find((source) => operatorCredentialSourceMatches(grant, source))?.secretRef;
+            return ref ? this.options.readSecret?.(ref) : undefined;
+          },
+          ownsClaim: async () => this.options.store.ownsRunningUnitRun(unitRun.id, owner.token),
+        });
+        if (delegation && !credentialName) throw new Error("operator-credential-delegation-runtime-unsupported");
+        const requiredResources = delegation ? resources.filter(({ name }) => name !== credentialName) : resources;
+        if (!delegation && credentialName && !requiredResources.some(({ name }) => name === credentialName)) {
+          const deploymentResource = ownProject?.secretRequests.find(({ name, status }) => name === credentialName && status === "available")
+            ?? ownProject?.secretRequests.find(({ name, status }) => name === credentialName && status === "requested");
+          if (deploymentResource) {
+            this.options.store.linkUnitSecret(unitRun.id, deploymentResource.id);
+            requiredResources.push(deploymentResource);
+          }
+        }
+        if (requiredResources.some(({ status }) => status === "requested")) {
+          this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-project-secrets", owner.token);
+          return null;
+        }
+        for (const resource of requiredResources) {
+          if (resource.projectId !== unit.projectId || resource.status !== "available" || !projectCredentialName(resource.name)) continue;
+          const value = await this.options.readSecret?.(resource.vaultRef);
+          if (!value) throw new Error("project-credential-vault-entry-missing");
+          credentials[resource.name] = value;
+        }
+        for (const { name, secret } of await readBoundBusinessSecrets(this.options.store, unitRun.id, owner.token, resourceBindings)) {
+          if (!projectCredentialName(name) || (delegation && name === credentialName) || Object.hasOwn(credentials, name)) continue;
+          const value = secret?.status === "available" && await this.options.readSecret?.(secret.vaultRef);
+          if (value) credentials[name] = value;
+          else requested.set(name, typeof secret?.metadata.purpose === "string" ? secret.metadata.purpose : undefined);
+        }
+        if (requested.size) {
+          waitForResources();
+          return;
+        }
+        // A project can use the automatically provisioned Foreman profile when
+        // no separate Operator profile exists. Reuse that profile's stored
+        // Harness credential so the Operator receives the same configured
+        // provider without requiring a second manual secret setup.
+        if (credentialName && delegation) credentials[credentialName] = delegation.token;
+        else if (credentialName && !credentials[credentialName] && profile.secretRef && this.options.readSecret) {
+          const value = await this.options.readSecret(profile.secretRef);
+          if (value) credentials[credentialName] = value;
+        }
+        if (missingNamedCodexCredential(profile, profile.baseUrl, credentials)) {
+          this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "operator-codex-credential-required", owner.token);
+          return null;
+        }
       }
       const sandboxGrant = activeSandboxGrant(this.options.store, unit);
       if (sandboxGrant && !profile.image) {
@@ -683,101 +722,142 @@ export class OperatorCoordinator {
       }
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
       const questionAnswers = this.options.store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
-      const session = await turn.start(transport, {
-        task: this.taskFor(unit, runId, productionTask, sources, materials, materialInputs?.files ?? [], permissionFeedback, questionAnswers, claimed.outputs, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
-        contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
-          + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
-          + (operatorMailbox ? " " + operatorToolsContract : "")
-          + (skills ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.experience") : "")
-          + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
-          + (selectedSkills.some(skill => skill.trial) ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.skillTrial") : "")
-          + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : ""),
-        model,
-        thinkingEffort: profile.thinkingEffort,
-        contextTokens: profile.contextTokens,
-        requireModelSelection: explicitModel,
-        continueTruncatedText: true,
-        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
-        cwd: !profile.image && operatorMailbox ? machineWorkspace ?? operatorMailbox.root : this.cwd,
-        containerImage: profile.image,
-        network: startup.network,
-        allowOperatorBridge: startup.network === "bridge",
-        egressBaseUrl: providerBase,
-        delegatedModelPort: delegation?.containerPort,
-        operatorWritableWorkspace: profile.harnessAccess === "full_container" || Boolean(profile.image && materialStage),
-        operatorHarnessAccess: profile.harnessAccess === "full_container" ? "full_container" : "standard",
-        projectSources: profile.image ? sourceMounts?.mounts : undefined,
-        operatorSandboxGrant: sandboxGrant,
-        operatorPermissionActive: () => this.options.store.ownsRunningUnitRun(unitRun.id, owner.token),
-        operatorSandboxMounts: sandboxMounts,
-        platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,
-        operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,
-        machineWorkspace,
-        materialFiles: profile.image && materialStage ? { inputs: materialInputs?.mounts ?? [] } : undefined,
-      });
-      startup = undefined;
-      if (foremanActionRequested || this.closed || this.cancelledRuns.has(runId)) return;
-      if (useAcp) {
-        this.options.events.publish("operator.harness.opened", { runId, unitRunId, attempt: unitRun.attempt ?? 1,
-          transport: "acp", officialSessionId: session.officialSessionId ?? session.id });
-        this.options.store.noteUnitSession(unitRun.id, session.id, owner.token);
-        recordedSessionId = session.id;
-      }
-      const secretValues = Object.values(credentials);
       let failed = false;
       let failureReason: string | undefined;
-      let finished = false;
-      let recordsProduced = false;
-      for await (const emitted of turn.events(session)) {
-        if (this.closed || secretRestartPending()) return;
-        const event = redactCredentialValues(emitted, secretValues) as HarnessEvent;
-        if (skills && selectedSkills.length && platformContractRoot) {
-          await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
+      let terminal = false;
+      const driveAgent = async () => {
+        const session = await turn.start(transport, {
+          task: this.taskFor(unit, runId, productionTask, sources, materials, materialInputs?.files ?? [], permissionFeedback, questionAnswers, claimed!.outputs, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
+          contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
+            + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
+            + (operatorMailbox ? " " + operatorToolsContract : "")
+            + (skills ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.experience") : "")
+            + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
+            + (selectedSkills.some(skill => skill.trial) ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.skillTrial") : "")
+            + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : ""),
+          model,
+          thinkingEffort: profile.thinkingEffort,
+          contextTokens: profile.contextTokens,
+          requireModelSelection: explicitModel,
+          continueTruncatedText: true,
+          env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
+          cwd: !profile.image && operatorMailbox ? machineWorkspace ?? operatorMailbox.root : this.cwd,
+          containerImage: profile.image,
+          network: startup!.network,
+          allowOperatorBridge: startup!.network === "bridge",
+          egressBaseUrl: providerBase,
+          delegatedModelPort: delegation?.containerPort,
+          operatorWritableWorkspace: profile.harnessAccess === "full_container" || Boolean(profile.image && materialStage),
+          operatorHarnessAccess: profile.harnessAccess === "full_container" ? "full_container" : "standard",
+          projectSources: profile.image ? sourceMounts?.mounts : undefined,
+          operatorSandboxGrant: sandboxGrant,
+          operatorPermissionActive: () => this.options.store.ownsRunningUnitRun(unitRun.id, owner.token),
+          operatorSandboxMounts: sandboxMounts,
+          platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,
+          operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,
+          machineWorkspace,
+          materialFiles: profile.image && materialStage ? { inputs: materialInputs?.mounts ?? [] } : undefined,
+        });
+        startup = undefined;
+        if (foremanActionRequested || program?.yielding || this.closed || this.cancelledRuns.has(runId)) return;
+        if (useAcp) {
+          this.options.events.publish("operator.harness.opened", { runId, unitRunId, attempt: unitRun.attempt ?? 1,
+            transport: "acp", officialSessionId: session.officialSessionId ?? session.id });
+          this.options.store.noteUnitSession(unitRun.id, session.id, owner.token);
+          recordedSessionId = session.id;
         }
-        if (event.sessionId && event.sessionId !== recordedSessionId) {
-          if (!useAcp && recordedSessionId === sessionId) this.options.events.publish("operator.harness.opened", {
-            runId, unitRunId, attempt: unitRun.attempt ?? 1, transport: "official-cli", officialSessionId: event.sessionId });
-          this.options.store.noteUnitSession(unitRun.id, event.sessionId, owner.token);
-          recordedSessionId = event.sessionId;
-        }
-        if (event.type === "record") {
-          failed = true;
-          failureReason = "operator-direct-product-forbidden";
-        }
-        if (event.type === "secret.request") {
-          const metadata = event.metadata && typeof event.metadata === "object" ? event.metadata as Record<string, unknown> : {};
-          const name = metadata.name;
-          if (unit.projectId && projectCredentialName(name) && !Object.hasOwn(credentials, name)) {
-            if (requested.size < 32) requested.set(name, typeof metadata.purpose === "string" ? metadata.purpose : undefined);
-          } else {
+        const secretValues = Object.values(credentials);
+        let finished = false;
+        let recordsProduced = false;
+        for await (const emitted of turn.events(session)) {
+          if (this.closed || secretRestartPending()) return;
+          const event = redactCredentialValues(emitted, secretValues) as HarnessEvent;
+          if (skills && selectedSkills.length && platformContractRoot) {
+            await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
+          }
+          if (event.sessionId && event.sessionId !== recordedSessionId) {
+            if (!useAcp && recordedSessionId === sessionId) this.options.events.publish("operator.harness.opened", {
+              runId, unitRunId, attempt: unitRun.attempt ?? 1, transport: "official-cli", officialSessionId: event.sessionId });
+            this.options.store.noteUnitSession(unitRun.id, event.sessionId, owner.token);
+            recordedSessionId = event.sessionId;
+          }
+          if (event.type === "record") {
             failed = true;
-            if (developer) failureReason = "developer-operator-secret-requires-project";
+            failureReason = "operator-direct-product-forbidden";
+          }
+          if (event.type === "secret.request") {
+            const metadata = event.metadata && typeof event.metadata === "object" ? event.metadata as Record<string, unknown> : {};
+            const name = metadata.name;
+            if (unit.projectId && projectCredentialName(name) && !Object.hasOwn(credentials, name)) {
+              if (requested.size < 32) requested.set(name, typeof metadata.purpose === "string" ? metadata.purpose : undefined);
+            } else {
+              failed = true;
+              if (developer) failureReason = "developer-operator-secret-requires-project";
+            }
+          }
+          if (event.type === "operator.signal" && this.reportSignal(unit, claimed!, { text: event.text, ...event.metadata }, "harness", owner.token, outputIds)) {
+            foremanActionRequested = true;
+            await turn.wait(session.close());
+            break;
+          }
+          const source = harnessEventTransportFailure(event) ? "transport" : event.type === "session.failed" || harnessEventOfficialFailure(event) ? "official" : event.metadata?.processExit === true ? "process" : undefined;
+          const payload = { runId, unitRunId, unitId: unit.id, sessionId: event.sessionId ?? session.id, harness: definition.id, text: event.text, metadata: event.metadata, ...(source ? { source } : {}), ...(event.raw ? { raw: event.raw } : {}) };
+          this.options.events.publish(`operator.session.${event.type}`, payload);
+          if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
+            failed = true;
+            failureReason = harnessFailurePayload(event);
+          }
+          if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
+        }
+        if (this.closed || this.cancelledRuns.has(runId)) return;
+        if (foremanActionRequested || program?.yielding) return;
+        if (requested.size) {
+          waitForResources();
+          return;
+        }
+        if (!failed && !finished) {
+          failed = true;
+          failureReason = "official-harness-did-not-finish";
+        }
+        terminal = true;
+      };
+      if (!program?.ready && !program?.finished) {
+        try { await driveAgent(); }
+        catch (cause) {
+          if (!program?.yielding) {
+            if (!program?.unresolved || this.closed || this.cancelledRuns.has(runId)) throw cause;
+            foremanActionRequested = this.reportSignal(unit, claimed, program.unresolved, "harness", owner.token, outputIds);
+            return null;
           }
         }
-        if (event.type === "operator.signal" && this.reportSignal(unit, claimed, { text: event.text, ...event.metadata }, "harness", owner.token, outputIds)) {
-          foremanActionRequested = true;
-          await turn.wait(session.close());
-          break;
+        if (terminal && program?.unresolved && (failed || !outputIds.size || productionTask.outstanding && outputIds.size === productionTask.receipts.length)) {
+          foremanActionRequested = this.reportSignal(unit, claimed, program.unresolved, "harness", owner.token, outputIds);
+          return null;
         }
-        const source = harnessEventTransportFailure(event) ? "transport" : event.type === "session.failed" || harnessEventOfficialFailure(event) ? "official" : event.metadata?.processExit === true ? "process" : undefined;
-        const payload = { runId, unitRunId, unitId: unit.id, sessionId: event.sessionId ?? session.id, harness: definition.id, text: event.text, metadata: event.metadata, ...(source ? { source } : {}), ...(event.raw ? { raw: event.raw } : {}) };
-        this.options.events.publish(`operator.session.${event.type}`, payload);
-        if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
-          failed = true;
-          failureReason = harnessFailurePayload(event);
+      }
+      if (this.closed || this.cancelledRuns.has(runId) || secretRestartPending() || foremanActionRequested) return;
+      if (program?.ready && operatorMailbox && platformContractRoot) {
+        const control = new AbortController();
+        this.programs.set(unitRunId, control);
+        await turn.closeForRestart();
+        delegation?.close();
+        delegation = undefined;
+        taskContext.script = true;
+        const status = await runManagedProgram(program, control.signal, {
+          container: Boolean(profile.image), provider: this.options.scriptProvider, mailbox: operatorMailbox.root,
+          contract: platformContractRoot, sources: sourceMounts?.mounts, materials: materialInputs?.mounts,
+          projectId: unit.projectId, task: { ...productionTask, projectSources: sources, permissionFeedback, questionAnswers },
+        });
+        if (status !== "completed") {
+          restart.ready = Boolean(this.options.store.db.transaction(() => {
+            if (this.options.store.ownsRunningUnitRun(unitRunId, owner.token)) return this.options.store.requeueUnitRun(unitRunId);
+          }).immediate());
+          return;
         }
-        if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
-      }
-      if (this.closed || this.cancelledRuns.has(runId)) return;
-      if (foremanActionRequested) return;
-      if (requested.size) {
-        waitForResources();
-        return;
-      }
-      if (!failed && !finished) {
-        failed = true;
-        failureReason = "official-harness-did-not-finish";
-      }
+        failed = false;
+        terminal = true;
+      } else if (program?.finished) terminal = true;
+      if (!terminal) return;
       const error = failed ? failureReason ?? "official-harness-failed" : undefined;
       const completed = this.options.store.completeUnitRun(unitRun.id, failed ? "failed" : "completed", [...outputIds], error, owner.token);
       if (completed) {
@@ -792,7 +872,7 @@ export class OperatorCoordinator {
       }
       if (completed?.status === "completed") return completed.id;
     } catch (error) {
-      if (this.closed || this.cancelledRuns.has(runId)) return;
+      if (this.closed || this.cancelledRuns.has(runId) || foremanActionRequested) return;
       if (!claimed) throw error;
       const permission = startup && operatorStartupPermission(error, startup);
       if (permission) {
@@ -843,6 +923,8 @@ export class OperatorCoordinator {
         this.signal(unit, unitRun, "failed", "error", "Operator 执行失败", { detail: message, requiresAction: true });
       }
     } finally {
+      const managed = this.programs.delete(unitRunId);
+      if (managed && this.closed && this.options.store.ownsRunningUnitRun(unitRunId, owner.token)) this.options.store.requeueUnitRun(unitRunId);
       finishing = true;
       await skills?.finish(skillScope).catch(() => undefined);
       delegation?.close();

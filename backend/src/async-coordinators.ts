@@ -1,3 +1,5 @@
+import { OperatorProgram } from "./operator-program";
+import { runManagedProgram } from "./operator-program-runtime";
 import { questionPrompt } from "./operator-question";
 import { operatorSignalForTurn } from "./operator-signal";
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile } from "./async-db";
@@ -517,6 +519,7 @@ export class AsyncForemanCoordinator {
                 () => store.clock.now().toISOString(), value => redactForemanText(value, credential?.value)) : undefined,
             configurationTargetIds: configurationFaultTargets(metadata),
             handlingResourceRequest,
+            handlingExecutionFault: metadata.execution_fault === true,
             handlingRunFault: typeof metadata.signal_id === "string" && Boolean(await store.db.query(
               "SELECT 1 FROM operator_faults WHERE signal_id=?").get(metadata.signal_id)),
             onConfigurationChecked: async (unitId, readiness) => { await store.appendEvent("operator.configuration.checked", { inboxId: id, unitId, readiness }); },
@@ -684,6 +687,7 @@ export class AsyncForemanCoordinator {
             continue;
           }
           if (event.type === "operator.signal") {
+            if (message?.metadata.execution_fault === true) continue;
             const metadata = event.metadata ?? {};
             const question = foremanQuestionFromSignal({
               ...metadata,
@@ -982,7 +986,14 @@ export class AsyncOperatorCoordinator {
         await store.completeUnitRun(claimed.id, "failed", [], "machine-dispatcher-produced-no-outcome", claimId);
       } else if (unit.kind === "operator" && unit.metadata.operator_mode === "script") {
         await this.executeScript(claimed, unit, claimId, controller.signal, verifyOwnership);
-      } else if (profile) await this.executeOperator(claimed, execution, claimId, profile, controller.signal, recovering, verifyOwnership);
+      } else if (profile) {
+        let restore = recovering;
+        while (await this.executeOperator(claimed, execution, claimId, profile, controller.signal, restore, verifyOwnership) === "repair") {
+          await verifyOwnership();
+          restore = false;
+          execution.resumeId = undefined;
+        }
+      }
     } catch (error) {
       if (!controller.signal.aborted) await store.completeUnitRun(claimed.id, "failed", [], error instanceof Error ? error.message : "worker-failed", claimId);
     } finally {
@@ -1004,7 +1015,8 @@ export class AsyncOperatorCoordinator {
   private async reportSignal(unit: BusinessUnit, claimed: UnitRun, data: Record<string, unknown>,
     source: "harness" | "script", claimId: string, outputs: Set<string>): Promise<boolean> {
     const prior = await this.options.store.getOperatorQuestionAnswers(claimed.id, claimed.attempt);
-    const input = operatorSignalForTurn(unit, claimed, source, data, prior.length);
+    const input = operatorSignalForTurn(unit, claimed, source, data, prior.length,
+      (await this.options.store.db.query<{ reason: string }>("SELECT reason FROM operator_programs WHERE unit_run_id=? AND attempt=? AND status='needs_agent'").get(claimed.id, claimed.attempt))?.reason);
     const outcome = await this.options.store.recordOperatorSignalAndWake({ ...input }, claimId,
       input.requiresAction ? "waiting-foreman-action" : undefined, [...outputs]);
     if (!outcome.signal.id) throw new Error("operator-signal-claim-lost");
@@ -1156,7 +1168,7 @@ export class AsyncOperatorCoordinator {
     }
   }
 
-  private async executeOperator(claimed: UnitRun, execution: UnitExecution, claimId: string, profile: Profile, signal: AbortSignal, recovering: boolean, verifyOwnership: () => Promise<void>): Promise<void> {
+  private async executeOperator(claimed: UnitRun, execution: UnitExecution, claimId: string, profile: Profile, signal: AbortSignal, recovering: boolean, verifyOwnership: () => Promise<void>): Promise<void | "repair"> {
     const store = this.options.store;
     const { unit, credentialRef: configuredRef, revision } = execution;
     const projectId = unit.projectId;
@@ -1207,62 +1219,69 @@ export class AsyncOperatorCoordinator {
       const materials = await store.resolveBusinessRunMaterialRefs(unit.businessSystemId, claimed.runId, claimed.inputs);
       if (materials.some(({ ref, record }) => !record && /^(?:artifact|record|material):\/\//.test(ref))) throw new Error("business-run-input-ref-unavailable");
       const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
+      const program = skills && new OperatorProgram({ scope: skillScope, claim: { session: claimId }, skills, db: store.db, now: () => store.clock.now(),
+        verify: verifyOwnership, event: (type, data) => store.appendEvent(type, data),
+        redact: value => redactCredentialValues(value, Object.values(credentials)),
+      });
+      await program?.restore();
+      const resourceBindings = await listBusinessResourceGrants(store.db, unit.id);
       const configured = resolveOfficialHarness(profile.runtime);
       const credentialName = configured && harnessCredentialVariable(configured);
       const { model, explicitModel } = operatorModelSelection(unit, profile);
       if (!model) throw new Error("operator-model-invalid");
-      delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.base_url ?? "", Boolean(profile.image), {
-        observe: async state => { await store.appendEvent("operator.credential.checked", { runId: claimed.runId, unitRunId: claimed.id,
-          attempt: claimed.attempt, selectedProfileId: profile.id, credentialGrant: state }); },
-        record: async (id) => (await store.getPlatformRecord(operatorCredentialKey(id)))?.value,
-        unit: () => store.getBusinessUnit(unit.id), profiles: () => store.listHarnessProfiles(),
-        secret: async (grant) => {
-          const source = await store.getHarnessProfileCredentialBinding(grant.sourceProfileId);
-          return source?.secret_ref && operatorCredentialSourceMatches(grant, source) ? this.options.readSecret?.(source.secret_ref) : undefined;
-        },
-        ownsClaim: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
-      });
-      if (delegation && !credentialName) throw new Error("operator-credential-delegation-runtime-unsupported");
-      const resources = projectId ? await store.unitSecretRequests(claimed.id, projectId) : [];
-      const requests = delegation ? resources.filter(({ name }) => name !== credentialName) : resources;
-      if (!delegation && projectId && credentialName && !requests.some(({ name }) => name === credentialName)) {
-        const available = await store.requestUnitSecret(claimed, projectId, credentialName, {}, false);
-        if (available) requests.push(available);
-      }
-      if (requests.some(({ status }) => status === "requested")) {
-        await store.completeUnitRun(claimed.id, "waiting_resources", [], "waiting-project-secrets", claimId);
-        return;
-      }
-      if (requests.some(({ status }) => status !== "available")) throw new Error("project-credential-request-unavailable");
-      for (const request of requests) {
-        if (!projectCredentialName(request.name)) continue;
-        const value = await this.options.readSecret?.(request.vaultRef);
-        if (!value) throw new Error("project-credential-vault-entry-missing");
-        credentials[request.name] = value;
-      }
-      const resourceBindings = await listBusinessResourceGrants(store.db, unit.id);
-      for (const { name, secret } of await readBoundBusinessSecrets(store, claimed.id, claimId, resourceBindings)) {
-        if (!projectCredentialName(name) || (delegation && name === credentialName) || Object.hasOwn(credentials, name)) continue;
-        const value = secret?.status === "available" && await this.options.readSecret?.(secret.vaultRef);
-        if (value) credentials[name] = value;
-        else requested.set(name, typeof secret?.metadata.purpose === "string" ? secret.metadata.purpose : undefined);
-      }
-      if (requested.size) {
-        await waitForResources();
-        return;
-      }
-
-      if (credentialName && delegation) credentials[credentialName] = delegation.token;
-      else if (credentialName && !credentials[credentialName]) {
-        if (configuredRef) {
-          const value = await this.options.readSecret?.(configuredRef);
-          if (value) credentials[credentialName] = value;
-          else if (!missingNamedCodexCredential(profile, profile.base_url, credentials)) throw new Error("operator-profile-credential-unavailable");
+      if (!program?.ready && !program?.finished) {
+        delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.base_url ?? "", Boolean(profile.image), {
+          observe: async state => { await store.appendEvent("operator.credential.checked", { runId: claimed.runId, unitRunId: claimed.id,
+            attempt: claimed.attempt, selectedProfileId: profile.id, credentialGrant: state }); },
+          record: async (id) => (await store.getPlatformRecord(operatorCredentialKey(id)))?.value,
+          unit: () => store.getBusinessUnit(unit.id), profiles: () => store.listHarnessProfiles(),
+          secret: async (grant) => {
+            const source = await store.getHarnessProfileCredentialBinding(grant.sourceProfileId);
+            return source?.secret_ref && operatorCredentialSourceMatches(grant, source) ? this.options.readSecret?.(source.secret_ref) : undefined;
+          },
+          ownsClaim: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
+        });
+        if (delegation && !credentialName) throw new Error("operator-credential-delegation-runtime-unsupported");
+        const resources = projectId ? await store.unitSecretRequests(claimed.id, projectId) : [];
+        const requests = delegation ? resources.filter(({ name }) => name !== credentialName) : resources;
+        if (!delegation && projectId && credentialName && !requests.some(({ name }) => name === credentialName)) {
+          const available = await store.requestUnitSecret(claimed, projectId, credentialName, {}, false);
+          if (available) requests.push(available);
         }
-      }
-      if (missingNamedCodexCredential(profile, profile.base_url, credentials)) {
-        await store.completeUnitRun(claimed.id, "waiting_resources", [], "operator-codex-credential-required", claimId);
-        return;
+        if (requests.some(({ status }) => status === "requested")) {
+          await store.completeUnitRun(claimed.id, "waiting_resources", [], "waiting-project-secrets", claimId);
+          return;
+        }
+        if (requests.some(({ status }) => status !== "available")) throw new Error("project-credential-request-unavailable");
+        for (const request of requests) {
+          if (!projectCredentialName(request.name)) continue;
+          const value = await this.options.readSecret?.(request.vaultRef);
+          if (!value) throw new Error("project-credential-vault-entry-missing");
+          credentials[request.name] = value;
+        }
+        for (const { name, secret } of await readBoundBusinessSecrets(store, claimed.id, claimId, resourceBindings)) {
+          if (!projectCredentialName(name) || (delegation && name === credentialName) || Object.hasOwn(credentials, name)) continue;
+          const value = secret?.status === "available" && await this.options.readSecret?.(secret.vaultRef);
+          if (value) credentials[name] = value;
+          else requested.set(name, typeof secret?.metadata.purpose === "string" ? secret.metadata.purpose : undefined);
+        }
+        if (requested.size) {
+          await waitForResources();
+          return;
+        }
+
+        if (credentialName && delegation) credentials[credentialName] = delegation.token;
+        else if (credentialName && !credentials[credentialName]) {
+          if (configuredRef) {
+            const value = await this.options.readSecret?.(configuredRef);
+            if (value) credentials[credentialName] = value;
+            else if (!missingNamedCodexCredential(profile, profile.base_url, credentials)) throw new Error("operator-profile-credential-unavailable");
+          }
+        }
+        if (missingNamedCodexCredential(profile, profile.base_url, credentials)) {
+          await store.completeUnitRun(claimed.id, "waiting_resources", [], "operator-codex-credential-required", claimId);
+          return;
+        }
       }
       const sources = projectId ? await store.listProjectSources(projectId) : [];
       if (project && sources.length && this.options.prepareSources) {
@@ -1296,9 +1315,10 @@ export class AsyncOperatorCoordinator {
       const environment = Object.values(credentials);
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn, this.options.factoryRoot);
       const providerBase = delegation?.baseUrl ?? profile.base_url ?? "";
-      const receipt = await store.getUnitCheckpointReceipt(claimed.id);
+      const continuingProgram = Boolean(program?.describe() && !program.describe()?.previousAttempt);
+      const receipt = continuingProgram ? undefined : await store.getUnitCheckpointReceipt(claimed.id);
       const checkpointRoot = this.options.deepSeekCheckpointRoot;
-      const shared = definition.id === "deepseek-harness" && profile.image && checkpointRoot ? this.options.deepSeekHandoff : undefined;
+      const shared = !continuingProgram && definition.id === "deepseek-harness" && profile.image && checkpointRoot ? this.options.deepSeekHandoff : undefined;
       const drained = !receipt && shared && checkpointRoot ? await store.getDrainedUnitCheckpoint(claimed.id) : undefined;
       const handoff = shared && profile.image
         ? new DeepSeekCheckpointHandoffRun(store, shared, claimed.id, claimId, profile.image, receipt,
@@ -1307,7 +1327,7 @@ export class AsyncOperatorCoordinator {
       const checkpoint = receipt?.source ?? drained;
       if (checkpoint && (!handoff || checkpoint.scope.sessionId !== execution.resumeId)) throw new Error("operator-session-handoff-receipt-unavailable");
       if (handoff && recovering && !checkpoint) throw new Error("operator-session-handoff-checkpoint-unavailable");
-      const resuming = recovering || Boolean(checkpoint);
+      const resuming = !continuingProgram && (recovering || Boolean(checkpoint));
       if (resuming && (!definition.supportsResume || !execution.resumeId)) throw new Error("operator-session-checkpoint-unavailable");
       await verifyOwnership();
       const permissionFeedback = await store.getOperatorPermissionFeedback(claimed.id);
@@ -1332,10 +1352,10 @@ export class AsyncOperatorCoordinator {
         mailbox = openOperatorMailbox(async (args) => {
           await verifyOwnership();
           const safe = redactCredentialValues(args, environment) as Record<string, unknown>;
-          signalWaiting = await this.reportSignal(unit, claimed, safe, "harness", claimId, machineOutputs);
-        }, calls, tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, verifyOwnership,
+          signalWaiting = await this.reportSignal(unit, claimed, safe, program?.active ? "script" : "harness", claimId, machineOutputs);
+        }, program ? program.wrap(calls) : calls, tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, verifyOwnership,
           (value) => redactCredentialValues(value, environment) as string)),
-          () => { if (signalWaiting) void turn.close(); });
+          () => { if (signalWaiting || program?.yielding) void turn.close(); });
       }
       const requirements = developer ? unit.metadata.requirements : project?.metadata.requirements;
       const platformContractRoot = mailbox && writePlatformContract(join(mailbox.root, "platform"), "operator");
@@ -1343,148 +1363,188 @@ export class AsyncOperatorCoordinator {
       if (skills && selectedSkills.length && platformContractRoot) {
         await skills.stage(platformContractRoot, selectedSkills, Boolean(profile.image));
       }
-      const session = await turn.start(transport, {
-        task: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerTask" : "operator.task", { runId: claimed.runId, operator: unit.name, projectId: projectId ?? "" })
-          + (typeof requirements === "string" && requirements.trim()
-            ? "\n" + promptText(getActivePlatformSettings().promptLocale, "operator.requirements", { requirements: requirements.trim() }) : "") + "\n" + JSON.stringify({
-          projectSources: sourceMounts?.facts ?? (project ? projectSourceFacts({ ...project, sources }, !profile.image) : []),
-          materials: context,
-          productionTask: await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
-          runtimeRevision: revision,
-          ...(permissionFeedback.length ? { permissionFeedback } : {}),
-          ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),
-          ...(resourceBindings.length ? { resourceBindings } : {}),
-        }),
-        contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
-          + (mailbox ? " " + operatorMachineContract + " " + operatorToolsContract : "")
-          + (skills ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.experience") : "")
-          + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
-          + (selectedSkills.some(skill => skill.trial) ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.skillTrial") : "")
-          + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
-          + (resuming ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.resume")}` : "")
-          ,
-        model,
-        resumeId: definition.supportsResume ? execution.resumeId : undefined,
-        requireSessionResume: resuming,
-        continueTruncatedText: true,
-        requireModelSelection: explicitModel,
-        thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,
-        contextTokens: profileNumber(profile, "context_tokens", 256000),
-        cwd: !profile.image && mailbox ? machineWorkspace ?? mailbox.root : this.options.cwd ?? harnessControlPlaneRoot,
-        containerImage: typeof profile.image === "string" ? profile.image : undefined,
-        network,
-        allowOperatorBridge: network === "bridge",
-        egressBaseUrl: providerBase,
-        delegatedModelPort: delegation?.containerPort,
-        operatorWritableWorkspace: profile.harness_access === "full_container" || Boolean(profile.image && stage),
-        operatorHarnessAccess: profile.harness_access === "full_container" ? "full_container" : "standard",
-        operatorMailbox: mailbox?.root,
-        machineWorkspace,
-        platformContractRoot,
-        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase),
-        },
-        projectSources: profile.image ? sourceMounts?.mounts : undefined,
-        operatorSandboxGrant: sandboxGrant,
-        operatorPermissionActive: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
-        operatorSandboxMounts: sandboxMounts,
-        materialFiles: profile.image && stage ? { inputs: mounted?.mounts ?? [] } : undefined,
-        ...(definition.id === "deepseek-harness" && profile.image && this.options.deepSeekCheckpointRoot ? {
-          deepSeekOperatorCheckpoint: {
-            root: this.options.deepSeekCheckpointRoot,
-            unitRunId: claimed.id,
-            claimId,
-            binding: [profile.id, profile.image, model, revision?.id ?? ""],
-            required: recovering,
-            engineId: execution.checkpointEngine,
-            bindEngine: (engineId) => store.bindUnitCheckpointEngine(claimed.id, claimId, engineId),
-            verifyClaim: verifyOwnership,
-            handoff,
-          },
-        } : {}),
-      }).catch(async (error) => {
-        const permission = operatorStartupPermission(error, {
-          image: profile.image, network, baseUrl: profile.base_url, grant: sandboxGrant,
-        });
-        if (!permission) throw error;
-        if (signal.aborted) return;
-        const outcome = await store.recordOperatorSignalAndWake({
-          ...permission, runId: claimed.runId, unitRunId: claimed.id, unitId: unit.id,
-          businessSystemId: unit.businessSystemId, projectId, source: "platform",
-          dedupeKey: `operator-startup-network:${claimed.id}:${claimId}`,
-        }, claimId, "waiting-foreman-action");
-        if (!outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
-      });
-      if (!session || signalWaiting) return;
-      if (session.officialSessionId) await store.appendEvent("operator.harness.opened", { runId: claimed.runId,
-        unitRunId: claimed.id, attempt: claimed.attempt, transport: transport instanceof AcpTransport ? "acp" : "official-cli", officialSessionId: session.officialSessionId });
-      if (definition.supportsResume && session.officialSessionId) {
-        await store.saveUnitOfficialSession(claimed.id, claimId, session.officialSessionId);
-        execution.resumeId = session.officialSessionId;
+      const productionTask = { ...await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files }),
+        program: program?.describe() };
+      if (productionTask.program && !productionTask.program.previousAttempt) {
+        for (const receipt of productionTask.receipts) machineOutputs.add(receipt.ref);
       }
-      const redactors = environment.map((credential) => new ForemanReplyRedactor(credential));
-      let finished = false;
-      let failure: string | undefined;
-      for await (const emitted of turn.events(session)) {
-        await verifyOwnership();
-        if (definition.supportsResume && emitted.sessionId && emitted.sessionId !== execution.resumeId) {
-          await store.saveUnitOfficialSession(claimed.id, claimId, emitted.sessionId);
-          execution.resumeId = emitted.sessionId;
-        }
-        const event = redactCredentialValues(emitted, environment) as HarnessEvent;
-        if (skills && selectedSkills.length && platformContractRoot) {
-          await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
-        }
-        if (event.type === "tool.started" || event.type === "tool.finished") {
-          await store.appendEvent(`operator.session.${event.type}`, {
-            runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId,
-            unitRunId: claimed.id, unitId: unit.id, sessionId: session.id,
-            metadata: event.metadata, text: event.text,
+      const driveAgent = async () => {
+        const session = await turn.start(transport, {
+          task: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerTask" : "operator.task", { runId: claimed.runId, operator: unit.name, projectId: projectId ?? "" })
+            + (typeof requirements === "string" && requirements.trim()
+              ? "\n" + promptText(getActivePlatformSettings().promptLocale, "operator.requirements", { requirements: requirements.trim() }) : "") + "\n" + JSON.stringify({
+            projectSources: sourceMounts?.facts ?? (project ? projectSourceFacts({ ...project, sources }, !profile.image) : []),
+            materials: context,
+            productionTask,
+            runtimeRevision: revision,
+            ...(permissionFeedback.length ? { permissionFeedback } : {}),
+            ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),
+            ...(resourceBindings.length ? { resourceBindings } : {}),
+          }),
+          contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
+            + (mailbox ? " " + operatorMachineContract + " " + operatorToolsContract : "")
+            + (skills ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.experience") : "")
+            + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
+            + (selectedSkills.some(skill => skill.trial) ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.skillTrial") : "")
+            + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
+            + (resuming ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.resume")}` : "")
+            ,
+          model,
+          resumeId: definition.supportsResume && !continuingProgram ? execution.resumeId : undefined,
+          requireSessionResume: resuming,
+          continueTruncatedText: true,
+          requireModelSelection: explicitModel,
+          thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,
+          contextTokens: profileNumber(profile, "context_tokens", 256000),
+          cwd: !profile.image && mailbox ? machineWorkspace ?? mailbox.root : this.options.cwd ?? harnessControlPlaneRoot,
+          containerImage: typeof profile.image === "string" ? profile.image : undefined,
+          network,
+          allowOperatorBridge: network === "bridge",
+          egressBaseUrl: providerBase,
+          delegatedModelPort: delegation?.containerPort,
+          operatorWritableWorkspace: profile.harness_access === "full_container" || Boolean(profile.image && stage),
+          operatorHarnessAccess: profile.harness_access === "full_container" ? "full_container" : "standard",
+          operatorMailbox: mailbox?.root,
+          machineWorkspace,
+          platformContractRoot,
+          env: { ...credentials, ...harnessEndpointEnv(definition, providerBase),
+          },
+          projectSources: profile.image ? sourceMounts?.mounts : undefined,
+          operatorSandboxGrant: sandboxGrant,
+          operatorPermissionActive: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
+          operatorSandboxMounts: sandboxMounts,
+          materialFiles: profile.image && stage ? { inputs: mounted?.mounts ?? [] } : undefined,
+          ...(definition.id === "deepseek-harness" && profile.image && this.options.deepSeekCheckpointRoot ? {
+            deepSeekOperatorCheckpoint: {
+              root: this.options.deepSeekCheckpointRoot,
+              unitRunId: claimed.id,
+              claimId,
+              binding: [profile.id, profile.image, model, revision?.id ?? ""],
+              required: recovering,
+              engineId: execution.checkpointEngine,
+              bindEngine: (engineId) => store.bindUnitCheckpointEngine(claimed.id, claimId, engineId),
+              verifyClaim: verifyOwnership,
+              handoff,
+            },
+          } : {}),
+        }).catch(async (error) => {
+          const permission = operatorStartupPermission(error, {
+            image: profile.image, network, baseUrl: profile.base_url, grant: sandboxGrant,
           });
+          if (!permission) throw error;
+          if (signal.aborted) return;
+          const outcome = await store.recordOperatorSignalAndWake({
+            ...permission, runId: claimed.runId, unitRunId: claimed.id, unitId: unit.id,
+            businessSystemId: unit.businessSystemId, projectId, source: "platform",
+            dedupeKey: `operator-startup-network:${claimed.id}:${claimId}`,
+          }, claimId, "waiting-foreman-action");
+          if (!outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
+        });
+        if (!session || signalWaiting || program?.yielding) return;
+        if (session.officialSessionId) await store.appendEvent("operator.harness.opened", { runId: claimed.runId,
+          unitRunId: claimed.id, attempt: claimed.attempt, transport: transport instanceof AcpTransport ? "acp" : "official-cli", officialSessionId: session.officialSessionId });
+        if (definition.supportsResume && session.officialSessionId) {
+          await store.saveUnitOfficialSession(claimed.id, claimId, session.officialSessionId);
+          execution.resumeId = session.officialSessionId;
         }
-        if (emitted.type === "text.delta" && emitted.text) {
-          const safe = redactForemanText(redactors.reduce((text, redactor) => redactor.write(text), emitted.text));
-          if (safe) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: safe });
+        const redactors = environment.map((credential) => new ForemanReplyRedactor(credential));
+        let finished = false;
+        let failure: string | undefined;
+        for await (const emitted of turn.events(session)) {
+          await verifyOwnership();
+          if (definition.supportsResume && emitted.sessionId && emitted.sessionId !== execution.resumeId) {
+            await store.saveUnitOfficialSession(claimed.id, claimId, emitted.sessionId);
+            execution.resumeId = emitted.sessionId;
+          }
+          const event = redactCredentialValues(emitted, environment) as HarnessEvent;
+          if (skills && selectedSkills.length && platformContractRoot) {
+            await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
+          }
+          if (event.type === "tool.started" || event.type === "tool.finished") {
+            await store.appendEvent(`operator.session.${event.type}`, {
+              runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId,
+              unitRunId: claimed.id, unitId: unit.id, sessionId: session.id,
+              metadata: event.metadata, text: event.text,
+            });
+          }
+          if (emitted.type === "text.delta" && emitted.text) {
+            const safe = redactForemanText(redactors.reduce((text, redactor) => redactor.write(text), emitted.text));
+            if (safe) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: safe });
+          }
+          if (event.type === "record") {
+            failure = "operator-direct-product-forbidden";
+            break;
+          }
+          if (event.type === "secret.request") {
+            if (!projectId) { failure = "developer-operator-secret-requires-project"; break; }
+            const metadata = event.metadata ?? {};
+            const name = metadata.name;
+            if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) failure = "official-harness-secret-request-invalid";
+            else if (requested.size < 32) requested.set(name, typeof metadata.purpose === "string" ? metadata.purpose : undefined);
+          }
+          if (event.type === "operator.signal"
+            && await this.reportSignal(unit, claimed, { text: event.text, ...event.metadata }, "harness", claimId, machineOutputs)) {
+            await turn.close();
+            return;
+          }
+          if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
+            failure = harnessFailurePayload(event);
+            break;
+          }
+          if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
         }
-        if (event.type === "record") {
-          failure = "operator-direct-product-forbidden";
-          break;
-        }
-        if (event.type === "secret.request") {
-          if (!projectId) { failure = "developer-operator-secret-requires-project"; break; }
-          const metadata = event.metadata ?? {};
-          const name = metadata.name;
-          if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) failure = "official-harness-secret-request-invalid";
-          else if (requested.size < 32) requested.set(name, typeof metadata.purpose === "string" ? metadata.purpose : undefined);
-        }
-        if (event.type === "operator.signal"
-          && await this.reportSignal(unit, claimed, { text: event.text, ...event.metadata }, "harness", claimId, machineOutputs)) {
-          await turn.close();
+        if (program?.yielding) return;
+        await verifyOwnership();
+        if (session.reportedCost && !await store.recordHarnessCostReceipt("operator", claimed.id, claimId, session.reportedCost)) return;
+        const tail = redactors.reduce((text, redactor) => redactor.write(text) + redactor.finish(), "");
+        if (tail) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: tail });
+        const drainedSessionId = requested.size && finished && !failure ? execution.resumeId : undefined;
+        if (handoff && drainedSessionId) await handoff.markDrained(drainedSessionId);
+        await turn.close();
+        signal.throwIfAborted();
+        if (requested.size) {
+          if (handoff && drainedSessionId) await handoff.publish(drainedSessionId);
+          await waitForResources();
           return;
         }
-        if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
-          failure = harnessFailurePayload(event);
-          break;
+        if (program?.unresolved && (!finished || failure || !machineOutputs.size ||
+          productionTask.outstanding && machineOutputs.size === productionTask.receipts.length)) {
+          signalWaiting = await this.reportSignal(unit, claimed, program.unresolved, "harness", claimId, machineOutputs);
+          return;
         }
-        if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
+        if (!finished || failure) {
+          await store.completeUnitRun(claimed.id, "failed", [...machineOutputs], failure ?? "official-harness-did-not-finish", claimId);
+          return;
+        }
+        signal.throwIfAborted();
+        await store.completeUnitRun(claimed.id, "completed", [...machineOutputs], undefined, claimId);
+      };
+      if (!program?.ready && !program?.finished) {
+        try { await driveAgent(); }
+        catch (cause) {
+          if (!program?.yielding) {
+            if (!program?.unresolved || signalWaiting || signal.aborted) throw cause;
+            signalWaiting = await this.reportSignal(unit, claimed, program.unresolved, "harness", claimId, machineOutputs);
+            return;
+          }
+        }
+        if (!program?.yielding) return;
+      }
+      if (signalWaiting) return;
+      await verifyOwnership();
+      if (!program || !mailbox || !platformContractRoot) throw new Error("operator-program-runtime-unavailable");
+      await turn.closeForRestart();
+      delegation?.close();
+      delegation = undefined;
+      if (!program.finished) {
+        const status = await runManagedProgram(program, signal, {
+          container: Boolean(profile.image), provider: this.options.scriptProvider, mailbox: mailbox.root,
+          contract: platformContractRoot, sources: sourceMounts?.mounts, materials: mounted?.mounts,
+          projectId, task: { ...productionTask, projectSources: sourceMounts?.facts, permissionFeedback, questionAnswers },
+        });
+        if (status !== "completed") return "repair";
       }
       await verifyOwnership();
-      if (session.reportedCost && !await store.recordHarnessCostReceipt("operator", claimed.id, claimId, session.reportedCost)) return;
-      const tail = redactors.reduce((text, redactor) => redactor.write(text) + redactor.finish(), "");
-      if (tail) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: tail });
-      const drainedSessionId = requested.size && finished && !failure ? execution.resumeId : undefined;
-      if (handoff && drainedSessionId) await handoff.markDrained(drainedSessionId);
-      await turn.close();
-      signal.throwIfAborted();
-      if (requested.size) {
-        if (handoff && drainedSessionId) await handoff.publish(drainedSessionId);
-        await waitForResources();
-        return;
-      }
-      if (!finished || failure) {
-        await store.completeUnitRun(claimed.id, "failed", [...machineOutputs], failure ?? "official-harness-did-not-finish", claimId);
-        return;
-      }
-      signal.throwIfAborted();
       await store.completeUnitRun(claimed.id, "completed", [...machineOutputs], undefined, claimId);
     } catch (error) {
       if (!signal.aborted) {

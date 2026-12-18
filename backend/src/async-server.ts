@@ -1,3 +1,4 @@
+import { readOperatorPrograms } from "./operator-program";
 import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
@@ -3382,14 +3383,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           canCancelExternalWait: !mailboxRequest && roleAllowed("foreman") });
         const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
         const unitIds = units.map(unit => unit.id);
-        const [evidence, skillHistory, bindings] = await Promise.all([
+        const [evidence, skillHistory, bindings, programs] = await Promise.all([
           readDispatchEvidence(business.db, run.id, unitIds),
           readOperatorSkillHistory(business.db, unitIds),
           readRunBindings(business.db, run.id, unitIds),
+          readOperatorPrograms(business.db, unitIds),
         ]);
         return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
           id, unitId, status, error, attempt, ...bindings.get(id), wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
            ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
+           ...(programs.has(id) && { programHistory: programs.get(id) }),
         })) });
       }
       const cancelFaultWaitPath = /^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait\/cancel$/.exec(url.pathname);
