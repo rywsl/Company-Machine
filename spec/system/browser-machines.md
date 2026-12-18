@@ -34,9 +34,9 @@
 
 ## 3. 接口
 
-工位可从随附的 `machine.mjs` 导入 `createBrowseReview({scope,limit,checkpoint})`。调用方按项目、站点、主题和关注点划定范围，并传入本轮详情预算。`offer` 接收当前可见的候选，按稳定字符串 id、去除常见推广参数的链接及调用方提供的同一事实 key 去重。保留业务查询参数及片段路由。`choose(id, reason)` 只允许从本轮候选选一项并说明缺少的证据，随后清空候选。再次选取前要重新核对当前可见内容。未选择的候选仍可出现在下一轮。
+工位可从随附的 `machine.mjs` 导入 `createBrowseReview({scope,checkpoint})`，按项目、站点、主题和关注点划定范围。`offer` 对当前可见候选按稳定字符串 id、去除常见推广参数的链接及同一事实 key 去重，保留业务查询参数及片段路由。带 parentId 的评论或回复按父项与子项标识区分，同一页面的不同讨论可分别选读。
 
-`checkpoint()` 仅保留范围摘要、预算和已选标识摘要。恢复拒绝不同范围并保留已消耗的额度。选择记录不代表已访问、获得授权或已交付。辅助方法不访问站点，调用方仍须核验当前授权、限制、业务预算和回执。
+Operator 根据问题和证据缺口调用 `choose(id, reason, parentId?)`，同一批可连续选择。用 `duplicates()` 保留供复核的相似项，`revisit(item, reason)` 按当前已提供的原始条目返回，允许核实反例及新证据。下一次 `offer` 替换可选条目。默认无篇数、页数、排名和评论数限制。`checkpoint()` 保留范围摘要及已选标识摘要，恢复拒绝不同范围。兼容操作要求中显式指定的 `limit` 和旧断点的明确预算。交付数量不决定阅读范围。选择记录不代表已访问、获得授权或已交付。辅助方法不访问站点，调用方仍须核验当前授权、限制和回执。
 
 脚本通过 `browserPage` 绑定已授权的会话，或带原输入和请求标识的暂停 Machine。可观察页面、等待元素、调用页面脚本、订阅变化，也可通过 `browser.session.batch` 或 `machine.browser.batch` 批量执行。批次预先验证 1 至 16 个动作，单次持有同一租约，逐项复查权限。30 秒内不再启动到期后的动作，结果总量不超过 768 KiB，返回各步耗时。失败停止后续操作，已产生的外部效果仍须核对回执。
 
@@ -104,6 +104,7 @@
 - 验收：`backend/tests/browser-machine.test.ts#session batches share one lease and stop at revocation, timeout or oversized output`
 - 验收：`backend/tests/operator-machine-client.test.ts#browser SDK keeps the session or paused call fixed across compact operations`
 - 验收：`backend/tests/operator-machine-client.test.ts#interactive browse review chooses one visible candidate and restores scoped deduplication without network access`
+- 验收：`backend/tests/operator-machine-client.test.ts#the Operator can follow several leads, comments and counterexamples without a default reading cap`
 
 - 验收：`backend/tests/browser-authorization.test.ts#an ordinary browser request issues one scoped card and only its live attempt may resume after login`
 

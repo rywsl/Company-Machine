@@ -144,6 +144,8 @@ test("interactive browse review chooses one visible candidate and restores scope
     assert.throws(() => review.choose("copy", "duplicate"));
     assert.throws(() => review.choose("one", "   "));
     assert.deepEqual(review.choose("one", "verify API version"), {item:one,reason:"verify API version",remaining:1});
+    assert.throws(() => review.choose("one", "already selected"));
+    review.offer([fresh]);
     assert.throws(() => review.choose("two", "stale"));
     const checkpoint = JSON.parse(JSON.stringify(review.checkpoint()));
     assert.doesNotMatch(JSON.stringify(checkpoint), /private focus|original|public.example|API version/);
@@ -166,6 +168,45 @@ test("interactive browse review chooses one visible candidate and restores scope
   `, ({op}) => { calls.push(op); throw Error("Unexpected request"); });
   expect(calls).toEqual([]);
   expect(result.result.count).toBe(2);
+});
+
+test("the Operator can follow several leads, comments and counterexamples without a default reading cap", async () => {
+  const result = await guest(`
+    import { strict as assert } from "node:assert";
+    import { createBrowseReview } from "./machine.mjs";
+    const scope = "project/site/topic";
+    const review = createBrowseReview({ scope });
+    const leads = ["a","b","c","d"].map(id => ({id, url:"https://public.example/" + id, key:"topic "+id}));
+    const similar = { id:"source-2", key:"topic a", title:"A conflicting account" };
+    assert.deepEqual(review.offer([...leads, similar]), leads);
+    for (const lead of leads) {
+      const picked = review.choose(lead.id, "compare independent sources");
+      assert.equal(picked.remaining, undefined);
+      assert.equal(picked.item.id, lead.id);
+    }
+    assert.deepEqual(review.duplicates(), [similar]);
+    assert.throws(() => review.revisit({id:"unoffered"},"unverified"));
+    assert.deepEqual(review.revisit({...similar,title:"altered"},"check conflicting date").item, similar);
+    assert.throws(() => review.revisit(similar,"repeat"));
+    const checkpoint = JSON.parse(JSON.stringify(review.checkpoint()));
+    assert.equal("limit" in checkpoint, false);
+    const resumed = createBrowseReview({ scope, checkpoint });
+    const comments = [
+      { id:"c1", parentId:"a", url:leads[0].url },
+      { id:"c2", parentId:"a", url:leads[0].url },
+      { id:"reply", parentId:"c1", url:leads[0].url },
+      { id:"c1", parentId:"b", url:leads[1].url },
+    ];
+    assert.deepEqual(resumed.offer([...leads, ...comments]), comments);
+    assert.throws(() => resumed.choose("c1","ambiguous"));
+    for (const item of comments) {
+      assert.deepEqual(resumed.choose(item.id,"compare feedback",item.parentId).item,item);
+    }
+    assert.deepEqual(resumed.offer(comments), []);
+    assert.deepEqual(resumed.duplicates(), comments);
+    script.finish({status:"completed",result:{read:resumed.checkpoint().selections.length}});
+  `, () => { throw Error("Selection must not access the network"); });
+  expect(result.result.read).toBe(9);
 });
 
 test("browser SDK keeps the session or paused call fixed across compact operations", { timeout: 15_000 }, async () => {
