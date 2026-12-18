@@ -3,6 +3,11 @@ declare module "*.mrl" {
   export default source;
 }
 
+declare module "*.md" {
+  const source: string;
+  export default source;
+}
+
 declare module "*/deploy/harness/deepseek-ptc-types.mjs" {
   export function stripTypeScriptTypes(source: string): string;
 }

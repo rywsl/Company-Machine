@@ -8,7 +8,8 @@ import { decodeAcpLine } from "../src/acp";
 import { SqliteStore } from "../src/db";
 import { request } from "../src/legacy/factoryctl";
 import { createMaterialFileStage } from "../src/material-files";
-import { operatorSkillManifest, OperatorSkills } from "../src/operator-skills";
+import { operatorSkillManifest, OperatorSkills, readOperatorSkillHistory } from "../src/operator-skills";
+import { openOperatorMailbox, writePlatformContract } from "../src/platform-contract";
 import { LocalBlobProvider } from "../src/providers";
 
 test("an Operator writes independent skills, verifies Bun use on real business outputs, and offers a scoped copy", async () => {
@@ -45,7 +46,7 @@ test("an Operator writes independent skills, verifies Bun use on real business o
       const file = entry.files[0].path;
       const artifactPath = join(options.platformContractRoot!, ...file.split("/"));
       expect(await Bun.file(artifactPath).text()).toBe(src);
-      // This is test-owned source. Production never spawns saved files on the host.
+      // Execute only the test's own fixture.
       const bun = Bun.spawn([process.execPath, artifactPath, JSON.stringify({ name: "睿" })], { stdout: "pipe" });
       expect((await new Response(bun.stdout).text()).trim()).toBe("睿");
       expect(await bun.exited).toBe(0);
@@ -96,6 +97,129 @@ test("an Operator writes independent skills, verifies Bun use on real business o
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+function programFixture() {
+  const root = mkdtempSync(join(tmpdir(), "mao-skill-program-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const skills = new OperatorSkills(store.db, new LocalBlobProvider(root), () => store.timestamp());
+  const run = (id: string) => {
+    const scope = { unitId: "unit", businessSystemId: "business", attempt: 1, runId: id, unitRunId: id };
+    store.db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,attempt,created_at,updated_at) VALUES(?,?,?,'running',1,?,?)")
+      .run(id, id, scope.unitId, store.timestamp(), store.timestamp());
+    return scope;
+  };
+  const save = async (scope: ReturnType<typeof run>, value: number) => {
+    const result = await skills.mailbox(scope, "operator.skill.save", {
+      key: "report", summary: "Compute the result", applicability: "Only when the input is numeric",
+      files: [
+        { path: "SKILL.md", content: "Run main.ts with the supplied parameters" },
+        { path: "main.ts", content: 'import { value } from "./lib/value.ts"; console.log(value);' },
+        { path: "lib/value.ts", content: "export const value = " + value },
+      ],
+    }, async () => {}, value => value);
+    return (result as { versionId: string }).versionId;
+  };
+  const finish = async (scope: ReturnType<typeof run>, accepted: boolean) => {
+    store.db.query("INSERT INTO operator_programs(unit_run_id,attempt,revision,status,updated_at,snapshot) VALUES(?,1,1,'completed',?,?)")
+      .run(scope.unitRunId, store.timestamp(), "fixture");
+    store.db.query("UPDATE unit_runs SET status=?,outputs=?,accepted_output_contract=? WHERE id=?")
+      .run(accepted ? "completed" : "failed", accepted ? '["artifact://accepted"]' : "[]", accepted ? "accepted" : null, scope.unitRunId);
+    await skills.finish(scope);
+  };
+  return { skills, store, run, save, finish, root, close() { store.close(); rmSync(root, { recursive: true, force: true }); } };
+}
+
+test("local and container Operators share verified script bundles and promote only independent accepted trials", async () => {
+  const { skills, store, run, save, finish, root, close } = programFixture();
+  try {
+    const source = run("source");
+    await skills.select(source, false);
+    const draft = await save(source, 1);
+    expect(await skills.scriptBundle(source, draft)).toMatchObject({ trial: false, versionId: draft, entry: "main.ts" });
+    await skills.recordScriptUse(source, draft, "main.ts", true);
+    await finish(source, true);
+    expect((await skills.list(source)).heads[0].versionId).toBeNull();
+    const history = await readOperatorSkillHistory(store.db, [source.unitRunId]);
+    expect(history.get(source.unitRunId)?.[0].used[0]).toMatchObject({ versionId: draft, evidence: { kind: "managed-script", success: true } });
+
+    const next = run("next");
+    const local = await skills.select(next, false);
+    expect(local).toMatchObject([{ trial: true, version: { id: draft } }]);
+    expect(await skills.select(next, true)).toEqual(local);
+    const stage = join(root, "mounted");
+    await skills.stage(stage, local, false);
+    const entry = join(stage, "operator-skills", "report", "main.ts");
+    const child = Bun.spawn([process.execPath, "--no-env-file", entry], { stdout: "pipe" });
+    expect(await new Response(child.stdout).text()).toBe("1\n");
+    expect(await child.exited).toBe(0);
+    expect((await skills.scriptBundle(next, draft, "main.ts")).files).toHaveLength(3);
+    await expect(skills.scriptBundle(next, draft, "../main.ts")).rejects.toThrow("OPERATOR_SKILL_ENTRY_UNAVAILABLE");
+    await expect(skills.scriptBundle(next, draft, "SKILL.md")).rejects.toThrow("OPERATOR_SKILL_ENTRY_UNAVAILABLE");
+    await expect(skills.scriptBundle({ ...next, businessSystemId: "foreign" }, draft)).rejects.toThrow("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+    await expect(skills.scriptBundle({ ...next, runId: "wrong" }, draft)).rejects.toThrow("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+    const parallel = run("parallel");
+    expect(await skills.select(parallel, false)).toEqual([]);
+    await expect(skills.scriptBundle(parallel, draft)).rejects.toThrow("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+    await skills.recordScriptUse(next, draft, "main.ts", true);
+    await skills.finish(next);
+    expect((await skills.list(next)).heads[0].versionId).toBeNull();
+    await finish(next, true);
+    expect((await skills.list(next)).heads[0].versionId).toBe(draft);
+    expect(await skills.select(run("stable"), false)).toMatchObject([{ trial: false, version: { id: draft } }]);
+    const corrupt = new OperatorSkills(store.db, Object.assign(new LocalBlobProvider(root), {
+      get: async () => new Uint8Array([1]),
+    }), () => store.timestamp());
+    await expect(corrupt.scriptBundle(next, draft)).rejects.toThrow("OPERATOR_SKILL_BLOB_MISMATCH");
+  } finally { close(); }
+});
+
+test("a repaired draft cannot promote a failed managed program or bypass the business gate", async () => {
+  const { skills, run, save, finish, close } = programFixture();
+  try {
+    const initial = await save(run("source"), 1);
+    const trial = run("trial");
+    const selected = await skills.select(trial, false);
+    await skills.recordScriptUse(trial, initial, "main.ts", false);
+    const repair = await save(trial, 2);
+    await skills.recordScriptUse(trial, repair, "main.ts", true);
+    const attempt = (await skills.list(trial)).versions.find(v => v.id === initial);
+    expect(attempt?.trial?.evidence).toMatchObject({ kind: "managed-script", success: false });
+    expect(await skills.select(trial, false)).toEqual(selected);
+    await finish(trial, true);
+    const afterRepair = await skills.list(trial);
+    expect(afterRepair.heads[0].versionId).toBeNull();
+    expect(afterRepair.versions.find(v => v.id === initial)?.trial?.outcome).toBe("unverified");
+    const unaccepted = run("no-output");
+    expect(await skills.select(unaccepted, false)).toMatchObject([{ trial: true, version: { id: repair } }]);
+    await skills.recordScriptUse(unaccepted, repair, "main.ts", true);
+    await finish(unaccepted, false);
+    expect((await skills.list(unaccepted)).heads[0].versionId).toBeNull();
+  } finally { close(); }
+});
+
+test("Operator methodology and script receipts support event-driven handoff", async () => {
+  let yielded = 0;
+  const mailbox = openOperatorMailbox(undefined, async (op, args) => {
+    if (op === "operator.script.start" && !args.versionId) throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+    return { accepted: args.accepted !== false, op };
+  }, undefined, undefined, () => { yielded++; });
+  try {
+    const contract = writePlatformContract(join(mailbox.root, "platform"), "operator");
+    const methodology = readFileSync(join(contract, "contract", "skills.md"), "utf8");
+    for (const term of ["name: mao-operator", "operator.skill.save", "operator.script.start", "needs_agent", "rate_limit", "resumeFrom"]) {
+      expect(methodology).toContain(term);
+    }
+    const call = (op: string, args: Record<string, unknown> = {}) =>
+      request("operator.script." + op, args, { ctl: mailbox.root, pollIntervalMs: 10, timeoutMs: 3000 });
+    expect(await call("start")).toMatchObject({ ok: false, error: { code: "OPERATOR_SKILL_VERSION_UNAVAILABLE" } });
+    expect(await call("resume", { accepted: false })).toMatchObject({ ok: true, result: { accepted: false } });
+    expect(await call("progress")).toMatchObject({ ok: true });
+    expect(yielded).toBe(0);
+    expect(await call("start", { versionId: "fixture" })).toMatchObject({ ok: true, result: { accepted: true } });
+    expect(await call("resume")).toMatchObject({ ok: true, result: { accepted: true } });
+    expect(yielded).toBe(2);
+  } finally { await mailbox.stop(); mailbox.remove(); }
 });
 
 test("Operator guidance accepts SKILL.md and rejects colliding paths", async () => {
