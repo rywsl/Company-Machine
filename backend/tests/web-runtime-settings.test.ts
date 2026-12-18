@@ -439,10 +439,19 @@ if (chrome) {
     await page.click(".workarea-row");
     await page.waitForSelector(".workarea-compose-page .compose-head-context");
     const mention = ".workarea-compose-page .compose-head .ask-foreman-btn";
-    expect(await page.$eval(mention, button => {
-      const title = button.nextElementSibling;
-      return title?.matches("h1") && button.getBoundingClientRect().right <= title.getBoundingClientRect().left;
-    })).toBe(true);
+    for (const width of [390, 1440]) {
+      await page.setViewport({ width, height: 900 });
+      const position = await page.$eval(".workarea-compose-page .compose-head", head => {
+        const at = head.querySelector(".ask-foreman-btn")!.getBoundingClientRect();
+        const title = head.querySelector("h1")!.getBoundingClientRect();
+        const back = head.querySelector(".text-button")!;
+        const edge = document.elementFromPoint(at.left + at.width / 2, back.getBoundingClientRect().bottom - 1);
+        return { leftGap: title.left - at.right, topOffset: at.top - title.top, height: at.height, backReachable: back.contains(edge) };
+      });
+      expect(position.leftGap).toBeGreaterThanOrEqual(0);
+      expect(Math.abs(position.topOffset)).toBeLessThan(position.height / 2);
+      expect(position.backReachable).toBe(true);
+    }
     let posts = 0;
     page.on("request", request => {
       if (request.method() === "POST" && new URL(request.url()).pathname === "/api/web/talk") posts++;

@@ -1289,12 +1289,14 @@ button:disabled {
 }
 .workarea-compose-page .page-reference-title > .ask-foreman-btn {
   position: relative;
+  align-self: flex-start;
+  margin-top: 6px;
 }
-/* Extend the hit area into the gutter without covering the title. */
+/* Extend into the gutter and down, clear of the back button above. */
 .workarea-compose-page .page-reference-title > .ask-foreman-btn::after {
   content: "";
   position: absolute;
-  inset: -8px -2px -8px -18px;
+  inset: -4px -2px -12px -18px;
 }
 .compose-head-context-row {
   position: relative;
