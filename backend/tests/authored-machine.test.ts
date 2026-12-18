@@ -18,6 +18,8 @@ import { closeAsyncStorage, createAsyncStorageProviders, type AsyncStorageProvid
 import type { BusinessUnit, Project } from "../src/models";
 import { prepareProjectSources, type PrepareProjectSources } from "../src/project-source-mounts";
 import { operatorMachines } from "../src/operator-machines";
+import { OperatorProgram } from "../src/operator-program";
+import { OperatorSkills } from "../src/operator-skills";
 import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from "../src/platform-contract";
 import { inlineResourceConnection } from "../src/external-resource-types";
 import { MachinePostgres, managedMachinePostgresSettings } from "../src/machine-postgres";
@@ -338,6 +340,75 @@ function fixtureProvider(onFirstExec?: () => Promise<void>): ContainerProvider {
   } as ContainerProvider;
 }
 
+test("program files are scoped to one UnitRun and bind ordered verified inputs to Machine calls", { timeout: 30_000 }, async () => {
+  for (const mode of ["sync", "async"]) {
+    const source = await sourceDirectory();
+    const root = mkdtempSync(join(tmpdir(), "mao-program-files-"));
+    const store = mode === "sync" ? new SqliteStore(":memory:", ":memory:")
+      : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+    try {
+      await Bun.write(join(source.path, "entry.ts"), `
+        import { statSync } from "node:fs";
+        export default async ({ input, programFiles, reviewFiles }) => {
+          if (reviewFiles) throw Error("Unexpected reviewer input");
+          const files = [];
+          for (const file of programFiles ?? []) {
+            const bytes = new Uint8Array(await Bun.file(file.localPath).arrayBuffer());
+            files.push({ ...file, count: bytes.length, first: bytes[0], writable: Boolean(statSync(file.localPath).mode & 0o222) });
+          }
+          return { output: { input, files } };
+        };`);
+      const businessSystemId = (await store.createBusinessSystem({ name: "Work" })).id;
+      const project = store instanceof SqliteStore ? store.createIntake({ business_system_id: businessSystemId, name: "Work", skip_default_units: true })
+        : await store.createProject({ businessSystemId, name: "Work" });
+      const op = await store.createBusinessUnit({ businessSystemId, projectId: project.id, id: "op", name: "Worker",
+        kind: "operator", status: "ready", metadata: {} });
+      const service = await store.createBusinessUnit({ businessSystemId, projectId: project.id, id: "processor", name: "Read",
+        kind: "machine", status: "ready", machineRef: previousRef, metadata: machine.metadata });
+      await store.db.query("INSERT INTO project_sources(id,project_id,kind,file_ref,metadata,created_at) VALUES(?,?,?,?,?,?)")
+        .run("source", project.id, "uploaded_file", previousRef, JSON.stringify({ format: authoredProjectSourceFormat }), now);
+      const run = store instanceof SqliteStore ? store.createBusinessRun(businessSystemId)! : await store.createBusinessRun({ businessSystemId });
+      const attempt = (store instanceof SqliteStore
+        ? store.claimUnitRun(run.id, op.id, "owner", { token: "owner", scope: "test", pid: process.pid })
+        : await store.claimUnitRun(run.id, op.id, "owner"))!;
+      const scope = { businessSystemId, runId: run.id, unitRunId: attempt.id, unitId: op.id, attempt: attempt.attempt };
+      const blob = new LocalBlobProvider(root);
+      const program = new OperatorProgram({ scope, db: store.db, now: () => new Date(), skills: new OperatorSkills(store.db, blob, () => now),
+        claim: store instanceof SqliteStore ? { owner: "owner" } : { session: "owner" }, verify: async () => {}, event: () => {}, redact: v => v });
+      const state = store instanceof SqliteStore ? syncAuthoredMachineState(store.db) : asyncAuthoredMachineState(store.db);
+      const runtime = new AuthoredMachineRuntime({ provider: () => new LocalProvider(), prepareSources: source.prepare, state, reviewBlob: blob });
+      const call = program.wrap(operatorMachines(runtime, store, op, attempt, "owner", () => true, () => {}));
+      const put = (value: number) => call("operator.script.put", { data: Buffer.from(new Uint8Array(300_000).fill(value)).toString("base64") }, "block") as
+        Promise<{ digest: string; size: number }>;
+      const a = await put(17);
+      const b = await put(42);
+      const input = { programFiles: [a] };
+      const invoke = (programFiles?: unknown, requestId = "read", extra = {}) =>
+        call("machine.call", { machineId: service.id, input, requestId, programFiles, ...extra }, requestId);
+      expect(await invoke(undefined, "legacy")).toEqual({ output: { input, files: [] } });
+      const result = await invoke([a, b, a]) as { output: { files: Array<{ localPath: string }> } };
+      expect(result.output.files).toMatchObject([a,b,a].map((file,i) => ({...file, path: "program-" + (i+1),
+        count: 300_000, first: i === 1 ? 42 : 17, writable: false })));
+      for (const file of result.output.files) expect(existsSync(file.localPath)).toBe(false);
+      expect(await invoke([a,b,a])).toEqual(result);
+      await expect(invoke([b,a,a])).rejects.toHaveProperty("code","AUTHORED_MACHINE_CALL_CONFLICT");
+      await expect(invoke()).rejects.toHaveProperty("code","AUTHORED_MACHINE_CALL_CONFLICT");
+      const foreignDigest = await blob.put(new Uint8Array([9]));
+      await store.db.query("INSERT INTO operator_program_files(unit_run_id,digest,size) VALUES(?,?,?)").run("other", foreignDigest, 1);
+      for (const invalid of [[], [{digest:foreignDigest,size:1}], [{...a,size:2}], [{...a,path:"../bad"}], Array(65).fill(a)]) {
+        await expect(invoke(invalid,"invalid")).rejects.toHaveProperty("code","AUTHORED_MACHINE_PROGRAM_FILE");
+      }
+      await expect(invoke([a], "trial", { revisionId: "test" })).rejects.toHaveProperty("code","AUTHORED_MACHINE_PROGRAM_FILE");
+      await Bun.write(blob.blobPath(a.digest), new Uint8Array(a.size));
+      await expect(invoke([a], "corrupt")).rejects.toHaveProperty("code","AUTHORED_MACHINE_PROGRAM_FILE");
+    } finally {
+      await store.close();
+      source.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("shared production registers only in the caller project and retry reuses the original proof", async () => {
   for (const mode of ["sync", "async"]) {
     const files = await sourceDirectory();
@@ -380,6 +451,8 @@ test("shared production registers only in the caller project and retry reuses th
         }, token) };
       };
       const first = await start("one");
+      await expect(first.invoke({ programFiles: [{digest: previousRef.slice(6), size: 1}] }))
+        .rejects.toHaveProperty("code", "AUTHORED_MACHINE_PROGRAM_FILE");
       await expect(first.invoke({ tool: "unknown" })).rejects.toHaveProperty("code", "MACHINE_SHARED_OUTPUT_UNAUTHORIZED");
       expect(executions).toBe(0);
       await expect(first.invoke()).rejects.toHaveProperty("code", "MACHINE_OUTPUT_REGISTRATION_PENDING");

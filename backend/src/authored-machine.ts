@@ -97,6 +97,8 @@ export type AuthoredMachineInvocation = {
   review?: { artifactId: string; attempt: number };
   /** Populated only by the platform after checking delivery file grants. */
   reviewFiles?: NonNullable<Artifact["files"]>;
+  /** Ordered CAS blocks resolved by the Operator mailbox against this UnitRun's grants. */
+  programFiles?: Array<{ ref: string; digest: string; size: number }>;
   machine: BusinessUnit;
   project: Project;
   caller: AuthoredMachineCaller;
@@ -213,10 +215,12 @@ export async function prepareAuthoredMachinePublication(
 }
 
 /** The original path is a label. Only generated names are used on disk and in the read-only runner mount. */
-async function stageReviewFiles(root: string, local: boolean, files: AuthoredMachineInvocation["reviewFiles"], blob?: Pick<BlobProvider, "get">) {
+async function stageMachineFiles(root: string, local: boolean, kind: "review" | "program",
+  files: AuthoredMachineInvocation["reviewFiles"], blob?: Pick<BlobProvider, "get">) {
   if (!files?.length) return;
   const staged = [];
-  const unavailable = () => new FactoryError("AUTHORED_MACHINE_REVIEW_FILE", "质检文件不可用或内容与登记信息不符");
+  const unavailable = () => kind === "program" ? new FactoryError("AUTHORED_MACHINE_PROGRAM_FILE", "程序文件不可用或内容与登记信息不符")
+    : new FactoryError("AUTHORED_MACHINE_REVIEW_FILE", "质检文件不可用或内容与登记信息不符");
   if (!blob) throw unavailable();
   for (const [index, file] of files.entries()) {
     if (typeof file?.ref !== "string" || !sourceReference.test(file.ref)) throw unavailable();
@@ -224,7 +228,7 @@ async function stageReviewFiles(root: string, local: boolean, files: AuthoredMac
     if (file.digest !== undefined && file.digest !== digest) throw unavailable();
     const bytes = await blob.get(digest).catch(() => { throw unavailable(); });
     if ((file.size !== undefined && file.size !== bytes.byteLength) || digestBytes(bytes) !== digest) throw unavailable();
-    const name = "review-" + (index + 1);
+    const name = kind + "-" + (index + 1);
     const copy = join(root, name);
     await writeFile(copy, bytes, { flag: "wx" });
     chmodSync(copy, local ? 0o400 : 0o444);
@@ -234,10 +238,10 @@ async function stageReviewFiles(root: string, local: boolean, files: AuthoredMac
 }
 
 const handler = (requestFile: string, outputFile: string) => `
-const { entrypoint, input, state, caller, tool, reviewFiles } = await Bun.file(${JSON.stringify(requestFile)}).json();
+const { entrypoint, input, state, caller, tool, reviewFiles, programFiles } = await Bun.file(${JSON.stringify(requestFile)}).json();
 const { default: run } = await import(entrypoint);
 if (typeof run !== "function") throw new Error("Machine entrypoint must have a default function export");
-const result = await run({ input, state, caller, tool, ...(reviewFiles && { reviewFiles }) });
+const result = await run({ input, state, caller, tool, ...(reviewFiles && { reviewFiles }), ...(programFiles && { programFiles }) });
 if (!result || typeof result !== "object" || !Object.hasOwn(result, "output") || result.output === undefined) {
   throw new Error("Machine must return an object with a JSON output");
 }
@@ -342,7 +346,10 @@ export class AuthoredMachineRuntime {
     }
   }
 
-  private async run({ machine, project, caller, requestId, input, tool, revisionId, sourceRef, ownershipDigest, trial, active, accessGranted, review, reviewFiles }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
+  private async run({ machine, project, caller, requestId, input, tool, revisionId, sourceRef, ownershipDigest, trial, active, accessGranted, review, reviewFiles, programFiles }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
+    if (programFiles && (review || trial || reviewFiles || !active || !caller.ownerToken || machine.businessSystemId !== caller.businessSystemId)) {
+      throw new FactoryError("AUTHORED_MACHINE_PROGRAM_FILE", "程序文件只能用于当前工位的正式调用");
+    }
     if (review && (trial || !this.options.state.assertReview || !caller.ownerToken?.trim() || !Number.isSafeInteger(review.attempt)
       || review.attempt < 1 || caller.attempt !== review.attempt || typeof review.artifactId !== "string" || !review.artifactId.trim()
       || machine.businessSystemId !== caller.businessSystemId)) {
@@ -377,7 +384,9 @@ export class AuthoredMachineRuntime {
     const entrypoint = selectedTool?.entrypoint ?? definition.entrypoint;
     const bytes = canonicalBytes(input ?? null);
     if (bytes.byteLength > maxInputBytes) throw new FactoryError("AUTHORED_MACHINE_INPUT", "Machine 输入过大");
-    const digest = digestBytes(bytes);
+    // A prefix outside the JSON alphabet separates file-backed inputs from every legacy input.
+    const digest = programFiles ? digestBytes(Buffer.concat([Buffer.from("mao.program-files/1\0"),
+      canonicalBytes([digestBytes(bytes), productReviewFilesDigest(programFiles)])])) : digestBytes(bytes);
     const reviewFilesDigest = review ? productReviewFilesDigest(reviewFiles) : undefined;
     const callId = review
       ? productReviewCallId(machine.id, selectedSourceRef, tool, caller.unitRunId, review.attempt, review.artifactId, digest)
@@ -440,7 +449,7 @@ export class AuthoredMachineRuntime {
             const previous = await state.claimDatabaseCall(callId, digest);
             if (previous !== null) throw previous === digest ? uncertain() : conflict();
             started = true;
-          } : trial || review || reviewFiles?.length ? checkActive : undefined, reviewFiles);
+          } : trial || review || reviewFiles?.length || programFiles ? checkActive : undefined, reviewFiles, programFiles);
         if (review && result.products.length) throw new FactoryError("AUTHORED_MACHINE_REVIEW_PRODUCTS", "质检 Machine 只能返回判定和证据，不能生成业务产物");
         validateToolSchema(result.output, selectedTool?.outputSchema, "AUTHORED_MACHINE_OUTPUT_SCHEMA", "Machine 工具输出不符合契约");
         if (sharedScope === "output-only" && result.products.length) {
@@ -475,7 +484,7 @@ export class AuthoredMachineRuntime {
 
   private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, sourceRef: string, entrypoint: string, tool: string | undefined, caller: AuthoredMachineCaller, input: unknown,
     state: unknown, connection?: Awaited<ReturnType<MachinePostgres["connect"]>>, beforeExecute?: () => Promise<void>,
-    reviewFiles?: AuthoredMachineInvocation["reviewFiles"]) {
+    reviewFiles?: AuthoredMachineInvocation["reviewFiles"], programFiles?: AuthoredMachineInvocation["programFiles"]) {
     const provider = this.options.provider();
     if (!provider || typeof provider.open !== "function") {
       throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 运行时不可用");
@@ -492,10 +501,11 @@ export class AuthoredMachineRuntime {
       const request = join(root, "request.json");
       const runner = join(root, "run.ts");
       const output = join(root, "result.json");
-      const staged = await stageReviewFiles(root, local, reviewFiles, this.options.reviewBlob);
+      const staged = await stageMachineFiles(root, local, programFiles ? "program" : "review", programFiles ?? reviewFiles, this.options.reviewBlob);
       // Only the public caller identity is passed to the guest.
       const { unitId, runId, unitRunId, businessSystemId, projectId } = caller;
-      await Bun.write(request, JSON.stringify({ entrypoint: local ? pathToFileURL(join(directory, entrypoint)).href : codePath + "/" + entrypoint, input, state, tool, reviewFiles: staged, caller: {
+      await Bun.write(request, JSON.stringify({ entrypoint: local ? pathToFileURL(join(directory, entrypoint)).href : codePath + "/" + entrypoint, input, state, tool,
+        ...(programFiles ? { programFiles: staged } : { reviewFiles: staged }), caller: {
         unitId, runId, unitRunId, businessSystemId, projectId,
       } }));
       await Bun.write(runner, handler(local ? request : runnerPath + "/request.json", local ? output : resultPath));

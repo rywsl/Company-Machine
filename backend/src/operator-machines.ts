@@ -15,11 +15,33 @@ import { reviewPassed, reviewerBinding } from "./production-quality";
 import { primaryMachineReadiness } from "./production-machine";
 import { BusinessRunContractError } from "./business-run-parameters";
 import { sanitizePortableValue } from "./portable-sanitizer";
+import { buildInClause } from "./sql";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
   && typeof (value as { type?: unknown }).type === "string" ? String((value as { type: string }).type).slice(0, 32) : "";
 
 type OperatorStore = SqliteStore | AsyncBusinessStore;
+
+/** Resolve only the calling UnitRun's ordered blocks. Guest paths and arbitrary CAS references are never mounted. */
+async function authorizedProgramFiles(store: OperatorStore, attempt: UnitRun, value: unknown) {
+  const denied = () => new FactoryError("AUTHORED_MACHINE_PROGRAM_FILE", "程序文件必须是当前工位运行已保存的分片");
+  // Each call stages at most 32 MiB. Preserve repeated chunks and their order.
+  if (!Array.isArray(value) || !value.length || value.length > 64) throw denied();
+  const files = value.map(item => {
+    if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).some(key => key !== "digest" && key !== "size")
+      || typeof item.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(item.digest)
+      || !Number.isSafeInteger(item.size) || item.size < 0 || item.size > 512 * 1024) throw denied();
+    return { digest: item.digest as string, size: item.size as number, ref: "cas://" + item.digest };
+  });
+  const { sql, params } = buildInClause([...new Set(files.map(file => file.digest))]);
+  const rows = await store.db.query<{digest: string; size: number}>(`
+    SELECT f.digest, f.size FROM operator_program_files f JOIN unit_runs r ON f.unit_run_id=r.id
+    WHERE r.id=? AND r.run_id=? AND r.unit_id=? AND r.attempt=? AND r.status='running' AND f.digest IN (${sql})`)
+    .all(attempt.id, attempt.runId, attempt.unitId, attempt.attempt, ...params);
+  const grants = new Map(rows.map(row => [row.digest, Number(row.size)]));
+  if (files.some(file => grants.get(file.digest) !== file.size)) throw denied();
+  return files;
+}
 export type OperatorTaskContext = {
   files?: readonly { artifactId: string; position: number; localPath?: string; containerPath: string }[];
   script?: boolean;
@@ -221,6 +243,9 @@ export function operatorMachines(
     const machine = await store.getBusinessUnit(machineId);
     const grant = () => hasBusinessResourceGrant(store.db, caller.unitId, "machine", machineId);
     const browser = machine?.status === "ready" && runtime.browser && browserMachineDefinition(machine);
+    if (args.programFiles !== undefined && (op !== "machine.call" || browser || revisionId || machine?.businessSystemId !== caller.businessSystemId)) {
+      throw new FactoryError("AUTHORED_MACHINE_PROGRAM_FILE", "程序文件只能传入当前业务系统已发布的自编 Machine");
+    }
     if (revisionId && (op !== "machine.call" || browser)) {
       throw new FactoryError("MACHINE_REVISION_FORBIDDEN", "私有修订仅支持通过 machine.call 试运行自编 Machine");
     }
@@ -317,9 +342,10 @@ export function operatorMachines(
         }
       }
       const productionContract = (await store.db.query<FrozenRow>(selectFrozen).get(attempt.id))?.production_contract;
+      const programFiles = args.programFiles === undefined ? undefined : await authorizedProgramFiles(store, attempt, args.programFiles);
       const invocation = { ...caller, ownerToken, revisionId, attempt: attempt.attempt, productionContract, unitInputs: attempt.inputs };
       const result = await runtime.invokeWithReceipt({ machine, project,
-        caller: invocation, requestId, input, tool,
+        caller: invocation, requestId, input, tool, programFiles,
         sourceRef: trial?.sourceRef, ownershipDigest, trial,
         revisionId, accessGranted, active: accessGranted ? async () => await active() && await grant() : active });
       let reviews: ReviewSummary[] = [];
