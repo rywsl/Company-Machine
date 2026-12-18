@@ -2973,7 +2973,21 @@ function ComposePage({
           ) : (
             <span className="eyebrow">FACTORY PRODUCTION LINE</span>
           )}
-          <h1>{scope === "factory" ? "工厂" : graph.title}</h1>
+          {factory ? <h1>工厂</h1> : (
+            <div className="inline-reference-title page-reference-title">
+              <AskForemanButton
+                compact
+                reference={{
+                  kind: "workarea",
+                  id: graph.id,
+                  label: graph.title,
+                  businessSystemId: isBusinessSystem ? graph.id : undefined,
+                }}
+                onAsk={onAskForeman}
+              />
+              <h1>{graph.title}</h1>
+            </div>
+          )}
           <div className="compose-head-context-row">
             <p className="compose-head-context" title="当前工作区产线与运行状态">{scope === "factory" ? t(locale, "factoryProductionLine") : graph.title}</p>
             {scope === "factory" && hiddenWorkareas.length > 0 && (

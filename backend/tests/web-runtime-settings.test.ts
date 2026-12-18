@@ -429,6 +429,45 @@ if (chrome) {
     expect(await page.$eval(turn, el => el.textContent)).toContain("export CSV");
   }));
 
+  test("workarea title adds the current unit to the Foreman draft once without sending", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    const system = app.store.createBusinessSystem({ name: "主题采集" });
+    app.store.createIntake({ business_system_id: system.id, name: "采集项目" });
+    await enableForemanComposer(page, app);
+    await page.setViewport({ width: 1440, height: 900 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".workarea-row");
+    await page.click(".workarea-row");
+    await page.waitForSelector(".workarea-compose-page .compose-head-context");
+    const mention = ".workarea-compose-page .compose-head .ask-foreman-btn";
+    expect(await page.$eval(mention, button => {
+      const title = button.nextElementSibling;
+      return title?.matches("h1") && button.getBoundingClientRect().right <= title.getBoundingClientRect().left;
+    })).toBe(true);
+    let posts = 0;
+    page.on("request", request => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/web/talk") posts++;
+    });
+    await page.click(mention);
+    await page.waitForSelector(".talk-form .reference-chip-label");
+    await page.type(".talk-form textarea", "check output");
+    await page.click(mention);
+    expect(await page.$$eval(".talk-form .reference-chip-label", labels => labels.map(el => el.textContent))).toEqual([system.name]);
+    expect(await page.$eval(".talk-form textarea", el => (el as HTMLTextAreaElement).value)).toBe("check output");
+    expect(posts).toBe(0);
+    await page.click(".workarea-compose-page .compose-head .text-button");
+    await page.waitForSelector(".factory-compose-page");
+    expect(await page.$(".factory-compose-page .compose-head .ask-foreman-btn")).toBeNull();
+    const sent = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/web/talk");
+    await page.click(".talk-form .composer-submit");
+    const response = await sent;
+    expect(response.ok()).toBe(true);
+    expect(JSON.parse(response.request().postData()!)).toMatchObject({
+      text: "check output", business_system_id: system.id,
+      references: [{ kind: "workarea", id: system.id, label: system.name, businessSystemId: system.id }],
+    });
+    expect(posts).toBe(1);
+  }));
+
   test("Foreman sends from a workarea and receives its live reply once in the shared factory conversation", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
     const system = app.store.createBusinessSystem({ name: "导出记录" });
     app.store.createIntake({ business_system_id: system.id, name: "导出项目" });
