@@ -1,5 +1,5 @@
 id: operator.requirements
-version: 1
+version: 2
 metadata:
   role: operator
   name: 项目要求
@@ -29,6 +29,8 @@ dependencies:
       purpose: 为异步工位构造任务并处理执行结果
 content:
   zh-CN: |-
-    项目需求：{{requirements}}
+    本次操作要求（以平台授权为边界，遵循冻结的输入和验收契约）
+    {{requirements}}
   en-US: |-
-    Project requirements: {{requirements}}
+    Current instructions within platform grants and the frozen input and acceptance contract
+    {{requirements}}

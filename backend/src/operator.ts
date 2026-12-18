@@ -29,7 +29,7 @@ import { type OperatorSkills } from "./operator-skills";
 import { FactoryError } from "./legacy/errors";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
-import { composeOperatorTask, operatorContract } from "./prompt-composition";
+import { composeOperatorTask, effectiveOperatorRequirements, operatorContract } from "./prompt-composition";
 import type { OperatorPermissionFeedback } from "./operator-permission-feedback";
 import { operatorVisibleText, scriptMachineCall } from "./run-work-log";
 import { ForemanReplyRedactor } from "./foreman-credentials";
@@ -367,7 +367,8 @@ export class OperatorCoordinator {
         version: 1,
         runId,
         unit: { id: unit.id, name: unit.name, projectId: unit.projectId, businessSystemId: unit.businessSystemId },
-        project: project ? { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources } : undefined,
+        project: project ? { id: project.id, name: project.name,
+          requirements: effectiveOperatorRequirements(project.metadata.requirements, this.operatorRevision(unit)), sources: project.sources } : undefined,
         ...(projectId ? {} : { requirements: unit.metadata.requirements }),
         inputs: claimed.inputs,
         productionTask: await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext),
@@ -963,6 +964,17 @@ export class OperatorCoordinator {
     }
   }
 
+  private operatorRevision(unit: BusinessUnit) {
+    let row: { id: string; patch_summary: string; capabilities: string; configuration: string } | undefined;
+    try {
+      row = this.options.store.db.query<NonNullable<typeof row>>(
+        "SELECT id,patch_summary,capabilities,configuration FROM runtime_revisions WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' ORDER BY activated_at DESC,id DESC LIMIT 1",
+      ).get(unit.businessSystemId, unit.id) ?? undefined;
+    } catch { /* Older standalone Operator stores do not have runtime revision tables. */ }
+    return row && { id: row.id, summary: row.patch_summary, capabilities: JSON.parse(row.capabilities || "{}"),
+      configuration: JSON.parse(row.configuration || "{}") };
+  }
+
   private taskFor(locale: import("./platform-settings").PlatformLocale, unit: BusinessUnit, runId: string, productionTask: Awaited<ReturnType<typeof operatorDispatchTask>>, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], questionAnswers: import("./operator-question").QuestionAnswer[], previousOutputs: string[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
     const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
     const projectRequirements = requirements ?? (typeof project?.metadata.requirements === "string" ? project.metadata.requirements.trim() : "");
@@ -978,24 +990,13 @@ export class OperatorCoordinator {
         }),
       };
     });
-    let revision: { id: string; patch_summary: string; capabilities: string; configuration: string } | undefined;
-    try {
-      revision = this.options.store.db.query<{ id: string; patch_summary: string; capabilities: string; configuration: string }>(
-        "SELECT id,patch_summary,capabilities,configuration FROM runtime_revisions WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' ORDER BY created_at DESC,id DESC LIMIT 1",
-      ).get(unit.businessSystemId, unit.id) ?? undefined;
-    } catch { /* Older standalone Operator stores do not have runtime revision tables. */ }
+    const runtimeRevision = this.operatorRevision(unit);
     let machineRevision: { id: string; patch_summary: string; capabilities: string; configuration: string } | undefined;
     if (unit.projectId) try {
       machineRevision = this.options.store.db.query<{ id: string; patch_summary: string; capabilities: string; configuration: string }>(
         "SELECT revision.id,revision.patch_summary,revision.capabilities,revision.configuration FROM runtime_revisions AS revision JOIN business_units AS machine ON machine.id=revision.target_id WHERE revision.business_system_id=? AND revision.target_kind='machine' AND machine.project_id=? AND machine.kind='machine' AND revision.status='active' AND (?='' OR machine.id=?) ORDER BY revision.created_at DESC,revision.id DESC LIMIT 1",
       ).get(unit.businessSystemId, unit.projectId, productionTask.primaryMachineId ?? "", productionTask.primaryMachineId ?? "") ?? undefined;
     } catch { /* Older standalone Operator stores do not have runtime revision tables. */ }
-    const runtimeRevision = revision ? {
-      id: revision.id,
-      summary: revision.patch_summary,
-      capabilities: JSON.parse(revision.capabilities || "{}"),
-      configuration: JSON.parse(revision.configuration || "{}"),
-    } : undefined;
     const activeMachineRevision = machineRevision ? {
       id: machineRevision.id,
       summary: machineRevision.patch_summary,

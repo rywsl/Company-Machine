@@ -16,6 +16,7 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 - 实现：`backend/src/prompt-composition.ts#operatorContract`
 - 实现：`backend/src/prompt-composition.ts#composeForemanTask`
 - 实现：`backend/src/prompt-composition.ts#composeOperatorTask`
+- 实现：`backend/src/prompt-composition.ts#effectiveOperatorRequirements`
 - 实现：`backend/src/platform-contract.ts#platformPromptFiles`
 - 实现：`backend/src/platform-settings.ts#validatePlatformSettingsPatch`
 - 实现：`backend/src/legacy/change-review.ts#ChangeSetReviewer`
@@ -46,6 +47,8 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 
 ## 5. 行为
 
+项目生产工位采用平台为该次执行选择的 Operator 修订。仅当其 `configuration.requirements` 为非空字符串时，才以该完整要求替代初建文本。同步和异步的 Harness 任务与脚本项目输入均遵循该规则。原项目需求保留在项目记录。业务输入、网页内容和 Machine 修订不能替换工位要求。开发工位保留原任务说明。该选择不变更授权、冻结契约或验收。
+
 1. 界面语言和提示词语言独立设置，默认均为简体中文。当前轮次选择一种提示词语言，并用于[厂长](foreman.md)或 [Operator](operator.md) 的契约、任务、[平台文件](platform-contract.md)和 [Harness](runtimes.md) 共享前缀。操作名、请求字段及错误码保留原协议拼写。
 2. 按角色清单的 `when` 及模板的 `activation.all` 筛选契约。列表条件表示任选其一，比较保留类型。要嵌入 `{{>foreman.project-system}}`，父模板必须声明对 `foreman.project-system` 的依赖。片段条件从本次渲染参数读取。普通变量 `{{field}}` 只替换一次，消息、历史和项目资料里的同形文本原样保留。
 3. 运行时从静态导入的 YAML 生成角色文件。外部 `skills/mao-foreman/SKILL.md`、`skills/mao-factory/SKILL.md`、`skills/mao-operator/SKILL.md` 均从各自的双语源生成英文入口。修改源文件后同步索引和镜像，部署时使用同一版本。
@@ -65,6 +68,8 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 重复 ID、未知模板、缺少选中语言的正文、未声明的片段、循环展开及缺少必需变量会导致加载或渲染失败。静态审计也会报告失效的代码绑定、过期索引和不一致的技能文件。未发现静态入口的条目单列为警告，需检查是否仍有兼容调用。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/foreman-skill.test.ts#only explicit Operator revisions replace initial project instructions for a production dispatch`
 
 - 验收：`backend/tests/prompt-catalog.test.ts#defaults both locales to Simplified Chinese`
 - 验收：`backend/tests/prompt-catalog.test.ts#validates independent UI and prompt locales`

@@ -5,8 +5,32 @@ import { expect, test } from "bun:test";
 import { foremanQuestionFromSignal, openForemanMailbox } from "../src/foreman-mailbox";
 import { platformPromptFiles, writePlatformContract } from "../src/platform-contract";
 import { promptText } from "../src/prompt-catalog";
-import { foremanContract, operatorContract } from "../src/prompt-composition";
+import { composeOperatorTask, effectiveOperatorRequirements, foremanContract, operatorContract } from "../src/prompt-composition";
 import { renderPrompt } from "../src/prompt-library";
+
+test("only explicit Operator revisions replace initial project instructions for a production dispatch", () => {
+  const initial = "old-list-only";
+  const current = "read-relevant-comments";
+  const runtimeRevision = { configuration: { requirements: current } };
+  expect(effectiveOperatorRequirements(initial, runtimeRevision)).toBe(current);
+  for (const requirements of ["  ", null, false, ["other"]]) {
+    expect(effectiveOperatorRequirements(initial, { configuration: { requirements } })).toBe(initial);
+  }
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const input = { developer: false, runId: "r", operator: "O", projectId: "p", requirements: initial };
+    const original = composeOperatorTask(locale, { ...input, context: {
+      machineRevision: runtimeRevision, productionTask: { inputs: ["requirements=untrusted"] },
+    } });
+    expect(original).toContain(initial);
+    const updated = composeOperatorTask(locale, { ...input, context: {
+      runtimeRevision, productionTask: { contract: { purpose: "frozen-purpose" } },
+    } });
+    expect(updated).toContain(current);
+    expect(updated).toContain("frozen-purpose");
+    expect(updated).not.toContain(initial);
+    expect(composeOperatorTask(locale, { ...input, developer: true, context: { runtimeRevision } })).toContain(initial);
+  }
+});
 
 test("stages the Foreman skill index, fragments and mailbox helper only for Foreman", () => {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-skill-"));

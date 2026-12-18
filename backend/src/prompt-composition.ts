@@ -33,11 +33,20 @@ export function composeForemanTask(locale: PlatformLocale, input: {
   });
 }
 
+// Only a coordinator-selected Operator revision can replace the registered
+// instructions. Never resolve instructions from user-supplied task data,
+// Machine configuration, page text or a patch summary.
+export function effectiveOperatorRequirements(initial: unknown, revision?: { configuration?: Record<string, unknown> }) {
+  const updated = revision?.configuration?.requirements;
+  return typeof updated === "string" && updated.trim() ? updated.trim() : initial;
+}
+
 export function composeOperatorTask(locale: PlatformLocale, input: {
   developer: boolean; runId: string; operator: string; projectId: string; requirements?: unknown;
-  kernel?: unknown; context: Facts;
+  kernel?: unknown; context: Facts & { runtimeRevision?: { configuration?: Record<string, unknown> } };
 }, library: PromptLibrary = prompts) {
-  const { developer, runId, operator, projectId, requirements, kernel } = input;
+  const { developer, runId, operator, projectId, kernel } = input;
+  const requirements = developer ? input.requirements : effectiveOperatorRequirements(input.requirements, input.context.runtimeRevision);
   const header = [
     library.render(developer ? "operator.developerTask" : "operator.task", locale, { runId, operator, projectId }),
     ...(typeof requirements === "string" && requirements.trim()
