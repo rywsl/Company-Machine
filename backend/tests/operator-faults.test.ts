@@ -514,7 +514,7 @@ for (const backend of ["sync", "async"] as const) {
         await store.db.query("UPDATE foreman_outbox SET completed_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", id);
       };
       await finish(first);
-      expect((await store.getForemanMessage(first))?.businessStatus).toBe("verification_pending");
+      expect((await store.getForemanMessage(first))?.businessStatus).toBe("diagnosis_pending");
       await store.recoverOperatorFaults();
       await store.recoverOperatorFaults();
       expect(await store.listQueuedForemanMessageIds()).toEqual([]);

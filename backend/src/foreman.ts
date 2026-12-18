@@ -11,6 +11,7 @@ import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProject
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
 import { operatorResourceTurn } from "./operator-resource-proof";
+import { readFaultRepair } from "./operator-run-rebuild";
 import { configurationFaultTargets, foremanPermissionSignalQuery, foremanQuestionFromSignal, openForemanMailbox, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
@@ -399,6 +400,7 @@ export class ForemanCoordinator {
           resultDiagnosisSystemId: resultNotification && scopedSystem?.id,
           handlingResourceRequest,
           handlingExecutionFault: message.execution_fault === true,
+          faultRepair: () => readFaultRepair(this.options.store, id),
           handlingRunFault: typeof message.signal_id === "string" && Boolean(this.options.store.db.query(
             "SELECT 1 FROM operator_faults WHERE signal_id=?").get(message.signal_id)),
           onConfigurationChecked: (unitId, readiness) => {
@@ -670,6 +672,7 @@ export class ForemanCoordinator {
         if (!recoveryAccepted()) throw error;
       });
       if (stopped()) return;
+      if (!recoveryAccepted()) await mailbox?.recoverRepair();
       if (mailbox?.rebuildAccepted) result.reply = "已受理运行重建，等待业务验收。";
       else if (mailbox?.faultRetryAccepted) result.reply = "已重新调度原任务，平台将跟进业务验收结果。";
       await plan.complete(result.reply);
@@ -686,7 +689,7 @@ export class ForemanCoordinator {
         reply: replyBody ? { body: replyBody, metadata: { turn_id: officialId ?? id, harness: definition.id, ...(planning && { foreman_mode: "plan" }) } } : undefined,
         session: persistent && officialId ? { profileId: profile.id, sessionId: officialId } : undefined,
         businessStatus: applied ? "applied" : sourceWait ? "blocked_input" : "no_change",
-        businessReason: applied ? undefined : sourceWait ? "project-source-unavailable" : "本轮没有观察到业务写操作",
+        businessReason: mailbox?.recoveryReason ?? (applied ? undefined : sourceWait ? "project-source-unavailable" : "本轮没有观察到业务写操作"),
         projectSourceReady,
         claimToken,
       });

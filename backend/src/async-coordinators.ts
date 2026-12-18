@@ -3,6 +3,7 @@ import { OperatorProgram } from "./operator-program";
 import { runManagedProgram } from "./operator-program-runtime";
 import { composeForemanTask, foremanContract } from "./prompt-composition";
 import { operatorSignalForTurn } from "./operator-signal";
+import { readFaultRepair } from "./operator-run-rebuild";
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile } from "./async-db";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, acpSpawnForRoot } from "./acp";
@@ -523,6 +524,7 @@ export class AsyncForemanCoordinator {
             configurationTargetIds: configurationFaultTargets(metadata),
             handlingResourceRequest,
             handlingExecutionFault: metadata.execution_fault === true,
+            faultRepair: () => readFaultRepair(store, id),
             handlingRunFault: typeof metadata.signal_id === "string" && Boolean(await store.db.query(
               "SELECT 1 FROM operator_faults WHERE signal_id=?").get(metadata.signal_id)),
             onConfigurationChecked: async (unitId, readiness) => { await store.appendEvent("operator.configuration.checked", { inboxId: id, unitId, readiness }); },
@@ -736,6 +738,7 @@ export class AsyncForemanCoordinator {
         return;
       }
       if (!mailbox?.faultRetryAccepted && !mailbox?.rebuildAccepted) await mailbox?.flush();
+      if (!mailbox?.faultRetryAccepted && !mailbox?.rebuildAccepted) await mailbox?.recoverRepair();
       if (mailbox?.rebuildAccepted) text = "已受理运行重建，等待业务验收。";
       else if (mailbox?.faultRetryAccepted) text = "已重新调度原任务，平台将跟进业务验收结果。";
       else text += redactor.finish();
@@ -757,7 +760,7 @@ export class AsyncForemanCoordinator {
       const reply = await store.replyForemanMessage(id, plan.reply(text).trim() || "已完成本轮处理。", {
         harness: definition.id, session_id: officialSessionId, ...(planning && { foreman_mode: "plan" }),
       }, claimToken,
-        applied ? "applied" : sourceWait ? "blocked_input" : "no_change", persistentSession ? officialSessionId : undefined, projectSourceReady);
+        applied ? "applied" : sourceWait ? "blocked_input" : "no_change", persistentSession ? officialSessionId : undefined, projectSourceReady, mailbox?.recoveryReason);
       const runId = message?.metadata.run_id;
       const unitRunId = message?.metadata.unit_run_id;
       if (handlingResourceRequest || mailbox?.rebuildAccepted) {

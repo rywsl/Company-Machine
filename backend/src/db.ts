@@ -23,7 +23,7 @@ import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkF
 import { cancelForemanActions, cancelForemanFaults, cancelForemanSignals, waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
 import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
-import { checkFaultRetryBinding, checkRebuiltUnits, rebuildLink, rebuildOwner, rebuildPlan, rebuildReceipt, rebuildUnits, rebuildWrites, replayRisk,
+import { checkFaultRetryBinding, checkRebuiltUnits, rebuildLink, rebuildOwner, rebuildPlan, rebuildReceipt, rebuildUnits, rebuildWrites, replayRisk, retryRisk,
   RunRebuildError, verifiedRebuild, type RebuildLink, type RebuildOwner, type RebuildSource, type RebuildUnit } from "./operator-run-rebuild";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { operatorSkillSchema } from "./operator-skills";
@@ -34,7 +34,7 @@ import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, due
   foremanPatrolEnabled, isForemanPatrolKind, patrolTurnPaused, queuedSystemTurns, readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { executionFaultInbox, executionFaultReason, recordExecutionFault, type ExecutionFault } from "./operator-faults";
-import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
+import { faultTurnOutcome, faultVerificationStarted, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
   type FaultExternalAction, type FaultExternalWait, type FaultExternalWaitCancellation } from "./operator-faults";
@@ -1869,6 +1869,7 @@ export class SqliteStore {
       const fault = this.db.query(operatorFaultVerificationSource).get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
       if (!fault) return;
       checkFaultRetryBinding(system, this.db.query<FrozenRow>(selectFrozen).get(source.unitRunId));
+      if (this.db.query(retryRisk()).get(source.unitRunId)) throw new RunRebuildError("UNSAFE");
       const at = this.timestamp();
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(source.unitRunId);
       this.db.query("UPDATE machine_attempts SET status='failed',error='run-retried',finished_at=? WHERE unit_run_id=? AND status='running'")
@@ -4389,8 +4390,17 @@ export class SqliteStore {
       const settlement = result.businessStatus !== "failed"
         ? this.settleResourceTurn(id, linkedSignals, appended, completedAt) : undefined;
       const businessStatus = settlement?.businessStatus ?? (reason ? "no_change" : result.businessStatus);
-      const faultOutcome = settlement ? undefined : faultTurnOutcome(linkedSignals.find(signal => signal.fault_status)?.fault_status, businessStatus);
+      const fault = linkedSignals.find(signal => signal.fault_status);
+      const verifying = Boolean(fault && this.db.query(faultVerificationStarted).get(fault.id));
+      const faultOutcome = settlement ? undefined : faultTurnOutcome(fault?.fault_status, verifying);
       const businessReason = settlement?.reason ?? reason ?? result.businessReason;
+      if (fault && !appended && !verifying && businessReason?.startsWith("RUN_REBUILD_")) {
+        const unit = this.getUnitRun(fault.run_id, fault.unit_run_id);
+        const definition = unit && this.getBusinessUnit(unit.unitId);
+        const action = this.db.query<FaultExternalAction>(faultExternalAction).get(fault.id);
+        if (definition && action) this.db.query("INSERT OR IGNORE INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)")
+          .run(fault.id, this.faultEvidence(definition, action.last_card_change), completedAt);
+      }
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
       const completed = this.db.query(`UPDATE foreman_outbox SET status=?,completed_at=?,claim_token=NULL,claimed_at=NULL,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)`)
         .run(appended ? "queued" : "done", appended ? null : completedAt, completedAt, elapsedMs,
@@ -4404,6 +4414,7 @@ export class SqliteStore {
         const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : businessStatus === "failed" ? "failed" : "no_change";
         for (const signal of linkedSignals) {
           if (!signal.requires_action || signal.source === businessResourceSource || settlement) continue;
+          if (signal.receipt_reason === "operator-resource-rebuilt") continue;
           if (signal.kind === "question" && parseJson(signal.action_payload).question) {
             if (signal.receipt_outcome !== "returned") this.recordActionReceiptInTransaction(`action:${signal.id}`, "no_change", {},
               "operator-question-answer-required", completedAt);
