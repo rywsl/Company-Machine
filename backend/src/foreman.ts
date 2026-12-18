@@ -318,6 +318,17 @@ export class ForemanCoordinator {
       if (event && recoverable) this.options.store.saveForemanSession(profile.id, recoverableSessionId!, id);
       if (event) this.options.events.notifyCommitted(event);
     };
+    // Cover quiet tools and model calls even at the shortest supported claim timeout (30 s).
+    const lease = setInterval(() => {
+      if (this.closed || owner.cancelled || owner.paused) return;
+      try {
+        if (this.options.store.touchForemanClaim(id, claimToken)) return;
+      } catch {
+        // Stop the local worker if we cannot establish that it still owns this turn.
+      }
+      clearInterval(lease);
+      void turn.close();
+    }, 10_000);
     try {
       this.options.events.publish("foreman.message.claim", { ...claimed, cancellable: true });
       if (stopped()) return;
@@ -581,8 +592,9 @@ export class ForemanCoordinator {
           this.replies.set(id, reply);
         };
         for await (const event of turn.events(session)) {
-          if (stopped()) return { reply, failure, officialId: attemptOfficialId, sideEffect };
-          this.options.store.touchForemanMessage(id);
+          if (this.closed || owner.cancelled || owner.paused || !this.options.store.touchForemanClaim(id, claimToken, true)) {
+            return { reply, failure, officialId: attemptOfficialId, sideEffect };
+          }
           const eventSession = safeSessionId(event.sessionId);
           if (eventSession) {
             attemptOfficialId = eventSession;
@@ -724,6 +736,7 @@ export class ForemanCoordinator {
       if (stopped()) return;
       fail(error instanceof Error ? redactForemanText(error.message, credential?.value) : "official-harness-failed");
     } finally {
+      clearInterval(lease);
       this.replies.delete(id);
       try {
         await Promise.allSettled([mailbox?.stop(), turn.close()]);

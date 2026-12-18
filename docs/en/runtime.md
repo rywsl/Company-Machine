@@ -80,6 +80,8 @@ In synchronous mode, the log list and live event stream use the same access rule
 
 In the default synchronous mode, a turn stays queued while the runtime is unavailable. You can check the number of blocked attempts and the first and last observed times in the turn’s `runtimeBlock` field. The original turn continues when the runtime recovers.
 
+The local Foreman renews its claim during long analysis, tool calls and acceptance checks. `MAO_FOREMAN_CLAIM_TIMEOUT_S` defaults to 900 seconds and measures time since the last renewal. Active turns can continue past 15 minutes.
+
 Subscribers to `foreman.failed` receive a notification on the first block, a change of reason or execution mode, or a new block after recovery. Repeated checks of the same condition only update the statistics. Notifications go only to the verified business system and matching project subscriptions. Global conversations do not trigger delivery.
 
 Repeated image preparation failures with the same cause produce one `harness.image.waiting` event per service instance. Synchronous dispatch retries after five seconds. In asynchronous mode, a failed initial image preparation becomes eligible for another attempt on the first poll after 60 seconds.
