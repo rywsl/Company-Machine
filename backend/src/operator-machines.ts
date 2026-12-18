@@ -24,7 +24,7 @@ const objectAction = (value: unknown) => value && typeof value === "object" && !
 
 // Only known observations can be repeated automatically. A script or CDP command
 // may send a request even when the guest describes it as a read.
-const observations = new Set(["browser.session.list", "browser.session.capabilities", "browser.session.observe",
+const observations = new Set(["browser.session.list", "browser.session.capabilities", "browser.session.observe", "browser.research.observe",
   "browser.session.watch", "browser.session.target.list", "browser.session.clipboard.read", "browser.session.permission.get"]);
 function browserObservation(op: string, args: Record<string, unknown>) {
   const read = (item: unknown) => ["snapshot", "read", "waitFor"].includes(objectAction(item));
@@ -269,15 +269,21 @@ export function operatorMachines(
         businessSystemId: unit.businessSystemId, projectId: unit.projectId, active }, development.workspace);
     }
     const browserAction = async (perform: () => Promise<unknown>) => {
-      if (browserObservation(op, args)) return perform();
-      const detail = { ...eventScope, tool: op, callId: envelopeId };
-      await log("operator.browser.action.started", detail);
+      const read = browserObservation(op, args);
+      // Keep directory and page receipts separate from potential writes. Do
+      // not store URLs, page bodies, login data or the browser session id.
+      const browserCheck = op === "browser.session.list" ? "directory"
+        : ["browser.session.observe", "browser.research.observe", "browser.research.open"].includes(op) ? "page" : undefined;
+      if (read && !browserCheck) return perform();
+      const detail = { ...eventScope, tool: op, callId: envelopeId, ...(browserCheck && { browserCheck }) };
+      const event = read ? "operator.browser.observation.finished" : "operator.browser.action.finished";
+      if (!read) await log("operator.browser.action.started", detail);
       try {
         const result = await perform();
-        await log("operator.browser.action.finished", { ...detail, status: "completed" });
+        await log(event, { ...detail, status: "completed" });
         return result;
       } catch (error) {
-        await log("operator.browser.action.finished", { ...detail, status: "failed",
+        await log(event, { ...detail, status: "failed",
           error: error instanceof FactoryError ? error.code : "BROWSER_ACTION_FAILED" });
         throw error;
       }
@@ -291,7 +297,7 @@ export function operatorMachines(
         return browserAction(() => researchBrowser.open(owner, args.url as string, args.accountId as string | undefined));
       }
       if (typeof args.sessionId !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器需要 sessionId");
-      if (op === "browser.research.observe") return researchBrowser.observe(owner, args.sessionId);
+      if (op === "browser.research.observe") return browserAction(() => researchBrowser.observe(owner, args.sessionId as string));
       if (op === "browser.research.step") return browserAction(() => researchBrowser.step(owner, args.sessionId as string, args.action));
       if (op === "browser.research.screenshot") {
         if (!vision) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器截图能力");

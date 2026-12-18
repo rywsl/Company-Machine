@@ -15,7 +15,7 @@ const actionEvents = [
   "operator.script.call.started", "operator.script.call.finished",
   "operator.machine.exec.started", "operator.machine.exec.finished", "operator.machine.review.finished",
   "operator.machine.call.started", "operator.machine.call.finished", "operator.browser.captcha",
-  "operator.browser.action.started", "operator.browser.action.finished",
+  "operator.browser.action.started", "operator.browser.action.finished", "operator.browser.observation.finished",
   "machine.run.claimed", "machine.run.completed", "machine.run.failed",
 ];
 const object = (value: unknown): Record<string, unknown> =>
@@ -135,8 +135,11 @@ function entry(row: WorkRow, captures: Captures) {
   } else if (row.type === "operator.browser.captcha") {
     output = { found: data.found, kind: data.kind, action: data.action };
   }
+  const browserCheck = (row.type === "operator.browser.observation.finished" || row.type === "operator.browser.action.finished") &&
+    (data.browserCheck === "directory" || data.browserCheck === "page") ? data.browserCheck : undefined;
   return {
     id: row.id, seq: Number(row.seq), unitRunId: String(data.unitRunId), at: row.created_at, phase, attempt,
+    ...(browserCheck && { browserCheck }),
     type: message ? "message" : script ? "script" : machine ? "machine" : "tool",
     sessionId: sessionId && String(workLogDetail(sessionId)).slice(0, 256),
     callId: callId && String(workLogDetail(callId)).slice(0, 256),
@@ -213,7 +216,10 @@ export async function readRunWorkLogAsync(db: AsyncStateDatabase, runId: string,
 
 type EvidenceUnit = { id: string; attempt: number; status: string; error?: string };
 type LastFailure = { seq: number; name?: string; output?: unknown; exitCode?: number };
-type OperatorEvidence = { attempt: number; items: WorkItem[]; truncated: boolean; risks: string[]; error?: string; lastFailure?: LastFailure };
+type BrowserCheck = { seq: number; at: string; tool: string; status: string; error?: string };
+type BrowserEvidence = Partial<Record<"directory" | "page", BrowserCheck>>;
+type OperatorEvidence = { attempt: number; items: WorkItem[]; truncated: boolean; risks: string[]; error?: string; lastFailure?: LastFailure;
+  browser?: BrowserEvidence };
 
 // A failed tool is useful evidence, but is not necessarily the cause of the failed run.
 function lastToolFailure(items: WorkItem[]): LastFailure | undefined {
@@ -252,6 +258,7 @@ export async function readOperatorEvidence(db: StateDatabase | AsyncStateDatabas
   for (const unit of units) {
     const attempt = Number(unit.attempt);
     const items: WorkItem[] = [];
+    const browser: BrowserEvidence = {};
     const risks = new Set<string>();
     let truncated = actions.length > 128 || messages.length > 512;
     for (const item of recent) {
@@ -259,6 +266,14 @@ export async function readOperatorEvidence(db: StateDatabase | AsyncStateDatabas
       if ((item.attempt ?? 1) !== attempt) {
         if (!item.attempt) truncated = true;
         continue;
+      }
+      if ((item.browserCheck === "directory" || item.browserCheck === "page") &&
+          typeof item.name === "string" && /^browser\.(session|research)\.[a-z]+$/.test(item.name)) {
+        // Only runtime receipts count. A quoted command or a Machine's risk
+        // disposition cannot prove that the browser observed a page.
+        browser[item.browserCheck] = { seq: item.seq, at: item.at, tool: item.name, status: item.status,
+          ...(item.status === "failed" && typeof item.output === "string" && /^[A-Z0-9_]{1,96}$/.test(item.output)
+            && { error: item.output }) };
       }
       if (item.uncertainStep) risks.add("外部操作的执行结果尚未确认");
       if (item.captcha) risks.add("页面出现验证请求");
@@ -273,7 +288,7 @@ export async function readOperatorEvidence(db: StateDatabase | AsyncStateDatabas
         last.output = workLogDetail(last.output + item.output);
       } else items.push(item);
     }
-    const lastFailure = unit.status === "failed" || unit.status === "blocked" ? lastToolFailure(items) : undefined;
+    const lastFailure = ["failed", "blocked", "waiting_resources"].includes(unit.status) ? lastToolFailure(items) : undefined;
     const selected: WorkItem[] = [];
     let budget = Math.min(remaining, 16_000);
     for (const item of items.reverse()) {
@@ -285,6 +300,7 @@ export async function readOperatorEvidence(db: StateDatabase | AsyncStateDatabas
     }
     if (items.length || unit.error || truncated) results.set(unit.id, {
       attempt, items: selected.reverse(), truncated, risks: [...risks], lastFailure,
+      ...((browser.directory || browser.page) && { browser }),
       error: unit.error ? String(workLogDetail(unit.error)) : undefined,
     });
   }
