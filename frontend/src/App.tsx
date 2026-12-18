@@ -2289,7 +2289,7 @@ function BusinessRunsPanel({
   const improvements = (bootstrap.improvements ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const revisions = (bootstrap.runtime_revisions ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const controls = (bootstrap.runtime_controls ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
-  const signals = (bootstrap.operator_signals ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-5).reverse();
+  const signals = (bootstrap.operator_signals ?? []).filter((item) => !item.internal && item.businessSystemId === businessSystemId).slice(-5).reverse();
   const openRun = runs.find(({ id }) => id === openRunId) ?? (pinnedRun?.id === openRunId ? pinnedRun : undefined);
   const launchDisabled = creatingMode !== null || checkingSelectedUpstream;
   const launchActions = resumeSource ? (

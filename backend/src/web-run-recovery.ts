@@ -50,6 +50,48 @@ export const recoveryJoins = `LEFT JOIN foreman_outbox inbox ON inbox.id=signal.
   LEFT JOIN business_runs replacement ON replacement.id=link.run_id AND replacement.business_system_id=signal.business_system_id`;
 export type RecoveryEvidence = RecoveryRow;
 
+type SignalView = { id?: unknown; runId?: unknown; severity?: unknown; status?: unknown; source?: unknown };
+
+/** Dashboard and workarea use the same incident boundaries as the conversation.
+ * Keep the audit stream intact, and count a failed run with its signals only once. */
+export async function operatorAttention<T extends SignalView>(db: StateDatabase | AsyncStateDatabase, visible: T[], failed: number) {
+  const signals = visible.filter(item => item.status === "queued" || item.status === "acknowledged");
+  const ids = signals.flatMap(item => typeof item.id === "string" && (item.severity === "blocking" || item.severity === "error") ? [item.id] : []);
+  const quiet = new Set<string>();
+  const handled = new Set<string>();
+  const additional = new Set<string>();
+  const actionable = new Set<string>();
+  for (let start = 0; start < ids.length; start += 200) {
+    const scope = buildInClause(ids.slice(start, start + 200));
+    const rows = await db.query<RecoveryRow & { run_status: string; current_attempt: number; fault_attempt: number | null }>(
+      `SELECT signal.id AS signal_id,signal.run_id,signal.unit_run_id,r.status AS run_status,unit.attempt AS current_attempt,
+        fault.attempt AS fault_attempt,${recoveryColumns}
+       FROM operator_foreman_signals signal JOIN unit_runs unit ON unit.id=signal.unit_run_id AND unit.run_id=signal.run_id
+       JOIN business_runs r ON r.id=signal.run_id AND r.business_system_id=signal.business_system_id
+       LEFT JOIN operator_faults fault ON fault.signal_id=signal.id AND fault.unit_run_id=unit.id
+       ${recoveryJoins} WHERE signal.id IN (${scope.sql})`).all(...scope.params);
+    for (const row of rows) {
+      const failedRun = row.run_status === "failed";
+      const stale = row.fault_attempt != null && Number(row.current_attempt) !== Number(row.fault_attempt);
+      const auto = row.fault_attempt != null && ["processing", "waiting", "verifying", "verified"].includes(recoveryState(row).phase);
+      if (stale || auto || row.run_status === "cancelled" || row.run_status === "completed") {
+        quiet.add(row.signal_id);
+        if (failedRun && auto && !stale) handled.add(row.run_id);
+      } else {
+        actionable.add(row.run_id);
+        if (!failedRun) additional.add(row.run_id);
+      }
+    }
+  }
+  for (const id of actionable) handled.delete(id);
+  return {
+    signals: visible.map(item => quiet.has(String(item.id))
+      || (item.severity === "blocking" || item.severity === "error") && !["queued", "acknowledged"].includes(String(item.status))
+      ? { ...item, internal: true } : item),
+    exceptions: Math.max(0, failed - handled.size) + additional.size,
+  };
+}
+
 export async function runRecoveryWindow(db: StateDatabase | AsyncStateDatabase,
   page: { items: { id: string; status: string }[]; pinned?: { id: string; status: string } }, projects?: string[]) {
   const runs = buildInClause([...page.items, ...(page.pinned ? [page.pinned] : [])]

@@ -424,6 +424,7 @@ export interface SecretRecord {
 }
 
 export interface OperatorSignal {
+  internal?: boolean;
   id: string;
   runId: string;
   unitRunId: string;

@@ -4,7 +4,7 @@ import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } 
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
 import { readAssetFilter, readRunWindow, runStatusQuery, type AssetFilter } from "./web-windows";
-import { runRecoveryWindow } from "./web-run-recovery";
+import { operatorAttention, runRecoveryWindow } from "./web-run-recovery";
 import { registryLineActivity } from "./registry-line-activity";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { foremanMailboxOperation } from "./foreman-mailbox";
@@ -3961,7 +3961,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const improvements = visibleSystems.flatMap((systemId) => runtimeRevisions.listImprovements(systemId));
       const runtimeRevisionsView = visibleSystems.flatMap((systemId) => runtimeRevisions.list(systemId));
       const runtimeControls = visibleSystems.flatMap((systemId) => runtimeRevisions.controls(systemId));
-      const operatorSignals = visibleSystems.flatMap((systemId) => store.listOperatorSignals(systemId, 100));
+      const recentSignals = visibleSystems.flatMap((systemId) => store.listOperatorSignals(systemId, 100));
       const humanActionCards = store.listWorkbenchCards().filter((card) => !systems || !card.businessSystemId || systems.has(card.businessSystemId));
       const hiddenWorkareas = store.listBusinessSystems()
         .filter((system) => businessSystemHidden(system) && (!systems || systems.has(system.id)))
@@ -3971,8 +3971,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         .all(...statuses.params).map(row => [row.status, Number(row.total)]));
       const running = countRunningFactoryWorkstations(factoryGraph.nodes);
       const completed = Number(runs.get("completed") ?? runs.get("SUCCEEDED") ?? 0);
-      const exceptions = Number(runs.get("failed") ?? runs.get("FAILED") ?? 0)
-        + operatorSignals.filter((signal) => signal.severity === "error" || signal.severity === "blocking").length;
+      const { exceptions, signals: operatorSignals } = await operatorAttention(store.db, recentSignals,
+        Number(runs.get("failed") ?? runs.get("FAILED") ?? 0));
       const dashboard = {
         observedAt: store.timestamp(), running, completed, workareas: visibleSystems.length, exceptions,
         pendingActions: selectPendingActions(humanActionCards, secrets.map(secretRequestState)).count,
