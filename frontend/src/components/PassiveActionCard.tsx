@@ -12,6 +12,8 @@ import {
   putProjectSecret,
 } from "../api";
 import { harnessCredentialAnswer, harnessKeyChoice } from "../harness-settings";
+import type { Locale } from "../i18n";
+import { statusLabel } from "../status-labels";
 import type { ContextReference, HumanActionCard, HumanActionEvidence, SecretRecord } from "../types";
 import { isProjectUploadCard, type ProjectUploadFile } from "../project-upload";
 import { ProjectUploadPicker } from "./ProjectUploadPicker";
@@ -49,7 +51,7 @@ const ACTION_LABELS: Record<string, string> = {
   expired: "事项自动过期",
 };
 
-export function humanActionLabel(card: HumanActionCard): string | undefined {
+export function humanActionLabel(card: HumanActionCard, locale: Locale = "zh-CN"): string | undefined {
   const answer = card.answer;
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) return undefined;
   const action = typeof answer.action === "string" ? answer.action : undefined;
@@ -71,13 +73,14 @@ export function humanActionLabel(card: HumanActionCard): string | undefined {
   if (action) return ACTION_LABELS[action] ?? action;
   const state = typeof answer.state === "string" ? answer.state : undefined;
   if (state === "available") return "配置资源并完成验证";
-  return state;
+  return state && statusLabel(state, locale);
 }
 
 type BusyAction = "answer" | "retry" | "cancel" | "evidence" | "runtime" | "adapter";
 
 export function PassiveActionCard({
   card,
+  locale = "zh-CN",
   inline = false,
   inBrowserModal = false,
   onChanged,
@@ -88,6 +91,7 @@ export function PassiveActionCard({
   onAskForeman,
 }: {
   card: HumanActionCard;
+  locale?: Locale;
   inline?: boolean;
   inBrowserModal?: boolean;
   onChanged: () => Promise<void>;
@@ -139,8 +143,9 @@ export function PassiveActionCard({
   const keyChoices = keyOptions?.choices;
   const selectedKey = keyChoices?.find((key) => key.value === keySource)?.source;
   const delegation = selectedKey?.delegation;
-  const actionLabel = cancelledLocally ? ACTION_LABELS.cancel : humanActionLabel(card);
-  const actionActor = cancelledLocally ? "用户" : card.answeredBy === "human" ? "用户" : card.answeredBy;
+  const actionLabel = cancelledLocally ? ACTION_LABELS.cancel : humanActionLabel(card, locale);
+  const actor = cancelledLocally ? "human" : card.answeredBy;
+  const actionActor = actor === "human" ? "用户" : actor === "platform" ? "系统" : actor === "admin" ? "管理员" : actor;
   const questionOptions = (Array.isArray(card.payload.options) ? card.payload.options : []).flatMap((option, index) => {
     const record = option && typeof option === "object" && !Array.isArray(option) ? option as Record<string, unknown> : undefined;
     const value = typeof option === "string" ? option : typeof record?.value === "string" ? record.value : undefined;
@@ -268,7 +273,9 @@ export function PassiveActionCard({
     <article className={`passive-card ${inline ? "is-inline" : ""} ${resolved ? "is-resolved" : ""}`} data-card-kind={card.kind}>
       {showHeader && <div className="passive-card-head">
         <div className="passive-card-title-group">
-          {!browserAuthorization && <span className={`status-badge ${resolved ? "good" : badge.tone}`}>{resolved ? `已处理 (${cancelledLocally ? "cancelled" : card.status})` : badge.label}</span>}
+          {!browserAuthorization && <span className={`status-badge ${resolved ? "good" : badge.tone}`}>
+            {resolved ? statusLabel(cancelledLocally ? "cancelled" : card.status, locale) : badge.label}
+          </span>}
           {referenceButton}
           <strong>{card.title}</strong>
         </div>
@@ -608,9 +615,9 @@ export function PassiveActionCard({
 
       {evidence && (
         <details className="human-action-evidence" open>
-          <summary>底层证据链（Correlation & Receipts）</summary>
+          <summary>{locale === "en-US" ? "Correlation and receipts" : "关联记录与回执"}</summary>
           <div className="context-line">
-            <span>Correlation</span>
+            <span>{locale === "en-US" ? "Correlation ID" : "关联标识"}</span>
             <strong className="mono breakable">{evidence.card.correlationId ?? "未声明"}</strong>
           </div>
           <div className="context-line">
@@ -629,7 +636,7 @@ export function PassiveActionCard({
             <div className="context-line" key={run.id}>
               <span>验证器 {run.validatorId}</span>
               <strong>
-                {run.status}
+                {statusLabel(run.status, locale)}
                 {run.reason ? ` · ${run.reason}` : ""}
               </strong>
             </div>
@@ -637,7 +644,7 @@ export function PassiveActionCard({
           {evidence.events.map((event) => (
             <div className="context-line" key={event.id}>
               <span>{event.type}</span>
-              <strong>{event.status ?? "已记录"}</strong>
+              <strong>{statusLabel(event.status, locale, locale === "en-US" ? "Recorded" : "已记录")}</strong>
             </div>
           ))}
         </details>

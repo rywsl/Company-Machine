@@ -27,27 +27,12 @@ import { MachineGatewaySettings } from "./MachineGatewaySettings";
 import { ScheduledTasks } from "./ScheduledTasks";
 import { WorkareaRecycleBin } from "./WorkareaRecycle";
 import { t, type Locale } from "../i18n";
-
-const STATUS_LABELS: Record<string, string> = {
-  connected: "在线",
-  online: "在线",
-  available: "可用",
-  configured: "已配置",
-  needs_config: "待配置",
-  offline: "离线",
-  unavailable: "不可用",
-  inactive: "未启用",
-  unknown: "待观测",
-};
+import { statusLabel } from "../status-labels";
 
 type SettingsSection = "language" | "harness" | "runtime" | "patrol";
 
 function SaveStatus({ message }: { message?: string }): ReactElement {
   return <small className="field-hint inline-save-status" role="status" title={message}>{message}</small>;
-}
-
-function statusLabel(status: unknown): string {
-  return STATUS_LABELS[String(status ?? "")] ?? String(status || "未知");
 }
 
 function statusTone(status: unknown): "good" | "warn" | "bad" | "quiet" {
@@ -81,10 +66,10 @@ function humanConstitutionLimitValue(name: string, value: number | string): stri
   return name.endsWith("_usd") ? `${value} USD` : String(value);
 }
 
-function DependencyState({ item }: { item: DependencyStatus }): ReactElement {
+function DependencyState({ item, locale }: { item: DependencyStatus; locale: Locale }): ReactElement {
   return (
     <span className={`status-badge ${statusTone(item.state)}`} title={item.message}>
-      {statusLabel(item.state)}
+      {statusLabel(item.state, locale)}
     </span>
   );
 }
@@ -384,6 +369,8 @@ export function SettingsPage({
     ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
   ];
   const storage = dependencies.storage;
+  const storageMode = storage?.mode === "production" ? t(locale, "storageProduction")
+    : !storage?.mode || storage.mode === "local" ? t(locale, "storageLocal") : storage.mode;
 
   return (
     <section className="page settings-page">
@@ -398,7 +385,7 @@ export function SettingsPage({
                 kind: "setting",
                 id: "platform:settings",
                 label: "平台底层设置",
-                summary: `Runtime=${runtimeLabel}(${runtime.state}), Foreman=${bootstrap.foreman.configured ? "已配置" : "未配置"}`,
+                summary: `运行环境 ${runtimeLabel}（${statusLabel(runtime.state, locale)}） · 厂长${bootstrap.foreman.configured ? "已配置" : "未配置"}`,
               }}
               onAsk={onAskForeman}
             />
@@ -479,7 +466,7 @@ export function SettingsPage({
             <AskForemanButton
               compact
               title="引用运行环境配置"
-              reference={{ kind: "setting", id: "platform:runtime", label: `${runtimeLabel} 运行环境`, summary: runtime.message || statusLabel(runtime.state) }}
+              reference={{ kind: "setting", id: "platform:runtime", label: `${runtimeLabel} 运行环境`, summary: runtime.message || statusLabel(runtime.state, locale) }}
               onAsk={onAskForeman}
             />
             <h2 id="runtime-heading">{t(locale, "runtimeTitle")}</h2>
@@ -487,7 +474,7 @@ export function SettingsPage({
           <div className="runtime-state">
             <span>{t(locale, "runtimeCurrent").replace("{name}", runtimeLabel)}</span>
             {runtime.version && runtime.version !== "available" && <span className="mono">{local && "Bun "}{runtime.version}</span>}
-            <DependencyState item={runtime} />
+            <DependencyState item={runtime} locale={locale} />
           </div>
         </div>
         {runtimeDraft && (
@@ -745,13 +732,13 @@ export function SettingsPage({
               <AskForemanButton
                 compact
                 title="引用存储与密钥状态"
-                reference={{ kind: "setting", id: "platform:storage", label: "存储与密钥", summary: `模式 ${storage.mode || "local"}` }}
+                reference={{ kind: "setting", id: "platform:storage", label: "存储与密钥", summary: `模式 ${storageMode}` }}
                 onAsk={onAskForeman}
               />
               <h2>存储与密钥</h2>
             </div>
             <div className="compose-actions">
-              <span className="count-badge">{storage.mode || "local"}</span>
+              <span className="count-badge">{storageMode}</span>
             </div>
           </div>
           <div className="dependency-list">

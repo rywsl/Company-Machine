@@ -73,7 +73,7 @@ import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
 import { createForemanDraft } from "./foreman-draft";
 import { foremanAppendScope } from "./foreman-talk-history";
-import { foremanTurnStatus, mergeForemanTurn } from "./foreman-turn-presentation";
+import { foremanReasonLabel, foremanTurnStatus, mergeForemanTurn } from "./foreman-turn-presentation";
 import { isProjectUploadCard } from "./project-upload";
 import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
@@ -124,6 +124,7 @@ import type {
   WorkareaDeletionScope,
 } from "./types";
 import { t, translateDom, type Locale, type TranslationKey } from "./i18n";
+import { improvementDecisionLabel, runTriggerLabel, statusLabel } from "./status-labels";
 import catBrand from "./assets/cat-brand.png";
 
 type FlowNodeData = { source: GraphNode };
@@ -144,21 +145,6 @@ const NAV: Array<{ id: Page; key: "navDashboard" | "navCompose" | "navAssets" | 
   { id: "logs", key: "navLogs", hint: "logsHint", glyph: "≡" },
   { id: "settings", key: "navSettings", hint: "settingsHint", glyph: "⚙" },
 ];
-const STATUS_LABELS: Record<string, string> = {
-  connected: "在线",
-  connecting: "连接中",
-  degraded: "降级",
-  exception: "异常",
-  running: "运行中",
-  repairing: "自动修复",
-  validating: "验证中",
-  ready: "就绪",
-  done: "已完成",
-  failed: "失败",
-  disabled: "已禁用",
-  archived: "已归档",
-  unknown: "待观测",
-};
 
 function readLayout(): LayoutState {
   try {
@@ -167,9 +153,6 @@ function readLayout(): LayoutState {
   } catch {
     return {};
   }
-}
-function statusLabel(status: unknown): string {
-  return STATUS_LABELS[String(status ?? "")] ?? String(status || "未知");
 }
 function statusTone(status: unknown): "good" | "warn" | "bad" | "quiet" {
   const value = String(status ?? "").toLowerCase();
@@ -326,7 +309,7 @@ function GraphNodeCard({ data, selected }: NodeProps<FlowNode>): ReactElement {
             {effectiveModel ? ` · ${display(effectiveModel)}` : ""}
           </span>
         )}
-        {node.type === "machine" && <span>{display(metadata.repo ?? metadata.source_kind, "项目来源待识别")}</span>}
+        {node.type === "machine" && <span>{display(metadata.repo, projectSourceKindLabel(display(metadata.source_kind, "项目来源待识别")))}</span>}
         {node.type === "workarea" && <span>{workareaActivity(metadata)}</span>}
       </div>
       <Handle type="source" position={Position.Right} className="flow-handle" />
@@ -335,11 +318,11 @@ function GraphNodeCard({ data, selected }: NodeProps<FlowNode>): ReactElement {
 }
 const nodeTypes = { workarea: GraphNodeCard, operator: GraphNodeCard, machine: GraphNodeCard };
 
-function ConnectionState({ state, message }: { state: string; message?: string }): ReactElement {
+function ConnectionState({ state, message, locale }: { state: string; message?: string; locale: Locale }): ReactElement {
   return (
     <span className={`connection-pill ${statusTone(state)}`} title={message}>
       <span className={`status-dot ${statusTone(state)}`} />
-      {statusLabel(state)}
+      {statusLabel(state, locale)}
     </span>
   );
 }
@@ -408,8 +391,8 @@ function Sidebar({
       </nav>
       <div className="sidebar-foot">
         <span className={`status-dot ${statusTone(connection)}`} />
-        <span>{statusLabel(connection)}</span>
-        <span className="mono">LOCAL</span>
+        <span>{statusLabel(connection, locale)}</span>
+        <span className="mono">{locale === "en-US" ? "LOCAL" : "本机"}</span>
       </div>
     </aside>
   );
@@ -593,6 +576,7 @@ function EmptyState({ text }: { text: string }): ReactElement {
 
 function HumanActionCardsPanel({
   cards,
+  locale,
   secrets = [],
   onChanged,
   onConfigureForeman,
@@ -601,6 +585,7 @@ function HumanActionCardsPanel({
   onOpenCard,
 }: {
   cards: HumanActionCard[];
+  locale: Locale;
   secrets?: SecretRecord[];
   onChanged: () => Promise<void>;
   onConfigureForeman: () => void;
@@ -644,6 +629,7 @@ function HumanActionCardsPanel({
             {history.map((card) => (
               <PassiveActionCard
                 key={card.id}
+                locale={locale}
                 card={card}
                 onChanged={onChanged}
                 onConfigureForeman={onConfigureForeman}
@@ -660,6 +646,7 @@ function HumanActionCardsPanel({
 
 function Dashboard({
   bootstrap,
+  locale,
   onCompose,
   onImportPackage,
   onSecrets,
@@ -676,6 +663,7 @@ function Dashboard({
   onOpenCard,
 }: {
   bootstrap: Bootstrap;
+  locale: Locale;
   onCompose: () => void;
   onImportPackage: () => void;
   onSecrets: () => void;
@@ -714,7 +702,7 @@ function Dashboard({
               导入业务包
             </button>
           )}
-          <ConnectionState state={bootstrap.connection.state} message={bootstrap.connection.message} />
+          <ConnectionState state={bootstrap.connection.state} message={bootstrap.connection.message} locale={locale} />
         </div>
       </div>
 
@@ -736,6 +724,7 @@ function Dashboard({
       )}
 
       <HumanActionCardsPanel
+        locale={locale}
         cards={bootstrap.human_action_cards ?? []}
         secrets={bootstrap.secrets}
         onChanged={onRefresh}
@@ -796,7 +785,7 @@ function Dashboard({
                       kind: "workarea",
                       id: node.id,
                       label: node.label,
-                      summary: `状态 ${statusLabel(node.status)}`,
+                      summary: `状态 ${statusLabel(node.status, locale)}`,
                       businessSystemId: node.id,
                     }}
                     onAsk={onAskForeman}
@@ -808,7 +797,7 @@ function Dashboard({
                       <small>{display(node.metadata?.brief ?? node.metadata?.description, "现有产线聚合")}</small>
                       <small>{workareaActivity(node.metadata)}</small>
                     </span>
-                    <span className={`row-state ${statusTone(node.status)}`}>{statusLabel(node.status)}</span>
+                    <span className={`row-state ${statusTone(node.status)}`}>{statusLabel(node.status, locale)}</span>
                     <span className="chevron">›</span>
                   </button>
                 </div>
@@ -1045,6 +1034,11 @@ function CanvasView({
       </div>
     </div>
   );
+}
+
+function harnessVerificationLabel(state: string | undefined, locale: Locale) {
+  return t(locale, state === "verified" ? "harnessVerified" : state === "failed" ? "harnessFailed"
+    : state === "requested" ? "harnessVerifying" : "harnessPending");
 }
 
 function HarnessConfigPanel({
@@ -1295,9 +1289,9 @@ function HarnessConfigPanel({
           <label className="config-field">
             <span>接口类型</span>
             <select value={form.interface_type} onChange={(event) => selectInterface(event.target.value as HarnessForm["interface_type"])}>
-              <option value="openai">OpenAI Compatible</option>
-              <option value="anthropic">Anthropic Compatible</option>
-              <option value="gemini">Gemini Compatible</option>
+              <option value="openai">{locale === "en-US" ? "OpenAI Compatible" : "兼容 OpenAI"}</option>
+              <option value="anthropic">{locale === "en-US" ? "Anthropic Compatible" : "兼容 Anthropic"}</option>
+              <option value="gemini">{locale === "en-US" ? "Gemini Compatible" : "兼容 Gemini"}</option>
             </select>
           </label>
         )}
@@ -1481,8 +1475,7 @@ function HarnessConfigPanel({
         <div className="context-line">
           <span>{t(locale, "harnessVerification")}</span>
           <strong className={`status-badge ${verification.state === "verified" ? "good" : verification.state === "failed" ? "bad" : "warn"}`}>
-            {t(locale, verification.state === "verified" ? "harnessVerified" : verification.state === "failed" ? "harnessFailed"
-              : verification.state === "requested" ? "harnessVerifying" : "harnessPending")}
+            {harnessVerificationLabel(verification.state, locale)}
           </strong>
           {verification.reason && <small className="field-hint">{verification.reason}</small>}
         </div>
@@ -1530,23 +1523,14 @@ function readForemanTurn(input: unknown): ForemanTurn | undefined {
   };
 }
 
-const businessRunLabels: Record<string, string> = {
-  queued: "排队中",
-  running: "运行中",
-  paused: "已暂停",
-  completed: "已完成",
-  failed: "失败",
-  cancelled: "已取消",
-  blocked: "已阻塞",
-  waiting_resources: "等待资源",
-};
-
 const runWaitLabels: Record<string, string> = {
   "project-source": "项目源码",
   "project-source-unavailable": "Machine 目前无法读取已配置的项目源码。",
   SESSION_TIMEOUT: "厂长处理超时",
   queued: "排队中",
   claimed: "处理中",
+  processing: "处理中",
+  paused: "已暂停",
   running: "处理中",
   done: "已结束",
   failed: "处理失败",
@@ -1780,7 +1764,7 @@ function BusinessRunDetails({
     <DetailDrawer title="业务运行详情" eyebrow="BUSINESS RUN" className="run-detail-drawer" contentClassName="run-detail-content" onClose={onClose}>
       <div className="context-line">
         <span>状态</span>
-        <strong>{businessRunLabels[latest.status] ?? latest.status}</strong>
+        <strong>{statusLabel(latest.status, locale)}</strong>
       </div>
       <div className="context-line">
         <span>运行标识</span>
@@ -1788,7 +1772,7 @@ function BusinessRunDetails({
       </div>
       <div className="context-line">
         <span>触发方式</span>
-        <strong>{latest.trigger}</strong>
+        <strong>{runTriggerLabel(latest.trigger, locale)}</strong>
       </div>
       <div className="passive-card-actions">
         <AskForemanButton
@@ -1797,7 +1781,7 @@ function BusinessRunDetails({
             kind: "run",
             id: latest.id,
             label: `运行 ${latest.id}`,
-            summary: `状态 ${businessRunLabels[latest.status] ?? latest.status}`,
+            summary: `状态 ${statusLabel(latest.status, locale)}`,
             businessSystemId: latest.businessSystemId,
           }}
           onAsk={onAskForeman}
@@ -1824,7 +1808,7 @@ function BusinessRunDetails({
           : wait?.unitKind === "machine" || unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
         const activity = waitsForForeman ? "等待厂长处理"
           : unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度"
-            : businessRunLabels[unit.status] ?? unit.status;
+            : statusLabel(unit.status, locale);
         const history = unitDiagnosis?.dispatchHistory ?? [];
         const actions = wait?.actions ?? [];
         const waitSummary = actions[0]?.summary;
@@ -1857,11 +1841,11 @@ function BusinessRunDetails({
               <ul className="check-list">{history.map(fact => <li key={fact.seq ?? `fault-${fact.attempt}`}>
                 {fact.attempt ? `第 ${fact.attempt} 次 · ` : ""}
                 {fact.type === "factory.fault" ? ({ resolved: "已验证恢复", queued: "待厂长处理", diagnosing: "正在诊断", repair_recorded: "已执行修复，等待验证",
-                  verifying: "正在验证业务结果", awaiting_evidence: "等待新证据", open: "待验证恢复", waiting_human: "等待人工输入", cancelled: "已取消" }[fact.phase ?? fact.status ?? ""] ?? fact.status)
+                  verifying: "正在验证业务结果", awaiting_evidence: "等待新证据", open: "待验证恢复", waiting_human: "等待人工输入", cancelled: "已取消" }[fact.phase ?? fact.status ?? ""] ?? statusLabel(fact.status, locale, ""))
                   : fact.type === "operator.harness.opened" ? `会话已启动 · ${fact.officialSessionId ?? ""}`
                   : fact.type === "operator.credential.checked" ? `模型凭据委派 · ${({ authorized: "已授权", revoked: "已撤销", unavailable: "不可用" })[fact.credentialGrant ?? ""] ?? "未知"}`
                   : [fact.requestedRuntime, fact.selectedProfileId === null ? "无匹配 profile" : fact.selectedProfileId,
-                    fact.effectiveModel, fact.reason].filter(Boolean).join(" · ")}
+                    fact.effectiveModel, fact.reason && foremanReasonLabel(fact.reason)].filter(Boolean).join(" · ")}
               </li>)}</ul>
             </details>}
             {wait && <RunWaitEvidence wait={wait} systemId={businessSystemId} runId={run.id} unitRunId={unit.id}
@@ -2406,7 +2390,7 @@ function BusinessRunsPanel({
                   .reverse()
                   .map((run) => {
                     const active = run.status === "queued" || run.status === "running";
-                    const label = businessRunLabels[run.status] ?? "待观测";
+                    const label = statusLabel(run.status, locale);
                     const mode = run.metadata?.factoryMode;
                     const modeLabel = mode === "debug" ? "调试" : mode === "start" ? "启动" : undefined;
                     const initiatedAt = run.createdAt ? new Date(run.createdAt) : undefined;
@@ -2510,7 +2494,8 @@ function BusinessRunsPanel({
                         <div className="runtime-row" key={item.id}>
                           <span>{item.feedback}</span>
                           <small>
-                            {item.decision ? `Foreman 已决定：${item.decision}` : "等待 Foreman 决定"} · {item.status}
+                            {item.decision ? t(locale, "foremanDecision").replace("{decision}", improvementDecisionLabel(item.decision, locale))
+                              : t(locale, "foremanDecisionPending")} · {statusLabel(item.status, locale)}
                           </small>
                         </div>
                       ))}
@@ -2524,7 +2509,7 @@ function BusinessRunsPanel({
                           <span>
                             {item.targetKind === "machine" ? "机器" : "Operator"} · {item.patchSummary}
                           </span>
-                          <small>{item.status}</small>
+                          <small>{item.status === "active" ? (locale === "en-US" ? "In effect" : "已生效") : statusLabel(item.status, locale)}</small>
                         </div>
                       ))}
                     </div>
@@ -2538,7 +2523,7 @@ function BusinessRunsPanel({
                             {item.kind === "restart" ? "重启" : "热补丁"} · {item.targetKind === "machine" ? "Machine" : "Operator"}
                           </span>
                           <small>
-                            {item.scope === "future" ? "后续运行" : item.scope === "queued" ? "排队中的运行" : item.scope === "running" ? "当前运行" : item.scope} · {statusLabel(item.status)}
+                            {item.scope === "future" ? "后续运行" : item.scope === "queued" ? "排队中的运行" : item.scope === "running" ? "当前运行" : item.scope} · {statusLabel(item.status, locale)}
                           </small>
                         </div>
                       ))}
@@ -2551,7 +2536,7 @@ function BusinessRunsPanel({
                         <div className="runtime-row" key={item.id}>
                           <span>{item.summary}</span>
                           <small>
-                            {item.severity === "blocking" ? "阻塞" : item.severity === "error" ? "错误" : item.severity === "warning" ? "警告" : "提示"} · {statusLabel(item.status)}
+                            {item.severity === "blocking" ? "阻塞" : item.severity === "error" ? "错误" : item.severity === "warning" ? "警告" : "提示"} · {statusLabel(item.status, locale)}
                             {item.requiredResource ? ` · 需要 ${item.requiredResource}` : ""}
                           </small>
                         </div>
@@ -2628,7 +2613,7 @@ function NodeDetail({
             kind: node.type,
             id: node.id,
             label: node.label,
-            summary: `${node.type} (${statusLabel(node.status)}) · ${display(metadata.project, "")}`,
+            summary: `${node.type} (${statusLabel(node.status, locale)}) · ${display(metadata.project, "")}`,
             businessSystemId: referenceSystemId,
           }}
           onAsk={onAskForeman}
@@ -2637,8 +2622,8 @@ function NodeDetail({
       </div>
       <div className="detail-status">
         <span className={`status-dot ${statusTone(node.status)}`} />
-        <strong>{statusLabel(node.status)}</strong>
-        <small>{display(metadata.recent_status, "最近状态待观测")}</small>
+        <strong>{statusLabel(node.status, locale)}</strong>
+        <small>{statusLabel(metadata.recent_status, locale, "最近状态待观测")}</small>
       </div>
       <div className="context-line">
         <span>输入</span>
@@ -2679,7 +2664,7 @@ function NodeDetail({
                 <strong>{profile ? `${profile.runtime} · ${profile.model}` : "未配置"}</strong>
                 <small>
                   {profile?.api_key_configured ? "API Key 已配置" : "API Key 待配置"} ·{" "}
-                  {display(profile?.verification?.state, "未验证")}
+                  {harnessVerificationLabel(profile?.verification?.state, locale)}
                 </small>
               </div>
               <button className="secondary-button" onClick={() => onConfigureOperator(harness || undefined)}>
@@ -2760,7 +2745,7 @@ function NodeDetail({
                   <button type="button" className="text-button" onClick={() => onOpenAsset(asset)}>
                     {assetTitle(asset)}
                   </button>
-                  <small>{asset.record_type === "material" ? "输入物料" : "产物"} · {asset.type} · {display(asset.status, "未声明")}</small>
+                  <small>{asset.record_type === "material" ? "输入物料" : "产物"} · {asset.type} · {statusLabel(asset.status, locale, "未声明")}</small>
                 </li>
               ))}
             </ul>
@@ -2790,7 +2775,7 @@ function NodeDetail({
             <span className="eyebrow">WORKAREA CONTROL</span>
             <div className="context-line">
               <span>生产单元状态</span>
-              <strong>{statusLabel(workareaStatus)}</strong>
+              <strong>{statusLabel(workareaStatus, locale)}</strong>
             </div>
             <div className="context-note">禁用后不会启动新的业务运行，隐藏后会从工厂产线中移除。</div>
             <div className="compose-actions">
@@ -2812,7 +2797,7 @@ function NodeDetail({
               <li key={`${display(step.name, "step")}-${index}`}>
                 <strong>{display(step.name, "未命名步骤")}</strong>
                 <small>
-                  {display(step.station, "未声明工位")} · {display(step.status, "待观测")}
+                  {display(step.station, "未声明工位")} · {statusLabel(step.status, locale, "待观测")}
                 </small>
               </li>
             ))}
@@ -3000,7 +2985,7 @@ function ComposePage({
                       <div className="hidden-workarea-row" key={item.id}>
                         <div>
                           <strong>{item.name}</strong>
-                          <small>{statusLabel(item.status)} · {item.description || t(locale, "hiddenUnitNoDescription")}</small>
+                          <small>{statusLabel(item.status, locale)} · {item.description || t(locale, "hiddenUnitNoDescription")}</small>
                         </div>
                         <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(item.id, { hidden: false })}>
                           {t(locale, "showProductionUnit")}
@@ -3068,6 +3053,7 @@ function ComposePage({
 
       {isBusinessSystem && workareaCards.length > 0 && (
         <HumanActionCardsPanel
+          locale={locale}
           cards={workareaCards}
           onOpenCard={onOpenCard}
           onChanged={onRefresh}
@@ -3133,6 +3119,7 @@ function ComposePage({
       {integrationsOpen && isBusinessSystem && (
         <DetailDrawer title="入站网关与出站交付" eyebrow="WEBHOOK INTEGRATIONS" onClose={() => setIntegrationsOpen(false)}>
           <WorkareaIntegrations
+            locale={locale}
             businessSystemId={graph.id}
             secrets={bootstrap.secrets}
             revision={runRevision}
@@ -4233,6 +4220,7 @@ function ProjectSourceEditor({ details, onSaved }: { details: ProjectSourceDetai
 
 function AssetDrawer({
   asset,
+  locale,
   relatedAssets,
   scope,
   onClose,
@@ -4241,6 +4229,7 @@ function AssetDrawer({
   onProjectSourceSaved,
 }: {
   asset: AssetRecord;
+  locale: Locale;
   relatedAssets?: AssetRecord[];
   scope?: WebScope;
   onClose: () => void;
@@ -4307,7 +4296,7 @@ function AssetDrawer({
         <strong>{asset.sealed ? "已封存" : "处理中"}</strong>
       </div>
       <div className="context-line">
-        <span>Validation Epoch</span>
+        <span>{locale === "en-US" ? "Validation Epoch" : "验证批次"}</span>
         <strong className="breakable">{display(asset.validation_epoch, "未声明")}</strong>
       </div>
       <div className="context-line">
@@ -5418,6 +5407,7 @@ export function App(): ReactElement {
         )}
         {page === "dashboard" && scopeReady && bootstrap && (
           <Dashboard
+            locale={locale}
             bootstrap={bootstrap}
             onCompose={() => navigate("compose")}
             onImportPackage={() => setPackagePanel({ action: "import" })}
@@ -5604,6 +5594,7 @@ export function App(): ReactElement {
               <button type="button" className="icon-button" onClick={dismissActiveActionCard} aria-label="暂时关闭事项" autoFocus>×</button>
             </div>
             <PassiveActionCard
+              locale={locale}
               card={activeActionCard}
               inline
               inBrowserModal
@@ -5614,6 +5605,7 @@ export function App(): ReactElement {
         </div>
       ) : activeActionCard && (
         <ActionCardModal
+          locale={locale}
           key={activeActionCard.id}
           card={activeActionCard}
           onProjectUploaded={() => setForemanOpen(true)}
@@ -5627,6 +5619,7 @@ export function App(): ReactElement {
 
       {packagePanel && (
         <BusinessPackagePanel
+          locale={locale}
           key={packagePanel.systemId ?? "import"}
           action={packagePanel.action}
           systemId={packagePanel.systemId}
@@ -5672,6 +5665,7 @@ export function App(): ReactElement {
       {activeAsset && scopeReady && (
         <AssetDrawer
           key={activeAsset.id}
+          locale={locale}
           asset={activeAsset}
           relatedAssets={bootstrap?.assets ?? []}
           scope={activeWebScope()}

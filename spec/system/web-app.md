@@ -38,6 +38,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/ForemanTrace.tsx#ForemanTrace`
 - 实现：`frontend/src/components/ReferenceChipBar.tsx#referenceKindLabel`
 - 实现：`frontend/src/status-labels.ts#statusLabel`
+- 实现：`frontend/src/status-labels.ts#runTriggerLabel`
+- 实现：`frontend/src/status-labels.ts#improvementDecisionLabel`
+- 实现：`frontend/src/foreman-turn-presentation.ts#foremanReasonLabel`
+- 实现：`frontend/src/components/WorkareaIntegrations.tsx#WorkareaIntegrations`
 - 实现：`frontend/src/components/ForemanHistoryList.tsx#ForemanHistoryList`
 - 实现：`frontend/src/api.ts#getForemanHistory`
 - 实现：`frontend/src/api.ts#resetForemanSessions`
@@ -127,6 +131,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ### 导航、图与布局
 
+看板、节点详情、运行、事项卡、业务包、入站请求和出站投递使用统一的状态译名。厂长会话中的已知原因码显示对应说明，与轮次状态重复的说明只显示一次。业务包的「验收通过」与单次调用的「已完成」分别表示各自的结果。状态翻译仅用于展示，权限、按钮可用性和请求参数仍使用原始枚举。未识别的扩展值保留原文。
+
 看板、资产、日志和设置使用浏览器原生页面滚动，滚动范围随当前可见内容变化。长页面到底时，最后一个面板下方保留 16 像素边距。内容能在一屏内放下时，页面无需滚动。切换页面和关闭弹层后，隐藏浮层的位置不延长滚动范围。看板的「最近已处理事项」收起后，历史卡片不再占用布局高度。编排和浏览器工作台按可见视口高度布局，列表、对话和画布保留各自的滚动或平移操作。
 
 看板的宪法卡片仅显示标题和现行正文。单击卡片打开空白的两行修改方案输入框，最多 2000 字。「发送给厂长」只提交一次，成功后关闭卡片并打开工厂对话，失败保留输入。免登录本机通过普通对话引用当前宪法讨论方案。已认证管理员的方案绑定当前版本和厂长轮次，厂长提交修订后的完整自然语言正文和对应规则，经校验后生成签批卡。签批要求与设置页的完整草案流程一致。
@@ -208,6 +214,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench fits the full Chrome frame without stretching or resizing its backing pixels`
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench pointer coordinates follow the fitted frame and captured drags stop at its edges`
 - 验收：`backend/tests/web-runtime-settings.test.ts#Foreman traces localize tool and mailbox states without changing call identity or failures`
+- 验收：`backend/tests/web-runtime-settings.test.ts#Web status labels cover actions, runs, packages and deliveries while preserving identifiers`
 - 验收：`backend/tests/production-architecture.test.ts#Web and Foreman expose a wrapped topic and both manual modes deliver the declared object`
 
 构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `dashboard scrolling stops at the last visible panel after folding completed actions`，验证桌面、窄屏和高屏下看板的末端位置，以及事项开合和隐藏浮层对滚动范围的影响。

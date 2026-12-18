@@ -17,9 +17,11 @@ import { BusinessRunParameters, readBusinessRunParameters } from "./components/B
 import { PassiveSecretRequestCard } from "./components/PassiveActionCard";
 import type { AssetRecord, BusinessBundleExportSummary, BusinessBundleInstallation, BusinessBundleTarget, BusinessRunParameter, PendingArchiveCredentials } from "./types";
 import { t, type Locale } from "./i18n";
+import { statusLabel } from "./status-labels";
 
 type PackagePanelProps = {
   action: "import" | "accept";
+  locale?: Locale;
   systemId?: string;
   bundleId?: string;
   allowRegistryOverride?: boolean;
@@ -32,8 +34,15 @@ type PackagePanelProps = {
   onAccepted: () => void;
 };
 
+function bundleSourceLabel(locale: Locale, kind = "business_system"): string {
+  if (kind === "business_system") return locale === "en-US" ? "Production unit" : "生产单元";
+  if (kind === "registry_line") return locale === "en-US" ? "Registry line" : "Registry 产线";
+  return kind;
+}
+
 export function BusinessPackagePanel({
   action,
+  locale = "zh-CN",
   systemId,
   bundleId,
   allowRegistryOverride,
@@ -305,13 +314,16 @@ export function BusinessPackagePanel({
           <>
             <p>这次导入包含 {installation.members.length} 个生产单元。请逐项配置资源和 Operator，全部完成后再启动整包验收。</p>
             <div className="bundle-installation-state">
-              <span className={`status-badge ${installation.state === "accepted" ? "good" : installation.state === "failed" ? "bad" : "warn"}`}>{installation.state}</span>
+              <span className={`status-badge ${installation.state === "accepted" ? "good" : installation.state === "failed" ? "bad" : "warn"}`}>{statusLabel(installation.state, locale)}</span>
               {installation.installationId && <small className="mono">安装实例 {installation.installationId}</small>}
             </div>
             <div className="bundle-member-list">
               {installation.members.map((member) => (
                 <details className="wizard-step bundle-member-step" key={member.id} open>
-                  <summary><strong>{member.name}</strong><small>{member.sourceKind ?? "business_system"} · {member.state ?? "待配置"}</small></summary>
+                  <summary>
+                    <strong>{member.name}</strong>
+                    <small>{bundleSourceLabel(locale, member.sourceKind)} · {statusLabel(member.state, locale, locale === "en-US" ? "Not configured" : "待配置")}</small>
+                  </summary>
                   {member.missing?.length ? <div className="context-note">待配置：{member.missing.join("、")}</div> : null}
                   {member.missing?.some((resource) => resource.startsWith("platform/")) &&
                     <div className="context-note">此归档省略了验收所需的数据。请从源工厂重新导出包含这些数据的归档，再导入。</div>}
