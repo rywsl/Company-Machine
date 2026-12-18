@@ -73,7 +73,7 @@ import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
 import { createForemanDraft } from "./foreman-draft";
 import { foremanAppendScope } from "./foreman-talk-history";
-import { foremanReasonLabel, foremanTurnStatus, mergeForemanTurn } from "./foreman-turn-presentation";
+import { foremanReasonLabel, foremanTurnStatus, mergeForemanTurn, recoveryLabels } from "./foreman-turn-presentation";
 import { isProjectUploadCard } from "./project-upload";
 import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
@@ -1774,8 +1774,11 @@ function BusinessRunDetails({
 
   return (
     <DetailDrawer title="业务运行详情" eyebrow="BUSINESS RUN" className="run-detail-drawer" contentClassName="run-detail-content" onClose={onClose}>
+      {run.recovery && <div className="context-line">
+        <span>业务恢复</span><strong>{recoveryLabels[run.recovery.phase]}</strong>
+      </div>}
       <div className="context-line">
-        <span>状态</span>
+        <span>{run.recovery ? "本次执行状态" : "状态"}</span>
         <strong>{statusLabel(latest.status, locale)}</strong>
       </div>
       <div className="context-line">
@@ -1815,6 +1818,8 @@ function BusinessRunDetails({
         const unitDiagnosis = unitDiagnoses.get(unit.id);
         const matchesAttempt = unitDiagnosis?.attempt === undefined || unit.attempt === undefined || unitDiagnosis.attempt === unit.attempt;
         const wait = canShowWait && matchesAttempt ? unitDiagnosis?.wait : undefined;
+        const evidence = canShowWait && matchesAttempt ? unitDiagnosis?.evidence : undefined;
+        const failure = evidence?.lastFailure;
         const waitsForForeman = waiting && (unit.error === "waiting-foreman-action" || wait?.code === "waiting-foreman-action");
         const unitKind = wait?.unitKind === "operator" || unitDiagnosis?.frozenPrimaryMachineId || unit.unitId.endsWith(":operator") ? "Operator"
           : wait?.unitKind === "machine" || unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
@@ -1882,6 +1887,13 @@ function BusinessRunDetails({
                 {diagnosis ? "当前工位等待厂长处理，暂无等待请求或回执记录。" : "正在读取厂长处理记录…"}
               </div>
             )}
+            {failure && <div className="context-note breakable">
+              <strong>最近失败的工具调用</strong>
+              {failure.name && <div>{failure.name}</div>}
+              {failure.output != null && <div>{typeof failure.output === "string" ? failure.output : JSON.stringify(failure.output)}</div>}
+              {failure.exitCode != null && <small>退出码 {failure.exitCode}</small>}
+            </div>}
+            {evidence?.risks?.map(risk => <div className="context-note" key={risk}>{risk}</div>)}
             {unit.error && !waitsForForeman && (
               <div className="context-note breakable">
                 {unit.error === operatorHarnessMismatch ? describeOperatorHarnessMismatch() : unit.error}
@@ -2414,7 +2426,10 @@ function BusinessRunsPanel({
                   .reverse()
                   .map((run) => {
                     const active = run.status === "queued" || run.status === "running";
-                    const label = statusLabel(run.status, locale);
+                    const recovery = run.recovery;
+                    const label = recovery ? recoveryLabels[recovery.phase] : statusLabel(run.status, locale);
+                    const tone = recovery ? recovery.phase === "verified" ? "good" : recovery.phase === "unresolved" ? "bad" : "warn"
+                      : run.status === "completed" ? "good" : run.status === "failed" ? "bad" : "warn";
                     const mode = run.metadata?.factoryMode;
                     const modeLabel = mode === "debug" ? "调试" : mode === "start" ? "启动" : undefined;
                     const initiatedAt = run.createdAt ? new Date(run.createdAt) : undefined;
@@ -2424,7 +2439,7 @@ function BusinessRunsPanel({
                         <div className="business-run-card-head">
                           <strong>{modeLabel ? `${modeLabel} · ${label}` : label}</strong>
                           {run.units && (
-                            <span className={`status-badge ${run.status === "completed" ? "good" : run.status === "failed" ? "bad" : "warn"}`}>
+                            <span className={`status-badge ${tone}`}>
                               {run.units.length} 个单元
                             </span>
                           )}
@@ -2466,7 +2481,10 @@ function BusinessRunsPanel({
                               {busyRunAction?.id === run.id && busyRunAction.action === "resume" ? "继续中…" : "继续会话"}
                             </button>
                           )}
-                          {run.status === "failed" && (
+                          {recovery?.replacementRunId && (
+                            <button type="button" className="text-button" onClick={() => setOpenRunId(recovery.replacementRunId)}>查看恢复运行</button>
+                          )}
+                          {run.status === "failed" && (!recovery || recovery.phase === "cancelled" || recovery.phase === "unresolved") && (
                             <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("retry", run)}>
                               {busyRunAction?.id === run.id && busyRunAction.action === "retry" ? "重试中…" : "重试"}
                             </button>
@@ -4458,6 +4476,9 @@ export function App(): ReactElement {
     if (page === "browser" && browserPreferences.status && !(browserAuthorization ? browserPreferences.status.enabled : showBrowserWorkbench)) setPage(priorPage.current);
   }, [page, browserPreferences.status, showBrowserWorkbench, browserAuthorization]);
   const [talk, setTalk] = useState<TalkMessage[]>([]);
+  const hasFaults = useRef(false);
+  hasFaults.current = talk.some(message => Boolean(message.metadata?.fault_recovery));
+  const faultRefresh = useRef(0);
   const [foremanDraft] = useState(createForemanDraft);
   const [settingsSection, setSettingsSection] = useState<string>();
   const [logCategory, setLogCategory] = useState<WebLogCategory>("all");
@@ -4686,6 +4707,14 @@ export function App(): ReactElement {
       if (type.startsWith("foreman.patrol.")) {
         setScheduledTaskRevision((revision) => revision + 1);
         return;
+      }
+      if (hasFaults.current && /^(?:operator\.fault\.external_|foreman\.message\.(?:done|completed|failed|cancelled)|(?:operator\.)?run\.(?:completed|failed|cancelled|retried))/.test(type)) {
+        const request = ++faultRefresh.current;
+        void getTalk(signal).then(messages => {
+          if (signal.aborted || request !== faultRefresh.current) return;
+          const updates = new Map(messages.filter(m => m.metadata?.fault_recovery).map(m => [m.id, m]));
+          setTalk(current => current.map(m => updates.get(m.id) ?? m));
+        }).catch(() => { /* Reconnect restores the authoritative projection. */ });
       }
       if (type.startsWith("operator.fault.external_")) {
         setScheduledTaskRevision((revision) => revision + 1);

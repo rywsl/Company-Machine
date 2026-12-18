@@ -5,6 +5,7 @@ import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./p
 import { productionArgumentError } from "./production-arguments";
 import { renderPrompt } from "./prompt-library";
 import { readAssetFilter, readRunWindow, runStatusQuery } from "./web-windows";
+import { runRecoveryWindow } from "./web-run-recovery";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
 import { faultReviewEvent, faultReviewLocation, isExceptionEvent, isWebLogCategory, selectFaultReviewScope, webLogCategoryMatches,
@@ -3224,8 +3225,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const projects = !scoped ? undefined : projectId === null ? [...scope.projectIds] : [projectId];
         const withUnits = scoped || Boolean(mailboxRequest);
         const page = await business.businessRunWindow(systemId, projects, window, withUnits);
-        const projectRun = ({ units, ...run }: typeof page.items[number]) => withUnits
-          ? { id: run.id, status: run.status, trigger: run.trigger, units } : run;
+        const recovery = window ? await runRecoveryWindow(business.db, page, projects) : undefined;
+        const projectRun = ({ units, ...run }: typeof page.items[number]) => ({
+          ...(withUnits ? { id: run.id, status: run.status, trigger: run.trigger, units } : run),
+          recovery: recovery?.get(run.id),
+        });
         return response({ items: page.items.map(projectRun), ...(window && { total: page.total, pinned: page.pinned && projectRun(page.pinned) }) });
       }
       const systemConversions = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/conversions$/);

@@ -1,5 +1,5 @@
 import type { ForemanHistoryItem, ForemanPlan, ForemanTurn, TalkMessage } from "./types";
-import { isForemanReply } from "./foreman-turn-presentation";
+import { faultThreadKey, isForemanReply } from "./foreman-turn-presentation";
 
 export function talkInboxId(message: TalkMessage, turns: Record<string, ForemanTurn>): string | undefined {
   const explicit = message.metadata?.inbox_id ?? message.metadata?.turn_id;
@@ -45,6 +45,14 @@ export function foremanConversation(talk: TalkMessage[], turns: Record<string, F
     const root = selected.foremanTurn.id;
     const plan = plans.find(item => item.inboxId === root) ?? selected.plan;
     const ids = new Set([root, plan?.executionInboxId, selected.executionTurn?.id].filter((id): id is string => Boolean(id)));
+    const fault = faultThreadKey(selected.message);
+    if (fault) {
+      for (const message of [...selected.messages, ...talk]) {
+        if (faultThreadKey(message) !== fault) continue;
+        const id = talkInboxId(message, turns);
+        if (id) ids.add(id);
+      }
+    }
     const related = Object.values(turns).filter(turn => ids.has(turn.id));
     const combined: Record<string, ForemanTurn> = {};
     for (const turn of [selected.foremanTurn, selected.executionTurn, ...related]) {
@@ -141,6 +149,50 @@ function mergePlanExecutionGroups(groups: TalkTurnGroup[], turns: Record<string,
   return groups.filter((group) => !merged.has(group.key));
 }
 
+/** A follow-up changes the active inbox. Keep the transcript and trace IDs of every round. */
+function mergeFaultThreads(ordered: TalkTurnGroup[]) {
+  const current = new Map<string, TalkTurnGroup>();
+  const result: TalkTurnGroup[] = [];
+  for (const group of ordered) {
+    const key = faultThreadKey(group.source);
+    const previous = key && current.get(key);
+    if (!key || !previous) {
+      if (key) current.set(key, group);
+      result.push(group);
+      continue;
+    }
+    const source = previous.source;
+    if (source?.id) previous.hiddenMessageIds.push(source.id);
+    previous.inboxIds.push(...group.inboxIds);
+    previous.sources.push(...group.sources);
+    previous.replies.push(...group.replies);
+    previous.messages.push(...group.messages);
+    previous.messages.sort((a, b) => (messageTime(a) ?? 0) - (messageTime(b) ?? 0));
+    previous.source = group.source;
+    previous.inboxId = group.inboxId;
+    previous.turn = group.turn;
+  }
+  return result;
+}
+
+export function mergeFaultHistory(items: ForemanHistoryItem[]) {
+  const current = new Map<string, ForemanHistoryItem>();
+  const result: ForemanHistoryItem[] = [];
+  // Cursor pages are newest first. Never merge user conversations or unrelated attempts.
+  for (const item of items) {
+    const key = faultThreadKey(item.message);
+    const latest = key && current.get(key);
+    if (latest) {
+      latest.messages = [...item.messages, ...latest.messages];
+    } else {
+      const copy = { ...item };
+      if (key) current.set(key, copy);
+      result.push(copy);
+    }
+  }
+  return result;
+}
+
 export function groupForemanTalk(messages: TalkMessage[], turns: Record<string, ForemanTurn>, executionPlanSources: Record<string, string> = {}): TalkTurnGroup[] {
   const turnsByInbox = new Map(Object.values(turns).map(turn => [turn.id, turn]));
   const groups = new Map<string, TalkTurnGroup>();
@@ -176,5 +228,5 @@ export function groupForemanTalk(messages: TalkMessage[], turns: Record<string, 
       ?? time(standalone?.createdAt) ?? time(standalone?.at);
     return { group, when: started ?? Number.MIN_SAFE_INTEGER };
   });
-  return chronological.sort((a, b) => a.when - b.when || a.group.key.localeCompare(b.group.key)).map(item => item.group);
+  return mergeFaultThreads(chronological.sort((a, b) => a.when - b.when || a.group.key.localeCompare(b.group.key)).map(item => item.group));
 }

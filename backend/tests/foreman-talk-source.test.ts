@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createAsyncApp } from "../src/async-server";
 import { createApp } from "../src/server";
 import { restoreForemanTalkSources } from "../src/foreman-talk-source";
+import { runRecoveryWindow } from "../src/web-run-recovery";
 import type { TalkMessage } from "../src/models";
 
 for (const mode of ["sync", "async"] as const) {
@@ -284,7 +285,17 @@ for (const mode of ["sync", "async"] as const) {
         expect(response.status).toBe(200);
         return (await response.json() as TalkMessage[]).find(({ metadata }) => metadata.signal_id === signal.id)?.metadata;
       };
-      expect(await read()).toMatchObject({ fault_attempt: 1, fault_code: "SESSION_TIMEOUT" });
+      expect(await read()).toMatchObject({ fault_attempt: 1, fault_code: "SESSION_TIMEOUT",
+        fault_recovery: { phase: "processing" }, unit_name: "Fixture" });
+      const page = { items: [{ id: run.id, status: "failed" }] };
+      const listed = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + system.id + "/runs?limit=8"));
+      expect((await listed.json()).items[0]).toMatchObject({ status: "failed", recovery: { phase: "processing" } });
+      expect((await runRecoveryWindow(store.db, page)).get(run.id)).toEqual({ phase: "processing" });
+      expect((await runRecoveryWindow(store.db, page, ["other-project"])).size).toBe(0);
+      await store.db.query(`UPDATE foreman_outbox SET status='done',business_status='verification_pending'
+        WHERE id=(SELECT foreman_inbox_id FROM operator_foreman_signals WHERE id=?)`).run(signal.id);
+      expect((await runRecoveryWindow(store.db, page)).get(run.id)).toEqual({ phase: "unresolved" });
+      expect(await read()).toMatchObject({ fault_recovery: { phase: "unresolved" } });
       const updateUnit = store.db.query("UPDATE unit_runs SET attempt=?,error=? WHERE id=?");
       await updateUnit.run(1, "FIXTURE_PRIVATE_ERROR", original.id);
       expect(await read()).toMatchObject({ fault_attempt: 1, fault_code: "operator-execution-failed" });

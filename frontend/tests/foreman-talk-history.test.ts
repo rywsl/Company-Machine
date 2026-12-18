@@ -1,12 +1,39 @@
 import { expect, test } from "bun:test";
-import { mergeForemanTurn } from "../src/foreman-turn-presentation";
-import { foremanAppendScope, foremanConversation, groupForemanTalk, newForemanBoundary } from "../src/foreman-talk-history";
+import { faultPresentation, foremanTurnPresentation, mergeForemanTurn } from "../src/foreman-turn-presentation";
+import { foremanAppendScope, foremanConversation, groupForemanTalk, mergeFaultHistory, newForemanBoundary } from "../src/foreman-talk-history";
 import { foremanTimelineForInboxes, orderTalkMessages, planInsertAfterIndex, timelinesForReplies } from "../src/components/ForemanCopilotDock";
 import type { ForemanTurn, TalkMessage } from "../src/types";
 
 function turn(id: string, messageId: string, status: ForemanTurn["status"]): ForemanTurn {
   return { id, messageId, status, cancellable: status === "queued", createdAt: "2026-01-01T00:00:00.000Z" };
 }
+
+test("one fault keeps all replies and traces, while only unresolved work needs attention", () => {
+  const source = (id: string, attempt: number, phase: string): TalkMessage => ({
+    id, role: "operator", body: "未能交付", metadata: { business_system_id: "b", project_id: "p",
+      signal_id: "s", unit_run_id: "unit", run_id: "run", inbox_id: id, fault_attempt: attempt,
+      fault_recovery: { phase } },
+  });
+  const first = source("a", 1, "processing");
+  const second = source("b", 1, "unresolved");
+  const other = source("c", 2, "processing");
+  const reply = (id: string): TalkMessage => ({ id: "reply-" + id, role: "foreman", metadata: { inbox_id: id } });
+  const turns = { a: turn("a", "a", "done"), b: turn("b", "b", "done"), c: turn("c", "c", "queued") };
+  const groups = groupForemanTalk([first, reply("a"), second, reply("b"), other], turns);
+  expect(groups).toHaveLength(2);
+  expect(groups[0]).toMatchObject({ inboxId: "b", inboxIds: ["a", "b"], hiddenMessageIds: ["a"] });
+  expect(groups[0].replies.map(m => m.id)).toEqual(["reply-a", "reply-b"]);
+  expect(faultPresentation(second, turns.b)).toMatchObject({ label: "尚未恢复", quiet: false });
+  expect(foremanTurnPresentation(second, undefined, turns.b).title).not.toContain("已完成");
+  expect(faultPresentation(other, turns.c)?.quiet).toBe(true);
+  expect(faultPresentation(other, { ...turns.c, status: "paused" })?.quiet).toBe(false);
+  expect(faultPresentation(second, { ...turns.b, businessStatus: "verified" })).toMatchObject({ label: "已通过验收", quiet: true });
+  expect(faultPresentation({ ...second, role: "user" }, turns.b)).toBeUndefined();
+  const history = mergeFaultHistory([second, first].map(message => ({ message, messages: [message, reply(message.id!)],
+    foremanTurn: message === first ? turns.a : turns.b, retryAvailable: false })));
+  expect(history).toHaveLength(1);
+  expect(history[0].messages.map(m => m.id)).toEqual(["a", "reply-a", "b", "reply-b"]);
+});
 
 test("an append follows the original inbox across workareas, including a selected plan execution", () => {
   const source = { id: "source", role: "user", metadata: { business_system_id: "a", project_id: "project" } };

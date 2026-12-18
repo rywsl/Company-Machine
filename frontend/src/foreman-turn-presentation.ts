@@ -32,6 +32,9 @@ const foremanReasons: Record<string, string> = {
   "operator-execution-failed": "操作工执行失败",
   "machine-execution-failed": "机器执行失败",
   "operator-fault-verified": "已验证工位恢复",
+  "operator-fault-waiting-external": "已登记复查",
+  RUN_REBUILD_UNSAFE: "原操作可能已生效，自动重放已停止",
+  RUN_REBUILD_INCOMPATIBLE: "新版本的输入或验收条件与原运行不兼容",
   "operator-credential-answered": "已提供工位凭据",
   "operator-attempt-retried": "工位已重试",
   "operator-resource-queued": "资源已就绪，工位已排队",
@@ -135,6 +138,34 @@ export function isForemanReply(message: TalkMessage): boolean {
   return message.role === "foreman";
 }
 
+export function faultThreadKey(source?: TalkMessage) {
+  const m = source?.metadata;
+  if (source?.role !== "operator" || !m || typeof m.signal_id !== "string" || typeof m.fault_attempt !== "number"
+    || typeof m.run_id !== "string" || typeof m.unit_run_id !== "string" || typeof m.business_system_id !== "string") return;
+  return JSON.stringify([m.business_system_id, m.project_id, m.run_id, m.unit_run_id, m.fault_attempt, m.signal_id]);
+}
+
+export const recoveryLabels = {
+  processing: "处理中", verifying: "正在验证", waiting: "等待依赖恢复", needs_input: "等待处理",
+  verified: "已通过验收", cancelled: "已取消", unresolved: "尚未恢复",
+};
+
+export function faultPresentation(source?: TalkMessage, turn?: ForemanTurn) {
+  if (!faultThreadKey(source)) return;
+  const recovery = source?.metadata?.fault_recovery as { phase?: keyof typeof recoveryLabels } | undefined;
+  if (!recovery?.phase || !Object.hasOwn(recoveryLabels, recovery.phase)) return;
+  let phase = recovery.phase;
+  if (turn?.businessStatus === "verified") phase = "verified";
+  else if (turn?.status === "cancelled") phase = "cancelled";
+  else if (turn?.status === "paused" || turn?.businessStatus === "blocked_input") phase = "needs_input";
+  else if (turn?.status === "failed" || turn?.businessStatus === "blocked_environment") phase = "unresolved";
+  else if ((turn?.status === "done" || turn?.status === "completed") && phase === "processing") {
+    phase = turn.businessReason === "operator-fault-waiting-external" ? "waiting"
+      : turn.businessStatus === "verification_pending" ? "verifying" : "unresolved";
+  }
+  return { phase, label: recoveryLabels[phase], quiet: ["processing", "verifying", "waiting", "verified"].includes(phase) };
+}
+
 export function foremanTurnPresentation(source: TalkMessage | undefined, reply: TalkMessage | undefined, turn?: ForemanTurn): {
   title: string;
   systemBody?: string;
@@ -143,6 +174,11 @@ export function foremanTurnPresentation(source: TalkMessage | undefined, reply: 
   const project = safeSummary(metadataText(metadata, "project_name"), 40);
   const business = safeSummary(metadataText(metadata, "business_system_name"), 40);
   const scope = project ?? business;
+  const recovery = faultPresentation(source, turn);
+  if (recovery) {
+    const title = (scope || safeSummary(metadataText(metadata, "unit_name"), 40) || "业务运行") + " · " + recovery.label;
+    return { title, systemBody: safeSummary(source?.body, 120) ?? "业务运行记录" };
+  }
   const kind = metadataText(metadata, "kind");
   if (kind === "run_result") {
     const status = runResultLabels.get(metadataText(metadata, "status") ?? "") ?? "业务运行结果";

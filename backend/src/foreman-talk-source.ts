@@ -1,4 +1,5 @@
 import type { TalkMessage } from "./models";
+import { recoveryColumns, recoveryJoins, recoveryState, type RecoveryEvidence } from "./web-run-recovery";
 import { buildInClause, type SqlDialect } from "./sql";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 
@@ -11,7 +12,9 @@ type TalkSourceRow = Pick<TalkMessage, "id" | "role" | "body"> & {
   inbox_id: string;
   metadata: string;
 };
-type SourceFault = {
+type SourceFault = RecoveryEvidence & {
+  unit_name: string | null;
+  project_id: string | null;
   signal_id: string;
   business_system_id: string;
   run_id: string;
@@ -82,10 +85,13 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
       JOIN operator_foreman_signals signal ON signal.foreman_inbox_id=inbox.id
       JOIN business_units unit ON unit.id=signal.unit_id AND unit.business_system_id=signal.business_system_id
       WHERE inbox.message_id IN (${messageIds.sql})`).all(...messageIds.params) : [],
-    signalIds.params.length ? db.query<SourceFault>(`SELECT fault.signal_id,signal.business_system_id,unit.run_id,fault.unit_run_id,
+    signalIds.params.length ? db.query<SourceFault>(`SELECT fault.signal_id,signal.business_system_id,signal.project_id,definition.name AS unit_name,
+      unit.run_id,fault.unit_run_id,${recoveryColumns},
       fault.attempt,fault.reason,unit.attempt AS current_attempt,unit.error AS current_error
       FROM operator_faults fault JOIN operator_foreman_signals signal ON signal.id=fault.signal_id
       JOIN unit_runs unit ON unit.id=fault.unit_run_id AND unit.id=signal.unit_run_id AND unit.run_id=signal.run_id
+      LEFT JOIN business_units definition ON definition.id=signal.unit_id AND definition.business_system_id=signal.business_system_id
+      ${recoveryJoins}
       WHERE fault.signal_id IN (${signalIds.sql})`).all(...signalIds.params) : [],
   ]);
   const projectById = new Map(projects.map(project => [project.id, project]));
@@ -108,6 +114,8 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
     delete metadata.business_system_name;
     delete metadata.fault_attempt;
     delete metadata.fault_code;
+    delete metadata.fault_recovery;
+    delete metadata.fault_inbox_id;
     const projectId = id(metadata.project_id);
     const project = projectById.get(projectId ?? "");
     const systemId = sourceSystem(metadata);
@@ -117,7 +125,11 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
     if (project) metadata.project_name = project.name;
     if (systemName) metadata.business_system_name = systemName;
     const fault = faultBySignal.get(id(metadata.signal_id) ?? "");
-    if (fault && fault.business_system_id === systemId && fault.run_id === metadata.run_id && fault.unit_run_id === metadata.unit_run_id) {
+    if (message.role === "operator" && fault && fault.business_system_id === systemId && (fault.project_id ?? undefined) === projectId &&
+      fault.run_id === metadata.run_id && fault.unit_run_id === metadata.unit_run_id) {
+      if (fault.unit_name) metadata.unit_name = fault.unit_name;
+      metadata.fault_recovery = recoveryState(fault);
+      metadata.fault_inbox_id = fault.inbox_id;
       const attempt = Number(fault.attempt);
       if (Number.isSafeInteger(attempt) && attempt > 0) {
         metadata.fault_attempt = attempt;
