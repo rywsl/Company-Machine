@@ -95,9 +95,55 @@ async function listMachines(runtime: AuthoredMachineRuntime, store: OperatorStor
   return { items, nextCursor: ids.length > 50 ? ids[49].id : null };
 }
 
+type TaskRunRow = FrozenRow & {
+  run_trigger: string; project_id: string | null;
+  rebuild_id: string | null; verification_id: string | null;
+  source_run_id: string | null; source_unit_run_id: string | null; source_unit_id: string | null; source_attempt: number | null;
+};
+
+// The HTTP trigger is a channel label, not proof of an actor or a grant. In particular
+// metadata.rebuiltFrom is caller-supplied. Only control-plane links establish recovery.
+function operatorRunOrigin(row: TaskRunRow, attempt: UnitRun) {
+  const trigger = ["web", "manual", "foreman", "foreman-rebuild", "factory-line", "improvement", "package-acceptance"]
+    .includes(row.run_trigger) ? row.run_trigger : "other";
+  let initialKind: "independent" | "rebuild" | "verification" | "unknown" = "unknown";
+  if (row.rebuild_id || row.verification_id) {
+    if (row.source_run_id && Boolean(row.rebuild_id) !== Boolean(row.verification_id)) {
+      initialKind = row.rebuild_id ? "rebuild" : "verification";
+    }
+  } else if (!attempt.coordinationId && !attempt.contextRef && ["web", "manual", "foreman"].includes(trigger)) {
+    initialKind = "independent";
+  }
+  // The entire graph belongs to the linked run. Only its target sees the prior unit's identity.
+  const source = (initialKind === "rebuild" || initialKind === "verification") && row.source_unit_id === attempt.unitId
+    ? { sourceRunId: row.source_run_id!, sourceUnitRunId: row.source_unit_run_id!, sourceAttempt: Number(row.source_attempt) } : {};
+  return { kind: attempt.attempt > 1 ? "retry" : initialKind, trigger,
+    ...(attempt.attempt > 1 && { initialKind }), ...source };
+}
+
 export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, store: OperatorStore, unit: BusinessUnit,
   attempt: UnitRun, context: OperatorTaskContext) {
-  const contract = frozenProduction(await store.db.query<FrozenRow>(selectFrozen).get(attempt.id));
+  const trigger = store.db.dialect === "mysql" ? "r.`trigger`" : "r.trigger";
+  const row = await store.db.query<TaskRunRow>(`
+    SELECT u.production_contract,${trigger} AS run_trigger,b.project_id,
+      replacement.run_id AS rebuild_id,proof.run_id AS verification_id,original.id AS source_run_id,
+      prior.id AS source_unit_run_id,prior.unit_id AS source_unit_id,
+      COALESCE(replacement.source_attempt,proof.fault_attempt) AS source_attempt
+    FROM unit_runs u JOIN business_runs r ON r.id=u.run_id
+    JOIN business_units b ON b.id=u.unit_id AND b.business_system_id=r.business_system_id
+    LEFT JOIN operator_run_rebuilds replacement ON replacement.run_id=r.id
+    LEFT JOIN operator_fault_verifications proof ON proof.run_id=r.id
+    LEFT JOIN unit_runs prior ON prior.id=COALESCE(replacement.source_unit_run_id,proof.fault_unit_run_id)
+      AND prior.unit_id=COALESCE(replacement.unit_id,proof.unit_id)
+      AND prior.attempt>=COALESCE(replacement.source_attempt,proof.fault_attempt)
+    LEFT JOIN business_runs original ON original.id=prior.run_id AND original.business_system_id=r.business_system_id
+      AND original.id<>r.id AND (replacement.run_id IS NULL OR replacement.source_run_id=original.id)
+    WHERE u.id=? AND u.run_id=? AND u.unit_id=? AND u.attempt=? AND r.business_system_id=?
+  `).get(attempt.id, attempt.runId, unit.id, attempt.attempt, unit.businessSystemId);
+  if (!row || attempt.unitId !== unit.id || (row.project_id ?? undefined) !== unit.projectId) {
+    throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+  }
+  const contract = frozenProduction(row);
   const primaryMachineId = contract?.primaryMachineId;
   const caller = { unitId: unit.id, businessSystemId: unit.businessSystemId };
   const machine = runtime && primaryMachineId ? (await listMachines(runtime, store, caller, { machineId: primaryMachineId }, primaryMachineId)).items[0] : undefined;
@@ -116,6 +162,7 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
   const summary = state && !state.ready ? state.message : problem && operatorFeedback("machine-help", { problem, primaryMachineId: primaryMachineId ?? "" });
   return {
     runId: attempt.runId, unitRunId: attempt.id, attempt: attempt.attempt, operatorId: unit.id,
+    runOrigin: operatorRunOrigin(row, attempt),
     contract: sanitizePortableValue(contract, []), bindings: sanitizePortableValue(bindings, []),
     inputs: sanitizePortableValue(attempt.inputs, []),
     files: context.files?.map(({ artifactId, position, localPath, containerPath }) => ({

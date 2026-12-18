@@ -124,6 +124,42 @@ async function replacementFixture(mode: string, existing?: SqliteStore | AsyncBu
   return { ...f, publish, blocked };
 }
 
+async function taskOrigin(store: SqliteStore | AsyncBusinessStore, attempt: UnitRun) {
+  const operator = (await store.getBusinessUnit(attempt.unitId))!;
+  const runtime = {} as AuthoredMachineRuntime;
+  const initial = await operatorDispatchTask(runtime, store, operator, attempt, {});
+  const call = operatorMachines(runtime, store, operator, attempt, "claim", () => true, () => {})!;
+  const refreshed = await call("operator.task.get", {}, "read-origin") as typeof initial;
+  expect(refreshed.runOrigin).toEqual(initial.runOrigin);
+  return initial.runOrigin;
+}
+
+test("operator run origin distinguishes a new Web run from retries and ignores untrusted recovery labels", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, claim, finish } = await replacementFixture(mode);
+    try {
+      const start = async (trigger: string) => {
+        const metadata = { rebuiltFrom: "untrusted-run", sourceAttempt: 7, verificationFor: { runId: "untrusted-target" } };
+        const parameters = { source: "example" };
+        const run = store instanceof SqliteStore
+          ? store.createBusinessRun(system.id, trigger, metadata, [], true, {}, undefined, { parameters })!
+          : await store.createBusinessRun({ businessSystemId: system.id, trigger, metadata, parameters });
+        return (await claim(run.id))!;
+      };
+      const first = await start("web");
+      expect(await taskOrigin(store, first)).toEqual({ kind: "independent", trigger: "web" });
+      expect((await finish(first))?.status).toBe("failed");
+      await store.retryBusinessRun(first.runId);
+      const retry = (await claim(first.runId))!;
+      expect(await taskOrigin(store, retry)).toEqual({ kind: "retry", trigger: "web", initialKind: "independent" });
+      await expect(taskOrigin(store, first)).rejects.toMatchObject({ code: "AUTHORED_MACHINE_CALL_ENDED" });
+      expect(await taskOrigin(store, await start("web"))).toEqual({ kind: "independent", trigger: "web" });
+      expect(await taskOrigin(store, await start("foreman-rebuild"))).toEqual({ kind: "unknown", trigger: "foreman-rebuild" });
+      expect(await taskOrigin(store, await start("custom-trigger-text"))).toEqual({ kind: "unknown", trigger: "other" });
+    } finally { await store.close(); }
+  }
+});
+
 test("rebuilding a replaced primary preserves inputs and verifies only the replacement's accepted output", async () => {
   for (const mode of ["sync", "async"]) for (const resource of [false, true]) {
     const { store, system, publish, blocked, claim, produce, finish } = await replacementFixture(mode);
@@ -154,12 +190,16 @@ test("rebuilding a replaced primary preserves inputs and verifies only the repla
       const original = await store.db.query<{ production_contract: string }>("SELECT production_contract FROM unit_runs WHERE id=?").get(source.unitRunId);
       expect(JSON.parse(original!.production_contract).primaryMachineId).toBe("mach-extract");
       const first = (await claim(result.id))!;
+      const origin = { kind: "rebuild", trigger: "foreman-rebuild", sourceRunId: source.runId,
+        sourceUnitRunId: source.unitRunId, sourceAttempt: source.attempt };
+      expect(await taskOrigin(store, first)).toEqual(origin);
       expect(first.inputs).toEqual(["source=上海火锅"]);
       expect((await finish(first))?.status).toBe("failed");
       expect((await store.getActionRequest(actionId))?.status).not.toBe("resolved");
       expect((await store.getForemanMessage(source.inboxId))?.businessStatus).toBe("verification_pending");
       await store.retryBusinessRun(result.id);
       const retry = (await claim(result.id))!;
+      expect(await taskOrigin(store, retry)).toEqual({ ...origin, kind: "retry", initialKind: "rebuild" });
       expect((await finish(retry, await produce(retry, [csv], "mach-parallel")))?.status).toBe("completed");
       expect((await store.getActionRequest(actionId))?.status).toBe("resolved");
       expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ businessStatus: "verified" });
@@ -551,6 +591,8 @@ test("a linked verification fences concurrent launches and retains effects after
       await expect(verify("第二次调试")).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
       await expect(retry()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
       const active = (await claim(verification.id))!;
+      expect(await taskOrigin(store, active)).toEqual({ kind: "verification", trigger: "foreman",
+        sourceRunId: source.runId, sourceUnitRunId: source.unitRunId, sourceAttempt: source.attempt });
       await store.appendEvent("operator.browser.action.started", { runId: verification.id, unitRunId: active.id, attempt: active.attempt });
       expect((await finish(active))?.status).toBe("failed");
       await expect(verify("再次调试")).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
@@ -763,6 +805,7 @@ test("a normal ACP end without products fails the first stage without launching 
       expect(units.find(unit => unit.unitId === "invoice")).toMatchObject({ status: "blocked", error: "predecessor-failed" });
       expect((await store.getBusinessRun(run.id))?.status).toBe("failed");
       expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain('"runOrigin":{"kind":"independent","trigger":"manual"}');
       for (const required of ["mach-extract", "purpose-extract", "rows.csv", "source=example"]) expect(prompts[0]).toContain(required);
     } finally {
       syncApp?.stop();
