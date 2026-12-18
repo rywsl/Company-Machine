@@ -78,7 +78,7 @@ test("site review reaches Foreman design and Operator execution in both locales 
     for (const locale of ["zh-CN", "en-US"] as const) {
       const zh = locale === "zh-CN";
       const shared = renderPrompt("shared.site-review", locale);
-      expect(shared).toContain(zh ? "选一条再打开" : "selects one before opening");
+      expect(shared).toContain(zh ? "同页可多选、全选或跳过" : "including all or none");
       expect(shared).toContain(zh ? "一次低影响只读检查" : "one low-impact read-only check");
       expect(shared).toContain(zh ? "立即停止访问" : "Stop access on real restrictions");
       const facts = { mailbox: true, mounted: true, container: false, intake: true, authored: true, development: false };
@@ -110,7 +110,7 @@ test("site review reaches Foreman design and Operator execution in both locales 
       const machines = readFileSync(join(directory, "contract", "machines.md"), "utf8");
       expect(machines).toContain(shared);
       expect(machines).toMatch(/kind=independent.*trigger=web.*retry.*rebuild.*verification.*unknown/);
-      expect(machines).toMatch(/createBrowseReview.*review\.offer.*review\.choose.*review\.checkpoint\(\)/);
+      expect(machines).toMatch(/createBrowseReview\(\{scope,checkpoint\}\).*review\.offer.*review\.duplicates\(\).*review\.choose\(id, reason, parentId\).*review\.revisit\(item, reason\).*review\.checkpoint\(\)/);
       expect(machines).toContain("status=waiting_human");
       expect(machines).toMatch(/status=available.*sessionId.*reauthorize:true/);
       expect(readFileSync(join(directory, "machine.mjs"), "utf8")).toContain("export function createBrowseReview");
@@ -119,6 +119,39 @@ test("site review reaches Foreman design and Operator execution in both locales 
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("site analysis preserves Operator choice over discussions, counterevidence and private automation", () => {
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const zh = locale === "zh-CN";
+    const foreman = platformPromptFiles("foreman", locale);
+    const operator = platformPromptFiles("operator", locale);
+    const files = [foreman["contract/foreman/business.md"], promptText(locale, "foreman.nativeBusinessContract"),
+      renderPrompt("foreman.external-skill", locale), operator["contract/machines.md"], operator["contract/skills.md"]];
+    const production = operatorContract(locale, { mode: "production", mailbox: true, machines: true, skills: true,
+      pinned: true, trial: false, feedback: false, resuming: false, execution: { nextAction: "choose" } });
+    for (const guide of [...files, foreman["contract/foreman/research.md"], production]) {
+      expect(guide).toMatch(zh ? /评论[和与]回复/ : /comments and replies/i);
+      expect(guide).toContain(zh ? "反证" : "counterevidence");
+      expect(guide).toMatch(zh ? /交付数量不(是阅读上限|限制阅读)/ : /Output counts never cap reading/);
+      expect(guide).not.toMatch(/选一条再|每次选一条|再次选择前|choose one (relevant )?item|selects one|[Oo]ffer .*before choosing another/);
+    }
+    for (const guide of files) {
+      expect(guide).toMatch(zh ? /禁止按排名、分数/ : /Never (?:gate reading|reject, hide or truncate content) by rank, score/);
+      expect(guide).toContain(zh ? "断点" : "checkpoints");
+    }
+    for (const guide of files.slice(0, 3)) {
+      expect(guide).toContain(zh ? "Operator 操作要求" : "Operator instructions");
+      expect(guide).toContain(zh ? "私有脚本和技能" : "private scripts and skills");
+      expect(guide).toContain(zh ? "隔离试用" : "isolated trials");
+    }
+    expect(operator["contract/machines.md"]).toContain(zh ? "默认无数量上限" : "no default cap");
+    expect(production).toContain("operator-skills.json");
+    expect(production).toContain(zh ? "仅复用匹配的版本" : "before reuse");
+    expect(production).toContain(zh ? "私有程序和技能" : "private programs and skills");
+    expect(production).toContain(zh ? "开发与审批流程" : "authorized development and approval");
+    expect(production).toContain(zh ? "语义判断由 Operator 自主完成" : "Operator retains semantic judgment");
   }
 });
 

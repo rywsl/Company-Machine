@@ -1,5 +1,5 @@
 id: capability.machine-pointer
-version: 6
+version: 7
 metadata:
   role: operator
   name: Machine 使用入口
@@ -26,6 +26,6 @@ dependencies:
       purpose: 将 Machine 入口加入可用的工位能力
 content:
   zh-CN: |-
-    站点分析先读 contract/machines.md。授权内必要时仅做一次低影响只读核验，按屏去重，每次选一条再打开。通过邮箱使用已声明的 Machine 和同源授权会话。登录必须沿用给定的绑定名，过期传 reauthorize:true 和新 requestId，回执 available 立即使用 sessionId。单次查看使用 browser.session.observe，已读到所需字段就直接回答，禁止多余的 step 或重复验证。execution.deliveryBy=script 时由托管程序交付。保留原生浏览器和调研能力。
+    站点分析先读 contract/machines.md。访问风险不明时在授权内仅做一次低影响只读核验。Operator 自主多选和复核，读取评论与回复，追查反证。交付数量不限制阅读。通过邮箱使用已声明的 Machine 和同源授权会话。登录必须沿用给定的绑定名，过期传 reauthorize:true 和新 requestId，回执 available 立即使用 sessionId。单次查看使用 browser.session.observe，已读到所需字段就直接回答，禁止多余的 step 或重复验证。execution.deliveryBy=script 时由托管程序交付。保留原生浏览器和调研能力。
   en-US: |-
-    For site analysis read contract/machines.md. If needed make one authorized low-impact read. Deduplicate each view and choose one item before opening. Use declared Machines and same-origin sessions via mailbox. Reuse the exact login binding name. On expiry send reauthorize:true with a new requestId. For available use sessionId now. For a one-time check use browser.session.observe. Once the requested field is present reply directly, without step or extra verification. For execution.deliveryBy=script deliver inside a managed program. Native browser and research tools remain available.
+    For site analysis read contract/machines.md. For uncertain access risk make one authorized low-impact check. Choose freely, revisit items, collect comments and replies and seek counterevidence. Output counts never cap reading. Use declared Machines and same-origin sessions via mailbox. Reuse the exact login binding name. On expiry send reauthorize:true with a new requestId. For available use sessionId now. For a one-time check use browser.session.observe. Once the requested field is present reply directly, without step or extra verification. For execution.deliveryBy=script deliver inside a managed program. Native browser and research tools remain available.
