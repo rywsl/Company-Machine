@@ -19,7 +19,13 @@ Call `operator.skill.save` with `{key,summary,applicability,files:[{path,content
 
 ## Program protocol
 
-Import the mounted SDK with `const {request, script} = await import(process.env.MAO_PLATFORM_CONTRACT_ROOT + "/machine.mjs")`. Use only authorized operations. See `contract/machines.md` for Machine and session calls. Have the assigned Machine produce business outputs and check its receipts. A script result alone cannot satisfy delivery.
+Import the mounted SDK from the platform contract root. Use only authorized operations. See `contract/machines.md` for Machine and session calls. Have the assigned Machine produce business outputs and check its receipts. A script result alone cannot satisfy delivery.
+
+```ts
+import { pathToFileURL } from "node:url"
+import { join } from "node:path"
+const { request, script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT!, "machine.mjs")).href)
+```
 
 - `await script.readInput()` reads `MAO_OPERATOR_SCRIPT_INPUT` with `input, checkpoint, task, scriptId, attempt, unitRunId, runId`. Restore compatible state before doing work.
 - Use stable request IDs for retried operations. Verify uncertain effects before repeating them. Advance `await script.checkpoint(state)` only after durable receipts. Use `await script.progress(progress)` for compact updates, including during extended work.
@@ -30,7 +36,7 @@ Import the mounted SDK with `const {request, script} = await import(process.env.
 
 Handle predictable failures in the program. For rate limits, temporary outages and timeouts save progress and return `waiting` or `retrying` with a reason and an ISO `resumeAt` when known. Honor service limits and retry instructions. The platform wakes the program. Return `needs_agent` with concise evidence for unexpected states, or `failed` on failure.
 
-When recalled, inspect `operator.script.status`, `operator.script.logs` and `operator.script.result` as needed. Diagnose the last confirmed step. Use `operator.script.resume` if the same program can safely continue. Otherwise repair the program, add regression coverage and save a new version. Start it with a new request ID and `resumeFrom` set to the previous script ID only after checking compatibility. Yield immediately on acceptance.
+When recalled, inspect `operator.script.status`, `operator.script.logs` and `operator.script.result` as needed. Diagnose the last confirmed step. Restore source from `operator.skill.read` with `{versionId,path}` using the actual program version, even if its draft is absent from the mounted manifest. Use `operator.script.resume` if the same program can safely continue. Otherwise repair the program, add regression coverage and save a new version. Start it with a new request ID and `resumeFrom` set to the previous script ID only after checking compatibility. Yield immediately on acceptance.
 
 If the Operator cannot resolve an execution problem, use `operator.signal` with `{kind:"blocked",reason,summary,detail,refs,requestId}`. Report attempted fixes, remaining constraint and checkpoint reference to the Foreman. Use an applicable reason from `rate_limit`, `timeout`, `dependency_unavailable`, `temporary_unavailable`, `script_failed`, `retry_exhausted`. Stop on acceptance. Never ask a human to handle operational waits or retry exhaustion. Only independent user-only authorization or decisions belong in the corresponding user flow.
 
