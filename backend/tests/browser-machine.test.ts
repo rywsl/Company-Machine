@@ -9,6 +9,7 @@ import { openAsyncBusinessStore } from "../src/async-db";
 import { AuthoredMachineRuntime, asyncAuthoredMachineState, syncAuthoredMachineState } from "../src/authored-machine";
 import { SqliteStore } from "../src/db";
 import { FactoryError } from "../src/legacy/errors";
+import { FakeClock } from "../src/legacy/foundation";
 import { ManagedBrowser, type BrowserTab } from "../src/managed-browser";
 import { AttemptBrowserVision } from "../src/browser-vision";
 import type { CaptchaScan } from "../src/browser-captcha";
@@ -127,6 +128,70 @@ const receipt = { origin, selector: "#receipt" };
 const base = { projectId: "project", accountId: "profile", entryUrl: origin, name: "Shipment website" };
 const context = (machine: BusinessUnit, requestId: string) => ({
   machine, requestId, caller: { unitId: "caller", unitRunId: "attempt", runId: "run", businessSystemId: "system" }, active: async () => true,
+});
+
+test("paused Machine batches validate the entire plan and retain uncertain receipts on failure", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    const page = pageFixture();
+    const ctx = context(machineFixture(origin), "batch");
+    const runtime = new BrowserMachineRuntime(store.db, page.browser, new FakeClock());
+    const input = { value: "test" };
+    const batch = (actions: unknown[], payload = input) => runtime.invoke("machine.browser.batch", { actions, input: payload }, ctx);
+    expect(await runtime.invoke("machine.call", { input }, ctx)).toMatchObject({ status: "needs_agent" });
+    const click = { type: "click", selector: "#start", receipt };
+    await expect(batch([click], { value: "different" })).rejects.toHaveProperty("code", "BROWSER_MACHINE_CALL_CONFLICT");
+    await expect(batch([click, { type: "navigate", url: "https://other.example/" }])).rejects.toHaveProperty("code", "BROWSER_MACHINE_INVALID");
+    await expect(batch([click, { type: "fill", selector: "#name", input: "unknown" }])).rejects.toHaveProperty("code", "BROWSER_MACHINE_INPUT_REQUIRED");
+    await expect(batch([click, { type: "script", expression: "" }])).rejects.toHaveProperty("code", "BROWSER_INPUT_INVALID");
+    expect(page.clicks()).toBe(0);
+    expect(await batch([{ type: "snapshot" }, { type: "fill", selector: "#name", input: "value" }, { type: "waitFor", selector: "#done" }]))
+      .toMatchObject({ checkpoint: 2, batch: { durationsMs: [0, 0, 0] } });
+    page.hideReceipt();
+    await expect(batch([click, click])).rejects.toHaveProperty("code", "BROWSER_MACHINE_RECEIPT_MISSING");
+    await expect(batch([click])).rejects.toHaveProperty("code", "BROWSER_MACHINE_RECEIPT_REQUIRED");
+    expect(await runtime.invoke("machine.browser.observe", { input }, ctx)).toMatchObject({ checkpoint: 2, uncertainStep: true });
+    expect(page.clicks()).toBe(1);
+  } finally { store.close(); }
+});
+
+test("session batches share one lease and stop at revocation, timeout or oversized output", async () => {
+  const clock = new FakeClock();
+  const page = pageFixture();
+  await page.browser.openTab("profile", origin, "tab");
+  let active = true;
+  let released = 0;
+  let claimed = 0;
+  let performed = 0;
+  const runtime = new BrowserMachineRuntime({ query: () => ({ get: () => ({
+    tab_id: "tab", config: JSON.stringify({ accountId: "profile", match: { origin } }), manually_confirmed: 0,
+  }) }) } as never, page.browser, clock);
+  const { claim, perform } = page.browser;
+  page.browser.claim = async (...args) => { claimed++; return claim(...args); };
+  page.browser.release = () => { released++; return true; };
+  page.browser.perform = async (account, tab, token, action) => {
+    performed++;
+    clock.advance(0.125);
+    if (action.type === "waitFor") clock.advance(10);
+    if (action.type === "read") active = false;
+    if (action.type === "script") return { url: origin, title: "", value: "a".repeat(400 * 1024) };
+    return perform(account, tab, token, action);
+  };
+  const batch = (actions: unknown[]) => runtime.operatorSession("browser.session.batch", { sessionId: "allowed", actions },
+    context(machineFixture(origin), "batch").caller, async () => active);
+  const click = { type: "click", selector: "#submit" };
+  const evaluate = { type: "script", expression: "document.title" };
+  await expect(batch([])).rejects.toHaveProperty("code", "BROWSER_MACHINE_INVALID");
+  await expect(batch(Array(17).fill(click))).rejects.toHaveProperty("code", "BROWSER_MACHINE_INVALID");
+  await expect(batch([click, { type: "navigate", url: "https://other.example/" }])).rejects.toHaveProperty("code", "BROWSER_MACHINE_INVALID");
+  expect(claimed).toBe(0);
+  expect(await batch([{ type: "snapshot" }, { type: "waitFor", selector: "#ok" }]))
+    .toMatchObject({ batch: { durationsMs: [125, 10125], durationMs: 10250 } });
+  expect([claimed, released]).toEqual([1, 1]);
+  await expect(batch([evaluate, evaluate, click])).rejects.toHaveProperty("code", "BROWSER_RESULT_TOO_LARGE");
+  await expect(batch([...Array(3).fill({ type: "waitFor", selector: "#ok" }), click])).rejects.toHaveProperty("code", "BROWSER_BATCH_TIMEOUT");
+  await expect(batch([{ type: "read", selector: "#first" }, click])).rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
+  expect([performed, claimed, released, page.clicks()]).toEqual([8, 4, 4, 0]);
 });
 
 test("hands over a page change, verifies the agent's actual steps, promotes the recipe, and replays success without clicking again", async () => {
@@ -369,6 +434,9 @@ test("async Operator mailbox lists and calls a cross-system browser Machine only
       const invoke = (op: string, extra = {}) => mailboxRequest(op, { ...args, ...extra }, { ctl: mailbox.root });
       const catalog = (await invoke("machine.browser.capabilities")).result as { actions: string[] };
       expect(catalog.actions.every(op => op.startsWith("machine.browser."))).toBe(true);
+      expect(catalog.actions).toContain("machine.browser.batch");
+      expect(await invoke("machine.browser.batch", { actions: [{ type: "snapshot" }] }))
+        .toMatchObject({ ok: true, result: { batch: { results: [{ url: origin + "/" }] } } });
       const name = catalog.actions.find(op => op.endsWith("cdp.send"))!;
       expect(await invoke(name, { method: "Page.getFrameTree" })).toMatchObject({ ok: true, result: { status: "needs_agent" } });
       expect(await invoke("browser.capabilities", { sessionId: "ambiguous" })).toMatchObject({ ok: false, error: { code: "CTL_REQUEST_INVALID" } });
@@ -423,6 +491,9 @@ test("Operator resumes the exact verified tab and loses that session after revoc
       const invoke = (op: string, extra = {}) => mailboxRequest(op, { sessionId: "approved", ...extra }, { ctl: mailbox.root });
       const catalog = (await invoke("browser.session.capabilities")).result as { actions: string[] };
       expect(catalog.actions.every(op => op.startsWith("browser.session."))).toBe(true);
+      expect(catalog).toMatchObject({ required: { "browser.session.batch": ["sessionId", "actions"] }, batch: { maxActions: 16 } });
+      expect(await invoke("browser.session.batch", { actions: [{ type: "snapshot" }] }))
+        .toMatchObject({ ok: true, result: { batch: { results: [{ url: origin + "/business" }] } } });
       const name = catalog.actions.find(op => op.endsWith("cdp.send"))!;
       expect(catalog).toMatchObject({ required: { [name]: ["sessionId", "method"] } });
       expect(await invoke(name, { method: "Page.getFrameTree" })).toMatchObject({ ok: true });
@@ -930,6 +1001,11 @@ if (chrome) test("runs the repair and replay through a real Chrome page", { time
     const first = context(machine, "initial");
     const handoff = await runtime.invoke("machine.call", {}, first);
     expect(handoff).toMatchObject({ status: "needs_agent", checkpoint: 0 });
+    expect(await runtime.invoke("machine.browser.batch", { actions: [
+      { type: "snapshot" }, { type: "script", expression: "document.querySelector('button').textContent" },
+    ] }, first)).toMatchObject({ checkpoint: 0, batch: { results: [
+      { elements: [{ selector: "#new-submit", label: "Confirm" }] }, { value: "Confirm" },
+    ] } });
     await runtime.invoke("machine.browser.step", { step: { type: "click", selector: "#new-submit", receipt } }, first);
     expect(await runtime.invoke("machine.browser.repair", { verify: receipt }, first)).toMatchObject({ status: "completed", promoted: true });
     expect(await runtime.invoke("machine.call", {}, context(machine, "later"))).toMatchObject({ status: "completed" });
