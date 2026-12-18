@@ -73,7 +73,7 @@ import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
 import { createForemanDraft } from "./foreman-draft";
 import { foremanAppendScope } from "./foreman-talk-history";
-import { foremanReasonLabel, foremanTurnStatus, mergeForemanTurn, recoveryLabels } from "./foreman-turn-presentation";
+import { foremanReasonLabel, foremanTurnStatus, mergeForemanTurn, runRecoveryLabel, waitActionReason } from "./foreman-turn-presentation";
 import { isProjectUploadCard } from "./project-upload";
 import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
@@ -1557,7 +1557,7 @@ const runWaitLabels: Record<string, string> = {
 };
 
 function runWaitText(value?: string) {
-  return value ? runWaitLabels[value] ?? value : undefined;
+  return value ? runWaitLabels[value] ?? foremanReasonLabel(value) : undefined;
 }
 
 function RunFaultRecheck({ wait, systemId, runId, unitRunId, attempt, locale, onRefresh }: {
@@ -1636,7 +1636,7 @@ function RunWaitEvidence({ wait, systemId, runId, unitRunId, attempt, locale, on
     <section className="run-wait-evidence" aria-label="等待详情">
       {wait.actions.map((action, index) => {
         const outcome = action.receipt?.decision ?? action.receipt?.outcome;
-        const reason = runWaitText(action.receipt?.reason ?? action.foremanReason);
+        const reason = runWaitText(waitActionReason(action));
         return (
           <div className="context-note run-wait-action" key={action.id ?? index}>
             {action.summary && <strong className="breakable">{action.summary}</strong>}
@@ -1789,7 +1789,7 @@ function BusinessRunDetails({
   return (
     <DetailDrawer title="业务运行详情" eyebrow="BUSINESS RUN" className="run-detail-drawer" contentClassName="run-detail-content" onClose={onClose}>
       {recovery && <div className="context-line">
-        <span>业务恢复</span><strong>{recoveryLabels[recovery.phase]}</strong>
+        <span>业务恢复</span><strong>{runRecoveryLabel(recovery)}</strong>
       </div>}
       {onOpenLinkedRun && recovery?.replacementRunId && <button type="button" className="text-button"
         onClick={() => onOpenLinkedRun(recovery.replacementRunId!)}>查看恢复运行</button>}
@@ -1845,7 +1845,7 @@ function BusinessRunDetails({
         const history = unitDiagnosis?.dispatchHistory ?? [];
         const actions = wait?.actions ?? [];
         const waitSummary = actions[0]?.summary;
-        const waitReason = actions[0]?.receipt?.reason ?? actions[0]?.foremanReason;
+        const waitReason = actions[0] && waitActionReason(actions[0]);
         const open = openUnits[unit.id] ?? (waiting || Boolean(unit.error) || unit.status === "running");
         return (
           <details key={unit.id} className="run-unit-card" open={open}>
@@ -2443,7 +2443,7 @@ function BusinessRunsPanel({
                   .map((run) => {
                     const active = run.status === "queued" || run.status === "running";
                     const recovery = run.recovery;
-                    const label = recovery ? recoveryLabels[recovery.phase] : statusLabel(run.status, locale);
+                    const label = recovery ? runRecoveryLabel(recovery) : statusLabel(run.status, locale);
                     const tone = recovery ? recovery.phase === "verified" ? "good" : recovery.phase === "unresolved" ? "bad" : "warn"
                       : run.status === "completed" ? "good" : run.status === "failed" ? "bad" : "warn";
                     const mode = run.metadata?.factoryMode;
@@ -3432,7 +3432,7 @@ function exceptionDescription(log: EventRecord) {
   };
   const title = log.kind === "operator.signal.created" ? "Operator 告警" : titles[source] ?? log.kind;
   const details = [data.summary, data.error, data.reason, data.detail, meta?.message, meta?.error, data.message, data.businessReason]
-    .map((value) => display(value, "")).filter(Boolean);
+    .map((value) => foremanReasonLabel(display(value, ""))).filter(Boolean);
   if (typeof data.exitCode === "number" && data.exitCode !== 0) details.push(`退出码 ${data.exitCode}`);
   return { title, reason: [...new Set(details)].join(" · ") || "事件未记录具体原因" };
 }
@@ -3655,7 +3655,7 @@ function LogContext({
           {semanticEntries(data).map(([key, value]) => (
             <div className="context-line" key={key}>
               <span>{key}</span>
-              <strong>{value}</strong>
+              <strong>{foremanReasonLabel(value)}</strong>
             </div>
           ))}
         </div>

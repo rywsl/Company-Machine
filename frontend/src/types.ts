@@ -164,7 +164,7 @@ export interface RunWorkLogPage {
 
 export interface BusinessRun {
   id: string;
-  recovery?: { phase: "processing" | "verifying" | "waiting" | "needs_input" | "verified" | "unresolved" | "cancelled"; replacementRunId?: string };
+  recovery?: { phase: "processing" | "verifying" | "waiting" | "needs_input" | "verified" | "unresolved" | "cancelled"; replacementRunId?: string; recheckCancelled?: boolean };
   businessSystemId: string;
   status: BusinessRunStatus;
   trigger: string;
