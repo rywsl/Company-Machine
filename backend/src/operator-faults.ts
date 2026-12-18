@@ -103,10 +103,18 @@ export const verifiedFaultEnvelope = `
 export type UnattendedFault = {
   unit_run_id: string; run_id: string; unit_id: string; attempt: number;
   signal_id: string; inbox_id: string; details: string; last_card_change: string | null; action_payload: string;
+  unsafe_at: string | null;
 };
+// Only a completed platform rejection can suppress a configuration-only follow-up.
+// A scheduled wake or a new card decision takes precedence over that old receipt.
+export function checkFollowupEffects(fault: UnattendedFault, wakeReason: FaultExternalWait["wakeReason"]) {
+  return !wakeReason && !!fault.unsafe_at && (!fault.last_card_change || fault.last_card_change < fault.unsafe_at);
+}
 export const unattendedFaults = `
   SELECT fault.unit_run_id,unit.run_id,unit.unit_id,fault.attempt,fault.signal_id,
     inbox.id AS inbox_id,fault.details,action.payload AS action_payload,
+    CASE WHEN inbox.status='done' AND inbox.business_status='diagnosis_pending'
+      AND inbox.business_reason='RUN_REBUILD_UNSAFE' THEN inbox.completed_at END AS unsafe_at,
     (SELECT MAX(card.updated_at) FROM human_action_cards card
       WHERE card.correlation_id=action.correlation_id) AS last_card_change
   FROM operator_faults fault

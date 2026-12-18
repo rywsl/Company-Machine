@@ -168,17 +168,30 @@ function verificationRisk(dialect: SqlDialect, withMachineAttempts: boolean) {
 // Retrying just one unit keeps successful siblings. Their receipts do not authorize
 // repeating an effect in this unit. Treat missing event attribution as unsafe.
 export function retryRisk(dialect: SqlDialect = "sqlite", withMachineAttempts = true) {
+  return unitRisk(dialect, withMachineAttempts, "retry");
+}
+
+// A missing unit ID cannot establish a durable effect on this specific unit.
+// It still blocks execution, as does a verification that might finish without effects.
+export function recordedUnitEffects(dialect: SqlDialect = "sqlite", withMachineAttempts = true) {
+  return unitRisk(dialect, withMachineAttempts, "followup");
+}
+
+function unitRisk(dialect: SqlDialect, withMachineAttempts: boolean, purpose: "retry" | "followup") {
   const key = (field: string) => dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(e.data,'$.${field}'))`
     : dialect === "postgres" ? `e.data::jsonb ->> '${field}'` : `json_extract(e.data,'$.${field}')`;
+  const target = purpose === "retry" ? `COALESCE(${key("unitRunId")},u.id)` : key("unitRunId");
+  const verification = purpose === "retry" ? verificationRisk(dialect, withMachineAttempts)
+    : `(${runEffects(dialect, withMachineAttempts, "verification")})`;
   return `SELECT u.id FROM unit_runs u WHERE u.id=? AND (
     EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ${effectEvents}
       AND ${dialect === "sqlite" ? sqliteEventRunId : key("runId")}=${dialect === "sqlite" ? "+u.run_id" : "u.run_id"}
-      AND COALESCE(${key("unitRunId")},u.id)=u.id)
+      AND ${target}=u.id)
     OR EXISTS (SELECT 1 FROM unit_machine_products p WHERE p.unit_run_id=u.id)
     ${withMachineAttempts ? "OR EXISTS (SELECT 1 FROM machine_attempts m WHERE m.unit_run_id=u.id)" : ""}
     OR EXISTS (SELECT 1 FROM unit_product_reviews review WHERE review.unit_run_id=u.id)
     OR EXISTS (SELECT 1 FROM operator_fault_verifications v JOIN business_runs verification ON verification.id=v.run_id
-      WHERE v.fault_unit_run_id=u.id AND ${verificationRisk(dialect, withMachineAttempts)})
+      WHERE v.fault_unit_run_id=u.id AND ${verification})
   )`;
 }
 
