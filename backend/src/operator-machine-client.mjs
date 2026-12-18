@@ -118,60 +118,86 @@ export const script = Object.freeze({
 export function createBrowseReview({ scope, limit, checkpoint } = {}) {
   const required = value => typeof value === "string" && value.trim().length > 0;
   const hash = (kind, value) => digestOf(JSON.stringify([kind, value]));
-  if (!required(scope) || !Number.isSafeInteger(limit) || limit < 1) throw TypeError("Expected a scope and a positive detail limit");
+  const validLimit = value => value === undefined || Number.isSafeInteger(value) && value > 0;
+  if (!required(scope) || !validLimit(limit)) throw TypeError("Expected a scope and an optional positive limit");
   const scopeId = hash("scope", scope);
   const saved = checkpoint ?? { version: 1, scopeId, limit, selections: [] };
-  if (saved.version !== 1 || saved.scopeId !== scopeId || !Number.isSafeInteger(saved.limit) || saved.limit < 1 ||
-      !Array.isArray(saved.selections) || saved.selections.length > saved.limit ||
+  if (saved.version !== 1 || saved.scopeId !== scopeId || !validLimit(saved.limit) ||
+      !Array.isArray(saved.selections) || saved.selections.length > (saved.limit ?? Infinity) ||
       !saved.selections.every(keys => Array.isArray(keys) && keys.length >= 1 && keys.length <= 3 &&
         keys.every(key => typeof key === "string" && /^sha256:[0-9a-f]{64}$/.test(key)))) {
     throw TypeError("Invalid browse checkpoint or scope mismatch");
   }
   const selections = structuredClone(saved.selections);
   const seen = new Set(selections.flat());
-  const budget = Math.min(limit, saved.limit);
+  // The output count is not a reading budget. Preserve only explicit caller
+  // limits and the limits of checkpoints created under the previous contract.
+  const budget = Math.min(limit ?? Infinity, saved.limit ?? Infinity);
   const candidates = new Map();
+  const duplicates = new Map();
   function identities(item) {
     if (!required(item?.id)) throw TypeError("Expected a stable string candidate id");
-    const keys = [hash("id", item.id.trim())];
+    const child = required(item.parentId);
+    const keys = [child ? hash("child", [item.parentId.trim(), item.id.trim()]) : hash("id", item.id.trim())];
     if (item.url != null) {
       const url = new URL(item.url);
       if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw TypeError("Invalid candidate URL");
       // Retain application parameters (including ?id=) and client-side routes.
       for (const key of [...url.searchParams.keys()]) if (/^utm_|^(gclid|fbclid)$/i.test(key)) url.searchParams.delete(key);
       url.searchParams.sort();
-      keys.push(hash("url", url.href));
+      // Multiple comments and replies routinely share the same page URL.
+      if (!child) keys.push(hash("url", url.href));
     }
     if (required(item.key)) keys.push(hash("key", item.key.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase()));
     return keys;
   }
+  function select(entry, reason) {
+    if (!required(reason)) throw TypeError("Explain the missing evidence before choosing");
+    if (!entry || selections.length >= budget) throw Error("Expected a current candidate within any explicit limit");
+    selections.push(entry.keys);
+    for (const key of entry.keys) seen.add(key);
+    return { item: structuredClone(entry.item), reason: reason.trim(),
+      ...(Number.isFinite(budget) && { remaining: budget - selections.length }) };
+  }
   return Object.freeze({
     offer(items) {
       candidates.clear();
+      duplicates.clear();
       if (!Array.isArray(items)) throw TypeError("Expected visible candidates");
       if (selections.length >= budget) return [];
       const unique = new Set(seen);
-      const current = [];
-      for (const item of items) {
-        const keys = identities(item);
-        if (keys.some(key => unique.has(key))) continue;
+      const entries = items.map(item => ({ item: structuredClone(item), keys: identities(item) }));
+      for (const entry of entries) {
+        const { item, keys } = entry;
+        if (keys.some(key => unique.has(key))) {
+          duplicates.set(JSON.stringify(keys), entry);
+          continue;
+        }
         for (const key of keys) unique.add(key);
-        current.push({ item: structuredClone(item), keys });
+        candidates.set(keys[0], entry);
       }
-      for (const entry of current) candidates.set(entry.item.id, entry);
-      return current.map(entry => structuredClone(entry.item));
+      return Array.from(candidates.values(), entry => structuredClone(entry.item));
     },
-    choose(id, reason) {
-      if (!required(reason)) throw TypeError("Explain the missing evidence before choosing");
-      const entry = candidates.get(id);
-      if (!entry || selections.length >= budget) throw Error("Choose one candidate from the current offer within the detail limit");
-      candidates.clear();
-      selections.push(entry.keys);
-      for (const key of entry.keys) seen.add(key);
-      return { item: entry.item, reason: reason.trim(), remaining: budget - selections.length };
+    choose(id, reason, parentId) {
+      const [identity] = identities({id, parentId});
+      const matches = parentId === undefined && !candidates.has(identity)
+        ? [...candidates.values()].filter(entry => entry.item.id === id) : [];
+      if (matches.length > 1) throw Error("Specify the parentId for this ambiguous comment id");
+      const entry = candidates.get(identity) ?? matches[0];
+      const result = select(entry, reason);
+      candidates.delete(entry.keys[0]);
+      return result;
+    },
+    duplicates: () => Array.from(duplicates.values(), entry => structuredClone(entry.item)),
+    revisit(item, reason) {
+      const identity = JSON.stringify(identities(item));
+      const result = select(duplicates.get(identity), reason);
+      duplicates.delete(identity);
+      return result;
     },
     // Do not persist page contents, URL parameters or the user's preferences.
-    checkpoint: () => ({ version: 1, scopeId, limit: Math.max(budget, selections.length), selections: structuredClone(selections) }),
+    checkpoint: () => ({ version: 1, scopeId, ...(Number.isFinite(budget) && { limit: Math.max(budget, selections.length) }),
+      selections: structuredClone(selections) }),
   });
 }
 
