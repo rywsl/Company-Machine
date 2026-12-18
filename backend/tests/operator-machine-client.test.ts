@@ -126,6 +126,48 @@ test("single delivery checks receipts before and after calling the primary Machi
   ]);
 });
 
+test("interactive browse review chooses one visible candidate and restores scoped deduplication without network access", { timeout: 15_000 }, async () => {
+  const calls: string[] = [];
+  const result = await guest(`
+    import { strict as assert } from "node:assert";
+    import { createBrowseReview } from "./machine.mjs";
+    const scope = "project/site/topic/private focus";
+    const review = createBrowseReview({ scope, limit: 2 });
+    const one = { id: "one", url: "https://public.example/item?utm_source=home&id=1", key: "New Release", title: "original" };
+    const two = { id: "two", url: "https://public.example/item?id=2", key: "independent test" };
+    const copy = { id: "copy", url: "https://public.example/item?id=1" };
+    const sameClaim = { id: "other", key: " new   RELEASE " };
+    const fresh = { id: "fresh", url: "https://public.example/#/item/3" };
+    const list = review.offer([one, copy, sameClaim, two, {id:"two"}]);
+    assert.deepEqual(list, [one, two]);
+    list[0].title = "tampered";
+    assert.throws(() => review.choose("copy", "duplicate"));
+    assert.throws(() => review.choose("one", "   "));
+    assert.deepEqual(review.choose("one", "verify API version"), {item:one,reason:"verify API version",remaining:1});
+    assert.throws(() => review.choose("two", "stale"));
+    const checkpoint = JSON.parse(JSON.stringify(review.checkpoint()));
+    assert.doesNotMatch(JSON.stringify(checkpoint), /private focus|original|public.example|API version/);
+    assert.throws(() => createBrowseReview({scope:"another",limit:2,checkpoint}));
+    assert.throws(() => createBrowseReview({scope,limit:2,checkpoint:{...checkpoint,selections:[["bad"]]}}));
+    assert.throws(() => createBrowseReview({scope,limit:-1}));
+    const resumed = createBrowseReview({scope,limit:10,checkpoint});
+    checkpoint.selections.length = 0;
+    assert.deepEqual(resumed.offer([one, copy, sameClaim, two, fresh]), [two, fresh]);
+    assert.deepEqual(resumed.offer([two]), [two]);
+    assert.throws(() => resumed.choose("fresh", "no longer visible"));
+    assert.throws(() => resumed.offer([fresh,{ id:"bad",url:"javascript:void(0)" }]));
+    assert.throws(() => resumed.choose("fresh", "no partial offer"));
+    resumed.offer([two]);
+    const last = resumed.choose("two", "look for counterexamples");
+    assert.equal(last.remaining,0);
+    assert.deepEqual(resumed.offer([fresh]), []);
+    assert.throws(() => resumed.choose("fresh", "over budget"));
+    script.finish({status:"completed",result:{count:resumed.checkpoint().selections.length}});
+  `, ({op}) => { calls.push(op); throw Error("Unexpected request"); });
+  expect(calls).toEqual([]);
+  expect(result.result.count).toBe(2);
+});
+
 test("browser SDK keeps the session or paused call fixed across compact operations", { timeout: 15_000 }, async () => {
   const seen: CtlRequest[] = [];
   const output = await guest(`
