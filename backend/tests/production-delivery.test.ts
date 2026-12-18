@@ -9,6 +9,8 @@ import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { request } from "../src/legacy/factoryctl";
 import { operatorLoginTicket } from "../src/operator-browser-login";
 import { readFaultRepair } from "../src/operator-run-rebuild";
+import { readOperatorEvidence } from "../src/run-work-log";
+import { FactoryError } from "../src/legacy/errors";
 import { projectForemanTalkSources } from "../src/foreman-talk-source";
 import type { ResearchBrowserRuntime } from "../src/research-browser";
 import { completeBrowserResource } from "../src/business-resource-grants";
@@ -644,15 +646,31 @@ test("browser actions fence retry and rebuild before dispatch while observations
         effects++;
         throw new Error("uncertain browser outcome");
       };
-      const runtime = { browser: { operatorSession: async (op: string) =>
-        ["browser.session.list", "browser.session.observe", "browser.session.capabilities"].includes(op) ? {} : effect() } } as unknown as AuthoredMachineRuntime;
+      const checks: Record<string, unknown>[] = [];
+      const runtime = { browser: { operatorSession: async (op: string, args: Record<string, unknown>) => {
+        if (op === "browser.session.observe" && args.sessionId === "missing")
+          throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "private-message");
+        return ["browser.session.list", "browser.session.observe", "browser.session.capabilities"].includes(op)
+          ? { page: { title: "private-title" } } : effect();
+      } } } as unknown as AuthoredMachineRuntime;
       const call = operatorMachines(runtime, store, unit, active, "claim", () => true, async (type, data) => {
-        logged.push({ type, ...data });
+        (type === "operator.browser.observation.finished" ? checks : logged).push({ type, ...data });
         await store.appendEvent(type, data);
       }, undefined, undefined, { open: effect, step: effect } as unknown as ResearchBrowserRuntime)!;
-      for (const op of ["browser.session.list", "browser.session.observe", "browser.capabilities"]) {
-        await call(op, { sessionId: "test" }, "read");
-      }
+      const evidence = async (attempt = active.attempt) => (await readOperatorEvidence(store.db, run.id,
+        [{ ...active, attempt, status: "waiting_resources" }])).get(active.id);
+      await call("browser.session.list", {}, "list");
+      expect((await evidence())?.browser?.directory).toMatchObject({ tool: "browser.session.list", status: "completed" });
+      expect((await evidence())?.browser?.page).toBeUndefined();
+      await expect(call("browser.session.observe", { sessionId: "missing" }, "error")).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+      expect((await evidence())?.browser?.page).toMatchObject({ status: "failed", error: "BROWSER_SESSION_UNAVAILABLE" });
+      expect((await evidence())?.lastFailure?.output).toBe("BROWSER_SESSION_UNAVAILABLE");
+      await call("browser.session.observe", { sessionId: "private-session" }, "read");
+      await call("browser.capabilities", { sessionId: "private-session" }, "caps");
+      expect((await evidence())?.browser?.page).toMatchObject({ status: "completed", tool: "browser.session.observe" });
+      expect((await evidence(active.attempt + 1))?.browser).toBeUndefined();
+      expect(checks).toHaveLength(3);
+      expect(JSON.stringify(await evidence())).not.toContain("private-");
       expect(logged).toHaveLength(0);
       const actions = ["browser.session.step", "browser.session.batch", "browser.script.evaluate", "browser.session.cdp.send",
         "browser.session.file.upload", "browser.session.captcha", "browser.research.open", "browser.research.step"];
@@ -663,6 +681,7 @@ test("browser actions fence retry and rebuild before dispatch while observations
       }
       expect(effects).toBe(actions.length);
       expect(logged).toHaveLength(actions.length * 2);
+      expect((await evidence())?.browser?.page).toMatchObject({ status: "failed", tool: "browser.research.open" });
       expect(JSON.stringify(logged)).not.toContain("private-");
       expect((await finish(active))?.status).toBe("failed");
       const [inboxId] = await store.listQueuedForemanMessageIds();

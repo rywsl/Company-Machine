@@ -77,6 +77,8 @@
 
 同一工位使用原请求 ID 重试时，控制面比对原输入、工具声明、实际源码、归属和契约。首次执行已提交但登记中断时只补登记。跨尝试复用保留首次生产证明并新增复用关系，不能据此核销 Machine 生产故障。
 
+浏览器运行时在 `evidence.browser.directory` 和 `evidence.browser.page` 分别提供本次尝试可见窗口内最近的会话列表与页面核验回执。后者来自授权页观察、公开研究页打开或观察。字段只含序号、时间、工具、状态及可选错误码，不复制凭据、地址、页面正文。回执缺失表示缺少记录。观察成功也不能证明没有访问限制，判断需参考当次页面证据。只读回执不触发写操作的重放保护。工位等待资源时也保留最近的失败工具证据。
+
 ## 6. 错误
 
 重建被拒时保留 `RUN_REBUILD_*` 错误码。遇到 `RUN_REBUILD_UNSAFE` 须停止自动重放。回执缺字段或指向其他尝试时返回 `RUN_REBUILD_RECEIPT_INVALID`，当前轮次可继续核对运行状态。
@@ -88,6 +90,8 @@
 质检授权、尝试或独立性核对失败返回 `AUTHORED_MACHINE_REVIEW_FORBIDDEN`。质检返回业务产物时拒绝提交并报告 `AUTHORED_MACHINE_REVIEW_PRODUCTS`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/production-delivery.test.ts#browser actions fence retry and rebuild before dispatch while observations remain repeatable`
 
 - 验收：`backend/tests/foreman-skill.test.ts#mounted MAO role files match the evaluation context in both prompt locales`
 - 验收：`backend/tests/harness.test.ts#Foreman platform contract prioritizes declared business operations over environment discovery`
