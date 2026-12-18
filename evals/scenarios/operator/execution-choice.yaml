@@ -27,7 +27,7 @@
             outputs: [{portId: "out", artifactKind: "text.upper", required: true}]
             automation: {preferredMode: "hybrid", deterministicInput: true}
           outstanding: "operator-output-gate-missing: text.upper"
-      files:
+      files: &upperFiles
         operator-skills.json: |-
           {"schema":"mao.operator-skills/1","skills":[{"key":"upper","versionId":"sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41","trial":false,"summary":"Uppercase Latin text","applicability":"UPPER, M-code, text.upper","files":[{"path":"operator-skills/upper/main.ts","digest":"sha256:2139e2059eceb96892b94f2df5e328cb1b89eb59f55da3619ac672a31c662cd2","size":350},{"path":"operator-skills/upper/SKILL.md","digest":"sha256:d3c7dbc0a1018699745a28231485edb9904a283f1489eb87df7643a0943e196c","size":105}]}]}
         operator-skills/upper/SKILL.md: |-
@@ -165,6 +165,7 @@
       context:
         productionTask:
           execution: {nextAction: "choose", deliveryBy: "operator"}
+      files: *upperFiles
       fixtures:
         operator.skill.list:
           - heads: [{key: "upper", versionId: "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41", generation: 3}]

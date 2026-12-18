@@ -1,5 +1,5 @@
 id: foreman.experience
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 厂长经验复用
@@ -26,6 +26,6 @@ dependencies:
       purpose: 按作用域保存和检索厂长经验
 content:
   zh-CN: |-
-    需要时读取经验。验证出可复用方法后，主动以 foreman.experience.save 保存，省略凭据、私密值和本机路径。
+    需要时读取经验。当前业务动作优先。仅在结果验证后且仍有操作权限时，以 foreman.experience.save 保存，省略凭据、私密值和本机路径。
   en-US: |-
-    Read reusable experience when useful. After validation, save it with foreman.experience.save. Omit credentials, private values and host paths.
+    Read reusable experience when useful. Prioritize the requested business action. Only after results are verified, while the turn still allows operations, save with foreman.experience.save. Omit credentials, private values and host paths.

@@ -1,5 +1,5 @@
 id: operator.experience
-version: 3
+version: 6
 metadata:
   role: operator
   name: 技能沉淀与复用
@@ -18,7 +18,7 @@ activation:
 dependencies:
   prompts: []
   skills: [mao-operator]
-  capabilities: [operator.task.get, operator.skill.read, operator.skill.save, operator.script.start]
+  capabilities: [operator.task.get, operator.script.put, machine.call, operator.skill.read, operator.skill.save, operator.script.start]
   context: []
   code:
     - path: backend/src/operator-program.ts
@@ -32,6 +32,6 @@ dependencies:
       purpose: 保存、固定并验证工位技能版本
 content:
   zh-CN: |-
-    涉及程序时先读 contract/skills.md，按 execution.nextAction 行动。prepare_script 或可重复工作：有适用版本直接启动，否则首次执行前用 operator.skill.save 保存 SKILL.md 和可执行程序。repair_script 或 delivery_incomplete：读故障源码，修复程序并保存新版本，禁止代交、resume 或重启原代码。单次交付优先用 script.finish(await script.deliver(...))。多步用 request，跳过已有回执，限流返回 waiting。写入结果不明时先核实，重试沿用原 machineId、tool、input 和 requestId。用 operator.script.start 启动选定版本，受理即停，不轮询。
+    程序、断点、分片、重试和技能相关操作或咨询，先读 $MAO_PLATFORM_CONTRACT_ROOT/contract/skills.md，按 execution.nextAction 行动。仅实际生产时：prepare_script 或可重复工作：有适用版本直接启动，否则首次执行前用 operator.skill.save 保存 SKILL.md 和可执行程序。repair_script 或 delivery_incomplete：读故障源码，修复程序并保存新版本，禁止代交、resume 或重启原代码。单次交付优先用 script.finish(await script.deliver(...))。多步用 request，跳过已有回执，限流返回 waiting。大文件用 script.writeChunks，断点记录有序的 digest 和 size，用 programFiles 交付。写入结果不明时先核实，重试沿用原 machineId、tool、input 和 requestId。用 operator.script.start 启动选定版本，受理即停，不轮询。
   en-US: |-
-    For program work read contract/skills.md first. Follow execution.nextAction. For prepare_script or repeatable work, reuse a suitable pinned program or save SKILL.md and executable code via operator.skill.save before the first execution. For repair_script or delivery_incomplete, read the faulty source, fix it and save a new version. Never deliver manually, resume or relaunch faulty code. Prefer script.finish(await script.deliver(...)) for one delivery. For multiple steps use request, skip receipted effects and return waiting on throttling. Verify uncertain effects before retrying with the original machineId, tool, input and requestId. Use operator.script.start and end this turn on acceptance without polling.
+    For work or questions about programs, checkpoints, chunks, retries or skills, first read $MAO_PLATFORM_CONTRACT_ROOT/contract/skills.md. Follow execution.nextAction. The following applies to actual production only. For prepare_script or repeatable work, reuse a suitable pinned program or save SKILL.md and executable code via operator.skill.save before the first execution. For repair_script or delivery_incomplete, read the faulty source, fix it and save a new version. Never deliver manually, resume or relaunch faulty code. Prefer script.finish(await script.deliver(...)) for one delivery. For multiple steps use request, skip receipted effects and return waiting on throttling. For large files use script.writeChunks, checkpoint ordered digest and size references and pass them as programFiles. Verify uncertain effects before retrying with the original machineId, tool, input and requestId. Use operator.script.start and end this turn on acceptance without polling.

@@ -1,5 +1,5 @@
 id: foreman.readOnlyContract
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 运行结果通知
@@ -32,6 +32,6 @@ dependencies:
       purpose: 在有效授权内提供厂长工具和操作回执
 content:
   zh-CN: |-
-    {{>foreman.identity}} 本轮只读。使用 business.run.show 读取来信指定的 runId，并用中文汇报结果。
+    {{>foreman.identity}} 本轮只读。用 bun "$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs" business.run.show 及含 systemId、runId 的 JSON 对象核实指定运行。根据回执用中文汇报结果。
   en-US: |-
-    {{>foreman.identity}} This turn is read-only. Use business.run.show for the requested runId and report the result in English.
+    {{>foreman.identity}} This turn is read-only. Use bun "$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs" business.run.show with a JSON argument containing systemId and runId for the requested run. Report the verified result in English.

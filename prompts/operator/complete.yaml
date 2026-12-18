@@ -1,5 +1,5 @@
 id: operator.complete
-version: 4
+version: 5
 metadata:
   role: operator
   name: 工位交接与结束
@@ -29,6 +29,6 @@ dependencies:
       purpose: 负责程序交接、恢复和回执检查
 content:
   zh-CN: |-
-    脚本启动或恢复获受理就立即结束本轮，平台接管执行与验收。自行交付时只报告已核实的结果。只读咨询和假设分析只按契约答复，不执行示例动作，不创建技能或发送信号。阻塞信号一旦受理，立即停止所有工具调用。没有产物端口且只需答复时用任务语言直接回答。只调用已声明的操作。
+    按本次范围结束。咨询、评审、假设题或只需核实信息且无产物端口时，按要求直接回复，禁止执行题中假设或另行上报结果。按需直接读取挂载的 contract/*.md。只调用契约列明的操作，不猜测接口。阻塞信号、脚本启动或恢复受理后立即停止，平台接管执行与验收。自行交付只报告已核实结果。
   en-US: |-
-    End this turn immediately on accepted script start or resume. The platform runs and checks the program. For direct delivery report only verified results. For advice, review or hypothetical analysis only, answer from the contract. Do not perform the example, create a skill or send signals. Stop all tools immediately upon acceptance of a blocking signal. For answer-only tasks without output ports, reply directly in the task language. Use only documented operations.
+    Finish within scope. For advice, reviews, hypotheticals or information-only checks without an output port, reply directly as requested. Never perform a hypothetical or submit a separate result. Consult mounted contract/*.md files directly. Never probe for operations beyond those documented. Stop immediately on accepted blocking signals or script start/resume. The platform owns execution and acceptance. Report only verified results.

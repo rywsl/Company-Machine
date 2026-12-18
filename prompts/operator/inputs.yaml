@@ -1,5 +1,5 @@
 id: operator.inputs
-version: 1
+version: 2
 metadata:
   role: operator
   name: 来源与输入物料
@@ -29,6 +29,6 @@ dependencies:
       purpose: 提供当前工位任务、授权文件和已有回执
 content:
   zh-CN: |-
-    以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。
+    以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。questionAnswers 已是本次确认的答复，直接沿用对应 answer，不重问或代厂长回填。
   en-US: |-
-    The following JSON describes project sources and input materials. Use it to complete this task.
+    The following JSON describes project sources and input materials. Use it to complete this task. In questionAnswers use the matching confirmed answer directly. Do not re-ask or answer on behalf of the Foreman.

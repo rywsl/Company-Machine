@@ -1,5 +1,5 @@
 id: capability.operator-skill
-version: 2
+version: 4
 metadata:
   role: operator
   name: 工位技能与托管程序方法
@@ -84,7 +84,7 @@ content:
 
     工位无法自行处理执行故障时，调用 `operator.signal` 并传入 `{kind:"blocked",reason,summary,detail,refs,requestId}`。向厂长报告已尝试的修复、剩余限制和断点引用。根据情况选择 `rate_limit`、`timeout`、`dependency_unavailable`、`temporary_unavailable`、`script_failed` 或 `retry_exhausted`。受理后停止。禁止让用户处理执行等待或重试耗尽。只有确需用户本人操作的独立授权或决策才走对应用户流程。
 
-    用 `operator.skill.list` 查阅版本历史。回滚回归问题时，通过 `operator.skill.rollback` 传入当前生效版本的 `expectedVersionId` 和 `expectedGeneration`。通过 `operator.skill.catalog` 发现已发布技能，调用 `operator.skill.adopt` 并传入 `versionId` 和可选本地 `key`，提议在本工位试用。
+    用 `operator.skill.list` 查阅版本历史。已获准回滚已确认的回归时，直接从 heads 获取该技能当前的 versionId 和 generation。通过 `operator.skill.rollback` 传入当前生效版本的 `expectedVersionId` 和 `expectedGeneration`。回滚成功回执的 activeVersionId 和 generation 是新状态，禁止重复回滚。通过 `operator.skill.catalog` 发现已发布技能，调用 `operator.skill.adopt` 并传入 `versionId` 和可选本地 `key`，提议在本工位试用。
   en-US: |-
     ---
     name: mao-operator
@@ -138,4 +138,4 @@ content:
 
     If the Operator cannot resolve an execution problem, use `operator.signal` with `{kind:"blocked",reason,summary,detail,refs,requestId}`. Report attempted fixes, remaining constraint and checkpoint reference to the Foreman. Use an applicable reason from `rate_limit`, `timeout`, `dependency_unavailable`, `temporary_unavailable`, `script_failed`, `retry_exhausted`. Stop on acceptance. Never ask a human to handle operational waits or retry exhaustion. Only independent user-only authorization or decisions belong in the corresponding user flow.
 
-    Use `operator.skill.list` for version history. Roll back a regression with `operator.skill.rollback` using the current head's `expectedVersionId` and `expectedGeneration`. Discover published skills via `operator.skill.catalog` and propose a local trial using `operator.skill.adopt` with `versionId` and an optional local `key`.
+    Use `operator.skill.list` for version history. For an approved rollback of a confirmed regression, use versionId and generation from the matching heads entry. Call `operator.skill.rollback` using the current head's `expectedVersionId` and `expectedGeneration`. The success receipt contains the new activeVersionId and generation. Never repeat an accepted rollback. Discover published skills via `operator.skill.catalog` and propose a local trial using `operator.skill.adopt` with `versionId` and an optional local `key`.

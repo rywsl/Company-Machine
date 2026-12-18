@@ -40,6 +40,7 @@ roles:
       - {id: operator.skillTrial, when: {skills: true, trial: true}}
       - {id: operator.permissionFeedback, when: {feedback: true}}
       - {id: operator.resume, when: {resuming: true}}
+      - {id: operator.choose, when: {mode: production}}
       - {id: operator.prepare-script, when: {skills: true}}
       - {id: operator.script-repair, when: {skills: true}}
       - {id: operator.diagnose, when: {skills: true}}

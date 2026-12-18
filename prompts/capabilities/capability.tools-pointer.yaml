@@ -1,5 +1,5 @@
 id: capability.tools-pointer
-version: 1
+version: 3
 metadata:
   role: operator
   name: 工位工具入口
@@ -26,6 +26,6 @@ dependencies:
       purpose: 将工具入口加入工位契约
 content:
   zh-CN: |-
-    按需读取 contract/tools.md。根据任务使用 Bun、现有项目工具和已声明的 Machine。遵循平台回执与当前授权。
+    项目命令、目录和运行时见 tool.list，按需读 contract/tools.md。示例 bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list。替换末尾的方法名，有参数时追加单个 JSON 对象字符串。等回执再继续。不要拼接命令、并发启动或请求提权。遵守当前授权。
   en-US: |-
-    Read contract/tools.md when needed. Use Bun, existing project tools and declared Machines according to the task. Follow platform receipts and current grants.
+    Use tool.list for project commands, directories and runtime. Read contract/tools.md when needed. Example: bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list. Replace tool.list with the method name. Append a single JSON object string for arguments if needed. Wait for the receipt. Do not chain commands, spawn in parallel or escalate privileges. Respect current grants.

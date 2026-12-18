@@ -1,5 +1,5 @@
 id: capability.message-port
-version: 1
+version: 2
 metadata:
   role: operator
   name: 工位信号与权限反馈
@@ -38,11 +38,12 @@ content:
     环境中有 factoryctl 时，可以使用 `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]`。
     调用 operator.signal 的示例参数为 {"kind":"question","summary":"请选择币种","requestId":"invoice-currency","options":[{"value":"USD","label":"美元"}]}。每个逻辑请求使用独立 requestId，传输重试时复用。需要等待的请求受理后停止。
     独立脚本工位可输出 mao.signal，Harness 会话可用相同字段输出 mao.operator_signal。通过 operator.script.start 启动的托管程序按 skills.md 使用邮箱和 script.finish。问题默认阻塞。仅通知时传 requires_action:false。
-    遇到限流或暂时性故障，保存断点并返回 waiting，附带原因和已知的 resumeAt。恢复失败时向厂长发送 operator.signal，传入 kind=blocked 和执行原因。禁止把执行重试转为用户提问。
+    遇到限流或暂时性故障，保存断点并返回 waiting，附带原因和已知的 resumeAt。恢复失败时向厂长发送 operator.signal，传入 kind=blocked 和执行原因 reason。重试耗尽用 retry_exhausted，限流用 rate_limit，refs 附关联程序标识。禁止把执行重试转为用户提问。
     厂长以持久化业务事件接收消息，决定重试、重新配置或重启单元。
     用任务或脚本输入中的 permissionFeedback 核对当前工位的权限决定。遵循 nextStep，仅在现有权限不足时修订申请。
     摘要必须清晰易读。文件和记录使用引用。禁止包含密钥值。
   en-US: |-
+    For operational blockers send operator.signal to the Foreman with kind=blocked, reason and program IDs in refs. Use retry_exhausted for an exhausted retry budget and rate_limit for throttling.
     # Operator message port
 
     Use the platform mailbox to report a capability boundary, missing resource, permission request, failure or completed result.

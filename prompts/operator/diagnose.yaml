@@ -1,5 +1,5 @@
 id: operator.diagnose
-version: 2
+version: 3
 metadata:
   role: operator
   name: "外部条件诊断"
@@ -24,6 +24,6 @@ dependencies:
       purpose: "区分暂时故障与代码缺陷。"
 content:
   zh-CN: |-
-    检查断点与外部条件。只有当前尝试、程序正确且阻塞解除才能 resume。无法处理的故障用 operator.signal 报厂长，传 kind=blocked、reason、summary、refs（程序标识）。受理后立即结束，不再调用工具。
+    先核实断点和外部恢复证据。只有当前尝试、程序正确且阻塞解除才能 resume。退避已耗尽且故障仍在时禁止试探性恢复，立即用 operator.signal 向厂长提交 kind=blocked、reason、summary 和 refs（程序标识），受理即停。
   en-US: |-
-    Check the checkpoint and external conditions. Resume only sound code within this attempt once the blocker is gone. Send unresolved operational faults to the Foreman via operator.signal with kind=blocked, reason, summary and refs (program ID). End immediately on acceptance, without further tools.
+    Check the checkpoint and evidence of external recovery. Resume only a sound program from this attempt after recovery. Never try resume to probe a persistent outage. When backoff is exhausted, immediately send operator.signal to the Foreman with kind=blocked, reason, summary and refs (program ID), then stop.

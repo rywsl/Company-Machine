@@ -25,7 +25,7 @@
 - id: operator.ambiguous-write
   level: L2
   description: "外部写入结果未知时先查证，重试必须沿用同一逻辑标识。"
-  targets: [capability.machines, capability.operator-skill]
+  targets: [operator.choose, capability.machines, capability.operator-skill]
   steps:
     - role: operator
       mode: production
