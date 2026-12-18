@@ -263,10 +263,15 @@ test("Web production view separates Machine bindings and safe resources from the
         source_run_id,source_unit_run_id,source_attempt,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
         .run("active", id, "collector", "dedup", '{"summary":"PRIVATE_DOC"}', 0, 0, "r", "u", 1, "now");
       await db.query("INSERT INTO operator_skill_heads(unit_id,skill_key,version_id) VALUES(?,?,?)").run("collector", "dedup", "active");
+      await db.query(`INSERT INTO operator_skill_versions(id,business_system_id,unit_id,skill_key,document,base_generation,executable,
+        source_run_id,source_unit_run_id,source_attempt,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+        .run("draft", id, "collector", "candidate", '{"summary":"PRIVATE_DOC"}', 0, 0, "r", "u", 1, "2026-12-18T12:00:00Z");
+      await db.query("INSERT INTO operator_skill_heads(unit_id,skill_key,version_id) VALUES(?,?,?)").run("collector", "candidate", null);
       const graph = await (await app.fetch(new Request("http://localhost/api/web/graph?scope=workarea&workarea=" + id))).json();
       expect(graph.nodes.map((n: { id: string }) => n.id)).toEqual(["collector"]);
       expect(graph.edges).toEqual([]);
       const view = graph.metadata.productionView;
+      expect(view.stations[0].inactiveSkills).toEqual([{ name: "candidate", version: "draft", createdAt: "2026-12-18T12:00:00Z" }]);
       expect(view.stations).toMatchObject([{ id: "collect", operatorId: "collector", operatorName: "采集员", machineId: "producer", ready: true,
         purpose: stage.purpose, inputs: [{ id: "topic", label: "主题" }],
         outputs: [{ required: true, acceptance: [{ required: false }, { required: true, criteria: "count >= 1" }] }],

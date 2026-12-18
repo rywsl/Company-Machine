@@ -48,6 +48,7 @@ export type ProductionStation = {
   outputs: (ProductionPort & { phaseKey?: string; acceptance: unknown[] })[];
   resources: ProductionResource[];
   skills: { name: string; version: string }[];
+  inactiveSkills?: { name: string; version: string; createdAt: string }[];
 };
 export type ProductionMachine = {
   id: string; name: string; status: string; kind: "authored" | "browser" | "other";

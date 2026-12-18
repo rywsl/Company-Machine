@@ -219,6 +219,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 7. 验收测试
 
+工位侧栏按当前生效指针区分技能，另列每个可见 Operator 最近十个未生效版本的标识、名称与时间，不能将尚未启用的试用版当作已生效或传回技能内容。
+
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench fits the full Chrome frame without stretching or resizing its backing pixels`
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench pointer coordinates follow the fitted frame and captured drags stop at its edges`
 - 验收：`backend/tests/web-runtime-settings.test.ts#Foreman traces localize tool and mailbox states without changing call identity or failures`
