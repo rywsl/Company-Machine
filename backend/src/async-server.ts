@@ -3516,7 +3516,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const visibleRuns = scoped ? unitRuns.filter((unitRun) => visibleUnitIds.has(unitRun.unitId)) : unitRuns;
         if (scoped && !visibleRuns.length) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行权限" }, 403);
         if (runMatch[2]) return response(await readBusinessRunEvidence(business.db, run, visibleRuns));
-        return response({ ...run, units: visibleRuns.map(publicUnit) });
+        const recovery = (await runRecoveryWindow(business.db, { items: [run] }, scope.whole ? undefined : [...scope.projectIds])).get(run.id);
+        return response({ ...run, recovery, units: visibleRuns.map(publicUnit) });
       }
       const runAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/(dispatch|pause|resume|cancel|retry)$/);
       if (runAction && method === "POST") {

@@ -1660,6 +1660,7 @@ function RunWaitEvidence({ wait, systemId, runId, unitRunId, attempt, locale, on
 
 function BusinessRunDetails({
   initialUnitRunId,
+  onOpenLinkedRun,
   businessSystemId,
   run,
   revision,
@@ -1678,6 +1679,7 @@ function BusinessRunDetails({
   onOpenAsset: (asset: AssetRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
   initialUnitRunId?: string;
+  onOpenLinkedRun?: (runId: string) => void;
 }): ReactElement {
   const [details, setDetails] = useState<BusinessRun>();
   const [error, setError] = useState("");
@@ -1688,6 +1690,8 @@ function BusinessRunDetails({
   const [openUnits, setOpenUnits] = useState<Record<string, boolean>>(initialUnitRunId ? { [initialUnitRunId]: true } : {});
   const detailsRequest = useRef<AbortController | null>(null);
   const latest = details ?? run;
+  // The list refreshes its own summary. A direct Foreman link has no list behind it.
+  const recovery = onOpenLinkedRun ? details?.recovery : run.recovery;
   const hasDiagnosticUnits = Boolean(latest.units?.length);
   const unitRevision = JSON.stringify(run.units);
   const refresh = useCallback(
@@ -1717,6 +1721,14 @@ function BusinessRunDetails({
     const timer = window.setTimeout(() => void refresh(), 80);
     return () => window.clearTimeout(timer);
   }, [refresh, revision, run.status, run.updatedAt, unitRevision]);
+  const linked = Boolean(onOpenLinkedRun);
+  useEffect(() => {
+    if (!linked) return;
+    const timer = window.setInterval(() => {
+      if (!detailsRequest.current) void refresh();
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [linked, refresh]);
   useEffect(() => () => {
     detailsRequest.current?.abort();
     detailsRequest.current = null;
@@ -1738,7 +1750,8 @@ function BusinessRunDetails({
       setDiagnosisError(cause instanceof Error ? cause.message : "无法读取等待详情");
     });
     return () => controller.abort();
-  }, [businessSystemId, hasDiagnosticUnits, diagnosisRevision, revision, run.id, run.status, run.updatedAt, unitRevision]);
+  }, [businessSystemId, hasDiagnosticUnits, diagnosisRevision, revision, run.id, run.status, run.updatedAt, unitRevision,
+    details?.updatedAt, recovery?.phase, recovery?.replacementRunId]);
   const unitDiagnoses = new Map(diagnosis?.units.map((row) => [row.id, row]));
 
   const materialRefs = (label: string, refs: string[]) => (
@@ -1775,11 +1788,13 @@ function BusinessRunDetails({
 
   return (
     <DetailDrawer title="业务运行详情" eyebrow="BUSINESS RUN" className="run-detail-drawer" contentClassName="run-detail-content" onClose={onClose}>
-      {run.recovery && <div className="context-line">
-        <span>业务恢复</span><strong>{recoveryLabels[run.recovery.phase]}</strong>
+      {recovery && <div className="context-line">
+        <span>业务恢复</span><strong>{recoveryLabels[recovery.phase]}</strong>
       </div>}
+      {onOpenLinkedRun && recovery?.replacementRunId && <button type="button" className="text-button"
+        onClick={() => onOpenLinkedRun(recovery.replacementRunId!)}>查看恢复运行</button>}
       <div className="context-line">
-        <span>{run.recovery ? "本次执行状态" : "状态"}</span>
+        <span>{recovery ? "本次执行状态" : "状态"}</span>
         <strong>{statusLabel(latest.status, locale)}</strong>
       </div>
       <div className="context-line">
@@ -5599,6 +5614,7 @@ export function App(): ReactElement {
       {foremanRun && bootstrap && scopeReady && createPortal(
         <BusinessRunDetails key={foremanRun.runId} businessSystemId={foremanRun.systemId}
           run={{ id: foremanRun.runId, businessSystemId: foremanRun.systemId, status: "", trigger: "" }}
+          onOpenLinkedRun={runId => setForemanRun({ systemId: foremanRun.systemId, runId })}
           initialUnitRunId={foremanRun.unitRunId} revision={runRevision} locale={locale} assets={bootstrap.assets}
           onOpenAsset={setActiveAsset} onAskForeman={handleAskForeman} onClose={() => setForemanRun(undefined)} />, document.body)}
       <ForemanResizeHandle open={foremanOpen && Boolean(bootstrap)} />

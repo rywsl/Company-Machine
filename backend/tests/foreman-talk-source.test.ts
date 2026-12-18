@@ -295,16 +295,26 @@ async function checkFaultProjection(mode: "sync" | "async") {
       const page = { items: [{ id: run.id, status: "failed" }] };
       const listed = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + system.id + "/runs?limit=8"));
       expect((await listed.json()).items[0]).toMatchObject({ status: "failed", recovery: { phase: "processing" } });
+      const linked = async () => {
+        const response = await app.fetch(new Request("http://localhost/api/v1/runs/" + run.id));
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      expect(await linked()).toMatchObject({ status: "failed", recovery: { phase: "processing" } });
       expect((await runRecoveryWindow(store.db, page)).get(run.id)).toEqual({ phase: "processing" });
       expect((await runRecoveryWindow(store.db, page, ["other-project"])).size).toBe(0);
       await store.db.query(`UPDATE foreman_outbox SET status='done',business_status='verification_pending'
         WHERE id=(SELECT foreman_inbox_id FROM operator_foreman_signals WHERE id=?)`).run(signal.id);
       expect((await runRecoveryWindow(store.db, page)).get(run.id)).toEqual({ phase: "unresolved" });
       expect(await read()).toMatchObject({ fault_recovery: { phase: "unresolved" } });
+      expect(await linked()).toMatchObject({ status: "failed", recovery: { phase: "unresolved" } });
+      await store.db.query("UPDATE operator_faults SET status='resolved' WHERE signal_id=?").run(signal.id);
+      expect(await linked()).toMatchObject({ status: "failed", recovery: { phase: "verified" } });
       const updateUnit = store.db.query("UPDATE unit_runs SET attempt=?,error=? WHERE id=?");
       await updateUnit.run(1, "FIXTURE_PRIVATE_ERROR", original.id);
       expect(await read()).toMatchObject({ fault_attempt: 1, fault_code: "operator-execution-failed" });
       await updateUnit.run(2, "CONTROL_PLANE_RESTART", original.id);
+      expect(await linked()).not.toHaveProperty("recovery");
       expect(await read()).toMatchObject({ fault_attempt: 1, fault_code: "operator-execution-failed" });
     } finally {
       await app.shutdown();
