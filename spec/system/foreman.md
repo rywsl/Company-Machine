@@ -50,6 +50,8 @@
 
 ## 3. 接口
 
+`business.unit.declare` 的 `automation` 提供可选的 `agentOnlyReason`。工位需要结合当前线索做判断时，厂长可声明 `preferredMode=agent` 并说明原因。用户对选读的要求放在工位职责中，产物数量不限定需要参考的材料数。
+
 登录授权和资源绑定的条件必填项通过 `management.help` 的 `parameterSchema.oneOf` 公布。厂长用 `business.resource.resolve` 绑定已有资源时，须提供本轮申请的 `signalId`、资源绑定名 `name` 和资源类型 `kind`。将 `factory.resources` 返回的匹配项 `items[].id` 填入 `resourceId`。若用已授权账号打开研究浏览器，则把该账号的 `items[].id` 填入 `research.browser.open` 的 `accountId`。人工提供密钥使用 `kind=request_human`。用户需扫码时，`browser.authorization.start` 要求 `projectId`、`signalId`、`name`、`accountId`、`mode=web` 和官方 HTTPS 地址 `entry`，新账号还要 `accountName`。另两种授权模式 `pkce` 和 `device` 要求 `clientId`、`authorizeUrl`、`tokenUrl`。
 
 厂长读取 `MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md`，使用 `foreman-mailbox.mjs` 提交操作。源码工作区由 `MAO_FOREMAN_WORKSPACE` 指定。`project.register` 登记项目，`project.source.checkout` 与 `project.source.publish` 管理源码版本。

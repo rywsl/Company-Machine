@@ -8,6 +8,8 @@
 
 Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己的技能中。通过 `machine.mjs` 调用 `createBrowseReview({scope})`，用 `offer` 提供可见条目。每项提供稳定的字符串 `id`，可以附 `url`、同一事实的 `key`，评论和回复还可附 `parentId`。同一批可以连续调用 `choose(id, reason, parentId)`。用 `duplicates()` 查看相似项，必要时用 `revisit(item, reason)` 复核不同来源、更新或相反证据。保存 `checkpoint()` 后，在同一范围恢复时可以跳过已选内容。实际访问、来源核对和交付要单独确认。
 
+需要反复判断线索的工位可由厂长在 `business.unit.declare` 中声明 `automation.preferredMode=agent`，并在 `agentOnlyReason` 写明哪些判断由 Operator 负责。Operator 可保存私有程序和技能，主 Machine 的正式发布仍走现有授权流程。
+
 历史限制只说明过去发生过什么。原任务仍在禁止访问期时应继续暂停。新任务在允许的范围内先核对当前页面。只有登录确实缺失时才使用授权卡片，出现当前访问限制时停止并保存进度。
 
 排查时打开关联运行的工作日志。会话列表只表示查过授权目录，页面观察回执表示本轮尝试核验了页面。请结合核验时间、状态和页面实际提示判断原因。取消复查后可在详情核对取消时间，原业务仍保留未解决状态。
