@@ -31,6 +31,7 @@ import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, unitActivityChangedEvent, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
+import { webProductionView } from "./web-production-view";
 import { packageProjection } from "./business-bundle-installation";
 import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture, initialArchitectureProblem,
   machinePublicationProblem, productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
@@ -3336,7 +3337,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (scope === "workarea" && !workarea) return response({ code: "WORKAREA_REQUIRED", message: "workarea 图需要业务系统标识" }, 400);
       if (scope === "workarea") {
         const businessSystem = store.getBusinessSystem(workarea!);
-        if (businessSystem) return response(graphProjection(store, scope, workarea));
+        if (businessSystem) {
+          const architecture = readBusinessArchitecture(businessSystem);
+          if (!architecture) return response(graphProjection(store, scope, workarea));
+          const units = store.listBusinessUnits(businessSystem.id);
+          const validation = validateBusinessArchitecture(architecture, units);
+          const graph = graphProjection(store, scope, workarea, { units, architecture, validation });
+          const productionView = await webProductionView(store.db, architecture, units, validation);
+          return response({ ...graph, metadata: { ...("metadata" in graph && graph.metadata), productionView } });
+        }
         if (await isRecycled(store.db, workarea!)) return response({ code: "WORKAREA_NOT_FOUND" }, 404);
         const registryGraph = await registryWorkareaProjection(store, storageRoot, workarea!);
         return registryGraph ? response(registryGraph) : response({ code: "WORKAREA_NOT_FOUND", message: "生产单元不存在" }, 404);
@@ -4602,13 +4611,17 @@ async function registryWorkareaProjection(store: SqliteStore, storageRoot: strin
   };
 }
 
-function graphProjection(store: SqliteStore, scope: string, workarea: string | null) {
+function graphProjection(store: SqliteStore, scope: string, workarea: string | null, production?: {
+  units: ReturnType<SqliteStore["listBusinessUnits"]>;
+  architecture: NonNullable<ReturnType<typeof readBusinessArchitecture>>;
+  validation: ReturnType<typeof validateBusinessArchitecture>;
+}) {
   if (scope === "workarea" && workarea) {
     const selectedSystem = store.getBusinessSystem(workarea);
-    const units = selectedSystem ? store.listBusinessUnits(selectedSystem.id) : [];
-    const architecture = selectedSystem ? readBusinessArchitecture(selectedSystem) : undefined;
+    const units = selectedSystem ? production?.units ?? store.listBusinessUnits(selectedSystem.id) : [];
+    const architecture = selectedSystem ? production?.architecture ?? readBusinessArchitecture(selectedSystem) : undefined;
     if (selectedSystem && architecture) {
-      const validation = validateBusinessArchitecture(architecture, units);
+      const validation = production?.validation ?? validateBusinessArchitecture(architecture, units);
       const profiles = store.listHarnessProfiles();
       const operatorById = new Map(units.filter((unit) => unit.kind === "operator").map((unit) => [unit.id, unit]));
       const nodes = architectureGraph(architecture).nodes.map((node, index) => {

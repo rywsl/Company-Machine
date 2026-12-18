@@ -30,6 +30,7 @@ import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, t
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameterContract, businessRunParameters } from "./business-run-parameters";
+import { webProductionView } from "./web-production-view";
 import { architectureGraph, architectureInputGraph, emptyBusinessArchitecture, initialArchitectureProblem,
   machinePublicationProblem, productionLifecycleStates, readBusinessArchitecture, resolveProductionUnitReference, validateBusinessArchitecture, visibleBusinessArchitecture, type ProductionUnitContract } from "./production-architecture";
 import { eventStreamResponse } from "./event-stream";
@@ -1390,6 +1391,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return { scope: "workarea", id: system.id, title: system.name, nodes, edges: canonical.edges, metadata: {
             ...packageProjection(system),
             productionArchitecture: visibleArchitecture, productionUnitCount: visibleArchitecture.units.length,
+            ...(url.pathname === "/api/web/graph" && { productionView: await webProductionView(business.db, visibleArchitecture, visibleUnits, validation) }),
             canonicalProductionUnitCount: architecture.units.length,
             visibility: { hidden: businessSystemHidden(system), hiddenReason: system.metadata.hiddenReason ?? (businessSystemHidden(system) ? "system-control" : undefined) },
             architectureWarnings: validation.warnings, ...(typeof system.metadata.graphReleaseId === "string" ? { graphReleaseId: system.metadata.graphReleaseId } : {}),

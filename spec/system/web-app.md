@@ -72,6 +72,7 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/ForemanPlanCard.tsx#ForemanPlanCard`
 - 实现：`frontend/src/WorkareaGraphReleases.tsx#WorkareaGraphReleases`
 - 实现：`frontend/src/WorkareaGraphReleases.tsx#graphForEditing`
+- 实现：`backend/src/web-production-view.ts#webProductionView`
 - 实现：`frontend/src/foreman-turn-presentation.ts#mergeForemanTurn`
 - 实现：`frontend/src/App.tsx#BusinessRunsPanel`
 - 实现：`frontend/src/App.tsx#AssetFilePreview`
@@ -140,6 +141,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 1. 看板、编排、资产、日志和设置构成主要导航。厂长和浏览器工作台可从全局入口打开。桌面侧栏按 MAO 按钮的停靠侧展开，主内容随之让位。浏览器保存主题、展开状态、停靠侧和按钮位置。首次打开、拖动结束和调整窗口时将按钮限制在可见区域。宽度不超过 720 像素时，按钮固定在左上角，选择页面后自动收起。收起的侧栏不接收键盘焦点。展开时聚焦当前菜单，侧栏内按 Esc 或点击关闭时焦点回到 MAO。看板项目资源为空时显示「暂无资源请求」，有请求时才提供详情入口。
 2. 工厂卡片按权限统计关联项目，并按工位去重统计处于 `running` 的 Operator 或 Machine。看板的当前运行汇总可见工位。选择运行中或未运行筛选时同步过滤连线。单击看摘要，双击进入生产单元，通过返回操作切回工厂。两个层级互斥。
 3. 拖动按缩放比例换算。节点位置、平移和缩放按画布独立保存。仅整理布局不会改变依赖。用户可在版本编辑中明确采纳布局。业务系统图来自已保存的业务记录，受治理的 Registry 产线按 Line、Station 和实际绑定投影。
+   已声明生产架构时，工作区图通过 `metadata.productionView` 补充可见工位的当前主 Machine、其他 Machine、实际生效的技能、未撤销的资源绑定、职责、设计与端口。输出必交条件合并系统、工位及下游要求。资源仅展示绑定名与类别，可见机器绑定可带标识，不公开凭据值、浏览器账号标识或技能文件。展示数据不写入执行依赖、发布快照或导出包。
    Registry 工厂图按产线全名和短名合并旧运行与未回收的关联业务运行。总数和异常数在数据库分组统计，单条产线详情只读最近状态。最新运行按创建时间和原有 ID 地区排序决定；同一时间的候选不重复计数。工厂图权限范围和完整历史接口保持不变。
 4. 版本列表通过 `canEdit` 控制编辑入口。只读用户、已声明生产架构的系统、工厂总览和 Registry 产线保持浏览模式。可编辑用户可新增依赖或重连端点。新边默认传递物料，重连保留边类型与条件。拒绝重复和循环依赖。首次发布前从同一版本响应读取 `baseGraph` 和 `baseRevision`，没有有效基线时只能浏览。已发布时按生效版本读取图，保存普通图草案和回滚时通过 `expectedRevision` 校验。过期冲突保留本页编辑。更改离线样本后必须先保存草案。发布验证基线和依赖，回滚从历史版本建立新版本。既有运行保留创建时的工位和依赖。
 
@@ -216,6 +218,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 验收：`backend/tests/web-runtime-settings.test.ts#Foreman traces localize tool and mailbox states without changing call identity or failures`
 - 验收：`backend/tests/web-runtime-settings.test.ts#Web status labels cover actions, runs, packages and deliveries while preserving identifiers`
 - 验收：`backend/tests/production-architecture.test.ts#Web and Foreman expose a wrapped topic and both manual modes deliver the declared object`
+- 验收：`backend/tests/production-architecture.test.ts#Web production view separates Machine bindings and safe resources from the execution graph`
 
 构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `dashboard scrolling stops at the last visible panel after folding completed actions`，验证桌面、窄屏和高屏下看板的末端位置，以及事项开合和隐藏浮层对滚动范围的影响。
 

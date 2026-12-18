@@ -206,6 +206,62 @@ test("declared empty input contract is different from missing input contract", (
   expect(businessRunParameterContract({ architecture: missing })).toMatchObject({ declared: true, parameters: [], missingExternalInputs: [{ unitId: "u1", portId: "source" }] });
 });
 
+test("Web production view separates Machine bindings and safe resources from the execution graph", async () => {
+  for (const mode of ["sync", "async"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-production-view-"));
+    const app = mode === "sync"
+      ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      const { id } = await store.createBusinessSystem({ name: "采集" });
+      const project = "createProject" in store ? await store.createProject({ businessSystemId: id, name: "采集" })
+        : store.createIntake({ business_system_id: id, name: "采集", skip_default_units: true });
+      const sourceRef = "cas://sha256:" + "a".repeat(64);
+      await store.createBusinessUnit({ id: "collector", businessSystemId: id, projectId: project.id, name: "采集员", kind: "operator", status: "ready", metadata: {} });
+      for (const machine of ["producer", "helper"]) {
+        await store.createBusinessUnit({ id: machine, businessSystemId: id, projectId: project.id, name: machine, kind: "machine", status: "ready",
+          machineRef: sourceRef, metadata: { privateKey: "PRIVATE_FIELD", authoredMachine: { sourceRef, entrypoint: "produce.ts", access: "system", usage: "读取网页" } } });
+      }
+      const stage = unit(id, "collect", "collect", "collector", "producer");
+      stage.inputs.push({ portId: "topic", materialKind: "topic", schema: { type: "string", title: "主题" } });
+      stage.outputs[0].acceptance = { required: false };
+      const architecture = { ...emptyBusinessArchitecture(id), units: [stage], systemInputs: stage.inputs,
+        systemOutputs: [{ ...stage.outputs[0], acceptance: { required: true, criteria: "count >= 1" } }] };
+      await store.updateBusinessSystemMetadata(id, { productionArchitecture: architecture });
+      const db = store.db;
+      for (const [name, kind, resource, revoked] of [["account", "browser_account", "PRIVATE_ACCOUNT", null],
+        ["writer", "machine", "helper", null], ["key", "secret", "PRIVATE_SECRET", null], ["old", "secret", "revoked", "then"]]) {
+        await db.query("INSERT INTO business_resource_grants(unit_id,binding_name,kind,resource_id,updated_at,revoked_at) VALUES(?,?,?,?,?,?)")
+          .run("collector", name, kind, resource, "now", revoked);
+      }
+      await db.query(`INSERT INTO operator_skill_versions(id,business_system_id,unit_id,skill_key,document,base_generation,executable,
+        source_run_id,source_unit_run_id,source_attempt,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+        .run("active", id, "collector", "dedup", '{"summary":"PRIVATE_DOC"}', 0, 0, "r", "u", 1, "now");
+      await db.query("INSERT INTO operator_skill_heads(unit_id,skill_key,version_id) VALUES(?,?,?)").run("collector", "dedup", "active");
+      const graph = await (await app.fetch(new Request("http://localhost/api/web/graph?scope=workarea&workarea=" + id))).json();
+      expect(graph.nodes.map((n: { id: string }) => n.id)).toEqual(["collector"]);
+      expect(graph.edges).toEqual([]);
+      const view = graph.metadata.productionView;
+      expect(view.stations).toMatchObject([{ id: "collect", operatorId: "collector", operatorName: "采集员", machineId: "producer", ready: true,
+        purpose: stage.purpose, inputs: [{ id: "topic", label: "主题" }],
+        outputs: [{ required: true, acceptance: [{ required: false }, { required: true, criteria: "count >= 1" }] }],
+        skills: [{ name: "dedup", version: "active" }] }]);
+      expect(view.stations[0].resources).toEqual([{ name: "account", kind: "browser_account" }, { name: "key", kind: "secret" },
+        { name: "writer", kind: "machine", machineId: "helper" }]);
+      expect(view.machines).toHaveLength(2);
+      expect(view.machines.find((m: { id: string }) => m.id === "producer")).toMatchObject({ version: sourceRef, usage: "读取网页" });
+      expect(JSON.stringify(graph)).not.toContain("PRIVATE_");
+      const canonical = await (await app.fetch(new Request("http://localhost/api/v1/business-systems/" + id + "/graph"))).json();
+      expect(JSON.stringify(canonical)).not.toContain("productionView");
+      expect(canonical.nodes).toHaveLength(1);
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
 test("Web and Foreman expose a wrapped topic and both manual modes deliver the declared object", async () => {
   for (const mode of ["sync", "async"]) {
     const root = mkdtempSync(join(tmpdir(), "mao-manual-parameters-"));
