@@ -46,6 +46,8 @@ For review before execution, select **Plan mode** before sending the request. Wa
 
 Open the production unit and inspect the project, Operator, callable Machines, dependencies and delivery criteria. If the Operator has a missing or mismatched Harness, configure its own profile and model. Reference the affected node when asking Foreman to fix a binding. See [concepts](concepts.md) for the distinction between a scheduled step and a tool.
 
+Click `@` to the left of the production unit’s title to open Foreman chat with a reference to the entire unit added to your current draft. Write your question and send the message when you’re ready.
+
 ## 4. Debug before starting downstream work
 
 Expand the business run console and fill in the required parameters. For example, enter a topic such as “spring hikes” directly in the topic field. The console handles JSON formatting. **Debug** and **Start** use the same fields. Review the selected input materials and upstream products.

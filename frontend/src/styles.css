@@ -1287,6 +1287,15 @@ button:disabled {
 .workarea-compose-page .compose-head {
   padding: 30px clamp(24px, 4.5vw, 68px) 22px;
 }
+.workarea-compose-page .page-reference-title > .ask-foreman-btn {
+  position: relative;
+}
+/* Extend the hit area into the gutter without covering the title. */
+.workarea-compose-page .page-reference-title > .ask-foreman-btn::after {
+  content: "";
+  position: absolute;
+  inset: -8px -2px -8px -18px;
+}
 .compose-head-context-row {
   position: relative;
   display: flex;

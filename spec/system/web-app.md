@@ -10,6 +10,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 
 - 实现：`frontend/src/App.tsx#App`
 - 实现：`frontend/src/App.tsx#Dashboard`
+- 实现：`frontend/src/App.tsx#ComposePage`
+- 实现：`frontend/src/components/ReferenceChipBar.tsx#AskForemanButton`
 - 实现：`frontend/src/App.tsx#HumanActionCardsPanel`
 - 实现：`frontend/src/App.tsx#ConstitutionDrawer`
 - 实现：`frontend/src/api.ts#sendConstitutionToForeman`
@@ -136,6 +138,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 1. 看板和生产单元不提供直接接入项目的按钮。用户在厂长对话中说明目标，可附仓库链接。已有生产单元沿用当前范围。只有厂长请求本地项目时弹出上传卡，用户可选择文件夹或多个文件，暂时关闭后可从原对话或待处理事项重开。浏览器过滤私密配置和依赖目录，保留项目内的相对路径。「上传并继续」只答复原请求，按原授权继续。业务包导入独立保留。项目登记时仓库地址排除凭据、查询串与片段，项目、业务关系和厂长任务需保持一致。移除最后的仓库来源时必须保留有效需求。版本化来源发布校验当前摘要，保留历史，激活前检查归档。
 2. 厂长和 Operator 分别保存 Harness、模型及适用的效果与上下文设置。本机模式可选「使用本机登录」或「配置 API Key」，本机登录不注入部署密钥，已有端点和密钥的本机配置重新打开时保留其凭据来源。托管连接可配置接口类型、地址、密钥来源和模型。用户可复用已有凭据、主动写入保险箱或等待资源卡。只展示脱敏状态。保存、同步模型、验证和真实调用分别报告结果。Operator 详情区分要求的绑定和实际生效的配置。脚本只读，修改交给厂长处理。
 3. 节点、资产、运行及日志可通过引用加入对话。输入 `@` 时从可访问实体中选择。提交消息只确认入队。未配置厂长时给出配置入口。队列、运行中会话和历史记录按轮次展示。回复增长时跟随底部，用户上滚时保留阅读位置。工具记录按需展开，并仅展示经过处理的参数、结果和变更证据。
+   - 点击生产单元标题左侧的 `@` 打开厂长对话，将当前单元加入已有草稿。重复点击只保留一份引用，用户确认发送前不提交消息。业务系统引用携带对应的业务标识，Registry 产线引用不指定业务系统。
    - 每条厂长输出只保留本段的时间和「复制」，整轮末尾不再重复显示操作栏。用户消息保留独立的时间和复制按钮。
    - 工厂和生产单元共用一个厂长面板。切换单元及等待业务图加载时保留当前会话、队列、运行状态、流式回复、计划和工具记录。单元的业务图、日志和资产仍按所在单元读取。新消息默认使用当前业务上下文，引用指定的业务对象可改变目标范围。附加对话、计划修改及历史续聊沿用原轮次的归属，包括从工厂发起且尚未指定单元的轮次。
    - 「历史对话」在厂长面板内展开列表，每行展示标题、状态和时间。选择一项后收起列表，只在对话区展示对应会话。连续发送时沿用该会话的范围和收件箱，已执行计划优先使用执行轮。多次回复时分别显示各条正文，工具及邮箱记录按时间归入对应回复，避免重复显示先前的流式内容。可返回当前对话。已取消会话可查阅，有重试资格时可通过原重试接口重新入队。
@@ -208,6 +211,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 验收：`backend/tests/foreman-cancelled.test.ts#Foreman history pages all scoped conversations with their replies and linked plan execution`
 
 Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `an observing tab resumes a paused Foreman turn without regressing terminal turns` 验证跨页恢复及终态保护。
+
+构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `workarea title adds the current unit to the Foreman draft once without sending`，检查标题左侧的引用入口、草稿保留、引用去重、手动发送以及返回工厂后的消息归属。
 
 Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `reopening streamed replies shows each answer once with its own tool and mailbox traces` 检查历史续聊时回复去重及工具记录归属。`frontend/tests/foreman-draft.test.ts` 检查跨单元草稿和新建会话的重置边界。`frontend/tests/foreman-talk-history.test.ts` 的 `an append follows the original inbox across workareas, including a selected plan execution` 核对附加对话的归属。构建 Web 后设置 `MAO_TEST_CHROME`，另运行 `backend/tests/web-runtime-settings.test.ts` 的 `Foreman history reopens one conversation inline and new sessions stay empty after reload`，检查单段复制、整轮无重复操作栏、面板内选择、真实追加、清空、迟到回复与刷新恢复。同文件的 `Foreman keeps factory history, drafts and live replies across workarea navigation` 与 `Foreman sends from a workarea and receives its live reply once in the shared factory conversation` 验证工厂与单元双向切换、原会话续聊、操作记录、业务归属和增量回复去重。`Foreman pause and resume survive navigation while the event stream is offline` 覆盖事件连接中断时暂停和跨页继续会话。
 
