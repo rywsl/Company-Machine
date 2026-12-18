@@ -4747,7 +4747,7 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
 
 function businessFactoryGraphProjection(store: SqliteStore, principal?: AuthPrincipal, projectId?: string) {
   const systems = store.listBusinessSystemSummaries(true).filter((system) => !system.hidden);
-  const counts = factoryWorkareaCounts(store.db.query<FactoryWorkareaCountRow>(factoryWorkareaCountsQuery).all(),
+  const counts = factoryWorkareaCounts(store.db.query<FactoryWorkareaCountRow>(factoryWorkareaCountsQuery(store.db.dialect)).all(),
     (systemId, assignedProjectId) => (!projectId || assignedProjectId === projectId)
       && (!principal || canAccessSystem(principal, systemId)
         || Boolean(assignedProjectId && (principal.projects?.has("*") || principal.projects?.has(assignedProjectId)))));
