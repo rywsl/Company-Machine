@@ -155,6 +155,35 @@ test("paused Machine batches validate the entire plan and retain uncertain recei
   } finally { store.close(); }
 });
 
+test("authorized session fill accepts literal text and value without mixing in Machine input bindings", async () => {
+  const page = pageFixture();
+  await page.browser.openTab("profile", origin, "tab");
+  const actions: unknown[] = [];
+  const { perform } = page.browser;
+  page.browser.perform = async (account, tab, token, action) => {
+    actions.push(action);
+    return perform(account, tab, token, action);
+  };
+  const runtime = new BrowserMachineRuntime({ query: () => ({ get: () => ({
+    tab_id: "tab", config: JSON.stringify({ accountId: "profile", match: { origin } }), manually_confirmed: 0,
+  }) }) } as never, page.browser, new FakeClock());
+  const invoke = (args: Record<string, unknown>, active = true) => runtime.operatorSession(
+    args.actions ? "browser.session.batch" : "browser.session.step", { sessionId: "allowed", ...args },
+    context(machineFixture(origin), "fill").caller, async () => active);
+  const fill = { type: "fill", selector: "#search" };
+  const text = "上海火锅";
+  await invoke({ action: { ...fill, value: text } });
+  await invoke({ actions: [{ ...fill, text: "" }, { ...fill, value: text }] });
+  expect(actions).toEqual([{ ...fill, text }, { ...fill, text: "" }, { ...fill, text }]);
+  for (const fields of [{ text, value: "different" }, { input: "term" }, { input: "term", value: text },
+    { value: 1 }, { value: "a".repeat(8193) }, { selector: "", text }]) {
+    await expect(invoke({ actions: [{ type: "click", selector: "#go" }, { ...fill, ...fields }] }))
+      .rejects.toMatchObject({ code: "BROWSER_MACHINE_INVALID", message: expect.stringContaining("selector") });
+  }
+  await expect(invoke({ action: { ...fill, value: text } }, false)).rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
+  expect(actions).toHaveLength(3);
+});
+
 test("session batches share one lease and stop at revocation, timeout or oversized output", async () => {
   const clock = new FakeClock();
   const page = pageFixture();

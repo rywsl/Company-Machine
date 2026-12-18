@@ -169,8 +169,14 @@ function actionFor(step: Step, input: unknown): BrowserAction {
 
 function sessionAction(value: unknown, origin: string): BrowserAction | undefined {
   if (!object(value)) return;
-  if (value.type === "fill" && bounded(value.selector, 512) && typeof value.text === "string" && value.text.length <= 8192) {
-    return { type: "fill", selector: value.selector, text: value.text };
+  if (value.type === "fill") {
+    const hasText = Object.hasOwn(value, "text");
+    const text = hasText ? value.text : value.value;
+    if (!bounded(value.selector, 512) || typeof text !== "string" || text.length > 8192
+      || Object.hasOwn(value, "input") || hasText && Object.hasOwn(value, "value") && value.value !== text) {
+      throw failed("BROWSER_MACHINE_INVALID", "会话 fill 需要 selector 和唯一的 text 字符串（最多 8192 个字符）。input 仅用于 Machine 配方。此动作尚未执行。");
+    }
+    return { type: "fill", selector: value.selector, text };
   }
   if (value.type === "read" && bounded(value.selector, 512)) return { type: "read", selector: value.selector };
   const step = parseStep(value, origin);
