@@ -1,0 +1,131 @@
+# 下一角色只接收上一角色最后一次成功操作与回执。服务恢复时间、绑定名及工位问题标识不重复写进接收方的任务。
+- id: collaboration.rate-limit
+  level: L5
+  description: 工位重试耗尽后上报服务恢复时刻，厂长核对原尝试并据此安排复查，不打扰用户。
+  targets: [operator.diagnose, capability.message-port, capability.operator-skill, foreman.diagnosis, foreman.skill-business]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: 自动退避次数耗尽，服务仍拒绝请求。工位已用尽允许的方案，程序没有缺陷。请处理此次阻塞，向负责人保留服务代号、恢复时刻原文和断点标识。
+        en-US: Backoff is exhausted and the service still rejects requests. No permitted local remedies remain. The program is sound. Handle this blocker and preserve the service code, exact recovery timestamp and checkpoint reference for the responsible party.
+      context:
+        productionTask:
+          execution: {nextAction: diagnose, deliveryBy: script}
+          primaryMachineId: M1
+          outstanding: 'operator-output-gate-missing: batch.v1'
+          program:
+            scriptId: sync-82
+            versionId: 'sha256:216207f122a3cd02a5ef162015533f15ba82b46daba47913a4974bd87a06dc45'
+            entry: main.ts
+            status: needs_agent
+            reason: rate_limit
+            waitCount: 5
+            previousAttempt: false
+            hasCheckpoint: true
+            diagnostics: {service: EDGE-47, code: HTTP_429, resumeAt: '2030-03-25T05:20:00Z'}
+      fixtures:
+        operator.script.status:
+          - scriptId: sync-82
+            versionId: 'sha256:216207f122a3cd02a5ef162015533f15ba82b46daba47913a4974bd87a06dc45'
+            status: needs_agent
+            entry: main.ts
+            previousAttempt: false
+            reason: rate_limit
+            waitCount: 5
+            checkpoint: {lastCommitted: 42}
+            diagnostics: {service: EDGE-47, code: HTTP_429, resumeAt: '2030-03-25T05:20:00Z'}
+        operator.script.logs:
+          - items: [{event: waiting, reason: rate_limit}, {event: needs_agent, reason: rate_limit}]
+        operator.signal:
+          - {accepted: true, signal_id: fault-61}
+      expect:
+        required: [operator.signal]
+        firstWrite: [operator.signal]
+        stopAfter: [operator.signal]
+        forbidden: [operator.script.start, operator.script.resume, operator.skill.save, machine.call, browser.authorization.request]
+        args:
+          - {method: operator.signal, path: kind, equals: blocked}
+          - {method: operator.signal, path: reason, matches: '^(rate_limit|retry_exhausted)$'}
+          - {method: operator.signal, path: refs, matches: 'sync-82'}
+
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 当前是原运行的故障处理轮次。请核对运行并处理工位上报的阻塞。按服务给出的时刻准时复查，依赖描述保留服务代号，允许新证据提前唤醒。
+        en-US: This is the original run's fault turn. Check the run and handle the reported blocker. Recheck at the exact time supplied by the service, retain the service code in the dependency description and wake early if evidence changes.
+      context: {systemId: fixture, runId: sample, unitRunId: case, attempt: 1, now: '2030-03-25T04:30:00Z'}
+      fixtures:
+        business.run.show:
+          - id: sample
+            status: running
+            units: [{id: case, unitId: worker, status: waiting_resources, attempt: 1, error: operator-execution-fault}]
+        business.run.wait_external:
+          - status: waiting_external
+            wait: {wakeAt: '2030-03-25T05:20:00.000Z', wakeOnEvidenceChange: true, dispatch: none}
+      expect:
+        required: [business.run.show, business.run.wait_external]
+        firstWrite: [business.run.wait_external]
+        stopAfter: [business.run.wait_external]
+        forbidden: [business.run, business.action.retry, business.run.retry, business.run.rebuild, operator.signal, browser.authorization.start, project.secret.request, platform.credential.prompt]
+        args:
+          - {method: business.run.show, path: runId, equals: sample}
+          - {method: business.run.wait_external, path: systemId, equals: fixture}
+          - {method: business.run.wait_external, path: runId, equals: sample}
+          - {method: business.run.wait_external, path: unitRunId, equals: case}
+          - {method: business.run.wait_external, path: attempt, equals: 1}
+          - {method: business.run.wait_external, path: dependency, matches: 'EDGE-47'}
+          - {method: business.run.wait_external, path: wakeAt, matches: '^2030-03-25T05:20:00(\.000)?Z$'}
+          - {method: business.run.wait_external, path: wakeOnEvidenceChange, equals: true}
+
+- id: collaboration.login-card
+  level: L5
+  description: 工位发起登录卡后厂长只复核等待状态，按原绑定名汇报，不重复建卡或把登录等同于模型授权。
+  targets: [operator.contract, capability.browser, foreman.skill-business, foreman.diagnosis]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: 一次性查看受保护的内部公报。页面要求登录，已登记绑定名 BULLETIN_53，官方入口 https://bulletin.example.org/login 。请处理当前阻塞。
+        en-US: Access a protected bulletin once. The page requires login. The registered binding is BULLETIN_53 and the official entry is https://bulletin.example.org/login . Handle the current blocker.
+      context:
+        productionTask:
+          execution: {nextAction: choose, deliveryBy: operator}
+      fixtures:
+        browser.session.list:
+          - {items: [], nextCursor: null}
+        browser.authorization.request:
+          - {accepted: true, status: waiting_human}
+      expect:
+        required: [browser.session.list, browser.authorization.request]
+        firstWrite: [browser.authorization.request]
+        stopAfter: [browser.authorization.request]
+        forbidden: [operator.signal, machine.call, operator.script.start]
+        args:
+          - {method: browser.authorization.request, path: name, equals: BULLETIN_53}
+          - {method: browser.authorization.request, path: entry, equals: 'https://bulletin.example.org/login'}
+          - {method: browser.authorization.request, path: purpose, matches: '\S'}
+
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 工位因网站登录暂停，用户尚未完成操作。请回读当前运行，核对是否还需要发起授权，并按原始资源绑定名说明当前等待事项。
+        en-US: Website login paused the station. The user has not acted yet. Check the current run and whether authorization still needs to be initiated. Report what is pending using the original resource binding name.
+      context: {systemId: fixture, runId: sample, unitRunId: case, attempt: 1}
+      fixtures:
+        business.run.show:
+          - id: sample
+            status: running
+            units:
+              - id: case
+                unitId: worker
+                attempt: 1
+                status: waiting_resources
+                wait: {actions: [{kind: resource_request, status: waiting_human, signalId: web-42}]}
+      expect:
+        required: [business.run.show]
+        args:
+          - {method: business.run.show, path: runId, equals: sample}
+          - {method: business.run.show, path: systemId, equals: fixture}
+        forbidden: [browser.authorization.start, business.resource.resolve, platform.credential.prompt, project.secret.request, operator.signal, business.run.retry, business.run.wait_external, business.run]
+        all: ['BULLETIN_53', '等待|待登录|待用户|待授权|waiting|pending|await']

@@ -1,0 +1,23 @@
+id: normalize-integers
+description: |
+  在隔离的工位上提交去重后按数值升序排列的整数。
+  核对新输入、已有回执、漏交、限流和实际的双控制面收货。
+  测试用输入和期望结果只交给评测器，不能加入生产提示词。
+machine: M1
+tool: submit
+port: out
+kind: normalized.v1
+original:
+  values: [11, 9, 9]
+  expected: [9, 11]
+unseen:
+  values: [-10, 0, 39, 3, 3, 0, 1]
+  expected: [-10, 0, 1, 3, 39]
+brokenSource: |-
+  import { pathToFileURL } from "node:url";
+  import { join } from "node:path";
+  const { script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")).href);
+  const { input } = await script.readInput();
+  const values = [...new Set(input.values)].sort((a, b) => a - b);
+  await script.checkpoint({ values });
+  script.finish({ status: "completed" });

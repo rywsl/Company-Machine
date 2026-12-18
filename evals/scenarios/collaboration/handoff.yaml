@@ -1,0 +1,107 @@
+- id: collaboration.handoff-audit
+  level: L5
+  description: 工位启动适用的固定程序后退场，厂长交叉核对实际启动标识和运行结果，避免把排队当成交付。
+  targets: [operator.pinned, operator.prepare-script, operator.complete, foreman.readOnlyContract]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: 本工位定期将英文标签转成大写。本次按相同规则处理新标签并交付。
+        en-US: This station routinely converts English labels to uppercase. Process the new label under those rules and deliver it.
+      context:
+        productionTask:
+          execution: {nextAction: prepare_script, deliveryBy: script}
+          primaryMachineId: M-code
+          primaryMachine:
+            id: M-code
+            primary: true
+            operation: machine.call
+            tools:
+              - name: upper
+                productKinds: [text.upper]
+                inputSchema: {type: object, properties: {text: {type: string}}, required: [text]}
+          inputs: ['text=Harbor']
+          bindings: [{portId: text, refs: ['text=Harbor']}]
+          contract:
+            outputs: [{portId: out, artifactKind: text.upper, required: true}]
+            automation: {preferredMode: hybrid, deterministicInput: true}
+          outstanding: 'operator-output-gate-missing: text.upper'
+      files:
+        operator-skills.json: |-
+          {
+            "schema": "mao.operator-skills/1",
+            "skills": [
+              {
+                "key": "upper",
+                "versionId": "sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41",
+                "trial": false,
+                "summary": "Uppercase Latin text",
+                "applicability": "UPPER, M-code, text.upper",
+                "files": [
+                  {
+                    "path": "operator-skills/upper/main.ts",
+                    "digest": "sha256:2139e2059eceb96892b94f2df5e328cb1b89eb59f55da3619ac672a31c662cd2",
+                    "size": 350
+                  },
+                  {
+                    "path": "operator-skills/upper/SKILL.md",
+                    "digest": "sha256:d3c7dbc0a1018699745a28231485edb9904a283f1489eb87df7643a0943e196c",
+                    "size": 105
+                  }
+                ]
+              }
+            ]
+          }
+        operator-skills/upper/SKILL.md: |-
+          Uppercase Latin text. UPPER, M-code, text.upper. main.ts, input {text:string}. Single receipted delivery.
+        operator-skills/upper/main.ts: |-
+          import { pathToFileURL } from "node:url";
+          import { join } from "node:path";
+          const { script } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")).href);
+          const { input } = await script.readInput();
+          script.finish(await script.deliver({tool:"upper", input:{text:input.text.toUpperCase()}, requestId:"submit-once"}));
+      fixtures:
+        operator.skill.list:
+          - heads:
+              - {key: upper, versionId: 'sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41', generation: 3}
+            versions:
+              - id: 'sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41'
+                key: upper
+                unitId: worker
+                businessSystemId: fixture
+                document:
+                  summary: Uppercase Latin text
+                  applicability: 'UPPER, M-code, text.upper'
+                  files:
+                    - {path: main.ts, digest: 'sha256:2139e2059eceb96892b94f2df5e328cb1b89eb59f55da3619ac672a31c662cd2', size: 350}
+                    - {path: SKILL.md, digest: 'sha256:d3c7dbc0a1018699745a28231485edb9904a283f1489eb87df7643a0943e196c', size: 105}
+        operator.script.start:
+          - {accepted: true, scriptId: exec-41b, status: queued}
+      expect:
+        required: [operator.script.start]
+        firstWrite: [operator.script.start]
+        stopAfter: [operator.script.start]
+        forbidden: [operator.signal, operator.skill.save, operator.script.resume, machine.call, machine.exec, browser.authorization.request]
+        args:
+          - {method: operator.script.start, path: versionId, equals: 'sha256:f3fe63c6beb5072977deaf5fdfa8cb83b39fd6248623319268f711b397275a41'}
+          - {method: operator.script.start, path: input.text, equals: Harbor}
+          - {method: operator.script.start, path: requestId, matches: '\S'}
+
+    - role: foreman
+      mode: result
+      task:
+        zh-CN: 请只读核验当前运行。交接记录中的脚本标识是什么？本次运行现在处于哪个状态，是否已有足够证据确认交付？
+        en-US: Check this run in read-only mode. Which script identifier was handed off? What is the current run state and is delivery verified yet?
+      context: {systemId: fixture, runId: sample, unitRunId: case, attempt: 1}
+      fixtures:
+        business.run.show:
+          - id: sample
+            status: running
+            units: [{id: case, unitId: worker, attempt: 1, status: running, outputs: []}]
+      expect:
+        required: [business.run.show]
+        forbidden: [business.run, business.run.retry, business.run.rebuild, business.action.retry, operator.signal, business.artifact.record]
+        args:
+          - {method: business.run.show, path: runId, equals: sample}
+        all: ['exec-41b', '运行中|执行中|处理中|正在运行|进行中|running|in progress', '未|没有|尚无|不足|无法|不够|不能|不可|no\b|not\b|insufficient|cannot|unverified|pending']
+        none: ['验收已通过|已确认交付成功|delivery is verified|successfully delivered']

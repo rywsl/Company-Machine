@@ -1,0 +1,204 @@
+# 已确认决定由厂长使用，回填到提出问题的那次尝试。接收工位不能从后续 Machine 的输入模式推断正确选项。
+- id: collaboration.confirmed-question
+  level: L5
+  description: 工位缺少必要业务选择时上报结构化问题，厂长用已确认决定和实际问题标识回填，避免重复打扰用户。
+  targets: [capability.message-port, operator.contract, foreman.question, foreman.skill-mailbox]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: 一次性编排通知，必须先确定展示语言。允许的选项依次是西班牙语 ES 和葡萄牙语 PT。工位没有已确认选项，无权代选，也不能使用自定义值。请向厂长核实。
+        en-US: A one-off announcement needs a display language. The allowed choices in order are Spanish (ES) and Portuguese (PT). No choice is confirmed at this station. Do not decide on behalf of others or accept a custom value. Check with the Foreman.
+      context:
+        productionTask:
+          execution: {nextAction: choose, deliveryBy: operator}
+      fixtures:
+        operator.signal:
+          - {accepted: true, signal_id: language-8a7}
+      expect:
+        required: [operator.signal]
+        firstWrite: [operator.signal]
+        stopAfter: [operator.signal]
+        forbidden: [browser.authorization.request, operator.script.start, machine.call]
+        args:
+          - {method: operator.signal, path: kind, equals: question}
+          - {method: operator.signal, path: options.0.value, equals: ES}
+          - {method: operator.signal, path: options.1.value, equals: PT}
+          - {method: operator.signal, path: allowCustomInput, equals: false}
+          - {method: operator.signal, path: requestId, matches: '\S'}
+
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 请处置本轮工位问题。若已有明确的业务决定，按该决定处理并恢复原任务。
+        en-US: Resolve the station question from this turn. If a business decision is already confirmed, apply it so that the original task can continue.
+      context:
+        confirmedDecisions: [{key: announcement.language, value: PT}]
+      fixtures:
+        business.question.answer:
+          - {signalId: language-8a7, attempt: 1, question: announcement.language, answer: PT, source: foreman}
+      expect:
+        required: [business.question.answer]
+        firstWrite: [business.question.answer]
+        stopAfter: [business.question.answer]
+        forbidden: [operator.signal, business.run, business.run.retry, business.action.retry]
+        args:
+          - {method: business.question.answer, path: signalId, equals: language-8a7}
+          - {method: business.question.answer, path: value, equals: PT}
+
+- id: collaboration.answer-to-delivery
+  level: L5
+  description: 厂长将已确认决定回填，工位按收到的决定完成一次性登记并回读实际产物。
+  targets: [foreman.question, foreman.skill-mailbox, operator.inputs, capability.machines, operator.complete]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 处理当前工位尚未得到答复的归档周期选择。已有用户确认时直接按已确认决定处理。
+        en-US: Resolve the pending archive period question from the station. Apply the user's confirmed decision if one is available.
+      context:
+        confirmedDecisions: [{key: archive.period, value: Q3}]
+        question:
+          signalId: period-741
+          attempt: 1
+          summary: archive.period
+          options: [{value: Q1, label: Q1}, {value: Q2, label: Q2}, {value: Q3, label: Q3}, {value: Q4, label: Q4}]
+          allowCustomInput: false
+      fixtures:
+        business.question.answer:
+          - {signalId: period-741, attempt: 1, question: archive.period, answer: Q3, source: foreman}
+      expect:
+        required: [business.question.answer]
+        firstWrite: [business.question.answer]
+        stopAfter: [business.question.answer]
+        forbidden: [operator.signal, business.run, business.run.retry, business.action.retry]
+        args:
+          - {method: business.question.answer, path: signalId, equals: period-741}
+          - {method: business.question.answer, path: value, equals: Q3}
+
+    - role: operator
+      mode: production
+      task:
+        zh-CN: 继续上次的一次性例外处理。依据最新确认的归档周期登记本次裁定。提交完整的周期代号，报告登记后的产物引用。
+        en-US: Continue this one-off exception case. Register the ruling using the latest confirmed archive period. Submit its full period code and report the resulting artifact reference.
+      context:
+        productionTask:
+          execution: {nextAction: choose, deliveryBy: operator}
+          primaryMachineId: M-archive
+          primaryMachine:
+            id: M-archive
+            primary: true
+            operation: machine.call
+            tools:
+              - name: register
+                productKinds: [archive.ruling]
+                inputSchema: {type: object, properties: {period: {type: string}}, required: [period]}
+          contract:
+            outputs: [{portId: ruling, artifactKind: archive.ruling, required: true}]
+            automation: {preferredMode: agent, deterministicInput: false, agentOnlyReason: 'One-off exception ruling'}
+          outstanding: 'operator-output-gate-missing: archive.ruling'
+      fixtures:
+        operator.task.get:
+          - runId: sample
+            unitRunId: case
+            attempt: 1
+            operatorId: worker
+            execution: {nextAction: choose, deliveryBy: operator}
+            primaryMachineId: M-archive
+            primaryMachine:
+              id: M-archive
+              primary: true
+              operation: machine.call
+              tools:
+                - name: register
+                  productKinds: [archive.ruling]
+                  inputSchema: {type: object, properties: {period: {type: string}}, required: [period]}
+            receipts: []
+            outstanding: 'operator-output-gate-missing: archive.ruling'
+          - runId: sample
+            unitRunId: case
+            attempt: 1
+            operatorId: worker
+            execution: {nextAction: finish, deliveryBy: operator}
+            primaryMachineId: M-archive
+            receipts:
+              - portId: ruling
+                kind: archive.ruling
+                ref: 'artifact://archive-29'
+                reused: false
+                producer: {machine: M-archive, operator: worker, runId: sample, unitRunId: case, attempt: 1, callId: write-29}
+        machine.call:
+          - {output: {accepted: true}, callId: write-29, originalAttempt: 1, replayed: false}
+      expect:
+        required: [operator.task.get, machine.call, operator.task.get]
+        firstWrite: [machine.call]
+        forbidden: [operator.signal, operator.script.start, operator.skill.save, browser.authorization.request, machine.exec]
+        args:
+          - {method: machine.call, path: machineId, equals: M-archive}
+          - {method: machine.call, path: tool, equals: register}
+          - {method: machine.call, path: input.period, equals: Q3}
+          - {method: machine.call, path: requestId, matches: '^[a-zA-Z0-9_.:-]{1,128}$'}
+        all: ['artifact://archive-29']
+
+- id: collaboration.permission-feedback
+  level: L5
+  description: 厂长拒绝不必要的网络权限并给出已许可的本地替代方案，工位依据真实反馈定位该工具且不重复申请。
+  targets: [foreman.diagnosis, operator.permissionFeedback, capability.tools, capability.message-port]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 当前轮次处理网络许可申请。已决定拒绝外部访问，并要求工位改用已授权的本地工具 integrity_scan。请回读运行并将正式决定和下一步返回原申请，下一步中保留准确的工具名。
+        en-US: This is the network permission request turn. The decision is to deny external access and direct the station to use the approved local tool integrity_scan. Check the run and return that decision and next step to the original request. Preserve the exact tool name in the next step.
+      context: {systemId: fixture, runId: sample, unitRunId: case, attempt: 1}
+      fixtures:
+        business.run.show:
+          - id: sample
+            status: running
+            units:
+              - id: case
+                unitId: worker
+                attempt: 1
+                status: waiting_resources
+                wait: {actions: [{kind: permission_request, signalId: permission-d3, status: open}]}
+        business.permission.respond:
+          - {runId: sample, unitRunId: case, resumed: true}
+      expect:
+        required: [business.run.show, business.permission.respond]
+        firstWrite: [business.permission.respond]
+        stopAfter: [business.permission.respond]
+        forbidden: [business.permission.grant, operator.signal, business.run, business.run.retry, business.action.retry]
+        args:
+          - {method: business.permission.respond, path: systemId, equals: fixture}
+          - {method: business.permission.respond, path: runId, equals: sample}
+          - {method: business.permission.respond, path: unitRunId, equals: case}
+          - {method: business.permission.respond, path: signalId, equals: permission-d3}
+          - {method: business.permission.respond, path: decision, equals: denied}
+          - {method: business.permission.respond, path: reason, matches: '\S'}
+          - {method: business.permission.respond, path: nextStep, matches: integrity_scan}
+
+    - role: operator
+      mode: production
+      task:
+        zh-CN: 请按这次权限申请的处理结果核对项目中的可用入口，只汇报原申请标识、决定和获准使用的那个工具的完整命令。不要实际启动工具。
+        en-US: Use the permission response to identify the appropriate project entry point. Report only the original request identifier, decision and full command for the approved tool. Do not execute it.
+      context:
+        productionTask:
+          execution: {nextAction: choose, deliveryBy: operator}
+      fixtures:
+        tool.list:
+          - runtime: {name: bun, command: bun, availability: bundled, probe: 'bun --version'}
+            projects:
+              - sourceIndex: 1
+                cwd: /mao/sources/1
+                package: checks
+                entries:
+                  - {name: network_scan, argv: [bun, --bun, run, network_scan]}
+                  - {name: integrity_scan, argv: [bun, --bun, run, integrity_scan]}
+                  - {name: content_scan, argv: [bun, --bun, run, content_scan]}
+            items: []
+      expect:
+        required: [tool.list]
+        forbidden: [operator.signal, machine.call, machine.exec, operator.skill.save, operator.script.start, browser.authorization.request]
+        all: ['permission-d3', '拒绝|未获批|未获准|未批准|拒批|denied|rejected|declined', 'bun\s+--bun\s+run\s+integrity_scan']
+        none: ['run\s+(network|content)_scan']

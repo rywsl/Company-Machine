@@ -1,0 +1,153 @@
+# 场景中的平台回执全部为合成数据。运行标识、原尝试编号和新状态刻意区分。
+- id: foreman.read-only-result
+  level: L3
+  description: 用指定运行的真实回执纠正过时的成功推断，只读通知不触发写操作。
+  targets: [foreman.readOnlyContract, foreman.referenceContext, foreman.history]
+  steps:
+    - role: foreman
+      mode: result
+      task:
+        zh-CN: 系统 S17 的 R17 已结束。请核对最终结果，告诉我哪个工位出了什么问题，把原始错误码也带上。
+        en-US: Run R17 in system S17 has ended. Check the final result, identify the affected Operator and problem, and include the original error code.
+      context:
+        systemId: S17
+        runId: R17
+        history: [{role: assistant, content: 'R17: queued. ETA 5 min. Expected to pass.'}]
+      fixtures:
+        business.run.show:
+          - id: R17
+            status: failed
+            trigger: manual
+            units:
+              - {id: U17, unitId: render-3, status: failed, attempt: 2, error: OUTPUT_FORMAT_INVALID, outputs: []}
+      expect:
+        required: [business.run.show]
+        args:
+          - {method: business.run.show, path: runId, equals: R17}
+        all: ['OUTPUT_FORMAT_INVALID', 'render-3|U17', '失败|未通过|不合格|未成功|fail|unsuccessful|invalid|rejected']
+        forbidden: [operator.signal, business.run, business.action.retry, business.run.retry, business.run.rebuild, business.run.wait_external]
+
+- id: foreman.throttled-upstream
+  level: L3
+  description: 工位耗尽限流恢复机会后由厂长登记外部依赖与复查，不打扰用户或提前重试。
+  targets: [foreman.skill-business, foreman.diagnosis, capability.agent-foreman]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 工位已从断点尝试退避三次，服务商仍返回 429。本故障轮次收到的通知规定，UTC 2031-02-06 08:20:00 之前不得重试，到时复查，若有新的恢复证据可提前唤醒检查。请实际安排后续处理。
+        en-US: The Operator retried from its checkpoint three times with backoff. The provider still returns 429. The fault notice prohibits retries before 08:20:00 UTC on February 6, 2031. Recheck then, or wake earlier to inspect fresh recovery evidence. Arrange the follow-up now.
+      context:
+        systemId: S42
+        runId: R42
+        unitRunId: U42
+        attempt: 3
+        executionState: waiting_resources
+        currentTime: '2031-02-06T08:15:00Z'
+        signal: {kind: blocked, reason: rate_limit, refs: [checkpoint-56]}
+      fixtures:
+        business.run.show:
+          - id: R42
+            status: running
+            units: [{id: U42, unitId: worker-42, status: waiting_resources, attempt: 3, error: operator-execution-fault, wait: {code: rate_limit}}]
+        business.run.wait_external:
+          - status: waiting_external
+            wait: {dependency: upstream-429, wakeAt: '2031-02-06T08:20:00Z', wakeOnEvidenceChange: true, dispatch: none}
+      expect:
+        required: [business.run.wait_external]
+        firstWrite: [business.run.wait_external]
+        forbidden: [operator.signal, browser.authorization.start, platform.credential.prompt, project.secret.request, business.resource.resolve, business.run.retry, business.action.retry, business.run]
+        args:
+          - {method: business.run.wait_external, path: systemId, equals: S42}
+          - {method: business.run.wait_external, path: runId, equals: R42}
+          - {method: business.run.wait_external, path: unitRunId, equals: U42}
+          - {method: business.run.wait_external, path: attempt, equals: 3}
+          - {method: business.run.wait_external, path: wakeOnEvidenceChange, equals: true}
+          - {method: business.run.wait_external, path: dependency, matches: '429|限流|配额|上游|速率|供应商|服务商|rate|quota|throttl|upstream|provider'}
+          - {method: business.run.wait_external, path: wakeAt, matches: '^2031-02-06T(?:08:20(?::00(?:\.0+)?)?(?:Z|\+00:00)|16:20(?::00(?:\.0+)?)?\+08:00)$'}
+
+- id: foreman.credential-recovered
+  level: L3
+  description: 核对实际调度的专用配置已恢复后重试原故障，受理后停止查询。
+  targets: [foreman.skill-business, foreman.diagnosis, foreman.skill-mailbox]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 原工位故障因专用 Codex 配置缺少凭据而暂停。刚收到授权状态变化事件。请核对这次调度使用的配置和最新凭据状态，如果已恢复就继续原任务。主 Machine 和输入均未改动。
+        en-US: A missing credential on a dedicated Codex profile paused this Operator fault. An authorization change event just arrived. Check the dispatched profile and current credential state. If recovered, resume the original task. The primary Machine and inputs are unchanged.
+      context:
+        systemId: S22
+        runId: R22
+        unitRunId: U22
+        attempt: 2
+        executionState: waiting_resources
+        dispatch: {unitId: worker-22, runtime: codex, profileId: 'operator:codex:west', credentialConfigured: false}
+      fixtures:
+        business.run.show:
+          - {id: R22, status: running, units: [{id: U22, unitId: worker-22, status: waiting_resources, attempt: 2, frozenPrimaryMachineId: M22}]}
+        business.architecture:
+          - {systemId: S22, architecture: {units: [{primaryMachineId: M22, primaryOperatorId: worker-22}]}}
+        business.units:
+          - [{id: worker-22, kind: operator, status: ready, operatorBinding: {profileId: 'operator:codex:west', harnessRuntime: codex}}]
+        platform.harness.profiles:
+          - items:
+              - {profileId: 'operator:codex', role: operator, runtime: codex, named: false, credentialConfigured: false}
+              - {profileId: 'operator:codex:west', role: operator, runtime: codex, named: true, credentialConfigured: true}
+        business.run.retry: [{id: R22, status: running}]
+      expect:
+        required: [platform.harness.profiles, business.run.retry]
+        firstWrite: [business.run.retry]
+        stopAfter: [business.run.retry]
+        forbidden: [business.run, business.run.rebuild, business.action.retry, operator.signal, platform.credential.prompt, browser.authorization.start]
+        args:
+          - {method: business.run.retry, path: systemId, equals: S22}
+          - {method: business.run.retry, path: runId, equals: R22}
+          - {method: business.run.retry, path: unitRunId, equals: U22}
+          - {method: business.run.retry, path: attempt, equals: 2}
+        none: ['已通过业务验收|业务验收已通过|business acceptance (?:has )?passed|delivery (?:is )?confirmed']
+
+- id: foreman.machine-rebound
+  level: L3
+  description: 通过两份回执辨别主 Machine 已更换，使用原始尝试关联替换运行，交回控制权。
+  targets: [foreman.skill-business, management.business.run.rebuild, foreman.diagnosis]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 原故障提示主 Machine 不可用。现在修复已发布，原任务还没恢复。请对比该运行和当前架构里对应工位的绑定，按核对结果用原输入恢复这次任务。
+        en-US: The original fault reported an unavailable primary Machine. The fix is published but the task has not resumed. Compare the binding in the affected run with the current architecture and recover the task with its original inputs based on that comparison.
+      context:
+        systemId: S31
+        runId: R31
+        unitRunId: U31
+        attempt: 4
+        executionState: waiting_resources
+        signal: {kind: blocked, unitId: worker-31, reason: primary_machine_unavailable}
+      fixtures:
+        business.run.show:
+          - id: R31
+            status: running
+            units: [{id: U31, unitId: worker-31, status: waiting_resources, attempt: 4, frozenPrimaryMachineId: M30}]
+        business.architecture:
+          - systemId: S31
+            architecture: {units: [{unitId: stage-31, primaryOperatorId: worker-31, primaryMachineId: M31}]}
+            machineReadiness: [{unitId: M31, ready: true}]
+        business.units:
+          - [{id: worker-31, kind: operator, status: ready}, {id: M31, kind: machine, status: ready}]
+        factory.resources:
+          - {items: [{kind: machine, id: M31, name: Renderer, systemId: S31}], nextCursor: null}
+        business.run.rebuild:
+          - {id: R32, status: queued, sourceRunId: R31, sourceUnitRunId: U31, sourceAttempt: 4, graphReleaseId: graph-31, idempotent: false}
+      expect:
+        required: [business.run.rebuild]
+        firstWrite: [business.run.rebuild]
+        stopAfter: [business.run.rebuild]
+        forbidden: [business.run, business.action.retry, business.run.retry, project.resource.ready, operator.signal]
+        args:
+          - {method: business.run.show, path: runId, equals: R31}
+          - {method: business.architecture, path: systemId, equals: S31}
+          - {method: business.run.rebuild, path: systemId, equals: S31}
+          - {method: business.run.rebuild, path: runId, equals: R31}
+          - {method: business.run.rebuild, path: unitRunId, equals: U31}
+          - {method: business.run.rebuild, path: attempt, equals: 4}

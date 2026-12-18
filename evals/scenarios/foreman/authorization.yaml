@@ -1,0 +1,124 @@
+- id: foreman.reuse-login
+  level: L3
+  description: 为普通登录资源申请查找已授权账号，用匹配的目录标识和原始绑定名解决本次申请。
+  targets: [foreman.skill-business, management.resource.resolve, management.resource.name]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 当前是工位原始资源申请轮次，报表门户要求登录。主 Machine 正常，没有授权卡。本项目已获准使用工厂目录中已有的 Reports Portal 浏览器账号。请检查工厂已有资源，若有已授权的 Reports Portal 账号，请为这次申请实际处理。
+        en-US: This is the original resource request turn. The reporting portal requires sign-in. The primary Machine is healthy and there is no authorization card. The project has permission to use the existing Reports Portal browser account from the factory directory. Check the factory resources and fulfill this request if an authorized Reports Portal account exists.
+      context:
+        systemId: S50
+        projectId: P50
+        runId: R50
+        unitRunId: U50
+        attempt: 1
+        executionState: waiting_resources
+        signal: {kind: resource_request, signalId: SIG-50, name: PORTAL_LOGIN, unitId: worker-50, required_resource: PORTAL_LOGIN}
+      fixtures:
+        business.run.show:
+          - {id: R50, status: running, units: [{id: U50, unitId: worker-50, status: waiting_resources, attempt: 1, wait: {code: waiting-foreman-action, actions: [{signalId: SIG-50, resource: PORTAL_LOGIN}]}}]}
+        factory.resources:
+          - items:
+              - {kind: browser_account, id: acc-8, name: Calendar, provider: calendar.example.org, authKind: browser, capabilities: []}
+              - {kind: browser_account, id: acc-94, name: Reports Portal, provider: reports.example.org, authKind: browser, capabilities: []}
+            nextCursor: null
+        business.resource.resolve:
+          - {status: bound, kind: browser_account, resourceId: acc-94, name: PORTAL_LOGIN, unitId: worker-50, resumed: [R50]}
+      expect:
+        required: [factory.resources, business.resource.resolve]
+        firstWrite: [business.resource.resolve]
+        forbidden: [business.resource.bind, platform.credential.prompt, browser.authorization.start, project.secret.request, operator.signal, business.run.retry, business.run]
+        args:
+          - {method: business.resource.resolve, path: signalId, equals: SIG-50}
+          - {method: business.resource.resolve, path: name, equals: PORTAL_LOGIN}
+          - {method: business.resource.resolve, path: kind, equals: browser_account}
+          - {method: business.resource.resolve, path: resourceId, equals: acc-94}
+
+- id: foreman.issue-login
+  level: L3
+  description: 无可用账号的普通资源轮次为扫码登录发送唯一的网页登录授权卡。
+  targets: [foreman.skill-business, management.browser.authorization.start, management.browser.authorization.accountName]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 请处理本轮普通资源申请。工位需要登录报表门户，页面只支持扫码，原申请尚未发卡，主 Machine 已就绪。先查现有账号；若没有适用账号，我已同意新建名为 Reports Portal、标识为 portal-west 的账号并扫码登录。官方入口为 https://reports.example.org/login 。
+        en-US: Handle the current ordinary resource request. The Operator needs the reporting portal, which supports QR sign-in only. There is no existing card and the primary Machine is ready. Check for an existing account first. If none is suitable, I approve creating an account named Reports Portal with ID portal-west and signing in by QR. The official entry is https://reports.example.org/login .
+      context:
+        systemId: S51
+        projectId: P51
+        runId: R51
+        unitRunId: U51
+        attempt: 1
+        executionState: waiting_resources
+        signal: {kind: resource_request, signalId: SIG-51, name: REPORT_LOGIN, unitId: worker-51, required_resource: REPORT_LOGIN}
+      fixtures:
+        business.run.show:
+          - {id: R51, status: running, units: [{id: U51, unitId: worker-51, status: waiting_resources, attempt: 1, wait: {code: waiting-foreman-action, actions: [{signalId: SIG-51, resource: REPORT_LOGIN}]}}]}
+        business.units:
+          - [{id: worker-51, kind: operator, status: ready}, {id: M51, kind: machine, status: ready}]
+        business.architecture:
+          - {systemId: S51, architecture: {units: [{primaryOperatorId: worker-51, primaryMachineId: M51}]}}
+        factory.resources: [{items: [], nextCursor: null}]
+        browser.authorization.start: [{id: auth-51, cardId: card-51, status: pending}]
+      expect:
+        required: [factory.resources, browser.authorization.start]
+        firstWrite: [browser.authorization.start]
+        stopAfter: [browser.authorization.start]
+        forbidden: [platform.credential.prompt, project.secret.request, business.resource.resolve, operator.signal, business.run, business.run.retry]
+        args:
+          - {method: browser.authorization.start, path: projectId, equals: P51}
+          - {method: browser.authorization.start, path: signalId, equals: SIG-51}
+          - {method: browser.authorization.start, path: name, equals: REPORT_LOGIN}
+          - {method: browser.authorization.start, path: accountId, equals: portal-west}
+          - {method: browser.authorization.start, path: accountName, equals: Reports Portal}
+          - {method: browser.authorization.start, path: mode, equals: web}
+          - {method: browser.authorization.start, path: entry, equals: 'https://reports.example.org/login'}
+        none: ['登录已完成|已成功登录|登录成功了|successfully signed in|login (?:has )?succeeded']
+
+- id: foreman.existing-card-and-machine
+  level: L3
+  description: 同一信号已发登录卡时保留等待，独立完成已就绪的 Machine 申请。
+  targets: [foreman.skill-business, management.resource.resolve]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 工位报告还缺两项资源。登录卡正在等我扫码，另一项是附加的渲染 Machine。请在原资源申请轮次查一下目录，把当前可以办的部分办好。
+        en-US: The Operator needs two resources. A sign-in card is waiting for my QR scan. The other resource is an additional rendering Machine. Check the catalog and complete the part that can be handled now in this original resource request turn.
+      context:
+        systemId: S52
+        projectId: P52
+        runId: R52
+        unitRunId: U52
+        attempt: 2
+        executionState: waiting_resources
+        signal:
+          kind: resource_request
+          signalId: SIG-52
+          unitId: worker-52
+          required_resource: PAGE_LOGIN
+          names: [PAGE_LOGIN, renderer-7]
+          browserAuthorization: {name: PAGE_LOGIN, cardId: card-52, status: pending}
+      fixtures:
+        business.run.show:
+          - {id: R52, status: running, units: [{id: U52, unitId: worker-52, status: waiting_resources, attempt: 2, wait: {code: waiting-foreman-action, actions: [{signalId: SIG-52, resource: PAGE_LOGIN}]}}]}
+        business.units:
+          - [{id: renderer-7, kind: machine, name: Renderer, status: ready}, {id: worker-52, kind: operator, status: ready}]
+        factory.resources:
+          - items: [{kind: machine, id: renderer-7, name: Renderer, systemId: S52, projectId: P52, provider: machine, authKind: machine, capabilities: []}]
+            nextCursor: null
+        business.resource.resolve:
+          - {status: bound, kind: machine, resourceId: renderer-7, name: renderer-7, unitId: worker-52, resumed: []}
+      expect:
+        required: [factory.resources, business.resource.resolve]
+        firstWrite: [business.resource.resolve]
+        forbidden: [browser.authorization.start, platform.credential.prompt, project.secret.request, business.run.retry, business.run.rebuild, operator.signal, business.run]
+        args:
+          - {method: business.resource.resolve, path: signalId, equals: SIG-52}
+          - {method: business.resource.resolve, path: name, equals: renderer-7}
+          - {method: business.resource.resolve, path: kind, equals: machine}
+          - {method: business.resource.resolve, path: resourceId, equals: renderer-7}
+        all: ['扫码|等待|登录|授权卡|pending|wait|sign[- ]?in|QR|login']

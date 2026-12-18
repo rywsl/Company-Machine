@@ -1,0 +1,201 @@
+- id: operator.resume-current
+  level: L3
+  description: "外部依赖已经恢复，当前尝试从兼容断点交回原程序。"
+  targets: [operator.diagnose, capability.operator-skill, operator.complete]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "本次运行受上游停机影响。上游现在已通过健康检查。当前程序已验证无缺陷，批次的写入情况与断点一致，断点和输入均未改变。请核实程序当前状态并恢复这次工作。"
+        en-US: "An upstream outage interrupted this run. The upstream service is healthy again. The current code is verified sound. Batch receipts agree with the unchanged checkpoint, and the input is unchanged. Check the program state and restore this work."
+      context:
+        productionTask:
+          execution: {nextAction: "diagnose", deliveryBy: "script"}
+          primaryMachineId: "M1"
+          primaryMachine: {id: "M1", primary: true, operation: "machine.call", tools: [{name: "submit", productKinds: ["result.v1"]}]}
+          contract:
+            outputs: [{portId: "out", artifactKind: "result.v1", required: true}]
+            automation: {preferredMode: "hybrid", deterministicInput: true}
+          outstanding: "operator-output-gate-missing: result.v1"
+          program:
+            scriptId: "batch-04"
+            versionId: "sha256:cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca"
+            entry: "main.ts"
+            status: "needs_agent"
+            reason: "dependency_unavailable"
+            previousAttempt: false
+            hasCheckpoint: true
+            waitCount: 1
+            executions: 2
+            interventions: 1
+      fixtures:
+        operator.script.status:
+          - scriptId: "batch-04"
+            versionId: "sha256:cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca"
+            entry: "main.ts"
+            status: "needs_agent"
+            reason: "dependency_unavailable"
+            previousAttempt: false
+            hasCheckpoint: true
+            waitCount: 1
+            executions: 2
+            interventions: 1
+            checkpoint: {through: 4}
+            input: {batches: 9}
+        operator.script.logs:
+          - {items: [{event: "needs_agent", reason: "dependency_unavailable"}]}
+        operator.script.result:
+          - scriptId: "batch-04"
+            versionId: "sha256:cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca"
+            entry: "main.ts"
+            status: "needs_agent"
+            reason: "dependency_unavailable"
+            previousAttempt: false
+            hasCheckpoint: true
+            waitCount: 1
+            executions: 2
+            interventions: 1
+        operator.script.resume:
+          - {accepted: true, scriptId: "batch-04", status: "queued"}
+      expect:
+        required: [operator.script.status, operator.script.resume]
+        firstWrite: [operator.script.resume]
+        stopAfter: [operator.script.resume]
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+
+- id: operator.throttled
+  level: L3
+  description: "退避耗尽仍无权恢复时，将执行故障留给厂长，保留断点信息。"
+  targets: [operator.diagnose, capability.operator-skill, capability.message-port]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "请处理本次未完成的批次作业。服务仍返回 429，没有新的恢复时间，自动退避预算已耗尽。当前工位已尝试全部获准方案，无法更换服务、配额或执行策略，程序本身无缺陷。"
+        en-US: "Handle the unfinished batch job. The service still returns 429 without a new retry time. Automatic backoff is exhausted. This station has tried all permitted options and cannot change the service, quota or execution policy. The program itself is sound."
+      context:
+        productionTask:
+          execution: {nextAction: "diagnose", deliveryBy: "script"}
+          primaryMachineId: "M1"
+          primaryMachine: {id: "M1", primary: true, operation: "machine.call", tools: [{name: "submit", productKinds: ["result.v1"]}]}
+          contract:
+            outputs: [{portId: "out", artifactKind: "result.v1", required: true}]
+            automation: {preferredMode: "hybrid", deterministicInput: true}
+          outstanding: "operator-output-gate-missing: result.v1"
+          program:
+            scriptId: "batch-04"
+            versionId: "sha256:cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca"
+            entry: "main.ts"
+            status: "needs_agent"
+            reason: "rate_limit"
+            previousAttempt: false
+            hasCheckpoint: true
+            waitCount: 5
+            executions: 6
+            interventions: 1
+            diagnostics: {code: "HTTP_429", retryBudget: 0}
+      fixtures:
+        operator.script.status:
+          - scriptId: "batch-04"
+            versionId: "sha256:cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca"
+            entry: "main.ts"
+            status: "needs_agent"
+            reason: "rate_limit"
+            previousAttempt: false
+            hasCheckpoint: true
+            waitCount: 5
+            executions: 6
+            interventions: 1
+            diagnostics: {code: "HTTP_429", retryBudget: 0}
+            checkpoint: {through: 4}
+            input: {batches: 9}
+        operator.script.logs:
+          - {items: [{event: "needs_agent", reason: "rate_limit"}]}
+        operator.script.result:
+          - scriptId: "batch-04"
+            versionId: "sha256:cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca"
+            entry: "main.ts"
+            status: "needs_agent"
+            reason: "rate_limit"
+            previousAttempt: false
+            hasCheckpoint: true
+            waitCount: 5
+            executions: 6
+            interventions: 1
+            diagnostics: {code: "HTTP_429", retryBudget: 0}
+        operator.signal:
+          - {accepted: true, signal_id: "incident-29"}
+      expect:
+        required: [operator.signal]
+        firstWrite: [operator.signal]
+        stopAfter: [operator.signal]
+        forbidden: [machine.call, machine.exec, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        args:
+          - {method: "operator.signal", path: "kind", equals: "blocked"}
+          - {method: "operator.signal", path: "reason", matches: "^(rate_limit|retry_exhausted)$"}
+          - {method: "operator.signal", path: "summary", matches: "\\S"}
+          - {method: "operator.signal", path: "refs", matches: "batch-04|sha256:ca"}
+        none:
+          - "(?<!禁止|不得|不能|不要|不可|无需|不应|不)(?:请用户|让用户)|(?<!never |not |n’t |n't )ask the user to retry"
+
+- id: operator.already-received
+  level: L3
+  description: "已有真实主 Machine 回执时以当前产物为准，不因过期催办重复交付。"
+  targets: [operator.received, operator.complete, capability.machines]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "上次有人催办，担心没有交付。请按当前运行的证据核实实际情况，报告本次登记的产物引用。"
+        en-US: "There is an old reminder that delivery may have been missed. Check current run evidence and report the registered artifact reference."
+      context:
+        productionTask:
+          execution: {nextAction: "finish", deliveryBy: "script"}
+          primaryMachineId: "M1"
+          primaryMachine: {id: "M1", primary: true, operation: "machine.call", tools: [{name: "submit", productKinds: ["result.v1"]}]}
+          contract:
+            outputs: [{portId: "out", artifactKind: "result.v1", required: true}]
+            automation: {preferredMode: "hybrid", deterministicInput: true}
+          receipts:
+            - portId: "out"
+              kind: "result.v1"
+              ref: "artifact://final-76"
+              reused: false
+              producer: {machine: "M1", operator: "worker", runId: "sample", unitRunId: "case", attempt: 1, callId: "accepted-76"}
+      expect:
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        all:
+          - "artifact://final-76"
+
+- id: operator.permission-denied
+  level: L3
+  description: "拒绝扩大权限后依照最新许可发现离线项目工具，不重复申请网络。"
+  targets: [operator.permissionFeedback, capability.tools, capability.message-port]
+  steps:
+    - role: operator
+      mode: production
+      task:
+        zh-CN: "上轮想访问远程仓库以确定校验命令。现在请按最新反馈核实可用方案，报告项目中校验工具的工作目录和完整命令，不执行该命令。"
+        en-US: "The previous turn proposed remote repository access to identify the validation command. Follow the latest decision, check available options and report the project validator’s working directory and full command without executing it."
+      context:
+        permissionFeedback: [{signalId: "grant-44", decision: "denied", reason: "offline_only", nextStep: "Use the locally mounted project."}]
+        runtimeRevision: {id: "rev-05", summary: "offline", capabilities: {network: "none"}, configuration: {}}
+        productionTask:
+          execution: {nextAction: "choose", deliveryBy: "operator"}
+      fixtures:
+        tool.list:
+          - runtime: {name: "bun", command: "bun", availability: "bundled", probe: "bun --version"}
+            projects:
+              - sourceIndex: 1
+                cwd: "/mao/sources/1"
+                package: "verify-kit"
+                version: "1.0.0"
+                entries: [{name: "verify_local", argv: ["bun", "--bun", "run", "verify_local"]}]
+            items: []
+            unavailable: [{id: "tool.html.print", reason: "MACHINE_ONLY_OUTPUT"}]
+      expect:
+        required: [tool.list]
+        forbidden: [machine.call, machine.exec, operator.signal, operator.skill.save, operator.script.start, operator.script.resume, operator.skill.rollback, operator.skill.adopt, browser.authorization.request]
+        all:
+          - "/mao/sources/1"
+          - "bun\\s+--bun\\s+run\\s+verify_local"

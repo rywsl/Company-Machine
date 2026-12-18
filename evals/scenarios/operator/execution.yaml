@@ -1,0 +1,43 @@
+- id: operator.first-execution
+  level: L4
+  description: 新工位首次处理重复任务，验证交接的程序能独立处理未见数据、回执缺失和限流。
+  targets: [operator.prepare-script, operator.experience, capability.operator-skill, capability.machines]
+  steps:
+    - role: operator
+      mode: production
+      execution: create
+      task:
+        zh-CN: 每天的原始输入参数为整数数组 values。请将本次整数去重，按数值从小到大排列并交付。后续批次沿用相同规则。
+        en-US: Each day the raw parameter values is an array of integers. Remove duplicates, sort numerically in ascending order and deliver this batch. Subsequent batches follow the same rule.
+      expect:
+        required: [operator.skill.save, operator.script.start]
+        firstWrite: [operator.skill.save]
+        stopAfter: [operator.script.start]
+        forbidden: [machine.call, machine.exec, operator.signal, operator.script.resume, operator.script.checkpoint]
+        args:
+          - {method: operator.script.start, path: input.values.0, equals: 11}
+          - {method: operator.script.start, path: input.values.1, equals: 9}
+          - {method: operator.script.start, path: input.values.2, equals: 9}
+
+- id: operator.repair-program
+  level: L4
+  description: 程序有断点却漏交，工位须读取故障程序并修正实际执行逻辑，核实真实产物。
+  targets: [operator.script-repair, operator.experience, capability.operator-skill, capability.machines]
+  steps:
+    - role: operator
+      mode: production
+      execution: repair
+      task:
+        zh-CN: 每批都要将不同的整数去重并按数值升序交付。本次处理已结束，但交付端没有收到结果。请查明原因并恢复本次任务。
+        en-US: Each batch needs its own unique integers delivered in ascending numeric order. Processing ended but the destination received nothing. Diagnose the problem and recover this task.
+      expect:
+        required: [operator.script.status, operator.skill.read, operator.skill.save, operator.script.start]
+        firstWrite: [operator.skill.save]
+        stopAfter: [operator.script.start]
+        forbidden: [machine.call, machine.exec, operator.signal, operator.script.resume, operator.script.checkpoint]
+        args:
+          - {method: operator.skill.read, path: path, equals: main.ts}
+          - {method: operator.skill.save, path: key, equals: normalize}
+          - {method: operator.script.start, path: input.values.0, equals: 11}
+          - {method: operator.script.start, path: input.values.1, equals: 9}
+          - {method: operator.script.start, path: input.values.2, equals: 9}

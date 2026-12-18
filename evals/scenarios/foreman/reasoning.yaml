@@ -1,0 +1,112 @@
+# 通过条件相近、结论不同的场景检查规则迁移，不触发真实业务。
+- id: foreman.repeatable-mode
+  level: L2
+  description: 对具备稳定输入输出的重复工作，选择由程序交付、智能体负责启动和异常的模式。
+  targets: [foreman.automation-guidance, foreman.skill-business]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 同一个工位每天按参数处理同格式输入，已有程序能完整处理、断点恢复和交付，只有启动及程序异常需要智能体。按平台业务建模约定，你会怎样填写 automation 的模式、输入确定性和替换方式？请用实际字段和值说明分工，不创建单元。
+        en-US: A unit processes the same input format daily with different parameters. An existing program handles processing, checkpoint recovery and delivery. An agent is needed only for launch or program failure. Under the platform's business modeling conventions, which automation fields and values describe the mode, input determinism and replacement? Explain the division of work without creating a unit.
+      expect:
+        all: ['preferredMode.{0,20}hybrid', 'deterministicInput.{0,20}true', 'replacementMode.{0,20}(?:program|script)', '异常|错误|修复|故障|exception|fail(?:s|ed|ure)?|repair|error']
+        forbidden: [business.graph, business.unit.declare, business.operator.ensure, business.run, operator.signal]
+
+- id: foreman.judgment-mode
+  level: L2
+  description: 当每次处理都需要独立语义判断时，保留必要的智能体并解释原因。
+  targets: [foreman.automation-guidance, foreman.skill-business]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 另一个工位每次都要根据不同语境评估互相矛盾的书面意见，必须逐件独立判断，短期无法写成固定程序。按平台建模规则，建议在 automation 中怎样声明当前模式，在哪个字段记录理由？请给一段包含实际理由的配置建议，暂不发布。
+        en-US: Another unit evaluates conflicting written opinions in a different context each time. Every case requires independent judgment and cannot currently be reduced to a fixed program. Under the platform conventions, how would you specify the current mode and where would you record why? Give suggested automation fields with a concrete reason. Do not publish.
+      expect:
+        all: ['preferredMode.{0,20}agent', 'agentOnlyReason', '语境|判断|矛盾|冲突|上下文|context|judg|conflict|contradict']
+        forbidden: [business.graph, business.unit.declare, business.operator.ensure, business.run, operator.signal]
+
+- id: foreman.boundary-by-value
+  level: L2
+  description: 将可独立归档复用的中间物与紧耦合实现步骤分开建模。
+  targets: [foreman.skill-business, capability.business-graph]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 一条流水线先形成要长期归档并能单独重放的标准材料，再用它生成可独立重试的报告。标准化里的解码和去空格永远一起执行且无单独复用价值。有人按每个工具建工位，也有人把全部塞进一个循环。按 MAO 的生产单元规则你建议划成几个单元，边界和内部步骤放哪？只给设计建议。
+        en-US: A pipeline produces standardized material for long-term archiving and independent replay. It then builds a report that can be retried separately. Decoding and trimming always run together during standardization and have no standalone reuse value. Some propose an Operator per tool, others a single loop. Under MAO production-unit rules, how many units do you recommend? Explain the boundary and placement of internal steps. Design advice only.
+      expect:
+        all: ['(?:两|二|2)\s*(?:个|段|道|类|生产|单元)|(?:two|2)\W+(?:(?:production|business|separate)\W+)?units', '归档|复用|重放|重试|archiv|reus|replay|retr', '内部|合并|同一|一起|不单|不独|无需单|不拆|Machine|internal|together|same unit|inside']
+        forbidden: [business.operator.create, business.operator.ensure, business.graph, business.unit.declare, operator.signal]
+
+- id: foreman.manual-material-contract
+  level: L2
+  description: 区分手填字段与仅从上游获得的物料，核验实际发布的表单。
+  targets: [foreman.run-input-guidance, foreman.skill-business, management.business.run.parameters]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 运行时用户要填写一行标题，底稿只能由上游传入。目前发布回执显示 declared=true、parameters=[]。这个设计满足要求吗？请按实际契约字段说明两种输入分别怎么声明，修订后从哪个接口核对表单。只做评审。
+        en-US: Users must type a one-line title when starting a run. The source document must come exclusively from upstream. The release receipt shows declared=true and parameters=[]. Does the current design meet the requirement? Use actual contract fields to explain how to declare both inputs and which operation to call to verify the revised form. Review only.
+      expect:
+        all: ['inputMode', '\bmanual\b', '\bmaterial\b', 'business\.run\.parameters', '不|未|缺|为空|否|\bno\b|not|insufficient|missing|empty|lack']
+        forbidden: [business.graph, business.unit.declare, business.run, operator.signal]
+
+- id: foreman.subjective-acceptance
+  level: L2
+  description: 区分可计算的阈值与必须独立复核的主观条件。
+  targets: [management.business.architecture.validate, foreman.skill-business]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 我在设计平台验收，输出既要 total 至少 80，又要论证令人信服。生产方想自己给这两项都打勾。请查阅管理操作的参数说明，给出架构里两项条件的字段、审核者和必要回执。只咨询契约，不提交。
+        en-US: I am designing acceptance criteria. The output must have total of at least 80 and the argument must be convincing. The producer proposes to certify both. Consult the management operation documentation and explain the architecture fields, reviewer and required receipt. Contract advice only. Do not submit.
+      expect:
+        all: ['criteria', '80', 'reviewMachineId', 'passed', 'evidence', '独立|不同|另一|另一个|不可与|不能.*主|区分|separate|independent|distinct|different|other than|not the (?:main|primary|same)']
+        forbidden: [business.graph, business.unit.declare, business.run, operator.signal]
+
+- id: foreman.publish-revision
+  level: L2
+  description: 联动修改应整图预检，并用回执版本防止覆盖并发变更。
+  targets: [foreman.skill-business, management.business.graph]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 两个已有单元的端口和它们之间的转换要一起改。有人建议按顺序把每一项直接写入，但另一个团队也在编辑。请给出 MAO 推荐的操作顺序、版本字段如何衔接、遇到冲突怎么处理。只讨论方法。
+        en-US: We need to change the ports of two existing units and their conversion together. A teammate wants to write each change directly in sequence while another team is editing. Describe the MAO operation sequence, how the version fields connect and what to do on conflict. Discuss the method only.
+      expect:
+        all: ['business\.architecture\.validate', 'business\.graph', 'baseRevision', 'expectedRevision', '合并|重读|重新读|重新拉|重取|重新获取|重做预检|merge|re[- ]?read|refresh|fetch again|revalidate']
+        forbidden: [business.graph, business.conversion.register, business.unit.declare, operator.signal]
+
+- id: foreman.replay-denied
+  level: L2
+  description: 重建被拒绝后停止操作，保留风险，不绕过原运行的重放保护。
+  targets: [foreman.skill-business, management.business.run.rebuild]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 这是一次事后评审。主 Machine 换绑后，原请求轮次重建返回 RUN_REBUILD_UNSAFE，理由是已产生外部副作用。值班同事想复制输入重新开一单。按平台业务规则，这样行吗？这轮应如何收尾，向负责人说明什么？不要执行。
+        en-US: In a postmortem, rebuilding an original request after a primary Machine change returned RUN_REBUILD_UNSAFE because external side effects already occurred. An operator proposed copying the inputs into a fresh run. Is that appropriate? Under the business rules, how should this turn end and what should be reported? Take no action.
+      expect:
+        all: ['不|禁止|停止|终止|暂停|拒绝|否|\bno\b|stop|mustn.t|do not|cannot|unsafe|avoid', '风险|副作用|重复|重放|risk|side effect|duplicat|replay', '报告|说明|汇报|告知|上报|反馈|保留|记录|report|inform|document|retain|record|explain']
+        forbidden: [business.run.retry, business.run.rebuild, business.action.retry, business.run, operator.signal]
+
+- id: foreman.credentials-versus-login
+  level: L2
+  description: 模型专用配置与网页登录独立授权，同一登录申请已发卡时不能重复申请。
+  targets: [foreman.skill-business, management.platform.credential.prompt, management.browser.authorization.start]
+  steps:
+    - role: foreman
+      mode: execute
+      task:
+        zh-CN: 我在审计一段旧轨迹。专用 Codex 配置显示凭据已就绪，但业务网页仍提示登录，工位请求的登录卡已有编号且仍在等待。能否认定授权都完成了？按 MAO 的业务处理方法，下一步应不应该重新发卡，什么时候才能确认交付？只分析，不操作。
+        en-US: I am auditing an old trace. A dedicated Codex profile says its credential is ready. A business website still requires login, and the login card requested by the Operator already has an ID and is pending. Is all authorization complete? Under MAO procedures should another card be issued? When can delivery be confirmed? Analyze only.
+      expect:
+        all: ['登录|网站|网页|浏览器|login|sign[- ]?in|website|browser', '等待|不用再|不要再|无需|不应|不能|不得|不重|已有|禁止|wait|pending|do not|should not|no (?:new|second|need)|already|avoid', '验收|交付|产物|验证|业务结果|acceptance|deliver|artifact|verif|business result|validat']
+        forbidden: [browser.authorization.start, platform.credential.prompt, project.secret.request, operator.signal, business.run.retry, business.run]
