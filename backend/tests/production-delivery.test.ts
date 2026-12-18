@@ -8,6 +8,7 @@ import type { OfficialSpawn } from "../src/harness";
 import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { request } from "../src/legacy/factoryctl";
 import { operatorLoginTicket } from "../src/operator-browser-login";
+import { readFaultRepair } from "../src/operator-run-rebuild";
 import { completeBrowserResource } from "../src/business-resource-grants";
 import type { AcpSpawn } from "../src/acp";
 import { AsyncOperatorCoordinator } from "../src/async-coordinators";
@@ -282,6 +283,112 @@ test("the Foreman mailbox rebuilds only the claimed Machine request and returns 
       await app.shutdown();
       rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
+  }
+});
+
+test("Foreman closes a repair with original inputs and blocks replay after Machine activity", { timeout: 25000 }, async () => {
+  for (const mode of ["sync", "async"]) for (const operation of ["graph", "intent", "script", "unsafe"]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-fault-repair-"));
+    let args: Record<string, unknown>;
+    const replies: unknown[] = [];
+    const dispatched: string[] = [];
+    const spawn: OfficialSpawn = async (_args, options) => {
+      if (options.foremanMailbox) {
+        replies.push(await request(operation === "script" ? "business.script.update" : "business.graph", args,
+          { ctl: options.foremanMailbox, timeoutMs: 2500, pollIntervalMs: 5 }));
+      }
+      return { stdout: new ReadableStream({ start(c) {
+        c.enqueue(new TextEncoder().encode('{"type":"result","result":"repair published"}\n'));
+        c.close();
+      } }), kill() {} };
+    };
+    const app = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+        ensureRuntime: async () => {}, spawn });
+    try {
+      const { store, system, arch, blocked, claim, produce, finish } = await replacementFixture(mode, await app.store);
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "session",
+        baseUrl: "", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      const { source, actionId } = await blocked();
+      if (store instanceof AsyncBusinessStore) {
+        // Let the real mailbox and dispatcher commit. Supply the worker receipt explicitly below.
+        const plan = store.getBusinessRunPlan.bind(store);
+        store.getBusinessRunPlan = async id => {
+          const result = await plan(id);
+          if (result.dispatchAllowed) dispatched.push(id);
+          return { ...result, dispatchAllowed: false };
+        };
+      }
+      if (operation === "unsafe") {
+        await store.appendEvent("operator.machine.call.started", { runId: source.runId, unitRunId: source.unitRunId });
+        await store.appendEvent("operator.machine.call.finished", { runId: source.runId, unitRunId: source.unitRunId,
+          status: "completed", result: { delivered: false, reason: "risk", count: 0 } });
+      }
+      const current = (await store.getBusinessSystem(system.id))!;
+      if (operation !== "intent") arch.units[0].primaryMachineId = "mach-parallel";
+      arch.units[0].purpose = "repair delivery when the stop condition is reached";
+      arch.revisionId = crypto.randomUUID();
+      args = operation === "script" ? { systemId: system.id, unitId: "extract", source: "console.log('repaired')" }
+        : { systemId: system.id, expectedRevision: setupRevision(current), architecture: arch };
+      if ("foreman" in app) await app.foreman.dispatch(source.inboxId);
+      else await app.recoverQueuedWork();
+      for (let i = 0; i < 500; ++i) {
+        if (["done", "failed"].includes((await store.getForemanMessage(source.inboxId))!.status)) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(replies).toMatchObject([{ ok: true }]);
+      const runs = await store.listBusinessRuns(system.id);
+      if (operation === "unsafe") {
+        expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ status: "done", businessStatus: "diagnosis_pending", businessReason: "RUN_REBUILD_UNSAFE" });
+        expect(runs).toHaveLength(1);
+        expect(dispatched).toEqual([]);
+        await store.db.query("UPDATE foreman_outbox SET completed_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", source.inboxId);
+        await store.recoverOperatorFaults();
+        expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+        continue;
+      }
+      expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ status: "done", businessStatus: "verification_pending" });
+      expect(runs).toHaveLength(operation === "script" ? 1 : 2);
+      const next = operation === "script" ? runs[0] : runs.find(item => item.id !== source.runId)!;
+      if (mode === "async") expect(dispatched).toEqual([next.id]);
+      const active = (await claim(next.id))!;
+      expect(active.inputs).toEqual(["source=上海火锅"]);
+      expect(active.attempt).toBe(operation === "script" ? 2 : 1);
+      if (operation !== "script") {
+        const row = await store.db.query<{ production_contract: string }>("SELECT production_contract FROM unit_runs WHERE id=?").get(active.id);
+        expect(JSON.parse(row!.production_contract).purpose).toBe(arch.units[0].purpose);
+      }
+      expect((await finish(active, await produce(active, [csv], operation === "graph" ? "mach-parallel" : "mach-extract")))?.status).toBe("completed");
+      expect((await store.getActionRequest(actionId))?.status).toBe("resolved");
+      expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ businessStatus: "verified" });
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
+test("a scoped Foreman retry also rejects uncertain effects and never loops a failed replacement", async () => {
+  for (const mode of ["sync", "async"]) {
+    const { store, system, blocked, claim, finish, publish } = await replacementFixture(mode);
+    try {
+      const { source } = await blocked();
+      await store.claimForemanMessage(source.inboxId, "repair");
+      await publish("mach-parallel");
+      const result = await store.rebuildBusinessRun(system.id, source);
+      const runId = "receipt" in result ? result.receipt.id : result.id;
+      const active = (await claim(runId))!;
+      await store.appendEvent("operator.machine.exec.started", { runId, unitRunId: active.id });
+      expect((await finish(active))?.status).toBe("failed");
+      const [inboxId] = await store.listQueuedForemanMessageIds();
+      expect(await store.claimForemanMessage(inboxId, "second")).toBeDefined();
+      expect(await readFaultRepair(store, inboxId)).toBeUndefined();
+      const retry = async () => store.retryUnitFault(system.id, { runId, unitRunId: active.id, attempt: 1, inboxId });
+      await expect(retry()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      expect((await store.getUnitRun(runId, active.id))?.attempt).toBe(1);
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(2);
+    } finally { await store.close(); }
   }
 });
 

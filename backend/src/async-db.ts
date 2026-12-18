@@ -65,12 +65,12 @@ import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, due
   futurePatrolStart, initialPatrolSchedule, insertPatrolCancellation, lastSkippedExperienceReview, legacyExperienceReviewOccurrence,
   parsePatrolOccurrenceId, patrolCancellation, patrolCancellationReceipt, patrolInterval, patrolOccurrence, pendingExperienceReview,
   foremanPatrolEnabled, isForemanPatrolKind, patrolTurnPaused, queuedSystemTurns, readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
-import { checkFaultRetryBinding, checkRebuiltUnits, rebuildLink, rebuildOwner, rebuildPlan, rebuildReceipt, rebuildUnits, rebuildWrites, replayRisk,
+import { checkFaultRetryBinding, checkRebuiltUnits, rebuildLink, rebuildOwner, rebuildPlan, rebuildReceipt, rebuildUnits, rebuildWrites, replayRisk, retryRisk,
   RunRebuildError, verifiedRebuild, type RebuildLink, type RebuildOwner, type RebuildSource, type RebuildUnit } from "./operator-run-rebuild";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { executionFaultInbox, executionFaultReason, recordExecutionFault, resumableProgram, type ExecutionFault } from "./operator-faults";
-import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
+import { faultTurnOutcome, faultVerificationStarted, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
   type FaultExternalAction, type FaultExternalWait, type FaultExternalWaitCancellation } from "./operator-faults";
@@ -4335,7 +4335,7 @@ export class AsyncBusinessStore {
     return result;
   }
 
-  async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}, claimToken?: string, businessStatus: "applied" | "no_change" | "blocked_input" = "applied", nativeSessionId?: string, projectSourceReady = false): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
+  async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}, claimToken?: string, businessStatus: "applied" | "no_change" | "blocked_input" = "applied", nativeSessionId?: string, projectSourceReady = false, recoveryReason?: string): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
     return this.atomic(async (transaction) => {
       if (this.dbDialect !== "sqlite") await transaction.query(lockResourceRuns).all(id);
       const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id) as any;
@@ -4360,9 +4360,22 @@ export class AsyncBusinessStore {
         .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
       const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
-      const reason = settlement?.reason ?? permissionReason ?? (businessStatus === "blocked_input" ? "project-source-unavailable" : null);
+      const reason = settlement?.reason ?? permissionReason ?? recoveryReason ?? (businessStatus === "blocked_input" ? "project-source-unavailable" : null);
       if (!appended && scope.source === "production-stage-review") await this.returnSetupReview(transaction, id, businessStatus);
-      const displayed = settlement?.businessStatus ?? faultTurnOutcome(linkedSignals.find(signal => signal.fault_status)?.fault_status, businessStatus) ?? businessStatus;
+      const fault = linkedSignals.find(signal => signal.fault_status);
+      const verifying = Boolean(fault && await transaction.query(faultVerificationStarted).get(fault.id));
+      const displayed = settlement?.businessStatus ?? faultTurnOutcome(fault?.fault_status, verifying) ?? businessStatus;
+      if (fault && !appended && !verifying && reason?.startsWith("RUN_REBUILD_")) {
+        const unit = await transaction.query<{ unit_id: string }>("SELECT unit_id FROM unit_runs WHERE id=?").get(fault.unit_run_id);
+        const definition = unit && await this.getExecutionUnit(transaction, unit.unit_id);
+        const action = await transaction.query<FaultExternalAction>(faultExternalAction).get(fault.id);
+        if (definition && action) {
+          const evidence = await this.faultEvidence(transaction, definition, action.last_card_change);
+          if (!await transaction.query("SELECT 1 FROM operator_fault_followups WHERE signal_id=? AND evidence_digest=?").get(fault.id, evidence)) {
+            await transaction.query("INSERT INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)").run(fault.id, evidence, at);
+          }
+        }
+      }
       const params = claimToken
         ? [appended ? "queued" : "done", appended ? null : at, at, elapsedMs, appended ? "not_started" : displayed, appended ? "appended" : reason, id, claimToken]
         : [appended ? "queued" : "done", appended ? null : at, at, elapsedMs, appended ? "not_started" : displayed, appended ? "appended" : reason, id];
@@ -4373,6 +4386,7 @@ export class AsyncBusinessStore {
       const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : "no_change";
       for (const signal of linkedSignals) {
         if (!signal.requires_action || signal.source === businessResourceSource || settlement) continue;
+        if (signal.receipt_reason === "operator-resource-rebuilt") continue;
         if (signal.kind === "question" && parseJson(signal.action_payload).question) {
           if (signal.receipt_outcome !== "returned") await this.recordActionReceiptIn(transaction, `action:${signal.id}`, "no_change", {},
             "operator-question-answer-required", at);
@@ -4699,6 +4713,8 @@ export class AsyncBusinessStore {
         .get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
       if (!fault) return;
       checkFaultRetryBinding(system, await db.query<FrozenRow>(selectFrozen).get(source.unitRunId));
+      const attempts = (await asyncTableColumns(db, "machine_attempts")).size > 0;
+      if (await db.query(retryRisk(this.dbDialect, attempts)).get(source.unitRunId)) throw new RunRebuildError("UNSAFE");
       const at = this.timestamp();
       await db.query(retryFaultedUnit).run(at, run.id, source.unitRunId);
       for (const [sql, ...params] of retireOperatorWaits(false, true, at, run.id)) await db.query(sql).run(...params);

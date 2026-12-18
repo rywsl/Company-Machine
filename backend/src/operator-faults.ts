@@ -81,10 +81,16 @@ export const recoverableOperatorFaults = `
 `;
 export const recoverableOperatorFaultParams = waitingFaultReasons;
 
-export function faultTurnOutcome(fault: string | null | undefined, action: string | undefined) {
+export function faultTurnOutcome(fault: string | null | undefined, verifying: boolean) {
   if (fault === "resolved") return "verified";
-  if (fault === "open" || fault === "waiting_human") return action === "applied" ? "verification_pending" : "diagnosis_pending";
+  if (fault === "open" || fault === "waiting_human") return verifying ? "verification_pending" : "diagnosis_pending";
 }
+
+export const faultVerificationStarted = `SELECT 1 FROM operator_faults f
+  JOIN unit_runs u ON u.id=f.unit_run_id WHERE f.signal_id=? AND (
+    u.attempt>f.attempt OR EXISTS (SELECT 1 FROM operator_run_rebuilds b WHERE b.source_signal_id=f.signal_id)
+    OR EXISTS (SELECT 1 FROM operator_fault_verifications v JOIN business_runs r ON r.id=v.run_id
+      WHERE v.fault_unit_run_id=u.id AND v.fault_attempt=f.attempt AND r.status IN ('running','queued','paused')))`;
 
 export const verifiedFaultEnvelope = `
   UPDATE foreman_outbox SET business_status='verified',business_reason='operator-fault-verified'

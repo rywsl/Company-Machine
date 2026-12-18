@@ -1,8 +1,10 @@
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { BusinessRunContractError, BusinessRunParameterError } from "./business-run-parameters";
 import type { BusinessRun, BusinessSystem } from "./models";
-import type { OperatorFaultVerification } from "./operator-faults";
-import { externalInputs, frozenProduction, type FrozenProduction, type FrozenRow } from "./production-delivery";
+import { operatorImplementation, type OperatorFaultVerification } from "./operator-faults";
+import { externalInputs, frozenProduction, frozenUnitDesign, type FrozenProduction, type FrozenRow } from "./production-delivery";
+import type { SqliteStore } from "./db";
+import type { AsyncBusinessStore } from "./async-db";
 import { buildInClause, type SqlDialect } from "./sql";
 import type { StateDatabase, AsyncStateDatabase } from "./state-database";
 import { sqliteEventRunId } from "./sqlite-event-log";
@@ -36,12 +38,17 @@ export function rebuildRejection(error: unknown, locale?: PlatformLocale) {
   throw error;
 }
 
+type Intent = Pick<FrozenProduction, "primaryMachineId" | "name" | "purpose" | "automation" | "design">;
+function intentDigest({ primaryMachineId, name, purpose, automation, design }: Intent) {
+  return digestBytes(canonicalBytes(JSON.parse(JSON.stringify([primaryMachineId, name, purpose, automation, design]))));
+}
+
 /** A fault retry keeps the old snapshot. Give the Foreman a recoverable error before consuming another attempt. */
 export function checkFaultRetryBinding(system: BusinessSystem, row: FrozenRow | null) {
   const frozen = frozenProduction(row);
   if (!frozen) return;
   const current = readBusinessArchitecture(system)?.units.find(item => item.primaryOperatorId === frozen.primaryOperatorId);
-  if (current && current.primaryMachineId !== frozen.primaryMachineId) throw new RunRebuildError("REQUIRED");
+  if (!current || intentDigest(current) !== intentDigest(frozen)) throw new RunRebuildError("REQUIRED");
 }
 
 export type RebuildSource = OperatorFaultVerification & { projectId?: string };
@@ -78,7 +85,7 @@ export async function replacedRunConflict(db: StateDatabase | AsyncStateDatabase
 }
 
 export async function readRunBindings(db: StateDatabase | AsyncStateDatabase, runId: string, unitIds: string[]) {
-  const result = new Map<string, { frozenPrimaryMachineId?: string; replacementRunId?: string; rebuiltFrom?: string }>();
+  const result = new Map<string, { frozenPrimaryMachineId?: string; frozenDesign?: ReturnType<typeof frozenUnitDesign>; replacementRunId?: string; rebuiltFrom?: string }>();
   if (!unitIds.length) return result;
   const visible = buildInClause(unitIds);
   const rows = await db.query<FrozenRow & { id: string; replacement: string | null; original: string | null }>(`
@@ -86,9 +93,59 @@ export async function readRunBindings(db: StateDatabase | AsyncStateDatabase, ru
     LEFT JOIN operator_run_rebuilds next_link ON next_link.source_unit_run_id=u.id AND next_link.source_run_id=u.run_id
     LEFT JOIN operator_run_rebuilds prior_link ON prior_link.run_id=u.run_id AND prior_link.unit_id=u.unit_id
     WHERE u.run_id=? AND u.id IN (${visible.sql})`).all(runId, ...visible.params);
-  for (const row of rows) result.set(row.id, { frozenPrimaryMachineId: frozenProduction(row)?.primaryMachineId,
-    replacementRunId: row.replacement ?? undefined, rebuiltFrom: row.original ?? undefined });
+  for (const row of rows) {
+    const contract = frozenProduction(row);
+    result.set(row.id, { frozenPrimaryMachineId: contract?.primaryMachineId, frozenDesign: frozenUnitDesign(contract),
+      replacementRunId: row.replacement ?? undefined, rebuiltFrom: row.original ?? undefined });
+  }
   return result;
+}
+
+// A fallback belongs to the currently claimed fault. A failed replacement or retry
+// requires a new decision and must never start a self-sustaining repair loop.
+export async function readFaultRepair(store: SqliteStore | AsyncBusinessStore, inboxId: string) {
+  const row = await store.db.query<FrozenRow & { run_id: string; unit_run_id: string; unit_id: string; business_system_id: string }>(`
+    SELECT s.run_id,s.unit_run_id,s.unit_id,s.business_system_id,u.production_contract
+    FROM operator_foreman_signals s JOIN operator_faults f ON f.signal_id=s.id
+    JOIN unit_runs u ON u.id=f.unit_run_id AND u.attempt=f.attempt AND u.run_id=s.run_id
+    JOIN foreman_outbox i ON i.id=s.foreman_inbox_id
+    JOIN action_requests a ON a.source='operator_signal' AND a.source_id=s.id AND a.foreman_inbox_id=i.id
+    WHERE i.id=? AND i.status='claimed' AND f.status='open' AND a.status='open' AND u.attempt=1
+      AND u.status IN ('failed','blocked','waiting_resources') AND s.status IN ('queued','acknowledged')
+      AND NOT EXISTS (SELECT 1 FROM operator_run_rebuilds previous WHERE previous.run_id=u.run_id)
+      AND NOT EXISTS (SELECT 1 FROM operator_fault_verifications v WHERE v.run_id=u.run_id OR v.fault_unit_run_id=u.id)
+      AND NOT EXISTS (SELECT 1 FROM human_action_cards c WHERE c.status IN ('open','claimed')
+        AND (c.correlation_id=a.correlation_id OR c.source_ref IN (s.id,i.id)))`).get(inboxId);
+  if (!row) return;
+  const system = await store.getBusinessSystem(row.business_system_id);
+  const unit = await store.getBusinessUnit(row.unit_id);
+  if (!system || system.status !== "active" || !unit || unit.kind !== "operator" || unit.status === "archived") return;
+  const active = readBusinessArchitecture(system)?.units.find(item => item.primaryOperatorId === unit.id);
+  const previous = frozenProduction(row);
+  const primary = active && intentDigest(active);
+  const frozen = previous && intentDigest(previous);
+  if (Boolean(primary) !== Boolean(frozen)) return;
+  return { unitId: unit.id, primary, frozen, implementation: operatorImplementation(unit),
+    args: { runId: row.run_id, unitRunId: row.unit_run_id, systemId: system.id, attempt: 1 } };
+}
+
+const machineEvents = "('operator.machine.call.started','operator.machine.call.finished','operator.machine.exec.started','operator.machine.exec.finished','operator.machine.review.finished')";
+
+// Retrying just one unit keeps successful siblings. Their receipts do not authorize
+// repeating an effect in this unit. Treat missing event attribution as unsafe.
+export function retryRisk(dialect: SqlDialect = "sqlite", withMachineAttempts = true) {
+  const key = (field: string) => dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(e.data,'$.${field}'))`
+    : dialect === "postgres" ? `e.data::jsonb ->> '${field}'` : `json_extract(e.data,'$.${field}')`;
+  return `SELECT u.id FROM unit_runs u WHERE u.id=? AND (
+    EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ${machineEvents}
+      AND ${dialect === "sqlite" ? sqliteEventRunId : key("runId")}=${dialect === "sqlite" ? "+u.run_id" : "u.run_id"}
+      AND COALESCE(${key("unitRunId")},u.id)=u.id)
+    OR EXISTS (SELECT 1 FROM unit_machine_products p WHERE p.unit_run_id=u.id)
+    ${withMachineAttempts ? "OR EXISTS (SELECT 1 FROM machine_attempts m WHERE m.unit_run_id=u.id)" : ""}
+    OR EXISTS (SELECT 1 FROM unit_product_reviews review WHERE review.unit_run_id=u.id)
+    OR EXISTS (SELECT 1 FROM operator_fault_verifications v JOIN business_runs r ON r.id=v.run_id
+      WHERE v.fault_unit_run_id=u.id AND r.status IN ('running','queued','paused'))
+  )`;
 }
 
 // A new run has a new effect identity. Never silently repeat a Machine invocation,
@@ -97,8 +154,7 @@ export function replayRisk(dialect: SqlDialect = "sqlite", withMachineAttempts =
   const run = dialect === "mysql" ? "JSON_UNQUOTE(JSON_EXTRACT(e.data,'$.runId'))"
     : dialect === "postgres" ? "e.data::jsonb ->> 'runId'" : sqliteEventRunId;
   return `SELECT r.id FROM business_runs r WHERE r.id=? AND (
-    EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ('operator.machine.call.started','operator.machine.call.finished',
-      'operator.machine.exec.started','operator.machine.exec.finished','operator.machine.review.finished') AND ${run}=${dialect === "sqlite" ? "+r.id" : "r.id"})
+    EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ${machineEvents} AND ${run}=${dialect === "sqlite" ? "+r.id" : "r.id"})
     OR EXISTS (SELECT 1 FROM unit_machine_products p JOIN unit_runs u ON p.unit_run_id=u.id WHERE u.run_id=r.id)
     ${withMachineAttempts ? "OR EXISTS (SELECT 1 FROM machine_attempts m JOIN unit_runs u ON m.unit_run_id=u.id WHERE u.run_id=r.id)" : ""}
     OR EXISTS (SELECT 1 FROM business_run_upstream_inputs x WHERE x.run_id=r.id)
@@ -172,10 +228,10 @@ export function checkRebuiltUnits(source: RebuildSource, before: RebuildUnit[], 
     if (!replacement) throw new RunRebuildError("INCOMPATIBLE");
     const old = contract(row), fresh = contract(replacement);
     if (row.id === source.unitRunId) {
-      if (fresh.primaryMachineId === old.primaryMachineId) throw new RunRebuildError("UNCHANGED");
+      if (intentDigest(fresh) === intentDigest(old)) throw new RunRebuildError("UNCHANGED");
       result = fresh;
-    } else if (fresh.primaryMachineId !== old.primaryMachineId) throw new RunRebuildError("INCOMPATIBLE");
-    const shape = (c: FrozenProduction) => digestBytes(canonicalBytes([c.unitId, c.stageKey, c.name, c.purpose, c.primaryOperatorId, c.inputs, c.outputs, c.incoming, c.external]));
+    } else if (intentDigest(fresh) !== intentDigest(old)) throw new RunRebuildError("INCOMPATIBLE");
+    const shape = (c: FrozenProduction) => digestBytes(canonicalBytes([c.unitId, c.stageKey, c.primaryOperatorId, c.inputs, c.outputs, c.incoming, c.external]));
     if (shape(old) !== shape(fresh)) throw new RunRebuildError("INCOMPATIBLE");
   }
   if (!result) throw new RunRebuildError("INCOMPATIBLE");

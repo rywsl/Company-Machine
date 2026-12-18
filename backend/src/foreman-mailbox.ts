@@ -27,6 +27,7 @@ import { FactoryError } from "./legacy/errors";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
 import { ForemanExperienceError, type ForemanExperience } from "./foreman-experience";
 import { operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
+import type { readFaultRepair } from "./operator-run-rebuild";
 import { classifyResearchError, ForemanResearchError, normalizeResearchUrl } from "./foreman-research";
 
 export const foremanMailboxTarget = "/mao/foreman";
@@ -151,6 +152,7 @@ type Scope = {
   resultRunId?: string;
   resultDiagnosisSystemId?: string;
   handlingRunFault?: boolean;
+  faultRepair?: () => ReturnType<typeof readFaultRepair>;
   handlingExecutionFault?: boolean;
   handlingResourceRequest?: boolean;
   configurationTargetIds?: ReadonlySet<string>;
@@ -965,6 +967,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     let questionPending = false;
     let faultRetryAccepted = false;
     let rebuildAccepted: ReturnType<typeof readRebuildReceipt>;
+    let repair: Awaited<ReturnType<typeof readFaultRepair>>;
+    let recoveryReason: string | undefined;
+    let recoveryHandled = false;
     const execute = async (command: CtlRequest, recordEffect: (effect: string) => void): Promise<CtlResponse> => {
         const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
@@ -1391,11 +1396,28 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           && !(setupOperations.has(op) && object(reply.result) && reply.result.idempotent)) operationCount++;
         return reply;
     };
-    const server = new CtlServer(root, {
-      async handle(command) {
+    const handle = async (command: CtlRequest) => {
+        const graph = command.op === "business.graph" || command.op === "business.unit.declare";
+        const operator = command.op === "business.bind" || command.op === "business.script.update";
+        const before = scope.handlingRunFault && (graph || operator) && !recoveryHandled && scope.canWrite?.()
+          ? await scope.faultRepair?.() : undefined;
         const startedAt = scope.traceNow?.();
         let effect: string | undefined;
         const reply = await execute(command, value => { effect = value; });
+        if (before && reply.ok && command.args.systemId === before.args.systemId) {
+          const after = await scope.faultRepair?.();
+          if (after && after.args.unitRunId === before.args.unitRunId && (graph && after.primary !== before.primary
+            || operator && command.args.unitId === before.unitId && after.implementation !== before.implementation)) repair = after;
+        }
+        if (scope.handlingRunFault) {
+          if (command.op === "business.run.wait_external" && reply.ok) {
+            recoveryReason = "operator-fault-waiting-external";
+            recoveryHandled = true;
+          } else if (command.op === "business.run.retry" || command.op === "business.run.rebuild") {
+            recoveryReason = reply.error?.code ?? undefined;
+            recoveryHandled = recoveryReason !== "RUN_REBUILD_REQUIRED";
+          } else if (command.op === "business.run" && reply.ok) recoveryHandled = true;
+        }
         if (reply.ok && effect === "written" && object(reply.result)) {
           const binding = reply.result.operatorBinding;
           if (object(binding) && binding.reason) effect = "blocked";
@@ -1409,8 +1431,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           });
         }
         return reply;
-      },
-    }, {
+    };
+    const server = new CtlServer(root, { handle }, {
       responseMode: 0o644,
       afterResponse: async (command, response) => {
         if (command.op === "operator.signal" && response.ok && questionPending) await scope.onQuestionAccepted?.();
@@ -1432,6 +1454,18 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
       get questionPending() { return questionPending; },
       get faultRetryAccepted() { return faultRetryAccepted; },
       get rebuildAccepted() { return rebuildAccepted; },
+      get recoveryReason() { return recoveryReason; },
+      async recoverRepair() {
+        if (!repair || recoveryHandled || questionPending || !active || !scope.canWrite?.() || !await scope.ownsClaim?.()) return;
+        const latest = await scope.faultRepair?.();
+        if (!latest || latest.args.unitRunId !== repair.args.unitRunId || latest.primary !== repair.primary
+          || latest.implementation !== repair.implementation) return;
+        recoveryHandled = true;
+        const op = latest.primary !== latest.frozen ? "business.run.rebuild" : "business.run.retry";
+        const reply = await handle({ id: "repair-" + scope.inboxId, op, args: latest.args });
+        if (reply.ok && op === "business.run.rebuild") rebuildAccepted = readRebuildReceipt(reply.result, latest.args);
+        if (reply.ok && op === "business.run.retry") faultRetryAccepted = true;
+      },
       flush: () => server.pollOnce(),
       stop: () => { active = false; return stopped ??= server.stop(); },
       remove: () => rmSync(root, { recursive: true, force: true, maxRetries: 3 }),
