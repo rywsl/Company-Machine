@@ -73,6 +73,9 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/WorkareaGraphReleases.tsx#WorkareaGraphReleases`
 - 实现：`frontend/src/WorkareaGraphReleases.tsx#graphForEditing`
 - 实现：`backend/src/web-production-view.ts#webProductionView`
+- 实现：`frontend/src/components/ProductionGraph.tsx#productionCanvas`
+- 实现：`frontend/src/components/ProductionGraph.tsx#ProductionDetails`
+- 实现：`frontend/src/components/RunWorkLog.tsx#groupCalls`
 - 实现：`frontend/src/foreman-turn-presentation.ts#mergeForemanTurn`
 - 实现：`frontend/src/App.tsx#BusinessRunsPanel`
 - 实现：`frontend/src/App.tsx#AssetFilePreview`
@@ -142,6 +145,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 2. 工厂卡片按权限统计关联项目，并按工位去重统计处于 `running` 的 Operator 或 Machine。看板的当前运行汇总可见工位。选择运行中或未运行筛选时同步过滤连线。单击看摘要，双击进入生产单元，通过返回操作切回工厂。两个层级互斥。
 3. 拖动按缩放比例换算。节点位置、平移和缩放按画布独立保存。仅整理布局不会改变依赖。用户可在版本编辑中明确采纳布局。业务系统图来自已保存的业务记录，受治理的 Registry 产线按 Line、Station 和实际绑定投影。
    已声明生产架构时，工作区图通过 `metadata.productionView` 补充可见工位的当前主 Machine、其他 Machine、实际生效的技能、未撤销的资源绑定、职责、设计与端口。输出必交条件合并系统、工位及下游要求。资源仅展示绑定名与类别，可见机器绑定可带标识，不公开凭据值、浏览器账号标识或技能文件。展示数据不写入执行依赖、发布快照或导出包。
+   画布按依赖顺序展示输入、Operator、主 Machine 和输出。共享同一 Machine 的工位各自显示绑定，引用时使用真实 Machine 标识。侧栏区分当前主 Machine 与系统其他 Machine，展开历史版本仅列出同一工位已发布的旧版记录，缺少设计的历史版本不借用当前说明。
    Registry 工厂图按产线全名和短名合并旧运行与未回收的关联业务运行。总数和异常数在数据库分组统计，单条产线详情只读最近状态。最新运行按创建时间和原有 ID 地区排序决定；同一时间的候选不重复计数。工厂图权限范围和完整历史接口保持不变。
 4. 版本列表通过 `canEdit` 控制编辑入口。只读用户、已声明生产架构的系统、工厂总览和 Registry 产线保持浏览模式。可编辑用户可新增依赖或重连端点。新边默认传递物料，重连保留边类型与条件。拒绝重复和循环依赖。首次发布前从同一版本响应读取 `baseGraph` 和 `baseRevision`，没有有效基线时只能浏览。已发布时按生效版本读取图，保存普通图草案和回滚时通过 `expectedRevision` 校验。过期冲突保留本页编辑。更改离线样本后必须先保存草案。发布验证基线和依赖，回滚从历史版本建立新版本。既有运行保留创建时的工位和依赖。
 
@@ -179,6 +183,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
    - `GET /api/v1/business-systems/{targetId}/continuations` 返回当前目标策略和派发记录，包含根运行、来源、策略、状态、原因与关联子运行。来源失败或取消时显示失败，重试原运行成功后可继续汇合。等待其余来源时为 `waiting_join`，已有其他来源领取时为 `skipped`。查询记录和补参都需拥有本轮所涉单元权限。按权限和来源可见性过滤后，返回全部等待补参记录和最多 200 条其他记录。
    - 缺少必填输入时记录 `waiting_inputs`，不再自动重复派发。在目标运行记录补充参数或物料后，用原 `POST /api/v1/business-systems/{targetId}/runs` 提交 `mode=start`、`continuation.sourceRunId` 和输入。输入不合法时保留等待，已恢复的记录再次提交返回 409。补参形成的子运行沿用原冻结连线。
 3. 运行历史标明创建时间和模式。宽屏输入与记录可分别滚动，窄屏堆叠。刷新保留用户输入、详情展开状态和阅读位置。按状态提供派发、暂停、继续、取消和重试。等待厂长时展示实际请求、处理进度和回执。显示等待资源的工位及仍在排队的后继，允许引用具体工位排障。
+   运行详情展示该次冻结的主 Machine、工位设计和输入输出约定。绑定变化时另外标明当前主 Machine，有重建记录时标明原运行或替代运行。工作日志按事件顺序合并同一工位、尝试、会话连续的公开发言，工具和 Machine 调用保留独立明细。
 4. 业务产物和转换由 Machine 生成，保留生产 Machine、操作 Operator 及可核验的版本证明。资产接口在可见范围内先按 `record_type` 筛选，再计数和分页。可选值为 `all`（默认）、`artifact` 和 `material`，其他值返回 400。Web 默认每页 50 项。切换类别回到最新页，区分分类空结果与请求失败。新事件刷新匹配总数和最新页，同时保留当前历史页。附件仅在用户明确请求时获取预览内容。下载及 HTML 内关联资源都要核对授权引用。
 5. 日志按范围和类别展示记录。看板的异常入口定位到异常分类，详情保留来源、时间、原因和运行标识。通过「入站与交付」管理[入站路由](ingress.md)及[交付订阅](egress.md)，分别显示业务运行和投递结果。投递失败可查看尝试次数、响应码及脱敏错误。
 
@@ -219,6 +224,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 验收：`backend/tests/web-runtime-settings.test.ts#Web status labels cover actions, runs, packages and deliveries while preserving identifiers`
 - 验收：`backend/tests/production-architecture.test.ts#Web and Foreman expose a wrapped topic and both manual modes deliver the declared object`
 - 验收：`backend/tests/production-architecture.test.ts#Web production view separates Machine bindings and safe resources from the execution graph`
+- 验收：`backend/tests/web-runtime-settings.test.ts#production canvas shows the bound Machine and contract without changing released edges or mixing versions`
+- 验收：`backend/tests/web-runtime-settings.test.ts#work log orders visible Operator speech and separates calls by attempt and session`
 
 构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `dashboard scrolling stops at the last visible panel after folding completed actions`，验证桌面、窄屏和高屏下看板的末端位置，以及事项开合和隐藏浮层对滚动范围的影响。
 

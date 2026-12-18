@@ -1495,6 +1495,7 @@ button:disabled {
 .legend-line.condition {
   background: var(--violet);
 }
+.legend-line.binding { background: #489f8d; }
 .legend-line.factory-trigger {
   position: relative;
 }
@@ -1539,6 +1540,67 @@ button:disabled {
 .graph-node-machine::before {
   background: var(--green);
 }
+.production-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 356px;
+}
+.production-machine { flex-direction: row-reverse; }
+.production-role { width: 216px; flex: none; }
+.production-card.is-selected .graph-node { border-color: var(--blue); }
+.production-role .node-type { text-transform: none; font-size: 11px; }
+.production-role .node-title, .production-port strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.production-role .node-secondary, .production-role .node-meta { font-size: 11px; }
+.production-arrow { flex: 0 0 32px; text-align: center; color: var(--blue); font-size: 20px; }
+.production-port {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  width: 108px;
+  padding: 12px;
+  background: var(--bg-glass-raised);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  color: var(--ink);
+  font-size: 12px;
+}
+.production-port small, .production-stats { font-size: 11px; color: var(--muted); }
+.production-stats {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 9px;
+  margin-top: 10px;
+}
+.production-details {
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.production-details h3 { margin: 16px 0 5px; font-size: 13px; }
+.production-details p, .production-details dd { margin: 4px 0; white-space: pre-wrap; }
+.production-details small, .production-details dt, .run-work-message small {
+  display: block;
+  margin: 4px 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+.production-details ul { margin: 3px 0; padding-left: 16px; }
+.production-details li { margin: 6px 0; }
+.production-details details, .production-machine-info, .production-details section {
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  padding: 10px;
+  margin: 8px 0;
+  background: var(--bg-surface-subtle);
+}
+.production-details summary { font-weight: 600; cursor: pointer; }
 .graph-node:hover {
   border-color: var(--border-strong);
 }
@@ -3758,6 +3820,15 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
   scrollbar-gutter: stable;
 }
 .run-work-log-list { display: grid; gap: 8px; padding-bottom: 12px; }
+.run-work-message {
+  padding: 10px 12px;
+  border-left: 2px solid var(--violet);
+  background: var(--bg-surface-subtle);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.run-work-message p { white-space: pre-wrap; line-height: 1.6; margin: 7px 0 0; }
 .run-work-call { padding: 0 10px; border: 1px solid var(--line-soft); border-radius: 8px; }
 .run-work-call > summary { gap: 12px; }
 .run-work-call .run-unit-heading { min-width: 0; }

@@ -86,6 +86,7 @@ import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
 import { WorkareaDelete } from "./components/WorkareaRecycle";
 import { LoadingIndicator } from "./components/LoadingIndicator";
 import { RunWorkLog } from "./components/RunWorkLog";
+import { ProductionCard, ProductionDetails, RunDesign, productionCanvas } from "./components/ProductionGraph";
 import { BusinessRunParameters, readBusinessRunParameters } from "./components/BusinessRunParameters";
 import { FactoryJoinSettings, FactoryRunRecords } from "./components/FactoryJoin";
 import type {
@@ -158,7 +159,7 @@ function statusTone(status: unknown): "good" | "warn" | "bad" | "quiet" {
   const value = String(status ?? "").toLowerCase();
   if (["connected", "running", "ready", "done", "sealed"].includes(value)) return "good";
   if (["repairing", "validating", "degraded", "waiting", "pending"].includes(value)) return "warn";
-  if (["exception", "failed", "missing", "crashed", "disabled", "archived"].includes(value)) return "bad";
+  if (["exception", "failed", "blocked", "missing", "crashed", "disabled", "archived"].includes(value)) return "bad";
   return "quiet";
 }
 function display(value: unknown, fallback = "—"): string {
@@ -192,7 +193,7 @@ function runningWorkstationCount(node: GraphNode): number {
 }
 
 function graphKey(graph: Graph | null): string {
-  return graph ? `${graph.scope}:${graph.id}` : "factory:factory";
+  return graph ? `${graph.scope}:${graph.id}${graph.metadata?.productionView ? ":production" : ""}` : "factory:factory";
 }
 function graphLayout(layout: LayoutState, graph: Graph): LayoutGraph {
   return layout.graphs?.[graphKey(graph)] ?? { nodes: {}, viewport: { x: 0, y: 0, zoom: 1 } };
@@ -213,6 +214,8 @@ function makeFlowNodes(graph: Graph, layout: LayoutState): FlowNode[] {
   const saved = graphLayout(layout, graph);
   return graph.nodes.map((source, index) => {
     const savedPosition = saved.nodes[source.id];
+    if (source.production) return { id: source.id, type: source.type, position: savedPosition ?? source.position,
+      data: { source }, draggable: true, selectable: true };
     const peerType = source.type === "operator" ? "machine" : source.type === "machine" ? "operator" : undefined;
     const peer = peerType ? graph.nodes.find((item) => item.group === source.group && item.type === peerType) : undefined;
     const peerPosition = peer ? saved.nodes[peer.id] : undefined;
@@ -240,6 +243,7 @@ function makeFlowNodes(graph: Graph, layout: LayoutState): FlowNode[] {
 }
 
 function edgeColor(kind: string): string {
+  if (kind === "binding") return "#489f8d";
   if (kind === "condition") return "#8a71e7";
   if (kind === "default") return "#6e8795";
   if (kind === "aggregate") return "#a7b6be";
@@ -252,7 +256,7 @@ function makeFlowEdges(graph: Graph, locale: Locale, openLink: (id: string) => v
     const color = factoryLink ? "var(--blue)" : edgeColor(edge.kind);
     const sourceNode = nodes.get(edge.source);
     const targetNode = nodes.get(edge.target);
-    const operatorMachineEdge = sourceNode?.type === "machine" && targetNode?.type === "operator";
+    const operatorMachineEdge = !sourceNode?.production && sourceNode?.type === "machine" && targetNode?.type === "operator";
     const directOperatorMachineEdge = operatorMachineEdge || sourceNode?.type === "operator" && targetNode?.type === "machine";
     return {
       id: edge.id,
@@ -260,6 +264,8 @@ function makeFlowEdges(graph: Graph, locale: Locale, openLink: (id: string) => v
       target: operatorMachineEdge ? edge.source : edge.target,
       type: directOperatorMachineEdge ? "straight" : "smoothstep",
       animated: edge.status === "running",
+      ...(sourceNode?.production && { markerEnd: { type: MarkerType.ArrowClosed, color, width: 14, height: 14, markerUnits: "userSpaceOnUse" },
+        ariaLabel: `${sourceNode.label} → ${targetNode?.label ?? edge.target}` }),
       ...(factoryLink && {
         markerEnd: { type: MarkerType.ArrowClosed, color, width: 16, height: 16, markerUnits: "userSpaceOnUse" },
         ariaLabel: `${t(locale, "factoryLinkDetails")} · ${sourceNode?.label ?? edge.source} → ${targetNode?.label ?? edge.target}`,
@@ -280,6 +286,13 @@ function makeFlowEdges(graph: Graph, locale: Locale, openLink: (id: string) => v
 
 function GraphNodeCard({ data, selected }: NodeProps<FlowNode>): ReactElement {
   const node = data.source;
+  if (node.production) return (
+    <div className={`production-card production-${node.type} ${selected ? "is-selected" : ""}`}>
+      <Handle type="target" position={Position.Left} className="flow-handle" />
+      <ProductionCard node={node} tone={statusTone(node.status)} />
+      <Handle type="source" position={Position.Right} className="flow-handle" />
+    </div>
+  );
   const metadata = node.metadata ?? {};
   const kindLabel = node.type === "workarea" ? "生产单元" : node.type === "operator" ? "Operator" : "Machine";
   const secondary =
@@ -985,7 +998,7 @@ function CanvasView({
             defaultViewport={saved.viewport}
             minZoom={0.35}
             maxZoom={1.8}
-            fitView={filtered}
+            fitView={filtered || Boolean(graph.metadata?.productionView && !layout.graphs?.[graphKey(graph)])}
             fitViewOptions={{ maxZoom: 1, padding: 0.2 }}
             nodesConnectable={Boolean(editor)}
             edgesReconnectable={Boolean(editor)}
@@ -1025,8 +1038,7 @@ function CanvasView({
           物料流转
         </span>
         <span>
-          <i className="legend-line condition" />
-          条件表达
+          {graph.metadata?.productionView ? <><i className="legend-line binding" />主 Machine 绑定</> : <><i className="legend-line condition" />条件表达</>}
         </span>
         {graph.scope === "factory" && graph.edges.some((edge) => edge.metadata?.factory_link === true) && (
           <span><i className="legend-line factory-trigger" />完成后启动</span>
@@ -1796,7 +1808,7 @@ function BusinessRunDetails({
         </div>
       )}
       {loading && <LoadingIndicator label="正在读取运行详情…" />}
-      <RunWorkLog systemId={businessSystemId} runId={run.id} units={latest.units ?? []} active={["queued", "running"].includes(latest.status)} />
+      <RunWorkLog key={run.id} systemId={businessSystemId} runId={run.id} units={latest.units ?? []} active={["queued", "running"].includes(latest.status)} />
       {latest.units?.map((unit) => {
         const waiting = unit.status === "waiting_resources";
         const canShowWait = waiting || unit.status === "failed" || unit.status === "blocked";
@@ -1804,7 +1816,7 @@ function BusinessRunDetails({
         const matchesAttempt = unitDiagnosis?.attempt === undefined || unit.attempt === undefined || unitDiagnosis.attempt === unit.attempt;
         const wait = canShowWait && matchesAttempt ? unitDiagnosis?.wait : undefined;
         const waitsForForeman = waiting && (unit.error === "waiting-foreman-action" || wait?.code === "waiting-foreman-action");
-        const unitKind = wait?.unitKind === "operator" || unit.unitId.endsWith(":operator") ? "Operator"
+        const unitKind = wait?.unitKind === "operator" || unitDiagnosis?.frozenPrimaryMachineId || unit.unitId.endsWith(":operator") ? "Operator"
           : wait?.unitKind === "machine" || unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
         const activity = waitsForForeman ? "等待厂长处理"
           : unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度"
@@ -1830,6 +1842,18 @@ function BusinessRunDetails({
               <span>工位状态</span>
               <strong>{activity}</strong>
             </div>
+            {unitDiagnosis?.frozenPrimaryMachineId && <div className="context-line">
+              <span>本次运行的主 Machine</span><strong className="breakable">{unitDiagnosis.frozenPrimaryMachineId}</strong>
+            </div>}
+            {unitDiagnosis?.currentPrimaryMachineId && unitDiagnosis.currentPrimaryMachineId !== unitDiagnosis.frozenPrimaryMachineId &&
+              <div className="context-line"><span>当前主 Machine</span><strong className="breakable">{unitDiagnosis.currentPrimaryMachineId}</strong></div>}
+            {unitDiagnosis?.replacementRunId && <div className="context-line">
+              <span>重建后的运行</span><strong className="breakable">{unitDiagnosis.replacementRunId}</strong>
+            </div>}
+            {unitDiagnosis?.rebuiltFrom && <div className="context-line">
+              <span>原运行</span><strong className="breakable">{unitDiagnosis.rebuiltFrom}</strong>
+            </div>}
+            {unitDiagnosis?.frozenDesign && <RunDesign summary={unitDiagnosis.frozenDesign} />}
             {unit.sessionId && (
               <div className="context-line">
                 <span>运行会话</span>
@@ -2599,6 +2623,8 @@ function NodeDetail({
   const inputAssets = auditAssets.filter((asset) => asset.record_type === "material");
   const outputAssets = auditAssets.filter((asset) => asset.record_type !== "material");
   const auditAssetsForNode = operator ? inputAssets : machine ? auditAssets : [];
+  const entityId = machine && node.production ? node.production.station.machineId : node.id;
+  const production = node.production && graph.metadata?.productionView;
   return (
     <aside className="detail-panel node-detail-panel">
       <button className="icon-button" onClick={onClose} aria-label="关闭节点详情">
@@ -2611,9 +2637,9 @@ function NodeDetail({
           label={`@引用此 ${operator ? "Operator" : machine ? "Machine" : "生产单元"} 向厂长提意见`}
           reference={{
             kind: node.type,
-            id: node.id,
+            id: entityId,
             label: node.label,
-            summary: `${node.type} (${statusLabel(node.status, locale)}) · ${display(metadata.project, "")}`,
+            summary: `${node.type} (${statusLabel(node.status, locale)}) · ${node.production?.station.purpose ?? display(metadata.project, "")}`,
             businessSystemId: referenceSystemId,
           }}
           onAsk={onAskForeman}
@@ -2623,8 +2649,9 @@ function NodeDetail({
       <div className="detail-status">
         <span className={`status-dot ${statusTone(node.status)}`} />
         <strong>{statusLabel(node.status, locale)}</strong>
-        <small>{statusLabel(metadata.recent_status, locale, "最近状态待观测")}</small>
+        {!production && <small>{statusLabel(metadata.recent_status, locale, "最近状态待观测")}</small>}
       </div>
+      {production ? <ProductionDetails graph={graph} node={node} view={production} locale={locale} /> : <>
       <div className="context-line">
         <span>输入</span>
         <strong>{display(metadata.inputs, inputAssets.length ? `${inputAssets.length} 项已登记物料` : "未声明")}</strong>
@@ -2645,6 +2672,7 @@ function NodeDetail({
           </div>
         </>
       )}
+      </>}
       {operator && (
         <>
           {node.operatorBinding ? (
@@ -2672,14 +2700,14 @@ function NodeDetail({
               </button>
             </div>
           )}
-          <div className="context-line">
+          {!production && <><div className="context-line">
             <span>职责</span>
             <strong>{display(metadata.project, "由 Operator 与 Foreman 管理")}</strong>
           </div>
           <div className="context-line">
             <span>交付判断</span>
             <strong>{display(metadata.delivery, "未声明")}</strong>
-          </div>
+          </div></>}
           {scriptSource && (
             <section className="detail-section operator-script-section">
               <div className="operator-script-heading">
@@ -2708,7 +2736,7 @@ function NodeDetail({
           )}
         </>
       )}
-      {machine && (
+      {machine && !production && (
         <>
           <div className="context-line">
             <span>真实 Machine</span>
@@ -2809,7 +2837,7 @@ function NodeDetail({
         <div className="semantic-list">
           <div className="context-line">
             <span>节点标识</span>
-            <strong className="mono breakable">{node.id}</strong>
+            <strong className="mono breakable">{entityId}</strong>
           </div>
           <div className="context-line">
             <span>所属图层</span>
@@ -2840,6 +2868,7 @@ function ComposePage({
   bootstrap,
   locale,
   graph,
+  canvasGraph,
   scope,
   factoryRunFilter,
   visibleFactoryNodeIds,
@@ -2878,6 +2907,7 @@ function ComposePage({
   bootstrap: Bootstrap;
   locale: Locale;
   graph: Graph;
+  canvasGraph: Graph;
   scope: Scope;
   factoryRunFilter: FactoryRunFilter;
   visibleFactoryNodeIds?: ReadonlySet<string>;
@@ -3068,7 +3098,7 @@ function ComposePage({
           key={graphKey(graph)}
           locale={locale}
           loadingLabel={t(locale, "canvasLoading")}
-          graph={editor?.graph ?? graph}
+          graph={editor?.graph ?? canvasGraph}
           layout={layout}
           onLayout={onLayout}
           onSelect={onSelect}
@@ -4740,7 +4770,9 @@ export function App(): ReactElement {
         updateOperatorNode(eventData.unitId, eventData.binding as OperatorBindingView);
         return;
       }
-      if (type === "business-unit.script.changed" && eventData?.businessSystemId === activeWorkarea.current) {
+      if (activeWorkarea.current && (["business.resource.revoked", "business.resource.bound"].includes(type) ||
+        ["business-unit.script.changed", "business-unit.machine.published", "business-unit.machine.workflow.rolled-back"].includes(type)
+        && eventData?.businessSystemId === activeWorkarea.current)) {
         setWorkareaRevision((revision) => revision + 1);
         return;
       }
@@ -5059,6 +5091,7 @@ export function App(): ReactElement {
   // A workarea bootstrap contains only that unit's slice of the factory.
   const factoryGraph = scope === "factory" && !scopeReady ? null : bootstrap?.graph.factory ?? null;
   const activeGraph = scope === "factory" ? factoryGraph : workareaGraph?.id === workarea ? workareaGraph : null;
+  const canvasGraph = useMemo(() => activeGraph && productionCanvas(activeGraph), [activeGraph]);
   const canvasLoadError = scope === "factory" ? error : workareaLoadError;
   const visibleFactoryNodeIds = useMemo(() => {
     if (!factoryGraph || scope !== "factory" || factoryRunFilter === "all") return undefined;
@@ -5067,7 +5100,7 @@ export function App(): ReactElement {
       .map(({ id }) => id));
   }, [factoryGraph, factoryRunFilter, scope]);
   const selectedNode = selected && (!visibleFactoryNodeIds || visibleFactoryNodeIds.has(selected.id))
-    ? activeGraph?.nodes.find((node) => node.id === selected.id) ?? null : null;
+    ? canvasGraph?.nodes.find((node) => node.id === selected.id) ?? null : null;
   const visibleSelectedFactoryNodeIds = useMemo(() => visibleFactoryNodeIds
     ? selectedFactoryNodeIds.filter((id) => visibleFactoryNodeIds.has(id))
     : selectedFactoryNodeIds, [selectedFactoryNodeIds, visibleFactoryNodeIds]);
@@ -5430,6 +5463,7 @@ export function App(): ReactElement {
             bootstrap={bootstrap}
             locale={locale}
             graph={activeGraph}
+            canvasGraph={canvasGraph ?? activeGraph}
             scope={scope}
             factoryRunFilter={factoryRunFilter}
             visibleFactoryNodeIds={visibleFactoryNodeIds}

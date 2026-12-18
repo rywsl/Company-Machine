@@ -35,7 +35,31 @@ export interface GraphNode {
   status?: string;
   metadata?: Record<string, unknown>;
   operatorBinding?: OperatorBindingView;
+  production?: { station: ProductionStation; machine?: ProductionMachine };
 }
+
+type ProductionResource = { name: string; kind: "browser_account" | "secret" | "machine"; machineId?: string };
+type ProductionPort = { id: string; label: string; kind?: string; required: boolean };
+export type ProductionStation = {
+  id: string; operatorId: string; operatorName?: string; operatorStatus?: string;
+  machineId: string; purpose: string; ready: boolean; problem?: string; agentOnlyReason?: string;
+  design?: { rationale: string; failurePolicy: string; validation: string; changeNote: string };
+  inputs: ProductionPort[];
+  outputs: (ProductionPort & { phaseKey?: string; acceptance: unknown[] })[];
+  resources: ProductionResource[];
+  skills: { name: string; version: string }[];
+};
+export type ProductionMachine = {
+  id: string; name: string; status: string; kind: "authored" | "browser" | "other";
+  usage?: string; version?: string; tools: string[]; resources: ProductionResource[];
+};
+export type ProductionView = { revisionId: string; stations: ProductionStation[]; machines: ProductionMachine[] };
+export type FrozenDesign = {
+  name: string; purpose: string; revisionId: string; design?: ProductionStation["design"];
+  automation?: { agentOnlyReason?: string };
+  inputs: { portId: string; required: boolean }[];
+  outputs: { portId: string; required: boolean; requiredFiles?: string[] }[];
+};
 
 export interface GraphEdge {
   id: string;
@@ -53,7 +77,7 @@ export interface Graph {
   title: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
-  metadata?: Record<string, unknown> & { inputParameters?: BusinessRunParameter[] };
+  metadata?: Record<string, unknown> & { inputParameters?: BusinessRunParameter[]; productionView?: ProductionView };
 }
 
 export interface EventRecord {
@@ -118,7 +142,8 @@ export interface RunWorkEvent {
   unitRunId: string;
   at: string;
   phase: "started" | "finished";
-  type: "tool" | "script" | "machine";
+  type: "tool" | "script" | "machine" | "message";
+  attempt?: number;
   sessionId?: string;
   callId?: string;
   name?: string;
@@ -212,7 +237,8 @@ export interface BusinessRunWait {
 }
 
 export interface BusinessRunDiagnosis {
-  units: Array<{ id: string; attempt?: number; wait?: BusinessRunWait; dispatchHistory?: Array<{ seq?: number; type: string; status?: string; phase?: string;
+  units: Array<{ id: string; attempt?: number; frozenPrimaryMachineId?: string; currentPrimaryMachineId?: string;
+    replacementRunId?: string; rebuiltFrom?: string; frozenDesign?: FrozenDesign; wait?: BusinessRunWait; dispatchHistory?: Array<{ seq?: number; type: string; status?: string; phase?: string;
     attempt?: number | null; requestedRuntime?: string; selectedProfileId?: string | null; effectiveModel?: string; reason?: string; officialSessionId?: string; credentialGrant?: string }> }>;
 }
 
