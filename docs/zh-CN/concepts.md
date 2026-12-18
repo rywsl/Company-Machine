@@ -43,6 +43,8 @@
 
 ## 为什么 Operator 回答完成后，下游还没有启动
 
+浏览器授权记录仍在时，原标签页也可能已经关闭或离开授权站点。工作日志会保留具体的访问错误。需要重新确认时，请通过原任务的授权卡操作。遇到明确的风险停止，系统会保留停止条件，不会改用其他标签页继续访问。
+
 搭建时可以先登记生产单元。请厂长在启动前核对 `business.architecture.validate` 返回的 `machineReadiness`。如果提示主 Machine 不可用，请先发布自编 Machine，再将发布返回的标识填入单元的 `primaryMachineId`。如果提示缺少产物类型，请核对生产工具实际返回的产物和 `productKinds`。仅能操作网页的 Machine 可以协助采集，业务产物仍需由主 Machine 登记交付。
 
 项目自动登记的 Machine 可能仅用于准备来源。首次发布自编 Machine 时，厂长调用 `business.machine.publish` 并省略 `unitId`，再用 `business.graph` 绑定返回的标识。改绑后请发起新运行，重试旧运行会继续使用原来的主 Machine。更新已发布的同一台 Machine 时，可传入原标识，保留各单元仍需的产物类型。

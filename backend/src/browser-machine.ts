@@ -376,7 +376,7 @@ export class BrowserMachineRuntime {
   }
 
   async operatorSession(op: string, args: Record<string, unknown>, caller: Context["caller"], active: () => Promise<boolean>, vision?:AttemptBrowserVision) {
-    const unavailable = () => failed("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有此登录会话的有效授权");
+    const unavailable = (reason = "当前 Operator 没有此登录会话的有效授权") => failed("BROWSER_SESSION_UNAVAILABLE", reason);
     if (!await active()) throw unavailable();
     const { sql, parameters } = this.sessions(caller);
     if (op === "browser.session.list") {
@@ -411,16 +411,26 @@ export class BrowserMachineRuntime {
     await check();
     if (op === "browser.session.capabilities" || op === "browser.capabilities") return browserCapabilities(this.browser as ManagedBrowser, "browser.session");
     let onGrantedOrigin = false;
+    let tabMissing = false;
     try {
       const tab = await this.browser.openTab(accountId,undefined,tabId,true);
       onGrantedOrigin = new URL(tab.url).origin === origin;
     } catch (error) {
       if ((error as {code?:string}).code !== "BROWSER_TAB_MISSING") throw error;
+      tabMissing = true;
     }
     if (!onGrantedOrigin) {
-      if (manuallyConfirmed) throw unavailable();
+      // Reveal tab state only to the still-authorized caller. Never switch a manually
+      // confirmed grant to an unconfirmed sibling, even on the same site.
+      await check();
+      if (manuallyConfirmed) throw unavailable(tabMissing
+        ? "原授权标签页已关闭或丢失。需要重新确认登录会话。"
+        : "原授权标签页已离开获准站点。需要重新确认登录会话。");
       const verified = await this.recoverSessionTab(row,spec,check);
-      if (!verified) throw unavailable();
+      if (!verified) {
+        await check();
+        throw unavailable("没有找到能重新验证登录状态的授权标签页。需要重新确认登录会话。");
+      }
       tabId = verified;
     }
     await check();

@@ -589,7 +589,18 @@ test("Operator uses a manually confirmed business tab without a verification sel
     await expect(call("browser.session.step",{sessionId,action:{type:"navigate",url:entry}})).rejects.toHaveProperty("code","BROWSER_MACHINE_INVALID");
 
     page.tabs.get(tabId)!.url = entry;
-    await expect(call("browser.session.observe",{sessionId})).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    await expect(call("browser.session.observe",{sessionId})).rejects.toMatchObject({
+      code: "BROWSER_SESSION_UNAVAILABLE", message: expect.stringContaining("离开获准站点"),
+    });
+    const original = page.tabs.get(tabId)!;
+    page.tabs.delete(tabId);
+    expect(await call("browser.session.list")).toMatchObject(expected);
+    await expect(call("browser.session.observe",{sessionId})).rejects.toMatchObject({
+      code: "BROWSER_SESSION_UNAVAILABLE", message: expect.stringContaining("关闭或丢失"),
+    });
+    expect(page.tabs.has(tabId)).toBe(false);
+    expect(page.clicks()).toBe(1);
+    page.tabs.set(tabId, original);
     store.db.query("UPDATE browser_authorizations SET config=? WHERE id=?")
       .run(JSON.stringify({...config,match:{origin,pathPrefix:"/shipping",selector:"#receipt"}}),sessionId);
     await expect(call("browser.session.observe",{sessionId})).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");

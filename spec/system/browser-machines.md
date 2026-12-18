@@ -42,7 +42,7 @@
 | `business.machine.browser.publish` | 厂长登记项目、名称、账号、入口、访问范围和可选流程。用 `business.resource.bind` 绑定 `browser_account`，跨系统调用还要核对 `machine` 访问授权 |
 | `machine.list`、`machine.call` | 查询可调用的 Machine，执行或恢复原调用 |
 | `machine.browser.observe`、`step`、`repair` | 在当前调用的标签页观察、执行一个业务步骤或提交最终验证条件 |
-| `browser.session.list`、`observe`、`step` | 在已验证授权的原标签页工作。撤销后移除会话并拒绝操作 |
+| `browser.session.list`、`observe`、`step` | 列表仅代表授权记录。操作时复查授权和原标签页，区分已关闭、离开授权来源或无法复核。人工确认的会话不得切换到同站其他标签页。撤销后移除会话并拒绝操作 |
 | `machine.browser.captcha`、`browser.session.captcha` | 仅处理当前可见验证区域，不能替代普通业务操作 |
 | `browser.authorization.step`、`browser.authorization.present` | 观察登录页面并将已核验的可见控件提供给授权卡 |
 | `browser.authorization.start` | 厂长可在当前普通浏览器资源申请轮次内用 `mode=web` 发起网页授权。项目、信号和绑定名必须匹配该申请 |
@@ -107,6 +107,7 @@
 - 验收：`backend/tests/browser-machine.test.ts#keeps an already dispatched action uncertain across a captcha pause and resumes after the receipt`
 - 验收：`backend/tests/browser-machine.test.ts#hands over a page change, verifies the agent's actual steps, promotes the recipe, and replays success without clicking again`
 - 验收：`backend/tests/browser-machine.test.ts#Operator resumes the exact verified tab and loses that session after revocation`
+- 验收：`backend/tests/browser-machine.test.ts#Operator uses a manually confirmed business tab without a verification selector`
 - 验收：`backend/tests/browser-machine.test.ts#async Operator mailbox lists and calls a cross-system browser Machine only with both bindings`
 - 验收：`backend/tests/browser-authorization.test.ts#an Agent's semantic card binds observed controls to one document and a single click`
 - 验收：`backend/tests/browser-captcha.test.ts#captcha scan normalization keeps CSS geometry and redacts page copy`
