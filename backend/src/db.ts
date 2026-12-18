@@ -4280,8 +4280,15 @@ export class SqliteStore {
     return Boolean(this.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(id, claimToken));
   }
 
-  touchForemanMessage(id: string): void {
-    this.db.query("UPDATE foreman_outbox SET last_event_at=? WHERE id=? AND status='claimed'").run(this.timestamp(), id);
+  touchForemanClaim(id: string, claimToken: string, activity = false): boolean {
+    const at = this.timestamp();
+    // A heartbeat keeps ownership, but it is not a new conversation event.
+    const updated = activity
+      ? this.db.query("UPDATE foreman_outbox SET claimed_at=?,last_event_at=? WHERE id=? AND status='claimed' AND claim_token=?")
+        .run(at, at, id, claimToken)
+      : this.db.query("UPDATE foreman_outbox SET claimed_at=? WHERE id=? AND status='claimed' AND claim_token=?")
+        .run(at, id, claimToken);
+    return Boolean(updated.changes);
   }
 
   recordForemanRuntimeBlock(id: string, reason: string, executionMode: NonNullable<HarnessProfile["executionMode"]>): Event | undefined {

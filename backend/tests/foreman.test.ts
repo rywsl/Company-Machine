@@ -854,6 +854,8 @@ test("fences a stale Foreman claim after a replacement worker takes over", () =>
     expect(app.store.claimForemanMessage(queued.id, "old-claim")?.status).toBe("claimed");
     app.store.db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL WHERE id=?").run(queued.id);
     expect(app.store.claimForemanMessage(queued.id, "new-claim")?.status).toBe("claimed");
+    expect(app.store.touchForemanClaim(queued.id, "old-claim", true)).toBe(false);
+    expect(app.store.touchForemanClaim(queued.id, "old-claim")).toBe(false);
     expect(app.store.completeForemanMessage(queued.id, "old-claim")).toBeUndefined();
     expect(app.store.completeForemanMessage(queued.id, "new-claim")?.status).toBe("done");
   } finally {
@@ -2214,6 +2216,69 @@ describe("Foreman official Harness dispatch", () => {
       app.recoverQueuedWork();
       expect(app.store.getForemanMessage(envelope.id)?.status).toBe("queued");
       expect(app.store.eventsAfter().map(({ type }) => type)).toContain("foreman.message.requeued");
+    } finally {
+      app.stop();
+    }
+  });
+
+  test("durable recovery leaves a long running Foreman session with recent replies in place", async () => {
+    const clock = new FakeClock();
+    let launches = 0;
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", clock, foreman: {
+      spawn: () => {
+        launches++;
+        clock.advance(86401);
+        return fakeProcess([
+          JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "核对完本轮原页和回执。" } }),
+          JSON.stringify({ type: "turn.completed" }),
+        ]);
+      },
+    } });
+    try {
+      app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
+      const { id } = app.store.queueForemanMessage("long-running", "核对本轮结果");
+      const observations: string[] = [];
+      app.events.subscribe(({ type }) => {
+        if (type !== "foreman.reply.delta") return;
+        app.recoverQueuedWork();
+        observations.push(app.store.getForemanMessage(id)!.status);
+      });
+      await app.foreman.dispatch(id);
+      expect(observations).toEqual(["claimed"]);
+      expect(app.store.getForemanMessage(id)?.status).toBe("done");
+      expect(launches).toBe(1);
+      expect(app.store.eventsAfter().some(event => event.type === "foreman.message.requeued")).toBe(false);
+    } finally {
+      await app.foreman.close();
+      app.stop();
+    }
+  });
+
+  test("long Foreman turns keep the current claim across activity and quiet tools until the worker stops renewing", () => {
+    const clock = new FakeClock();
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", clock });
+    try {
+      const { id } = app.store.queueForemanMessage("long-turn", "跟进一轮业务验收");
+      expect(app.store.claimForemanMessage(id, "current")?.status).toBe("claimed");
+      const initial = clock.now().toISOString();
+      clock.advance(901);
+      expect(app.store.touchForemanClaim(id, "current", true)).toBe(true);
+      const activeAt = clock.now().toISOString();
+      app.recoverQueuedWork();
+      expect(app.store.getForemanMessage(id)).toMatchObject({ status: "claimed", startedAt: initial, lastEventAt: activeAt });
+      clock.advance(901);
+      expect(app.store.touchForemanClaim(id, "current")).toBe(true);
+      app.recoverQueuedWork();
+      expect(app.store.getForemanMessage(id)).toMatchObject({
+        status: "claimed", startedAt: initial, claimedAt: clock.now().toISOString(), lastEventAt: activeAt,
+      });
+      expect(app.store.eventsAfter().filter(event => event.type === "foreman.message.requeued")).toHaveLength(0);
+      clock.advance(86401);
+      app.recoverQueuedWork();
+      expect(app.store.getForemanMessage(id)?.status).toBe("queued");
+      expect(app.store.touchForemanClaim(id, "current")).toBe(false);
+      app.recoverQueuedWork();
+      expect(app.store.eventsAfter().filter(event => event.type === "foreman.message.requeued")).toHaveLength(1);
     } finally {
       app.stop();
     }
