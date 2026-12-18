@@ -7,6 +7,7 @@ import { AttemptBrowserVision } from "./browser-vision";
 import { FactoryError } from "./legacy/errors";
 import { operatorLoginArguments, operatorLoginOperation } from "./operator-browser-login";
 import machineClient from "./operator-machine-client.mjs" with { type: "text" };
+import operatorSkill from "../../skills/mao-operator/SKILL.md" with { type: "text" };
 import type { PlatformLocale } from "./platform-settings";
 import { machineDevelopmentOperations } from "./machine-development";
 import type { OperatorTools } from "./operator-tools";
@@ -58,6 +59,8 @@ const CONTRACTS: Record<string, string> = {
     "Call browser.session.capabilities with sessionId from browser.session.list, or machine.browser.capabilities with machineId. Follow the returned actions and required fields. For a paused Machine keep requestId and input from machine.call.",
     "Session operations: " + [...sessionBrowserActions].join(", "),
     "Machine operations: " + [...machineBrowserActions].join(", "),
+    "Import browserPage from machine.mjs. Use browserPage({sessionId}) for an authorized session or browserPage({machineId,requestId,input}) for a paused Machine. The page supports capabilities(), step(action), snapshot(), evaluate(expression), waitFor(selector,{timeoutMs}), screenshot() and watch(handler).",
+    "page.batch(actions) runs 1 to 16 actions on the same target and returns {results,durationsMs,durationMs}. Dispatch window 30s, results up to 768 KiB. Include {type:'snapshot'} or {type:'script',expression} where useful. Keep the correct session or Machine step shape and receipts. Batches stop on errors. Check receipts before repeating any uncertain write.",
     "For research, call browser.research.open with a public HTTPS url and optionally accountId from factory.resources when a logged-in workbench account is required. Use the returned sessionId with browser.research.observe, browser.research.step and browser.research.screenshot. Supported steps include the common actions plus CDP and script commands within the public origin scope. Close the session with browser.research.close when finished. Research reuses the Browser Workbench Chrome instance and selected account profile, while its tab remains protected by an Operator lease.",
     "For a native-resolution image, pass screenshot:true to browser.session.observe or machine.browser.observe. Read attachment.path relative to MAO_OPERATOR_MAILBOX. Images are private to this attempt. The response also includes coordinateSpace for full-viewport screenshots.",
     "Import mountVisualWatcher from machine.mjs in your sandbox. Pass {sessionId} or {machineId,requestId,input}, and your own async handler. The handler receives {screenshot,notify,request,watchId,sequence}. It may load code from a mounted version of a project, retain state, inspect the image, or call a granted Machine. screenshot() returns a local PNG path. notify(message) writes a private notice for the Operator. Use watch.notices({signal}) to receive notifications and await watch.close() to detach.",
@@ -71,14 +74,7 @@ const CONTRACTS: Record<string, string> = {
     "Business output files belong to a Machine. Do not write MAO_OPERATOR_OUTPUT_DIR, submit staged product files, or emit mao.record.",
     "Use a published Machine for business capabilities. Keep the Operator focused on selecting a tool, passing input, handling signals and checking the Machine result.",
   ].join("\n"),
-  "skills.md": [
-    "# Operator skills",
-    "Begin by reading operator-skills.json in MAO_PLATFORM_CONTRACT_ROOT when it exists. It lists the current pinned skill version, when it applies, and its files.",
-    "Use a matching skill for the task. During a trial, give the pinned Bun program its own shell tool call so the Harness returns its exit code. Prepare stdin in a file first if needed, then run bun with the mounted program and file redirection. Validate and submit the output in a later call. Read a guidance-only version directly with cat.",
-    "After reporting blockers, use operator.skill.save for reusable guidance with key, summary, applicability and files [{path,content}]. Use SKILL.md or lowercase relative file names, for example main.ts. Never delay a user login request to save a skill. Use placeholders for people, secrets and run-specific inputs.",
-    "operator.skill.list shows local history and verification. operator.skill.rollback takes expectedVersionId and expectedGeneration from the listed head.",
-    "operator.skill.catalog shows versions published to this business system. operator.skill.adopt takes versionId and an optional local key and proposes a local trial.",
-  ].join("\n"),
+  "skills.md": operatorSkill.trimEnd(),
   "message-port.md": [
     "# Operator message port",
     "",
@@ -235,6 +231,8 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
         }
       }
       if (active && machines && (machineDevelopmentOperations.has(op) || ["operator.task.get", "machine.list", "machine.call", "machine.exec", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
+        "operator.script.start", "operator.script.status", "operator.script.logs", "operator.script.result", "operator.script.resume", "operator.script.pause",
+        "operator.script.stop", "operator.script.progress", "operator.script.checkpoint", "operator.script.put", "operator.script.get",
         "machine.browser.watch", "machine.browser.captcha", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
         "browser.research.open", "browser.research.observe", "browser.research.step", "browser.research.screenshot", "browser.research.close",
         "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op)
@@ -242,6 +240,9 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
         try {
           return { id, ok: true, result: await machines(op, args, id, vision), error: null };
         } catch (error) {
+          if (op.startsWith("operator.script.") && error instanceof Error && /^OPERATOR_SKILL_[A-Z_]+$/.test(error.message)) {
+            return { id, ok: false, result: null, error: { code: error.message, message: "请检查本次工位固定的技能版本、已保存的程序和入口" } };
+          }
           if (!(error instanceof FactoryError)) throw error;
           return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
         }
@@ -267,7 +268,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
     },
   }, { responseMode: 0o644, waitOperations:["browser.watch.next","browser.watch.nextNotice"],
     afterResponse: (command, response) => {
-      if (response.ok && (command.op === "operator.signal" || command.op === operatorLoginOperation &&
+      if (response.ok && (command.op === "operator.signal" || [operatorLoginOperation, "operator.script.start", "operator.script.resume"].includes(command.op) &&
           (response.result as {accepted?:boolean})?.accepted)) afterSignal?.();
     },
   });
