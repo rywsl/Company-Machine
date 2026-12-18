@@ -19,6 +19,7 @@ type RecoveryRow = {
 export type RunRecovery = {
   phase: "processing" | "verifying" | "waiting" | "needs_input" | "unresolved" | "verified" | "cancelled";
   replacementRunId?: string;
+  recheckCancelled?: true;
 };
 
 // Project live execution evidence separately from the immutable status of the failed run.
@@ -34,7 +35,10 @@ export function recoveryState(row: RecoveryRow): RunRecovery {
   }
   if (row.action_payload) {
     const wait = JSON.parse(row.action_payload)?.externalWait;
-    if (wait && wait.inboxId === row.inbox_id && !wait.wokenAt && !wait.cancelledAt) return { ...link, phase: "waiting" };
+    if (wait && wait.inboxId === row.inbox_id && !wait.wokenAt) {
+      if (wait.cancelledAt) return { ...link, phase: "unresolved", recheckCancelled: true };
+      return { ...link, phase: "waiting" };
+    }
   }
   return { ...link, phase: "unresolved" };
 }
@@ -94,8 +98,9 @@ export async function operatorAttention<T extends SignalView>(db: StateDatabase 
 
 export async function runRecoveryWindow(db: StateDatabase | AsyncStateDatabase,
   page: { items: { id: string; status: string }[]; pinned?: { id: string; status: string } }, projects?: string[]) {
-  const runs = buildInClause([...page.items, ...(page.pinned ? [page.pinned] : [])]
-    .filter(r => r.status === "failed" || r.status === "cancelled").map(r => r.id));
+  const visible = [...page.items, ...(page.pinned ? [page.pinned] : [])];
+  const running = new Set(visible.filter(r => r.status === "running").map(r => r.id));
+  const runs = buildInClause(visible.filter(r => r.status === "failed" || r.status === "cancelled" || running.has(r.id)).map(r => r.id));
   const scope = buildInClause(projects ?? []);
   const result = new Map<string, RunRecovery>();
   if (!runs.params.length || projects && !scope.params.length) return result;
@@ -108,6 +113,10 @@ export async function runRecoveryWindow(db: StateDatabase | AsyncStateDatabase,
     .all(...runs.params, ...scope.params);
   const priority = { verified: 0, cancelled: 1, verifying: 2, processing: 3, waiting: 4, unresolved: 5, needs_input: 6 };
   for (const row of rows) {
+    // A blocked Operator leaves its parent run running. Never project a settled
+    // unit's old fault as the outcome of a still-active multi-unit run.
+    if (running.has(row.run_id) && (row.unit_status !== "waiting_resources" ||
+      !["open", "waiting_human"].includes(row.fault_status))) continue;
     const current = result.get(row.run_id);
     const state = recoveryState(row);
     if (!current || priority[state.phase] > priority[current.phase]) result.set(row.run_id, state);

@@ -313,7 +313,28 @@ async function checkFaultProjection(mode: "sync" | "async") {
       expect(unresolved.dashboard.exceptions).toBe(1);
       expect(unresolved.operator_signals.find((item: { id: string }) => item.id === signal.id)?.internal).toBeUndefined();
       expect(await linked()).toMatchObject({ status: "failed", recovery: { phase: "unresolved" } });
+      const running = { items: [{ id: run.id, status: "running" }] };
+      const setWait = async (inboxId: string, cancelledAt?: string) => {
+        const value = JSON.stringify({ externalWait: { inboxId, cancelledAt } });
+        await store.db.query("UPDATE action_requests SET payload=? WHERE source='operator_signal' AND source_id=?").run(value, signal.id);
+      };
+      const faultInbox = String((await read())?.fault_inbox_id);
+      await setWait(faultInbox);
+      expect(await read()).toMatchObject({ fault_recovery: { phase: "waiting" } });
+      expect((await runRecoveryWindow(store.db, running)).size).toBe(0);
+      await store.db.query("UPDATE unit_runs SET status='waiting_resources' WHERE id=?").run(original.id);
+      expect((await runRecoveryWindow(store.db, running)).get(run.id)).toEqual({ phase: "waiting" });
+      const cancelledAt = new Date().toISOString();
+      await setWait("previous-inbox", cancelledAt);
+      expect((await runRecoveryWindow(store.db, running)).get(run.id)).toEqual({ phase: "unresolved" });
+      await setWait(faultInbox, cancelledAt);
+      const cancelled = { phase: "unresolved", recheckCancelled: true };
+      expect((await runRecoveryWindow(store.db, running)).get(run.id)).toEqual(cancelled);
+      expect((await read())?.fault_recovery).toEqual(cancelled);
       await store.db.query("UPDATE operator_faults SET status='resolved' WHERE signal_id=?").run(signal.id);
+      expect((await runRecoveryWindow(store.db, running)).size).toBe(0);
+      expect((await read())?.fault_recovery).toEqual({ phase: "verified" });
+      await store.db.query("UPDATE unit_runs SET status='failed' WHERE id=?").run(original.id);
       expect(await linked()).toMatchObject({ status: "failed", recovery: { phase: "verified" } });
       const updateUnit = store.db.query("UPDATE unit_runs SET attempt=?,error=? WHERE id=?");
       await updateUnit.run(1, "FIXTURE_PRIVATE_ERROR", original.id);
