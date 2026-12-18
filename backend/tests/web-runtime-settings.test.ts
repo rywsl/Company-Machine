@@ -126,6 +126,39 @@ test("factory run history offers input only for the waiting source in both langu
   }
 });
 
+test("Foreman traces localize tool and mailbox states without changing call identity or failures", () => {
+  const { collectForemanTimeline } = fromWeb("./src/components/ForemanCopilotDock.tsx");
+  const { ForemanTrace } = fromWeb("./src/components/ForemanTrace.tsx");
+  const render = (trace: unknown, locale = "zh-CN") => renderToStaticMarkup(createElement(ForemanTrace, { trace, locale }));
+  const tool = { inboxId: "thread", toolCallId: "call-1", toolName: "exec_command" };
+  const start = { id: "start", kind: "foreman.session.tool.started", at: "2026-01-01T00:00:00Z", data: tool };
+  const finish = { id: "end", kind: "foreman.session.tool.finished", at: "2026-01-01T00:00:01Z" };
+  const pending = { ...start, id: "pending", data: { ...tool, toolStatus: "pending" } };
+  expect(render(collectForemanTimeline([pending]).get("thread")[0])).toContain(">待处理<");
+  expect(render(collectForemanTimeline([pending, start]).get("thread")[0])).toContain(">执行中<");
+  for (const [toolStatus, label, failed] of [
+    ["completed", "已完成", false], [undefined, "已完成", false], ["failed", "失败", true],
+    ["denied", "已拒绝", true], ["cancelled", "已取消", false],
+  ] as const) {
+    const end = { ...finish, data: { ...tool, toolStatus } };
+    const traces = collectForemanTimeline([pending, start, end]).get("thread");
+    expect(traces).toHaveLength(1);
+    expect(traces[0]).toMatchObject({ callId: "call-1", at: start.at, completedAt: end.at, failed });
+    const html = render(traces[0]);
+    expect(html).toContain("工具调用: exec_command");
+    expect(html).toContain("耗时 1 秒");
+    expect(html).toContain(`class="trace-status${failed ? " failed" : ""}">${label}<`);
+    expect(render(collectForemanTimeline([end]).get("thread")[0])).toContain(`>${label}<`);
+    if (toolStatus === "completed") expect(render(traces[0], "en-US")).toContain(">Completed<");
+  }
+  const mailbox = (data: object) => render(collectForemanTimeline([{
+    id: "mail", kind: "foreman.mailbox.op", data: { inboxId: "thread", op: "management.help", ...data },
+  }]).get("thread")[0]);
+  expect(mailbox({ ok: true, effect: "read" })).toContain(">已查询<");
+  expect(mailbox({ ok: true, effect: "pending" })).toContain(">已受理<");
+  expect(mailbox({ ok: false, code: "FOREMAN_PLAN_READ_ONLY" })).toContain('class="trace-status failed" title="FOREMAN_PLAN_READ_ONLY">失败<');
+});
+
 const chrome = process.env.MAO_TEST_CHROME;
 if (chrome) {
   const withPage = async (run: (page: Page, url: string, app: BackendApp) => Promise<void>) => {
@@ -401,6 +434,12 @@ if (chrome) {
     expect(await page.$eval(turn, el => el.textContent)).toContain("开始采集");
     app.events.publish("foreman.reply.delta", { inboxId, text: "，已就绪" });
     await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes("开始采集，已就绪"), {}, turn);
+    const tool = { inboxId, toolName: "exec_command", toolCallId: "call-1" };
+    const toolStatus = `${turn} .foreman-timeline-tool .trace-status`;
+    app.events.publish("foreman.session.tool.started", { ...tool, toolStatus: "in_progress" });
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent === "执行中", {}, toolStatus);
+    app.events.publish("foreman.session.tool.finished", { ...tool, toolStatus: "completed" });
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent === "已完成", {}, toolStatus);
     app.events.publish("foreman.mailbox.op", { inboxId, op: "project.register", effect: "written", ok: true });
     for (const event of app.store.finishForemanTurn(inboxId, { reply: { body: "开始采集，已就绪", metadata: {} } })) {
       app.events.notifyCommitted(event);
@@ -413,6 +452,8 @@ if (chrome) {
     await page.waitForSelector(".foreman-history-navigation");
     await page.waitForSelector(`${turn} .foreman-timeline-traces`);
     expect(await page.$eval(turn, el => el.textContent)).toContain("project.register");
+    expect(await page.$$eval(toolStatus, nodes => nodes.map(node => node.textContent))).toEqual(["已完成"]);
+    expect(await page.$eval(`${turn} .foreman-timeline-mailbox .trace-status`, el => el.textContent)).toBe("已写入");
     const sent = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/web/talk");
     await page.click(".talk-form .composer-submit");
     const response = await sent;

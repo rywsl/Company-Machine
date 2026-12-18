@@ -1,10 +1,47 @@
 import { expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MentionPicker } from "../src/components/MentionPicker";
+import { ReferenceChipBar } from "../src/components/ReferenceChipBar";
 import { createForemanDraft } from "../src/foreman-draft";
+import type { Locale } from "../src/i18n";
+import type { Graph } from "../src/types";
 
 const source = { kind: "workarea", id: "a", label: "生产单元 A" };
 const message = { id: "first", role: "user", body: "旧对话", metadata: { business_system_id: "a" } };
 const history = { foremanTurn: { id: "old", messageId: "first", status: "done" as const, cancellable: false },
   message, messages: [message], retryAvailable: false };
+
+test("mention and reference labels follow the locale without translating user text or reference data", () => {
+  const node = { type: "workarea" as const, group: "factory", position: { x: 0, y: 0 }, status: "completed" };
+  const graph: Graph = {
+    scope: "factory", id: "factory", title: "工厂", edges: [],
+    nodes: [
+      { ...node, id: "a", label: "示例 A" },
+      { ...node, id: "b", label: "示例 B", metadata: { brief: "completed" } },
+    ],
+  };
+  const references = [source, { kind: "human_action", id: "b", label: "completed", summary: "completed" },
+    { kind: "extension_kind", id: "c", label: "其他" }];
+  const picker = (locale?: Locale) => renderToStaticMarkup(createElement(MentionPicker, {
+    locale, query: "示例", graph, assets: [], logs: [], onSelect() {}, onClose() {},
+  }));
+  const chips = (locale?: Locale) => renderToStaticMarkup(createElement(ReferenceChipBar, {
+    locale, references, onRemove() {},
+  }));
+  const zh = picker();
+  expect(zh).toContain('class="mention-kind">生产单元<');
+  expect(zh).toContain('class="mention-kind">分组<');
+  expect(zh).toContain("示例 A</strong><small>已完成</small>");
+  expect(zh).toContain("示例 B</strong><small>completed</small>");
+  expect(picker("en-US")).toContain('class="mention-kind">Production unit<');
+  expect(chips()).toContain('class="reference-chip-kind">生产单元<');
+  expect(chips()).toContain('class="reference-chip-kind">人工事项<');
+  expect(chips()).toContain('class="reference-chip-kind">extension_kind<');
+  expect(chips()).toContain('class="reference-chip-label">completed<');
+  expect(chips("en-US")).toContain('class="reference-chip-kind">Human action<');
+  expect(references[1]).toEqual({ kind: "human_action", id: "b", label: "completed", summary: "completed" });
+});
 
 test("starting a new session clears the shared draft and history selection only in the current app", () => {
   const draft = createForemanDraft();

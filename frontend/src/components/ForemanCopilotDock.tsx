@@ -23,6 +23,7 @@ import { ApiError, continueForemanSession, getForemanTimeline, pauseForemanTurn,
 import type { WebScope } from "../api";
 import { ForemanHistoryList } from "./ForemanHistoryList";
 import { t } from "../i18n";
+import { statusLabel } from "../status-labels";
 import { ForemanPlanCard, ForemanPlanIcon } from "./ForemanPlanCard";
 import { ForemanTrace, timelineClock, type ForemanTraceDetail, type ForemanTraceItem } from "./ForemanTrace";
 import { foremanPlanMarkdown } from "../../../backend/src/foreman-plan-markdown";
@@ -83,7 +84,7 @@ type ForemanTimelineItem = (ForemanTraceItem | {
   at?: string;
 }) & { seq?: number };
 
-function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelineItem[]> {
+export function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelineItem[]> {
   const byInbox = new Map<string, ForemanTimelineItem[]>();
   for (const log of logs) {
     const data = log.data ?? {};
@@ -108,9 +109,9 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
         id: log.id,
         seq: log.seq,
         kind: "mailbox",
-        title: `邮箱操作: ${op}${target}`,
-        status: data.ok === false ? String(data.code ?? "失败")
-          : ({ read: "已查询", written: "已写入", blocked: "仍阻塞", pending: "已受理" }[String(data.effect)] ?? "已返回"),
+        title: op + target,
+        status: data.ok === false ? "failed" : String(data.effect ?? "returned"),
+        errorCode: data.ok === false && typeof data.code === "string" ? data.code : undefined,
         at: typeof data.startedAt === "string" ? data.startedAt : undefined,
         completedAt: typeof data.completedAt === "string" ? data.completedAt : log.at,
         detail,
@@ -122,22 +123,22 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
     if (log.kind !== "foreman.session.tool.started" && log.kind !== "foreman.session.tool.finished") continue;
     const toolName = typeof data.toolName === "string" && data.toolName ? data.toolName : "Harness Tool";
     const callId = typeof data.toolCallId === "string" ? data.toolCallId : typeof data.callId === "string" ? data.callId : undefined;
-    const title = `工具调用: ${toolName}`;
     const finished = log.kind === "foreman.session.tool.finished";
-    const status = finished ? String(data.toolStatus ?? "已完成") : "执行中";
+    const status = finished ? String(data.toolStatus ?? "completed") : data.toolStatus === "pending" ? "pending" : "in_progress";
     const failed = status === "failed" || status === "denied";
     const pending = list.find((item): item is ForemanTraceItem =>
-      item.kind === "tool" && item.status === "执行中" &&
-      (callId && item.callId ? callId === item.callId : finished && title === item.title));
+      item.kind === "tool" && (item.status === "in_progress" || item.status === "pending") &&
+      (callId && item.callId ? callId === item.callId : finished && toolName === item.title));
     if (pending) {
       if (detail) pending.detail = {
         ...pending.detail,
         ...detail,
         truncated: pending.detail?.truncated || detail.truncated,
       };
-      if (finished) Object.assign(pending, { status, completedAt: log.at, failed });
+      pending.status = status;
+      if (finished) Object.assign(pending, { completedAt: log.at, failed });
     } else list.push({
-      id: log.id, seq: log.seq, kind: "tool", title, status, callId, detail, failed,
+      id: log.id, seq: log.seq, kind: "tool", title: toolName, status, callId, detail, failed,
       at: finished ? undefined : log.at,
       completedAt: finished ? log.at : undefined,
     });
@@ -191,9 +192,26 @@ function linkedRun(source?: TalkMessage) {
 const queueFaultLabels: Record<string, string> = {
   SESSION_TIMEOUT: "会话超时",
   CONTROL_PLANE_RESTART: "控制面重启",
+  SANDBOX_GRANT_UNSUPPORTED: "沙箱不支持所申请的权限",
+  "official-harness-failed": "Harness 执行失败",
+  "official-harness-did-not-finish": "Harness 未完成执行",
   "official-harness-produced-no-record": "工位未产出记录",
+  "operator-execution-fault": "工位执行故障",
+  "operator-output-gate-ref-unavailable": "工位产出校验引用不可用",
+  "operator-codex-credential-required": "缺少 Codex 凭据",
+  "operator-profile-credential-unavailable": "工位凭据不可用",
+  "operator-credential-delegation-unavailable": "凭据授权不可用",
+  "operator-runtime-unavailable": "工位运行环境不可用",
+  "operator-image-unavailable": "工位镜像不可用",
+  "machine-dispatcher-not-configured": "未配置 Machine 调度器",
   "operator-harness-not-configured": "缺少 Harness 配置",
   "operator-harness-mismatch": "Harness 不匹配",
+  "operator-harness-unsupported": "不支持此 Harness",
+  "operator-harness-ambiguous": "需指定 Harness",
+  "operator-model-invalid": "模型配置无效",
+  "operator-profile-not-configured": "未配置工位参数",
+  "operator-profile-role-mismatch": "配置与工位角色不匹配",
+  "operator-profile-runtime-mismatch": "配置与 Harness 不匹配",
 };
 
 function groupForemanTimeline(items: ForemanTimelineItem[]): ForemanTimelineItem[][] {
@@ -871,7 +889,7 @@ export function ForemanCopilotDock({
               return <li key={key} data-inbox-id={turn?.id}>
                 <div className="queued-session-info">
                   <strong>{view.title}</strong>
-                  <small>{context}</small>
+                  <small title={code}>{context}</small>
                   {runTarget && <button type="button" className="text-button" title={runTarget.runId} onClick={() => onOpenRun(runTarget)}>
                     运行 {runTarget.runId.slice(0, 8)}
                   </button>}
@@ -1016,7 +1034,7 @@ export function ForemanCopilotDock({
                           <details className="foreman-timeline-traces" key={event.id} open={Boolean(group.inboxIds.some((id) => id === respondingInboxId))}>
                             <summary>{label} · {timelineGroup.length} 项</summary>
                             <div className="foreman-timeline-trace-items">
-                              {timelineGroup.map((trace) => trace.kind !== "output" && <ForemanTrace trace={trace} key={trace.id} />)}
+                              {timelineGroup.map((trace) => trace.kind !== "output" && <ForemanTrace trace={trace} locale={locale} key={trace.id} />)}
                             </div>
                           </details>
                         );
@@ -1063,7 +1081,7 @@ export function ForemanCopilotDock({
               )}
               {lastMessage && (
                 <footer className="talk-turn-footer">
-                  {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : pendingUpload ? "等待上传" : turn ? turnStatusLine(turn, lastMessage, group) : lastMessage.state}
+                  {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : pendingUpload ? "等待上传" : turn ? turnStatusLine(turn, lastMessage, group) : statusLabel(lastMessage.state, locale, "")}
                   {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
                   {turn && !selected && appendButton(turn)}
                   {turn?.status === "cancelled" && selected && <>
@@ -1094,6 +1112,7 @@ export function ForemanCopilotDock({
         onDrop={(event) => { event.preventDefault(); setDragActive(false); addAttachments(Array.from(event.dataTransfer.files)); }}
       >
         <ReferenceChipBar
+          locale={locale}
           references={references}
           onRemove={(id, kind) => draft.update({ references: references.filter(item => item.id !== id || item.kind !== kind) })}
           onClear={() => draft.update({ references: [] })}
@@ -1133,7 +1152,7 @@ export function ForemanCopilotDock({
               placeholder={historyCancelled ? "会话已取消" : chatReady ? (appendToInboxId ? "补充当前会话的信息" : "和 Foreman 一起工作") : "先配置厂长 Harness"}
               rows={3}
             />
-            {mentionQuery !== null && <MentionPicker query={mentionQuery} scope={scope} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => draft.update({ input: { text, mentionQuery: null } })} />}
+            {mentionQuery !== null && <MentionPicker locale={locale} query={mentionQuery} scope={scope} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => draft.update({ input: { text, mentionQuery: null } })} />}
           </div>
           <div className="talk-composer-bar">
             <button
