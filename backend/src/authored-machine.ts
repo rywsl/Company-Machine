@@ -376,7 +376,9 @@ export class AuthoredMachineRuntime {
     } : undefined);
     if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
     const selectedTool = tool === undefined ? undefined : definition.tools?.find((item) => item.name === tool);
-    if (tool !== undefined && !selectedTool) throw new FactoryError("AUTHORED_MACHINE_TOOL", "Machine 工具不存在或未授权");
+    if (tool !== undefined && !selectedTool) throw new FactoryError("AUTHORED_MACHINE_TOOL", definition.tools?.length
+      ? "Machine 工具不存在或未授权。请使用目录中声明的 tools[].name，不能用入口文件名代替。"
+      : "此 Machine 未声明命名工具。调用 machine.call 时省略 tool，将业务操作放在 input 中。");
     validateToolSchema(input ?? null, selectedTool?.inputSchema, "AUTHORED_MACHINE_INPUT_SCHEMA", "Machine 工具输入不符合契约");
     const sharedScope = machine.businessSystemId === caller.businessSystemId ? undefined : sharedOutputScope(selectedTool);
     if (sharedScope === "declaration-required" || sharedScope === "caller-project" && !caller.projectId)
