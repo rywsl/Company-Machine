@@ -6,6 +6,9 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 
 ## 2. 依赖
 
+- 实现：`backend/src/operator-faults.ts#recordExecutionFault`
+- 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
+
 - 实现：`backend/src/models.ts#OperatorSignal`
 - 实现：`backend/src/operator-signal.ts#operatorSignalForTurn`
 - 实现：`backend/src/operator-browser-login.ts#operatorLoginSignal`
@@ -45,6 +48,8 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 
 ## 5. 行为
 
+脚本运行中的暂时限流和依赖不可用先由平台定时续跑。程序无法自主恢复时唤醒工位 Agent。工位仍未解决的执行问题用 `operator-execution-fault` 保存原因和处理证据，进入厂长原有的定时复查、重试或取消流程。执行故障轮次禁止通过提问、授权卡或厂长不可用提示把等待转交用户。确有独立登录需求时仍由专用授权流程受理。
+
 1. 按 `dedupeKey` 复用已存在的信号、消息和厂长轮次。纯信息信号仅保留对话与已结束的轮次。需要动作时创建待办，网页登录由平台直接处理，其余请求排队交给厂长。
 2. 信号可从 `queued` 进入 `acknowledged`，按处置进入 `resolved`、`denied`、`expired` 或 `cancelled`。厂长只有文字回复或执行了无关操作时，不能据此解除资源或权限等待。
    - Operator 工位通过 Harness 或脚本发出的普通阻塞 `resource_request` 由当前被领取的厂长轮次核对业务、项目、工位、尝试和待办。项目源码、结构化网页登录和调度前资源检查各走专用流程。Registry 的 Machine 工位使用原有厂长回执恢复机制，允许另一个控制面确认后由工位所在控制面恢复。普通请求的 `resolve` 必须对应本轮信号，`bind` 只为当前工位匹配的资源名或 ID 留下证明。
@@ -67,6 +72,9 @@ Operator 将权限、资源、故障和执行结果报告给厂长。信号进�
 `OPERATOR_SIGNAL_INVALID` 指出非法字段和最小示例。邮箱可提交修正后的请求，官方事件和脚本的非法信号会使该尝试明确失败。只有 `permission_request` 可附结构化授权请求。缺少固定镜像时授权预检可报 `SANDBOX_GRANT_UNSUPPORTED`。问题选项无效或回答超长时拒绝提交。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-faults.test.ts#execution fault mailbox keeps operational decisions with the Foreman`
+- 验收：`backend/tests/operator-faults.test.ts#unresolved execution waits retain their evidence across wake and retry without a human card`
 
 - 验收：`backend/tests/operator-handoff.test.ts#ordinary resource waits require a matching live grant and preserve pause on retry`
 - 验收：`backend/tests/operator-handoff.test.ts#a new Machine under the old binding name cannot release the frozen primary wait`

@@ -124,3 +124,11 @@ Check subscribed events, destination, project scope and attempts in the integrat
 Subscriptions to `delivery.completed` and `delivery.failed` forward a single level of results for original deliveries. Delivery of the outcome notification does not trigger another notification.
 
 [Guides](README.md) · [Archives and backups](business-archives.md) · [Business data resources in Chinese](../zh-CN/business-data-resources.md)
+
+## Reusing Operator programs
+
+An Operator can save its procedure, entry point and supporting files as a private skill. A draft can run in the current attempt. Promotion requires an independent successful trial and accepted Machine output. Native programs run with the host user's permissions. Container programs run with authorized mounts.
+
+For a stable task the Agent selects and starts the program once. The platform releases the Harness, supervises the process and restores its last confirmed checkpoint on resumption. Use the existing run controls to pause, resume or cancel. Run diagnostics expose `programHistory` with version, execution, wait and intervention counts. Timings accumulate on status changes. Check Machine acceptance separately.
+
+Temporary outages and rate limits trigger scheduled retries. The Operator handles unresolved problems and can repair its program. The Foreman owns unresolved execution faults. Only independent user actions such as an interactive sign-in require user input. Programs should confirm receipts before advancing checkpoints and report progress during lengthy calculations. Five minutes without mailbox activity triggers a check for a stalled process.

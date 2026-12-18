@@ -6,6 +6,9 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/browser-capabilities.ts#browserCapabilities`
+- 实现：`backend/src/browser-capabilities.ts#browserBatchLimits`
+
 - 实现：`backend/src/browser-capabilities.ts#scopedBrowserActions`
 - 实现：`backend/src/chrome-locate.ts#locateChrome`
 - 实现：`backend/src/chrome-install.ts#resolveChrome`
@@ -29,6 +32,8 @@
 - 实现：`backend/src/research-browser.ts#ResearchBrowserRuntime`
 
 ## 3. 接口
+
+脚本通过 `browserPage` 绑定已授权的会话，或带原输入和请求标识的暂停 Machine。可观察页面、等待元素、调用页面脚本、订阅变化，也可通过 `browser.session.batch` 或 `machine.browser.batch` 批量执行。批次预先验证 1 至 16 个动作，单次持有同一租约，逐项复查权限。30 秒内不再启动到期后的动作，结果总量不超过 768 KiB，返回各步耗时。失败停止后续操作，已产生的外部效果仍须核对回执。
 
 会话目录 `browser.session.capabilities` 核验 sessionId 和当前授权。Machine 目录 `machine.browser.capabilities` 核验 machineId 和账号。返回的 actions 使用各自的操作前缀，required 列出各项参数。继续暂停的 Machine 需沿用原 requestId 和 input。旧名称只在目标唯一时转交相同的授权检查。
 
@@ -89,6 +94,10 @@
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/browser-machine.test.ts#paused Machine batches validate the entire plan and retain uncertain receipts on failure`
+- 验收：`backend/tests/browser-machine.test.ts#session batches share one lease and stop at revocation, timeout or oversized output`
+- 验收：`backend/tests/operator-machine-client.test.ts#browser SDK keeps the session or paused call fixed across compact operations`
 
 - 验收：`backend/tests/browser-authorization.test.ts#an ordinary browser request issues one scoped card and only its live attempt may resume after login`
 

@@ -6,6 +6,16 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/operator-program.ts#OperatorProgram`
+- 实现：`backend/src/operator-program.ts#readOperatorPrograms`
+- 实现：`backend/src/operator-program-runtime.ts#runManagedProgram`
+- 实现：`backend/src/operator-program-schema.ts#operatorProgramSchema`
+- 实现：`backend/src/script-operator-container.ts#runOperatorScript`
+- 实现：`backend/src/async-coordinators.ts#AsyncOperatorCoordinator`
+- 实现：`backend/src/operator-skills.ts#OperatorSkills`
+- 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
+- 实现：`backend/src/platform-contract.ts#writePlatformContract`
+
 - 实现：`backend/src/operator.ts#OperatorCoordinator`
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
 - 实现：`backend/src/operator-machines.ts#operatorTask`
@@ -21,15 +31,31 @@
 
 ## 3. 接口
 
+内置方法见 `skills/mao-operator/SKILL.md`。工位在本机或容器内通过 `operator.skill.save` 保存私有技能，使用 `operator.skill.list` 和 `operator.skill.read` 查看自己的版本和文件。可执行版本包括 Bun 程序与可选模块。独立试用同时验证程序执行和实际业务收货，失败草稿、未完成程序和仅阅读说明不能晋升为可执行版本。
+
+`operator.script.start` 指定版本、可选入口、输入和逻辑请求标识，受理后交回 Harness 控制权。运行中的程序可使用 `checkpoint` 和 `progress` 记录状态。工位通过同一接口组的 `status`、`result`、`logs`、`pause`、`resume` 和 `stop` 检查或控制程序。生产运行的整体暂停、恢复和取消继续走原有运行控制。
+
 脚本输入和官方 Harness 的动态任务均包含 `productionTask`。当前领取者可无参数请求 `operator.task.get` 查看本阶段目的、主 Machine、可用工具、授权文件、待交端口和本次回执。用 `machine.list` 的 `machineId` 参数可直接查询主 Machine，结果标记 `primary=true`。主 Machine 不可用时，按任务中的申请说明联系厂长。
 
 脚本和官方 Harness 通过邮箱 `machine.call` 请求工具。脚本输出的 `mao.machine_call` 只记录调用过程。`operator.signal` 将问题和执行状态交给厂长。Registry 用 `renderBrief` 渲染任务，`buildInvocation` 生成参数与环境，`parseTranscript` 读取执行摘要。
 
 ## 4. 数据格式
 
+`script.readInput()` 读取运行身份、任务、参数和断点。最终输出由 `script.finish` 写入，状态为 `completed`、`waiting`、`retrying`、`needs_agent` 或 `failed`。断点限 512 KiB，进度限 8 KiB，参数和结果各限 128 KiB。较大内容用 `script.writeChunks` 分片，每片至多 512 KiB，按所属工位运行记录摘要和大小，读取时校验。平台仅在运行诊断的 `programHistory` 中展示执行版本、状态、尝试、等待与介入计数等运行信息，不返回脚本输入、断点内容或文件。
+
+程序快照按 UnitRun 和尝试编号索引。脚本与模型共享本次授权邮箱，脚本进程不继承模型凭据。脚本接管后按工位运行条件在本机或独立容器启动，同步和异步控制面执行相同协议。
+
 Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可为 `artifact` 或 `material`，省略时按 `material` 处理。来源证明关联 Machine、可选 Operator、`runId`、`unitRunId`、`attempt`、`callId`，并按实际来源附带 `revisionId` 与 `ownershipDigest`。
 
 ## 5. 行为
+
+### 技能程序的调度
+
+平台从已固定版本或本次尝试自行保存的草稿加载程序，核验内容摘要。运行时先确认领取权再提交快照，更新时复查版本号和领取权。等待会释放脚本进程，保留定时唤醒与运行领取权。服务重启或暂停后重读原程序、已确认断点和同一尝试的 Machine 回执。相同版本和参数可复用上次进度，修复后的程序用 `resumeFrom` 明确标识兼容的前一个脚本。程序对可能重复的操作须用稳定请求标识核对回执。
+
+暂时性错误按未来的 `resumeAt` 恢复，缺省时采用指数退避。最多连续自动等待五轮，仍需处理时唤醒工位 Agent。明确报告 `needs_agent`、退出异常、缺少有效结果或交付不全也交回工位。无人解决的执行故障由厂长接管。托管进程每次运行上限 24 小时，连续 5 分钟无邮箱活动时由看护定时器中止并交给工位诊断。已有独立脚本模式仍使用原执行约束。
+
+### 产物登记与验收
 
 1. 按工位绑定及本次执行配置准备输入，工具能力限定在有效领取期内。Machine 内部可组合多个工具并共享状态。
 2. 收货时复核运行、项目归属、尝试次数、输入血缘和文件引用。控制面在事务内登记一批产物，将引用交给后续工位。
@@ -44,11 +70,24 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ## 6. 错误
 
+脚本请求标识与内容不符时拒绝重用。失去领取权的执行者不能推进进度，损坏的快照不能作为有效断点启动。脚本的成功结果只表示程序退出，最终交付以 Machine 回执和原验收条件为准。
+
 直接输出 `mao.record` 触发 `operator-direct-product-forbidden`。运行上下文不匹配时报 `MACHINE_OUTPUT_CONTEXT_INVALID`。缺少必要字段或类型非法时报 `MACHINE_PRODUCT_INVALID`。
 
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-skills.test.ts#local and container Operators share verified script bundles and promote only independent accepted trials`
+- 验收：`backend/tests/operator-skills.test.ts#a repaired draft cannot promote a failed managed program or bypass the business gate`
+- 验收：`backend/tests/operator-skills.test.ts#Operator methodology and script receipts support event-driven handoff`
+- 验收：`backend/tests/operator-machine-client.test.ts#shipped script SDK checks chunk receipts and resumes through the Operator mailbox`
+- 验收：`backend/tests/operator-program.test.ts#managed programs release one Agent, checkpoint large chunks and resume after a rate limit on both stores`
+- 验收：`backend/tests/operator-program.test.ts#an unexpected fault wakes the Operator once and the repaired draft inherits the confirmed checkpoint`
+- 验收：`backend/tests/operator-program.test.ts#a lost worker is fenced and a new supervisor resumes its persisted program without another Agent`
+- 验收：`backend/tests/operator-program.test.ts#program controls enforce ownership, idempotent starts, scoped bytes and bounded retries`
+- 验收：`backend/tests/operator-program.test.ts#an unresolved Agent repair goes to the Foreman even if the Harness ends silently`
+- 验收：`backend/tests/operator-program-delivery.test.ts#one Agent launch hands off to a reusable script and delivers verified Machine products on both stores`
 
 - 验收：`backend/tests/production-delivery.test.ts#a normal ACP end without products fails the first stage without launching the downstream agent`
 - 验收：`backend/tests/production-delivery.test.ts#quality publication rejects missing, self, unpublished, foreign and conflicting reviewers with a Foreman hint`
