@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUuid } from "./legacy/foundation";
+import { createHash } from "node:crypto";
 import { FactoryError } from "./legacy/errors";
 import { buildInClause, insertIgnore } from "./sql";
 import type { StateDatabase, AsyncStateDatabase } from "./state-database";
@@ -149,11 +150,11 @@ export class OperatorProgram {
 
   wrap(calls: ReturnType<typeof operatorMachines>): NonNullable<ReturnType<typeof operatorMachines>> {
     if (calls) this.delivery = async () => {
-      const task = await calls("operator.task.get", {}, randomUUID()) as { outstanding?: string };
+      const task = await calls("operator.task.get", {}, randomUuid()) as { outstanding?: string };
       return task?.outstanding;
     };
     return async (op, args, id, vision) => {
-      this.heartbeat = Date.now();
+      this.heartbeat = this.opts.now().getTime();
       if (op.startsWith("operator.script.")) {
         const work = this.pending.then(() => this.command(op.slice("operator.script.".length), args));
         this.pending = work.catch(() => {});
@@ -192,7 +193,7 @@ export class OperatorProgram {
       const keep = prior && (args.resumeFrom === prior.scriptId || (prior.fingerprint === fingerprint && args.resumeFrom !== false));
       if (args.resumeFrom && args.resumeFrom !== prior?.scriptId) throw error();
       const at = now().toISOString();
-      const next = { scriptId: randomUUID(), versionId: bundle.versionId, entry: bundle.entry, requestId: args.requestId,
+      const next = { scriptId: randomUuid(), versionId: bundle.versionId, entry: bundle.entry, requestId: args.requestId,
         status: "queued" as const, input, fingerprint, checkpoint: keep ? prior.checkpoint : undefined,
         executions: state?.executions ?? 0, waitCount: 0, interventions: state?.interventions ?? 0,
         activeMs: state?.activeMs ?? 0, waitingMs: state?.waitingMs ?? 0, agentStarts: (state?.agentStarts ?? 0) + 1,
@@ -255,9 +256,9 @@ export class OperatorProgram {
       const abort = () => controller.abort(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) abort();
-      this.heartbeat = Date.now();
+      this.heartbeat = this.opts.now().getTime();
       const watch = setInterval(() => {
-        if (Date.now() - this.heartbeat > 5 * 60_000) controller.abort(new Error("operator-script-idle"));
+        if (this.opts.now().getTime() - this.heartbeat > 5 * 60_000) controller.abort(new Error("operator-script-idle"));
       }, 15_000);
       let output: Data;
       try {
