@@ -1,8 +1,8 @@
-# 协作须知
+# Contributor guidelines
 
-- 代码、`spec/` 和验收测试可以根据实际验证结果交替修改。发现规范、实现和测试不一致时，在同一变更中修复，并重新运行一致性校验。
-- 变更行为时同步[组件规格](spec/system/README.md)及受影响的用户指南。第 2 章绑定实现声明，第 7 章绑定实际运行的验收用例。新增验收文件登记到[测试映射](spec/system/testing.md)。可先用 `bun run docs:check` 检查引用。
-- 在仓库根目录运行 `bun run verify:bun` 作为推送前的完整校验。该命令调用 `tools/harness.ts`。校验后如果又改动交付内容，推送前需重新校验。
-- 不新增依赖，不在控制面调用 LLM API，不使用 `shell=True`，不为通过校验削弱测试。
-- 所有 Agent 的 Git 提交标题必须遵循 Conventional Commits（约定式提交）格式 `<type>(<scope>): <subject>`，例如 `docs(agents): 统一提交标题格式`。变更类型、影响范围和简短摘要均为必填项。
-- 保留无关改动。有源码管理的实现任务按阶段进行针对性测试和本地提交。默认等本次任务的全部改动完成且完整校验通过后，再统一推送本次任务的提交。用户明确指定只读、只改本地或其他交付方式时按当次要求执行。
+- You may revise code, `spec/`, and acceptance tests in any order as you verify the changes. If the specification, implementation, and tests disagree, resolve the discrepancies in the same change and rerun the consistency checks.
+- When behavior changes, update the [component specifications](spec/system/README.md) and affected user guides. Link Section 2 to implementation declarations and Section 7 to the acceptance tests that actually run. Register new acceptance test files in the [test map](spec/system/testing.md). You can run `bun run docs:check` first to check references.
+- Before pushing, run the full validation suite with `bun run verify:bun` from the repository root. This command calls `tools/harness.ts`. If you change any deliverables after validation, rerun the suite before pushing.
+- Do not add dependencies, call LLM APIs from the control plane, use `shell=True`, or weaken tests to pass validation.
+- All agents must use Conventional Commits for commit titles. The format is `<type>(<scope>): <subject>`, for example `docs(agents): standardize commit titles`. The type, scope, and short summary are all required.
+- Preserve unrelated changes. For implementation work under version control, run targeted tests and commit locally at each stage. By default, push all commits for the task together once the work is complete and full validation passes. Follow any explicit user instructions for read-only work, local-only changes, or other delivery arrangements.
