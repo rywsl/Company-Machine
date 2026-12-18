@@ -19,6 +19,12 @@ const labels: Record<BrowserAuthorizationStatus["stage"], string> = {
   failed: "授权未完成",
 };
 const terminal = new Set<BrowserAuthorizationStatus["stage"]>(["applied", "cancelled", "expired", "failed"]);
+export function authorizationStageLabel(stage: BrowserAuthorizationStatus["stage"] | undefined, active?: BrowserAuthorizationStatus) {
+  if (active?.verification) return verificationLabel(active.verification);
+  if (active?.canConfirmLogin) return "等待你确认登录";
+  if (stage === "waiting" && active?.mode === "web" && active.needsLoginPage) return "请打开登录页，完成后回到这里确认";
+  return stage ? labels[stage] : "正在读取授权进度…";
+}
 const dialogLabels = {
   alert: "提示框",
   confirm: "确认框",
@@ -125,7 +131,7 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
       <span className="auth-site-icon" aria-hidden="true"><i /></span>
       <div className="auth-site-copy">
         {status?.origin && <strong dir="ltr" className="auth-site-address">{status.origin}</strong>}
-        <span className="auth-stage" role="status"><i aria-hidden="true" />{open && status?.verification ? verificationLabel(status.verification) : open && status?.canConfirmLogin ? "等待你确认登录" : stage ? labels[stage] : "正在读取授权进度…"}</span>
+        <span className="auth-stage" role="status"><i aria-hidden="true" />{authorizationStageLabel(stage, open ? status : undefined)}</span>
       </div>
       {status?.popup && <span className="auth-popup-label">授权弹窗</span>}
     </header>

@@ -16,6 +16,7 @@ export type BrowserAuthorizationStatus = {
   humanVerification?: boolean;
   canOpenVerification?: boolean;
   canConfirmLogin?: boolean;
+  needsLoginPage?: boolean;
   verification?: WebVerificationProgress;
   nativeFocused?: boolean;
   popup?: boolean;
