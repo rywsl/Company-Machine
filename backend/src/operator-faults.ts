@@ -18,8 +18,8 @@ export type ExecutionFault = { cause: string; summary: string; detail?: string; 
 export const resumableProgram = `SELECT 1 FROM operator_programs p WHERE p.unit_run_id=unit.id AND p.attempt=unit.attempt
   AND p.status IN ('queued','waiting','running','needs_agent','completed')`;
 export function recordExecutionFault(dialect: SqlDialect, id: string, attempt: number, signalId: string, at: string,
-  execution: ExecutionFault, outputContract?: string) {
-  const details: OperatorFaultDetails = { reason: executionFaultReason, execution, outputContract };
+  execution: ExecutionFault, outputContract?: string, evidence?: string) {
+  const details: OperatorFaultDetails = { reason: executionFaultReason, execution, outputContract, evidence };
   return {
     sql: upsert(dialect, "operator_faults", ["unit_run_id", "attempt", "reason", "details", "status", "signal_id", "created_at", "updated_at"],
       ["unit_run_id", "attempt"], ["reason", "details", "status", "signal_id", "updated_at"]),
@@ -123,10 +123,22 @@ export const unattendedFaults = `
       WHERE proof.fault_unit_run_id=unit.id AND proof.fault_attempt=unit.attempt AND verifying.status IN ('queued','running'))
 `;
 
-export function followupEvidence(unit: BusinessUnit, profiles: Parameters<typeof dispatchBindingEvidence>[1], grant: unknown, cardChange: string | null) {
+export function operatorImplementation(unit: BusinessUnit) {
+  const script = unit.metadata.script as { source?: string } | undefined;
+  return createHash("sha256").update(JSON.stringify([unit.metadata.operator_mode, unit.harnessRuntime,
+    unit.profileId, unit.model, unit.metadata.operator_mode === "script" ? script?.source : undefined])).digest("hex");
+}
+
+export function followupEvidence(unit: BusinessUnit, profiles: Parameters<typeof dispatchBindingEvidence>[1], grant: unknown,
+  cardChange: string | null, primaryMachineId?: string | null) {
   const binding = dispatchBindingEvidence(unit, profiles);
   const effective = profiles.find(profile => profile.id === binding.selectedProfileId);
-  return createHash("sha256").update(JSON.stringify([binding, effective?.image, unit.metadata.output_gate, grant, cardChange])).digest("hex");
+  // Existing external waits still compare against their original digest until they wake.
+  const evidence = primaryMachineId === undefined ? [binding] : [
+    binding.selectedProfileId, binding.effectiveModel, binding.credentialConfigured, binding.reason,
+    binding.selectedProfileId ? null : binding.configuredRuntimes, operatorImplementation(unit), primaryMachineId,
+  ];
+  return createHash("sha256").update(JSON.stringify([...evidence, effective?.image, unit.metadata.output_gate, grant, cardChange])).digest("hex");
 }
 
 export const faultFollowUpOwner = "厂长";
@@ -136,6 +148,7 @@ export type FaultExternalWait = FaultExternalWaitInput & {
   waitId?: string;
   inboxId: string;
   evidence: string;
+  evidenceVersion?: number;
   registeredAt: string;
   cancelledAt?: string;
   wokenAt?: string;
@@ -235,7 +248,7 @@ export const scheduledFaultExternalWaits = `
     AND action.payload LIKE ?
 `;
 
-export type OperatorFaultDetails = { reason: string; requiredRuntime?: string; configuredRuntimes?: readonly string[]; outputContract?: string; execution?: ExecutionFault };
+export type OperatorFaultDetails = { reason: string; requiredRuntime?: string; configuredRuntimes?: readonly string[]; outputContract?: string; execution?: ExecutionFault; evidence?: string };
 
 export type OperatorFaultVerification = { runId: string; unitRunId: string; attempt: number; inboxId: string };
 export const operatorFaultVerificationUnavailable = "OPERATOR_FAULT_VERIFICATION_UNAVAILABLE";

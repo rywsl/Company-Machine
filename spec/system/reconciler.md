@@ -10,6 +10,7 @@
 - 实现：`backend/src/operator-faults.ts#faultExternalWake`
 - 实现：`backend/src/operator-faults.ts#hasMatchingOperatorFaultContract`
 - 实现：`backend/src/operator-faults.ts#linkedVerifiedOperatorFaults`
+- 实现：`backend/src/operator-faults.ts#followupEvidence`
 
 ## 3. 接口
 
@@ -23,7 +24,7 @@
 
 挂载的 `foreman-mailbox.mjs` 接受目录中含下划线的操作名。故障轮可通过 `business.run.wait_external` 提交具体依赖、唤醒时间与证据变化条件。服务端校验故障归属和当前尝试。
 
-1. 同次故障避免重复唤醒，缺失通知可修复。定向重试只重新排队故障工位及其下游等待，保留已经完成的工作。
+1. 首封通知随故障记录当时的工位绑定、主 Machine、脚本、验收条件和授权证据摘要。旧故障首次补录摘要不唤醒厂长。首轮结束超过一分钟且故障仍待处理时，只有证据变化或登记的复查条件成立才能再次唤醒。跟进沿用原信号并记录上一轮来信，保留原会话。缺失通知仍可修复。定向重试只重新排队故障工位及其下游等待，保留已经完成的工作。
 2. 外部等待到期以 `deadline` 唤醒。允许证据变化触发且证据已变时可提前以 `evidence_changed` 唤醒。取消或已唤醒的等待不得再次触发。
 3. 关联验证须已通过且运行完成，故障仍属当前尝试并处于 `open` 或 `waiting_human`。原故障记录了输出契约时，还需与验收契约一致。
 
@@ -36,6 +37,7 @@
 - 验收：`backend/tests/operator-faults.test.ts#a debug result verifies the original unit only when linked to the active fault and its output contract`
 - 验收：`backend/tests/operator-faults.test.ts#a scoped fault retry requeues only the fault and downstream waits`
 - 验收：`backend/tests/operator-faults.test.ts#the mailbox accepts a concrete external dependency without delegating fault ownership`
+- 验收：`backend/tests/operator-faults.test.ts#unresolved execution waits retain their evidence across wake and retry without a human card`
 
 检查验证关联、输出契约、重试范围和等待登记后的责任人。
 
