@@ -58,6 +58,14 @@ test("management help localizes descriptions and examples without changing tool 
   const contract = (doc: typeof zh) => JSON.stringify(doc, (key, value) =>
     typeof value === "string" && ["description", "name", "accountName", "purpose", "summary"].includes(key) ? "<localized>" : value);
   expect(contract(zh)).toBe(contract(en));
+  for (const doc of [zh, en]) {
+    expect(doc.items.find(({ op }) => op === "business.unit.declare")).toMatchObject({
+      parameterSchema: { properties: { automation: { properties: {
+        preferredMode: { enum: expect.arrayContaining(["agent"]) },
+        agentOnlyReason: { type: "string" },
+      } } } },
+    });
+  }
   expect(JSON.stringify(en)).not.toMatch(/\p{Script=Han}/u);
   for (const item of zh.items) {
     if (item.description) expect(item.description).toMatch(/\p{Script=Han}/u);
