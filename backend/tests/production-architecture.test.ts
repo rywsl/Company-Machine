@@ -4,7 +4,7 @@ import { createAsyncApp } from "../src/async-server";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { freezeProduction, productionInputs } from "../src/production-delivery";
+import { freezeProduction, frozenUnitDesign, productionInputs } from "../src/production-delivery";
 import { setupProjection } from "../src/production-setup";
 import { businessRunInputs, businessRunParameterContract } from "../src/business-run-parameters";
 import {
@@ -41,6 +41,30 @@ function scopedPorts(systemId: string): BusinessArchitecture {
   architecture.systemOutputs = [{ ...architecture.units[0].outputs[0], targetUnitId: "a", targetPortId: "out" }];
   return architecture;
 }
+
+test("unit design is frozen per release independently of delivery and excludes runtime values", () => {
+  const architecture = scopedPorts("system");
+  const design = { rationale: "Operator 筛选，Machine 汇总", failurePolicy: "风险停止", validation: "核对来源与回执", changeNote: "限制数量" };
+  architecture.units[0].design = { ...design, privateNote: "never project" } as typeof design;
+  const normalized = parseBusinessArchitecture(architecture, "system")!;
+  expect(normalized.units[0].design).toEqual(design);
+  const freeze = () => freezeProduction(normalized, [{ ref: "client=sensitive-input" }]).get("op-a")!;
+  const snapshot = freeze();
+  normalized.units[0].design!.changeNote = "修复停止条件";
+  const next = freeze();
+  expect(snapshot.digest).toBe(next.digest);
+  const summary = frozenUnitDesign(snapshot)!;
+  expect(summary.design).toEqual(design);
+  expect(summary.designDigest).not.toBe(frozenUnitDesign(next)!.designDigest);
+  expect(JSON.stringify(summary)).not.toContain("sensitive-input");
+  const legacy = frozenUnitDesign(freezeProduction(normalized, []).get("op-b"))!;
+  expect(legacy.design).toBeUndefined();
+  expect(legacy.purpose).toBe(architecture.units[1].purpose);
+  expect(validateBusinessArchitecture(normalized, []).warnings.some(w => w.startsWith("UNIT_DESIGN_MISSING: b "))).toBe(true);
+  for (const changeNote of ["", " ", "a".repeat(2049)]) {
+    expect(parseProductionUnitContract({ ...normalized.units[0], design: { ...design, changeNote } }, "system")).toBeUndefined();
+  }
+});
 
 test("public creation and plain graph releases cannot bypass quality publication", async () => {
   for (const mode of ["sync", "async"]) {

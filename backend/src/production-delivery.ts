@@ -54,7 +54,7 @@ type DeliveryPort = ProductionPort & {
 
 type Intake = { portId: string; refs: string[] };
 type Link = { operatorId: string; sourcePortId: string; targetPortId: string };
-export type FrozenProduction = Pick<ProductionUnitContract, "unitId" | "stageKey" | "purpose" | "name" | "primaryMachineId" | "primaryOperatorId" | "inputs" | "automation"> & {
+export type FrozenProduction = Pick<ProductionUnitContract, "unitId" | "stageKey" | "purpose" | "name" | "primaryMachineId" | "primaryOperatorId" | "inputs" | "automation" | "design"> & {
   revisionId: string;
   outputs: DeliveryPort[];
   incoming: Link[];
@@ -119,6 +119,7 @@ export function freezeProduction(architecture: BusinessArchitecture | undefined,
     // Execution intent is frozen with the run. The digest still identifies only the delivery contract.
     result.set(primaryOperatorId, { unitId, stageKey, name, purpose, primaryMachineId, primaryOperatorId, inputs: unit.inputs,
       ...(unit.automation && { automation: { ...unit.automation } }),
+      ...(unit.design && { design: { ...unit.design } }),
       outputs, incoming, external, digest, revisionId: architecture.revisionId });
   }
   return result;
@@ -135,6 +136,20 @@ export const selectFrozen = "SELECT production_contract FROM unit_runs WHERE id=
 export type FrozenRow = { production_contract?: string | null };
 export function frozenProduction(row?: FrozenRow | null): FrozenProduction | undefined {
   if (row?.production_contract) return JSON.parse(row.production_contract);
+}
+
+/** A separate design fingerprint keeps editorial changes out of the delivery identity.
+ * Never project run inputs, secrets, program source or arbitrary contract metadata here. */
+export function frozenUnitDesign(contract: FrozenProduction | undefined) {
+  if (!contract) return;
+  const { revisionId, unitId, name, purpose, primaryOperatorId, primaryMachineId, automation, design } = contract;
+  const summary = {
+    unitId, name, purpose, primaryOperatorId, primaryMachineId, automation, design,
+    inputs: contract.inputs.map(({ portId, materialKind, required }) => ({ portId, materialKind, required: required !== false })),
+    outputs: contract.outputs.map(({ portId, artifactKind, required, requiredFiles, review }) =>
+      ({ portId, artifactKind, required, requiredFiles, review })),
+  };
+  return { ...summary, revisionId, designDigest: digestBytes(canonicalBytes(JSON.parse(JSON.stringify([summary, contract.digest])))) };
 }
 
 export const selectProducts = `

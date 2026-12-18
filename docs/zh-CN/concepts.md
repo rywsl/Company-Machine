@@ -35,6 +35,10 @@
 
 在当前任务中查看 `operator.task.get` 的 `outstanding` 和 `receipts`。修正产物后重试，系统会重新质检。若质检 Machine 的发布版本已经变化，请核对配置后新建运行。
 
+## 怎样核对工作单元的设计
+
+厂长在发布时记录 Operator 与 Machine 的分工理由、异常处理、验证方式和本版变更。运行开始后保留这版说明。排查故障时，厂长在运行诊断里核对当时的设计与实际调用，再与当前版本比较。旧版没有填写设计说明时，仍可核对职责、输入、输出与绑定。
+
 ## 为什么 Operator 回答完成后，下游还没有启动
 
 搭建时可以先登记生产单元。请厂长在启动前核对 `business.architecture.validate` 返回的 `machineReadiness`。如果提示主 Machine 不可用，请先发布自编 Machine，再将发布返回的标识填入单元的 `primaryMachineId`。如果提示缺少产物类型，请核对生产工具实际返回的产物和 `productKinds`。仅能操作网页的 Machine 可以协助采集，业务产物仍需由主 Machine 登记交付。
