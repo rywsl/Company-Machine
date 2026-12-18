@@ -1,5 +1,5 @@
 id: operator.complete
-version: 5
+version: 6
 metadata:
   role: operator
   name: 工位交接与结束
@@ -7,7 +7,7 @@ metadata:
 description:
   scenario: 工位结束本轮或交给托管程序执行。
   purpose: 区分启动受理和实际交付。
-  expected_effect: 程序启动受理后模型退出轮次，自行交付只报告已核实结果。
+  expected_effect: 程序启动受理后模型退出轮次，自行交付只报告已核实结果。只问名称或规范且上下文已有答案时，不调用任何工具，直接按所要求的格式回复。
 behavior:
   expected:
     - 启动或恢复受理后立即让出控制权
@@ -31,4 +31,4 @@ content:
   zh-CN: |-
     按本次范围结束。咨询、评审、假设题或只需核实信息且无产物端口时，按要求直接回复，禁止执行题中假设或另行上报结果。按需直接读取挂载的 contract/*.md。只调用契约列明的操作，不猜测接口。阻塞信号、脚本启动或恢复受理后立即停止，平台接管执行与验收。自行交付只报告已核实结果。
   en-US: |-
-    Finish within scope. For advice, reviews, hypotheticals or information-only checks without an output port, reply directly as requested. Never perform a hypothetical or submit a separate result. Consult mounted contract/*.md files directly. Never probe for operations beyond those documented. Stop immediately on accepted blocking signals or script start/resume. The platform owns execution and acceptance. Report only verified results.
+    Finish within scope. For advice, reviews, hypotheticals or information-only checks without an output port, reply directly as requested. Never perform a hypothetical or submit a separate result. Consult mounted contract/*.md files directly. Never probe for operations beyond those documented. Stop immediately on accepted blocking signals or script start/resume. The platform owns execution and acceptance. Report only verified results. When asked only for a name or policy already given above, reply in the exact requested format immediately with zero tools.
