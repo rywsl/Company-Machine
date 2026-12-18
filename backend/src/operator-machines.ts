@@ -9,7 +9,7 @@ import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
-import { machineDevelopmentOperations, machineOwnershipDigest, privateMachineTrial, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
+import { isMachineDevelopmentRead, machineDevelopmentOperations, machineOwnershipDigest, privateMachineTrial, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { ResearchBrowserRuntime } from "./research-browser";
 import { browserCapabilityOperations, sessionBrowserActions, machineBrowserActions } from "./browser-capabilities";
 import { evaluateDelivery, frozenProduction, productionInputs, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type ReviewRequest, type SourceRow } from "./production-delivery";
@@ -21,6 +21,18 @@ import { buildInClause } from "./sql";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
   && typeof (value as { type?: unknown }).type === "string" ? String((value as { type: string }).type).slice(0, 32) : "";
+
+// Only known observations can be repeated automatically. A script or CDP command
+// may send a request even when the guest describes it as a read.
+const observations = new Set(["browser.session.list", "browser.session.capabilities", "browser.session.observe",
+  "browser.session.watch", "browser.session.target.list", "browser.session.clipboard.read", "browser.session.permission.get"]);
+function browserObservation(op: string, args: Record<string, unknown>) {
+  const read = (item: unknown) => ["snapshot", "read", "waitFor"].includes(objectAction(item));
+  if (op === "browser.session.step" || op === "browser.research.step") return read(args.action);
+  if (op === "browser.session.batch") return Array.isArray(args.actions) && args.actions.every(read);
+  if (op === "browser.session.captcha") return ["look", "scan"].includes(objectAction(args.action));
+  return observations.has(op);
+}
 
 type OperatorStore = SqliteStore | AsyncBusinessStore;
 
@@ -203,20 +215,37 @@ export function operatorMachines(
     }
     if (machineDevelopmentOperations.has(op)) {
       if (!development) throw new FactoryError("MACHINE_DEVELOPMENT_FORBIDDEN", "此工位没有 Machine 开发工作区");
+      if (!isMachineDevelopmentRead(op) && op !== "machine.dev.checkout") {
+        await log("operator.machine.development.started", { ...eventScope, tool: op });
+      }
       return development.service.execute(op, args, { role: "operator", id: unit.id,
         businessSystemId: unit.businessSystemId, projectId: unit.projectId, active }, development.workspace);
     }
+    const browserAction = async (perform: () => Promise<unknown>) => {
+      if (browserObservation(op, args)) return perform();
+      const detail = { ...eventScope, tool: op, callId: envelopeId };
+      await log("operator.browser.action.started", detail);
+      try {
+        const result = await perform();
+        await log("operator.browser.action.finished", { ...detail, status: "completed" });
+        return result;
+      } catch (error) {
+        await log("operator.browser.action.finished", { ...detail, status: "failed",
+          error: error instanceof FactoryError ? error.code : "BROWSER_ACTION_FAILED" });
+        throw error;
+      }
+    };
     if (["browser.research.open", "browser.research.observe", "browser.research.step", "browser.research.screenshot", "browser.research.close"].includes(op)) {
       if (!researchBrowser) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有独立研究浏览器");
       const owner = "operator:" + attempt.id;
       if (op === "browser.research.open") {
         if (typeof args.url !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器需要 url");
         if (args.accountId !== undefined && typeof args.accountId !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器账号标识无效");
-        return researchBrowser.open(owner, args.url, args.accountId as string | undefined);
+        return browserAction(() => researchBrowser.open(owner, args.url as string, args.accountId as string | undefined));
       }
       if (typeof args.sessionId !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器需要 sessionId");
       if (op === "browser.research.observe") return researchBrowser.observe(owner, args.sessionId);
-      if (op === "browser.research.step") return researchBrowser.step(owner, args.sessionId, args.action);
+      if (op === "browser.research.step") return browserAction(() => researchBrowser.step(owner, args.sessionId as string, args.action));
       if (op === "browser.research.screenshot") {
         if (!vision) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器截图能力");
         return { attachment: await vision.screenshot(await researchBrowser.screenshotSource(owner, args.sessionId)) };
@@ -228,7 +257,8 @@ export function operatorMachines(
     if (["browser.session.list", "browser.session.observe", "browser.session.step", "browser.session.watch", "browser.session.captcha"].includes(op)
       || sessionBrowserActions.has(op)) {
       if (!runtime.browser) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器会话");
-      const result = await runtime.browser.operatorSession(op, args, caller, async () => await active(),vision);
+      const browser = runtime.browser;
+      const result = await browserAction(() => browser.operatorSession(op, args, caller, async () => await active(), vision));
       if (op === "browser.session.captcha") {
         const captcha = (result as { captcha?: { found?: boolean; kind?: string; label?: string } } | null)?.captcha;
         await log("operator.browser.captcha", { ...eventScope, sessionId: args.sessionId,
