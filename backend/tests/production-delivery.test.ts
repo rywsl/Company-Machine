@@ -609,6 +609,63 @@ test("a linked verification fences concurrent launches and retains effects after
   }
 });
 
+test("unsafe replay suppresses configuration-only followups while decisions, waits and cleared risks still wake", { timeout: 20000 }, async () => {
+  for (const mode of ["sync", "async"]) for (const scenario of ["decision", "scheduled", "cleared", "other-reason", "unattributed"]) {
+    const { store, system, blocked, start, publish } = await replacementFixture(mode);
+    try {
+      const { source, actionId } = await blocked();
+      const signalId = (await store.getActionRequest(actionId))!.sourceId;
+      await store.claimForemanMessage(source.inboxId, "repair");
+      const retry = async () => store.retryUnitFault(system.id, source);
+      if (scenario === "cleared") {
+        const verification = store instanceof SqliteStore
+          ? store.createBusinessRun(system.id, "foreman", {}, [], true, {}, { mode: "debug" },
+            { verificationFor: source, parameters: { source: "verification" } })!
+          : await store.createBusinessRun({ businessSystemId: system.id, trigger: "foreman", factory: { mode: "debug" },
+            verificationFor: source, parameters: { source: "verification" } });
+        await expect(retry()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+        await store.cancelBusinessRun(verification.id);
+      } else {
+        await store.appendEvent("operator.machine.call.started", { runId: source.runId,
+          unitRunId: scenario === "unattributed" ? undefined : source.unitRunId, attempt: source.attempt });
+        await expect(retry()).rejects.toMatchObject({ code: "RUN_REBUILD_UNSAFE" });
+      }
+      if (scenario === "scheduled") {
+        expect(await store.waitForExternalFault(system.id, source, { dependency: "Verify receipt", wakeOnEvidenceChange: true,
+          wakeAt: new Date(store.clock.now().getTime() + 3600000).toISOString() })).toBeDefined();
+      }
+      const reason = scenario === "other-reason" ? "RUN_REBUILD_REQUIRED" : "RUN_REBUILD_UNSAFE";
+      if (store instanceof SqliteStore) store.finishForemanTurn(source.inboxId, { claimToken: "repair", businessStatus: "applied", businessReason: reason });
+      else await store.replyForemanMessage(source.inboxId, "Check the original receipt", {}, "repair", "applied", undefined, false, reason);
+      await store.db.query("UPDATE foreman_outbox SET completed_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", source.inboxId);
+      await publish("mach-parallel");
+      const independent = await start({ source: "independent" });
+      expect(independent.id).not.toBe(source.runId);
+      await store.recoverOperatorFaults();
+      await store.recoverOperatorFaults();
+      if (scenario === "decision") {
+        expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+        expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ status: "done", businessStatus: "diagnosis_pending", businessReason: reason });
+        expect((await store.getActionRequest(actionId))?.status).toBe("open");
+        expect(await store.getUnitRun(source.runId, source.unitRunId)).toMatchObject({ status: "failed", attempt: source.attempt });
+        const card = await store.createHumanActionCard({ kind: "foreman_failed", title: "Check receipt", summary: "Review",
+          idempotencyKey: "followup-review", sourceRef: signalId, businessSystemId: system.id });
+        const claimed = await store.claimHumanActionCard(card.id, "tester");
+        await store.answerHumanActionCard(card.id, claimed!.claimToken!, { action: "acknowledge" }, "tester");
+        await store.recoverOperatorFaults();
+        await store.recoverOperatorFaults();
+      }
+      const queued = await store.listQueuedForemanMessageIds();
+      expect(queued).toHaveLength(1);
+      expect(queued[0]).not.toBe(source.inboxId);
+      const followup = (await store.getForemanMessage(queued[0]))!;
+      const metadata = store instanceof SqliteStore ? store.talkMessageMetadata(followup.messageId)
+        : (await store.getTalkMessage(followup.messageId))!.metadata;
+      expect(metadata).toMatchObject({ signal_id: signalId, previous_inbox_id: source.inboxId, run_id: source.runId });
+    } finally { await store.close(); }
+  }
+});
+
 test("a scoped Foreman retry also rejects uncertain effects and never loops a failed replacement", async () => {
   for (const mode of ["sync", "async"]) {
     const { store, system, blocked, claim, finish, publish } = await replacementFixture(mode);

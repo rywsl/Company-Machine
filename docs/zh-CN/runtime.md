@@ -109,6 +109,8 @@ Operator 的原生工具只能对当前领取且已有权限的操作申请单�
 
 遇到已经开始的 Machine 调用、可能改变网站状态的操作或结果不明的请求，平台会保留故障，避免重复执行。即使正式产物为零，也要先核对原调用和外部结果。厂长会话结束后，请在关联运行中查看业务验收状态。只有新任务实际交付并通过验收，原故障才会标为已验证。
 
+如果平台上次因 `RUN_REBUILD_UNSAFE` 拒绝重放，且该工位仍有执行风险，仅更换主 Machine 等配置不会让厂长再次收到同一故障。原故障仍待处理。已登记的复查和后续人工答复仍按原流程处理，独立启动的新任务不会自动销掉旧故障。
+
 Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查询 `browser.session.capabilities`。网页 Machine 则用 `machineId` 查询 `machine.browser.capabilities`。按 `actions` 中的完整操作名和 `required` 调用。恢复暂停的 Machine 时请沿用原请求编号和输入。
 
 调研公开 HTTPS 页面时，Operator 可以省略 `accountId` 调用 `browser.research.open`，将返回的 `id` 用作 `sessionId`。通过 `browser.research.step` 执行顶层页面脚本时，从 `value` 读取当次结果，默认上限 512 KiB。请让脚本同时返回页面网址、稳定条目标识和可核对的链接。只有页面明确显示回复关系时才记录父项，避免按显示顺序猜测。页面跳转或重新加载时，先重新观察，核对上次操作是否生效。指定账号、指定页面框架或使用 CDP 时只返回快照。完成后调用 `browser.research.close`。

@@ -24,7 +24,7 @@ import { cancelForemanActions, cancelForemanFaults, cancelForemanSignals, waitin
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
 import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
 import { checkFaultRetryBinding, checkRebuiltUnits, rebuildLink, rebuildOwner, rebuildPlan, rebuildReceipt, rebuildUnits, rebuildWrites, replayRisk, retryRisk,
-  RunRebuildError, verifiedRebuild, type RebuildLink, type RebuildOwner, type RebuildSource, type RebuildUnit } from "./operator-run-rebuild";
+  recordedUnitEffects, RunRebuildError, verifiedRebuild, type RebuildLink, type RebuildOwner, type RebuildSource, type RebuildUnit } from "./operator-run-rebuild";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { operatorSkillSchema } from "./operator-skills";
 import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, duePatrol, experienceReviewStateKey,
@@ -34,7 +34,7 @@ import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, due
   foremanPatrolEnabled, isForemanPatrolKind, patrolTurnPaused, queuedSystemTurns, readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { executionFaultInbox, executionFaultReason, recordExecutionFault, type ExecutionFault } from "./operator-faults";
-import { faultTurnOutcome, faultVerificationStarted, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
+import { checkFollowupEffects, faultTurnOutcome, faultVerificationStarted, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
 import { retryAncestors, verifiedRetryAncestors, type RetryAncestor } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
@@ -2629,6 +2629,7 @@ export class SqliteStore {
         const compared = pendingWait && !wait.evidenceVersion ? this.faultEvidence(unit, fault.last_card_change, true) : evidence;
         const wakeReason = pendingWait ? faultExternalWake(wait, at, compared) : undefined;
         if (pendingWait ? !wakeReason : details.evidence === evidence) continue;
+        if (checkFollowupEffects(fault, wakeReason) && this.db.query(recordedUnitEffects()).get(fault.unit_run_id)) continue;
         const digest = wait && wakeReason ? wakeDigest(evidence, { ...wait, wakeReason }) : evidence;
         const claimed = this.db.query("INSERT OR IGNORE INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)")
           .run(fault.signal_id, digest, this.timestamp());

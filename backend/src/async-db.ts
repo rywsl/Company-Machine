@@ -66,11 +66,11 @@ import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, due
   parsePatrolOccurrenceId, patrolCancellation, patrolCancellationReceipt, patrolInterval, patrolOccurrence, pendingExperienceReview,
   foremanPatrolEnabled, isForemanPatrolKind, patrolTurnPaused, queuedSystemTurns, readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
 import { checkFaultRetryBinding, checkRebuiltUnits, rebuildLink, rebuildOwner, rebuildPlan, rebuildReceipt, rebuildUnits, rebuildWrites, replayRisk, retryRisk,
-  RunRebuildError, verifiedRebuild, type RebuildLink, type RebuildOwner, type RebuildSource, type RebuildUnit } from "./operator-run-rebuild";
+  recordedUnitEffects, RunRebuildError, verifiedRebuild, type RebuildLink, type RebuildOwner, type RebuildSource, type RebuildUnit } from "./operator-run-rebuild";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { executionFaultInbox, executionFaultReason, recordExecutionFault, resumableProgram, type ExecutionFault } from "./operator-faults";
-import { faultTurnOutcome, faultVerificationStarted, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
+import { checkFollowupEffects, faultTurnOutcome, faultVerificationStarted, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
 import { retryAncestors, verifiedRetryAncestors, type RetryAncestor } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
@@ -4941,6 +4941,10 @@ export class AsyncBusinessStore {
       const compared = pendingWait && !wait.evidenceVersion ? await this.faultEvidence(db, unit, fault.last_card_change, true) : evidence;
       const wakeReason = pendingWait ? faultExternalWake(wait, at, compared) : undefined;
       if (pendingWait ? !wakeReason : details.evidence === evidence) return;
+      if (checkFollowupEffects(fault, wakeReason)) {
+        const attempts = (await asyncTableColumns(db, "machine_attempts")).size > 0;
+        if (await db.query(recordedUnitEffects(this.dbDialect, attempts)).get(fault.unit_run_id)) return;
+      }
       const digest = wait && wakeReason ? wakeDigest(evidence, { ...wait, wakeReason }) : evidence;
       if (await db.query("SELECT 1 FROM operator_fault_followups WHERE signal_id=? AND evidence_digest=?").get(fault.signal_id, digest)) return;
       await db.query("INSERT INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)").run(fault.signal_id, digest, at);

@@ -11,6 +11,8 @@
 - 实现：`backend/src/operator-faults.ts#hasMatchingOperatorFaultContract`
 - 实现：`backend/src/operator-faults.ts#linkedVerifiedOperatorFaults`
 - 实现：`backend/src/operator-faults.ts#followupEvidence`
+- 实现：`backend/src/operator-faults.ts#checkFollowupEffects`
+- 实现：`backend/src/operator-run-rebuild.ts#recordedUnitEffects`
 - 实现：`backend/src/operator-run-rebuild.ts#readFaultRepair`
 - 实现：`backend/src/operator-run-rebuild.ts#retryRisk`
 - 实现：`backend/src/operator-run-rebuild.ts#replayRisk`
@@ -43,6 +45,7 @@
 9. 在首次故障的领取轮内，用 `business.machine.publish` 原地修复同项目、同工位、当前与冻结绑定一致的主 Machine 时，平台核对发布回执、源码、入口和工具定义。只有本轮实际修改了可调用实现，且收尾时版本仍匹配，才申请定向重试。仅更名、修改说明、原样重发、单独更新 Web 服务、发布其他 Machine 或普通上线都不触发恢复。已有执行风险时仍拒绝重试。
 10. 对话投影通过 `fault_thread_id` 将同一故障的跟进、厂长定向重试和重建后同一工位再次失败的处理历史归入同一条消息。该字段由平台核对业务、项目、工位、尝试和重建或重试记录后生成。独立任务、人工重试、其他工位及无关联证据的历史故障各自展示。消息归并不改变工位的领取权、调度或验收。
 11. 原工位定向重试后再次失败，随后重建并通过验收时，平台沿连续的厂长重试记录回写原故障及待办。遇到人工重试、项目变化、契约变化或缺失的关联立即停止回溯。
+12. 当前故障上一封来信已完成、仍待诊断且平台回执为 `RUN_REBUILD_UNSAFE` 时，检查同一工位运行及关联验证的持久执行证据。已有这类风险时，仅更换主 Machine 等配置变化不重发来信，故障与待办保持未解决。已登记复查的唤醒、后续人工答复和无持久风险时的证据变化仍按原规则处理。只有运行标识、缺少工位归属的事件仍阻止重放，但不能单独作为抑制通知的依据。
 
 ## 6. 错误
 
@@ -56,6 +59,7 @@
 - 验收：`backend/tests/operator-faults.test.ts#unresolved execution waits retain their evidence across wake and retry without a human card`
 - 验收：`backend/tests/production-delivery.test.ts#Foreman closes a repair with original inputs and blocks replay after Machine activity`
 - 验收：`backend/tests/production-delivery.test.ts#a scoped Foreman retry also rejects uncertain effects and never loops a failed replacement`
+- 验收：`backend/tests/production-delivery.test.ts#unsafe replay suppresses configuration-only followups while decisions, waits and cleared risks still wake`
 - 验收：`backend/tests/production-delivery.test.ts#browser actions fence retry and rebuild before dispatch while observations remain repeatable`
 - 验收：`backend/tests/production-delivery.test.ts#a linked verification fences concurrent launches and retains effects after it fails`
 - 验收：`backend/tests/production-delivery.test.ts#only a changed callable primary published in its fault turn can retry the original inputs`

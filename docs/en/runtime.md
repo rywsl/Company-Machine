@@ -103,6 +103,8 @@ bun run factory storage verify --json
 
 ## Operator waits
 
+After a `RUN_REBUILD_UNSAFE` refusal, changing configuration such as the primary Machine alone will not send the same alert again while recorded effects still prevent safe replay of that unit. The original fault stays open. Scheduled reviews and new human decisions still apply. Starting an independent run does not resolve the old fault.
+
 An Operator question waits for the Foreman by default. Use `requires_action=false` for notifications. A script can emit `{"type":"mao.signal","kind":"question","summary":"Choose a currency","requestId":"invoice-currency"}` on one line. Reuse the request ID when retransmitting the same question within an attempt. Correct any fields identified by the error receipt.
 
 The Foreman may use `business.question.answer` with `signalId` and `value` when the user has already confirmed the decision. Otherwise the Foreman can ask via `operator.signal` with the original `signalId`, options and custom input rule. Only a linked answer resumes the Operator. Its next input includes `questionAnswers` and `previousOutputs`. Give each new user question a fresh `requestId`. Retrying an answered request returns the original answer without pausing.
