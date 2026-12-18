@@ -30,6 +30,7 @@ const { request, script } = await import(pathToFileURL(join(process.env.MAO_PLAT
 - `await script.readInput()` reads `MAO_OPERATOR_SCRIPT_INPUT` with `input, checkpoint, task, scriptId, attempt, unitRunId, runId`. Restore compatible state before doing work.
 - Use stable request IDs for retried operations. Verify uncertain effects before repeating them. Advance `await script.checkpoint(state)` only after durable receipts. Use `await script.progress(progress)` for compact updates, including during extended work.
 - For binary data, `script.putBlob(bytes)` accepts at most 512 KiB and returns a digest and size. `script.getBlob(digest)` reads a verified block. For larger data use `script.writeChunks(bytes)` and save its ordered references in a checkpoint. Restore with `script.chunks(refs)` or `script.readChunks(refs)`. These files belong to the UnitRun.
+- For a published code Machine in this business system that supports files, pass `programFiles` alongside `machineId,requestId,input` in `machine.call`. Send 1–64 ordered `{digest,size}` receipts from this UnitRun per call. The Machine receives verified read-only copies as `programFiles` with generated `localPath`, digest and size. Keep files and order unchanged on retries. Use a new request ID for a new batch.
 - Write only one final JSON object to stdout via `script.finish({status,reason,resumeAt,checkpoint,result,diagnostics})`, omitting unused fields, then exit. Use `completed` after delivery. Keep logs and diagnostics compact and free of secrets.
 
 ## Recover and improve
