@@ -39,6 +39,7 @@
 6. 厂长轮次结束与业务修复分别结算。只有确认重试、已关联重建或正在验证时才标记等待业务验证。仅修改配置或登记复查仍待处理。后续验收通过时回写原故障、来信及处理回执。
 7. 浏览器会话、研究浏览器和网页 Machine 在执行可能产生副作用的请求前持久化证据。原始页面、会话标识和请求内容不写入浏览器动作事件。查询会话、读取页面等确定只读的操作不构成新的重放风险。首条可能改变页面的动作已发出但未获得回执时保留保护。
 8. 厂长用 `business.run` 提交 `mode=debug` 和 `verificationFor` 时，平台在创建事务内核对原运行的重放风险。原运行仍有执行中的工位、已出现可能产生副作用的操作，或已有活跃验证时，拒绝关联调试，返回 `RUN_REBUILD_UNSAFE`，不留下运行或调度记录。关联验证失败或取消后，其执行证据仍参与重试、重建和后续验证的风险检查。未产生此类证据时，允许修正参数后继续验证。
+9. 在首次故障的领取轮内，用 `business.machine.publish` 原地修复同项目、同工位、当前与冻结绑定一致的主 Machine 时，平台核对发布回执、源码、入口和工具定义。只有本轮实际修改了可调用实现，且收尾时版本仍匹配，才申请定向重试。仅更名、修改说明、原样重发、单独更新 Web 服务、发布其他 Machine 或普通上线都不触发恢复。已有执行风险时仍拒绝重试。
 
 9. 对话投影通过 `fault_thread_id` 将同一故障的跟进、厂长定向重试和重建后同一工位再次失败的处理历史归入同一条消息。该字段由平台核对业务、项目、工位、尝试和重建或重试记录后生成。独立任务、人工重试、其他工位及无关联证据的历史故障各自展示。消息归并不改变工位的领取权、调度或验收。
 
@@ -56,6 +57,7 @@
 - 验收：`backend/tests/production-delivery.test.ts#a scoped Foreman retry also rejects uncertain effects and never loops a failed replacement`
 - 验收：`backend/tests/production-delivery.test.ts#browser actions fence retry and rebuild before dispatch while observations remain repeatable`
 - 验收：`backend/tests/production-delivery.test.ts#a linked verification fences concurrent launches and retains effects after it fails`
+- 验收：`backend/tests/production-delivery.test.ts#only a changed callable primary published in its fault turn can retry the original inputs`
 - 验收：`backend/tests/production-delivery.test.ts#only linked Foreman repairs share one fault thread across failures and verified delivery`
 
 检查验证关联、输出契约、重试范围和等待登记后的责任人。

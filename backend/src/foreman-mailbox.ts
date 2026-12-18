@@ -970,6 +970,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     let faultRetryAccepted = false;
     let rebuildAccepted: ReturnType<typeof readRebuildReceipt>;
     let repair: Awaited<ReturnType<typeof readFaultRepair>>;
+    let originalRepair: typeof repair;
     let recoveryReason: string | undefined;
     let recoveryHandled = false;
     const execute = async (command: CtlRequest, recordEffect: (effect: string) => void): Promise<CtlResponse> => {
@@ -1404,15 +1405,26 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     const handle = async (command: CtlRequest) => {
         const graph = command.op === "business.graph" || command.op === "business.unit.declare";
         const operator = command.op === "business.bind" || command.op === "business.script.update";
-        const before = scope.handlingRunFault && (graph || operator) && !recoveryHandled && scope.canWrite?.()
+        const publish = command.op === "business.machine.publish" && identifier(command.args.unitId);
+        const before = scope.handlingRunFault && (graph || operator || publish) && !recoveryHandled && scope.canWrite?.()
           ? await scope.faultRepair?.() : undefined;
         const startedAt = scope.traceNow?.();
         let effect: string | undefined;
         const reply = await execute(command, value => { effect = value; });
         if (before && reply.ok && command.args.systemId === before.args.systemId) {
           const after = await scope.faultRepair?.();
+          const republished = publish && before.callable && after?.callable && before.primary === after.primary
+            && before.unitId === scope.faultOperatorId && before.callable.projectId === scope.projectId
+            && before.callable.unitId === command.args.unitId && before.callable.projectId === command.args.projectId
+            && after.callable.unitId === before.callable.unitId && after.callable.projectId === before.callable.projectId
+            && after.callable.digest !== before.callable.digest && object(reply.result) && reply.result.status === "ready"
+            && reply.result.unitId === after.callable.unitId && reply.result.sourceRef === after.callable.sourceRef
+            && reply.result.entrypoint === after.callable.entrypoint;
           if (after && after.args.unitRunId === before.args.unitRunId && (graph && after.primary !== before.primary
-            || operator && command.args.unitId === before.unitId && after.implementation !== before.implementation)) repair = after;
+            || operator && command.args.unitId === before.unitId && after.implementation !== before.implementation || republished)) {
+            originalRepair ??= before;
+            repair = after;
+          }
         }
         if (scope.handlingRunFault) {
           if (command.op === "business.run.wait_external" && reply.ok) {
@@ -1467,7 +1479,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (!repair || recoveryHandled || questionPending || !active || !scope.canWrite?.() || !await scope.ownsClaim?.()) return;
         const latest = await scope.faultRepair?.();
         if (!latest || latest.args.unitRunId !== repair.args.unitRunId || latest.primary !== repair.primary
-          || latest.implementation !== repair.implementation) return;
+          || latest.implementation !== repair.implementation || latest.callable?.digest !== repair.callable?.digest) return;
+        if (originalRepair && latest.primary === originalRepair.primary && latest.implementation === originalRepair.implementation
+          && latest.callable?.digest === originalRepair.callable?.digest) return;
         recoveryHandled = true;
         const op = latest.primary !== latest.frozen ? "business.run.rebuild" : "business.run.retry";
         const reply = await handle({ id: "repair-" + scope.inboxId, op, args: latest.args });
