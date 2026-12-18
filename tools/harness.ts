@@ -69,6 +69,8 @@ async function runAcceptanceShard(files: string[], report: string, json: boolean
   const args = [
     process.execPath,
     "test",
+    // Leave room for concurrent archive and restore I/O. Explicit test timeouts still take precedence.
+    "--timeout=15000",
     "--reporter=junit",
     `--reporter-outfile=${report}`,
     ...files,
