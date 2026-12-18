@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
+import type { Locale } from "../i18n";
 import type { ContextReference } from "../types";
 
 export function AskForemanButton({
@@ -74,26 +75,39 @@ export function AskForemanButton({
   );
 }
 
-const KIND_LABELS: Record<string, string> = {
-  workarea: "生产单元",
-  operator: "Operator",
-  operator_script: "脚本",
-  machine: "Machine",
-  run: "运行",
-  unit_run: "工位运行",
-  artifact: "产物",
-  material: "物料",
-  release: "编排版本",
-  harness: "Harness",
-  constitution: "宪法",
-  setting: "底层设置",
+const KIND_LABELS: Record<string, [zh: string, en: string]> = {
+  workarea: ["生产单元", "Production unit"],
+  operator: ["Operator", "Operator"],
+  operator_script: ["脚本", "Script"],
+  machine: ["Machine", "Machine"],
+  run: ["运行", "Run"],
+  unit_run: ["工位运行", "Workstation run"],
+  artifact: ["产物", "Artifact"],
+  material: ["物料", "Material"],
+  release: ["编排版本", "Release"],
+  harness: ["Harness", "Harness"],
+  constitution: ["宪法", "Constitution"],
+  setting: ["底层设置", "Settings"],
+  human_action: ["人工事项", "Human action"],
+  event: ["事件", "Event"],
+  group: ["分组", "Group"],
+  node: ["节点", "Node"],
+  assets: ["资产", "Assets"],
+  logs: ["日志", "Logs"],
+  log: ["日志记录", "Log entry"],
 };
 
+export function referenceKindLabel(kind: string, locale: Locale): string {
+  return Object.hasOwn(KIND_LABELS, kind) ? KIND_LABELS[kind][locale === "en-US" ? 1 : 0] : kind;
+}
+
 export function ReferenceChipBar({
+  locale = "zh-CN",
   references,
   onRemove,
   onClear,
 }: {
+  locale?: Locale;
   references: ContextReference[];
   onRemove: (id: string, kind: string) => void;
   onClear?: () => void;
@@ -104,7 +118,7 @@ export function ReferenceChipBar({
       <div className="reference-chip-list">
         {references.map((ref) => (
           <span className="reference-chip" key={`${ref.kind}:${ref.id}`} title={ref.summary ?? ref.id}>
-            <small className="reference-chip-kind">{KIND_LABELS[ref.kind] ?? ref.kind}</small>
+            <small className="reference-chip-kind">{referenceKindLabel(ref.kind, locale)}</small>
             <strong className="reference-chip-label">{ref.label}</strong>
             <button
               type="button"

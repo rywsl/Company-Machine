@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState, type ReactElement } from "react";
 import { getMentions } from "../api";
 import type { WebScope } from "../api";
+import type { Locale } from "../i18n";
+import { statusLabel } from "../status-labels";
 import type { AssetRecord, ContextReference, Graph, EventRecord, MentionNode } from "../types";
+import { referenceKindLabel } from "./ReferenceChipBar";
 
 type MentionTreeNode = {
   ref: ContextReference;
@@ -29,10 +32,13 @@ function renderNode(
   query: string,
   expanded: Set<string>,
   onToggle: (key: string) => void,
+  presentation: { locale: Locale; statusByKey: Map<string, string> },
   depth = 0,
 ): ReactElement {
   if (!nodeMatches(node, query)) return <></>;
   const key = nodeKey(node);
+  const { locale, statusByKey } = presentation;
+  const summary = node.ref.summary;
   const branch = Boolean(node.children?.length);
   const open = branch && (expanded.has(key) || hasMatchingChild(node, query));
   const selectable = node.capabilities?.includes("ask") || node.capabilities?.includes("inspect");
@@ -57,17 +63,17 @@ function renderNode(
           aria-selected={false}
           onClick={() => (selectable ? onSelect(node.ref) : branch ? onToggle(key) : undefined)}
         >
-          <span className="mention-kind">{node.ref.kind}</span>
+          <span className="mention-kind">{referenceKindLabel(node.ref.kind, locale)}</span>
           <strong>{node.ref.label}</strong>
-          {(!branch || open) && <small>{node.ref.summary || ""}</small>}
+          {(!branch || open) && <small>{summary && summary === statusByKey.get(key) ? statusLabel(summary, locale) : summary}</small>}
         </button>
       </div>
-      {open && node.children?.map((child) => renderNode(child, onSelect, query, expanded, onToggle, depth + 1))}
+      {open && node.children?.map((child) => renderNode(child, onSelect, query, expanded, onToggle, presentation, depth + 1))}
     </div>
   );
 }
 
-export function MentionPicker({ query, scope, graph, assets, logs, onSelect, onClose }: { query: string; scope?: WebScope; graph?: Graph | null; assets: AssetRecord[]; logs: EventRecord[]; onSelect: (ref: ContextReference) => void; onClose: () => void }): ReactElement {
+export function MentionPicker({ locale = "zh-CN", query, scope, graph, assets, logs, onSelect, onClose }: { locale?: Locale; query: string; scope?: WebScope; graph?: Graph | null; assets: AssetRecord[]; logs: EventRecord[]; onSelect: (ref: ContextReference) => void; onClose: () => void }): ReactElement {
   const [remoteTree, setRemoteTree] = useState<MentionTreeNode[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   useEffect(() => {
@@ -79,7 +85,18 @@ export function MentionPicker({ query, scope, graph, assets, logs, onSelect, onC
   }, [query, scope?.business_system_id, scope?.project_id]);
 
   const localTree = useMemo(() => buildLocalTree(graph, assets, logs), [assets, graph, logs]);
-  const tree = remoteTree.length ? remoteTree : localTree;
+  const remote = remoteTree.length > 0;
+  const statusByKey = useMemo(() => {
+    const statuses = new Map<string, string>();
+    for (const node of graph?.nodes ?? []) {
+      // Only the server also considers the description before falling back to the status.
+      if (node.status && node.metadata?.brief == null && (!remote || node.metadata?.description == null)) {
+        statuses.set(`${node.type}:${node.id}`, node.status);
+      }
+    }
+    return statuses;
+  }, [graph, remote]);
+  const tree = remote ? remoteTree : localTree;
   const normalized = query.trim().toLowerCase();
   const toggle = (key: string) => setExpanded((current) => {
     const next = new Set(current);
@@ -95,7 +112,7 @@ export function MentionPicker({ query, scope, graph, assets, logs, onSelect, onC
       </div>
       <div className="mention-picker-tree">
         {tree.some((item) => nodeMatches(item, normalized))
-          ? tree.map((item) => renderNode(item, onSelect, normalized, expanded, toggle))
+          ? tree.map((item) => renderNode(item, onSelect, normalized, expanded, toggle, { locale, statusByKey }))
           : <div className="empty-state">没有匹配的对象</div>}
       </div>
     </div>

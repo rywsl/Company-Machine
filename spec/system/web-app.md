@@ -34,6 +34,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/foreman-talk-history.ts#foremanConversation`
 - 实现：`frontend/src/foreman-talk-history.ts#newForemanBoundary`
 - 实现：`frontend/src/components/ForemanCopilotDock.tsx#timelinesForReplies`
+- 实现：`frontend/src/components/ForemanCopilotDock.tsx#collectForemanTimeline`
+- 实现：`frontend/src/components/ForemanTrace.tsx#ForemanTrace`
+- 实现：`frontend/src/components/ReferenceChipBar.tsx#referenceKindLabel`
+- 实现：`frontend/src/status-labels.ts#statusLabel`
 - 实现：`frontend/src/components/ForemanHistoryList.tsx#ForemanHistoryList`
 - 实现：`frontend/src/api.ts#getForemanHistory`
 - 实现：`frontend/src/api.ts#resetForemanSessions`
@@ -140,6 +144,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 3. 节点、资产、运行及日志可通过引用加入对话。输入 `@` 时从可访问实体中选择。提交消息只确认入队。未配置厂长时给出配置入口。队列、运行中会话和历史记录按轮次展示。回复增长时跟随底部，用户上滚时保留阅读位置。工具记录按需展开，并仅展示经过处理的参数、结果和变更证据。
    - 点击生产单元标题左上角的 `@` 打开厂长对话，将当前单元加入已有草稿。重复点击只保留一份引用，用户确认发送前不提交消息。业务系统引用携带对应的业务标识，Registry 产线引用不指定业务系统。
    - 每条厂长输出只保留本段的时间和「复制」，整轮末尾不再重复显示操作栏。用户消息保留独立的时间和复制按钮。
+   - 实时对话和历史对话按同一规则合并工具调用，按界面语言显示类型与状态。中文界面将工具的 `completed` 显示为「已完成」，保留执行中、失败、拒绝和取消的区别。邮箱受理与工具待处理分别显示，邮箱失败时可展开查看错误码。引用类型按界面语言显示，工具名、操作标识、用户文本和原始回执保持原值。
    - 工厂和生产单元共用一个厂长面板。切换单元及等待业务图加载时保留当前会话、队列、运行状态、流式回复、计划和工具记录。单元的业务图、日志和资产仍按所在单元读取。新消息默认使用当前业务上下文，引用指定的业务对象可改变目标范围。附加对话、计划修改及历史续聊沿用原轮次的归属，包括从工厂发起且尚未指定单元的轮次。
    - 「历史对话」在厂长面板内展开列表，每行展示标题、状态和时间。选择一项后收起列表，只在对话区展示对应会话。连续发送时沿用该会话的范围和收件箱，已执行计划优先使用执行轮。多次回复时分别显示各条正文，工具及邮箱记录按时间归入对应回复，避免重复显示先前的流式内容。可返回当前对话。已取消会话可查阅，有重试资格时可通过原重试接口重新入队。
    - 「新建会话」调用会话重置接口。成功后清空全厂共享的对话区、队列显示、历史选择、附加目标和原草稿，浏览器记住服务端返回的 `resetAt` 和旧轮次标识。刷新或收到旧轮次后续消息时继续隔离。重置失败保留原对话和草稿。后台任务、历史数据及待处理事项均保留。
@@ -202,6 +207,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench fits the full Chrome frame without stretching or resizing its backing pixels`
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench pointer coordinates follow the fitted frame and captured drags stop at its edges`
+- 验收：`backend/tests/web-runtime-settings.test.ts#Foreman traces localize tool and mailbox states without changing call identity or failures`
 - 验收：`backend/tests/production-architecture.test.ts#Web and Foreman expose a wrapped topic and both manual modes deliver the declared object`
 
 构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `dashboard scrolling stops at the last visible panel after folding completed actions`，验证桌面、窄屏和高屏下看板的末端位置，以及事项开合和隐藏浮层对滚动范围的影响。
