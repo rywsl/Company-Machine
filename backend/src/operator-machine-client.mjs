@@ -113,6 +113,68 @@ export const script = Object.freeze({
   },
 });
 
+// Pure decision support. Page reads, business policy, authorization and receipts
+// remain with the caller. Never navigate or pick the next candidate implicitly.
+export function createBrowseReview({ scope, limit, checkpoint } = {}) {
+  const required = value => typeof value === "string" && value.trim().length > 0;
+  const hash = (kind, value) => digestOf(JSON.stringify([kind, value]));
+  if (!required(scope) || !Number.isSafeInteger(limit) || limit < 1) throw TypeError("Expected a scope and a positive detail limit");
+  const scopeId = hash("scope", scope);
+  const saved = checkpoint ?? { version: 1, scopeId, limit, selections: [] };
+  if (saved.version !== 1 || saved.scopeId !== scopeId || !Number.isSafeInteger(saved.limit) || saved.limit < 1 ||
+      !Array.isArray(saved.selections) || saved.selections.length > saved.limit ||
+      !saved.selections.every(keys => Array.isArray(keys) && keys.length >= 1 && keys.length <= 3 &&
+        keys.every(key => typeof key === "string" && /^sha256:[0-9a-f]{64}$/.test(key)))) {
+    throw TypeError("Invalid browse checkpoint or scope mismatch");
+  }
+  const selections = structuredClone(saved.selections);
+  const seen = new Set(selections.flat());
+  const budget = Math.min(limit, saved.limit);
+  const candidates = new Map();
+  function identities(item) {
+    if (!required(item?.id)) throw TypeError("Expected a stable string candidate id");
+    const keys = [hash("id", item.id.trim())];
+    if (item.url != null) {
+      const url = new URL(item.url);
+      if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw TypeError("Invalid candidate URL");
+      // Retain application parameters (including ?id=) and client-side routes.
+      for (const key of [...url.searchParams.keys()]) if (/^utm_|^(gclid|fbclid)$/i.test(key)) url.searchParams.delete(key);
+      url.searchParams.sort();
+      keys.push(hash("url", url.href));
+    }
+    if (required(item.key)) keys.push(hash("key", item.key.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase()));
+    return keys;
+  }
+  return Object.freeze({
+    offer(items) {
+      candidates.clear();
+      if (!Array.isArray(items)) throw TypeError("Expected visible candidates");
+      if (selections.length >= budget) return [];
+      const unique = new Set(seen);
+      const current = [];
+      for (const item of items) {
+        const keys = identities(item);
+        if (keys.some(key => unique.has(key))) continue;
+        for (const key of keys) unique.add(key);
+        current.push({ item: structuredClone(item), keys });
+      }
+      for (const entry of current) candidates.set(entry.item.id, entry);
+      return current.map(entry => structuredClone(entry.item));
+    },
+    choose(id, reason) {
+      if (!required(reason)) throw TypeError("Explain the missing evidence before choosing");
+      const entry = candidates.get(id);
+      if (!entry || selections.length >= budget) throw Error("Choose one candidate from the current offer within the detail limit");
+      candidates.clear();
+      selections.push(entry.keys);
+      for (const key of entry.keys) seen.add(key);
+      return { item: entry.item, reason: reason.trim(), remaining: budget - selections.length };
+    },
+    // Do not persist page contents, URL parameters or the user's preferences.
+    checkpoint: () => ({ version: 1, scopeId, limit: Math.max(budget, selections.length), selections: structuredClone(selections) }),
+  });
+}
+
 // A page stays bound to one authorized session or one paused Machine call. The
 // host verifies the binding on every operation, including each step of a batch.
 export function browserPage(target) {
