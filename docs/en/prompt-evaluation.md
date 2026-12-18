@@ -32,7 +32,7 @@ bun run prompt:dependencies --id shared.site-review
 bun test --no-env-file ./backend/tests/foreman-skill.test.ts
 ```
 
-Check that the Foreman tests new and revised units on small samples, with deduplication per view and one relevant selection at a time by the Operator. The test checks mounted instructions in both languages, including run origin, browser evidence and login receipts. Passing confirms where the guidance appears. Model behavior, site availability and business acceptance require separate evidence.
+Check that the Foreman places goals and explicit constraints in Operator instructions for new and revised units. Use small samples to check independent selection of posts, collection of comments and replies, investigation of counterevidence and review of similar content. A request for three findings still allows more reading on one page. The Machine flags duplicates without excluding material by rank, score or output count. Check the scope before reusing private programs. Primary Machine changes follow platform development and approval workflows. The test checks mounted instructions in both languages, including run origin, browser evidence and login receipts. Passing confirms where the guidance appears. Model behavior, site availability and business acceptance require separate evidence.
 
 ## Select scenarios and assertions
 

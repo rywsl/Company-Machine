@@ -1,5 +1,5 @@
 id: operator.pinned
-version: 1
+version: 2
 metadata:
   role: operator
   name: "固定版本清单"
@@ -24,6 +24,6 @@ dependencies:
       purpose: "提示工位读取确定的版本。"
 content:
   zh-CN: |-
-    请读取 {{manifest}} 中的固定版本。
+    请读取 {{manifest}} 中的固定版本。逐项核对适用范围、输入、权限和执行分工，仅复用匹配的版本。网站分析中，如旧版本会隐藏讨论、按排名拒绝或替 Operator 决定选读范围，则该版本不适用。
   en-US: |-
-    Read the pinned versions in {{manifest}}.
+    Read the pinned versions in {{manifest}}. Check applicability, inputs, grants and execution roles before reuse. For site analysis a version that hides discussions, rejects by rank or dictates what the Operator can read is unsuitable.
