@@ -83,7 +83,7 @@ import { readBusinessRunEvidence } from "./run-evidence";
 import { readOperatorEvidence, readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxOperation, foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
-import { readRunBindings, rebuildRejection, replacedRunConflict } from "./operator-run-rebuild";
+import { readRunBindings, rebuildRejection, replacedRunConflict, RunRebuildError } from "./operator-run-rebuild";
 import { foremanMailboxHarnessConfigurer, foremanMailboxPromptLocale, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultSource, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
@@ -3345,6 +3345,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            }
         } catch (error) {
           if (error instanceof BusinessRunParameterError) return response(error.toJSON(), 400);
+          if (error instanceof RunRebuildError) {
+            const { code, message } = rebuildRejection(error, foremanMailboxPromptLocale(request));
+            return response({ code, message }, 409);
+          }
           if (error instanceof Error && error.message === operatorFaultVerificationUnavailable) {
             return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法验证这个 Operator 故障" }, 409);
           }

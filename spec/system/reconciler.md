@@ -13,6 +13,7 @@
 - 实现：`backend/src/operator-faults.ts#followupEvidence`
 - 实现：`backend/src/operator-run-rebuild.ts#readFaultRepair`
 - 实现：`backend/src/operator-run-rebuild.ts#retryRisk`
+- 实现：`backend/src/operator-run-rebuild.ts#replayRisk`
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
 - 实现：`backend/src/operator-run-rebuild.ts#checkRebuiltUnits`
 - 实现：`backend/src/operator-faults.ts#faultTurnOutcome`
@@ -36,6 +37,7 @@
 5. 变更职责说明时，重建仍须逐项核对物料、输入、输出、验收和其他工位的契约。重试也须检查目标工位的 Machine 执行证据。已有调用、执行结果不明或命中风险停止时保留故障，禁止推断未交付等于无副作用。
 6. 厂长轮次结束与业务修复分别结算。只有确认重试、已关联重建或正在验证时才标记等待业务验证。仅修改配置或登记复查仍待处理。后续验收通过时回写原故障、来信及处理回执。
 7. 浏览器会话、研究浏览器和网页 Machine 在执行可能产生副作用的请求前持久化证据。原始页面、会话标识和请求内容不写入浏览器动作事件。查询会话、读取页面等确定只读的操作不构成新的重放风险。首条可能改变页面的动作已发出但未获得回执时保留保护。
+8. 厂长用 `business.run` 提交 `mode=debug` 和 `verificationFor` 时，平台在创建事务内核对原运行的重放风险。原运行仍有执行中的工位、已出现可能产生副作用的操作，或已有活跃验证时，拒绝关联调试，返回 `RUN_REBUILD_UNSAFE`，不留下运行或调度记录。关联验证失败或取消后，其执行证据仍参与重试、重建和后续验证的风险检查。未产生此类证据时，允许修正参数后继续验证。
 
 ## 6. 错误
 
@@ -50,6 +52,7 @@
 - 验收：`backend/tests/production-delivery.test.ts#Foreman closes a repair with original inputs and blocks replay after Machine activity`
 - 验收：`backend/tests/production-delivery.test.ts#a scoped Foreman retry also rejects uncertain effects and never loops a failed replacement`
 - 验收：`backend/tests/production-delivery.test.ts#browser actions fence retry and rebuild before dispatch while observations remain repeatable`
+- 验收：`backend/tests/production-delivery.test.ts#a linked verification fences concurrent launches and retains effects after it fails`
 
 检查验证关联、输出契约、重试范围和等待登记后的责任人。
 

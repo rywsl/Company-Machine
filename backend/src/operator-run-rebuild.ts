@@ -133,6 +133,22 @@ const effectEvents = `('operator.machine.call.started','operator.machine.call.fi
   'operator.machine.exec.finished','operator.machine.review.finished','operator.machine.development.started',
   'operator.browser.action.started','operator.browser.action.finished','operator.script.call.started','operator.script.call.finished')`;
 
+// Debug verification dispatches real work. A failed or cancelled verification can still have
+// produced external effects, so its terminal status alone cannot authorize a second execution.
+function runEffects(dialect: SqlDialect, withMachineAttempts: boolean, run: "r" | "verification") {
+  const eventRun = dialect === "mysql" ? "JSON_UNQUOTE(JSON_EXTRACT(e.data,'$.runId'))"
+    : dialect === "postgres" ? "e.data::jsonb ->> 'runId'" : sqliteEventRunId;
+  const id = run + ".id";
+  return `EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ${effectEvents} AND ${eventRun}=${dialect === "sqlite" ? "+" : ""}${id})
+    OR EXISTS (SELECT 1 FROM unit_machine_products p JOIN unit_runs target ON p.unit_run_id=target.id WHERE target.run_id=${id})
+    ${withMachineAttempts ? "OR EXISTS (SELECT 1 FROM machine_attempts m JOIN unit_runs target ON m.unit_run_id=target.id WHERE target.run_id=" + id + ")" : ""}
+    OR EXISTS (SELECT 1 FROM unit_product_reviews review JOIN unit_runs target ON target.id=review.unit_run_id WHERE target.run_id=${id})`;
+}
+
+function verificationRisk(dialect: SqlDialect, withMachineAttempts: boolean) {
+  return `(verification.status IN ('running','queued','paused') OR ${runEffects(dialect, withMachineAttempts, "verification")})`;
+}
+
 // Retrying just one unit keeps successful siblings. Their receipts do not authorize
 // repeating an effect in this unit. Treat missing event attribution as unsafe.
 export function retryRisk(dialect: SqlDialect = "sqlite", withMachineAttempts = true) {
@@ -145,26 +161,22 @@ export function retryRisk(dialect: SqlDialect = "sqlite", withMachineAttempts = 
     OR EXISTS (SELECT 1 FROM unit_machine_products p WHERE p.unit_run_id=u.id)
     ${withMachineAttempts ? "OR EXISTS (SELECT 1 FROM machine_attempts m WHERE m.unit_run_id=u.id)" : ""}
     OR EXISTS (SELECT 1 FROM unit_product_reviews review WHERE review.unit_run_id=u.id)
-    OR EXISTS (SELECT 1 FROM operator_fault_verifications v JOIN business_runs r ON r.id=v.run_id
-      WHERE v.fault_unit_run_id=u.id AND r.status IN ('running','queued','paused'))
+    OR EXISTS (SELECT 1 FROM operator_fault_verifications v JOIN business_runs verification ON verification.id=v.run_id
+      WHERE v.fault_unit_run_id=u.id AND ${verificationRisk(dialect, withMachineAttempts)})
   )`;
 }
 
 // A new run has a new effect identity. Never silently repeat a Machine invocation,
 // including one whose result was lost, or fork a factory continuation or upstream grant.
 export function replayRisk(dialect: SqlDialect = "sqlite", withMachineAttempts = true) {
-  const run = dialect === "mysql" ? "JSON_UNQUOTE(JSON_EXTRACT(e.data,'$.runId'))"
-    : dialect === "postgres" ? "e.data::jsonb ->> 'runId'" : sqliteEventRunId;
   return `SELECT r.id FROM business_runs r WHERE r.id=? AND (
-    EXISTS (SELECT 1 FROM business_events e WHERE e.type IN ${effectEvents} AND ${run}=${dialect === "sqlite" ? "+r.id" : "r.id"})
-    OR EXISTS (SELECT 1 FROM unit_machine_products p JOIN unit_runs u ON p.unit_run_id=u.id WHERE u.run_id=r.id)
-    ${withMachineAttempts ? "OR EXISTS (SELECT 1 FROM machine_attempts m JOIN unit_runs u ON m.unit_run_id=u.id WHERE u.run_id=r.id)" : ""}
+    ${runEffects(dialect, withMachineAttempts, "r")}
+    OR EXISTS (SELECT 1 FROM unit_runs active WHERE active.run_id=r.id AND active.status='running')
     OR EXISTS (SELECT 1 FROM business_run_upstream_inputs x WHERE x.run_id=r.id)
     OR EXISTS (SELECT 1 FROM factory_run_continuations c WHERE c.source_run_id=r.id OR c.child_run_id=r.id OR c.root_run_id=r.id)
     OR EXISTS (SELECT 1 FROM operator_fault_verifications v JOIN unit_runs u ON u.id=v.fault_unit_run_id
       JOIN business_runs verification ON verification.id=v.run_id
-      WHERE v.run_id=r.id OR (u.run_id=r.id AND verification.status IN ('running','queued','paused')))
-    OR EXISTS (SELECT 1 FROM unit_product_reviews review JOIN unit_runs u ON u.id=review.unit_run_id WHERE u.run_id=r.id)
+      WHERE v.run_id=r.id OR (u.run_id=r.id AND ${verificationRisk(dialect, withMachineAttempts)}))
     OR EXISTS (SELECT 1 FROM operator_foreman_signals s JOIN human_action_cards card
       ON card.source_ref IN (s.id,s.foreman_inbox_id,s.unit_run_id)
       WHERE s.run_id=r.id AND card.status IN ('open','claimed'))

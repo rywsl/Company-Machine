@@ -200,7 +200,7 @@ function readRebuildReceipt(value: unknown, args: Record<string, unknown>) {
 
 function isRunError(op: string, code: unknown): code is string {
   if (typeof code !== "string" || !["business.run", "business.run.retry", "business.run.rebuild", "business.run.wait_external"].includes(op)) return false;
-  if (code === "FORBIDDEN_SCOPE" || code === operatorFaultVerificationUnavailable) return true;
+  if (code === "FORBIDDEN_SCOPE" || code === operatorFaultVerificationUnavailable || code === "RUN_REBUILD_UNSAFE") return true;
   return op === "business.run" ? code === "BUSINESS_RUN_PARAMETERS_INVALID" || code === "BUSINESS_RUN_CONTRACT_INVALID"
     : code.startsWith("RUN_REBUILD_");
 }
@@ -1421,7 +1421,10 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           } else if (command.op === "business.run.retry" || command.op === "business.run.rebuild") {
             recoveryReason = reply.error?.code ?? undefined;
             recoveryHandled = recoveryReason !== "RUN_REBUILD_REQUIRED";
-          } else if (command.op === "business.run" && reply.ok) recoveryHandled = true;
+          } else if (command.op === "business.run" && (reply.ok || reply.error?.code === "RUN_REBUILD_UNSAFE")) {
+            recoveryReason = reply.error?.code ?? undefined;
+            recoveryHandled = true;
+          }
         }
         if (reply.ok && effect === "written" && object(reply.result)) {
           const binding = reply.result.operatorBinding;

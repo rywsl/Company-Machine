@@ -2435,6 +2435,8 @@ export class AsyncBusinessStore {
       if (input.factory?.mode !== "debug" || !unit || !unitIds.has(unit.id) || contract === undefined || (freezeProduction(architecture, [], machines).get(unit.id)?.digest ?? operatorFaultContract(unit)) !== contract) {
         throw new Error(operatorFaultVerificationUnavailable);
       }
+      const attempts = (await asyncTableColumns(transaction, "machine_attempts")).size > 0;
+      if (await transaction.query(replayRisk(this.dbDialect, attempts)).get(verification.runId)) throw new RunRebuildError("UNSAFE");
       verifiedUnit = { id: unit.id, contract };
     }
     const edges = graph.edges.filter(({ source, target }) => unitIds.has(source) && unitIds.has(target));
