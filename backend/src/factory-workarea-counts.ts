@@ -32,34 +32,33 @@ export function factoryWorkareaCountsQuery(dialect: SqlDialect = "sqlite") {
     : "json_each(u.outputs) AS output_refs";
   const ref = dialect === "sqlite" ? "output_refs.value" : "output_refs.ref";
   const field = (key: "title" | "summary" | "status") => {
-    if (dialect === "postgres") return `CASE WHEN json_typeof(CAST(a.metadata AS json)->'${key}')='string'
-      THEN CAST(a.metadata AS json)->>'${key}' END`;
-    if (dialect === "mysql") return `CASE WHEN JSON_TYPE(JSON_EXTRACT(a.metadata,'$.${key}'))='STRING'
-      THEN JSON_UNQUOTE(JSON_EXTRACT(a.metadata,'$.${key}')) END`;
-    return `CASE WHEN json_type(a.metadata,'$.${key}')='text' THEN json_extract(a.metadata,'$.${key}') END`;
+    const column = key === "status" ? "a.metadata" : "product.metadata";
+    if (dialect === "postgres") return `CASE WHEN json_typeof(CAST(${column} AS json)->'${key}')='string'
+      THEN CAST(${column} AS json)->>'${key}' END`;
+    if (dialect === "mysql") return `CASE WHEN JSON_TYPE(JSON_EXTRACT(${column},'$.${key}'))='STRING'
+      THEN JSON_UNQUOTE(JSON_EXTRACT(${column},'$.${key}')) END`;
+    return `CASE WHEN json_type(${column},'$.${key}')='text' THEN json_extract(${column},'$.${key}') END`;
   };
+  // Walk the existing project/creation index newest first. Modern output is
+  // proven through the artifact receipt index. Legacy references have no such
+  // index, so build their independent ID set only if a candidate needs it.
   return `
   WITH areas AS (
     SELECT business_system_id AS system_id, id AS project_id, 1 AS project_count FROM projects WHERE business_system_id IS NOT NULL
-    UNION ALL SELECT id, NULL, 0 FROM business_systems
+    UNION ALL SELECT business_system_id, NULL, 0 FROM business_runs GROUP BY business_system_id
   ), activity AS (
     SELECT run.business_system_id AS system_id, definition.project_id, COUNT(DISTINCT unit.unit_id) AS active
     FROM unit_runs AS unit JOIN business_runs AS run ON run.id=unit.run_id
     JOIN business_units AS definition ON definition.id=unit.unit_id AND definition.business_system_id=run.business_system_id
     WHERE unit.status='running' GROUP BY run.business_system_id, definition.project_id
-  ), products AS (
-    SELECT r.business_system_id, a.project_id, a.id, a.created_at, a.kind,
-      COALESCE(NULLIF(TRIM(${field("title")}),''),NULLIF(TRIM(${field("summary")}),'')) AS title,
-      ROW_NUMBER() OVER (PARTITION BY a.project_id ORDER BY a.created_at DESC,a.id DESC) AS position_in_project
+  ), legacy_outputs AS (
+    SELECT previous.id
     FROM unit_runs u JOIN business_runs r ON r.id=u.run_id
     JOIN business_units d ON d.id=u.unit_id AND d.business_system_id=r.business_system_id
-    CROSS JOIN ${refs} CROSS JOIN artifacts a
-    WHERE u.status='completed' AND SUBSTR(${ref},1,11)='artifact://' AND a.id=SUBSTR(${ref},12)
-      AND a.project_id=d.project_id AND a.source_id IS NULL
-      AND a.kind NOT IN ('project.source','source.activation')${assetTypeCondition(dialect,"a.metadata","artifact")}
-      AND COALESCE(${field("status")},'produced') IN ('produced','validated','sealed','archived')
-      AND (u.production_contract IS NULL OR (u.production_receipt IS NOT NULL AND EXISTS (
-        SELECT 1 FROM unit_machine_products link WHERE link.unit_run_id=u.id AND link.attempt=u.attempt AND link.artifact_id=a.id)))
+    JOIN projects p ON p.id=d.project_id AND p.business_system_id=r.business_system_id
+    CROSS JOIN ${refs} CROSS JOIN artifacts previous
+    WHERE u.status='completed' AND u.production_contract IS NULL AND SUBSTR(${ref},1,11)='artifact://'
+      AND previous.id=SUBSTR(${ref},12) AND previous.project_id=p.id
   )
   SELECT area.system_id,area.project_id,area.project_count,COALESCE(activity.active,0) AS active,
     recent.id AS run_id,recent.created_at AS run_created,
@@ -68,7 +67,8 @@ export function factoryWorkareaCountsQuery(dialect: SqlDialect = "sqlite") {
       FROM unit_runs u JOIN business_units d ON d.id=u.unit_id AND d.business_system_id=recent.business_system_id
       WHERE u.run_id=recent.id AND (area.project_id IS NULL OR d.project_id=area.project_id)
     )=1 THEN 'waiting_resources' ELSE recent.status END AS run_status,
-    product.id AS output_id,product.created_at AS output_created,product.title AS output_title,product.kind AS output_kind
+    product.id AS output_id,product.created_at AS output_created,product.kind AS output_kind,
+    COALESCE(NULLIF(TRIM(${field("title")}),''),NULLIF(TRIM(${field("summary")}),'')) AS output_title
   FROM areas area
   LEFT JOIN activity ON activity.system_id=area.system_id AND (activity.project_id=area.project_id
     OR (activity.project_id IS NULL AND area.project_id IS NULL))
@@ -77,7 +77,21 @@ export function factoryWorkareaCountsQuery(dialect: SqlDialect = "sqlite") {
       SELECT 1 FROM unit_runs u JOIN business_units d ON d.id=u.unit_id
       WHERE u.run_id=r.id AND d.business_system_id=r.business_system_id AND d.project_id=area.project_id))
     ORDER BY r.created_at DESC,r.id DESC LIMIT 1)
-  LEFT JOIN products product ON product.project_id=area.project_id AND product.business_system_id=area.system_id AND product.position_in_project=1`;
+  LEFT JOIN artifacts product ON product.id=(
+    SELECT a.id FROM artifacts a WHERE a.project_id=area.project_id AND a.source_id IS NULL
+      AND a.kind NOT IN ('project.source','source.activation')${assetTypeCondition(dialect,"a.metadata","artifact")}
+      AND COALESCE(${field("status")},'produced') IN ('produced','validated','sealed','archived')
+      AND (EXISTS (
+        SELECT 1 FROM unit_machine_products link CROSS JOIN unit_runs u
+        JOIN business_runs r ON r.id=u.run_id
+        JOIN business_units d ON d.id=u.unit_id AND d.business_system_id=r.business_system_id
+        CROSS JOIN ${refs}
+        WHERE link.artifact_id=a.id AND u.id=link.unit_run_id AND u.attempt=link.attempt
+          AND r.business_system_id=area.system_id AND d.project_id=a.project_id
+          AND u.status='completed' AND u.production_receipt IS NOT NULL
+          AND SUBSTR(${ref},1,11)='artifact://' AND SUBSTR(${ref},12)=a.id
+      ) OR a.id IN (SELECT id FROM legacy_outputs))
+    ORDER BY a.created_at DESC,a.id DESC LIMIT 1)`;
 }
 
 export function factoryWorkareaCounts(
