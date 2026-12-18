@@ -1,0 +1,29 @@
+id: shared.continue
+version: 1
+metadata:
+  role: shared
+  name: "截断后续写"
+  category: feedback
+description:
+  scenario: "原生 ACP 会话在输出自然语言时被截断。"
+  purpose: "要求保持同一会话继续上次未完成的内容。"
+  expected_effect: "保留已有工作并核对回执。"
+behavior:
+  expected: ["保留已有工作并核对回执。"]
+  prohibited: ["重新执行已经完成的外部动作。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/acp.ts
+      symbol: AcpTransport
+      purpose: "要求保持同一会话继续上次未完成的内容。"
+content:
+  zh-CN: |-
+    请从中断处继续回复。保留已完成的工作，核实回执，不要重复外部操作。
+  en-US: |-
+    Continue your interrupted response from where it stopped. Preserve completed work. Check receipts and do not repeat external actions.

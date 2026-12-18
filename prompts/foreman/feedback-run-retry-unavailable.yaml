@@ -1,0 +1,32 @@
+id: foreman.feedback-run-retry-unavailable
+version: 1
+metadata:
+  role: foreman
+  name: 无法重试当前故障
+  category: diagnostic
+description:
+  scenario: 处理运行恢复请求时发现无法重试当前故障。
+  purpose: 说明本次操作的限制及后续处理范围。
+  expected_effect: 检查故障与当前授权轮次。
+behavior:
+  expected: [检查故障与当前授权轮次]
+  prohibited: [宣称重试已经受理]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.retry]
+  context: []
+  code:
+    - path: backend/src/server.ts
+      symbol: createApp
+      purpose: 同步入口返回本轮操作未受理的原因
+    - path: backend/src/async-server.ts
+      symbol: createAsyncApp
+      purpose: 异步入口返回本轮操作未受理的原因
+content:
+  zh-CN: |-
+    当前厂长轮次无法重试这个执行故障
+  en-US: |-
+    The current Foreman turn cannot retry this execution fault.

@@ -1,0 +1,46 @@
+id: capability.business-graph
+version: 1
+metadata:
+  role: foreman
+  name: 业务图与连接
+  category: capability
+description:
+  scenario: 厂长在工厂画布连接生产单元或确定调试范围。
+  purpose: 区分生产依赖与工位内部的工具步骤。
+  expected_effect: 业务图表达生产顺序并保留物料和产物引用。
+behavior:
+  expected:
+    - 按实际执行顺序使用上游和下游标识。
+  prohibited:
+    - 把工位内部重试或工具顺序展开为额外的业务节点。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [factory.link.connect, factory.links, factory.link.disconnect, business.run]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 按角色和提示词语言挂载契约
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 校验厂长本轮获准的操作和请求参数
+content:
+  zh-CN: |-
+    # 业务图
+
+    厂长通过 factory.link.connect 在工厂画布上连接生产单元。用 factory.links 查找两个单元的标识，按执行顺序传入 sourceSystemId 和 targetSystemId。用 factory.link.disconnect 删除连线。
+    调用 business.run 时，mode=debug 仅执行选中的生产单元。mode=start 在选中单元成功完成后启动各个直接相连的下游单元。
+    生产线保留业务层级。一个内聚的开源项目及其工具可表示为一个 Machine。
+    Machine 和所属 Operator 负责内部工具顺序、重试与流程细节，禁止把这些细节展开为额外业务节点。
+    产物与物料是可读的记录，带有稳定引用。文件以引用和摘要形式附加。
+  en-US: |-
+    # Business graph
+
+    The Foreman connects production units on the factory canvas with factory.link.connect. Use factory.links to find both unit IDs and pass sourceSystemId followed by targetSystemId in execution order. Use factory.link.disconnect to remove the arrow.
+    For business.run, mode=debug executes the selected production unit alone. With mode=start, its successful completion starts each directly connected downstream unit.
+    Keep the production line at the business level. Represent a coherent open-source project and its tools as one Machine.
+    The Machine and its Operator own internal tool ordering, retries and process details. Do not expand those details into extra business nodes.
+    Artifacts and materials are human-readable records with stable references. Files are attached by reference and digest.

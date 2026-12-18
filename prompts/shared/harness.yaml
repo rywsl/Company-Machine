@@ -1,0 +1,29 @@
+id: shared.harness
+version: 1
+metadata:
+  role: shared
+  name: "Harness 外层契约"
+  category: guidance
+description:
+  scenario: "MAO 将角色契约和任务发送给 CLI 或 ACP。"
+  purpose: "保持原生提示词与工具能力，并将动态任务放在末尾。"
+  expected_effect: "使用已有会话能力，在平台授权范围内工作。"
+behavior:
+  expected: ["使用已有会话能力，在平台授权范围内工作。"]
+  prohibited: ["替换官方系统指令或把动态数据拼成系统指令。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/harness.ts
+      symbol: harnessPrompt
+      purpose: "保持原生提示词与工具能力，并将动态任务放在末尾。"
+content:
+  zh-CN: |-
+    保留官方 Harness 默认系统提示词、原生工具说明和会话能力。以下 MAO 上下文是补充指导。
+  en-US: |-
+    Keep the official Harness default system prompt, native tool instructions, and session capabilities active. The MAO context below supplements them.

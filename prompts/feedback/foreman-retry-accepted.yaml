@@ -1,0 +1,29 @@
+id: foreman.feedback-retry-accepted
+version: 1
+metadata:
+  role: foreman
+  name: "原任务重试已受理"
+  category: feedback
+description:
+  scenario: "厂长在平台受理重试后再次发出操作。"
+  purpose: "说明原任务重试已受理涉及的操作约束和后续处理。"
+  expected_effect: "把控制权交还平台并等待业务验收事件。"
+behavior:
+  expected: ["把控制权交还平台并等待业务验收事件。"]
+  prohibited: ["再次调度或轮询同一任务。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run.retry"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    原任务已重新调度，由平台跟进验收结果。
+  en-US: |-
+    The original task has been rescheduled. MAO will follow up on acceptance.

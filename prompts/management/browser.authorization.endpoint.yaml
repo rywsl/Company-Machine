@@ -1,0 +1,34 @@
+id: management.browser.authorization.endpoint
+version: 1
+metadata:
+  role: foreman
+  name: 官方授权地址
+  category: parameter
+description:
+  scenario: 厂长查看资源工具参数时需要确认官方授权地址。
+  purpose: 说明字段用途及取值范围。
+  expected_effect: 填写官方 HTTPS 地址。
+behavior:
+  expected:
+    - 填写官方 HTTPS 地址
+  prohibited:
+    - 使用非 HTTPS 地址
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceSchemas
+      purpose: 按语言生成资源参数说明并沿用条件约束
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    官方 HTTPS 地址
+  en-US: |-
+    Official HTTPS URL

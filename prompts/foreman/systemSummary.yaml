@@ -1,0 +1,37 @@
+id: foreman.systemSummary
+version: 1
+metadata:
+  role: foreman
+  name: 业务系统清单
+  category: context
+description:
+  scenario: 厂长需了解本轮可见业务系统及其当前状态。
+  purpose: 将运行时计算的业务范围作为参考信息。
+  expected_effect: 厂长可区分当前已有系统及其状态。
+behavior:
+  expected:
+    - 按平台返回的清单识别目标
+  prohibited:
+    - 推断未列出的业务系统也可操作
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [summary]
+  code:
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+content:
+  zh-CN: |-
+
+
+    当前业务系统摘要
+    {{summary}}
+  en-US: |-
+
+
+    Business system summary
+    {{summary}}

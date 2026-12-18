@@ -1,0 +1,31 @@
+id: operator.kernelUnbound
+version: 1
+metadata:
+  role: operator
+  name: 无旧版内核绑定
+  category: context
+description:
+  scenario: 当前业务运行未声明旧版内核绑定。
+  purpose: 明确不存在可依赖的旧版 Registry 绑定。
+  expected_effect: 工位使用当前提供的运行事实。
+behavior:
+  expected:
+    - 识别未绑定状态
+  prohibited:
+    - 假设本轮已挂载旧版 Registry
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/operator.ts
+      symbol: OperatorCoordinator
+      purpose: 为同步工位构造任务并处理执行结果
+content:
+  zh-CN: |-
+    本次运行未声明 legacy MAO Registry 绑定。
+  en-US: |-
+    This run does not declare a legacy MAO Registry binding.

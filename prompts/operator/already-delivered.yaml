@@ -1,0 +1,29 @@
+id: operator.already-delivered
+version: 1
+metadata:
+  role: operator
+  name: "再次提交已收货工作"
+  category: feedback
+description:
+  scenario: "平台检测到再次提交已收货工作。"
+  purpose: "为当前工位或厂长提供具体的恢复建议。"
+  expected_effect: "依据回执处理再次提交已收货工作，保持原有授权范围。"
+behavior:
+  expected: ["依据回执处理再次提交已收货工作，保持原有授权范围。"]
+  prohibited: ["忽略平台的拒绝或重复执行失败动作。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: "为当前工位或厂长提供具体的恢复建议。"
+content:
+  zh-CN: |-
+    本次必交端口已有验收回执。请核对 operator.task.get 并结束本轮，禁止重复启动。
+  en-US: |-
+    Required ports already have accepted receipts. Check operator.task.get and end this turn without relaunching.

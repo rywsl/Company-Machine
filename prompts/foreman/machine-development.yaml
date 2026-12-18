@@ -1,0 +1,29 @@
+id: foreman.machine-development
+version: 1
+metadata:
+  role: foreman
+  name: "Machine 开发"
+  category: guidance
+description:
+  scenario: "厂长获得开发工具。"
+  purpose: "对当前目标开发并跟踪版本回执。"
+  expected_effect: "只在声明的作用域内变更。"
+behavior:
+  expected: ["只在声明的作用域内变更。"]
+  prohibited: ["猜测项目身份或发布版本。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: ["machine.dev.list","machine.dev.publish","machine.dev.rollback"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "对当前目标开发并跟踪版本回执。"
+content:
+  zh-CN: |-
+    按需使用 machine.dev.list、status、create、checkout、commit、request、decide、publish 和 rollback 管理当前 Machine。写入使用真实 systemId、machineId、workspaceDir 和回执。
+  en-US: |-
+    Manage the current Machine through machine.dev.list, status, create, checkout, commit, request, decide, publish and rollback as needed. Use confirmed systemId, machineId, workspaceDir and receipts for writes.

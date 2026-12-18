@@ -1,0 +1,31 @@
+id: management.browser.authorization.arguments
+version: 1
+metadata:
+  role: foreman
+  name: 登录授权参数无效
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告登录授权参数无效。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 按授权类型修正必填参数。
+behavior:
+  expected:
+    - 按授权类型修正必填参数
+  prohibited:
+    - 将扫码登录设置为未定义的模式
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceArgumentError
+      purpose: 对缺少参数或类型错误的申请返回修正提示
+content:
+  zh-CN: |-
+    扫码和普通网页登录请使用 mode=web，提供 entry 和原申请的 name，新账号还需 accountName。pkce 与 device 需 clientId、authorizeUrl、tokenUrl。
+  en-US: |-
+    For QR or ordinary web login, use mode=web, provide entry and the original request's name, and include accountName for a new account. pkce and device require clientId, authorizeUrl and tokenUrl.

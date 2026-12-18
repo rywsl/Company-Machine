@@ -1,0 +1,34 @@
+id: foreman.automation-guidance
+version: 1
+metadata:
+  role: foreman
+  name: 选择生产单元自动化模式
+  category: architecture
+description:
+  scenario: 厂长为可重复工作或依赖判断的工作声明执行模式。
+  purpose: 使自动化声明与实际需要 Agent 介入的频率相符。
+  expected_effect: 可复用的程序承担正常交付，工位保留必要的独立判断。
+behavior:
+  expected:
+    - 根据是否能参数化以及每次是否需要判断来选择模式。
+  prohibited:
+    - 为可复用的程序无故声明只允许 Agent 工作。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.architecture.validate, business.graph]
+  context: []
+  code:
+    - path: backend/src/foreman-skill.ts
+      symbol: foremanAutomationGuidance
+      purpose: 提供自动化声明指引
+    - path: backend/src/operator-program.ts
+      symbol: operatorExecution
+      purpose: 用冻结的自动化声明判断交付主体
+content:
+  zh-CN: |-
+    可参数化的重复工作若只需 Agent 启动和处理异常，优先声明 automation.preferredMode=hybrid、deterministicInput=true，省略 agentOnlyReason，由程序执行并交付。每次执行都需要独立判断时，优先声明 preferredMode=agent，在 agentOnlyReason 说明原因。
+  en-US: |-
+    For parameterized repeatable work where an Agent only launches and handles exceptions, prefer automation.preferredMode=hybrid with deterministicInput=true and omit agentOnlyReason. The program executes and delivers. When each run requires judgment, prefer preferredMode=agent and explain why in agentOnlyReason.

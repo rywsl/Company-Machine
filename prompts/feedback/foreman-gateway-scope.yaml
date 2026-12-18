@@ -1,0 +1,29 @@
+id: foreman.feedback-gateway-scope
+version: 1
+metadata:
+  role: foreman
+  name: "共享网关权限"
+  category: feedback
+description:
+  scenario: "项目轮或只读轮尝试配置共享端口。"
+  purpose: "说明共享网关权限涉及的操作约束和后续处理。"
+  expected_effect: "遵守工厂级执行轮的管理边界。"
+behavior:
+  expected: ["遵守工厂级执行轮的管理边界。"]
+  prohibited: ["在其他项目轮次更改共享监听。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["machine.gateway.settings.configure"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    共享应用端口由工厂级执行轮管理
+  en-US: |-
+    The shared application port is managed in a factory-level execution turn.

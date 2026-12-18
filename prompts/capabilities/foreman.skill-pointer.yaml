@@ -1,0 +1,34 @@
+id: foreman.skill-pointer
+version: 1
+metadata:
+  role: foreman
+  name: 厂长技能入口
+  category: role
+description:
+  scenario: 当前厂长会话挂载了管理邮箱。
+  purpose: 用简短索引引导厂长按需发现能力。
+  expected_effect: 厂长先核实本轮目标与权限，按需查阅协议，只在需要本地材料时申请上传。
+behavior:
+  expected:
+    - 保持回执中的标识与路径，等待用户时结束本轮。
+  prohibited:
+    - 未核对已有来源就请求本地文件。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: [mao-foreman]
+  capabilities: [management.capabilities, management.help, operator.signal, business.architecture, business.units, business.graph, project.secret.request]
+  context: []
+  code:
+    - path: backend/src/foreman-skill.ts
+      symbol: writeForemanSkill
+      purpose: 按需挂载厂长技能文件
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 校验厂长本轮获准的操作和请求参数
+content:
+  zh-CN: |-
+    技能入口为 $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md；只读下一步所需分片。 设置 MAO_FOREMAN_MAILBOX 后用 $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs，读回执，保持 id、op、路径及业务请求标识不变。用 management.capabilities 和 management.help 发现操作；选择用 operator.signal，等待用户时停轮。先读 business.architecture/units，不以 Operator 数量认定单元。邮箱请求是控制面通信；业务图用 business.graph，项目资源用 project.secret.request。 先了解搭建目标。仅当需要用户本地项目时调用 operator.signal，提交 kind=question、input=project_upload 和说明用途的 summary，暂停等待上传。已有仓库链接或纯需求可直接继续。
+  en-US: |-
+    Read $MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md. With MAO_FOREMAN_MAILBOX use $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs. Read receipts. Keep IDs, operations and paths. See management.capabilities and management.help. Use operator.signal for choices or, only if local files are needed, kind=question input=project_upload and summary. Stop when paused. Read business.architecture/units. Mailbox calls are control-plane communication. Use business.graph/project.secret.request.

@@ -1,0 +1,34 @@
+id: foreman.publish-sequence
+version: 1
+metadata:
+  role: foreman
+  name: 架构预检与发布
+  category: architecture
+description:
+  scenario: 厂长准备提交新生产单元、端口和转换关系。
+  purpose: 统一架构读取、预检、提交及真实产物验证的顺序。
+  expected_effect: 提交合法架构，配置工位和输入，按授权启动并核对回执。
+behavior:
+  expected:
+    - 验证成功后沿用预检返回的修订号提交
+  prohibited:
+    - 使用手工登记的产物替代 Machine 交付证明
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.architecture, business.units, business.operator.ensure, business.architecture.validate, business.graph, business.unit.declare, business.conversion.register, business.script.update, business.bind, business.material.register, business.run]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+    - path: backend/src/production-architecture.ts
+      symbol: validateBusinessArchitecture
+      purpose: 检查单元、端口和转换关系
+content:
+  zh-CN: |-
+    先读取 business.architecture 和 business.units。项目执行轮对缺少的阶段用 business.operator.ensure 申请普通工位。将生产单元、内外端口和 conversions 一起交给 business.architecture.validate 预检，确认 valid=true 后用 business.graph 提交整份 architecture，expectedRevision 取预检的 baseRevision。仅无依赖冲突时可逐项使用 business.unit.declare 或 business.conversion.register。提交后通过 business.script.update 或获准的 business.bind 配置工位，用 business.material.register 登记真实输入材料。业务交付须有 Machine 证明，禁止用 business.artifact.record 替代。仅在获准的范围内启动 business.run，逐步核对回执。
+  en-US: |-
+    Read business.architecture and business.units. In a project execution turn, use business.operator.ensure for missing production stages. Preview all units, ports and conversions together with business.architecture.validate. Check valid=true, then submit architecture via business.graph with expectedRevision from the preview baseRevision. Use business.unit.declare or business.conversion.register individually only for independent changes. After commit, configure business.script.update or authorized business.bind. Register real inputs via business.material.register. Delivery needs Machine proof, never substitute business.artifact.record. Use business.run only within your scope and check each receipt.

@@ -1,0 +1,29 @@
+id: foreman.feedback-run-mode
+version: 1
+metadata:
+  role: foreman
+  name: "运行模式"
+  category: feedback
+description:
+  scenario: "启动运行时给出的模式无效。"
+  purpose: "说明运行模式涉及的操作约束和后续处理。"
+  expected_effect: "选择 debug 或 start。"
+behavior:
+  expected: ["选择 debug 或 start。"]
+  prohibited: ["猜测运行模式名称。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    mode 须为 debug 或 start
+  en-US: |-
+    Set mode to debug or start.

@@ -80,7 +80,11 @@ test("negotiates an unlisted exact upstream ID on new and restored modern and le
       }
       if (rpc.method === "session/prompt") { ctx.finish(); return true; }
     });
-    await finish(await new AcpTransport(officialHarness("pi")!, sim.acpSpawn).start({ ...request, resumeId }));
+    const configurations: string[] = [];
+    await finish(await new AcpTransport(officialHarness("pi")!, sim.acpSpawn).start({
+      ...request, resumeId, onAcpConfiguration: info => { configurations.push(String(info.model)); },
+    }));
+    expect(configurations).toEqual([request.model]);
     sim.check();
     expect(sim.calls.map(c => c.method)).toEqual(["initialize", resumeId ? "session/load" : "session/new",
       legacy ? "session/set_model" : "session/set_config_option", "session/prompt"]);

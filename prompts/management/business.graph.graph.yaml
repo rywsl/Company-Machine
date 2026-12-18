@@ -1,0 +1,31 @@
+id: management.business.graph.graph
+version: 1
+metadata:
+  role: foreman
+  name: 说明旧版业务图参数
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.graph 的用法。
+  purpose: 说明如何说明旧版业务图参数。
+  expected_effect: 新提交优先采用 architecture。
+behavior:
+  expected:
+    - 新提交优先采用 architecture
+  prohibited:
+    - 误认为兼容字段是必填项
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.graph]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    兼容图结构；建议改用 architecture
+  en-US: |-
+    Legacy graph format. Prefer architecture.

@@ -1,0 +1,31 @@
+id: capability.tools-pointer
+version: 1
+metadata:
+  role: operator
+  name: 工位工具入口
+  category: capability
+description:
+  scenario: 工位在已有项目内选择适用的工具。
+  purpose: 指引工位按需查阅授权工具的用法。
+  expected_effect: 按任务选择 Bun、已有项目工具或 Machine。
+behavior:
+  expected:
+    - 遵循现有授权和平台回执。
+  prohibited:
+    - 假设未声明的操作已获授权。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [tool.list]
+  context: []
+  code:
+    - path: backend/src/operator-tools.ts
+      symbol: operatorToolsContract
+      purpose: 将工具入口加入工位契约
+content:
+  zh-CN: |-
+    按需读取 contract/tools.md。根据任务使用 Bun、现有项目工具和已声明的 Machine。遵循平台回执与当前授权。
+  en-US: |-
+    Read contract/tools.md when needed. Use Bun, existing project tools and declared Machines according to the task. Follow platform receipts and current grants.

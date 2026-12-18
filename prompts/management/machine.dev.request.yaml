@@ -1,0 +1,31 @@
+id: management.machine.dev.request
+version: 1
+metadata:
+  role: foreman
+  name: 申请 Machine 权限与映射
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 machine.dev.request 的用法。
+  purpose: 说明如何申请 Machine 权限与映射。
+  expected_effect: 明确映射类型并保留既有授权和数据库设置。
+behavior:
+  expected:
+    - 明确映射类型并保留既有授权和数据库设置
+  prohibited:
+    - 将待审批请求当成生效配置
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [machine.dev.request, machine.dev.decide, machine.gateway.settings.get]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    端口映射需将 scope.port 设为 1 到 65535 之间的整数。路径映射需将 scope.path 设为 /orders 等非保留路径，启用 onManagementPort 或 onSharedPort，也可同时启用。仅用端口映射时可省略 path，须设 onManagementPort=false 和 onSharedPort=false。onManagementPort 必填，省略 onSharedPort 时路径会使用已配置的共享监听。将 access 设为 machine 或 token 并提供 publishers 数组。除非明确变更，保留原有 access、publishers 和 postgres。用 machine.dev.decide 审批返回的待处理请求，再用 machine.gateway.settings.get 回读。
+  en-US: |-
+    For port mapping, set scope.port to an integer from 1 to 65535. For path mapping, set scope.path to a nonreserved path such as /orders and enable onManagementPort, onSharedPort, or both. Port-only mappings may omit path and must set onManagementPort=false and onSharedPort=false. onManagementPort is required. If onSharedPort is omitted, paths use the shared listener when configured. Set access to machine or token and provide the publishers array. Preserve existing access, publishers and postgres unless changing those settings. Approve the returned pending request with machine.dev.decide and read back machine.gateway.settings.get.

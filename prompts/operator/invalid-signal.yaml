@@ -1,0 +1,29 @@
+id: operator.invalid-signal
+version: 1
+metadata:
+  role: operator
+  name: "工位信号格式错误"
+  category: feedback
+description:
+  scenario: "平台检测到工位信号格式错误。"
+  purpose: "为当前工位或厂长提供具体的恢复建议。"
+  expected_effect: "依据回执处理工位信号格式错误，保持原有授权范围。"
+behavior:
+  expected: ["依据回执处理工位信号格式错误，保持原有授权范围。"]
+  prohibited: ["忽略平台的拒绝或重复执行失败动作。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: ["field"]
+  code:
+    - path: backend/src/operator-signal.ts
+      symbol: operatorSignalForTurn
+      purpose: "为当前工位或厂长提供具体的恢复建议。"
+content:
+  zh-CN: |-
+    OPERATOR_SIGNAL_INVALID: {{field}}。示例 {"kind":"question","summary":"选择币种","requires_action":true}
+  en-US: |-
+    OPERATOR_SIGNAL_INVALID: {{field}}. Example: {"kind":"question","summary":"Select the currency","requires_action":true}

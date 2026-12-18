@@ -1,0 +1,35 @@
+id: foreman.prepare-sources
+version: 1
+metadata:
+  role: foreman
+  name: 可信容器来源准备
+  category: workspace
+description:
+  scenario: 受信容器执行轮获准准备仓库来源。
+  purpose: 明确仓库、上传文件和本地目录的不同准备路径。
+  expected_effect: 仓库被准备到约定工作区，来源版本和工具信息可供追溯。
+behavior:
+  expected:
+    - 按来源序号处理仓库并按挂载路径读取本地文件
+  prohibited:
+    - 等待控制面代装工具或将工具拆成多余的业务工位
+activation:
+  all:
+    - field: container
+      equals: 'true'
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/foreman-sources.ts
+      symbol: ForemanSources
+      purpose: 准备已授权来源并生成安全的项目事实
+content:
+  zh-CN: |-
+
+    可信容器内负责准备仓库来源。对 repository 来源先在 /workspace 下安装所需工具，再按来源序号浅克隆到 /workspace/project-1、/workspace/project-2 等目录，并确保目录和文件对平台可读取。不要等待控制面替你安装 Git，也不要把工具拆成额外业务 Machine。对已挂载的 local_folder 或 uploaded_file，使用 facts 中的 containerPath。完成后把来源版本、工具和摘要写入业务物料。
+  en-US: |-
+
+    Prepare repository sources inside the trusted container. Install required tools in /workspace, shallow-clone each repository into /workspace/project-1, /workspace/project-2 and so on, and keep the directories readable by the platform. Do not wait for the control plane to install Git or split tools into extra business Machines. For mounted local_folder or uploaded_file sources, use facts.containerPath. Record the source revision, tools and summary as business materials.

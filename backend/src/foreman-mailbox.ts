@@ -1,5 +1,7 @@
 import { productionArgumentError, productionId } from "./production-arguments";
 import { resourceArgumentError, resourceResponseError } from "./resource-arguments";
+import { getActivePlatformSettings, type PlatformLocale } from "./platform-settings";
+import { renderPrompt } from "./prompt-library";
 
 const setupOperations = new Set(["business.architecture", "business.architecture.validate", "business.operator.ensure",
   "business.unit.declare", "business.graph", "business.conversion", "business.conversion.register", "business.artifact.record", "business.material.register"]);
@@ -29,7 +31,6 @@ import { classifyResearchError, ForemanResearchError, normalizeResearchUrl } fro
 
 export const foremanMailboxTarget = "/mao/foreman";
 
-export const foremanMachineDevelopmentContract = "按需使用 machine.dev.list、status、create、checkout、commit、request、decide、publish 和 rollback 管理当前 Machine。写入使用真实 systemId、machineId、workspaceDir 和回执。";
 
 const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
 const runVerifications = new WeakMap<Request, OperatorFaultVerification>();
@@ -45,6 +46,8 @@ const permissionResponseScopes = new WeakMap<Request, string>();
 const browserInboxes = new WeakMap<Request,string>();
 const authenticatedOperations = new WeakMap<Request, string>();
 export const foremanMailboxOperation = (request: Request) => authenticatedOperations.get(request);
+const promptLocales = new WeakMap<Request, PlatformLocale>();
+export const foremanMailboxPromptLocale = (request: Request) => promptLocales.get(request) ?? getActivePlatformSettings().uiLocale;
 const constitutionInboxes = new WeakMap<Request, string>();
 export const foremanMailboxConstitutionInbox = (request: Request) => constitutionInboxes.get(request);
 export const browserMailboxInbox = (request: Request) => browserInboxes.get(request);
@@ -108,16 +111,6 @@ export function permissionGrantTargetMatches(
   return grant.signal_id === undefined || Boolean(signal && (grant.unit_run_id === undefined || signal.unit_run_id === grant.unit_run_id));
 }
 
-export const foremanMailboxContract = [
-  "Foreman 使用 MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md 和 foreman-mailbox.mjs。邮箱请求为 {id,op,args}，读取同 id 的 responses/<id>.json 回执后再继续。",
-  "management.capabilities/help 用于发现操作。需要用户选择时调用 operator.signal，提交 kind=question、summary、可选 detail、options[{value,label}]，以及可选 allow_custom=true 以显示用户自定义输入。收到 accepted 回执后停止本轮。计划模式允许控制面读取，业务写入仍遵守当前授权。",
-].join(" ");
-
-export const foremanAuthoredProjectContract = [
-  "MAO_FOREMAN_WORKSPACE 是本轮源码工作区。用 project.register、project.source.checkout 和 project.source.publish 管理来源，沿用返回的 projectId、sourceId 和 digest。",
-  "写入前读取当前回执，按平台授权使用 workspaceDir、sourceId 和 expectedDigest。",
-].join(" ");
-
 type FetchBusiness = (request: Request) => Promise<Response>;
 export type ForemanMailboxServices = {
   fetchBusiness: FetchBusiness;
@@ -133,6 +126,7 @@ export type ForemanQuestionOption = { value: string; label: string };
 export type ForemanQuestion = { summary: string; detail?: string; input?: "project_upload"; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string; signalId?: string; requestId?: string };
 type Scope = {
   inboxId: string;
+  promptLocale?: PlatformLocale;
   foremanProfileId?: string;
   systems: ReadonlySet<string>;
   projectSystem: (projectId: string) => string | undefined;
@@ -202,7 +196,7 @@ function readRebuildReceipt(value: unknown, args: Record<string, unknown>) {
 }
 
 function isRunError(op: string, code: unknown): code is string {
-  if (typeof code !== "string" || !["business.run", "business.run.retry", "business.run.rebuild"].includes(op)) return false;
+  if (typeof code !== "string" || !["business.run", "business.run.retry", "business.run.rebuild", "business.run.wait_external"].includes(op)) return false;
   if (code === "FORBIDDEN_SCOPE" || code === operatorFaultVerificationUnavailable) return true;
   return op === "business.run" ? code === "BUSINESS_RUN_PARAMETERS_INVALID" || code === "BUSINESS_RUN_CONTRACT_INVALID"
     : code.startsWith("RUN_REBUILD_");
@@ -895,18 +889,18 @@ function researchFallbackPath(failureClass: string): string[] {
   return ["correct-request"];
 }
 
-function researchNextAction(failureClass?: string): string {
-  if (failureClass === "source_unavailable") return "先对同一来源使用 research.browser.open、research.browser.observe 或 research.browser.step，再切换其他来源";
-  if (failureClass === "transient") return "继续研究，必要时使用 research.browser.* 或切换研究路径";
-  if (failureClass === "policy") return "停止此来源并遵守公开地址策略";
-  return "修正研究请求后继续";
+function researchNextAction(locale: PlatformLocale, failureClass?: string): string {
+  if (failureClass === "source_unavailable") return renderPrompt("foreman.feedback-research-source", locale);
+  if (failureClass === "transient") return renderPrompt("foreman.feedback-research-transient", locale);
+  if (failureClass === "policy") return renderPrompt("foreman.feedback-research-policy", locale);
+  return renderPrompt("foreman.feedback-research-invalid", locale);
 }
 
 function factoryResearchFailureClass(code: string): "transient" | "invalid" {
   return code === "BROWSER_NOT_READY" || code === "BROWSER_TAB_BUSY" ? "transient" : "invalid";
 }
 
-function researchDetail(input: {
+function researchDetail(locale: PlatformLocale, input: {
   attempts: number;
   calls: number;
   elapsedMs: number;
@@ -935,12 +929,13 @@ function researchDetail(input: {
       retryable: input.retryable ?? false,
       sourceUnavailable: input.sourceUnavailable ?? false,
       limited: false,
-      nextAction: researchNextAction(input.failureClass),
+      nextAction: researchNextAction(locale, input.failureClass),
     },
   } satisfies Record<string, unknown>;
 }
 
 export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, registerRepository?: RegisterRepository | RegisterRepositoryAsync) {
+  const locale = scope.promptLocale ?? getActivePlatformSettings().promptLocale;
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-"));
   let active = true;
   let stopped: Promise<void> | undefined;
@@ -973,16 +968,16 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     const execute = async (command: CtlRequest, recordEffect: (effect: string) => void): Promise<CtlResponse> => {
         const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
-        if (faultRetryAccepted) return denied(id, "FOREMAN_RETRY_ACCEPTED", "原任务已重新调度，由平台跟进验收结果。");
-        if (rebuildAccepted) return denied(id, "FOREMAN_REBUILD_ACCEPTED", "已按新业务图重建运行，由平台跟进验收结果。");
+        if (faultRetryAccepted) return denied(id, "FOREMAN_RETRY_ACCEPTED", renderPrompt("foreman.feedback-retry-accepted", locale));
+        if (rebuildAccepted) return denied(id, "FOREMAN_REBUILD_ACCEPTED", renderPrompt("foreman.feedback-rebuild-accepted", locale));
         if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
         if (scope.handlingExecutionFault && opensExecutionCard(op, args)) {
-          return denied(id, "FOREMAN_EXECUTION_FAULT_OWNED", "执行故障由厂长处理。修复后重试原任务，或用 business.run.wait_external 登记复查。");
+          return denied(id, "FOREMAN_EXECUTION_FAULT_OWNED", renderPrompt("foreman.feedback-fault-ownership", locale));
         }
         if (op === "business.question.answer") {
-          if (!scope.onQuestionAnswer || scope.readOnly || !scope.canWrite?.()) return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", "当前轮次没有可回答的工位问题或未获写入授权");
+          if (!scope.onQuestionAnswer || scope.readOnly || !scope.canWrite?.()) return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", renderPrompt("foreman.feedback-question-scope", locale));
           if (!identifier(args.signalId) || typeof args.value !== "string" || Object.keys(args).some(key => !["signalId", "value"].includes(key))) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "请提供 signalId 和 value");
+            return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-question-fields", locale));
           }
           try {
             const result = await scope.onQuestionAnswer(args.signalId, args.value.trim());
@@ -991,23 +986,23 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             return { id, ok: true, result, error: null };
           } catch (error) {
             const code = error instanceof Error && error.message.startsWith("OPERATOR_QUESTION_") ? error.message : "OPERATOR_QUESTION_FAILED";
-            return denied(id, code, "请检查当前问题、有效选项及既有答案");
+            return denied(id, code, renderPrompt("foreman.feedback-question-answer", locale));
           }
         }
         if (op === "operator.signal") {
           const question = foremanQuestionFromSignal(args);
           if (!scope.onQuestion || !question) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "operator.signal 需要 kind=question 和 summary。选择题提供 options[{value,label}]，请求本地项目则提供 input=project_upload。");
+            return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-signal-format", locale));
           }
           if (question.signalId && (scope.readOnly || !scope.canWrite?.())) {
-            return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", "当前轮次不能转交此工位问题");
+            return denied(id, "OPERATOR_QUESTION_UNAVAILABLE", renderPrompt("foreman.feedback-signal-scope", locale));
           }
           try {
             const result = await scope.onQuestion(question);
             if (result && !result.paused) return { id, ok: true, result: { accepted: true, ...result }, error: null };
           } catch (error) {
             const code = error instanceof Error && /^(FOREMAN|OPERATOR)_QUESTION_/.test(error.message) ? error.message : "FOREMAN_QUESTION_FAILED";
-            return denied(id, code, "请检查原问题的 signalId、选项和请求标识");
+            return denied(id, code, renderPrompt("foreman.feedback-signal-mismatch", locale));
           }
           questionPending = true;
           recordEffect("pending");
@@ -1018,7 +1013,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           const filter = args[key];
           if (Object.keys(args).some((name) => name !== key) || (filter !== undefined && !identifier(filter))
             || (key === "op" && (typeof filter !== "string" || !managementCapabilities.has(filter)))) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "请提供已登记的操作名或有效前缀");
+            return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-capability-name", locale));
           }
           const result = managementCapabilityDocument(typeof filter === "string" ? { [key]: filter } : {}, (entry) => {
             if (!entry.execution.identities.includes("foreman")) return false;
@@ -1046,17 +1041,17 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (entry.op === "project.source.publish") return Boolean(scope.captureProjectSource && scope.publishAuthoredProject);
             if (entry.op === "project.source.checkout") return Boolean(scope.checkoutAuthoredProject);
             return true;
-          });
+          }, locale);
           recordEffect("read");
           return { id, ok: true, result, error: null };
         }
         if (op === "foreman.diagnostics.get") {
-          if (!scope.diagnostics || Object.keys(args).length) return denied(id, "FOREMAN_OPERATION_INVALID", "仅允许查询当前轮次的诊断结果，args 必须为空");
+          if (!scope.diagnostics || Object.keys(args).length) return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-diagnostics", locale));
           const result = await scope.diagnostics();
           return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
         }
         if (op === "research.fetch" || op === "research.search" || op === "research.browser.open" || op === "research.browser.observe" || op === "research.browser.step" || op === "research.browser.close") {
-          if (scope.readOnly) return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知不允许启动外部研究");
+          if (scope.readOnly) return denied(id, "FOREMAN_MAILBOX_READ_ONLY", renderPrompt("foreman.feedback-research-read-only", locale));
           if (!scope.research) return denied(id, "FOREMAN_RESEARCH_UNAVAILABLE", "当前 Foreman 没有外部研究能力");
           const requestArgs = normalizedResearchArgs(op, args);
           const key = researchRequestKey(op, requestArgs);
@@ -1066,7 +1061,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             return { id, ok: true, result: previous.result, error: null };
           }
           if (previous.lastFailure?.retryable === false) {
-            return denied(id, previous.lastFailure.errorCode ?? "FOREMAN_RESEARCH_FAILED", previous.lastFailure.message ?? "研究请求需要先修正参数", researchDetail({
+            return denied(id, previous.lastFailure.errorCode ?? "FOREMAN_RESEARCH_FAILED", previous.lastFailure.message ?? renderPrompt("foreman.feedback-research-cached-failure", locale), researchDetail(locale, {
               attempts: previous.attempts, calls: researchCalls, elapsedMs: researchElapsedMs(), ...previous.lastFailure,
             }));
           }
@@ -1097,18 +1092,18 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
               message,
               ...(detail && Object.keys(detail).length ? { detail } : {}),
             };
-            return denied(id, code, message.slice(0, 400), researchDetail({
+            return denied(id, code, message.slice(0, 400), researchDetail(locale, {
               attempts: previous.attempts, calls: researchCalls, elapsedMs: researchElapsedMs(),
               ...previous.lastFailure,
               failureClass, retryable, sourceUnavailable,
             }));
           }
         }
-        if (scope.readOnly && op !== "business.run.show") return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知仅允许读取当前运行状态");
+        if (scope.readOnly && op !== "business.run.show") return denied(id, "FOREMAN_MAILBOX_READ_ONLY", renderPrompt("foreman.feedback-result-scope", locale));
         if (op === "foreman.experience.list" || op === "foreman.experience.save") {
           if (!scope.experience) return denied(id, "FOREMAN_EXPERIENCE_SCOPE_UNAVAILABLE", "无法确定本轮经验的保存范围");
           const write = op === "foreman.experience.save";
-          if (write && !scope.canWrite?.()) return denied(id, "FOREMAN_PLAN_READ_ONLY", "当前轮次只允许查询经验");
+          if (write && !scope.canWrite?.()) return denied(id, "FOREMAN_PLAN_READ_ONLY", renderPrompt("foreman.feedback-experience-scope", locale));
           try {
             const result = write
               ? await scope.experience.save(args)
@@ -1123,7 +1118,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (scope.configurationTargetIds && managementCapabilities.get(op)?.effect !== "read" && op !== "business.run.wait_external") {
           if (!configurationFaultWrites.has(op) || (op !== "platform.harness.configure" &&
             (typeof args.unitId !== "string" || !scope.configurationTargetIds.has(args.unitId)))) {
-            return denied(id, "FOREMAN_CONFIGURATION_TASK_SCOPE", "配置故障轮只能修复指定工位的 Harness 配置");
+            return denied(id, "FOREMAN_CONFIGURATION_TASK_SCOPE", renderPrompt("foreman.feedback-configuration-scope", locale));
           }
         }
         if (managementCapabilities.get(op)?.execution.channel === "maintenance") {
@@ -1131,11 +1126,11 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (!directory) return denied(id, "MAINTENANCE_UNCONFIGURED", "本工厂尚未登记宿主维护服务");
           const releaseMutation = op === "maintenance.release" || op === "maintenance.rollback";
           const sourceWorkspace = op.startsWith("maintenance.source.");
-          if (scope.projectId && (sourceWorkspace || releaseMutation || op === "maintenance.releases")) return denied(id, "FOREMAN_OPERATION_INVALID", "发布权限属于工厂维护范围");
+          if (scope.projectId && (sourceWorkspace || releaseMutation || op === "maintenance.releases")) return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-release-scope", locale));
           const write = managementCapabilities.get(op)?.effect === "write";
-          if (write && !scope.canWrite?.()) return denied(id, "FOREMAN_PLAN_READ_ONLY", "当前轮次无维护写权限");
+          if (write && !scope.canWrite?.()) return denied(id, "FOREMAN_PLAN_READ_ONLY", renderPrompt("foreman.feedback-maintenance-write", locale));
           if (releaseMutation && (Object.keys(args).length !== 2 || typeof args.revision !== "string" || typeof args.expected !== "string")) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "请提供候选和当前生效的完整 Git 提交");
+            return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-release-commit", locale));
           }
           const forwarded = sourceWorkspace
             ? op === "maintenance.source.begin"
@@ -1153,7 +1148,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         }
         const refusePlanWrite = () => {
           const code = "FOREMAN_PLAN_READ_ONLY";
-          return denied(id, code, "计划模式只允许查询，批准计划后可执行操作");
+          return denied(id, code, renderPrompt("foreman.feedback-plan-read-only", locale));
         };
         // Keep the plan-mode boundary visible even when a write request also
         // has malformed or incomplete arguments. The model needs the
@@ -1168,10 +1163,10 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           const write = op === "machine.gateway.settings.configure";
           if (write && !scope.canWrite?.()) return refusePlanWrite();
           if (write && (!gateway.canConfigureSharedPort || !scope.ownsClaim)) {
-            return denied(id, "FORBIDDEN_SCOPE", "共享应用端口由工厂级执行轮管理");
+            return denied(id, "FORBIDDEN_SCOPE", renderPrompt("foreman.feedback-gateway-scope", locale));
           }
           if (Object.keys(args).length !== (write ? 1 : 0) || (write && !Object.hasOwn(args, "sharedPort"))) {
-            return denied(id, "MACHINE_REQUEST_INVALID", write ? "请提供 sharedPort，传 null 可关闭共享监听" : "查询网关设置时 args 必须为空");
+            return denied(id, "MACHINE_REQUEST_INVALID", write ? renderPrompt("foreman.feedback-gateway-write", locale) : renderPrompt("foreman.feedback-gateway-read", locale));
           }
           try {
             if (write) {
@@ -1194,7 +1189,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           const development = scope.machineDevelopment;
           const read = isMachineDevelopmentRead(op);
           if (!development || !identifier(systemId) || !systems.has(systemId)) {
-            return denied(id, "MACHINE_DEVELOPMENT_FORBIDDEN", "Machine 开发需要当前业务范围内的厂长身份");
+            return denied(id, "MACHINE_DEVELOPMENT_FORBIDDEN", renderPrompt("foreman.feedback-machine-scope", locale));
           }
           if (!read && scope.canWrite?.() === false) return refusePlanWrite();
           try {
@@ -1212,7 +1207,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           const input = parseRepositoryRegistration(args);
           if (!input || !registerRepository || input.workspaceDir && !scope.captureProjectSource
             || (input.systemId !== undefined && !systems.has(input.systemId))) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "登记需要工作区源码目录、合法仓库 URL 或 requirements，指定业务系统时须在当前轮范围内");
+            return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-project-register", locale));
           }
           const reply = await mutate(command, async (services) => {
             try {
@@ -1239,7 +1234,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (!scope.captureProjectSource || !projectInScope(projectId, operations) || !workspaceDir
             || sourceId !== undefined && !identifier(sourceId)
             || expectedDigest !== undefined && (typeof expectedDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(expectedDigest))) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "发布需要当前轮范围内的项目、工作区源码目录与有效的来源参数");
+            return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-project-publish", locale));
           }
           const reply = await mutate(command, async ({ publishAuthoredProject }) => {
             try {
@@ -1260,7 +1255,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (!scope.checkoutAuthoredProject || !projectInScope(projectId, operations) || !workspaceDir
             || sourceId !== undefined && !identifier(sourceId)
             || sourceDigest !== undefined && (typeof sourceDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(sourceDigest))) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "签出需要当前轮范围内的项目、目标工作区目录与有效的来源参数");
+            return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-project-checkout", locale));
           }
           try {
             const result = await scope.checkoutAuthoredProject(projectId, { workspaceDir, sourceId, sourceDigest });
@@ -1272,45 +1267,45 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         }
         if (op === "business.run" || op === "business.run.parameters") {
           const { systemId, mode, verificationFor, inputs, parameters } = args;
-          if (!identifier(systemId)) return denied(id, "BUSINESS_RUN_SYSTEM_INVALID", "请在 systemId 中填写有效的生产单元 ID", { field: "systemId" });
+          if (!identifier(systemId)) return denied(id, "BUSINESS_RUN_SYSTEM_INVALID", renderPrompt("foreman.feedback-run-system", locale), { field: "systemId" });
           if (!systems.has(systemId) || (scope.projectId && operations.projectSystem(scope.projectId) !== systemId)) {
-            return denied(id, "FORBIDDEN_SCOPE", "目标生产单元超出当前轮次范围", { field: "systemId" });
+            return denied(id, "FORBIDDEN_SCOPE", renderPrompt("foreman.feedback-run-scope", locale), { field: "systemId" });
           }
           if (op === "business.run") {
             if (scope.canWrite?.() === false) return refusePlanWrite();
             if (scope.handlingResourceRequest) {
-              return denied(id, "RESOURCE_RUN_SCOPE_REQUIRED", "资源申请轮次只能处理原申请。若主 Machine 绑定已更换，请用 business.run.rebuild 关联原运行、工位和尝试编号。");
+              return denied(id, "RESOURCE_RUN_SCOPE_REQUIRED", renderPrompt("foreman.feedback-resource-rebuild", locale));
             }
             if (mode !== undefined && mode !== "debug" && mode !== "start") {
-              return denied(id, "FACTORY_RUN_MODE_INVALID", "mode 须为 debug 或 start", { field: "mode" });
+              return denied(id, "FACTORY_RUN_MODE_INVALID", renderPrompt("foreman.feedback-run-mode", locale), { field: "mode" });
             }
             if (scope.handlingRunFault && (mode !== "debug" || verificationFor === undefined)) {
-              return denied(id, "FAULT_VERIFICATION_REQUIRED", "请使用 business.run.retry 重试原故障，或在 debug 运行的 verificationFor 中关联原运行、工位和尝试编号");
+              return denied(id, "FAULT_VERIFICATION_REQUIRED", renderPrompt("foreman.feedback-verification-required", locale));
             }
             if (verificationFor !== undefined && (mode !== "debug" || !object(verificationFor)
               || !identifier(verificationFor.runId) || !identifier(verificationFor.unitRunId)
               || typeof verificationFor.attempt !== "number" || !Number.isSafeInteger(verificationFor.attempt) || verificationFor.attempt < 1)) {
-              return denied(id, "FAULT_VERIFICATION_INVALID", "verificationFor 仅用于 debug 模式，须提供 runId、unitRunId 和正整数 attempt", { field: "verificationFor" });
+              return denied(id, "FAULT_VERIFICATION_INVALID", renderPrompt("foreman.feedback-verification-format", locale), { field: "verificationFor" });
             }
             if (!references(inputs)) {
-              return denied(id, "BUSINESS_RUN_INPUTS_INVALID", "inputs 须为物料引用字符串数组。请将表单键值对象放入 parameters，并用 business.run.parameters 查询字段。", { field: "inputs" });
+              return denied(id, "BUSINESS_RUN_INPUTS_INVALID", renderPrompt("foreman.feedback-run-inputs", locale), { field: "inputs" });
             }
             if (parameters !== undefined && !object(parameters)) {
-              return denied(id, "BUSINESS_RUN_PARAMETERS_INVALID", "parameters 须为表单键值对象。请用 business.run.parameters 查询字段。", { field: "parameters" });
+              return denied(id, "BUSINESS_RUN_PARAMETERS_INVALID", renderPrompt("foreman.feedback-run-parameters", locale), { field: "parameters" });
             }
           }
         }
         if (op === "business.artifact") {
-          return denied(id, "BUSINESS_ARTIFACT_OPERATION_RETIRED", "business.artifact 不再是空的兼容操作，请使用 business.artifact.record 写入或 business.artifacts 查询");
+          return denied(id, "BUSINESS_ARTIFACT_OPERATION_RETIRED", renderPrompt("foreman.feedback-artifact-retired", locale));
         }
         const argumentError = productionArgumentError(op, op === "business.conversion.register" && object(args.architecture)
-          ? { ...args.architecture, systemId: args.systemId } : args);
+          ? { ...args.architecture, systemId: args.systemId } : args, locale);
         if (argumentError) return denied(id, argumentError.code, argumentError.message, argumentError);
-        const resourceError = resourceArgumentError(op, args);
+        const resourceError = resourceArgumentError(op, args, locale);
         if (resourceError) return denied(id, resourceError.code, resourceError.message, resourceError.detail);
         const request = operation(id, op, args, operations);
         if (!request) {
-          return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
+          return denied(id, "FOREMAN_OPERATION_INVALID", renderPrompt("foreman.feedback-operation-scope", locale));
         }
         const read = request.method === "GET" || request.preview;
         if (!read && scope.canWrite?.() === false) return refusePlanWrite();
@@ -1320,6 +1315,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             method: request.method,
             ...(request.body && { headers: { "content-type": "application/json" }, body: JSON.stringify(request.body) }),
           });
+          promptLocales.set(businessRequest, locale);
           if (op.startsWith("browser.authorization.")) browserInboxes.set(businessRequest,scope.inboxId);
           if (scope.ownsClaim && await scope.ownsClaim()) authenticatedOperations.set(businessRequest, op);
           else if (scope.ownsClaim) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
@@ -1353,7 +1349,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             try {
               const payload = await response.json() as unknown;
               if (object(payload)) {
-                const resourceError = resourceResponseError(op, payload.code);
+                const resourceError = resourceResponseError(op, payload.code, locale);
                 if (resourceError) return denied(id, resourceError.code, resourceError.message, resourceError.detail);
                 const value = [payload.message, payload.error, payload.code].find((item): item is string => typeof item === "string" && item.trim().length > 0);
                 if (value) detail = (scope.redactText?.(value) ?? value).slice(0, 400);
@@ -1368,7 +1364,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
                   return denied(id, payload.code, detail, field ? { field } : undefined);
                 }
                 if (op === "business.action.retry" && response.status === 409 && payload.code === "FOREMAN_ACTION_NOT_RETRYABLE") {
-                  return denied(id, payload.code, detail || "该工位当前没有可重试的厂长处理轮次");
+                  return denied(id, payload.code, detail || renderPrompt("foreman.feedback-action-unavailable", locale));
                 }
                 if (op.startsWith("factory.link.") && typeof payload.code === "string" && payload.code.startsWith("FACTORY_LINK_")) {
                   return denied(id, payload.code, detail);
@@ -1379,7 +1375,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           }
           if (op === "business.run.rebuild") {
             const result = readRebuildReceipt(await response.json().catch(() => undefined), args);
-            if (!result) return denied(id, "RUN_REBUILD_RECEIPT_INVALID", "重建回执缺少原尝试、新运行或业务图标识，须先核对运行记录。");
+            if (!result) return denied(id, "RUN_REBUILD_RECEIPT_INVALID", renderPrompt("foreman.feedback-rebuild-receipt", locale));
             return { id, ok: true, result, error: null };
           }
           const result = reported(op, await response.json(), operations);

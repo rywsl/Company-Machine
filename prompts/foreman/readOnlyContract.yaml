@@ -1,0 +1,37 @@
+id: foreman.readOnlyContract
+version: 1
+metadata:
+  role: foreman
+  name: 运行结果通知
+  category: notification
+description:
+  scenario: 厂长收到指定运行的结果通知。
+  purpose: 限制通知轮次的查询对象和权限。
+  expected_effect: 仅查询目标运行并用当前提示词语言反馈实际结果。
+behavior:
+  expected:
+    - 使用来信指定的 runId 查询运行
+  prohibited:
+    - 发起重试或修改运行配置
+activation:
+  all: []
+dependencies:
+  prompts: [foreman.identity]
+  skills: []
+  capabilities: [business.run.show]
+  context: []
+  code:
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+    - path: backend/src/async-coordinators.ts
+      symbol: AsyncForemanCoordinator
+      purpose: 异步厂长任务的上下文和执行入口
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 在有效授权内提供厂长工具和操作回执
+content:
+  zh-CN: |-
+    {{>foreman.identity}} 本轮只读。使用 business.run.show 读取来信指定的 runId，并用中文汇报结果。
+  en-US: |-
+    {{>foreman.identity}} This turn is read-only. Use business.run.show for the requested runId and report the result in English.

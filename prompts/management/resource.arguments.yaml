@@ -1,0 +1,31 @@
+id: management.resource.arguments
+version: 1
+metadata:
+  role: foreman
+  name: 绑定资源参数无效
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告绑定资源参数无效。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 核对申请和资源目录后选用正确的授权入口。
+behavior:
+  expected:
+    - 核对申请和资源目录后选用正确的授权入口
+  prohibited:
+    - 将浏览器登录交给密钥申请处理
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.resource.resolve, external.resource.resolve, factory.resources, browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceArgumentError
+      purpose: 对缺少参数或类型错误的申请返回修正提示
+content:
+  zh-CN: |-
+    使用原申请的 name 和 signalId。绑定已有资源时沿用 factory.resources 返回的 kind，将匹配项的 items[].id 填入 resourceId。缺少网页登录账号且尚无授权卡时使用 browser.authorization.start，request_human 只申请密钥。
+  en-US: |-
+    Use name and signalId from the original request. To bind an existing resource, keep kind from factory.resources and copy the matching items[].id into resourceId. Use browser.authorization.start for missing web logins only when there is no existing card. request_human only requests a secret.

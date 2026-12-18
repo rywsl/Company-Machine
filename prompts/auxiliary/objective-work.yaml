@@ -1,0 +1,32 @@
+id: foreman.objective-work
+version: 1
+metadata:
+  role: foreman
+  name: 可派发任务的目标计划
+  category: auxiliary
+description:
+  scenario: 当前目标周期允许厂长生成工作任务。
+  purpose: 保持候选、选中项、任务与冻结输入之间的关联。
+  expected_effect: 工作计划仅引用已授权的工位、产线和输入。
+behavior:
+  expected: [为每个任务引用已选候选编号]
+  prohibited: [选择冻结目录之外的工位、物料或产线]
+activation:
+  all: [{field: workEnabled, equals: 'true'}]
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/async-coordinators.ts
+      symbol: runObjectivePlan
+      purpose: 根据工作区和授权选择目标规划指令
+    - path: backend/src/objective-plan.ts
+      symbol: validateObjectivePlan
+      purpose: 校验目标计划、输入引用及任务授权
+content:
+  zh-CN: |-
+    可选 work。选择 work 时，candidates、selected 和 tasks 均不能为空。每个候选包含 id、reason、evidence（资产 ID 数组）。selected 列出已选候选 ID。每个任务包含 id、candidate（已选候选 ID）、agent、line 和 inputs。按 worker_lines 选择工位及其产线，inputs 将端口映射到 available_inputs 中已封存的 Bean ID 或 ID 列表。
+  en-US: |-
+    You may select work. For work, candidates, selected and tasks must all be nonempty. Each candidate has id, reason and evidence (an array of asset IDs). List chosen candidate IDs in selected. Give each task an id, candidate (a selected ID), agent, line and inputs. Choose an agent and its line from worker_lines. Map input ports in inputs to sealed Bean IDs or lists of IDs from available_inputs.

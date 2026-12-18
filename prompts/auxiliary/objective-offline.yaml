@@ -1,0 +1,32 @@
+id: foreman.objective-offline
+version: 1
+metadata:
+  role: foreman
+  name: 目标规划所在的离线环境
+  category: auxiliary
+description:
+  scenario: 目标计划在离线容器内执行。
+  purpose: 标明当前目标规划的网络限制。
+  expected_effect: 厂长在离线范围内审阅冻结材料。
+behavior:
+  expected: [使用任务允许的离线材料]
+  prohibited: [假设可连接外部服务]
+activation:
+  all: [{field: environment, equals: 'offline'}]
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/async-coordinators.ts
+      symbol: runObjectivePlan
+      purpose: 根据工作区和授权选择目标规划指令
+    - path: backend/src/objective-plan.ts
+      symbol: validateObjectivePlan
+      purpose: 校验目标计划、输入引用及任务授权
+content:
+  zh-CN: |
+    你正在离线环境执行目标规划。
+  en-US: |
+    You are planning in an offline environment.

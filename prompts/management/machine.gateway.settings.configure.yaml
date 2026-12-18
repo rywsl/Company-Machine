@@ -1,0 +1,31 @@
+id: management.machine.gateway.settings.configure
+version: 1
+metadata:
+  role: foreman
+  name: 配置共享监听端口
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 machine.gateway.settings.configure 的用法。
+  purpose: 说明如何配置共享监听端口。
+  expected_effect: 在全厂执行轮次配置有效端口或明确禁用。
+behavior:
+  expected:
+    - 在全厂执行轮次配置有效端口或明确禁用
+  prohibited:
+    - 使用无效端口或越权设置监听
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [machine.gateway.settings.configure]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    在全厂执行轮次设置供路径映射使用的共享监听。传入 1 到 65535 之间的整数端口，传 null 可禁用此监听。
+  en-US: |-
+    Set the shared listener used by path mappings from a factory-wide execution turn. Pass an integer port from 1 to 65535, or null to disable this listener.

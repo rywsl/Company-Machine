@@ -1,0 +1,29 @@
+id: foreman.feedback-diagnostics
+version: 1
+metadata:
+  role: foreman
+  name: "当前轮诊断范围"
+  category: feedback
+description:
+  scenario: "诊断查询携带额外参数或超出本轮范围。"
+  purpose: "说明当前轮诊断范围涉及的操作约束和后续处理。"
+  expected_effect: "传入空参数对象查询本轮诊断。"
+behavior:
+  expected: ["传入空参数对象查询本轮诊断。"]
+  prohibited: ["查询其他轮次的诊断。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["foreman.diagnostics.get"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    仅允许查询当前轮次的诊断结果，args 必须为空
+  en-US: |-
+    Only this turn’s diagnostics may be queried. Pass an empty args object.

@@ -1,3 +1,4 @@
+import { operatorFeedback } from "./prompt-feedback";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import type { BusinessUnit, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
@@ -15,7 +16,7 @@ const executionReasons = new Set(["rate_limit", "timeout", "dependency_unavailab
 
 function invalid(field: string): never {
   throw new FactoryError("OPERATOR_SIGNAL_INVALID",
-    `OPERATOR_SIGNAL_INVALID: ${field}. Example: {"kind":"question","summary":"Select the currency","requires_action":true}`, { field });
+    operatorFeedback("invalid-signal", { field }), { field });
 }
 
 export type OperatorQuestion = {

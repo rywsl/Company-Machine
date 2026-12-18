@@ -1,0 +1,29 @@
+id: operator.diagnose
+version: 2
+metadata:
+  role: operator
+  name: "外部条件诊断"
+  category: guidance
+description:
+  scenario: "程序需要工位介入。"
+  purpose: "区分暂时故障与代码缺陷。"
+  expected_effect: "核实恢复条件，必要时向厂长移交。"
+behavior:
+  expected: ["核实恢复条件，必要时向厂长移交。"]
+  prohibited: ["把运行故障交给用户。"]
+activation:
+  all: [{"field":"execution.nextAction","equals":"diagnose"}]
+dependencies:
+  prompts: []
+  skills: ["mao-operator"]
+  capabilities: ["operator.signal","operator.script.status","operator.script.resume"]
+  context: []
+  code:
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: "区分暂时故障与代码缺陷。"
+content:
+  zh-CN: |-
+    检查断点与外部条件。只有当前尝试、程序正确且阻塞解除才能 resume。无法处理的故障用 operator.signal 报厂长，传 kind=blocked、reason、summary、refs（程序标识）。受理后立即结束，不再调用工具。
+  en-US: |-
+    Check the checkpoint and external conditions. Resume only sound code within this attempt once the blocker is gone. Send unresolved operational faults to the Foreman via operator.signal with kind=blocked, reason, summary and refs (program ID). End immediately on acceptance, without further tools.

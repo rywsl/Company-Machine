@@ -17,6 +17,31 @@ describe("locale settings and prompt catalog", () => {
     expect(promptText("en-US", "operator.task", { runId: "run-1", operator: "Builder", projectId: "project-1" })).toBe("Execute business run run-1. Operator Builder is responsible for project project-1.");
   });
 
+  test("project context and source preparation honor the YAML activation facts in both languages", () => {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const project = promptText(locale, "foreman.projectContext", { projectId: "p", systemId: "" });
+      expect(project).toBe(locale === "zh-CN" ? "\n\n本次项目 ID p" : "\n\nProject ID p");
+      expect(promptText(locale, "foreman.projectContext", { projectId: "p", systemId: "s" })).toBe(
+        project + (locale === "zh-CN" ? "\n本次业务系统 ID s" : "\nBusiness system ID s"));
+      const sources = '[{"name":"{{>foreman.identity}}"}]';
+      const plain = promptText(locale, "foreman.sourceTask", { sources, container: "false" });
+      expect(plain.endsWith(sources)).toBe(true);
+      const prepared = promptText(locale, "foreman.sourceTask", { sources, container: "true" });
+      expect(prepared.startsWith(plain + "\n")).toBe(true);
+      expect(prepared).toContain("/workspace/project-1");
+      expect(prepared).toContain(locale === "zh-CN" ? "可信容器" : "trusted container");
+    }
+  });
+
+  test("keeps history boundaries and interpolated messages opaque in the localized catalog", () => {
+    const message = "{{message}} {{>foreman.identity}} $&";
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const history = promptText(locale, "foreman.history", { history: "[]" });
+      expect(history.endsWith("\n[]\n\n")).toBe(true);
+      expect(promptText(locale, "foreman.currentMessage", { message })).toContain("\n" + message + "\n\n");
+    }
+  });
+
   test("keeps role contracts short and leaves native Harness capabilities open", () => {
     for (const locale of ["zh-CN", "en-US"] as const) {
       expect(promptText(locale, "foreman.contract").length).toBeLessThan(500);

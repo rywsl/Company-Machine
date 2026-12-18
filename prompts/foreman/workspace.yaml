@@ -1,0 +1,29 @@
+id: foreman.workspace
+version: 1
+metadata:
+  role: foreman
+  name: "源码工作区"
+  category: guidance
+description:
+  scenario: "厂长有独立工作区和源码发布入口。"
+  purpose: "限定源码操作的版本和路径。"
+  expected_effect: "调用授权工具并验证摘要。"
+behavior:
+  expected: ["调用授权工具并验证摘要。"]
+  prohibited: ["覆盖其他修订。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: ["project.register","project.source.checkout","project.source.publish"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "限定源码操作的版本和路径。"
+content:
+  zh-CN: |-
+    MAO_FOREMAN_WORKSPACE 是本轮源码工作区。用 project.register、project.source.checkout 和 project.source.publish 管理来源，沿用返回的 projectId、sourceId 和 digest。写入前读取当前回执，按平台授权使用 workspaceDir、sourceId 和 expectedDigest。
+  en-US: |-
+    MAO_FOREMAN_WORKSPACE is this turn's source workspace. Manage sources via project.register, project.source.checkout and project.source.publish. Keep the returned projectId, sourceId and digest. Read the current receipt before writing, and use the authorized workspaceDir, sourceId and expectedDigest.

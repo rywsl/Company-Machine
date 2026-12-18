@@ -54,12 +54,6 @@ export function pendingQuestion(row?: QuestionRow | null) {
   return { signalId: row.id, summary: row.summary, detail: row.detail ?? undefined, ...question };
 }
 
-export function questionPrompt(question: ReturnType<typeof pendingQuestion>) {
-  return question ? "\nOperator question: " + JSON.stringify(question) +
-    "\nUse business.question.answer({signalId,value}) only with a confirmed decision. Otherwise ask the user via operator.signal " +
-    "with kind=question, the same signalId, summary, options and allowCustomInput. Only this explicit link returns the choice to the Operator." : "";
-}
-
 export const resumeQuestion = `UPDATE unit_runs SET status=?,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
   WHERE id=? AND run_id=? AND attempt=? AND status='waiting_resources' AND error='waiting-foreman-action' AND waiting_foreman_id=?`;
 

@@ -1,0 +1,64 @@
+id: foreman.skill-business
+version: 1
+metadata:
+  role: foreman
+  name: 业务架构、故障与资源处理
+  category: skill
+description:
+  scenario: 厂长建立生产单元、调度真实工作、处理执行故障或资源请求。
+  purpose: 根据本轮授权、冻结的业务图和执行记录选择操作。
+  expected_effect: 厂长承担故障跟进，程序负责重复交付，仅在确需用户参与时请求授权。
+behavior:
+  expected:
+    - 先核对原任务和绑定，再决定等待、重试或安全重建。
+  prohibited:
+    - 绕过原任务的重放保护，重复申请登录或把限流转交用户。
+activation:
+  all: []
+dependencies:
+  prompts: [foreman.automation-guidance, foreman.run-input-guidance]
+  skills: [mao-foreman]
+  capabilities: [management.capabilities, management.help, business.run.show, business.run.wait_external, business.run.retry, business.run.rebuild, business.architecture, business.units, platform.credential.prompt, factory.resources, business.resource.resolve, browser.authorization.start, business.operator.ensure, business.architecture.validate, business.graph, business.unit.declare, business.conversion.register, business.script.update, business.bind, business.material.register, business.run]
+  context: []
+  code:
+    - path: backend/src/foreman-skill.ts
+      symbol: writeForemanSkill
+      purpose: 按需挂载厂长技能文件
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 校验厂长本轮获准的操作和请求参数
+content:
+  zh-CN: |-
+    # 厂长业务操作
+
+    执行涉及业务图、运行、产物、资源或 Machine 的操作前阅读本文件。
+    Operator 的执行故障由你负责处理。核对原因、修复尝试、依赖和断点，遵守重试时机。需要延后复查时使用 business.run.wait_external，原因解除后用 business.run.retry。尚未解决时保留故障及证据。限流、超时、重试失败和依赖暂时不可用都禁止转为用户提问或授权申请。
+    不清楚操作或参数时查 `management.capabilities`。使用本轮的标识与范围，每一步都要读取响应后再继续。
+    主 Machine 修复后，比对 business.run.show 的 frozenPrimaryMachineId 和 business.architecture 的 primaryMachineId。绑定变更时，在原故障或 Machine 请求轮次内调用 business.run.rebuild，也可在匹配的网页授权确认后于原登录请求轮次内调用。仅传 systemId、runId、unitRunId 和 attempt。MAO 复用原输入，并为本次尝试关联一次替换运行。禁止强制解除资源等待、覆盖输入或另起运行来绕过重放保护。遇到 RUN_REBUILD_UNSAFE 立即停止并报告风险。
+    business.run.retry 或 business.run.rebuild 受理后，把控制权交回 MAO，等待下一事件。禁止循环轮询 business.run.show。在独立轮次处理下一条信号。调度受理不代表业务已经通过验收。
+    使用自定义端点的指定 Codex 配置缺少凭据时，MAO 已发出专用凭据卡，会在收到答复后唤醒本轮。核对实际调度的 profileId 及凭据或委托是否就绪，再对原故障调用 business.run.retry。不要使用 business.action.retry 或新建运行。独立调用 platform.credential.prompt 时，始终传入实际调度的 profileId。网站登录走浏览器授权。
+    Operator 发出 browser.authorization.request 后，平台已创建用户卡片。等待登录，额外的 Machine 申请按其绑定名和 resourceId 单独处理。不要为同一信号重复发卡。
+    收到登录申请时先检查现有授权卡。无卡时通过 factory.resources 查找适用且已授权的 browser_account。调用 business.resource.resolve 时沿用原始 signalId、请求的绑定名和 kind=browser_account，将匹配项的 items[].id 填入 resourceId。Machine 也按此方式传入目录标识。禁止用显示名代替标识。
+    确实需要用户登录且尚无卡片时，在原资源轮次调用 browser.authorization.start，传入 projectId、signalId、name、accountId 和 mode=web，扫码登录也使用这个模式。新账号需提供官方 HTTPS 入口和 accountName。用 management.help 查询各模式字段。核对 cardId 后等待事件。禁止把 Cookie 或登录码放入邮箱。单独检查 Machine 是否就绪。
+    一个业务系统包含多个生产单元。以物料和产物价值划分单元。结果若在目标系统中有归档、阶段、复用或分叉价值，尤其是同一下游分支将来可能产生不同结果时，将其登记为产物并作为单元边界。只有缺少独立物料、产物、重试或替换价值的紧耦合步骤留在 Machine 内。每个单元有一个主要 Operator 和一个主要 Machine。新增声明必须明确 retryBoundary=unit、archivePolicy=retain|supersede 及 automation 的 preferredMode、replacementMode、replaceable、deterministicInput。
+    尽量减少 AI 工位。先复用程序，再实现满足价值契约的最小确定性程序。物料或产物边界上的启动、异常和判断由一个 Agent 负责。不要为编排、审批或模糊契约增加 Agent，也不要为改变 Agent 数量随意合并或拆分单元。用 Agent 启动时声明 replacementMode=script 或 program，保持可机读的输入、输出、验收和血缘稳定，使工位可被替换。首次成功运行应提供可用业务。先读 business.architecture 和 business.units。项目执行轮通过 business.operator.ensure 补齐生产阶段。用 business.architecture.validate 统一预检单元、端口和转换。确认 valid=true 后用 business.graph 提交 architecture，expectedRevision 取预检的 baseRevision。只有相互独立的变更才单独使用 business.unit.declare 或 business.conversion.register。提交后配置 business.script.update 或在授权范围内使用 business.bind。通过 business.material.register 登记真实输入。交付须有 Machine 证明，禁止用 business.artifact.record 代替。只能在授权范围内使用 business.run，并检查每份回执。缺失契约会阻断操作，疑似拆分不足仅作警告。
+    {{>foreman.automation-guidance}}
+    {{>foreman.run-input-guidance}}
+    全部写入必须符合本轮授权。计划模式下仅可发现能力和读取信息，执行模式下也必须遵守当前业务写入范围。
+  en-US: |-
+    # Foreman business operations
+
+    Read this file before business graph, run, artifact, resource or Machine operations.
+    An Operator execution fault is yours to resolve. Check its cause, attempted fixes, dependencies and checkpoint. Respect retry timing. Use business.run.wait_external for a deferred check or business.run.retry when the cause is resolved. Keep an unresolved fault open with evidence. Never turn throttling, timeouts, failed retries or unavailable dependencies into a user question or an authorization request.
+    Call `management.capabilities` when the exact operation or parameters are unknown. Use IDs and scopes from the current turn and inspect every response before continuing.
+    After a primary Machine repair, compare frozenPrimaryMachineId from business.run.show with primaryMachineId in business.architecture. If the binding changed, use business.run.rebuild in the original fault or Machine request turn, or in the original login request turn after the matching web authorization is confirmed. Pass only systemId, runId, unitRunId and attempt. MAO reuses the original inputs and links one replacement run to that attempt. Never force resource resolution, override inputs or start another run to bypass replay safeguards. On RUN_REBUILD_UNSAFE stop and report the risk.
+    After business.run.retry or business.run.rebuild is accepted, return control to MAO and wait for the next event. Do not poll business.run.show in a loop. Handle the next signal in its own turn. A scheduling receipt does not establish business acceptance.
+    For a named Codex profile missing credentials on a custom endpoint, MAO already issues a dedicated credential card and wakes the turn on reply. Verify the dispatched profileId and credential or delegation readiness before business.run.retry on the original fault. Avoid business.action.retry or a new run. For a separate platform.credential.prompt, always pass the dispatched profileId. Website login uses browser authorization.
+    An Operator browser.authorization.request already creates the user card. Wait for sign-in and handle any additional Machine request using its own binding name and resourceId. Do not issue a second card for that signal.
+    For a login request, check for an existing authorization card first. If there is none, use factory.resources to locate an appropriate authorized browser_account. Call business.resource.resolve with the original signalId, requested binding name and kind=browser_account. Copy the matching items[].id into resourceId. Use the same ID mapping for a Machine. Never substitute a display name.
+    When the login requires the user and no card exists, call browser.authorization.start in the original resource turn with projectId, signalId, name, accountId and mode=web, including for QR login. Supply the official HTTPS entry and an accountName for a new account. Use management.help for mode-specific fields. Check cardId, then wait for the event. Keep cookies and login codes out of the mailbox. Treat Machine readiness as a separate check.
+    A business system is a container of production units. Define units by material and artifact value: if a generated result has archival, phase, reuse, or branching value in the target system, especially if the same downstream branch may later produce a different result, register it as an artifact and make it a unit boundary instead of an internal loop. Only tightly coupled micro-steps with no independent material/artifact, retry or replacement value belong inside the Machine; each unit has one primary Operator and one primary Machine; every new declaration must explicitly provide retryBoundary=unit, archivePolicy=retain|supersede and automation.preferredMode/replacementMode/replaceable/deterministicInput.
+    Minimize AI Operators: first reuse an existing script/program, then build the smallest deterministic script/program that can satisfy the value contract. Use one AI agent for launch, exceptions and judgment at a material/artifact boundary; never add agents for orchestration, approval or to compensate for unclear contracts, and do not merge or split units just to manipulate agent counts. If an AI agent bootstraps a unit, declare replacementMode=script or program and keep machine-readable inputs, outputs, acceptance and lineage stable so the employee can be replaced. The first successful run is usable business; do not call it a framework or MVP. Read business.architecture and business.units. In a project execution turn, use business.operator.ensure for missing production stages. Preview all units, ports and conversions together with business.architecture.validate. Check valid=true, then submit architecture via business.graph with expectedRevision from the preview baseRevision. Use business.unit.declare or business.conversion.register individually only for independent changes. After commit, configure business.script.update or authorized business.bind. Register real inputs via business.material.register. Delivery needs Machine proof, never substitute business.artifact.record. Use business.run only within your scope and check each receipt. Missing contracts are hard errors, while suspected under-decomposition is a warning.
+    {{>foreman.automation-guidance}}
+    {{>foreman.run-input-guidance}}
+    Keep business writes within the active turn grant. Plan mode permits capability discovery and reads, while business writes require the current execution boundary.

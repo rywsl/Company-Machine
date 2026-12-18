@@ -23,13 +23,13 @@ import { tmpdir } from "node:os";
 import { operatorMachines, operatorDispatchTask, type OperatorTaskContext } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceEnv, machineWorkspaceTarget, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
-import { openOperatorMailbox, operatorMachineContract, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
-import { createOperatorTools, operatorToolsContract } from "./operator-tools";
-import { operatorSkillManifest, type OperatorSkills } from "./operator-skills";
+import { openOperatorMailbox, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
+import { createOperatorTools } from "./operator-tools";
+import { type OperatorSkills } from "./operator-skills";
 import { FactoryError } from "./legacy/errors";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
-import { promptText } from "./prompt-catalog";
+import { composeOperatorTask, operatorContract } from "./prompt-composition";
 import type { OperatorPermissionFeedback } from "./operator-permission-feedback";
 import { scriptMachineCall } from "./run-work-log";
 import { randomUuid } from "./legacy/foundation";
@@ -624,8 +624,9 @@ export class OperatorCoordinator {
          }, (value) => redactCredentialValues(value, Object.values(credentials)) as string)),
           () => { if (foremanActionRequested || program?.yielding) void turn.close(); if (foremanActionRequested) this.programs.get(unitRun.id)?.abort(); });
       }
+      const operatorLocale = getActivePlatformSettings().promptLocale;
       if (!this.options.platformContractRoot && operatorMailbox) {
-        platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", getActivePlatformSettings().promptLocale);
+        platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", operatorLocale);
       }
       const materials = this.options.store.resolveBusinessRunMaterialRefs(unit.businessSystemId, runId, claimed.inputs);
       if (materials.some(({ ref, record }) => !record && /^(?:artifact|record|material):\/\//.test(ref))) throw new Error("business-run-input-ref-unavailable");
@@ -642,7 +643,7 @@ export class OperatorCoordinator {
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: !profile.image })) : undefined;
       taskContext.files = materialInputs?.files;
       const assignment = await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext);
-      const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined };
+      const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined, execution: undefined };
       for (const receipt of productionTask.receipts) outputIds.add(receipt.ref);
       const resourceBindings = await listBusinessResourceGrants(this.options.store.db, unit.id);
       if (!program?.ready && !program?.finished) {
@@ -725,14 +726,13 @@ export class OperatorCoordinator {
       let terminal = false;
       const driveAgent = async () => {
         const session = await turn.start(transport, {
-          task: this.taskFor(unit, runId, productionTask, sources, materials, materialInputs?.files ?? [], permissionFeedback, questionAnswers, claimed!.outputs, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
-          contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
-            + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
-            + (operatorMailbox ? " " + operatorToolsContract : "")
-            + (skills ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.experience") : "")
-            + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
-            + (selectedSkills.some(skill => skill.trial) ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.skillTrial") : "")
-            + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : ""),
+          task: this.taskFor(operatorLocale, unit, runId, productionTask, sources, materials, materialInputs?.files ?? [], permissionFeedback, questionAnswers, claimed!.outputs, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
+          promptLocale: operatorLocale,
+          contract: operatorContract(operatorLocale, {
+            mode: developer ? "developer" : "production", mailbox: !!operatorMailbox, machines: !!this.options.authoredMachines,
+            skills: !!skills, pinned: selectedSkills.length > 0, trial: selectedSkills.some(skill => skill.trial),
+            feedback: permissionFeedback.length > 0, resuming: false, execution: productionTask.execution,
+          }),
           model,
           thinkingEffort: profile.thinkingEffort,
           contextTokens: profile.contextTokens,
@@ -951,7 +951,7 @@ export class OperatorCoordinator {
     }
   }
 
-  private taskFor(unit: BusinessUnit, runId: string, productionTask: Awaited<ReturnType<typeof operatorDispatchTask>>, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], questionAnswers: import("./operator-question").QuestionAnswer[], previousOutputs: string[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
+  private taskFor(locale: import("./platform-settings").PlatformLocale, unit: BusinessUnit, runId: string, productionTask: Awaited<ReturnType<typeof operatorDispatchTask>>, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], questionAnswers: import("./operator-question").QuestionAnswer[], previousOutputs: string[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
     const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
     const projectRequirements = requirements ?? (typeof project?.metadata.requirements === "string" ? project.metadata.requirements.trim() : "");
     const positions = new Map(mounted.map((file) => [`${file.artifactId}:${file.position}`, file]));
@@ -990,21 +990,14 @@ export class OperatorCoordinator {
       capabilities: JSON.parse(machineRevision.capabilities || "{}"),
       configuration: JSON.parse(machineRevision.configuration || "{}"),
     } : undefined;
-    const locale = getActivePlatformSettings().promptLocale;
-    return [
-      promptText(locale, isDeveloperOperator(unit) ? "operator.developerTask" : "operator.task", { runId, operator: unit.name, projectId: unit.projectId ?? "" }),
-      ...(typeof projectRequirements === "string" && projectRequirements.trim() ? [promptText(locale, "operator.requirements", { requirements: projectRequirements.trim() })] : []),
-      (() => {
-        const kernel = this.options.store.getBusinessRun(runId)?.metadata.kernel;
-        return kernel && typeof kernel === "object" ? promptText(locale, "operator.kernelBound", { kernel: JSON.stringify(kernel) }) : promptText(locale, "operator.kernelUnbound");
-      })(),
-      promptText(locale, "operator.inputs"),
-      JSON.stringify({ projectSources: sources, materials: inputs, productionTask, runtimeRevision, machineRevision: activeMachineRevision,
+    return composeOperatorTask(locale, {
+      developer: isDeveloperOperator(unit), runId, operator: unit.name, projectId: unit.projectId ?? "",
+      requirements: projectRequirements, kernel: this.options.store.getBusinessRun(runId)?.metadata.kernel,
+      context: { projectSources: sources, materials: inputs, productionTask, runtimeRevision, machineRevision: activeMachineRevision,
         ...(resourceBindings.length ? { resourceBindings } : {}),
         ...(permissionFeedback.length ? { permissionFeedback } : {}),
-        ...(questionAnswers.length ? { questionAnswers, previousOutputs } : {}) }),
-      promptText(locale, "operator.complete"),
-    ].join("\n");
+        ...(questionAnswers.length ? { questionAnswers, previousOutputs } : {}) },
+    });
   }
 
 }

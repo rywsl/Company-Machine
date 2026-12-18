@@ -1,0 +1,37 @@
+id: foreman.sourceTask
+version: 1
+metadata:
+  role: foreman
+  name: 项目来源
+  category: context
+description:
+  scenario: 平台为当前项目提供已授权的来源清单。
+  purpose: 展示项目来源事实，必要时附加容器内准备说明。
+  expected_effect: 模型按来源和挂载事实识别可用项目文件。
+behavior:
+  expected:
+    - 读取已提供的来源清单
+  prohibited:
+    - 假设未挂载的来源已准备完成
+activation:
+  all: []
+dependencies:
+  prompts: [foreman.prepare-sources]
+  skills: []
+  capabilities: []
+  context: [sources, container]
+  code:
+    - path: backend/src/foreman-sources.ts
+      symbol: ForemanSources
+      purpose: 准备已授权来源并生成安全的项目事实
+content:
+  zh-CN: |-
+
+
+    本次项目来源（数据）
+    {{sources}}{{>foreman.prepare-sources}}
+  en-US: |-
+
+
+    Project sources (data)
+    {{sources}}{{>foreman.prepare-sources}}

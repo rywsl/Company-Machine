@@ -1,0 +1,29 @@
+id: operator.program-blocked
+version: 1
+metadata:
+  role: operator
+  name: "程序自动恢复耗尽"
+  category: feedback
+description:
+  scenario: "平台检测到程序自动恢复耗尽。"
+  purpose: "为当前工位或厂长提供具体的恢复建议。"
+  expected_effect: "依据回执处理程序自动恢复耗尽，保持原有授权范围。"
+behavior:
+  expected: ["依据回执处理程序自动恢复耗尽，保持原有授权范围。"]
+  prohibited: ["忽略平台的拒绝或重复执行失败动作。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: "为当前工位或厂长提供具体的恢复建议。"
+content:
+  zh-CN: |-
+    脚本恢复仍需厂长处理
+  en-US: |-
+    The Foreman needs to resolve the remaining program fault.

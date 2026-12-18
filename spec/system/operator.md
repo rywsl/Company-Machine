@@ -6,6 +6,13 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/prompt-composition.ts#operatorContract`
+- 实现：`backend/src/prompt-composition.ts#composeOperatorTask`
+- 实现：`backend/src/prompt-feedback.ts#operatorFeedback`
+- 实现：`backend/src/production-machine.ts#primaryMachineReadiness`
+- 实现：`backend/src/operator-browser-login.ts#operatorLoginArguments`
+- 实现：`backend/src/legacy/operator.ts#renderBrief`
+
 - 实现：`backend/src/operator-program.ts#OperatorProgram`
 - 实现：`backend/src/operator-program.ts#operatorExecution`
 - 实现：`backend/src/operator-machine-client.mjs#deliver`
@@ -62,6 +69,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ## 5. 行为
 
+同步、异步协调器从同一份[角色清单](prompts.md)选择生产或开发契约，按本次邮箱、Machine、技能、试用版本、授权反馈、恢复状态和 `execution.nextAction` 追加指引。任务布局将冻结上下文序列化为数据，与任务说明和完成条件分开。内置方法以 `prompts/capabilities/capability.operator-skill.yaml` 为源，挂载的 `contract/skills.md` 使用本轮语言。工位在运行中保存的私有技能和程序继续按各自版本验证，不随内置方法生成而改写。
+
 ### 技能程序的调度
 
 运行冻结单元的 `automation`，产物契约摘要仍按原有字段计算。有必交端口、`deterministicInput=true`、无 `agentOnlyReason` 且 `preferredMode` 为 `hybrid`、`script` 或 `program` 时，具备托管能力的 Agent 必须把已发布主 Machine 的生产调用交给程序。保留清单查询、私有修订试运行、浏览器和独立授权流程。旧快照缺少自动化声明时不从现行架构推断。独立脚本仍按原协议执行。
@@ -98,6 +107,9 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-tools.test.ts#Operator tooling is discoverable through its real Bun client and fenced to one active claim`
+- 验收：`backend/tests/operator-skills.test.ts#Operator guidance accepts SKILL.md and rejects colliding paths`
 
 - 验收：`backend/tests/operator-program.test.ts#script-first routing respects frozen intent, judgment work and prior execution evidence`
 - 验收：`backend/tests/operator-program.test.ts#repeated execution faults stop the repair loop and reach the Foreman without a user card`

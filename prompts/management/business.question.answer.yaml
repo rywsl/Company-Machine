@@ -1,0 +1,31 @@
+id: management.business.question.answer
+version: 1
+metadata:
+  role: foreman
+  name: 答复工位问题
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.question.answer 的用法。
+  purpose: 说明如何答复工位问题。
+  expected_effect: 依据已确认决定答复或转交原问题。
+behavior:
+  expected:
+    - 依据已确认决定答复或转交原问题
+  prohibited:
+    - 代替用户决定待选事项
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.question.answer, operator.signal]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    仅依据已确认的决定回答本轮工位普通问题。需要用户选择时用 operator.signal 转交原 signalId、选项和自定义规则。
+  en-US: |-
+    Use confirmed decisions only to answer the Operator's ordinary question in this turn. For a user choice, use operator.signal and forward the original signalId, options and custom-answer rules.

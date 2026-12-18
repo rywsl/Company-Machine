@@ -1,0 +1,29 @@
+id: operator.script-repair
+version: 2
+metadata:
+  role: operator
+  name: "修复缺陷"
+  category: guidance
+description:
+  scenario: "程序未完成交付。"
+  purpose: "修复实际交付步骤。"
+  expected_effect: "复查回执和故障代码，兼容时显式继承断点。"
+behavior:
+  expected: ["复查回执和故障代码，兼容时显式继承断点。"]
+  prohibited: ["补交或原样重跑。"]
+activation:
+  all: [{"field":"execution.nextAction","equals":"repair_script"}]
+dependencies:
+  prompts: []
+  skills: ["mao-operator"]
+  capabilities: ["operator.script.status","operator.skill.read","operator.skill.save","operator.script.start"]
+  context: []
+  code:
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: "修复实际交付步骤。"
+content:
+  zh-CN: |-
+    用 operator.script.status 和 operator.skill.read 查看故障版本，修复后用新 requestId 和 status.input 的原始结构启动。确认检查点兼容才传 resumeFrom。
+  en-US: |-
+    Inspect the failed version with operator.script.status and operator.skill.read. Start the fix with a new requestId and the original status.input structure. Supply resumeFrom only for a compatible checkpoint.

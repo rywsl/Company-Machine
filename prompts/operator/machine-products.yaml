@@ -1,0 +1,29 @@
+id: operator.machine-products
+version: 1
+metadata:
+  role: operator
+  name: "主机缺少产物能力"
+  category: feedback
+description:
+  scenario: "平台检测到主机缺少产物能力。"
+  purpose: "为当前工位或厂长提供具体的恢复建议。"
+  expected_effect: "依据回执处理主机缺少产物能力，保持原有授权范围。"
+behavior:
+  expected: ["依据回执处理主机缺少产物能力，保持原有授权范围。"]
+  prohibited: ["忽略平台的拒绝或重复执行失败动作。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: ["missing"]
+  code:
+    - path: backend/src/production-machine.ts
+      symbol: primaryMachineReadiness
+      purpose: "为当前工位或厂长提供具体的恢复建议。"
+content:
+  zh-CN: |-
+    无法交付 {{missing}}。请发布能返回这些产物的自编 Machine，核对工具的 productKinds 和主 Machine 绑定。
+  en-US: |-
+    cannot deliver {{missing}}. Publish a code Machine able to produce these outputs. Check tool productKinds and the primary Machine binding.

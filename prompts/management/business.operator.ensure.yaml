@@ -1,0 +1,31 @@
+id: management.business.operator.ensure
+version: 1
+metadata:
+  role: foreman
+  name: 预留生产工位
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.operator.ensure 的用法。
+  purpose: 说明如何预留生产工位。
+  expected_effect: 复用工位并在提交架构后完成配置。
+behavior:
+  expected:
+    - 复用工位并在提交架构后完成配置
+  prohibited:
+    - 忽略跨项目阶段键冲突
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.operator.ensure, business.script.update, business.bind]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    当前项目执行轮复用或预留普通生产工位，返回 primaryOperatorId。提交架构后使用 business.script.update 或 business.bind 配置。阶段键跨项目冲突时可显式指定 requestSystemReview=true，请本业务系统厂长独立审核。
+  en-US: |-
+    In the current project's execution turn, reuse or reserve a standard production Operator and obtain primaryOperatorId. After submitting the architecture, configure it with business.script.update or business.bind. If the stage key conflicts across projects, explicitly set requestSystemReview=true for independent review by this system's Foreman.

@@ -1,0 +1,31 @@
+id: capability.machine-pointer
+version: 3
+metadata:
+  role: operator
+  name: Machine 使用入口
+  category: capability
+description:
+  scenario: 当前工位可使用已声明的 Machine 和浏览器。
+  purpose: 引导模型按需查阅 Machine 说明。
+  expected_effect: 模型保留原生浏览器能力，并按本次分工安排交付。
+behavior:
+  expected:
+    - 程序负责交付时，将生产调用写入托管程序。
+  prohibited:
+    - Agent 代替托管程序交付。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [machine.list, operator.task.get]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: operatorMachineContract
+      purpose: 将 Machine 入口加入可用的工位能力
+content:
+  zh-CN: |-
+    调用示例见 machine.mjs。用 Bun 单独调用邮箱命令，避免复合命令和外部网络请求。登录申请使用原绑定名，已有会话过期要传 reauthorize:true 和新 requestId；回执 available 立即使用 sessionId。按需读取 contract/machines.md。通过工位邮箱使用已声明的 Machine 和获授权的会话。execution.deliveryBy=script 时，交付调用必须放在托管程序中。Harness 原生浏览器和调研能力仍然可用。
+  en-US: |-
+    Use a standalone Bun mailbox command via machine.mjs without compound shell syntax or external requests. Use the original login binding name. For an expired session set reauthorize:true and a new requestId. On available use sessionId immediately. Read contract/machines.md when needed. Use declared Machines and approved sessions through the Operator mailbox. When execution.deliveryBy=script, put delivery calls inside the managed program. Native Harness browser and research capabilities remain available.

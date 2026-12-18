@@ -1,0 +1,29 @@
+id: foreman.feedback-research-read-only
+version: 1
+metadata:
+  role: foreman
+  name: "结果通知只读"
+  category: feedback
+description:
+  scenario: "结果通知轮次试图发起外部研究。"
+  purpose: "说明结果通知只读涉及的操作约束和后续处理。"
+  expected_effect: "保持通知轮只读。"
+behavior:
+  expected: ["保持通知轮只读。"]
+  prohibited: ["在结果通知轮次开设外部调查。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run.show"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    运行结果通知不允许启动外部研究
+  en-US: |-
+    External research cannot start in a run result notification.

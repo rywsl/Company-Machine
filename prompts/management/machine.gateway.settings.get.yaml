@@ -1,0 +1,31 @@
+id: management.machine.gateway.settings.get
+version: 1
+metadata:
+  role: foreman
+  name: 读取共享监听配置
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 machine.gateway.settings.get 的用法。
+  purpose: 说明如何读取共享监听配置。
+  expected_effect: 按可见范围核对 Web Machine 的有效映射。
+behavior:
+  expected:
+    - 按可见范围核对 Web Machine 的有效映射
+  prohibited:
+    - 把可见映射当成单台 Machine 的完整授权
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [machine.gateway.settings.get, machine.dev.status]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    读取共享监听配置及可见 Web Machine 生效的端口和路径映射。单台 Machine 的授权范围用 machine.dev.status 查询。
+  en-US: |-
+    Read the shared listener and the effective port and path mappings for visible Web Machines. Use machine.dev.status for the approved scope of a single Machine.

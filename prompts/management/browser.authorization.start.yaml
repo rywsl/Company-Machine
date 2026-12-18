@@ -1,0 +1,31 @@
+id: management.browser.authorization.start
+version: 1
+metadata:
+  role: foreman
+  name: 发起浏览器授权
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 browser.authorization.start 的用法。
+  purpose: 说明如何发起浏览器授权。
+  expected_effect: 在原申请轮次发送登录卡并跟进业务结果。
+behavior:
+  expected:
+    - 在原申请轮次发送登录卡并跟进业务结果
+  prohibited:
+    - 将发卡回执视为登录或业务成功
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    仅在原资源申请轮次发卡，name 使用信号中的资源名。扫码、验证码等网页登录均用 mode=web 和官方 HTTPS entry，新账号还需 accountName。pkce 和 device 需要 clientId、authorizeUrl 和 tokenUrl。回执中的 cardId 是授权事项，登录后再验证业务结果。
+  en-US: |-
+    Issue a card only in the original resource request turn, with name from the signal. For QR codes, verification codes and other web logins, use mode=web and the official HTTPS entry. New accounts also need accountName. pkce and device require clientId, authorizeUrl and tokenUrl. The returned cardId identifies the authorization request. Verify business results after login.

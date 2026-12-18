@@ -1,0 +1,27 @@
+id: foreman.question
+version: 2
+metadata:
+  role: foreman
+  name: "工位待答问题"
+  category: guidance
+description:
+  scenario: "工位提交了有信号标识的问题。"
+  purpose: "将已确认决定或用户选择返回原工位。"
+  expected_effect: "使用原 signalId 关联回复。"
+behavior:
+  expected: ["使用原 signalId 关联回复。"]
+  prohibited: ["擅自猜测用户的决定。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: ["operator.signal","business.question.answer"]
+  context: ["question"]
+  code:
+    - path: backend/src/prompt-composition.ts
+      symbol: composeForemanTask
+      purpose: "将已确认决定或用户选择返回原工位。"
+content:
+  zh-CN: "\n工位问题 {{question}}\n仅在已确认决定时使用 business.question.answer({signalId,value})，回执确认后结束，不再查询。否则通过 operator.signal 转交用户，保留 kind=question、原 signalId、summary、options 和 allowCustomInput。只有明确关联才能将选择返回工位。"
+  en-US: "\nOperator question: {{question}}\nUse business.question.answer({signalId,value}) only with a confirmed decision. Otherwise ask the user via operator.signal with kind=question, the same signalId, summary, options and allowCustomInput. Only this explicit link returns the choice to the Operator."

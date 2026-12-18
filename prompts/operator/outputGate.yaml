@@ -1,0 +1,34 @@
+id: operator.outputGate
+version: 1
+metadata:
+  role: operator
+  name: 旧版输出门槛
+  category: legacy
+description:
+  scenario: 兼容入口显式请求旧版输出门槛说明时使用。
+  purpose: 标明产物类型、文件路径与输入血缘要求。
+  expected_effect: 调用方能识别产物引用范围和必要文件。
+behavior:
+  expected:
+    - 检查类型、必选文件及物料血缘
+  prohibited:
+    - 使用其他业务系统的物料满足验收
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/prompt-catalog.ts
+      symbol: promptText
+      purpose: 按兼容键和指定语言渲染模板
+    - path: backend/src/operator-output-gate.ts
+      symbol: operatorOutputGate
+      purpose: 解析兼容的输出类型和必要文件要求
+content:
+  zh-CN: |-
+    交付物须符合 outputGate 的 kind 和必选暂存文件路径，输入及血缘须引用当前业务系统物料。
+  en-US: |-
+    Deliverables must match the outputGate kind and required staged file paths. Inputs and lineage must reference materials from the current business system.

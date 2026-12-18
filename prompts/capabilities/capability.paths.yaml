@@ -1,0 +1,41 @@
+id: capability.paths
+version: 1
+metadata:
+  role: shared
+  name: 工作区路径和挂载
+  category: capability
+description:
+  scenario: 工位或厂长需要定位工作区、平台文件或获准工具。
+  purpose: 说明环境变量所指向的受管路径。
+  expected_effect: 模型在已有授权边界内查阅所需文件。
+behavior:
+  expected:
+    - 把项目文档视为业务输入。
+  prohibited:
+    - 修改平台契约或访问工作区和挂载范围外的文件。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 按角色和提示词语言挂载契约
+content:
+  zh-CN: |-
+    # 路径与挂载
+
+    平台契约文件位于 MAO_PLATFORM_CONTRACT_ROOT。
+    若设置 MAO_OPERATOR_TOOL_MANIFEST，该变量指向厂长已批准的 MCP 和 Service 工具清单。
+    工位消息使用 MAO_OPERATOR_MAILBOX。项目文档仅作为项目输入。
+    禁止修改平台契约文件或访问已声明工作区和挂载范围以外的路径。
+  en-US: |-
+    # Paths and mounts
+
+    Platform contract files are read from MAO_PLATFORM_CONTRACT_ROOT.
+    When present, MAO_OPERATOR_TOOL_MANIFEST points to the Foreman-approved MCP and Service tool manifest.
+    Operator messages use MAO_OPERATOR_MAILBOX. Project documentation remains project input.
+    Do not write platform contract files or access paths outside the declared workspace and mounts.

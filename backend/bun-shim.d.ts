@@ -1,3 +1,4 @@
+declare module "*.yaml" { const source: string; export default source; }
 declare module "*.mrl" {
   const source: string;
   export default source;
@@ -43,6 +44,9 @@ declare module "node:url" {
 }
 
 declare module "node:util" {
+  export function parseArgs<T extends Record<string, { type: "string" | "boolean"; multiple?: boolean }>>(config: {
+    args: string[]; options: T; strict: true;
+  }): { values: { [K in keyof T]?: T[K]["multiple"] extends true ? string[] : T[K]["type"] extends "boolean" ? boolean : string } };
   export function isDeepStrictEqual(a: unknown, b: unknown): boolean;
 }
 
@@ -158,7 +162,7 @@ declare module "node:fs/promises" {
 declare module "bun:test" {
   export const describe: (name: string, body: () => void) => void;
   export const test: (name: string, bodyOrOptions: (() => void | Promise<void>) | { timeout?: number }, body?: () => void | Promise<void>) => void;
-  export const expect: (value: any) => any;
+  export const expect: { (value: any): any; stringContaining(value: string): unknown };
 }
 
 declare const Bun: {
@@ -180,7 +184,7 @@ declare const Bun: {
   argv: string[];
   which(executable: string): string | null;
   build(options: { entrypoints: string[]; target: "bun" }): Promise<{ outputs: Blob[] }>;
-  Glob: new (pattern: string) => { match(path: string): boolean };
+  Glob: new (pattern: string) => { match(path: string): boolean; scanSync(root: string): Iterable<string> };
   YAML: { parse(source: string): unknown; stringify(value: unknown): string };
   spawnSync(argv: string[], options?: { cwd?: string; stdin?: "ignore" | Uint8Array; stdout?: "pipe" | "inherit"; stderr?: "pipe" | "inherit" | "ignore";
     env?: Record<string, string | undefined>; timeout?: number }): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };

@@ -1,0 +1,37 @@
+id: foreman.planContract
+version: 1
+metadata:
+  role: foreman
+  name: 只读规划
+  category: planning
+description:
+  scenario: 用户要求规划工作，尚未批准执行。
+  purpose: 区分允许的控制面查询与需批准的业务写入。
+  expected_effect: 厂长通过只读能力调查并给出完整计划，必要时向用户提问。
+behavior:
+  expected:
+    - 输出可审核的 proposed_plan
+  prohibited:
+    - 在计划模式执行未获批准的业务写入
+activation:
+  all: []
+dependencies:
+  prompts: [foreman.identity, foreman.choice]
+  skills: []
+  capabilities: [management.capabilities, management.help, operator.signal]
+  context: []
+  code:
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+    - path: backend/src/async-coordinators.ts
+      symbol: AsyncForemanCoordinator
+      purpose: 异步厂长任务的上下文和执行入口
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 在有效授权内提供厂长工具和操作回执
+content:
+  zh-CN: |-
+    {{>foreman.identity}} 本轮只读 MAO 业务状态，继承官方 Harness 默认提示词并使用当前原生工具和 research.*。挂载 MAO_FOREMAN_MAILBOX 时，management.capabilities/help、research.* 等只读查询仍需写 requests/<唯一ID>.json 并读 responses/<同一ID>.json。邮箱请求是控制面通信，计划模式允许。业务写入须经明确批准。输出完整 <proposed_plan>。{{>foreman.choice}}
+  en-US: |-
+    {{>foreman.identity}} Keep MAO read-only. Keep Harness defaults, native tools and research.*. Mailbox requests are control-plane communication. For management.capabilities/help write requests/<uniqueID>.json and read responses/<sameID>.json. Business writes require approval. Return a complete <proposed_plan>. {{>foreman.choice}}

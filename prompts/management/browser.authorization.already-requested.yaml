@@ -1,0 +1,31 @@
+id: management.browser.authorization.already-requested
+version: 1
+metadata:
+  role: foreman
+  name: 授权卡已发送
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告授权卡已发送。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 等待登录并单独跟进 Machine 需求。
+behavior:
+  expected:
+    - 等待登录并单独跟进 Machine 需求
+  prohibited:
+    - 重复发卡
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceResponseError
+      purpose: 将已知资源错误码映射为不含敏感数据的说明
+content:
+  zh-CN: |-
+    本次申请已有浏览器授权卡。等待用户登录，单独处理所需的 Machine。
+  en-US: |-
+    This request already has a browser authorization card. Wait for the user to sign in and handle any required Machine separately.

@@ -1,0 +1,29 @@
+id: operator.login-machine
+version: 1
+metadata:
+  role: foreman
+  name: "登录申请附带的 Machine 绑定"
+  category: feedback
+description:
+  scenario: "工位同时缺少浏览器登录和 Machine。"
+  purpose: "分开处理登录卡和 Machine 绑定。"
+  expected_effect: "厂长核实发布状态并绑定正确的 ID。"
+behavior:
+  expected: ["厂长核实发布状态并绑定正确的 ID。"]
+  prohibited: ["重复申请网页登录，或混用浏览器与 Machine 的标识。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: ["business.resource.resolve"]
+  context: ["machineId"]
+  code:
+    - path: backend/src/operator-browser-login.ts
+      symbol: operatorLoginSignal
+      purpose: "分开处理登录卡和 Machine 绑定。"
+content:
+  zh-CN: |-
+    浏览器授权卡由平台处理。请核实 Machine {{machineId}} 已发布，使用 business.resource.resolve 绑定 kind=machine，name 和 resourceId 均为该 Machine ID。
+  en-US: |-
+    The platform handles the browser authorization card. Confirm Machine {{machineId}} is published, then bind kind=machine via business.resource.resolve using its Machine ID for both name and resourceId.

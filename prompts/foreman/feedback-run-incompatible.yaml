@@ -1,0 +1,29 @@
+id: foreman.feedback-run-incompatible
+version: 1
+metadata:
+  role: foreman
+  name: 新旧契约不兼容
+  category: diagnostic
+description:
+  scenario: 处理运行恢复请求时发现新旧契约不兼容。
+  purpose: 说明本次操作的限制及后续处理范围。
+  expected_effect: 核对已发布架构和主 Machine 状态。
+behavior:
+  expected: [核对已发布架构和主 Machine 状态]
+  prohibited: [忽略不兼容的输入输出或验收约束]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.rebuild, business.run.retry]
+  context: []
+  code:
+    - path: backend/src/operator-run-rebuild.ts
+      symbol: RunRebuildError
+      purpose: 将重建错误映射到稳定代码及本地化反馈
+content:
+  zh-CN: |-
+    新旧生产单元、端口或验收要求不兼容，或新的主 Machine 尚未就绪。请核对已发布架构。
+  en-US: |-
+    The old and new units, ports or acceptance requirements are incompatible, or the new primary Machine is not ready. Check the published architecture.

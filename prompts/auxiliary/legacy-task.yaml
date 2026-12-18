@@ -1,0 +1,31 @@
+id: operator.legacy-task
+version: 1
+metadata:
+  role: operator
+  name: "工位任务正文"
+  category: auxiliary
+description:
+  scenario: "工位渲染完 Registry 任务。"
+  purpose: "区分任务正文和厂内契约。"
+  expected_effect: "保留渲染后的任务原文。"
+behavior:
+  expected: ["保留渲染后的任务原文。"]
+  prohibited: ["再次插值或翻译用户任务。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: ["task"]
+  code:
+    - path: backend/src/legacy/operator.ts
+      symbol: renderBrief
+      purpose: "区分任务正文和厂内契约。"
+content:
+  zh-CN: |-
+    # 任务
+    {{task}}
+  en-US: |-
+    # Task
+    {{task}}

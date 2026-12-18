@@ -1,0 +1,34 @@
+id: operator.developerTask
+version: 1
+metadata:
+  role: operator
+  name: 开发任务身份
+  category: context
+description:
+  scenario: 独立开发工位收到开发任务。
+  purpose: 标明当前运行和开发工位。
+  expected_effect: 模型将开发工作绑定到当前工位和运行。
+behavior:
+  expected:
+    - 使用当前运行身份推进开发
+  prohibited:
+    - 将开发任务当成其他工位的生产任务
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [runId, operator]
+  code:
+    - path: backend/src/operator.ts
+      symbol: OperatorCoordinator
+      purpose: 为同步工位构造任务并处理执行结果
+    - path: backend/src/async-coordinators.ts
+      symbol: AsyncOperatorCoordinator
+      purpose: 为异步工位构造任务并处理执行结果
+content:
+  zh-CN: |-
+    在业务运行 {{runId}} 中执行独立开发任务。你的工位是 {{operator}}。
+  en-US: |-
+    Carry out independent development work in business run {{runId}}. Your Operator is {{operator}}.

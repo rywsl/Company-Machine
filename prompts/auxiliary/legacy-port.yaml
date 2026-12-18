@@ -1,0 +1,29 @@
+id: operator.legacy-port
+version: 1
+metadata:
+  role: operator
+  name: "端口交付约束"
+  category: auxiliary
+description:
+  scenario: "工位存在输出端口。"
+  purpose: "呈现 Registry 声明的类型、保证及验收表达式。"
+  expected_effect: "原样提供端口标识、类型、保证和验收条件。"
+behavior:
+  expected: ["原样提供端口标识、类型、保证和验收条件。"]
+  prohibited: ["改写或求值端口表达式。"]
+activation:
+  all: []
+dependencies:
+  prompts: ["operator.legacy-accept","operator.legacy-no-guarantees"]
+  skills: []
+  capabilities: []
+  context: ["port","type","guarantees","accept"]
+  code:
+    - path: backend/src/legacy/operator.ts
+      symbol: renderBrief
+      purpose: "呈现 Registry 声明的类型、保证及验收表达式。"
+content:
+  zh-CN: |-
+    {{port}} → {{type}}  保证 {{guarantees}}{{accept}}
+  en-US: |-
+    {{port}} → {{type}}  Guarantees {{guarantees}}{{accept}}

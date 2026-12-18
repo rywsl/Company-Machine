@@ -1,0 +1,31 @@
+id: management.business.unit.declare
+version: 1
+metadata:
+  role: foreman
+  name: 声明生产单元
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.unit.declare 的用法。
+  purpose: 说明如何声明生产单元。
+  expected_effect: 保留物料边界、幂等键和可替换输入输出契约。
+behavior:
+  expected:
+    - 保留物料边界、幂等键和可替换输入输出契约
+  prohibited:
+    - 将可独立重试的产物隐含在单次智能体操作中
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.unit.declare]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    按物料和产物的价值边界声明一个生产单元。具有归档、阶段、复用、分叉、独立重试或实现替换价值的生成物必须形成边界；当前可由 AI Operator 先跑通，但输入输出契约必须允许 script/program 替换。stageKey 是幂等键。
+  en-US: |-
+    Declare a production unit at a meaningful material or artifact boundary. Outputs that merit archiving, staging, reuse, branching, independent retry or implementation replacement need a boundary. An AI Operator may run first, but the input and output contract must allow script/program replacement. stageKey is the idempotency key.

@@ -278,8 +278,8 @@ function copyPinnedFile(source: string, destination: string, name: string) {
 
 function pinSource(projectRoot: string, destination: string) {
   const commit = command(["git", "rev-parse", "HEAD"], projectRoot);
-  const dirty = command(["git", "status", "--porcelain", "--", "backend", "skills/mao-operator", "spec", "deploy/harness", "deploy/mao-foreman.Containerfile"], projectRoot).length > 0;
-  const files = command(["git", "ls-files", "-z", "-co", "--exclude-standard", "--", "backend", "skills/mao-operator", "spec", "deploy/harness", "deploy/mao-foreman.Containerfile"], projectRoot);
+  const dirty = command(["git", "status", "--porcelain", "--", "backend", "skills", "prompts", "spec", "deploy/harness", "deploy/mao-foreman.Containerfile"], projectRoot).length > 0;
+  const files = command(["git", "ls-files", "-z", "-co", "--exclude-standard", "--", "backend", "skills", "prompts", "spec", "deploy/harness", "deploy/mao-foreman.Containerfile"], projectRoot);
   const identities = [...new Set(files.split("\0").filter(Boolean))].sort()
     .filter((file) => existsSync(join(projectRoot, file)))
     .map((file) => copyPinnedFile(join(projectRoot, file), join(destination, file), file));

@@ -1,0 +1,29 @@
+id: foreman.feedback-question-fields
+version: 1
+metadata:
+  role: foreman
+  name: "工位答复字段"
+  category: feedback
+description:
+  scenario: "工位答复缺少必需字段，或包含未声明的字段。"
+  purpose: "说明工位答复字段涉及的操作约束和后续处理。"
+  expected_effect: "只提交 signalId 和 value。"
+behavior:
+  expected: ["只提交 signalId 和 value。"]
+  prohibited: ["猜测缺失的问题标识。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.question.answer"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    请提供 signalId 和 value
+  en-US: |-
+    Provide signalId and value.

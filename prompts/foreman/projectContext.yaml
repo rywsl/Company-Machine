@@ -1,0 +1,35 @@
+id: foreman.projectContext
+version: 1
+metadata:
+  role: foreman
+  name: 项目身份
+  category: context
+description:
+  scenario: 当前轮次存在明确的项目绑定。
+  purpose: 在任务中列出项目和可用的业务系统标识。
+  expected_effect: 厂长沿用平台提供的实际项目标识。
+behavior:
+  expected:
+    - 核对当前项目 ID
+  prohibited:
+    - 照搬其他项目的标识
+activation:
+  all: []
+dependencies:
+  prompts: [foreman.project-system]
+  skills: []
+  capabilities: []
+  context: [projectId, systemId]
+  code:
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+content:
+  zh-CN: |-
+
+
+    本次项目 ID {{projectId}}{{>foreman.project-system}}
+  en-US: |-
+
+
+    Project ID {{projectId}}{{>foreman.project-system}}

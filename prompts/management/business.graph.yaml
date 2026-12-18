@@ -1,0 +1,31 @@
+id: management.business.graph
+version: 1
+metadata:
+  role: foreman
+  name: 提交业务架构
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.graph 的用法。
+  purpose: 说明如何提交业务架构。
+  expected_effect: 预检通过后按版本一次提交相关变更。
+behavior:
+  expected:
+    - 预检通过后按版本一次提交相关变更
+  prohibited:
+    - 遇到版本冲突直接覆盖
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.graph, business.architecture.validate]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    预检 valid=true 后一次提交互相依赖的单元、端口和转换，expectedRevision 填预检回执的 baseRevision。出现版本冲突时重新读取并合并。
+  en-US: |-
+    After preflight reports valid=true, submit interdependent units, ports and conversions together. Set expectedRevision to baseRevision from the preflight receipt. On a version conflict, reread and merge.

@@ -1,0 +1,36 @@
+id: foreman.objective-plan
+version: 1
+metadata:
+  role: foreman
+  name: 目标周期规划
+  category: auxiliary
+description:
+  scenario: 厂长收到目标周期内冻结的观察材料。
+  purpose: 根据任务授权和原始资产拟定可校验的目标计划。
+  expected_effect: 输出完整的 objective_plan 并保留输入与观察证据的引用。
+behavior:
+  expected: [沿用当前周期、授权和资产标识]
+  prohibited: [编造输入或绕过工作授权]
+activation:
+  all: []
+dependencies:
+  prompts: [foreman.objective-local, foreman.objective-offline, foreman.objective-work, foreman.objective-idle]
+  skills: []
+  capabilities: []
+  context: [objectiveId, cycleId, environment, workEnabled]
+  code:
+    - path: backend/src/async-coordinators.ts
+      symbol: runObjectivePlan
+      purpose: 根据工作区和授权选择目标规划指令
+    - path: backend/src/objective-plan.ts
+      symbol: validateObjectivePlan
+      purpose: 校验目标计划、输入引用及任务授权
+content:
+  zh-CN: |-
+    {{>foreman.objective-local}}{{>foreman.objective-offline}}审阅目标 {{objectiveId}} 在周期 {{cycleId}} 的冻结运行记录。只输出一个 JSON 对象。顶层包含 key、kind（objective_plan）、summary、scope（subject 为 factory）、requires、beans、data。requires 列出 objective_asset_id、观察资产和候选证据涉及的全部资产 ID。beans 列出所有任务实际引用的 Bean ID，去重，无输入则为空数组。
+    data 包含 cycle_id、observations、candidates、selected、tasks、disposition、review_after_s 和 reason。observations 至少一项，每项含 asset_id 和 note。review_after_s 为任务指定的 review_every_s 到 86400 之间的整数，含两端。disposition 为 idle 或 blocked 时，selected 和 tasks 均为空数组。
+    {{>foreman.objective-work}}{{>foreman.objective-idle}}
+  en-US: |-
+    {{>foreman.objective-local}}{{>foreman.objective-offline}}Review the frozen run records for objective {{objectiveId}} in cycle {{cycleId}}. Return only a JSON object with top-level fields key, kind (objective_plan), summary, scope (subject set to factory), requires, beans and data. Include objective_asset_id and all asset IDs referenced by observations and candidate evidence in requires. Set beans to the deduplicated list of Bean IDs used by the tasks, or an empty array if there are no inputs.
+    In data, provide cycle_id, observations, candidates, selected, tasks, disposition, review_after_s and reason. Include at least one observation with asset_id and note. Set review_after_s to an integer from the supplied review_every_s through 86400 inclusive. For idle or blocked dispositions, leave selected and tasks as empty arrays.
+    {{>foreman.objective-work}}{{>foreman.objective-idle}}

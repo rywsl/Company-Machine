@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
 import type { OfficialSpawn } from "../src/harness";
+import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { request } from "../src/legacy/factoryctl";
 import { operatorLoginTicket } from "../src/operator-browser-login";
 import { completeBrowserResource } from "../src/business-resource-grants";
@@ -229,6 +230,8 @@ test("the Foreman mailbox rebuilds only the claimed Machine request and returns 
     const spawn: OfficialSpawn = async (_args, options) => {
       if (options.foremanMailbox && !tried) {
         tried = true;
+        // A settings change during this turn must not switch the language of its receipts.
+        setActivePlatformSettingsOverride({ promptLocale: "zh-CN", uiLocale: "zh-CN" });
         const ctl = { ctl: options.foremanMailbox, timeoutMs: 2500, pollIntervalMs: 5 };
         replies.push(await request("business.run.show", target, ctl));
         replies.push(await request("business.run.rebuild", { ...target, attempt: 2 }, ctl));
@@ -254,6 +257,7 @@ test("the Foreman mailbox rebuilds only the claimed Machine request and returns 
       const prefix = mode === "sync" ? "/api/v1" : "/api/async";
       const path = "http://localhost" + prefix + "/business-systems/" + system.id + "/runs/" + source.runId;
       expect((await app.fetch(new Request(path + "/rebuild", { method: "POST", body: JSON.stringify(target) }))).status).toBe(403);
+      setActivePlatformSettingsOverride({ promptLocale: "en-US", uiLocale: "zh-CN" });
       if ("foreman" in app) await app.foreman.dispatch(source.inboxId);
       else await app.recoverQueuedWork();
       for (let i = 0; i < 500; ++i) {
@@ -262,7 +266,7 @@ test("the Foreman mailbox rebuilds only the claimed Machine request and returns 
         await new Promise(resolve => setTimeout(resolve, 10));
       }
       expect(replies).toMatchObject([{ ok: true, result: { units: [{ frozenPrimaryMachineId: "mach-extract" }] } },
-        { ok: false, error: { code: "RUN_REBUILD_UNAVAILABLE" } }]);
+        { ok: false, error: { code: "RUN_REBUILD_UNAVAILABLE", message: expect.stringContaining("Check the project") } }]);
       expect(await store.getForemanMessage(source.inboxId)).toMatchObject({ status: "done", businessStatus: "verification_pending" });
       const runs = await store.listBusinessRuns(system.id);
       expect(runs).toHaveLength(2);
@@ -272,8 +276,9 @@ test("the Foreman mailbox rebuilds only the claimed Machine request and returns 
       expect(diagnosis).toMatchObject({ status: "cancelled", units: [{ replacementRunId: next.id, frozenPrimaryMachineId: "mach-extract" }] });
       const retry = await app.fetch(new Request("http://localhost" + prefix + "/runs/" + source.runId + "/retry", { method: "POST" }));
       expect(retry.status).toBe(409);
-      expect(await retry.json()).toMatchObject({ code: "RUN_ALREADY_REBUILT", replacementRunId: next.id });
+      expect(await retry.json()).toMatchObject({ code: "RUN_ALREADY_REBUILT", replacementRunId: next.id, message: expect.stringContaining("该运行已重建") });
     } finally {
+      setActivePlatformSettingsOverride({});
       await app.shutdown();
       rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

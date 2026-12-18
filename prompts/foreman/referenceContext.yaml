@@ -1,0 +1,40 @@
+id: foreman.referenceContext
+version: 1
+metadata:
+  role: foreman
+  name: 来信引用的业务事实
+  category: context
+description:
+  scenario: 用户消息引用项目、运行、物料或等待中的平台请求。
+  purpose: 提供平台记录以便厂长核对操作对象。
+  expected_effect: 厂长能结合实际标识、状态和上下文定位待处理事项。
+behavior:
+  expected:
+    - 仅使用平台提供的引用记录
+  prohibited:
+    - 臆造未绑定的运行或产物
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [context]
+  code:
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+    - path: backend/src/async-coordinators.ts
+      symbol: AsyncForemanCoordinator
+      purpose: 异步厂长任务的上下文和执行入口
+content:
+  zh-CN: |-
+
+
+    本次来信引用的业务上下文（平台记录）
+    {{context}}
+  en-US: |-
+
+
+    Business context referenced by this message (platform records)
+    {{context}}

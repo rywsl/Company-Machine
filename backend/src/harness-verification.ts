@@ -6,6 +6,8 @@ import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessCr
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { foremanPermissionMode } from "./foreman-tool-diagnostics";
+import { getActivePlatformSettings } from "./platform-settings";
+import { renderPrompt } from "./prompt-library";
 import { operatorContainerNetwork } from "./operator-binding";
 
 const verificationReply = "MAO-OK";
@@ -118,9 +120,10 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     const network = !image ? "none" : profile.role === "foreman"
       ? foremanContainerNetwork(image, profile.network)
       : profile.role === "operator" ? operatorContainerNetwork(profile.network) : "none";
+    const locale = getActivePlatformSettings().promptLocale;
     const started = await transport.start({
-      contract: "This is a text-only connectivity check. Do not use tools, files, or project resources.",
-      task: `Reply with exactly ${verificationReply}.`,
+      contract: renderPrompt("shared.harness-check", locale),
+      task: renderPrompt("shared.harness-reply", locale, { reply: verificationReply }),
       model: profile.model,
       requireModelSelection: useAcp,
       thinkingEffort: profile.thinkingEffort,

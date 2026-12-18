@@ -1,0 +1,31 @@
+id: capability.error-skill
+version: 1
+metadata:
+  role: operator
+  name: 技能请求失败
+  category: feedback
+description:
+  scenario: 邮箱拒绝未能完成的工位技能请求。
+  purpose: 解释技能请求失败时需要处理的问题。
+  expected_effect: 依据错误码核对请求和技能权限。
+behavior:
+  expected:
+    - 依据错误码核对请求和技能权限。
+  prohibited:
+    - 把失败请求当作已保存的技能。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [operator.skill.list, operator.skill.read]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: openOperatorMailbox
+      purpose: 读取工具请求并返回结构化回执
+content:
+  zh-CN: |-
+    无法完成本次工位技能操作，请核对错误码和当前工位的技能权限。
+  en-US: |-
+    Could not complete the skill operation. Check the error code and this Operator's skill permissions.

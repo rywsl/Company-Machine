@@ -1,0 +1,29 @@
+id: foreman.feedback-run-inputs
+version: 1
+metadata:
+  role: foreman
+  name: "运行物料参数"
+  category: feedback
+description:
+  scenario: "用户表单值和物料引用放错字段。"
+  purpose: "说明运行物料参数涉及的操作约束和后续处理。"
+  expected_effect: "以物料引用字符串数组传递 inputs，以键值对象传递 parameters。"
+behavior:
+  expected: ["以物料引用字符串数组传递 inputs，以键值对象传递 parameters。"]
+  prohibited: ["把表单键值对象放入 inputs。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["business.run", "business.run.parameters"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    inputs 须为物料引用字符串数组。请将表单键值对象放入 parameters，并用 business.run.parameters 查询字段。
+  en-US: |-
+    Use an array of material reference strings for inputs. Put form values in the parameters object and look up fields with business.run.parameters.

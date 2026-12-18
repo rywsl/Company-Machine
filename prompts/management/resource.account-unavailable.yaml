@@ -1,0 +1,31 @@
+id: management.resource.account-unavailable
+version: 1
+metadata:
+  role: foreman
+  name: 缺少已登录账号
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告缺少已登录账号。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 查询目录并按需发起浏览器授权。
+behavior:
+  expected:
+    - 查询目录并按需发起浏览器授权
+  prohibited:
+    - 把账号不可用当作已有授权
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.resource.resolve, external.resource.resolve, business.resource.bind, external.resource.bind, business.resource.revoke, external.resource.revoke, factory.resources, browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceResponseError
+      purpose: 将已知资源错误码映射为不含敏感数据的说明
+content:
+  zh-CN: |-
+    账号不可用。请查询 factory.resources，缺少已登录账号时使用 browser.authorization.start。
+  en-US: |-
+    The account is unavailable. Check factory.resources. If no signed-in account is available, use browser.authorization.start.

@@ -1,0 +1,78 @@
+# 角色提示词与多语言资源
+
+## 1. 目的与范围
+
+MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助和操作反馈保存在仓库的 `prompts/` 中，随代码一起构建和发布。同一角色及情景共用一份双语定义。模型和推理强度由 Harness 配置决定，不参与提示词分支选择。
+
+## 2. 依赖
+
+- 实现：`backend/src/prompt-library.ts#PromptLibrary`
+- 实现：`backend/src/prompt-library.ts#PromptRecord`
+- 实现：`backend/src/prompt-library.ts#PromptManifest`
+- 实现：`backend/src/prompt-library.ts#promptField`
+- 实现：`backend/src/prompt-resources.ts#promptResources`
+- 实现：`backend/src/prompt-catalog.ts#promptText`
+- 实现：`backend/src/prompt-composition.ts#foremanContract`
+- 实现：`backend/src/prompt-composition.ts#operatorContract`
+- 实现：`backend/src/prompt-composition.ts#composeForemanTask`
+- 实现：`backend/src/prompt-composition.ts#composeOperatorTask`
+- 实现：`backend/src/platform-contract.ts#platformPromptFiles`
+- 实现：`backend/src/platform-settings.ts#validatePlatformSettingsPatch`
+- 实现：`backend/src/legacy/change-review.ts#ChangeSetReviewer`
+- 实现：`backend/src/archive-review.ts#runArchiveReviewHarness`
+- 实现：`backend/src/business-graph-harness-shadow.ts#runBusinessGraphHarnessShadow`
+- 实现：`tools/prompt-index.ts#syncPromptFiles`
+- 实现：`tools/prompt-audit.ts#auditPrompts`
+- 实现：`tools/prompt.ts#main`
+
+## 3. 接口
+
+从 [角色清单](../../prompts/manifest.yaml) 查找角色、可用事实、契约顺序及任务模板。查询单条文案时，`promptText` 继续接受已有的提示键和参数。`PromptLibrary.select` 返回本轮匹配的提示 ID，`contract` 按顺序生成契约，`render` 按 ID、语言和参数生成一条指令。同步、异步协调器共用这些入口。
+
+在仓库根目录执行 `bun run prompt:index` 更新静态导入索引和技能文件。加 `--check` 时只比较文件。`bun run prompt:audit` 检查目录和依赖，输出条目数、错误与警告。`prompt:inspect` 按角色或 ID 展示双语定义，`prompt:dependencies` 追踪引用及受影响情景，`prompt:render` 展示情景各步骤的契约、任务和挂载提示标识。
+
+`bun run eval:prompt` 默认只预检情景、渲染并输出计划。显式添加 `--live` 才会通过真实 ACP Harness 观察基线模型。模型配置与生成指令分离。具体参数与安全边界见[提示词评测指南](../../docs/zh-CN/prompt-evaluation.md)。
+
+## 4. 数据格式
+
+| YAML 字段 | 审计时核对的内容 |
+| --- | --- |
+| `id`、`version`、`metadata` | 稳定标识、正整数版本、名称、分类和 `foreman`、`operator` 或 `shared` 角色 |
+| `description` | `scenario` 描述使用情景，`purpose` 说明用途，`expected_effect` 说明预期结果 |
+| `behavior` | `expected` 列出期望动作，`prohibited` 列出应避免的动作 |
+| `activation.all` | 全部条件都须满足，每条按 `field` 读取事实，用 `equals` 比较值或用 `exists` 判断是否有值 |
+| `dependencies` | `prompts`、`skills`、`capabilities`、`context` 分别列出关联模板、技能、能力和输入字段。`code` 的每项注明 `path`、`symbol` 和 `purpose` |
+| `content` | `zh-CN` 和 `en-US` 正文使用相同的变量和片段引用。说明与行为元数据只供审计，不随正文自动注入 |
+
+## 5. 行为
+
+1. 界面语言和提示词语言独立设置，默认均为简体中文。当前轮次选择一种提示词语言，并用于[厂长](foreman.md)或 [Operator](operator.md) 的契约、任务、[平台文件](platform-contract.md)和 [Harness](runtimes.md) 共享前缀。操作名、请求字段及错误码保留原协议拼写。
+2. 按角色清单的 `when` 及模板的 `activation.all` 筛选契约。列表条件表示任选其一，比较保留类型。要嵌入 `{{>foreman.project-system}}`，父模板必须声明对 `foreman.project-system` 的依赖。片段条件从本次渲染参数读取。普通变量 `{{field}}` 只替换一次，消息、历史和项目资料里的同形文本原样保留。
+3. 运行时从静态导入的 YAML 生成角色文件。外部 `skills/mao-foreman/SKILL.md`、`skills/mao-factory/SKILL.md` 保持中文入口，`skills/mao-operator/SKILL.md` 保持英文入口，三者均从各自的双语源生成。修改源文件后同步索引和镜像，部署时使用同一版本。
+4. 静态审计核对代码声明、工具注册、技能、角色条件、上下文字段和模板依赖。声明某个工具不会授予调用权限，邮箱仍按本轮实际授权检查操作。
+5. [目标规划](autonomy.md)、归档审查、Registry 工位及变更复核、[影子验证](corrections.md)和 Harness 连通性检查也从 YAML 读取对应指令。每个入口继续使用自己的输入、授权、回执格式和成功条件。
+6. 按需评测按角色、情景、语言、等级或提示词筛选。工具操作使用合成邮箱及预设回执。脚本题还在禁网容器中核实程序行为，跨角色题以实际成功操作和回执进行交接。比较某次提交时只读取其提示词 YAML，两组使用当前执行器、场景与断言。报告分别记录符合预期、违反断言和环境不可用的样本。
+
+## 6. 错误
+
+重复 ID、未知模板、缺少选中语言的正文、未声明的片段、循环展开及缺少必需变量会导致加载或渲染失败。静态审计也会报告失效的代码绑定、过期索引和不一致的技能文件。未发现静态入口的条目单列为警告，需检查是否仍有兼容调用。
+
+## 7. 验收测试
+
+- 验收：`backend/tests/prompt-catalog.test.ts#defaults both locales to Simplified Chinese`
+- 验收：`backend/tests/prompt-catalog.test.ts#validates independent UI and prompt locales`
+- 验收：`backend/tests/prompt-catalog.test.ts#renders equivalent Foreman and Operator prompts in English`
+- 验收：`backend/tests/prompt-catalog.test.ts#project context and source preparation honor the YAML activation facts in both languages`
+- 验收：`backend/tests/prompt-catalog.test.ts#keeps history boundaries and interpolated messages opaque in the localized catalog`
+- 验收：`backend/tests/prompt-catalog.test.ts#keeps role contracts short and leaves native Harness capabilities open`
+- 验收：`backend/tests/foreman-skill.test.ts#mounted MAO role files match the evaluation context in both prompt locales`
+- 验收：`backend/tests/archive-review.test.ts#archive review settings dispatch to the selected official Operator transport`
+- 验收：`backend/tests/business-graph-harness-shadow.test.ts#offline Harness shadow uses the declared production binding and compares actual records`
+
+## 8. 错误示范与正确示范
+
+把项目名中的 `{{>foreman.identity}}` 当成模板会改变消息边界。正确做法是只展开受信模板里的引用，保留项目名原文。只有协调器提供了非空的 `systemId`，项目上下文才追加业务系统标识。
+
+## 9. 风险与注意事项
+
+静态检查和渲染测试能识别结构与传参问题，无法证明某个模型会遵守指令。真实模型的理解和操作表现由独立的按需评测观察，不接入业务验收或发布门槛。历史输入、诊断文本和第三方回执保持原有语言，继续受各自的脱敏和授权规则约束。

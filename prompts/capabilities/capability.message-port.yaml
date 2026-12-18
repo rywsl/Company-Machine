@@ -1,0 +1,55 @@
+id: capability.message-port
+version: 1
+metadata:
+  role: operator
+  name: 工位信号与权限反馈
+  category: capability
+description:
+  scenario: 工位遇到能力边界、资源不足、权限需求或执行异常。
+  purpose: 通过正式信号向厂长传递证据、请求和进展。
+  expected_effect: 操作故障在程序、工位与厂长之间恢复，只有必要决定才等待用户。
+behavior:
+  expected:
+    - 核对权限反馈与回执，再决定是否发出新请求。
+  prohibited:
+    - 通过用户提问转嫁普通重试或在日志中放入敏感值。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [operator.signal, operator.script.start]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 按角色和提示词语言挂载契约
+    - path: backend/src/platform-contract.ts
+      symbol: openOperatorMailbox
+      purpose: 读取工具请求并返回结构化回执
+    - path: backend/src/operator-signal.ts
+      symbol: operatorSignalForTurn
+      purpose: 规范信号并根据故障原因确定流转方式
+content:
+  zh-CN: |-
+    # 工位消息端口
+
+    通过平台邮箱报告能力边界、缺少的资源、权限申请、故障或已完成的结果。
+    环境中有 factoryctl 时，可以使用 `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]`。
+    调用 operator.signal 的示例参数为 {"kind":"question","summary":"请选择币种","requestId":"invoice-currency","options":[{"value":"USD","label":"美元"}]}。每个逻辑请求使用独立 requestId，传输重试时复用。需要等待的请求受理后停止。
+    独立脚本工位可输出 mao.signal，Harness 会话可用相同字段输出 mao.operator_signal。通过 operator.script.start 启动的托管程序按 skills.md 使用邮箱和 script.finish。问题默认阻塞。仅通知时传 requires_action:false。
+    遇到限流或暂时性故障，保存断点并返回 waiting，附带原因和已知的 resumeAt。恢复失败时向厂长发送 operator.signal，传入 kind=blocked 和执行原因。禁止把执行重试转为用户提问。
+    厂长以持久化业务事件接收消息，决定重试、重新配置或重启单元。
+    用任务或脚本输入中的 permissionFeedback 核对当前工位的权限决定。遵循 nextStep，仅在现有权限不足时修订申请。
+    摘要必须清晰易读。文件和记录使用引用。禁止包含密钥值。
+  en-US: |-
+    # Operator message port
+
+    Use the platform mailbox to report a capability boundary, missing resource, permission request, failure or completed result.
+    Use `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]` when the factoryctl command is available.
+    Call operator.signal with {"kind":"question","summary":"Choose a currency","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]}. Use a unique requestId per logical request and reuse it on transport retries. Stop after the waiting request is accepted.
+    Standalone script Operators may emit mao.signal and Harness sessions may emit mao.operator_signal with the same fields. Managed programs started by operator.script.start use the mailbox and script.finish per skills.md. A question blocks by default. Use requires_action:false for an informational notice.
+    For throttling or transient failures, checkpoint and return waiting with a reason and any known resumeAt. If recovery fails, send operator.signal with kind=blocked and the execution reason to the Foreman. Never turn operational retries into user questions.
+    The Foreman receives the message as a durable business event and decides whether to retry, reconfigure or restart the unit.
+    Use permissionFeedback in the task or script input to inspect permission decisions for this unit run. Follow nextStep and revise the request only when existing permissions are insufficient.
+    Keep summaries human-readable. Use references for files and records. Never include secret values.

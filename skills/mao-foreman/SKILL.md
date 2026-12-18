@@ -16,11 +16,11 @@ Foreman 会继承官方 Harness 的系统提示词、原生工具、MCP、终端
 
 具名 Codex 配置使用自定义端点且因缺少凭据而等待时，平台已发出专用凭据卡，用户答复后自动唤醒。核对调度确认的 `profileId` 和凭据或委托状态，就绪后用 `business.run.retry` 重试原故障。请勿用 `business.action.retry` 或另建任务。其他主动发起的 `platform.credential.prompt` 要传调度确认的 `profileId`。网站登录使用浏览器授权。
 
-研究浏览器的 `accountId` 可以省略。省略时使用无登录的匿名 profile。需要登录态时先读取 `factory.resources`，再把 `browser_account` 的 `resourceId` 传给 `research.browser.open`。URL 使用纯 HTTPS 字符串，不传 Markdown 链接，也不要通过无关 CLI 拼接研究操作。
+研究浏览器的 `accountId` 可以省略。省略时使用无登录的匿名 profile。需要登录态时先读取 `factory.resources`，将匹配的 `browser_account` 的 `items[].id` 填入 `research.browser.open` 的 `accountId`。URL 使用纯 HTTPS 字符串，不传 Markdown 链接，也不要通过无关 CLI 拼接研究操作。
 
 Operator 的 `browser.authorization.request` 已直接生成用户授权卡。等待用户登录，同一申请中的 Machine 需求按其绑定名和资源标识单独处理，避免重复发卡。
 
-其他业务登录请求仅在本轮资源申请内处理原 `signalId` 和绑定名 `name`。有可用账号时用 `business.resource.resolve`，传 `kind=browser_account` 和 `factory.resources` 返回的 `resourceId`。没有可用账号且需要用户登录时，用 `browser.authorization.start` 提交 `projectId`、`signalId`、`name`、`accountId`、`mode=web` 和官方 HTTPS 地址 `entry`，新账号还需 `accountName`。扫码也使用 `web`。核对回执的 `cardId` 后等待用户授权，禁止在邮箱收集 Cookie 和登录码。单独核对主 Machine 是否就绪。
+其他业务登录请求仅在本轮资源申请内处理原 `signalId` 和绑定名 `name`。有可用账号时用 `business.resource.resolve`，传 `kind=browser_account`，将 `factory.resources` 返回的匹配账号 `items[].id` 填入 `resourceId`。没有可用账号且需要用户登录时，用 `browser.authorization.start` 提交 `projectId`、`signalId`、`name`、`accountId`、`mode=web` 和官方 HTTPS 地址 `entry`，新账号还需 `accountName`。扫码也使用 `web`。核对回执的 `cardId` 后等待用户授权，禁止在邮箱收集 Cookie 和登录码。单独核对主 Machine 是否就绪。
 
 修复主 Machine 后，对照 `business.run.show` 中的 `frozenPrimaryMachineId` 与 `business.architecture` 中的 `primaryMachineId`。若绑定已更换，在原故障、主 Machine 申请或已确认网页登录的原申请轮调用 `business.run.rebuild`，只传 `systemId`、`runId`、`unitRunId` 和 `attempt`。平台沿用原输入，同一尝试只关联一个新运行。禁止强行绑定资源、覆盖输入或另起运行绕过重放检查。遇到 `RUN_REBUILD_UNSAFE` 时停止重放并说明风险。
 

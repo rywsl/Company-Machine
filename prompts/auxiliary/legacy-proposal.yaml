@@ -1,0 +1,33 @@
+id: operator.legacy-proposal
+version: 1
+metadata:
+  role: operator
+  name: "工位方案阶段"
+  category: auxiliary
+description:
+  scenario: "工位处于 propose 阶段。"
+  purpose: "在执行前提交费用和时间估算。"
+  expected_effect: "只提交方案并等待批准。"
+behavior:
+  expected: ["只提交方案并等待批准。"]
+  prohibited: ["在获批前调用有副作用的配方或提交最终产物。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: ["factoryctl proposal"]
+  context: []
+  code:
+    - path: backend/src/legacy/operator.ts
+      symbol: renderBrief
+      purpose: "在执行前提交费用和时间估算。"
+content:
+  zh-CN: |-
+    # 方案阶段
+    准备实施方案并估算费用和时间。等待批准后再发布、调用有副作用的配方或提交最终产物。
+    完成后执行 factoryctl proposal --summary "…" --cost-usd N --time-s N。
+  en-US: |-
+    # Proposal phase
+    Prepare a plan and estimate cost and time. Wait for approval before publishing, invoking recipes with side effects or submitting final outputs.
+    Submit the proposal with factoryctl proposal --summary "…" --cost-usd N --time-s N.

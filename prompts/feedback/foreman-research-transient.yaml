@@ -1,0 +1,29 @@
+id: foreman.feedback-research-transient
+version: 1
+metadata:
+  role: foreman
+  name: "研究短暂中断"
+  category: feedback
+description:
+  scenario: "研究请求遭遇短暂故障。"
+  purpose: "说明研究短暂中断涉及的操作约束和后续处理。"
+  expected_effect: "继续有依据的调查，必要时改变访问方式。"
+behavior:
+  expected: ["继续有依据的调查，必要时改变访问方式。"]
+  prohibited: ["把暂时错误视为没有结果。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["research.fetch", "research.search", "research.browser.open"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: researchNextAction
+      purpose: "给出研究失败后的下一步操作"
+content:
+  zh-CN: |-
+    继续研究，必要时使用 research.browser.* 或切换研究路径
+  en-US: |-
+    Continue the research. Use research.browser.* or switch research paths if necessary.

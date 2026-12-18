@@ -7,6 +7,28 @@ import { createAsyncApp } from "../src/async-server";
 import { LocalProvider } from "../src/legacy/sandbox";
 import { ObjectiveContractAuthority } from "../src/objective-authority";
 import { ObjectiveGrantStore } from "../src/objective-grants";
+import { renderPrompt } from "../src/prompt-library";
+
+test("objective planning and evidence prompts preserve the authorization branches in both languages", () => {
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const chinese = locale === "zh-CN";
+    const evidence = renderPrompt("foreman.objective-evidence", locale);
+    expect(evidence).toContain('{"kind":"job","id":');
+    expect(/\p{Script=Han}/u.test(evidence)).toBe(chinese);
+    for (const environment of ["local", "offline"]) for (const enabled of [true, false]) {
+      const prompt = renderPrompt("foreman.objective-plan", locale, {
+        objectiveId: "obj-17", cycleId: "cycle-31", environment, workEnabled: String(enabled),
+      });
+      expect(/\p{Script=Han}/u.test(prompt)).toBe(chinese);
+      expect(prompt.includes(chinese ? "本机工作区" : "local workspace")).toBe(environment === "local");
+      expect(prompt.includes(chinese ? "离线环境" : "offline environment")).toBe(environment === "offline");
+      for (const field of ["obj-17", "cycle-31", "objective_plan", "requires", "beans", "review_after_s", "86400"]) expect(prompt).toContain(field);
+      expect(prompt.includes("worker_lines")).toBe(enabled);
+      expect(prompt.includes("available_inputs")).toBe(enabled);
+      expect(prompt.includes(chinese ? "只能为 idle 或 blocked" : "idle or blocked only")).toBe(!enabled);
+    }
+  }
+});
 
 test("async recovery drives an objective from discovery through Worker submission and Foreman evaluation", { timeout: 60_000 }, () => exerciseObjective(false));
 test("local objective planning, Worker execution and evaluation use private host workspaces", { timeout: 60_000 }, () => exerciseObjective(true));

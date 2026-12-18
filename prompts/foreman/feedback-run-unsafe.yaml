@@ -1,0 +1,29 @@
+id: foreman.feedback-run-unsafe
+version: 1
+metadata:
+  role: foreman
+  name: 重放存在风险
+  category: diagnostic
+description:
+  scenario: 处理运行恢复请求时发现重放存在风险。
+  purpose: 说明本次操作的限制及后续处理范围。
+  expected_effect: 停止自动重建并核对影响。
+behavior:
+  expected: [停止自动重建并核对影响]
+  prohibited: [绕过重放保护另开任务]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.rebuild, business.run.retry]
+  context: []
+  code:
+    - path: backend/src/operator-run-rebuild.ts
+      symbol: RunRebuildError
+      purpose: 将重建错误映射到稳定代码及本地化反馈
+content:
+  zh-CN: |-
+    原运行已有执行或外部交付记录，或关联其他生产任务。请先核对影响，不能自动重建。
+  en-US: |-
+    The original run has execution or external delivery records, or links to other production tasks. Check the impact first. Automatic rebuilding is unsafe.

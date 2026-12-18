@@ -1,0 +1,29 @@
+id: foreman.empty
+version: 1
+metadata:
+  role: foreman
+  name: "空系统清单"
+  category: guidance
+description:
+  scenario: "当前没有可见业务系统。"
+  purpose: "说明清单为空。"
+  expected_effect: "按真实数据处理首次搭建。"
+behavior:
+  expected: ["按真实数据处理首次搭建。"]
+  prohibited: ["编造项目编号。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/prompt-composition.ts
+      symbol: composeForemanTask
+      purpose: "说明清单为空。"
+content:
+  zh-CN: |-
+    - 尚未建立业务系统
+  en-US: |-
+    - No business systems

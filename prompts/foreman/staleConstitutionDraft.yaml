@@ -1,0 +1,31 @@
+id: foreman.staleConstitutionDraft
+version: 1
+metadata:
+  role: foreman
+  name: 失效草案
+  category: governance
+description:
+  scenario: 来信的草案身份或内容与平台当前草案不一致。
+  purpose: 避免覆盖后来修订的草案。
+  expected_effect: 厂长提示用户核对最新版本并结束旧稿处理。
+behavior:
+  expected:
+    - 停止处理失效草案
+  prohibited:
+    - 继续提交过期提案
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/prompt-catalog.ts
+      symbol: foremanConstitutionPrompt
+      purpose: 按收件记录和草案身份选择当轮指引
+content:
+  zh-CN: |-
+    本轮宪法草案已失效。请告知用户核对当前草案，停止处理这份旧稿。
+  en-US: |-
+    This constitution draft is stale. Ask the user to check the current draft and stop processing this version.

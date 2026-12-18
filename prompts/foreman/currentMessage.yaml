@@ -1,0 +1,40 @@
+id: foreman.currentMessage
+version: 1
+metadata:
+  role: foreman
+  name: 当前来信
+  category: context
+description:
+  scenario: 厂长收到普通新消息或同一会话的后续补充。
+  purpose: 明确本轮待处理内容并延续现有业务上下文。
+  expected_effect: 模型聚焦当前信息并避免无关重启。
+behavior:
+  expected:
+    - 在已有业务上下文内继续处理
+  prohibited:
+    - 把补充消息视为另一项全新业务
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [message]
+  code:
+    - path: backend/src/foreman.ts
+      symbol: ForemanCoordinator
+      purpose: 同步厂长任务的上下文和执行入口
+    - path: backend/src/async-coordinators.ts
+      symbol: AsyncForemanCoordinator
+      purpose: 异步厂长任务的上下文和执行入口
+content:
+  zh-CN: |-
+    当前来信
+    {{message}}
+
+    请保持当前业务上下文并继续处理本轮。
+  en-US: |-
+    Current message
+    {{message}}
+
+    Keep the current business context and continue this turn.

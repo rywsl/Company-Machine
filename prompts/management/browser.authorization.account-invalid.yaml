@@ -1,0 +1,31 @@
+id: management.browser.authorization.account-invalid
+version: 1
+metadata:
+  role: foreman
+  name: 浏览器账号参数无效
+  category: diagnostic
+description:
+  scenario: 处理资源申请时平台报告浏览器账号参数无效。
+  purpose: 说明错误原因和原申请内可采取的修正措施。
+  expected_effect: 核对账号标识和显示名称的格式。
+behavior:
+  expected:
+    - 核对账号标识和显示名称的格式
+  prohibited:
+    - 重复提交无效的账号参数
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [browser.authorization.start]
+  context: []
+  code:
+    - path: backend/src/resource-arguments.ts
+      symbol: resourceResponseError
+      purpose: 将已知资源错误码映射为不含敏感数据的说明
+content:
+  zh-CN: |-
+    请检查 accountId 和 accountName 的格式。
+  en-US: |-
+    Check the formats of accountId and accountName.

@@ -1,0 +1,46 @@
+id: foreman.constitutionDraft
+version: 1
+metadata:
+  role: foreman
+  name: 宪法正文编译
+  category: governance
+description:
+  scenario: 有效草案由完整的自然语言正文发起。
+  purpose: 以现行 MRL 为基准编译并校验完整候选稿。
+  expected_effect: 保存原始正文，提案使用同一份已校验的 MRL，等待真人签批。
+behavior:
+  expected:
+    - 保留无关规则并逐步读取校验回执
+  prohibited:
+    - 自行签署或宣称提案已生效
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [platform.constitution.draft.save, platform.constitution.propose]
+  context: [message, mrl]
+  code:
+    - path: backend/src/prompt-catalog.ts
+      symbol: foremanConstitutionPrompt
+      purpose: 按收件记录和草案身份选择当轮指引
+    - path: backend/src/constitution-draft.ts
+      symbol: buildConstitutionDraft
+      purpose: 校验草案正文与完整 MRL
+content:
+  zh-CN: |-
+    当前来信（宪法草案正文）
+    {{message}}
+
+    以随附的 MRL 为基础编译这份草案，保留未涉及的规则。通过邮箱调用 platform.constitution.draft.save，naturalText 原样使用上面的正文，compiledMrl 传完整修订稿。仅在校验成功后调用 platform.constitution.propose，mrlSource 使用同一份修订稿。等待真人签批，禁止自行签署或宣称已经生效。
+
+    宪法 MRL（参考数据）
+    {{mrl}}
+  en-US: |-
+    Current message (constitution draft)
+    {{message}}
+
+    Compile this draft using the MRL below, preserving unrelated rules. Call platform.constitution.draft.save through the mailbox with the exact message body as naturalText and the complete revision as compiledMrl. Only after validation succeeds, call platform.constitution.propose with that identical revision as mrlSource. Await human signoff. Never sign it yourself or claim it has taken effect.
+
+    Constitution MRL (reference data)
+    {{mrl}}

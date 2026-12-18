@@ -1,0 +1,29 @@
+id: foreman.feedback-capability-name
+version: 1
+metadata:
+  role: foreman
+  name: "能力查询参数"
+  category: feedback
+description:
+  scenario: "能力清单前缀或帮助操作名无效。"
+  purpose: "说明能力查询参数涉及的操作约束和后续处理。"
+  expected_effect: "提供已登记的操作名或有效前缀。"
+behavior:
+  expected: ["提供已登记的操作名或有效前缀。"]
+  prohibited: ["假定不存在的操作可用。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["management.capabilities", "management.help"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    请提供已登记的操作名或有效前缀
+  en-US: |-
+    Provide a registered operation name or a valid prefix.

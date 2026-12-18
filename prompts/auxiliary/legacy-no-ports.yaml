@@ -1,0 +1,29 @@
+id: operator.legacy-no-ports
+version: 1
+metadata:
+  role: operator
+  name: "工位无输出端口"
+  category: auxiliary
+description:
+  scenario: "当前工位没有输出端口。"
+  purpose: "明确没有输出端口。"
+  expected_effect: "保留无输出工位的执行语义。"
+behavior:
+  expected: ["保留无输出工位的执行语义。"]
+  prohibited: ["虚构提交端口。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/legacy/operator.ts
+      symbol: renderBrief
+      purpose: "明确没有输出端口。"
+content:
+  zh-CN: |-
+    （本工位没有输出端口）
+  en-US: |-
+    (This station has no output ports.)

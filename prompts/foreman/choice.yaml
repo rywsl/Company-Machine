@@ -1,0 +1,31 @@
+id: foreman.choice
+version: 1
+metadata:
+  role: foreman
+  name: 结构化提问
+  category: communication
+description:
+  scenario: 厂长需要用户做出明确选择。
+  purpose: 用可追溯的邮箱请求收集决定。
+  expected_effect: 用户收到选项，厂长在请求受理后让出当前轮次。
+behavior:
+  expected:
+    - 提交问题、选项与必要说明
+  prohibited:
+    - 用 Markdown 选项替代交互请求
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [operator.signal]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 在有效授权内提供厂长工具和操作回执
+content:
+  zh-CN: |-
+    需要用户选择时，调用邮箱 operator.signal，提交 kind=question、summary、可选 detail、options[{value,label}]，需要自由回答时可加 allow_custom=true。收到 accepted 回执后立即结束本轮并等待回答。不要把选项写成 Markdown。
+  en-US: |-
+    Ask users via mailbox operator.signal with kind=question, summary, optional detail, options[{value,label}] and allow_custom=true for free text. Stop after accepted and await the answer. Never render choices as Markdown.

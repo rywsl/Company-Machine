@@ -6,6 +6,9 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/foreman-mailbox.ts#foremanMailboxPromptLocale`
+- 实现：`backend/src/operator-run-rebuild.ts#rebuildRejection`
+
 - 实现：`backend/src/production-setup.ts#planSetup`
 - 实现：`backend/src/production-setup.ts#setupReadiness`
 - 实现：`backend/src/production-machine.ts#primaryMachineReadiness`
@@ -135,6 +138,8 @@
 将互相依赖的单元、端口和转换一起提交 `business.graph`。更新现有架构须以预检或读取返回的 `baseRevision` 填写 `expectedRevision`。项目权限只覆盖同项目 Operator 与 Machine 组成的单元，其他项目的单元、共享端口和跨项目连线保留。预留转正、架构、工位映射和事件同一事务完成。单项声明沿用同一逻辑，登记架构转换须有 `materialKind`，不产生运行流转记录。材料引用可用 `material://source/1`，禁止本机路径和秘密引用。`business.artifact.record` 还须指定 `unitId`，不能代替运行验收。
 
 ## 6. 错误
+
+同步和异步控制面向厂长邮箱返回重建、等待或重试被拒的回执时，沿用该轮次的提示词语言。判定是否允许重放以原申请、运行记录及结构化错误码为准，不能根据译文猜测授权。未通过重建校验的请求不得生成替换运行。
 
 未确认的输入变化返回 `GRAPH_SHADOW_FAILED`。试图直接更新已声明样本的图时返回 `GRAPH_OFFLINE_SHADOW_REQUIRED`。同一邮箱请求编号改换参数时应报告冲突。
 

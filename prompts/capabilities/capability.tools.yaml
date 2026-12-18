@@ -1,0 +1,44 @@
+id: capability.tools
+version: 1
+metadata:
+  role: operator
+  name: 工位工具发现
+  category: capability
+description:
+  scenario: 工位需要定位工作目录、项目入口或当前环境的运行工具。
+  purpose: 复用已挂载的项目和工具，保护 Machine 交付边界。
+  expected_effect: 工位从工具列表选择正确的工作目录和执行参数。
+behavior:
+  expected:
+    - 优先检查项目已有能力及 Bun 运行环境。
+  prohibited:
+    - 直接提交工位暂存文件或自报业务产物。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [tool.list]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 按角色和提示词语言挂载契约
+    - path: backend/src/operator-tools.ts
+      symbol: createOperatorTools
+      purpose: 检查工具授权、用途和当前执行状态
+content:
+  zh-CN: |-
+    # 工位基础工具
+
+    优先使用已挂载的项目和 Bun。运行 bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list 查询本次尝试的工具和运行时。若无法使用 Bun，请向厂长说明缺失的能力及其执行环境。
+    projects 列出挂载来源的包脚本和 CLI 入口，并在已知时提供工作目录、包版本和来源修订。匹配任务时，在对应 cwd 中使用所列 argv。若还需某个已有专用工具，在运行记录中说明缺失能力。
+    业务产物文件由 Machine 负责。禁止写入 MAO_OPERATOR_OUTPUT_DIR、提交暂存产物文件或输出 mao.record。
+    业务能力使用已发布的 Machine。工位负责选择工具、传递输入、处理信号和核对 Machine 结果。
+  en-US: |-
+    # Basic Operator tools
+
+    Use the mounted project and Bun first. Run bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list to discover this attempt's tools and runtime. When Bun is unavailable, report that capability and its execution environment to the Foreman.
+    The projects field lists package scripts and CLI entry points in mounted sources, with the working directory, package version and source revision when known. Use the listed argv from its cwd when it matches the task. If a specialized existing tool is needed, explain the missing capability in the run.
+    Business output files belong to a Machine. Do not write MAO_OPERATOR_OUTPUT_DIR, submit staged product files, or emit mao.record.
+    Use a published Machine for business capabilities. Keep the Operator focused on selecting a tool, passing input, handling signals and checking the Machine result.

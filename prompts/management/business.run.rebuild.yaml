@@ -1,0 +1,31 @@
+id: management.business.run.rebuild
+version: 1
+metadata:
+  role: foreman
+  name: 重建故障运行
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.run.rebuild 的用法。
+  purpose: 说明如何重建故障运行。
+  expected_effect: 在原故障或资源轮次用原输入重建并核对关联。
+behavior:
+  expected:
+    - 在原故障或资源轮次用原输入重建并核对关联
+  prohibited:
+    - 在拒绝重放后另起运行绕过限制
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run.rebuild]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    仅限原故障或资源申请轮次。主 Machine 绑定已更换时，用原输入在新业务图上重建。相同尝试只关联一个新运行。若平台拒绝重放，禁止另起运行绕过检查。
+  en-US: |-
+    Use only during the original fault or resource request turn. If the primary Machine binding changed, rebuild on the new business graph with the original inputs. One original attempt can link to only one new run. If the platform refuses replay, do not start a separate run to bypass the check.

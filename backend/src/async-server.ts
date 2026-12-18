@@ -3,6 +3,7 @@ import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
+import { renderPrompt } from "./prompt-library";
 import { readAssetFilter, readRunWindow, runStatusQuery } from "./web-windows";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
@@ -81,7 +82,7 @@ import { readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxOperation, foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { readRunBindings, rebuildRejection, replacedRunConflict } from "./operator-run-rebuild";
-import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
+import { foremanMailboxHarnessConfigurer, foremanMailboxPromptLocale, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultSource, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
 import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienceReview, readScheduledTasks,
@@ -776,7 +777,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
               signal.throwIfAborted();
               await turn.wait(ensureRuntime());
               return await runOfflineObjectiveHarness(turn, currentProfile, canonicalJson(request),
-                '按给定案例和候选 Job 选择证据。只输出 JSON 对象，键为案例名称，值为 {"kind":"job","id":"候选 Job ID"}。', { ...options, factoryRoot: asyncRoot });
+                renderPrompt("foreman.objective-evidence", getActivePlatformSettings(env).promptLocale), { ...options, factoryRoot: asyncRoot });
             } finally {
               signal.removeEventListener("abort", cancel);
               await turn.close();
@@ -3421,14 +3422,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!source || !scope || scope.inboxId !== source.inboxId || source.runId !== runId ||
             mailboxTransaction?.inboxId !== source.inboxId || foremanMailboxOperation(request) !== "business.run.rebuild" ||
             (!scope.projectId && !foremanMailboxRunSystems(request)?.has(systemId))) {
-          return response({ code: "FORBIDDEN_SCOPE", message: "只能由当前故障或资源申请轮次重建关联运行" }, 403);
+          return response({ code: "FORBIDDEN_SCOPE", message: renderPrompt("foreman.feedback-run-rebuild-scope", foremanMailboxPromptLocale(request)) }, 403);
         }
         try {
           const result = await business.rebuildBusinessRun(systemId, { ...source, projectId: scope.projectId });
           if (!result.idempotent) mailboxTransaction.afterCommit.push(() => dispatch("operator", result.id, baseStore, dispatchers));
           return response(result, 202);
         } catch (error) {
-          const { code, message } = rebuildRejection(error);
+          const { code, message } = rebuildRejection(error, foremanMailboxPromptLocale(request));
           return response({ code, message }, 409);
         }
       }
@@ -3438,7 +3439,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const [systemId, runId] = faultExternalWait.slice(1).map(id);
         const wait = source?.runId === runId && mailboxTransaction?.inboxId === source.inboxId
           ? await business.waitForExternalFault(systemId, source, await body()) : undefined;
-        if (!wait) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法登记这个外部等待" }, 409);
+        if (!wait) return response({ code: operatorFaultVerificationUnavailable, message: renderPrompt("foreman.feedback-run-wait-unavailable", foremanMailboxPromptLocale(request)) }, 409);
         return response({ status: "waiting_external", wait: publicFaultExternalWait(wait) }, 202);
       }
       const faultRetry = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-retry$/);
@@ -3449,10 +3450,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         try {
           run = source?.runId === runId ? await business.retryUnitFault(systemId, source) : undefined;
         } catch (error) {
-          const { code, message } = rebuildRejection(error);
+          const { code, message } = rebuildRejection(error, foremanMailboxPromptLocale(request));
           return response({ code, message }, 409);
         }
-        if (!run) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法重试这个执行故障" }, 409);
+        if (!run) return response({ code: operatorFaultVerificationUnavailable, message: renderPrompt("foreman.feedback-run-retry-unavailable", foremanMailboxPromptLocale(request)) }, 409);
         const start = () => dispatch("operator", runId, baseStore, dispatchers, true);
         if (mailboxTransaction) mailboxTransaction.afterCommit.push(start);
         else start();

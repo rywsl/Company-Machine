@@ -1,0 +1,31 @@
+id: operator.kernelBound
+version: 1
+metadata:
+  role: operator
+  name: 已固定内核快照
+  category: context
+description:
+  scenario: 当前业务运行绑定了旧版内核快照。
+  purpose: 向工位提供本次运行的固定内核信息。
+  expected_effect: 执行时能识别运行实际绑定的内核。
+behavior:
+  expected:
+    - 使用本次快照说明运行环境
+  prohibited:
+    - 臆测当前运行已切换内核版本
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [kernel]
+  code:
+    - path: backend/src/operator.ts
+      symbol: OperatorCoordinator
+      purpose: 为同步工位构造任务并处理执行结果
+content:
+  zh-CN: |-
+    本次运行已固定 MAO 内核快照：{{kernel}}
+  en-US: |-
+    This run is pinned to the MAO kernel snapshot: {{kernel}}

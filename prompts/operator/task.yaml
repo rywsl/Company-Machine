@@ -1,0 +1,34 @@
+id: operator.task
+version: 1
+metadata:
+  role: operator
+  name: 生产任务身份
+  category: context
+description:
+  scenario: Operator 收到一次普通业务运行。
+  purpose: 提供当前运行、项目和工位的标识。
+  expected_effect: 模型知道自己为哪个项目和运行执行任务。
+behavior:
+  expected:
+    - 沿用本次运行和项目身份
+  prohibited:
+    - 混用其他项目和运行的标识
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: [runId, operator, projectId]
+  code:
+    - path: backend/src/operator.ts
+      symbol: OperatorCoordinator
+      purpose: 为同步工位构造任务并处理执行结果
+    - path: backend/src/async-coordinators.ts
+      symbol: AsyncOperatorCoordinator
+      purpose: 为异步工位构造任务并处理执行结果
+content:
+  zh-CN: |-
+    执行业务运行 {{runId}}。Operator {{operator}} 负责项目 {{projectId}}。
+  en-US: |-
+    Execute business run {{runId}}. Operator {{operator}} is responsible for project {{projectId}}.

@@ -1,0 +1,29 @@
+id: foreman.feedback-project-register
+version: 1
+metadata:
+  role: foreman
+  name: "项目登记参数"
+  category: feedback
+description:
+  scenario: "项目登记请求缺少合法输入或超出当前业务系统。"
+  purpose: "说明项目登记参数涉及的操作约束和后续处理。"
+  expected_effect: "按已有来源选择工作区目录、仓库地址或需求。"
+behavior:
+  expected: ["按已有来源选择工作区目录、仓库地址或需求。"]
+  prohibited: ["跨范围登记到其他业务系统。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-foreman"]
+  capabilities: ["project.register"]
+  context: []
+  code:
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: "按轮次授权、请求参数和回执返回操作反馈"
+content:
+  zh-CN: |-
+    登记需要工作区源码目录、合法仓库 URL 或 requirements，指定业务系统时须在当前轮范围内
+  en-US: |-
+    Register a workspace source directory, a valid repository URL or requirements. Any specified business system must be in scope for this turn.

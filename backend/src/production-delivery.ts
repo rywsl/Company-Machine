@@ -1,3 +1,4 @@
+import { operatorFeedback } from "./prompt-feedback";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { isMachineProducerProof, sameMachineProducerProof, type MachineProducerProof } from "./machine-provenance";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
@@ -324,8 +325,8 @@ export function evaluateDelivery(run: UnitRun, unit: BusinessUnit, contract: Fro
       missing: missing.map(({ portId, artifactKind, requiredFiles }) => ({ portId, artifactKind, requiredFiles })),
       received: preview ? accepted.map(p => p.ref) : run.outputs, rejected,
       nextStep: rejected.some(r => r.includes(":independent-review-") || r.includes(":quality-"))
-        ? "请厂长核对验收条件和独立质检 Machine。修正后重新生产，检查数值证据与质检回执。"
-        : "缺少的产物须有主 Machine 回执。相同类型的多个端口需要分别指定 portId。",
+        ? operatorFeedback("review-rejected")
+        : operatorFeedback("receipts-missing"),
     });
   } else if (accepted.some(p => !p.reused) && required.every(port => accepted.some(p => p.portId === port.portId && !p.reused))) {
     receipt.outputContract = contract?.digest ?? (unit.kind === "machine" ? "machine" : operatorFaultContract(unit));

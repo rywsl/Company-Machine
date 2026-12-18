@@ -1,0 +1,34 @@
+id: foreman.mailboxContract
+version: 1
+metadata:
+  role: foreman
+  name: 厂长邮箱指引
+  category: guidance
+description:
+  scenario: 本轮挂载厂长专用邮箱。
+  purpose: 将厂长指引关联到实际挂载的工作方法与助手。
+  expected_effect: 厂长可查阅受信操作和参数约束。
+behavior:
+  expected:
+    - 使用挂载的助手和操作说明
+  prohibited:
+    - 猜测未声明的邮箱协议
+activation:
+  all: []
+dependencies:
+  prompts: [foreman.skill-pointer]
+  skills: [mao-foreman]
+  capabilities: [management.capabilities, management.help]
+  context: []
+  code:
+    - path: backend/src/platform-contract.ts
+      symbol: writePlatformContract
+      purpose: 分发与角色匹配的平台文件
+    - path: backend/src/foreman-mailbox.ts
+      symbol: openForemanMailbox
+      purpose: 在有效授权内提供厂长工具和操作回执
+content:
+  zh-CN: |-
+    {{>foreman.skill-pointer}}
+  en-US: |-
+    {{>foreman.skill-pointer}}

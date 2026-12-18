@@ -1,6 +1,7 @@
+import { composeOperatorTask, operatorContract } from "./prompt-composition";
 import { OperatorProgram } from "./operator-program";
 import { runManagedProgram } from "./operator-program-runtime";
-import { questionPrompt } from "./operator-question";
+import { composeForemanTask, foremanContract } from "./prompt-composition";
 import { operatorSignalForTurn } from "./operator-signal";
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile } from "./async-db";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
@@ -9,9 +10,9 @@ import { HarnessTurn } from "./harness-turn";
 import { operatorMachines, operatorDispatchTask } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceTarget, type MachineDevelopment } from "./machine-development";
-import { openOperatorMailbox, operatorMachineContract, operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
-import { createOperatorTools, operatorToolsContract } from "./operator-tools";
-import { operatorSkillManifest, type OperatorSkills } from "./operator-skills";
+import { openOperatorMailbox, operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
+import { createOperatorTools } from "./operator-tools";
+import { type OperatorSkills } from "./operator-skills";
 import { FactoryError } from "./legacy/errors";
 import { operatorStartupPermission } from "./harness-sandbox";
 import type { AcpSpawn } from "./acp";
@@ -25,11 +26,12 @@ import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialInputRoot, type createMaterialFileStage } from "./material-files";
 import { operatorScriptInputPath, runOperatorScript } from "./script-operator-container";
 import type { ContainerProvider, Mount } from "../runtime/podman";
-import { configurationFaultTargets, foremanQuestionFromSignal, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
+import { configurationFaultTargets, foremanQuestionFromSignal, openForemanMailbox, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
 import { isLocalObjectiveProfile, isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
+import { renderPrompt } from "./prompt-library";
 import { foremanConstitutionPrompt, promptText } from "./prompt-catalog";
 import { constitutionDraftKey } from "./constitution-governance";
 import { foremanActionContext } from "./foreman-action-context";
@@ -303,7 +305,8 @@ async function runObjectiveSession(
 ) {
   const { transport } = transportFor(profile, options.spawn, options.acpSpawn, turn, options.factoryRoot);
   const session = await turn.start(transport, {
-    task, contract, model: profileText(profile, "model", ""), containerImage: profile.image,
+    task, contract, promptLocale: getActivePlatformSettings().promptLocale,
+    model: profileText(profile, "model", ""), containerImage: profile.image,
     cwd: workspace ?? options.cwd ?? harnessControlPlaneRoot, network: "none", ...(workspace ? {} : { pullPolicy: "never" as const }), env: {},
     ...(objectiveWorkerMcp && { objectiveWorkerMcp }),
   });
@@ -513,7 +516,7 @@ export class AsyncForemanCoordinator {
         }
         mailbox = openForemanMailbox(
           {
-            inboxId: id, foremanProfileId: profile.id, systems, projectId, permissionSignal, projectSystem: (id) => projectSystem.get(id),
+            promptLocale: locale, inboxId: id, foremanProfileId: profile.id, systems, projectId, permissionSignal, projectSystem: (id) => projectSystem.get(id),
             experience: (!systemId || await store.getBusinessSystem(systemId)) && (!projectId || (systemId && projectSystem.get(projectId) === systemId))
               ? new ForemanExperience(store.db, { systemId, projectId }, { inboxId: id, claimToken },
                 () => store.clock.now().toISOString(), value => redactForemanText(value, credential?.value)) : undefined,
@@ -580,7 +583,7 @@ export class AsyncForemanCoordinator {
         : undefined;
       if (foremanHome) mkdirSync(foremanHome, { recursive: true });
       const platformContractRoot = this.options.foremanWorkspaceRoot
-        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(projectId ?? "general")), "foreman", getActivePlatformSettings().promptLocale)
+        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(projectId ?? "general")), "foreman", locale)
         : undefined;
       const recovering = envelope.businessReason === "worker-stale-recovered";
       const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({
@@ -606,13 +609,18 @@ export class AsyncForemanCoordinator {
       }) : "";
       const appendToInboxId = typeof metadata.append_to_inbox_id === "string" ? metadata.append_to_inbox_id : undefined;
       const appendedSession = appendToInboxId ? await store.getForemanMessage(appendToInboxId) : undefined;
-      const appendedContext = appendedSession
-        ? `\n\n这是对已有厂长会话的补充。原会话用户消息如下\n${redactForemanText(appendedSession.text, credential?.value)}\n请结合该上下文处理当前补充消息。`
-        : "";
       const currentMessage = metadata.constitution_draft === true && mailbox && !planMode && !readOnlyResult
         ? redactForemanText(foremanConstitutionPrompt(locale, id, claimed.text, (await store.getPlatformRecord(constitutionDraftKey))?.value), credential?.value)
         : promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) });
-      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${appendedContext}${currentMessage}${context}${sourceTask}${decisionPrompt}${questionPrompt(originalQuestion)}`;
+      const task = composeForemanTask(locale, {
+        history, appended: appendedSession ? redactForemanText(appendedSession.text, credential?.value) : undefined,
+        current: currentMessage, reference: context, source: sourceTask, decision: decisionPrompt, question: originalQuestion,
+      });
+      const contract = foremanContract(locale, {
+        mode: readOnlyResult ? "result" : planMode ? "plan" : "execute",
+        mailbox: !!mailbox, mounted: !!platformContractRoot, container: !!profile.image, intake: metadata.source === "project-intake",
+        authored: !!(workspace && this.options.captureProjectSource), development: !!this.options.machineDevelopment,
+      });
       if (!await store.ownsForemanClaim(id, claimToken)) return;
       const recordOfficialSession = async (sessionId: string) => {
         if (recovering && resumeId && sessionId !== resumeId) throw new Error("foreman-session-resume-mismatch");
@@ -623,15 +631,7 @@ export class AsyncForemanCoordinator {
       if (!await store.ownsForemanClaim(id, claimToken)) return;
       const requestSession = (attemptResumeId?: string, requireResume = false) => turn.start(transport, {
         task,
-        contract: (readOnlyResult
-          ? promptText(locale, "foreman.readOnlyContract")
-          : planMode
-            ? promptText(locale, "foreman.planContract") + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : "")
-            : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : "")
-            + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "")
-            + (mailbox && this.options.machineDevelopment ? ` ${foremanMachineDevelopmentContract}` : ""))
-          + (mailbox ? ` ${promptText(locale, "foreman.diagnosticsContract")}` : "")
-          + (mailbox && !readOnlyResult ? ` ${promptText(locale, "foreman.experience")}` : ""),
+        contract, promptLocale: locale,
         model: profileText(profile, "model", ""),
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,
@@ -811,11 +811,12 @@ export class AsyncForemanCoordinator {
     try {
       await this.options.ensureRuntime?.();
       if (!await store.ownsForemanClaim(id, claimToken) || !(await store.getObjectiveCycleInbox(id))?.active) return;
-      const work = this.options.objectiveWorkEnabled?.() === true
-        ? "disposition 为 work 时，候选 id 和选中的 id 必须匹配。任务包含 id、candidate、agent、line、inputs。从冻结的 worker_lines 选择 Agent 和产线，从 available_inputs 选择已封存 Bean。"
-        : "disposition 使用 idle 或 blocked，candidates、selected 和 tasks 均为空数组。";
-      const plan = await runOfflineObjectiveHarness(turn, profile, objective.context,
-        `你在${isLocalObjectiveProfile(profile) ? "本机工作区" : "离线环境"}为目标 ${objective.objectiveId} 审阅冻结的运行记录，周期为 ${objective.cycleId}。只输出一个 JSON 对象，顶层字段为 key、kind（objective_plan）、summary、scope（subject 为 factory）、requires（目标资产和观察资产）。data 内包含 cycle_id、observations（asset_id 和 note）、candidates、selected、tasks、disposition、review_after_s 和 reason。idle 和 blocked 的 selected 与 tasks 均为空。${work}review_after_s 须在任务给出的 review_every_s 和 86400 之间。`, this.options);
+      const contract = renderPrompt("foreman.objective-plan", getActivePlatformSettings().promptLocale, {
+        objectiveId: objective.objectiveId, cycleId: objective.cycleId,
+        environment: isLocalObjectiveProfile(profile) ? "local" : "offline",
+        workEnabled: String(this.options.objectiveWorkEnabled?.() === true),
+      });
+      const plan = await runOfflineObjectiveHarness(turn, profile, objective.context, contract, this.options);
       const result = await commitObjectivePlan({ inboxId: id, cycleId: objective.cycleId, claimToken }, plan, offlineObjectiveProfileDigest(profile));
       await store.replyForemanMessage(id, `目标计划已保存，周期状态为 ${result.state}。`, { plan_asset: result.plan_asset }, claimToken, "applied");
     } catch {
@@ -1358,19 +1359,20 @@ export class AsyncOperatorCoordinator {
           () => { if (signalWaiting || program?.yielding) void turn.close(); });
       }
       const requirements = developer ? unit.metadata.requirements : project?.metadata.requirements;
-      const platformContractRoot = mailbox && writePlatformContract(join(mailbox.root, "platform"), "operator");
+      const operatorLocale = getActivePlatformSettings().promptLocale;
+      const platformContractRoot = mailbox && writePlatformContract(join(mailbox.root, "platform"), "operator", operatorLocale);
       const selectedSkills = await skills?.select(skillScope, Boolean(profile.image)) ?? [];
       if (skills && selectedSkills.length && platformContractRoot) {
         await skills.stage(platformContractRoot, selectedSkills, Boolean(profile.image));
       }
       const assignment = await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files });
-      const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined };
+      const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined, execution: undefined };
       for (const receipt of productionTask.receipts) machineOutputs.add(receipt.ref);
       const driveAgent = async () => {
         const session = await turn.start(transport, {
-          task: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerTask" : "operator.task", { runId: claimed.runId, operator: unit.name, projectId: projectId ?? "" })
-            + (typeof requirements === "string" && requirements.trim()
-              ? "\n" + promptText(getActivePlatformSettings().promptLocale, "operator.requirements", { requirements: requirements.trim() }) : "") + "\n" + JSON.stringify({
+          task: composeOperatorTask(operatorLocale, {
+            developer, runId: claimed.runId, operator: unit.name, projectId: projectId ?? "", requirements,
+            kernel: (await store.getBusinessRun(claimed.runId))?.metadata.kernel, context: {
             projectSources: sourceMounts?.facts ?? (project ? projectSourceFacts({ ...project, sources }, !profile.image) : []),
             materials: context,
             productionTask,
@@ -1378,15 +1380,13 @@ export class AsyncOperatorCoordinator {
             ...(permissionFeedback.length ? { permissionFeedback } : {}),
             ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),
             ...(resourceBindings.length ? { resourceBindings } : {}),
+          } }),
+          promptLocale: operatorLocale,
+          contract: operatorContract(operatorLocale, {
+            mode: developer ? "developer" : "production", mailbox: !!mailbox, machines: !!this.options.authoredMachines,
+            skills: !!skills, pinned: selectedSkills.length > 0, trial: selectedSkills.some(skill => skill.trial),
+            feedback: permissionFeedback.length > 0, resuming: resuming, execution: productionTask.execution,
           }),
-          contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
-            + (mailbox ? " " + operatorMachineContract + " " + operatorToolsContract : "")
-            + (skills ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.experience") : "")
-            + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
-            + (selectedSkills.some(skill => skill.trial) ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.skillTrial") : "")
-            + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
-            + (resuming ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.resume")}` : "")
-            ,
           model,
           resumeId: definition.supportsResume && !continuingProgram ? execution.resumeId : undefined,
           requireSessionResume: resuming,

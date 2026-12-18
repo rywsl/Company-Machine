@@ -1,0 +1,29 @@
+id: operator.legacy-accept
+version: 1
+metadata:
+  role: operator
+  name: "端口验收条件"
+  category: auxiliary
+description:
+  scenario: "工位端口声明了验收条件。"
+  purpose: "区分验收条件和输出保证。"
+  expected_effect: "保留原验收表达式。"
+behavior:
+  expected: ["保留原验收表达式。"]
+  prohibited: ["改变验收条件。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: ["criteria"]
+  code:
+    - path: backend/src/legacy/operator.ts
+      symbol: renderBrief
+      purpose: "区分验收条件和输出保证。"
+content:
+  zh-CN: |-
+    ；验收 {{criteria}}
+  en-US: |-
+    , acceptance criteria {{criteria}}

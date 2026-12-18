@@ -1,0 +1,29 @@
+id: shared.run-already-rebuilt
+version: 1
+metadata:
+  role: shared
+  name: 已重建的原运行
+  category: diagnostic
+description:
+  scenario: 处理运行恢复请求时发现已重建的原运行。
+  purpose: 说明本次操作的限制及后续处理范围。
+  expected_effect: 转到已关联的新运行。
+behavior:
+  expected: [转到已关联的新运行]
+  prohibited: [再创建重复任务]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/operator-run-rebuild.ts
+      symbol: replacedRunConflict
+      purpose: 沿用新运行标识并向调用方说明冲突
+content:
+  zh-CN: |-
+    该运行已重建，请在关联的新运行中继续处理。
+  en-US: |-
+    This run has already been rebuilt. Continue in the linked replacement run.

@@ -6,6 +6,11 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/harness.ts#HarnessSessionRequest`
+- 实现：`backend/src/harness.ts#harnessPrompt`
+- 实现：`backend/src/acp.ts#AcpSession`
+- 实现：`backend/src/prompt-library.ts#PromptLibrary`
+
 - 实现：`backend/src/acp.ts#configureAcpModel`
 - 实现：`backend/src/acp.ts#resolveRequestedModel`
 - 实现：`backend/src/acp.ts#acpSpawnForRoot`
@@ -44,11 +49,15 @@
 
 ## 3. 接口
 
+- `HarnessSessionRequest` 可带 `promptLocale`、`promptLibrary` 和 `onAcpConfiguration`。ACP 与 CLI 共用 `harnessPrompt`，以本次选择的[提示词库](prompts.md)和语言拼接共享前缀、角色契约与任务正文。省略时使用随 MAO 构建的资源和平台提示词语言。
+
 - `officialHarnesses` 列出运行时，`useAcpProcess` 选择已提供的进程入口。常规业务启动走 `AcpTransport`。仅显式提供 CLI 启动器且未提供 ACP 启动器时才选 `OfficialCliTransport`。**常规路径的 ACP 启动失败不会自动改用 CLI。**
 - `verifyHarness` 在临时目录进行独立连通性验证。容器镜像解析和角色网络边界见 [沙箱](sandbox.md)。
 - Registry 的 `buildInvocation` 返回 `argv、env、timeoutS、transcript`，`expandControlVars` 在参数和环境中展开调用方提供的控制变量。`parseTranscript` 仅接受 `stream-json` 和 `codex-jsonl`。
 
 ## 4. 数据格式
+
+ACP 完成配置协商后、发送首个 `session/prompt` 前，可向调用方报告一次配置。回调中的 `model` 为协商选择，`agent`、`version` 来自初始化响应，`effort` 是适配器报告的当前思考选项，`efforts` 列出可选值。未报告的可选字段可以缺省。回调只提供配置观测，不能证明上游已完成任务或确认资源交付。
 
 以下为当前项目登记的运行时标识和典型 ACP 入口，实际可执行路径取决于宿主安装、托管适配器或固定镜像。
 
@@ -105,13 +114,16 @@ DeepSeek 启动协议不匹配、PTC 入口缺失、控制通道无效或所需�
 
 Operator 的 ACP 授权核对会话、领取权、工具调用 ID 和已挂载范围，只能单次允许。未获授权的来源编辑产生阻塞权限申请。重复请求、未知参数或只有长期授权选项时拒绝或取消，记录原因，禁止将这次工具阻塞当作交付。Foreman 计划和 Worker 保留专用回调。
 
-ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺失或未知终态均保留异常原因。普通新业务会话只产生文本且没有工具、请求、未完成记录或传输异常时，首次 `max_tokens` 可在原会话接写一次。再次截断、已发生操作或其他不确定情形交由故障流程核对回执，不重放原任务。验证会话禁用接写。
+ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺失或未知终态均保留异常原因。普通新业务会话只产生文本且没有工具、请求、未完成记录或传输异常时，首次 `max_tokens` 可在原会话接写一次。接写沿用会话的提示词库和语言，只发送 `shared.continue` 指引。再次截断、已发生操作或其他不确定情形交由故障流程核对回执，不重放原任务。验证会话禁用接写。
 
 未启用适配器、无法确认指定模型或要求的会话模式、启动超时及供应方拒绝都应保留失败。验证区分 `RUNTIME_UNAVAILABLE、SESSION_FAILED、TEXT_ONLY_REQUIRED、TIMEOUT` 等原因。Registry 调用可报告 `MODEL_NOT_ALLOWED、TIMEOUT_NOT_INTEGRAL、TRANSCRIPT_FORMAT、TRANSCRIPT_MISSING`。
 
 Codex 在本轮提示发出后通过当前会话的 `session_info_update` 上报 `_meta.codex.threadStatus.type=systemError` 时，即使随后返回 `end_turn` 也判定为执行器故障，禁止接写及交付验收。诊断仅保留 `codex-acp-system-error`。只有同时收到完整的 `OPENAI_API_KEY` 环境变量缺失诊断才细分为 `codex-acp-missing-openai-api-key`。普通正文、其他会话和历史回放不能触发该判断。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/harness.test.ts#preserves the official Harness prompt prefix and appends MAO context`
+- 验收：`backend/tests/harness.test.ts#inherits the current local ACP model without sending a literal default model`
 
 - 验收：`backend/tests/harness.test.ts#Codex ACP systemError overrides end_turn without trusting ordinary text or replayed diagnostics`
 - 验收：`backend/tests/harness-credential-target.test.ts#named Codex credential preflight preserves native login, shared profiles and resolved credentials`

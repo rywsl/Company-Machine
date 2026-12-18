@@ -1,0 +1,29 @@
+id: operator.received
+version: 1
+metadata:
+  role: operator
+  name: "验收已齐"
+  category: guidance
+description:
+  scenario: "必交产物已有回执。"
+  purpose: "防止重复生产。"
+  expected_effect: "只报告已验收结果。"
+behavior:
+  expected: ["只报告已验收结果。"]
+  prohibited: ["再次启动程序或写入。"]
+activation:
+  all: [{"field":"execution.nextAction","equals":"finish"}]
+dependencies:
+  prompts: []
+  skills: ["mao-operator"]
+  capabilities: ["operator.task.get"]
+  context: []
+  code:
+    - path: backend/src/operator-program.ts
+      symbol: OperatorProgram
+      purpose: "防止重复生产。"
+content:
+  zh-CN: |-
+    本次必交回执已齐，只报告已核实的结果，不要重新生产。
+  en-US: |-
+    All required receipts exist. Report verified results and avoid repeating the work.

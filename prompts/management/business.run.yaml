@@ -1,0 +1,31 @@
+id: management.business.run
+version: 1
+metadata:
+  role: foreman
+  name: 启动或验证业务运行
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.run 的用法。
+  purpose: 说明如何启动或验证业务运行。
+  expected_effect: 按表单传参并将验证关联到原故障尝试。
+behavior:
+  expected:
+    - 按表单传参并将验证关联到原故障尝试
+  prohibited:
+    - 混用物料引用和手填值或丢失验证对象
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.run, business.run.parameters]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    先用 business.run.parameters 查询表单字段。表单值写入 parameters 对象，物料引用写入 inputs 字符串数组。验证故障须使用 debug 模式，并在 verificationFor 中提供 runId、unitRunId 和 attempt。
+  en-US: |-
+    Use business.run.parameters to discover form fields. Pass form values in the parameters object and material references in the inputs string array. A fault verification needs debug mode and verificationFor with runId, unitRunId and attempt.

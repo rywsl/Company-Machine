@@ -1,0 +1,29 @@
+id: operator.invalid-login
+version: 1
+metadata:
+  role: operator
+  name: "登录申请格式修正"
+  category: feedback
+description:
+  scenario: "工位提交了无效的登录申请。"
+  purpose: "在原申请中纠正参数。"
+  expected_effect: "只提交登录入口和用途。"
+behavior:
+  expected: ["只提交登录入口和用途。"]
+  prohibited: ["收集用户账号或复用敏感的登录地址。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: ["browser.authorization.request"]
+  context: ["field"]
+  code:
+    - path: backend/src/operator-browser-login.ts
+      symbol: operatorLoginArguments
+      purpose: "在原申请中纠正参数。"
+content:
+  zh-CN: |-
+    browser.authorization.request 参数 {{field}} 无效。请提供资源标识 name、无查询参数的 HTTPS 登录页 entry 和用途 purpose。账号与工位由平台确定。
+  en-US: |-
+    Invalid browser.authorization.request field {{field}}. Supply resource name, HTTPS login entry without query parameters and purpose. The platform selects the account and Operator.

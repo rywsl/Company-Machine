@@ -1,0 +1,31 @@
+id: management.business.graph.architecture
+version: 1
+metadata:
+  role: foreman
+  name: 说明业务架构协议
+  category: tool-help
+description:
+  scenario: 厂长在操作目录查看 business.graph 的用法。
+  purpose: 说明如何说明业务架构协议。
+  expected_effect: 按版本化业务架构提交。
+behavior:
+  expected:
+    - 按版本化业务架构提交
+  prohibited:
+    - 传入不兼容协议
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: []
+  capabilities: [business.graph]
+  context: []
+  code:
+    - path: backend/src/management-capabilities.ts
+      symbol: managementCapabilityDocument
+      purpose: 列出可用操作和参数契约
+content:
+  zh-CN: |-
+    使用 mao.business-architecture/1 的业务架构。
+  en-US: |-
+    Business architecture using mao.business-architecture/1.

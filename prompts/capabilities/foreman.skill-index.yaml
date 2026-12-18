@@ -1,0 +1,49 @@
+id: foreman.skill-index
+version: 1
+metadata:
+  role: foreman
+  name: 厂长技能目录
+  category: skill
+description:
+  scenario: 厂长需要确定下一步应查阅的协议。
+  purpose: 以简明目录区分通信、诊断、调研和业务操作。
+  expected_effect: 模型只加载当前工作需要的文档，保留原生工具能力。
+behavior:
+  expected:
+    - 根据下一步选择对应文件。
+  prohibited:
+    - 在每轮开头无条件读完全部文件。
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: [mao-foreman]
+  capabilities: []
+  context: []
+  code:
+    - path: backend/src/foreman-skill.ts
+      symbol: writeForemanSkill
+      purpose: 按需挂载厂长技能文件
+content:
+  zh-CN: |-
+    # 厂长技能目录
+
+    这是按需读取的平台技能。保持主提示简短，只读取下一步操作需要的内容。
+
+    - `foreman/mailbox.md` 说明精确的请求与回执协议
+    - `foreman/diagnostics.md` 用于排查工具或邮箱故障
+    - `foreman/research.md` 用于开始外部调研前确认操作方法
+    - `foreman/business.md` 用于执行涉及业务或 Machine 的操作
+
+    官方 Harness 的提示词和原生工具继续生效。这些说明补充厂长本轮的职责范围、授权和回执规则。
+  en-US: |-
+    # Foreman skill index
+
+    This is the Foreman's on-demand platform skill. Keep the main prompt short and read only the fragment needed for the next operation.
+
+    - `foreman/mailbox.md` for the exact request and response protocol
+    - `foreman/diagnostics.md` after a tool or mailbox failure
+    - `foreman/research.md` before external research
+    - `foreman/business.md` before business or Machine operations
+
+    The official Harness prompt and native tools remain active. The fragments supplement the current Foreman scope, authorization and receipt rules.

@@ -7,11 +7,13 @@
 ## 2. 依赖
 
 - 实现：`backend/src/objective-closeout.ts#OfflineObjectiveCloseout`
+- 实现：`backend/src/async-server.ts#createAsyncApp`
 - 实现：`backend/src/objective-evaluation.ts#evaluateObjectiveContract`
 - 实现：`backend/src/objective-source-closure.ts#inspectObjectiveSourceClosure`
 - 实现：`backend/src/objective-source-release.ts#releaseObjectiveSource`
 - 实现：`tools/m17-live-resources.ts#inspectM17LiveResources`
 - 实现：`tools/m17-witness.ts#runM17ProtocolWitness`
+- 实现：`tools/m17-witness.ts#pinSource`
 
 ## 3. 接口
 
@@ -19,7 +21,7 @@
 
 ## 4. 数据格式
 
-`ObjectiveCloseoutRequest` 含 `cycle_id`、`objective_id`、`plan_asset`、`epoch`、`task_results`、`cases` 和 `candidates`。每项证据按用例名指向 `{kind:"job",id}`。结果包含 `state`、`checks`、`evidence` 与 `reason`。
+`ObjectiveCloseoutRequest` 含 `cycle_id`、`objective_id`、`plan_asset`、`epoch`、`task_results`、`cases` 和 `candidates`。异步入口按平台语言渲染 `foreman.objective-evidence`，厂长从本轮候选 Job 中选择证据。每项证据按用例名指向 `{kind:"job",id}`。结果包含 `state`、`checks`、`evidence` 与 `reason`。
 
 ## 5. 行为
 
@@ -27,7 +29,7 @@
 2. 任务失败可在选择证据前确定失败。Job 成功仍需满足契约断言。有效结算同时更新周期和预算预留。失效的结算领取可以回收，最多尝试 3 次。
 3. 迁移检查沿历史证据核对冻结内容并报告未解析的资源提供方。来源释放与目的端接纳独立记录，恢复按代次核对接受者。
 4. `bun run tools/m17-live-resources.ts c10 CONFIG` 按固定的 Registry 提交核对单格产线依赖及资源引用。将 `c10` 换成 `matrix` 后，还会检查四个独立的部署根、领域与运行时的交叉组合，以及四项必需产品。返回 `resources_resolved` 只表示引用可解析，工具不校验授权或产品资格，也不调用供应商。
-5. `bun run tools/m17-witness.ts preflight protocol CONFIG` 检查启动条件。`bun run tools/m17-witness.ts protocol DESTINATION CONFIG` 执行协议见证，检查当前异步入口产生的新观测与事件，绑定源码和运行身份。源码摘要与隔离启动副本均包含 `skills/mao-operator/SKILL.md`，保证见证时加载与生产入口相同的内置方法。
+5. `bun run tools/m17-witness.ts preflight protocol CONFIG` 检查启动条件。`bun run tools/m17-witness.ts protocol DESTINATION CONFIG` 执行协议见证，检查当前异步入口产生的新观测与事件，绑定源码和运行身份。源码变更检查、摘要和隔离启动副本都包含 `prompts/`、`skills/` 及后端静态导入索引。副本从固定的同一组文件加载[角色提示词](prompts.md)，不依赖原工作区中的其他资源。
 
 ## 6. 错误
 
@@ -40,6 +42,7 @@
 - 验收：`backend/tests/objective-source-closure.test.ts#Objective closure follows historical evidence, verifies frozen bytes, and reports unresolved providers`
 - 验收：`backend/tests/objective-authority.test.ts#remote Objective restore acceptance fences resume and records one actor per generation`
 - 验收：`backend/tests/m17-witness.test.ts#M17 protocol witness starts the current Async entry and verifies a fresh governed observation and event`
+- 验收：`backend/tests/m17-witness.test.ts#M17 preflight distinguishes strict config, selected resources and unsupported live execution`
 - 验收：`backend/tests/m17-live-resources.test.ts#formal resource inventory pins Git and checks only the product and auth references consumed by one C10 selection`
 
 核对证据可信度、结算与预算的一致性、冻结内容和恢复接纳。协议见证必须拒绝旧运行标识和没有新增事件的报告。

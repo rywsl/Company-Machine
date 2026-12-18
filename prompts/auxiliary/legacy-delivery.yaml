@@ -1,0 +1,33 @@
+id: operator.legacy-delivery
+version: 1
+metadata:
+  role: operator
+  name: "工位执行阶段"
+  category: auxiliary
+description:
+  scenario: "工位进入实际执行阶段。"
+  purpose: "说明当前输出端口和提交方法。"
+  expected_effect: "按端口提交，无法完成时报告失败原因。"
+behavior:
+  expected: ["按端口提交，无法完成时报告失败原因。"]
+  prohibited: ["隐瞒未完成的交付。"]
+activation:
+  all: []
+dependencies:
+  prompts: ["operator.legacy-port","operator.legacy-no-ports"]
+  skills: []
+  capabilities: ["factoryctl submit","factoryctl fail"]
+  context: ["ports"]
+  code:
+    - path: backend/src/legacy/operator.ts
+      symbol: renderBrief
+      purpose: "说明当前输出端口和提交方法。"
+content:
+  zh-CN: |-
+    - 必须交付：
+    {{ports}}
+      完成后执行 factoryctl submit <端口> <路径>。无法完成时执行 factoryctl fail "<原因>"。
+  en-US: |-
+    - Required outputs
+    {{ports}}
+      Submit with factoryctl submit <port> <path>. If unable to complete, run factoryctl fail "<reason>".

@@ -6,15 +6,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   browserMailboxInbox, foremanMailboxBindingScope, foremanMailboxOperation, foremanMailboxResourceScope,
-  foremanMailboxRunSystems, foremanMailboxRunVerification, openForemanMailbox,
+  foremanMailboxRunSystems, foremanMailboxRunVerification, foremanMailboxPromptLocale, openForemanMailbox,
 } from "../src/foreman-mailbox";
 import { businessResourceRoutes, businessResourceSignal } from "../src/business-resource-grants";
+import { platformPromptFiles } from "../src/platform-contract";
+import { SqliteStore } from "../src/db";
+import { RunRebuildError, rebuildRejection } from "../src/operator-run-rebuild";
 import { operatorLoginSignal } from "../src/operator-browser-login";
 import { createUnitRunOwner } from "../src/unit-run-owner";
 import { createForemanResearchGateway, ForemanResearchError } from "../src/foreman-research";
 import { request } from "../src/legacy/factoryctl";
 import { machineDevelopmentOperations, isMachineDevelopmentRead } from "../src/machine-development";
 import { managementCapabilities, managementCapabilityDocument } from "../src/management-capabilities";
+import { setActivePlatformSettingsOverride } from "../src/platform-settings";
+import { productionArgumentError } from "../src/production-arguments";
+import { resourceArgumentError, resourceResponseError } from "../src/resource-arguments";
 import { promptText } from "../src/prompt-catalog";
 import { FactoryError } from "../src/legacy/errors";
 
@@ -45,12 +51,119 @@ test("the management catalog covers Foreman, Machine development and maintenance
   for (const field of ["tools","usesPostgres"]) expect(managementCapabilities.get("business.machine.publish")?.parameters.optional).toContain(field);
 });
 
+test("management help localizes descriptions and examples without changing tool contracts", () => {
+  const available = (entry: { effect: string }) => entry.effect === "read";
+  const zh = managementCapabilityDocument({}, available, "zh-CN");
+  const en = managementCapabilityDocument({}, available, "en-US");
+  const contract = (doc: typeof zh) => JSON.stringify(doc, (key, value) =>
+    typeof value === "string" && ["description", "name", "accountName", "purpose", "summary"].includes(key) ? "<localized>" : value);
+  expect(contract(zh)).toBe(contract(en));
+  expect(JSON.stringify(en)).not.toMatch(/\p{Script=Han}/u);
+  for (const item of zh.items) {
+    if (item.description) expect(item.description).toMatch(/\p{Script=Han}/u);
+  }
+  expect(en.items.find(({ op }) => op === "browser.authorization.start")).toMatchObject({
+    parameterSchema: { properties: { match: { properties: { origin: { description: "Official HTTPS URL" } } } } },
+    examples: [{ accountName: "Business account" }],
+  });
+});
+
+test("Foreman resource guidance maps catalog IDs to binding and research parameters in both languages", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    const response = await businessResourceRoutes(new Request("https://example.invalid/api/v1/factory/resources"), {
+      store, browserAccounts: () => [{ id: "registered-7", name: "Display name" }],
+      readSecret: async () => undefined, dispatch: () => {},
+    });
+    const catalog = await response.json();
+    expect(catalog.items[0]).toMatchObject({ id: "registered-7", kind: "browser_account" });
+    expect(catalog.items[0]).not.toHaveProperty("resourceId");
+  } finally { store.close(); }
+  for (const locale of ["en-US", "zh-CN"] as const) {
+    const files = platformPromptFiles("foreman", locale);
+    for (const [op, topic, field] of [
+      ["business.resource.resolve", "business", "resourceId"],
+      ["research.browser.open", "research", "accountId"],
+    ]) {
+      const help = managementCapabilityDocument({ op }, undefined, locale).items[0];
+      for (const guide of [help.description, files["contract/foreman/" + topic + ".md"]]) {
+        expect(guide).toContain("items[].id");
+        expect(guide).toContain(field);
+      }
+    }
+  }
+});
+
+test("management help and static argument diagnostics follow the active prompt locale at request time", () => {
+  try {
+    for (const promptLocale of ["en-US", "zh-CN"] as const) {
+      const english = promptLocale === "en-US";
+      setActivePlatformSettingsOverride({ promptLocale, uiLocale: english ? "zh-CN" : "en-US" });
+      const help = managementCapabilityDocument({ op: "business.operator.ensure" }).items[0];
+      const error = productionArgumentError("business.operator.ensure", { name: "untouched" });
+      expect(error?.fields).toEqual(["systemId", "stageKey"]);
+      expect(error?.example).toEqual(help.examples?.[0]);
+      expect(error?.example).toMatchObject({ name: english ? "Review" : "复核" });
+      const op = "browser.authorization.start";
+      const invalid = resourceArgumentError(op, { mode: "qr" });
+      const denied = resourceResponseError(op, "RESOURCE_SIGNAL_UNAVAILABLE");
+      expect(invalid?.message).toContain("mode=web");
+      expect(denied?.detail.help.args.op).toBe(op);
+      for (const text of [help.description, error?.message, error?.format, invalid?.message, denied?.message]) {
+        expect(text).toBeTruthy();
+        expect(/\p{Script=Han}/u.test(text!)).toBe(!english);
+      }
+    }
+  } finally { setActivePlatformSettingsOverride({}); }
+});
+
 const rebuildOperation = "business.run.rebuild";
 const originalAttempt = { systemId: "factory", runId: "original", unitRunId: "unit-run", attempt: 2 };
 const rebuildScope = {
   inboxId: "turn", systems: new Set(["factory", "unrelated"]), projectId: "project", foremanProfileId: "profile",
   projectSystem: () => "factory", ownsClaim: () => true, canWrite: () => true,
 };
+
+test("an active Foreman mailbox retains its prompt locale for argument, resource and rebuild diagnostics", async () => {
+  for (const promptLocale of ["zh-CN", "en-US"] as const) {
+    const other = promptLocale === "zh-CN" ? "en-US" : "zh-CN";
+    const mailbox = openForemanMailbox({ ...rebuildScope, promptLocale, handlingRunFault: true }, async req => {
+      expect(foremanMailboxPromptLocale(req)).toBe(promptLocale);
+      if (foremanMailboxOperation(req) === rebuildOperation) {
+        const { code, message } = rebuildRejection(new RunRebuildError("UNSAFE"), foremanMailboxPromptLocale(req));
+        return Response.json({ code, message }, { status: 409 });
+      }
+      return Response.json({ code: "RESOURCE_SIGNAL_UNAVAILABLE" }, { status: 409 });
+    });
+    try {
+      setActivePlatformSettingsOverride({ promptLocale: other, uiLocale: other });
+      const ask = (op: string, args: Record<string, unknown>) =>
+        request(op, args, { ctl: mailbox.root, timeoutMs: 3000, pollIntervalMs: 5 });
+      const errors = await Promise.all([
+        ask("business.operator.ensure", {}),
+        ask("browser.authorization.start", { mode: "qr" }),
+        ask("business.resource.resolve", { signalId: "pending", kind: "machine", resourceId: "m1", name: "MACHINE" }),
+        ask(rebuildOperation, originalAttempt),
+      ]);
+      expect(errors.map(row => row.error?.code)).toEqual([
+        "BUSINESS_OPERATOR_SCHEMA_INVALID", "BROWSER_AUTHORIZATION_INVALID", "RESOURCE_SIGNAL_UNAVAILABLE", "RUN_REBUILD_UNSAFE",
+      ]);
+      for (const row of errors) {
+        expect(row.error?.message).toBeTruthy();
+        expect(/\p{Script=Han}/u.test(row.error!.message)).toBe(promptLocale === "zh-CN");
+      }
+      for (const reason of ["REQUIRED", "UNAVAILABLE", "UNCHANGED", "UNSAFE", "INCOMPATIBLE", "INPUT_INVALID"] as const) {
+        const error = rebuildRejection(new RunRebuildError(reason), promptLocale);
+        expect(error.code).toBe("RUN_REBUILD_" + reason);
+        expect(/\p{Script=Han}/u.test(error.message)).toBe(promptLocale === "zh-CN");
+      }
+    } finally {
+      setActivePlatformSettingsOverride({});
+      await mailbox.stop();
+      mailbox.remove();
+    }
+  }
+});
 
 test("run rebuild requires an active writable fault or resource turn and immutable original attempt", async () => {
   let calls = 0;

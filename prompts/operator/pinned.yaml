@@ -1,0 +1,29 @@
+id: operator.pinned
+version: 1
+metadata:
+  role: operator
+  name: "固定版本清单"
+  category: guidance
+description:
+  scenario: "本次尝试已挂载私有技能。"
+  purpose: "提示工位读取确定的版本。"
+  expected_effect: "使用当前固定清单。"
+behavior:
+  expected: ["使用当前固定清单。"]
+  prohibited: ["猜测版本摘要。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-operator"]
+  capabilities: []
+  context: ["manifest"]
+  code:
+    - path: backend/src/operator-skills.ts
+      symbol: OperatorSkills
+      purpose: "提示工位读取确定的版本。"
+content:
+  zh-CN: |-
+    请读取 {{manifest}} 中的固定版本。
+  en-US: |-
+    Read the pinned versions in {{manifest}}.
