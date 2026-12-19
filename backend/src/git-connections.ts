@@ -2,6 +2,8 @@ import { hostname } from "node:os";
 import { GitAuthorization,type Authorization,type GitHttp } from "./git-authorization";
 import { GitProjection, gitOid, type GitEnv } from "./git-projection";
 import { deliverGitPush } from "./git-delivery";
+import { resolveGitBinding, transferGit, verifyGitBinding } from "./git-host-transfer";
+import type { GitBinding } from "./host-git-protocol";
 import { loadRepository, saveRepository, type GitGateway, type Repository } from "./git-gateway";
 import { randomUuid } from "./legacy/foundation";
 import { dbNow, fingerprint, rejectManagement } from "./management-command";
@@ -11,6 +13,7 @@ import type { AsyncStateDatabase as DB } from "./state-database";
 export type Connection={
   id:string;url:string;account:string;login:"public"|"token"|"manager"|"ssh-agent"|"github-app"|"gitlab-oauth";write:boolean;expiresAt:number;
   auth?:Authorization;
+  hostBinding?:GitBinding;
   secretRef?:string;host?:string;autoFetchMinutes:number;nextAt:number;
 };
 type Input=Record<string,unknown>;
@@ -57,9 +60,13 @@ export class GitConnections {
     this.authorization=new GitAuthorization(gateway,secret,this.host,http);
   }
 
-  private async check(db:DB,repo:Repository,expected:Connection,write=false) {
+  private async check(db:DB,repo:Repository,expected:Connection,write=false,locked=false) {
+    // Host service renewals take the host lock before the repository lock.
+    await verifyGitBinding(this.gateway,db,repo.id,expected);
+    if(locked)repo=await loadRepository(db,repo.id,true);
     if(!repo.remote || repo.remote.id!==expected.id || repo.remote.expiresAt<=await dbNow(db)
       || repo.remote.host && repo.remote.host!==this.host || write && !repo.remote.write) forbidden();
+    return repo;
   }
 
   private async environment(id:string,remote:Connection):Promise<GitEnv> {
@@ -91,9 +98,10 @@ export class GitConnections {
       const ttl=Number(data.ttlSeconds??86400);
       if(!Number.isInteger(autoFetchMinutes)||autoFetchMinutes<0||autoFetchMinutes>10080
         || !Number.isInteger(ttl) || ttl<60 || ttl>31_536_000)rejectManagement("GIT_GRANT_INVALID");
-      const host=login==="manager"||login==="ssh-agent"?this.host:null;
+      const host=data.hostBinding===undefined&&(login==="manager"||login==="ssh-agent")?this.host:null;
       next={id:randomUuid(),url,login,account,write:data.write===true && login!=="public",autoFetchMinutes,
         nextAt:now+autoFetchMinutes*60_000,expiresAt:now+ttl*1000,...(host && {host})};
+      if(data.hostBinding!==undefined)next.hostBinding=await resolveGitBinding(this.gateway,repo.id,next,data.hostBinding);
       if(login==="token") {
         if(typeof data.token!=="string" || !/^[!-~]{1,8192}$/.test(data.token))rejectManagement("GIT_LOGIN_INVALID");
         next.secretRef="vault://secret/"+randomUuid();
@@ -104,13 +112,14 @@ export class GitConnections {
     const outcome=await this.gateway.ledger.run({actor:"administrator",operation:disconnect?"git.disconnect":"git.connect",
       scope:"git:"+repo.id,requestId,input:{account:next?.account??null,url:next?.url??null,login:next?.login??null,
         write:next?.write??false,minutes:next?.autoFetchMinutes??0,ttl:data.ttlSeconds??86400,
+        ...(next?.hostBinding&&{hostBinding:next.hostBinding}),
         credential:fingerprint([data.token??null,data.clientId??null,data.privateKey??null,data.installationId??null,data.repositoryId??null,next?.host??null])}},
       async({db})=>{
         const current=await loadRepository(db,repo.id,true);
         if(current.generation!==repo.generation)rejectManagement("GIT_REF_MOVED");
         await saveRepository(db,{...current,remote:next});
         return {result:{connectionId:next?.id??null}};
-      });
+      },async tx=>{if(next?.hostBinding)await verifyGitBinding(this.gateway,tx,repo.id,next);});
     const old=outcome.replay?next?.secretRef:repo.remote?.secretRef;
     if(old)await this.secret.delete(old).catch(()=>false);
     return loginFlow?.url && !outcome.replay ? {...outcome,authorizeUrl:loginFlow.url,cookie:loginFlow.cookie} : outcome;
@@ -123,7 +132,7 @@ export class GitConnections {
     if(!connection)return forbidden();
     const {ledger,db,blob}=this.gateway;
     await this.check(db,repo,connection,op==="push");
-    const verify=async(tx:DB)=>this.check(tx,await loadRepository(tx,repo.id,true),connection,op==="push");
+    const verify=async(tx:DB)=>{await this.check(tx,repo,connection,op==="push",true);};
     if(op==="authorize") {
       if(!connection.auth)return forbidden();
       await this.authorization.access(repo.id,connection);
@@ -131,8 +140,9 @@ export class GitConnections {
       await this.check(db,current,connection);
       return {connectionId:connection.id,status:current.remote!.auth!.status,accessExpiry:current.remote!.auth!.accessExpiry};
     }
-    const env=await this.environment(repo.id,connection);
     return GitProjection.with(blob,{bundleRef:repo.bundleRef,refs:repo.refs},async git=>{
+      if(connection.hostBinding)return transferGit(this.gateway,git,repo,connection,op,requestId,data,verify);
+      const env=await this.environment(repo.id,connection);
       if(op==="fetch") {
         await verify(db);
         await git.run(["fetch","--no-tags","--no-write-fetch-head",connection.url,"refs/heads/*:refs/remotes/origin/*"],{env});
@@ -162,11 +172,11 @@ export class GitConnections {
       const remote=repo.remote;
       const now=await dbNow(db);
       if(!remote?.autoFetchMinutes || remote.nextAt>now || remote.expiresAt<=now || remote.host && remote.host!==this.host)continue;
+      if(remote.hostBinding&&!await verifyGitBinding(this.gateway,db,repo.id,remote).then(()=>true,()=>false))continue;
       const request=fingerprint([remote.id,remote.nextAt]);
       const claimed=await ledger.run({actor:"scheduler",operation:"git.poll",scope:"git:"+repo.id,requestId:request,input:{id:remote.id}},
         async ctx=>{
-          const current=await loadRepository(ctx.db,repo.id,true);
-          await this.check(ctx.db,current,remote);
+          const current=await this.check(ctx.db,repo,remote,false,true);
           if(current.remote!.nextAt!==remote.nextAt)return {result:false};
           current.remote!.nextAt=ctx.now+remote.autoFetchMinutes*60_000;
           await saveRepository(ctx.db,current);

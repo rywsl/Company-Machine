@@ -1,0 +1,168 @@
+import { test,expect } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { mkdtemp,rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { viewerWebSocket } from "../src/browser-socket";
+import { ExecutionNode } from "../src/execution-node";
+import { ExecutionPlane } from "../src/execution-plane";
+import { createGitGateway,loadRepository } from "../src/git-gateway";
+import { GitProjection } from "../src/git-projection";
+import { executeHostGit } from "../src/host-git";
+import { gitTarget } from "../src/host-git-protocol";
+import type { GitNetwork } from "../src/host-git-pack";
+import { randomUuid } from "../src/legacy/foundation";
+import { CommandLedger } from "../src/management-command";
+import { ResourceManager } from "../src/management-resources";
+import { LocalBlobProvider,LocalSecretProvider } from "../src/providers";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import { UnavailableVaultStore } from "../src/vault";
+
+test("paired Git host transfers only the approved branch and reconciles a lost push reply after reconnect",{timeout:300_000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-host-git-")),folder=join(root,"worker"),bare=join(root,"bare");
+  const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
+  const blob=new LocalBlobProvider(join(root,"cas"));
+  const ledger=new CommandLedger(db);
+  const resources=new ResourceManager(ledger,blob);
+  const plane=new ExecutionPlane({db,blob,root,mode:"distributed",commands:ledger,authorityEpoch:tx=>ledger.authority(tx)});
+  const gateway=await createGitGateway(db,blob,new LocalSecretProvider(new UnavailableVaultStore()),root,ledger,resources,undefined,plane);
+  await plane.start();
+  const server=Bun.serve({hostname:"127.0.0.1",port:0,websocket:viewerWebSocket,async fetch(request,listener){
+    if(new URL(request.url).pathname==="/api/node/v1/socket")return plane.upgrade(request,listener);
+    return plane.node(request);
+  }});
+  const url="https://example.invalid/team/orders.git",login="manager",account="git-test-user",repoId="orders",branch="main",scope="biz";
+  const send=async(op:string,data:Record<string,unknown>={})=>{
+    const request=new Request("http://localhost/api/v1/git/"+op,{method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify({repoId,requestId:randomUuid(),...data})});
+    return await (await gateway.handle(request,true))!.json() as Record<string,any>;
+  };
+  const list=async()=>{
+    const response=await gateway.handle(new Request("http://localhost/api/v1/git/repositories"),true);
+    return (await response!.json() as any).repositories[0];
+  };
+  const steps:string[]=[],calls:string[]=[];
+  let drop=false;
+  const network:GitNetwork=async(git,args,env,signal)=>{
+    expect(args).toContain(url);
+    expect(env.GIT_CONFIG_VALUE_1).toBe(account);
+    expect(env.GCM_INTERACTIVE).toBe("never");
+    calls.push(args[0]);
+    // The test transport replaces just the approved origin. No credential helper or external service is invoked.
+    const output=await git.run(args.map(v=>v===url?bare:v),{signal,env:{GIT_ALLOW_PROTOCOL:"file"}});
+    if(drop&&args[0]==="push"){drop=false;throw Error("lost remote reply");}
+    return output;
+  };
+  const makeNode=()=>new ExecutionNode({root:folder,name:"logged-in",address:server.url.origin,services:{
+    git:async(input,signal,ctx)=>{
+      steps.push(ctx.gitStep!);
+      return executeHostGit(input,signal,ctx,undefined,network);
+    },
+  }});
+  let node=makeNode();
+  const remoteHead=()=>GitProjection.with(blob,{refs:{},bundleRef:null},async git=>
+    (await git.run(["--git-dir="+bare,"rev-parse","refs/heads/main"])).toString().trim());
+  try {
+    const before=await GitProjection.with(blob,{refs:{},bundleRef:null},async git=>{
+      await git.run(["init","--bare","--template=","--initial-branch=main",bare]);
+      const object=(await git.run(["hash-object","-w","--stdin"],{input:randomBytes(680000)})).toString().trim();
+      const tree=(await git.run(["mktree"],{input:Buffer.from("100644 blob "+object+"\tasset.bin\n")})).toString().trim();
+      const id=(await git.run(["-c","user.name=Test","-c","user.email=test@factory.invalid","commit-tree",tree,"-m","initial"])).toString().trim();
+      await git.run(["push",bare,id+":refs/heads/main",id+":refs/heads/other"],{env:{GIT_ALLOW_PROTOCOL:"file"}});
+      return id;
+    });
+    await send("repositories");
+    const {hostId}=await node.pair((await plane.ledger.invite()).invitation);
+    await plane.ledger.hostAction(hostId,"approve");
+    const rule={hostId,url,branch,scope,repoId,account,login,enabled:true};
+    const policy={reader:{...rule,action:"git.fetch"},writer:{...rule,action:"git.push"}};
+    await Bun.write(join(folder,"git.json"),JSON.stringify(policy));
+    await node.start();
+    const host=(await plane.ledger.hosts()).find(h=>h.hostId===hostId)!;
+    expect(host.capability.ownerResources).toHaveLength(2);
+    for(const grant of host.capability.ownerResources!) {
+      await plane.ledger.bind({...grant,hostId,kind:"git",expiresAt:Date.now()+300000});
+    }
+    const repository=await list();
+    expect(repository.hostBindings).toHaveLength(2);
+    for(const secret of ["ownerVersion",url,account])expect(JSON.stringify(repository)).not.toContain(secret);
+    const bind=(resourceId:string)=>({resourceId,scope,expectedVersion:1,branch});
+    const read={url,login,account,hostBinding:bind("reader")};
+    const write={url,login,account,write:true,hostBinding:bind("writer")};
+    for(const invalid of [{write:true},{login:"token",token:"fake"},{hostBinding:{...read.hostBinding,scope:"other"}},
+      {hostBinding:{...read.hostBinding,branch:"other"}},{hostBinding:{...read.hostBinding,expectedVersion:2}}]){
+      expect((await send("connect",{...read,...invalid})).code).toBe("GIT_HOST_GRANT_INVALID");
+    }
+    expect((await send("connect",read)).result.connectionId).toBeTruthy();
+    expect((await list()).remote.hostBinding).toEqual({...read.hostBinding,hostId,action:"git.fetch"});
+    const context={root:folder,resourceId:"reader",scope,hostId,repoId,connectionId:"test",gitAction:"git.fetch" as const,
+      gitStep:"fetch" as const,authorize:async()=>{}};
+    const target=gitTarget(repoId,"git.fetch",login,account,url,"refs/heads/main");
+    const direct=(payload:object)=>executeHostGit({operation:"git.fetch",target,...payload},new AbortController().signal,
+      context,undefined,network);
+    await expect(direct({target:gitTarget(repoId,"git.fetch",login,"another-account",url,"refs/heads/main")})).rejects.toThrow();
+    await expect(direct({target:gitTarget(repoId,"git.fetch",login,account,url+"/other","refs/heads/main")})).rejects.toThrow();
+    await expect(direct({url})).rejects.toThrow();
+    await expect(direct({operation:"git.push"})).rejects.toThrow();
+    expect((await send("fetch",{branch:"other"})).code).toBe("GIT_HOST_GRANT_INVALID");
+    expect((await send("push",{branch})).code).toBe("GIT_LOGIN_REQUIRED");
+    expect(calls).toHaveLength(0);
+    const fetched=await send("fetch",{requestId:"one"});
+    expect(fetched).toMatchObject({result:{refs:{"refs/remotes/origin/main":before}}});
+    expect((await loadRepository(db,repoId)).refs).toEqual({"refs/remotes/origin/main":before});
+    expect((await send("fetch",{requestId:"one"})).replay).toBe(true);
+    expect(calls).toEqual(["fetch"]);
+    expect(steps.filter(s=>s==="download")).toHaveLength(2);
+    await plane.ledger.revoke("reader");
+    expect((await send("fetch",{requestId:"one"})).code).toBe("GIT_HOST_GRANT_INVALID");
+    expect((await list()).hostBindings).toHaveLength(1);
+    const resourceId="project:orders";
+    const imported=(await send("import",{resourceId,expectedOid:before,tracking:true})).result;
+    const exportRef=(revisionId:string,expectedOid:string|null)=>send("export",{resourceId,revisionId,expectedOid,includeHistory:true});
+    expect((await exportRef(imported.revisionId,null)).result.mapping.oid).toBe(before);
+    let draft=imported.revisionId;
+    const advance=async(expectedOid:string,text:string)=>{
+      const changed=await resources.write({requestId:randomUuid(),workspaceId:imported.workspaceId,
+        expectedDraft:draft,changes:{"extra.txt":text},submit:false});
+      draft=changed.result.revisionId;
+      return (await exportRef(draft,expectedOid)).result.mapping.oid;
+    };
+    const next=await advance(before,"second");
+    expect((await send("connect",{...write,autoFetchMinutes:2})).code).toBe("GIT_HOST_GRANT_INVALID");
+    const {connectionId}=(await send("connect",write)).result;
+    expect(connectionId).toBeTruthy();
+    const invalid={effectId:"fake",fence:1,expiresAt:Date.now()+120000,epoch:(await ledger.status()).epoch};
+    await expect(plane.invoke({resourceId:"writer",scope,requestId:invalid.effectId,expectedVersion:1,
+      service:{service:"git",gitAction:"git.push",gitStep:"push",repoId,connectionId,effect:invalid},
+      payload:{operation:"git.push",target:gitTarget(repoId,"git.push",login,account,url,"refs/heads/main"),
+        oid:next,expectedRemoteOid:before}})).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    expect((await send("fetch")).code).toBe("GIT_HOST_GRANT_INVALID");
+    const push={branch,oid:next,expectedRemoteOid:before};
+    expect((await send("push",{...push,branch:"other"})).code).toBe("GIT_HOST_GRANT_INVALID");
+    expect(await send("push",push)).toMatchObject({status:"confirmed",oid:next});
+    expect(await remoteHead()).toBe(next);
+    expect(steps.filter(s=>s==="stage")).toHaveLength(2);
+    expect(await send("push",push)).toMatchObject({status:"confirmed",replay:true});
+    const third=await advance(next,"third");
+    drop=true;
+    const last={branch,oid:third,expectedRemoteOid:next};
+    const lost=await send("push",last);
+    expect(lost.status).toBe("uncertain");
+    expect(await remoteHead()).toBe(third);
+    await node.close();
+    node=makeNode();
+    await node.start();
+    expect(await send("push",last)).toMatchObject({status:"uncertain",replay:true});
+    expect(await send("reconcile",{effectId:lost.effectId})).toMatchObject({status:"confirmed",oid:third});
+    const delivered=await db.query("SELECT state FROM management_effects WHERE operation='git.push'").all();
+    expect(delivered).toEqual([{state:"confirmed"},{state:"confirmed"}]);
+    await plane.ledger.revoke("writer");
+    expect((await send("push",last)).code).toBe("GIT_HOST_GRANT_INVALID");
+    expect(calls.filter(c=>c==="push")).toHaveLength(2);
+    expect(JSON.stringify(await db.query("SELECT body FROM execution_tasks").all())).not.toContain(account);
+  } finally {
+    await node.close();server.stop(true);await plane.close();await db.close();
+    await rm(root,{recursive:true,force:true,maxRetries:4});
+  }
+});

@@ -27,7 +27,7 @@ export async function liveGitConnection(db:AsyncStateDatabase,spec:ExecutionSpec
   const op=spec.operation;
   if(op.kind!=="host"||op.service!=="git"||!op.gitStep||!op.repoId||!op.connectionId)return false;
   const {dbNow,lockSuffix}=await import("./management-command");
-  const row=await db.query("SELECT remote_json,refs_json FROM management_git_repositories WHERE repo_id=?"+lockSuffix(db)).get(op.repoId);
+  const row=await db.query(`SELECT remote_json,refs_json FROM management_git_repositories WHERE repo_id=?${lockSuffix(db)}`).get(op.repoId);
   if(!row?.remote_json)return false;
   const remote=JSON.parse(row.remote_json);
   const binding=remote.hostBinding as GitBinding|undefined;

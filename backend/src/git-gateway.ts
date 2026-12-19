@@ -7,6 +7,8 @@ import { historySchema, importGitHistory, exportGitHistory } from "./git-history
 import type { BlobProvider, SecretProvider } from "./providers";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { GitConnections, type Connection } from "./git-connections";
+import { gitHostChoices } from "./git-host-transfer";
+import type { ExecutionPlane } from "./execution-plane";
 import { cookieHeader,type GitHttp } from "./git-authorization";
 import { promoteGitCandidate } from "./git-promotion";
 
@@ -29,13 +31,16 @@ const repoName=(key:unknown)=>{
   return key;
 };
 const projection=(r:Repository):Projection=>({bundleRef:r.bundleRef,refs:r.refs});
-const asPublic=(repo:Repository)=>({
+const asPublic=(repo:Repository,hostBindings:unknown[])=>({
+  hostBindings,
   repoId:repo.id,generation:repo.generation,refs:repo.refs,
   tokens:repo.grants.map(({id,write,expiresAt})=>({id,write,expiresAt})),
   remote:repo.remote && {id:repo.remote.id,url:repo.remote.url,account:repo.remote.account,login:repo.remote.login,
+    hostBinding:repo.remote.hostBinding&&publicBinding(repo.remote.hostBinding),
     write:repo.remote.write,autoFetchMinutes:repo.remote.autoFetchMinutes,expiresAt:repo.remote.expiresAt,
     authorization:repo.remote.auth?.status,accessExpiry:repo.remote.auth?.accessExpiry},
 });
+function publicBinding({ownerVersion,...binding}:NonNullable<Connection["hostBinding"]>) {return binding;}
 
 export async function loadRepository(db:DB,id:string,locked=false):Promise<Repository> {
   const row=await db.query("SELECT * FROM management_git_repositories WHERE repo_id=?"+(locked?lockSuffix(db):"")).get(repoName(id));
@@ -58,16 +63,16 @@ async function grant(db:DB,repo:Repository,token:string,write:boolean) {
   return current;
 }
 
-export async function createGitGateway(db:DB,blob:BlobProvider,secret:SecretProvider,root:string,ledger:CommandLedger,resources:ResourceManager,http?:GitHttp) {
+export async function createGitGateway(db:DB,blob:BlobProvider,secret:SecretProvider,root:string,ledger:CommandLedger,resources:ResourceManager,http?:GitHttp,plane?:ExecutionPlane) {
   await ledger.open();
   await resources.open();
   for(const ddl of schema)await db.exec(ddl);
-  return new GitGateway(db,blob,secret,root,ledger,resources,http);
+  return new GitGateway(db,blob,secret,root,ledger,resources,http,plane);
 }
 
 export class GitGateway {
   private readonly connections:GitConnections;
-  constructor(readonly db:DB,readonly blob:BlobProvider,secret:SecretProvider,readonly root:string,readonly ledger:CommandLedger,readonly resources:ResourceManager,http?:GitHttp) {
+  constructor(readonly db:DB,readonly blob:BlobProvider,secret:SecretProvider,readonly root:string,readonly ledger:CommandLedger,readonly resources:ResourceManager,http?:GitHttp,readonly plane?:ExecutionPlane) {
     this.connections=new GitConnections(this,secret,root,http);
   }
 
@@ -84,7 +89,8 @@ export class GitGateway {
       if(!administrator)return json({code:"GIT_FORBIDDEN"},403);
       if(request.method==="GET" && match[1]==="repositories") {
         const rows=await this.db.query("SELECT repo_id FROM management_git_repositories ORDER BY repo_id").all();
-        return json({gitAvailable:Boolean(Bun.which("git")),repositories:await Promise.all(rows.map(async r=>asPublic(await loadRepository(this.db,r.repo_id))))});
+        const choices=await gitHostChoices(this);
+        return json({gitAvailable:Boolean(Bun.which("git")),repositories:await Promise.all(rows.map(async r=>asPublic(await loadRepository(this.db,r.repo_id),choices.get(r.repo_id)??[])))});
       }
       if(request.method!=="POST" || !request.headers.get("content-type")?.toLowerCase().startsWith("application/json"))return json({code:"GIT_JSON_REQUIRED"},400);
       const data=JSON.parse((await limitedBytes(request.body,64*1024)).toString("utf8"));

@@ -22,9 +22,10 @@ export function approvedGit(binding:unknown,context:HostServiceContext) {
     action:action as "git.read"|"git.fetch"|"git.push",repoId:binding.repoId as string|undefined};
 }
 
-/** Only a branch OID is returned. The control plane cannot supply a URL, helper, command, or credential. */
-export async function executeHostGit(input:unknown,signal:AbortSignal,context:HostServiceContext,lookup?:Lookup) {
-  requireExecution(record(input)&&Object.keys(input).length===1&&input.operation==="git.read");
+/** All Git arguments and credentials are resolved on the owner's device. */
+export async function executeHostGit(input:unknown,signal:AbortSignal,context:HostServiceContext,lookup?:Lookup,
+  network?:import("./host-git-pack").GitNetwork) {
+  requireExecution(record(input));
   const directory=await realpath(context.root);
   const policy=join(directory,"git.json");
   const info=await lstat(policy);
@@ -32,7 +33,11 @@ export async function executeHostGit(input:unknown,signal:AbortSignal,context:Ho
   const list:unknown=JSON.parse(await readFile(policy,"utf8"));
   requireExecution(record(list)&&Object.hasOwn(list,context.resourceId));
   const binding=approvedGit(list[context.resourceId],context);
-  requireExecution(binding.action==="git.read");
+  if(binding.action!=="git.read"){
+    const {hostTransfer}=await import("./host-git-pack");
+    return hostTransfer(directory,binding,input,signal,context,network);
+  }
+  requireExecution(!context.gitStep&&Object.keys(input).length===1&&input.operation==="git.read");
   const {url,ref}=binding;
   const run:Lookup=lookup??(async (args,login,account)=>{
     const env=hostGitEnv(login,account);

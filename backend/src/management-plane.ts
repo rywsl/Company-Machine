@@ -127,7 +127,7 @@ export class ManagementPlane {
       await resources.open();
       await ledger.recoverEffects();
       let gateway:Promise<import("./git-gateway").GitGateway>|undefined;
-      const git=()=>gateway??=import("./git-gateway").then(module=>module.createGitGateway(db,blob,secret,root,ledger,resources))
+      const git=()=>gateway??=import("./git-gateway").then(module=>module.createGitGateway(db,blob,secret,root,ledger,resources,undefined,plane))
         .catch(error=>{gateway=undefined;throw error;});
       const syncGit=async()=>{
         if(!gateway && db.dialect==="sqlite" && !await db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='management_git_repositories'").get())return;

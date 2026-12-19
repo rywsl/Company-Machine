@@ -122,8 +122,7 @@ export class GitProjection {
     }
     if(Object.keys(this.base.refs).some(ref=>!refs[ref])) rejectManagement("GIT_REF_PROTECTED");
     if(canonicalJson(refs)===canonicalJson(this.base.refs))return this.base;
-    await this.run(["fsck","--strict","--no-reflogs","--no-dangling"]);
-    await this.validateNewObjects();
+    await this.validateHistory();
     const path=join(this.dir,"next.bundle");
     await this.run(["bundle","create",path,"--all"]);
     if ((await stat(path)).size>maxBytes)rejectManagement("GIT_SIZE_LIMIT");
@@ -133,7 +132,8 @@ export class GitProjection {
     return {bundleRef:"cas://"+digest,refs};
   }
 
-  private async validateNewObjects() {
+  async validateHistory() {
+    await this.run(["fsck","--strict","--no-reflogs","--no-dangling"]);
     const list=await this.run(["rev-list","--objects","--no-object-names","--all","--not",...Object.values(this.base.refs)]);
     if(!list.length)return;
     const raw=await this.run(["cat-file","--batch"],{input:list});

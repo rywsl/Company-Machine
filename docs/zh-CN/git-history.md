@@ -48,3 +48,46 @@
 ## 在登录主机上授权
 
 既有 `git.json` 中省略 `action` 的记录仅允许检查分支。需要传输代码时，在登录主机上分别登记 `git.fetch` 或 `git.push`，并填写 `repoId`、`branch` 和业务范围。主机能力报告只公开选择授权所需的仓库标识、分支和登录方式，账号及仓库地址留在本机配置中。
+
+1. 在管理机和执行主机上准备 Git。只在执行主机登录 Git Credential Manager，或准备已加载的 SSH Agent 和受信任的远端主机密钥。先配对主机，取得实际主机编号。
+2. 在执行节点身份目录的 `git.json` 中登记下例并重启节点。请替换示例值。需要推送时另建一条资源记录，设置独立资源编号及 `"action": "git.push"`。每条授权只覆盖一个分支和一种动作。
+
+```json
+{
+  "orders-reader": {
+    "enabled": true,
+    "hostId": "host-1",
+    "scope": "business-1",
+    "repoId": "orders",
+    "account": "git",
+    "login": "ssh-agent",
+    "url": "ssh://git@example.org/team/orders.git",
+    "branch": "main",
+    "action": "git.fetch"
+  }
+}
+```
+
+3. 在管理端按资源登记授权。选择该主机的仓库连接时，管理员独立填写同一账号和规范化地址。连接保存后，管理员可以查看填写的账号和地址。私钥、凭据助手和 SSH Agent 留在原主机。设置错误时，节点会在访问远端前拒绝请求。
+4. 通过 API 配置时，从 `GET /api/v1/git/repositories` 的 `hostBindings` 选择所需资源。把其中的 `version` 作为 `expectedVersion`，向 `POST /api/v1/git/connect` 提交下例。
+
+```json
+{
+  "repoId": "orders",
+  "requestId": "connect-orders-001",
+  "account": "git",
+  "login": "ssh-agent",
+  "url": "ssh://git@example.org/team/orders.git",
+  "write": false,
+  "hostBinding": {
+    "resourceId": "orders-reader",
+    "scope": "business-1",
+    "expectedVersion": 1,
+    "branch": "main"
+  }
+}
+```
+
+拉取只更新 `refs/remotes/origin/main`。导入时带上 `tracking: true`。需要推送时改用对应的写授权，设置 `write: true` 并关闭自动拉取。每个仓库同一时间使用一个连接。推送须显式指定目标分支、已批准的提交号 `oid` 和远端当前提交号 `expectedRemoteOid`，新分支的预期提交号填 null。主机传输所选分支可达的对象包，单包上限为 128 MiB。节点在后续传输准备时清理超过一小时的暂存文件。
+
+若推送返回 `uncertain`，保留 `effectId`。等待主机恢复，先核对仍被占用的资源和旧进程已停止的证据，再向 `POST /api/v1/git/reconcile` 提交仓库编号、新请求编号和该 `effectId`。不能确认时保留待核对状态，勿重新推送。更换账号或修改本机策略后，重新登记并选择授权。主机离线或授权失效时，MAO 不会改用管理机上的个人登录。

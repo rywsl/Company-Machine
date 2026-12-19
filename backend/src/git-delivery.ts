@@ -8,7 +8,8 @@ import type {AsyncStateDatabase as DB} from "./state-database";
 export type PushTransport={
   observe:(branch:string)=>Promise<string|null>;
   includes:(ancestor:string,commit:string)=>Promise<boolean>;
-  send:(branch:string,commit:string,expected:string|null)=>Promise<void>;
+  prepare?:(branch:string,commit:string)=>Promise<void>;
+  send:(branch:string,commit:string,expected:string|null,claim:EffectClaim)=>Promise<void>;
 };
 type Delivery={repo_id:string;connection_id:string;branch:string;target_oid:string;effect_id:string;destination_id:string|null;account_hash:string|null};
 
@@ -106,6 +107,7 @@ export async function deliverGitPush(resources:ResourceManager,repo:Repository,c
   },120_000,transaction);
   // Validation and network reads precede the write. A rejected preflight must
   // never leave an unsent push that looks uncertain after a historical restore.
+  if(actual!==id&&transport.prepare)await transport.prepare(ref,id);
   let claim:EffectClaim|undefined;
   const receipt=previous??await ledger.run(command,async ctx=>{
     const effectId=await ctx.effect(spec);
@@ -123,7 +125,7 @@ export async function deliverGitPush(resources:ResourceManager,repo:Repository,c
     claim=await reserve(effectId);
   }
   try {
-    if(actual!==id)await transport.send(ref,id,prior);
+    if(actual!==id)await transport.send(ref,id,prior,claim);
     if(await transport.observe(ref)!==id)rejectManagement("GIT_RESULT_UNKNOWN");
   } catch {
     await ledger.finishEffect(claim,"uncertain");
