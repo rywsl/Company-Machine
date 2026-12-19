@@ -1,5 +1,5 @@
 id: foreman.feedback-project-checkout
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "签出项目源码"
@@ -27,3 +27,10 @@ content:
     签出需要当前轮范围内的项目、目标工作区目录与有效的来源参数
   en-US: |-
     Checkout requires an in-scope project, a target workspace directory and valid source parameters.
+  ja-JP: "チェックアウトには対象範囲内のプロジェクト、作業先ディレクトリ、有効なソース引数が必要です。"
+  ko-KR: "체크아웃에는 범위 내 프로젝트, 대상 작업 디렉터리 및 유효한 소스 매개변수가 필요합니다."
+  fr-FR: "L’extraction nécessite un projet autorisé, un répertoire de destination dans l’espace de travail et des paramètres source valides."
+  de-DE: "Der Checkout erfordert ein zulässiges Projekt, ein Zielverzeichnis im Arbeitsbereich und gültige Quellparameter."
+  es-ES: "Para extraer el código necesitas un proyecto del ámbito actual, un directorio de destino en el espacio de trabajo y parámetros de origen válidos."
+  pt-BR: "O checkout exige um projeto no escopo, um diretório de destino na área de trabalho e parâmetros de origem válidos."
+  ru-RU: "Для извлечения кода нужны проект в рамках хода, целевой каталог в рабочей области и допустимые параметры источника."

@@ -1,5 +1,5 @@
 id: capability.error-skill
-version: 2
+version: 3
 metadata:
   role: operator
   name: 技能请求失败
@@ -31,3 +31,10 @@ content:
   en-US: |-
     For save, key, summary and applicability must be nonempty strings. files is an array of objects with path and content.
     Could not complete the skill operation. Check the error code and this Operator's skill permissions.
+  ja-JP: "保存時の key、summary、applicability は空でない文字列、files は path と content を持つオブジェクトの配列にしてください。\nスキル操作に失敗しました。エラーコードとこの Operator のスキル権限を確認してください。"
+  ko-KR: "저장할 때 key, summary, applicability는 비어 있지 않은 문자열이어야 합니다. files는 path와 content가 있는 객체 배열입니다.\n스킬 작업이 실패했습니다. 오류 코드와 이 Operator의 스킬 권한을 확인하세요."
+  fr-FR: "Pour enregistrer, key, summary et applicability doivent être des chaînes non vides. files est un tableau d’objets avec path et content.\nÉchec de l’opération. Vérifiez le code d’erreur et les droits de cet Operator sur les compétences."
+  de-DE: "Beim Speichern müssen key, summary und applicability nicht leere Zeichenfolgen sein. files ist ein Array aus Objekten mit path und content.\nAktion fehlgeschlagen. Prüfen Sie Fehlercode und Skill-Rechte dieses Operator."
+  es-ES: "Para guardar, key, summary y applicability deben ser cadenas no vacías. files es una matriz de objetos con path y content.\nFalló la operación. Comprueba el código de error y los permisos del Operator sobre las habilidades."
+  pt-BR: "Ao salvar, key, summary e applicability devem ser textos não vazios. files é uma lista de objetos com path e content.\nA operação falhou. Confira o código de erro e as permissões de habilidades deste Operator."
+  ru-RU: "При сохранении key, summary и applicability должны быть непустыми строками. files — массив объектов с полями path и content.\nСбой операции с навыком. Проверьте код ошибки и права Operator на навыки."

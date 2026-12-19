@@ -1,5 +1,5 @@
 id: foreman.feedback-run-parameters
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "运行表单参数"
@@ -27,3 +27,10 @@ content:
     parameters 须为表单键值对象。请用 business.run.parameters 查询字段。
   en-US: |-
     Use a key-value object for form parameters. Look up fields with business.run.parameters.
+  ja-JP: "parameters はフォームのキーと値のオブジェクトです。項目は business.run.parameters で確認してください。"
+  ko-KR: "parameters 는 양식의 키-값 객체여야 합니다. business.run.parameters 로 필드를 조회하세요."
+  fr-FR: "Utilisez un objet clé-valeur pour parameters. Consultez les champs avec business.run.parameters."
+  de-DE: "Für parameters ein Schlüssel-Wert-Objekt verwenden. Felder über business.run.parameters abrufen."
+  es-ES: "Usa un objeto de pares clave-valor para parameters. Consulta los campos con business.run.parameters."
+  pt-BR: "Use um objeto de pares chave-valor em parameters. Consulte os campos com business.run.parameters."
+  ru-RU: "В parameters передайте объект пар ключ-значение из формы. Поля запросите через business.run.parameters."

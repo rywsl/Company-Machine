@@ -1,5 +1,5 @@
 id: foreman.feedback-release-commit
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "发布提交标识"
@@ -27,3 +27,10 @@ content:
     请提供候选和当前生效的完整 Git 提交
   en-US: |-
     Provide the full Git commit IDs of the candidate and the active revision.
+  ja-JP: "候補版と現行版の完全な Git コミット ID を指定してください。"
+  ko-KR: "후보 버전과 활성 버전의 전체 Git 커밋 ID를 제공하세요."
+  fr-FR: "Indiquez les identifiants complets des commits Git candidat et actif."
+  de-DE: "Vollständige Git-Commit-IDs der vorgeschlagenen und aktiven Version angeben."
+  es-ES: "Indica los ID completos de los commits Git candidato y activo."
+  pt-BR: "Informe os IDs completos dos commits Git candidato e ativo."
+  ru-RU: "Укажите полные ID коммитов Git для предлагаемой и активной версий."

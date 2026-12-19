@@ -1,5 +1,5 @@
 id: foreman.feedback-run-unavailable
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 重建申请不可用
@@ -27,3 +27,10 @@ content:
     请在当前仍待处理的故障、主 Machine 申请或已授权登录的资源轮次中操作，核对项目、运行和尝试编号。
   en-US: |-
     Check the project, run and attempt. Act only in the pending fault turn, primary Machine request turn or resource turn with confirmed login authorization.
+  ja-JP: "プロジェクト、実行、試行を確認してください。未処理の障害、主 Machine 申請、またはログイン許可済みリソースのターンに限り操作できます。"
+  ko-KR: "프로젝트, 실행, 시도를 확인하세요. 대기 중인 장애, 기본 Machine 요청 또는 로그인 승인된 리소스 턴에서만 처리하세요."
+  fr-FR: "Vérifiez le projet, l’exécution et la tentative. Intervenez uniquement pendant le tour en attente d’incident, de demande de Machine principale ou de ressource avec connexion autorisée."
+  de-DE: "Prüfen Sie Projekt, Lauf und Versuch. Handeln Sie nur im offenen Störungsfall, bei einer Anfrage zur primären Machine oder im Ressourcendurchgang mit bestätigter Anmeldefreigabe."
+  es-ES: "Verifica proyecto, ejecución e intento. Actúa solo en el turno pendiente de fallo, solicitud de Machine principal o recurso con inicio de sesión autorizado."
+  pt-BR: "Confira projeto, execução e tentativa. Atue só no turno pendente de falha, solicitação de Machine principal ou recurso com login autorizado."
+  ru-RU: "Проверьте проект, запуск и попытку. Действуйте только в незавершённом ходе сбоя, запроса основной Machine или ресурса с подтверждённым разрешением на вход."

@@ -1,5 +1,5 @@
 id: foreman.feedback-gateway-read
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "查询共享端口"
@@ -27,3 +27,10 @@ content:
     查询网关设置时 args 必须为空
   en-US: |-
     Use an empty args object to read gateway settings.
+  ja-JP: "ゲートウェイ設定の照会には空の args オブジェクトを使ってください。"
+  ko-KR: "게이트웨이 설정을 조회할 때 빈 args 객체를 사용하세요."
+  fr-FR: "Pour lire la configuration de la passerelle, passez un objet args vide."
+  de-DE: "Für die Gateway-Einstellungen ein leeres args-Objekt übergeben."
+  es-ES: "Usa un objeto args vacío para leer la configuración de la pasarela."
+  pt-BR: "Use um objeto args vazio para ler as configurações do gateway."
+  ru-RU: "Для чтения настроек шлюза передайте пустой объект args."

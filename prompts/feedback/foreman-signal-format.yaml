@@ -1,5 +1,5 @@
 id: foreman.feedback-signal-format
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "用户问题格式"
@@ -27,3 +27,10 @@ content:
     operator.signal 需要 kind=question 和 summary。选择题提供 options[{value,label}]，请求本地项目则提供 input=project_upload。
   en-US: |-
     operator.signal requires kind=question and summary. For a choice, supply options[{value,label}]. To request a local project, supply input=project_upload.
+  ja-JP: "operator.signal には kind=question と summary が必要です。選択肢は options[{value,label}]、ローカルプロジェクトの依頼は input=project_upload を指定してください。"
+  ko-KR: "operator.signal 에는 kind=question 과 summary 가 필요합니다. 선택에는 options[{value,label}], 로컬 프로젝트 요청에는 input=project_upload 를 제공하세요."
+  fr-FR: "operator.signal exige kind=question et summary. Pour un choix, indiquez options[{value,label}]. Pour un projet local, indiquez input=project_upload."
+  de-DE: "operator.signal erfordert kind=question und summary. Für eine Auswahl options[{value,label}], für ein lokales Projekt input=project_upload angeben."
+  es-ES: "operator.signal requiere kind=question y summary. Para elegir, proporciona options[{value,label}]. Para solicitar un proyecto local, usa input=project_upload."
+  pt-BR: "operator.signal exige kind=question e summary. Para escolhas, forneça options[{value,label}]. Para solicitar um projeto local, use input=project_upload."
+  ru-RU: "Для operator.signal нужны kind=question и summary. Для выбора передайте options[{value,label}], для запроса локального проекта — input=project_upload."

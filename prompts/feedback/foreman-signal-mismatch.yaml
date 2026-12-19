@@ -1,5 +1,5 @@
 id: foreman.feedback-signal-mismatch
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "问题关联不匹配"
@@ -27,3 +27,10 @@ content:
     请检查原问题的 signalId、选项和请求标识
   en-US: |-
     Check the original question’s signalId, options and request identifier.
+  ja-JP: "元の質問の signalId、選択肢、リクエスト識別子を確認してください。"
+  ko-KR: "원래 질문의 signalId, 선택지 및 요청 ID를 확인하세요."
+  fr-FR: "Vérifiez le signalId, les options et l’identifiant de requête de la question initiale."
+  de-DE: "Prüfen Sie signalId, Optionen und Anfragekennung der ursprünglichen Frage."
+  es-ES: "Comprueba signalId, opciones e identificador de solicitud de la pregunta original."
+  pt-BR: "Confira signalId, opções e identificador da solicitação da pergunta original."
+  ru-RU: "Проверьте signalId, варианты и идентификатор запроса исходного вопроса."

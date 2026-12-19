@@ -1,5 +1,5 @@
 id: foreman.feedback-run-incompatible
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 新旧契约不兼容
@@ -27,3 +27,10 @@ content:
     新旧生产单元、端口或验收要求不兼容，或新的主 Machine 尚未就绪。请核对已发布架构。
   en-US: |-
     The old and new units, ports or acceptance requirements are incompatible, or the new primary Machine is not ready. Check the published architecture.
+  ja-JP: "新旧のユニット、ポート、受け入れ条件が非互換か、新しい主 Machine の準備ができていません。公開済みの構成を確認してください。"
+  ko-KR: "이전 및 새 단위, 포트, 인수 조건이 호환되지 않거나 새 기본 Machine이 준비되지 않았습니다. 게시된 아키텍처를 확인하세요."
+  fr-FR: "Les unités, ports ou critères d’acceptation des deux versions sont incompatibles ou la nouvelle Machine principale n’est pas prête. Vérifiez l’architecture publiée."
+  de-DE: "Einheiten, Ports oder Abnahmekriterien der Versionen sind inkompatibel oder die neue primäre Machine ist noch nicht bereit. Prüfen Sie die veröffentlichte Architektur."
+  es-ES: "Las unidades, puertos o criterios de aceptación de ambas versiones son incompatibles o la Machine principal nueva no está lista. Revisa la arquitectura publicada."
+  pt-BR: "As unidades, portas ou condições de aceite das versões são incompatíveis ou a nova Machine principal não está pronta. Confira a arquitetura publicada."
+  ru-RU: "Модули, порты или условия приёмки двух версий несовместимы либо новая основная Machine не готова. Проверьте опубликованную архитектуру."

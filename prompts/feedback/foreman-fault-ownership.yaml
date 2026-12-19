@@ -1,5 +1,5 @@
 id: foreman.feedback-fault-ownership
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "执行故障归属"
@@ -27,3 +27,10 @@ content:
     执行故障由厂长处理。修复后重试原任务，或用 business.run.wait_external 登记复查。
   en-US: |-
     The Foreman owns this execution fault. Retry the original task after repair, or schedule a review with business.run.wait_external.
+  ja-JP: "実行障害は Foreman が担当します。修復後に元のタスクを再試行するか、business.run.wait_external で再確認を予約してください。"
+  ko-KR: "실행 장애는 Foreman이 담당합니다. 복구 후 원래 작업을 재시도하거나 business.run.wait_external 으로 재확인을 예약하세요."
+  fr-FR: "Le Foreman est responsable de cet incident. Relancez la tâche après correction ou planifiez un suivi avec business.run.wait_external."
+  de-DE: "Der Foreman ist für den Ausführungsfehler zuständig. Wiederholen Sie nach der Reparatur die ursprüngliche Aufgabe oder planen Sie mit business.run.wait_external eine Nachprüfung."
+  es-ES: "El Foreman se encarga del fallo. Reintenta la tarea original tras corregirlo o programa una revisión con business.run.wait_external."
+  pt-BR: "O Foreman é responsável pela falha. Repita a tarefa original após o reparo ou agende uma verificação com business.run.wait_external."
+  ru-RU: "За сбой отвечает Foreman. После исправления повторите исходную задачу или назначьте проверку через business.run.wait_external."

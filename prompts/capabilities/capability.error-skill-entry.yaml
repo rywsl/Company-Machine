@@ -1,5 +1,5 @@
 id: capability.error-skill-entry
-version: 1
+version: 2
 metadata:
   role: operator
   name: 技能入口不可用
@@ -29,3 +29,10 @@ content:
     请检查本次工位固定的技能版本、已保存的程序和入口。
   en-US: |-
     Check this attempt's pinned skill version, saved program and entry point.
+  ja-JP: "今回固定されたスキルのバージョン、保存済みのプログラム、エントリーポイントを確認してください。"
+  ko-KR: "이번 시도에 고정된 스킬 버전, 저장된 프로그램 및 진입점을 확인하세요."
+  fr-FR: "Vérifiez la version épinglée de la compétence, le programme enregistré et le point d’entrée de cette tentative."
+  de-DE: "Prüfen Sie die festgelegte Skill-Version, das gespeicherte Programm und den Einstiegspunkt dieses Versuchs."
+  es-ES: "Comprueba la versión fijada de la habilidad, el programa guardado y el punto de entrada de este intento."
+  pt-BR: "Confira a versão fixada da habilidade, o programa salvo e o ponto de entrada desta tentativa."
+  ru-RU: "Проверьте закреплённую версию навыка, сохранённую программу и точку входа этой попытки."

@@ -1,5 +1,5 @@
 id: foreman.feedback-research-read-only
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "结果通知只读"
@@ -27,3 +27,10 @@ content:
     运行结果通知不允许启动外部研究
   en-US: |-
     External research cannot start in a run result notification.
+  ja-JP: "実行結果の通知時に外部調査は開始できません。"
+  ko-KR: "실행 결과 알림에서는 외부 조사를 시작할 수 없습니다."
+  fr-FR: "Une notification de résultat ne permet pas de lancer une recherche externe."
+  de-DE: "Eine Ergebnismeldung erlaubt keine externe Recherche."
+  es-ES: "No puedes iniciar una investigación externa desde una notificación de resultados."
+  pt-BR: "Não é possível iniciar uma pesquisa externa em uma notificação de resultado."
+  ru-RU: "Из уведомления о результате нельзя начинать внешнее исследование."

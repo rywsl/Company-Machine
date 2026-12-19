@@ -1,5 +1,5 @@
 id: foreman.feedback-resource-rebuild
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "原资源申请重建"
@@ -27,3 +27,10 @@ content:
     资源申请轮次只能处理原申请。若主 Machine 绑定已更换，请用 business.run.rebuild 关联原运行、工位和尝试编号。
   en-US: |-
     A resource request turn can handle only its original request. If the primary Machine binding changed, use business.run.rebuild with the original run, UnitRun and attempt.
+  ja-JP: "リソース申請のターンでは元の申請のみ処理できます。主 Machine の関連付けが変わった場合は元の実行、UnitRun、attempt を指定して business.run.rebuild を使ってください。"
+  ko-KR: "리소스 요청 턴에서는 원래 요청만 처리할 수 있습니다. 기본 Machine 바인딩이 바뀌었다면 원래 실행, UnitRun, attempt 로 business.run.rebuild 를 사용하세요."
+  fr-FR: "Ce tour ne traite que sa demande de ressource d’origine. Si la Machine principale a changé, utilisez business.run.rebuild avec l’exécution, le UnitRun et la tentative d’origine."
+  de-DE: "Dieser Durchgang darf nur die ursprüngliche Ressourcenanfrage bearbeiten. Bei geänderter primärer Machine business.run.rebuild mit dem ursprünglichen Lauf, UnitRun und Versuch verwenden."
+  es-ES: "Este turno solo puede resolver la solicitud de recurso original. Si cambió el vínculo de la Machine principal, usa business.run.rebuild con la ejecución, UnitRun e intento originales."
+  pt-BR: "Este turno só pode tratar a solicitação de recurso original. Se o vínculo da Machine principal mudou, use business.run.rebuild com a execução, UnitRun e tentativa originais."
+  ru-RU: "В ходе запроса ресурса обрабатывается только исходный запрос. При смене основной Machine вызовите business.run.rebuild с исходным запуском, UnitRun и попыткой."

@@ -1,5 +1,5 @@
 id: foreman.feedback-machine-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "Machine 开发授权"
@@ -27,3 +27,10 @@ content:
     Machine 开发需要当前业务范围内的厂长身份
   en-US: |-
     Machine development requires the Foreman identity within the current business scope.
+  ja-JP: "Machine 開発には現在の業務範囲の Foreman 権限が必要です。"
+  ko-KR: "Machine 개발에는 현재 업무 범위의 Foreman 역할이 필요합니다."
+  fr-FR: "Le développement d’une Machine requiert le rôle Foreman dans le périmètre métier actuel."
+  de-DE: "Machine-Entwicklung erfordert die Foreman-Rolle im aktuellen Geschäftsbereich."
+  es-ES: "Para desarrollar una Machine necesitas el rol de Foreman en el ámbito de negocio actual."
+  pt-BR: "Desenvolver uma Machine exige a função Foreman no escopo atual do negócio."
+  ru-RU: "Для разработки Machine требуется роль Foreman в текущей области бизнеса."

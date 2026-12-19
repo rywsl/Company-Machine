@@ -1,5 +1,5 @@
 id: foreman.feedback-run-unchanged
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 主 Machine 未更换
@@ -27,3 +27,10 @@ content:
     主 Machine 尚未更换。请在发布并绑定新的主 Machine 后重建，同一版本的执行故障可使用原运行重试。
   en-US: |-
     The primary Machine has not changed. Rebuild only after publishing and binding a new primary Machine. For an execution fault on the same version, retry the original run.
+  ja-JP: "主 Machine は変わっていません。新しい主 Machine を公開して関連付けてから再構築します。同一バージョンの障害は元の実行を再試行してください。"
+  ko-KR: "기본 Machine이 바뀌지 않았습니다. 새 기본 Machine을 게시하고 연결한 후에만 재구성하세요. 같은 버전의 장애는 원래 실행을 재시도하세요."
+  fr-FR: "La Machine principale est inchangée. Ne reconstruisez qu’après publication et liaison d’une nouvelle Machine principale. Pour un incident sur la même version, relancez l’exécution initiale."
+  de-DE: "Die primäre Machine ist unverändert. Erst nach Veröffentlichung und Bindung einer neuen primären Machine neu aufbauen. Bei einem Fehler derselben Version den ursprünglichen Lauf wiederholen."
+  es-ES: "La Machine principal no ha cambiado. Reconstruye solo después de publicar y vincular una nueva. Si falla la misma versión, reintenta la ejecución original."
+  pt-BR: "A Machine principal não mudou. Reconstrua só após publicar e vincular uma nova. Para falha na mesma versão, repita a execução original."
+  ru-RU: "Основная Machine не изменилась. Пересборка допустима только после публикации и привязки новой. При сбое той же версии повторите исходный запуск."

@@ -1,5 +1,5 @@
 id: foreman.feedback-capability-name
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "能力查询参数"
@@ -27,3 +27,10 @@ content:
     请提供已登记的操作名或有效前缀
   en-US: |-
     Provide a registered operation name or a valid prefix.
+  ja-JP: "登録済みの操作名か有効な接頭辞を指定してください。"
+  ko-KR: "등록된 작업 이름이나 유효한 접두사를 입력하세요."
+  fr-FR: "Indiquez une opération enregistrée ou un préfixe valide."
+  de-DE: "Registrierten Vorgangsnamen oder gültiges Präfix angeben."
+  es-ES: "Indica una operación registrada o un prefijo válido."
+  pt-BR: "Informe uma operação registrada ou um prefixo válido."
+  ru-RU: "Укажите зарегистрированное имя операции или допустимый префикс."

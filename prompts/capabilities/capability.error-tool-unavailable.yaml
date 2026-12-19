@@ -1,5 +1,5 @@
 id: capability.error-tool-unavailable
-version: 1
+version: 2
 metadata:
   role: operator
   name: 缺少暂存目录
@@ -29,3 +29,10 @@ content:
     本次尝试没有产物暂存目录。
   en-US: |-
     No product staging directory is available for this attempt.
+  ja-JP: "この試行では成果物の一時ディレクトリを利用できません。"
+  ko-KR: "이번 시도에는 결과물 임시 디렉터리가 없습니다."
+  fr-FR: "Aucun répertoire de préparation des livrables disponible pour cette tentative."
+  de-DE: "Kein Bereitstellungsverzeichnis für die Ergebnisse dieses Versuchs verfügbar."
+  es-ES: "No hay directorio de preparación de productos para este intento."
+  pt-BR: "Não há diretório temporário de resultados nesta tentativa."
+  ru-RU: "Для этой попытки нет каталога подготовки результатов."

@@ -1,5 +1,5 @@
 id: foreman.feedback-verification-format
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "故障验证参数"
@@ -27,3 +27,10 @@ content:
     verificationFor 仅用于 debug 模式，须提供 runId、unitRunId 和正整数 attempt
   en-US: |-
     Use verificationFor only in debug mode. Supply runId, unitRunId and a positive integer attempt.
+  ja-JP: "verificationFor は debug モード専用です。runId、unitRunId と正の整数 attempt を指定してください。"
+  ko-KR: "verificationFor 은 debug 모드에서만 사용하세요. runId, unitRunId 및 양의 정수 attempt 를 제공하세요."
+  fr-FR: "Utilisez verificationFor uniquement en mode debug. Indiquez runId, unitRunId et un entier positif pour attempt."
+  de-DE: "verificationFor nur im Modus debug verwenden. runId, unitRunId und eine positive ganze Zahl für attempt angeben."
+  es-ES: "Usa verificationFor solo en modo debug. Indica runId, unitRunId y un entero positivo para attempt."
+  pt-BR: "Use verificationFor somente no modo debug. Forneça runId, unitRunId e um inteiro positivo para attempt."
+  ru-RU: "Используйте verificationFor только в режиме debug. Передайте runId, unitRunId и положительное целое attempt."

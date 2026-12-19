@@ -1,5 +1,5 @@
 id: foreman.feedback-run-input-invalid
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 原始输入无法重放
@@ -27,3 +27,10 @@ content:
     原始输入缺失、已失效或无法按原端口绑定，请核对物料与输入契约。
   en-US: |-
     The original inputs are missing, expired or cannot bind to the original ports. Check the materials and input contract.
+  ja-JP: "元の入力がないか、期限切れか、元のポートに関連付けられません。素材と入力契約を確認してください。"
+  ko-KR: "원래 입력이 없거나 만료되었거나 원래 포트에 연결할 수 없습니다. 자재와 입력 계약을 확인하세요."
+  fr-FR: "Les entrées d’origine sont absentes, expirées ou incompatibles avec les ports initiaux. Vérifiez les ressources et le contrat d’entrée."
+  de-DE: "Die ursprünglichen Eingaben fehlen, sind abgelaufen oder passen nicht zu den ursprünglichen Ports. Prüfen Sie Materialien und Eingabevertrag."
+  es-ES: "Las entradas originales faltan, han caducado o no se pueden vincular a los puertos originales. Revisa los materiales y el contrato de entrada."
+  pt-BR: "As entradas originais faltam, expiraram ou não podem ser vinculadas às portas originais. Confira os materiais e o contrato de entrada."
+  ru-RU: "Исходные данные отсутствуют, устарели или не привязываются к исходным портам. Проверьте материалы и входной контракт."

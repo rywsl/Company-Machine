@@ -1,5 +1,5 @@
 id: foreman.feedback-run-inputs
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "运行物料参数"
@@ -27,3 +27,10 @@ content:
     inputs 须为物料引用字符串数组。请将表单键值对象放入 parameters，并用 business.run.parameters 查询字段。
   en-US: |-
     Use an array of material reference strings for inputs. Put form values in the parameters object and look up fields with business.run.parameters.
+  ja-JP: "inputs は素材参照の文字列配列にします。フォームの値は parameters オブジェクトに入れ、business.run.parameters で項目を確認してください。"
+  ko-KR: "inputs 는 자재 참조 문자열 배열입니다. 양식 값을 parameters 객체에 넣고 business.run.parameters 로 필드를 조회하세요."
+  fr-FR: "Fournissez inputs sous forme de tableau de références textuelles aux ressources. Placez les valeurs du formulaire dans l’objet parameters et consultez les champs via business.run.parameters."
+  de-DE: "Für inputs ein Array aus Materialreferenzen als Zeichenfolgen verwenden. Formularwerte im Objekt parameters übergeben und Felder mit business.run.parameters abrufen."
+  es-ES: "Usa en inputs una matriz de referencias de material como cadenas. Pon los valores del formulario en el objeto parameters y consulta los campos con business.run.parameters."
+  pt-BR: "Use em inputs uma lista de referências textuais de materiais. Coloque os valores do formulário no objeto parameters e consulte os campos com business.run.parameters."
+  ru-RU: "В inputs передайте массив строковых ссылок на материалы. Значения формы передайте в объекте parameters. Поля запросите через business.run.parameters."

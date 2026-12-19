@@ -1,5 +1,5 @@
 id: foreman.feedback-experience-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "经验写入范围"
@@ -27,3 +27,10 @@ content:
     当前轮次只允许查询经验
   en-US: |-
     This turn can only read experience records.
+  ja-JP: "このターンでは経験記録の参照だけが可能です。"
+  ko-KR: "이번 턴에는 경험 기록만 읽을 수 있습니다."
+  fr-FR: "Ce tour permet seulement de consulter les retours d’expérience."
+  de-DE: "In diesem Durchgang dürfen nur Erfahrungsberichte gelesen werden."
+  es-ES: "En este turno solo puedes consultar registros de experiencia."
+  pt-BR: "Neste turno só é possível ler registros de experiência."
+  ru-RU: "В этом ходе доступно только чтение записей об опыте."

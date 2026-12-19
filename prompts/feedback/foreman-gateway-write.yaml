@@ -1,5 +1,5 @@
 id: foreman.feedback-gateway-write
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "写入共享端口"
@@ -27,3 +27,10 @@ content:
     请提供 sharedPort，传 null 可关闭共享监听
   en-US: |-
     Provide sharedPort. Set it to null to disable the shared listener.
+  ja-JP: "sharedPort を指定し、共有リスナーを無効にするには null を渡してください。"
+  ko-KR: "sharedPort 를 지정하세요. 공유 리스너를 끄려면 null 을 전달하세요."
+  fr-FR: "Indiquez sharedPort. La valeur null désactive l’écoute partagée."
+  de-DE: "Geben Sie sharedPort an. Mit null deaktivieren Sie den gemeinsamen Listener."
+  es-ES: "Indica sharedPort. Usa null para desactivar la escucha compartida."
+  pt-BR: "Informe sharedPort. Use null para desativar a escuta compartilhada."
+  ru-RU: "Укажите sharedPort. Значение null отключает общий слушатель."

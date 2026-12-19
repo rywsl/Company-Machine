@@ -1,5 +1,5 @@
 id: foreman.feedback-research-policy
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "研究访问策略"
@@ -27,3 +27,10 @@ content:
     停止此来源并遵守公开地址策略
   en-US: |-
     Stop using this source and follow the public address policy.
+  ja-JP: "この情報源の使用をやめ、公開アドレスのポリシーに従ってください。"
+  ko-KR: "이 출처 사용을 중단하고 공개 주소 정책을 따르세요."
+  fr-FR: "Cessez d’utiliser cette source et respectez la politique des adresses publiques."
+  de-DE: "Nutzen Sie diese Quelle nicht weiter und beachten Sie die Richtlinie für öffentliche Adressen."
+  es-ES: "Deja de usar esta fuente y respeta la política de direcciones públicas."
+  pt-BR: "Pare de usar esta fonte e siga a política de endereços públicos."
+  ru-RU: "Прекратите работу с этим источником и соблюдайте правила публичных адресов."

@@ -1,5 +1,5 @@
 id: foreman.feedback-project-publish
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "发布项目源码"
@@ -27,3 +27,10 @@ content:
     发布需要当前轮范围内的项目、工作区源码目录与有效的来源参数
   en-US: |-
     Publishing requires an in-scope project, a workspace source directory and valid source parameters.
+  ja-JP: "公開には対象範囲内のプロジェクト、ワークスペースのソースディレクトリ、有効なソース引数が必要です。"
+  ko-KR: "게시하려면 범위 내 프로젝트, 작업 공간의 소스 디렉터리 및 유효한 소스 매개변수가 필요합니다."
+  fr-FR: "La publication exige un projet autorisé, un répertoire source de l’espace de travail et des paramètres source valides."
+  de-DE: "Die Veröffentlichung erfordert ein zulässiges Projekt, ein Quellverzeichnis im Arbeitsbereich und gültige Quellparameter."
+  es-ES: "Publicar requiere un proyecto del ámbito actual, un directorio fuente del espacio de trabajo y parámetros de origen válidos."
+  pt-BR: "A publicação exige projeto no escopo, diretório de código na área de trabalho e parâmetros de origem válidos."
+  ru-RU: "Для публикации нужны проект в рамках хода, каталог исходного кода в рабочей области и допустимые параметры источника."

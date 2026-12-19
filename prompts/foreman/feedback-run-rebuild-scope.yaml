@@ -1,5 +1,5 @@
 id: foreman.feedback-run-rebuild-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 运行重建权限不足
@@ -30,3 +30,10 @@ content:
     只能由当前故障或资源申请轮次重建关联运行
   en-US: |-
     Only the current fault or resource request turn may rebuild the associated run.
+  ja-JP: "関連する実行を再構築できるのは現在の障害対応またはリソース申請のターンだけです。"
+  ko-KR: "현재 장애 또는 리소스 요청 턴에서만 관련 실행을 재구성할 수 있습니다."
+  fr-FR: "Seul le tour actuel d’incident ou de demande de ressource peut reconstruire l’exécution associée."
+  de-DE: "Nur der aktuelle Störungs- oder Ressourcendurchgang darf den zugehörigen Lauf neu aufbauen."
+  es-ES: "Solo el turno actual de fallo o solicitud de recursos puede reconstruir la ejecución vinculada."
+  pt-BR: "Somente o turno atual de falha ou solicitação de recurso pode reconstruir a execução vinculada."
+  ru-RU: "Пересобрать связанный запуск можно только в текущем ходе обработки сбоя или запроса ресурса."

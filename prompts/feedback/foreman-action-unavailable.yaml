@@ -1,5 +1,5 @@
 id: foreman.feedback-action-unavailable
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "处理轮次不可重试"
@@ -27,3 +27,10 @@ content:
     该工位当前没有可重试的厂长处理轮次
   en-US: |-
     This Operator has no Foreman handling turn eligible for retry.
+  ja-JP: "この Operator には再試行できる Foreman の処理ターンがありません。"
+  ko-KR: "이 Operator에는 재시도할 수 있는 Foreman 처리 턴이 없습니다."
+  fr-FR: "Aucun tour du Foreman ne peut être relancé pour cet Operator."
+  de-DE: "Für diesen Operator kann derzeit kein Foreman-Durchgang wiederholt werden."
+  es-ES: "No hay ningún turno de Foreman que se pueda reintentar para este Operator."
+  pt-BR: "Não há turno do Foreman que possa ser repetido para este Operator."
+  ru-RU: "У этого Operator нет хода Foreman, который можно повторить."

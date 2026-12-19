@@ -1,5 +1,5 @@
 id: foreman.feedback-rebuild-receipt
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "重建回执缺失"
@@ -27,3 +27,10 @@ content:
     重建回执缺少原尝试、新运行或业务图标识，须先核对运行记录。
   en-US: |-
     The rebuild receipt lacks the original attempt, new run or business graph identifier. Check the run records first.
+  ja-JP: "再構築の応答に元の試行、新しい実行または業務グラフの識別子がありません。先に実行記録を確認してください。"
+  ko-KR: "재구성 영수증에 원래 시도, 새 실행 또는 업무 그래프의 식별자가 없습니다. 실행 기록부터 확인하세요."
+  fr-FR: "Le reçu de reconstruction ne contient pas l’identifiant de la tentative initiale, de la nouvelle exécution ou du graphe métier. Vérifiez d’abord les exécutions."
+  de-DE: "Im Neuaufbaubeleg fehlt die Kennung des ursprünglichen Versuchs, des neuen Laufs oder des Geschäftsgraphen. Prüfen Sie zuerst die Läufe."
+  es-ES: "Falta el identificador del intento original, de la nueva ejecución o del grafo de negocio en el recibo de reconstrucción. Revisa primero los registros."
+  pt-BR: "Falta no recibo de reconstrução o identificador da tentativa original, da nova execução ou do grafo de negócio. Confira primeiro os registros."
+  ru-RU: "В квитанции пересборки нет идентификатора исходной попытки, нового запуска или графа процесса. Сначала проверьте записи запусков."

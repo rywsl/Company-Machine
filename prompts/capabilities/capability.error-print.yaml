@@ -1,5 +1,5 @@
 id: capability.error-print
-version: 1
+version: 2
 metadata:
   role: operator
   name: PDF 渲染失败
@@ -29,3 +29,10 @@ content:
     无法生成 PDF，请检查本次尝试的暂存文件与 Chrome 环境。
   en-US: |-
     Could not generate the PDF. Check the staged files and Chrome environment for this attempt.
+  ja-JP: "PDF を生成できませんでした。今回の一時ファイルと Chrome 環境を確認してください。"
+  ko-KR: "PDF를 생성할 수 없습니다. 이번 시도의 임시 파일과 Chrome 환경을 확인하세요."
+  fr-FR: "Création du PDF impossible. Vérifiez les fichiers préparés et l’environnement Chrome de cette tentative."
+  de-DE: "PDF-Erstellung fehlgeschlagen. Prüfen Sie die bereitgestellten Dateien und die Chrome-Umgebung dieses Versuchs."
+  es-ES: "No se pudo generar el PDF. Comprueba los archivos preparados y el entorno de Chrome de este intento."
+  pt-BR: "Não foi possível gerar o PDF. Confira os arquivos preparados e o ambiente do Chrome desta tentativa."
+  ru-RU: "Не удалось создать PDF. Проверьте подготовленные файлы и среду Chrome для этой попытки."
