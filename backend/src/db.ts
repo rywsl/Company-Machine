@@ -56,7 +56,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
-import type { StateDatabase } from "./state-database";
+import { fenceLocalWrites, type StateDatabase } from "./state-database";
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
 import { assertPublicationResources, checkPublicationAuthority, localCatalog, previousPublication, publicationAuthority, publicationForRun, publicationWrites, type PublicationRequest } from "./production-releases";
 import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
@@ -234,7 +234,14 @@ const dueDelivery = `((status='queued' AND (next_attempt_at IS NULL OR next_atte
   OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))`;
 
 export class SqliteStore {
-  readonly db: StateDatabase;
+  private connection:StateDatabase;
+  get db(){return this.connection;}
+  private writable?:()=>boolean;
+  fenceWrites(writable:()=>boolean){
+    if(this.writable)throw new Error("Writer authority is already bound");
+    this.writable=writable;
+    this.connection=fenceLocalWrites(this.connection,writable);
+  }
   readonly legacy?: StateDatabase;
   private readonly bridgeLegacy: boolean;
   private readonly deliveryWriters = new Set<(event: Event) => void>();
@@ -249,10 +256,10 @@ export class SqliteStore {
   ) {
     this.clock = options.clock ?? new SystemClock();
     this.uuid = options.uuid ?? randomUuid;
-    if (options.database) this.db = options.database;
+    if (options.database) this.connection = options.database;
     else {
       if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
-      this.db = new ManagedDatabase(dbPath, { create: true });
+      this.connection = new ManagedDatabase(dbPath, { create: true });
       this.db.exec("PRAGMA busy_timeout = 5000");
       this.db.exec("PRAGMA journal_mode = WAL");
     }
@@ -2542,6 +2549,7 @@ export class SqliteStore {
   }
 
   ownsRunningUnitRun(id: string, token: string): boolean {
+    if(this.writable&&!this.writable())return false;
     return Boolean(this.db.query(`
       SELECT 1 FROM unit_runs AS unit JOIN unit_run_owners AS owner ON owner.unit_run_id=unit.id
       WHERE unit.id=? AND unit.status='running' AND owner.token=? AND (unit.error IS NULL OR unit.error<>'project-secret-updated')
@@ -4366,6 +4374,7 @@ export class SqliteStore {
   }
 
   ownsForemanClaim(id: string, claimToken: string, executionPlanId?: string): boolean {
+    if(this.writable&&!this.writable())return false;
     if (executionPlanId !== undefined) return Boolean(this.db.query(`SELECT t.id FROM foreman_outbox t
       JOIN foreman_plans p ON p.execution_id=t.id WHERE t.id=? AND t.status='claimed' AND t.claim_token=?
       AND p.id=? AND p.status='executing'`).get(id, claimToken, executionPlanId));

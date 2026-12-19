@@ -12,6 +12,9 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 实现：`backend/src/storage-openbao.ts#OpenBaoKmsProvider`
 - 实现：`backend/src/storage-migration.ts#migrateStorage`
 - 实现：`backend/src/storage-migration.ts#frozenAuthorityReceipt`
+- 实现：`backend/src/state-database.ts#fenceLocalWrites`
+- 实现：`backend/src/state-database.ts#fenceAsyncWrites`
+- 实现：`backend/src/state-database.ts#readSnapshot`
 - 实现：`tools/management-cutover.ts#acceptAuthority`
 - 实现：`backend/src/management-retention.ts#collectManagementRoots`
 - 实现：`backend/src/management-retention.ts#managementRetention`
@@ -42,6 +45,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 ## 5. 行为
 
 ### 存储与迁移
+
+两个业务仓储在控制面启动时绑定管理权威。SQLite 的独立写操作与即时事务在同一事务内检查代次，异步仓储写入在提供方事务中检查并锁定权威行。组合操作复用同一事务，包含领取、续约、邮箱写入和结果回填。已冻结或失去代次的旧进程不得沿用既有会话令牌提交，查询既有数据与分页快照仍可用。迁移工具使用独立的维护连接。
 
 1. 本地和 S3 都按 SHA-256 发布不可变内容，重复写入相同字节保持幂等。文件传输须核对摘要，大文件分片上传失败应中止。OpenBao 就绪检查还要验证应用令牌。
 2. 迁移取得独占锁并从源事务读取表及适用的目标保护条件。迁移报告 `mao.storage-migration/1` 含来源、目标、各表行数与摘要、对象及密钥引用的数量与摘要。试运行不切换指针。远程来源预检将保护条件和摘要绑定到同一来源事务。
@@ -81,6 +86,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 验收：`backend/tests/storage-cutover.test.ts#frozen storage cutover preserves Foreman history and CAS, renews authority and invalidates host and Git grants`
 - 验收：`backend/tests/storage-cutover.test.ts#split migration preserves distinct typed rows and refuses conflicting schemas, keys and constraints`
 - 验收：`backend/tests/storage-cutover.test.ts#remote migration blocks unstaged history, missing objects, vault collisions and concurrent source changes`
+- 验收：`backend/tests/legacy-authority.test.ts#legacy stores reject already claimed Foreman callbacks after freeze and activation while preserving reads`
+- 验收：`backend/tests/legacy-authority.test.ts#one execution authority check covers composed writes without replay or nested provider transactions`
 - 验收：`backend/tests/management-retention.test.ts#offline CAS audit pins revisions, archives, grants and checkpoint evidence while retaining every unclassified byte`
 - 验收：`backend/tests/management-retention.test.ts#CAS audit rejects corrupt tree metadata and dangling heads without deleting objects or creating missing storage`
 - 验收：`backend/tests/storage-providers.test.ts#migration verification failure leaves the active provider pointer untouched`

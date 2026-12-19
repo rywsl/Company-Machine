@@ -1,4 +1,5 @@
 import { assertIdentifier } from "./sql";
+import { FactoryError } from "./legacy/errors";
 
 export interface StateStatement<T = any> {
   all(...params: any[]): T[];
@@ -33,6 +34,74 @@ export interface AsyncStateDatabase {
   query<T = any>(sql: string): AsyncStateStatement<T>;
   transaction<T>(work: (database: AsyncStateDatabase) => Promise<T>): Promise<T>;
   close(): Promise<void>;
+}
+
+// Internal repository SQL only. A DML statement with RETURNING can also use get() or all().
+const reads=(sql:string)=>(/^\s*(SELECT\b|PRAGMA\s+(?:table_info|data_version|index_list|index_info)\b)/i.test(sql)
+  || /^\s*WITH\b/i.test(sql)&& !/\b(?:INSERT|UPDATE|DELETE|REPLACE|MERGE)\b/i.test(sql))
+  && !/;\s*\S/.test(sql);
+const fenced=()=>{throw new FactoryError("MANAGEMENT_FENCED","管理写入已冻结，请先核对恢复点");};
+
+export function fenceLocalWrites(db:StateDatabase,writable:()=>boolean):StateDatabase {
+  let depth=0;
+  function check<T>(work:()=>T):T {
+    if(depth)return work();
+    return db.transaction(()=>{if(!writable())fenced();return work();}).immediate();
+  }
+  return {
+    dialect:db.dialect,
+    close:force=>db.close(force),
+    exec:sql=>reads(sql)?db.exec(sql):check(()=>db.exec(sql)),
+    query<T>(sql:string){
+      const stmt=db.query<T>(sql);
+      if(reads(sql))return stmt;
+      return {run:(...args)=>check(()=>stmt.run(...args)),get:(...args)=>check(()=>stmt.get(...args)),all:(...args)=>check(()=>stmt.all(...args))};
+    },
+    transaction<T>(work:()=>T){
+      const run=()=>db.transaction(()=>{
+        if(!depth&&!writable())fenced();
+        depth++;
+        try{return work();}finally{depth--;}
+      }).immediate();
+      // Deferred read snapshots remain available when frozen. Any DML inside
+      // one still goes through check(), within the existing SQLite snapshot.
+      const deferred=db.transaction(work);
+      return Object.assign(()=>deferred(),{immediate:run});
+    },
+  };
+}
+
+export type WriteGuard=(tx:AsyncStateDatabase)=>Promise<unknown>;
+const snapshots=new WeakMap<AsyncStateDatabase,AsyncStateDatabase>();
+/** Only expose non-mutating statements inside a snapshot, even during recovery. */
+export function readSnapshot<T>(db:AsyncStateDatabase,work:(db:Pick<AsyncStateDatabase,"query"|"dialect">)=>Promise<T>){
+  return (snapshots.get(db)??db).transaction(tx=>work({
+    dialect:tx.dialect,
+    query(sql:string){
+      if(!reads(sql))throw new Error("Read snapshot only");
+      return tx.query(sql);
+    }
+  }));
+}
+export function fenceAsyncWrites(db:AsyncStateDatabase,guard:WriteGuard):AsyncStateDatabase {
+  const write=<T>(work:(tx:AsyncStateDatabase)=>Promise<T>)=>db.transaction(async tx=>{
+    if(tx.dialect==="sqlite")await tx.exec("UPDATE management_authority SET id=id WHERE 0");
+    await guard(tx);
+    return work(tx);
+  });
+  const guarded:AsyncStateDatabase={
+    dialect:db.dialect,
+    close:()=>db.close(),
+    exec:sql=>reads(sql)?db.exec(sql):write(tx=>tx.exec(sql)),
+    query<T>(sql:string){
+      if(reads(sql))return db.query<T>(sql);
+      return {run:(...args)=>write(tx=>tx.query<T>(sql).run(...args)),
+        get:(...args)=>write(tx=>tx.query<T>(sql).get(...args)),all:(...args)=>write(tx=>tx.query<T>(sql).all(...args))};
+    },
+    transaction:write,
+  };
+  snapshots.set(guarded,db);
+  return guarded;
 }
 
 /** Provider-owned schema introspection for Promise-only repositories. */

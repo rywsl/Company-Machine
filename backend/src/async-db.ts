@@ -47,7 +47,7 @@ import { architectureGraph, architectureInputGraph, containsProductionArchitectu
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
-import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
+import { asyncTableColumns, fenceAsyncWrites, readSnapshot, type WriteGuard, type AsyncStateDatabase } from "./state-database";
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
 import { assertPublicationResources, checkPublicationAuthority, providerCatalog, previousPublication, publicationAuthority, publicationForRun, publicationWrites, type PublicationRequest } from "./production-releases";
 import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
@@ -290,7 +290,14 @@ export class AsyncBusinessStore {
   private readonly harnessDirectory?: BusinessStoreOptions["harnessDirectory"];
   private permissionGrantColumn: "grant" | "grant_json" = "grant_json";
 
-  constructor(readonly db: AsyncStateDatabase, options: BusinessStoreOptions = {}) {
+  get db(){return this.connection;}
+  private writeGuard?:WriteGuard;
+  fenceWrites(guard:WriteGuard){
+    if(this.writeGuard)throw new Error("Writer authority is already bound");
+    this.writeGuard=guard;
+    this.connection=fenceAsyncWrites(this.connection,guard);
+  }
+  constructor(private connection: AsyncStateDatabase, options: BusinessStoreOptions = {}) {
     this.graphShadowProvider = options.graphShadowProvider;
     this.harnessDirectory = options.harnessDirectory;
     this.clock = options.clock ?? new SystemClock();
@@ -2078,7 +2085,7 @@ export class AsyncBusinessStore {
 
   async projectAssetWindow(projectIds: string[], limit: number, older?: { createdAt: string; id: string }, filter: AssetFilter = "all") {
     if (!projectIds.length) return { records: [], total: 0, olderCursor: null };
-    return this.db.transaction(async db => {
+    return readSnapshot(this.db, async db => {
       const query = assetWindowQueries(projectIds, limit, older, db.dialect, filter);
       const total = Number((await db.query(query.count).get(...projectIds))!.total);
       const rows = await db.query(query.page).all(...query.params);
@@ -2679,7 +2686,7 @@ export class AsyncBusinessStore {
   }
 
   async businessRunWindow(systemId: string, projectIds: string[] | undefined, window: RunWindow | undefined, withUnits: boolean) {
-    return this.db.transaction(async db => {
+    return readSnapshot(this.db, async db => {
       const query = runWindowQueries(systemId, projectIds, window);
       const runs = (await db.query(query.page).all(...query.params))
         .map(row => ({ ...this.businessRunFromRow(row), units: [] as Pick<UnitRun, "id" | "unitId" | "status">[] }));
@@ -2798,6 +2805,7 @@ export class AsyncBusinessStore {
   }
 
   async ownsUnitRunClaim(id: string, claimId: string): Promise<boolean> {
+    if(this.writeGuard&&!await this.writeGuard(this.db).then(()=>true,()=>false))return false;
     return Boolean(await this.db.query("SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=? AND (error IS NULL OR error<>'project-secret-updated')").get(id, claimId));
   }
 
@@ -4347,6 +4355,7 @@ export class AsyncBusinessStore {
   }
 
   async ownsForemanClaim(id: string, claimToken: string, executionPlanId?: string): Promise<boolean> {
+    if(this.writeGuard&&!await this.writeGuard(this.db).then(()=>true,()=>false))return false;
     if (executionPlanId !== undefined) return Boolean(await this.db.query(`SELECT t.id FROM foreman_outbox t
       JOIN foreman_plans p ON p.execution_id=t.id WHERE t.id=? AND t.status='claimed' AND t.claim_token=?
       AND p.id=? AND p.status='executing'`).get(id, claimToken, executionPlanId));
