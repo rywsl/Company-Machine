@@ -39,8 +39,8 @@ export function localAuthorityGuard(db:StateDatabase) {
   db.transaction(()=>{
     if(!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='management_authority'").get()) {
       db.exec(managementSchema[0]);
-      db.query("INSERT INTO management_authority(id,incarnation,generation,phase,changed_at) VALUES(1,?,1,'active',?)")
-        .run(randomUuid(),Date.now());
+      db.query(`INSERT INTO management_authority(id,incarnation,generation,phase,changed_at)
+        VALUES(1,?,1,'active',CAST((julianday('now')-2440587.5)*86400000 AS INTEGER))`).run(randomUuid());
     }
   }).immediate();
   const read=db.query("SELECT incarnation,generation,phase FROM management_authority WHERE id=1");

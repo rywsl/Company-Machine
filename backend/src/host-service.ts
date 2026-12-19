@@ -1,7 +1,7 @@
 import type { ExecutionPlane } from "./execution-plane";
 import type { ExecutionLedger } from "./execution-ledger";
 import { executionId, hash, record, requireExecution, terminal, type ExecutionSpec } from "./execution-model";
-import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import { canonicalBytes, digestBytes, SystemClock } from "./legacy/foundation";
 import { dbNow, lockSuffix } from "./management-command";
 import type { BlobProvider } from "./providers";
 import type { AsyncStateDatabase } from "./state-database";
@@ -75,12 +75,13 @@ export async function invokeBoundService({ledger,blob,tick,cancel}:Target,input:
   requireExecution(await hostCaller(ledger.options.db,spec),"EXECUTION_FENCED","原请求已失效");
   requireExecution(await blob.put(data,digest)===digest);
   let task=await ledger.submit(spec);
-  let deadline=performance.now()+300_000;
+  const clock=ledger.options.clock??new SystemClock();
+  let deadline=clock.monotonic()+300;
   try {
     while(!terminal.includes(task.state)) {
       signal?.throwIfAborted();
-      if(task.state==="conflict")deadline=performance.now()+300_000;
-      requireExecution(performance.now()<deadline && task.state!=="host_bound" && task.state!=="paused",
+      if(task.state==="conflict")deadline=clock.monotonic()+300;
+      requireExecution(clock.monotonic()<deadline && task.state!=="host_bound" && task.state!=="paused",
         "HOST_SERVICE_UNAVAILABLE","绑定主机尚未完成操作");
       if(task.state==="queued"||task.state==="conflict") {
         const current=await check();
@@ -88,7 +89,7 @@ export async function invokeBoundService({ledger,blob,tick,cancel}:Target,input:
           "EXECUTION_FENCED","原授权已失效");
         if(task.state==="queued")await tick();
       }
-      await new Promise<void>(done=>setTimeout(done,200));
+      await clock.sleep(0.2);
       const updated=await ledger.task(id);
       requireExecution(updated);
       task=updated;
