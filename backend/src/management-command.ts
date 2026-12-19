@@ -147,11 +147,18 @@ export class CommandLedger {
     return writeTransaction(database,async db=>{
       const row=(await db.query<Authority>(authorityQuery+lockSuffix(db)).get())!;
       if (row.phase!=="frozen" || epoch(row)!==expectedEpoch) rejectManagement("MANAGEMENT_FENCED");
-      const id=randomUuid();
+      const id=randomUuid(),now=await dbNow(db);
+      const next=id+"."+(Number(row.generation)+1);
+      // A proven-contiguous primary can adopt an unsent outbox entry. claimEffect still
+      // checks current permissions and payload. Never transfer a live or historical claim.
+      await db.query(`UPDATE management_effects SET authority_epoch=?,updated_at=?
+        WHERE state='authorized' AND authority_epoch=? AND fence=0`).run(next,now,expectedEpoch);
+      await db.query(`UPDATE management_effects SET state='uncertain',updated_at=? WHERE state='dispatching'
+        OR (state='authorized' AND (authority_epoch<>? OR fence<>0))`).run(now,next);
       await db.query("UPDATE management_authority SET incarnation=?,generation=generation+1,phase='active',changed_at=? WHERE id=1")
-        .run(id,await dbNow(db));
+        .run(id,now);
       // Even the caller must reopen its writer before taking any new work.
-      return id+"."+(Number(row.generation)+1);
+      return next;
     });
   }
 

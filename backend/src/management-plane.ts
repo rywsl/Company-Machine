@@ -201,8 +201,11 @@ export class ManagementPlane {
       }
       if(request.method==="POST") {
         const data=await payload(request);
-        if(group==="releases"&&id&&(action==="publish"||action==="rollback")&&this.options.releaseStore)
-          return json(await promoteProductionRelease(await this.options.releaseStore(),id,action,data));
+        if(group==="releases"&&id&&(action==="publish"||action==="rollback")&&this.options.releaseStore) {
+          const result=await promoteProductionRelease(await this.options.releaseStore(),id,action,data,ledger);
+          if(result.error)return json({code:result.error,shadow:result.shadow},409);
+          return json(result);
+        }
         if(group==="recovery"&&id&&(action==="claim"||action==="resolve"))
           return json(await resolveUnitRecovery(ledger,this.options.blob,id,action,data));
         if(group==="workspaces"&&!id)return json(await resources.checkout(data));

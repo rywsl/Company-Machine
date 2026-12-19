@@ -47,6 +47,7 @@
 
 - 验收：`backend/tests/management-core.test.ts#management intent executes once for 1000 requests and rejects identity reuse or revoked access`
 - 验收：`backend/tests/management-core.test.ts#effect and command commit together and uncertain delivery cannot be blindly reclaimed`
+- 验收：`backend/tests/management-core.test.ts#only unsent effects survive a continuous authority handoff and still require current authorization`
 - 验收：`backend/tests/management-core.test.ts#three control instances refuse stale authority after a failover or lost dispatch acknowledgement`
 - 验收：`backend/tests/management-core.test.ts#100 competing workspaces retain every candidate with one arbitration inbox and one valid claim`
 - 验收：`backend/tests/management-core.test.ts#arbitration preserves administrator claims, renews changed reviews and keeps escalated decisions human`

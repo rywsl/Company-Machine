@@ -47,6 +47,22 @@ test("effect and command commit together and uncertain delivery cannot be blindl
   } finally {await db.close();}
 });
 
+test("only unsent effects survive a continuous authority handoff and still require current authorization",async()=>{
+  const db=open(),ledger=new CommandLedger(db);
+  try {
+    const {result:id}=await ledger.run(cmd,async ctx=>({result:await ctx.effect(spec)}));
+    const {epoch}=await ledger.status();
+    await ledger.freeze(epoch);
+    const next=await ledger.activateNewAuthority(epoch,{oldWriterIsolated:true,continuityVerified:true});
+    await expect(ledger.claimEffect(id,spec,async()=>{})).rejects.toMatchObject({code:"MANAGEMENT_FENCED"});
+    const active=new CommandLedger(db);
+    await expect(active.claimEffect(id,spec,async()=>{throw Error("revoked");})).rejects.toThrow("revoked");
+    const claim=await active.claimEffect(id,spec,async()=>{});
+    expect(claim).toMatchObject({epoch:next,fence:1});
+    await active.finishEffect(claim,"confirmed","receipt:fixture");
+  } finally {await db.close();}
+});
+
 test("three control instances refuse stale authority after a failover or lost dispatch acknowledgement",async()=>{
   const tmp=mkdtempSync(join(tmpdir(),"mao-epoch-"));
   const stores=Array.from({length:3},()=>open(join(tmp,"state.db")));
