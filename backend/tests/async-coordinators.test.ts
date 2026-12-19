@@ -8,6 +8,7 @@ import { businessResourceRoutes, recoverBusinessResourceWaits } from "../src/bus
 import { AsyncForemanCoordinator, AsyncOperatorCoordinator, executeAsyncMachine } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
 import { ExecutionLedger } from "../src/execution-ledger";
+import { objectiveLogin } from "../src/foreman-host";
 import { createForemanConversation, foremanDirectories } from "../src/foreman-sessions";
 import { FakeClock } from "../src/legacy/foundation";
 import { LocalProvider } from "../src/legacy/sandbox";
@@ -1318,7 +1319,14 @@ test("HA native login requires two live approvals, limits claims and rejects ano
     expect(resources).toHaveLength(2);
     for(const approval of resources)await peer.bind({...approval,hostId:"A",kind:"harness",limit:1,expiresAt:clock.now().getTime()+90000});
     expect(await claim(b,first)).toBeUndefined();
+    const evidence=()=>a.transaction(tx=>objectiveLogin(a,tx,profile,"factory",new Date(Date.now()+60_000).toISOString()));
+    const slot=await evidence();
+    expect(await slot?.valid()).toBe(true);
+    expect(await claim(a,first)).toBeUndefined();
+    await slot?.release();
+    expect(await slot?.valid()).toBe(false);
     expect((await claim(a,first))?.execution.origin?.hostId).toBe("A");
+    expect(await evidence()).toBeUndefined();
     expect(await claim(a,other)).toBeUndefined();
     await a.replyForemanMessage(first,"done",{},"claim"+first,"applied");
     expect(await claim(a,other)).toBeDefined();

@@ -7,6 +7,10 @@
 ## 2. 依赖
 
 - 实现：`backend/src/objective-closeout.ts#OfflineObjectiveCloseout`
+- 实现：`backend/src/foreman-host.ts#objectiveLogin`
+- 实现：`backend/src/objective-worker.ts#OfflineObjectiveWorkers`
+- 实现：`backend/src/objective-dispatch.ts#ObjectiveTaskDispatchStore`
+- 实现：`backend/src/objective-plan-store.ts#commitObjectivePlan`
 - 实现：`backend/src/async-server.ts#createAsyncApp`
 - 实现：`backend/src/objective-evaluation.ts#evaluateObjectiveContract`
 - 实现：`backend/src/objective-source-closure.ts#inspectObjectiveSourceClosure`
@@ -25,6 +29,8 @@
 
 ## 5. 行为
 
+HA 下原生目标规划和证据选择需要厂长在本机的登录授权。Registry Worker 使用独立的 `login:worker:<Agent 键>`，按完整版本、运行时和目标 ID 核验。授权或容量缺失时不领取、不消耗尝试。证据选择与普通厂长轮次共用登录并发额度，Worker 按自身登录额度执行。目标计划落库、Worker 开单和收尾提交时重新校验。恢复后不迁移原生登录。隔离的离线容器和非 HA 部署保留原有规则。
+
 1. 按本周期事件水位、派工、运行、工位、最终尝试和输入输出核验证据。不能把缓存命中、旧运行或调用者声明的成功当作本轮执行。
 2. 任务失败可在选择证据前确定失败。Job 成功仍需满足契约断言。有效结算同时更新周期和预算预留。失效的结算领取可以回收，最多尝试 3 次。
 3. 迁移检查沿历史证据核对冻结内容并报告未解析的资源提供方。来源释放与目的端接纳独立记录，恢复按代次核对接受者。
@@ -36,6 +42,8 @@
 不可信证据报 `OBJECTIVE_EVIDENCE_INVALID`，标准或 Registry 上下文变化报 `ASSET_CONTEXT_STALE`。无法验证的选择结果保留执行中周期，受限重试，不能记作验收通过。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/objective-worker.test.ts#HA native Objective waits for separate planning, Registry Worker and evidence permissions before claiming work`
 
 - 验收：`backend/tests/objective-evaluation.test.ts#objective evaluation uses the bound job and its measured facts, and rejects stale, forged or cached evidence`
 - 验收：`backend/tests/objective-evaluation.test.ts#offline objective closeout reclaims an expired selector and closes the cycle and reservation together`

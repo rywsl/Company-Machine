@@ -261,7 +261,8 @@ export class ObjectiveTaskDispatchStore {
     return { row, assignment, deadline };
   }
 
-  async claim(snapshot: Snapshot, messageId: string, owner: string, leaseSeconds: number): Promise<ObjectiveWorkerClaim | undefined> {
+  async claim(snapshot: Snapshot, messageId: string, owner: string, leaseSeconds: number,
+    authorize?: (db:AsyncStateDatabase,assignment:Assignment,until:string)=>Promise<boolean>): Promise<ObjectiveWorkerClaim | undefined> {
     if (!owner.trim() || owner.length > 128 || !Number.isSafeInteger(leaseSeconds) || leaseSeconds <= 0) forbidden(messageId, "invalid-owner-or-lease");
     return objectiveWrite(this.db, async (db) => {
       const { row, assignment, deadline } = await this.readAssignment(db, snapshot, messageId);
@@ -271,6 +272,7 @@ export class ObjectiveTaskDispatchStore {
       const generation = Number(row.generation) + 1;
       if (!Number.isSafeInteger(generation) || now >= deadline) forbidden(messageId, "invalid-generation-or-deadline");
       const claimUntil = utcIso(new Date(Math.min(now + leaseSeconds * 1_000, deadline)));
+      if(authorize&&!await authorize(db,assignment,claimUntil))return;
       await db.query("UPDATE objective_dispatches SET state='claimed',owner=?,generation=?,claim_until=? WHERE message_id=?")
         .run(owner, generation, claimUntil, messageId);
       const turnId = messageId + "/" + generation;
@@ -329,8 +331,9 @@ export class ObjectiveTaskDispatchStore {
     }
   }
 
-  async startRun(snapshot: Snapshot, claim: ObjectiveWorkerClaim, request: RunRequest) {
+  async startRun(snapshot: Snapshot, claim: ObjectiveWorkerClaim, request: RunRequest, authorized?:(db:AsyncStateDatabase)=>Promise<boolean>) {
     return this.withClaim(snapshot, claim, async (db, assignment) => {
+      if(authorized&&!await authorized(db))leaseLost(assignment.message_id,claim.owner,claim.generation);
       const { task, cycle_id: cycleId, task_id: taskId } = assignment;
       if ((request.cycleId !== undefined && request.cycleId !== cycleId) || (request.taskId !== undefined && request.taskId !== taskId)
         || !taskIdPattern.test(request.requestKey)) forbidden(cycleId, "run-request-context-mismatch");

@@ -802,7 +802,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           objectiveWorkers ??= new OfflineObjectiveWorkers({ store: business, dispatches: objectiveDispatches,
             root: asyncRoot, blob: storage.blob, ensureRuntime, enabled: objectiveEnabled,
             cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn });
-          objectiveCloseout ??= await OfflineObjectiveCloseout.open({ store: business, selectEvidence: async (_snapshot, request, signal) => {
+          objectiveCloseout ??= await OfflineObjectiveCloseout.open({ store: business, selectEvidence: async (_snapshot, request, signal,login) => {
             const currentProfile = (await business.listHarnessProfiles()).find((item) => item.role === "foreman");
             if (!currentProfile || !(isOfflineObjectiveProfile(currentProfile) || isLocalObjectiveProfile(currentProfile)) || offlineObjectiveProfileDigest(currentProfile) !== request.foreman_profile_digest
               || !await objectiveEnabled()) throw new FactoryError("ASSET_CONTEXT_STALE", "目标收尾的 Foreman 配置已变化", { id: request.cycle_id });
@@ -812,6 +812,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             try {
               signal.throwIfAborted();
               await turn.wait(ensureRuntime());
+              if (business.harnessHost && isLocalObjectiveProfile(currentProfile) && !await login?.valid())
+                throw new FactoryError("ASSET_NOT_AUTHORIZED","目标收尾缺少本机登录授权");
               return await runOfflineObjectiveHarness(turn, currentProfile, canonicalJson(request),
                 renderPrompt("foreman.objective-evidence", getActivePlatformSettings(env).promptLocale), { ...options, factoryRoot: asyncRoot });
             } finally {

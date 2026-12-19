@@ -1,4 +1,6 @@
 import type { AsyncBusinessStore } from "./async-db";
+import { objectiveLogin, type ObjectiveLogin } from "./foreman-host";
+import { isLocalObjectiveProfile } from "./objective-discovery";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, randomUuid, utcIso } from "./legacy/foundation";
 import type { Snapshot } from "./legacy/snapshot";
@@ -26,12 +28,12 @@ export type ObjectiveCloseoutRequest = {
 
 type Options = {
   store: AsyncBusinessStore;
-  selectEvidence: (snapshot: Snapshot, request: ObjectiveCloseoutRequest, signal: AbortSignal) => Promise<unknown>;
+  selectEvidence: (snapshot: Snapshot, request: ObjectiveCloseoutRequest, signal: AbortSignal, login?:ObjectiveLogin) => Promise<unknown>;
 };
 type Cycle = {
   id: string; objective_id: string; asset_id: string; plan_asset: string; context: string; created_at: string; grant_json: string;
 };
-type Claim = Cycle & { generation: number; claim_until: string };
+type Claim = Cycle & { generation: number; claim_until: string; login?:ObjectiveLogin };
 type Result = { state: "completed" | "failed"; checks: unknown[]; evidence: Evaluation["evidence"]; reason: string };
 
 const leaseSeconds = 610;
@@ -127,11 +129,20 @@ export class OfflineObjectiveCloseout {
       const generation = Number(prior?.generation ?? 0) + 1;
       if (!Number.isSafeInteger(generation)) throw new Error("objective closeout generation exhausted");
       const claim_until = utcIso(new Date(deadline));
+      let login:ObjectiveLogin;
+      if(store.harnessHost) {
+        const profile=(await store.listHarnessProfiles(db)).find(item=>item.role==="foreman");
+        if(!profile)return;
+        if(isLocalObjectiveProfile(profile)) {
+          login=await objectiveLogin(store,db,profile,"factory",claim_until);
+          if(!login)return;
+        }
+      }
       if (prior) await db.query("UPDATE objective_closeout_claims SET owner=?,generation=?,claim_until=? WHERE cycle_id=?")
         .run(this.owner, generation, claim_until, cycle.id);
       else await db.query("INSERT INTO objective_closeout_claims(cycle_id,owner,generation,claim_until) VALUES (?,?,?,?)")
         .run(cycle.id, this.owner, generation, claim_until);
-      return { ...cycle, generation, claim_until };
+      return { ...cycle, generation, claim_until, login };
     });
   }
 
@@ -188,7 +199,8 @@ export class OfflineObjectiveCloseout {
 
   private async run(snapshot: Snapshot, controller: AbortController) {
     const claim = await this.claim(snapshot);
-    if (!claim || controller.signal.aborted) return;
+    if (!claim || controller.signal.aborted) return claim?.login?.release();
+    claim.login?.watch(()=>controller.abort());
     const remaining = Date.parse(claim.claim_until) - this.options.store.clock.now().getTime();
     const deadline = setTimeout(() => controller.abort(), Math.max(0, remaining));
     let request: ObjectiveCloseoutRequest | undefined;
@@ -203,12 +215,12 @@ export class OfflineObjectiveCloseout {
         stale = true;
       }
       if (request && !controller.signal.aborted) {
-        try { evidence = await this.options.selectEvidence(snapshot, request, controller.signal); }
+        try { evidence = await this.options.selectEvidence(snapshot, request, controller.signal, claim.login); }
         catch { reason = "objective-evidence-selection-failed"; }
       }
       if (controller.signal.aborted) return;
       await this.finish(snapshot, claim, evidence, reason, stale);
-    } finally { clearTimeout(deadline); }
+    } finally { clearTimeout(deadline); await claim.login?.release(); }
   }
 
   private async finish(snapshot: Snapshot, claim: Claim, selection: unknown, noEvidenceReason: string, stale: boolean) {
@@ -226,6 +238,7 @@ export class OfflineObjectiveCloseout {
           AND lease.owner=? AND lease.generation=? AND lease.claim_until=? AND lease.claim_until>?
       `).get(claim.id, this.owner, claim.generation, claim.claim_until, at);
       if (!current || current.plan_asset !== claim.plan_asset || current.context !== claim.context || leaseDeadline(current) <= now.getTime()) return;
+      if(claim.login&&!await claim.login.valid(db))return;
       let result = failure(noEvidenceReason);
       if (!epochUnchanged || stale) {
         stale = true;

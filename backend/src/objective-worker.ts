@@ -1,6 +1,7 @@
 import type { AcpSpawn } from "./acp";
 import { runOfflineObjectiveHarness } from "./async-coordinators";
 import type { AsyncBusinessStore, AsyncHarnessProfile } from "./async-db";
+import { objectiveLogin, type ObjectiveLogin } from "./foreman-host";
 import { withActiveAssetSnapshot } from "./asset-cli";
 import { resolveOfficialHarness, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
@@ -61,20 +62,30 @@ export class OfflineObjectiveWorkers {
     await this.options.ensureRuntime();
     if (this.closed || !await enabled()) return;
     await withActiveAssetSnapshot(store.db, blob, root, async (snapshot) => {
-      const claim = await dispatches.claim(snapshot, id, this.owner, leaseSeconds);
-      if (!claim || this.closed) return;
+      let login:ObjectiveLogin, pinned:AsyncHarnessProfile|undefined;
+      const claim = await dispatches.claim(snapshot, id, this.owner, leaseSeconds, store.harnessHost ? async(db,assignment,until)=>{
+        const planner=(await store.listHarnessProfiles(db)).find(item=>item.role==="foreman");
+        if(!planner)return false;
+        pinned=offlineObjectiveWorkerProfile(snapshot,assignment.worker,isLocalObjectiveProfile(planner));
+        if(!isLocalObjectiveProfile(pinned))return true;
+        login=await objectiveLogin(store,db,pinned,assignment.objective_id,until);
+        return !!login;
+      } : undefined);
+      if (!claim || this.closed) return login?.release();
       const { assignment } = claim;
       const turn = entry.turn = new HarnessTurn();
+      login?.watch(()=>{void turn.close();});
       try {
-        const planner = (await store.listHarnessProfiles()).find(item => item.role === "foreman");
-        const profile = offlineObjectiveWorkerProfile(snapshot, assignment.worker, isLocalObjectiveProfile(planner));
+        const planner = pinned ? undefined : (await store.listHarnessProfiles()).find(item => item.role === "foreman");
+        const profile = pinned ?? offlineObjectiveWorkerProfile(snapshot, assignment.worker, isLocalObjectiveProfile(planner));
+        if(login&&!await login.valid())return;
         const task = canonicalJson({
           task: assignment.task, plan_asset: assignment.plan_asset, cycle_id: assignment.cycle_id,
           agent: assignment.worker.agent_key, charter: snapshot.doc(assignment.worker.agent_key).spec.charter,
         });
         const startAssignedRun = () => dispatches.startRun(snapshot, claim, {
           line: assignment.task.line, inputs: assignment.task.inputs, requestKey: assignment.message_id,
-        });
+        },login?.valid);
         const runtime = snapshot.doc(assignment.worker.runtime_key);
         if (runtime.spec.invoke?.mcp?.format === objectiveWorkerMcpFormat) {
           if (profile.runtime !== "kimi-code") throw new Error("Objective Worker MCP requires Kimi Code");
@@ -82,7 +93,7 @@ export class OfflineObjectiveWorkers {
             if (this.closed || !await enabled() || this.closed) throw new Error("Objective Worker is unavailable");
             return (await startAssignedRun()).id;
           }, async (runId) => {
-            if (this.closed || !await enabled() || this.closed) return null;
+            if (this.closed || !await enabled() || this.closed || login&&!await login.valid()) return null;
             const summary = await store.db.query<{ run_id: string; state: string; as_of_seq: number | string }>(`
               SELECT run.id AS run_id,run.state,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=run.id) AS as_of_seq
               FROM run_requests AS request JOIN runs AS run ON run.id=request.run_id
@@ -99,23 +110,24 @@ export class OfflineObjectiveWorkers {
           } finally {
             await mailbox.close();
           }
-          if (!mailbox.started() && !this.closed) await dispatches.fail(snapshot, claim);
+          if (!mailbox.started() && !this.closed && (!login || await login.valid())) await dispatches.fail(snapshot, claim);
           return;
         }
         const output = await runOfflineObjectiveHarness(turn, profile, task,
           renderPrompt("shared.objective-worker-json", getActivePlatformSettings().promptLocale), this.options);
-        if (this.closed || !await enabled()) return;
+        if (this.closed || !await enabled() || login&&!await login.valid()) return;
         if (canonicalJson(output) !== '{"action":"run_start"}') {
           await dispatches.fail(snapshot, claim);
           return;
         }
         await startAssignedRun();
       } catch (error) {
-        if (this.closed) return;
+        if (this.closed || login&&!await login.valid()) return;
         await dispatches.fail(snapshot, claim);
         throw error;
       } finally {
         await turn.close();
+        await login?.release();
       }
     });
   }

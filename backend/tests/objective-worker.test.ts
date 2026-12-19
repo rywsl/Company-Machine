@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { withActiveAssetSnapshot } from "../src/asset-cli";
 import { createAsyncApp } from "../src/async-server";
+import type { HarnessHost } from "../src/foreman-host";
 import { LocalProvider } from "../src/legacy/sandbox";
 import { ObjectiveContractAuthority } from "../src/objective-authority";
 import { ObjectiveGrantStore } from "../src/objective-grants";
@@ -32,8 +33,9 @@ test("objective planning and evidence prompts preserve the authorization branche
 
 test("async recovery drives an objective from discovery through Worker submission and Foreman evaluation", { timeout: 60_000 }, () => exerciseObjective(false));
 test("local objective planning, Worker execution and evaluation use private host workspaces", { timeout: 60_000 }, () => exerciseObjective(true));
+test("HA native Objective waits for separate planning, Registry Worker and evidence permissions before claiming work", {timeout:60_000},()=>exerciseObjective(true,true));
 
-async function exerciseObjective(local: boolean) {
+async function exerciseObjective(local: boolean, controllers=false) {
   const root = mkdtempSync(join(tmpdir(), "mao-offline-work-"));
   const registry = join(root, "registry");
   const dbFile = join(root, "factory.db");
@@ -56,7 +58,8 @@ async function exerciseObjective(local: boolean) {
     "upper-text": [Bun.argv[0], resolve("tests/fakes/tools/upper_text.ts")],
     "count-text": [Bun.argv[0], resolve("tests/fakes/tools/count_text.ts")],
   });
-  const create = () => {
+  const handled:string[]=[];
+  const create = (id="A") => {
     const app = createAsyncApp({ root, env, runtime: provider, spawn: (argv, options) => {
       expect(options.network).toBe("none");
       if (local) {
@@ -65,6 +68,7 @@ async function exerciseObjective(local: boolean) {
         expect(options.cwd).toContain("mao-objective-");
       } else expect(options.pullPolicy).toBe("never");
       expect(options.env).toEqual({});
+      handled.push(id);
       const prompt = argv.at(-1)!;
       const data = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n") + 2));
       let response: unknown;
@@ -147,8 +151,22 @@ async function exerciseObjective(local: boolean) {
     cycleId = started.active_cycle ?? undefined;
     if (!cycleId) throw new Error(JSON.stringify({ started, events: await store.db.query("SELECT type,data FROM business_events WHERE type LIKE 'objective.%'").all() }));
     await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "offline", ...(local ? { execution_mode: "native_host" } : { image: plannerImage, network: "none" }) });
-    const second = create();
+    const second = create("B");
     await second.legacy;
+    const blocked=new Set<string>();
+    if(controllers) {
+      for(const [id,business] of [["A",store],["B",await second.store]] as const) {
+        const host:HarnessHost={id,grant:async(_db,profile,scope,expected)=>{
+          const worker=profile.role==="worker";
+          if(worker ? id!=="B"||scope!==target.id||profile.id!=="Agent:text-worker@1"
+            : id!=="A"||scope!=="factory"||profile.id!=="foreman:claude-code")return;
+          const phase=worker?"worker":phases.includes("worker")?"closeout":"discovery";
+          if(!expected&&!blocked.has(phase)){blocked.add(phase);return;}
+          return {hostId:id,ownerVersion:"synthetic",version:1,limit:1};
+        }};
+        Object.assign(business,{harnessHost:host});
+      }
+    }
     let cycle: { state: string; checks: string; evidence: string } | undefined;
     for (let tick = 0; tick < 150; tick++) {
       await first.recoverQueuedWork();
@@ -167,6 +185,12 @@ async function exerciseObjective(local: boolean) {
     expect(JSON.parse(cycle!.checks)).toEqual([{ case: "uppercase", passed: true, reason: "passed" }]);
     expect(JSON.parse(cycle!.evidence)).toEqual({ uppercase: { kind: "job", id: origin!.execution_id } });
     expect(phases).toEqual(["discovery", "worker", "closeout"]);
+    if(controllers) {
+      expect([...blocked]).toEqual(["discovery","worker","closeout"]);
+      expect(handled).toEqual(["A","B","A"]);
+      expect(await store.db.query("SELECT generation FROM objective_dispatches WHERE cycle_id=?").get(cycleId)).toEqual({generation:1});
+      expect(await store.db.query("SELECT generation FROM objective_closeout_claims WHERE cycle_id=?").get(cycleId)).toEqual({generation:1});
+    }
     expect(await grants.get(target.id)).toMatchObject({ active_cycle: null, spent_usd: 0, reserved_usd: 0 });
     expect(await store.db.query("SELECT COUNT(*) AS count FROM run_requests WHERE cycle_id=?").get(cycleId)).toEqual({ count: 1 });
   } finally {

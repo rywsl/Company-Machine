@@ -2840,7 +2840,7 @@ export class AsyncBusinessStore {
               "SELECT id FROM secret_requests WHERE project_id=? AND name=? AND status='available' LIMIT 1").get(unit.projectId,variable);
             const useVault=!!variable&&!!(credentialRef||delegated||supplied);
             if(recovering&&origin&&!!origin.login===useVault)return;
-            const next=useVault?{hostId:host.id}:await reserveNativeLogin(transaction,host,profile,unit.businessSystemId,origin);
+            const next=useVault?{hostId:host.id}:await reserveNativeLogin(this,transaction,profile,unit.businessSystemId,origin);
             if(!next)return;
             preparedBinding={...binding,origin:next};
           }
@@ -4378,7 +4378,7 @@ export class AsyncBusinessStore {
   }
 
   async claimForemanExecution(id: string, claimToken: string, scope: { systemId?: string; projectId?: string },
-    profile: AsyncHarnessProfile, credentialRef?: string, expectPinned?: boolean): Promise<{ envelope: ForemanEnvelope; execution: ForemanExecution } | undefined> {
+    profile: AsyncHarnessProfile, credentialRef?: string, expectPinned?: boolean, localObjective=false): Promise<{ envelope: ForemanEnvelope; execution: ForemanExecution } | undefined> {
     return this.atomic(async (db) => {
       if (await this.cancelPausedForemanPatrol(db, id)) return;
       const conversation = await this.lockForemanConversation(db, id);
@@ -4397,8 +4397,8 @@ export class AsyncBusinessStore {
         if(!host.id||profile.role!=="foreman"||prior&&prior.origin?.hostId!==host.id)return;
         if(queued.business_reason==="worker-stale-recovered"&&!prior?.resumeId)return;
         if(credentialRef!==await this.getHarnessProfileSecretRef(profile.id,db))return;
-        if(credentialRef)origin={hostId:host.id};
-        else origin=await reserveNativeLogin(db,host,profile,"factory",prior?.origin);
+        if(credentialRef&&!localObjective)origin={hostId:host.id};
+        else origin=await reserveNativeLogin(this,db,profile,"factory",prior?.origin);
         if(!origin)return;
       }
       const profileKey = createHash("sha256").update(json([
@@ -4448,7 +4448,7 @@ export class AsyncBusinessStore {
     });
   }
 
-  private async validHarnessHost(role:"foreman"|"operator",id:string,tx?:AsyncStateDatabase) {
+  async validHarnessHost(role:"foreman"|"operator",id:string,tx?:AsyncStateDatabase) {
     if(!this.harnessHost)return true;
     const binding=role==="foreman"?await this.getForemanExecution(id,tx):await this.getUnitExecution(id,tx);
     // Platform notifications, remote dispatch and scripts have no local login.

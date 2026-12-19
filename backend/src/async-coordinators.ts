@@ -838,7 +838,10 @@ export class AsyncForemanCoordinator {
     }
     if (!commitObjectivePlan || !profile || !(isOfflineObjectiveProfile(profile) || isLocalObjectiveProfile(profile)) || !await this.options.objectivePlanningEnabled?.()) return;
     if (this.options.prepareHarnessImage && !await this.options.prepareHarnessImage(profile, { frozen: true })) return;
-    if (!await store.claimForemanMessage(id, claimToken)) return;
+    if (store.harnessHost && isLocalObjectiveProfile(profile)) {
+      if (!await store.claimForemanExecution(id,claimToken,{systemId:objective.objectiveId},profile,
+        await store.getHarnessProfileSecretRef(profile.id),undefined,true)) return;
+    } else if (!await store.claimForemanMessage(id, claimToken)) return;
     const turn = turnFor(profile);
     this.turns.set(id, turn);
     const lease = setInterval(() => {

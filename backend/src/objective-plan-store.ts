@@ -78,7 +78,7 @@ export async function commitObjectivePlan(store: AsyncBusinessStore, snapshot: S
     await db.query("UPDATE foreman_outbox SET status=status WHERE id=?").run(claim.inboxId);
     const owner = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?")
       .get(claim.inboxId, claim.claimToken);
-    if (!owner) forbidden(claim.cycleId, "foreman-claim-lost");
+    if (!owner || !await store.validHarnessHost("foreman",claim.inboxId,db)) forbidden(claim.cycleId, "foreman-claim-lost");
     const target = await db.query<ObjectiveRow>("SELECT * FROM objectives WHERE id=?").get(relation.objective_id);
     const cycle = await db.query<CycleRow>("SELECT * FROM objective_cycles WHERE id=? AND objective_id=?").get(claim.cycleId, relation.objective_id);
     if (!target || !cycle) throw new FactoryError("OBJECTIVE_NOT_FOUND", "找不到目标周期", { id: claim.cycleId });
