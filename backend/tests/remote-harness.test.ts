@@ -171,3 +171,127 @@ test("bound Foreman chat dispatches after claim without local secrets, tools, na
     } finally {await coordinator.close();await store.close();}
   }
 });
+
+import { createApp } from "../src/server";
+import { createAsyncApp } from "../src/async-server";
+import { captureAuthoredProjectSource } from "../src/authored-project-source";
+import { ExecutionNode } from "../src/execution-node";
+import { viewerWebSocket } from "../src/browser-socket";
+
+async function delegatedProduction(asynchronous:boolean) {
+  const root=mkdtempSync(join(tmpdir(),"mao-remote-operator-"));
+  let nativeCalls=0;
+  const spawn:OfficialSpawn=()=>{nativeCalls++;throw new Error("native fallback");};
+  const app=asynchronous
+    ? createAsyncApp({root,spawn,env:{...process.env,MAO_STORAGE_MODE:"local",FACTORY_ROOT:root,MAO_SQLITE_DSN:"sqlite://:memory:"}})
+    : createApp({storageRoot:root,dbPath:":memory:",legacyPath:":memory:",operator:{spawn}});
+  const plane=await app.management.execution();
+  const server=Bun.serve({hostname:"127.0.0.1",port:0,websocket:viewerWebSocket,
+    async fetch(req,listener) {
+      if(new URL(req.url).pathname==="/api/node/v1/socket")return plane.upgrade(req,listener);
+      return plane.node(req);
+    }});
+  const folder=join(root,"execution");
+  const resourceId="harness:operator:reporter";
+  const prompts:string[]=[];
+  let mode="produce";
+  const node=new ExecutionNode({root:folder,address:server.url.origin,services:{harness:async(input,_signal,context)=>{
+    const {prompt,role,sessionId}=input as {prompt:string;role:string;sessionId:string};
+    expect(context.resourceId).toBe(resourceId);
+    expect(role).toBe("operator");
+    expect(sessionId).toBe("operator:reporter");
+    prompts.push(prompt);
+    if(mode==="forbidden")return {text:JSON.stringify({op:"machine.exec",args:{machineId:"reports"}})};
+    if(mode==="revoke")await plane.ledger.revoke(resourceId,1);
+    const step=prompts.length;
+    const op=step===3?"complete":"machine.call";
+    return {text:JSON.stringify(op==="complete"?{op}:{op,args:{machineId:"reports",tool:"generate",input:{value:5},requestId:"report"}})};
+  }}});
+  try {
+    const store=await app.store;
+    const businessSystemId=(await store.createBusinessSystem({name:"reports"})).id;
+    mkdirSync(join(root,"source"));
+    writeFileSync(join(root,"source","main.ts"),`export default ({input,state,caller})=>{
+      if(caller.unitId!=="reporter")throw Error("unexpected caller");
+      return {state:(state??0)+1,output:{value:input.value+7,secret:"never-export-this"},
+        products:[{kind:"report",record_type:"artifact",summary:"approved report"}]};
+    };`);
+    const snapshot=await captureAuthoredProjectSource(app.storage.blob,root,"source",false);
+    if(store instanceof SqliteStore)store.recordIntakeUpload(snapshot.metadata.digest,snapshot.size);
+    const project=store instanceof SqliteStore
+      ?store.createIntake({business_system_id:businessSystemId,name:"reports",portable_sources:[snapshot],skip_default_units:true})
+      :await store.createIntake({businessSystemId,name:"reports",authoredSource:snapshot});
+    const common={businessSystemId,projectId:project.id,status:"ready" as const};
+    const runtime="claude-code",model="fixture-model";
+    await store.saveHarnessProfile({role:"operator",runtime,model,mode:"session",baseUrl:""});
+    await store.createBusinessUnit({...common,id:"reports",name:"machine",kind:"machine",machineRef:snapshot.ref,
+      metadata:{authoredMachine:{sourceRef:snapshot.ref,entrypoint:"main.ts",access:"system",
+        tools:[{name:"generate",entrypoint:"main.ts",productKinds:["report"]}]}}});
+    await store.createBusinessUnit({...common,id:"reporter",name:"reporter",kind:"operator",harnessRuntime:runtime,model,metadata:{}});
+    await store.updateBusinessSystemMetadata(businessSystemId,{graph:{nodes:[{id:"reporter",type:"operator"}],edges:[]}});
+    const {hostId}=await node.pair((await plane.ledger.invite()).invitation);
+    await plane.ledger.hostAction(hostId,"approve");
+    const profile=join(folder,"harness-profiles","reports");
+    mkdirSync(profile,{recursive:true});
+    writeFileSync(join(profile,".credentials.json"),"synthetic-login",{mode:0o600});
+    writeFileSync(join(folder,"harness.json"),JSON.stringify({[resourceId]:{
+      hostId,enabled:true,scope:businessSystemId,projectId:project.id,profile:"reports",runtime,model}}));
+    await node.start();
+    const host=(await plane.ledger.hosts()).find(h=>h.hostId===hostId)!;
+    const ownerVersion=host.capability.ownerResources![0].ownerVersion;
+    await plane.ledger.bind({resourceId,scope:businessSystemId,kind:"harness",action:"harness.operator",hostId,ownerVersion,
+      limit:1,expiresAt:Date.now()+180_000});
+    const run=async()=>{
+      const response=await app.fetch(new Request("http://localhost/api/v1/business-systems/"+businessSystemId+"/runs",
+        {method:"POST",headers:{Authorization:"Bearer synthetic-admin","x-mao-csrf":"synthetic-form","Content-Type":"application/json"},body:JSON.stringify({dispatch:true})}));
+      const data=await response.json() as {id:string};
+      if(!response.ok)throw Error(JSON.stringify(data));
+      for(let n=0;n<250;n++) {
+        const [attempt]=await store.listUnitRuns(data.id);
+        if(attempt&&!["queued","running"].includes(attempt.status))return attempt;
+        await new Promise(resolve=>setTimeout(resolve,40));
+      }
+      throw Error("Operator timed out "+JSON.stringify(await store.listUnitRuns(data.id)));
+    };
+    const completed=await run();
+    expect(completed).toMatchObject({status:"completed"});
+    const [report]=await store.listArtifacts(project.id);
+    expect(completed.outputs).toEqual(["artifact://"+report.id]);
+    expect(report.producer).toMatchObject({machine:"reports",operator:"reporter",unitRunId:completed.id,attempt:1});
+    expect(prompts).toHaveLength(3);
+    expect(prompts[1]).toContain('"value":12');
+    expect(prompts[2]).toContain('"replayed":true');
+    expect(prompts.join("")).not.toMatch(/never-export-this|synthetic-login|synthetic-admin|\.credentials\.json|CLAUDE_CONFIG_DIR/);
+    const links=await store.db.query("SELECT target_id FROM management_lineage WHERE source_id=? AND relation='location'")
+      .all("run:"+completed.runId);
+    expect(links).toContainEqual({target_id:"host:"+hostId});
+    const turns=(await plane.ledger.tasks()).filter(t=>t.spec.action==="harness.operator");
+    expect(turns).toHaveLength(3);
+    for(const turn of turns)expect(turn).toMatchObject({state:"completed",spec:{unitRunId:completed.id,runId:completed.runId}});
+    mode="forbidden";
+    expect(await run()).toMatchObject({status:"failed"});
+    mode="revoke";
+    expect(await run()).toMatchObject({status:"failed"});
+    expect(await run()).toMatchObject({status:"failed"});
+    expect(prompts).toHaveLength(5);
+    expect(nativeCalls).toBe(0);
+    expect(await store.listArtifacts(project.id)).toHaveLength(1);
+    expect(await store.db.query("SELECT id FROM authored_machine_calls").all()).toHaveLength(1);
+  } finally {
+    await node.close();
+    await server.stop(true);
+    await app.shutdown();
+    rmSync(root,{recursive:true,force:true,maxRetries:5});
+  }
+}
+
+test("remote Operator dispatches scoped Machine tools through management and fences revoked steps on both stores",{timeout:65_000},async()=>{
+  const env={MAO_DEPLOYMENT_MODE:"distributed",MAO_TRUST_TLS_PROXY:"1",MAO_AUTH_TOKEN:"synthetic-admin",MAO_CSRF_TOKEN:"synthetic-form",MAO_CONTAINER_RUNTIME:"local"};
+  const prev=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));
+  try {
+    Object.assign(process.env,env);
+    for(const asyncMode of [false,true])await delegatedProduction(asyncMode);
+  } finally {
+    for(const [k,v] of Object.entries(prev))if(v===undefined)delete process.env[k];else process.env[k]=v;
+  }
+});

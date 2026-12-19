@@ -40,6 +40,7 @@ import { constitutionDraftKey } from "./constitution-governance";
 import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import { conversationId, conversationProfile, foremanDirectories, runInConversationOrder } from "./foreman-sessions";
+import { operatorRoute, runRemoteOperator } from "./remote-operator";
 import { dispatchRemoteConversation, type RemoteHarnessOptions } from "./remote-harness";
 import { arbitrationMailbox, type ArbitrationLedger } from "./foreman-arbitration";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepositoryAsync } from "./project-registration";
@@ -541,6 +542,7 @@ export class AsyncForemanCoordinator {
         mailbox = openForemanMailbox(
           {
             arbitration,
+            graphOwner: {sessionId:conversation,claimToken},
             promptLocale: locale, inboxId: id, foremanProfileId: profile.id, systems, projectId, permissionSignal, projectSystem: (id) => projectSystem.get(id),
             experience: (!systemId || await store.getBusinessSystem(systemId)) && (!projectId || (systemId && projectSystem.get(projectId) === systemId))
               ? new ForemanExperience(store.db, { systemId, projectId }, { inboxId: id, claimToken },
@@ -952,11 +954,12 @@ export class AsyncOperatorCoordinator {
       // Treat that persisted cursor as resumable work and require the Harness to
       // restore it instead of silently starting a fresh session.
       const recovering = queued.error === "worker-stale-recovered" || Boolean(execution.resumeId);
-      const prepared = profile && this.options.prepareHarnessImage
+      const remote = profile && await operatorRoute(this.options,unit);
+      const prepared = !remote && profile && this.options.prepareHarnessImage
         ? await this.options.prepareHarnessImage(profile, { frozen: recovering || Boolean(execution.resumeId || execution.checkpointEngine) })
         : profile;
       if ((profile && !prepared) || this.closed) continue;
-      if (prepared?.execution_mode === "trusted_container" && !prepared.image && !this.options.spawn && !this.options.acpSpawn) continue;
+      if (!remote && prepared?.execution_mode === "trusted_container" && !prepared.image && !this.options.spawn && !this.options.acpSpawn) continue;
       const claimId = randomUuid();
       const claimed = await store.claimUnitRun(runId, queued.unitId, claimId, predecessors.flatMap(({ outputs }) => outputs),
         profile && prepared && this.options.prepareHarnessImage ? { expected: execution, prepared, expectedError: queued.error } : undefined, queued.attempt);
@@ -964,7 +967,7 @@ export class AsyncOperatorCoordinator {
         if (execution.bindingEvidence) await store.appendEvent("operator.binding.evaluated", { runId,
           unitRunId: claimed.id, attempt: claimed.attempt, ...execution.bindingEvidence });
         progressed = true;
-        workers.push(this.execute(claimed, claimId, recovering));
+        workers.push(this.execute(claimed, claimId, recovering,remote));
       }
     }
     const results = await Promise.allSettled(workers);
@@ -973,7 +976,7 @@ export class AsyncOperatorCoordinator {
     return progressed;
   }
 
-  private async execute(claimed: UnitRun, claimId: string, recovering: boolean): Promise<void> {
+  private async execute(claimed: UnitRun, claimId: string, recovering: boolean,remote:Awaited<ReturnType<typeof operatorRoute>>): Promise<void> {
     const store = this.options.store;
     const controller = new AbortController();
     const active = this.claims.get(claimed.runId) ?? new Map();
@@ -1012,6 +1015,20 @@ export class AsyncOperatorCoordinator {
         await store.completeUnitRun(claimed.id, "failed", [], "machine-dispatcher-produced-no-outcome", claimId);
       } else if (unit.kind === "operator" && unit.metadata.operator_mode === "script") {
         await this.executeScript(claimed, unit, claimId, controller.signal, verifyOwnership, execution.revision);
+      } else if (profile && remote) {
+        if (execution.resumeId || execution.checkpointEngine) throw new Error("operator-native-session-host-bound");
+        const {model}=operatorModelSelection(unit,profile);
+        if (!model) throw new Error("operator-model-invalid");
+        const definition=resolveOfficialHarness(profile.runtime);
+        if (!definition || (!this.options.spawn && !this.options.acpSpawn &&
+          !(getActivePlatformSettings().acp.enabled[definition.id] ?? definition.id==="codex"))) throw new Error("harness-disabled");
+        const outputs=await runRemoteOperator({store,unit,claimed,route:remote,runtime:profile.runtime,model,claim:claimId,
+          signal:controller.signal,maxTurns:profile.max_turns??profile.maxTurns,machines:this.options.authoredMachines,log:(name,data)=>store.appendEvent(name,data),
+          report:(data,refs)=>this.reportSignal(unit,claimed,data,"harness",claimId,refs)});
+        if (outputs) {
+          await verifyOwnership();
+          await store.completeUnitRun(claimed.id,"completed",outputs,undefined,claimId);
+        }
       } else if (profile) {
         let restore = recovering;
         while (await this.executeOperator(claimed, execution, claimId, profile, controller.signal, restore, verifyOwnership) === "repair") {

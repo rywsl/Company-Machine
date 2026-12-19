@@ -8,6 +8,8 @@
 
 - 实现：`backend/src/execution-model.ts#ownerMatches`
 - 实现：`backend/src/remote-harness.ts#approvedHarness`
+- 实现：`backend/src/remote-operator.ts#runRemoteOperator`
+- 实现：`backend/src/remote-operator.ts#operatorRoute`
 - 实现：`backend/src/host-service.ts#liveOperator`
 - 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
 
@@ -83,7 +85,7 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ## 5. 行为
 
-远程工位的主机登录登记按 `harness:operator:<工位 ID>` 及 `harness.operator` 动作隔离，厂长的 `harness.chat` 不能代替工位授权。主机、业务范围、角色、资源和登记版本需同时匹配。
+远程工位的主机登录登记按 `harness:operator:<工位 ID>` 及 `harness.operator` 动作隔离，厂长的 `harness.chat` 不能代替工位授权。主机、业务范围、角色、资源和登记版本需同时匹配。运行前锁定正式发布、工位尝试、领取权、主机代次和登记版本。每轮只接受一个明确操作，支持工位任务、Machine 列表与调用、独立授权的浏览器动作、上报问题与结束请求。工具由管理端经现有工位接口逐次核验，沿用产物登记、质检和完成校验。独立请求编号绑定当前尝试，重复调用复用 Machine 回执。工位登录缺失、被撤销或连接代次变化时停止，不向本机登录回退。
 
 同步、异步协调器从同一份[角色清单](prompts.md)选择生产或开发契约，按本次邮箱、Machine、技能、试用版本、授权反馈、恢复状态和 `execution.nextAction` 追加指引。任务布局将冻结上下文序列化为数据，与任务说明和完成条件分开。内置方法以 `prompts/capabilities/capability.operator-skill.yaml` 为源，挂载的 `contract/skills.md` 使用本轮语言。工位在运行中保存的私有技能和程序继续按各自版本验证，不随内置方法生成而改写。
 
@@ -130,6 +132,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/remote-harness.test.ts#remote Operator dispatches scoped Machine tools through management and fences revoked steps on both stores`
 - 验收：`backend/tests/remote-harness.test.ts#worker registers a project-bound Operator and rejects cross-role or cross-project prompts`
 - 验收：`backend/tests/remote-harness.test.ts#Operator and Foreman logins require distinct signed scopes and actions`
 

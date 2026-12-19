@@ -37,7 +37,10 @@ import { randomUuid } from "./legacy/foundation";
 import { businessResourceSignal, isBusinessCredentialName, listBusinessResourceGrants, readBoundBusinessSecrets, type BusinessResourceBinding } from "./business-resource-grants";
 import type { ResearchBrowserRuntime } from "./research-browser";
 
-export interface OperatorCoordinatorOptions {
+import { operatorRoute, runRemoteOperator } from "./remote-operator";
+import type { RemoteHarnessOptions } from "./remote-harness";
+
+export interface OperatorCoordinatorOptions extends RemoteHarnessOptions {
   store: SqliteStore;
   authoredMachines?: AuthoredMachineRuntime;
   machineDevelopment?: MachineDevelopment;
@@ -503,7 +506,8 @@ export class OperatorCoordinator {
       this.signal(unit, unitRun, "blocked", "blocking", "Operator Harness 尚未启用", { detail: reason, requiresAction: true });
       return;
     }
-    if (configuredProfile.executionMode === "trusted_container" && !configuredProfile.image
+    const remote = await operatorRoute(this.options,unit);
+    if (!remote && configuredProfile.executionMode === "trusted_container" && !configuredProfile.image
       && !this.options.prepareHarnessImage && !this.options.spawn && !this.options.acpSpawn) return null;
     const sessionId = `${definition.id}:${unitRun.id}`;
     const useAcp = useAcpProcess(this.options.spawn, this.options.acpSpawn);
@@ -543,7 +547,7 @@ export class OperatorCoordinator {
     try {
       let preparedProfile = configuredProfile;
       const prepareImage = configuredProfile.executionMode === "trusted_container" ? this.options.prepareHarnessImage : undefined;
-      if (configuredProfile.image || prepareImage) {
+      if (!remote && (configuredProfile.image || prepareImage)) {
         try {
           const prepared = prepareImage ? await turn.wait(prepareImage(configuredProfile)) : configuredProfile;
           if (!prepared || (prepareImage && !prepared.image)) return null;
@@ -585,7 +589,24 @@ export class OperatorCoordinator {
           void turn.closeForRestart();
         }
       }, 1_000);
-      this.options.events.publish("operator.run.claimed", { runId, unitRunId, unitId: unit.id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli", model });
+      this.options.events.publish("operator.run.claimed", { runId, unitRunId, unitId: unit.id, sessionId, harness: definition.id, transport: remote ? "remote" : useAcp ? "acp" : "official-cli", model });
+      if (remote) {
+        const outputs = await runRemoteOperator({store:this.options.store,unit,claimed,route:remote,model,
+          runtime:definition.id,claim:owner.token,maxTurns:configuredProfile.maxTurns,signal:turn.signal,machines:this.options.authoredMachines,
+          log:(name,data)=>this.options.events.publish(name,data),
+          report:(data,refs)=>foremanActionRequested=this.reportSignal(unit,claimed!,data,"harness",owner.token,refs)});
+        if (!outputs || this.closed || this.cancelledRuns.has(runId) || turn.signal.aborted) return;
+        const completed=this.options.store.completeUnitRun(unitRun.id,"completed",outputs,undefined,owner.token);
+        if (completed) {
+          const success=completed.status==="completed";
+          this.options.events.publish(success?"operator.run.completed":"operator.run.failed",completed);
+          this.signal(unit,unitRun,success?"completed":"failed",success?"info":"error",
+            success?"Operator 已完成本轮工作":"Operator 本轮工作失败",
+            {detail:completed.error,refs:completed.outputs,requiresAction:!success});
+          if(success) return completed.id;
+        }
+        return;
+      }
       const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
       const ownProject = project?.businessSystemId === unit.businessSystemId ? project : undefined;
       // A trusted container Operator owns repository preparation. The control

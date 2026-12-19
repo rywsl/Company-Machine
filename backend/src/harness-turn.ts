@@ -24,7 +24,7 @@ export class HarnessTurn {
   private closing?: Promise<void>;
   private restartClose?: Promise<void>;
 
-  constructor() {}
+  get signal() { return this.cancellation.signal; }
 
   wait<T>(work: Promise<T>): Promise<T> {
     return waitForHarness(work, this.cancellation.signal);
