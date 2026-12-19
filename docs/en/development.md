@@ -16,6 +16,8 @@ bun run acceptance:bun
 bun run verify:bun
 ```
 
+Active acceptance and full verification use Git and a headless Chrome or Chromium browser. The harness checks installed browsers and the local cache. Run `bun run verify:local --install --chrome` to prepare a browser and verify the driver. Set `MAO_TEST_CHROME` to the executable path to include desktop authorization tests. Normal MAO startup requires none of these test tools.
+
 Documentation checks help detect drift between references and implementation. The [verification entry point](../../tools/harness.ts) organizes active acceptance tests from the specification mapping. Full verification also covers policy regressions, MRL, backend and Web type checks, Web tests and the release build. Follow repository rules on dependencies, test integrity and credential handling. Route model calls through Harnesses.
 
 Development, type checks and release builds use Bun. The scripts run TypeScript and Vite with `--bun` so no Node.js installation is needed. Local Machine tasks that use `bun run` also run package scripts that invoke `node` through Bun. Explicitly selected external programs can have their own requirements.

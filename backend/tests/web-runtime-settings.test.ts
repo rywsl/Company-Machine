@@ -278,7 +278,7 @@ test("Web status labels cover actions, runs, packages and deliveries while prese
   expect(foremanReasonLabel("custom error: completed")).toBe("custom error: completed");
 });
 
-const chrome = process.env.MAO_TEST_CHROME;
+const chrome = process.env.MAO_ACCEPTANCE_CHROME ?? process.env.MAO_TEST_CHROME;
 if (chrome) {
   const withPage = async (run: (page: Page, url: string, app: BackendApp) => Promise<void>) => {
     const { startServer } = await import("../src/server");

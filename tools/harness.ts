@@ -97,6 +97,13 @@ async function acceptance(spec: ReturnType<typeof inspectSpecifications>, json: 
   const directory = mkdtempSync(join(tmpdir(), "mao-acceptance-"));
   try {
     const env = prepareAcceptanceGitFixture(directory);
+    // Bound headless cases must be registered even when the optional desktop
+    // suite is disabled. Use an existing browser or the verified local cache.
+    const { resolveChrome } = await import("../backend/src/chrome-install");
+    const { executable } = await resolveChrome({ chromeExecutable: env.MAO_TEST_CHROME }).catch(() => {
+      throw new Error("Headless acceptance requires Chrome or Chromium. Set MAO_TEST_CHROME or run bun run verify:local --install --chrome.");
+    });
+    env.MAO_ACCEPTANCE_CHROME = executable;
     const files = acceptanceFiles(root);
     const shards = splitAcceptanceFiles(files, workerCount());
     const reports = shards.map((_, index) => join(directory, `bun-${index + 1}.junit.xml`));

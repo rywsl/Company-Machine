@@ -16,6 +16,8 @@ bun run acceptance:bun
 bun run verify:bun
 ```
 
+活动验收和完整校验需要 Git 及无头 Chrome 或 Chromium。测试入口会查找已有浏览器和本机缓存。可先运行 `bun run verify:local --install --chrome` 准备浏览器并检查驱动。显式设置 `MAO_TEST_CHROME` 为可执行文件路径时，还会运行有界面的桌面授权测试。日常启动 MAO 不需要这些验收工具。
+
 文档检查用于发现引用与实现的偏差。活动验收由[校验入口](../../tools/harness.ts)按规格关联的测试组织。完整校验还涵盖策略回归、MRL、后端及 Web 类型检查、Web 回归和发布构建。遵守仓库约束，保持现有依赖、测试强度与密钥隔离，模型调用通过 Harness 完成。
 
 前端开发、类型检查和发布构建均使用 Bun。仓库脚本通过 `--bun` 运行 TypeScript 和 Vite，电脑上可以不安装 Node.js。本机 Machine 中的 `bun run` 也使用 Bun 处理包脚本里的 `node` 命令。显式调用外部程序时，请自行提供该程序需要的环境。

@@ -7,6 +7,7 @@
 ## 2. 依赖
 
 - 实现：`tools/harness.ts#acceptance`
+- 实现：`backend/src/chrome-install.ts#resolveChrome`
 - 实现：`tools/acceptance-git-fixture.ts#prepareAcceptanceGitFixture`
 - 实现：`tools/spec-consistency.ts#inspectSpecifications`
 - 实现：`tools/spec-consistency.ts#acceptanceProblems`
@@ -28,7 +29,7 @@
 类型检查、Vite 开发服务和发布构建在执行包内命令时指定 `--bun`，即使系统已安装 Node，带 Node 启动声明的工具也使用 Bun 执行。
 
 1. 检查组件、手册、MRL 诊断与标准库、Factory Profile 输入关系、测试清单。按目录收集验收文件，不从文档中拼接待执行命令。
-2. 分片运行验收，合并 JUnit，检查绑定用例真实通过。验收分片中每个用例默认限时 15 秒，以容纳并行归档与恢复的磁盘开销。用例显式指定的时限优先。`tests/fakes` 提供转录、校验器与上游替身。Machine 产物验收覆盖直接写入被拒、授权、来源证明、重试及私有修订。
+2. 分片运行验收，合并 JUnit，检查绑定用例真实通过。启动分片前为无头浏览器用例定位 `MAO_TEST_CHROME`、系统浏览器或已核验的本机缓存，未找到则提前报错。仅显式传入 `MAO_TEST_CHROME` 时同时启用额外的有界面桌面授权用例。这项要求仅用于仓库验收。验收分片中每个用例默认限时 15 秒，以容纳并行归档与恢复的磁盘开销。用例显式指定的时限优先。`tests/fakes` 提供转录、校验器与上游替身。Machine 产物验收覆盖直接写入被拒、授权、来源证明、重试及私有修订。
 3. 完整校验还执行 `bun test ./tools/`、MRL 一致性数据与内核规则触发检查、后端类型检查、Web 回归、前端类型和发布构建。工具目录含文档与代码策略回归、SQLite 兼容性和缺失 PostgreSQL 配置时的拒绝测试。新增标准函数、诊断或规则必须同步更新语言资料与覆盖证据。
 4. 异步业务迁移检查引用重映射、文件授权、失败回滚、凭据重新配置与历史运行隔离。真实 SQL 环境另见[兼容性验收](sql-compatibility.md)。
 5. `bun run test:harness-matrix` 执行离线 ACP 矩阵。标准验收按 `ACP/运行时/角色/组/场景` 核对 JUnit，每个组合须恰好成功一次。清单和运行时注册表不匹配、缺项、重复或跳过均阻止通过。

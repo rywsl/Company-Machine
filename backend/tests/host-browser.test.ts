@@ -41,13 +41,14 @@ test("host browser checks require owner approval and allow neither arbitrary tar
   } finally {await rm(root,{recursive:true,force:true,maxRetries:3});}
 });
 
-if (process.env.MAO_TEST_CHROME) {
+const testChrome = process.env.MAO_ACCEPTANCE_CHROME ?? process.env.MAO_TEST_CHROME;
+if (testChrome) {
   test("real managed Chrome verifies the exact visible owner marker and rejects URL variants on a synthetic page", {timeout:60_000},async()=>{
     const root=await mkdtemp(join(tmpdir(),"mao-check-chrome-"));
     const site=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){
       return new Response('<!doctype html><title>Never return this</title><div id="owner">Synthetic owner</div>',{headers:{"Content-Type":"text/html"}});
     }});
-    const chrome=new ManagedBrowser({root,executable:process.env.MAO_TEST_CHROME,allowLoopback:true});
+    const chrome=new ManagedBrowser({root,executable:testChrome,allowLoopback:true});
     try {
       chrome.setEnabled(true);
       for(let i=0;i<250&&chrome.status().state!=="ready"&&chrome.status().state!=="failed";i++) {
