@@ -9,6 +9,53 @@ import { validateHumanActionAnswer } from "../src/human-action-cards";
 import { importAsyncBusinessSystem } from "../src/async-portability";
 import { requiredPackageCredential } from "../src/package-credentials";
 
+test("failed Foreman retry cards require a live claim and commit one requeue, answer and receipt together on both routes",async()=>{
+  for(const mode of ["sync","async"]) {
+    const root=mkdtempSync(join(tmpdir(),"mao-retry-authority-"));
+    const app=mode==="sync"?createApp({storageRoot:root,dbPath:":memory:",legacyPath:":memory:",dispatchWork:false}):
+      createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},dispatchers:{}});
+    try {
+      const store=await app.store;
+      const {envelope}=await store.enqueueForemanTalk({body:"private-contents",role:"user",metadata:{}});
+      const fail=async(token:string)=>{
+        expect(await store.claimForemanMessage(envelope.id,token)).toBeDefined();
+        if("dbPath" in store)store.failForemanMessage(envelope.id,{sessionId:"s",harness:"fixture",reason:"failure"},token);
+        else await store.failForemanMessage(envelope.id,"failure",token);
+        const card=(await store.listHumanActionCards()).find(c=>c.sourceRef===envelope.id&&c.status==="open")!;
+        return (await store.claimHumanActionCard(card.id,"human"))!;
+      };
+      const first=await fail("first");
+      const post=(card:typeof first,token=card.claimToken,action="retry")=>app.fetch(new Request(
+        "http://localhost/api/v1/human-actions/"+card.id+"/answer",{method:"POST",headers:{"content-type":"application/json"},
+          body:JSON.stringify({claim_token:token,answer:{action}})}));
+      expect((await post(first,"wrong")).status).toBe(409);
+      expect((await store.getForemanMessage(envelope.id))?.status).toBe("failed");
+      await store.retryForemanMessage(envelope.id,"other");
+      const fresh=await fail("second");
+      expect((await post(first)).status).toBe(409);
+      expect((await store.getForemanMessage(envelope.id))?.status).toBe("failed");
+      await store.db.query("UPDATE human_action_cards SET claim_expires_at=? WHERE id=?").run("2001-01-01T00:00:00.000Z",fresh.id);
+      expect((await post(fresh)).status).toBe(409);
+      expect((await store.getForemanMessage(envelope.id))?.status).toBe("failed");
+      await store.db.query("UPDATE human_action_cards SET claim_expires_at=? WHERE id=?").run("2099-01-01T00:00:00.000Z",fresh.id);
+      await store.db.exec("CREATE TRIGGER stop_card BEFORE INSERT ON human_action_answers BEGIN SELECT RAISE(ABORT,'cannot persist card answer'); END");
+      const failure=await Promise.resolve(post(fresh)).catch(()=>undefined);
+      expect(failure?.ok??false).toBe(false);
+      expect((await store.getForemanMessage(envelope.id))?.status).toBe("failed");
+      await store.db.exec("DROP TRIGGER stop_card");
+      const outcomes=await Promise.all([post(fresh),post(fresh)]);
+      expect(outcomes.map(r=>r.status)).toEqual([200,200]);
+      expect((await post(fresh,fresh.claimToken,"acknowledge")).status).toBe(409);
+      expect((await store.getForemanMessage(envelope.id))?.status).toBe("queued");
+      expect(await store.db.query("SELECT id FROM human_action_answers WHERE card_id=?").all(fresh.id)).toHaveLength(1);
+      const receipts=await store.db.query("SELECT * FROM management_intents WHERE operation='foreman.retry'").all();
+      expect(receipts).toHaveLength(1);
+      expect(JSON.stringify(receipts)).not.toContain(fresh.claimToken!);
+      expect(JSON.stringify(receipts)).not.toContain("private-contents");
+    } finally {await app.shutdown();rmSync(root,{recursive:true,force:true,maxRetries:3});}
+  }
+});
+
 test("human action answers are limited to the card's declared options", () => {
   expect(() => validateHumanActionAnswer({ kind: "foreman_failed", payload: {} }, { action: "configure" })).toThrow("HUMAN_ACTION_OPTION_INVALID");
   expect(() => validateHumanActionAnswer({ kind: "constitution_request", payload: {} }, { action: "retry" })).toThrow("HUMAN_ACTION_OPTION_INVALID");

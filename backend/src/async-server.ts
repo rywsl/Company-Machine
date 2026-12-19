@@ -99,6 +99,7 @@ import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienc
   scheduledPatrolId, scheduledPatrolLimit, scheduledTaskAccessDenied, scheduledTasksPath, skipExperienceReviewPath } from "./scheduled-tasks";
 import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
+import { retryFailedTurn } from "./human-action-command";
 import { harnessCredentialOptions, harnessCredentialPrompt, prepareHarnessCredential } from "./harness-credential-card";
 import { canManageProjectUpload, isProjectUploadCard, readProjectUploadAnswer } from "./foreman-project-upload";
 import { readWebTalk, saveTalkFiles } from "./foreman-attachments";
@@ -3216,6 +3217,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          }
          if (!token) return response({ error: "claim_token is required" }, 400);
          if ((card.status === "answered" || card.status === "validated" || card.status === "applied") && card.claimToken === token) {
+           if (card.kind==="foreman_failed" && card.answer?.action!==(input.answer as {action?:string})?.action)
+             return response({error:"该轮次已有不同的处理决定"},409);
            if (card.kind === "foreman_question" && card.payload.round !== undefined) {
              const value = (input.answer as { value?: unknown } | undefined)?.value;
              if (typeof value !== "string" || card.answer?.value !== value.trim()) {
@@ -3255,8 +3258,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          }
         if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session")) {
            if (!card.sourceRef) return response({ error: "Foreman 轮次缺少可重试引用" }, 409);
-           const requeued = await business.retryForemanMessage(card.sourceRef, by);
-           if (!requeued) return response({ error: "Foreman 轮次当前无法重试，请刷新后查看最新状态" }, 409);
+           const retry=await retryFailedTurn(business,authority,{card,token,answer:safeAnswer,by});
+           if(!retry)return response({error:"Foreman 轮次当前无法重试，请刷新后查看最新状态"},409);
+           if(!retry.replay) {
+             const inboxId=card.sourceRef;
+             const wake=async()=>{
+               const store=await storePromise;
+               if(dispatchers.retryForeman)void Promise.resolve(dispatchers.retryForeman(inboxId,store)).catch(()=>undefined);
+               else dispatch("foreman",inboxId,store,dispatchers,true);
+             };
+             if(mailboxTransaction)mailboxTransaction.afterCommit.push(wake);
+             else await wake();
+           }
+           return response(retry.card);
          }
          if (card.kind === "secret_request") {
            const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
@@ -3325,11 +3339,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            if (requestId) await business.resumeResourceRuns(requestId);
          }
          if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) dispatch("foreman", card.sourceRef, business, dispatchers);
-         if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session") && card.sourceRef) {
-           const retryForeman = dispatchers.retryForeman;
-           if (retryForeman) void Promise.resolve(retryForeman(card.sourceRef, business)).catch(() => undefined);
-           else dispatch("foreman", card.sourceRef, business, dispatchers, true);
-         }
          if (card.kind === "constitution_request" && safeAnswer.action === "submit") await business.appendEvent("constitution.request.submitted", { id: card.id, correlationId: card.correlationId, option: safeAnswer.option, comment: safeAnswer.comment, status: answered.status });
          await business.appendEvent("human-action.updated", { id: answered.id, kind: answered.kind, status: answered.status, businessSystemId: answered.businessSystemId, projectId: answered.projectId });
          return response(answered);

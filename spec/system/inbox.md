@@ -9,6 +9,8 @@
 - 实现：`backend/src/db.ts#answerCapabilityCard`
 - 实现：`backend/src/async-db.ts#answerCapabilityCard`
 - 实现：`backend/src/human-action-cards.ts#validateHumanActionAnswer`
+- 实现：`backend/src/human-action-command.ts#actionCommand`
+- 实现：`backend/src/human-action-command.ts#retryFailedTurn`
 - 实现：`backend/src/db.ts#answerForemanQuestion`
 - 实现：`backend/src/async-db.ts#answerForemanQuestion`
 
@@ -26,12 +28,15 @@
 2. 按类别校验回答。`secret_request` 要求非空值，供卡片记录的结果只含 `state: available` 和 `request_id`。凭据使用专用存储路径。
 3. 回答 `foreman_question` 时复核来源、范围和期限，在同一事务中回答卡片、向原轮次附加答复、按需记录决策并写事件。相同领取凭据重放已回答问题时不再派发。
 4. 被取消的厂长轮次不再接受提问卡和关联能力卡的旧领取凭据。重新提交后使用新轮次的卡片。能力办理事务在应用镜像、调整权限或记录策略申请前核实有效领取权、原工位尝试与等待。
+5. 两个控制面的厂长失败重试均核对当前失败轮次、卡片归属及领取有效期。轮次重新排队、卡片答复、事件与管理回执一起提交，提交后才通知执行器。同一领取凭据重复提交相同处理决定只产生一次重试。若同一轮次再次失败，旧卡片不能重新派发新一次失败。
 
 ## 6. 错误
 
 错误结构触发 `HUMAN_ACTION_ANSWER_INVALID`，缺少必要密钥触发 `HUMAN_ACTION_SECRET_REQUIRED`。原轮次在提交时变化则以 `FOREMAN_QUESTION_INBOX_CHANGED` 回滚。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/secret-validator.test.ts#failed Foreman retry cards require a live claim and commit one requeue, answer and receipt together on both routes`
 
 - 验收：`backend/tests/foreman-cancelled.test.ts#cancelling a Foreman wait revokes old claims and retries the same question or permission in a new inbox`
 - 验收：`backend/tests/foreman.test.ts#sync and async Foreman structured questions pause and resume the original inbox`

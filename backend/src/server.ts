@@ -105,6 +105,7 @@ import { RuntimeRevisionStore, validateOperatorSandboxGrant } from "./runtime-re
 import { IngressService } from "./ingress";
 import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryEventType } from "./delivery-webhooks";
 import { foremanUnavailableGraceSeconds, validateHumanActionAnswer } from "./human-action-cards";
+import { retryFailedTurn } from "./human-action-command";
 import { harnessCredentialOptions, harnessCredentialPrompt, prepareHarnessCredential } from "./harness-credential-card";
 import { canManageProjectUpload, isProjectUploadCard, readProjectUploadAnswer } from "./foreman-project-upload";
 import { readWebTalk, saveTalkFiles } from "./foreman-attachments";
@@ -3030,6 +3031,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         }
         if (!token) return response({ error: "claim_token is required" }, 400);
         if ((card.status === "answered" || card.status === "validated" || card.status === "applied") && card.claimToken === token) {
+          if (card.kind==="foreman_failed" && card.answer?.action!==(input.answer as {action?:string})?.action)
+            return response({error:"该轮次已有不同的处理决定"},409);
           if (card.kind === "foreman_question" && card.payload.round !== undefined) {
             const value = (input.answer as { value?: unknown } | undefined)?.value;
             if (typeof value !== "string" || card.answer?.value !== value.trim()) {
@@ -3065,8 +3068,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         }
         if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session")) {
           if (!card.sourceRef) return response({ error: "Foreman 轮次缺少可重试引用" }, 409);
-          const requeued = store.retryForemanMessage(card.sourceRef, by);
-          if (!requeued) return response({ error: "Foreman 轮次当前无法重试，请刷新后查看最新状态" }, 409);
+          const retry=await retryFailedTurn(store,(await management.start()).ledger,{card,token,answer:safeAnswer,by});
+          if(!retry)return response({error:"Foreman 轮次当前无法重试，请刷新后查看最新状态"},409);
+          for(const event of retry.events)events.notifyCommitted(event);
+          if(!retry.replay && options.dispatchWork!==false)runInBackground(foreman.dispatchRetry(card.sourceRef));
+          return response(retry.card);
         }
         if (card.kind === "secret_request") {
           const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
@@ -3139,7 +3145,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           if (card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
         }
         if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
-        if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session") && card.sourceRef) runInBackground(foreman.dispatchRetry(card.sourceRef));
         if (card.kind === "constitution_request" && safeAnswer.action === "submit") events.publish("constitution.request.submitted", { id: card.id, correlationId: card.correlationId, option: safeAnswer.option, comment: safeAnswer.comment, status: answered.status });
         events.publish("human-action.updated", { id: answered.id, kind: answered.kind, status: answered.status, businessSystemId: answered.businessSystemId, projectId: answered.projectId });
         return response(answered);
