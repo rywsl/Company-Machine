@@ -5,6 +5,7 @@ import type { Run, RunStore } from "./runs";
 import type { Snapshot } from "./snapshot";
 import { assertAllowedColumn, assertAllowedTable } from "../sql";
 import { tableColumns } from "./schema";
+import { registryCronDue, syncRegistryRecovery } from "../registry-recovery";
 
 type JsonObject = Record<string, unknown>;
 type Trigger = { on: "manual" | "cron" | "bean"; type?: string; label?: string; schedule?: string };
@@ -99,6 +100,7 @@ export class TriggerEngine {
     if (!rules.length) return [];
     const { db } = this.context;
     return db.transaction(() => {
+      if (syncRegistryRecovery(db).pending) return [];
       this.enqueueEvents("events", "trigger.bean", "seq");
       if (this.hasJobEvents()) this.enqueueEvents("job_events", "trigger.bean.job-events", "seq");
       this.enqueueExistingBeans();
@@ -135,6 +137,8 @@ export class TriggerEngine {
     if (limit <= 0) return [];
     const { db, clock } = this.context;
     return db.transaction(() => {
+      const recovery = syncRegistryRecovery(db);
+      if (recovery.pending) return [];
       const now = clock.now();
       const at = utcIso(now);
       const created: string[] = [];
@@ -154,7 +158,7 @@ export class TriggerEngine {
             this.event("scheduler.cron", { line, code: "CRON_INPUT_REQUIRED" });
             continue;
           }
-          if (options.enabled === false || (previous && now.getTime() < Date.parse(previous.last_at) + interval)) continue;
+          if (options.enabled === false || !registryCronDue(previous?.last_at, interval, now.getTime(), recovery.acceptedAt)) continue;
           const run = this.start(line, { inputs: {}, trigger: { on: "cron", schedule, by: "scheduler" } }, "scheduler.cron");
           if (!run) continue;
           if (db.query("SELECT 1 FROM cron_fires WHERE line = ?").get(line)) {

@@ -11,8 +11,20 @@ import { Runner } from "../src/legacy/runner";
 import { LocalProvider } from "../src/legacy/sandbox";
 import { ScheduledExecutor, Scheduler, type SchedulerConfig } from "../src/legacy/scheduler";
 import { loadSnapshot } from "../src/legacy/snapshot";
+import { TriggerEngine } from "../src/legacy/triggers";
 
 const pools = { cpu: 1, memory_mb: 256, gpu: 0 };
+
+function restoreHold(context: Context) {
+  context.db.exec(`
+    CREATE TABLE objective_restore_state (
+      singleton INTEGER PRIMARY KEY, restore_generation INTEGER NOT NULL, accepted_at TEXT, accepted_by TEXT
+    );
+    INSERT INTO objective_restore_state VALUES (1, 7, NULL, NULL);
+  `);
+  return () => context.db.query("UPDATE objective_restore_state SET accepted_at=?, accepted_by='human:owner' WHERE singleton=1")
+    .run(context.clock.now().toISOString());
+}
 
 function expectCode(run: () => unknown, code: string): void {
   try { run(); }
@@ -387,6 +399,112 @@ describe("Bun scheduler", () => {
         scheduler.loadConfig();
         expectCode(() => scheduler.demand("upper@1"), "SCHEDULER_RESOURCE_INVALID");
       }
+    } finally { close(); }
+  });
+
+  test("Registry restore holds queue dispatch and direct triggers without consuming Bean events", async () => {
+    const { context, snapshot, runner, job, clock, close } = await fixture();
+    try {
+      const scheduler = new Scheduler(context, snapshot, runner, { config: { pools, cron: true } });
+      const triggers = new TriggerEngine(context, snapshot, new LineRunner(runner));
+      const pending = job();
+      scheduler.enqueue([pending.id]);
+      runner.run = async id => runner.jobs.transition(id, "SEALED");
+      const writer = runner.jobs.create({ station: "Station:writer@1", epoch: snapshot.epoch, inputs: {}, params: {} });
+      runner.jobs.transition(writer.id, "PROVISIONING");
+      runner.jobs.transition(writer.id, "RUNNING");
+      const approval = runner.approvals.openRequest({
+        jobId: writer.id, attempt: writer.attempt, payload: { kind: "expense", summary: "Draft", cost_usd: 2 },
+      });
+      const accept = restoreHold(context);
+      const bean = await context.warehouse.add({ type: "note.text@1.0", files: {}, meta: {} });
+      context.warehouse.sealMany([[bean.id, { chars: 1 }]], null, "sha256:" + "a".repeat(64));
+      context.warehouse.label(bean.id, "line", "note-trigger", "operator");
+      const state = () => ({
+        cursors: context.db.query("SELECT * FROM cursors ORDER BY name").all(),
+        pending: context.db.query("SELECT * FROM trigger_pending ORDER BY seq").all(),
+        events: context.db.query("SELECT COUNT(*) AS n FROM events").get(),
+      });
+      const before = state();
+      clock.advance(600);
+      expect(await scheduler.tick()).toEqual({expired: [], cron: [], triggered: [], pumped: [], dead: []});
+      expect(await scheduler.pump()).toEqual([]);
+      await scheduler.waitChange(1);
+      expect(triggers.process()).toEqual([]);
+      expect(triggers.processCron()).toEqual([]);
+      expect(state()).toEqual(before);
+      expect(runner.approvals.get(approval.id).status).toBe("pending");
+      expect(context.db.query("SELECT * FROM schedule_claims").all()).toEqual([]);
+      expect(context.db.query("SELECT * FROM cron_fires").all()).toEqual([]);
+      expect(scheduler.queued()).toEqual([pending.id]);
+      expect(runner.jobs.get(pending.id).state).toBe("PENDING");
+      accept();
+      expect(await scheduler.pump()).toEqual([pending.id]);
+      expect(triggers.process()).toHaveLength(1);
+      expect(triggers.process()).toEqual([]);
+      expect(await scheduler.tick({pump:false})).toMatchObject({cron: [], expired: [approval.id]});
+      clock.advance(59);
+      expect(triggers.processCron()).toEqual([]);
+      clock.advance(1);
+      expect((await scheduler.tick({pump:false})).cron).toHaveLength(1);
+    } finally { close(); }
+  });
+
+  test("Registry cron skips through acceptance and keeps the last fire phase under the current interval", async () => {
+    const { context, snapshot, runner, clock, close } = await fixture();
+    try {
+      const triggers = new TriggerEngine(context, snapshot, new LineRunner(runner));
+      const [first] = triggers.processCron();
+      expect(first).toBeDefined();
+      const last = () => context.db.query("SELECT last_at, run_id FROM cron_fires WHERE line='Line:note-every@1'").get();
+      const original = last();
+      const accept = restoreHold(context);
+      clock.advance(150);
+      snapshot.docs["Line:note-every@1"].spec.trigger[0].schedule = "every:2m";
+      expect(triggers.processCron()).toEqual([]);
+      accept();
+      expect(triggers.processCron()).toEqual([]);
+      clock.advance(89);
+      expect(triggers.processCron()).toEqual([]);
+      expect(last()).toEqual(original);
+      clock.advance(1);
+      const [next] = triggers.processCron();
+      expect(next).toBeDefined();
+      expect(next).not.toBe(first);
+      expect(last()).toEqual({last_at: clock.now().toISOString(), run_id: next});
+      context.db.exec("UPDATE objective_restore_state SET restore_generation=8, accepted_at=NULL, accepted_by=NULL");
+      clock.advance(240);
+      accept();
+      expect(triggers.processCron()).toEqual([]);
+      clock.advance(119);
+      expect(triggers.processCron()).toEqual([]);
+      clock.advance(1);
+      expect(triggers.processCron()).toHaveLength(1);
+      expect(triggers.processCron()).toEqual([]);
+    } finally { close(); }
+  });
+
+  test("a new recovery hold between dispatches releases unused scheduler claims", async () => {
+    const { context, snapshot, runner, job, close } = await fixture();
+    try {
+      const scheduler = new Scheduler(context, snapshot, runner, { config: { pools: {cpu: 2, memory_mb: 512, gpu: 0} } });
+      const first = job(), second = job();
+      scheduler.enqueue([first.id, second.id]);
+      const accept = restoreHold(context);
+      accept();
+      runner.run = async id => {
+        if (id === first.id) {
+          expect(context.db.query("SELECT job_id FROM schedule_claims").all()).toHaveLength(2);
+          context.db.exec("UPDATE objective_restore_state SET restore_generation=8, accepted_at=NULL, accepted_by=NULL");
+        }
+        return runner.jobs.transition(id, "SEALED");
+      };
+      expect(await scheduler.pump()).toEqual([first.id]);
+      expect(scheduler.queued()).toEqual([second.id]);
+      expect(context.db.query("SELECT job_id FROM schedule_claims").all()).toEqual([]);
+      expect(await scheduler.pump()).toEqual([]);
+      accept();
+      expect(await scheduler.pump()).toEqual([second.id]);
     } finally { close(); }
   });
 

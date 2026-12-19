@@ -10,6 +10,8 @@
 - 实现：`backend/src/legacy/scheduler-config.ts#parseSchedulerConfig`
 - 实现：`backend/src/legacy/scheduler-protections.ts#AdmissionProtections`
 - 实现：`backend/src/legacy/triggers.ts#TriggerEngine`
+- 实现：`backend/src/registry-recovery.ts#syncRegistryRecovery`
+- 实现：`backend/src/registry-recovery.ts#registryCronDue`
 - 实现：`backend/src/legacy/async-scheduler.ts#AsyncSchedulerRepository`
 - 实现：`backend/src/legacy/async-registry-triggers.ts#AsyncRegistryTriggers`
 
@@ -25,7 +27,9 @@
 
 1. 派发前核对全局和资源池容量、工位上限、隔离与可用实例。在同等条件下按 Job ID 稳定选择，受限时保留排队。不同工作进程应共享数据库中的容量占用。
 2. 配置熔断后仅在失败率超过阈值时打开，半开时限制探测。自动隔离须达到配置的连续失败条件。未配置的保护不自行启用。终止作业进入脱敏死信记录，不能重新派发。
-3. 即使 `pump=false` 也处理到期审批。Bean 触发要求单个兼容入口，记录游标、迟到标签和去重结果。定时触发要求已启用且产线无接口输入，首次可立即触发，之后按间隔推进。两种触发共享新建运行额度。
+3. 正常调度时即使 `pump=false` 也处理到期审批。Bean 触发要求单个兼容入口，记录游标、迟到标签和去重结果。定时触发要求已启用且产线无接口输入，未经历恢复的工厂首次可立即触发，之后按间隔推进。两种触发共享新建运行额度。
+4. 同步 Registry 在恢复代次等待宿主确认期间暂停自动调度。`Scheduler.tick` 返回空结果，`pump` 不认领或派发作业，`waitChange` 只等待。直接调用 `TriggerEngine.process` 和 `processCron` 也不启动产线。保留排队作业、审批、Bean 事件与触发游标。两次派发之间进入待确认状态时释放尚未执行的认领。
+5. 确认后按当前生效的规则处理队列和 Bean。定时触发跳过确认时刻及此前的全部时段。有历史时按上次实际触发时间和当前间隔计算下一个时刻，无历史时从确认时刻开始等待一个间隔。不生成补发记录或虚构触发游标。
 
 ## 6. 错误
 
@@ -36,6 +40,9 @@
 - 验收：`backend/tests/legacy-scheduler.test.ts#enforces a zero WIP limit by station name until it is removed`
 - 验收：`backend/tests/legacy-scheduler.test.ts#opens only above the configured failure rate and persists capped half-open probes`
 - 验收：`backend/tests/legacy-scheduler.test.ts#applies a common run cap across Bean and cron triggers`
+- 验收：`backend/tests/legacy-scheduler.test.ts#Registry restore holds queue dispatch and direct triggers without consuming Bean events`
+- 验收：`backend/tests/legacy-scheduler.test.ts#Registry cron skips through acceptance and keeps the last fire phase under the current interval`
+- 验收：`backend/tests/legacy-scheduler.test.ts#a new recovery hold between dispatches releases unused scheduler claims`
 - 验收：`backend/tests/legacy-triggers.test.ts#rolls back a Run and cursor after a failed transaction, and honors admission limits`
 - 验收：`backend/tests/legacy-async-scheduler.test.ts#independent workers share Registry resource, WIP and Run capacity`
 

@@ -12,6 +12,7 @@ import type { Snapshot } from "./snapshot";
 import { TriggerEngine } from "./triggers";
 import { tableColumns } from "./schema";
 import { instanceConfig } from "./instances";
+import { syncRegistryRecovery } from "../registry-recovery";
 
 type JsonObject = Record<string, unknown>;
 type QueueEntry = { id: string; epoch: string; station: string; line: string | null; inputs: string; pid: number | null };
@@ -150,6 +151,7 @@ export class Scheduler {
   }
 
   async pump(): Promise<string[]> {
+    if (syncRegistryRecovery(this.context.db).pending) return [];
     await this.prepareEpochs();
     return this.pumpPrepared();
   }
@@ -161,6 +163,9 @@ export class Scheduler {
     const completed: string[] = [];
     try {
       for (const id of chosen) {
+        // A previous job may have yielded control. Do not start another one
+        // after a recovery hold, and release its unused claim in finally.
+        if (syncRegistryRecovery(db).pending) break;
         const queued = this.runner.jobs.get(id);
         const job = await this.runners.get(queued.epoch)!.run(id);
         db.transaction(() => {
@@ -180,9 +185,10 @@ export class Scheduler {
   }
 
   async tick(options: { pump?: boolean } = {}): Promise<SchedulerTick> {
+    const { db } = this.context;
+    if (syncRegistryRecovery(db).pending) return { expired: [], cron: [], triggered: [], pumped: [], dead: [] };
     const config = this.requireConfig();
     const expired = this.runner.approvals.expireDue();
-    const { db } = this.context;
     const { cron, triggered } = db.transaction(() => {
       const active = db.query<{ count: number }>(
         "SELECT COUNT(*) AS count FROM runs WHERE state NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
@@ -196,22 +202,25 @@ export class Scheduler {
     const dead = this.scanDead();
     const blockedEpochs = await this.prepareEpochs();
     await this.maintainInstances();
+    if (syncRegistryRecovery(db).pending) return { expired, cron, triggered, pumped: [], dead };
     this.advanceRuns();
     if (options.pump === false) this.refreshAdmission();
     const pumped = options.pump === false ? [] : await this.pumpPrepared();
     for (const id of pumped) {
       if (this.runner.jobs.get(id).state === "DEAD") dead.push(id);
     }
-    if (pumped.length) this.advanceRuns();
+    if (pumped.length && !syncRegistryRecovery(db).pending) this.advanceRuns();
     return { expired, cron, triggered, pumped, dead: [...new Set(dead)].sort(),
       ...(Object.keys(blockedEpochs).length ? { blockedEpochs } : {}) };
   }
 
   private async maintainInstances(): Promise<void> {
     for (const [epoch, runner] of this.runners) {
+      if (syncRegistryRecovery(this.context.db).pending) return;
       if (!this.recoveredInstances.has(epoch)) {
         await runner.instances.recover();
         this.recoveredInstances.add(epoch);
+        if (syncRegistryRecovery(this.context.db).pending) return;
       }
       await runner.instances.reconcile(runner.snapshot);
     }
@@ -266,6 +275,7 @@ export class Scheduler {
   }
 
   async waitChange(timeoutS: number): Promise<void> {
+    if (syncRegistryRecovery(this.context.db).pending) return this.context.clock.sleep(timeoutS);
     const expired = this.runner.approvals.expireDue();
     const pumped = await this.pump();
     if (!expired.length && !pumped.length) await this.context.clock.sleep(timeoutS);
@@ -321,6 +331,7 @@ export class Scheduler {
     const config = this.requireConfig();
     const { db } = this.context;
     return db.transaction(() => {
+      if (syncRegistryRecovery(db).pending) return [];
       this.admission.refresh(config, this.loadedSnapshots());
       for (const row of db.query<{ id: string; state: JobState }>(`
         SELECT queue.job_id AS id, job.state FROM schedule_queue AS queue
