@@ -119,11 +119,17 @@ import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { defaultTrustedForemanImage, HarnessImageWaits, isManagedHarnessImageProfile, isManagedHarnessImageReference, ManagedHarnessImageResolver, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { createHarnessUpgrade, harnessUpgradePath, upgradedImage, upgradedImageKey, type HarnessImageBuilder } from "./harness-upgrade";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
+import { apiMessageHeader, apiMessageKey } from "../../shared/api-messages";
 
 function defaultHeaders(): Record<string, string> {
   return { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 }
-const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: defaultHeaders() });
+const response = (body: unknown, status = 200) => {
+  const headers = defaultHeaders();
+  const key = apiMessageKey(status, body);
+  if (key) headers[apiMessageHeader] = key;
+  return new Response(JSON.stringify(body), { status, headers });
+};
 const SECRET_TEXT = /(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi;
 const redactText = (value: string) => value.replace(SECRET_TEXT, (match) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`);
 

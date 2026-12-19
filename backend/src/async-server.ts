@@ -125,9 +125,13 @@ import { handleRecycleRequest, isRecycled, purgeExpiredAsyncBusinessSystems, rec
 import { readForemanTimeline, readForemanTimelineQuery } from "./foreman-timeline";
 import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
+import { apiMessageHeader, apiMessageKey } from "../../shared/api-messages";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
-const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
+const response = (value: unknown, status = 200): Response => {
+  const key = apiMessageKey(status, value);
+  return new Response(JSON.stringify(value), { status, headers: key ? { ...headers, [apiMessageHeader]: key } : headers });
+};
 const stringRefs = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 function kernelPortInputs(value: unknown): Record<string, string | string[]> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
