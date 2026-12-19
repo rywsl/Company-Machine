@@ -23,6 +23,14 @@ const root=await mkdtemp(join(output,"execution-upload-"));
 const path=join(root,"dataset");
 const started=Date.now();
 const log=(event:object)=>console.log(JSON.stringify({seconds:Math.round((Date.now()-started)/1000),...event}));
+class TimedBlob extends LocalBlobProvider {
+  override async putChunks(chunks:AsyncIterable<Uint8Array>,expected:string) {
+    const begin=Date.now();
+    log({stage:"cas.publish.begin"});
+    try {return await super.putChunks(chunks,expected);}
+    finally {log({stage:"cas.publish.end",elapsedMs:Date.now()-begin});}
+  }
+}
 async function fixture() {
   const writer=await open(path,"wx",0o600);
   const block=Buffer.alloc(executionChunkSize,77);
@@ -40,12 +48,16 @@ async function fixture() {
 async function exercise(plane:ExecutionPlane,blob:LocalBlobProvider,digest:string) {
   const confirmed=new Set<number>();
   let dropped=0,duplicates=0,prepared=0,seals=0;
+  let maxEventLoopLagMs=0;
   const server=Bun.serve({hostname:"127.0.0.1",port:0,websocket:{...viewerWebSocket,maxPayloadLength:256*1024},
     async fetch(request,listener) {
       const {pathname}=new URL(request.url);
       if(pathname==="/api/node/v1/socket") return plane.upgrade(request,listener);
       if(!pathname.startsWith("/api/node/v1/")) return new Response(null,{status:404});
+      if(pathname.endsWith("/seal"))log({stage:"seal.begin",confirmed:confirmed.size,dropped,duplicates});
       const response=await plane.node(request,()=>listener.timeout(request,0));
+      if(pathname.endsWith("/seal"))log({stage:"seal.end",status:response.status,aborted:request.signal.aborted});
+      if(!response.ok)log({stage:"http.denied",status:response.status});
       if(!response.ok) return response;
       if(pathname.endsWith("/prepare")) prepared++;
       if(pathname.endsWith("/seal")) seals++;
@@ -78,17 +90,28 @@ async function exercise(plane:ExecutionPlane,blob:LocalBlobProvider,digest:strin
       expiresAt:Date.now()+1800000});
     await admin("allocations",{operation:"snapshot",hostId,resourceId:"dataset",scope:"test",expectedVersion:grant.version,
       taskId:"upload",releaseId:"test",digest,size});
+    let lastPoll=Date.now(),lastReport=lastPoll;
     for(let i=0;i<2000;i++) {
       await new Promise(resolve=>setTimeout(resolve,500));
+      const current=Date.now(),lag=current-lastPoll-500;
+      lastPoll=current;
+      maxEventLoopLagMs=Math.max(maxEventLoopLagMs,lag);
       const task=await plane.ledger.task("snapshot:upload");
-      if(!task||["host_bound","failed","cancelled"].includes(task.state)) throw new Error("Snapshot stopped: "+task?.state);
+      const stopped=!task||["host_bound","failed","cancelled"].includes(task.state);
+      if(stopped||lag>=2000||current-lastReport>=30000) {
+        const host=(await plane.ledger.hosts()).find(host=>host.hostId===hostId);
+        log({stage:"poll",state:task?.state,reason:task?.reason,host:host?.state,heartbeatAgeMs:host?current-host.lastSeen:null,
+          leaseRemainingMs:task?.expiresAt?task.expiresAt-current:null,maxEventLoopLagMs,confirmed:confirmed.size,seals});
+        lastReport=current;
+      }
+      if(stopped) throw new Error("Snapshot stopped: "+task?.state);
       if(task.state!=="completed") continue;
       const stored=await digestFile(blob.blobPath(digest));
       if(stored!==digest||task.upload?.sealed!==digest||task.upload.confirmed.length!==count
         ||confirmed.size!==count||duplicates||dropped!==10||prepared!==11||seals!==1||task.attempt!==1) {
         throw new Error("Snapshot verification failed");
       }
-      log({digest,size,confirmed:confirmed.size,duplicates,dropped,prepared,seals,attempt:task.attempt,passed:true});
+      log({digest,size,confirmed:confirmed.size,duplicates,dropped,prepared,seals,attempt:task.attempt,maxEventLoopLagMs,passed:true});
       return;
     }
     throw new Error("Snapshot timed out");
@@ -101,7 +124,7 @@ async function exercise(plane:ExecutionPlane,blob:LocalBlobProvider,digest:strin
 try {
   const digest=await fixture();
   log({digest,size});
-  const blob=new LocalBlobProvider(join(root,"cas"));
+  const blob=new TimedBlob(join(root,"cas"));
   const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
   try {
     const plane=new ExecutionPlane({db,blob,root,mode:"distributed"});

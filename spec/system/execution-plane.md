@@ -37,6 +37,7 @@
 - 实现：`backend/src/execution-transfer.ts#ChunkSlots`
 - 实现：`backend/src/execution-transfer.ts#ExecutionCache`
 - 实现：`backend/src/execution-upload.ts#ExecutionUploads`
+- 实现：`backend/src/providers.ts#putChunks`
 - 实现：`backend/src/execution-upload.ts#uploadSnapshot`
 - 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
 - 实现：`backend/src/authored-machine-state.ts#syncAuthoredMachineState`
@@ -94,6 +95,7 @@
 
 20. 管理员通过 `POST /api/v1/allocations` 提交 `operation: "snapshot"`，只允许采集本机操作人列出的指定文件。运行规格固定资源、主机、业务、目录授权版本、长度和完整摘要。任务发起时不传递文件路径。节点和管理端共用上传协议，远程使用 `PUT /api/node/v1/uploads/{prepare|分块号|seal}`。单文件上限 16 GiB。CAS 先收分块，SQL 在核对本次有效分配后记录清单摘要和已确认位置。内容相同的分块只发送一次。丢失确认后重新核对进度，接管者必须满足原授权且重新校验本机文件。管理端逐块复核并按顺序合成，核验完整摘要且封存成功后才能提交完成回执。
     执行主机提交清单、发送每个分块和申请封存前分别核对本机文件登记、业务范围和文件身份。撤回登记或更换原文件时停止新的上传，已发出的分块仍由管理端按分配令牌核验。
+    本地 CAS 直接在私有暂存文件中顺序写入已验证的分块。每 16 块向心跳和续租让出事件循环并重新检查执行授权。校验逻辑文件摘要、同步文件并从磁盘重新核对完整摘要后才原子发布。异常时清理本次暂存文件，保留已确认的分块。其他提供方仍可使用文件导入接口。
 
 21. `POST /api/v1/resource-bindings/{resourceId}/check` 只接受管理员提供的业务范围、授权版本和请求号。Git 和浏览器的检查目标由节点本机登记。控制面不传账户凭据或任意命令，仅接收分支 OID 或固定的健康检查结果。专用厂长对话另外校验当前业务、会话、轮次和领取摘要，禁止转发管理令牌。旧凭据、旧版本或服务退出后禁止自动改用其他节点。远程请求和回执仍由 CAS 校验，控制状态复用同一任务和分配事务。仅通过身份、任务和对象核验后，节点大文件首次建清单和封存允许延长请求处理时间。
 
@@ -181,6 +183,7 @@
 - 验收：`backend/tests/execution-plane.test.ts#preparation failure cancels and settles distinct Machine downloads before releasing reservations`
 - 验收：`backend/tests/execution-plane.test.ts#arbitration releases live waiters when another contender fails or is cancelled without replaying departed work`
 - 验收：`backend/tests/execution-plane.test.ts#HTTP snapshot uploads resume missing confirmations and verify the authorized node-local file before sealing`
+- 验收：`backend/tests/execution-plane.test.ts#local snapshot seals into one CAS staging file and rejects incomplete or corrupt publication`
 - 验收：`backend/tests/execution-plane.test.ts#snapshot grants fence corrupt bytes, wrong digests and old owners after a resumed transfer`
 
 手动运行 `bun --no-env-file tools/verify-execution-transfer.ts`，在当前目录的 output 卷预留 32 GiB。该检查在本地对象接口上创建并校验 10 GiB 文件，模拟十次断线并逐次重建缓存对象，检查已确认的分块不会再次传输。

@@ -1,6 +1,6 @@
 import { createHash, createHmac, createCipheriv, createDecipheriv } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
@@ -43,6 +43,7 @@ export interface BlobProvider {
   readonly kind: BlobProviderKind;
   put(input: BlobInput, expectedDigest?: string): Promise<string>;
   putFile(path: string): Promise<string>;
+  putChunks?(chunks: AsyncIterable<Uint8Array>, expectedDigest: string): Promise<string>;
   get(digest: string): Promise<Uint8Array>;
   getFile(digest: string, destination: string): Promise<void>;
   head(digest: string): Promise<BlobHead | undefined>;
@@ -173,9 +174,24 @@ export class LocalBlobProvider implements BlobProvider {
     }
   }
   async putFile(path: string, expectedDigest?: string): Promise<string> {
+    return this.stageFile(temporary => copyFile(path, temporary), expectedDigest);
+  }
+  // Assemble into a private CAS staging file. The completed file is hashed
+  // from disk and published atomically through the same path as a file import.
+  async putChunks(chunks: AsyncIterable<Uint8Array>, expectedDigest: string): Promise<string> {
+    checkDigest(expectedDigest);
+    return this.stageFile(async temporary => {
+      const output = await open(temporary, "wx", 0o600);
+      try {
+        for await (const chunk of chunks) await output.writeFile(chunk);
+        await output.sync();
+      } finally { await output.close(); }
+    }, expectedDigest);
+  }
+  private async stageFile(write: (temporary: string) => Promise<void>, expectedDigest?: string): Promise<string> {
     const temporary = join(this.root, randomUuid() + ".part");
     try {
-      await copyFile(path, temporary);
+      await write(temporary);
       const digest = await digestFile(temporary);
       if (expectedDigest && expectedDigest !== digest) throw new ProviderError("CAS_CONFLICT", "blob digest does not match expected digest", { digest: expectedDigest });
       const destination = this.blobPath(digest);

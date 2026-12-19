@@ -110,7 +110,7 @@ bun --no-env-file tools/execution-node.ts activate $manager $release $digest
   },
   "login:worker:Agent:text-worker@1": {
     "enabled": true, "hostId": "control-a", "scope": "objective-101",
-    "runtime": "claude", "baseUrl": "", "revision": "approval-3"
+    "runtime": "claude-code", "baseUrl": "", "revision": "approval-3"
   }
 }
 ```
@@ -312,6 +312,8 @@ GPU 预留通过管理 API 设置。先用 `GET /api/v1/capabilities` 确认主�
 单文件最大 16 GiB，上传按 8 MiB 分块，最多四路并发。管理端需预留分块、合成文件和 CAS 存储空间。网络暂时中断时节点自动核对已确认分块。若主机断开后任务显示为 `host_bound`，请确认原主机和授权仍可用，再向 `POST /api/v1/allocations/snapshot:sample-01/resume` 发送空 JSON 对象。通过 `GET /api/v1/allocations?taskId=snapshot:sample-01` 核对状态和 `upload.sealed` 中的完整摘要。文件变化时须先检查新内容，再以新任务登记。
 
 移除 `MAO_NODE_FILES` 配置文件里的授权条目、更换业务范围或替换原文件后，节点在下一次上传检查时停止发送。已经在途的分块可能到达管理端。如需立即阻止后续接收，请同时撤销管理端的目录绑定。
+
+本地 CAS 封存时直接组装到一个临时文件，完整摘要通过后才对外可见。大文件上传验收日志会显示封存开始与结束、心跳间隔、剩余租期、事件循环最大延迟和已确认分块数。磁盘繁忙时可据此区分文件组装、摘要校验和节点失联。
 
 ### 离线上传验收
 

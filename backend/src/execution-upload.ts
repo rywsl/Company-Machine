@@ -37,6 +37,22 @@ function decodePlan(op:Snapshot,bytes:Uint8Array):TransferPlan {
 // are scoped to its task, never inferred from the presence of someone else's CAS bytes.
 export class ExecutionUploads {
   constructor(private ledger:ExecutionLedger,private blob:BlobProvider,private root:string){}
+  private async *verifiedChunks(authority:ExecutionAuthority,plan:TransferPlan) {
+    const full=createHash("sha256");
+    for (const [i,id] of plan.chunks.entries()) {
+      if(i%16===0) {
+        // Yield to pending heartbeat and lease traffic during a long seal.
+        await new Promise(resolve=>setTimeout(resolve,0));
+        await this.ledger.inspect(authority);
+      }
+      const chunk=await this.blob.get(id);
+      requireExecution(chunk.length===length(plan.size,i)&&digestBytes(chunk)===id,"TRANSFER_CORRUPT","暂存分块校验失败");
+      full.update(chunk);
+      yield chunk;
+    }
+    requireExecution("sha256:"+full.digest("hex")===plan.digest,"TRANSFER_CORRUPT","完整文件校验失败");
+    await this.ledger.inspect(authority);
+  }
   async receive(authority:ExecutionAuthority,step:"prepare"|"seal"|number,bytes:Uint8Array) {
     const task=await this.ledger.inspect(authority),op=task.spec.operation;
     requireExecution(task.state==="running"&&op.kind==="snapshot"&&op.size<=limit
@@ -62,17 +78,17 @@ export class ExecutionUploads {
       return this.ledger.acknowledgeUpload(authority,manifest,indices);
     }
     requireExecution(confirmed.length===plan.chunks.length&&confirmed.every((i,index)=>i===index),"TRANSFER_INCOMPLETE","分块尚未全部上传");
+    const chunks=this.verifiedChunks(authority,plan);
+    if(this.blob.putChunks) {
+      requireExecution(await this.blob.putChunks(chunks,op.digest)===op.digest);
+      return this.ledger.acknowledgeUpload(authority,manifest,[],op.digest);
+    }
     await mkdir(this.root,{recursive:true,mode:0o700});
     const temp=await mkdtemp(join(this.root,"upload-")),path=join(temp,"content");
     try {
       const file=await open(path,"wx",0o600);
       try {
-        for (const [i,id] of plan.chunks.entries()) {
-          if(i%32===0) await this.ledger.inspect(authority);
-          const chunk=await this.blob.get(id);
-          requireExecution(chunk.length===length(op.size,i)&&digestBytes(chunk)===id,"TRANSFER_CORRUPT","暂存分块校验失败");
-          await file.writeFile(chunk);
-        }
+        for await(const chunk of chunks)await file.writeFile(chunk);
         await file.sync();
       } finally {await file.close();}
       requireExecution(await digestFile(path)===op.digest,"TRANSFER_CORRUPT","完整文件校验失败");

@@ -1628,6 +1628,47 @@ test("HTTP snapshot uploads resume missing confirmations and verify the authoriz
   } finally {await close();}
 });
 
+test("local snapshot seals into one CAS staging file and rejects incomplete or corrupt publication",{timeout:30_000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-snapshot-stream-")),db=openDb(),clock=new FakeClock();
+  let assemblies=0;
+  class DirectBlob extends LocalBlobProvider {
+    override async putFile():Promise<string> {throw new Error("Snapshots cannot make a second file copy");}
+    override async putChunks(chunks:AsyncIterable<Uint8Array>,expected:string) {
+      assemblies++;
+      return super.putChunks(chunks,expected);
+    }
+  }
+  try {
+    const ledger=new ExecutionLedger({db,clock,localCapacity:{...localCapacity(),capabilities:["cas.snapshot","cas.verify"]}});
+    await ledger.start();
+    const directory=join(root,"cas"),blob=new DirectBlob(directory);
+    const uploads=new ExecutionUploads(ledger,blob,join(root,"unexpected"));
+    const grant=await ledger.bind({kind:"directory",resourceId:"source",scope:"studio",hostId:"local",action:"cas.snapshot",
+      expiresAt:clock.now().getTime()+240000});
+    const path=join(root,"file"),bytes=new Uint8Array(executionChunkSize+7);
+    bytes[executionChunkSize]=1;
+    await Bun.write(path,bytes);
+    const digest=await digestFile(path);
+    const spec=snapshotSpec({taskId:"direct",releaseId:"r",resourceId:"source",scope:"studio",hostId:"local",
+      expectedVersion:grant.version,size:bytes.length,digest});
+    await ledger.submit(spec);
+    const owner=await enter(ledger,spec.taskId);
+    await uploadSnapshot((await ledger.task(spec.taskId))!,new AbortController().signal,
+      (step,content)=>uploads.receive(owner,step,content),{source:{scope:"studio",path}});
+    expect(assemblies).toBe(1);
+    expect(await digestFile(blob.blobPath(digest))).toBe(digest);
+    expect((await ledger.task(spec.taskId))?.upload).toMatchObject({sealed:digest,confirmed:[0,1]});
+    expect(await readdir(root)).not.toContain("unexpected");
+    const incomplete=async function*(){yield bytes.slice(-2);throw new Error("interrupted");};
+    const corrupt=async function*(){yield bytes.slice(-1);};
+    const bad=hash("unpublished");
+    await expect(blob.putChunks(incomplete(),bad)).rejects.toThrow("interrupted");
+    await expect(blob.putChunks(corrupt(),bad)).rejects.toHaveProperty("code","CAS_CONFLICT");
+    expect(await blob.head(bad)).toBeUndefined();
+    expect((await readdir(directory)).filter(name=>name.endsWith(".part"))).toEqual([]);
+  } finally {await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
 test("snapshot grants fence corrupt bytes, wrong digests and old owners after a resumed transfer",async()=>{
   const db=openDb(),clock=new FakeClock(),root=await mkdtemp(join(tmpdir(),"mao-snapshot-"));
   try {
