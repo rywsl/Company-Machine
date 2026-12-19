@@ -7,7 +7,7 @@ import { dbNow } from "./management-command";
 import {
   assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
   runtimeFingerprint,
-  positive, rankHost, requireExecution, staleMs, type Allocation, type Binding, type Capacity,
+  positive, rankHost, requireExecution, requirements, staleMs, type Allocation, type Binding, type Capacity,
   type ExecutionAuthority, type ExecutionSpec, type Host, type Owner,
 } from "./execution-model";
 
@@ -324,12 +324,23 @@ export class ExecutionLedger {
     requireExecution(["gpu","account","browser","git","harness","directory","service"].includes(kind));
     const hostId=executionId(input.hostId), resourceId=executionId(input.resourceId);
     const checkpoint=input.checkpoint===undefined?undefined:checkpointContract(input.checkpoint);
+    const scope=executionId(input.scope);
+    requireExecution(input.shared===undefined||typeof input.shared==="boolean");
+    const reservation=input.reservation===undefined?undefined:requirements(input.reservation,"machine");
+    requireExecution(!reservation || kind==="service"&&resourceId.startsWith("machine:")&&input.action==="machine.call"
+      &&(!reservation.hostId||reservation.hostId===hostId)&&!reservation.bindings.includes(resourceId));
     requireExecution(!checkpoint||kind==="service"&&resourceId.startsWith("machine:")&&input.action==="machine.call");
     return this.write(async tx=>{
       const host=(await lockHost(tx,hostId)).host;
       requireExecution(!["pending","revoked"].includes(host.state)&&positive(input.expiresAt)>tx.now);
-      const existing=(await readGrants(tx.db,hostId)).find(grant=>grant.resourceId===resourceId);
-      const binding:Binding={resourceId,hostId,kind,scope:executionId(input.scope),action:executionId(input.action),
+      const grants=await readGrants(tx.db,hostId);
+      const existing=grants.find(grant=>grant.resourceId===resourceId);
+      const shared=input.shared??existing?.shared??false;
+      if(shared) requireExecution(!grants.some(g=>g.resourceId!==resourceId&&g.shared&&!g.revoked&&g.expiresAt>tx.now&&g.scope!==scope),
+        "EXECUTION_SHARED_SCOPE","主机已有其他有效共享范围");
+      requireExecution(kind!=="browser" || (input.limit??1)===1);
+      const binding:Binding={resourceId,hostId,kind,scope,action:executionId(input.action),
+        ...(shared&&{shared:true}),...(reservation&&{reservation}),
         ...(checkpoint&&{checkpoint}),
         limit:positive(input.limit??1,65536),expiresAt:positive(input.expiresAt),version:(existing?.version??0)+1,revoked:false};
       if (existing) {
@@ -394,6 +405,23 @@ export class ExecutionLedger {
     return rows.map(parsed<Allocation>);
   }
   private async schedule(item:Allocation,hosts:Host[],active:Allocation[],bindings:Binding[],now:number) {
+    if(item.spec.serviceGrantVersion!==undefined && item.spec.requirements.hostId) {
+      const service=bindings.find(g=>g.resourceId==="machine:"+item.spec.machineId);
+      if(!service||service.revoked||service.version!==item.spec.serviceGrantVersion||service.expiresAt<=now) {
+        await this.write(async tx=>{
+          const hostId=item.spec.requirements.hostId!;
+          await lockHost(tx,hostId);
+          const task=await getTask(tx.db,item.spec.taskId,true);
+          if(task?.state!=="queued")return;
+          const current=(await readGrants(tx.db,hostId)).find(g=>g.resourceId==="machine:"+item.spec.machineId);
+          if(!current||current.revoked||current.version!==task.spec.serviceGrantVersion||current.expiresAt<=tx.now) {
+            task.state="host_bound";task.reason="service_grant_changed";
+            await saveTask(tx,task);
+          }
+        });
+        return;
+      }
+    }
     const choices=hosts.map(host=>rankHost(host,item.spec,active,bindings,now)).filter(value=>value!==undefined)
       .sort((a,b)=>Number(a.busy)-Number(b.busy)||b.score-a.score||a.host.hostId.localeCompare(b.host.hostId));
     for (const {host} of choices) {
@@ -410,7 +438,12 @@ export class ExecutionLedger {
           return;
         }
         const match=rankHost(entry.host,task.spec,running,grants,tx.now);
-        if (!match) return;
+        if (!match) {
+          if (task.spec.serviceGrantVersion!==undefined && grants.find(g=>g.resourceId==="machine:"+task.spec.machineId)?.version!==task.spec.serviceGrantVersion) {
+            task.state="host_bound";task.reason="service_grant_changed";await saveTask(tx,task);
+          }
+          return;
+        }
         if (task.spec.operation.kind==="machine"&&task.spec.operation.checkpoint) {
           try {
             if (task.checkpoint) assertMachineCheckpoint(task,entry.host,grants);

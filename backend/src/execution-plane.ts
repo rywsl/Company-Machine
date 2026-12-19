@@ -209,12 +209,31 @@ export class ExecutionPlane {
     requireExecution(await this.options.blob.head(source),"AUTHORED_MACHINE_SOURCE","源码不可用");
     const req=requirements({...input.requirements,...(input.hostId&&{hostId:input.hostId})},"machine");
     let checkpoint:CheckpointContract|undefined;
+    let serviceGrantVersion:number|undefined;
     if (input.machineId) {
       const key="machine:"+executionId(input.machineId);
       const grant=(await this.ledger.bindings()).find(g=>g.resourceId===key);
       if (grant) {
         requireExecution(!grant.revoked&&grant.kind==="service"&&grant.action==="machine.call"&&grant.scope===scope
           && (!req.hostId||req.hostId===grant.hostId),"EXECUTION_FENCED","Machine 主机授权已失效");
+        serviceGrantVersion=grant.version;
+        const budget=grant.reservation;
+        if(budget) {
+          req.cpu=Math.max(req.cpu,budget.cpu);
+          req.memoryMiB=Math.max(req.memoryMiB,budget.memoryMiB);
+          req.capabilities=[...new Set([...budget.capabilities,...req.capabilities])];
+          req.bindings=[...new Set([...budget.bindings,...req.bindings])];
+          requireExecution(!req.platform||!budget.platform||req.platform===budget.platform);
+          requireExecution(!req.arch||!budget.arch||req.arch===budget.arch);
+          if(budget.platform)req.platform=budget.platform;
+          if(budget.arch)req.arch=budget.arch;
+          if(budget.gpu) {
+            const gpu=req.gpu;
+            requireExecution(!gpu?.backend||!budget.gpu.backend||gpu.backend===budget.gpu.backend);
+            req.gpu={...gpu,...budget.gpu,count:Math.max(gpu?.count??0,budget.gpu.count),
+              minimumMemoryMiB:Math.max(gpu?.minimumMemoryMiB??0,budget.gpu.minimumMemoryMiB)};
+          }
+        }
         req.hostId=grant.hostId;
         if (!req.bindings.includes(key)) req.bindings.push(key);
         if (grant.checkpoint?.sourceDigest===source&&grant.checkpoint.entrypoint===input.entrypoint) {
@@ -231,7 +250,7 @@ export class ExecutionPlane {
     requireExecution(await this.options.blob.put(bytes,id)===id);
     const spec:ExecutionSpec={taskId,releaseId:executionId(input.releaseId),scope,action:"machine.call",inputs:[source,id],
       recoveryClass:checkpoint?"checkpointable":"host_bound",requirements:req,
-      ...(input.machineId&&{machineId:input.machineId}),
+      ...(input.machineId&&{machineId:input.machineId}),...(serviceGrantVersion!==undefined&&{serviceGrantVersion}),
       ...(input.callerGuard&&{callerGuard:input.callerGuard,runId:executionId(request.caller.runId),unitRunId:executionId(request.caller.unitRunId)}),
       operation:{kind:"machine",entrypoint:input.entrypoint,...(checkpoint&&{checkpoint})}};
     if (active) this.active.set(taskId,active);

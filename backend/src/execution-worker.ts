@@ -74,6 +74,12 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
     await extractAuthoredProjectSource(files,source);
     signal.throwIfAborted();
     const env=await prepareLocalMachine(work,source);
+    if (task.devices?.length) {
+      const ids=task.devices.join(",");
+      Object.assign(env,{MAO_GPU_DEVICES:ids});
+      if(spec.requirements.gpu?.backend==="cuda")Object.assign(env,{CUDA_VISIBLE_DEVICES:ids});
+      if(spec.requirements.gpu?.backend==="rocm")Object.assign(env,{ROCR_VISIBLE_DEVICES:ids});
+    }
     const script=join(work,"run.ts"),requestPath=join(work,"request.json"),result=join(work,"result.json");
     await Bun.write(script,runner);
     const checkpointable=!!spec.operation.checkpoint;

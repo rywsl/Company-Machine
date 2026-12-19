@@ -618,3 +618,28 @@ test("machine checkpoints reject a changed runtime, authorization, release or im
     expect((await ledger.task(spec.taskId))?.attempt).toBe(1);
   } finally {await db.close();}
 });
+
+test("a host accepts one shared business scope alongside local grants and fences changed Machine reservations",async()=>{
+  const db=openDb(),clock=new FakeClock();
+  try {
+    const ledger=new ExecutionLedger({db,clock,localCapacity:gpuCapacity()});
+    await ledger.start();
+    const hostId=ledger.localId;
+    const grant={hostId,kind:"service",scope:"space-a",action:"machine.call",shared:true,resourceId:"machine:one",
+      expiresAt:clock.now().getTime()+60_000,reservation:{cpu:1,gpu:{count:1,minimumMemoryMiB:1000,backend:"cuda"}}};
+    const first=await ledger.bind(grant);
+    await ledger.bind({...grant,shared:false,scope:"local",resourceId:"machine:local"});
+    await expect(ledger.bind({...grant,scope:"space-b",resourceId:"machine:two"})).rejects.toMatchObject({code:"EXECUTION_SHARED_SCOPE"});
+    const spec:ExecutionSpec={...task("machine:one-call"),action:"machine.call",machineId:"one",scope:"space-a",
+      requirements:{...first.reservation!,hostId,bindings:[first.resourceId]},serviceGrantVersion:first.version,
+      operation:{kind:"machine",entrypoint:"index.ts"},recoveryClass:"host_bound"};
+    await ledger.submit(spec);
+    await ledger.bind({...grant,expectedVersion:first.version});
+    await ledger.dispatch();
+    expect((await ledger.task(spec.taskId))?.authority).toBeUndefined();
+    expect((await ledger.task(spec.taskId))?.state).toBe("host_bound");
+    await ledger.revoke(first.resourceId);
+    expect((await ledger.bind({...grant,scope:"space-b",resourceId:"machine:two"})).scope).toBe("space-b");
+    await expect(ledger.bind({kind:"browser",hostId,scope:"space-b",action:"browser.open",limit:2,resourceId:"profile",expiresAt:grant.expiresAt})).rejects.toThrow();
+  }finally{await db.close();}
+});

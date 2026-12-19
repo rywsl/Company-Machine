@@ -56,6 +56,7 @@
 ## 7. 验收测试
 
 - 验收：`backend/tests/execution-plane.test.ts#execution hosts authenticate invitations once and fence replaced connections and revoked grants`
+- 验收：`backend/tests/execution-plane.test.ts#a host accepts one shared business scope alongside local grants and fences changed Machine reservations`
 - 验收：`backend/tests/execution-plane.test.ts#execution allocations serialize GPU inventory and yield only from a sealed safe point`
 - 验收：`backend/tests/execution-plane.test.ts#execution expiry and authority epochs fence old workers before retry or outcome review`
 

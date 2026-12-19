@@ -105,3 +105,15 @@ export default function run({ input, resume }) {
 | evidenceRef | 证明旧进程停止且操作未生效的真实 CAS 引用 |
 
 管理端重新验证当前运行、授权版本、主机、Bun 版本、系统架构、发布和输入。恢复使用新的执行令牌，同一份核对结果不能再次用于其他分配。该机制不能透明迁移浏览器登录、SSH 身份或任意进程内存。
+
+## 共享任务的资源额度
+
+管理端签发跨业务委托时在绑定中指定 `shared: true`。同一主机可以保留本机业务的多项绑定，所有有效的共享委托须属于同一 scope。更换共享范围前先撤销或等待原范围授权到期。浏览器档案并发上限为 1。
+
+可在 Machine 的服务绑定中附加以下 reservation。运行前按已发布调用和管理员配置分别取更严格的额度，逐项核对独占设备、平台、能力和资源委托。修改绑定后旧规格不能直接领取。
+
+```json
+{"reservation":{"cpu":4,"memoryMiB":8192,"gpu":{"count":1,"minimumMemoryMiB":16384,"backend":"cuda"}}}
+```
+
+登记 GPU 时使用对应运行时可识别的设备编号。MAO 将本次分配的标识通过 MAO_GPU_DEVICES 交给进程，并按后端设置 CUDA_VISIBLE_DEVICES 或 ROCR_VISIBLE_DEVICES。原生进程仍须遵守主机的系统权限和业务信任边界。

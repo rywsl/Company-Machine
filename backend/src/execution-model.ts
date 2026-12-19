@@ -57,6 +57,8 @@ export function checkpointContract(value:unknown):CheckpointContract {
 }
 export const runtimeFingerprint=(cap:Capacity)=>hash([cap.platform,cap.arch,cap.bun,"mao.machine/1"]);
 export type Binding = {
+  shared?:boolean;
+  reservation?:Requirements;
   checkpoint?:CheckpointContract;
   resourceId: string; hostId:string; kind: "gpu" | "account" | "browser" | "git" | "harness" | "directory" | "service";
   scope: string; action: string; limit: number; expiresAt: number; version: number; revoked:boolean;
@@ -69,7 +71,7 @@ export type CallerGuard = {
   unitId:string; machineUpdatedAt:string; ownerHash?:string; claimSource?:"unit_run_owners"|"session_id";
 };
 export type ExecutionSpec = {
-  machineId?:string; runId?:string; unitRunId?:string; callerGuard?:CallerGuard;
+  machineId?:string; runId?:string; unitRunId?:string; callerGuard?:CallerGuard; serviceGrantVersion?:number;
   taskId:string; releaseId:string; scope:string; action:string; inputs:string[];
   recoveryClass:"migratable"|"checkpointable"|"host_bound"; requirements:Requirements;
   operation: { kind:"verify" } | { kind:"machine"; entrypoint:string; checkpoint?:CheckpointContract };
@@ -171,6 +173,7 @@ export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], 
   for (const resourceId of req.bindings) {
     const grant = grants.find(entry => entry.resourceId === resourceId);
     if (!grant || grant.hostId !== host.hostId || grant.revoked || grant.scope !== spec.scope || grant.action !== spec.action || grant.expiresAt <= now) return;
+    if (spec.serviceGrantVersion!==undefined && resourceId==="machine:"+spec.machineId && grant.version!==spec.serviceGrantVersion) return;
     if (active.filter(task=>task.spec.requirements.bindings.includes(resourceId)).length >= grant.limit) busy = true;
   }
   const hit = spec.inputs.length ? spec.inputs.filter(d => host.local || cap.cache.includes(d)).length / spec.inputs.length : 1;
