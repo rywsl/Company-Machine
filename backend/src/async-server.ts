@@ -1495,6 +1495,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const assetWindow = assets.records.map(({ artifact, systemId }) => assetView(artifact, systemId));
         return {
           version: "async-bun/1", eventCursor, pendingForemanReplies: {}, foremanTurns: projectedInbox, foremanPlans: await business.listForemanPlans(projectedInbox.map(({ id }) => id)),
+          languagePreferences: { uiLocale: platformSettings.uiLocale, promptLocale: platformSettings.promptLocale, canManage: roleAllowed() },
           businessPackages: {
             import: roleAllowed(),
             export: systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id),

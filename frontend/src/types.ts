@@ -833,6 +833,7 @@ export interface Bootstrap {
     profile?: HarnessProfile | null;
   };
   platform_settings?: PlatformSettings;
+  languagePreferences?: Pick<PlatformSettings, "uiLocale" | "promptLocale"> & { canManage: boolean };
   trusted_foreman_image?: {
     image: string | null;
     source: "platform_default" | "user_override" | string;

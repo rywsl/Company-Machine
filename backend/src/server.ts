@@ -3996,6 +3996,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const runs = new Map(store.db.query<{ status: string; total: number }>(statuses.sql)
         .all(...statuses.params).map(row => [row.status, Number(row.total)]));
       const running = countRunningFactoryWorkstations(factoryGraph.nodes);
+      const platformDefaults = readPlatformSettings();
       const completed = Number(runs.get("completed") ?? runs.get("SUCCEEDED") ?? 0);
       const { exceptions, signals: operatorSignals } = await operatorAttention(store.db, recentSignals,
         Number(runs.get("failed") ?? runs.get("FAILED") ?? 0));
@@ -4022,7 +4023,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
         dependencies: { [provider]: runtimeDependency(health, provider, runtimeChecking), podman: provider === "podman" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "podman", message: provider === "local" ? "当前使用本机" : "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "kiri", message: provider === "local" ? "当前使用本机" : "当前使用 Podman" }, harnesses: harnessCatalog(allProfiles), storage: await probeStorageStatus(storage) },
         foreman: { planMode: store.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: systems ? null : foremanProfile?.runtime ?? null, model: systems ? null : foremanProfile?.model ?? null, mode: systems ? null : foremanProfile?.mode ?? null, runtime_state: projectedForeman?.foreman_runtime?.state, runtime_reason: projectedForeman?.foreman_runtime?.reason, runtime_provider: provider, profile: projectedForeman },
-        platform_settings: systems ? undefined : readPlatformSettings(),
+        languagePreferences: { uiLocale: platformDefaults.uiLocale, promptLocale: platformDefaults.promptLocale, canManage: !systems },
+        platform_settings: systems ? undefined : platformDefaults,
         trusted_foreman_image: systems ? undefined : trustedForemanImageProjection(),
         constitution: await constitutionProjection(storageRoot, store) });
     }
