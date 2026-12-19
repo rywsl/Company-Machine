@@ -8,6 +8,43 @@ import {SqliteStore} from "../src/db";
 import {AsyncBusinessStore} from "../src/async-db";
 import {fenceAsyncWrites,AsyncProviderStateDatabase} from "../src/state-database";
 import {BunSqliteStateProvider} from "../src/storage-bun-sql";
+import {ProviderError} from "../src/provider-errors";
+
+test("concurrent legacy SQLite writers wait for admission but never retry an entered callback",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-legacy-writers-"));
+  const open=()=>AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://"+join(root,"factory.db")}));
+  const first=open(),second=open();
+  try{
+    await first.exec("CREATE TABLE management_authority(id INTEGER PRIMARY KEY)");
+    await first.exec("CREATE TABLE writes(id INTEGER PRIMARY KEY)");
+    let guards=0,callbacks=0;
+    const guarded=fenceAsyncWrites(second,async()=>{guards++;});
+    const held=Promise.withResolvers<void>();
+    const owner=first.transaction(async tx=>{
+      await tx.exec("INSERT INTO writes VALUES(1)");
+      held.resolve();
+      await Bun.sleep(35);
+    });
+    await held.promise;
+    await Promise.all([owner,guarded.transaction(async tx=>{
+      callbacks++;
+      await tx.exec("INSERT INTO writes VALUES(2)");
+    })]);
+    const busy=new ProviderError("PROVIDER_UNAVAILABLE","sqlite",{reason:"database is locked"});
+    await expect(guarded.transaction(async tx=>{
+      callbacks++;
+      await tx.exec("INSERT INTO writes VALUES(3)");
+      throw busy;
+    })).rejects.toBe(busy);
+    expect(guards).toBe(2);
+    expect(callbacks).toBe(2);
+    expect(await first.query("SELECT id FROM writes ORDER BY id").all()).toEqual([{id:1},{id:2}]);
+  }finally{
+    await second.close();
+    await first.close();
+    rmSync(root,{recursive:true,force:true,maxRetries:4});
+  }
+});
 
 test("legacy stores reject already claimed Foreman callbacks after freeze and activation while preserving reads",{timeout:30000},async()=>{
   for(const memory of [true,false])for(const asyncMode of [false,true]){

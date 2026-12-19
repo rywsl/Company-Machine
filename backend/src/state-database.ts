@@ -1,5 +1,6 @@
 import { assertIdentifier } from "./sql";
 import { FactoryError } from "./legacy/errors";
+import { writeTransaction } from "./management-command";
 
 export interface StateStatement<T = any> {
   all(...params: any[]): T[];
@@ -84,8 +85,7 @@ export function readSnapshot<T>(db:AsyncStateDatabase,work:(db:Pick<AsyncStateDa
   }));
 }
 export function fenceAsyncWrites(db:AsyncStateDatabase,guard:WriteGuard):AsyncStateDatabase {
-  const write=<T>(work:(tx:AsyncStateDatabase)=>Promise<T>)=>db.transaction(async tx=>{
-    if(tx.dialect==="sqlite")await tx.exec("UPDATE management_authority SET id=id WHERE 0");
+  const write=<T>(work:(tx:AsyncStateDatabase)=>Promise<T>)=>writeTransaction(db,async tx=>{
     await guard(tx);
     return work(tx);
   });

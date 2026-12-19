@@ -48,7 +48,7 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 
 ### 存储与迁移
 
-两个业务仓储在控制面启动时绑定管理权威。SQLite 的独立写操作与即时事务在同一事务内检查代次，异步仓储写入在提供方事务中检查并锁定权威行。组合操作复用同一事务，包含领取、续约、邮箱写入和结果回填。已冻结或失去代次的旧进程不得沿用既有会话令牌提交，查询既有数据与分页快照仍可用。迁移工具使用独立的维护连接。
+两个业务仓储在控制面启动时绑定管理权威。SQLite 的独立写操作与即时事务在同一事务内检查代次，异步仓储写入在提供方事务中检查并锁定权威行。异步 SQLite 在开始业务回调前先预留写锁，遇到其他连接持锁时按管理命令相同的有限退避重试。进入业务回调以后，即使再次收到锁冲突也必须回滚并返回错误，禁止重放回调。组合操作复用同一事务，包含领取、续约、邮箱写入和结果回填。已冻结或失去代次的旧进程不得沿用既有会话令牌提交，查询既有数据与分页快照仍可用。迁移工具使用独立的维护连接。
 
 命令行向已有工厂导入或验收业务时，先核对管理写入状态，再准备物料和验收环境。仓储事务持续核对命令启动时取得的代次。
 
@@ -91,6 +91,7 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 验收：`backend/tests/storage-cutover.test.ts#split migration preserves distinct typed rows and refuses conflicting schemas, keys and constraints`
 - 验收：`backend/tests/storage-cutover.test.ts#remote migration blocks unstaged history, missing objects, vault collisions and concurrent source changes`
 - 验收：`backend/tests/legacy-authority.test.ts#legacy stores reject already claimed Foreman callbacks after freeze and activation while preserving reads`
+- 验收：`backend/tests/legacy-authority.test.ts#concurrent legacy SQLite writers wait for admission but never retry an entered callback`
 - 验收：`backend/tests/legacy-authority.test.ts#one execution authority check covers composed writes without replay or nested provider transactions`
 - 验收：`backend/tests/business-package.test.ts#CLI business import and acceptance stop at a frozen authority`
 - 验收：`backend/tests/management-retention.test.ts#offline CAS audit pins revisions, archives, grants and checkpoint evidence while retaining every unclassified byte`
