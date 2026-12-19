@@ -6,7 +6,7 @@ metadata:
   category: legacy
 description:
   scenario: 兼容入口显式请求暂存文件格式示例时使用。
-  purpose: 保留既有暂存格式的双语渲染能力，普通生产不加载。
+  purpose: 保留既有暂存格式的多语言渲染能力，普通生产不加载。
   expected_effect: 调用方获取与原协议一致的示例和路径。
 behavior:
   expected:

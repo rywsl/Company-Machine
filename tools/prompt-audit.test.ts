@@ -16,7 +16,6 @@ test("prompt audit checks the shipped catalog and warns about unreachable prompt
   const library = copy();
   const orphan = structuredClone(library.get("operator.contract"));
   orphan.id = "operator.unused";
-  library.manifest.locales.native.push(orphan.id);
   library.records.set(orphan.id, orphan);
   const result = auditPrompts(library, root);
   expect(result.problems).toEqual([]);
@@ -26,6 +25,8 @@ test("prompt audit checks the shipped catalog and warns about unreachable prompt
 
 test("prompt audit rejects broken translations, malformed metadata and divergent template inputs", () => {
   const library = copy();
+  Reflect.deleteProperty(library.get("capability.machines").content, "ko-KR");
+  library.get("capability.operator-skill").content["de-DE"] = "";
   const contract = library.get("foreman.contract");
   contract.version = 0;
   contract.description.scenario = " ";
@@ -40,7 +41,8 @@ test("prompt audit rejects broken translations, malformed metadata and divergent
   Object.assign(library.get("foreman.empty").metadata, { model: "unrequested" });
   Object.assign(library.get("operator.received"), { activation: null });
   const issues = auditPrompts(library, root).problems.join("\n");
-  for (const fragment of ["invalid id or version", "missing natural language description", "behavior.prohibited",
+  for (const fragment of ["capability.machines.content: expected fields", "missing translation de-DE",
+    "invalid id or version", "missing natural language description", "behavior.prohibited",
     "unexpected language in en-US", "missing translation zh-CN", "malformed placeholder", "locale placeholder mismatch",
     "English copy in fr-FR", "missing translation ja-JP", "undeclared context field wrongField",
     "undeclared context field mistake", "foreman.sourceTask: context must match", "foreman.empty.metadata", "operator.received.activation"]) {
