@@ -33,6 +33,21 @@
 
 预览只读取当前项目可见的已保存业务字段，会过滤凭据和本机路径。出现截断提示时，JSON 视图也只包含预览中的部分数据。需要完整内容时，请查看产物附带的原始文件。若只有摘要，且没有正文或附件，请厂长核对主 Machine 实际交付的内容。
 
+预览默认保留原始字段名。如果业务契约允许，可由 Machine 在产物正文或 JSON 附件中声明显示名称、列表标题、正文、链接字段及摘要分组。字段名只对当前文档生效，链接必须来自记录本身。无声明的历史产物仍可逐项查看，原件保持不变。
+
+```json
+{
+  "$preview": {
+    "version": 1,
+    "labels": { "rows": "条目", "total": "总数" },
+    "groups": { "rows": { "title": "name", "body": "note", "link": "url", "linkLabel": "打开" } },
+    "summary": "stats"
+  },
+  "rows": [{ "name": "A", "note": "OK", "url": "https://example.org/a" }],
+  "stats": { "total": 1 }
+}
+```
+
 ## 如何验收业务质量
 
 在输出端口的 `acceptance.criteria` 中填写 `total >= 100`，主 Machine 在产物的 `evidence.total` 提供数值。平台逐条计算工位和系统的条件。字符串 `"100"`、缺失字段和自报合格都不能代替数值。

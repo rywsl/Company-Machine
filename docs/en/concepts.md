@@ -33,6 +33,21 @@ Choose **Preview** in the asset list or product details. In the preview window, 
 
 The preview shows saved business fields within your project access and filters credentials and local paths. If the preview is truncated, the JSON view also contains only part of the data. Use the original attachment, when available, to inspect the complete result. If a product has only a summary, ask the Foreman to check what the producing Machine delivered.
 
+Preview keeps the original field names by default. When the business contract permits it, the producing Machine can declare labels, row titles, body and link fields, and a summary group in the product or its JSON attachment. These hints apply only to this document. Links must come from the records themselves. Older products stay intact and can be inspected without hints.
+
+```json
+{
+  "$preview": {
+    "version": 1,
+    "labels": { "rows": "Items", "total": "Total" },
+    "groups": { "rows": { "title": "name", "body": "note", "link": "url", "linkLabel": "Open" } },
+    "summary": "stats"
+  },
+  "rows": [{ "name": "A", "note": "OK", "url": "https://example.org/a" }],
+  "stats": { "total": 1 }
+}
+```
+
 ## Checking business quality
 
 Set an output port’s `acceptance.criteria` to `total >= 100`. The producing Machine supplies a number in the product’s `evidence.total`. The platform evaluates every unit and system condition. A missing value, the string `"100"` or a self-reported pass cannot satisfy that comparison.

@@ -141,7 +141,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - `POST /api/web/talk` 的纯文本消息继续使用 JSON。带附件时使用 `multipart/form-data`，唯一的 `message` 字段是包含 `text`、可选范围、引用和附加轮次的 JSON 字符串，每个文件各占一个 `files` 字段。允许只发附件。客户端不能通过指定归档摘要取得文件访问权。
 - 本地项目请求为 `foreman_question`，带 `payload.input=project_upload`。答复采用 `multipart/form-data`，包含 `claim_token`、逐个上传的 `files` 和顺序对应的相对路径 `paths`。拒绝直接提交摘要、宿主路径或文本答案。
 - 资产按实际的物料与产物类型展示摘要、文件引用、来源、血缘和可用的验证信息。公开字段隐藏宿主路径、凭据及私有元数据。项目和业务引用须在当前授权范围内可解析。
-- 资产列表与详情在有正文时提供「预览内容」。用户打开独立窗口后才读取该资产。切换资产或关闭窗口会取消未完成的读取。正文与文件附件共用预览窗口，支持返回原页面、失败重试及键盘关闭。结构化正文与可解析的 JSON 附件按字段分组，简单记录显示为表格，复杂条目可展开嵌套证据和来源，保留 JSON 视图。正文字符串按纯文本展示，只有合法且不带凭据的 HTTP(S) 地址可以跳转。超限的正文明确标注为部分预览。
+- 资产列表与详情在有正文时提供「预览内容」。用户打开独立窗口后才读取该资产。切换资产或关闭窗口会取消未完成的读取。正文与文件附件共用预览窗口，支持返回原页面、失败重试及键盘关闭。结构化正文与可解析的 JSON 附件按字段分组，简单记录显示为表格，复杂条目可展开嵌套字段，保留 JSON 视图。未经声明的字段原名、标识和值均保留，不依据字段名推断用途。顶层 `$preview.version=1` 可声明 `labels`（字段名到纯文本的映射）、`groups[组名]`（行内的 `title`、`body`、`link` 字段及 `linkLabel` 文案）和 `summary`（摘要对象的字段名）。摘要最多列出八个数值或布尔值，包括零、负值和假。声明只引用当前文档自身的字段，不能提供 HTML、表达式或跳转目标。未知版本作为普通数据展示，JSON 视图保留声明。正文字符串按纯文本展示，只有合法且不带凭据的 HTTP(S) 地址可以跳转。超限的正文明确标注为部分预览。
 
 ## 5. 行为
 
@@ -290,7 +290,7 @@ Web 回归 `frontend/tests/foreman-draft.test.ts` 和 `frontend/tests/harness-se
 
 Web 回归 `frontend/tests/project-upload.test.tsx` 检查上传卡的可用状态、文件过滤和提交内容。
 
-Web 回归 `frontend/tests/asset-preview.test.tsx` 验证正文按需读取、作用域和返回标识匹配、内容分组、表格和列表切换、证据与采集范围、超限状态和不可信文本展示。
+Web 回归 `frontend/tests/asset-preview.test.tsx` 验证正文按需读取、作用域和返回标识匹配、内容分组、表格和列表切换、声明式标题、摘要、链接、不同业务同名字段的回退、超限状态和不可信文本展示。
 
 - 验收：`backend/tests/foreman-project-upload.test.ts#sync and async local project cards archive only uploaded sources and resume the same inbox once`
 - 验收：`backend/tests/foreman.test.ts#Foreman uploads stay with the requesting conversation and its approved plan`
