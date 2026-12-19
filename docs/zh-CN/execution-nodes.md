@@ -66,3 +66,42 @@ bun --no-env-file tools/execution-node.ts activate $manager $release $digest
 5. 需要回退时再次排空并停止节点，执行 `bun --no-env-file tools/execution-node.ts rollback $manager`，核验成功后重新运行并恢复派发。
 
 节点只接受本机操作人指定并验证的升级包。管理端不会静默安装新版本。主机绑定资源保留在原机，升级本身不会移动个人登录、SSH Agent、浏览器档案和显存。
+
+## 让 Bun Machine 保存长期计算的进度
+
+仅为已经验证没有外部写入、能够分段运行的程序启用检查点。管理端创建 Machine 服务绑定时，在原有字段之外提供 `checkpoint`，其中 sourceDigest 是该发布的完整源文件归档摘要，entrypoint 是程序真实入口。
+
+```json
+{
+  "checkpoint": {
+    "mode": "pure",
+    "format": "mao.machine/1",
+    "sourceDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "entrypoint": "job.ts"
+  }
+}
+```
+
+程序在安全点返回检查点，当前进程退出后才允许执行下一段。初次调用时 `resume` 为 null，后续调用包含已封存的 step 和 state。原始 input 与 Machine 的正式 state 在各段之间保持不变。检查点不得和最终产物、输出同时返回。
+
+```ts
+export default function run({ input, resume }) {
+  if (!resume) return { checkpoint: { step: 1, state: { sum: input.first } } }
+  return { output: resume.state.sum + input.second, state: { completed: true } }
+}
+```
+
+检查点采用 JSON，最大 1 MiB，从第 1 步开始每次递增 1，最多 1024 步。每段仍受原有子进程执行时限约束。范围不匹配的调用沿用原有执行方式。不要把登录信息、凭据、数据库连接和 GPU 显存写入检查点。
+
+执行期间使用管理接口 `POST /api/v1/allocations/{taskId}/pause` 请求在下一个安全点暂停，`resume` 可继续已暂停的任务。两者都需要发送 JSON 对象。当前调用的等待上限为 210 秒，调用方工位在恢复时仍须有效。
+
+如果节点在执行中失联，先查看 `GET /api/v1/allocations?taskId=任务编号`。节点重新连接后，尚未确认的本机结果可能出现在 `provisionalReceipt` 中供核对。不得仅因连接断开就认定外部操作未发生。只有在确认旧进程已停止、原操作没有外部生效，且具备已封存检查点时，管理员才可向 `POST /api/v1/allocations/{taskId}/reconcile` 提交以下字段。
+
+| 字段 | 内容 |
+|---|---|
+| outcome | `not_applied` |
+| allocationId | 出现中断的执行分配 ID |
+| checkpointId | 最后一个已封存的检查点 ID |
+| evidenceRef | 证明旧进程停止且操作未生效的真实 CAS 引用 |
+
+管理端重新验证当前运行、授权版本、主机、Bun 版本、系统架构、发布和输入。恢复使用新的执行令牌，同一份核对结果不能再次用于其他分配。该机制不能透明迁移浏览器登录、SSH 身份或任意进程内存。

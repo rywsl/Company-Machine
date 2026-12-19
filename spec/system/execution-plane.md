@@ -45,6 +45,10 @@
 10. 执行节点按应用版本主版本相同、当前或前一次版本接收任务。升级必须由管理员排空主机，本机操作人提供可信的独立包及摘要。先校验摘要，另目录自检，重新核对设备和连接，再原子切换本地版本指针。保留上一版本直到下一次成功切换。详见[节点操作指南](../../docs/zh-CN/execution-nodes.md)。
 11. 每次获取输入需确认该分配权限，即使本地已有缓存或其他任务正在下载。节点默认保留至多 20 GiB 的已完成对象，按近期使用顺序回收。执行中输入和未完成分块保留，空间占用可能暂时超过额度。
 
+12. 只有管理员按源码摘要、入口和业务范围明确委托的纯计算 Bun Machine 才允许返回 `mao.machine/1` 检查点。每步子进程停止后，校验并封存 CAS 内容，事务内绑定任务、输入、发布、运行时、主机限制及授权版本，再让出预留。首次步骤为 1，每个检查点仅可递增一步。接管时先独占采用检查点，再读取并校验对应 CAS 对象。任何约束失效都不重放已开始的工作。
+13. 已封存的 Machine 遇到下一步执行中断后进入 `result_unknown`，需管理员核对实际结果，提供原分配、最后检查点和 CAS 证据，明确确认未生效后才允许从安全点继续。运行中任务的工位授权仍须有效。没有检查点的程序不得通过该接口恢复。
+14. 远程执行节点在上传 Machine 结果前把摘要和内容写入本机持久回执。确认提交后删除本地副本。若确认丢失，重连时核对主机和原分配。未确认的结果仅登记为待核对证据，不能由旧节点直接推进业务完成。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
@@ -65,6 +69,9 @@
 - 验收：`backend/tests/execution-plane.test.ts#a witnessed Machine exit fails once while loss of the running worker requires reconciliation`
 - 验收：`backend/tests/execution-plane.test.ts#node update verifies a Bun bundle, requires drain and preserves its rollback target`
 - 验收：`backend/tests/execution-plane.test.ts#cache hits reauthorize every consumer and eviction retains active input leases`
+- 验收：`backend/tests/execution-plane.test.ts#a Bun Machine resumes its sealed application state after worker loss only with explicit reconciliation`
+- 验收：`backend/tests/execution-plane.test.ts#an unacknowledged native result survives node restart as evidence without completing the business`
+- 验收：`backend/tests/execution-plane.test.ts#machine checkpoints reject a changed runtime, authorization, release or immutable input`
 
 手动运行 `bun --no-env-file tools/verify-execution-transfer.ts`，在当前目录的 output 卷预留 32 GiB。该检查在本地对象接口上创建并校验 10 GiB 文件，模拟十次断线并逐次重建缓存对象，检查已确认的分块不会再次传输。
 
