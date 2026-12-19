@@ -9,7 +9,7 @@ bun --no-env-file tools/measure-control-plane.ts . 5
 bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 ```
 
-启动测量在独立空工厂中预热一次，随后记录五次就绪时间和就绪后 1.5 秒的进程常驻内存，比较中位数。盘点读出表行数、运行中工位、裸仓库分支数量和引用摘要。遇到未关联仓库、进行中的操作或不可读取的数据库，先核对归属和执行回执。盘点不能替代灾备验证。
+启动测量在独立空工厂中预热一次，随后记录五次就绪时间和就绪后 1.5 秒的进程常驻内存，比较中位数。`counts` 用于切换时比对原有记录数，`inventory` 单列审批、授权、账号请求、回执、Registry、历史版本与主机记录数。`maintenance.blockers` 列出尚未排空的工作。`running` 仅描述业务和工位，不能据此判断 Machine 和外部操作已经停止。请逐项核对阻塞计数，再按 `freezeRequired` 确认是否需要冻结写入。盘点还会统计裸仓库分支数量和引用摘要。遇到未关联仓库、进行中的操作或不可读取的数据库，先核对归属和执行回执。盘点不能替代灾备验证。
 
 ## 切换约束
 

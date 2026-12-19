@@ -1,7 +1,26 @@
+import type { Database } from "bun:sqlite";
 import type { ManagedDatabase } from "./sqlite";
 import { canonicalJson, randomUuid } from "./legacy/foundation";
 import { fingerprint, managementSchema } from "./management-command";
 import { insertReview, recoveryReview, unitRecoverySchema } from "./unit-recovery";
+
+// Use the same drain check for the read-only report and the staged copy.
+// Never expose parameter values, payloads or identifiers in this summary.
+export function maintenanceDrain(db:Database,known:ReadonlySet<string>) {
+  const count=(table:string,sql:string)=>known.has(table)?Number(db.query<{n:number}>(sql).get()!.n):0;
+  const blockers={
+    runningBusinesses:count("business_runs","SELECT COUNT(*) AS n FROM business_runs WHERE status='running'"),
+    runningUnits:count("unit_runs","SELECT COUNT(*) AS n FROM unit_runs WHERE status='running'"),
+    runningMachines:count("machine_attempts","SELECT COUNT(*) AS n FROM machine_attempts WHERE status='running'"),
+    foremanClaims:count("foreman_outbox","SELECT COUNT(*) AS n FROM foreman_outbox WHERE status IN ('claimed','processing')"),
+    delivering:count("deliveries","SELECT COUNT(*) AS n FROM deliveries WHERE status='delivering'"),
+    pendingEffects:count("management_effects","SELECT COUNT(*) AS n FROM management_effects WHERE state IN ('dispatching','uncertain','reconciling')"),
+    outstandingTasks:count("execution_tasks","SELECT COUNT(*) AS n FROM execution_tasks WHERE state NOT IN ('completed','cancelled','failed')"),
+  };
+  const freezeRequired=known.has("management_authority")&&
+    !db.query("SELECT 1 FROM management_authority WHERE id=1 AND phase='frozen'").get();
+  return {blockers,freezeRequired,drained:!Object.values(blockers).some(Boolean)};
+}
 
 // A snapshot proves nothing about work performed between its creation and
 // disaster recovery. Register uncertainty even for work that was still queued.

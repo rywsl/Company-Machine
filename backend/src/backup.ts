@@ -8,7 +8,7 @@ import { resolveGitExecutable } from "../runtime/git";
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson, randomUuid, SystemClock, utcIso, type Clock } from "./legacy/foundation";
 import { readGovernedRegistry } from "./legacy/registry-config";
-import { holdRestoredWork } from "./backup-recovery";
+import { holdRestoredWork, maintenanceDrain } from "./backup-recovery";
 import { ManagedDatabase } from "./sqlite";
 import { assertAllowedTable } from "./sql";
 import { LocalMachineGit } from "./machine-git-local";
@@ -829,10 +829,13 @@ function clearHostState(stage: string, name: string, at: string, historical:bool
     const known = tables(db);
     const hostStateTables = ["job_execution_locks", "schedule_claims", "changeset_stage_locks", "leases"] as const;
     const restoreGeneration = db.transaction(() => {
+      if(!historical) {
+        const state=maintenanceDrain(db,known);
+        if(state.freezeRequired||!state.drained)
+          throw new FactoryError("MANAGEMENT_DRAIN_REQUIRED","切换副本仍有未完成的工作或管理写入未冻结",state);
+      }
       const generation = resetObjectiveState(db, known, at);
       if(known.has("management_authority")){
-        if(!historical && !db.query("SELECT 1 FROM management_authority WHERE id=1 AND phase='frozen'").get())
-          throw new FactoryError("MANAGEMENT_DRAIN_REQUIRED","切换前需先冻结管理写入");
         db.query("UPDATE management_authority SET incarnation=?,generation=generation+1,phase='frozen',changed_at=? WHERE id=1").run(randomUuid(),Date.parse(at));
         if(known.has("management_effects"))db.exec("UPDATE management_effects SET state='uncertain' WHERE state IN ('dispatching','authorized')");
         if(known.has("management_conflicts"))db.exec("UPDATE management_conflicts SET owner_token=NULL,expires_at=NULL");
@@ -845,10 +848,6 @@ function clearHostState(stage: string, name: string, at: string, historical:bool
           WHERE state NOT IN ('completed','cancelled','failed','result_unknown')`);
       }
       if(historical)holdRestoredWork(db,known,at);
-      else if(known.has("unit_runs")&&db.query("SELECT 1 FROM unit_runs WHERE status='running'").get()
-        ||known.has("foreman_outbox")&&db.query("SELECT 1 FROM foreman_outbox WHERE status IN ('claimed','processing')").get()
-        ||known.has("deliveries")&&db.query("SELECT 1 FROM deliveries WHERE status='delivering'").get())
-        throw new FactoryError("MANAGEMENT_DRAIN_REQUIRED","切换副本中存在未完成的任务");
       for (const table of hostStateTables) {
         if (known.has(table)) db.exec(`DELETE FROM ${assertAllowedTable(table, hostStateTables)}`);
       }

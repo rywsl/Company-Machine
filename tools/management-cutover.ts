@@ -44,12 +44,6 @@ function inspectSource(path:string) {
   try {
     const tables=new Set(db.query("SELECT name FROM sqlite_schema WHERE type='table'").all().map(r=>r.name));
     if(!tables.has("business_systems"))return mismatch();
-    if(tables.has("deliveries")&&db.query("SELECT 1 FROM deliveries WHERE status='delivering' LIMIT 1").get()
-      ||tables.has("foreman_outbox")&&db.query("SELECT 1 FROM foreman_outbox WHERE status IN ('claimed','processing') LIMIT 1").get()
-      ||tables.has("management_effects")&&db.query("SELECT 1 FROM management_effects WHERE state IN ('dispatching','uncertain') LIMIT 1").get()
-      ||tables.has("execution_tasks")&&db.query("SELECT 1 FROM execution_tasks WHERE state NOT IN ('completed','cancelled','failed') LIMIT 1").get()
-      ||tables.has("management_authority")&&db.query("SELECT 1 FROM management_authority WHERE phase<>'frozen'").get())
-      rejectManagement("MANAGEMENT_DRAIN_REQUIRED");
     return tables.has("async_unit_execution");
   } finally {db.close();}
 }
@@ -63,7 +57,7 @@ export async function stageCutover(root:string,checkpoint:string,target:string,b
   }
   const asyncMode=inspectSource(businessPath);
   const before=await managementInventory(source,businessPath);
-  if(before.running||before.unassignedRepositories)rejectManagement("MANAGEMENT_DRAIN_REQUIRED");
+  if(before.maintenance.freezeRequired||!before.maintenance.drained||before.unassignedRepositories)rejectManagement("MANAGEMENT_DRAIN_REQUIRED");
   const restored=await stageDrainedBackup({root:source,businessDatabase:businessPath},checkpoint,target);
   const path=restored.business_database??mismatch();
   const blob=new LocalBlobProvider(join(target,"cas"));
@@ -98,6 +92,7 @@ export async function stageCutover(root:string,checkpoint:string,target:string,b
     for(const prior of before.history)if(prior.bare && prior.digest!==after.history.find(h=>h.key===prior.key)?.digest)return mismatch();
     const frozen=await freezeAuthority(ledger);
     return {format:"mao.staged-factory/1",converted,pending:[],receipt:frozen,counts:after.counts,
+      inventory:{before:before.inventory,after:after.inventory},
       historyVerified:true,missingSecrets:restored.secrets_missing.length,dbPath:path};
   } finally {local?.close();await db.close();}
 }

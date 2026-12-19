@@ -28,6 +28,39 @@ import { acceptAuthority,stageCutover } from "./management-cutover";
 import { managementDatabase } from "../backend/src/management-plane";
 import { CommandLedger } from "../backend/src/management-command";
 
+test("maintenance rejects a running Machine and unresolved effects even when no unit is marked running",async()=>{
+  const tmp=mkdtempSync(join(tmpdir(),"mao-drain-"));
+  const root=join(tmp,"source"),path=join(root,"factory.db");
+  try {
+    mkdirSync(root);
+    const db=new Database(path,{create:true});
+    try {
+      db.exec(`
+        CREATE TABLE business_systems(id TEXT);
+        CREATE TABLE unit_runs(status TEXT);
+        CREATE TABLE machine_attempts(status TEXT);
+        INSERT INTO machine_attempts VALUES('running');
+        CREATE TABLE management_effects(state TEXT);
+        INSERT INTO management_effects VALUES('uncertain'),('reconciling'),('confirmed');
+        CREATE TABLE management_authority(id INTEGER,phase TEXT);
+        INSERT INTO management_authority VALUES(1,'active');
+        CREATE TABLE execution_tasks(state TEXT);
+        INSERT INTO execution_tasks VALUES('result_unknown'),('completed');
+        CREATE TABLE secret_requests(name TEXT);
+        INSERT INTO secret_requests VALUES('not-exported');
+        CREATE TABLE approvals(id TEXT);
+        INSERT INTO approvals VALUES('private-data');`);
+    } finally {db.close();}
+    const before=readFileSync(path);
+    const report=await managementInventory(root);
+    expect(report).toMatchObject({running:false,inventory:{secret_requests:1,approvals:1,execution_tasks:2},
+      maintenance:{drained:false,freezeRequired:true,blockers:{runningMachines:1,pendingEffects:2,outstandingTasks:1,runningUnits:0}}});
+    expect(JSON.stringify(report)).not.toMatch(/not-exported|private-data/);
+    await expect(stageCutover(root,join(tmp,"backup"),join(tmp,"candidate"))).rejects.toMatchObject({code:"MANAGEMENT_DRAIN_REQUIRED"});
+    expect(readFileSync(path).equals(before)).toBe(true);
+  }finally {rmSync(tmp,{recursive:true,force:true});}
+});
+
 test("maintenance rehearses legacy Machine conversion in a frozen copy and rejects altered continuity proofs",{timeout:30000},async()=>{
   const tmp=mkdtempSync(join(tmpdir(),"mao-rehearsal-"));
   const root=join(tmp,"live"),target=join(tmp,"copy"),path=join(root,"factory.db");

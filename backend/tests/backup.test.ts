@@ -5,7 +5,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSyn
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncBusinessKernel } from "../src/async-kernel";
-import { assertObjectiveOperationsResolved, createBackup, restoreBackup, verifyBackup } from "../src/backup";
+import { assertObjectiveOperationsResolved, createBackup, restoreBackup, stageDrainedBackup, verifyBackup } from "../src/backup";
 import { AsyncDeliveryWebhookManager } from "../src/delivery-webhooks";
 import { reviewEffect } from "../src/effect-review";
 import { pendingUnitRecovery, resolveUnitRecovery } from "../src/unit-recovery-admin";
@@ -216,6 +216,11 @@ test("historical recovery holds queued and in-flight units, Foreman turns and de
     for(const id of ["before","sent"])store.createDelivery({id,subscriptionId:"sub",eventId:id,eventType:"run.completed",
       payload:"{}",createdAt:store.timestamp(),updatedAt:store.timestamp()});
     store.db.exec("UPDATE deliveries SET status='delivering',claim_token='old' WHERE id='sent'");
+    const unsafe=join(root,"not-drained");
+    await expect(stageDrainedBackup({root:source},join(root,"drain-backup"),unsafe)).rejects.toMatchObject({
+      code:"MANAGEMENT_DRAIN_REQUIRED",detail:{blockers:{runningMachines:1,runningUnits:1,foremanClaims:1,delivering:1}}
+    });
+    expect(existsSync(unsafe)).toBe(false);
     await createBackup({ root: source }, destination);
     await restoreBackup(destination, restoreRoot);
 
