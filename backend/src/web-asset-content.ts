@@ -13,7 +13,7 @@ const envelope = new Set([
 function privateField(name: string) {
   return sensitiveKey(name)
     || /secret|token|password|credential|authorization|cookie|(?:api|access|private)[_-]?key|session[_-]?id|vault[_-]?ref|host[_-]?path|local[_-]?folder/i.test(name)
-    || /^(?:__proto__|prototype|constructor|headers|env|environment|internal|private|auth|session|storageState|reasoning|thinking|binary|base64)$/i.test(name);
+    || /^(?:__proto__|prototype|constructor|headers|env|environment|internal|private|auth|session|storageState|reasoning|thinking|binary|base64|(?:browser[_-]?)?account[_-]?id|tab[_-]?id|authorization[_-]?id)$/i.test(name);
 }
 
 function businessField(name: string) {
@@ -44,6 +44,7 @@ function displayText(value: string) {
     .replace(/\b[a-z][a-z\d+.-]{0,31}:\/\/[^\s<>"']+|(?:[a-z]:[\\/]|\\\\|(?<![\p{L}\p{N}_:/])~?\/(?!\/))[^\s<>"']*/giu, displayAddress)
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, REDACTED)
     .replace(/\b(?:bearer|basic)\s+[\w.+/=~-]+/gi, REDACTED)
+    .replace(/((?:会话(?:标识|编号|ID)?|\bsession(?:[_ -]?id)?)\s*[:=：]?\s*)(?:web-)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b/gi, "$1" + REDACTED)
     .replace(/(?:(?:api|access)[_-]?key|secret|token|password|passwd|authorization|cookie|session[_-]?id)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, REDACTED)
     .replace(/\b(?:sk-(?:proj-)?[a-zA-Z0-9_-]{16,}|gh[pousr]_[a-zA-Z0-9]{16,}|github_pat_[a-zA-Z0-9_]{16,}|AKIA[A-Z0-9]{16})\b/g, REDACTED);
 }
