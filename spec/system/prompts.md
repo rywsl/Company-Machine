@@ -58,10 +58,10 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 
 7. Operator 在 `choose` 分支先区分只读咨询、当前状态核查和实际操作。已确认的 `questionAnswers` 直接用于本次工作。具名登录绑定应保留登录页路径和原始名称，目标来源不匹配时不探测该会话。浏览器回执 `available` 表示已有可用会话，`waiting_human` 表示交回平台等待授权。托管程序接受启动或恢复、阻塞信号获受理时，评测与生产均按平台交接规则结束会话。
 8. 评测报告保留角色基线与 ACP 确认结果、模板版本摘要、工具调用和失败判据。环境不可用、临时文件清理告警、行为失败独立记录。按需运行的真实评测不作为构建、代码推送或业务交付的门槛。
-9. 网站分析的中英文执行指引共用 `shared.site-review`。厂长新建与优化工位时通过业务技能或原生管理契约读取 `foreman.site-review`，把用户目标、验收和明确限制写入 Operator 操作要求，先用小样验证正文、评论与回复提取。由 Operator 自主决定同页阅读数量、追读深度和复核范围，主动分析反证、信息缺口与结论变化。Machine 负责客观读写、记录、重复提示、断点和交付，不按排名、分数或固定数量限制选读。交付数量不能换算为阅读上限。核对授权目录与页面操作各自的状态和时间，历史警告或缺失字段不能证明当前站点状态。计划模式只制定方案，研究权限不授予业务写入，结果通知不追加执行指令。
+9. 中英文通用指引共用 `shared.work-contract`。厂长从 `foreman.unit-contract` 了解如何按业务建立工位。先读当前业务架构、指定生产工位的有效要求、技能和回执。将目标、判断规则、例外、停止条件和验收写入对应业务契约与工位要求。历史任务按当次冻结设计诊断。只在契约允许时由业务 Machine 随产物声明 `$preview` 展示字段。业务名称、物料字段和页面内容不会选择平台指令。计划模式只制定方案，研究权限不授予业务写入，结果通知不追加执行指令。
 10. 生产 Operator 通过 `productionTask.runOrigin` 区分独立任务与重放，按 `contract/machines.md` 核对本次证据与生效中的限制。仅在授权允许且访问风险未明时核验一次。普通登录缺失走原授权流程，真实限制立即停。按需用 `machine.mjs` 的 `createBrowseReview` 多选候选、复核重复内容并保存断点，默认不设数量上限。生产 Operator 核对固定版本的适用范围、输入、权限和执行分工，将确定性步骤沉淀为私有程序与技能。主 Machine 修订需经过授权开发、隔离试用和审批。选择记录不能替代交付回执，冻结的执行分工继续生效。
 
-网站分析指引要求在本次读取中留存可核对来源，核实标题、条目标识、评论与回复归属及引用数量。搜索摘要不能代替原始页面记录。厂长在设计和验收时核对来源错配与错误父项。
+业务需登录检查时，厂长按项目和绑定在 `browser.authorization.list` 查找已授权的目标，获准后用 `browser.authorization.health` 维护业务提供的条件。普通后台检查不调用模型。授权目录查询、访问尝试、同源可达和业务条件命中须分别判断。历史警告、缺失字段或未命中不足以证明账号退出。明确限制依然生效。
 
 ## 6. 错误
 
@@ -78,7 +78,7 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 - 验收：`backend/tests/prompt-catalog.test.ts#keeps history boundaries and interpolated messages opaque in the localized catalog`
 - 验收：`backend/tests/prompt-catalog.test.ts#keeps role contracts short and leaves native Harness capabilities open`
 - 验收：`backend/tests/foreman-skill.test.ts#mounted MAO role files match the evaluation context in both prompt locales`
-- 验收：`backend/tests/foreman-skill.test.ts#site review reaches Foreman design and Operator execution in both locales without expanding read-only authority`
+- 验收：`backend/tests/foreman-skill.test.ts#unit contracts reach Foreman design and Operator execution in both locales without expanding read-only authority`
 - 验收：`backend/tests/foreman-skill.test.ts#site analysis preserves Operator choice over discussions, counterevidence and private automation`
 - 验收：`backend/tests/archive-review.test.ts#archive review settings dispatch to the selected official Operator transport`
 - 验收：`backend/tests/business-graph-harness-shadow.test.ts#offline Harness shadow uses the declared production binding and compares actual records`

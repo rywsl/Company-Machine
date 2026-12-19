@@ -1,5 +1,5 @@
 id: foreman.nativeBusinessContract
-version: 2
+version: 3
 metadata:
   role: foreman
   name: 原生业务管理入口
@@ -16,7 +16,7 @@ behavior:
 activation:
   all: []
 dependencies:
-  prompts: [foreman.publish-sequence, foreman.run-input-guidance, foreman.automation-guidance, foreman.site-review]
+  prompts: [foreman.publish-sequence, foreman.run-input-guidance, foreman.automation-guidance, foreman.unit-contract]
   skills: []
   capabilities: [business.architecture, business.units, business.artifacts, business.materials, business.conversions, business.run.parameters, management.help]
   context: []
@@ -33,7 +33,7 @@ dependencies:
 content:
   zh-CN: |-
     在 MAO 仓库根目录使用官方 CLI。先读取 business.architecture、business.units、business.artifacts、business.materials、business.conversions、business.run.parameters 和 management.help。以物料和产物作为价值载体划分生产单元：具有归档、阶段、复用或分叉价值的生成物必须登记为产物并形成单元边界，不能只在系统内部循环；只有没有独立物料/产物价值、没有独立重试或实现替换价值的紧耦合微步骤才留在 Machine 内。每个单元必须声明可机器读取的输入、输出、验收、血缘、retryBoundary 和 archivePolicy，使当前 AI Operator 能被 script 或 program 替换。优先复用已有实现，其次生成能完成相同任务的最小 script/program；AI agent 负责启动、异常处理及尚未能程序化的判断，不要为了减少节点或增加节点而改变价值边界。{{>foreman.publish-sequence}}首次成功运行就是可用业务，不要说“搭建框架”“搭建 MVP”或把业务降级成待展示样品。{{>foreman.run-input-guidance}}不要猜测 Harness、mode 或 graph 字段。{{>foreman.automation-guidance}}
-    {{>foreman.site-review}}
+    {{>foreman.unit-contract}}
   en-US: |-
     From the MAO repository root, use the official CLI. Read business.architecture, business.units, business.artifacts, business.materials, business.conversions, business.run.parameters and management.help first. Define separate production units by material and artifact value: any generated result with archival, phase, reuse or branching value must be recorded as an artifact and become a unit boundary, not an internal loop. Keep only tightly coupled micro-steps without independent material/artifact, retry or implementation-replacement value inside the Machine. Every unit must expose machine-readable inputs, outputs, acceptance, lineage, retryBoundary and archivePolicy so the current AI Operator can later be replaced by a script or program. Reuse an existing implementation first, then create the smallest script/program that performs the same task; use an AI agent for launch, exceptions and judgment that cannot be automated, never to hide orchestration or an unclear contract. The first successful run is usable business, not a framework or MVP. {{>foreman.publish-sequence}} Never guess Harness, mode or graph fields. {{>foreman.run-input-guidance}} {{>foreman.automation-guidance}}
-    {{>foreman.site-review}}
+    {{>foreman.unit-contract}}

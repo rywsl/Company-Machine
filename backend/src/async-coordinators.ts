@@ -27,6 +27,7 @@ import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialInputRoot, type createMaterialFileStage } from "./material-files";
 import { operatorScriptInputPath, runOperatorScript } from "./script-operator-container";
 import type { ContainerProvider, Mount } from "../runtime/podman";
+import { foremanOperatorInstructions } from "./foreman-operator-instructions";
 import { configurationFaultTargets, foremanQuestionFromSignal, openForemanMailbox, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
@@ -523,6 +524,7 @@ export class AsyncForemanCoordinator {
               ? new ForemanExperience(store.db, { systemId, projectId }, { inboxId: id, claimToken },
                 () => store.clock.now().toISOString(), value => redactForemanText(value, credential?.value)) : undefined,
             configurationTargetIds: configurationFaultTargets(metadata),
+            operatorInstructions: foremanOperatorInstructions(store, metadata),
             faultOperatorId: fault?.unitId,
             handlingResourceRequest,
             handlingExecutionFault: metadata.execution_fault === true,

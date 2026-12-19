@@ -1,5 +1,5 @@
 id: management.example.business.unit.declare.purpose
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 示例单元用途
@@ -26,6 +26,6 @@ dependencies:
       purpose: 列出可用操作和参数契约
 content:
   zh-CN: |-
-    形成可归档采集物料
+    将输入文本封装为结构化记录
   en-US: |-
-    Produce archivable captured material
+    Wrap input text in a structured record

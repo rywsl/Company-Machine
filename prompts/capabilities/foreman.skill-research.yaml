@@ -1,5 +1,5 @@
 id: foreman.skill-research
-version: 3
+version: 4
 metadata:
   role: foreman
   name: 外部调研
@@ -36,7 +36,7 @@ content:
     运行 `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` 或调用助手 API。禁止传入 Markdown 链接或通过无关的 CLI 调用。
     通过邮箱助手使用已登记的调研操作，保留每次回执中的来源、状态、错误码、能否重试和替代路径。
     来源不可用时按回执的替代路径继续。不可重试的错误必须先修正参数。来源访问失败不代表调研完成。
-    在授权内交互调研时按关注点自主选读，获取正文、评论和回复，按需复核相似内容、追查反证和信息缺口。交付数量不限制阅读。记录来源、未覆盖部分和停止依据。研究权限不能代替业务执行授权。
+    交互调研按本次用户目标和授权确定范围。核验原始材料及出处，记录未覆盖部分和停止依据。研究权限不能代替业务执行授权。
     历史警告只作线索。遵守现行限制，仅在获准且访问风险不明时核验一次。出现真实限制立即停止，禁止绕过。
   en-US: |-
     # Foreman research
@@ -46,5 +46,5 @@ content:
     Use `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` or the helper API. Do not send a Markdown link or invoke the operation through an unrelated CLI.
     Use the registered research operation through the mailbox helper. Preserve the source, status, error code, retryability and fallback path from each response.
     When a source fails, follow the returned fallback path. A non-retryable error requires corrected arguments before another call. Do not treat a source failure as a completed research result.
-    For interactive research choose relevant material freely. Collect posts, comments and replies, recheck similar items and investigate counterevidence and gaps as needed. Output counts never cap reading. Record sources, gaps and stopping evidence. Research access grants no business execution authority.
+    Scope research to the current request and grants. Verify original material and sources. Record gaps and stopping evidence. Research access grants no business execution authority.
     Treat past warnings as clues. Honor active limits. Check once only if authorized and access risk is unclear. Stop on real restrictions without bypassing them.

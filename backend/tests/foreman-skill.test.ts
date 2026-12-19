@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { foremanQuestionFromSignal, openForemanMailbox } from "../src/foreman-mailbox";
 import { platformPromptFiles, writePlatformContract } from "../src/platform-contract";
 import { promptText } from "../src/prompt-catalog";
-import { composeOperatorTask, effectiveOperatorRequirements, foremanContract, operatorContract } from "../src/prompt-composition";
+import { composeForemanTask, composeOperatorTask, effectiveOperatorRequirements, foremanContract, operatorContract } from "../src/prompt-composition";
 import { renderPrompt } from "../src/prompt-library";
 
 test("only explicit Operator revisions replace initial project instructions for a production dispatch", () => {
@@ -96,24 +96,26 @@ test("mounted MAO role files match the evaluation context in both prompt locales
   }
 });
 
-test("site review reaches Foreman design and Operator execution in both locales without expanding read-only authority", () => {
-  const root = mkdtempSync(join(tmpdir(), "mao-site-review-"));
+test("unit contracts reach Foreman design and Operator execution in both locales without expanding read-only authority", () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-unit-contract-"));
   try {
     for (const locale of ["zh-CN", "en-US"] as const) {
       const zh = locale === "zh-CN";
-      const shared = renderPrompt("shared.site-review", locale);
-      expect(shared).toContain(zh ? "同页可多选、全选或跳过" : "including all or none");
+      const shared = renderPrompt("shared.work-contract", locale);
+      expect(shared).toContain("productionTask.contract");
       expect(shared).toContain(zh ? "一次低影响只读检查" : "one low-impact read-only check");
       expect(shared).toContain(zh ? "立即停止访问" : "Stop access on real restrictions");
       const facts = { mailbox: true, mounted: true, container: false, intake: true, authored: true, development: false };
       const execute = foremanContract(locale, { ...facts, mode: "execute" });
       expect(execute).toContain("contract/foreman/business.md");
-      expect(execute).toContain(zh ? "新建或优化网站分析工位" : "new or revised site analyzers");
+      expect(execute).toContain(zh ? "新建或修改工位" : "new or revised units");
       const files = platformPromptFiles("foreman", locale);
       const native = foremanContract(locale, { ...facts, mode: "execute", mailbox: false, mounted: false });
       for (const guide of [native, files["contract/foreman/business.md"]]) {
         expect(guide).toContain(shared);
-        expect(guide).toContain(zh ? "新建或优化已有网站分析工位" : "new and existing site analyzers");
+        expect(guide).toContain("operatorInstructions");
+        expect(guide).toContain("configuration.requirements");
+        expect(guide).toContain("$preview");
         expect(guide).toMatch(/preferredMode=agent.*agentOnlyReason/);
         expect(guide).toMatch(/evidence\.browser\.directory.*evidence\.browser\.page.*status.*error/);
         expect(guide).toContain(zh ? "字段缺失不能证明未访问" : "Missing fields cannot prove no access");
@@ -133,6 +135,14 @@ test("site review reaches Foreman design and Operator execution in both locales 
       const directory = writePlatformContract(join(root, locale), "operator", locale);
       const machines = readFileSync(join(directory, "contract", "machines.md"), "utf8");
       expect(machines).toContain(shared);
+      expect(machines).toContain("healthRuleConfigured");
+      for (const guide of [files["contract/foreman/business.md"], renderPrompt("foreman.external-skill", locale)]) {
+        expect(guide).toContain("browser.authorization.list");
+        expect(guide).toContain("browser.authorization.health");
+        expect(guide).toContain("operatorInstructions");
+      }
+      expect(files["contract/foreman/business.md"]).toMatch(/projectId.*authorizationId.*operation.*pathPrefix.*selector.*exactText/);
+      for (const limited of [plan, result]) expect(limited).not.toContain("browser.authorization.health");
       expect(machines).toMatch(/kind=independent.*trigger=web.*retry.*rebuild.*verification.*unknown/);
       expect(machines).toMatch(/createBrowseReview\(\{scope,checkpoint\}\).*review\.offer.*review\.duplicates\(\).*review\.choose\(id, reason, parentId\).*review\.revisit\(item, reason\).*review\.checkpoint\(\)/);
       expect(machines).toContain("status=waiting_human");
@@ -153,22 +163,41 @@ test("site analysis preserves Operator choice over discussions, counterevidence 
     const operator = platformPromptFiles("operator", locale);
     const files = [foreman["contract/foreman/business.md"], promptText(locale, "foreman.nativeBusinessContract"),
       renderPrompt("foreman.external-skill", locale), operator["contract/machines.md"], operator["contract/skills.md"]];
-    for (const guide of [files[0], files[1], files[3]]) {
-      expect(guide).toContain(zh ? "来源错配和错误父项" : "mismatched sources and incorrect parents");
-      expect(guide).toContain(zh ? "搜索摘要、记忆和拼接的链接不能代替原页" : "Search snippets, memory and guessed links");
-    }
     const production = operatorContract(locale, { mode: "production", mailbox: true, machines: true, skills: true,
       pinned: true, trial: false, feedback: false, resuming: false, execution: { nextAction: "choose" } });
-    for (const guide of [...files, foreman["contract/foreman/research.md"], production]) {
-      expect(guide).toMatch(zh ? /评论[和与]回复/ : /comments and replies/i);
-      expect(guide).toContain(zh ? "反证" : "counterevidence");
-      expect(guide).toMatch(zh ? /交付数量不(是阅读上限|限制阅读)/ : /Output counts never cap reading/);
+    // The business supplies its policy. Applying an incompatible policy from another unit would change the result.
+    const site = zh
+      ? "同页可多选、全选或跳过。核实正文、评论与回复，追查反证。搜索摘要、记忆和拼接的链接不能代替原页。排查来源错配和错误父项。禁止按排名、分数隐藏材料。交付数量不是阅读上限。"
+      : "Choose any items, including all or none. Verify posts, comments and replies and seek counterevidence. Search snippets, memory and guessed links cannot establish page contents. Check mismatched sources and incorrect parents. Never gate reading by rank, score or popularity. Output counts never cap reading.";
+    const inventory = zh ? "按库存排名只保留第一项，数量为零也入账。" : "Keep only the first ranked item and post zero counts.";
+    const dispatch = (requirements: string) => composeOperatorTask(locale, {
+      developer: false, runId: "r", operator: "O", projectId: "p", requirements: "superseded",
+      context: { runtimeRevision: { configuration: { requirements } },
+        productionTask: { contract: { purpose: "record", design: { validation: "verify-receipt" } } } },
+    });
+    const role = { mailbox: true, mounted: true, container: false, intake: true, authored: true, development: false };
+    const defaults = [production, ...files, ...Object.values(operator), ...Object.values(foreman),
+      ...(["plan", "result", "execute"] as const).map(mode => foremanContract(locale, { ...role, mode }))];
+    const unrelated = dispatch(inventory);
+    expect(unrelated).toContain(inventory);
+    expect(unrelated).not.toContain("superseded");
+    for (const guide of [...defaults, unrelated]) {
+      expect(guide).not.toMatch(/网站分析|选读|评论[与和]回复|阅读上限|按排名、分数|反证|site analy[sz]|comments and replies|counterevidence|gate reading|output counts never cap/i);
       expect(guide).not.toMatch(/选一条再|每次选一条|再次选择前|choose one (relevant )?item|selects one|[Oo]ffer .*before choosing another/);
     }
-    for (const guide of files) {
-      expect(guide).toMatch(zh ? /禁止按排名、分数/ : /Never (?:gate reading|reject, hide or truncate content) by rank, score/);
-      expect(guide).toContain(zh ? "断点" : "checkpoints");
+    for (const task of [composeForemanTask(locale, { current: site }), dispatch(site)]) {
+      expect(task).toContain(site);
+      expect(task).not.toContain(inventory);
+      expect(task).toContain(zh ? "同页可多选、全选或跳过" : "including all or none");
+      expect(task).toContain(zh ? "来源错配和错误父项" : "mismatched sources and incorrect parents");
+      expect(task).toContain(zh ? "搜索摘要、记忆和拼接的链接不能代替原页" : "Search snippets, memory and guessed links");
+      expect(task).toContain(zh ? "评论与回复" : "comments and replies");
+      expect(task).toContain(zh ? "反证" : "counterevidence");
+      expect(task).toContain(zh ? "交付数量不是阅读上限" : "Output counts never cap reading");
+      expect(task).toContain(zh ? "禁止按排名、分数" : "Never gate reading by rank, score");
     }
+    expect(dispatch(site)).toContain("verify-receipt");
+    for (const guide of files) expect(guide).toContain(zh ? "断点" : "checkpoints");
     for (const guide of files.slice(0, 3)) {
       expect(guide).toContain(zh ? "Operator 操作要求" : "Operator instructions");
       expect(guide).toContain(zh ? "私有脚本和技能" : "private scripts and skills");

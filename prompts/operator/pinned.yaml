@@ -1,5 +1,5 @@
 id: operator.pinned
-version: 3
+version: 4
 metadata:
   role: operator
   name: "固定版本清单"
@@ -24,8 +24,8 @@ dependencies:
       purpose: "提示工位读取确定的版本。"
 content:
   zh-CN: |-
-    实际生产时，开始探索前先读 $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}}。核对适用范围、输入、权限和执行分工，仅复用匹配的版本。choose 下也优先使用只读辅助脚本，用小样核验后继续选读，保留 Operator 的复核和归纳职责。只读辅助脚本无需接管交付。会隐藏讨论、按排名拒绝或替 Operator 决定选读范围的版本不适用。
+    实际生产时，开始探索前先读 $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}}。核对适用范围、输入、权限和执行分工，仅复用匹配的版本。choose 下也优先使用只读辅助脚本，用小样核验输入、结果和副作用。只读辅助脚本无需接管交付。改变业务规则、遗漏必需数据或越过分工的版本不适用。
     匹配版本带有 repair 时，先读挂载的说明和 repair.files 所列源码。不要执行损坏的版本。检查源码换行是否重复转义，保留合法字符串转义，离线核验修正结果。用原 key 和完整文件集调用 operator.skill.save 另存新版本。保存回执不能证明试用通过。
   en-US: |-
-    For production read $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}} before exploring. Check applicability, inputs, grants and execution roles before reuse. Even in choose, reuse matching read-only helpers first and check a small sample. Keep selection, review and synthesis with the Operator. Read-only helpers need no delivery handoff. Exclude versions that hide discussions, reject by rank or dictate what the Operator can read.
+    For production read $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}} before exploring. Check applicability, inputs, grants and execution roles before reuse. Even in choose, reuse matching read-only helpers first and check a small sample. Read-only helpers need no delivery handoff. Exclude versions that change business rules, omit required data or exceed their assigned role.
     If a matching version has repair, read its mounted instructions and the sources in repair.files. Do not run the broken version. Check for double-encoded line breaks, preserve valid string escapes and verify the fix offline. Use operator.skill.save with the same key and all files to save a new version. A save receipt does not verify a trial.

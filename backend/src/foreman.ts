@@ -12,6 +12,7 @@ import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
 import { operatorResourceTurn } from "./operator-resource-proof";
 import { readFaultRepair } from "./operator-run-rebuild";
+import { foremanOperatorInstructions } from "./foreman-operator-instructions";
 import { configurationFaultTargets, foremanPermissionSignalQuery, foremanQuestionFromSignal, openForemanMailbox, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
@@ -408,6 +409,7 @@ export class ForemanCoordinator {
             ? new ForemanExperience(this.options.store.db, { systemId: scopedSystem?.id, projectId }, { inboxId: id, claimToken },
               () => this.options.store.clock.now().toISOString(), value => redactForemanText(value, credential?.value)) : undefined,
           configurationTargetIds: configurationFaultTargets(message),
+          operatorInstructions: foremanOperatorInstructions(this.options.store, message),
           faultOperatorId: fault?.unitId,
           readOnly: Boolean(resultNotification),
           resultRunId: resultNotification?.id,

@@ -12,6 +12,8 @@ import { CtlServer, request as maintenanceRequest, type CtlRequest, type CtlResp
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { foremanMailboxReceipt } from "./foreman-tool-diagnostics";
 import { foremanMailboxTraceDetail } from "./foreman-trace-detail";
+import type { OperatorInstructions } from "./foreman-operator-instructions";
+import { sanitizePortableText } from "./portable-sanitizer";
 import { parseFactoryLink } from "./factory-links";
 import { AuthoredProjectSourceError, parseWorkspaceDirectory } from "./authored-project-source";
 import { parseAuthoredMachinePublication } from "./authored-machine";
@@ -134,6 +136,7 @@ type Scope = {
   projectSystem: (projectId: string) => string | undefined;
   projectId?: string;
   permissionSignal?: ForemanPermissionSignal | null;
+  operatorInstructions?: (systemId: string, projectId: string, unitId: string) => Promise<OperatorInstructions | undefined>;
   redactText?: (value: string) => string;
   mutate?: ForemanMailboxMutation;
   captureProjectSource?: CaptureProjectSource;
@@ -1472,6 +1475,23 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             startedAt, completedAt: scope.traceNow?.(),
             detail: foremanMailboxTraceDetail(command.op, command.args, reply.ok ? reply.result : reply.error, scope.traceRedact),
           });
+        }
+        // Enrich only the scoped single-unit reply, after recording the ordinary mailbox trace.
+        if (command.op === "business.units" && reply.ok && Array.isArray(reply.result) && reply.result.length === 1
+          && scope.operatorInstructions && scope.ownsClaim && scope.redactText && !scope.readOnly
+          && scope.permissionSignal === undefined && !scope.configurationTargetIds) {
+          const { systemId, unitId } = command.args;
+          const [unit] = reply.result;
+          if (identifier(systemId) && identifier(unitId) && unit.id === unitId && unit.kind === "operator"
+            && projectInScope(unit.projectId, operations) && operations.projectSystem(unit.projectId) === systemId) {
+            if (!active || !await scope.ownsClaim()) return denied(command.id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
+            const definition = await scope.operatorInstructions(systemId, unit.projectId, unitId);
+            if (!active || !await scope.ownsClaim()) return denied(command.id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
+            if (definition) {
+              const requirements = scope.redactText(sanitizePortableText(definition.requirements));
+              return { ...reply, result: [{ ...unit, operatorInstructions: { ...definition, requirements } }] };
+            }
+          }
         }
         return reply;
     };

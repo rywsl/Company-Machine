@@ -24,6 +24,8 @@
 - 实现：`backend/src/db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/async-db.ts#pauseForForemanQuestion`
 - 实现：`backend/src/foreman-mailbox.ts#openForemanMailbox`
+- 实现：`backend/src/foreman-operator-instructions.ts#foremanOperatorInstructions`
+- 实现：`backend/src/prompt-composition.ts#effectiveOperatorRequirements`
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxPromptLocale`
 - 实现：`backend/src/operator-run-rebuild.ts#rebuildRejection`
 - 实现：`backend/src/foreman.ts#ForemanCoordinator`
@@ -50,7 +52,7 @@
 
 ## 3. 接口
 
-`business.unit.declare` 的 `automation` 提供可选的 `agentOnlyReason`。工位需要结合当前线索做判断时，厂长可声明 `preferredMode=agent` 并说明原因。用户对选读的要求放在工位职责中，产物数量不限定需要参考的材料数。
+`business.unit.declare` 的 `automation` 提供可选的 `agentOnlyReason`。工位需要结合当前线索做判断时，厂长可声明 `preferredMode=agent` 并说明原因。用户明确的决策标准、范围、停止条件与验收随业务契约和工位操作要求保存。
 
 登录授权和资源绑定的条件必填项通过 `management.help` 的 `parameterSchema.oneOf` 公布。厂长用 `business.resource.resolve` 绑定已有资源时，须提供本轮申请的 `signalId`、资源绑定名 `name` 和资源类型 `kind`。将 `factory.resources` 返回的匹配项 `items[].id` 填入 `resourceId`。若用已授权账号打开研究浏览器，则把该账号的 `items[].id` 填入 `research.browser.open` 的 `accountId`。人工提供密钥使用 `kind=request_human`。用户需扫码时，`browser.authorization.start` 要求 `projectId`、`signalId`、`name`、`accountId`、`mode=web` 和官方 HTTPS 地址 `entry`，新账号还要 `accountName`。另两种授权模式 `pkce` 和 `device` 要求 `clientId`、`authorizeUrl`、`tokenUrl`。
 
@@ -59,6 +61,10 @@
 厂长先根据用户目标判断是否需要本地项目。仅在需要时调用 `operator.signal`，传入 `kind=question`、`input=project_upload` 和说明用途的 `summary`，可附 `detail`、`requestId`。上传请求不与选择题、工位信号或决定键混用。收到暂停回执后等待用户。
 
 ## 4. 数据格式
+
+厂长在有效轮次中通过受信邮箱调用 `business.units`，同时指定 `systemId` 和 `unitId` 时，只有范围内唯一匹配且属于该业务项目的在用生产 Operator 才可返回 `operatorInstructions`。字段 `requirements` 为脱敏后的当前操作要求。按激活时间和版本 ID 降序选取首个已激活的该工位版本。若该版本提供非空要求，返回 `source=revision` 和 `revisionId`。否则使用项目的非空要求，返回 `source=project`。两者均为空时省略整个字段。
+
+当前定义和历史运行冻结的要求可能不同。查询不修改已有运行或版本。工位列表、普通 HTTP 接口、开发工位、权限审批轮次和配置故障处理轮次不提供该字段。返回前复核轮次归属，邮箱操作轨迹不记录要求正文。
 
 请求为 `{id,op,args}`。按相同 `id` 读取 `responses/<id>.json`。后续操作沿用返回的 `projectId`、`sourceId` 和 `digest`。经验按当前轮次范围保存 `key`、`appliesWhen` 和 `guidance`。
 
@@ -104,6 +110,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-configuration-preflight.test.ts#Foreman reads current instructions only for a scoped production Operator with a live claim`
 
 - 验收：`backend/tests/prompt-catalog.test.ts#uses structured Foreman questions for user choices`
 - 验收：`backend/tests/prompt-catalog.test.ts#keeps Foreman mailbox instructions as a compact on-demand skill pointer`
