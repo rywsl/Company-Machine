@@ -226,9 +226,40 @@ async function executeService(task:Allocation,channel:TaskChannel,signal:AbortSi
   return bytes;
 }
 
+const mib=1024*1024;
+const system=os as typeof os & {availableParallelism():number;totalmem():number;freemem():number};
+
+// Use a single VM snapshot. Speculative and purgeable counters can overlap
+// other queues, and the page size differs between Intel and Apple silicon.
+export function darwinAvailableMiB(report:string,totalBytes:number):number|undefined {
+  const page=Number(/^Mach Virtual Memory Statistics: \(page size of (\d+) bytes\)\s*$/m.exec(report)?.[1]);
+  if((page!==4096&&page!==16384)||!Number.isSafeInteger(totalBytes)||totalBytes<=0) return;
+  const free=Number(/^Pages free:[ \t]+(\d+)\.[ \t]*\r?$/m.exec(report)?.[1]);
+  const inactive=Number(/^Pages inactive:[ \t]+(\d+)\.[ \t]*\r?$/m.exec(report)?.[1]);
+  const file=Number(/^File-backed pages:[ \t]+(\d+)\.[ \t]*\r?$/m.exec(report)?.[1]);
+  if(![free,inactive,file].every(Number.isSafeInteger)||Math.max(free+inactive,file)*page>totalBytes) return;
+  return Math.floor((free+Math.min(inactive,file))*page/mib);
+}
+
+export async function darwinMemorySnapshot() {
+  try {
+    const probe=Bun.spawn(["/usr/bin/vm_stat"],{env:{LC_ALL:"C"},stdin:"ignore",stdout:"pipe",stderr:"ignore",timeout:1000});
+    const [exit,report]=await Promise.all([probe.exited,new Response(probe.stdout).text()]);
+    if(exit===0) return darwinAvailableMiB(report,system.totalmem());
+  } catch { /* A failed probe cannot grant additional capacity. */ }
+}
+
+async function availableMemoryMiB(required:number) {
+  const bytes=system.freemem();
+  const free=Number.isSafeInteger(bytes)&&bytes>=0&&bytes<=system.totalmem()?Math.floor(bytes/mib):0;
+  if(process.platform!=="darwin"||free>=required) return free;
+  return await darwinMemorySnapshot()??free;
+}
+
 export class ExecutionWorker {
   private running=new Map<string,{work:Promise<void>;controller:AbortController;task:Allocation;window?:OfflineWindow}>();
-  constructor(private root:string,private channel:TaskChannel,private capabilities:()=>Capacity) {}
+  constructor(private root:string,private channel:TaskChannel,private capabilities:()=>Capacity,
+    private availableMiB=availableMemoryMiB) {}
   async cancel(authority:ExecutionAuthority) {
     const entry=this.running.get(authority.allocationId);
     entry?.controller.abort();
@@ -262,24 +293,27 @@ export class ExecutionWorker {
     this.running.set(id,{controller,work,task,window});
     return work;
   }
-  private fits(task:Allocation,cap:Capacity) {
-    const api=os as typeof os & { availableParallelism():number; totalmem():number; freemem():number };
+  private async fitCapacity(task:Allocation,signal:AbortSignal) {
+    const available=await this.availableMiB(task.spec.requirements.memoryMiB);
+    signal.throwIfAborted();
+    const cap=this.capabilities();
     const current=[...this.running.values()].map(entry=>entry.task);
     const others=current.concat(this.channel.detached?.()??[])
       .filter(other=>other.authority!.allocationId!==task.authority!.allocationId);
-    return cap.arch===process.arch&&cap.platform===process.platform&&cap.bun===Bun.version
-      &&task.spec.requirements.memoryMiB<=Math.floor(api.freemem()/1048576)
-      &&allocationFits(task,{...cap,cpu:Math.min(cap.cpu,api.availableParallelism()),
-        memoryMiB:Math.min(cap.memoryMiB,Math.floor(api.totalmem()/1048576))},others);
+    if(cap.arch===process.arch&&cap.platform===process.platform&&cap.bun===Bun.version
+      &&task.spec.requirements.memoryMiB<=available
+      &&allocationFits(task,{...cap,cpu:Math.min(cap.cpu,system.availableParallelism()),
+        memoryMiB:Math.min(cap.memoryMiB,Math.floor(system.totalmem()/mib))},others)) return cap;
   }
   private async perform(task:Allocation,controller:AbortController,window?:OfflineWindow) {
-    const owner=task.authority!,cap=this.capabilities();
+    const owner=task.authority!,{signal}=controller;
     if(window) checkOffline(task.spec);
-    if (!this.fits(task,cap)) {
+    const cap=await this.fitCapacity(task,signal);
+    signal.throwIfAborted();
+    if (!cap) {
       await this.channel.update("reject",owner,"capacity");
       return;
     }
-    const {signal}=controller;
     let timer:ReturnType<typeof setInterval>|undefined;
     try {
       task=await this.channel.update("accept",owner);
@@ -288,7 +322,9 @@ export class ExecutionWorker {
       },heartbeatMs);
       const start=async()=>{
         signal.throwIfAborted();
-        requireExecution(this.fits(task,this.capabilities()),"EXECUTION_CAPACITY_CHANGED","主机可用资源已变化");
+        const current=await this.fitCapacity(task,signal);
+        signal.throwIfAborted();
+        requireExecution(current,"EXECUTION_CAPACITY_CHANGED","主机可用资源已变化");
         return this.channel.update("start",owner);
       };
       const bytes=task.spec.operation.kind==="machine"

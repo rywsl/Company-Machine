@@ -1,6 +1,6 @@
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
-import { tmpdir } from "node:os";
+import { freemem, tmpdir } from "node:os";
 import { strict as assert } from "node:assert";
 import { resolveChrome } from "../backend/src/chrome-install";
 
@@ -137,14 +137,19 @@ try {
     const installed = await Bun.file(join(cwd, "node_modules", driver, "package.json")).json();
     assert.equal(installed.version, manifest.dependencies[driver], "real Chrome used the pinned browser driver");
   }
+  if (process.platform === "darwin") {
+    const { darwinMemorySnapshot } = await import("../backend/src/execution-worker");
+    console.log("macOS worker memory (MiB)", { free: Math.floor(freemem()/1048576), estimated: await darwinMemorySnapshot() });
+  }
   await run("test", "--no-env-file", "./backend/tests/local-runtime.test.ts", "./backend/tests/local-business-matrix.test.ts",
-    "./backend/tests/execution-plane.test.ts", "./backend/tests/remote-harness.test.ts",
+    "./backend/tests/execution-plane.test.ts", "./backend/tests/execution-capacity-backoff.test.ts", "./backend/tests/remote-harness.test.ts",
     "./backend/tests/async-db.test.ts", "./backend/tests/bun-runtime.test.ts", "./backend/tests/deepseek-ptc.test.ts",
     "./backend/tests/legacy-sandbox.test.ts", "./backend/tests/machine-development.test.ts", "./backend/tests/authored-machine.test.ts",
     "./backend/tests/machine-web-runtime.test.ts", "./backend/tests/managed-browser.test.ts", "./backend/tests/harness.test.ts",
     "--test-name-pattern", [
       "fresh factories use local", "local CLI login", "local execution isolates", "local business runs", "Bun M1 local sandbox",
       "both stores run the published script and Machine", "execution plane runs the same Bun machine locally",
+      "node memory checks", "portable Machine declines back off", "capacity backoff follows the connection generation",
       "a delegated Foreman turn follows", "remote Operator dispatches scoped Machine tools",
       "an explicitly approved Machine hands sealed work", "a pure Machine changes hosts before start",
       "uses an isolated Bun entrypoint for DeepSeek checkpoint transfer", "Bun runtime",

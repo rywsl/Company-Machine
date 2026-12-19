@@ -15,7 +15,7 @@ import type { BusinessUnit, Project } from "../src/models";
 import { ExecutionLedger } from "../src/execution-ledger";
 import { ExecutionPlane } from "../src/execution-plane";
 import { ExecutionNode } from "../src/execution-node";
-import { ExecutionWorker } from "../src/execution-worker";
+import { darwinAvailableMiB, darwinMemorySnapshot, ExecutionWorker } from "../src/execution-worker";
 import { offlineCapability, offlineLimit, OfflineWindow, offlineProof } from "../src/execution-offline";
 import { ExecutionUploads, readSeal, sealResponse, sealStream, snapshotSpec, uploadSnapshot } from "../src/execution-upload";
 import { ExecutionCache, ExecutionObjects, executionChunkSize } from "../src/execution-transfer";
@@ -152,6 +152,70 @@ test("capacity shrink and draining return unstarted offers without releasing run
     expect(replacement.fencingToken).toBeGreaterThan(drained.fencingToken);
     expect((await ledger.transition(replacement,"start")).state).toBe("running");
   } finally {await db.close();}
+});
+
+test("node memory checks distinguish reclaimable macOS pages from exhausted or invalid samples",async()=>{
+  const report=(page=16384,free=1024,inactive=15360,file=20000)=>[
+    "Mach Virtual Memory Statistics: (page size of "+page+" bytes)",
+    "Pages free:                            "+free+".",
+    "Pages active:                          10000.",
+    "Pages inactive:                        "+inactive+".",
+    "Pages speculative:                      4500.",
+    "Pages purgeable:                        4000.",
+    "File-backed pages:                     "+file+".",
+  ].join("\n");
+  const total=2**30;
+  expect(darwinAvailableMiB(report(),total)).toBe(256);
+  expect(darwinAvailableMiB(report(4096),total)).toBe(64);
+  expect(darwinAvailableMiB(report(16384,1024,15360,512),total)).toBe(24);
+  expect(darwinAvailableMiB(report(16384,0,0,0),total)).toBe(0);
+  for(const invalid of ["",report(1),report(16384,-1),report(16384,65535),report(16384,1,2,2**53),
+    report().replace("Pages inactive","Pages wired down"),report().replace("20000.","20x.")]) {
+    expect(darwinAvailableMiB(invalid,total)).toBeUndefined();
+  }
+  // Exercise the real system binary with the same restricted PATH as a Bun-only installation.
+  if(process.platform==="darwin") expect(await darwinMemorySnapshot()).toBeGreaterThanOrEqual(0);
+});
+
+test("node memory checks enforce both the live estimate and the configured limit before starting",async()=>{
+  for(const phase of ["offer","preparation","budget","cancel"]) {
+    const db=openDb(),clock=new FakeClock(),cap={...localCapacity(),memoryMiB:512},events:string[]=[];
+    try {
+      const ledger=new ExecutionLedger({db,clock,localCapacity:cap});
+      await ledger.start();
+      await ledger.submit(task(phase,{memoryMiB:256}));
+      await ledger.dispatch();
+      const allocation=(await ledger.task(phase))!;
+      let probes=0;
+      const worker=new ExecutionWorker(".",{
+        update:async(event,authority,detail)=>{
+          events.push(event);
+          if(event==="accept"&&phase==="budget") cap.memoryMiB=255;
+          if(event==="accept"||event==="reject") return ledger.transition(authority,event,detail as string);
+          throw new Error("unexpected "+event);
+        },
+        input:async()=>{throw new Error("unexpected input");},
+        output:async()=>{throw new Error("unexpected output");},
+        checkpoint:async()=>{throw new Error("unexpected checkpoint");},
+      },()=>cap,async required=>{
+        expect(required).toBe(256);
+        probes++;
+        return phase==="offer"||(phase==="preparation"&&probes===2)?255:256;
+      });
+      const work=worker.offer(allocation);
+      if(phase==="cancel") {
+        await worker.close();
+        await expect(work).rejects.toHaveProperty("name","AbortError");
+        expect(events).toEqual([]);
+        continue;
+      }
+      if(phase==="offer") await work;
+      else await expect(work).rejects.toHaveProperty("code","EXECUTION_CAPACITY_CHANGED");
+      expect(probes).toBe(phase==="offer"?1:2);
+      expect(events).toEqual(phase==="offer"?["reject"]:["accept","reject"]);
+      expect(await ledger.task(phase)).toMatchObject({state:"queued",reason:"capacity_declined",attempt:1});
+    } finally {await db.close();}
+  }
 });
 
 test("the node rechecks assigned devices between acceptance and actual start",async()=>{
