@@ -16,7 +16,7 @@ import { ExecutionPlane } from "../src/execution-plane";
 import { ExecutionNode } from "../src/execution-node";
 import { ExecutionWorker } from "../src/execution-worker";
 import { offlineCapability, offlineLimit, OfflineWindow, offlineProof } from "../src/execution-offline";
-import { ExecutionUploads, snapshotSpec } from "../src/execution-upload";
+import { ExecutionUploads, snapshotSpec, uploadSnapshot } from "../src/execution-upload";
 import { ExecutionCache, ExecutionObjects, executionChunkSize } from "../src/execution-transfer";
 import { viewerWebSocket } from "../src/browser-socket";
 import { LocalBlobProvider, LocalSecretProvider } from "../src/providers";
@@ -219,7 +219,7 @@ test("execution expiry and authority epochs fence old workers before retry or ou
   } finally {await db.close();}
 });
 
-async function setup(dropResult=false,uploads?:string[],breakAfterStart=false) {
+async function setup(dropResult=false,uploads?:string[],breakAfterStart=false,interruptDownload=false) {
   const downloads:string[]=[];
   const db=openDb(),root=await mkdtemp(join(tmpdir(),"mao-execution-")),blob=new LocalBlobProvider(join(root,"cas"));
   const plane=new ExecutionPlane({db,blob,root,mode:"distributed"});
@@ -239,6 +239,10 @@ async function setup(dropResult=false,uploads?:string[],breakAfterStart=false) {
       if(new URL(request.url).pathname.startsWith("/api/node/v1/")) {
         if(new URL(request.url).pathname.startsWith("/api/node/v1/objects/")) downloads.push(request.url);
         const response=await plane.node(request);
+        if(interruptDownload&&response.ok&&/\/objects\/sha256:[a-f0-9]+\/1$/.test(request.url)) {
+          interruptDownload=false;
+          return new Response(null,{status:503});
+        }
         const part=/^\/api\/node\/v1\/uploads\/(.+)$/.exec(new URL(request.url).pathname);
         if(uploads&&part&&response.ok) {
           uploads.push(part[1]);
@@ -461,6 +465,63 @@ test("execution cache resumes verified chunks, checks ranges and never publishes
     expect(await fresh().obtain(id,get)).toBe(path);
     expect(fetched).toEqual([]);
   } finally {await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
+test("a connected worker retries missing HTTP blocks and a warm repeat transfers no file content",{timeout:45_000},async()=>{
+  const {plane,admin,addNode,downloads,close,blob}=await setup(false,undefined,false,true);
+  try {
+    const {hostId}=await addNode("downloader");
+    const bytes=new Uint8Array(executionChunkSize+13);
+    bytes[executionChunkSize]=19;
+    const id=await blob.put(bytes);
+    const run=async(taskId:string)=>{
+      await admin("allocations",{taskId,scope:"studio",releaseId:"r",inputs:[id],requirements:{hostId}});
+      for(let i=0;i<250;i++) {
+        const current=await plane.ledger.task("verify:"+taskId);
+        if(current?.state==="completed"||current?.state==="failed")return current;
+        await new Promise(resolve=>setTimeout(resolve,40));
+      }
+    };
+    expect(await run("cold")).toMatchObject({state:"completed",attempt:1,result:hash({verified:[id]})});
+    const parts=()=>downloads.filter(url=>/\/\d+$/.test(url)).map(url=>url.split("/").at(-1)).sort();
+    expect(parts()).toEqual(["0","1","1"]);
+    downloads.length=0;
+    expect(await run("warm")).toMatchObject({state:"completed",attempt:1});
+    expect(parts()).toEqual([]);
+    expect(downloads.length).toBeGreaterThanOrEqual(2);
+  } finally {await close();}
+});
+
+test("cache leaders reauthorize on delivery and concurrent files share four node slots",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-cache-quota-"));
+  let release!:()=>void;
+  const blocked=new Promise<void>(resolve=>{release=resolve;});
+  try {
+    const blob=new LocalBlobProvider(join(root,"blob")),objects=new ExecutionObjects(blob,join(root,"source"));
+    const cache=new ExecutionCache(join(root,"cache"));
+    const ids=await Promise.all(Array.from({length:8},(_,i)=>blob.put(canonicalBytes(i))));
+    let active=0,peak=0;
+    const jobs=ids.map(id=>cache.obtain(id,async index=>{
+      if(index===undefined) return objects.fetch(id);
+      peak=Math.max(peak,++active);
+      await blocked;
+      active--;
+      return objects.fetch(id,index);
+    }));
+    for(let i=0;i<200&&peak<4;i++) await new Promise(resolve=>setTimeout(resolve,5));
+    await new Promise(resolve=>setTimeout(resolve,30));
+    release();
+    await Promise.all(jobs);
+    expect(peak).toBe(4);
+    for(const id of [ids[0],await blob.put(canonicalBytes("cold"))]) {
+      let requests=0;
+      await expect(cache.obtain(id,async index=>{
+        if(index===undefined&&++requests>1)return new Response(null,{status:403});
+        return objects.fetch(id,index);
+      })).rejects.toHaveProperty("code","TRANSFER_DENIED");
+      expect(requests).toBe(2);
+    }
+  } finally {release();await rm(root,{recursive:true,force:true,maxRetries:3});}
 });
 
 test("authored Machine dispatch binds the approved host, keeps caller ownership private and rejects stale calls", {timeout:60_000},async()=>{
@@ -1401,6 +1462,17 @@ test("snapshot grants fence corrupt bytes, wrong digests and old owners after a 
     await ledger.submit(spec);
     const owner=await enter(ledger,spec.taskId);
     const plan=canonicalBytes({size:bytes.length,digest,chunks:[digest]});
+    const path=join(root,"input");
+    await Bun.write(path,bytes);
+    const files={file:{scope:"studio",path}};
+    const sent:(string|number)[]=[];
+    await expect(uploadSnapshot((await ledger.task(spec.taskId))!,new AbortController().signal,async(step,data)=>{
+      sent.push(step);
+      const ack=await uploads.receive(owner,step,data);
+      if(step==="prepare")files.file.scope="different";
+      return ack;
+    },files)).rejects.toHaveProperty("code","TRANSFER_DENIED");
+    expect(sent).toEqual(["prepare"]);
     await uploads.receive(owner,"prepare",plan);
     await expect(uploads.receive(owner,0,new Uint8Array(bytes.length))).rejects.toHaveProperty("code","TRANSFER_CORRUPT");
     await expect(uploads.receive(owner,"seal",new Uint8Array())).rejects.toHaveProperty("code","TRANSFER_INCOMPLETE");

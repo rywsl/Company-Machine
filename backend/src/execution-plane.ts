@@ -14,7 +14,7 @@ import {
   requirements, terminal, type Allocation, type CallerGuard, type CheckpointContract, type ExecutionAuthority, type ExecutionSpec, type Owner,
 } from "./execution-model";
 import { checkResult, ExecutionWorker, machineCheckpoint, machineValue, resultLimit, type TaskOperation } from "./execution-worker";
-import { ExecutionObjects, executionChunkSize } from "./execution-transfer";
+import { ChunkSlots, ExecutionObjects, executionChunkSize } from "./execution-transfer";
 import { offlineCapability, offlineLimit } from "./execution-offline";
 import { ExecutionUploads, snapshotSpec, uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 
@@ -105,9 +105,10 @@ export class ExecutionPlane {
     this.uploads=new ExecutionUploads(this.ledger,options.blob,join(options.root,"execution-uploads"));
     this.clock=options.clock??new SystemClock();
     this.objects=new ExecutionObjects(options.blob,join(options.root,"execution-cache"));
+    const slots=new ChunkSlots();
     this.worker=new ExecutionWorker(join(options.root,"execution-work"),{
       update:(event,authority,detail)=>this.update(event,authority,detail),
-      snapshot:(task,signal)=>uploadSnapshot(task,signal,(step,bytes)=>this.uploads.receive(task.authority!,step,bytes),options.files),
+      snapshot:(task,signal)=>uploadSnapshot(task,signal,(step,bytes)=>this.uploads.receive(task.authority!,step,bytes),options.files,slots),
       input:async(authority,id)=>{
         const task=await this.ledger.inspect(authority);
         requireExecution(readable(task,id));
@@ -116,6 +117,7 @@ export class ExecutionPlane {
         await mkdir(directory,{recursive:true,mode:0o700});
         const file=join(directory,digest(id).slice(7));
         await options.blob.getFile(id,file);
+        requireExecution(readable(await this.ledger.inspect(authority),id));
         return file;
       },
       checkpoint:(authority,bytes)=>this.checkpoint(authority,bytes),

@@ -6,6 +6,30 @@ import { digest, requireExecution } from "./execution-model";
 
 export const executionChunkSize=8*1024*1024;
 export type TransferPlan={digest:string;size:number;chunks:string[]};
+
+/** Share the four transfer slots across every active input and snapshot on one node. */
+export class ChunkSlots {
+  private free=4;
+  private readonly waiting=new Set<()=>void>();
+  async run<T>(signal:AbortSignal|undefined,work:()=>Promise<T>):Promise<T> {
+    signal?.throwIfAborted();
+    if(this.free) this.free--;
+    else await new Promise<void>((resolve,reject)=>{
+      const resume=()=>{signal?.removeEventListener("abort",cancel);resolve();};
+      const cancel=()=>{this.waiting.delete(resume);reject(signal?.reason);};
+      this.waiting.add(resume);
+      signal?.addEventListener("abort",cancel,{once:true});
+    });
+    try {
+      signal?.throwIfAborted();
+      return await work();
+    } finally {
+      const next=this.waiting.values().next().value;
+      if(next) {this.waiting.delete(next);next();}
+      else this.free++;
+    }
+  }
+}
 const contentPath=(root:string,value:string)=>join(root,digest(value).slice(7));
 const intact=async(path:string,id:string,size:number)=>{
   const details=await stat(path).catch(()=>undefined);
@@ -82,6 +106,7 @@ async function follow(work:Promise<string>,signal?:AbortSignal) {
 
 /** Verified blocks survive transport failure. The last rename publishes only the complete object. */
 export class ExecutionCache {
+  readonly slots=new ChunkSlots();
   private pending=new Map<string,Promise<string>>();
   private recent=new Set<string>();
   private readonly pins=new Map<string,number>();
@@ -143,7 +168,11 @@ export class ExecutionCache {
       if (!active) {
         const work=this.download(id,plan,request,signal).finally(()=>this.pending.delete(id));
         this.pending.set(id,work);
-        return work;
+        const file=await work;
+        // Digesting a cache hit or assembling a large object can outlast an
+        // allocation. Confirm this consumer still owns it before handing it off.
+        await authorize();
+        return file;
       }
       // A lost leader may have a different allocation, authorization or abort signal.
       // Reauthorize and take over its verified blocks without propagating that failure.
@@ -167,14 +196,14 @@ export class ExecutionCache {
           const path=contentPath(parts,key);
           const size=Math.min(executionChunkSize,plan.size-index*executionChunkSize);
           if (await intact(path,key,size)) continue;
-          await publish(path,key,size,async temp=>{
+          await this.slots.run(signal,()=>publish(path,key,size,async temp=>{
             const response=await request(index);
             requireExecution(response.status===200&&response.headers.get("x-mao-chunk-sha256")===key,
               "TRANSFER_CORRUPT","分块响应与清单不符");
             const bytes=await response.arrayBuffer();
             requireExecution(bytes.byteLength===size);
             await Bun.write(temp,bytes);
-          });
+          }));
         }
       }));
       for (const result of downloads) if (result.status==="rejected") throw result.reason;

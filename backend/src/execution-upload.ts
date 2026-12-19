@@ -7,7 +7,7 @@ import type { BlobProvider } from "./providers";
 import type { ExecutionLedger } from "./execution-ledger";
 import { digest, executionId, hash, positive, record, requireExecution, requirements,
   type Allocation, type ExecutionAuthority, type ExecutionSpec } from "./execution-model";
-import { executionChunkSize, type TransferPlan } from "./execution-transfer";
+import { ChunkSlots, executionChunkSize, type TransferPlan } from "./execution-transfer";
 
 const limit=16*1024**3;
 const count=(size:number)=>Math.ceil(size/executionChunkSize);
@@ -85,19 +85,30 @@ export class ExecutionUploads {
 
 // The manager supplies only an opaque resource ID and an expected digest. Only
 // the operator of the physical device can map that resource to an actual file.
-export async function uploadSnapshot(task:Allocation,signal:AbortSignal,send:SnapshotTransport,files?:SnapshotFiles) {
+export async function uploadSnapshot(task:Allocation,signal:AbortSignal,send:SnapshotTransport,files?:SnapshotFiles,slots=new ChunkSlots()) {
   const op=task.spec.operation;
   requireExecution(op.kind==="snapshot"&&op.size<=limit&&task.authority?.grants[op.resourceId]===op.grantVersion);
-  const local=files??(process.env.MAO_NODE_FILES?await Bun.file(process.env.MAO_NODE_FILES).json():undefined);
-  const source=record(local)&&Object.hasOwn(local,op.resourceId)?local[op.resourceId]:undefined;
-  requireExecution(record(source)&&source.scope===task.spec.scope&&typeof source.path==="string"&&isAbsolute(source.path),
-    "TRANSFER_DENIED","请在执行主机上登记此业务可读取的文件");
-  const stat=await lstat(source.path);
+  const approved=async()=>{
+    signal.throwIfAborted();
+    const local=files??(process.env.MAO_NODE_FILES?await Bun.file(process.env.MAO_NODE_FILES).json().catch(()=>undefined):undefined);
+    const source=record(local)&&Object.hasOwn(local,op.resourceId)?local[op.resourceId]:undefined;
+    requireExecution(record(source)&&source.scope===task.spec.scope&&typeof source.path==="string"&&isAbsolute(source.path),
+      "TRANSFER_DENIED","请在执行主机上登记此业务可读取的文件");
+    return source.path;
+  };
+  const path=await approved();
+  const stat=await lstat(path);
   requireExecution(stat.isFile()&&stat.size===op.size);
-  const file=await open(source.path,"r");
+  const file=await open(path,"r");
   try {
     const current=await file.stat();
     requireExecution(current.isFile()&&current.ino===stat.ino&&current.dev===stat.dev&&current.size===op.size);
+    const transmit:SnapshotTransport=async(step,bytes)=>{
+      const info=await lstat(path).catch(()=>undefined);
+      requireExecution(info?.isFile()&&info.ino===current.ino&&info.dev===current.dev&&info.size===op.size&&await approved()===path,
+        "TRANSFER_DENIED","本地文件或读取授权已变化");
+      return send(step,bytes);
+    };
     const read=async(index:number)=>{
       signal.throwIfAborted();
       const data=new Uint8Array(length(op.size,index));
@@ -119,7 +130,7 @@ export async function uploadSnapshot(task:Allocation,signal:AbortSignal,send:Sna
     for(let retry=0;;retry++) {
       signal.throwIfAborted();
       try {
-        const state=await send("prepare",encoded);
+        const state=await transmit("prepare",encoded);
         requireExecution(state.manifest===manifest&&Array.isArray(state.confirmed));
         if(state.sealed===op.digest) return;
         const confirmed=new Set(state.confirmed);
@@ -131,15 +142,18 @@ export async function uploadSnapshot(task:Allocation,signal:AbortSignal,send:Sna
           try {
             for(const [id,index] of queue) {
               if(interrupted) return;
-              const bytes=await read(index);
-              requireExecution(digestBytes(bytes)===id,"TRANSFER_CORRUPT","本地分块发生变化");
-              const ack=await send(index,bytes);
-              requireExecution(ack.manifest===manifest&&ack.confirmed.includes(index));
+              await slots.run(signal,async()=>{
+                if(interrupted) return;
+                const bytes=await read(index);
+                requireExecution(digestBytes(bytes)===id,"TRANSFER_CORRUPT","本地分块发生变化");
+                const ack=await transmit(index,bytes);
+                requireExecution(ack.manifest===manifest&&ack.confirmed.includes(index));
+              });
             }
           } catch(error) {interrupted=true;throw error;}
         }));
         for (const result of sent) if (result.status==="rejected") throw result.reason;
-        const sealed=await send("seal",new Uint8Array());
+        const sealed=await transmit("seal",new Uint8Array());
         requireExecution(sealed.manifest===manifest&&sealed.sealed===op.digest);
         return;
       } catch(error) {

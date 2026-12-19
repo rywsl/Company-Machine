@@ -200,7 +200,7 @@ export class ExecutionNode {
         if (response.status>=500||response.status===429) throw new Error("upload interrupted");
         requireExecution(response.ok,"TRANSFER_DENIED","上传授权失效或文件校验失败");
         return await response.json() as NonNullable<Allocation["upload"]>;
-      },this.options.files),
+      },this.options.files,this.cache.slots),
       update:async(event,authority,detail)=>{
         const result=await send("task."+event,{authority,detail});
         if (event==="complete"&&(result.spec.operation.kind==="machine"||result.spec.operation.kind==="host")) {
@@ -208,10 +208,26 @@ export class ExecutionNode {
         }
         return result;
       },
-      input:(authority,id,signal)=>this.cache.obtain(id,async part=>{
-        const url=this.endpoint+"objects/"+id+(part===undefined?"":"/"+part);
-        return fetch(url,{headers:hostHeaders(auth,authority),redirect:"error",signal});
-      },signal),
+      input:async(authority,id,signal)=>{
+        for(let retry=0;;retry++) {
+          signal.throwIfAborted();
+          try {
+            return await this.cache.obtain(id,async part=>{
+              const url=this.endpoint+"objects/"+id+(part===undefined?"":"/"+part);
+              const response=await fetch(url,{headers:hostHeaders(auth,authority),redirect:"error",signal});
+              if(response.status>=500||response.status===429) {
+                await response.body?.cancel().catch(()=>undefined);
+                throw new Error("download interrupted");
+              }
+              return response;
+            },signal);
+          } catch(error) {
+            // A corrupt or denied input must never be retried under the same grant.
+            if(signal.aborted||error instanceof FactoryError||retry>=10) throw error;
+            await new Promise(resolve=>setTimeout(resolve,Math.min(1000,100*2**retry)));
+          }
+        }
+      },
       checkpoint:async(authority,bytes,signal)=>{
         const response=await fetch(this.endpoint+"checkpoint",{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
           headers:hostHeaders(auth,authority)});

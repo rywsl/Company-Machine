@@ -30,6 +30,7 @@
 - 实现：`backend/src/host-service.ts#hostCaller`
 - 实现：`backend/src/host-git.ts#executeHostGit`
 - 实现：`backend/src/execution-transfer.ts#ExecutionObjects`
+- 实现：`backend/src/execution-transfer.ts#ChunkSlots`
 - 实现：`backend/src/execution-transfer.ts#ExecutionCache`
 - 实现：`backend/src/execution-upload.ts#ExecutionUploads`
 - 实现：`backend/src/execution-upload.ts#uploadSnapshot`
@@ -63,6 +64,7 @@
 
 5. 普通本机 Bun Machine 在进程内节点上调度，由独立子进程执行。委托执行时，管理员为 `machine:<Machine ID>` 建立 `service` 绑定，指定主机、调用方业务 ID、`machine.call`、过期时间和并发上限。撤销后禁止回退本机。运行前和结果确认时重新核对原工位所有权，业务状态仍经原 Machine 回执事务提交。数据库、容器、试运行、程序文件、质检及声明写入的工具沿用各自原有执行边界。
 6. 任务凭据只允许读取该次分配的输入。节点按内容摘要缓存，默认四路并发拉取 8 MiB 分块，先核对分块再核对完整文件。任务结果最大 1 MiB，上传后核验摘要和领取代次再提交。
+   同一节点的文件输入与快照上传共享四个分块传输名额。控制连接有效时，分块下载遇到临时网络错误、HTTP 429 或 5xx 最多重试十次，每次先重新获取授权清单并复用已核验的分块。拒绝授权或摘要错误时停止。新下载、缓存命中和共享下载交接均在返回文件前复核本次分配。
 
 7. 取消已开始的任务时，调度器维持预留直至节点确认进程已经结束或原分配失效。已启动的原生 Machine 取消后保留结果待核对状态。领取令牌同时超过该任务和该主机此前的最大令牌。
 8. 管理权威变更后，旧连接、旧控制面和旧任务均不能提交，主机必须在新代次重新连接。接管者再次失败时，未被新进度取代的已封存检查点仍可再次接管。结果提交与生产回执登记使用同一 SQL 事务。
@@ -85,6 +87,7 @@
 19. 共享下载的等待者取消不会中断其他任务。原始下载失效时等待者重新核对自身授权后接续已校验分块。不同输入下载之一失败时先取消并等待其余下载结束，再释放任务预留。裁决期间退出的失败、取消和待核对任务不得重新排队或阻止仍有效的候选取得优先级。
 
 20. 管理员通过 `POST /api/v1/allocations` 提交 `operation: "snapshot"`，只允许采集本机操作人列出的指定文件。运行规格固定资源、主机、业务、目录授权版本、长度和完整摘要。任务发起时不传递文件路径。节点和管理端共用上传协议，远程使用 `PUT /api/node/v1/uploads/{prepare|分块号|seal}`。单文件上限 16 GiB。CAS 先收分块，SQL 在核对本次有效分配后记录清单摘要和已确认位置。内容相同的分块只发送一次。丢失确认后重新核对进度，接管者必须满足原授权且重新校验本机文件。管理端逐块复核并按顺序合成，核验完整摘要且封存成功后才能提交完成回执。
+    执行主机提交清单、发送每个分块和申请封存前分别核对本机文件登记、业务范围和文件身份。撤回登记或更换原文件时停止新的上传，已发出的分块仍由管理端按分配令牌核验。
 
 21. `POST /api/v1/resource-bindings/{resourceId}/check` 只接受管理员提供的业务范围、授权版本和请求号。Git 和浏览器的检查目标由节点本机登记。控制面不传账户凭据或任意命令，仅接收分支 OID 或固定的健康检查结果。专用厂长对话另外校验当前业务、会话、轮次和领取摘要，禁止转发管理令牌。旧凭据、旧版本或服务退出后禁止自动改用其他节点。远程请求和回执仍由 CAS 校验，控制状态复用同一任务和分配事务。仅通过身份、任务和对象核验后，节点大文件首次建清单和封存允许延长请求处理时间。
 
@@ -140,6 +143,8 @@
 
 - 验收：`backend/tests/execution-plane.test.ts#execution plane runs the same Bun machine locally and on three outbound WebSocket workers`
 - 验收：`backend/tests/execution-plane.test.ts#execution cache resumes verified chunks, checks ranges and never publishes a corrupt input`
+- 验收：`backend/tests/execution-plane.test.ts#a connected worker retries missing HTTP blocks and a warm repeat transfers no file content`
+- 验收：`backend/tests/execution-plane.test.ts#cache leaders reauthorize on delivery and concurrent files share four node slots`
 - 验收：`backend/tests/execution-plane.test.ts#authored Machine dispatch binds the approved host, keeps caller ownership private and rejects stale calls`
 
 - 验收：`backend/tests/execution-plane.test.ts#three execution controllers share allocations and fence interrupted checkpoint handoff across authority epochs`
