@@ -5,8 +5,8 @@ import type { BlobProvider } from "./providers";
 
 export type ResourceTreeStore = Pick<BlobProvider, "put" | "get" | "head">;
 type Reader = Pick<BlobProvider, "get">;
-export type TreeFile = { digest: string; size: number };
-type Entry = { name: string; digest: string } & ({ kind: "tree" } | { kind: "file"; size: number });
+export type TreeFile = { digest: string; size: number; executable?: true };
+type Entry = { name: string; digest: string } & ({ kind: "tree" } | ({ kind: "file" } & TreeFile));
 const format = "mao.resource-tree/1";
 const validDigest = /^sha256:[0-9a-f]{64}$/;
 const invalid = (): never => { throw new FactoryError("RESOURCE_TREE_INVALID", "资源目录或文件校验失败"); };
@@ -28,6 +28,7 @@ async function directory(blob: Reader, digest: string): Promise<Entry[]> {
   for (const entry of value.entries) {
     if (typeof entry?.name !== "string" || entry.name.includes("/") || entry.name <= previous
       || typeof entry.digest !== "string" || !validDigest.test(entry.digest)
+      || (entry.executable !== undefined && (entry.kind!=="file" || entry.executable!==true))
       || (entry.kind !== "tree" && !(entry.kind === "file" && Number.isSafeInteger(entry.size) && entry.size >= 0))) invalid();
     previous = entry.name;
   }
@@ -48,7 +49,7 @@ async function walk(blob: Reader, root: string, paths?: readonly string[], objec
       if (entry.kind === "tree") await visit(entry.digest, path + "/", depth + 1);
       else {
         objects?.add(entry.digest);
-        files.set(path, { digest: entry.digest, size: entry.size });
+        files.set(path, { digest: entry.digest, size: entry.size, ...(entry.executable && {executable:true}) });
       }
     }
   }
@@ -71,12 +72,13 @@ export async function resourceTreeObjects(blob: Reader, root: string, sizes?: Ma
   return objects;
 }
 
-export async function readResourceTree(blob: Reader, root: string, paths?: readonly string[]) {
+export async function readResourceTree(blob: Reader, root: string, paths?: readonly string[], modes?: Map<string,boolean>) {
   const files = new Map<string, Uint8Array>();
   for (const [path, entry] of await walk(blob, root, paths)) {
     const bytes = await checked(blob, entry.digest);
     if (bytes.byteLength !== entry.size) invalid();
     files.set(path, bytes);
+    modes?.set(path, Boolean(entry.executable));
   }
   return files;
 }
@@ -90,43 +92,55 @@ async function persist(blob: ResourceTreeStore, bytes: Uint8Array) {
   return digest;
 }
 
-type Patch = Map<string, Uint8Array | null | Patch>;
+type Change = { file?: Uint8Array|null; executable?: boolean; children?: DirectoryPatch };
+type DirectoryPatch = Map<string, Change>;
 
-/** Only descend into changed directories. Missing paths are inherited, null deletes one file explicitly. */
-async function apply(blob: ResourceTreeStore, base: string | undefined, changes: ReadonlyMap<string, Uint8Array | null>) {
-  const root: Patch = new Map();
+/** Both Git and CAS apply an explicit file deletion before its children, and a replacement
+ * file after its children. A directory can disappear only when every old leaf is gone. */
+export function directoryPatch(changes: ReadonlyMap<string,Uint8Array|null>, modes?:ReadonlyMap<string,boolean>) {
+  const root: DirectoryPatch = new Map();
   for (const [path, content] of changes) {
     validateFileNames([path]);
     const parts = path.split("/");
     let branch = root;
-    for (const name of parts.slice(0, -1)) {
-      const prior = branch.get(name);
-      if (prior !== undefined && !(prior instanceof Map)) invalid();
-      const child: Patch = prior instanceof Map ? prior : new Map();
-      branch.set(name, child);
-      branch = child;
+    for (const [i,name] of parts.entries()) {
+      const change: Change=branch.get(name)??{};
+      branch.set(name,change);
+      if(i+1<parts.length)branch=change.children??=new Map();
+      else {
+        const executable=modes?.get(path);
+        if(content!==null && !(content instanceof Uint8Array) || executable!==undefined && typeof executable!=="boolean")invalid();
+        change.file=content;
+        change.executable=executable;
+      }
     }
-    const name = parts.at(-1)!;
-    if (branch.has(name) || (content !== null && !(content instanceof Uint8Array))) invalid();
-    branch.set(name, content);
   }
-  async function change(previous: string | undefined, patch: Patch, top: boolean): Promise<string | undefined> {
+  return root;
+}
+
+/** Only descend into changed directories. Omitted paths and unspecified file modes are inherited. */
+async function apply(blob: ResourceTreeStore, base: string | undefined, root: DirectoryPatch) {
+  async function change(previous: string | undefined, patch: DirectoryPatch, top: boolean): Promise<string | undefined> {
     const entries = new Map<string, Entry>();
     if (previous) for (const entry of await directory(blob, previous)) entries.set(entry.name, entry);
-    for (const [name, value] of patch) {
-      const old = entries.get(name);
-      if (value instanceof Map) {
+    for (const [name, {file,children,executable}] of patch) {
+      if(file===null) {
+        if(entries.get(name)?.kind!=="file")invalid();
+        entries.delete(name);
+      }
+      if (children) {
+        const old=entries.get(name);
         if (old && old.kind !== "tree") invalid();
-        const digest = await change(old?.digest, value, false);
+        const digest = await change(old?.digest, children, false);
         if (digest) entries.set(name, { kind: "tree", name, digest });
         else entries.delete(name);
-      } else if (value === null) {
-        if (old?.kind !== "file") invalid();
-        entries.delete(name);
-      } else {
-        if (old?.kind === "tree") invalid();
-        if (old?.digest === digestBytes(value)) continue;
-        entries.set(name, { kind: "file", name, digest: await persist(blob, value), size: value.byteLength });
+      }
+      if (file) {
+        const old=entries.get(name);
+        if (old?.kind === "tree") return invalid();
+        const mode=executable??Boolean(old?.executable);
+        const digest=old?.digest===digestBytes(file)?old.digest:await persist(blob,file);
+        entries.set(name, {kind:"file",name,digest,size:file.byteLength,...(mode && {executable:true})});
       }
     }
     if (!entries.size && !top) return undefined;
@@ -138,11 +152,11 @@ async function apply(blob: ResourceTreeStore, base: string | undefined, changes:
   return (await change(base, root, true))!;
 }
 
-export function writeResourceTree(blob: ResourceTreeStore, files: ReadonlyMap<string, Uint8Array>) {
-  return apply(blob, undefined, files);
+export async function writeResourceTree(blob: ResourceTreeStore, files: ReadonlyMap<string, Uint8Array>, modes?:ReadonlyMap<string,boolean>) {
+  return apply(blob, undefined, directoryPatch(files,modes));
 }
 
-export function patchResourceTree(blob: ResourceTreeStore, baseDigest: string, changes: ReadonlyMap<string, Uint8Array | null>) {
+export async function patchResourceTree(blob: ResourceTreeStore, baseDigest: string, changes: ReadonlyMap<string, Uint8Array | null>, modes?:ReadonlyMap<string,boolean>) {
   if (!validDigest.test(baseDigest)) return invalid();
-  return apply(blob, baseDigest, changes);
+  return apply(blob, baseDigest, directoryPatch(changes,modes));
 }

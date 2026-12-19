@@ -8,6 +8,7 @@
 
 - 实现：`backend/src/machine-development.ts#MachineDevelopment`
 - 实现：`backend/src/resource-tree.ts#writeResourceTree`
+- 实现：`backend/src/resource-tree.ts#directoryPatch`
 - 实现：`backend/src/resource-tree.ts#patchResourceTree`
 - 实现：`backend/src/resource-tree.ts#readResourceTree`
 - 实现：`backend/src/resource-tree.ts#resourceTreeObjects`
@@ -63,6 +64,8 @@ Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管
 
 资源目录使用 `mao.resource-tree/1`。每层清单按文件名排序，子目录引用子树摘要，文件引用内容摘要和字节数。更新只改写发生变化的文件及其祖先目录。读取前由调用方核对根的访问权限，按路径读取时校验所经对象的 SHA-256 摘要及文件长度。未选择的路径保持不变，删除须明确列出文件。备份可沿目录引用枚举可达对象。
 
+目录清单中普通文件省略可选的 `executable`，可执行文件保存为 `true`。工作区的 Base64 文件变更可显式指定该布尔值，省略时沿用基线。仅修改执行位也纳入变更和裁决。文件替换为目录时必须明确删除原文件，目录替换为文件时必须删除原有全部叶子文件，未列出的稀疏路径不可隐式删除。
+
 - `machine.web.json` 描述 `internalPort`、可选 `healthPath`、启动参数、`entrypoint`、`containerfile` 或固定摘要的 `image`，可声明 `tools`、`ownership` 和 `databaseSchema`。没有清单时优先 `Containerfile`，否则按默认 Bun 镜像和 `main.ts` 处理。
 - `scope` 包括应用 `path`、`onManagementPort`、可选 `onSharedPort` 与独立 `port`、`access=machine|token`、`publishers` 及可选 `postgres{mode,resourceId}`。数据库模式为 `managed` 或 `binding`。仅用独立端口时可省略路径。已有路径未声明共享开关时沿用共享路径映射。
 - 厂长通过 `machine.gateway.settings.get` 读取 `mappingAddresses.path` 和 `mappingAddresses.port`。工厂范围执行轮可用 `machine.gateway.settings.configure` 指定 1 到 65535 的 `sharedPort` 或用 `null` 关闭共享监听。
@@ -95,6 +98,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/git-gateway.test.ts#Git push preflight leaves no dispatch record and reconciles only provable descendants`
 
 - 验收：`backend/tests/machine-development.test.ts#resource trees reuse immutable files, preserve sparse paths and verify all referenced objects`
+- 验收：`backend/tests/machine-development.test.ts#resource tree replacements require explicit leaf deletes and preserve executable mode across sparse edits`
 - 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git persists sparse edits, explicit deletes and competing commits across control nodes`
 - 验收：`backend/tests/git-gateway.test.ts#Git repository grants are independently scoped, revocable and separate from remote vault bindings`
 - 验收：`backend/tests/git-gateway.test.ts#uncertain Git pushes survive login rotation and prevent competing sends until the target ref is confirmed`

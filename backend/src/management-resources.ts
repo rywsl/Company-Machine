@@ -33,7 +33,7 @@ type Revision = {revision_id:string; resource_id:string; tree_digest:string; par
 type Workspace = {id:string; resource_id:string; base_id:string|null; base_generation:number; reads_json:string;
   session_id:string|null; draft_id:string|null};
 type Metadata = {requestId:string;intentId?:string;sessionId?:string};
-export type ResourceFilePatch=string|{base64:string}|null;
+export type ResourceFilePatch=string|{base64:string;executable?:boolean}|null;
 type Write = Metadata & {workspaceId:string; expectedDraft:string|null; changes:Record<string,ResourceFilePatch>; submit:boolean};
 type SavedWrite={revisionId:string;treeDigest:string;conflict:{id:string;inboxId:string|null}|null;status:string};
 type Arbitration = {mergeDraft?:string;decision:"retain"|"adopt"|"merge"|"revise"|"escalate"|"prioritize"; candidate?:string; expectedGeneration:number; token:string};
@@ -169,12 +169,15 @@ export class ResourceManager {
     const replay=await this.ledger.replay<SavedWrite>(command,db=>assertSession(db,input.sessionId,[target]));
     if(replay)return replay;
     const changes=new Map<string,Uint8Array|null>();
+    const modes=new Map<string,boolean>();
     for(const [name,data] of Object.entries(input.changes)) {
       let bytes:Uint8Array|null=null;
       if(typeof data==="string")bytes=new TextEncoder().encode(data);
       else if(data!==null) {
-        if(!data || typeof data!=="object" || Object.keys(data).length!==1 || typeof data.base64!=="string")
+        if(!data || typeof data!=="object" || Object.keys(data).some(key=>key!=="base64"&&key!=="executable") ||
+          typeof data.base64!=="string" || data.executable!==undefined && typeof data.executable!=="boolean")
           rejectManagement("MANAGEMENT_PATCH_INVALID");
+        if(data.executable!==undefined)modes.set(name,data.executable);
         const decoded=Buffer.from(data.base64,"base64");
         if(decoded.toString("base64")!==data.base64)rejectManagement("MANAGEMENT_PATCH_INVALID");
         bytes=decoded;
@@ -187,8 +190,8 @@ export class ResourceManager {
     if (ws.draft_id!==input.expectedDraft) rejectManagement("MANAGEMENT_DRAFT_MOVED");
     const parent=input.expectedDraft??ws.base_id;
     const original=parent?await revision(this.db,parent,target):null;
-    const root=original?await patchResourceTree(this.blob,original.tree_digest,changes)
-      :await writeResourceTree(this.blob,new Map([...changes].flatMap(([key,value])=>value?[[key,value] as const]:[])));
+    const root=original?await patchResourceTree(this.blob,original.tree_digest,changes,modes)
+      :await writeResourceTree(this.blob,new Map([...changes].flatMap(([key,value])=>value?[[key,value] as const]:[])),modes);
     const reads:Version[]=JSON.parse(ws.reads_json);
     const outcome=await this.ledger.run(command,async ({db,now,intentHash})=>{
       await lockResources(db,[target,...reads.map(r=>r.resourceId)]);
@@ -401,9 +404,9 @@ export class ResourceManager {
     await this.open();
     return this.db.query<Revision>("SELECT * FROM management_revisions WHERE resource_id=? ORDER BY created_at DESC,revision_id").all(resourceKey(resource));
   }
-  async files(id:string,paths?:string[]) {
+  async files(id:string,paths?:string[],modes?:Map<string,boolean>) {
     await this.open();
-    return readResourceTree(this.blob,(await revision(this.db,requiredId(id))).tree_digest,paths);
+    return readResourceTree(this.blob,(await revision(this.db,requiredId(id))).tree_digest,paths,modes);
   }
   async index(id:string) {
     await this.open();

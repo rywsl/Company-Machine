@@ -22,6 +22,28 @@ import { operatorMachines } from "../src/operator-machines";
 import { openOperatorMailbox } from "../src/platform-contract";
 import type { UnitRun } from "../src/models";
 
+test("resource tree replacements require explicit leaf deletes and preserve executable mode across sparse edits", async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-tree-mode-"));
+  const blob=new LocalBlobProvider(root);
+  const data=new Uint8Array([1,2]),other=new Uint8Array([3]);
+  const edits=(...entries:[string,Uint8Array|null][])=>new Map(entries);
+  try {
+    const first=await writeResourceTree(blob,new Map([["run",data],["keep",other]]),new Map([["run",true]]));
+    expect((await resourceTreeIndex(blob,first)).get("run")?.executable).toBe(true);
+    const edited=await patchResourceTree(blob,first,edits(["run",other]));
+    expect((await resourceTreeIndex(blob,edited)).get("run")?.executable).toBe(true);
+    const plain=await patchResourceTree(blob,first,edits(["run",data]),new Map([["run",false]]));
+    expect(plain).not.toBe(first);
+    expect((await resourceTreeIndex(blob,plain)).get("run")?.executable).toBeUndefined();
+    await expect(patchResourceTree(blob,first,edits(["run/a",data]))).rejects.toThrow();
+    const folder=await patchResourceTree(blob,first,edits(["run/a",data],["run",null],["run/b",data]));
+    await expect(patchResourceTree(blob,folder,edits(["run",data],["run/a",null]))).rejects.toThrow();
+    const restored=await patchResourceTree(blob,folder,edits(["run",data],["run/a",null],["run/b",null]),new Map([["run",true]]));
+    expect(restored).toBe(first);
+    expect((await readResourceTree(blob,folder)).size).toBe(3);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+
 test("resource trees reuse immutable files, preserve sparse paths and verify all referenced objects", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-tree-"));
   const store = new LocalBlobProvider(root);

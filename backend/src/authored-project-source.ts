@@ -111,7 +111,7 @@ function sameFile(before: FileIdentity, after: FileIdentity): boolean {
     && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
 }
 
-async function snapshotFiles(workspace: string, directory: string, container: boolean, streaming = false, allowEmpty = false) {
+async function snapshotFiles(workspace: string, directory: string, container: boolean, streaming = false, allowEmpty = false, modes?:Map<string,boolean>) {
   const canonicalWorkspace = await realpath(workspace);
   let target = canonicalWorkspace;
   for (const part of workspaceRelativePath(workspace, directory, container).split("/").filter(Boolean)) {
@@ -161,6 +161,8 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
             invalidSource("项目源码在归档时发生改变，请保存后重试");
           }
           entries.set(entry, data);
+          // Windows does not expose a POSIX owner-execute bit. Preserve the Git baseline there.
+          if(process.platform!=="win32")modes?.set(entry,Boolean(opened.mode & 0o100));
         }
       } finally {
         await handle.close();
@@ -174,8 +176,8 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
 }
 
 /** Use the same traversal, symlink and concurrent edit checks for file-level Machine commits as for ZIP snapshots. */
-export async function readWorkspaceFiles(workspace: string, directory: string, container: boolean, allowEmpty = false) {
-  try { return (await snapshotFiles(workspace, directory, container, false, allowEmpty)).entries; }
+export async function readWorkspaceFiles(workspace: string, directory: string, container: boolean, allowEmpty = false,modes?:Map<string,boolean>) {
+  try { return (await snapshotFiles(workspace, directory, container, false, allowEmpty,modes)).entries; }
   catch (error) {
     if (error instanceof AuthoredProjectSourceError) throw error;
     return invalidSource("无法读取当前工作区的源码目录");
@@ -236,11 +238,11 @@ export function authoredProjectSourceReceipt(source: Pick<ProjectSource, "id" | 
   return source ? { sourceId: source.id, sourceDigest: source.metadata.digest as string } : {};
 }
 
-export async function extractAuthoredProjectSource(files: ReadonlyMap<string, Uint8Array>, directory: string) {
+export async function extractAuthoredProjectSource(files: ReadonlyMap<string, Uint8Array>, directory: string, modes?:ReadonlyMap<string,boolean>) {
   for (const [name, data] of files) {
     const destination = join(directory, name);
     await mkdir(dirname(destination), { recursive: true, mode: 0o755 });
-    await writeFile(destination, data, { flag: "wx", mode: 0o644 });
+    await writeFile(destination, data, { flag: "wx", mode: modes?.get(name)?0o755:0o644 });
   }
 }
 
