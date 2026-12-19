@@ -97,7 +97,7 @@ test("known failures use exact message variants without scanning successful or u
 
 test("static HTTP errors have complete localized messages in all nine languages", () => {
   const seen = new Set<string>();
-  for (const file of ["server.ts", "async-server.ts"]) {
+  for (const file of ["server.ts", "async-server.ts", "project-secret-submission.ts"]) {
     const source = readFileSync(join(import.meta.dir, "../src", file), "utf8");
     // Include errors built by the talk validator as well as direct response literals.
     const calls = /(?:response\(|return \{ error: )\{\s*(?:code:\s*"([^"]+)",\s*)?(?:reasonCode: verified.reasonCode,\s*)?(message|error):\s*"([^"]+)"/g;
