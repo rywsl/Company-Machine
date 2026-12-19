@@ -39,7 +39,7 @@ function validSegment(name: string): boolean {
     && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name);
 }
 
-function validateFileNames(names: Iterable<string>): void {
+export function validateFileNames(names: Iterable<string>): void {
   const paths = new Map<string, { path: string; file: boolean }>();
   let count = 0;
   for (const path of names) {

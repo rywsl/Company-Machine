@@ -1,0 +1,143 @@
+import { validateFileNames } from "./authored-project-source";
+import { FactoryError } from "./legacy/errors";
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import type { BlobProvider } from "./providers";
+
+export type ResourceTreeStore = Pick<BlobProvider, "put" | "get" | "head">;
+type Reader = Pick<BlobProvider, "get">;
+export type TreeFile = { digest: string; size: number };
+type Entry = { name: string; digest: string } & ({ kind: "tree" } | { kind: "file"; size: number });
+const format = "mao.resource-tree/1";
+const validDigest = /^sha256:[0-9a-f]{64}$/;
+const invalid = (): never => { throw new FactoryError("RESOURCE_TREE_INVALID", "资源目录或文件校验失败"); };
+
+async function checked(blob: Reader, digest: string) {
+  if (!validDigest.test(digest)) invalid();
+  const bytes = await blob.get(digest);
+  if (digestBytes(bytes) !== digest) invalid();
+  return bytes;
+}
+
+async function directory(blob: Reader, digest: string): Promise<Entry[]> {
+  const bytes = await checked(blob, digest);
+  let value;
+  try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { return invalid(); }
+  if (value?.format !== format || !Array.isArray(value.entries)) return invalid();
+  let previous = "";
+  for (const entry of value.entries) {
+    if (typeof entry?.name !== "string" || entry.name.includes("/") || entry.name <= previous
+      || typeof entry.digest !== "string" || !validDigest.test(entry.digest)
+      || (entry.kind !== "tree" && !(entry.kind === "file" && Number.isSafeInteger(entry.size) && entry.size >= 0))) invalid();
+    previous = entry.name;
+  }
+  if (value.entries.length) validateFileNames(value.entries.map((entry: Entry) => entry.name));
+  return value.entries;
+}
+
+// Authorize the root before traversing. Directory and file contents are never trusted by digest alone.
+async function walk(blob: Reader, root: string, paths?: readonly string[], objects?: Set<string>) {
+  if (paths !== undefined) for (const path of paths) validateFileNames([path]);
+  const files = new Map<string, TreeFile>();
+  async function visit(digest: string, prefix: string, depth: number) {
+    if (depth > 64) invalid();
+    objects?.add(digest);
+    for (const entry of await directory(blob, digest)) {
+      const path = prefix + entry.name;
+      if (paths && !paths.some(p => path === p || path.startsWith(p + "/") || (entry.kind === "tree" && p.startsWith(path + "/")))) continue;
+      if (entry.kind === "tree") await visit(entry.digest, path + "/", depth + 1);
+      else {
+        objects?.add(entry.digest);
+        files.set(path, { digest: entry.digest, size: entry.size });
+      }
+    }
+  }
+  await visit(root, "", 1);
+  return files;
+}
+
+export function resourceTreeIndex(blob: Reader, root: string) {
+  return walk(blob, root);
+}
+
+export async function resourceTreeObjects(blob: Reader, root: string) {
+  const objects = new Set<string>();
+  await walk(blob, root, undefined, objects);
+  return objects;
+}
+
+export async function readResourceTree(blob: Reader, root: string, paths?: readonly string[]) {
+  const files = new Map<string, Uint8Array>();
+  for (const [path, entry] of await walk(blob, root, paths)) {
+    const bytes = await checked(blob, entry.digest);
+    if (bytes.byteLength !== entry.size) invalid();
+    files.set(path, bytes);
+  }
+  return files;
+}
+
+async function persist(blob: ResourceTreeStore, bytes: Uint8Array) {
+  const digest = digestBytes(bytes);
+  const existing = await blob.head(digest);
+  if (existing) {
+    if (existing.size !== bytes.byteLength || existing.digest !== digest) invalid();
+  } else if (await blob.put(bytes, digest) !== digest) invalid();
+  return digest;
+}
+
+type Patch = Map<string, Uint8Array | null | Patch>;
+
+/** Only descend into changed directories. Missing paths are inherited, null deletes one file explicitly. */
+async function apply(blob: ResourceTreeStore, base: string | undefined, changes: ReadonlyMap<string, Uint8Array | null>) {
+  const root: Patch = new Map();
+  for (const [path, content] of changes) {
+    validateFileNames([path]);
+    const parts = path.split("/");
+    let branch = root;
+    for (const name of parts.slice(0, -1)) {
+      const prior = branch.get(name);
+      if (prior !== undefined && !(prior instanceof Map)) invalid();
+      const child: Patch = prior instanceof Map ? prior : new Map();
+      branch.set(name, child);
+      branch = child;
+    }
+    const name = parts.at(-1)!;
+    if (branch.has(name) || (content !== null && !(content instanceof Uint8Array))) invalid();
+    branch.set(name, content);
+  }
+  async function change(previous: string | undefined, patch: Patch, top: boolean): Promise<string | undefined> {
+    const entries = new Map<string, Entry>();
+    if (previous) for (const entry of await directory(blob, previous)) entries.set(entry.name, entry);
+    for (const [name, value] of patch) {
+      const old = entries.get(name);
+      if (value instanceof Map) {
+        if (old && old.kind !== "tree") invalid();
+        const digest = await change(old?.digest, value, false);
+        if (digest) entries.set(name, { kind: "tree", name, digest });
+        else entries.delete(name);
+      } else if (value === null) {
+        if (old?.kind !== "file") invalid();
+        entries.delete(name);
+      } else {
+        if (old?.kind === "tree") invalid();
+        if (old?.digest === digestBytes(value)) continue;
+        entries.set(name, { kind: "file", name, digest: await persist(blob, value), size: value.byteLength });
+      }
+    }
+    if (!entries.size && !top) return undefined;
+    if (entries.size) validateFileNames(entries.keys());
+    const sorted = [...entries.values()].sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    const bytes = canonicalBytes({ format, entries: sorted });
+    return previous && digestBytes(bytes) === previous ? previous : persist(blob, bytes);
+  }
+  return (await change(base, root, true))!;
+}
+
+export function writeResourceTree(blob: ResourceTreeStore, files: ReadonlyMap<string, Uint8Array>) {
+  return apply(blob, undefined, files);
+}
+
+export function patchResourceTree(blob: ResourceTreeStore, baseDigest: string, changes: ReadonlyMap<string, Uint8Array | null>) {
+  if (!validDigest.test(baseDigest)) return invalid();
+  return apply(blob, baseDigest, changes);
+}

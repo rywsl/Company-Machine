@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { SqliteStore } from "../src/db";
 import { assertDatabaseCompatibility, MachineDevelopment, machinePathOwner, parseMachineManifest, type MachineActor, type MachineDevelopmentRecord, type MachineScope } from "../src/machine-development";
 import { MachineGit } from "../src/machine-git";
+import { patchResourceTree, readResourceTree, resourceTreeIndex, resourceTreeObjects, writeResourceTree } from "../src/resource-tree";
 import { rewriteLinkedGitBundle } from "../src/archive-linked-git";
 import { LocalBlobProvider, type SecretProvider } from "../src/providers";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -18,6 +19,52 @@ import { request as mailboxRequest } from "../src/legacy/factoryctl";
 import { operatorMachines } from "../src/operator-machines";
 import { openOperatorMailbox } from "../src/platform-contract";
 import type { UnitRun } from "../src/models";
+
+test("resource trees reuse immutable files, preserve sparse paths and verify all referenced objects", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-tree-"));
+  const store = new LocalBlobProvider(root);
+  try {
+    const writes: number[] = [], reads: string[] = [];
+    const blob = {
+      get: async (key: string) => { reads.push(key); return store.get(key); },
+      put: async (bytes: string | Uint8Array | ArrayBuffer, key?: string) => {
+        if (typeof bytes !== "string") writes.push(bytes.byteLength);
+        return store.put(bytes,key);
+      },
+      head: (key: string) => store.head(key),
+    };
+    const files = new Map<string,Uint8Array>();
+    for (let i = 0; i < 256; i++) files.set("src/" + (i >> 4) + "/" + i + ".txt", Buffer.alloc(16 * 1024, i));
+    const first = await writeResourceTree(blob, files);
+    const old = await resourceTreeIndex(blob, first);
+    expect(old.size).toBe(256);
+    const delta = Buffer.alloc(16 * 1024);
+    delta[0] = 1;
+    writes.length = reads.length = 0;
+    const next = await patchResourceTree(blob, first, new Map([["src/0/0.txt", delta]]));
+    expect(writes.length).toBe(4);
+    expect(writes.filter(length => length >= 16384)).toEqual([16384]);
+    expect(reads.length).toBe(3);
+    expect(await readResourceTree(blob, next, ["src/0/0.txt"])).toEqual(new Map([["src/0/0.txt", new Uint8Array(delta)]]));
+    expect(reads).not.toContain(old.get("src/1/16.txt")!.digest);
+    files.set("src/0/0.txt", delta);
+    expect(await writeResourceTree(blob, new Map([...files].reverse()))).toBe(next);
+    const reduced = await patchResourceTree(blob, next, new Map([["src/0/0.txt", null]]));
+    expect((await resourceTreeIndex(blob, reduced)).size).toBe(255);
+    expect((await readResourceTree(blob, first, ["src/0/0.txt"])).get("src/0/0.txt")![0]).toBe(0);
+    const all = await resourceTreeObjects(blob, reduced);
+    expect(all.size).toBe(255 + 16 + 2);
+    expect(all.has(reduced)).toBe(true);
+    expect(all.has(old.get("src/1/16.txt")!.digest)).toBe(true);
+    await expect(patchResourceTree(blob, first, new Map([["../escape", delta]]))).rejects.toThrow();
+    await expect(patchResourceTree(blob, first, new Map([["src/0/0.TXT", delta]]))).rejects.toThrow();
+    await expect(patchResourceTree(blob, first, new Map([["src", null]]))).rejects.toThrow();
+    await expect(readResourceTree({ get: async () => delta }, first)).rejects.toHaveProperty("code", "RESOURCE_TREE_INVALID");
+    const tampered = old.get("src/0/0.txt")!.digest;
+    await expect(readResourceTree({ get: async key => key === tampered ? delta : blob.get(key) },
+      first, ["src/0/0.txt"])).rejects.toHaveProperty("code", "RESOURCE_TREE_INVALID");
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 3 }); }
+});
 
 test("Bun-only Machine Git preserves history, conflicting drafts and interoperable bundles without git", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(),"mao-git-bun-"));
