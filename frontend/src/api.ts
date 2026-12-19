@@ -5,6 +5,7 @@ import type {
   RunWorkLogPage,
   AssetPageData,
   AssetRecord,
+  AssetContent,
   Bootstrap,
   BusinessBundleExportSummary,
   BusinessBundleInstallation,
@@ -173,6 +174,15 @@ export const getAssetsPage = (options: {
   return api<AssetPageData>(`/api/web/assets/page?${params.toString()}${scopeQuery(options.scope)}`, { signal: options.signal });
 };
 export const LOG_PAGE_SIZE = 100;
+export async function getAssetContent(id: string, scope?: WebScope, signal?: AbortSignal): Promise<AssetContent> {
+  const query = scopeQuery(scope).replace(/^&/, "?");
+  const result = await api<AssetContent>(`/api/web/assets/${encodeURIComponent(id)}/content${query}`, { signal, cache: "no-store" });
+  if (result?.id !== id || !result.content || typeof result.content !== "object" || Array.isArray(result.content)) {
+    throw new Error("Invalid asset content");
+  }
+  return result;
+}
+
 export const getLogs = (scope?: WebScope, since?: number, signal?: AbortSignal) =>
   api<EventRecord[]>(`/api/web/logs?limit=${LOG_PAGE_SIZE}${since === undefined ? "" : `&since=${since}`}${scopeQuery(scope)}`, { signal });
 export const getLogsPage = (options: {

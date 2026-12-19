@@ -254,6 +254,7 @@ export interface StreamEvent {
 
 export interface AssetRecord {
   id: string;
+  has_content?: boolean;
   business_system_id?: string;
   project_id?: string;
   type: string;
@@ -275,6 +276,12 @@ export interface AssetRecord {
   meta?: Record<string, unknown>;
   project_source?: ProjectSourceDetails;
   source?: { run?: string; node?: string } | null;
+}
+
+export interface AssetContent {
+  id: string;
+  content: Record<string, unknown>;
+  truncated: boolean;
 }
 
 export interface ProjectSourceDetails {

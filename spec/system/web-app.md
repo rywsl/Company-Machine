@@ -63,6 +63,9 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/BusinessRunParameters.tsx#BusinessRunParameters`
 - 实现：`backend/src/business-run-parameters.ts#businessRunParameters`
 - 实现：`backend/src/web-windows.ts#assetWindowQueries`
+- 实现：`backend/src/web-asset-content.ts#hasAssetContent`
+- 实现：`backend/src/web-asset-content.ts#webAssetContent`
+- 实现：`backend/src/async-db.ts#webAssetById`
 - 实现：`backend/src/web-windows.ts#runWindowQueries`
 - 实现：`backend/src/web-windows.ts#runStatusQuery`
 - 实现：`frontend/src/api.ts#subscribeToEvents`
@@ -85,6 +88,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/foreman-turn-presentation.ts#waitActionReason`
 - 实现：`frontend/src/App.tsx#BusinessRunsPanel`
 - 实现：`frontend/src/App.tsx#AssetFilePreview`
+- 实现：`frontend/src/api.ts#getAssetContent`
+- 实现：`frontend/src/components/AssetPreview.tsx#AssetContentPreview`
+- 实现：`frontend/src/components/AssetPreview.tsx#AssetPreviewDialog`
+- 实现：`frontend/src/components/AssetPreview.tsx#StructuredPreview`
 - 实现：`frontend/src/WorkareaBusinessPackage.tsx#BusinessPackagePanel`
 - 实现：`frontend/src/components/SettingsPage.tsx#SettingsPage`
 - 实现：`frontend/src/components/BrowserWorkbench.tsx#BrowserViewport`
@@ -134,6 +141,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - `POST /api/web/talk` 的纯文本消息继续使用 JSON。带附件时使用 `multipart/form-data`，唯一的 `message` 字段是包含 `text`、可选范围、引用和附加轮次的 JSON 字符串，每个文件各占一个 `files` 字段。允许只发附件。客户端不能通过指定归档摘要取得文件访问权。
 - 本地项目请求为 `foreman_question`，带 `payload.input=project_upload`。答复采用 `multipart/form-data`，包含 `claim_token`、逐个上传的 `files` 和顺序对应的相对路径 `paths`。拒绝直接提交摘要、宿主路径或文本答案。
 - 资产按实际的物料与产物类型展示摘要、文件引用、来源、血缘和可用的验证信息。公开字段隐藏宿主路径、凭据及私有元数据。项目和业务引用须在当前授权范围内可解析。
+- 资产列表与详情在有正文时提供「预览内容」。用户打开独立窗口后才读取该资产。切换资产或关闭窗口会取消未完成的读取。正文与文件附件共用预览窗口，支持返回原页面、失败重试及键盘关闭。结构化正文与可解析的 JSON 附件按字段分组，简单记录显示为表格，复杂条目可展开嵌套证据和来源，保留 JSON 视图。正文字符串按纯文本展示，只有合法且不带凭据的 HTTP(S) 地址可以跳转。超限的正文明确标注为部分预览。
 
 ## 5. 行为
 
@@ -181,6 +189,10 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 运行面板请求 `GET /api/v1/business-systems/{id}/runs?limit=8`。接口接受 1 到 100 的整数，`items` 按创建时间和标识升序给出最近的记录，`total` 统计当前权限范围内的全部运行。带上 `pinned` 时，范围内且已移出列表的展开项单独返回在 `pinned` 字段。省略 `limit` 保留原有完整历史响应。首页按可见范围在数据库内汇总运行状态。
 
 工区资产分页在数据库内限定可见项目并排除回收站，按创建时间和标识倒序读取。游标仅影响当页记录，计数覆盖该范围内的全部资产。同步服务批量读取当页项目与需要展示的项目来源。异步服务的业务系统详情保留完整可见运行历史，仅有项目权限时，数据库根据本系统内属于授权项目的工位判断每次运行是否可见。
+
+同步与异步服务在首屏和资产分页返回 `project_id` 与 `has_content`，不随列表传输业务正文。`source.run` 优先取 `metadata.run_id`，缺失时读取 `producer.runId`。用户打开预览时，`GET /api/web/assets/{id}/content` 根据资产标识、用户权限及可选的 `business_system_id` 和 `project_id` 获取单条记录。无权查看的资产、已移入回收站的资产与不存在的标识都返回 404。显式请求未获授权的项目或系统返回 403。
+
+响应包含 `id`、`content` 和 `truncated`。正文保留产物自定义业务字段和嵌套证据，排除生产控制字段，过滤敏感键、登录凭据和宿主路径。输入物料、项目来源及没有业务字段的产物返回空对象。预览最多返回 1 MiB，最多遍历 32,768 个节点和 18 层嵌套。超出预算或字段长度限制时 `truncated` 为真，保留可解析的部分 JSON。预览不修改原件，也不授予附件读取权限。
 
 1. 运行输入允许同时选择原始物料和直接上游已生成的产物。候选标明来源，排除本单元、间接上游和未连接的单元。创建时服务端再次检查权限、来源和连线。断线后旧选择失效。已创建的运行保留选定输入及血缘。
 2. 调试只执行当前单元。启动依据本轮冻结的工厂连线，在当前单元成功后触发直接下游。各单元仍各自确定输入。可调用的 Machine 由 Operator 经工具驱动，独立调度的 Machine 单独记录工位状态。所有必需的并行工位结束前不得显示整体成功。
@@ -273,9 +285,12 @@ Web 回归 `frontend/tests/harness-credential.test.tsx` 检查弹窗目标、来
 Web 回归 `frontend/tests/foreman-draft.test.ts` 和 `frontend/tests/harness-settings.test.ts` 检查草稿、凭据、验证状态和网络展示。设置 `MAO_TEST_CHROME` 后另运行 `backend/tests/web-runtime-settings.test.ts` 的 `recovers failed bootstrap and keeps keyboard and mobile navigation reachable`，检查首屏重试、导航、键盘焦点和资源空态。
 
 - 验收：`backend/tests/api.test.ts#scoped assets and recent runs page in SQL and retain visible pinned details`
+- 验收：`backend/tests/web-contract.test.ts#asset content is lazy, scoped, scrubbed and bounded on both stores`
 - 验收：`backend/tests/async-server.test.ts#async web windows apply project visibility before counts and cursors`
 
 Web 回归 `frontend/tests/project-upload.test.tsx` 检查上传卡的可用状态、文件过滤和提交内容。
+
+Web 回归 `frontend/tests/asset-preview.test.tsx` 验证正文按需读取、作用域和返回标识匹配、内容分组、表格和列表切换、证据与采集范围、超限状态和不可信文本展示。
 
 - 验收：`backend/tests/foreman-project-upload.test.ts#sync and async local project cards archive only uploaded sources and resume the same inbox once`
 - 验收：`backend/tests/foreman.test.ts#Foreman uploads stay with the requesting conversation and its approved plan`

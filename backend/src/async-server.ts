@@ -5,6 +5,7 @@ import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./p
 import { productionArgumentError } from "./production-arguments";
 import { renderPrompt } from "./prompt-library";
 import { readAssetFilter, readRunWindow, runStatusQuery } from "./web-windows";
+import { hasAssetContent, webAssetContent } from "./web-asset-content";
 import { operatorAttention, runRecoveryWindow } from "./web-run-recovery";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
@@ -1335,6 +1336,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (deliveryPath && method === "POST" && deliveryPath[2]) { const denied = roleDenied("operator"); if (denied) return denied; const existing = await deliveries.getDelivery(id(deliveryPath[1])); const subscription = existing ? await deliveries.get(existing.subscriptionId) : undefined; if (subscription && !hasWholeSystemScope(subscription.businessSystemId) && (!subscription.projectId || !(await visibleAsyncProject(subscription.projectId)))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403); const item = deliveryPath[2] === "retry" ? await deliveries.retry(id(deliveryPath[1])) : await deliveries.cancel(id(deliveryPath[1])); return item ? response(item, deliveryPath[2] === "retry" ? 202 : 200) : response({ error: "delivery was not found" }, 404); }
       const assetView = (artifact: Artifact, businessSystemId?: string) => ({
         id: artifact.id, business_system_id: businessSystemId, type: artifact.kind, record_type: artifact.recordType,
+        project_id: artifact.projectId, has_content: hasAssetContent(artifact),
         ref: artifact.ref, title: artifact.title, description: artifact.description, summary: artifact.summary,
         purpose: artifact.purpose, status: artifact.status, files: (artifact.files ?? []).map((file) => {
           const digest = typeof file.ref === "string" && /sha256:[0-9a-f]{64}$/.exec(file.ref)?.[0];
@@ -1343,7 +1345,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         outputs: artifact.outputs ?? [], lineage: artifact.lineage ?? [], sealed: artifact.status === "sealed", expired: false,
         created_at: artifact.createdAt, producer: artifact.producer, source: artifact.producer || typeof artifact.metadata.run_id === "string" ? {
           node: artifact.producer?.machine ?? artifact.producer?.operator,
-          run: typeof artifact.metadata.run_id === "string" ? artifact.metadata.run_id : undefined,
+          run: typeof artifact.metadata.run_id === "string" ? artifact.metadata.run_id : artifact.producer?.runId,
         } : null,
       });
       const graphFor = async (systemId?: string, factorySystems?: ReadonlySet<string>) => {
@@ -1673,6 +1675,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           olderCursor,
           newerCursor: null,
         });
+      }
+      const assetContent = url.pathname.match(/^\/api\/web\/assets\/([^/]+)\/content$/);
+      if (assetContent && method === "GET") {
+        if (webProjectFilter === "" || webSystemFilter === "") return response({ code: "INVALID_SCOPE", message: "业务范围标识不能为空" }, 400);
+        if (webSystemFilter && !(await visibleAsyncSystem(webSystemFilter))) return response({ code: "FORBIDDEN_SCOPE", message: "无法读取该业务系统" }, 403);
+        if (webProjectFilter && !(await visibleAsyncProject(webProjectFilter))) return response({ code: "FORBIDDEN_SCOPE", message: "无法读取该项目" }, 403);
+        if (webSystemFilter && webProjectFilter && (await business.getProject(webProjectFilter))?.businessSystemId !== webSystemFilter)
+          return response({ code: "PROJECT_SYSTEM_MISMATCH", message: "项目不属于该业务系统" }, 400);
+        let assetId: string;
+        try { assetId = id(assetContent[1]); } catch { return response({ error: "invalid asset id" }, 400); }
+        const record = await business.webAssetById(assetId);
+        if (!record || !matchesWebScope(record.systemId, record.artifact.projectId) || !(await visibleAsyncProject(record.artifact.projectId)))
+          return response({ error: "asset was not found" }, 404);
+        return response(webAssetContent(record.artifact));
       }
       if (url.pathname === "/api/web/assets/page" && method === "GET") {
         const recordType = readAssetFilter(url);

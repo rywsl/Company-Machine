@@ -460,6 +460,90 @@ test("public artifact projection redacts metadata secrets", async () => {
   } finally { app.stop(); }
 });
 
+test("asset content is lazy, scoped, scrubbed and bounded on both stores", async () => {
+  const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
+  for (const asynchronous of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-asset-content-"));
+    const app = asynchronous ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" } })
+      : createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "Results" });
+      const project = async (name: string) => "createProject" in store
+        ? (await store.createProject({ name, businessSystemId: system.id })).id
+        : store.createIntake({ name, business_system_id: system.id, skip_default_units: true }).id;
+      const own = await project("mine");
+      const other = await project("sibling");
+      process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+        viewer: { role: "viewer", projects: [own] }, whole: { role: "viewer", business_systems: [system.id] },
+      });
+      const add = async (id: string, projectId: string, metadata: Record<string, unknown>, recordType = "artifact", kind = "report") => {
+        const record = { title: "Result", producer: { machine: "collector", runId: "run-1" }, recordType };
+        await store.db.query("INSERT INTO artifacts(id,project_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,'t')")
+          .run(id, projectId, kind, "mao://" + id, JSON.stringify({ ...record, ...(asynchronous ? { metadata } : metadata) }));
+      };
+      const request = (path: string, token = "viewer") => app.fetch(new Request("http://remote.example/api/web/" + path,
+        { headers: { authorization: "Bearer " + token } }));
+      const detail = (id: string, scope = "", token = "viewer") => request("assets/" + id + "/content" + scope, token);
+      const fields = { topic: "survey", focus: "人均 80 元/人", coverage: { complete: false }, evidence: { count: 1 },
+        insights: [{ title: "Observation", source: "https://example.org/note?id=1", replies: [null, 0, "a/b"] }] };
+      await add("result:1", own, { ...fields, schema: "test", machine_output: true, portId: "out", validation_epoch: "e1",
+        apiKey: "hidden", insights: [{ ...fields.insights[0], source: "https://hidden:hidden@example.org/note?id=1&access_token=hidden&sig=hidden#session=hidden", cookies: "hidden" }],
+        evidence: { ...fields.evidence, session_id: "hidden", path: "C:\\hidden\\file", comment: "Bearer hidden" } });
+      await add("empty", own, { run_id: "declared", cookie: "hidden" });
+      await add("input", own, { payload: "hidden" }, "material");
+      await add("source", own, { source_facts: "hidden" }, "artifact", "project.source");
+      await add("other", other, { body: "sibling" });
+      const scope = "?project_id=" + own + "&business_system_id=" + system.id;
+      for (const path of ["assets/page", "bootstrap"]) {
+        const response = await request(path + scope);
+        expect(response.status).toBe(200);
+        const data = await response.json();
+        const items = data.items ?? data.assets;
+        expect(items.find((item: any) => item.id === "result:1")).toMatchObject({
+          has_content: true, project_id: own, source: { run: "run-1", node: "collector" },
+        });
+        expect(items.find((item: any) => item.id === "empty")).toMatchObject({ has_content: false, source: { run: "declared" } });
+        expect(items.filter((item: any) => item.has_content)).toHaveLength(1);
+        expect(JSON.stringify(items)).not.toMatch(/survey|Observation|hidden|sibling/);
+      }
+      const response = await detail("result%3A1", scope);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({ id: "result:1", truncated: false, content: {
+        ...fields, evidence: { count: 1, path: "[LOCAL_PATH]", comment: "[REDACTED]" },
+      } });
+      for (const id of ["input", "empty", "source"]) expect(await (await detail(id)).json()).toEqual({ id, content: {}, truncated: false });
+      expect((await detail("other")).status).toBe(404);
+      expect((await detail("other", "?project_id=" + other)).status).toBe(403);
+      expect((await detail("other", scope, "whole")).status).toBe(404);
+      expect((await detail("missing")).status).toBe(404);
+      expect((await detail("result:1", "?project_id=")).status).toBe(400);
+      expect((await detail("%zz")).status).toBe(400);
+      await store.db.query("INSERT INTO artifacts(id,project_id,kind,ref,metadata,created_at) VALUES ('old',?,'report','mao://old',?,'t')")
+        .run(own, JSON.stringify({ record_type: "artifact", values: [false, 2], machine_output: true, validation_epoch: "old" }));
+      expect(await (await detail("old")).json()).toEqual({ id: "old", content: { values: [false, 2] }, truncated: false });
+      await add("deep", own, { chain: Array.from({ length: 100 }).reduce<object>(value => ({ next: value }), { end: true }) });
+      const deep = await (await detail("deep")).json();
+      expect(deep.truncated).toBe(true);
+      expect(JSON.stringify(deep.content)).not.toContain("end");
+      await add("large", own, { rows: Array(400).fill({ name: "测试".repeat(1000) }) });
+      const bytes = await (await detail("large")).arrayBuffer();
+      expect(bytes.byteLength).toBeLessThanOrEqual(1024 * 1024);
+      const large = JSON.parse(new TextDecoder().decode(bytes));
+      expect(large.truncated).toBe(true);
+      expect(large.content.rows.length).toBeGreaterThan(0);
+      await store.db.query("INSERT INTO business_recycle_bin VALUES (?,'active','business',0,'2026','2999')").run(system.id);
+      expect((await detail("result:1", "", "whole")).status).toBe(404);
+    } finally {
+      if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+      else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("asset projection exposes a declared validation epoch without exposing private metadata", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:" });
   try {

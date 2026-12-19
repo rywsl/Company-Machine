@@ -4,6 +4,7 @@ import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } 
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { productionArgumentError } from "./production-arguments";
 import { readAssetFilter, readRunWindow, runStatusQuery, type AssetFilter } from "./web-windows";
+import { hasAssetContent, webAssetContent } from "./web-asset-content";
 import { operatorAttention, runRecoveryWindow } from "./web-run-recovery";
 import { registryLineActivity } from "./registry-line-activity";
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
@@ -3840,6 +3841,21 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const systems = visibleBusinessSystemIds(principal, store);
       return response(scopedAssets(store, Number.isSafeInteger(limit) ? limit : 100, webProjectIds(store, principal, systems)));
     }
+    const assetContent = url.pathname.match(/^\/api\/web\/assets\/([^/]+)\/content$/);
+    if (assetContent && request.method === "GET") {
+      const filter = webReadScope(url, principal, store);
+      if (filter instanceof Response) return filter;
+      let assetId: string;
+      try { assetId = decodeURIComponent(assetContent[1]); } catch { return response({ error: "invalid asset id" }, 400); }
+      const record = store.getArtifact(assetId);
+      const project = record && store.getProject(record.projectId);
+      if (!record || !project || (principal?.scoped && principal.role !== "admin" && (!project.businessSystemId
+        || !canAccessProject(principal, store, record.projectId)))
+        || (filter.projectId && filter.projectId !== record.projectId)
+        || (filter.systemId && filter.systemId !== project.businessSystemId))
+        return response({ error: "asset was not found" }, 404);
+      return response(webAssetContent(record));
+    }
     if (url.pathname === "/api/web/assets/page" && request.method === "GET") {
       const recordType = readAssetFilter(url);
       if (!recordType) return response({ error: "invalid asset record type" }, 400);
@@ -4232,6 +4248,7 @@ function publicArtifact(record: any) {
     project_id: record.projectId,
     source_id: record.sourceId,
     record_type: record.recordType,
+    has_content: hasAssetContent(record),
     schema: typeof record.metadata?.schema === "string" ? record.metadata.schema : BUSINESS_RECORD_SCHEMA,
     content_digest: contentDigest,
     validation_epoch: validationEpoch(record),
@@ -4333,6 +4350,7 @@ function projectWebAssets(store: SqliteStore, records: Artifact[], archived: Art
       id: record.id,
       type: typeof document.kind === "string" ? document.kind : record.kind,
       record_type: document.record_type === "material" ? "material" : "artifact",
+      has_content: false,
       ref: typeof document.ref === "string" ? document.ref : record.ref,
       title: typeof document.title === "string" ? document.title : undefined,
       description: typeof document.description === "string" ? document.description : undefined,
@@ -4363,6 +4381,7 @@ function projectWebAssets(store: SqliteStore, records: Artifact[], archived: Art
       project_id: record.projectId,
       type: record.kind,
       record_type: record.recordType,
+      has_content: hasAssetContent(record),
       ref: record.ref,
       title: record.kind === "project.source" && project?.name ? `${project.name} 项目来源` : record.title,
       description: record.description,
@@ -4386,7 +4405,7 @@ function projectWebAssets(store: SqliteStore, records: Artifact[], archived: Art
       expired: false,
       created_at: record.createdAt,
       producer: record.producer,
-      source: { node: record.producer?.machine ?? record.producer?.operator, run: typeof record.metadata.run_id === "string" ? record.metadata.run_id : undefined },
+      source: { node: record.producer?.machine ?? record.producer?.operator, run: typeof record.metadata.run_id === "string" ? record.metadata.run_id : record.producer?.runId },
     };
   });
   return [...legacy, ...business];

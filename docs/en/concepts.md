@@ -27,6 +27,12 @@ If two units both have a `client` port, declare separate system parameters such 
 
 Match the system output’s `artifactKind` to the selected unit output. Check that each conversion connects matching product and material kinds and that the declared schema types are compatible.
 
+## Inspecting a product
+
+Choose **Preview** in the asset list or product details. In the preview window, browse grouped records, expand a row to inspect its evidence, or follow a source link. Switch to JSON to check nested fields, values and lists.
+
+The preview shows saved business fields within your project access and filters credentials and local paths. If the preview is truncated, the JSON view also contains only part of the data. Use the original attachment, when available, to inspect the complete result. If a product has only a summary, ask the Foreman to check what the producing Machine delivered.
+
 ## Checking business quality
 
 Set an output port’s `acceptance.criteria` to `total >= 100`. The producing Machine supplies a number in the product’s `evidence.total`. The platform evaluates every unit and system condition. A missing value, the string `"100"` or a self-reported pass cannot satisfy that comparison.
