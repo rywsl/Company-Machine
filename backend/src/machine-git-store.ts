@@ -109,14 +109,16 @@ export class MachineRevisionStore extends LocalMachineGit {
   }
 
   /** A node-local Git mirror is disposable. Mirror publication cannot decide whether a SQL command committed. */
-  async project() {
+  async project(current?:()=>Promise<boolean>) {
     const diskRefs = await this.disk.refs();
     for (const [ref, id] of this.heads) {
       const before = this.prior.get(ref) ?? null;
       const observed = diskRefs.get(ref) ?? null;
-      if (observed === id || observed !== before && observed !== null) continue;
+      if (observed === id) continue;
+      const lagged=observed!==before && observed!==null;
+      if(lagged && (!current || !await current()))continue;
       const staged = this.stagedObjects.has(key("commit",id));
-      if (staged && (!this.base || observed)) {
+      if (!lagged && staged && (!this.base || observed)) {
         for (const [path, value] of this.stagedObjects) {
           const kind = path.split("/")[0];
           if (kind === "tree" || kind === "commit" || kind === "blob") await this.disk.write({ kind, body: Buffer.from(value) });
@@ -124,7 +126,7 @@ export class MachineRevisionStore extends LocalMachineGit {
       } else {
         for (const obj of (await this.reachable(new Map([[ref,id]]))).values()) await this.disk.write(obj);
       }
-      await this.disk.update(ref, id, observed);
+      if(!current || await current())await this.disk.update(ref, id, observed);
     }
   }
 }

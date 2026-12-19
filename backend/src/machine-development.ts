@@ -11,6 +11,8 @@ import {
   type MachinePublishPrepared, type MachineRelease, type MachineRequest, type MachineWorkspace,
 } from "./machine-development-types";
 import { MachineGit } from "./machine-git";
+import type { CommandLedger } from "./management-command";
+import type { AsyncStateDatabase } from "./state-database";
 import { readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
 import type { BusinessUnit } from "./models";
 import type { BlobProvider } from "./providers";
@@ -30,6 +32,7 @@ export const isMachineDevelopmentRead = (op: string) => readOperations.has(op);
 export class MachineDevelopment {
   constructor(private readonly options: {
     root: string;
+    authority?:()=>Promise<CommandLedger>;
     blob: Pick<BlobProvider, "get" | "head" | "put">;
     store: Store;
     publish?: (candidate: MachinePublishCandidate) => Promise<MachinePublishPrepared>;
@@ -78,13 +81,35 @@ export class MachineDevelopment {
       || unit.projectId && unit.projectId !== projectId) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "Operator 不在当前 Machine 的业务范围内");
   }
 
+  private async guard() {
+    const ledger=await this.options.authority?.();
+    if (ledger && !(await ledger.status()).writer) machineFailure("MANAGEMENT_FENCED","管理写入已冻结");
+    return ledger;
+  }
+
+  private async commitState(machineId:string, expectedRevision:number, state:MachineDevelopmentState, actor:MachineActor,
+    mutate:(db:Store["db"]|AsyncStateDatabase)=>Promise<number>) {
+    const ledger=await this.guard();
+    if(!ledger)return mutate(this.store.db);
+    const requestId=randomUuid();
+    const receipt=await ledger.run({scope:"machine:"+digestBytes(new TextEncoder().encode(machineId)),actor:actor.id,requestId,operation:"machine.development",
+      input:{machineId,expectedRevision,stateDigest:digestBytes(new TextEncoder().encode(JSON.stringify(state)))}},async({db})=>{
+        const changes=await mutate(db);
+        return {result:{changes},evidence:{machineId,expectedRevision,role:actor.role}};
+      });
+    return receipt.result.changes;
+  }
+
   private async update(machineId: string, row: Row, state: MachineDevelopmentState, actor: MachineActor, projectId?: string) {
     await this.checkActor(actor, row.business_system_id, projectId);
-    const statement = this.store.db.query(`UPDATE machine_development SET state=?,revision=revision+1 WHERE machine_id=? AND revision=?
-      AND EXISTS (SELECT 1 FROM business_units u JOIN business_systems s ON s.id=u.business_system_id
-        WHERE u.id=? AND u.kind='machine' AND u.status<>'archived' AND s.status='active')`);
-    const result = await statement.run(JSON.stringify(state), machineId, row.revision, machineId);
-    if (!result.changes) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "Machine 配置已发生变化，请读取最新状态后重试");
+    const changes = await this.commitState(machineId,row.revision,state,actor,async db=>{
+      const statement = db.query(`UPDATE machine_development SET state=?,revision=revision+1 WHERE machine_id=? AND revision=?
+        AND EXISTS (SELECT 1 FROM business_units u JOIN business_systems s ON s.id=u.business_system_id
+          WHERE u.id=? AND u.kind='machine' AND u.status<>'archived' AND s.status='active')`);
+      const result = await statement.run(JSON.stringify(state), machineId, row.revision, machineId);
+      return result.changes??0;
+    });
+    if (!changes) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "Machine 配置已发生变化，请读取最新状态后重试");
   }
 
   private async create(args: Record<string, unknown>, actor: MachineActor, systemId: string) {
@@ -108,7 +133,7 @@ export class MachineDevelopment {
     const machineId = existing?.id ?? `machine-${randomUuid()}`;
     const git = new MachineGit(this.options.root, machineId, this.options.blob, false);
     const state: MachineDevelopmentState = { editors: actor.role === "operator" ? [actor.id] : [], releases: [], decisions: [] };
-    await git.openVersions(state);
+    await git.openVersions(state,true);
     const definition = existing && authoredMachineDefinition(existing);
     if (definition && !await git.head()) {
       const imported = await git.commitArchive(definition.sourceRef, "main", null, "Import authored Machine source", actor.id);
@@ -120,16 +145,16 @@ export class MachineDevelopment {
       name, status: "ready", metadata: { webMachine: true } });
     const command = this.store.db.dialect === "mysql" ? "INSERT IGNORE INTO" : "INSERT INTO";
     const conflict = this.store.db.dialect === "mysql" ? "" : " ON CONFLICT(machine_id) DO NOTHING";
-    const inserted = await this.store.db.query(`${command} machine_development(machine_id,business_system_id,revision,state) VALUES (?,?,1,?)${conflict}`)
-      .run(machineId, systemId, JSON.stringify(state));
-    if (inserted.changes) await git.project();
+    const inserted = await this.commitState(machineId,0,state,actor,async db=>(await db.query(`${command} machine_development(machine_id,business_system_id,revision,state) VALUES (?,?,1,?)${conflict}`)
+      .run(machineId, systemId, JSON.stringify(state))).changes??0);
+    if (inserted) await git.project(async()=>Number((await this.row(machineId))?.revision)===1);
     return this.get(machineId);
   }
 
   private async saveVersions(git: MachineGit, record: MachineDevelopmentRecord, row: Row, actor: MachineActor) {
     await git.seal(record.state);
     await this.update(record.machineId, row, record.state, actor, record.projectId);
-    await git.project();
+    await git.project(async()=>Number((await this.row(record.machineId))?.revision)===Number(row.revision)+1);
   }
 
   /** Import legacy bare repositories during maintenance without changing their Git IDs. */
@@ -152,6 +177,7 @@ export class MachineDevelopment {
 
   async execute(op: string, args: Record<string, unknown>, actor: MachineActor, workspace?: MachineWorkspace): Promise<unknown> {
     if (!machineDevelopmentOperations.has(op)) machineFailure("MACHINE_DEVELOPMENT_INVALID", "Machine 开发操作无效");
+    if(optionsWrite.includes(op))await this.guard();
     const systemId = args.systemId ?? actor.businessSystemId;
     if (!machineIdentifier(systemId)) machineFailure("MACHINE_DEVELOPMENT_INVALID", "需要指定业务系统");
     if (actor.role === "viewer" && !["machine.dev.list", "machine.dev.status"].includes(op)) {
@@ -235,8 +261,9 @@ export class MachineDevelopment {
         }
         const existingDraft = await git.head(commitBranch);
         const prior = state.draftBases?.["refs/heads/" + commitBranch];
-        sharedBase = prior && prior.head === existingDraft && existingDraft !== shared ? prior.sharedBase : shared;
-        if (!existingDraft && expectedHead) await git.branch(commitBranch, expectedHead);
+        sharedBase = prior && prior.head === existingDraft && existingDraft !== shared ? prior.sharedBase : existingDraft ?? shared;
+        // A fresh draft always starts at the authoritative head. A stale parent is retained as a conflict candidate.
+        if (!existingDraft && shared) await git.branch(commitBranch, shared);
       }
       const committed = await git.commit(workspace, workspaceDir, commitBranch, expectedHead,
         message, actor.id, async () => {
@@ -406,6 +433,20 @@ export class MachineDevelopment {
       machineFailure("MACHINE_PUBLISH_APPROVAL", "该入口或资源权限需要重新提交厂长审批");
     }
     const commit = await git.resolve(previous?.commit ?? args.commit ?? "main");
+    if (!previous) {
+      const requests=(state.codeChangeRequests??[]).filter(request=>request.targetCommit===commit);
+      const reviewed=requests.some(request=>request.status==="approved");
+      if(requests.length && !reviewed)machineFailure("MACHINE_CODE_APPROVAL","需要厂长先批准该代码变更");
+      const main=await git.head();
+      const shared=main && await git.hasAncestor(commit,main);
+      const privateSource=state.privateRevisions?.find(revision=>revision.commit===commit);
+      const permittedPrivate=privateSource && canDevelop({id:privateSource.owner,role:"operator"},state)
+        && privateSource.ownershipDigest===privateSource.publishedOwnershipDigest
+        && (!state.active || privateSource.ownershipDigest===machineOwnershipDigest(state.active.runtime));
+      if(!shared && !permittedPrivate && state.restored?.commit!==commit && !state.releases.some(item=>item.commit===commit)) {
+        machineFailure("MACHINE_CODE_APPROVAL","请选择已进入共享历史或已核准的源码");
+      }
+    }
     const { sourceRef, files } = await git.snapshot(commit);
     const runtime = manifestFor(files);
     const postgres = approval.scope.postgres;
@@ -416,6 +457,7 @@ export class MachineDevelopment {
     const candidate = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime,
       expectedImageDigest: previous?.imageDigest ?? (restored && restored.commit === commit ? restored.imageDigest : undefined) };
     let prepared: MachinePublishPrepared;
+    await this.guard();
     try { prepared = await this.options.publish(candidate); }
     catch (error) {
       state.error = { code: error instanceof FactoryError ? error.code : "MACHINE_RUNTIME_UNAVAILABLE",

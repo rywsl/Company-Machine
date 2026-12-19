@@ -195,6 +195,18 @@ export class LocalMachineGit {
     return files;
   }
 
+  async hasAncestor(ancestor:string, head:string) {
+    const pending=[head], seen=new Set<string>();
+    while(pending.length) {
+      const id=pending.pop()!;
+      if(id===ancestor)return true;
+      if(seen.has(id))continue;
+      seen.add(id);
+      pending.push(...commitData(await this.object(id,"commit")).parents);
+    }
+    return false;
+  }
+
   async history(head:string,limit:number) {
     const queue = [head], seen = new Set<string>();
     const rows = [];

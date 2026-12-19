@@ -7,6 +7,7 @@ import { SqliteStore } from "../src/db";
 import { assertDatabaseCompatibility, MachineDevelopment, machinePathOwner, parseMachineManifest, type MachineActor, type MachineDevelopmentRecord, type MachineScope } from "../src/machine-development";
 import { MachineGit } from "../src/machine-git";
 import { machineRevisionObjects } from "../src/machine-git-store";
+import { CommandLedger } from "../src/management-command";
 import { patchResourceTree, readResourceTree, resourceTreeIndex, resourceTreeObjects, writeResourceTree } from "../src/resource-tree";
 import { rewriteLinkedGitBundle } from "../src/archive-linked-git";
 import { LocalBlobProvider, type SecretProvider } from "../src/providers";
@@ -305,6 +306,9 @@ test("Operator edits to Foreman-owned paths create a request that Foreman can me
     await writeFile(join(workspace.root, "operator", "main.ts"), "export default () => ({ output: 'two' });\n");
     const draft = await service.execute("machine.dev.commit", { ...args, workspaceDir: "operator", expectedHead: initial.commit, message: "Operator change" }, operator, workspace) as { commit: string; changeRequest?: { id: string; status: string } };
     expect(draft.changeRequest?.status).toBe("pending");
+    const scopeRequest=await service.execute("machine.dev.request",{...args,scope:{path:"/app",onManagementPort:true,access:"machine",publishers:[]},reason:"Configure"},foreman) as MachineDevelopmentRecord;
+    await service.execute("machine.dev.decide",{...args,requestId:scopeRequest.state.pending!.id,decision:"approve",reason:"Allow route"},foreman);
+    await expect(service.execute("machine.dev.publish",{...args,commit:draft.commit},foreman)).rejects.toHaveProperty("code","MACHINE_CODE_APPROVAL");
     await writeFile(join(workspace.root, "operator", "other.ts"), "export {}");
     const next = await service.execute("machine.dev.commit", { ...args, workspaceDir: "operator", expectedHead: draft.commit, message: "More work" }, operator, workspace) as { commit: string; changeRequest: { id: string } };
     expect(next.changeRequest).toMatchObject({ baseCommit: initial.commit, changedPaths: ["other.ts", "main.ts"] });
@@ -316,10 +320,45 @@ test("Operator edits to Foreman-owned paths create a request that Foreman can me
       .rejects.toHaveProperty("code","MACHINE_DEVELOPMENT_CONFLICT");
     const git = new MachineGit(root, created.machineId, blob);
     expect(await git.head("main")).toBe(next.commit);
+    const builtin=new MachineGit(root,created.machineId,blob,false);
+    await expect(builtin.fastForward("main",initial.commit,next.commit)).rejects.toHaveProperty("code","MACHINE_GIT_CONFLICT");
+    const rejected=await service.execute("machine.dev.commit",{...args,branch:"fresh",expectedHead:initial.commit,workspaceDir:"operator",message:"Older base"},operator,workspace) as {commit:string};
+    expect(rejected).toMatchObject({status:"conflict",head:next.commit});
+    await expect(service.execute("machine.dev.publish",{...args,commit:rejected.commit},foreman)).rejects.toHaveProperty("code","MACHINE_CODE_APPROVAL");
+    expect(await builtin.head("main")).toBe(next.commit);
   } finally {
     store.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("Machine publication rechecks authority after preparation and never initializes a missing legacy repository",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-machine-freeze-"));
+  const dbPath=join(root,"factory.db");
+  const store=new SqliteStore(dbPath,dbPath);
+  const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://"+dbPath}));
+  const ledger=new CommandLedger(db);
+  try {
+    const system=store.createBusinessSystem({name:"Frozen"});
+    const actor:MachineActor={id:"foreman",role:"foreman",businessSystemId:system.id};
+    const blob=new LocalBlobProvider(join(root,"cas"));
+    let activated=false,discarded=false;
+    const service=new MachineDevelopment({store,root,blob,authority:async()=>ledger,publish:async()=>{
+      await ledger.freeze((await ledger.status()).epoch);
+      return {imageDigest:"sha256:"+"a".repeat(64),activate(){activated=true;},async discard(){discarded=true;}};
+    }});
+    const {machineId}=await service.execute("machine.dev.create",{name:"Machine"},actor) as MachineDevelopmentRecord;
+    await mkdir(join(root,"src"));
+    await writeFile(join(root,"src","main.ts"),"export default 1");
+    await service.execute("machine.dev.commit",{machineId,workspaceDir:"src",expectedHead:null,message:"Start"},actor,{root,container:false});
+    const requested=await service.execute("machine.dev.request",{machineId,scope:{path:"/frozen",onManagementPort:true,access:"machine",publishers:[]},reason:"Start"},actor) as MachineDevelopmentRecord;
+    await service.execute("machine.dev.decide",{machineId,requestId:requested.state.pending!.id,decision:"approve",reason:"Review"},actor);
+    await expect(service.execute("machine.dev.publish",{machineId},actor)).rejects.toHaveProperty("code","MANAGEMENT_FENCED");
+    expect(activated).toBe(false);
+    expect(discarded).toBe(true);
+    expect((await service.get(machineId))!.state.active).toBeUndefined();
+    await expect(new MachineGit(root,"lost",blob,false).openVersions({editors:[],decisions:[],releases:[]})).rejects.toHaveProperty("code","MACHINE_GIT_TREE");
+  }finally{await db.close();store.close();await rm(root,{recursive:true,force:true,maxRetries:4});}
 });
 
 test("business archive remaps Machine Git and release pins and reinstates no approval", { timeout: 45_000 }, async () => {

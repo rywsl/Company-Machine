@@ -77,7 +77,10 @@ export class MachineGit {
 
   private call(args: string[], options?: Parameters<typeof git>[1]) { return git([`--git-dir=${this.path}`, ...args], options); }
 
-  async openVersions(state: MachineDevelopmentState) {
+  async openVersions(state: MachineDevelopmentState, initializing=false) {
+    if (!initializing && !state.versions && !state.gitBundleRef && !await stat(join(this.path, "HEAD")).catch(()=>undefined)) {
+      machineFailure("MACHINE_GIT_TREE", "缺少原 Machine 仓库，请先恢复完整备份");
+    }
     await this.ensure(state.versions ? undefined : state.gitBundleRef);
     const versions = new MachineRevisionStore(this.path, this.blob);
     await versions.open(state.versions);
@@ -95,8 +98,8 @@ export class MachineGit {
     return state.versions!.refs[branchRef(branch)] ?? null;
   }
 
-  async project() {
-    await this.versions?.project().catch(() => {
+  async project(current?:()=>Promise<boolean>) {
+    await this.versions?.project(current).catch(() => {
       // The SQL revision is committed. A stale local mirror must never cause a caller to replay the write.
       console.warn("Machine Git projection is pending. The next operation can restore it from CAS.");
     });
@@ -169,10 +172,17 @@ export class MachineGit {
     const ref = branchRef(branch);
     const target = await this.resolve(commit);
     const current = expected === null ? null : await this.resolve(expected);
+    if(current && !await this.hasAncestor(current,target))machineFailure("MACHINE_GIT_CONFLICT","目标提交未包含当前共享版本");
     if (!(this.local ? await this.local.update(ref,target,current) : await this.call(["update-ref", ref, target, current ?? empty], { allow: true }))) {
       machineFailure("MACHINE_GIT_CONFLICT", "Machine 共享分支已发生变化");
     }
     return { branch, commit: target, previous: current };
+  }
+
+  async hasAncestor(ancestor:string,commit:string) {
+    if(!oid.test(ancestor) || !oid.test(commit))machineFailure("MACHINE_GIT_REF","提交编号无效");
+    if(this.local)return this.local.hasAncestor(ancestor,commit);
+    return Boolean(await this.call(["merge-base","--is-ancestor",ancestor,commit],{allow:true}));
   }
 
   private async files(commit: string) {

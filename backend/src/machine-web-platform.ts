@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { ContainerProvider } from "../runtime/podman";
 import type { AsyncBusinessStore } from "./async-db";
 import type { SqliteStore } from "./db";
+import type { CommandLedger } from "./management-command";
 import { FactoryError } from "./legacy/errors";
 import { MachineDevelopment, machineBasePath, machinePort, type MachineDevelopmentRecord, type MachinePublishCandidate, type MachineScope } from "./machine-development";
 import { MachinePostgres } from "./machine-postgres";
@@ -15,6 +16,7 @@ type Store = AsyncBusinessStore | SqliteStore;
 type Deployment = { key: string; instance: WebInstance };
 type Retry = { at: number; delay: number };
 type Options = {
+  authority?:()=>Promise<CommandLedger>;
   store: Store; root: string; blob: BlobProvider; provider: () => ContainerProvider;
   env?: NodeJS.ProcessEnv; start?: StartWebInstance;
 };
