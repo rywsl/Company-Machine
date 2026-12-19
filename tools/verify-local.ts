@@ -71,6 +71,13 @@ async function startup(asyncSql: boolean) {
       await get("/healthz");
       await get("/readyz");
       const boot = await (await get("/api/web/bootstrap")).json() as any;
+      const hosts = await (await get("/api/v1/hosts")).json() as {remote:boolean;items:{current:boolean;state:string}[]};
+      assert.equal(hosts.remote, false);
+      assert.equal(hosts.items.length, 1);
+      assert(hosts.items[0].current && hosts.items[0].state === "ready", "built-in node unavailable");
+      const node = await fetch(new URL("/api/node/v1/pair", url), {method:"POST",signal:AbortSignal.timeout(10_000)});
+      assert.equal(node.status, 404, "local startup exposed a pairing endpoint");
+      await node.body?.cancel();
       assert.equal(boot.platform_settings.runtime.provider, "local");
       assert.equal(boot.dependencies.local.state, "online");
       assert.equal(boot.dependencies.podman.state, "inactive");
@@ -94,13 +101,23 @@ try {
   await checkIsolation(env.PATH);
   if (process.argv.includes("--install")) {
     for (const file of ["package.json", "bun.lock", "frontend/package.json", "frontend/dist", "backend/src", "backend/runtime", "skills", "prompts", "shared",
-      "backend/mrl", "backend/tests/managed-browser.test.ts", "deploy/harness", "spec/mrl", "tools/start.ts"]) {
+      "backend/mrl", "backend/tests/managed-browser.test.ts", "deploy/harness", "spec/mrl", "tools/start.ts",
+      "tools/execution-node.ts", "tools/execution-update.ts"]) {
       const dest = join(checkout, file);
       mkdirSync(dirname(dest), { recursive: true });
       cpSync(join(root, file), dest, { recursive: true, filter: path => !/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(path) });
     }
     await startup(false);
     await startup(true);
+    const check = Bun.spawn([bun, "--no-install", "--no-env-file", "tools/execution-node.ts", "check", "https://manager.invalid"], {
+      cwd: checkout, env: {...env, BUN_CONFIG_REGISTRY: "http://127.0.0.1:1", MAO_NODE_ROOT: join(temp,"node")},
+      timeout: 30_000, stdout: "pipe", stderr: "inherit",
+    });
+    const output = await new Response(check.stdout).text();
+    assert.equal(await check.exited, 0, "standalone worker cannot start from the same prebuilt release");
+    assert.equal(JSON.parse(output).protocol, "mao.execution/1");
+    assert(!existsSync(join(checkout,"node_modules")), "worker installed dependencies");
+    console.log("Bun-only execution node startup OK");
   }
   if (process.argv.includes("--chrome")) {
     const { executable } = await resolveChrome({ chromeExecutable: process.env.MAO_TEST_CHROME }, {
