@@ -14,6 +14,7 @@
 - 实现：`backend/src/registry-recovery.ts#registryCronDue`
 - 实现：`backend/src/legacy/async-scheduler.ts#AsyncSchedulerRepository`
 - 实现：`backend/src/legacy/async-registry-triggers.ts#AsyncRegistryTriggers`
+- 实现：`backend/src/registry-recovery.ts#registryRecovery`
 
 ## 3. 接口
 
@@ -30,12 +31,15 @@
 3. 正常调度时即使 `pump=false` 也处理到期审批。Bean 触发要求单个兼容入口，记录游标、迟到标签和去重结果。定时触发要求已启用且产线无接口输入，未经历恢复的工厂首次可立即触发，之后按间隔推进。两种触发共享新建运行额度。
 4. 同步 Registry 在恢复代次等待宿主确认期间暂停自动调度。`Scheduler.tick` 返回空结果，`pump` 不认领或派发作业，`waitChange` 只等待。直接调用 `TriggerEngine.process` 和 `processCron` 也不启动产线。保留排队作业、审批、Bean 事件与触发游标。两次派发之间进入待确认状态时释放尚未执行的认领。
 5. 确认后按当前生效的规则处理队列和 Bean。定时触发跳过确认时刻及此前的全部时段。有历史时按上次实际触发时间和当前间隔计算下一个时刻，无历史时从确认时刻开始等待一个间隔。不生成补发记录或虚构触发游标。
+6. 异步入口在恢复扫描前读取同一份宿主确认记录。在触发事务和容量认领事务内复核，未确认时不处理 Bean 或定时触发，也不认领作业。有效确认必须包含当前恢复代次、确认人和时间。
 
 ## 6. 错误
 
 同步配置缺失或无效分别为 `SCHEDULER_CONFIG_MISSING`、`SCHEDULER_CONFIG_INVALID`。未配置资源容量为 `SCHEDULER_CAPACITY_UNSET`。触发规则诊断包括 `TRIGGER_INVALID、CRON_INVALID、CRON_INPUT_REQUIRED`，有误的规则不启动运行。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/async-kernel.test.ts#Registry recovery waits for the current host acceptance and skips missed cron intervals`
 
 - 验收：`backend/tests/legacy-scheduler.test.ts#enforces a zero WIP limit by station name until it is removed`
 - 验收：`backend/tests/legacy-scheduler.test.ts#opens only above the configured failure rate and persists capped half-open probes`

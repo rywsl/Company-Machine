@@ -26,6 +26,7 @@ import { AsyncSchedulerRepository } from "./legacy/async-scheduler";
 import { AsyncWarehouse } from "./legacy/async-warehouse";
 import { canaryBucket } from "./legacy/change-rollout";
 import { readRegistryRunRoute } from "./registry-run-route";
+import { registryRecovery } from "./registry-recovery";
 import { compileExpr, type EvalEnvironment } from "../mrl/evaluator";
 import { BOOL, DYN } from "../mrl/types";
 import { compilePlan, exceedsPlanBudget, planCost } from "./legacy/dynamic-plan";
@@ -379,7 +380,7 @@ export class AsyncBusinessKernel {
   }
 
   async recover(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || (await registryRecovery(this.options.store.db)).pending) return;
     const cutoff = new Date(this.runs.clock.now().getTime() - 15 * 60_000).toISOString();
     for (const claim of await this.scheduler.expired(cutoff)) {
       await this.options.store.db.transaction(async (db) => {

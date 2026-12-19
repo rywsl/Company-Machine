@@ -9,6 +9,9 @@ import { AsyncBusinessKernel } from "../src/async-kernel";
 import { createAsyncApp } from "../src/async-server";
 import { AsyncBusinessStore } from "../src/async-db";
 import { LocalProvider } from "../src/legacy/sandbox";
+import { FakeClock } from "../src/legacy/foundation";
+import { AsyncRegistryTriggers } from "../src/legacy/async-registry-triggers";
+import { ObjectiveGrantStore } from "../src/objective-grants";
 import { compileRunPlan } from "../src/legacy/runplan";
 import { LocalBlobProvider } from "../src/providers";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -46,6 +49,64 @@ test("async Registry run admission uses signed constitution while frozen runs ke
     await kernel.close();
     await database.close();
     await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+  }
+});
+
+test("Registry recovery waits for the current host acceptance and skips missed cron intervals",{timeout:30_000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-registry-restore-"));
+  const clock=new FakeClock();
+  const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
+  const store=await AsyncBusinessStore.open(db,{clock});
+  const kernel=await AsyncBusinessKernel.open({store,root,blob:new LocalBlobProvider(join(root,"cas")),provider:new LocalProvider({})});
+  try {
+    const snapshot=await kernel.snapshots.capture(resolve("tests/fixtures/registry-m2"));
+    const triggers=new AsyncRegistryTriggers(kernel.runs);
+    const grants=await ObjectiveGrantStore.open(db,clock);
+    await db.exec('CREATE TABLE epoch_pointers(name TEXT PRIMARY KEY, "commit" TEXT NOT NULL)');
+    await db.query('INSERT INTO epoch_pointers VALUES(?,?)').run("active",snapshot.epoch);
+    await db.exec("CREATE TABLE objective_restore_state(singleton INTEGER PRIMARY KEY,restore_generation INTEGER,accepted_at TEXT,accepted_by TEXT)");
+    await db.exec("INSERT INTO objective_restore_state VALUES(1,3,NULL,NULL)");
+    const line="Line:note-every@1", scheduler=kernel.scheduler;
+    await scheduler.recordCron(line,"before");
+    const claim={jobId:"new",station:"Station:count-text@1",owner:"worker",cpu:1,memoryMb:64,gpu:0,pool:"*"};
+    await scheduler.enqueue([{id:claim.jobId,epoch:snapshot.epoch,station:claim.station,state:"PENDING"}]);
+    clock.advance(150);
+    await triggers.tick(snapshot);
+    expect(await scheduler.claim(claim)).toBe(false);
+    expect(await scheduler.cronDue(line,60_000)).toBe(false);
+    expect(await kernel.runs.list()).toEqual([]);
+    expect(await db.query("SELECT run_id FROM async_cron_fires WHERE line=?").get(line)).toEqual({run_id:"before"});
+    await expect(grants.acceptRestore(2,"human:owner")).rejects.toHaveProperty("code","OBJECTIVE_STATE_INVALID");
+    expect(await scheduler.claim(claim)).toBe(false);
+    await grants.acceptRestore(3,"human:owner");
+    expect(await scheduler.claim(claim)).toBe(true);
+    await scheduler.release(claim.jobId,claim.owner,"completed");
+    snapshot.docs[line].spec.trigger[0].schedule="every:2m";
+    await triggers.tick(snapshot);
+    clock.advance(89);
+    await triggers.tick(snapshot);
+    expect(await kernel.runs.list()).toEqual([]);
+    clock.advance(1);
+    await triggers.tick(snapshot,{cron:false});
+    expect(await kernel.runs.list()).toEqual([]);
+    await triggers.tick(snapshot);
+    await triggers.tick(snapshot);
+    const next=await kernel.runs.list();
+    expect(next).toHaveLength(1);
+    expect(next[0]).toMatchObject({line,trigger:{on:"cron",schedule:"every:2m"}});
+    await db.exec("UPDATE objective_restore_state SET restore_generation=4,accepted_at=NULL,accepted_by=NULL");
+    clock.advance(240);
+    await kernel.recover();
+    expect((await kernel.runs.get(next[0]!.id)).state).toBe("PENDING");
+    await grants.acceptRestore(4,"human:owner");
+    expect(await scheduler.cronDue(line,120000)).toBe(false);
+    expect(await scheduler.cronDue("first",120000)).toBe(false);
+    clock.advance(120);
+    expect(await scheduler.cronDue(line,120000)).toBe(true);
+    expect(await scheduler.cronDue("first",120000)).toBe(true);
+  } finally {
+    await kernel.close();await store.close();
+    await rm(root,{recursive:true,force:true,maxRetries:4});
   }
 });
 

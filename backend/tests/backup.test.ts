@@ -19,6 +19,7 @@ import { ObjectiveBudgetLedger } from "../src/objective-budget";
 import { ObjectiveDiscovery } from "../src/objective-discovery";
 import { ObjectiveTaskDispatchStore } from "../src/objective-dispatch";
 import { ObjectiveGrantStore } from "../src/objective-grants";
+import { registryRecovery } from "../src/registry-recovery";
 import { LocalBlobProvider, LocalSecretProvider } from "../src/providers";
 import { UnavailableVaultStore } from "../src/vault";
 import { createGitGateway } from "../src/git-gateway";
@@ -501,6 +502,31 @@ test("creates, verifies and restores a checkpoint through the factory CLI", { ti
   } finally { store.close(); }
 }));
 
+test("historical Registry restores require fresh acceptance even without any Objective grants",async()=>inTemporaryDirectory(async folder=>{
+  const source=resolve(folder,"original");
+  mkdirSync(source);
+  const db=new Database(join(source,"factory.db"),{create:true});
+  try {
+    db.exec('CREATE TABLE epoch_pointers(name TEXT PRIMARY KEY,"commit" TEXT); INSERT INTO epoch_pointers VALUES(\'active\',\'revision\')');
+  } finally {db.close();}
+  const planned=await stageDrainedBackup({root:source},join(folder,"checkpoint"),join(folder,"planned"));
+  expect(planned.restore_generation).toBeUndefined();
+  for(const [input,generation] of [["checkpoint",1],["another",2]] as const) {
+    const copy=await restoreBackup(join(folder,input),join(folder,"recovered-"+generation));
+    expect(copy.restore_generation).toBe(generation);
+    const database=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://"+copy.factory_database}));
+    try {
+      expect(await registryRecovery(database)).toEqual({pending:true});
+      const host=await ObjectiveGrantStore.open(database);
+      if(generation>1)await expect(host.acceptRestore(generation-1,"previous")).rejects.toHaveProperty("code","OBJECTIVE_STATE_INVALID");
+      expect(await registryRecovery(database)).toEqual({pending:true});
+      const accepted=await host.acceptRestore(generation,"current");
+      expect(await registryRecovery(database)).toEqual({pending:false,acceptedAt:Date.parse(accepted.accepted_at!)});
+    } finally {await database.close();}
+    if(generation===1)await createBackup({root:copy.root},join(folder,"another"));
+  }
+}));
+
 test("Objective CLI waits for the restoring SQLite writer before checking host acceptance", {timeout:30_000}, async()=>inTemporaryDirectory(async folder=>{
   const root=resolve(folder);
   const file=join(root,"factory.db");
@@ -663,6 +689,8 @@ test("local CLI restore cancels copied Objective Runs and requires acceptance be
       .toEqual([{ kind: "reserve" }, { kind: "unknown" }]);
 
     await recovered.recover();
+    expect(await copy.db.query("SELECT * FROM async_cron_fires").all()).toEqual([]);
+    expect((await recovered.runs.list()).filter(item=>item.trigger.on==="cron")).toEqual([]);
     expect(await recovered.runs.get(pendingId)).toMatchObject({ state: "CANCELLED", error: { code: "RESTORE_CANCELLED" } });
     expect(await recovered.runs.get(historicalId)).toMatchObject({ state: "SUCCEEDED", spentUsd: 0.2 });
     expect(await recovered.jobs.get(staleJobId)).toMatchObject({ state: "DEAD", error: { code: "RESTORE_CANCELLED" } });
@@ -672,6 +700,8 @@ test("local CLI restore cancels copied Objective Runs and requires acceptance be
     expect(new TextDecoder().decode(blocked.stderr)).toContain("宿主必须先确认本次恢复");
     const wrong = await run(restored, ["objective", "accept-restore", "3", "--by", "human:owner"]);
     assertCliExit("accept obsolete restore generation", wrong, 1);
+    await recovered.recover();
+    expect(await copy.db.query("SELECT * FROM async_cron_fires").all()).toEqual([]);
     const accepted = await run(restored, ["objective", "accept-restore", "4", "--by", "human:owner"]);
     assertCliExit("accept current restore generation", accepted, 0);
     expect(parse(accepted.stdout)).toMatchObject({ restore_generation: 4, accepted_by: "human:owner" });

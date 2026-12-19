@@ -7,6 +7,7 @@
 ## 2. 依赖
 
 - 实现：`backend/src/async-kernel.ts#AsyncBusinessKernel`
+- 实现：`backend/src/registry-recovery.ts#registryRecovery`
 - 实现：`backend/src/legacy/async-scheduler.ts#AsyncSchedulerRepository`
 - 实现：`backend/src/legacy/async-runner.ts#AsyncRunner`
 - 实现：`backend/src/legacy/async-repositories.ts#AsyncJobRepository`
@@ -26,12 +27,15 @@
 2. 恢复扫描最后刷新早于 15 分钟前的认领。在同一事务内重新比对 Job、owner 和扫描到的时间，跳过已续期或已转移的记录。
 3. 回收时 `SEALED` 对应 `completed`，`DEAD` 对应 `failed`，其他状态回到 `queued`。释放仅能删除匹配 owner 的认领。恢复运行时使用对应 epoch 的冻结数据。
 4. 已知服务任务继续轮询或取回，已收货的尝试按现有状态质检。请求或提供方摘要变化时禁止接续旧操作，未确定外部结果时禁止重复提交。
+5. 等待宿主确认恢复代次时，自动恢复扫描暂停。确认后按[调度规则](scheduler.md)计算下一次定时触发，错过的时段不补发。
 
 ## 6. 错误
 
 执行权已结束可报 `JOB_STATE_INVALID`，运行取消或失去执行权可报 `RUN_CANCELLED`。服务身份或尝试冲突为 `SERVICE_OPERATION_CONFLICT`，提交结果未知为 `SERVICE_OUTCOME_UNKNOWN`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/async-kernel.test.ts#Registry recovery waits for the current host acceptance and skips missed cron intervals`
 
 - 验收：`backend/tests/legacy-async-scheduler.test.ts#Promise-only scheduler repository persists queue, claims, dead letters and dispatch state`
 - 验收：`backend/tests/legacy-async-scheduler.test.ts#independent workers share Registry resource, WIP and Run capacity`

@@ -1,4 +1,5 @@
 import type { AsyncStateDatabase } from "../state-database";
+import { registryCronDue, registryRecovery, type RegistryRecovery } from "../registry-recovery";
 import { FactoryError } from "./errors";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { resources, type Pools } from "./scheduler-protections";
@@ -131,6 +132,7 @@ export class AsyncSchedulerRepository {
       return await this.db.transaction(async (db) => {
         // Use a write lock so capacity checks are serialized across connections.
         await db.query("UPDATE async_schedule_admission SET id=id WHERE id=1").run();
+        if ((await registryRecovery(db)).pending) return false;
         return work(db);
       });
     } catch (error) {
@@ -260,10 +262,12 @@ export class AsyncSchedulerRepository {
     return !existed;
   }
 
-  async cronDue(line: string, intervalMs: number, now = this.clock.now()): Promise<boolean> {
+  async cronDue(line: string, intervalMs: number, now = this.clock.now(), recovery?: RegistryRecovery): Promise<boolean> {
     if (!Number.isFinite(intervalMs) || intervalMs <= 0) throw new FactoryError("CRON_INVALID", "cron interval must be positive");
+    const state = recovery ?? await registryRecovery(this.db);
+    if (state.pending) return false;
     const row = await this.db.query<{ last_at: string }>("SELECT last_at FROM async_cron_fires WHERE line=?").get(line);
-    return !row || now.getTime() >= Date.parse(row.last_at) + intervalMs;
+    return registryCronDue(row?.last_at, intervalMs, now.getTime(), state.acceptedAt);
   }
 
   async recordCron(line: string, runId: string, at = this.now()): Promise<void> {

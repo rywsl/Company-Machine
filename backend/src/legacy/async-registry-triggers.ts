@@ -1,4 +1,5 @@
 import type { AsyncStateDatabase } from "../state-database";
+import { registryRecovery } from "../registry-recovery";
 import { insertIgnore } from "../sql";
 import { AsyncRunRepository } from "./async-runs";
 import { AsyncSchedulerRepository } from "./async-scheduler";
@@ -48,6 +49,8 @@ export class AsyncRegistryTriggers {
     if (!cron.length && !rules.length) return;
     await this.runs.db.transaction(async (db) => {
       await db.query("UPDATE async_registry_trigger_scan SET after_id=after_id WHERE id=1").run();
+      const recovery = await registryRecovery(db);
+      if (recovery.pending) return;
       const pointer = await db.query<{ commit: string }>('SELECT "commit" FROM epoch_pointers WHERE name=?').get("active");
       if (pointer?.commit !== snapshot.epoch) return;
       const runs = new AsyncRunRepository(db, this.runs.clock, this.runs.ids);
@@ -59,7 +62,7 @@ export class AsyncRegistryTriggers {
       let created = 0;
       for (const action of cron) {
         if (created >= limit) return;
-        if (action.interval <= 0 || !await scheduler.cronDue(action.plan.line, action.interval)) continue;
+        if (action.interval <= 0 || !await scheduler.cronDue(action.plan.line, action.interval, this.runs.clock.now(), recovery)) continue;
         const run = await runs.create(action.plan, { inputs: {}, trigger: { on: "cron", schedule: action.schedule, by: "scheduler" } });
         await scheduler.recordCron(action.plan.line, run.id);
         created++;

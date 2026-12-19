@@ -807,6 +807,10 @@ function resetObjectiveState(db: Database, known: Set<string>, at: string): numb
     UPDATE objectives SET state='paused',active_cycle=NULL,reason=?,updated_at=?
     WHERE state IN ('active','paused') AND json_extract(grant_json,'$.expires_at')>?
   `).run(restoreReason, at, at);
+  return beginRestoreGeneration(db);
+}
+
+function beginRestoreGeneration(db: Database): number {
   db.exec(`
     CREATE TABLE IF NOT EXISTS objective_restore_state (
       singleton INTEGER PRIMARY KEY CHECK(singleton=1), restore_generation INTEGER NOT NULL, accepted_at TEXT, accepted_by TEXT
@@ -828,13 +832,17 @@ function clearHostState(stage: string, name: string, at: string, historical:bool
     db.exec("PRAGMA trusted_schema=OFF");
     const known = tables(db);
     const hostStateTables = ["job_execution_locks", "schedule_claims", "changeset_stage_locks", "leases"] as const;
+    const governed = known.has("epoch_pointers") && Boolean(db.query("SELECT 1 FROM epoch_pointers WHERE name = 'active'").get());
     const restoreGeneration = db.transaction(() => {
       if(!historical) {
         const state=maintenanceDrain(db,known);
         if(state.freezeRequired||!state.drained)
           throw new FactoryError("MANAGEMENT_DRAIN_REQUIRED","切换副本仍有未完成的工作或管理写入未冻结",state);
       }
-      const generation = resetObjectiveState(db, known, at);
+      // A Registry with scheduled lines may have no Objective grant at all.
+      // Only a historical restore can introduce a new hold for those lines.
+      const generation = resetObjectiveState(db, known, at)
+        ?? (historical && governed ? beginRestoreGeneration(db) : undefined);
       if(known.has("management_authority")){
         // Only the drained source proves this old Git outbox entry was never
         // claimed. Its remote login is revoked below. Never infer this from
@@ -866,7 +874,7 @@ function clearHostState(stage: string, name: string, at: string, historical:bool
       if (known.has("secret_requests")) db.exec("UPDATE secret_requests SET status='requested' WHERE status='available'");
       return generation;
     }).immediate();
-    return { governed: known.has("epoch_pointers") && Boolean(db.query("SELECT 1 FROM epoch_pointers WHERE name = 'active'").get()), restoreGeneration };
+    return { governed, restoreGeneration };
   } finally { db.close(); }
 }
 
