@@ -8,12 +8,23 @@ const base = "/api/v1/git/";
 const methods = { public: "HTTPS", token: "Personal Access Token", manager: "Git Credential Manager",
   "ssh-agent": "SSH Agent", "github-app": "GitHub App", "gitlab-oauth": "GitLab OAuth" };
 type Login = keyof typeof methods;
-type Repo = { repoId: string; remote?: { url: string; account: string; login: Login; write: boolean; expiresAt: number;
-  authorization?: string; autoFetchMinutes: number }; tokens: { id: string; write: boolean; expiresAt: number }[] };
+type HostChoice = {hostId:string; name:string; scope:string; resourceId:string; version:number; branch:string;
+  action:"git.fetch"|"git.push";login:"manager"|"ssh-agent"};
+type HostTarget = Omit<HostChoice,"name"|"version"|"login"> & {expectedVersion:number};
+type Repo = { repoId: string; hostBindings?:HostChoice[]; remote?: { url: string; account: string; login: Login; write: boolean; expiresAt: number;
+  authorization?: string; autoFetchMinutes: number; hostBinding?: HostTarget }; tokens: { id: string; write: boolean; expiresAt: number }[] };
 type Inventory = { gitAvailable: boolean; repositories: Repo[] };
 
-export function gitGrant(form: FormData, login: Login) {
+export function gitHostKey(option:HostChoice|HostTarget) {
+  return JSON.stringify([option.hostId,option.scope,option.resourceId,option.branch,option.action,
+    "version" in option?option.version:option.expectedVersion]);
+}
+
+export function gitGrant(form: FormData, login: Login, host?:HostChoice) {
   const key = (name: string) => String(form.get(name) ?? "").trim();
+  if(host) return {url:key("url"),login:host.login,account:key("account"),write:host.action==="git.push",
+    ttlSeconds:Number(form.get("hours"))*3600,autoFetchMinutes:host.action==="git.fetch"?Number(form.get("interval")):0,
+    hostBinding:{resourceId:host.resourceId,scope:host.scope,expectedVersion:host.version,branch:host.branch}};
   return { url: key("url"), login, write: login !== "public" && form.get("access") === "write",
     ttlSeconds: Number(form.get("hours")) * 3600, autoFetchMinutes: Number(form.get("interval")),
     ...(login !== "public" && {account:key("account")}),
@@ -27,7 +38,8 @@ export function GitConnections({locale}: { locale: Locale }) {
   const [open,setOpen] = useState(false);
   const [data,setData] = useState<Inventory>();
   const [id,setId] = useState("");
-  const [login,setLogin] = useState<Login>("public");
+  const [localLogin,setLogin] = useState<Login>("public");
+  const [selection,setSelection] = useState<string>();
   const [version,setVersion] = useState(0);
   const [error,setError] = useState("");
   const [busy,setBusy] = useState(false);
@@ -35,6 +47,12 @@ export function GitConnections({locale}: { locale: Locale }) {
   const [link,setLink] = useState("");
   const repo = data?.repositories.find(row=>row.repoId===id);
   const remote = repo?.remote;
+  const choices = repo?.hostBindings??[];
+  const target = selection??(remote?.hostBinding?gitHostKey(remote.hostBinding):"local");
+  const host = choices.find(entry=>gitHostKey(entry)===target);
+  const unavailable = target!=="local"&&!host;
+  const login = host?.login??localLogin;
+  const permission = (action:HostChoice["action"]) => tr(locale,action==="git.fetch"?"拉取":"推送");
   const access = (write:boolean) => tr(locale,write?"读写":"只读");
   useEffect(()=>{
     if(!open) return;
@@ -45,7 +63,7 @@ export function GitConnections({locale}: { locale: Locale }) {
     return ()=>controller.abort();
   },[open,version]);
   function choose(value:string) {
-    setId(value); setToken(""); setLink(""); setError(""); setLogin("public");
+    setId(value); setToken(""); setLink(""); setError(""); setLogin("public"); setSelection(undefined);
   }
   const act = async (action:string, input:object={},repoId=id) => {
     if(busy) return;
@@ -85,11 +103,12 @@ export function GitConnections({locale}: { locale: Locale }) {
         <code>{window.location.origin}/git/{id}.git</code>
         {remote && <>
           <p>{remote.url} · {remote.account} · {methods[remote.login]}</p>
-          <small>{tr(locale,"允许动作")} · {access(remote.write)} · {tr(locale,"有效期至 {0}",new Date(remote.expiresAt).toLocaleString(locale))}
+          <small>{remote.hostBinding && <>{tr(locale,"执行位置")} · {remote.hostBinding.hostId} · {remote.hostBinding.branch} · </>}
+            {tr(locale,"允许动作")} · {remote.hostBinding?permission(remote.hostBinding.action):access(remote.write)} · {tr(locale,"有效期至 {0}",new Date(remote.expiresAt).toLocaleString(locale))}
             {remote.authorization && " · "+tr(locale,remote.authorization==="ready"?"已授权":"待处理")}</small>
           <div className="session-actions">
-            <button type="button" className="text-button" disabled={busy||!data?.gitAvailable||remote.expiresAt<=Date.now()}
-              onClick={()=>void act("fetch")}>Git fetch</button>
+            {remote.hostBinding?.action!=="git.push" && <button type="button" className="text-button" disabled={busy||!data?.gitAvailable||remote.expiresAt<=Date.now()}
+              onClick={()=>void act("fetch")}>Git fetch</button>}
             {remote.login==="github-app" && <button type="button" className="text-button" disabled={busy}
               onClick={()=>void act("authorize")}>{tr(locale,"确认")}</button>}
             <button type="button" className="text-button" disabled={busy}
@@ -100,7 +119,8 @@ export function GitConnections({locale}: { locale: Locale }) {
         <form autoComplete="off" className="floor-form" key={remote?.url ?? "new"} onSubmit={e=>{
           e.preventDefault();
           const form = e.currentTarget;
-          const input = gitGrant(new FormData(form),login);
+          if(unavailable)return;
+          const input = gitGrant(new FormData(form),login,host);
           if(remote&&!window.confirm(tr(locale,"保存绑定")+" · "+id+" → "+input.url)) return;
           for(const key of ["privateKey","token"]) {
             const field=form.elements.namedItem(key) as HTMLInputElement|null;
@@ -109,16 +129,24 @@ export function GitConnections({locale}: { locale: Locale }) {
           void act("connect",input);
         }}>
           <div className="config-grid">
+            {(choices.length>0||target!=="local") && <label className="config-field"><span>{tr(locale,"执行位置")}</span>
+              <select value={target} disabled={busy} onChange={event=>{setSelection(event.target.value);setLogin("public");}}>
+                <option value="local">{tr(locale,"本机")}</option>
+                {unavailable&&<option disabled value={target}>{tr(locale,"不可用")}</option>}
+                {choices.map(row=><option key={gitHostKey(row)} value={gitHostKey(row)}>
+                  {row.name} · {row.branch} · {permission(row.action)} · {row.resourceId}
+                </option>)}
+              </select></label>}
             <label className="config-field"><span>{tr(locale,"服务地址")}</span>
               <input required name="url" type="url" defaultValue={remote?.url} placeholder={login==="ssh-agent"?"ssh://git@example.org/org/repo.git":"https://example.org/org/repo.git"} /></label>
             <label className="config-field"><span>{tr(locale,"凭据来源")}</span>
-              <select value={login} onChange={e=>setLogin(e.target.value as Login)}>
+              <select value={login} disabled={target!=="local"} onChange={e=>setLogin(e.target.value as Login)}>
                 {Object.entries(methods).map(([value,label])=><option key={value} value={value}>{label}</option>)}
               </select></label>
             {login!=="public" && <>
-              <label className="config-field"><span>{tr(locale,"账号")}</span><input name="account" required /></label>
-              <label className="config-field"><span>{tr(locale,"允许动作")}</span><select name="access">
-                <option value="read">{access(false)}</option><option value="write">{access(true)}</option></select></label>
+              <label className="config-field"><span>{tr(locale,"账号")}</span><input key={target} name="account" defaultValue={remote?.hostBinding&&target===gitHostKey(remote.hostBinding)?remote.account:undefined} required /></label>
+              <label className="config-field"><span>{tr(locale,"允许动作")}</span>{host?<span>{permission(host.action)}</span>:<select name="access">
+                <option value="read">{access(false)}</option><option value="write">{access(true)}</option></select>}</label>
             </>}
             {login==="token" && <label className="config-field"><span>Personal Access Token</span>
               <input name="token" required type="password" autoComplete="new-password" /></label>}
@@ -132,9 +160,9 @@ export function GitConnections({locale}: { locale: Locale }) {
             <label className="config-field"><span>{tr(locale,"有效期（小时）")}</span>
               <input type="number" min={1} max={8760} name="hours" required defaultValue={24} /></label>
             <label className="config-field"><span>{tr(locale,"自动拉取间隔（分钟，0 关闭）")}</span>
-              <input type="number" min={0} max={10080} name="interval" required defaultValue={remote?.autoFetchMinutes??0} /></label>
+              <input key={target} type="number" min={0} max={10080} name="interval" required disabled={host?.action==="git.push"} defaultValue={host?.action==="git.push"?0:remote?.autoFetchMinutes??0} /></label>
           </div>
-          <button className="secondary-button" disabled={busy} type="submit">{tr(locale,"保存绑定")}</button>
+          <button className="secondary-button" disabled={busy||unavailable} type="submit">{tr(locale,"保存绑定")}</button>
         </form>
         <details onToggle={event=>{if(!event.currentTarget.open)setToken("");}}>
           <summary>{tr(locale,"Git 客户端令牌")}</summary>

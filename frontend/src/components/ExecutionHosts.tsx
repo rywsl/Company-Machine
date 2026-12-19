@@ -7,7 +7,7 @@ import { post } from "./ForemanSessions";
 import type { GraphNode } from "../types";
 import { HostBindings } from "./HostBindings";
 
-export type OwnerResource = { resourceId: string; scope: string; action: "harness.chat" | "git.read" | "browser.check"; ownerVersion: string };
+export type OwnerResource = { resourceId: string; scope: string; action: "harness.chat" | "harness.operator" | "git.read" | "git.fetch" | "git.push" | "browser.check" | "browser.operator"; ownerVersion: string };
 export type Host = {
   current?: boolean; homeScope?: string;
   hostId: string; name: string; state: "ready" | "authorized" | "pending" | "draining" | "offline" | "incompatible" | "revoked";

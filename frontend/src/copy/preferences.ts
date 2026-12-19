@@ -2,6 +2,11 @@ import type { Translations } from "../translations";
 
 // English, Japanese, Korean, French, German, Spanish, Brazilian Portuguese, Russian.
 export const preferences = {
+  "工位执行": ["Run operator","作業ステーションで実行","작업대 실행","Exécuter le poste","Station ausführen","Ejecutar operador","Executar operador","Запуск оператора"],
+  "提交表单": ["Submit form","フォームを送信","양식 제출","Envoyer le formulaire","Formular senden","Enviar formulario","Enviar formulário","Отправить форму"],
+  "核验页面": ["Verify page","ページを確認","페이지 확인","Vérifier la page","Seite prüfen","Verificar página","Verificar página","Проверить страницу"],
+  "拉取": ["Fetch","フェッチ","가져오기","Récupérer","Abrufen","Obtener","Buscar","Получить"],
+  "推送": ["Push","プッシュ","푸시","Pousser","Übertragen","Enviar","Enviar","Отправить"],
   "检查登录状态": ["Check sign-in status","ログイン状態を確認","로그인 상태 확인","Vérifier la connexion","Anmeldestatus prüfen","Comprobar la sesión","Verificar login","Проверить вход"],
   "读取仓库": ["Read repository","リポジトリを読み取る","저장소 읽기","Lire le dépôt","Repository lesen","Leer repositorio","Ler repositório","Чтение репозитория"],
   "厂长对话": ["Foreman chat","工場長との会話","공장장 대화","Discussion avec le responsable","Chat mit der Werksleitung","Chat con el responsable","Conversa com o responsável","Чат с директором"],

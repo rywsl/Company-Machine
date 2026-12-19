@@ -634,6 +634,55 @@ if (chrome) {
     expect(await page.$eval(turn, el => el.textContent)).toContain("private progress");
   }));
 
+  test("host selectors show the approved Operator action and do not fall back after a Git grant disappears", {timeout:45_000},()=>withPage(async(page,url,app)=>{
+    const scope=app.store.createBusinessSystem({name:"Sales"}).id;
+    const registration={resourceId:"harness:operator:reports",scope,action:"harness.operator",ownerVersion:"approved"};
+    const choice={hostId:"node-1",name:"Office",scope,resourceId:"git:report",version:4,branch:"orders",login:"ssh-agent",action:"git.push"};
+    let granted=true;
+    await page.setRequestInterception(true);
+    page.on("request",async request=>{
+      const path=new URL(request.url()).pathname;
+      const reply=(data:unknown)=>request.respond({status:200,contentType:"application/json",body:JSON.stringify(data)});
+      if(path==="/api/v1/hosts")return reply({remote:true,items:[{hostId:"node-1",homeScope:scope,name:"Office",local:false,state:"ready",
+        capability:{cpu:2,memoryMiB:1024,platform:"linux",arch:"x64",bun:"1",capabilities:["host.harness.1"],gpus:[],
+          ownerResources:[registration,{...registration,scope:"other",ownerVersion:"not-approved"}]}}]});
+      if(path==="/api/v1/business-systems/"+scope+"/units")return reply({items:[{id:"reports",kind:"operator",name:"报表工位"}]});
+      if(path==="/api/v1/git/repositories")return reply({gitAvailable:true,repositories:[{repoId:"ui",tokens:[],hostBindings:granted?[choice]:[]}]});
+      return request.continue();
+    });
+    await page.goto(url,{waitUntil:"domcontentloaded"});
+    await openSidebar(page);
+    await page.evaluate(()=>document.querySelectorAll<HTMLButtonElement>(".sidebar .nav-item")[4].click());
+    const root=".execution-hosts details.control-form";
+    await page.waitForSelector(root+" summary");
+    await page.click(root+" summary");
+    const kind=await page.waitForSelector(root+" select:has(option[value=harness])");
+    await kind!.select("harness");
+    const registrationField=root+" select[name=registration]";
+    await page.waitForFunction((selector)=>document.querySelector(selector)?.textContent?.includes("工位执行 · 报表工位"),{},registrationField);
+    expect(await page.$$eval(registrationField+" option",list=>list.map(row=>(row as HTMLOptionElement).value))).toEqual(["","approved"]);
+    await page.select(registrationField,"approved");
+    expect(await page.$eval(root+" .config-grid",el=>el.textContent)).toContain("允许动作工位执行");
+    await page.click(".git-connections summary");
+    const picker=".git-connections .session-actions select";
+    await page.waitForFunction(selector=>document.querySelector(selector)?.textContent?.includes("ui"),{},picker);
+    await page.select(picker,"ui");
+    const form=".git-connections .floor-form";
+    const target=form+" select:has(option[value=local])";
+    await page.waitForSelector(target);
+    const branch=await page.$eval(target,el=>Array.from((el as HTMLSelectElement).options).find(o=>o.text.includes("Office · orders · 推送"))!.value);
+    await page.select(target,branch);
+    expect(await page.$eval(form,el=>el.textContent)).toContain("允许动作推送");
+    expect(await page.$eval(form+" input[name=interval]",el=>(el as HTMLInputElement).disabled)).toBe(true);
+    expect(await page.$$(form+" input[name=token]")).toHaveLength(0);
+    granted=false;
+    await page.click(".git-connections > .session-actions button");
+    await page.waitForSelector(form+" button[type=submit]:disabled");
+    expect(await page.$eval(target,el=>(el as HTMLSelectElement).value)).toBe(branch);
+    await page.select(target,"local");
+    await page.waitForSelector(form+" button[type=submit]:enabled");
+  }));
+
   test("Git settings register a repository and isolate revoked client tokens from remote login", { timeout: 45_000 }, () => withPage(async (page,url) => {
     await page.goto(url,{waitUntil:"domcontentloaded"});
     await openSidebar(page);

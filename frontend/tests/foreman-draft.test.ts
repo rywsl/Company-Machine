@@ -8,8 +8,8 @@ import { ReferenceChipBar } from "../src/components/ReferenceChipBar";
 import { createForemanDraft, createForemanDrafts } from "../src/foreman-draft";
 import { sessionTranscript } from "../src/foreman-talk-history";
 import { hostActions } from "../src/components/ExecutionHosts";
-import { approvedAccounts, bindingScope, replacementGrant, type Binding } from "../src/components/HostBindings";
-import { gitGrant } from "../src/components/GitConnections";
+import { approvedAccounts, registrationTitle, bindingScope, replacementGrant, type Binding } from "../src/components/HostBindings";
+import { gitGrant, gitHostKey } from "../src/components/GitConnections";
 import { reviewAction } from "../src/components/RecoveryInbox";
 import { delta, conflictActions } from "../src/components/ForemanSessions";
 import type { Locale } from "../src/i18n";
@@ -63,6 +63,30 @@ test("host login choices require a matching current owner registration on the se
   expect(replacementGrant(previous,"h2",{...login,scope:"other"})).toBeUndefined();
   expect(replacementGrant(previous,"h2",{...login,action:"git.read"})).toBeUndefined();
   expect(replacementGrant(previous,"h2",login)).toMatchObject({hostId:"h2",ownerVersion:"owner-2",expectedVersion:3});
+});
+
+test("delegated login choices distinguish Operator actions and pin the Git host branch and approval",()=>{
+  const common={scope:"space",ownerVersion:"v1"};
+  const operator={...common,resourceId:"harness:operator:reporter",action:"harness.operator" as const};
+  const chat={...common,resourceId:"harness:fs-chat",action:"harness.chat" as const};
+  const browser={...common,resourceId:"browser:operator:reporter:submit:save",action:"browser.operator" as const};
+  const host={state:"ready" as const,local:false,capability:{platform:"linux",arch:"x64",cpu:2,memoryMiB:1024,bun:"1",capabilities:[],gpus:[],
+    ownerResources:[operator,chat,browser,{...chat,action:operator.action},{...browser,action:"browser.check" as const}]}};
+  expect(approvedAccounts(host,"space","harness")).toEqual([operator,chat]);
+  expect(approvedAccounts(host,"space","browser")).toEqual([browser]);
+  const names=new Map([["reporter","报表工位"],["fs-chat","会话"]]);
+  expect(registrationTitle("zh-CN",operator,names)).toBe("工位执行 · 报表工位");
+  expect(registrationTitle("zh-CN",chat,names)).toBe("厂长对话 · 会话");
+  expect(registrationTitle("zh-CN",browser,names)).toBe("报表工位 · save · 提交表单");
+  const target={scope:"space",version:3,resourceId:"git:reports",branch:"main",name:"Windows",hostId:"alpha",
+    action:"git.fetch" as const,login:"ssh-agent" as const};
+  const form=new FormData();
+  for(const [key,value] of Object.entries({hours:"1",interval:"45",token:"must-stay-local",privateKey:"private",access:"write",account:"reports"}))form.set(key,value);
+  expect(gitGrant(form,"token",target)).toEqual({url:"",account:"reports",login:"ssh-agent",ttlSeconds:3600,write:false,autoFetchMinutes:45,
+    hostBinding:{scope:"space",resourceId:"git:reports",expectedVersion:3,branch:"main"}});
+  expect(gitGrant(form,"github-app",{...target,action:"git.push"})).toMatchObject({autoFetchMinutes:0,write:true});
+  for(const change of [{branch:"other"},{scope:"other"},{hostId:"other"},{version:4},{action:"git.push" as const}])
+    expect(gitHostKey({...target,...change})).not.toBe(gitHostKey(target));
 });
 
 test("managed host, Git, evidence and revision controls preserve approval boundaries", () => {
