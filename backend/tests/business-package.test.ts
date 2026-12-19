@@ -1020,6 +1020,29 @@ async function providerCli(root: string, asynchronous: boolean, arguments_: stri
   return { code, stdout, stderr };
 }
 
+test("CLI business import and acceptance stop at a frozen authority", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-package-frozen-"));
+  const source = join(root, "package");
+  const app = createAsyncApp({ root, env: asyncEnv(root), dispatchers: {} });
+  try {
+    const { ledger } = await app.management.start();
+    const { epoch } = await ledger.status();
+    await ledger.freeze(epoch);
+    await createBusinessPackage(source, { schema: "mao.business-system/1", system: { name: "Frozen import" } }, root, []);
+    for (const asynchronous of [false, true]) {
+      const blocked = await providerCli(root, asynchronous, ["business", "import", source, "--root", root]);
+      expect(blocked.stderr).toContain("MANAGEMENT_FENCED");
+      expect(blocked.code).not.toBe(0);
+    }
+    const acceptance = await providerCli(root, true, ["business", "accept", "blocked"]);
+    expect(acceptance.stderr).toContain("MANAGEMENT_FENCED");
+    expect(acceptance.code).not.toBe(0);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("CLI business packages preserve the graph and runtime of a projectless developer system", { timeout: 15_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-projectless-package-"));
   const sellerRoot = join(root, "seller");

@@ -26,6 +26,9 @@ import { withSourceObjectiveClosureReaders } from "./objective-source-closure";
 import { BunMysqlStateProvider, BunPostgresStateProvider } from "./storage-bun-sql";
 import { createAsyncStorageProviders, closeAsyncStorage } from "./storage-factory";
 import { AsyncBusinessStore, openAsyncBusinessStore } from "./async-db";
+import { AsyncProviderStateDatabase } from "./state-database";
+import { CommandLedger, rejectManagement } from "./management-command";
+import { localAuthorityGuard } from "./management-plane";
 import { acceptAsyncBusinessSystem, createAsyncBusinessPackage, exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, packageAcceptanceBindings, validatePortableBusinessDocument } from "./async-portability";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
@@ -798,6 +801,15 @@ async function runStorageCommand(args: string[]): Promise<number> {
   } finally { storage.state.close(); }
 }
 
+async function openBusinessWriter(storage: ReturnType<typeof createAsyncStorageProviders>) {
+  const db = AsyncProviderStateDatabase.from(storage.state);
+  const ledger = new CommandLedger(db);
+  if (!(await ledger.status()).writer) rejectManagement("MANAGEMENT_FENCED");
+  const store = await AsyncBusinessStore.open(db);
+  store.fenceWrites(tx => ledger.authority(tx));
+  return store;
+}
+
 async function runBusinessAcceptance(args: string[]): Promise<number> {
   const [id, ...flags] = args;
   const bindingFile = value(flags, "--bindings");
@@ -809,17 +821,15 @@ async function runBusinessAcceptance(args: string[]): Promise<number> {
   if (!bindings) throw new CliUsageError(cliText("invalid", "--bindings (registry_root | kernel_inputs | inputs | run_key)"));
   const root = resolve(process.env.FACTORY_ROOT ?? ".factory");
   const storage = createAsyncStorageProviders({ root });
-  const store = await openAsyncBusinessStore(storage);
-  const kernel = await AsyncBusinessKernel.open({ store, root, blob: storage.blob });
   try {
-    const report = await acceptAsyncBusinessSystem(store, id, storage.secret, (system, admitInputs) => kernel.acceptPortableSystem(system, admitInputs), bindings);
-    console.log(JSON.stringify(report, null, 2));
-    return report.runStatus === "failed" || report.runStatus === "cancelled" ? 1 : 0;
-  } finally {
-    await kernel.close();
-    await store.close();
-    await closeAsyncStorage(storage);
-  }
+    const store = await openBusinessWriter(storage);
+    const kernel = await AsyncBusinessKernel.open({ store, root, blob: storage.blob });
+    try {
+      const report = await acceptAsyncBusinessSystem(store, id, storage.secret, (system, admitInputs) => kernel.acceptPortableSystem(system, admitInputs), bindings);
+      console.log(JSON.stringify(report, null, 2));
+      return report.runStatus === "failed" || report.runStatus === "cancelled" ? 1 : 0;
+    } finally { await kernel.close(); }
+  } finally { await closeAsyncStorage(storage); }
 }
 
 async function importBusinessPackage(source: string, destination: string) {
@@ -831,8 +841,8 @@ async function importBusinessPackage(source: string, destination: string) {
     const root = resolve(destination);
     const environment = { ...process.env, FACTORY_ROOT: root };
     const storage = createAsyncStorageProviders({ root, env: environment });
-    const store = await openAsyncBusinessStore(storage);
     try {
+      const store = await openBusinessWriter(storage);
       for (const blob of verified.blobs) {
         await installPortableBlob(storage.blob, businessPackageBlob(verified.root, blob.digest), blob);
       }
@@ -844,7 +854,6 @@ async function importBusinessPackage(source: string, destination: string) {
         }));
       return { root, system, acceptance: "needs_acceptance", storage: storage.config };
     } finally {
-      await store.close();
       await closeAsyncStorage(storage);
     }
   }
@@ -855,8 +864,14 @@ async function importBusinessPackage(source: string, destination: string) {
     const root = resolve(destination);
     const environment = { ...process.env, FACTORY_ROOT: root };
     const storage = createStorageProviders({ root, env: environment });
-    const store = new SqliteStore(":memory:", ":memory:", { database: storage.state.database });
+    let store: SqliteStore | undefined;
     try {
+      const database = storage.state.database;
+      if (!database) rejectManagement("MANAGEMENT_FENCED");
+      const writable = localAuthorityGuard(database);
+      if (!writable()) rejectManagement("MANAGEMENT_FENCED");
+      store = new SqliteStore(":memory:", ":memory:", { database });
+      store.fenceWrites(writable);
       for (const blob of verified.blobs) {
         await installPortableBlob(storage.blob, businessPackageBlob(verified.root, blob.digest), blob);
         store.recordIntakeUpload(blob.digest, blob.size);
@@ -865,7 +880,7 @@ async function importBusinessPackage(source: string, destination: string) {
       registerVerifiedArtifactFiles(store, system.id, verified.blobs);
       return { root, system, acceptance: "not_run", storage: storage.config };
     } finally {
-      store.close();
+      store?.close();
       storage.state.close();
     }
   }
