@@ -56,6 +56,40 @@ describe("locale settings and prompt catalog", () => {
     expect(() => partial.render("foreman.contract", "ja-JP")).toThrow("Missing MAO prompt translation foreman.identity/ja-JP");
   });
 
+  test("native role, context and parameter prompts preserve references, mailbox paths and opaque values", () => {
+    const categories = new Set(["role", "context", "parameter"]);
+    for (const record of prompts.records.values()) {
+      if (!categories.has(record.metadata.category)) continue;
+      expect(prompts.manifest.locales.native).toContain(record.id);
+      expect(Object.keys(record.content).sort()).toEqual([...locales].sort());
+    }
+    const opaque = "a$&{{>foreman.identity}}";
+    for (const locale of locales) {
+      const context = prompts.render("foreman.projectContext", locale, { projectId: opaque, systemId: "s" });
+      expect(context.startsWith("\n\n")).toBe(true);
+      expect(context).toContain(opaque + "\n");
+      expect(context.endsWith(" s")).toBe(true);
+      const state = prompts.render("foreman.decisionState", locale, {
+        confirmedDecisions: opaque, pendingDecisions: "[]", architectureWarnings: "[]", executionState: "{}",
+      });
+      expect(state.endsWith("\nconfirmedDecisions=" + opaque + "\npendingDecisions=[]\narchitectureWarnings=[]\nexecutionState={}")).toBe(true);
+      const mailbox = prompts.render("foreman.mailboxContract", locale);
+      expect(mailbox.length).toBeLessThan(500);
+      for (const token of ["$MAO_PLATFORM_CONTRACT_ROOT/contract/foreman/index.md", "$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs",
+        "MAO_FOREMAN_MAILBOX", "management.capabilities", "management.help", "operator.signal", "kind=question",
+        "input=project_upload", "summary", "business.architecture/units", "business.graph", "project.secret.request"]) {
+        expect(mailbox).toContain(token);
+      }
+      const role = prompts.render("capability.agents", locale, { role: "operator", authority: opaque });
+      expect(role).toContain("\n" + opaque + "\n");
+      expect(role).toContain("AGENTS.md");
+      if (locale !== "en-US") {
+        expect(mailbox).not.toBe(prompts.render("foreman.mailboxContract", "en-US"));
+        expect(prompts.render("management.resource.name", locale)).not.toBe(prompts.render("management.resource.name", "en-US"));
+      }
+    }
+  });
+
   test("renders equivalent Foreman and Operator prompts in English", () => {
     expect(promptText("en-US", "foreman.contract")).toContain("You are this factory's Foreman");
     expect(promptText("en-US", "operator.task", { runId: "run-1", operator: "Builder", projectId: "project-1" })).toBe("Execute business run run-1. Operator Builder is responsible for project project-1.");

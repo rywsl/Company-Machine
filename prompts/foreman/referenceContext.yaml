@@ -1,5 +1,5 @@
 id: foreman.referenceContext
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 来信引用的业务事实
@@ -38,3 +38,10 @@ content:
 
     Business context referenced by this message (platform records)
     {{context}}
+  ja-JP: "\n\nこのメッセージが参照する業務コンテキスト（プラットフォーム記録）\n{{context}}"
+  ko-KR: "\n\n이 메시지에서 참조하는 업무 컨텍스트(플랫폼 기록)\n{{context}}"
+  fr-FR: "\n\nContexte métier cité dans ce message (données de la plateforme)\n{{context}}"
+  de-DE: "\n\nIn dieser Nachricht referenzierter Geschäftskontext (Plattformdaten)\n{{context}}"
+  es-ES: "\n\nContexto de negocio citado en este mensaje (registros de la plataforma)\n{{context}}"
+  pt-BR: "\n\nContexto de negócio citado nesta mensagem (registros da plataforma)\n{{context}}"
+  ru-RU: "\n\nКонтекст бизнес-процесса, указанный в сообщении (записи платформы)\n{{context}}"

@@ -1,5 +1,5 @@
 id: management.browser.authorization.endpoint
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 官方授权地址
@@ -32,3 +32,10 @@ content:
     官方 HTTPS 地址
   en-US: |-
     Official HTTPS URL
+  ja-JP: "公式の HTTPS URL"
+  ko-KR: "공식 HTTPS URL"
+  fr-FR: "URL HTTPS officielle"
+  de-DE: "Offizielle HTTPS-URL"
+  es-ES: "URL HTTPS oficial del proveedor"
+  pt-BR: "URL HTTPS oficial do provedor"
+  ru-RU: "Официальный URL HTTPS"

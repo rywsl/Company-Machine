@@ -1,5 +1,5 @@
 id: management.browser.authorization.accountName
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 新浏览器账号名称
@@ -32,3 +32,10 @@ content:
     创建新账号时必填
   en-US: |-
     Required when creating a new account
+  ja-JP: "アカウントの新規作成時に必須"
+  ko-KR: "새 계정 생성 시 필수"
+  fr-FR: "Obligatoire pour créer un compte"
+  de-DE: "Beim Erstellen eines Kontos erforderlich"
+  es-ES: "Obligatorio al crear una cuenta"
+  pt-BR: "Obrigatório ao criar uma conta"
+  ru-RU: "Обязательно при создании аккаунта"

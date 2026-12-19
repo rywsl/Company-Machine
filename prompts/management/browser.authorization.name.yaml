@@ -1,5 +1,5 @@
 id: management.browser.authorization.name
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 浏览器资源名
@@ -32,3 +32,10 @@ content:
     本轮申请中的资源名
   en-US: |-
     Resource name from this turn's request
+  ja-JP: "このターンの申請にあるリソース名"
+  ko-KR: "이번 요청의 리소스 이름"
+  fr-FR: "Nom de la ressource demandée pendant ce tour"
+  de-DE: "Ressourcenname aus der aktuellen Anfrage"
+  es-ES: "Nombre del recurso solicitado en este turno"
+  pt-BR: "Nome do recurso solicitado neste turno"
+  ru-RU: "Имя ресурса из запроса текущего хода"
