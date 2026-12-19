@@ -6,7 +6,7 @@ import { gitOid, GitProjection, type GitEnv } from "./git-projection";
 import { gitChunk, gitLimit, gitTarget } from "./host-git-protocol";
 import type { approvedGit } from "./host-git";
 import type { HostServiceContext } from "./host-service";
-import { digestBytes, randomUuid } from "./legacy/foundation";
+import { digestBytes, randomUuid, SystemClock } from "./legacy/foundation";
 import { LocalBlobProvider } from "./providers";
 
 export type GitNetwork=(git:GitProjection,args:string[],env:GitEnv,signal:AbortSignal)=>Promise<Buffer>;
@@ -40,11 +40,12 @@ async function range(path:string,size:number,start:number,length:number) {
   } finally {await file.close();}
 }
 async function prune(dir:string) {
+  const now=new SystemClock().now().getTime();
   for(const file of await readdir(dir)) {
     if(!/^[0-9a-f]{64}\.[a-z0-9.-]+$/.test(file))continue;
     const path=join(dir,file);
     const info=await lstat(path).catch(()=>undefined);
-    if(info?.isFile()&&info.mtimeMs+3_600_000<Date.now())await rm(path,{force:true});
+    if(info?.isFile()&&info.mtimeMs+3_600_000<now)await rm(path,{force:true});
   }
 }
 
