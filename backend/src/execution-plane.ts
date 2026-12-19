@@ -114,13 +114,22 @@ export class ExecutionPlane {
     await this.scheduling?.catch(()=>undefined);
     await this.worker.close();
   }
+  private async cancel(taskId:string) {
+    const task=await this.ledger.control(taskId,"cancel");
+    if (task.authority&&task.state==="cancelling") {
+      if (task.authority.hostId===this.ledger.localId) void this.worker.cancel(task.authority).catch(()=>undefined);
+      else this.sockets.get(task.authority.hostId)?.data.viewer.refresh();
+    }
+    return task;
+  }
   private async update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string) {
+    if (event==="stopped") return this.ledger.stopped(authority);
     if (event==="seal") return this.ledger.seal(authority,Number(detail));
     if (event==="adopt") return this.ledger.adopt(authority);
     if (event==="start"||event==="complete") {
       const guard=this.active.get(authority.taskId);
       if (guard&&!await guard()) {
-        await this.ledger.control(authority.taskId,"cancel");
+        await this.cancel(authority.taskId);
         throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED","工位授权已失效");
       }
     }
@@ -155,6 +164,10 @@ export class ExecutionPlane {
     for (const task of await this.ledger.offers(this.ledger.localOwner)) {
       if (this.stopped) return;
       const allocationId=task.authority!.allocationId;
+      if (task.state==="cancelling") {
+        void this.worker.cancel(task.authority!).catch(()=>undefined);
+        continue;
+      }
       if (this.outstanding.has(allocationId)) continue;
       this.outstanding.add(allocationId);
       void this.worker.offer(task).catch(()=>undefined).finally(async()=>{
@@ -202,7 +215,7 @@ export class ExecutionPlane {
       const deadline=this.clock.monotonic()+210;
       while (!terminal.includes(task.state)) {
         if (this.stopped||this.clock.monotonic()>deadline||active&&!await active()) {
-          await this.ledger.control(taskId,"cancel");
+          await this.cancel(taskId);
           throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED","工位授权失效或等待执行超时");
         }
         if (task.state==="host_bound"||task.state==="paused"||task.state==="conflict") {
@@ -260,12 +273,7 @@ export class ExecutionPlane {
       if (group==="resource-bindings"&&!id) return json(await this.ledger.bind(input),201);
       if (group==="resource-bindings"&&id&&action==="revoke") return json(await this.ledger.revoke(id));
       if (group==="allocations"&&id&&action) {
-        const task=await this.ledger.control(id,action);
-        if (action==="cancel"&&task.authority) {
-          this.worker.cancel(task.authority.allocationId);
-          const socket=this.sockets.get(task.authority.hostId);
-          if (socket) socket.data.viewer.refresh();
-        }
+        const task=action==="cancel"?await this.cancel(id):await this.ledger.control(id,action);
         if (action==="resume") await this.tick();
         return json(task);
       }
@@ -336,7 +344,9 @@ export class ExecutionPlane {
         polling=true;
         try {
           for (const task of await this.ledger.offers(owner)) {
-            if (!offered.has(task.authority!.allocationId)) {
+            if (task.state==="cancelling") {
+              send("cancel",task.authority);
+            } else if (!offered.has(task.authority!.allocationId)) {
               offered.add(task.authority!.allocationId);
               send("task.offer",task);
             }

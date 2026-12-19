@@ -9,7 +9,7 @@ import { hash, heartbeatMs, record, requireExecution, type Allocation, type Capa
 
 export type MachineValue={output:unknown;state:unknown;products:Record<string,unknown>[]};
 export const resultLimit=1024*1024;
-export type TaskOperation="accept"|"start"|"reject"|"renew"|"seal"|"adopt"|"pause"|"commit"|"complete"|"failed";
+export type TaskOperation="accept"|"start"|"reject"|"renew"|"seal"|"adopt"|"pause"|"commit"|"complete"|"failed"|"stopped";
 export interface TaskChannel {
   update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string):Promise<Allocation>;
   input(authority:ExecutionAuthority,id:string,signal:AbortSignal):Promise<string>;
@@ -96,7 +96,12 @@ async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal) {
 export class ExecutionWorker {
   private running=new Map<string,{work:Promise<void>;controller:AbortController;task:Allocation}>();
   constructor(private root:string,private channel:TaskChannel,private capabilities:()=>Capacity) {}
-  cancel(id:string) { this.running.get(id)?.controller.abort(); }
+  async cancel(authority:ExecutionAuthority) {
+    const entry=this.running.get(authority.allocationId);
+    entry?.controller.abort();
+    await entry?.work.catch(()=>undefined);
+    await this.channel.update("stopped",authority);
+  }
   async close() {
     for (const {controller} of this.running.values()) controller.abort();
     await Promise.allSettled([...this.running.values()].map(item=>item.work));

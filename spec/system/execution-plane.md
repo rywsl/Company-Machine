@@ -38,6 +38,9 @@
 5. 普通本机 Bun Machine 在进程内节点上调度，由独立子进程执行。委托执行时，管理员为 `machine:<Machine ID>` 建立 `service` 绑定，指定主机、调用方业务 ID、`machine.call`、过期时间和并发上限。撤销后禁止回退本机。运行前和结果确认时重新核对原工位所有权，业务状态仍经原 Machine 回执事务提交。数据库、容器、试运行、程序文件、质检及声明写入的工具沿用各自原有执行边界。
 6. 任务凭据只允许读取该次分配的输入。节点按内容摘要缓存，默认四路并发拉取 8 MiB 分块，先核对分块再核对完整文件。任务结果最大 1 MiB，上传后核验摘要和领取代次再提交。
 
+7. 取消已开始的任务时，调度器维持预留直至节点确认进程已经结束或原分配失效。已启动的原生 Machine 取消后保留结果待核对状态。领取令牌同时超过该任务和该主机此前的最大令牌。
+8. 管理权威变更后，旧连接、旧控制面和旧任务均不能提交，主机必须在新代次重新连接。接管者再次失败时，未被新进度取代的已封存检查点仍可再次接管。结果提交与生产回执登记使用同一 SQL 事务。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
@@ -52,7 +55,14 @@
 - 验收：`backend/tests/execution-plane.test.ts#execution cache resumes verified chunks, checks ranges and never publishes a corrupt input`
 - 验收：`backend/tests/execution-plane.test.ts#authored Machine dispatch binds the approved host, keeps caller ownership private and rejects stale calls`
 
+- 验收：`backend/tests/execution-plane.test.ts#three execution controllers share allocations and fence interrupted checkpoint handoff across authority epochs`
+- 验收：`backend/tests/execution-plane.test.ts#cancellation reserves exclusive slots until the assigned worker acknowledges shutdown`
+
 手动运行 `bun --no-env-file tools/verify-execution-transfer.ts`，在当前目录的 output 卷预留 32 GiB。该检查在本地对象接口上创建并校验 10 GiB 文件，模拟十次断线并逐次重建缓存对象，检查已确认的分块不会再次传输。
+
+默认多控制面验收复用内存 SQLite。设置 `MAO_EXECUTION_TEST_DSN` 指向专用的空白回环地址 PostgreSQL 或 MySQL 测试库 `mao_execution_test`，可用三个真实数据库连接执行相同场景。测试会写入数据并切换逻辑权威，不得连接生产环境。该验收检查应用层停写和接管，不模拟数据库集群本身的故障切换。
+
+本机 HTTPS 验收使用仅包含 127.0.0.1 的临时测试证书。启动测试前将证书路径传给 `MAO_EXECUTION_TEST_CERT` 和 `NODE_EXTRA_CA_CERTS`，私钥路径传给 `MAO_EXECUTION_TEST_KEY`。仅测试进程信任该证书。
 
 ## 8. 错误示范与正确示范
 

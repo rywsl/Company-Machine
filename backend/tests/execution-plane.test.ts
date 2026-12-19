@@ -18,7 +18,8 @@ import { createZip } from "../src/zip";
 import { executionProtocol, executionVersion, hash, localCapacity, rankHost, requirements, type Capacity, type ExecutionSpec } from "../src/execution-model";
 import { canonicalBytes, FakeClock } from "../src/legacy/foundation";
 import { AsyncProviderStateDatabase } from "../src/state-database";
-import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider } from "../src/storage-bun-sql";
+import { CommandLedger } from "../src/management-command";
 
 const openDb = () => AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
 const gpuCapacity = ():Capacity => ({...localCapacity(),gpus:[{id:"gpu-1",memoryMiB:32000,backend:"cuda"}]});
@@ -141,7 +142,9 @@ async function setup() {
   const db=openDb(),root=await mkdtemp(join(tmpdir(),"mao-execution-")),blob=new LocalBlobProvider(join(root,"cas"));
   const plane=new ExecutionPlane({db,blob,root,mode:"distributed"});
   await plane.start();
-  const server=Bun.serve({hostname:"127.0.0.1",port:0,websocket:{...viewerWebSocket,maxPayloadLength:256*1024},
+  const cert=process.env.MAO_EXECUTION_TEST_CERT,key=process.env.MAO_EXECUTION_TEST_KEY;
+  const server=Bun.serve({hostname:"127.0.0.1",port:0,...(cert&&key&&{tls:{cert:Bun.file(cert),key:Bun.file(key)}}),
+    websocket:{...viewerWebSocket,maxPayloadLength:256*1024},
     async fetch(request,listener) {
       if(new URL(request.url).pathname==="/api/node/v1/socket") return plane.upgrade(request,listener);
       if(new URL(request.url).pathname.startsWith("/api/node/v1/")) return plane.node(request);
@@ -167,7 +170,7 @@ async function setup() {
   const addProcess=async(name:string)=>{
     const {invitation}=await admin("hosts/invitations",{});
     const env={MAO_NODE_ROOT:join(root,name),MAO_NODE_NAME:name,PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,
-      TEMP:root,TMP:root};
+      TEMP:root,TMP:root,...(cert&&{NODE_EXTRA_CA_CERTS:cert})};
     const tool=join(import.meta.dir,"../../tools/execution-node.ts");
     const pair=Bun.spawn([process.execPath,"--no-env-file",tool,"pair",server.url.origin],
       {env:{...env,MAO_NODE_INVITATION:invitation},stdin:"ignore",stdout:"pipe",stderr:"inherit"});
@@ -291,4 +294,109 @@ test("authored Machine dispatch binds the approved host, keeps caller ownership 
     await expect(invoke("call-3")).rejects.toHaveProperty("code","EXECUTION_FENCED");
     expect(await plane.ledger.tasks()).toHaveLength(1);
   } finally {await close();}
+});
+
+test("three execution controllers share allocations and fence interrupted checkpoint handoff across authority epochs",{timeout:60_000},async()=>{
+  const dsn=process.env.MAO_EXECUTION_TEST_DSN;
+  if (dsn&&!/^(postgres|mysql):\/\/[^/]+@127\.0\.0\.1:\d+\/mao_execution_test$/.test(dsn)) throw new Error("Use an isolated loopback test database");
+  const memory=dsn?undefined:openDb();
+  const stores=Array.from({length:3},()=>memory??AsyncProviderStateDatabase.from(
+    dsn!.startsWith("mysql:")?new BunMysqlStateProvider({dsn}):new BunPostgresStateProvider({dsn})));
+  const clock=new FakeClock();
+  const commands=stores.map(db=>new CommandLedger(db));
+  let rejectReceipt=false;
+  const create=(i:number,ledger:CommandLedger)=>new ExecutionLedger({db:stores[i],mode:"ha",hostId:"control-"+i,clock,localCapacity:gpuCapacity(),
+    authorityEpoch:tx=>ledger.authority(tx), recordReceipt:async(db,record)=>{
+      await db.query("INSERT INTO receipt_test(id) VALUES(?)").run(record.spec.taskId);
+      if (rejectReceipt) throw new Error("simulated receipt failure");
+    }});
+  try {
+    const controllers=commands.map((item,i)=>create(i,item));
+    for(const [i,command] of commands.entries()) {await command.open();await controllers[i].start();}
+    const [first,second,third]=controllers;
+    let decisions=0;
+    const responses=await Promise.all(Array.from({length:1000},(_,index)=>commands[index%3].run({
+      requestId:"request-"+index,actor:"session-"+(index%100),scope:"factory",operation:"allocate",
+      input:{releaseId:"release-1"},intentId:"task-handoff",
+    },async context=>{
+      decisions++;
+      const result=await context.effect({kind:"delivery",target:"order-1",payload:{id:"task-handoff"}});
+      return {result};
+    })));
+    expect(decisions).toBe(1);
+    expect(responses.filter(r=>!r.replay)).toHaveLength(1);
+    expect(new Set(responses.map(r=>r.result)).size).toBe(1);
+    expect(await stores[0].query("SELECT effect_id FROM management_effects").all()).toHaveLength(1);
+    await stores[0].exec("CREATE TABLE receipt_test(id VARCHAR(192) PRIMARY KEY)");
+    const spec=task("handoff",{gpu:{count:1,minimumMemoryMiB:1}});
+    await Promise.all(controllers.map(controller=>controller.submit(spec)));
+    await Promise.all(controllers.map(controller=>controller.dispatch()));
+    expect(await first.tasks("allocated")).toHaveLength(1);
+    const initial=(await third.task(spec.taskId))!.authority!;
+    expect(initial.attempt).toBe(1);
+    await first.transition(initial,"accept");
+    await second.transition(initial,"start");
+    await third.seal(initial,1);
+    clock.advance(61);
+    await second.heartbeat(second.localOwner);
+    await third.heartbeat(third.localOwner);
+    await second.recover();
+    await second.dispatch();
+    const replacement=(await third.task(spec.taskId))!.authority!;
+    expect(replacement.hostId).not.toBe(initial.hostId);
+    expect(replacement.fencingToken).toBeGreaterThan(initial.fencingToken);
+    await expect(first.transition(initial,"renew")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await second.transition(replacement,"accept");
+    await second.adopt(replacement);
+    await second.transition(replacement,"start");
+    const epoch=(await commands[2].status()).epoch;
+    await commands[2].freeze(epoch);
+    await expect(first.transition(replacement,"commit")).rejects.toHaveProperty("code","MANAGEMENT_FENCED");
+    await commands[2].activateNewAuthority(epoch,{continuityVerified:true,oldWriterIsolated:true});
+    const reboot=new CommandLedger(stores[2]);
+    await reboot.open();
+    const fresh=create(2,reboot);
+    await fresh.start();
+    await fresh.recover();
+    expect((await fresh.hosts()).filter(item=>item.state==="ready").map(item=>item.hostId)).toEqual(["control-2"]);
+    await expect(second.dispatch()).rejects.toHaveProperty("code","MANAGEMENT_FENCED");
+    await fresh.dispatch();
+    const final=(await fresh.task(spec.taskId))!.authority!;
+    expect(final.authorityEpoch).not.toBe(epoch);
+    expect(final.fencingToken).toBeGreaterThan(replacement.fencingToken);
+    await expect(fresh.transition(replacement,"complete",hash("receipt"))).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await fresh.transition(final,"accept");
+    expect((await fresh.adopt(final)).checkpoint?.completed).toBe(1);
+    await fresh.transition(final,"start");
+    await fresh.transition(final,"commit");
+    await fresh.transition(final,"stage",hash("receipt"));
+    rejectReceipt=true;
+    await expect(fresh.transition(final,"complete",hash("receipt"))).rejects.toThrow("simulated receipt failure");
+    expect((await fresh.task(spec.taskId))!.state).toBe("committing");
+    expect(await stores[2].query("SELECT * FROM receipt_test").all()).toHaveLength(0);
+    rejectReceipt=false;
+    await fresh.transition(final,"complete",hash("receipt"));
+    await fresh.transition(final,"complete",hash("receipt"));
+    expect(await stores[2].query("SELECT * FROM receipt_test").all()).toHaveLength(1);
+  } finally {for(const db of new Set(stores)) await db.close();}
+});
+
+test("cancellation reserves exclusive slots until the assigned worker acknowledges shutdown",async()=>{
+  const db=openDb();
+  try {
+    const ledger=new ExecutionLedger({db,localCapacity:gpuCapacity()});
+    await ledger.start();
+    const gpu={count:1,minimumMemoryMiB:1000};
+    await ledger.submit(task("first",{gpu}));
+    const first=await enter(ledger,"first");
+    expect((await ledger.control("first","cancel")).state).toBe("cancelling");
+    await expect(ledger.transition(first,"commit")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await ledger.submit(task("other",{gpu}));
+    await ledger.dispatch();
+    expect((await ledger.task("other"))?.state).toBe("queued");
+    expect((await ledger.stopped(first)).state).toBe("cancelled");
+    const other=await enter(ledger,"other");
+    expect(other.fencingToken).toBeGreaterThan(first.fencingToken);
+    await expect(ledger.stopped({...other,allocationId:first.allocationId})).rejects.toHaveProperty("code","EXECUTION_FENCED");
+  } finally {await db.close();}
 });

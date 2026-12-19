@@ -66,7 +66,7 @@ export type ExecutionSpec = {
   operation: { kind:"verify" } | { kind:"machine"; entrypoint:string };
 };
 export type TaskState = "queued" | "allocated" | "preparing" | "running" | "committing" | "completed" |
-  "paused" | "pausing" | "cancelled" | "failed" | "result_unknown" | "host_bound" | "conflict";
+  "paused" | "pausing" | "cancelling" | "cancelled" | "failed" | "result_unknown" | "host_bound" | "conflict";
 export type Owner = {
   authorityEpoch:string; hostId:string; nodeId:string; nodeGeneration:number; connectionGeneration:number; grantVersion:number;
 };
@@ -83,7 +83,7 @@ export type Checkpoint = {
   completed:number; sourceAllocationId:string; sourceGeneration:number; sealedAt:number;
   digest:string; status:"sealed"|"adopted"; adoptedBy?:string;
 };
-export const assigned: TaskState[] = ["allocated","preparing","running","pausing","committing"];
+export const assigned: TaskState[] = ["allocated","preparing","running","pausing","committing","cancelling"];
 export const terminal: TaskState[] = ["cancelled","failed","completed","result_unknown"];
 
 export function localCapacity(): Capacity {

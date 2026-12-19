@@ -127,7 +127,9 @@ export class ExecutionNode {
             requireExecution(task.authority?.hostId===auth.owner.hostId&&task.authority.nodeId===this.nodeId&&
               task.authority.connectionGeneration===auth.owner.connectionGeneration&&task.authority.authorityEpoch===auth.owner.authorityEpoch);
             void worker.offer(task).catch(()=>undefined);
-          } else if (frame.type==="cancel"&&record(frame.payload)) worker.cancel(executionId(frame.payload.allocationId));
+          } else if (frame.type==="cancel"&&record(frame.payload)) {
+            void worker.cancel(frame.payload as ExecutionAuthority).catch(()=>undefined);
+          }
           else {
             const promise=pending.get(id);
             if (!promise) return;
