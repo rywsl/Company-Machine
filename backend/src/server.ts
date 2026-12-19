@@ -3443,7 +3443,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!constitutionHuman && !(constitutionInbox && request.method === "POST")) return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
       const input = await readJson(request);
       const source = typeof input.source === "string" ? input.source : "";
-      const summary = typeof input.summary === "string" && input.summary.trim() ? redactText(input.summary.trim()).slice(0, 300) : "宪法 MRL 修订草案";
+      const summary = typeof input.summary === "string" ? redactText(input.summary.trim()).slice(0, 300) : undefined;
       try {
         const current = constitutionView(storageRoot, store.getPlatformRecord(constitutionActiveKey));
         const origin = constitutionInbox ? constitutionProposalOrigin(store.getPlatformRecord(constitutionDraftKey)?.value, constitutionInbox, source, current) : { initiator: constitutionHuman! };

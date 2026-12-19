@@ -26,6 +26,8 @@ const actionCopy = {
   "申请类型 change_policy": ["Request to change policy", "ポリシー変更の申請", "정책 변경 요청", "Demande de changement de politique", "Antrag auf Richtlinienänderung", "Solicitud de cambio de política", "Solicitação de mudança de política", "Запрос на изменение политики"],
   "申请类型 other": ["Other request", "その他の申請", "기타 요청", "Autre demande", "Sonstiger Antrag", "Otra solicitud", "Outra solicitação", "Другой запрос"],
   "确认签署宪法 MRL 修订草案": ["Confirm and sign the MRL constitution amendment", "MRL 基本規約改定案を確認して署名", "MRL 기본 규약 개정안 확인 및 서명", "Confirmer et signer le projet de modification de la charte MRL", "MRL-Satzungsänderung bestätigen und unterzeichnen", "Confirmar y firmar la reforma de la carta MRL", "Confirmar e assinar a alteração do estatuto MRL", "Подтвердить и подписать проект изменения устава MRL"],
+  "宪法 MRL 修订草案": ["Draft MRL constitution amendment", "MRL 基本規約改定案", "MRL 기본 규약 개정안", "Projet de modification de la charte MRL", "Entwurf einer MRL-Satzungsänderung", "Proyecto de reforma de la carta MRL", "Proposta de alteração do estatuto MRL", "Проект изменения устава MRL"],
+  "厂长提交宪法 MRL 修订草案": ["Foreman submitted a draft MRL constitution amendment", "Foreman が MRL 基本規約改定案を提出しました", "Foreman이 MRL 기본 규약 개정안을 제출했습니다", "Le Foreman a soumis un projet de modification de la charte MRL", "Der Foreman hat eine MRL-Satzungsänderung vorgeschlagen", "El Foreman presentó un proyecto de reforma de la carta MRL", "O Foreman apresentou uma proposta de alteração do estatuto MRL", "Foreman представил проект изменения устава MRL"],
   "已通过 MRL 静态检查（{0} 条规则，{1} 项数值上限）。": ["MRL static checks passed. Rules ({0}), numeric limits ({1}).", "MRL 静的検査に合格しました（ルール {0} 件、数値上限 {1} 件）。", "MRL 정적 검사를 통과했습니다(규칙 {0}개, 수치 한도 {1}개).", "Contrôles statiques MRL réussis. Règles ({0}), plafonds numériques ({1}).", "Statische MRL-Prüfung bestanden. Regeln ({0}), Zahlengrenzen ({1}).", "Comprobación estática de MRL superada. Reglas ({0}), límites numéricos ({1}).", "Verificação estática de MRL aprovada. Regras ({0}), limites numéricos ({1}).", "Статическая проверка MRL пройдена. Правила ({0}), числовые ограничения ({1})."],
   "已上传本地项目（{0} 个文件）": ["Local project uploaded. Files ({0})", "ローカルプロジェクトをアップロードしました（ファイル {0} 件）", "로컬 프로젝트 업로드 완료(파일 {0}개)", "Projet local envoyé. Fichiers ({0})", "Lokales Projekt hochgeladen. Dateien ({0})", "Proyecto local subido. Archivos ({0})", "Projeto local enviado. Arquivos ({0})", "Локальный проект загружен. Файлы ({0})"],
 } satisfies Record<string, Translations>;
@@ -110,6 +112,8 @@ export function actionMessages(card: HumanActionCard, locale: Locale): CardField
       break;
     case "constitution_proposal":
       match("title", "确认签署宪法 MRL 修订草案");
+      if (payload.summary_template === "foreman") match("summary", "厂长提交宪法 MRL 修订草案");
+      if (payload.summary_template === "proposal") match("summary", "宪法 MRL 修订草案");
       if (typeof payload.rules === "number" && Array.isArray(payload.limits)) {
         match("detail", "已通过 MRL 静态检查（{0} 条规则，{1} 项数值上限）。", payload.rules, payload.limits.length);
       }

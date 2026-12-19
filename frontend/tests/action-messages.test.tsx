@@ -66,6 +66,14 @@ test("action message recognition requires matching kinds, complete templates and
     detail: "已通过 MRL 静态检查（2 条规则，1 项数值上限）。", payload: { rules: 2, limits: [1] } });
   expect(actionMessages(proposal, "en-US")).toMatchObject({ summary: proposal.summary, detail: "MRL static checks passed. Rules (2), numeric limits (1)." });
   expect(actionMessages({ ...proposal, payload: {} }, "en-US").detail).toBe(proposal.detail);
+  for (const [summary_template, summary] of [["foreman", "厂长提交宪法 MRL 修订草案"], ["proposal", "宪法 MRL 修订草案"]]) {
+    for (const locale of locales) {
+      expect(actionMessages({ ...proposal, summary }, locale).summary).toBe(summary);
+      const generated = { ...proposal, summary, payload: { ...proposal.payload, summary_template } };
+      expect(actionMessages(generated, locale).summary === summary).toBe(locale === "zh-CN");
+      expect(actionMessages({ ...generated, summary: "名称" }, locale).summary).toBe("名称");
+    }
+  }
 });
 
 test("project uploads localize only the generated file count receipt, leaving the conversation intact", () => {

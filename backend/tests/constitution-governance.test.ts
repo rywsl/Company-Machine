@@ -131,7 +131,10 @@ diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :
       const submitted = await call(base, "PUT", { source: compiled });
       expect(submitted.status).toBe(201);
       const proposal = await submitted.json();
-      const alternative = await (await call(base + "/proposals", "POST", { source: `${original.source}\nlimit("test_alternative_usd", 30).\n` })).json();
+      expect(proposal.card).toMatchObject({ summary: "宪法 MRL 修订草案", payload: { summary_template: "proposal" } });
+      const alternative = await (await call(base + "/proposals", "POST", { source: `${original.source}\nlimit("test_alternative_usd", 30).\n`, summary: "宪法 MRL 修订草案" })).json();
+      expect(alternative.card.summary).toBe("宪法 MRL 修订草案");
+      expect(alternative.card.payload.summary_template).toBeUndefined();
       expect(await view()).toMatchObject({ digest: original.digest });
       expect((await call(card(proposal.id, "claim"), "POST", {}, "agent-fixture")).status).toBe(403);
       const [claimed, other] = await Promise.all([proposal.id, alternative.id].map(async id => (await call(card(id, "claim"), "POST", { by: "caller-supplied" })).json()));
@@ -169,6 +172,7 @@ diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :
       const inboxId = await submit(change);
       expect(mailboxReplies.slice(2)).toMatchObject([{ ok: false }, { ok: true }, { ok: true }]);
       const candidate = (await store.listHumanActionCards()).find(item => item.kind === "constitution_proposal" && item.sourceRef === inboxId)!;
+      expect(candidate).toMatchObject({ summary: "厂长提交宪法 MRL 修订草案", payload: { summary_template: "foreman" } });
       expect(candidate.payload.source).toBe(source);
       expect(candidate.payload.natural_text).toBe(naturalText);
       expect((await dashboard()).constitution.naturalText).toContain("25 美元");
