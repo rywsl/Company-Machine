@@ -49,7 +49,7 @@ import { authoredProjectPublication, authoredProjectSourceReceipt, type Authored
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
-import { acceptsConversation, activeConversation, conversationId, conversationKey, foremanSessionsSchema, foremanSessionIndex, lockConversationTurn, pendingConversationScope, retiredQuestion, reviewScope, type Conversation } from "./foreman-sessions";
+import { acceptsConversation, activeConversation, conversationId, conversationKey, excludeConversationCards, foremanSessionsSchema, foremanSessionIndex, lockConversationTurn, pendingConversationScope, retiredQuestion, reviewScope, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { archivePublicationSchema } from "./archive-publications";
 import { archiveInstallationSchema } from "./archive-installation-schema";
@@ -3020,19 +3020,20 @@ export class AsyncBusinessStore {
     }
   }
 
-  async listWorkbenchCards() {
+  async listWorkbenchCards(excludeSessions = false) {
+    const visible = visibleActionCard + (excludeSessions ? excludeConversationCards : "");
     const rows = await this.db.query(`SELECT * FROM human_action_cards
-      WHERE ${visibleActionCard} AND (${activeActionSql} OR id IN (SELECT id FROM
-        (SELECT id FROM human_action_cards WHERE ${visibleActionCard} ORDER BY created_at DESC,id DESC LIMIT 100) AS recent))
+      WHERE ${visible} AND (${activeActionSql} OR id IN (SELECT id FROM
+        (SELECT id FROM human_action_cards WHERE ${visible} ORDER BY created_at DESC,id DESC LIMIT 100) AS recent))
       ORDER BY created_at DESC,id DESC`).all();
     return rows.map((row: any) => this.humanActionCardFromRow(row));
   }
 
-  async listHumanActionCards(limit = 100, businessSystemId?: string, projectId?: string): Promise<HumanActionCard[]> {
+  async listHumanActionCards(limit = 100, businessSystemId?: string, projectId?: string, excludeSessions = false): Promise<HumanActionCard[]> {
     const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
     const bySystem = businessSystemId === undefined ? "" : " AND business_system_id=?";
     const byProject = projectId === undefined ? "" : " AND project_id=?";
-    const rows = await this.db.query(`SELECT * FROM human_action_cards WHERE ${visibleActionCard}${bySystem}${byProject}
+    const rows = await this.db.query(`SELECT * FROM human_action_cards WHERE ${visibleActionCard}${bySystem}${byProject}${excludeSessions ? excludeConversationCards : ""}
       ORDER BY created_at DESC,id DESC LIMIT ?`).all(...(businessSystemId === undefined ? [] : [businessSystemId]),
         ...(projectId === undefined ? [] : [projectId]), bounded);
     return rows.map((row: any) => this.humanActionCardFromRow(row));

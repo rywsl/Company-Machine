@@ -9,6 +9,7 @@
 - 实现：`backend/src/foreman-sessions.ts#createForemanConversation`
 - 实现：`backend/src/foreman-sessions.ts#insertArbitrationSession`
 - 实现：`backend/src/foreman-sessions.ts#lockConversationTurn`
+- 实现：`backend/src/foreman-sessions.ts#runInConversationOrder`
 - 实现：`backend/src/foreman-sessions.ts#foremanDirectories`
 - 实现：`backend/src/foreman-session-routes.ts#handleForemanSessions`
 - 实现：`backend/src/foreman-session-routes.ts#checkConversationTarget`
@@ -84,6 +85,8 @@
 
 暂停具名会话时允许已领取轮次完成，恢复时派发排队轮次。有未处理的轮次或计划时拒绝关闭。关闭保留历史。旧数据的会话列为空，继续沿用默认对话。默认对话重置不清理具名会话的游标。
 
+具名会话的轮次、回复、未决卡片、计划和事件仅对管理员可见。项目或业务授权不授予读取或控制具名轮次的权限。通用工作台、日志、实时事件和操作接口沿用相同限制。具名消息不转发到旧版邮箱。派发通知乱序时，协调器只按持久化队列顺序处理到目标轮次。遇到阻塞的队首即退出，跨进程领取仍须通过会话事务校验。
+
 管理帮助按九种语言分别生成说明和参数示例。语言只影响供人和模型阅读的部分，操作名、字段名、访问范围、调用效果和授权条件保持一致。缓存以完整语言标识区分。
 
 同步、异步厂长共用[角色提示词](prompts.md)。协调器以执行、计划或结果通知模式和当前邮箱、挂载、容器、工作区等事实选择契约。任务按布局组合历史记录、当前来信、项目、来源、系统摘要、已有决定和原问题。计划和结果通知各自保留只读边界。工具帮助、参数示例和研究失败后的下一步指引按提示词语言渲染，授权和字段校验仍在邮箱内执行。
@@ -128,6 +131,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 ## 7. 验收测试
 
 - 验收：`backend/tests/foreman.test.ts#named Foreman sessions isolate history, cursors and parallel work under one profile`
+- 验收：`backend/tests/foreman.test.ts#named Foreman sessions drain reversed dispatches in durable order without running later turns`
+- 验收：`backend/tests/foreman-cancelled.test.ts#named Foreman turns remain private across scoped chat, events, actions and controls`
 - 验收：`backend/tests/foreman.test.ts#arbitration mailboxes inspect only their own candidates and record one advisory decision`
 - 验收：`backend/tests/async-coordinators.test.ts#one hundred named Foreman sessions keep ordered claims and fenced cursors across two stores`
 - 验收：`backend/tests/management-capabilities.test.ts#management help and examples use all nine prompt locales without changing operation arguments`

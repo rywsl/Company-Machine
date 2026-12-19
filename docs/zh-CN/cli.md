@@ -56,6 +56,8 @@ bun run factory archive --help
 
 管理员向 `POST /api/v1/foreman/sessions` 提交 `{"name":"业务开发"}`，保存响应里的 `id`。可选的 `business_system_id` 和 `project_id` 在创建时固定。向 `POST /api/web/talk` 发送 `text`、`foreman_session_id` 及相同的业务范围。省略会话 ID 时沿用默认对话。
 
+具名会话按入队顺序运行。只有管理员可查看和控制具名会话中的消息、计划和待办。持有同一项目或业务授权的成员仍可按原权限使用默认对话。
+
 通过 `GET /api/v1/foreman/sessions` 查看列表，追加 `/{id}` 查看历史。向 `/{id}/pause`、`/{id}/resume`、`/{id}/close` 发送 POST 请求可暂停派发、恢复或关闭。暂停时运行中的任务可完成。关闭前需先处理未结轮次和计划。向 `/{id}/plan-mode` 提交 `{"enabled":true}` 只改变该会话。裁决会话由系统建立，不能直接发送聊天消息。
 
 ## 工位中断核对 API

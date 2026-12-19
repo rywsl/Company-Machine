@@ -58,7 +58,7 @@ import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
-import { acceptsConversation, activeConversation, conversationId, conversationKey, foremanSessionsSchema, foremanSessionIndex, pendingConversationScope, retiredQuestion, reviewScope, syncConversationAvailable, type Conversation } from "./foreman-sessions";
+import { acceptsConversation, activeConversation, conversationId, conversationKey, excludeConversationCards, foremanSessionsSchema, foremanSessionIndex, pendingConversationScope, retiredQuestion, reviewScope, syncConversationAvailable, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { authoredMachineStateSchema } from "./authored-machine-state";
 import { boundBrowser, insertReview, pendingExecution, pendingReview, pendingUnitCalls, recoveryHolds, recoveryReview, unitRecoveryHold, type RecoveryCall } from "./unit-recovery";
@@ -254,7 +254,11 @@ export class SqliteStore {
       this.db.exec("PRAGMA busy_timeout = 5000");
       this.db.exec("PRAGMA journal_mode = WAL");
     }
-    this.init();
+    // Commit local schema creation and backfills as one WAL write. Retain provider-owned boundaries.
+    if (!options.database && dbPath!==":memory:") {
+      try { this.db.transaction(()=>this.init()).immediate(); }
+      catch (error) { this.db.close(); throw error; }
+    } else this.init();
     this.bridgeLegacy = dbPath === legacyPath && /factory\.db$/i.test(dbPath.replaceAll("\\", "/"));
     if (dbPath === legacyPath) return;
     try {
@@ -3965,7 +3969,8 @@ export class SqliteStore {
         }
       }
       const message = this.addTalkMessage(input);
-      this.bridgeHumanTalk(message.id, message.body, "human");
+      // The legacy mailbox cannot express a private conversation or its claim fence.
+      if (!id) this.bridgeHumanTalk(message.id, message.body, "human");
       const envelope = this.queueForemanMessage(message.id, message.body, "queued", id);
       if (attachmentDigest) this.setPlatformRecord(attachmentKey(envelope.id), addAttachment(attachmentDigest));
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
@@ -4737,19 +4742,20 @@ export class SqliteStore {
     }
   }
 
-  listWorkbenchCards() {
+  listWorkbenchCards(excludeSessions = false) {
+    const visible = visibleActionCard + (excludeSessions ? excludeConversationCards : "");
     const rows = this.db.query(`SELECT * FROM human_action_cards
-      WHERE ${visibleActionCard} AND (${activeActionSql} OR id IN (SELECT id FROM
-        (SELECT id FROM human_action_cards WHERE ${visibleActionCard} ORDER BY created_at DESC,id DESC LIMIT 100) AS recent))
+      WHERE ${visible} AND (${activeActionSql} OR id IN (SELECT id FROM
+        (SELECT id FROM human_action_cards WHERE ${visible} ORDER BY created_at DESC,id DESC LIMIT 100) AS recent))
       ORDER BY created_at DESC,id DESC`).all();
     return rows.map((row: any) => this.humanActionCardFromRow(row));
   }
 
-  listHumanActionCards(limit = 100, businessSystemId?: string, projectId?: string): HumanActionCard[] {
+  listHumanActionCards(limit = 100, businessSystemId?: string, projectId?: string, excludeSessions = false): HumanActionCard[] {
     const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
     const bySystem = businessSystemId === undefined ? "" : " AND business_system_id=?";
     const byProject = projectId === undefined ? "" : " AND project_id=?";
-    const rows = this.db.query(`SELECT * FROM human_action_cards WHERE ${visibleActionCard}${bySystem}${byProject}
+    const rows = this.db.query(`SELECT * FROM human_action_cards WHERE ${visibleActionCard}${bySystem}${byProject}${excludeSessions ? excludeConversationCards : ""}
       ORDER BY created_at DESC,id DESC LIMIT ?`).all(...(businessSystemId === undefined ? [] : [businessSystemId]),
         ...(projectId === undefined ? [] : [projectId]), bounded);
     return rows.map((row: any) => this.humanActionCardFromRow(row));

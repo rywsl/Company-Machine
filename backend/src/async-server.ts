@@ -1103,6 +1103,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
       }
       const visibleTalk = async (message: { metadata: Record<string, unknown> }, fromLogPage = false) => {
+        if (message.metadata.foreman_session_id && principal?.role !== "admin") return false;
         const projectId = typeof message.metadata.project_id === "string" ? message.metadata.project_id : undefined;
         const systemId = typeof message.metadata.business_system_id === "string" ? message.metadata.business_system_id
           : webSystemFilter && projectId ? (await (fromLogPage ? eventProject(projectId) : business.getProject(projectId)))?.businessSystemId : undefined;
@@ -1147,13 +1148,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return await visibleAsyncSystem(link.sourceSystemId) && await visibleAsyncSystem(link.targetSystemId);
         }
         const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
-        if (event.type.startsWith("foreman.message.") || event.type.startsWith("foreman.session.") || event.type === "foreman.mailbox.op" || event.type === "foreman.reply.delta") {
+        if (event.type.startsWith("foreman.message.") || event.type.startsWith("foreman.session.") || event.type === "foreman.mailbox.op"
+          || event.type === "foreman.reply.delta" || event.type === "foreman.plan.updated") {
           const inboxId = data.inboxId ?? data.inbox_id ?? data.id;
           if (!streamingEvents && typeof inboxId === "string") return cachedTurnAccess(inboxId);
           const envelope = typeof inboxId === "string" ? await business.getForemanMessage(inboxId) : undefined;
           return Boolean(envelope && await visibleForeman(envelope));
         }
         const metadata = data.metadata && typeof data.metadata === "object" ? data.metadata as Record<string, unknown> : {};
+        if (metadata.foreman_session_id && principal?.role !== "admin") return false;
         const projectRef = data.project_id ?? data.projectId ?? metadata.project_id;
         const projectId = typeof projectRef === "string" ? projectRef : undefined;
         const eventSystem = data.business_system_id ?? data.businessSystemId ?? metadata.business_system_id;
@@ -1464,7 +1467,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             && (hasWholeSystemScope(String(item.businessSystemId)) || typeof item.projectId === "string" && visibleProjectIds.has(item.projectId)))),
           business.listHarnessProfiles(), business.listSecretRequests().then((items) => items.filter((item) => visibleProjectIds.has(item.projectId))),
           business.listForemanInbox(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleForeman(item) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item))),
-          business.listWorkbenchCards().then((items) => items.filter((item) => !item.businessSystemId || systems.some((system) => system.id === item.businessSystemId) && (!item.projectId || visibleProjectIds.has(item.projectId)))),
+          business.listWorkbenchCards(principal?.role !== "admin").then((items) => items.filter((item) => !item.businessSystemId || systems.some((system) => system.id === item.businessSystemId) && (!item.projectId || visibleProjectIds.has(item.projectId)))),
           dashboardRuns([...systemIds], [...visibleProjectIds]),
         ]);
         const { signals, exceptions } = await operatorAttention(business.db, recentSignals, Number(runStatus.failed ?? 0));
@@ -2850,7 +2853,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!current) return response({ error: "厂长轮次不存在" }, 404);
         const message = await business.getTalkMessage(current.messageId);
         const systemId = typeof message?.metadata?.business_system_id === "string" ? message.metadata.business_system_id : undefined;
-        if (systemId && !hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该厂长轮次权限" }, 403);
+        if (!message || !await visibleTalk(message) || systemId && !hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该厂长轮次权限" }, 403);
         const next = foremanPause[2] === "pause" ? await business.pauseForemanMessage(inboxId) : await business.resumeForemanMessage(inboxId);
         if (!next) return response({ error: "厂长轮次不存在" }, 404);
         if (foremanPause[2] === "pause") void Promise.resolve().then(() => dispatchers.cancelForeman?.(inboxId)).catch(() => undefined);
@@ -3045,7 +3048,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
        }
        const humanActionEvidencePath = url.pathname.match(/^\/api\/(?:async|v1)\/human-actions\/([^/]+)\/evidence$/);
        if (humanActionEvidencePath && method === "GET") {
-         const card = (await business.listHumanActionCards(500)).find((item) => item.id === id(humanActionEvidencePath[1]));
+         const card = (await business.listHumanActionCards(500, undefined, undefined, principal?.role !== "admin")).find((item) => item.id === id(humanActionEvidencePath[1]));
          if (!card) return response({ error: "human action card was not found" }, 404);
          if (card.businessSystemId && !(await visibleAsyncSystem(card.businessSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
          const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : undefined;
@@ -3066,7 +3069,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
        }
        const humanActionPath = url.pathname.match(/^\/api\/(?:async|v1)\/human-actions(?:\/([^/]+)\/(claim|answer|cancel))?$/);
        if (humanActionPath && method === "GET" && !humanActionPath[1]) {
-         const items = await business.listHumanActionCards(listLimit(url.searchParams.get("limit")));
+         const items = await business.listHumanActionCards(listLimit(url.searchParams.get("limit")), undefined, undefined, principal?.role !== "admin");
          return response({ items: (await Promise.all(items.map(async (item) => {
            if (item.businessSystemId && !(await visibleAsyncSystem(item.businessSystemId))) return undefined;
            if (item.projectId && !(await visibleAsyncProject(item.projectId))) return undefined;
@@ -3074,7 +3077,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          }))).filter((item): item is NonNullable<typeof item> => Boolean(item)) });
        }
        if (humanActionPath && method === "POST" && humanActionPath[1]) {
-         const items = await business.listHumanActionCards(500);
+         const items = await business.listHumanActionCards(500, undefined, undefined, principal?.role !== "admin");
          const card = items.find((item) => item.id === id(humanActionPath[1]));
          if (!card) return response({ error: "human action card was not found" }, 404);
          const uploadCard = isProjectUploadCard(card);

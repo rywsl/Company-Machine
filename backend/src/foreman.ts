@@ -1,7 +1,7 @@
 import { foremanNotice } from "./foreman-resource-reply";
 import { renderPrompt } from "./prompt-library";
 import { composeForemanTask, foremanContract } from "./prompt-composition";
-import { conversationId, conversationProfile, foremanDirectories } from "./foreman-sessions";
+import { conversationId, conversationProfile, foremanDirectories, runInConversationOrder } from "./foreman-sessions";
 import { arbitrationMailbox, type ArbitrationLedger } from "./foreman-arbitration";
 import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
@@ -105,9 +105,10 @@ export class ForemanCoordinator {
     const profile = this.options.store.listHarnessProfiles().find((item) => item.role === "foreman");
     const envelope = this.options.store.getForemanMessage(id);
     const session = envelope && conversationId(this.options.store.talkMessageMetadata(envelope.messageId));
-    const serializedProfile = session ?? profile?.id;
+    const serializedProfile = session ? "session:" + session : profile && "profile:" + profile.id;
     const prior = serializedProfile ? this.profileTails.get(serializedProfile) : undefined;
-    const work = (prior ?? Promise.resolve()).then(() => this.run(id)).finally(() => {
+    const work = (prior ?? Promise.resolve()).then(() => session
+      ? runInConversationOrder(this.options.store.db, session, id, next => this.run(next)) : this.run(id)).finally(() => {
       this.active.delete(id);
       if (serializedProfile && this.profileTails.get(serializedProfile) === tail) this.profileTails.delete(serializedProfile);
     });

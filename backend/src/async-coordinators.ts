@@ -39,7 +39,7 @@ import { foremanConstitutionPrompt, promptText } from "./prompt-catalog";
 import { constitutionDraftKey } from "./constitution-governance";
 import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
-import { conversationId, conversationProfile, foremanDirectories } from "./foreman-sessions";
+import { conversationId, conversationProfile, foremanDirectories, runInConversationOrder } from "./foreman-sessions";
 import { arbitrationMailbox, type ArbitrationLedger } from "./foreman-arbitration";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepositoryAsync } from "./project-registration";
 import { adoptForemanCheckouts, projectSourceRoot, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
@@ -353,8 +353,14 @@ export class AsyncForemanCoordinator {
       const projectId = typeof metadata?.project_id === "string" ? metadata.project_id : undefined;
       const systemId = typeof metadata?.business_system_id === "string" ? metadata.business_system_id
         : projectId ? (await store.getProject(projectId))?.businessSystemId : undefined;
-      const scope = conversationId(metadata) ?? JSON.stringify([systemId, projectId]);
-      const run = (this.scopeTails.get(scope) ?? Promise.resolve()).then(() => this.run(id, message, systemId, projectId));
+      const session = conversationId(metadata);
+      const scope = session ?? JSON.stringify([systemId, projectId]);
+      const run = (this.scopeTails.get(scope) ?? Promise.resolve()).then(() => session
+        ? runInConversationOrder(store.db, session, id, async next => {
+          const current = await store.getForemanMessage(next);
+          const source = current && await store.getTalkMessage(current.messageId);
+          if (source && conversationId(source.metadata) === session) await this.run(next, source, systemId, projectId);
+        }) : this.run(id, message, systemId, projectId));
       const tail = run.catch(() => undefined).finally(() => {
         if (this.scopeTails.get(scope) === tail) this.scopeTails.delete(scope);
       });

@@ -16,6 +16,103 @@ type Page = { items: Array<{ foremanTurn: ForemanEnvelope; message: TalkMessage;
 type Retry = { foremanTurn: ForemanEnvelope; message: TalkMessage; duplicate: boolean };
 const path = "/api/web/foreman/cancelled";
 
+test("named Foreman turns remain private across scoped chat, events, actions and controls", { timeout: 30_000 }, async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-private-"));
+    const previousScopes = process.env.MAO_AUTH_SCOPES_JSON;
+    const previousCsrf = process.env.MAO_CSRF_TOKEN;
+    const dbPath = join(root, "factory.db");
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath, legacyPath: dbPath, dispatchWork: false }) : undefined;
+    const app = sync ?? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} });
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "Visible" });
+      const project = "createProject" in store ? await store.createProject({ name: "Project", businessSystemId: system.id })
+        : await store.createIntake({ name: "Project", business_system_id: system.id });
+      const scope = { business_system_id: system.id, project_id: project.id };
+      sync?.store.db.exec(`
+        CREATE TABLE IF NOT EXISTS agents (name TEXT PRIMARY KEY,state TEXT,updated_at TEXT);
+        CREATE TABLE IF NOT EXISTS talk_messages (id TEXT PRIMARY KEY,role TEXT,kind TEXT,by_name TEXT,body TEXT,reply_state TEXT,
+          in_reply_to TEXT,card_type TEXT,ref_kind TEXT,ref_id TEXT,card TEXT,mailbox_id TEXT,created_at TEXT);
+        CREATE TABLE IF NOT EXISTS agent_messages (id TEXT PRIMARY KEY,agent TEXT,kind TEXT,source TEXT,body TEXT,state TEXT,
+          turn TEXT,attempts INTEGER,not_before TEXT,created_at TEXT,updated_at TEXT);`);
+      process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+        owner: { role: "foreman", projects: [project.id] },
+        reader: { role: "viewer", business_systems: [system.id] },
+        worker: { role: "operator", business_systems: [system.id] },
+        admin: { role: "admin" },
+      });
+      process.env.MAO_CSRF_TOKEN = "fixture-csrf";
+      const request = (api: string, actor = "admin", body?: object) => app.fetch(new Request("http://remote.example/api/" + api, {
+        method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(5000),
+        headers: { authorization: "Bearer " + actor, "x-mao-csrf": "fixture-csrf", "content-type": "application/json",
+          accept: api.startsWith("v1/events") ? "text/event-stream" : "application/json" },
+      }));
+      const created = await request("v1/foreman/sessions", "admin", { ...scope, name: "Private" });
+      expect(created.status).toBe(201);
+      const session = (await created.json()).id;
+      const metadata = { ...scope, foreman_session_id: session };
+      const { envelope: turn } = await store.enqueueForemanTalk({ body: "Private prompt", role: "user", metadata });
+      await store.claimForemanMessage(turn.id, "author");
+      await store.saveForemanPlan(turn.id, "author", { body: "Private plan", entries: [], status: "ready", nativeReview: false });
+      await store.appendEvent("foreman.reply.delta", { inboxId: turn.id, text: "Private reply", projectId: project.id });
+      await store.completeForemanMessage(turn.id, "author");
+      const card = await store.createHumanActionCard({ kind: "foreman_question", title: "Private question", summary: "Private summary",
+        sourceRef: turn.id, idempotencyKey: turn.id, businessSystemId: system.id, projectId: project.id });
+      const queued = (await store.enqueueForemanTalk({ body: "Private queued", role: "user", metadata })).envelope.id;
+      const cancelled = (await store.enqueueForemanTalk({ body: "Private cancelled", role: "user", metadata })).envelope.id;
+      if ("cancelForemanTurn" in store) store.cancelForemanTurn(cancelled, "queued");
+      else await store.cancelForemanMessage(cancelled);
+      await store.enqueueForemanTalk({ body: "Public prompt", role: "user", metadata: scope });
+      if (sync) {
+        const legacy = sync.store.db.query<{body: string}>("SELECT body FROM agent_messages WHERE kind='talk'").all();
+        expect(legacy.map(row => JSON.parse(row.body).text)).toEqual(["Public prompt"]);
+      }
+      expect(await (await request("v1/foreman/sessions/" + session)).text()).toContain("Private prompt");
+      expect(await (await request("v1/human-actions")).text()).toContain("Private question");
+      expect(await (await request("web/foreman/history")).text()).not.toContain("Private");
+      for (const actor of ["owner", "reader", "worker"]) {
+        for (const api of ["web/bootstrap", "web/foreman/history", "web/foreman/cancelled", "web/logs",
+          "web/foreman/timeline?inboxId=" + turn.id, "v1/human-actions", ...(actor === "owner" ? ["web/talk"] : [])]) {
+          const response = await request(api, actor);
+          expect(response.status).toBe(200);
+          const body = await response.text();
+          expect(body).not.toContain("Private");
+          expect(body).not.toContain(session);
+          if (api === "web/foreman/history" || api === "web/talk") expect(body).toContain("Public prompt");
+        }
+        const stream = await request("v1/events?event_types=talk.message.created,foreman.plan.updated,foreman.reply.delta", actor);
+        expect(stream.status).toBe(200);
+        const reader = stream.body!.getReader();
+        let events = "";
+        try {
+          while (!events.includes("Public prompt")) {
+            const frame = await reader.read();
+            if (frame.done) break;
+            events += new TextDecoder().decode(frame.value);
+          }
+        } finally { await reader.cancel(); }
+        expect(events).toContain("Public prompt");
+        expect(events).not.toContain("Private");
+        for (const action of ["pause", "resume", "cancel"]) {
+          expect((await request("v1/foreman/inbox/" + queued + "/" + action, actor, {})).status).toBe(403);
+        }
+        expect((await request("web/foreman/cancelled/" + cancelled + "/retry", actor, {})).status).toBe(403);
+        expect((await request("v1/human-actions/" + card.id + "/claim", actor, {})).ok).toBe(false);
+      }
+      expect((await store.getForemanMessage(queued))?.status).toBe("queued");
+      expect((await store.listHumanActionCards()).find(item => item.id === card.id)?.status).toBe("open");
+    } finally {
+      if (previousScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+      else process.env.MAO_AUTH_SCOPES_JSON = previousScopes;
+      if (previousCsrf === undefined) delete process.env.MAO_CSRF_TOKEN;
+      else process.env.MAO_CSRF_TOKEN = previousCsrf;
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
+});
+
 test("Foreman history pages all scoped conversations with their replies and linked plan execution", { timeout: 30_000 }, async () => {
   type History = Page["items"][number] & { messages: TalkMessage[]; plan?: ForemanPlan; executionTurn?: ForemanEnvelope };
   for (const mode of ["sync", "async"] as const) {

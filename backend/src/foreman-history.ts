@@ -33,7 +33,7 @@ export async function foremanHistoryPage(store: Store, limit: number, cursor: Hi
   const acceptSource = async (row: Source) => {
     const message = cancelledSource(row);
     if (!message) return false;
-    if (conversationId && message.metadata.foreman_session_id !== conversationId) return false;
+    if (message.metadata.foreman_session_id !== conversationId) return false;
     message.metadata.inbox_id = row.inbox_id;
     const key = JSON.stringify([message.metadata.business_system_id, message.metadata.project_id]);
     if (!permissions.has(key)) permissions.set(key, await visible(message));

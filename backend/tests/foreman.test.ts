@@ -12,11 +12,12 @@ import { foremanCredential } from "../src/foreman-credentials";
 import { FakeClock } from "../src/legacy/foundation";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { createAsyncApp } from "../src/async-server";
+import { AsyncForemanCoordinator } from "../src/async-coordinators";
 import { ForemanExperience } from "../src/foreman-experience";
 import { OperatorSkills } from "../src/operator-skills";
 import { readForemanTimeline } from "../src/foreman-timeline";
 import { checkConversationTarget } from "../src/foreman-session-routes";
-import { insertArbitrationSession } from "../src/foreman-sessions";
+import { createForemanConversation, insertArbitrationSession } from "../src/foreman-sessions";
 import type { MachineDevelopmentRecord } from "../src/machine-development";
 
 function fakeProcess(lines: string[]): OfficialProcess {
@@ -146,6 +147,44 @@ test("arbitration mailboxes inspect only their own candidates and record one adv
       await write(third, "new-competition");
       expect((await resources.conflicts())[0]).not.toHaveProperty("recommendation");
     } finally {
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+});
+
+test("named Foreman sessions drain reversed dispatches in durable order without running later turns", { timeout: 20_000 }, async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "mao-reverse-foreman-"));
+    const seen: string[][] = [];
+    const spawn: OfficialSpawn = async argv => {
+      const index = seen.push(argv);
+      return fakeProcess([JSON.stringify({ type: "result", result: "done", session_id: "cursor-" + index })]);
+    };
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root,
+      dispatchWork: false, foreman: { spawn } }) : undefined;
+    const asyncApp = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+      dispatchers: {} }) : undefined;
+    const app = (sync ?? asyncApp)!;
+    const coordinator = sync?.foreman ?? new AsyncForemanCoordinator({ store: await asyncApp!.store, spawn, foremanWorkspaceRoot: root });
+    try {
+      const store = await app.store;
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "session", baseUrl: "" });
+      const session = await createForemanConversation(store.db, store.timestamp(), "Ordered");
+      const enqueue = async (body: string) => (await store.enqueueForemanTalk({ body, metadata: { foreman_session_id: session } })).envelope.id;
+      const a = await enqueue("first-message");
+      const b = await enqueue("second-message");
+      const c = await enqueue("later-message");
+      await Promise.all([coordinator.dispatch(b), coordinator.dispatch(a), coordinator.dispatch(b)]);
+      expect(seen).toHaveLength(2);
+      expect(seen[0].at(-1)).toContain("first-message");
+      expect(seen[0].at(-1)).not.toContain("second-message");
+      expect(seen[1].at(-1)).toContain("second-message");
+      expect(seen[1]).toContain("cursor-1");
+      expect((await store.getForemanMessage(b))?.status).toBe("done");
+      expect((await store.getForemanMessage(c))?.status).toBe("queued");
+    } finally {
+      if (asyncApp) await coordinator.close();
       await app.shutdown();
       await rm(root, { recursive: true, force: true, maxRetries: 3 });
     }

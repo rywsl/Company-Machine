@@ -39,6 +39,8 @@ Common local commands open a factory in the current process. Keep the service ru
 
 As an administrator, post `{"name":"Development"}` to `/api/v1/foreman/sessions` and save the returned `id`. The optional `business_system_id` and `project_id` fix the scope at creation. Send `text`, `foreman_session_id` and that scope to `POST /api/web/talk`. Omit the session ID for the default conversation.
 
+Named sessions process turns in queue order. Only administrators can view or control their messages, plans and pending actions. Project and business grants retain their existing access to the default conversation.
+
 Use `GET /api/v1/foreman/sessions` to list sessions and append `/{id}` for history. POST to `/{id}/pause`, `/{id}/resume` or `/{id}/close` to control the queue. Pausing lets current work finish. Resolve outstanding turns and plans before closing. Post `{"enabled":true}` to `/{id}/plan-mode` to enable planning in one session. The system creates arbitration sessions and restricts their input to case work.
 
 ## Review interrupted work

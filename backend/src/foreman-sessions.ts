@@ -18,6 +18,8 @@ export const activeConversation = `(conversation_id IS NULL OR EXISTS (
   SELECT 1 FROM foreman_conversations c WHERE c.id=foreman_outbox.conversation_id AND c.status='active'))`;
 export const pendingConversationScope = `SELECT c.scope_key FROM foreman_outbox t
   JOIN foreman_conversations c ON c.id=t.conversation_id WHERE t.id=?`;
+export const excludeConversationCards = ` AND NOT EXISTS (SELECT 1 FROM foreman_outbox t
+  WHERE t.id=human_action_cards.source_ref AND t.conversation_id IS NOT NULL)`;
 export const retiredQuestion = `DELETE FROM foreman_decisions WHERE scope_key=? AND decision_key=? AND source_turn_id=? AND status='pending'`;
 
 export type Conversation = {
@@ -72,6 +74,26 @@ export function acceptsConversation(row: Conversation | null, system: unknown, p
 const claimOrder = `SELECT id FROM foreman_outbox WHERE conversation_id=?
   AND status IN ('queued','claimed','processing')
   ORDER BY CASE WHEN status='queued' THEN 1 ELSE 0 END,queue_seq,id LIMIT 1`;
+
+// Dispatch notifications can arrive out of order. Drain predecessors up to
+// this exact turn, without taking work added later or spinning on a blocked head.
+// The transactional claim still arbitrates races against other coordinators.
+export async function runInConversationOrder(db: Database, session: string, target: string, run: (id: string) => Promise<void>) {
+  const head = db.query<{ id: string }>(`SELECT t.id FROM foreman_outbox t
+    JOIN foreman_outbox requested ON requested.conversation_id=t.conversation_id
+    JOIN foreman_conversations c ON c.id=t.conversation_id
+    WHERE t.conversation_id=? AND c.status='active' AND requested.id=? AND requested.status='queued'
+      AND t.status='queued' AND (t.queue_seq,t.id)<=(requested.queue_seq,requested.id)
+    ORDER BY t.queue_seq,t.id LIMIT 1`);
+  let previous: string | undefined;
+  while (true) {
+    const next = (await head.get(session, target))?.id;
+    if (!next || previous === next) return;
+    await run(next);
+    if (next === target) return;
+    previous = next;
+  }
+}
 
 export function syncConversationAvailable(db: StateDatabase, inboxId: string) {
   const id = db.query<{ conversation_id: string | null }>("SELECT conversation_id FROM foreman_outbox WHERE id=?").get(inboxId)?.conversation_id;

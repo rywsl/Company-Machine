@@ -270,6 +270,7 @@ function webReadScope(url: URL, principal: AuthPrincipal | undefined, store: Sql
 
 function talkMetadataVisible(store: SqliteStore, metadata: Record<string, unknown>, principal: AuthPrincipal | undefined,
   systems: Set<string> | undefined, filter: WebReadScope) {
+  if (metadata.foreman_session_id && principal?.role !== "admin") return false;
   const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
   const systemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : projectId ? store.getProject(projectId)?.businessSystemId : undefined;
   if ((filter.projectId && projectId !== filter.projectId) || (filter.systemId && systemId !== filter.systemId)) return false;
@@ -389,6 +390,7 @@ function talkEnvelopeVisible(principal: AuthPrincipal, store: ProjectLookup & Pi
 }
 
 function envelopeMetadataVisible(principal: AuthPrincipal, store: ProjectLookup, metadata: Record<string, unknown>): boolean {
+  if (metadata.foreman_session_id && principal.role !== "admin") return false;
   const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
   if (projectId) return canAccessProject(principal, store, projectId);
   const systemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined;
@@ -2869,7 +2871,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const humanActionEvidencePath = url.pathname.match(/^\/api\/v1\/human-actions\/([^/]+)\/evidence$/);
     if (humanActionEvidencePath && request.method === "GET") {
-      const card = store.listHumanActionCards(500).find((item) => item.id === humanActionEvidencePath[1]);
+      const card = store.listHumanActionCards(500, undefined, undefined, principal?.role !== "admin").find((item) => item.id === humanActionEvidencePath[1]);
       if (!card) return response({ error: "human action card was not found" }, 404);
       if (principal?.scoped && card.businessSystemId && !canAccessSystem(principal, card.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
       const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : undefined;
@@ -2893,11 +2895,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const scope = webReadScope(url, principal, store);
       if (scope instanceof Response) return scope;
       const systems = visibleBusinessSystemIds(principal, store);
-      return response(store.listHumanActionCards(Number(url.searchParams.get("limit") ?? 100), scope.systemId, scope.projectId)
+      return response(store.listHumanActionCards(Number(url.searchParams.get("limit") ?? 100), scope.systemId, scope.projectId, principal?.role !== "admin")
         .filter((card) => !systems || !card.businessSystemId || systems.has(card.businessSystemId)));
     }
     if (humanActionPath && request.method === "POST" && humanActionPath[1]) {
-      const card = store.listHumanActionCards(500).find((item) => item.id === humanActionPath[1]);
+      const card = store.listHumanActionCards(500, undefined, undefined, principal?.role !== "admin").find((item) => item.id === humanActionPath[1]);
       if (!card) return response({ error: "human action card was not found" }, 404);
       const uploadCard = isProjectUploadCard(card);
       if (uploadCard ? !canManageProjectUpload(card, foremanMailboxRequests.has(request), principal)
@@ -4016,7 +4018,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const runtimeRevisionsView = visibleSystems.flatMap((systemId) => runtimeRevisions.list(systemId));
       const runtimeControls = visibleSystems.flatMap((systemId) => runtimeRevisions.controls(systemId));
       const recentSignals = visibleSystems.flatMap((systemId) => store.listOperatorSignals(systemId, 100));
-      const humanActionCards = store.listWorkbenchCards().filter((card) => !systems || !card.businessSystemId || systems.has(card.businessSystemId));
+      const humanActionCards = store.listWorkbenchCards(principal?.role !== "admin").filter((card) => !systems || !card.businessSystemId || systems.has(card.businessSystemId));
       const hiddenWorkareas = store.listBusinessSystems()
         .filter((system) => businessSystemHidden(system) && (!systems || systems.has(system.id)))
         .map((system) => ({ id: system.id, name: system.name, description: system.description, status: system.status, hidden: true }));
@@ -5094,11 +5096,19 @@ function scopedEventVisible(principal: AuthPrincipal, store: EventLookups, event
     if (typeof data.projectId === "string") return canAccessProject(principal, store, data.projectId);
     return typeof data.businessSystemId === "string" && canAccessSystem(principal, data.businessSystemId);
   }
+  if (rowObject(data.metadata).foreman_session_id) return false;
   const turnEvent = event.type.startsWith("foreman.message.") || event.type === "foreman.session.failed";
   if (turnEvent || principal.role === "foreman" && (event.type.startsWith("foreman.") || event.type.startsWith("talk.foreman."))) {
     const envelopeId = data.inboxId ?? data.inbox_id ?? (turnEvent ? data.id : undefined);
     const envelope = typeof envelopeId === "string" ? store.getForemanMessage(envelopeId) : undefined;
     return Boolean(envelope && talkEnvelopeVisible(principal, store, envelope));
+  }
+  if (event.type.startsWith("foreman.")) {
+    const id = data.inboxId ?? data.inbox_id;
+    if (typeof id === "string") {
+      const envelope = store.getForemanMessage(id);
+      if (!envelope || !talkEnvelopeVisible(principal, store, envelope)) return false;
+    }
   }
   const messageMetadata = data.metadata && typeof data.metadata === "object" && !Array.isArray(data.metadata) ? data.metadata as Record<string, unknown> : {};
   if (event.type === "talk.message.created" && typeof messageMetadata.project_id === "string") {
