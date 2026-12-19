@@ -243,6 +243,41 @@ test("lost webhook acknowledgements block retries until reconciliation and reuse
   await expect(send("next")).rejects.toMatchObject({code:"MANAGEMENT_WEBHOOK_REVOKED"});
 }));
 
+test("manual effect review binds the delivery and immutable proof and cannot settle Git or send again",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-effect-"));
+  const app=createApp({dbPath:":memory:",legacyPath:":memory:",storageRoot:root,dispatchWork:false});
+  try {
+    const {ledger,db,resources}=await app.management.start();
+    const now=new Date().toISOString();
+    await db.query("INSERT INTO deliveries(id,subscription_id,event_id,event_type,payload,status,attempts,created_at,updated_at,last_error) VALUES(?,?,?,?,?,?,?,?,?,?)")
+      .run("unit","sink","evt","run.created","{}","failed",1,now,now,"result_unknown");
+    const target="delivery:unit";
+    const effect=async(kind:string)=>{
+      const send={kind,target,payload:{event:"one"}};
+      const {result}=await ledger.run({...cmd,operation:kind,requestId:kind},async tx=>({result:await tx.effect(send)}));
+      const claim=await ledger.claimEffect(result,send,async()=>{});
+      await ledger.finishEffect(claim,"uncertain");
+      return (await db.query("SELECT * FROM management_effects WHERE effect_id=?").get(result))!;
+    };
+    const hook=await effect("webhook"),git=await effect("git.push");
+    const review=(id:string,data:unknown)=>app.fetch(new Request("http://localhost/api/v1/effects/"+id+"/reconcile",{
+      method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(data)}));
+    const input={state:"confirmed",requestId:"attest",target,specHash:hook.spec_hash,fence:hook.fence,
+      evidence:{reference:"receiver-42",conclusion:"Delivery seen in the recipient log"}};
+    for(const invalid of [{target:"delivery:other"},{fence:0},{specHash:"other"},{evidence:null,evidenceRef:"receipt:123"}])
+      expect((await review(hook.effect_id,{...input,...invalid})).status).toBe(409);
+    expect((await review(git.effect_id,input)).status).toBe(409);
+    const result=await (await review(hook.effect_id,input)).json() as {state:string;evidenceRef:string;replay:boolean};
+    expect(result).toMatchObject({state:"confirmed",replay:false});
+    expect(JSON.parse(new TextDecoder().decode(await resources.blob.get(result.evidenceRef.slice(6)))))
+      .toMatchObject({effectId:hook.effect_id,target,reference:"receiver-42",state:"confirmed"});
+    expect(await (await review(hook.effect_id,input)).json()).toMatchObject({replay:true,evidenceRef:result.evidenceRef});
+    expect((await review(hook.effect_id,{...input,requestId:"different",state:"failed"})).status).toBe(409);
+    expect(await db.query("SELECT status,attempts FROM deliveries WHERE id='unit'").get()).toEqual({status:"delivered",attempts:1});
+    expect(await db.query("SELECT state FROM management_effects WHERE effect_id=?").get(git.effect_id)).toMatchObject({state:"uncertain"});
+  } finally {await app.shutdown();rmSync(root,{recursive:true,force:true});}
+});
+
 test("maintenance freeze stops writes through both existing HTTP entrypoints",async()=>{
   for(const asyncMode of [false,true]){
     const root=mkdtempSync(join(tmpdir(),"mao-maintenance-"));

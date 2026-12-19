@@ -39,7 +39,7 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 ## 投递结果核对
 
 若接收端断开且响应无法确认，投递失败详情显示 `result_unknown`。先查看 `GET /api/v1/effects`，按投递 ID 和对端事件号核对。
-管理员取得证据后向 `POST /api/v1/effects/{effectId}/reconcile` 提交 state（confirmed 或 failed）和 evidenceRef。确认已送达的投递再次处理时复用结果，确认未生效后才可重新发起。
+在待办中核对外部操作，或先用 `GET /api/v1/effects?state=uncertain` 获取待核对项。对 Webhook 投递，管理员向 `POST /api/v1/effects/{effectId}/reconcile` 提交 requestId、state（confirmed 或 failed）、target、specHash、fence 与 evidence（reference、conclusion）。系统把操作标识、目标、载荷摘要、执行令牌和人工结论封存到 CAS，并校验摘要。人工结论需要依据接收方实际记录，系统无法代替接收方核实事实。确认未生效后仍须显式重试。Git 推送使用 `POST /api/v1/git/reconcile` 查询远端，不接受手工确认。
 核对前不会再次发送同一投递。仅凭超时或管理员希望重试，无法推断对端是否已生效。
 
 ## 备份与恢复

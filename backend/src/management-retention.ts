@@ -141,7 +141,9 @@ function legacyPins(db:Database,roots:Roots) {
   if(known.has("management_lineage"))for(const r of db.query("SELECT source_id,target_id FROM management_lineage").all()) {
     roots.optional("lineage",r.source_id);roots.optional("lineage",r.target_id);
   }
-  if(known.has("management_effects"))for(const r of db.query("SELECT result_ref FROM management_effects WHERE result_ref IS NOT NULL").all())roots.optional("evidence",r.result_ref);
+  if(known.has("management_effects"))for(const r of db.query("SELECT result_ref FROM management_effects WHERE result_ref IS NOT NULL").all()) {
+    if(typeof r.result_ref==="string" && r.result_ref.startsWith("cas://"))roots.keep("evidence",r.result_ref);
+  }
   if(known.has("management_intents"))for(const r of db.query("SELECT evidence FROM management_intents WHERE operation LIKE 'git.%'").all()) {
     try {roots.optional("history",JSON.parse(r.evidence).checks?.bundleRef);}
     catch {roots.issue("invalid_history");}

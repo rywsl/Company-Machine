@@ -1,9 +1,13 @@
 import { resolve } from "node:path";
 import type { UpgradeServer } from "./browser-socket";
 import { resolveUnitRecovery, pendingUnitRecovery } from "./unit-recovery-admin";
+import { reviewEffect } from "./effect-review";
 import { ExecutionPlane } from "./execution-plane";
 import { FactoryError } from "./legacy/errors";
 import { CommandLedger, rejectManagement, requiredId } from "./management-command";
+import type { SqliteStore } from "./db";
+import type { AsyncBusinessStore } from "./async-db";
+import { productionReleases, promoteProductionRelease } from "./production-releases";
 import { recordExecutionHistory } from "./production-lineage";
 import { ResourceManager } from "./management-resources";
 import type { BlobProvider, SecretProvider } from "./providers";
@@ -11,6 +15,7 @@ import { AsyncProviderStateDatabase, type AsyncStateDatabase, type StateDatabase
 import { BunSqliteStateProvider } from "./storage-bun-sql";
 
 type Configuration = {
+  releaseStore?:()=>Promise<SqliteStore|AsyncBusinessStore>;
   database:()=>Promise<AsyncStateDatabase>; ownsDatabase?:boolean; root:string; blob:BlobProvider; secret:SecretProvider;
   ledger?:()=>CommandLedger; env:NodeJS.ProcessEnv; notify:(id:string)=>void;
 };
@@ -170,13 +175,17 @@ export class ManagementPlane {
         if(group==="releases"&&!id) {
           const businessId=requiredId(url.searchParams.get("businessId"));
           const rows=await db.query("SELECT * FROM management_releases WHERE business_id=? ORDER BY created_at DESC,run_id LIMIT 500").all(businessId);
-          return json({releases:rows.map(row=>({...row,manifest:JSON.parse(row.manifest)}))});
+          const production=this.options.releaseStore?await productionReleases(await this.options.releaseStore(),businessId):{};
+          return json({...production,releases:rows.map(row=>({...row,manifest:JSON.parse(row.manifest)}))});
         }
         if(group==="resources"&&!id)return json({resources:await resources.resources()});
         if(group==="conflicts"&&!id)return json({conflicts:await resources.conflicts()});
         if(group==="effects"&&!id) {
           await ledger.recoverEffects();
-          return json({effects:await db.query("SELECT * FROM management_effects ORDER BY updated_at DESC LIMIT 500").all()});
+          const pending=url.searchParams.get("state")==="uncertain";
+          const effects=pending?await db.query("SELECT * FROM management_effects WHERE state='uncertain' ORDER BY updated_at,effect_id").all()
+            :await db.query("SELECT * FROM management_effects ORDER BY updated_at DESC LIMIT 500").all();
+          return json({effects});
         }
         if(group==="lineage"&&!id)return json({edges:await resources.lineage(requiredId(url.searchParams.get("resourceId")))});
         if(group==="revisions"&&!id)return json({revisions:await resources.history(requiredId(url.searchParams.get("resourceId")))});
@@ -192,6 +201,8 @@ export class ManagementPlane {
       }
       if(request.method==="POST") {
         const data=await payload(request);
+        if(group==="releases"&&id&&(action==="publish"||action==="rollback")&&this.options.releaseStore)
+          return json(await promoteProductionRelease(await this.options.releaseStore(),id,action,data));
         if(group==="recovery"&&id&&(action==="claim"||action==="resolve"))
           return json(await resolveUnitRecovery(ledger,this.options.blob,id,action,data));
         if(group==="workspaces"&&!id)return json(await resources.checkout(data));
@@ -199,9 +210,8 @@ export class ManagementPlane {
         if(group==="conflicts"&&id&&action==="claim")return json(await resources.claim(id,data.requestId));
         if(group==="conflicts"&&id&&action==="decide")return json(await resources.decide(id,data));
         if(group==="effects"&&id&&action==="reconcile") {
-          if(data.state!=="confirmed"&&data.state!=="failed") rejectManagement("MANAGEMENT_DECISION_INVALID");
-          await ledger.reconcileEffect(id,data.state,requiredId(data.evidenceRef));
-          return json({effectId:id,state:data.state});
+          const receipt=await reviewEffect(ledger,this.options.blob,id,data);
+          return json({...receipt.result,replay:receipt.replay});
         }
       }
       return notFound();

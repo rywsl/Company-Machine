@@ -424,11 +424,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     runtimeClock = store.clock;
     return store;
   });
-  const management = new ManagementPlane({root:asyncRoot, blob:storage.blob,secret:storage.secret,env,
+  const management = new ManagementPlane({releaseStore:async()=>storePromise,root:asyncRoot, blob:storage.blob,secret:storage.secret,env,
     database:async()=> (await storePromise).db, ledger:()=>authority,
     notify:id=>{void Promise.all([storePromise,dispatchersPromise]).then(([store,d])=>dispatch("foreman",id,store,d)).catch(()=>undefined);}
   });
-  const machineWeb = storePromise.then(store => new MachineWebPlatform({root:asyncRoot,store,blob:storage.blob,
+  const machineWeb = storePromise.then(store => new MachineWebPlatform({authority:async()=> (await management.start()).ledger,root:asyncRoot,store,blob:storage.blob,
     env:options.env,provider:() => runtime}));
   // The legacy repositories share the same provider pool as the business
   // store.  Initialize them after the business schema has completed so that
