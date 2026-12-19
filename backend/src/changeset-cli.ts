@@ -1,3 +1,4 @@
+import { cliText, unknownCommand } from "./cli-messages";
 import { readFileSync } from "node:fs";
 import { loadDocuments } from "../mrl/factory/yamlio";
 import type { ContainerProvider } from "../runtime/podman";
@@ -23,7 +24,7 @@ export const changesetCommands = { governance: ["tick", "continue", "review-once
 
 export async function runGovernanceCli(context: Context, operation: string, args: string[], options: GovernanceCliOptions = {}): Promise<number> {
   if (args.length || !changesetCommands.governance.includes(operation)) {
-    throw new FactoryError("CLI_USAGE", "governance expects tick, continue, review-once, or safe-mode");
+    throw new FactoryError("CLI_USAGE", cliText("usage", "factory governance tick|continue|review-once|safe-mode"));
   }
   const epochs = await EpochStore.open(context, options);
   if (operation === "safe-mode") {
@@ -48,7 +49,7 @@ export async function runChangeSetCli(context: Context, operation: string, args:
     ls: ["--state"], propose: ["--commit", "--by"], review: ["--runtime", "--verdict", "--by", "--note"],
     withdraw: ["--by"], advance: [], show: [], signoff: ["--by", "--note"],
   };
-  if (!Object.hasOwn(optionNames, operation)) throw usage(`Unknown changeset command: ${operation}`);
+  if (!Object.hasOwn(optionNames, operation)) throw usage(unknownCommand("changeset", operation));
   const allowed = new Set(optionNames[operation]);
   const flags = new Map<string, string>();
   let target: string | undefined;
@@ -57,24 +58,24 @@ export async function runChangeSetCli(context: Context, operation: string, args:
     const token = args[i];
     if (!token.startsWith("-") && target === undefined && operation !== "ls") { target = token; continue; }
     if (!token.startsWith("-") && decision === undefined && operation === "signoff") { decision = token; continue; }
-    if (!allowed.has(token) || flags.has(token)) throw usage(`Unexpected changeset argument: ${token}`);
+    if (!allowed.has(token) || flags.has(token)) throw usage(cliText("unexpected", token));
     const value = args[++i];
-    if (!value || value.startsWith("-")) throw usage(`${token} requires a value`);
+    if (!value || value.startsWith("-")) throw usage(cliText("value", token));
     flags.set(token, value);
   }
-  if (operation !== "ls" && !target) throw usage(`${operation} requires ${operation === "propose" ? "a file" : "an ID"}`);
+  if (operation !== "ls" && !target) throw usage(cliText("required", operation === "propose" ? "FILE" : "ID"));
   const commit = flags.get("--commit"), by = flags.get("--by");
-  if (operation === "propose" && (!commit || !by)) throw usage("propose requires --commit and --by");
+  if (operation === "propose" && (!commit || !by)) throw usage(cliText("required", "--commit COMMIT --by ACTOR"));
   const runtime = flags.get("--runtime"), verdict = flags.get("--verdict");
-  if (operation === "review" && (!runtime || !verdict || !by)) throw usage("review requires --runtime, --verdict, and --by");
-  if (operation === "withdraw" && !by) throw usage("withdraw requires --by");
-  if (operation === "signoff" && (!decision || !by)) throw usage("signoff requires a decision and --by");
+  if (operation === "review" && (!runtime || !verdict || !by)) throw usage(cliText("required", "--runtime RUNTIME --verdict approve|deny --by ACTOR"));
+  if (operation === "withdraw" && !by) throw usage(cliText("required", "--by ACTOR"));
+  if (operation === "signoff" && (!decision || !by)) throw usage(cliText("required", "approve|deny --by human:NAME"));
   const changesets = new ChangeSetStore(context, await EpochStore.open(context, options));
   if (operation === "propose") {
     let documents;
     try { documents = loadDocuments(readFileSync(target!, "utf8")); }
-    catch { throw new FactoryError("CHANGESET_INVALID", "无法读取 ChangeSet 文档", { file: target }); }
-    if (documents.length !== 1) throw new FactoryError("CHANGESET_INVALID", "文件必须含有一个 ChangeSet 文档", { file: target });
+    catch { throw new FactoryError("CHANGESET_INVALID", cliText("read", "ChangeSet"), { file: target }); }
+    if (documents.length !== 1) throw new FactoryError("CHANGESET_INVALID", cliText("oneValue", "ChangeSet"), { file: target });
     console.log(canonicalJson(await changesets.propose(documents[0].data, commit!, { by: by! })));
   } else if (operation === "advance") {
     console.log(canonicalJson(await new ChangeSetStages(changesets, { provider: options.provider }).advance(target!)));

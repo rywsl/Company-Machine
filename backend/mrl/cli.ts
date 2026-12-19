@@ -1,3 +1,4 @@
+import { cliText, unknownCommand } from "../src/cli-messages";
 import {
   buildRuleProgram,
   compileExpr,
@@ -19,6 +20,10 @@ export const mrlUsage = `mrl (Bun/TypeScript)
   check FILE... [--json]
   run FILE... [--facts JSON|@FILE] [--rel NAME]... [--json]
 `;
+
+function mrlHelp(): string {
+  return mrlUsage.replace("mrl (Bun/TypeScript)", "mrl (Bun/TypeScript) " + cliText("commands"));
+}
 
 function flag(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
@@ -57,9 +62,9 @@ async function readMapping(value: string | undefined, label: string): Promise<Js
       return parseNumericScalar(context.source);
     });
   } catch (error) {
-    throw new Error(`${label} must be valid JSON${error instanceof Error ? `: ${error.message}` : ""}`);
+    throw new Error(`${cliText("json", label)}${error instanceof Error ? `: ${error.message}` : ""}`);
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${label} must be a JSON object`);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(cliText("jsonObject", label));
   return parsed as JsonMap;
 }
 
@@ -89,10 +94,10 @@ function ruleError(error: MrlRuleError, jsonMode: boolean, command: "check" | "r
 
 async function expressionCommand(command: "eval" | "template", args: string[]): Promise<number> {
   const source = positional(args, new Set(["--env", "--types", "--budget"]))[0];
-  if (!source) throw new Error(`${command} requires an expression or template`);
+  if (!source) throw new Error(cliText("expression", command));
   const budgetText = flag(args, "--budget");
   const budget = budgetText === undefined ? undefined : Number(budgetText);
-  if (budget !== undefined && (!Number.isInteger(budget) || budget < 1)) throw new Error("--budget must be a positive integer");
+  if (budget !== undefined && (!Number.isInteger(budget) || budget < 1)) throw new Error(cliText("positive", "--budget"));
   const jsonMode = hasFlag(args, "--json");
   try {
     const values = await readMapping(flag(args, "--env"), "--env");
@@ -116,7 +121,7 @@ async function expressionCommand(command: "eval" | "template", args: string[]): 
 }
 
 async function sourceFiles(files: string[]): Promise<Array<{ name: string; source: string }>> {
-  if (!files.length) throw new Error("a rule source file is required");
+  if (!files.length) throw new Error(cliText("rulesFile"));
   return Promise.all(files.map(async (file) => ({ name: file, source: await Bun.file(file).text() })));
 }
 
@@ -128,7 +133,7 @@ async function ruleCommand(command: "check" | "run", args: string[]): Promise<nu
     if (command === "check") {
       if (jsonMode) output({ ok: true, relations: program.relations.size, rules: program.rules.length, warnings: program.warnings }, true);
       else {
-        output(`✔ ${program.relations.size} relations, ${program.rules.length} rules`, false);
+        output("✔ " + cliText("rules", program.relations.size, program.rules.length), false);
         for (const warning of program.warnings) console.error(warning.code + " " + warning.message);
       }
       return 0;
@@ -151,13 +156,13 @@ async function ruleCommand(command: "check" | "run", args: string[]): Promise<nu
 export async function main(argv = Bun.argv.slice(2)): Promise<number> {
   const [command, ...args] = argv;
   if (!command || command === "help" || command === "--help") {
-    console.log(mrlUsage);
+    console.log(mrlHelp());
     return 0;
   }
   if (command === "eval" || command === "template") return expressionCommand(command, args);
   if (command === "check" || command === "run") return ruleCommand(command, args);
-  console.error(`unknown mrl command: ${command}`);
-  console.error(mrlUsage);
+  console.error(unknownCommand("mrl", command));
+  console.error(mrlHelp());
   return 2;
 }
 

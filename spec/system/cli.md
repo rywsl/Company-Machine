@@ -9,6 +9,11 @@
 - 实现：`backend/src/cli.ts#factoryCommands`
 - 实现：`backend/src/cli.ts#usage`
 - 实现：`backend/src/cli.ts#main`
+- 实现：`backend/src/cli-messages.ts#cliLocale`
+- 实现：`backend/src/cli-messages.ts#cliText`
+- 实现：`backend/src/station-cli.ts#stationUsage`
+- 实现：`backend/mrl/cli.ts#mrlHelp`
+- 实现：`tools/start.ts#prepareFactory`
 - 实现：`backend/src/station-cli.ts#stationCommands`
 - 实现：`backend/src/archive-cli.ts#archiveCommands`
 
@@ -22,6 +27,8 @@
 
 ## 5. 行为
 
+启动器、Factory 和 MRL 的帮助与常见参数错误按进程环境选择语言，依次使用 `MAO_LOCALE`、`LC_ALL`、`LC_MESSAGES`、`LANG` 的第一个非空值。支持简体中文、英语、日语、韩语、法语、德语、西班牙语、巴西葡萄牙语和俄语，可使用语言短码、地区标签或 POSIX 名称。缺失、`C` 或不支持的值回退到英语。选择语言不打开工厂，不读取或修改界面和提示词设置。命令名、选项、参数值、JSON 结果、底层诊断及退出码保持原约定。
+
 帮助在打开工厂、连接数据库或启动服务之前返回。业务查询和命令通常通过进程内服务访问本地工厂，派发依赖常驻服务。生产远程状态的常规控制使用异步服务。`business graph` 在未指定文件时查询，提供文件时按图更新。业务产品和转换由 Machine 工具生成，`foreman conversion ls` 读取既有转换请求。
 
 `platform backup`、Registry 的 `backup`、业务包 `business export` 与 `archive` 处理的对象和恢复条件不同，见[备份](backup.md)。
@@ -31,6 +38,8 @@
 参数或未知命令返回 2 并输出用法。Registry 检查未通过返回 1。运行时诊断不可用返回 4。业务拒绝、部分成功和服务状态等其他退出含义以对应操作约定为准。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/cli.test.ts#startup and CLI messages follow the process locale without changing commands or JSON`
 
 - 验收：`backend/tests/cli.test.ts#all factory help scopes share active commands and never start services`
 - 验收：`backend/tests/cli.test.ts#Machine-only production stays rejected while Foreman can list conversions`

@@ -1,3 +1,4 @@
+import { cliText, unknownCommand } from "./cli-messages";
 import { linkSync, lstatSync, mkdirSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
@@ -37,13 +38,13 @@ export function parseArchiveCliFlags(args: readonly string[], allowedValueFlags:
     const field = args[index];
     if (!field.startsWith("--")) { positional.push(field); continue; }
     if (allowedSwitches.includes(field) && !switches.has(field)) { switches.add(field); continue; }
-    if (!allowedValueFlags.includes(field)) throw new CliUsageError(`unexpected option ${field}`);
+    if (!allowedValueFlags.includes(field)) throw new CliUsageError(cliText("option", field));
     const value = args[++index];
-    if (!value || value.startsWith("--")) throw new CliUsageError(`${field} requires a value`);
+    if (!value || value.startsWith("--")) throw new CliUsageError(cliText("value", field));
     const previous = flags.get(field) ?? [];
-    if (previous.length && field !== "--include-sensitive") throw new CliUsageError(`repeated option ${field}`);
+    if (previous.length && field !== "--include-sensitive") throw new CliUsageError(cliText("duplicate", field));
     if (field === "--include-sensitive" && value !== "*" && !/^[A-Za-z0-9_.:%/-]{1,512}$/.test(value)) {
-      throw new CliUsageError("--include-sensitive expects a path from the archive resource tree");
+      throw new CliUsageError(cliText("archivePath"));
     }
     flags.set(field, [...previous, value]);
   }
@@ -53,7 +54,7 @@ export function parseArchiveCliFlags(args: readonly string[], allowedValueFlags:
 async function withArchiveSource<T>(source: string, action: (root: string, format: string) => Promise<T>): Promise<T> {
   const absolute = resolve(source);
   const info = lstatSync(absolute);
-  if (!info.isDirectory() && !info.isFile()) throw new Error("archive source must be a regular file or directory");
+  if (!info.isDirectory() && !info.isFile()) throw new Error(cliText("archiveSource"));
   const stage = info.isDirectory() ? undefined : mkdtempSync(join(tmpdir(), "mao-archive-command-"));
   try {
     if (stage) {
@@ -62,9 +63,9 @@ async function withArchiveSource<T>(source: string, action: (root: string, forma
     }
     const root = stage ?? absolute;
     const manifest = join(root, "manifest.json");
-    if (!lstatSync(manifest).isFile()) throw new Error("archive manifest must be a regular file");
+    if (!lstatSync(manifest).isFile()) throw new Error(cliText("archiveManifest"));
     const { format } = JSON.parse(await Bun.file(manifest).text()) as Json;
-    if (typeof format !== "string") throw new Error("archive format is missing");
+    if (typeof format !== "string") throw new Error(cliText("required", "format"));
     return await action(root, format);
   } finally {
     if (stage) await rm(stage, { recursive: true, force: true, maxRetries: 5 });
@@ -79,7 +80,7 @@ export async function inspectArchive(source: string, validateGraph: GraphValidat
     }
     if (format === PLATFORM_BACKUP_FORMAT) {
       const { ok, manifest, problems } = await verifyPlatformBackup(directory);
-      if (!ok || !manifest) throw new Error(`platform backup verification failed (${problems[0]?.kind ?? "manifest"})`);
+      if (!ok || !manifest) throw new Error(cliText("backup", problems[0]?.kind ?? "manifest"));
       const documents = await Promise.all(manifest.systems.map(async ({ path }) => JSON.parse(await Bun.file(join(directory, path)).text()) as Json));
       return { format, inventory: manifest.inventory ?? createArchiveInventory(documents), review: documents.flatMap(({ archiveReview }) => archiveReview ? [archiveReview] : []) };
     }
@@ -118,7 +119,7 @@ export async function runArchiveCli(args: string[], validateGraph: GraphValidato
     readOnly ? [] : operation === "export" ? ["--include-sensitive", "--root"] : operation === "reviewer" ? ["--root", "--operator"] : ["--root"],
     operation === "reviewer" ? ["--clear"] : []);
   const [source, ...ids] = positional;
-  if (!source || (operation === "export" ? !ids.length : ids.length)) throw new CliUsageError(`invalid arguments for archive ${operation}`);
+  if (!source || (operation === "export" ? !ids.length : ids.length)) throw new CliUsageError(cliText("invalid", `archive ${operation}`));
   const print = (value: unknown) => write(JSON.stringify(value, null, 2));
   if (readOnly) {
     try {
@@ -160,7 +161,7 @@ export async function runArchiveCli(args: string[], validateGraph: GraphValidato
     return 0;
   }
   if (operation === "import") {
-    if (!flags.has("--root")) throw new CliUsageError("archive import requires --root ROOT");
+    if (!flags.has("--root")) throw new CliUsageError(cliText("required", "--root ROOT"));
     const imported = await withArchiveSource(source, async (directory, format) => {
       const installationId = archiveIdentity(await Bun.file(join(directory, "manifest.json")).json());
       if (format === BUSINESS_BUNDLE_FORMAT) return withArchiveStore(root, (context) => importBusinessBundleDirectory(context, directory, validateGraph, installationId));
@@ -171,20 +172,20 @@ export async function runArchiveCli(args: string[], validateGraph: GraphValidato
     return 0;
   }
   if (operation === "rebind") {
-    if (!flags.has("--root")) throw new CliUsageError("archive rebind requires --root ROOT");
+    if (!flags.has("--root")) throw new CliUsageError(cliText("required", "--root ROOT"));
     print(await withArchiveStore(root, (context) => rebindArchiveResources(source, context)));
     return 0;
   }
   if (operation === "reviewer") {
     const operatorUnitId = flags.get("--operator")?.[0];
-    if (operatorUnitId && switches.has("--clear")) throw new CliUsageError("choose --operator or --clear");
+    if (operatorUnitId && switches.has("--clear")) throw new CliUsageError(cliText("usage", "--operator ID | --clear"));
     const settings = await withArchiveStore(root, async ({ store }) => {
       const system = await store.getBusinessSystem(source);
-      if (!system) throw new Error("business system not found");
+      if (!system) throw new Error(cliText("systemMissing"));
       if (!operatorUnitId && !switches.has("--clear")) return { operatorUnitId: archiveReviewOperatorId(system.metadata.archiveReview) ?? null };
       const unit = operatorUnitId ? await store.getBusinessUnit(operatorUnitId) : undefined;
       if (operatorUnitId && (!archiveReviewOperatorId({ operatorUnitId }) || unit?.kind !== "operator" || unit.businessSystemId !== source || unit.status === "archived")) {
-        throw new Error("archive review requires an active Operator in the business system");
+        throw new Error(cliText("archiveReview"));
       }
       await store.updateBusinessSystemMetadata(source, { archiveReview: unit ? { operatorUnitId: unit.id } : null });
       return { operatorUnitId: unit?.id ?? null };
@@ -192,5 +193,5 @@ export async function runArchiveCli(args: string[], validateGraph: GraphValidato
     print(settings);
     return 0;
   }
-  throw new CliUsageError("invalid archive command");
+  throw new CliUsageError(unknownCommand("archive", operation));
 }
