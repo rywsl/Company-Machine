@@ -104,7 +104,7 @@
 | `backend/tests/objective-source-release.test.ts` | 远程目标源端释放、暂停及未收尾检查、移交标识重放、并发放行和独立目标恢复代次 |
 | `backend/tests/job-evidence-assets.test.ts` | 工位证据资产登记和读取、Job Gate 封存与物料引用、重复登记、密钥与缺引用拒绝 |
 | `backend/tests/objective-plan.test.ts` | 目标计划结构、资产与执行来源、Registry 授权交集、已封存物料、认领围栏、重复提交及阻塞周期结案 |
-| `backend/tests/m17-witness.test.ts` | M17 配置预检、终态输入与固定镜像、含 YAML 和技能目录的隔离源码、真实 Bun 子进程证据、事件水位与协议快照 |
+| `backend/tests/m17-witness.test.ts` | M17 配置预检、终态输入与固定镜像、含共享语言资源、YAML 和技能目录的隔离源码、真实 Bun 子进程证据、事件水位与协议快照 |
 | `backend/tests/m17-live-resources.test.ts` | 固定提交的见证资源清单、单格与四格的产线依赖、资格凭据引用、缺资源及拒绝结果中的私密值 |
 | `backend/tests/objective-dispatch.test.ts` | 固定 Worker 运行时、跨连接认领、单次 Run 绑定、Job 来源、预算保留和结算、终态及撤销拒绝 |
 | `backend/tests/objective-worker-mcp.test.ts` | 经离线 Worker 注册 MCP，按 ACP 会话及工具消耗单次授权，拒绝越权参数与其他 Run，重放开单并读取已持久化终态 |

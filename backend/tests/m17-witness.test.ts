@@ -11,7 +11,7 @@ const runtime = "OperatorRuntime:script@1";
 
 function disposableProject(root: string) {
   const projectRoot = join(root, "platform");
-  for (const path of ["backend/mrl", "backend/runtime", "backend/src", "skills", "prompts", "spec", "deploy/harness", "deploy/mao-foreman.Containerfile"]) {
+  for (const path of ["backend/mrl", "backend/runtime", "backend/src", "shared", "skills", "prompts", "spec", "deploy/harness", "deploy/mao-foreman.Containerfile"]) {
     cpSync(resolve(path), join(projectRoot, path), { recursive: true });
   }
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
@@ -24,7 +24,7 @@ function disposableProject(root: string) {
     return new TextDecoder().decode(result.stdout).trim();
   };
   git("init", "--quiet", "--initial-branch=main", "--template=");
-  git("add", "backend", "skills", "prompts", "spec", "deploy");
+  git("add", "backend", "shared", "skills", "prompts", "spec", "deploy");
   git("commit", "--quiet", "-m", "Freeze witness source fixture");
   return { projectRoot, commit: git("rev-parse", "HEAD") };
 }
@@ -105,6 +105,9 @@ test("M17 protocol witness starts the current Async entry and verifies a fresh g
     expect(result).toMatchObject({ scope: "witness_protocol", status: "passed" });
     if (result.status !== "passed") throw new Error(JSON.stringify(result));
     expect(result.source).toMatchObject({ commit, dirty: false });
+    for (const file of ["shared/locales.ts", "shared/api-messages.ts"]) {
+      expect(readFileSync(join(output, "source", file), "utf8")).toBe(readFileSync(join(projectRoot, file), "utf8"));
+    }
     const expected = { runId: result.run_id, startedAt: result.started_at,
       sourceDigest: result.source.digest, configDigest: result.pins.config, root: output,
       legacyBefore: result.observation.legacy_before, businessBefore: result.observation.business_before };
