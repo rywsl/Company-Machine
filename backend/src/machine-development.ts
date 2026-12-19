@@ -517,7 +517,7 @@ function pathList(value: unknown): string[] | undefined {
   return value;
 }
 
-function manifestFor(files: ReadonlyMap<string, Uint8Array>) {
+export function manifestFor(files: ReadonlyMap<string, Uint8Array>) {
   return parseManifest(files, files.get("machine.web.json"));
 }
 

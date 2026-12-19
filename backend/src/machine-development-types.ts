@@ -83,6 +83,7 @@ export type MachineRelease = Omit<MachinePublishCandidate, "expectedImageDigest"
 
 export type MachineRequest = { id: string; scope: MachineScope; requestedBy: string; requestedAt: string; reason: string };
 export type MachineCodeChangeRequest = {
+  gitSource?: {repoId:string;ref:string;oid:string;revisionId:string};
   id: string;
   requestedBy: string;
   requestedAt: string;

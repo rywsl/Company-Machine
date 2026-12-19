@@ -255,6 +255,15 @@ export class MachineGit {
     return this.commitFiles(await readAuthoredProjectSourceArchive(archive), branch, expected, message, actor, active);
   }
 
+  /** Only a verified whole-resource import can infer removals from omission. Sparse workspaces use explicit deletes. */
+  async stageImport(files:Map<string,Uint8Array>, branch:string, base:string|null, message:string) {
+    validateFileNames(files.keys());
+    const old=base?await resourceTreeIndex(this.blob,await this.sourceTree(base)):new Map();
+    const deleted=[...old.keys()].filter(path=>!files.has(path));
+    if(base)await this.branch(branch,base);
+    return this.commitFiles(files,branch,base,message,"git-gateway",undefined,deleted);
+  }
+
   private async commitFiles(files: Map<string, Uint8Array>, branch: unknown, expected: unknown, message: string,
     actor: string, active?: () => Promise<void>, deletedPaths: readonly string[] = []) {
     const name = branchRef(branch);

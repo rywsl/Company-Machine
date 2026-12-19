@@ -22,6 +22,7 @@
 - 实现：`backend/src/git-projection.ts#GitProjection`
 - 实现：`backend/src/git-connections.ts#GitConnections`
 - 实现：`backend/src/git-authorization.ts#GitAuthorization`
+- 实现：`backend/src/git-promotion.ts#promoteGitCandidate`
 - 实现：`backend/src/authored-project-source.ts#readWorkspaceFiles`
 - 实现：`backend/src/machine-git-pack.ts#readGitBundle`
 - 实现：`backend/src/machine-development-types.ts#parseMachineScope`
@@ -49,6 +50,7 @@ Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管
 
 - `export` 指定 `resourceId`、`revisionId`、`branch` 和 `expectedOid`，空分支指定 null。生成确定性提交。仅显式导出的修订对该仓库读者可见，管理员须按读取权限划分仓库。
 - `import` 指定 `resourceId`、`branch` 和 `expectedOid`，将文本和二进制普通文件按字节导入为待提交草稿。资源修改可使用 `{base64: "..."}` 传输原始字节，解码后仍检查凭据。原始对象、分支、签名和标签留在 Git 包中。特殊模式、符号链接和子模块不能直接转换为运行文件。Git 仓库内的 LFS 指针保持原样。
+- `promote` 仅处理 `machine:<machineId>` 的已映射修订，管理员指定 `systemId`、`machineId`、`branch`、`expectedOid`、`revisionId`、`expectedHead`。远端追踪分支在导入和送审时均指定 `tracking=true`。同时校验 Git 引用和共享基线，将完整源码及删除项登记为待审代码申请。只在厂长通过 `machine.dev.decide` 批准后快进共享分支。外部入口审批和显式发布保持独立。
 - `connect` 使用 `url`、`account`、`login`、`ttlSeconds`、`write`、`autoFetchMinutes` 及按需的 `token`。支持 HTTPS 的 `public`、`token`、`manager` 和 SSH 的 `ssh-agent`。本机登录限制在登记它的控制面主机，按仓库路径匹配，SSH 必须已信任远端。令牌仅存在于保险箱，登录过期后需要重新授权。`disconnect` 取消对应连接。
 - `login=github-app` 仅接受 github.com HTTPS 仓库，`account` 为仓库所有者。提供 `clientId`、数字 `installationId`、数字 `repositoryId` 和 RSA PEM `privateKey`。通过 `authorize` 或首次访问换取单仓库安装令牌，核对完整仓库名、仓库编号及内容权限。只允许附加只读元数据权限。
 - `login=gitlab-oauth` 使用 GitLab 公共 OAuth 应用、账号用户名和 `clientId`。浏览器发起 `connect` 后保留 HttpOnly Cookie，打开响应的 `authorizeUrl`。回调地址固定为当前管理入口的 `/git/oauth/<repo>/callback`。回调在十分钟内匹配浏览器、一次性状态和 PKCE 后，核对账号及 `read_user` 和所需的仓库读取或写入范围。

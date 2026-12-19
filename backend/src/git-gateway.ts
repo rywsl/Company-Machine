@@ -7,6 +7,7 @@ import type { BlobProvider, SecretProvider } from "./providers";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { GitConnections, type Connection } from "./git-connections";
 import { cookieHeader,type GitHttp } from "./git-authorization";
+import { promoteGitCandidate } from "./git-promotion";
 
 const schema=[
   "CREATE TABLE IF NOT EXISTS management_git_deliveries (effect_id VARCHAR(71) PRIMARY KEY,repo_id VARCHAR(100) NOT NULL,connection_id VARCHAR(64) NOT NULL,branch VARCHAR(191) NOT NULL,expected_oid VARCHAR(40),target_oid VARCHAR(40) NOT NULL)",
@@ -74,7 +75,7 @@ export async function createGitGateway(db:DB,blob:BlobProvider,secret:SecretProv
 
 export class GitGateway {
   private readonly connections:GitConnections;
-  constructor(readonly db:DB,readonly blob:BlobProvider,secret:SecretProvider,root:string,readonly ledger:CommandLedger,private readonly resources:ResourceManager,http?:GitHttp) {
+  constructor(readonly db:DB,readonly blob:BlobProvider,secret:SecretProvider,readonly root:string,readonly ledger:CommandLedger,readonly resources:ResourceManager,http?:GitHttp) {
     this.connections=new GitConnections(this,secret,root,http);
   }
 
@@ -191,6 +192,7 @@ export class GitGateway {
       return {...receipt,...(op==="tokens" && !receipt.replay?{token}:{})};
     }
     const repo=await loadRepository(this.db,id);
+    if(op==="promote")return promoteGitCandidate(this,repo,requestId,data);
     if(op==="export") {
       const revisionId=requiredId(data.revisionId),ref=branchName(data.branch??"main");
       const parent=repo.refs[ref]??null;
@@ -205,7 +207,8 @@ export class GitGateway {
       });
     }
     if(op==="import") {
-      const ref=branchName(data.branch??"main");
+      const name=branchName(data.branch??"main");
+      const ref=data.tracking===true?name.replace("refs/heads/","refs/remotes/origin/"):name;
       const oid=repo.refs[ref];
       if(!oid || oid!==data.expectedOid || !gitOid.test(oid))rejectManagement("GIT_REF_MOVED");
       const resourceId=requiredId(data.resourceId);
@@ -217,7 +220,7 @@ export class GitGateway {
       // Imported history stays available for Git clients. Promotion uses the usual version and dependency checks.
       const written=await this.resources.write({requestId:fingerprint([id,"draft",requestId,oid]),workspaceId:ws.workspaceId,changes,expectedDraft:null,submit:false});
       return this.ledger.run({...cmd,input:{oid,resourceId}},async({db})=>{
-        await loadRepository(db,id,true);
+        if((await loadRepository(db,id,true)).refs[ref]!==oid)rejectManagement("GIT_REF_MOVED");
         await mapRevision(db,id,{oid,revisionId:written.result.revisionId,treeDigest:written.result.treeDigest});
         return {result:{...written.result,workspaceId:ws.workspaceId,oid,resourceId}};
       });
