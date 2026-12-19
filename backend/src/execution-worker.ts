@@ -57,7 +57,7 @@ const runner=[
   '}',
 ].join("\n");
 
-async function executeMachine(task:Allocation,root:string,channel:TaskChannel,signal:AbortSignal) {
+async function executeMachine(task:Allocation,root:string,channel:TaskChannel,signal:AbortSignal,cap:Capacity) {
   const {spec,authority}=task;
   requireExecution(authority&&spec.operation.kind==="machine"&&spec.inputs.length===2);
   const [sourceFile,requestFile]=await Promise.all(spec.inputs.map(id=>channel.input(authority,id,signal)));
@@ -77,8 +77,10 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
     if (task.devices?.length) {
       const ids=task.devices.join(",");
       Object.assign(env,{MAO_GPU_DEVICES:ids});
-      if(spec.requirements.gpu?.backend==="cuda")Object.assign(env,{CUDA_VISIBLE_DEVICES:ids});
-      if(spec.requirements.gpu?.backend==="rocm")Object.assign(env,{ROCR_VISIBLE_DEVICES:ids});
+      for(const [backend,key] of [["cuda","CUDA_VISIBLE_DEVICES"],["rocm","ROCR_VISIBLE_DEVICES"]]) {
+        const devices=task.devices.filter(id=>cap.gpus.some(g=>g.id===id&&g.backend===backend));
+        Object.assign(env,{[key]:devices.join(",")});
+      }
     }
     const script=join(work,"run.ts"),requestPath=join(work,"request.json"),result=join(work,"result.json");
     await Bun.write(script,runner);
@@ -171,7 +173,9 @@ export class ExecutionWorker {
     const active=[...this.running.values()];
     if (active.reduce((sum,v)=>sum+v.task.spec.requirements.cpu,req.cpu)>cap.cpu ||
       active.reduce((sum,v)=>sum+v.task.spec.requirements.memoryMiB,req.memoryMiB)>cap.memoryMiB ||
-      task.devices?.some(id=>!cap.gpus.some(g=>g.id===id)||active.some(item=>item.task.devices?.includes(id))) ||
+      (task.devices?.length??0)!==(req.gpu?.count??0) ||
+      task.devices?.some(id=>!cap.gpus.some(g=>g.id===id&&g.memoryMiB>=(req.gpu?.minimumMemoryMiB??0)
+        &&(!req.gpu?.backend||g.backend===req.gpu.backend))||active.some(item=>item.task.devices?.includes(id))) ||
       req.capabilities.some(value=>!cap.capabilities.includes(value)) ||
       task.checkpoint?.format==="mao.machine/1"&&task.checkpoint.runtimeFingerprint!==runtimeFingerprint(cap) ||
       active.some(other=>other.task.spec.taskId===task.spec.taskId)) {
@@ -186,7 +190,7 @@ export class ExecutionWorker {
         void this.channel.update("renew",owner).catch(()=>controller.abort());
       },heartbeatMs);
       const bytes=task.spec.operation.kind==="machine"
-        ?await executeMachine(task,this.root,this.channel,signal)
+        ?await executeMachine(task,this.root,this.channel,signal,cap)
         :await verify(task,this.channel,signal);
       if (!bytes) return;
       if (task.spec.operation.kind==="machine") await this.channel.prepareOutput?.(owner,bytes);

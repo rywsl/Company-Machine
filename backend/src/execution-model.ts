@@ -46,7 +46,7 @@ export type Capacity = {
 export type Host = {
   hostId: string; nodeId: string; name: string; nodeGeneration: number; connectionGeneration: number;
   local: boolean; state: "pending" | "authorized" | "ready" | "draining" | "revoked" | "incompatible" | "offline";
-  version: string; capability: Capacity; lastSeen: number; grantVersion: number;
+  version: string; capability: Capacity; lastSeen: number; grantVersion: number; homeScope?:string;
 };
 export type CheckpointContract = { format:"mao.machine/1"; mode:"pure"; sourceDigest:string; entrypoint:string };
 export function checkpointContract(value:unknown):CheckpointContract {
@@ -57,6 +57,7 @@ export function checkpointContract(value:unknown):CheckpointContract {
 }
 export const runtimeFingerprint=(cap:Capacity)=>hash([cap.platform,cap.arch,cap.bun,"mao.machine/1"]);
 export type Binding = {
+  deviceId?:string;
   shared?:boolean;
   reservation?:Requirements;
   checkpoint?:CheckpointContract;
@@ -68,6 +69,7 @@ export type Requirements = {
   platform?: string; arch?: string; gpu?: { count: number; minimumMemoryMiB:number; backend?: string };
 };
 export type CallerGuard = {
+  requiresMachineGrant?:boolean; frozenReleaseId?:string;
   unitId:string; machineUpdatedAt:string; ownerHash?:string; claimSource?:"unit_run_owners"|"session_id";
 };
 export type ExecutionSpec = {
@@ -85,6 +87,7 @@ export type ExecutionAuthority = Owner & {
   taskId:string; attempt:number; allocationId:string; fencingToken:number; grants:Record<string,number>;
 };
 export type Allocation = {
+  cancelRequested?:boolean; hold?:boolean; stopEvidence?:string;
   spec:ExecutionSpec; state:TaskState; attempt:number; createdAt:number; updatedAt:number;
   authority?:ExecutionAuthority; expiresAt?:number; devices?:string[]; result?:string;
   checkpoint?:Checkpoint; reason?:string; waitingFor?:string; priorityUntil?:number;
@@ -99,6 +102,7 @@ export type Checkpoint = {
 };
 export const assigned: TaskState[] = ["allocated","preparing","running","pausing","committing","cancelling"];
 export const terminal: TaskState[] = ["cancelled","failed","completed","result_unknown"];
+export const reserved=(task:Allocation)=>assigned.includes(task.state)||!!task.hold;
 
 export function localCapacity(): Capacity {
   const api = os as typeof os & { availableParallelism():number; totalmem():number };
@@ -155,7 +159,7 @@ export function compatible(version:string) {
   return !!match && Number(match[1]) === major && Number(match[2]) <= minor && Number(match[2]) >= minor-1;
 }
 
-export type Match = {host:Host; devices:string[]; score:number; busy:boolean};
+export type Match = {host:Host; devices:string[]; score:number; busy:boolean; blockers:string[]};
 export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], grants:Binding[], now:number):Match | undefined {
   const cap = host.capability;
   const req = spec.requirements;
@@ -163,21 +167,30 @@ export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], 
     || (req.hostId && req.hostId !== host.hostId) || (req.arch && req.arch !== cap.arch) || (req.platform && req.platform !== cap.platform)
     || cap.cpu < req.cpu || cap.memoryMiB < req.memoryMiB || req.capabilities.some(c => !cap.capabilities.includes(c))) return;
   const gpu = req.gpu;
-  const eligible = gpu ? cap.gpus.filter(device => device.memoryMiB >= gpu.minimumMemoryMiB && (!gpu.backend || device.backend === gpu.backend)) : [];
+  const gpuGrants=grants.filter(g=>g.hostId===host.hostId&&g.kind==="gpu");
+  const required=gpuGrants.filter(g=>req.bindings.includes(g.resourceId));
+  const named=new Set(required.map(g=>g.deviceId??g.resourceId));
+  if (required.length&&(!gpu||named.size!==gpu.count)) return;
+  const eligible = gpu ? cap.gpus.filter(device => device.memoryMiB >= gpu.minimumMemoryMiB &&
+    (!gpu.backend || device.backend === gpu.backend) &&
+    (named.size?named.has(device.id):!gpuGrants.some(g=>(g.deviceId??g.resourceId)===device.id))) : [];
   if (gpu && eligible.length < gpu.count) return;
-  const active = allocated.filter(task => assigned.includes(task.state) && task.authority?.hostId === host.hostId);
+  const active = allocated.filter(task => reserved(task) && task.authority?.hostId === host.hostId);
   const free = eligible.filter(device => !active.some(task=>task.devices?.includes(device.id)));
   const cpu = active.reduce((n,task) => n + task.spec.requirements.cpu, 0);
   const memory = active.reduce((n,task) => n + task.spec.requirements.memoryMiB, 0);
-  let busy = cpu + req.cpu > cap.cpu || memory + req.memoryMiB > cap.memoryMiB || !!gpu && free.length < gpu.count;
+  const overBudget=cpu+req.cpu>cap.cpu||memory+req.memoryMiB>cap.memoryMiB;
+  const blockers=new Set(active.filter(task=>overBudget||gpu&&free.length<gpu.count&&
+    task.devices?.some(id=>eligible.some(device=>device.id===id))).map(task=>task.spec.taskId));
   for (const resourceId of req.bindings) {
     const grant = grants.find(entry => entry.resourceId === resourceId);
     if (!grant || grant.hostId !== host.hostId || grant.revoked || grant.scope !== spec.scope || grant.action !== spec.action || grant.expiresAt <= now) return;
     if (spec.serviceGrantVersion!==undefined && resourceId==="machine:"+spec.machineId && grant.version!==spec.serviceGrantVersion) return;
-    if (active.filter(task=>task.spec.requirements.bindings.includes(resourceId)).length >= grant.limit) busy = true;
+    const consumers=active.filter(task=>task.spec.requirements.bindings.includes(resourceId));
+    if(consumers.length>=grant.limit) for(const task of consumers) blockers.add(task.spec.taskId);
   }
   const hit = spec.inputs.length ? spec.inputs.filter(d => host.local || cap.cache.includes(d)).length / spec.inputs.length : 1;
   const headroom = Math.max(0, Math.min(1-cpu/cap.cpu,1-memory/cap.memoryMiB));
   const score = 30*hit + 25*headroom + 20*cap.speed + 15 + 10*cap.bandwidth;
-  return {host,devices:free.slice(0,gpu?.count ?? 0).map(value=>value.id),score,busy};
+  return {host,devices:free.slice(0,gpu?.count ?? 0).map(value=>value.id),score,busy:blockers.size>0,blockers:[...blockers]};
 }

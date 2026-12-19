@@ -117,3 +117,11 @@ export default function run({ input, resume }) {
 ```
 
 登记 GPU 时使用对应运行时可识别的设备编号。MAO 将本次分配的标识通过 MAO_GPU_DEVICES 交给进程，并按后端设置 CUDA_VISIBLE_DEVICES 或 ROCR_VISIBLE_DEVICES。原生进程仍须遵守主机的系统权限和业务信任边界。
+
+## 所属空间、设备和更换主机
+
+使用 `POST /api/v1/hosts/{hostId}/scope` 设置所属业务空间。请求中的 `homeScope` 填写业务空间 ID，`expectedScope` 填写当前值，首次设置时填 null。主空间可以包含多个项目，另可委托一个共享业务空间。没有显式指定主空间时，首次主业务授权优先采用已登记 Machine 的业务归属。已有单机业务没有设置委托时仍能正常运行。
+
+授予特定 GPU 时创建 `kind: "gpu"` 的资源绑定，在 `deviceId` 填写该执行主机登记的实际设备 ID，动作填写 `machine.call`。在同一主机、同一范围的 Machine 服务授权中填写 `reservation.bindings`，引用 GPU 绑定的资源 ID，并在 `reservation.gpu` 中填写数量和最低显存。数量应与指定设备数一致。执行节点向应用提供 `MAO_GPU_DEVICES`，并按实际计算后端设置可见设备。原生子进程的设备隔离仍依赖操作系统或容器。
+
+更换主机时先排空相关任务，撤销旧绑定，再以撤销返回的版本作为 `expectedVersion` 重新提交服务授权和新的 hostId。仍有可能占用独占资源的旧进程必须先确认停止。若节点无法回传停止确认，管理员取得可信证据后可以向 `POST /api/v1/allocations/{taskId}/release` 提交 `outcome` 为 `stopped`、旧 `allocationId` 和 CAS 格式的 `evidenceRef`。该操作仅释放旧预留，外部执行结果仍待核对。已经取消的任务不会因为释放资源而自动恢复。

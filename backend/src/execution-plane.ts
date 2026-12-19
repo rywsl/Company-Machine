@@ -184,7 +184,7 @@ export class ExecutionPlane {
     for (const task of await this.ledger.offers(this.ledger.localOwner)) {
       if (this.stopped) return;
       const allocationId=task.authority!.allocationId;
-      if (task.state==="cancelling") {
+      if (task.state==="cancelling"||task.hold) {
         void this.worker.cancel(task.authority!).catch(()=>undefined);
         continue;
       }
@@ -256,14 +256,17 @@ export class ExecutionPlane {
     if (active) this.active.set(taskId,active);
     try {
       let task=await this.ledger.submit(spec);
-      const deadline=this.clock.monotonic()+210;
+      let deadline=this.clock.monotonic()+210;
       while (!terminal.includes(task.state)||task.state==="result_unknown"&&task.checkpoint?.format==="mao.machine/1") {
+        // An open arbitration case is a wait for a business decision. Keep the
+        // caller and grant guard alive without spending the execution budget.
+        if (task.state==="conflict") deadline=this.clock.monotonic()+210;
         if (this.stopped||this.clock.monotonic()>deadline||active&&!await active()) {
           if (task.state==="result_unknown") break;
           await this.cancel(taskId);
           throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED","工位授权失效或等待执行超时");
         }
-        if (task.state==="host_bound"||task.state==="paused"&&!checkpoint||task.state==="conflict") {
+        if (task.state==="host_bound"||task.state==="paused"&&!checkpoint) {
           throw new FactoryError("EXECUTION_WAITING","等待主机、资源授权或厂长裁决");
         }
         if (task.state==="queued"||!this.remote&&task.state==="allocated") await this.tick();
@@ -310,6 +313,7 @@ export class ExecutionPlane {
         requireExecution(this.remote,"EXECUTION_LOCAL_ONLY","请先启用远程执行");
         return json(await this.ledger.invite(),201);
       }
+      if (group==="hosts"&&id&&action==="scope") return json(await this.ledger.setHomeScope(id,input));
       if (group==="hosts"&&id&&action) {
         const host=await this.ledger.hostAction(id,action);
         if (host.state==="revoked") this.sockets.get(id)?.close(1008,"revoked");
@@ -317,6 +321,14 @@ export class ExecutionPlane {
       }
       if (group==="resource-bindings"&&!id) return json(await this.ledger.bind(input),201);
       if (group==="resource-bindings"&&id&&action==="revoke") return json(await this.ledger.revoke(id));
+      if (group==="allocations"&&id&&action==="release") {
+        requireExecution(input.outcome==="stopped"&&typeof input.evidenceRef==="string"&&input.evidenceRef.startsWith("cas://"));
+        const proof=digest(input.evidenceRef.slice(6));
+        requireExecution(await this.options.blob.head(proof),"TRANSFER_MISSING","没有可核对的停止凭据");
+        const task=await this.ledger.releaseStopped(id,executionId(input.allocationId),input.evidenceRef);
+        await this.tick();
+        return json(task);
+      }
       if (group==="allocations"&&id&&action==="reconcile") {
         requireExecution(input.outcome==="not_applied"&&typeof input.evidenceRef==="string"&&input.evidenceRef.startsWith("cas://"));
         const proof=digest(input.evidenceRef.slice(6));
@@ -412,7 +424,7 @@ export class ExecutionPlane {
         polling=true;
         try {
           for (const task of await this.ledger.offers(owner)) {
-            if (task.state==="cancelling") {
+            if (task.state==="cancelling"||task.hold) {
               send("cancel",task.authority);
             } else if (!offered.has(task.authority!.allocationId)) {
               offered.add(task.authority!.allocationId);

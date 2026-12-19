@@ -6,7 +6,7 @@ import { insertIgnore, upsert } from "./sql";
 import { dbNow, writeTransaction } from "./management-command";
 import {
   assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
-  runtimeFingerprint,
+  runtimeFingerprint, reserved,
   positive, rankHost, requireExecution, requirements, staleMs, type Allocation, type Binding, type Capacity,
   type ExecutionAuthority, type ExecutionSpec, type Host, type Owner,
 } from "./execution-model";
@@ -14,11 +14,12 @@ import {
 export type ExecutionStoreOptions = {
   db:DB; hostId?:string; mode?:"local"|"distributed"|"ha"; clock?:Clock;
   authorityEpoch?:(tx:DB)=>Promise<string>;
-  onConflict?:(resourceId:string, taskIds:string[])=>Promise<void>;
+  onConflict?:(resourceId:string,taskIds:string[],tx:DB)=>Promise<void|(()=>void)>;
+  recordProgress?:(db:DB,task:Allocation)=>Promise<void>;
   localCapacity?:Capacity;
   recordReceipt?:(db:DB,task:Allocation)=>Promise<void>;
 };
-type Tx = {db:DB; epoch:string; now:number};
+type Tx = {db:DB; epoch:string; now:number; progress?:ExecutionStoreOptions["recordProgress"]};
 type HostEntry = {host:Host; publicKey:string; tokenHash:string; challenge:string; challengeUntil:number; epoch:string; fence:number; drain?:boolean};
 type Row = {body:string};
 const parsed = <T>(row:Row):T => JSON.parse(row.body);
@@ -58,7 +59,7 @@ async function lockHost(tx:Tx, hostId:string) {
 async function saveHost(db:DB, entry:HostEntry) {
   await db.query("UPDATE execution_hosts SET body=? WHERE host_id=?").run(JSON.stringify(entry),entry.host.hostId);
 }
-async function saveTask(tx:Tx, task:Allocation) {
+async function saveTask(tx:Tx, task:Allocation, material=true) {
   task.updatedAt=tx.now;
   const host=task.authority?.hostId ?? task.waitingFor ?? "";
   await tx.db.query("UPDATE execution_tasks SET state=?,host_id=?,body=? WHERE task_id=?")
@@ -67,6 +68,7 @@ async function saveTask(tx:Tx, task:Allocation) {
     const {allocationId,taskId}=task.authority;
     await tx.db.query(upsert(tx.db.dialect??"sqlite","execution_allocations",["allocation_id","task_id","body"],["allocation_id"],["body"]))
       .run(allocationId,taskId,JSON.stringify(task));
+    if (material&&task.state!=="completed") await tx.progress?.(tx.db,task);
   }
 }
 async function getTask(db:DB, id:string, locked=false) {
@@ -74,16 +76,25 @@ async function getTask(db:DB, id:string, locked=false) {
   return row ? parsed<Allocation>(row) : undefined;
 }
 async function activeTasks(db:DB, hostId:string) {
-  const rows=await db.query<Row>("SELECT body FROM execution_tasks WHERE host_id=? AND state IN ('allocated','preparing','running','committing','pausing','cancelling')"
+  const rows=await db.query<Row>("SELECT body FROM execution_tasks WHERE host_id=? AND state IN ('allocated','preparing','running','committing','pausing','cancelling','result_unknown')"
     +(db.dialect==="sqlite"?"":" FOR UPDATE")).all(hostId);
-  return rows.map(parsed<Allocation>);
+  return rows.map(parsed<Allocation>).filter(reserved);
 }
 async function readGrants(db:DB, hostId:string) {
   return (await db.query<Row>("SELECT body FROM execution_bindings WHERE host_id=?"+(db.dialect==="sqlite"?"":" FOR UPDATE")).all(hostId)).map(parsed<Binding>);
 }
 async function liveCaller(db:DB,spec:ExecutionSpec) {
+  if (spec.machineId&&spec.serviceGrantVersion===undefined&&!spec.requirements.bindings.includes("machine:"+spec.machineId)) {
+    if (await db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?"+(db.dialect==="sqlite"?"":" FOR UPDATE"))
+      .get("machine:"+spec.machineId)) return false;
+  }
   const guard=spec.callerGuard;
   if (!guard) return true;
+  if (guard.requiresMachineGrant) {
+    const grant=await db.query("SELECT 1 FROM business_resource_grants WHERE unit_id=? AND resource_id=? AND kind='machine' AND revoked_at IS NULL"
+      +(db.dialect==="sqlite"?"":" FOR UPDATE")).get(guard.unitId,spec.machineId!);
+    if (!grant) return false;
+  }
   const claim=guard.claimSource==="unit_run_owners";
   const row=await db.query<{owner:string|null}>(`SELECT ${claim?"o.token":"u.session_id"} AS owner FROM unit_runs u
     ${claim?"JOIN unit_run_owners o ON o.unit_run_id=u.id":""}
@@ -121,11 +132,14 @@ function invalidate(task:Allocation,reason:string) {
     task.checkpoint.status="sealed";
     delete task.checkpoint.adoptedBy;
   }
+  if (task.hold) return;
   const beforeRun=task.state==="allocated"||task.state==="preparing";
   if (task.state==="cancelling") task.state=task.reason==="cancel_after_start"?"result_unknown":"cancelled";
   else if (task.spec.operation.kind==="machine"&&!beforeRun) task.state="result_unknown";
   else if (task.spec.recoveryClass==="host_bound") task.state="host_bound";
   else task.state="queued";
+  // Losing an execution permit is not evidence that a process or an exclusive device stopped.
+  if (task.state==="result_unknown") task.hold=true;
   task.reason=reason;
   delete task.waitingFor;
 }
@@ -174,6 +188,7 @@ export class ExecutionLedger {
         entry.host.connectionGeneration=previous.host.connectionGeneration+1;
         entry.host.grantVersion=previous.host.grantVersion;
         entry.fence=previous.fence??0;
+        if (previous.host.homeScope) entry.host.homeScope=previous.host.homeScope;
         entry.host.state=previous.host.state==="draining"?"draining":"ready";
       }
       entry.epoch=tx.epoch;
@@ -187,7 +202,7 @@ export class ExecutionLedger {
       const epoch=await this.options.authorityEpoch?.(db)??"standalone";
       const now=this.options.clock?.now().getTime()??await dbNow(db);
       requireExecution(epoch&&Number.isSafeInteger(now),"EXECUTION_AUTHORITY_UNAVAILABLE","管理权威不可用");
-      return fn({db,epoch,now});
+      return fn({db,epoch,now,progress:this.options.recordProgress});
     },"execution");
   }
   private async owned(tx:Tx,owner:Owner) {
@@ -319,33 +334,86 @@ export class ExecutionLedger {
       return host;
     });
   }
+  async setHomeScope(hostId:string,input:Record<string,unknown>) {
+    const scope=executionId(input.homeScope);
+    return this.write(async tx=>{
+      const entry=await lockHost(tx,hostId);
+      requireExecution(!["pending","revoked"].includes(entry.host.state)&&input.expectedScope===(entry.host.homeScope??null),
+        "BINDING_CONFLICT","主机所属业务空间已变化");
+      if(entry.host.homeScope===scope) return entry.host;
+      const grants=(await readGrants(tx.db,hostId)).filter(g=>!g.revoked&&g.expiresAt>tx.now);
+      requireExecution(grants.every(g=>g.shared?g.scope!==scope:g.scope===scope)
+        &&!(await activeTasks(tx.db,hostId)).some(t=>t.spec.requirements.bindings.length),
+        "BINDING_BUSY","变更所属空间前需要排空任务并撤销冲突授权");
+      entry.host.homeScope=scope;
+      await saveHost(tx.db,entry);
+      return entry.host;
+    });
+  }
+  async requireUnbound(machineId:string) {
+    await this.write(async tx=>{
+      const entry=await tx.db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?").get("machine:"+machineId);
+      requireExecution(!entry,"EXECUTION_BOUND_UNSUPPORTED","该 Machine 已指定执行主机，当前调用方式不支持此委托");
+    });
+  }
   async bind(input:Record<string,unknown>) {
     const kind=input.kind as Binding["kind"];
     requireExecution(["gpu","account","browser","git","harness","directory","service"].includes(kind));
     const hostId=executionId(input.hostId), resourceId=executionId(input.resourceId);
     const checkpoint=input.checkpoint===undefined?undefined:checkpointContract(input.checkpoint);
     const scope=executionId(input.scope);
+    const deviceId=kind==="gpu"?executionId(input.deviceId??resourceId):undefined;
+    requireExecution(kind==="gpu"||input.deviceId===undefined);
     requireExecution(input.shared===undefined||typeof input.shared==="boolean");
     const reservation=input.reservation===undefined?undefined:requirements(input.reservation,"machine");
     requireExecution(!reservation || kind==="service"&&resourceId.startsWith("machine:")&&input.action==="machine.call"
       &&(!reservation.hostId||reservation.hostId===hostId)&&!reservation.bindings.includes(resourceId));
     requireExecution(!checkpoint||kind==="service"&&resourceId.startsWith("machine:")&&input.action==="machine.call");
+    const prior=await this.options.db.query<{host_id:string}>("SELECT host_id FROM execution_bindings WHERE resource_id=?").get(resourceId);
     return this.write(async tx=>{
-      const host=(await lockHost(tx,hostId)).host;
+      const previousHost=prior?.host_id??hostId;
+      const locked=new Map<string,HostEntry>();
+      for(const id of [...new Set([previousHost,hostId])].sort()) locked.set(id,await lockHost(tx,id));
+      const entry=locked.get(hostId)!,host=entry.host;
       requireExecution(!["pending","revoked"].includes(host.state)&&positive(input.expiresAt)>tx.now);
       const grants=await readGrants(tx.db,hostId);
-      const existing=grants.find(grant=>grant.resourceId===resourceId);
-      const shared=input.shared??existing?.shared??false;
-      if(shared) requireExecution(!grants.some(g=>g.resourceId!==resourceId&&g.shared&&!g.revoked&&g.expiresAt>tx.now&&g.scope!==scope),
-        "EXECUTION_SHARED_SCOPE","主机已有其他有效共享范围");
-      requireExecution(kind!=="browser" || (input.limit??1)===1);
+      const existing=(previousHost===hostId?grants:await readGrants(tx.db,previousHost)).find(grant=>grant.resourceId===resourceId);
+      if (previousHost!==hostId) {
+        requireExecution(existing?.revoked&&existing.version===input.expectedVersion&&existing.kind===kind,
+          "BINDING_CONFLICT","跨主机重新绑定前必须撤销原授权并核对版本");
+      }
+      if (existing) requireExecution(!(await activeTasks(tx.db,previousHost)).some(t=>t.spec.requirements.bindings.includes(resourceId)),
+        "BINDING_BUSY","请先停止原任务并核对资源释放");
+      if (deviceId) {
+        requireExecution(host.capability.gpus.some(g=>g.id===deviceId)&&!grants.some(g=>g.kind==="gpu"&&g.resourceId!==resourceId
+          &&!g.revoked&&g.expiresAt>tx.now&&(g.deviceId??g.resourceId)===deviceId),"BINDING_CONFLICT","设备不可用或已绑定");
+      }
+      const valid=grants.filter(g=>g.resourceId!==resourceId&&!g.revoked&&g.expiresAt>tx.now);
+      let home=host.homeScope??valid.find(g=>!g.shared)?.scope;
+      if (kind==="service"&&resourceId.startsWith("machine:")) {
+        const catalog=tx.db.dialect==="sqlite"?"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='business_units'":
+          tx.db.dialect==="mysql"?"SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='business_units'":
+          "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='business_units'";
+        if (await tx.db.query(catalog).get()) {
+          const row=await tx.db.query("SELECT business_system_id FROM business_units WHERE id=? AND kind='machine'").get(resourceId.slice(8));
+          if (row&&!home&&input.shared!==true) home=row.business_system_id;
+        }
+      }
+      const shared=!!(input.shared??existing?.shared)||!!home&&home!==scope;
+      if (!home&&!shared) home=scope;
+      if (home&&!host.homeScope) {host.homeScope=home;await saveHost(tx.db,entry);}
+      const additional=new Set([...valid.map(g=>g.scope),scope].filter(id=>id!==home));
+      requireExecution(additional.size<=1,"EXECUTION_SHARED_SCOPE","主机已有其他有效共享范围");
+      requireExecution(kind!=="browser"&&kind!=="gpu" || (input.limit??1)===1);
       const binding:Binding={resourceId,hostId,kind,scope,action:executionId(input.action),
-        ...(shared&&{shared:true}),...(reservation&&{reservation}),
+        ...(deviceId&&{deviceId}),...(shared&&{shared:true}),...(reservation&&{reservation}),
         ...(checkpoint&&{checkpoint}),
         limit:positive(input.limit??1,65536),expiresAt:positive(input.expiresAt),version:(existing?.version??0)+1,revoked:false};
       if (existing) {
         requireExecution(input.expectedVersion===existing.version,"BINDING_CONFLICT","资源绑定已变化");
-        await tx.db.query("UPDATE execution_bindings SET body=? WHERE resource_id=?").run(JSON.stringify(binding),resourceId);
+        const changed=await tx.db.query("UPDATE execution_bindings SET host_id=?,body=? WHERE resource_id=? AND host_id=?")
+          .run(hostId,JSON.stringify(binding),resourceId,previousHost);
+        requireExecution(changed.changes,"BINDING_CONFLICT","原绑定已变化");
       } else {
         const inserted=await tx.db.query(insertIgnore(tx.db.dialect??"sqlite","execution_bindings",["resource_id","host_id","body"],["resource_id"]))
           .run(resourceId,hostId,JSON.stringify(binding));
@@ -455,13 +523,15 @@ export class ExecutionLedger {
           }
         }
         if (match.busy) {
+          if (running.some(task=>task.hold&&match.blockers.includes(task.spec.taskId))) return;
           if (choices.length>1&&host.hostId!==choices.at(-1)?.host.hostId) return;
           if (!this.options.onConflict || (task.priorityUntil??0)>tx.now) return;
-          const taskIds=[task.spec.taskId,...running.map(t=>t.spec.taskId)].sort();
+          const taskIds=[task.spec.taskId,...match.blockers].sort();
           if (taskIds.length<2) return;
           task.state="conflict";task.waitingFor=host.hostId;
           await saveTask(tx,task);
-          return {taskIds};
+          const notify=await this.options.onConflict("execution:"+host.hostId,taskIds,tx.db);
+          return {taskIds,notify};
         }
         // Monotonic for both a migrating task and every physical slot on this locked host.
         entry.fence=Math.max(entry.fence??0,task.authority?.fencingToken??0)+1;
@@ -478,18 +548,7 @@ export class ExecutionLedger {
       });
       if (result?.task) {active.push(result.task);return;}
       if (result?.taskIds) {
-        try { await this.options.onConflict!("execution:"+host.hostId,result.taskIds); }
-        catch (error) {
-          await this.write(async tx=>{
-            await lockHost(tx,host.hostId);
-            const task=await getTask(tx.db,item.spec.taskId,true);
-            if (task?.state==="conflict"&&task.waitingFor===host.hostId) {
-              task.state="queued";delete task.waitingFor;
-              await saveTask(tx,task);
-            }
-          });
-          throw error;
-        }
+        if (typeof result.notify==="function") result.notify();
         return;
       }
     }
@@ -498,9 +557,10 @@ export class ExecutionLedger {
     const queued=await this.tasks("queued");
     if (!queued.length) return;
     const hosts=await this.hosts(), bindings=await this.bindings();
-    const active=(await this.options.db.query<Row>("SELECT body FROM execution_tasks WHERE state IN ('allocated','preparing','running','pausing','committing','cancelling')").all()).map(parsed<Allocation>);
+    const active=(await this.options.db.query<Row>("SELECT body FROM execution_tasks WHERE state IN ('allocated','preparing','running','pausing','committing','cancelling','result_unknown')").all()).map(parsed<Allocation>).filter(reserved);
     const now=this.options.clock?.now().getTime()??await dbNow(this.options.db);
-    queued.sort((a,b)=>Number((b.priorityUntil??0)>now)-Number((a.priorityUntil??0)>now)||a.createdAt-b.createdAt);
+    const priority=(task:Allocation)=>Math.max(0,(task.priorityUntil??0)-now);
+    queued.sort((a,b)=>priority(b)-priority(a)||a.createdAt-b.createdAt);
     for (const item of queued) await this.schedule(item,hosts,active,bindings,now);
   }
   async prioritize(resourceId:string, taskId:string, taskIds:string[],txDb?:DB):Promise<void> {
@@ -508,7 +568,7 @@ export class ExecutionLedger {
     requireExecution(resourceId.startsWith("execution:")&&taskIds.includes(taskId));
     const hostId=executionId(resourceId.slice("execution:".length));
     await this.write(async tx=>{
-      await lockHost(tx,hostId);
+      const entry=await lockHost(tx,hostId);
       const contenders:Allocation[]=[];
       for (const id of [...new Set(taskIds)].sort()) {
         const task=await getTask(tx.db,id,true);
@@ -519,13 +579,19 @@ export class ExecutionLedger {
       const winner=contenders.find(task=>task.spec.taskId===taskId);
       const waiting=winner?.state==="conflict";
       requireExecution(winner);
+      if(winner.state!=="completed") {
+        const grants=await readGrants(tx.db,hostId);
+        authorize(entry.epoch===tx.epoch&&await liveCaller(tx.db,winner.spec)&&rankHost(entry.host,winner.spec,[],grants,tx.now));
+        if (winner.authority&&winner.state!=="conflict") await this.check(tx,winner.authority);
+        if (winner.checkpoint?.format==="mao.machine/1") assertMachineCheckpoint(winner,entry.host,grants);
+      }
       for (const task of contenders) {
         if (task.state==="conflict") {
           task.state="queued";task.priorityUntil=tx.now+(task===winner?leaseMs*2:leaseMs);
           delete task.waitingFor;
           await saveTask(tx,task);
         } else if (task!==winner&&waiting&&task.state==="running"&&task.spec.recoveryClass==="checkpointable") {
-          task.state="pausing";await saveTask(tx,task);
+          task.state="pausing";task.priorityUntil=tx.now+leaseMs;await saveTask(tx,task);
         }
       }
     });
@@ -533,8 +599,8 @@ export class ExecutionLedger {
   async offers(owner:Owner) {
     return this.write(async tx=>{
       const entry=await this.owned(tx,owner);
-      return (await activeTasks(tx.db,owner.hostId)).filter(t=>sameOwner(t.authority!,owner)&&(t.expiresAt??0)>tx.now
-        &&(t.state==="cancelling"||entry.host.state==="ready"&&t.state==="allocated"));
+      return (await activeTasks(tx.db,owner.hostId)).filter(t=>sameOwner(t.authority!,owner)
+        &&(t.hold||t.state==="cancelling"||entry.host.state==="ready"&&t.state==="allocated"&&(t.expiresAt??0)>tx.now));
     });
   }
   private async check(tx:Tx,authority:ExecutionAuthority,allowTerminal=false) {
@@ -587,7 +653,7 @@ export class ExecutionLedger {
         task.state=task.spec.operation.kind==="machine"&&state!=="preparing"?"result_unknown":"failed";
       }
       task.expiresAt=tx.now+leaseMs;
-      await saveTask(tx,task);
+      await saveTask(tx,task,event!=="renew");
       if (event==="complete") await this.options.recordReceipt?.(tx.db,task);
       return task;
     });
@@ -595,7 +661,7 @@ export class ExecutionLedger {
   async failedExit(authority:ExecutionAuthority,exitCode:number) {
     return this.write(async tx=>{
       const task=await this.check(tx,authority);
-      authorize(task.state==="running"&&task.spec.operation.kind==="machine");
+      authorize((task.state==="running"||task.state==="pausing")&&task.spec.operation.kind==="machine");
       task.reason="exit_"+positive(exitCode,127);
       task.state="failed";
       await saveTask(tx,task);
@@ -607,7 +673,10 @@ export class ExecutionLedger {
       await this.owned(tx,authority);
       const task=await getTask(tx.db,authority.taskId,true);
       authorize(task&&task.authority&&hash(task.authority)===hash(authority));
-      if (task.state==="cancelled"||task.state==="result_unknown") return task;
+      if (task.state==="cancelled"||task.state==="result_unknown") {
+        if (task.hold) {delete task.hold;await saveTask(tx,task);}
+        return task;
+      }
       authorize(task.state==="cancelling");
       task.state=task.reason==="cancel_after_start"?"result_unknown":"cancelled";
       await saveTask(tx,task);
@@ -678,6 +747,19 @@ export class ExecutionLedger {
       }
     });
   }
+  async releaseStopped(taskId:string,allocationId:string,evidenceRef:string) {
+    const prior=await this.task(taskId);
+    authorize(prior?.authority);
+    return this.write(async tx=>{
+      await lockHost(tx,prior.authority!.hostId);
+      const task=await getTask(tx.db,taskId,true);
+      authorize(task?.state==="result_unknown"&&task.hold&&task.authority?.allocationId===allocationId);
+      task.stopEvidence=evidenceRef;
+      delete task.hold;
+      await saveTask(tx,task);
+      return task;
+    });
+  }
   async reconcile(taskId:string,allocationId:string,checkpointId:string,evidenceRef:string) {
     const prior=await this.task(taskId);
     authorize(prior?.authority);
@@ -686,13 +768,14 @@ export class ExecutionLedger {
       const entry=await lockHost(tx,hostId);
       const task=await getTask(tx.db,taskId,true);
       authorize(task&&task.state==="result_unknown"&&task.authority?.allocationId===allocationId&&task.authority.hostId===hostId
-        &&task.checkpoint?.id===checkpointId&&task.reason!=="cancel_after_start"&&await liveCaller(tx.db,task.spec));
+        &&task.checkpoint?.id===checkpointId&&!task.cancelRequested&&task.reason!=="cancel_after_start"&&await liveCaller(tx.db,task.spec));
       const grants=await readGrants(tx.db,hostId);
       authorize(entry.epoch===tx.epoch&&rankHost(entry.host,task.spec,[],grants,tx.now));
       assertMachineCheckpoint(task,entry.host,grants);
       task.checkpoint.status="sealed";
       delete task.checkpoint.adoptedBy;
       task.reconciliation={allocationId,checkpointId,evidenceRef,confirmedAt:tx.now};
+      delete task.hold;
       task.state="queued";
       await saveTask(tx,task);
       return task;
@@ -709,7 +792,8 @@ export class ExecutionLedger {
       requireExecution(task&&task.authority?.allocationId===current.authority?.allocationId,"EXECUTION_CONFLICT_CHANGED","任务已变化");
       if (action==="cancel"&&!["cancelled","completed","failed","result_unknown"].includes(task.state)) {
         if (task.state==="cancelling") return task;
-        task.reason=task.spec.operation.kind==="machine"&&["running","committing"].includes(task.state)?"cancel_after_start":"cancelled";
+        task.cancelRequested=true;
+        task.reason=task.spec.operation.kind==="machine"&&["running","pausing","committing"].includes(task.state)?"cancel_after_start":"cancelled";
         task.state=assigned.includes(task.state)&&task.state!=="allocated"?"cancelling":"cancelled";
       } else if (action==="pause"&&task.state==="running"&&task.spec.recoveryClass==="checkpointable") task.state="pausing";
       else if (action==="resume"&&["paused","host_bound"].includes(task.state)) task.state="queued";

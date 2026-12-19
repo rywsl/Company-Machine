@@ -643,3 +643,94 @@ test("a host accepts one shared business scope alongside local grants and fences
     await expect(ledger.bind({kind:"browser",hostId,scope:"space-b",action:"browser.open",limit:2,resourceId:"profile",expiresAt:grant.expiresAt})).rejects.toThrow();
   }finally{await db.close();}
 });
+
+test("host scope limits survive omitted flags and revoked resources move only after the old reservation is released",async()=>{
+  const db=openDb(),clock=new FakeClock();
+  const first=new ExecutionLedger({db,clock,hostId:"A",mode:"ha",localCapacity:gpuCapacity()});
+  const second=new ExecutionLedger({db,clock,hostId:"B",mode:"ha",localCapacity:gpuCapacity()});
+  try {
+    await first.start();await second.start();
+    await first.setHomeScope("A",{homeScope:"project-1",expectedScope:null});
+    const service={scope:"project-1",kind:"service",resourceId:"machine:app",hostId:"A",action:"machine.call",expiresAt:clock.now().getTime()+300000};
+    const grant=await first.bind(service);
+    expect((await first.bind({...service,resourceId:"machine:other",scope:"space-2"})).shared).toBe(true);
+    await expect(first.bind({...service,resourceId:"machine:third",scope:"space-3",shared:false})).rejects.toHaveProperty("code","EXECUTION_SHARED_SCOPE");
+    await expect(first.setHomeScope("A",{homeScope:"space-3",expectedScope:"project-1"})).rejects.toHaveProperty("code","BINDING_BUSY");
+    await expect(first.bind({...service,hostId:"B",expectedVersion:1})).rejects.toHaveProperty("code","BINDING_CONFLICT");
+    await first.submit({...task("native",{hostId:"A",bindings:[grant.resourceId]}),machineId:"app",action:"machine.call",
+      operation:{kind:"machine",entrypoint:"job.ts"},serviceGrantVersion:grant.version,recoveryClass:"host_bound"});
+    const owner=await enter(first,"native");
+    const revoked=await first.revoke(grant.resourceId);
+    await expect(first.transition(owner,"complete",hash("old"))).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    expect((await first.task("native"))?.hold).toBe(true);
+    await expect(first.bind({...service,hostId:"B",expectedVersion:revoked.version})).rejects.toHaveProperty("code","BINDING_BUSY");
+    await first.stopped(owner);
+    expect((await first.task("native"))?.state).toBe("result_unknown");
+    await expect(first.bind({...service,hostId:"B",expectedVersion:1})).rejects.toHaveProperty("code","BINDING_CONFLICT");
+    expect(await first.bind({...service,hostId:"B",expectedVersion:revoked.version})).toMatchObject({version:3,hostId:"B"});
+    await expect(first.requireUnbound("app")).rejects.toHaveProperty("code","EXECUTION_BOUND_UNSUPPORTED");
+  } finally {await db.close();}
+});
+
+test("GPU bindings reserve the approved physical ID and an arbitration rollback leaves no orphan",async()=>{
+  const db=openDb(),clock=new FakeClock();
+  let fail=true,notified=false;
+  const cap=gpuCapacity();cap.cpu=8;
+  cap.gpus.push({id:"gpu-2",memoryMiB:32000,backend:"cuda"});
+  const ledger=new ExecutionLedger({db,clock,localCapacity:cap,onConflict:async(_target,ids,tx)=>{
+    expect(ids).toEqual(["first","winner"]);
+    await tx.query("INSERT INTO test_contention(id) VALUES(?)").run("winner");
+    if (fail) throw new Error("no case");
+    return ()=>{notified=true;};
+  }});
+  try {
+    await ledger.start();
+    await db.exec("CREATE TABLE test_contention(id TEXT PRIMARY KEY)");
+    await ledger.bind({kind:"gpu",deviceId:"gpu-2",resourceId:"exclusive",hostId:"local",scope:"project-1",action:"cas.verify",expiresAt:clock.now().getTime()+60000});
+    const req={gpu:{count:1,minimumMemoryMiB:1024},bindings:["exclusive"]};
+    await ledger.submit(task("first",req));
+    const first=await enter(ledger,"first");
+    expect((await ledger.task("first"))?.devices).toEqual(["gpu-2"]);
+    await ledger.submit(task("unrelated",{gpu:req.gpu}));
+    await enter(ledger,"unrelated");
+    expect((await ledger.task("unrelated"))?.devices).toEqual(["gpu-1"]);
+    await ledger.submit(task("winner",req));
+    await expect(ledger.dispatch()).rejects.toThrow("no case");
+    expect((await ledger.task("winner"))?.state).toBe("queued");
+    expect(await db.query("SELECT id FROM test_contention").all()).toHaveLength(0);
+    fail=false;await ledger.dispatch();
+    expect(notified).toBe(true);
+    await ledger.prioritize("execution:local","winner",["first","winner"]);
+    expect((await ledger.task("unrelated"))?.state).toBe("running");
+    await ledger.seal(first,1);
+    await ledger.transition(first,"pause");
+    await ledger.control("first","resume");
+    await ledger.dispatch();
+    expect((await ledger.task("winner"))?.state).toBe("allocated");
+  } finally {await db.close();}
+});
+
+test("cancelling a pausing native task survives lease loss and cannot be reconciled back into execution",async()=>{
+  const db=openDb(),clock=new FakeClock();
+  try {
+    const ledger=new ExecutionLedger({db,clock});await ledger.start();
+    const contract={format:"mao.machine/1" as const,mode:"pure" as const,entrypoint:"job.ts",sourceDigest:hash("first")};
+    await ledger.bind({resourceId:"machine:m",hostId:"local",scope:"project-1",kind:"service",action:"machine.call",
+      expiresAt:clock.now().getTime()+300000,checkpoint:contract});
+    await ledger.submit({...task("cancel-safe",{bindings:["machine:m"],hostId:"local"}),machineId:"m",action:"machine.call",
+      operation:{kind:"machine",entrypoint:"job.ts",checkpoint:contract}});
+    const original=await enter(ledger,"cancel-safe");
+    const cp=(await ledger.sealMachine(original,1,hash("state"))).checkpoint!;
+    await ledger.dispatch();
+    const owner=(await ledger.task("cancel-safe"))!.authority!;
+    await ledger.transition(owner,"accept");await ledger.adopt(owner);await ledger.transition(owner,"start");
+    await ledger.control("cancel-safe","pause");
+    await ledger.control("cancel-safe","cancel");
+    clock.advance(61);await ledger.recover();
+    expect(await ledger.task("cancel-safe")).toMatchObject({state:"result_unknown",cancelRequested:true,hold:true});
+    await expect(ledger.reconcile("cancel-safe",owner.allocationId,cp.id,"proof")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await ledger.releaseStopped("cancel-safe",owner.allocationId,"proof");
+    expect((await ledger.task("cancel-safe"))?.hold).toBeUndefined();
+    await expect(ledger.control("cancel-safe","resume")).rejects.toHaveProperty("code","EXECUTION_STATE_INVALID");
+  } finally {await db.close();}
+});

@@ -49,6 +49,9 @@
 13. 已封存的 Machine 遇到下一步执行中断后进入 `result_unknown`，需管理员核对实际结果，提供原分配、最后检查点和 CAS 证据，明确确认未生效后才允许从安全点继续。运行中任务的工位授权仍须有效。没有检查点的程序不得通过该接口恢复。
 14. 远程执行节点在上传 Machine 结果前把摘要和内容写入本机持久回执。确认提交后删除本地副本。若确认丢失，重连时核对主机和原分配。未确认的结果仅登记为待核对证据，不能由旧节点直接推进业务完成。
 
+15. 主机只允许一个主业务空间和一个额外受托业务空间。主空间内项目共用该空间授权边界，必须逐项核对委托。普通未委托的本机业务沿用原有执行方式。禁止利用省略 shared 参数增加第三个业务空间。GPU 物理设备按实际登记的 deviceId 独占预留。主机间更换绑定前必须撤销原授权，确认旧任务已停止并携带最新绑定版本。
+16. 争用登记和待裁决状态在同一事务中写入，仅把真实占用受限资源的任务列为候选。执行任务等待裁决时保留调用方。决定生效前在持有主机锁的事务中重验容量、授权及任务所有权，优先派发胜出任务。撤销和取消后保留尚未确认停止的原生任务资源，显式取消的任务禁止从检查点重新开始。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
@@ -73,6 +76,9 @@
 - 验收：`backend/tests/execution-plane.test.ts#a Bun Machine resumes its sealed application state after worker loss only with explicit reconciliation`
 - 验收：`backend/tests/execution-plane.test.ts#an unacknowledged native result survives node restart as evidence without completing the business`
 - 验收：`backend/tests/execution-plane.test.ts#machine checkpoints reject a changed runtime, authorization, release or immutable input`
+- 验收：`backend/tests/execution-plane.test.ts#host scope limits survive omitted flags and revoked resources move only after the old reservation is released`
+- 验收：`backend/tests/execution-plane.test.ts#GPU bindings reserve the approved physical ID and an arbitration rollback leaves no orphan`
+- 验收：`backend/tests/execution-plane.test.ts#cancelling a pausing native task survives lease loss and cannot be reconciled back into execution`
 
 手动运行 `bun --no-env-file tools/verify-execution-transfer.ts`，在当前目录的 output 卷预留 32 GiB。该检查在本地对象接口上创建并校验 10 GiB 文件，模拟十次断线并逐次重建缓存对象，检查已确认的分块不会再次传输。
 

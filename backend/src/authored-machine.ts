@@ -291,6 +291,7 @@ export class AuthoredMachineRuntime {
     if (!definition || request.machine.projectId !== request.project.id || request.machine.businessSystemId !== request.project.businessSystemId) {
       throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
     }
+    if (this.options.execution) await (await this.options.execution()).ledger.requireUnbound(request.machine.id);
     const selectedSourceRef = request.sourceRef ?? definition.sourceRef;
     const source = request.project.sources.find((value) => authoredSource(value, selectedSourceRef));
     if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
@@ -307,6 +308,7 @@ export class AuthoredMachineRuntime {
     let sandbox: Sandbox | undefined;
     try {
       if (request.active && !await request.active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Machine 调用已结束或重新启动");
+      if (this.options.execution) await (await this.options.execution()).ledger.requireUnbound(request.machine.id);
       const local = provider.name === "local";
       const directory = local ? await copyMachineSource(root,prepared.directory) : prepared.directory;
       if (local && request.cwd && (request.cwd.includes(":") || request.cwd.split(/[\\/]/).some(part => !part || part === "..")
@@ -379,6 +381,12 @@ export class AuthoredMachineRuntime {
     } : undefined);
     if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
     const selectedTool = tool === undefined ? undefined : definition.tools?.find((item) => item.name === tool);
+    const eligible = this.options.execution && !definition.usesPostgres && !trial && !review && !programFiles && !reviewFiles?.length
+      && !selectedTool?.effects?.some(effect => !["none", "read", "query"].includes(effect))
+      && this.options.provider().name === "local";
+    const requireUnbound = async () => {
+      if (this.options.execution && !eligible) await (await this.options.execution()).ledger.requireUnbound(machine.id);
+    };
     if (tool !== undefined && !selectedTool) throw new FactoryError("AUTHORED_MACHINE_TOOL", definition.tools?.length
       ? "Machine 工具不存在或未授权。请使用目录中声明的 tools[].name，不能用入口文件名代替。"
       : "此 Machine 未声明命名工具。调用 machine.call 时省略 tool，将业务操作放在 input 中。");
@@ -415,6 +423,7 @@ export class AuthoredMachineRuntime {
         throw new FactoryError("MACHINE_POSTGRES_UNAVAILABLE", "Machine 需要 Foreman 批准的 PostgreSQL 资源");
       }
     };
+    await requireUnbound();
     await checkGrant();
     const binding = callBinding(machine, caller, selectedSourceRef, tool, revisionId ?? caller.revisionId, ownershipDigest, pg);
     for (let attempt = 0; attempt < retryLimit; attempt++) {
@@ -449,9 +458,7 @@ export class AuthoredMachineRuntime {
       try {
         // Only portable source-backed calls travel through the execution plane. A database relay,
         // trial or staged review file remains attached to its existing local execution boundary.
-        const eligible = this.options.execution && !pg && !trial && !review && !programFiles && !reviewFiles?.length
-          && !selectedTool?.effects?.some(effect => !["none", "read", "query"].includes(effect))
-          && this.options.provider().name === "local";
+
         const priorState = current ? JSON.parse(current.value) : null;
         const { unitId, runId, unitRunId, businessSystemId, projectId } = caller;
         if (eligible) {
@@ -462,11 +469,12 @@ export class AuthoredMachineRuntime {
           machineId: machine.id, callId, releaseId: binding.definition, sourceRef: selectedSourceRef, entrypoint,
           request: { input: input ?? null, state: priorState, tool, caller: { unitId, runId, unitRunId, businessSystemId, projectId } },
           active,
-          callerGuard: { unitId, machineUpdatedAt: machine.updatedAt, ...(caller.ownerToken && {
+          callerGuard: { unitId, machineUpdatedAt: machine.updatedAt, ...(accessGranted && { requiresMachineGrant: true }), ...(caller.ownerToken && {
             claimSource: state.claimSource, ownerHash: digestBytes(canonicalBytes(caller.ownerToken)),
           }) },
         }) : await this.execute(project, source, definition, selectedSourceRef, entrypoint, tool, caller, input ?? null, priorState, connection,
           async () => {
+            await requireUnbound();
             await state.trackCall?.(invocation, callId, pg ? "database" : "native");
             await checkActive();
             if (!pg) return;
