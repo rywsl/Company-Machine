@@ -103,7 +103,7 @@ import { retryFailedTurn } from "./human-action-command";
 import { harnessCredentialOptions, harnessCredentialPrompt, prepareHarnessCredential } from "./harness-credential-card";
 import { canManageProjectUpload, isProjectUploadCard, readProjectUploadAnswer } from "./foreman-project-upload";
 import { readWebTalk, saveTalkFiles } from "./foreman-attachments";
-import { runProjectSecretValidator } from "./secret-validator";
+import { sameSecretAnswer, submitProjectSecret, secretSubmissionResponse } from "./project-secret-submission";
 import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
 import { ownedProjectSecretRef, replaceProjectSecret } from "./project-secret-update";
@@ -1085,6 +1085,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const deploymentSecretDenied = (ref: string) => (mailboxRequest || !roleAllowed()) && isDeploymentVaultReference(ref, storage.secret.kind)
         ? response({ code: "FORBIDDEN_SECRET_NAMESPACE", message: "只有管理员可以管理部署保留的密钥引用" }, 403)
         : undefined;
+      const finishSecret=(result:Awaited<ReturnType<typeof submitProjectSecret>>)=>secretSubmissionResponse(result,response,async ids=>{
+        const wake=async()=>{
+          const committed=await storePromise;
+          for(const id of new Set([...ids,...await recoverBusinessResourceWaits(committed)]))dispatch("operator",id,committed,dispatchers);
+        };
+        if(mailboxTransaction)mailboxTransaction.afterCommit.push(wake);
+        else await wake();
+      });
       const admissionDenied = async (systemId: string) => {
         const denied = await runAdmissionDenied(business, systemId);
         return denied ? response(denied, 409) : undefined;
@@ -3225,10 +3233,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
                return response({ code: "FOREMAN_QUESTION_ANSWER_CONFLICT", message: "此问题已有其他答案，请刷新后核对" }, 409);
              }
            }
-           if (card.kind === "secret_request") {
-             const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
-             if (requestId) await business.resumeResourceRuns(requestId);
-           }
+           if (card.kind === "secret_request" && !await sameSecretAnswer(business,card,input.answer))
+             return response({error:"该申请已有不同的提交"},409);
            return response(card);
          }
          if ((card.kind === "capability_resolution" || card.kind === "harness_credential") && (card.status !== "claimed" || card.claimToken !== token
@@ -3277,24 +3283,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            const value = input.answer && typeof input.answer === "object" && typeof (input.answer as any).value === "string" ? (input.answer as any).value : "";
            const requestRecord = await business.getSecretRequest(requestId);
            if (!requestRecord || (requestRecord.status !== "requested" && requestRecord.status !== "available") || (requestRecord.status === "requested" && !value)) return response({ error: "secret request is no longer available" }, 409);
-           if (requestRecord.status === "requested") {
-             try { await storage.secret.put(requestRecord.vaultRef, value); } catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
-             const validation = await runProjectSecretValidator({
-               name: requestRecord.name,
-               value,
-               readSecret: () => storage.secret.get(requestRecord.vaultRef),
-             });
-             await business.recordSecretValidatorRun({ requestId: requestRecord.id, cardId: card.id, validatorId: validation.validatorId,
-               status: validation.ok ? "passed" : "failed", verificationDigest: validation.verificationDigest, reason: validation.code });
-             if (!validation.ok) {
-               try { await storage.secret.delete(requestRecord.vaultRef); } catch { /* keep the request pending for a safe retry */ }
-               const reopened = await business.deferHumanActionCard(card.id, token, by);
-               if (reopened) await business.appendEvent("human-action.updated", { id: reopened.id, kind: reopened.kind, status: reopened.status, businessSystemId: reopened.businessSystemId, projectId: reopened.projectId });
-               return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
-             }
-             await business.markSecretAvailable(requestRecord.id);
-             for (const runId of await recoverBusinessResourceWaits(business)) dispatch("operator", runId, business, dispatchers);
-           }
+           if(!await visibleAsyncProject(requestRecord.projectId))return response({code:"FORBIDDEN_SCOPE"},403);
+           const denied=deploymentSecretDenied(requestRecord.vaultRef);
+           if(denied)return denied;
+           return finishSecret(await submitProjectSecret(business,authority,storage.secret,
+             requestRecord,value,{card,token,by,answer:safeAnswer}));
          }
          if (card.kind === "capability_resolution") {
            try {
@@ -3334,10 +3327,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          });
          if (!answered) return response({ error: "human action card claim is invalid or expired" }, 409);
          if (credential && card.sourceRef) dispatch("foreman", card.sourceRef, business, dispatchers);
-         if (card.kind === "secret_request") {
-           const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
-           if (requestId) await business.resumeResourceRuns(requestId);
-         }
          if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) dispatch("foreman", card.sourceRef, business, dispatchers);
          if (card.kind === "constitution_request" && safeAnswer.action === "submit") await business.appendEvent("constitution.request.submitted", { id: card.id, correlationId: card.correlationId, option: safeAnswer.option, comment: safeAnswer.comment, status: answered.status });
          await business.appendEvent("human-action.updated", { id: answered.id, kind: answered.kind, status: answered.status, businessSystemId: answered.businessSystemId, projectId: answered.projectId });
@@ -4036,18 +4025,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (record.status !== "requested") return response({ error: `secret request is ${record.status}` }, 409);
         const input = await body();
         if (typeof input.value !== "string" || !input.value) return response({ error: "value is required" }, 400);
-        await storage.secret.put(record.vaultRef, input.value);
-        const validation = await runProjectSecretValidator({ name: record.name, value: input.value, readSecret: () => storage.secret.get(record.vaultRef) });
-        await business.recordSecretValidatorRun({ requestId: record.id, validatorId: validation.validatorId, status: validation.ok ? "passed" : "failed", verificationDigest: validation.verificationDigest, reason: validation.code });
-        if (!validation.ok) {
-          try { await storage.secret.delete(record.vaultRef); } catch { /* keep the request pending for a safe retry */ }
-          return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
-        }
-        const available = await business.markSecretAvailable(record.id);
-        for (const runId of await recoverBusinessResourceWaits(business)) dispatch("operator", runId, business, dispatchers);
-        if (!available) return response({ error: "secret request changed while writing" }, 409);
-        for (const runId of await business.resumeResourceRuns(record.id)) dispatch("operator", runId, business, dispatchers);
-        return response(available);
+        return finishSecret(await submitProjectSecret(business,authority,storage.secret,record,input.value));
       }
       const secretAction = url.pathname.match(/^\/api\/async\/secrets\/requests\/([^/]+)\/(deny|revoke|rotate)$/);
       if (secretAction && method === "POST") {

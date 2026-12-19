@@ -109,7 +109,7 @@ import { retryFailedTurn } from "./human-action-command";
 import { harnessCredentialOptions, harnessCredentialPrompt, prepareHarnessCredential } from "./harness-credential-card";
 import { canManageProjectUpload, isProjectUploadCard, readProjectUploadAnswer } from "./foreman-project-upload";
 import { readWebTalk, saveTalkFiles } from "./foreman-attachments";
-import { runProjectSecretValidator } from "./secret-validator";
+import { sameSecretAnswer, submitProjectSecret, secretSubmissionResponse } from "./project-secret-submission";
 import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
 import { ownedProjectSecretRef, replaceProjectSecret } from "./project-secret-update";
@@ -1316,6 +1316,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       && isDeploymentVaultReference(ref, storage.secret.kind)
       ? response({ code: "FORBIDDEN_SECRET_NAMESPACE", message: "只有管理员可以管理部署保留的密钥引用" }, 403)
       : undefined;
+    const finishSecret=(result:Awaited<ReturnType<typeof submitProjectSecret>>)=>secretSubmissionResponse(result,response,async ids=>{
+      for(const id of new Set([...ids,...await recoverBusinessResourceWaits(store)]))dispatchOperatorRun(id);
+    },event=>events.notifyCommitted(event));
     if (url.pathname.startsWith("/api/v1/browser/")) {
       const inboxId = browserMailboxInbox(request);
       return browserWorkbench.handle(request, { admin: principal?.role === "admin", mailbox: Boolean(inboxId), inboxId,
@@ -3039,10 +3042,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
               return response({ code: "FOREMAN_QUESTION_ANSWER_CONFLICT", message: "此问题已有其他答案，请刷新后核对" }, 409);
             }
           }
-          if (card.kind === "secret_request") {
-            const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
-            if (requestId) store.resumeResourceRuns(requestId);
-          }
+          if (card.kind === "secret_request" && !await sameSecretAnswer(store,card,input.answer))
+            return response({error:"该申请已有不同的提交"},409);
           return response(card);
         }
         if ((card.kind === "capability_resolution" || card.kind === "harness_credential") && (card.status !== "claimed" || card.claimToken !== token
@@ -3079,26 +3080,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           const value = input.answer && typeof input.answer === "object" && typeof (input.answer as any).value === "string" ? (input.answer as any).value : "";
           const requestRecord = store.getSecretRequest(requestId);
           if (!requestRecord || (requestRecord.status !== "requested" && requestRecord.status !== "available") || (requestRecord.status === "requested" && !value)) return response({ error: "secret request is no longer available" }, 409);
-          if (requestRecord.status === "requested") {
-            const namespaceDenied = deploymentSecretDenied(requestRecord.vaultRef);
-            if (namespaceDenied) return namespaceDenied;
-            try { await storage.secret.put(requestRecord.vaultRef, value); } catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
-            const validation = await runProjectSecretValidator({
-              name: requestRecord.name,
-              value,
-              readSecret: () => storage.secret.get(requestRecord.vaultRef),
-            });
-            store.recordSecretValidatorRun({ requestId: requestRecord.id, cardId: card.id, validatorId: validation.validatorId,
-              status: validation.ok ? "passed" : "failed", verificationDigest: validation.verificationDigest, reason: validation.code });
-            if (!validation.ok) {
-              try { await storage.secret.delete(requestRecord.vaultRef); } catch { /* keep the request pending for a safe retry */ }
-              const reopened = store.deferHumanActionCard(card.id, token, by);
-              if (reopened) events.publish("human-action.updated", { id: reopened.id, kind: reopened.kind, status: reopened.status, businessSystemId: reopened.businessSystemId, projectId: reopened.projectId });
-              return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
-            }
-            store.markSecretAvailable(requestRecord.id);
-            for (const runId of await recoverBusinessResourceWaits(store)) dispatchOperatorRun(runId);
-          }
+          if(principal?.scoped&&!canAccessProject(principal,store,requestRecord.projectId))return response({code:"FORBIDDEN_SCOPE"},403);
+          const denied=deploymentSecretDenied(requestRecord.vaultRef);
+          if(denied)return denied;
+          return finishSecret(await submitProjectSecret(store,(await management.start()).ledger,storage.secret,
+            requestRecord,value,{card,token,by,answer:safeAnswer}));
         }
         if (card.kind === "capability_resolution") {
           try {
@@ -3134,10 +3120,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           return result;
         }).immediate();
         if (!answered) return response({ error: "human action card claim is invalid or expired" }, 409);
-        if (card.kind === "secret_request") {
-          const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
-          if (requestId) store.resumeResourceRuns(requestId);
-        }
         if (credential) {
           if (credential.grant) events.publish("business-unit.credential.active", credential.grant);
           else events.publish("harness.profile.saved", { id: credential.id, runtime: credential.runtime, role: credential.role });
@@ -3401,30 +3383,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const body = await readJson(request);
       if (typeof body.value !== "string" || body.value.length === 0) return response({ error: "value is required" }, 400);
       if (requestRecord.status !== "requested") return response({ error: `secret request is ${requestRecord.status}` }, 409);
-      try {
-        await storage.secret.put(requestRecord.vaultRef, body.value);
-      } catch (error) {
-        return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503);
-      }
-      const validation = await runProjectSecretValidator({ name: requestRecord.name, value: body.value, readSecret: () => storage.secret.get(requestRecord.vaultRef) });
-      store.recordSecretValidatorRun({ requestId: requestRecord.id, validatorId: validation.validatorId, status: validation.ok ? "passed" : "failed", verificationDigest: validation.verificationDigest, reason: validation.code });
-      if (!validation.ok) {
-        try { await storage.secret.delete(requestRecord.vaultRef); } catch { /* keep the request pending for a safe retry */ }
-        return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
-      }
-      const { runIds, event } = store.db.transaction(() => {
-        const available = store.markSecretAvailable(requestRecord.id);
-        if (!available) throw new Error("secret request changed while writing");
-        const runIds = store.resumeResourceRuns(requestRecord.id);
-        const event = store.appendEvent("secret.available", {
-          id: requestRecord.id, projectId: requestRecord.projectId, name: requestRecord.name, status: available?.status ?? "available",
-        });
-        return { runIds, event };
-      }).immediate();
-      events.notifyCommitted(event);
-      for (const runId of await recoverBusinessResourceWaits(store)) dispatchOperatorRun(runId);
-      for (const runId of runIds) dispatchOperatorRun(runId);
-      return response({ request_id: requestRecord.id, state: "available" }, 200);
+      return finishSecret(await submitProjectSecret(store,(await management.start()).ledger,storage.secret,requestRecord,body.value));
     }
     // The existing web client uses these read-only projections while it migrates to v1.
     if (url.pathname === "/api/web/talk" && request.method === "GET") {

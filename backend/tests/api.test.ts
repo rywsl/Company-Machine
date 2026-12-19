@@ -697,7 +697,7 @@ describe("Bun business backend", () => {
       expect(reader.eventsAfter(beforeSubmit)).toHaveLength(3);
     } finally {
       reader.close();
-      app.stop();
+      await app.shutdown();
       await rm(root, { recursive: true, force: true });
     }
   });

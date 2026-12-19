@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/server";
+import { VaultStore } from "../src/vault";
 import { createAsyncApp } from "../src/async-server";
 import { runProjectSecretValidator } from "../src/secret-validator";
 import { validateHumanActionAnswer } from "../src/human-action-cards";
@@ -56,6 +57,103 @@ test("failed Foreman retry cards require a live claim and commit one requeue, an
   }
 });
 
+test("project credential submissions serialize card and direct writes and reject stale claims on both routes",async()=>{
+  for(const mode of ["sync","async"]) {
+    const root=mkdtempSync(join(tmpdir(),"mao-secret-authority-"));
+    const file=join(root,"vault.json"),key=join(root,"vault.key");
+    const app=mode==="sync"
+      ?createApp({storageRoot:root,dbPath:":memory:",legacyPath:":memory:",dispatchWork:false,vault:new VaultStore(file,key)})
+      :createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:",FACTORY_ROOT:root,
+        MAO_VAULT_PATH:file,MAO_VAULT_KEY_PATH:key},dispatchers:{}});
+    try {
+      const store=await app.store;
+      const project="dbPath" in store?store.createIntake({name:"Example"}):await store.createProject({name:"Example"});
+      const post=(path:string,body:unknown)=>app.fetch(new Request("http://localhost/api/v1/"+path,{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body),
+      }));
+      const prepare=async(name:string)=>{
+        const record=await store.createSecretRequest({projectId:project.id,name,vaultRef:"vault://secret/"+store.uuid()});
+        const card=(await store.listHumanActionCards()).find(item=>item.sourceRef===record.id)!;
+        const token=(await store.claimHumanActionCard(card.id,"user"))!.claimToken!;
+        return {record,card,token,
+          answer:(value:string,claim=token)=>post("human-actions/"+card.id+"/answer",{claim_token:claim,answer:{value}}),
+          direct:(value:string)=>post("secrets/requests/"+record.id+"/value",{value})};
+      };
+      const vault=app.storage.secret;
+      const put=vault.put.bind(vault);
+      const writes:string[]=[];
+      vault.put=async(ref,value)=>{writes.push(ref);await put(ref,value);};
+      const first=await prepare("SYNTHETIC_ONE");
+      const active="synthetic-private-A";
+      expect((await first.answer(active,"wrong")).status).toBe(409);
+      await store.db.query("UPDATE human_action_cards SET claim_expires_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z",first.card.id);
+      expect((await first.answer(active)).status).toBe(409);
+      expect(writes).toHaveLength(0);
+      await store.db.query("UPDATE human_action_cards SET claim_expires_at=? WHERE id=?").run("2099-01-01T00:00:00.000Z",first.card.id);
+      await store.db.exec("CREATE TRIGGER reject_answer BEFORE INSERT ON human_action_answers BEGIN SELECT RAISE(ABORT,'cannot answer'); END");
+      const failure=await Promise.resolve(first.answer("uncommitted")).catch(()=>undefined);
+      expect(failure?.ok??false).toBe(false);
+      expect((await store.getSecretRequest(first.record.id))?.status).toBe("requested");
+      expect(await store.db.query("SELECT id FROM validator_runs").all()).toHaveLength(0);
+      expect(await store.db.query("SELECT id FROM business_events WHERE type='secret.available'").all()).toHaveLength(0);
+      expect(await store.db.query("SELECT * FROM management_intents WHERE operation='secret.answer'").all()).toHaveLength(0);
+      await store.db.exec("DROP TRIGGER reject_answer");
+      writes.length=0;
+      const saved=await Promise.all([first.answer(active),first.answer(active)]);
+      expect(saved.map(res=>res.status)).toEqual([200,200]);
+      expect((await first.answer(active)).status).toBe(200);
+      expect((await first.answer("different")).status).toBe(409);
+      expect((await first.direct("different")).status).toBe(409);
+      expect(writes).toEqual([first.record.vaultRef]);
+      expect(await vault.get(first.record.vaultRef)).toBe(active);
+      expect(await store.db.query("SELECT id FROM validator_runs WHERE status='passed'").all()).toHaveLength(1);
+      expect(await store.db.query("SELECT id FROM business_events WHERE type='secret.available'").all()).toHaveLength(1);
+      expect(await store.db.query("SELECT id FROM human_action_answers").all()).toHaveLength(1);
+      const commands=await store.db.query("SELECT * FROM management_intents WHERE operation='secret.answer'").all();
+      expect(commands).toHaveLength(1);
+      expect(JSON.stringify(commands)).not.toContain(first.token);
+      expect(JSON.stringify([commands,await store.db.query("SELECT * FROM management_commands").all(),
+        await store.db.query("SELECT * FROM human_action_answers").all(),await store.db.query("SELECT * FROM business_events").all()])).not.toContain(active);
+
+      const second=await prepare("SYNTHETIC_TWO");
+      const outcomes=await Promise.all([second.answer("from-card"),second.direct("from-direct")]);
+      expect(outcomes.map(res=>res.status).sort()).toEqual([200,409]);
+      expect(writes.filter(ref=>ref===second.record.vaultRef)).toHaveLength(1);
+      expect(await vault.get(second.record.vaultRef)).toBe(outcomes[0].ok?"from-card":"from-direct");
+      const third=await prepare("SYNTHETIC_THREE");
+      expect((await third.direct("submitted")).status).toBe(200);
+      expect((await third.answer("superseded")).status).toBe(409);
+      expect((await third.answer("submitted")).status).toBe(200);
+      expect((await third.answer("submitted")).status).toBe(200);
+      expect((await third.answer("superseded")).status).toBe(409);
+      expect(writes.filter(ref=>ref===third.record.vaultRef)).toHaveLength(1);
+      const fourth=await prepare("SYNTHETIC_FOUR");
+      vault.put=async()=>{throw new Error("private-vault-diagnostic");};
+      const unavailable=await fourth.answer("private-vault-diagnostic");
+      expect(unavailable.status).toBe(503);
+      expect(await unavailable.text()).not.toContain("private-vault-diagnostic");
+      expect((await store.getSecretRequest(fourth.record.id))?.status).toBe("requested");
+      vault.put=put;
+      const read=vault.get.bind(vault);
+      vault.get=async()=>"readback-mismatch";
+      const mismatch=await fourth.answer("other-value");
+      expect(mismatch.status).toBe(422);
+      expect(await mismatch.json()).toMatchObject({reason:"SECRET_READBACK_MISMATCH"});
+      expect((await store.getSecretRequest(fourth.record.id))?.status).toBe("requested");
+      vault.get=read;
+      await store.cancelHumanActionCard(fourth.card.id,"user");
+      expect((await fourth.answer("cancelled")).status).toBe(409);
+      const frozen=await prepare("SYNTHETIC_FIVE");
+      const {ledger}=await app.management.start();
+      await ledger.freeze((await ledger.status()).epoch);
+      expect((await frozen.answer("frozen")).ok).toBe(false);
+      expect((await frozen.direct("frozen")).ok).toBe(false);
+      expect(await vault.has(frozen.record.vaultRef)).toBe(false);
+      expect((await store.getSecretRequest(frozen.record.id))?.status).toBe("requested");
+    } finally {await app.shutdown();rmSync(root,{recursive:true,force:true,maxRetries:3});}
+  }
+});
+
 test("human action answers are limited to the card's declared options", () => {
   expect(() => validateHumanActionAnswer({ kind: "foreman_failed", payload: {} }, { action: "configure" })).toThrow("HUMAN_ACTION_OPTION_INVALID");
   expect(() => validateHumanActionAnswer({ kind: "constitution_request", payload: {} }, { action: "retry" })).toThrow("HUMAN_ACTION_OPTION_INVALID");
@@ -73,7 +171,8 @@ test("project secret validator reads back the Vault value and returns only a dig
 
 test("sync human secret card keeps the card open when deterministic validation fails", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-secret-validator-sync-"));
-  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+    vault: new VaultStore(join(root,"vault.json"),join(root,"vault.key")) });
   try {
     const project = app.store.createIntake({ name: "Validator project" });
     const request = app.store.createSecretRequest({ projectId: project.id, name: "PROJECT_API_KEY", vaultRef: "vault://secret/validator-sync" });
@@ -102,7 +201,7 @@ test("sync human secret card keeps the card open when deterministic validation f
     expect(app.store.getSecretRequest(request.id)?.status).toBe("available");
     expect(app.store.db.query("SELECT status FROM validator_runs WHERE request_id=? ORDER BY created_at").all(request.id).at(-1)).toMatchObject({ status: "passed" });
   } finally {
-    app.stop();
+    await app.shutdown();
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });
@@ -171,7 +270,8 @@ for (const mode of ["async", "sync"] as const) {
   test(`${mode} rotating or revoking a shared Vault reference rebinds only the affected connector`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-shared-credential-"));
     const asyncApp = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } }) : undefined;
-    const syncApp = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false }) : undefined;
+    const syncApp = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root,
+      vault: new VaultStore(join(root,"vault.json"),join(root,"vault.key")), dispatchWork: false }) : undefined;
     try {
       const app = asyncApp ?? syncApp!;
       const asyncStore = await asyncApp?.store;
@@ -200,6 +300,12 @@ for (const mode of ["async", "sync"] as const) {
       await app.storage.secret.put(vaultRef, "shared-fixture-value");
       await store.markSecretAvailable(rotate.id);
       await store.markSecretAvailable(revoke.id);
+      const refused=await app.fetch(new Request("http://localhost/api/v1/secrets/requests/"+pending.id+"/value",{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({value:"unauthorized-replacement"}),
+      }));
+      expect(refused.status).toBe(409);
+      expect(await app.storage.secret.get(vaultRef)).toBe("shared-fixture-value");
+      expect((await store.getSecretRequest(pending.id))?.status).toBe("requested");
 
       const request = (id: string, action: "rotate" | "revoke") => app.fetch(new Request(
         `http://localhost/api/v1/secrets/requests/${id}/${action}`, { method: "POST" },
@@ -288,7 +394,8 @@ for (const mode of ["async", "sync"] as const) {
       expect(JSON.stringify(cards)).not.toContain("vault://");
       if (mode === "sync") {
         await installer.shutdown();
-        syncApp = createApp({ dbPath, legacyPath: dbPath, storageRoot: root, dispatchWork: false });
+        syncApp = createApp({ dbPath, legacyPath: dbPath, storageRoot: root,
+          vault: new VaultStore(join(root,"vault.json"),join(root,"vault.key")), dispatchWork: false });
       }
       const app = syncApp ?? installer;
       const card = cards.find(item => item.summary.includes("incoming-order"))!;
