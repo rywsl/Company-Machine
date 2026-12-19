@@ -3,7 +3,7 @@ import { lstatSync, readdirSync } from "node:fs";
 import { join,resolve } from "node:path";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes,digestBytes,digestFile } from "./legacy/foundation";
-import { machineRevisionObjects } from "./machine-git-store";
+import { machineRevisionObjects,verifyMachineHistory } from "./machine-git-store";
 import type { BlobProvider } from "./providers";
 import { resourceTreeObjects } from "./resource-tree";
 import { ManagedDatabase } from "./sqlite";
@@ -70,7 +70,9 @@ export async function collectManagementRoots(db:Database,reader:Reader,auditing=
   if(known.has("machine_development")) {
     for(const row of db.query("SELECT state FROM machine_development").all()) {
       try {
-        for(const key of await machineRevisionObjects(reader,JSON.parse(row.state),roots.sizes))roots.keep("machine",key);
+        const state=JSON.parse(row.state);
+        if(state.versions)await verifyMachineHistory(reader,state);
+        for(const key of await machineRevisionObjects(reader,state,roots.sizes))roots.keep("machine",key);
       } catch {roots.issue("invalid_machine");}
     }
   }
@@ -97,6 +99,25 @@ export async function collectManagementRoots(db:Database,reader:Reader,auditing=
         for(const input of task.spec.inputs)roots.keep("execution",input);
         if(task.result)roots.keep("execution",task.result);
         if(task.reconciliation?.evidenceRef)roots.keep("evidence",task.reconciliation.evidenceRef);
+        if(task.stopEvidence)roots.keep("evidence",task.stopEvidence);
+        if(task.upload) {
+          const upload=task.upload;
+          const key=ref(upload.manifest);
+          roots.keep("upload",key);
+          const bytes=await reader.get(key);
+          if(digestBytes(bytes)!==key)invalid();
+          const manifest=JSON.parse(new TextDecoder().decode(bytes));
+          if(!Array.isArray(manifest.chunks)||!Array.isArray(upload.confirmed))invalid();
+          if(upload.sealed){
+            if(upload.sealed!==manifest.digest)invalid();
+            roots.keep("upload",upload.sealed,true,manifest.size);
+          } else {
+            for(const index of upload.confirmed){
+              if(!Number.isSafeInteger(index)||index<0||index>=manifest.chunks.length)invalid();
+              roots.keep("upload",manifest.chunks[index]);
+            }
+          }
+        }
         if(task.provisionalReceipt?.digest)roots.keep("execution",task.provisionalReceipt.digest);
         const cp=task.checkpoint;
         if(cp) {
@@ -198,12 +219,12 @@ function localFiles(cas:string,issues:()=>void) {
 }
 
 /** No mkdir, database migrations, provider configuration, credentials or deletes. Run on an offline local snapshot. */
-export async function managementRetention(root:string,file=join(root,"factory.db")) {
+export async function managementRetention(root:string,file=join(root,"factory.db"),cas=join(root,"cas")) {
   const db=new ManagedDatabase(resolve(file),{readonly:true});
   try {
     db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN");
     let unsafe=0;
-    const {files,staging}=localFiles(resolve(root,"cas"),()=>unsafe++);
+    const {files,staging}=localFiles(resolve(cas),()=>unsafe++);
     const reader:Reader={get:async key=>{
       const source=files.get(key);
       if(!source)return invalid();

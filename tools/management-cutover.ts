@@ -6,8 +6,10 @@ import { SqliteStore } from "../backend/src/db";
 import { AsyncBusinessStore } from "../backend/src/async-db";
 import { CommandLedger, fingerprint, lockSuffix, rejectManagement } from "../backend/src/management-command";
 import { ResourceManager } from "../backend/src/management-resources";
-import { MachineDevelopment } from "../backend/src/machine-development";
-import { machineRevisionObjects } from "../backend/src/machine-git-store";
+import { MachineGit } from "../backend/src/machine-git";
+import type { MachineDevelopmentState } from "../backend/src/machine-development-types";
+import { managementRetention } from "../backend/src/management-retention";
+import { assertIdentifier } from "../backend/src/sql";
 import { LocalBlobProvider } from "../backend/src/providers";
 import { AsyncProviderStateDatabase, type AsyncStateDatabase } from "../backend/src/state-database";
 import { BunSqliteStateProvider } from "../backend/src/storage-bun-sql";
@@ -20,19 +22,21 @@ async function receipt(db:AsyncStateDatabase):Promise<Receipt> {
   const a=await db.query("SELECT * FROM management_authority WHERE id=1"+(db.dialect==="sqlite"?"":lockSuffix(db))).get();
   if(a?.phase!=="frozen") return mismatch();
   const epoch=a.incarnation+"."+a.generation;
-  // Stable identifiers and content only. Do not rely on a maximum sequence after a history rollback.
-  const evidence=[
-    await db.query("SELECT request_hash,intent_hash,input_hash FROM management_commands ORDER BY request_hash").all(),
-    await db.query("SELECT intent_hash,input_hash,evidence,outcome FROM management_intents ORDER BY intent_hash").all(),
-    await db.query("SELECT effect_id,state,spec_hash,result_ref FROM management_effects ORDER BY effect_id").all(),
-    await db.query("SELECT revision_id,resource_id,tree_digest,parents,inputs FROM management_revisions ORDER BY revision_id").all(),
-    await db.query("SELECT resource_id,head_id FROM management_refs ORDER BY resource_id").all(),
-    await db.query("SELECT run_id,release_id,manifest FROM management_releases ORDER BY run_id").all(),
-    await db.query("SELECT id,status,metadata FROM business_runs ORDER BY id").all(),
-    await db.query("SELECT id,status,message_id FROM foreman_outbox ORDER BY id").all(),
-    await db.query("SELECT machine_id,state FROM machine_development ORDER BY machine_id").all(),
-  ];
-  return {format:"mao.frozen-authority/1",epoch,digest:fingerprint([epoch,evidence.map(group=>Array.from(group,row=>({...row})))])};
+  // Read the complete catalog under the authority lock, including grants, Git delivery fences and archived sessions.
+  const catalog=await db.query<{name:string}>(db.dialect==="mysql"
+    ? "SELECT TABLE_NAME AS name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
+    : db.dialect==="postgres" ? "SELECT table_name AS name FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'"
+      : "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+  const evidence=[];
+  for(const name of Array.from(catalog,t=>assertIdentifier(t.name)).sort()){
+    const safeTable=db.dialect==="mysql"?"`"+name+"`":'"'+name+'"';
+    const rows=await db.query(`SELECT * FROM ${safeTable}`).all();
+    const hashes=Array.from(rows,row=>fingerprint(Object.entries(row).sort(([a],[b])=>a<b?-1:a>b?1:0)
+      .map(([column,value])=>[column,typeof value==="bigint"?{bigint:String(value)}:
+        value instanceof Uint8Array?{binary:Buffer.from(value).toString("base64")}:value])));
+    evidence.push([name,fingerprint(hashes.sort())]);
+  }
+  return {format:"mao.frozen-authority/1",epoch,digest:fingerprint([epoch,evidence])};
 }
 
 export async function freezeAuthority(ledger:CommandLedger) {
@@ -84,32 +88,34 @@ export async function stageCutover(root:string,checkpoint:string,target:string,b
   const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://"+path}));
   let local:SqliteStore|undefined;
   try {
-    const store=asyncMode?await AsyncBusinessStore.open(db):(local=new SqliteStore(path,restored.factory_database));
+    if(asyncMode)await AsyncBusinessStore.open(db);
+    else local=new SqliteStore(path,restored.factory_database);
     const ledger=new CommandLedger(db);
     await new ResourceManager(ledger,blob).open();
     const authority=await ledger.status();
     if(authority.writer)await ledger.freeze(authority.epoch);
-    const development=new MachineDevelopment({root:target,store,blob});
-    const pending:string[]=[];
-    const rows=await db.query("SELECT m.machine_id,m.state,u.status AS unit_status,b.status AS business_status FROM machine_development m LEFT JOIN business_units u ON u.id=m.machine_id LEFT JOIN business_systems b ON b.id=m.business_system_id").all();
+    const rows=await db.query("SELECT machine_id,state,revision FROM machine_development").all();
     let converted=0;
     for(const row of rows){
-      if(row.unit_status==="archived"||row.business_status!=="active"){
-        pending.push(fingerprint(row.machine_id));
-        continue;
+      const state=JSON.parse(row.state) as MachineDevelopmentState;
+      // Maintenance may convert archived records. Never reactivate a business or manufacture a live actor grant.
+      if(!state.versions){
+        const git=new MachineGit(target,row.machine_id,blob,false);
+        await git.openVersions(state);
+        await git.seal(state);
+        const result=await db.query(`UPDATE machine_development SET revision=revision+1,state=?
+          WHERE machine_id=? AND revision=? AND state=? AND EXISTS(SELECT 1 FROM management_authority WHERE id=1 AND phase='frozen')`)
+          .run(JSON.stringify(state),row.machine_id,row.revision,row.state);
+        if(result.changes!==1)return mismatch();
+        converted++;
       }
-      const record=await development.migrateVersions(row.machine_id,{role:"foreman",id:"foreman"});
-      if(!record.state.versions)return mismatch();
-      for(const digest of await machineRevisionObjects(blob,record.state)) {
-        if(!await blob.head(digest))return mismatch();
-      }
-      if(!JSON.parse(row.state).versions)converted++;
     }
+    if(!(await managementRetention(target,path)).ok)return mismatch();
     const after=await managementInventory(target,path);
     for(const [table,count] of Object.entries(before.counts))if(after.counts[table]!==count)return mismatch();
     for(const prior of before.history)if(prior.bare && prior.digest!==after.history.find(h=>h.key===prior.key)?.digest)return mismatch();
     const frozen=await freezeAuthority(ledger);
-    return {format:"mao.staged-factory/1",converted,pending,receipt:frozen,counts:after.counts,
+    return {format:"mao.staged-factory/1",converted,pending:[],receipt:frozen,counts:after.counts,
       historyVerified:true,missingSecrets:restored.secrets_missing.length,dbPath:path};
   } finally {local?.close();await db.close();}
 }

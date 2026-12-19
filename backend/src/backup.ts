@@ -21,7 +21,7 @@ const manifestName = "manifest.json";
 const factoryName = "factory.db";
 const businessName = "business.db";
 const bundleName = "registry.bundle";
-const machineBundle=/^machine-bundles\/([a-f0-9]{64})\.bundle$/;
+const machineBundle=/^machine-bundles\/([a-f0-9]{64})\.(bundle|empty)$/;
 const hashPattern = /^sha256:[0-9a-f]{64}$/;
 const casPattern = /^cas\/sha256\/([0-9a-f]{2})\/([0-9a-f]{62})$/;
 
@@ -574,13 +574,15 @@ export async function createBackup(options: BackupOptions, destination: string):
         const repository=new LocalMachineGit(join(bare,key));
         const refs=await repository.refs();
         const bytes=await repository.bundle([]);
-        if(!bytes)continue;
-        const parsed=readGitBundle(bytes);
-        if(canonicalJson([...refs].sort())!==canonicalJson([...parsed.refs].sort()))return sourceCorrupt(key);
-        await repository.reachable(parsed.refs,parsed.objects);
-        const path="machine-bundles/"+key+".bundle";
+        if(bytes){
+          const parsed=readGitBundle(bytes);
+          if(canonicalJson([...refs].sort())!==canonicalJson([...parsed.refs].sort()))return sourceCorrupt(key);
+          await repository.reachable(parsed.refs,parsed.objects);
+        } else if(refs.size||!regularFile(join(bare,key,"HEAD")))return sourceCorrupt(key);
+        // An unborn branch has no valid Git bundle. Its marker distinguishes it from a lost repository.
+        const path="machine-bundles/"+key+(bytes?".bundle":".empty");
         mkdirSync(join(stage,"machine-bundles"),{recursive:true});
-        await Bun.write(join(stage,path),bytes);
+        await Bun.write(join(stage,path),bytes??new Uint8Array());
         files.push(await describeFile(stage,path));
       }
     }
@@ -622,6 +624,9 @@ async function readManifest(root: string): Promise<BackupManifest | undefined> {
     for (const item of value.files) {
       if (!object(item) || typeof item.path !== "string" || (item.path !== bundleName && !allowedPath(item.path, value.with_logs)) || names.has(item.path.toLowerCase())
         || typeof item.sha256 !== "string" || !hashPattern.test(item.sha256) || typeof item.size !== "number" || !Number.isSafeInteger(item.size) || item.size < 0) return undefined;
+      const machine=machineBundle.exec(item.path);
+      if(machine && (machine[2]==="empty" && item.size!==0 ||
+        names.has("machine-bundles/"+machine[1]+(machine[2]==="empty"?".bundle":".empty"))))return undefined;
       names.add(item.path.toLowerCase());
     }
     if (!names.has(factoryName) || names.has(businessName) !== (value.databases.business === businessName) || names.has(bundleName) !== (value.registry !== undefined)) return undefined;
@@ -659,7 +664,7 @@ async function verifyManifest(root: string, manifest: BackupManifest): Promise<V
       for (const digest of liveBlobs) if (!blobPaths.has(digest)) problems.push({ kind: "blob", path: digest });
     } catch { problems.push({ kind: "database", path: name }); }
   }
-  for(const path of valid) if(machineBundle.test(path)){
+  for(const path of valid) if(machineBundle.exec(path)?.[2]==="bundle"){
     try {
       const {refs,objects}=readGitBundle(readFileSync(join(root,path)));
       await new LocalMachineGit(root).reachable(refs,objects);
@@ -876,7 +881,7 @@ export async function restoreBackup(destination: string, root: string) {
       if(machine){
         const bytes=readFileSync(join(source,entry.path));
         if("sha256:"+createHash("sha256").update(bytes).digest("hex")!==entry.sha256)return sourceCorrupt(entry.path);
-        await new LocalMachineGit(join(stage,"machine-git",machine[1])).init(bytes);
+        await new LocalMachineGit(join(stage,"machine-git",machine[1])).init(machine[2]==="empty"?undefined:bytes);
         continue;
       }
       const relative = restoredPath(entry.path);

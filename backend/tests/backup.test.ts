@@ -580,11 +580,13 @@ test("backup restores independent Machine commits and freezes a fresh authority 
   const ledger=new CommandLedger(db);
   const resources=new ResourceManager(ledger,blob);
   const key=createHash("sha256").update("builder").digest("hex");
+  const unborn=createHash("sha256").update("unborn").digest("hex");
   try {
     const initial=await ledger.status();
     const {result:ws}=await resources.checkout({requestId:"ws",resourceId:"project:builder"});
     const revision=await resources.write({requestId:"patch",workspaceId:ws.workspaceId,expectedDraft:null,changes:{"app.ts":"return 1"},submit:true});
     const git=new MachineGit(source,"builder",blob,false);
+    await new MachineGit(source,"unborn",blob,false).ensure();
     await git.ensure();
     mkdirSync(join(source,"code"),{recursive:true});
     await Bun.write(join(source,"code","app.ts"),"return 1");
@@ -593,6 +595,7 @@ test("backup restores independent Machine commits and freezes a fresh authority 
     await Bun.write(join(source,"machine-git",key,"config"),"[credential]\n helper = private-host\n");
     const backup=await createBackup({root:source},target);
     expect(backup.files.some(f=>f.path==="machine-bundles/"+key+".bundle")).toBe(true);
+    expect(backup.files.some(f=>f.path==="machine-bundles/"+unborn+".empty" && f.size===0)).toBe(true);
     expect((await verifyBackup(target)).ok).toBe(true);
     await restoreBackup(target,restored);
     const inspected=new Database(join(restored,"factory.db"),{readonly:true});
@@ -603,6 +606,7 @@ test("backup restores independent Machine commits and freezes a fresh authority 
       expect(inspected.query("SELECT tree_digest FROM management_revisions").get()!.tree_digest).toBe(revision.result.treeDigest);
     } finally { inspected.close(); }
     const bare=join(restored,"machine-git",key);
+    expect((await new LocalMachineGit(join(restored,"machine-git",unborn)).refs()).size).toBe(0);
     expect((await new LocalMachineGit(bare).refs()).get("refs/heads/dev")).toBe(first.commit);
     expect(await Bun.file(join(bare,"config")).text()).not.toContain("private-host");
     unlinkSync(blob.blobPath(revision.result.treeDigest));

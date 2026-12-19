@@ -61,8 +61,13 @@ test("offline CAS audit pins revisions, archives, grants and checkpoint evidence
     const cp={...spec,completed:1,stateDigest,format:"mao.machine/1",runtimeFingerprint:"runtime",bindingDigest:"binding",
       digest:hash([spec,1,stateDigest,"runtime","binding"])};
     const result=await put("result"),candidate=await put("candidate"),evidence=await put("evidence");
-    db.query("INSERT INTO execution_tasks VALUES(?)").run(JSON.stringify({spec,checkpoint:cp,result,reconciliation:{evidenceRef:asCas(evidence)}}));
+    const stop=await put("stopped"),chunk=await put("confirmed chunk"),pending=hash("unconfirmed");
+    const partial=await blob.put(canonicalBytes({digest:hash("future"),size:100,chunks:[pending,chunk]}));
+    const sealed=await blob.put(canonicalBytes({digest:result,size:6,chunks:[pending]}));
+    db.query("INSERT INTO execution_tasks VALUES(?)").run(JSON.stringify({spec,checkpoint:cp,result,reconciliation:{evidenceRef:asCas(evidence)},
+      upload:{manifest:sealed,confirmed:[0],sealed:result}}));
     db.query("INSERT INTO execution_allocations VALUES(?)").run(JSON.stringify({spec,provisionalReceipt:{digest:candidate},
+      stopEvidence:asCas(stop),upload:{manifest:partial,confirmed:[1]},
       checkpoint:{...spec,completed:1,format:"mao.verify/1",digest:hash(["task","release",spec.inputs,1,"mao.verify/1"])}}));
     const unknown=await put("unknown");
     const staged=blob.blobPath(unknown)+".part";
@@ -70,6 +75,8 @@ test("offline CAS audit pins revisions, archives, grants and checkpoint evidence
     const reads:string[]=[];
     const pins=await collectManagementRoots(db,{get:async id=>{reads.push(id);return blob.get(id);}});
     for(const key of [base,draft,bundle,archive,spec.inputs[0],result,stateDigest,candidate,evidence])expect(pins.required.has(key)).toBe(true);
+    for(const key of [stop,partial,sealed,chunk])expect(pins.required.has(key)).toBe(true);
+    expect(pins.required.has(pending)).toBe(false);
     expect(pins.required.has(cp.digest)).toBe(false);
     expect(reads).not.toContain(result);
     expect(reads).not.toContain(stateDigest);

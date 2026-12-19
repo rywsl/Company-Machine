@@ -10,6 +10,8 @@
 - 实现：`backend/src/backup.ts#verifyBackup`
 - 实现：`backend/src/backup.ts#restoreBackup`
 - 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
+- 实现：`backend/src/machine-git-store.ts#verifyMachineHistory`
+- 实现：`backend/src/management-retention.ts#collectManagementRoots`
 - 实现：`backend/src/backup.ts#assertObjectiveOperationsResolved`
 - 实现：`backend/src/platform-backup.ts#createPlatformBackup`
 - 实现：`backend/src/platform-backup.ts#restorePlatformBackup`
@@ -45,6 +47,8 @@
 ## 5. 行为
 
 ### 本地检查点
+
+保留独立 Machine 仓库的可达对象及引用。尚无提交的裸库以零字节 `machine-bundles/<摘要>.empty` 标记，恢复时单独初始化，缺失的旧仓库不能当作空仓。已有 SQL 修订的 Machine 按 CAS 校验所有引用、历史提交、私有草稿、审批请求和发布基线。停机证明、分块上传清单和已确认片段属于恢复所需数据，完成封存后保留清单和最终对象。
 
 1. 对每个 SQLite 文件执行 `VACUUM INTO`，包含 WAL 中已提交的数据。独立库的快照时刻可能不同，要求跨库同一时点时先停写。存在目标状态时持有写事务屏障，并用独立只读连接取快照，复制 CAS 和 Registry 期间保持屏障。
 2. 校验数据库完整性、文件闭集与内容摘要。检查未过期 Bean、项目已登记上传文件、活动目标 Run 引用的冻结 Registry 文件。配置 Registry 时在空仓库校验 Git bundle、所有命名引用和 HEAD。拒绝链接、越界、缺失及额外文件。
@@ -91,6 +95,7 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 
 - 验收：`backend/tests/backup.test.ts#objective backup trusts the current service journal over an earlier fetch event`
 - 验收：`backend/tests/backup.test.ts#backup restores independent Machine commits and freezes a fresh authority with verified revision roots`
+- 验收：`backend/tests/management-retention.test.ts#offline CAS audit pins revisions, archives, grants and checkpoint evidence while retaining every unclassified byte`
 - 验收：`backend/tests/backup.test.ts#requires referenced project uploads in a split database checkpoint`
 - 验收：`backend/tests/backup.test.ts#local CLI restore cancels copied Objective Runs and requires acceptance before resuming grants`
 - 验收：`backend/tests/backup.test.ts#recovers a detached Registry HEAD whose commit has no named ref`

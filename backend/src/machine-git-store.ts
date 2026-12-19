@@ -131,6 +131,30 @@ export class MachineRevisionStore extends LocalMachineGit {
   }
 }
 
+/** Verify every persisted head and every pinned commit against CAS, independent of a disposable bare mirror. */
+export async function verifyMachineHistory(blob: Pick<ResourceTreeStore,"get">, state: MachineDevelopmentState) {
+  if (!state.versions) return invalidGit();
+  const history = new MachineRevisionStore("", { get: id=>blob.get(id), put: invalidGit, head: invalidGit });
+  await history.open(state.versions);
+  const roots = await history.refs();
+  const pin = (id: string) => {
+    if (!validOid.test(id)) invalidGit();
+    roots.set(id, id);
+  };
+  for (const release of [...state.releases, state.active, state.restored, ...state.privateRevisions ?? []]) {
+    if (release) pin(release.commit);
+  }
+  for (const request of state.codeChangeRequests ?? []) {
+    if (request.baseCommit !== null) pin(request.baseCommit);
+    pin(request.targetCommit);
+  }
+  for (const draft of Object.values(state.draftBases ?? {})) {
+    if (draft.sharedBase !== null) pin(draft.sharedBase);
+    pin(draft.head);
+  }
+  await history.reachable(roots);
+}
+
 /** Resolve the transitive object set before backup or retention. Tree and body identifiers are bare SHA-256 digests. */
 export async function machineRevisionObjects(blob: Pick<ResourceTreeStore, "get">, state: MachineDevelopmentState, sizes?: Map<string,number>) {
   const objects = new Set<string>();
