@@ -1212,3 +1212,42 @@ test("a disconnected pure verification journals local evidence and only the new 
     expect(completed.result).toBe(hash({verified:inputs}));
   } finally {await close();}
 });
+
+test("GPU masks and Machine grants follow the approved host, device backend, scope and nested binding version",{timeout:60_000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-gpu-masks-"));
+  const db=openDb(),blob=new LocalBlobProvider(join(root,"cas"));
+  const cap=localCapacity();
+  cap.gpus=[{id:"0",backend:"cuda",memoryMiB:8192},{id:"1",backend:"rocm",memoryMiB:8192},{id:"2",backend:"other",memoryMiB:8192}];
+  const plane=new ExecutionPlane({db,blob,root,localCapacity:cap});
+  try {
+    await plane.start();
+    const sourceRef="cas://"+await blob.put(await createZip(new Map([["job.ts",new TextEncoder().encode(
+      "export default ()=>({output:['MAO_GPU_DEVICES','CUDA_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES','HIP_VISIBLE_DEVICES'].map(k=>process.env[k])});")]])));
+    const grant={hostId:"local",scope:"studio",action:"machine.call",expiresAt:Date.now()+120000};
+    const bind=(deviceId:string)=>plane.ledger.bind({...grant,kind:"gpu",resourceId:"card-"+deviceId,deviceId});
+    const cuda=await bind("0"),rocm=await bind("1");
+    await expect(bind("2")).rejects.toHaveProperty("code","BINDING_CONFLICT");
+    const spec={...grant,kind:"service",resourceId:"machine:cuda"};
+    const reserve=(bindings:string[],count=1,backend?:string)=>({bindings,gpu:{count,backend,minimumMemoryMiB:4096}});
+    const run=(machineId:string,callId=machineId)=>plane.runMachine({machineId,callId,sourceRef,entrypoint:"job.ts",releaseId:"approved",
+      request:{input:null,state:null,caller:{businessSystemId:"studio"}}});
+    for(const reservation of [reserve([]),reserve([cuda.resourceId],2),reserve([cuda.resourceId],1,"rocm"),
+      reserve([cuda.resourceId,rocm.resourceId],2),reserve(["missing"])]) {
+      await expect(plane.ledger.bind({...spec,reservation})).rejects.toHaveProperty("code","BINDING_CONFLICT");
+    }
+    const request={...spec,reservation:reserve([cuda.resourceId])};
+    await expect(plane.ledger.bind({...request,scope:"other"})).rejects.toHaveProperty("code","BINDING_CONFLICT");
+    const approval=await plane.ledger.bind(request);
+    expect(approval.reservation?.gpu?.backend).toBe("cuda");
+    expect(approval.reservationVersions).toEqual({[cuda.resourceId]:cuda.version});
+    await plane.ledger.bind({...spec,resourceId:"machine:rocm",reservation:reserve([rocm.resourceId])});
+    expect((await run("cpu")).output).toEqual(["","","",""]);
+    expect((await run("cuda")).output).toEqual(["0","0","",""]);
+    expect((await run("rocm")).output).toEqual(["1","","1","1"]);
+    await plane.ledger.bind({...cuda,expectedVersion:cuda.version});
+    await expect(run("cuda","stale")).rejects.toHaveProperty("code","EXECUTION_WAITING");
+    expect(await plane.ledger.task("machine:stale")).toBeUndefined();
+    await plane.ledger.bind({...request,expectedVersion:approval.version});
+    expect((await run("cuda","renewed")).output).toEqual(["0","0","",""]);
+  } finally {await plane.close();await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
+});

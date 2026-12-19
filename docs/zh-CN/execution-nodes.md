@@ -99,14 +99,16 @@ export default function run({ input, resume }) {
 
 执行期间使用管理接口 `POST /api/v1/allocations/{taskId}/pause` 请求在下一个安全点暂停，`resume` 可继续已暂停的任务。两者都需要发送 JSON 对象。当前调用的等待上限为 210 秒，调用方工位在恢复时仍须有效。
 
-如果节点在执行中失联，先查看 `GET /api/v1/allocations?taskId=任务编号`。节点重新连接后，尚未确认的本机结果可能出现在 `provisionalReceipt` 中供核对。不得仅因连接断开就认定外部操作未发生。只有在确认旧进程已停止、原操作没有外部生效，且具备已封存检查点时，管理员才可向 `POST /api/v1/allocations/{taskId}/reconcile` 提交以下字段。
+如果节点在执行中失联，先查看 `GET /api/v1/allocations?taskId=任务编号`。节点重新连接后，尚未确认的本机结果可能出现在 `provisionalReceipt` 中供核对。不得仅因连接断开就认定外部操作未发生。若 `hold` 为 true，先在原主机确认进程已经停止，向 `POST /api/v1/allocations/{taskId}/release` 提交 `{"outcome":"stopped","allocationId":"原分配编号","evidenceRef":"停止凭据的 CAS 引用"}`。释放预留后，任务仍待核对。
+
+确认原操作没有外部生效且具备已封存检查点后，管理员才可向 `POST /api/v1/allocations/{taskId}/reconcile` 提交以下字段。
 
 | 字段 | 内容 |
 |---|---|
 | outcome | `not_applied` |
 | allocationId | 出现中断的执行分配 ID |
 | checkpointId | 最后一个已封存的检查点 ID |
-| evidenceRef | 证明旧进程停止且操作未生效的真实 CAS 引用 |
+| evidenceRef | 证明操作未生效的真实 CAS 引用 |
 
 管理端重新验证当前运行、授权版本、主机、Bun 版本、系统架构、发布和输入。恢复使用新的执行令牌，同一份核对结果不能再次用于其他分配。该机制不能透明迁移浏览器登录、SSH 身份或任意进程内存。
 
@@ -114,13 +116,44 @@ export default function run({ input, resume }) {
 
 管理端签发跨业务委托时在绑定中指定 `shared: true`。同一主机可以保留本机业务的多项绑定，所有有效的共享委托须属于同一 scope。更换共享范围前先撤销或等待原范围授权到期。浏览器档案并发上限为 1。
 
-可在 Machine 的服务绑定中附加以下 reservation。运行前按已发布调用和管理员配置分别取更严格的额度，逐项核对独占设备、平台、能力和资源委托。修改绑定后旧规格不能直接领取。
+GPU 预留通过管理 API 设置。先用 `GET /api/v1/capabilities` 确认主机已登记的设备 ID、后端和显存。下面的例子把主机 `host-01` 上 CUDA 设备 `0` 委托给 `studio` 业务的 `render` Machine。请按实际主机、业务、设备名和到期时间替换示例值。
+
+第一次向 `POST /api/v1/resource-bindings` 提交设备授权。每个物理设备独占使用，使用运行时真实识别的编号或设备标识。
 
 ```json
-{"reservation":{"cpu":4,"memoryMiB":8192,"gpu":{"count":1,"minimumMemoryMiB":16384,"backend":"cuda"}}}
+{
+  "kind": "gpu",
+  "resourceId": "gpu:studio:render-0",
+  "hostId": "host-01",
+  "deviceId": "0",
+  "scope": "studio",
+  "action": "machine.call",
+  "expiresAt": 1893456000000
+}
 ```
 
-登记 GPU 时使用对应运行时可识别的设备编号。MAO 将本次分配的标识通过 MAO_GPU_DEVICES 交给进程，并按后端设置 CUDA_VISIBLE_DEVICES 或 ROCR_VISIBLE_DEVICES。原生进程仍须遵守主机的系统权限和业务信任边界。
+第二次向同一接口提交 Machine 的服务授权。在 `reservation.bindings` 中引用设备授权的资源 ID。两个授权必须拥有相同的主机、业务空间和动作。
+
+```json
+{
+  "kind": "service",
+  "resourceId": "machine:render",
+  "hostId": "host-01",
+  "scope": "studio",
+  "action": "machine.call",
+  "expiresAt": 1893456000000,
+  "reservation": {
+    "cpu": 4,
+    "memoryMiB": 8192,
+    "bindings": ["gpu:studio:render-0"],
+    "gpu": { "count": 1, "minimumMemoryMiB": 16384, "backend": "cuda" }
+  }
+}
+```
+
+需要多块卡时分别建立设备授权，列出每个授权的资源 ID，并将 `count` 设为设备数。单次预留只支持同一种后端，允许 `cuda` 或 `rocm`。省略后端时根据所选设备确定。服务授权保存每个依赖授权的版本。修改或续期设备授权后，先核对设备和权限，再携带服务授权当前的 `expectedVersion` 重新提交服务授权。旧任务不会改用新的设备授权。
+
+在已经登记 GPU 的主机上，内置执行器按所选设备设置 `MAO_GPU_DEVICES`、`CUDA_VISIBLE_DEVICES`、`ROCR_VISIBLE_DEVICES` 和 `HIP_VISIBLE_DEVICES`。未分配的后端对应变量为空。该方式依赖原生应用和驱动遵守可见性设置。需要硬隔离时请采用操作系统或容器的设备访问限制。
 
 ## 所属空间、设备和更换主机
 

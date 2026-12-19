@@ -9,6 +9,8 @@
 - 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
 - 实现：`backend/src/execution-model.ts#rankHost`
 - 实现：`backend/src/execution-model.ts#requirements`
+- 实现：`backend/src/execution-model.ts#approveReservation`
+- 实现：`backend/src/execution-model.ts#approvedService`
 - 实现：`backend/src/execution-plane.ts#ExecutionPlane`
 - 实现：`backend/src/execution-node.ts#ExecutionNode`
 - 实现：`backend/src/owner-resources.ts#OwnerResources`
@@ -80,11 +82,15 @@
 
 23. 离线核验完成后，节点以受限权限将摘要证明原子写入本机 `offline-evidence` 目录。重连后通过 `PUT /api/node/v1/offline` 交回证明，重新验证主机、权威代次、授权代次、原分配、执行规格、输入、结果摘要和时间额度。仅在 `execution_offline_evidence` 中按原分配幂等记录历史。管理端使用 `GET /api/v1/allocations?taskId=verify:ID&offline=true` 查看历史。即使历史证明正确，也必须由持有有效领取权的任务完成正式提交。升级重连期间只有一次性挑战可在连接重置后立即重取。
 
+24. Machine 服务预留须引用等量、同一主机和业务空间、同一受支持后端的有效 GPU 授权。服务授权固化依赖版本，授权变动后须重新核准。已登记 GPU 的主机对内置运行的 Machine 设置设备可见性环境变量，没有授权的后端默认不可见。该措施属于协作式约束。恢复时若仍占用预留，必须先由执行节点确认停止或管理员提交独立停止凭据，结果核对本身不能释放占用。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/execution-plane.test.ts#GPU masks and Machine grants follow the approved host, device backend, scope and nested binding version`
 
 - 验收：`backend/tests/execution-plane.test.ts#offline verification requires an explicit bounded grant and excludes scripts, devices and account bindings`
 - 验收：`backend/tests/execution-plane.test.ts#a disconnected pure verification journals local evidence and only the new owner may complete after reconnect`
