@@ -209,3 +209,54 @@ test("lost webhook acknowledgements block retries until reconciliation and reuse
   await db.query("UPDATE delivery_webhooks SET enabled=0 WHERE id=?").run(subscription.id);
   await expect(send("next")).rejects.toMatchObject({code:"MANAGEMENT_WEBHOOK_REVOKED"});
 }));
+
+test("maintenance freeze stops writes through both existing HTTP entrypoints",async()=>{
+  for(const asyncMode of [false,true]){
+    const root=mkdtempSync(join(tmpdir(),"mao-maintenance-"));
+    const app=asyncMode?createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},dispatchers:{}}):
+      createApp({dbPath:":memory:",legacyPath:":memory:",storageRoot:root,dispatchWork:false});
+    try {
+      const {ledger}=await app.management.start();
+      const epoch=(await ledger.status()).epoch;
+      const create=()=>app.fetch(new Request("http://localhost/api/v1/foreman/sessions",{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({name:"review"})}));
+      expect((await create()).ok).toBe(true);
+      await ledger.freeze(epoch);
+      expect((await create()).status).toBe(503);
+      await ledger.activateNewAuthority(epoch,{oldWriterIsolated:true,continuityVerified:true});
+      expect((await create()).status).toBe(503);
+      expect(await (await app.store).db.query("SELECT id FROM foreman_conversations").all()).toHaveLength(1);
+    } finally {await app.shutdown();rmSync(root,{recursive:true,force:true});}
+  }
+});
+
+test("registered project ownership captures catalog changes without relying on caller supplied dependencies",()=>withResources(async(r,db)=>{
+  const store=new AsyncBusinessStore(db);
+  const system=await store.createBusinessSystem({name:"line"});
+  const project=await store.createProject({name:"design",businessSystemId:system.id});
+  const scoped=new ResourceManager(r.ledger,r.blob,{businessCatalog:true});
+  const {result:ws}=await scoped.checkout({requestId:"scope",resourceId:"project:"+project.id});
+  expect(ws.reads.some(v=>v.resourceId==="catalog:"+system.id)).toBe(true);
+  await store.createBusinessUnit({id:"new-unit",businessSystemId:system.id,projectId:project.id,
+    kind:"operator",name:"new",status:"ready",metadata:{}});
+  const write=await scoped.write({workspaceId:ws.workspaceId,requestId:"write",expectedDraft:null,changes:{"app.ts":"one"},submit:true});
+  expect(write.result.status).toBe("conflict");
+  expect(await scoped.resources()).toHaveLength(0);
+}));
+
+test("a retried delete returns its prior receipt and a merge needs a separately authored draft",()=>withResources(async r=>{
+  const open=async(requestId:string)=>(await r.checkout({requestId,resourceId:"project:deletes"})).result.workspaceId;
+  const a=await open("a"),b=await open("b");
+  await r.write({workspaceId:a,requestId:"initial",expectedDraft:null,changes:{"keep":"one","remove":"two"},submit:true});
+  const remove={workspaceId:a,requestId:"delete",expectedDraft:null,changes:{"remove":null},submit:true};
+  const before=await r.write(remove);
+  expect(await r.write(remove)).toEqual({...before,replay:true});
+  const conflict=await r.write({workspaceId:b,requestId:"other",expectedDraft:null,changes:{"other":"three"},submit:true});
+  const id=conflict.result.conflict!.id;
+  const {result:claim}=await r.claim(id,"claim");
+  const decision={decision:"merge" as const,candidate:conflict.result.revisionId,expectedGeneration:claim.generation,token:claim.token,requestId:"merge"};
+  await expect(r.decide(id,decision)).rejects.toThrow();
+  const draft=await r.write({workspaceId:await open("merge-ws"),requestId:"author",expectedDraft:null,changes:{"other":"three"},submit:false});
+  const merged=await r.decide(id,{...decision,mergeDraft:draft.result.revisionId});
+  expect([...(await r.files(merged.result.head!)).keys()].sort()).toEqual(["keep","other"]);
+}));

@@ -132,13 +132,16 @@ export class ExecutionLedger {
   start() { return this.initialized??=this.initialize().catch(error=>{this.initialized=undefined; throw error;}); }
   private async initialize() {
     const {db}=this.options;
-    for (const sql of [
+    const schema=[
       "CREATE TABLE IF NOT EXISTS execution_hosts(host_id VARCHAR(160) PRIMARY KEY,body TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_invites(digest VARCHAR(80) PRIMARY KEY,expires_at BIGINT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_tasks(task_id VARCHAR(192) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,state VARCHAR(32) NOT NULL,body TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_allocations(allocation_id VARCHAR(64) PRIMARY KEY,task_id VARCHAR(192) NOT NULL,body TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_bindings(resource_id VARCHAR(200) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,body TEXT NOT NULL)",
-    ]) await db.exec(sql);
+    ];
+    const create=async(tx:DB)=>{for(const sql of schema)await tx.exec(sql);};
+    if(db.dialect==="sqlite")await db.transaction(create);
+    else await create(db);
     const entry=localEntry(this.localId,hostname(),capacity(this.options.localCapacity??localCapacity()));
     this.localOwner=await this.write(async tx=>{
       const inserted=await tx.db.query(insertIgnore(tx.db.dialect??"sqlite","execution_hosts",["host_id","body"],["host_id"]))

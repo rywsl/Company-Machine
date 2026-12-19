@@ -17,7 +17,7 @@ import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
-import { ManagementPlane, managementDatabase, managementPath, managementTLS, nodePath } from "./management-plane";
+import { ManagementPlane, localAuthorityGuard, managementDatabase, managementPath, managementTLS, nodePath } from "./management-plane";
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
@@ -503,6 +503,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       state: new SqliteStateProvider(store.db, false),
       secret: new LocalSecretProvider(vault),
     });
+  }
+  const writable=storage.config.state==="sqlite"?localAuthorityGuard(store.db):()=>true;
+  if (!writable()) {
+    storage.state.close();
+    store.close();
+    throw new FactoryError("MANAGEMENT_FENCED","管理写入已冻结，请先核对恢复点");
   }
   const management = new ManagementPlane({root:storageRoot,blob:storage.blob,secret:storage.secret,env:process.env,
     ownsDatabase:true,database:async()=>managementDatabase(store),notify:id=>dispatchForemanIfConfigured(id)
@@ -1237,7 +1243,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     stopRun: async id => { await Promise.all([operator.cancelRun(id), machineExecutor.cancelRun(id), stopKernelRun(id)]); },
   });
   const recoverQueuedWork = () => {
-    if (stopped || options.dispatchWork === false) return;
+    if (stopped || options.dispatchWork === false || !writable()) return;
     if (archiveRoutesAvailable && store.db.query("SELECT 1 FROM archive_bundle_stops LIMIT 1").get()) {
       runInBackground(archiveService().then(app => app.recoverArchiveStops()));
     }
@@ -4075,6 +4081,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     return response({ error: "not found" }, 404);
   };
   const fetch = async (request: Request): Promise<Response> => {
+    if ((!["GET","HEAD","OPTIONS"].includes(request.method) || new URL(request.url).pathname==="/readyz") && !writable())
+      return response({code:"MANAGEMENT_FENCED"},503);
     const result = await handleRequest(request).catch(error => {
       if (error instanceof Error && error.message === "FOREMAN_SESSION_NOT_AVAILABLE") return conversationUnavailable();
       throw error;
@@ -5133,6 +5141,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
       async fetch(request, server) {
         if (draining) return new Response(null, {status:503, headers:{connection:"close"}});
         await gatewayReady;
+        if(new URL(request.url).pathname==="/readyz") await app.management.start();
         const proxied = await app.machineWeb.gateway.handleManagement(request,server);
         if (proxied.matched) return proxied.response;
         const path = new URL(request.url).pathname;
@@ -5144,7 +5153,8 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
       },
     });
     const listening = server;
-    gatewayReady = Promise.all([app.machineWeb.attach(listening.port), app.management.start()]).then(()=>undefined);
+    gatewayReady = app.machineWeb.attach(listening.port);
+    if (app.management.mode !== "local") gatewayReady = Promise.all([gatewayReady,app.management.start()]).then(()=>undefined);
     void gatewayReady.catch(() => {});
     const dataVersion = app.store.db.query<{ data_version: number }>("PRAGMA data_version");
     let version = dataVersion.get()?.data_version;
@@ -5172,7 +5182,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
     return {
       ...app,
       server: listening,
-      stop: () => { clearInterval(webRecovery); clearInterval(externalWork); clearInterval(faultRecovery); listening.stop(); app.stop(); },
+      stop: () => { draining = true; clearInterval(webRecovery); clearInterval(externalWork); clearInterval(faultRecovery); listening.stop(); app.stop(); },
       shutdown: async () => {
         clearInterval(webRecovery);
         clearInterval(externalWork);

@@ -34,8 +34,10 @@ type Workspace = {id:string; resource_id:string; base_id:string|null; base_gener
 type Metadata = {requestId:string;intentId?:string;sessionId?:string};
 export type ResourceFilePatch=string|{base64:string}|null;
 type Write = Metadata & {workspaceId:string; expectedDraft:string|null; changes:Record<string,ResourceFilePatch>; submit:boolean};
-type Arbitration = {decision:"retain"|"adopt"|"merge"|"revise"|"escalate"|"prioritize"; candidate?:string; expectedGeneration:number; token:string};
+type SavedWrite={revisionId:string;treeDigest:string;conflict:{id:string;inboxId:string|null}|null;status:string};
+type Arbitration = {mergeDraft?:string;decision:"retain"|"adopt"|"merge"|"revise"|"escalate"|"prioritize"; candidate?:string; expectedGeneration:number; token:string};
 type Options = {
+  businessCatalog?:boolean;
   notify?:(inboxId:string)=>void;
   prioritize?:(resourceId:string,taskId:string,taskIds:string[],db:DB)=>Promise<void>;
 };
@@ -56,7 +58,38 @@ export async function recordLineage(db:DB,source:string,target:string,relation:s
   await db.query(sql).run(fingerprint([source,target,relation]),source,target,relation);
 }
 
+async function ownership(db:DB,key:string) {
+  const [kind,id]=key.split(/:(.*)/);
+  if(kind==="business")return {business_system_id:id,project_id:null};
+  if(kind==="project") return db.query("SELECT id AS project_id,business_system_id FROM projects WHERE id=?").get(id);
+  if(kind==="operator"||kind==="machine")return db.query("SELECT project_id,business_system_id FROM business_units WHERE id=? AND kind=?").get(id,kind);
+  return null;
+}
+async function implicitReads(db:DB,keys:string[]) {
+  const derived=new Set<string>();
+  for(const key of keys) {
+    const owner=await ownership(db,key);
+    if(!owner?.business_system_id)continue;
+    const id=owner.business_system_id;
+    derived.add("catalog:"+id);
+    if(key!=="business:"+id)derived.add("business:"+id);
+  }
+  return [...derived];
+}
 async function version(db:DB,id:string,lock=false):Promise<Version> {
+  if(id.startsWith("catalog:")) {
+    const system=id.slice(8);
+    const suffix=lock?lockSuffix(db):"";
+    const row=await db.query(`SELECT id,status,metadata FROM business_systems WHERE id=?${suffix}`).get(system);
+    if(!row)return {resourceId:id,head:null,generation:0};
+    const active=await db.query(`SELECT id,kind,project_id,metadata FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY id${suffix}`).all(system);
+    const metadata=JSON.parse(row.metadata);
+    // Include the collection, even when it is empty. Ignore transient worker status and progress.
+    const head=fingerprint([row.status,metadata.graphReleaseId??null,metadata.graph??null,
+      metadata.productionArchitecture??metadata.production_architecture??null,
+      Array.from(active,u=>[u.id,u.kind,u.project_id,JSON.parse(u.metadata)])]);
+    return {resourceId:id,head,generation:1};
+  }
   const row=await db.query("SELECT head_id,generation FROM management_refs WHERE resource_id=?"+(lock?lockSuffix(db):"")).get(id);
   return {resourceId:id,head:row?.head_id??null,generation:Number(row?.generation??0)};
 }
@@ -75,10 +108,15 @@ async function advance(db:DB,base:Version,head:string) {
       .run(head,base.resourceId,base.head,base.generation);
   if (!updated.changes) rejectManagement("MANAGEMENT_REF_MOVED");
 }
-async function assertSession(db:DB,id?:string) {
+async function assertSession(db:DB,id?:string,resources:string[]=[]) {
   if (id===undefined) return;
   const session=await db.query(`SELECT status,kind,business_system_id,project_id FROM foreman_conversations WHERE id=?${lockSuffix(db)}`).get(requiredId(id,128));
-  if (!session || session.status!=="active" || session.kind!=="chat" || session.business_system_id || session.project_id) rejectManagement("FOREMAN_SESSION_NOT_AVAILABLE");
+  if (!session || session.status!=="active" || session.kind!=="chat") rejectManagement("FOREMAN_SESSION_NOT_AVAILABLE");
+  if(session.business_system_id || session.project_id) for(const resource of resources){
+    const owner=await ownership(db,resource);
+    if(!owner || session.business_system_id && session.business_system_id!==owner.business_system_id ||
+      session.project_id && session.project_id!==owner.project_id) rejectManagement("FOREMAN_SESSION_NOT_AVAILABLE");
+  }
 }
 async function readVersions(db:DB,ids:string[]) {
   const reads:Version[]=[];
@@ -93,7 +131,9 @@ export class ResourceManager {
   open() {return this.opening??=this.init().catch(err=>{this.opening=undefined;throw err;});}
   private async init() {
     await this.ledger.open();
-    for(const ddl of definitions) await this.db.exec(ddl);
+    const create=async(db:DB)=>{for(const ddl of definitions) await db.exec(ddl);};
+    if(this.db.dialect==="sqlite")await this.db.transaction(create);
+    else await create(this.db);
   }
   async checkout(input:Metadata & {resourceId:string;dependencies?:string[]}) {
     await this.open();
@@ -103,16 +143,17 @@ export class ResourceManager {
     const dependencies=(input.dependencies??[]).map(resourceKey);
     return this.ledger.run({...input,operation:"workspace.create",actor:admin,scope:target,
       input:{target,dependencies,session:input.sessionId??null}},async ({db,now})=>{
-      await lockResources(db,[target,...dependencies]);
+      const derived=this.options.businessCatalog?await implicitReads(db,[target,...dependencies]):[];
+      await lockResources(db,[target,...dependencies,...derived]);
       const baseline=await version(db,target,true);
       // Previously declared edges always participate in the next edit, even if a client omits them.
       const previous:Version[]=baseline.head?JSON.parse((await revision(db,baseline.head,target)).inputs):[];
-      const reads=await readVersions(db,[...dependencies,...previous.map(r=>r.resourceId)].filter(id=>id!==target));
+      const reads=await readVersions(db,[...derived,...dependencies,...previous.map(r=>r.resourceId)].filter(id=>id!==target));
       const id=randomUuid();
       await db.query("INSERT INTO management_workspaces(id,resource_id,base_id,base_generation,reads_json,session_id,draft_id,created_at) VALUES (?,?,?,?,?,?,NULL,?)")
         .run(id,target,baseline.head,baseline.generation,canonicalJson(reads),input.sessionId??null,now);
       return {result:{workspaceId:id,baseline,reads,draft:null},evidence:{reads:[baseline,...reads]}};
-    },db=>assertSession(db,input.sessionId));
+    },db=>assertSession(db,input.sessionId,[target,...dependencies]));
   }
 
   async write(input:Write) {
@@ -123,6 +164,10 @@ export class ResourceManager {
     if(!input.changes || typeof input.changes!=="object" || Array.isArray(input.changes) ||
        typeof input.submit!=="boolean" || input.expectedDraft!==null && typeof input.expectedDraft!=="string")
       rejectManagement("MANAGEMENT_PATCH_INVALID");
+    const command={requestId:input.requestId,intentId:input.intentId,operation:"workspace.write",scope:target,actor:admin,
+      input:{workspace:ws.id,draft:input.expectedDraft,changes:input.changes,submit:input.submit}};
+    const replay=await this.ledger.replay<SavedWrite>(command,db=>assertSession(db,input.sessionId,[target]));
+    if(replay)return replay;
     const changes=new Map<string,Uint8Array|null>();
     for(const [name,data] of Object.entries(input.changes)) {
       let bytes:Uint8Array|null=null;
@@ -139,13 +184,13 @@ export class ResourceManager {
         rejectManagement("MANAGEMENT_SECRET_FORBIDDEN");
       changes.set(name,bytes);
     }
+    if (ws.draft_id!==input.expectedDraft) rejectManagement("MANAGEMENT_DRAFT_MOVED");
     const parent=input.expectedDraft??ws.base_id;
     const original=parent?await revision(this.db,parent,target):null;
     const root=original?await patchResourceTree(this.blob,original.tree_digest,changes)
       :await writeResourceTree(this.blob,new Map([...changes].flatMap(([key,value])=>value?[[key,value] as const]:[])));
     const reads:Version[]=JSON.parse(ws.reads_json);
-    const outcome=await this.ledger.run({...input,operation:"workspace.write",scope:target,actor:admin,
-      input:{workspace:ws.id,draft:input.expectedDraft,changes:input.changes,submit:input.submit}},async ({db,now,intentHash})=>{
+    const outcome=await this.ledger.run(command,async ({db,now,intentHash})=>{
       await lockResources(db,[target,...reads.map(r=>r.resourceId)]);
       const current=await workspace(db,ws.id,true);
       if(current.draft_id!==input.expectedDraft || current.base_id!==ws.base_id || current.base_generation!==ws.base_generation) rejectManagement("MANAGEMENT_DRAFT_MOVED");
@@ -167,7 +212,7 @@ export class ResourceManager {
         await db.query("UPDATE management_workspaces SET base_id=?,base_generation=?,draft_id=NULL WHERE id=?").run(id,actual.generation+1,ws.id);
       }
       return {result:{revisionId:id,treeDigest:root,conflict,status:conflict?"conflict":input.submit?"committed":"draft"},evidence};
-    },db=>assertSession(db,input.sessionId));
+    },db=>assertSession(db,input.sessionId,[target]));
     if(!outcome.replay && outcome.result.conflict?.inboxId)this.options.notify?.(outcome.result.conflict.inboxId);
     return outcome;
   }
@@ -242,7 +287,7 @@ export class ResourceManager {
     await this.open();
     if(!["retain","adopt","merge","revise","escalate","prioritize"].includes(input.decision))
       rejectManagement("MANAGEMENT_DECISION_INVALID");
-    const decision={decision:input.decision,candidate:input.candidate??null};
+    const decision={decision:input.decision,candidate:input.candidate??null,mergeDraft:input.mergeDraft??null};
     return this.ledger.run({requestId:input.requestId,actor:admin,scope:"case:"+requiredId(id,64),operation:"case.decide",
       input:{...decision,generation:input.expectedGeneration,token:input.token}},async({db,now,epoch,intentHash})=>{
       const item=await this.lockedCase(db,id);
@@ -266,10 +311,17 @@ export class ResourceManager {
         if(action==="prioritize") rejectManagement("MANAGEMENT_DECISION_INVALID");
         head=actual.head;
         if(action==="adopt"||action==="merge") {
-          const selected=await revision(db,candidate!,resourceId);
-          // A merge is explicitly authored in a candidate workspace. Never merge files automatically.
-          if (action==="merge" && !actual.head) rejectManagement("MANAGEMENT_DECISION_INVALID");
+          let selected=await revision(db,candidate!,resourceId);
           const parents=[...new Set([...(actual.head?[actual.head]:[]),selected.revision_id])];
+          if (action==="merge") {
+            const draft=requiredId(input.mergeDraft,64);
+            const owner=await db.query<Workspace>(`SELECT * FROM management_workspaces WHERE resource_id=? AND draft_id=?${lockSuffix(db)}`).get(resourceId,draft);
+            if(!owner || !actual.head || owner.base_id!==actual.head || Number(owner.base_generation)!==actual.generation
+              || owner.reads_json!==canonicalJson(reads) || candidates.includes(draft)) rejectManagement("MANAGEMENT_DECISION_INVALID");
+            await assertSession(db,owner.session_id??undefined,[resourceId]);
+            selected=await revision(db,draft,resourceId);
+            parents.push(draft);
+          }
           head=randomUuid();
           await db.query(`INSERT INTO management_revisions(revision_id,resource_id,tree_digest,parents,inputs,actor_id,session_id,intent_hash,created_at)
             VALUES(?,?,?,?,?,?,?,?,?)`).run(head,resourceId,selected.tree_digest,canonicalJson(parents),canonicalJson(reads),admin,item.session_id,intentHash,now);

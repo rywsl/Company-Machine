@@ -68,10 +68,14 @@ export class CommandLedger {
   }
 
   private async init() {
-    for (const sql of managementSchema) await this.db.exec(sql);
-    await this.db.query(insertIgnore(this.db.dialect ?? "sqlite","management_authority",
-      ["id","incarnation","generation","phase","changed_at"],["id"])).run(1,randomUuid(),1,"active",await dbNow(this.db));
-    this.expected=epoch((await this.db.query<Authority>(authorityQuery).get())!);
+    const initialize=async(db:DB)=>{
+      for (const sql of managementSchema) await db.exec(sql);
+      await db.query(insertIgnore(db.dialect ?? "sqlite","management_authority",
+        ["id","incarnation","generation","phase","changed_at"],["id"])).run(1,randomUuid(),1,"active",await dbNow(db));
+      this.expected=epoch((await db.query<Authority>(authorityQuery).get())!);
+    };
+    if(this.db.dialect==="sqlite")await this.db.transaction(initialize);
+    else await initialize(this.db);
   }
 
   async authority(tx:DB) {
@@ -100,10 +104,10 @@ export class CommandLedger {
     });
   }
 
-  async activateNewAuthority(expectedEpoch:string, proof:{oldWriterIsolated:boolean; continuityVerified:boolean}) {
+  async activateNewAuthority(expectedEpoch:string, proof:{oldWriterIsolated:boolean; continuityVerified:boolean},database:DB=this.db) {
     await this.open();
     if (!proof.oldWriterIsolated || !proof.continuityVerified) rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
-    return this.db.transaction(async db=>{
+    return database.transaction(async db=>{
       const row=(await db.query<Authority>(authorityQuery+lockSuffix(db)).get())!;
       if (row.phase!=="frozen" || epoch(row)!==expectedEpoch) rejectManagement("MANAGEMENT_FENCED");
       const id=randomUuid();
@@ -112,6 +116,14 @@ export class CommandLedger {
       // Even the caller must reopen its writer before taking any new work.
       return id+"."+(Number(row.generation)+1);
     });
+  }
+
+  /** Resolve committed attempts before preparing objects from a mutable workspace. Reuse run() for binding and authorization. */
+  async replay<T>(command:Command,authorize?:(db:DB)=>Promise<void>) {
+    await this.open();
+    const key=fingerprint([requiredId(command.scope),requiredId(command.operation,80),requiredId(command.intentId??command.requestId)]);
+    if(!await this.db.query("SELECT 1 FROM management_intents WHERE intent_hash=? AND outcome IS NOT NULL").get(key))return;
+    return this.run<T>(command,async()=>rejectManagement("MANAGEMENT_FENCED"),authorize);
   }
 
   async run<T>(command:Command, work:(ctx:CommandContext)=>Promise<Decision<T>>,

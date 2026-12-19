@@ -17,6 +17,7 @@ import { repositoryReference } from "./project-sources";
 import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
+import { CommandLedger } from "./management-command";
 import { ManagementPlane, managementPath, managementTLS, nodePath } from "./management-plane";
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
@@ -409,7 +410,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const harnessDirectory = options.archiveHarnessProfiles && options.archiveHarnessSecretRef
     ? { profiles: options.archiveHarnessProfiles, secretRef: options.archiveHarnessSecretRef }
     : undefined;
+  let authority:CommandLedger;
   const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider, harnessDirectory }).then(async store => {
+    authority=new CommandLedger(store.db);
+    if (!(await authority.status()).writer) throw new FactoryError("MANAGEMENT_FENCED","管理写入已冻结，请先核对恢复点");
     const saved = await store.getPlatformRecord("platform_settings");
     setActivePlatformSettingsOverride(stripRemovedPlatformSettings(saved?.value));
     refreshRuntimeFromSettings();
@@ -421,7 +425,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     return store;
   });
   const management = new ManagementPlane({root:asyncRoot, blob:storage.blob,secret:storage.secret,env,
-    database:async()=> (await storePromise).db,
+    database:async()=> (await storePromise).db, ledger:()=>authority,
     notify:id=>{void Promise.all([storePromise,dispatchersPromise]).then(([store,d])=>dispatch("foreman",id,store,d)).catch(()=>undefined);}
   });
   const machineWeb = storePromise.then(store => new MachineWebPlatform({root:asyncRoot,store,blob:storage.blob,
@@ -744,6 +748,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const recoverQueuedWork = () => recovery ??= (async () => {
     if (stopped) return;
     const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
+    if(!(await authority.status()).writer)return;
     await recoverRecycleStops(business, cancelRun);
     void recoverArchiveStops().catch(() => {
       if (!stopped) console.error("Pending bundle worker stops will be retried");
@@ -862,6 +867,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       try {
         const [store] = await Promise.all([storePromise, legacyPromise, kernelPromise, dispatchersPromise, deliveryPromise, ingressPromise]);
         await store.checkReadiness();
+        if(!(await authority.status()).writer)return response({ready:false,code:"MANAGEMENT_FENCED"},503);
         const health = await runtimeHealth();
         return response({ ready: health.available, runtime: runtime.name }, health.available ? 200 : 503);
       } catch {
@@ -870,6 +876,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
     try {
       const baseStore = await storePromise;
+      if (!mailboxTransaction && !["GET","HEAD","OPTIONS"].includes(method) && !(await authority.status()).writer)
+        return response({code:"MANAGEMENT_FENCED"},503);
       const business = mailboxTransaction?.store ?? baseStore;
       const legacy = await legacyPromise;
       const kernel = await kernelPromise;

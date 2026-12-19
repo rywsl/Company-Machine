@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import type { UpgradeServer } from "./browser-socket";
+import { resolveUnitRecovery, pendingUnitRecovery } from "./unit-recovery-admin";
 import { ExecutionPlane } from "./execution-plane";
 import { FactoryError } from "./legacy/errors";
 import { CommandLedger, rejectManagement, requiredId } from "./management-command";
@@ -11,11 +12,11 @@ import { BunSqliteStateProvider } from "./storage-bun-sql";
 
 type Configuration = {
   database:()=>Promise<AsyncStateDatabase>; ownsDatabase?:boolean; root:string; blob:BlobProvider; secret:SecretProvider;
-  env:NodeJS.ProcessEnv; notify:(id:string)=>void;
+  ledger?:()=>CommandLedger; env:NodeJS.ProcessEnv; notify:(id:string)=>void;
 };
 const notFound=()=>new Response(null,{status:404});
 const json=(value:unknown,status=200)=>Response.json(value,{status,headers:{"cache-control":"no-store"}});
-export const managementPath=/^\/api\/v1\/(?:hosts|nodes|resource-bindings|capabilities|allocations|checkpoints|resources|revisions|workspaces|conflicts|lineage|effects|releases|git)(?:\/|$)/;
+export const managementPath=/^\/api\/v1\/(?:hosts|nodes|resource-bindings|capabilities|allocations|checkpoints|resources|revisions|workspaces|conflicts|lineage|effects|releases|recovery|git)(?:\/|$)/;
 export const nodePath="/api/node/v1/";
 
 export function managementTLS(env:NodeJS.ProcessEnv) {
@@ -23,6 +24,21 @@ export function managementTLS(env:NodeJS.ProcessEnv) {
   if(!cert&&!key)return undefined;
   if(!cert||!key) rejectManagement("MANAGEMENT_TLS_INCOMPLETE");
   return {cert:Bun.file(cert),key:Bun.file(key)};
+}
+
+/** The compatibility entrypoint must also stop dispatch and API writes across a maintenance window. */
+export function localAuthorityGuard(db:StateDatabase) {
+  let expected:string|undefined;
+  let initialized=false;
+  return ()=>{
+    if (!initialized) initialized=Boolean(db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='management_authority'").get());
+    if (!initialized) return true;
+    const row=db.query("SELECT incarnation,generation,phase FROM management_authority WHERE id=1").get();
+    if (!row) return expected===undefined;
+    const epoch=row.incarnation+"."+row.generation;
+    expected??=epoch;
+    return row.phase==="active" && epoch===expected;
+  };
 }
 
 export function managementDatabase(store:{dbPath:string;db:StateDatabase}) {
@@ -87,17 +103,22 @@ export class ManagementPlane {
     try {
       if(this.mode==="ha" && (db.dialect==="sqlite"||blob.kind==="local"||secret.kind==="local"))
         rejectManagement("MANAGEMENT_HA_PROVIDERS_REQUIRED");
-      const ledger=new CommandLedger(db);
-      const resources=new ResourceManager(ledger,blob,{notify,prioritize:(...args)=>plane.prioritize(...args)});
+      const ledger=this.options.ledger?.()??new CommandLedger(db);
+      const resources=new ResourceManager(ledger,blob,{businessCatalog:true,notify,prioritize:(...args)=>plane.prioritize(...args)});
       const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
         recordReceipt:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),onConflict:async(target,ids)=>{await resources.contention(target,ids);}});
       await resources.open();
       await ledger.recoverEffects();
-      const {createGitGateway}=await import("./git-gateway");
-      const git=await createGitGateway(db,blob,secret,root,ledger,resources);
+      let gateway:Promise<import("./git-gateway").GitGateway>|undefined;
+      const git=()=>gateway??=import("./git-gateway").then(module=>module.createGitGateway(db,blob,secret,root,ledger,resources))
+        .catch(error=>{gateway=undefined;throw error;});
+      const syncGit=async()=>{
+        if(!gateway && db.dialect==="sqlite" && !await db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='management_git_repositories'").get())return;
+        await (await git()).syncDue();
+      };
       await plane.start();
       if(!this.stopped) this.gitTimer=setInterval(()=>{
-        this.fetching??=git.syncDue().then(()=>undefined).catch(()=>undefined).finally(()=>{this.fetching=undefined;});
+        this.fetching??=syncGit().catch(()=>undefined).finally(()=>{this.fetching=undefined;});
       },60_000);
       return {db,ledger,resources,plane,git};
     } catch (error) {if(this.options.ownsDatabase) await db.close();throw error;}
@@ -119,7 +140,8 @@ export class ManagementPlane {
   async execution(){return (await this.start()).plane;}
   async smartGit(request:Request) {
     if (!new URL(request.url).pathname.startsWith("/git/")) return notFound();
-    return await (await this.start()).git.handle(request,false)??notFound();
+    const {git}=await this.start();
+    return await (await git()).handle(request,false)??notFound();
   }
   async node(request:Request) {
     if(this.mode==="local") return notFound();
@@ -133,13 +155,14 @@ export class ManagementPlane {
     if(!allowed || request.headers.has("x-mao-host") || /^Node /i.test(request.headers.get("authorization")??""))return json({code:"FORBIDDEN_ROLE"},403);
     try {
       const {resources,db,ledger,plane,git}=await this.start();
-      if(new URL(request.url).pathname.startsWith("/api/v1/git/"))return await git.handle(request,true)??notFound();
+      if(new URL(request.url).pathname.startsWith("/api/v1/git/"))return await (await git()).handle(request,true)??notFound();
       const nodeResponse=await plane.admin(request);
       if(nodeResponse)return nodeResponse;
       const url=new URL(request.url);
       const [,group,raw,action]=/^\/api\/v1\/([a-z-]+)(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(url.pathname)??[];
       const id=raw?requiredId(decodeURIComponent(raw)):undefined;
       if(request.method==="GET"&&!action) {
+        if(group==="recovery"&&!id)return json({items:await pendingUnitRecovery(db)});
         if(group==="releases"&&!id) {
           const businessId=requiredId(url.searchParams.get("businessId"));
           const rows=await db.query("SELECT * FROM management_releases WHERE business_id=? ORDER BY created_at DESC,run_id LIMIT 500").all(businessId);
@@ -157,11 +180,16 @@ export class ManagementPlane {
           const paths=url.searchParams.getAll("path");
           if(!paths.length)return json({files:await resources.index(id)});
           const files=await resources.files(id,paths);
-          return json({files:Object.fromEntries([...files].map(([name,data])=>[name,new TextDecoder().decode(data)]))});
+          return json({files:Object.fromEntries([...files].map(([name,data])=>{
+            try {return [name,new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(data)];}
+            catch {return [name,{base64:Buffer.from(data).toString("base64")}];}
+          }))});
         }
       }
       if(request.method==="POST") {
         const data=await payload(request);
+        if(group==="recovery"&&id&&(action==="claim"||action==="resolve"))
+          return json(await resolveUnitRecovery(ledger,this.options.blob,id,action,data));
         if(group==="workspaces"&&!id)return json(await resources.checkout(data));
         if(group==="revisions"&&!id)return json(await resources.write(data));
         if(group==="conflicts"&&id&&action==="claim")return json(await resources.claim(id,data.requestId));

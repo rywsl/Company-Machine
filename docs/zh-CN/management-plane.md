@@ -47,3 +47,25 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 工厂检查点会独立封存 Machine 裸仓库中可达的提交及草稿引用，恢复时重新生成仓库配置。管理修订树、Machine 对象、Git 网关归档和执行输入输出会与 CAS 校验。
 已开启管理账本的工厂恢复后保持冻结，使用新的权威身份。旧节点、邀请、Git 授权和资源委托不能继续使用。在途任务及投递先核对，不能直接重放。
 备份包含私有业务文件及其历史，应按生产数据保护。保险箱与恢复密钥需单独备份及恢复。
+
+## 维护窗口内转换
+
+1. 排空生产和管理工作，核对外部投递、旧 Machine 调用和浏览器操作。停止写入进程。保留原工厂，先备份保险箱和独立恢复材料。
+2. 尚未建立管理账本的旧版工厂直接从 stage 开始。已有账本的工厂先执行 freeze。使用独立的新目录和文件，命令只在指定的恢复副本转换旧 Machine 版本。
+3. 逐项核对输出中的 counts、converted、pending、missingSecrets 和历史引用，确认所有未处理及离线资源的归属。新会话沿用同一个厂长。旧对话和续聊游标保留在默认范围中。
+4. 升级共享存储时，按[运行环境](runtime.md)中的存储迁移流程执行。共享存储拥有新的冻结身份，在目标库生成独立核对凭据。证明旧写端已隔离、关键事务和对象连续后，方可启用。不能从丢失历史的数据库重新生成一份核对凭据来代替原始证据。
+
+```powershell
+bun --no-env-file tools/management-cutover.ts freeze D:\MAO\factory D:\Archive\frozen.json
+bun --no-env-file tools/management-cutover.ts stage D:\MAO\factory D:\Archive\checkpoint D:\MAO\staged > D:\Archive\report.json
+```
+
+stage 的第 5 个参数可指定旧业务库路径。拆分数据库时，将 BUSINESS_DB_PATH 指向报告中的 dbPath。
+完成上述独立核验后，维护人员可以在目标环境中执行以下操作。两个选项是操作人对已完成检查的声明，MAO 还会在事务内复算冻结时的管理记录摘要。缺少证明或摘要不符时保持冻结。
+
+```powershell
+bun --no-env-file tools/management-cutover.ts activate D:\MAO\staged D:\Archive\report.json --old-writer-isolated --continuity-verified
+```
+
+切换后重启所有控制面和执行节点，重新绑定本地资源及账号。新环境写入后不能回退到旧副本。需要先对新增操作和交付回执进行对账。
+检查工位中断时使用 `GET /api/v1/recovery`，逐条领取和核对。已生效的外部动作保持隔离。版本竞争中需要合并时，在当前基线上创建独立草稿，并在裁决时提供 mergeDraft 与候选编号。

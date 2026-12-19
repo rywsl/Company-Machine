@@ -324,6 +324,10 @@ async function inspectDatabase(root: string, name: string, source=root) {
       for(const row of db.query<{bundle_ref:string}>("SELECT bundle_ref FROM management_git_repositories WHERE bundle_ref IS NOT NULL").all())
         liveBlobs.push(row.bundle_ref.replace(/^cas:\/\//,""));
     }
+    if(known.has("unit_recovery_reviews")) {
+      for(const row of db.query<{evidence_ref:string}>("SELECT evidence_ref FROM unit_recovery_reviews WHERE evidence_ref IS NOT NULL").all())
+        liveBlobs.push(row.evidence_ref.replace(/^cas:\/\//,""));
+    }
     if(known.has("execution_tasks")) {
       for(const row of db.query<{body:string}>("SELECT body FROM execution_tasks").all()){
         const task=JSON.parse(row.body) as Allocation;

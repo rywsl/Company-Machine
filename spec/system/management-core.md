@@ -16,6 +16,9 @@
 - 实现：`backend/src/delivery-webhooks.ts#sendWebhook`
 - 实现：`backend/src/management-resources.ts#recordLineage`
 - 实现：`tools/management-inventory.ts#managementInventory`
+- 实现：`tools/management-cutover.ts#stageCutover`
+- 实现：`tools/management-cutover.ts#freezeAuthority`
+- 实现：`tools/management-cutover.ts#acceptAuthority`
 
 ## 3. 接口
 
@@ -45,6 +48,9 @@
 - 验收：`backend/tests/management-core.test.ts#both control entrypoints share business SQL with host registration and independently reject node credentials`
 - 验收：`backend/tests/management-core.test.ts#run creation freezes release identities and links only recorded producers on both repositories`
 - 验收：`backend/tests/management-core.test.ts#lost webhook acknowledgements block retries until reconciliation and reuse confirmed results`
+- 验收：`backend/tests/management-core.test.ts#maintenance freeze stops writes through both existing HTTP entrypoints`
+- 验收：`backend/tests/management-core.test.ts#registered project ownership captures catalog changes without relying on caller supplied dependencies`
+- 验收：`backend/tests/management-core.test.ts#a retried delete returns its prior receipt and a merge needs a separately authored draft`
 
 ## 8. 错误示范与正确示范
 
