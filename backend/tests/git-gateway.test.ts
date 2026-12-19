@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
 import { MachineGit } from "../src/machine-git";
 import { GitProjection } from "../src/git-projection";
+import { verifyGatewayBundle } from "../src/git-recovery";
 import { AsyncBusinessStore } from "../src/async-db";
 import { MachineDevelopment,type MachineDevelopmentRecord,type MachineActor } from "../src/machine-development";
 import { createGitGateway, loadRepository } from "../src/git-gateway";
@@ -355,6 +356,10 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     const parentOids=await Promise.all(parents.map(async id=>(await db.query(
       "SELECT git_oid FROM management_git_mappings WHERE repo_id=? AND revision_id=?").get("orders",id))!.git_oid));
     expect(parentOids).toEqual([oid,await git(dir,"rev-parse","feature")]);
+    const captured=await blob.get(partial.bundleRef!.slice(6));
+    expect(()=>verifyGatewayBundle(captured,partial.refs,[head,...parentOids])).not.toThrow();
+    expect(()=>verifyGatewayBundle(captured,latest.refs,[head])).toThrow();
+    expect(()=>verifyGatewayBundle(captured,partial.refs,[tag])).toThrow();
     expect(await send("import",importRequest)).toMatchObject({replay:true,result:{revisionId:imported.result.revisionId}});
     expect((await send("import",{...importRequest,resourceId:"project:other"})).code).toBe("MANAGEMENT_REQUEST_REUSED");
     const files=await resources.files(imported.result.revisionId);

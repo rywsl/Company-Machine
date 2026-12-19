@@ -8,6 +8,23 @@ import {LocalBlobProvider} from "../src/providers";
 import {canonicalBytes,digestBytes,digestFile} from "../src/legacy/foundation";
 import {collectManagementRoots,managementRetention} from "../src/management-retention";
 import {writeResourceTree} from "../src/resource-tree";
+import {gitBundle,loose,sha1,type GitObjects,type GitObject} from "../src/machine-git-pack";
+
+function gatewaySnapshot(){
+  const objects:GitObjects=new Map();
+  const put=(kind:GitObject["kind"],body:Buffer)=>{
+    const key=sha1(loose({kind,body}));
+    objects.set(key,{kind,body});
+    return key;
+  };
+  const file=(path:string,data:string)=>Buffer.concat([Buffer.from("100644 "+path+"\0"),Buffer.from(put("blob",Buffer.from(data)),"hex")]);
+  const dir=put("tree",Buffer.concat([file("main.ts","historic"),file("shared.ts","shared")]));
+  const root=put("tree",Buffer.concat([Buffer.from("40000 src\0"),Buffer.from(dir,"hex")]));
+  const author="Fixture <test@example.invalid> 1600000000 +0000";
+  const oid=put("commit",Buffer.from("tree "+root+"\nauthor "+author+"\ncommitter "+author+"\n\nseed\n"));
+  const refs=new Map([["refs/heads/main",oid],["refs/remotes/origin/main",oid]]);
+  return {objects,refs,oid,root,bytes:gitBundle(refs,objects)};
+}
 
 const hash=(value:unknown)=>digestBytes(canonicalBytes(value));
 const asCas=(key:string)=>"cas://"+key;
@@ -23,8 +40,8 @@ test("offline CAS audit pins revisions, archives, grants and checkpoint evidence
     db.exec("CREATE TABLE management_revisions(revision_id TEXT,resource_id TEXT,tree_digest TEXT);" +
       "CREATE TABLE management_refs(resource_id TEXT,head_id TEXT);" +
       "CREATE TABLE management_workspaces(resource_id TEXT,base_id TEXT,draft_id TEXT);" +
-      "CREATE TABLE management_git_repositories(bundle_ref TEXT);" +
-      "CREATE TABLE management_git_mappings(tree_digest TEXT);" +
+      "CREATE TABLE management_git_repositories(repo_id TEXT,refs_json TEXT,bundle_ref TEXT);" +
+      "CREATE TABLE management_git_mappings(mapping_id TEXT,repo_id TEXT,git_oid TEXT,revision_id TEXT,tree_digest TEXT);" +
       "CREATE TABLE machine_development(state TEXT);" +
       "CREATE TABLE management_intents(operation TEXT,evidence TEXT);" +
       "CREATE TABLE management_releases(release_id TEXT,manifest TEXT);" +
@@ -43,10 +60,11 @@ test("offline CAS audit pins revisions, archives, grants and checkpoint evidence
     const draft=await revision("draft");
     db.query("INSERT INTO management_refs VALUES(?,?)").run("project:orders","current");
     db.query("INSERT INTO management_workspaces VALUES(?,?,?)").run("project:orders","historic","draft");
-    db.query("INSERT INTO management_git_mappings VALUES(?)").run(base);
-    const bundle=await put("current bundle");
+    const snapshot=gatewaySnapshot();
+    db.query("INSERT INTO management_git_mappings VALUES(?,?,?,?,?)").run(hash(["orders",snapshot.oid,"historic"]),"orders",snapshot.oid,"historic",base);
+    const bundle=await blob.put(snapshot.bytes);
     const previous=await put("previous bundle");
-    db.query("INSERT INTO management_git_repositories VALUES(?)").run(asCas(bundle));
+    db.query("INSERT INTO management_git_repositories VALUES(?,?,?)").run("orders",JSON.stringify(Object.fromEntries(snapshot.refs)),asCas(bundle));
     db.query("INSERT INTO management_intents VALUES(?,?)").run("git.receive",JSON.stringify({checks:{bundleRef:asCas(previous)}}));
     db.query("INSERT INTO machine_development VALUES(?)").run(JSON.stringify({privateRevisions:[{tree:true,sourceRef:asCas(draft)}],releases:[]}));
     const archive=await put("original machine archive");
@@ -80,7 +98,7 @@ test("offline CAS audit pins revisions, archives, grants and checkpoint evidence
     expect(pins.required.has(cp.digest)).toBe(false);
     expect(reads).not.toContain(result);
     expect(reads).not.toContain(stateDigest);
-    expect(reads).not.toContain(bundle);
+    expect(reads.filter(id=>id===bundle)).toHaveLength(1);
     db.close();
     const original=await digestFile(database);
     const audit=await managementRetention(root);
@@ -101,6 +119,62 @@ test("offline CAS audit pins revisions, archives, grants and checkpoint evidence
     const broken=await managementRetention(root);
     expect(broken).toMatchObject({ok:false,missing:1,corrupt:1,policy:"retain-all"});
     expect(await readFile(blob.blobPath(unknown),"utf8")).toBe("unknown");
+  } finally {db.close();await rm(root,{recursive:true,force:true,maxRetries:4});}
+});
+
+test("offline Git recovery rejects inconsistent SQL refs, unreachable mappings and incomplete packs",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-git-retention-"));
+  const db=new ManagedDatabase(join(root,"factory.db"),{create:true});
+  const blob=new LocalBlobProvider(join(root,"cas"));
+  try {
+    db.exec("CREATE TABLE management_revisions(revision_id TEXT,tree_digest TEXT);"+
+      "CREATE TABLE management_git_repositories(repo_id TEXT,refs_json TEXT,bundle_ref TEXT);"+
+      "CREATE TABLE management_git_mappings(mapping_id TEXT,repo_id TEXT,git_oid TEXT,revision_id TEXT,tree_digest TEXT);"+
+      "CREATE TABLE management_git_history(mapping_id TEXT,workspace_id TEXT);");
+    const {oid,refs,objects,bytes,root:tree}=gatewaySnapshot();
+    const bundle=asCas(await blob.put(bytes));
+    const revision=await writeResourceTree(blob,new Map([["src/main.ts",encode("historic")],["src/shared.ts",encode("shared")]]));
+    const json=JSON.stringify(Object.fromEntries(refs));
+    const mapping=hash(["orders",oid,"rev"]);
+    db.query("INSERT INTO management_revisions VALUES('rev',?)").run(revision);
+    db.query("INSERT INTO management_git_mappings VALUES(?,'orders',?,'rev',?)").run(mapping,oid,revision);
+    db.query("INSERT INTO management_git_history VALUES(?,NULL)").run(mapping);
+    db.query("INSERT INTO management_git_repositories VALUES('orders',?,?)").run(json,bundle);
+    expect((await managementRetention(root)).ok).toBe(true);
+    const check=async()=>{
+      await expect(collectManagementRoots(db,blob)).rejects.toHaveProperty("code","RETENTION_INVALID");
+      expect(await managementRetention(root)).toMatchObject({ok:false,issues:{invalid_git_history:1}});
+    };
+    db.query("UPDATE management_git_repositories SET refs_json=?").run(JSON.stringify({"refs/heads/main":oid}));
+    await check();
+    db.query("UPDATE management_git_repositories SET refs_json=?,bundle_ref=NULL").run(json);
+    await check();
+    const broken=Buffer.from(bytes);
+    broken[broken.length-1]^=1;
+    const install=async(data:Buffer)=>db.query("UPDATE management_git_repositories SET bundle_ref=?").run(asCas(await blob.put(data)));
+    await install(broken);
+    await check();
+    const incomplete=new Map(objects);
+    incomplete.delete(tree);
+    await install(gitBundle(refs,incomplete));
+    await check();
+    const orphan={kind:"commit" as const,body:Buffer.concat([objects.get(oid)!.body,Buffer.from("unreachable\n")])};
+    const orphanId=sha1(loose(orphan));
+    objects.set(orphanId,orphan);
+    await install(gitBundle(refs,objects));
+    const setMapping=(id:string)=>{
+      const key=hash(["orders",id,"rev"]);
+      db.query("UPDATE management_git_mappings SET mapping_id=?,git_oid=?").run(key,id);
+      db.query("UPDATE management_git_history SET mapping_id=?").run(key);
+    };
+    setMapping(orphanId);
+    await check();
+    setMapping(oid);
+    await install(bytes);
+    db.query("UPDATE management_git_history SET mapping_id=?").run(hash("missing"));
+    await check();
+    db.query("UPDATE management_git_history SET mapping_id=?").run(mapping);
+    expect((await managementRetention(root)).ok).toBe(true);
   } finally {db.close();await rm(root,{recursive:true,force:true,maxRetries:4});}
 });
 

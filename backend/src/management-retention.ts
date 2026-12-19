@@ -49,7 +49,8 @@ class Roots {
   }
 }
 
-/** Collect from a stable SQL snapshot. Read manifests only. The backup copier verifies and retains every physical blob. */
+/** Collect from a stable SQL snapshot. Check version manifests and Git object graphs.
+ * The backup copier separately verifies and retains every physical blob. */
 export async function collectManagementRoots(db:Database,reader:Reader,auditing=false) {
   const roots=new Roots(auditing);
   const known=tables(db);
@@ -78,6 +79,10 @@ export async function collectManagementRoots(db:Database,reader:Reader,auditing=
   }
   if(known.has("management_git_repositories")) {
     for(const row of db.query("SELECT bundle_ref FROM management_git_repositories WHERE bundle_ref IS NOT NULL").all())roots.keep("git",row.bundle_ref);
+  }
+  if(known.has("management_git_repositories")||known.has("management_git_mappings")||known.has("management_git_history")) {
+    try {await (await import("./git-recovery")).verifyGatewayHistory(db,reader,known);}
+    catch {roots.issue("invalid_git_history");}
   }
   if(known.has("unit_recovery_reviews")) {
     for(const row of db.query("SELECT evidence_ref FROM unit_recovery_reviews WHERE evidence_ref IS NOT NULL").all())roots.keep("evidence",row.evidence_ref);

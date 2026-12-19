@@ -12,6 +12,8 @@
 - 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
 - 实现：`backend/src/machine-git-store.ts#verifyMachineHistory`
 - 实现：`backend/src/management-retention.ts#collectManagementRoots`
+- 实现：`backend/src/git-recovery.ts#verifyGatewayHistory`
+- 实现：`backend/src/git-recovery.ts#verifyGatewayBundle`
 - 实现：`backend/src/backup.ts#assertObjectiveOperationsResolved`
 - 实现：`backend/src/platform-backup.ts#createPlatformBackup`
 - 实现：`backend/src/platform-backup.ts#restorePlatformBackup`
@@ -47,6 +49,8 @@
 ## 5. 行为
 
 ### 本地检查点
+
+Git 网关仓库随 SQL 与 CAS 恢复。离线审计、备份、校验和恢复使用内置读取器，验证当前对象包的 CAS 摘要、Git 包校验和、对象类型与引用闭包。分支、标签和远端追踪引用须与 SQL 完全一致，可选的 HEAD 须与 main 相符。映射须关联正确的仓库、已有修订和一致的资源树摘要，且其 Git 提交必须从该仓库的引用可达。子模块指向外部仓库，不要求子模块对象驻留在本包。无提交仓库允许无包，不允许悬空引用或映射。内置读取器对每个包的展开内容和增量合计限制为 512 MiB。校验失败停止恢复，离线审计记录 `invalid_git_history`。
 
 保留独立 Machine 仓库的可达对象及引用。尚无提交的裸库以零字节 `machine-bundles/<摘要>.empty` 标记，恢复时单独初始化，缺失的旧仓库不能当作空仓。已有 SQL 修订的 Machine 按 CAS 校验所有引用、历史提交、私有草稿、审批请求和发布基线。停机证明、分块上传清单和已确认片段属于恢复所需数据，完成封存后保留清单和最终对象。
 
@@ -96,6 +100,8 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 - 验收：`backend/tests/backup.test.ts#objective backup trusts the current service journal over an earlier fetch event`
 - 验收：`backend/tests/backup.test.ts#backup restores independent Machine commits and freezes a fresh authority with verified revision roots`
 - 验收：`backend/tests/management-retention.test.ts#offline CAS audit pins revisions, archives, grants and checkpoint evidence while retaining every unclassified byte`
+- 验收：`backend/tests/management-retention.test.ts#offline Git recovery rejects inconsistent SQL refs, unreachable mappings and incomplete packs`
+- 验收：`backend/tests/git-gateway.test.ts#real Git Smart HTTP round trips refs, merges, bundles and protected revision mappings`
 - 验收：`backend/tests/backup.test.ts#requires referenced project uploads in a split database checkpoint`
 - 验收：`backend/tests/backup.test.ts#local CLI restore cancels copied Objective Runs and requires acceptance before resuming grants`
 - 验收：`backend/tests/backup.test.ts#recovers a detached Registry HEAD whose commit has no named ref`

@@ -16,7 +16,11 @@ import { ObjectiveBudgetLedger } from "../src/objective-budget";
 import { ObjectiveDiscovery } from "../src/objective-discovery";
 import { ObjectiveTaskDispatchStore } from "../src/objective-dispatch";
 import { ObjectiveGrantStore } from "../src/objective-grants";
-import { LocalBlobProvider } from "../src/providers";
+import { LocalBlobProvider, LocalSecretProvider } from "../src/providers";
+import { UnavailableVaultStore } from "../src/vault";
+import { createGitGateway } from "../src/git-gateway";
+import { mapRevision } from "../src/git-history";
+import { verifyGatewayBundle } from "../src/git-recovery";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { runCommand, type CommandResult } from "../runtime/podman";
@@ -592,6 +596,14 @@ test("backup restores independent Machine commits and freezes a fresh authority 
     await Bun.write(join(source,"code","app.ts"),"return 1");
     const first=await git.commit({root:source,container:false},"code","main",null,"begin","developer");
     await git.branch("dev",first.commit);
+    await createGitGateway(db,blob,new LocalSecretProvider(new UnavailableVaultStore()),source,ledger,resources);
+    const native=new LocalMachineGit(join(source,"machine-git",key));
+    const bundle=(await native.bundle([]))!;
+    const gitDigest=await blob.put(bundle);
+    const refs=Object.fromEntries(await native.refs());
+    await db.query("INSERT INTO management_git_repositories(repo_id,generation,bundle_ref,refs_json,grants_json) VALUES(?,1,?,?,?)")
+      .run("builder","cas://"+gitDigest,canonicalJson(refs),"[]");
+    await mapRevision(db,"builder",{oid:first.commit,revisionId:revision.result.revisionId,treeDigest:revision.result.treeDigest},true);
     await Bun.write(join(source,"machine-git",key,"config"),"[credential]\n helper = private-host\n");
     const backup=await createBackup({root:source},target);
     expect(backup.files.some(f=>f.path==="machine-bundles/"+key+".bundle")).toBe(true);
@@ -604,11 +616,20 @@ test("backup restores independent Machine commits and freezes a fresh authority 
       expect(authority.phase).toBe("frozen");
       expect(authority.incarnation).not.toBe(initial.epoch.split(".")[0]);
       expect(inspected.query("SELECT tree_digest FROM management_revisions").get()!.tree_digest).toBe(revision.result.treeDigest);
+      const restoredRepo=inspected.query("SELECT bundle_ref,refs_json FROM management_git_repositories WHERE repo_id='builder'").get()!;
+      const restoredOid=inspected.query("SELECT git_oid FROM management_git_mappings WHERE repo_id='builder'").get()!.git_oid;
+      expect(restoredOid).toBe(first.commit);
+      expect(JSON.parse(restoredRepo.refs_json)).toEqual(refs);
+      const restoredPack=await new LocalBlobProvider(join(restored,"cas")).get(restoredRepo.bundle_ref.slice(6));
+      expect(()=>verifyGatewayBundle(restoredPack,refs,[restoredOid])).not.toThrow();
     } finally { inspected.close(); }
     const bare=join(restored,"machine-git",key);
     expect((await new LocalMachineGit(join(restored,"machine-git",unborn)).refs()).size).toBe(0);
     expect((await new LocalMachineGit(bare).refs()).get("refs/heads/dev")).toBe(first.commit);
     expect(await Bun.file(join(bare,"config")).text()).not.toContain("private-host");
+    await db.query("UPDATE management_git_repositories SET refs_json='{}' WHERE repo_id='builder'").run();
+    await expect(createBackup({root:source},join(root,"bad-git"))).rejects.toHaveProperty("code","BACKUP_SOURCE_CORRUPT");
+    await db.query("UPDATE management_git_repositories SET refs_json=? WHERE repo_id='builder'").run(canonicalJson(refs));
     unlinkSync(blob.blobPath(revision.result.treeDigest));
     await expect(createBackup({root:source},join(root,"missing-tree"))).rejects.toThrow();
   }finally{await db.close();store.close();}

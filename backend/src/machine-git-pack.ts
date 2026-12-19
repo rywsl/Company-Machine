@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import * as compression from "node:zlib";
 import { machineFailure } from "./machine-development-types";
 
-type Kind = "blob" | "tree" | "commit";
+type Kind = "blob" | "tree" | "commit" | "tag";
 export type GitObject = { kind: Kind; body: Buffer };
 export type GitObjects = Map<string, GitObject>;
-const types = ["", "commit", "tree", "blob"];
+const types = ["", "commit", "tree", "blob", "tag"];
 const maxInflated = 512 * 1024 * 1024;
 const zlib = compression as unknown as {
   deflateSync(bytes: Uint8Array): Buffer;
@@ -80,7 +80,7 @@ function applyDelta(base: Buffer, data: Buffer, limit: number) {
   return result;
 }
 
-export function unpackGit(pack: Buffer) {
+export function unpackGit(pack: Buffer, allowTags=false) {
   if (pack.length < 32 || pack.toString("ascii",0,4) !== "PACK" || ![2,3].includes(pack.readUInt32BE(4))
     || sha1(pack.subarray(0,-20)) !== pack.toString("hex",pack.length-20)) invalidGit();
   const objects: GitObjects = new Map();
@@ -118,7 +118,7 @@ export function unpackGit(pack: Buffer) {
     } else if (type === 7) {
       base = pack.toString("hex",at,at+20);
       at += 20;
-    } else if (!types[type]) invalidGit();
+    } else if (!types[type] || type===4&&!allowTags) invalidGit();
     const {buffer,engine} = zlib.inflateSync(pack.subarray(at,-20), { info: true, maxOutputLength: Math.max(size,1) });
     if (buffer.length !== size || !engine.bytesWritten) invalidGit();
     at += engine.bytesWritten;
@@ -141,7 +141,7 @@ export function unpackGit(pack: Buffer) {
   return objects;
 }
 
-export function readGitBundle(input: Uint8Array) {
+export function readGitBundle(input: Uint8Array, gatewayRef?:(ref:string)=>boolean) {
   const bytes = Buffer.from(input);
   const end = bytes.indexOf("\n\n");
   if (end < 0) invalidGit();
@@ -151,10 +151,10 @@ export function readGitBundle(input: Uint8Array) {
   for (const line of lines) {
     if (version === "# v3 git bundle" && line === "@object-format=sha1") continue;
     const [id,ref,...extra] = line.split(" ");
-    if (!/^[a-f0-9]{40}$/.test(id) || !ref || !validRef(ref) || extra.length || refs.has(ref)) invalidGit();
+    if (!/^[a-f0-9]{40}$/.test(id) || !ref || !(gatewayRef??validRef)(ref) || extra.length || refs.has(ref)) invalidGit();
     refs.set(ref,id);
   }
   if (!refs.size) invalidGit();
-  const objects = unpackGit(bytes.subarray(end+2));
+  const objects = unpackGit(bytes.subarray(end+2),!!gatewayRef);
   return { refs, objects };
 }
