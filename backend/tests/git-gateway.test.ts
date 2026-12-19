@@ -15,6 +15,7 @@ import { arbitrationMailbox } from "../src/foreman-arbitration";
 import { createHash } from "node:crypto";
 import { randomUuid } from "../src/legacy/foundation";
 import { CommandLedger } from "../src/management-command";
+import { gitIdleSeconds,gitRequestPath } from "../src/management-plane";
 import { ResourceManager } from "../src/management-resources";
 import { LocalBlobProvider, type SecretProvider } from "../src/providers";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -248,10 +249,15 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
   if(!Bun.which("git"))return;
   const {send,gateway,root,db,resources,blob,close}=await fixture();
   const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(request,server) {
-    server.timeout(request,120);
+    if(gitRequestPath.test(new URL(request.url).pathname))server.timeout(request,gitIdleSeconds);
     return (await gateway.handle(request,false))??new Response(null,{status:404});
   }});
   try {
+    expect(gitRequestPath.test("/api/v1/git/fetch")).toBe(true);
+    expect(gitRequestPath.test("/api/v1/git/push")).toBe(true);
+    expect(gitRequestPath.test("/git/orders.git/git-receive-pack")).toBe(true);
+    expect(gitRequestPath.test("/git/orders.git/info/refs")).toBe(true);
+    expect(gitRequestPath.test("/api/v1/hosts")).toBe(false);
     await send("repositories");
     const grant=await send("tokens",{write:true});
     const url=new URL("/git/orders.git",server.url).href;
@@ -307,6 +313,20 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     const latest=await loadRepository(db,"orders");
     expect(latest.refs["refs/heads/main"]).toBe(head);
     expect(latest.refs["refs/tags/v1.0"]).toBe(tag);
+    // Force the client to send the non-fast-forward request. The receiver
+    // refuses it, preserving Git's distinction between atomic and ordinary pushes.
+    const rewind="+"+oid+":refs/heads/main";
+    const receipts=async()=>Number((await db.query("SELECT COUNT(*) AS n FROM management_intents WHERE operation='git.receive'").get())!.n);
+    const accepted=await receipts();
+    await expect(git(dir,"push","--atomic","origin",rewind,"HEAD:refs/heads/rejected")).rejects.toThrow();
+    await expect(git(dir,"push","origin",rewind)).rejects.toThrow();
+    expect(await loadRepository(db,"orders")).toEqual(latest);
+    expect(await receipts()).toBe(accepted);
+    await expect(git(dir,"push","origin",rewind,"HEAD:refs/heads/partial")).rejects.toThrow();
+    const partial=await loadRepository(db,"orders");
+    expect(partial.generation).toBe(latest.generation+1);
+    expect(partial.refs).toEqual({...latest.refs,"refs/heads/partial":head});
+    expect(await receipts()).toBe(accepted+1);
     expect(await send("export",exportRequest)).toMatchObject({replay:true,result:{mapping:{oid}}});
     expect((await send("export",{...exportRequest,requestId:"new-export"})).code).toBe("GIT_REF_MOVED");
     expect((await send("export",{...exportRequest,branch:"another"})).code).toBe("MANAGEMENT_REQUEST_REUSED");

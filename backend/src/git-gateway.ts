@@ -136,6 +136,12 @@ export class GitGateway {
       const data=await git.service(service,advertise,bytes);
       if(write && bytes) {
         const candidate=await git.snapshot("push");
+        // Native receive-pack owns atomic vs per-ref status. A rejected batch may
+        // exit successfully with only "ng" records and leave every ref unchanged.
+        if(candidate===git.base) {
+          await grant(this.db,await loadRepository(this.db,repo.id),token,true);
+          return data;
+        }
         // Only return receive-pack's successful status after the authoritative SQL commit.
         await this.publish(repo,candidate,"git.receive",fingerprint([repo.generation,digestBytes(bytes)]),principal.id,
           async(db,current)=>{await grant(db,current,token,true);});

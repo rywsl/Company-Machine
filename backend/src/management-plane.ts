@@ -25,6 +25,10 @@ type Configuration = {
 const notFound=()=>new Response(null,{status:404});
 const json=(value:unknown,status=200)=>Response.json(value,{status,headers:{"cache-control":"no-store"}});
 export const managementPath=/^\/api\/v1\/(?:hosts|nodes|resource-bindings|capabilities|allocations|checkpoints|resources|revisions|workspaces|conflicts|lineage|effects|releases|recovery|git)(?:\/|$)/;
+// Native pack processing and delegated transfers can be idle while awaiting
+// the remote receipt. Bound the idle time even before authentication completes.
+export const gitRequestPath=/^\/(?:api\/v1\/git\/[a-z-]+|git\/(?:oauth\/[a-z0-9_-]+\/callback|[a-z0-9_-]+\.git\/(?:info\/refs|git-receive-pack|git-upload-pack)))$/;
+export const gitIdleSeconds=255;
 export const nodePath="/api/node/v1/";
 
 export function managementTLS(env:NodeJS.ProcessEnv) {

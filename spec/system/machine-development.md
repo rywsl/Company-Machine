@@ -20,6 +20,7 @@
 - 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
 - 实现：`backend/src/machine-git.ts#MachineGit`
 - 实现：`backend/src/git-gateway.ts#createGitGateway`
+- 实现：`backend/src/management-plane.ts#gitRequestPath`
 - 实现：`backend/src/git-history.ts#importGitHistory`
 - 实现：`backend/src/git-history.ts#exportGitHistory`
 - 实现：`backend/src/management-resources.ts#openWorkspace`
@@ -102,6 +103,8 @@ Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生
 ## 6. 错误
 
 Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核验的 CAS bundle 重建。按仓库隔离对象，接收时拒绝引用删除、覆盖标签、非快进和已知凭据形式。新包写入 CAS 并完成 SQL 代次检查后才确认成功。临时仓库回收不影响 SQL 引用。请求体、CLI 输出和单个包分别限制为 128 MiB，超出返回 `GIT_SIZE_LIMIT`。缺少 Git 返回 `GIT_TOOL_REQUIRED`。私有信息检查无法识别所有业务密钥，管理员仍须审核共享范围。
+
+两个服务入口的 Smart HTTP、Git 管理和登录回调采用 255 秒空闲超时。接收多个引用时使用 Git 的原生逐项结果，`--atomic` 请求有一项失败时拒绝整批。普通推送可接受部分引用，所有通过原生检查的引用仍须一同通过 MAO 版本与内容校验，在同一事务提交后才回复客户端。完全拒绝或无变化时重新校验令牌，保持仓库代次不变，不登记成功写入。
 
 无权试运行返回 `MACHINE_REVISION_FORBIDDEN`。发布基线或归属变化以及缺少基线的历史修订返回 `MACHINE_REVISION_STALE`，需重新检出、合并并提交。依赖已发布数据库的修订返回 `MACHINE_TRIAL_DATABASE_UNAVAILABLE`。
 

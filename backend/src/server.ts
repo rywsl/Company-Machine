@@ -20,7 +20,7 @@ import { pendingActions as selectPendingActions, secretRequestState } from "./pe
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
 import { delegatedHarness } from "./host-service";
-import { ManagementPlane, localAuthorityGuard, managementDatabase, managementPath, managementTLS, nodePath } from "./management-plane";
+import { ManagementPlane, gitIdleSeconds, gitRequestPath, localAuthorityGuard, managementDatabase, managementPath, managementTLS, nodePath } from "./management-plane";
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
@@ -5216,6 +5216,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
         const path = new URL(request.url).pathname;
         if (path === nodePath+"socket") return app.management.upgrade(request,server);
         if (path.startsWith(nodePath)) return app.management.node(request,()=>server.timeout(request,0));
+        if (gitRequestPath.test(path)) server.timeout(request,gitIdleSeconds);
         if (workbenchSocketPath.test(path)) return app.browserWorkbench.sockets.upgrade(request,server);
         if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path)))
           || (request.method === "POST" && (path === harnessUpgradePath || installAdapterPath.test(path))) || isArchiveRoute(path)) server.timeout(request, 0);

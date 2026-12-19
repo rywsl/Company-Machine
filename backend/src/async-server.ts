@@ -21,7 +21,7 @@ import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
 import { CommandLedger } from "./management-command";
 import { delegatedHarness } from "./host-service";
-import { ManagementPlane, managementPath, managementTLS, nodePath } from "./management-plane";
+import { ManagementPlane, gitIdleSeconds, gitRequestPath, managementPath, managementTLS, nodePath } from "./management-plane";
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { foremanMailboxConfigurationTargets } from "./foreman-mailbox";
@@ -4134,6 +4134,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
       const path = new URL(request.url).pathname;
       if (path === nodePath+"socket") return app.management.upgrade(request,server);
       if (path.startsWith(nodePath)) return app.management.node(request,()=>server.timeout(request,0));
+      if (gitRequestPath.test(path)) server.timeout(request,gitIdleSeconds);
       if (workbenchSocketPath.test(path)) return (await app.browserWorkbench).sockets.upgrade(request,server);
       if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))
         || (request.method === "POST" && (path === harnessUpgradePath || installAdapterPath.test(path)))
