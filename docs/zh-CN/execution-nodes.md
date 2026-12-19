@@ -42,7 +42,9 @@ bun --no-env-file tools/execution-node.ts run $manager
 }
 ```
 
-查看 `GET /api/v1/allocations?runId=运行编号` 核对实际主机和回执。更新时提供现有的 expectedVersion。撤销调用 `POST /api/v1/resource-bindings/machine:reports/revoke` 并发送空 JSON 对象。绑定未授权、过期或已撤销时暂停该 Machine 调用，不自动改用其他设备。
+查看 `GET /api/v1/hosts` 中的 `current` 字段可以确认本次请求所在的管理主机。查看 `GET /api/v1/allocations?runId=运行编号` 核对实际执行主机和回执。更新绑定时提供当前的 `expectedVersion`，撤销时也建议向 `POST /api/v1/resource-bindings/machine:reports/revoke` 发送当前版本，例如 `{"expectedVersion":2}`。版本不符时重新读取授权，确认范围后再操作。绑定未授权、过期或已撤销时暂停该 Machine 调用，不自动改用其他设备。
+
+普通业务有冻结清单时，后续发布的源码不会替换该次运行的原始输入。执行前仍会检查当前授权和程序契约。若入口、工具或访问范围改变，请核对新版本再创建运行。执行期间发布状态改变可能使当前调用失效，先核对已保存的回执再处理。
 
 源码和输入会发往指定的受信主机，原生子进程具有执行账号的系统权限。使用专用账号，不在输入中放置密钥、个人目录和登录状态。带数据库中继、质检文件、程序文件、显式写入效果、容器及私有试运行的调用仍由原运行环境负责。已启动的任务失联后须核对其实际结果，不能仅凭执行超时重试。确认退出失败与外部效果是否生效需要分别判断。
 

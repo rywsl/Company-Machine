@@ -4,6 +4,7 @@ import { browserMachineSchema } from "./browser-machine";
 import { machinePostgresSchema } from "./machine-postgres";
 import { archiveInstallationSchema } from "./archive-installation-schema";
 import { trackUnitCall, unitRecoverySchema } from "./unit-recovery";
+import { decodePinnedMachine } from "./production-lineage";
 
 export const authoredMachineStateSchema = `
   ${unitRecoverySchema}
@@ -32,6 +33,7 @@ export const authoredMachineStateSchema = `
 type State = { revision: number; value: string };
 type Receipt = { digest: string; output: string };
 type Invocation = {
+  liveSourceRef?:string; frozenReleaseId?:string; requiresMachineGrant?:boolean;
   machineId: string; sourceRef: string; machineUpdatedAt: string;
   runId: string; unitRunId: string; unitId: string; businessSystemId: string; ownerToken?: string;
   trial?: MachineTrial;
@@ -40,7 +42,10 @@ type Invocation = {
 type Commit = Invocation & {
   callId: string; digest: string; revision: number; state: string; output: string;
 };
+const releaseForCaller="SELECT release_id,manifest FROM management_releases WHERE run_id=? AND business_id=?";
+type ReleaseRow={release_id:string;manifest:string};
 export type AuthoredMachineState = {
+  pinned?(runId:string,scope:string,machineId:string):ReturnType<typeof decodePinnedMachine>|Promise<ReturnType<typeof decodePinnedMachine>>;
   trackCall?: (caller: Invocation, callId: string, kind: "execution" | "database" | "native") => Promise<void>;
   claimSource?: "unit_run_owners" | "session_id";
   assertTrial?(input: Invocation): void | Promise<void>;
@@ -118,16 +123,22 @@ function writeState(dialect: StateDatabase["dialect"], input: Commit, asyncClaim
   const owner = !input.ownerToken ? "" : asyncClaims
     ? " AND caller.session_id=?"
     : " AND EXISTS (SELECT 1 FROM unit_run_owners AS claim WHERE claim.unit_run_id=caller.id AND claim.token=?)";
+  const grant = input.requiresMachineGrant
+    ? " AND EXISTS (SELECT 1 FROM business_resource_grants g WHERE g.unit_id=caller.unit_id AND g.kind='machine' AND g.resource_id=machine.id AND g.revoked_at IS NULL)" : "";
+  const frozen = input.frozenReleaseId
+    ? " AND EXISTS (SELECT 1 FROM management_releases mr WHERE mr.run_id=caller.run_id AND mr.business_id=run.business_system_id AND mr.release_id=?)" : "";
   const eligibility = `EXISTS (
     SELECT 1 FROM business_units AS machine
     JOIN business_systems AS system ON system.id=machine.business_system_id
     JOIN unit_runs AS caller ON caller.id=? AND caller.unit_id=? AND caller.run_id=? AND caller.status='running'
     JOIN business_runs AS run ON run.id=caller.run_id AND run.status='running' AND run.business_system_id=?
     WHERE machine.id=? AND machine.kind='machine' AND machine.status='ready' AND machine.machine_ref=? AND machine.updated_at=?
-      AND system.status='active' AND (caller.error IS NULL OR caller.error<>'project-secret-updated')${owner}
+      AND system.status='active' AND (caller.error IS NULL OR caller.error<>'project-secret-updated')${owner}${grant}${frozen}
   )`;
-  const check = [input.unitRunId, input.unitId, input.runId, input.businessSystemId, input.machineId, input.trial?.publishedSourceRef ?? input.sourceRef, input.machineUpdatedAt];
+  const check = [input.unitRunId, input.unitId, input.runId, input.businessSystemId, input.machineId,
+    input.trial?.publishedSourceRef ?? input.liveSourceRef ?? input.sourceRef, input.machineUpdatedAt];
   if (input.ownerToken) check.push(input.ownerToken);
+  if (input.frozenReleaseId) check.push(input.frozenReleaseId);
   const table = input.trial ? "authored_machine_trial_state" : "authored_machine_state";
   const columns = input.trial ? "unit_id,trial_key" : "unit_id";
   const key = input.trial ? [input.machineId, input.trial.key] : [input.machineId];
@@ -154,6 +165,7 @@ export function syncAuthoredMachineState(db: StateDatabase): AuthoredMachineStat
   };
   return {
     claimSource: "unit_run_owners", assertTrial, assertReview,
+    pinned: (run,scope,id)=>decodePinnedMachine(db.query<ReleaseRow>(releaseForCaller).get(run,scope),id),
     trackCall: (caller, id, kind) => trackUnitCall(db, caller, id, kind),
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
@@ -188,6 +200,7 @@ export function asyncAuthoredMachineState(db: AsyncStateDatabase): AuthoredMachi
   };
   return {
     claimSource: "session_id", assertTrial, assertReview,
+    pinned: async (run,scope,id)=>decodePinnedMachine(await db.query<ReleaseRow>(releaseForCaller).get(run,scope),id),
     trackCall: (caller, id, kind) => trackUnitCall(db, caller, id, kind),
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),

@@ -1,9 +1,22 @@
 import type { AuthoredMachineCaller, AuthoredMachineTool } from "./authored-machine";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import type { BusinessUnit, UnitRun } from "./models";
+import { decodePinnedMachine } from "./production-lineage";
+import { FactoryError } from "./legacy/errors";
 import { sameMachineProducerProof, type MachineProducerProof } from "./machine-provenance";
 
 const digest = (value: unknown) => digestBytes(canonicalBytes(JSON.parse(JSON.stringify(value ?? null))));
+
+/** A release can select historical bytes, never a broader tool or access definition. */
+export function pinnedDefinition(machine:BusinessUnit, pin:ReturnType<typeof decodePinnedMachine>) {
+  if (!pin) return machine;
+  const definition=machine.metadata.authoredMachine as {sourceRef?:string;entrypoint?:string}|undefined;
+  if (!definition||machine.status!=="ready"||definition.sourceRef!==machine.machineRef
+    ||definition.entrypoint!==pin.entrypoint||digest({...definition,sourceRef:null})!==pin.definitionDigest) {
+    throw new FactoryError("MACHINE_RELEASE_INCOMPATIBLE","发布时的 Machine 契约与现有授权不兼容");
+  }
+  return {...machine,machineRef:pin.sourceRef,metadata:{...machine.metadata,authoredMachine:{...definition,sourceRef:pin.sourceRef}}};
+}
 
 export function callBinding(machine: BusinessUnit, caller: AuthoredMachineCaller, sourceRef: string, tool?: string,
   revisionId?: string, ownershipDigest?: string, database?: { mode: string; resourceId: string }) {
@@ -30,17 +43,19 @@ export function sharedOutputScope(tool?: AuthoredMachineTool) {
 }
 
 export const callRegistration = `
-  SELECT u.production_contract, c.output, p.id AS caller_project,
+  SELECT u.production_contract, c.output, p.id AS caller_project, rel.release_id, rel.manifest,
     CASE WHEN EXISTS (SELECT 1 FROM business_resource_grants g WHERE g.unit_id=u.unit_id
         AND g.kind='machine' AND g.resource_id=? AND g.revoked_at IS NULL) THEN 1 ELSE 0 END AS granted
   FROM unit_runs u JOIN business_runs r ON r.id=u.run_id
   JOIN business_units b ON b.id=u.unit_id AND b.business_system_id=r.business_system_id
   JOIN business_systems s ON s.id=b.business_system_id AND s.status='active'
   LEFT JOIN projects p ON p.id=b.project_id AND p.business_system_id=s.id
+  LEFT JOIN management_releases rel ON rel.run_id=u.run_id AND rel.business_id=r.business_system_id
   LEFT JOIN authored_machine_calls c ON c.id=?
   WHERE u.id=? AND u.attempt=? AND u.status='running' AND r.status IN ('running','queued','failed') AND b.status<>'archived'`;
 
-export type RegistrationRow = { production_contract: string | null; output: string | null; caller_project: string | null; granted: number };
+export type RegistrationRow = { production_contract: string | null; output: string | null; caller_project: string | null; granted: number;
+  release_id?:string|null;manifest?:string|null };
 export type RegisteredCall = { proof: MachineProducerProof; projectId: string; shared: boolean;
   saved?: { registered?: string[]; [key: string]: unknown } };
 
@@ -54,9 +69,11 @@ export function verifyRegistration(row: RegistrationRow | null | undefined, mach
   if (!saved?.binding || saved.__maoMachineResult !== true || saved.binding.revisionId || !proof.operator
     || !Number.isSafeInteger(saved.attempt) || saved.attempt < 1 || saved.attempt > unit.attempt
     || digest(saved.products) !== digest(products) || !machine.machineRef) throw new Error("MACHINE_OUTPUT_RECEIPT_INVALID");
-  const expected = callBinding(machine, { unitId: proof.operator, runId: unit.runId, unitRunId: unit.id, businessSystemId: systemId,
+  const pin=row.release_id&&row.manifest?decodePinnedMachine({release_id:row.release_id,manifest:row.manifest},machine.id):undefined;
+  const sourceRef=pin?.sourceRef??machine.machineRef;
+  const expected = callBinding(pinnedDefinition(machine,pin), { unitId: proof.operator, runId: unit.runId, unitRunId: unit.id, businessSystemId: systemId,
     projectId: row.caller_project ?? undefined, productionContract: row.production_contract, unitInputs: unit.inputs },
-    machine.machineRef, saved.binding.tool, proof.revisionId, proof.ownershipDigest);
+    sourceRef, saved.binding.tool, proof.revisionId, proof.ownershipDigest);
   const difference = bindingDifference(saved.binding, { ...expected, database: saved.binding.database });
   if (difference) throw new Error("MACHINE_OUTPUT_BINDING_CHANGED:" + difference);
   const definition = machine.metadata.authoredMachine as { access?: string; tools?: AuthoredMachineTool[] };
@@ -68,7 +85,7 @@ export function verifyRegistration(row: RegistrationRow | null | undefined, mach
     }
   }
   return { saved, shared, projectId: shared ? row.caller_project! : machine.projectId,
-    proof: { ...proof, attempt: saved.attempt, sourceRef: machine.machineRef, sourceSystemId: machine.businessSystemId,
+    proof: { ...proof, attempt: saved.attempt, sourceRef, sourceSystemId: machine.businessSystemId,
       ...(saved.binding.tool && { tool: saved.binding.tool }) } };
 }
 

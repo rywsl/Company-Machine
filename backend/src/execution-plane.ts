@@ -296,7 +296,7 @@ export class ExecutionPlane {
       if (request.method==="GET"&&!id) {
         if (group==="hosts"||group==="nodes"||group==="capabilities") {
           const hosts=await this.ledger.hosts();
-          return json({remote:this.remote,items:group==="hosts"?hosts:hosts.map(host=>group==="nodes"?
+          return json({remote:this.remote,items:group==="hosts"?hosts.map(host=>({...host,current:host.hostId===this.ledger.localId})):hosts.map(host=>group==="nodes"?
             {nodeId:host.nodeId,hostId:host.hostId,state:host.state,nodeGeneration:host.nodeGeneration,connectionGeneration:host.connectionGeneration,
               version:host.version,lastSeen:host.lastSeen}:{hostId:host.hostId,...host.capability})});
         }
@@ -320,7 +320,7 @@ export class ExecutionPlane {
         return json(host);
       }
       if (group==="resource-bindings"&&!id) return json(await this.ledger.bind(input),201);
-      if (group==="resource-bindings"&&id&&action==="revoke") return json(await this.ledger.revoke(id));
+      if (group==="resource-bindings"&&id&&action==="revoke") return json(await this.ledger.revoke(id,input.expectedVersion));
       if (group==="allocations"&&id&&action==="release") {
         requireExecution(input.outcome==="stopped"&&typeof input.evidenceRef==="string"&&input.evidenceRef.startsWith("cas://"));
         const proof=digest(input.evidenceRef.slice(6));

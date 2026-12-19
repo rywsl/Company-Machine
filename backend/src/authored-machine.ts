@@ -1,4 +1,4 @@
-import { bindingDifference, callBinding, sharedOutputScope } from "./machine-call-receipt";
+import { bindingDifference, callBinding, pinnedDefinition, sharedOutputScope } from "./machine-call-receipt";
 import type { MachineTrial } from "./machine-development-types";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -364,20 +364,25 @@ export class AuthoredMachineRuntime {
     if (!definition || machine.projectId !== project.id || machine.businessSystemId !== project.businessSystemId) {
       throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
     }
-    const selectedSourceRef = sourceRef ?? definition.sourceRef;
+    const pin = !trial && !review && this.options.execution
+      ? await this.options.state.pinned?.(caller.runId, caller.businessSystemId, machine.id) : undefined;
+    const effective = pinnedDefinition(machine,pin);
+    const selectedSourceRef = sourceRef ?? pin?.sourceRef ?? definition.sourceRef;
     if (trial ? (trial.owner !== caller.unitId || trial.revisionId !== revisionId || trial.ownershipDigest !== ownershipDigest
       || trial.publishedSourceRef !== definition.sourceRef || trial.sourceRef !== selectedSourceRef || !this.options.state.assertTrial)
-      : (revisionId || caller.revisionId || selectedSourceRef !== definition.sourceRef)) {
+      : (revisionId || caller.revisionId || selectedSourceRef !== (pin?.sourceRef ?? definition.sourceRef))) {
       throw new FactoryError("MACHINE_REVISION_FORBIDDEN", "私有修订需要核对当前开发授权与已发布基线");
     }
     if (trial && definition.usesPostgres) throw new FactoryError("MACHINE_TRIAL_DATABASE_UNAVAILABLE", "私有试运行不能连接已发布 Machine 的数据库，请使用隔离的测试数据");
     const trialReceipt = trial ? { trial: true as const, publishedSourceRef: definition.sourceRef } : {};
     const invocation = { machineId: machine.id, sourceRef: selectedSourceRef, machineUpdatedAt: machine.updatedAt,
+      ...(pin && { liveSourceRef: definition.sourceRef, frozenReleaseId: pin.releaseId }),
+      ...(accessGranted && { requiresMachineGrant: true }),
       runId: caller.runId, unitRunId: caller.unitRunId, unitId: caller.unitId, businessSystemId: caller.businessSystemId, ownerToken: caller.ownerToken,
       ...(trial && { trial }), ...(review && { review }) };
-    const source = project.sources.find((value) => authoredSource(value, selectedSourceRef)) ?? (sourceRef ? {
-      id: `machine-revision:${revisionId ?? sourceRef.slice(-32)}`, projectId: project.id, kind: "uploaded_file" as const,
-      fileRef: sourceRef, metadata: { format: authoredProjectSourceFormat }, createdAt: project.updatedAt,
+    const source = project.sources.find((value) => authoredSource(value, selectedSourceRef)) ?? (sourceRef || pin ? {
+      id: `machine-revision:${revisionId ?? selectedSourceRef.slice(-32)}`, projectId: project.id, kind: "uploaded_file" as const,
+      fileRef: selectedSourceRef, metadata: { format: authoredProjectSourceFormat }, createdAt: project.updatedAt,
     } : undefined);
     if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
     const selectedTool = tool === undefined ? undefined : definition.tools?.find((item) => item.name === tool);
@@ -425,7 +430,7 @@ export class AuthoredMachineRuntime {
     };
     await requireUnbound();
     await checkGrant();
-    const binding = callBinding(machine, caller, selectedSourceRef, tool, revisionId ?? caller.revisionId, ownershipDigest, pg);
+    const binding = callBinding(effective, caller, selectedSourceRef, tool, revisionId ?? caller.revisionId, ownershipDigest, pg);
     for (let attempt = 0; attempt < retryLimit; attempt++) {
       await checkActive();
       const replay = await state.replay(callId);
@@ -466,10 +471,12 @@ export class AuthoredMachineRuntime {
           await checkActive();
         }
         const result = eligible ? await (await this.options.execution!()).runMachine({
-          machineId: machine.id, callId, releaseId: binding.definition, sourceRef: selectedSourceRef, entrypoint,
+          machineId: machine.id, callId, releaseId: pin?.releaseId ?? binding.definition, sourceRef: selectedSourceRef, entrypoint,
           request: { input: input ?? null, state: priorState, tool, caller: { unitId, runId, unitRunId, businessSystemId, projectId } },
           active,
-          callerGuard: { unitId, machineUpdatedAt: machine.updatedAt, ...(accessGranted && { requiresMachineGrant: true }), ...(caller.ownerToken && {
+          callerGuard: { unitId, machineUpdatedAt: machine.updatedAt,
+            ...(pin && { frozenReleaseId: pin.releaseId, liveSourceRef: definition.sourceRef }),
+            ...(accessGranted && { requiresMachineGrant: true }), ...(caller.ownerToken && {
             claimSource: state.claimSource, ownerHash: digestBytes(canonicalBytes(caller.ownerToken)),
           }) },
         }) : await this.execute(project, source, definition, selectedSourceRef, entrypoint, tool, caller, input ?? null, priorState, connection,

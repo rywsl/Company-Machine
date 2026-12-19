@@ -4,6 +4,7 @@ import { canonicalBytes, randomBearerToken, randomUuid, type Clock } from "./leg
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { insertIgnore, upsert } from "./sql";
 import { dbNow, writeTransaction } from "./management-command";
+import { decodePinnedMachine } from "./production-lineage";
 import {
   assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
   runtimeFingerprint, reserved,
@@ -85,8 +86,9 @@ async function readGrants(db:DB, hostId:string) {
 }
 async function liveCaller(db:DB,spec:ExecutionSpec) {
   if (spec.machineId&&spec.serviceGrantVersion===undefined&&!spec.requirements.bindings.includes("machine:"+spec.machineId)) {
+    const key="machine:"+spec.machineId;
     if (await db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?"+(db.dialect==="sqlite"?"":" FOR UPDATE"))
-      .get("machine:"+spec.machineId)) return false;
+      .get(key)) return false;
   }
   const guard=spec.callerGuard;
   if (!guard) return true;
@@ -96,14 +98,21 @@ async function liveCaller(db:DB,spec:ExecutionSpec) {
     if (!grant) return false;
   }
   const claim=guard.claimSource==="unit_run_owners";
-  const row=await db.query<{owner:string|null}>(`SELECT ${claim?"o.token":"u.session_id"} AS owner FROM unit_runs u
+  const row=await db.query<{owner:string|null;metadata:string}>(`SELECT ${claim?"o.token":"u.session_id"} AS owner,m.metadata FROM unit_runs u
     ${claim?"JOIN unit_run_owners o ON o.unit_run_id=u.id":""}
     JOIN business_runs r ON r.id=u.run_id AND r.status='running' AND r.business_system_id=?
     JOIN business_units m ON m.id=? AND m.status='ready' AND m.kind='machine' AND m.machine_ref=? AND m.updated_at=?
     JOIN business_systems s ON s.id=m.business_system_id AND s.status='active'
     WHERE u.id=? AND u.unit_id=? AND u.run_id=? AND u.status='running'
       AND (u.error IS NULL OR u.error<>'project-secret-updated')${db.dialect==="sqlite"?"":" FOR UPDATE"}`)
-    .get(spec.scope,spec.machineId!,"cas://"+spec.inputs[0],guard.machineUpdatedAt,spec.unitRunId!,guard.unitId,spec.runId!);
+    .get(spec.scope,spec.machineId!,guard.liveSourceRef??"cas://"+spec.inputs[0],guard.machineUpdatedAt,spec.unitRunId!,guard.unitId,spec.runId!);
+  if (row&&guard.frozenReleaseId) {
+    const manifest=await db.query("SELECT release_id,manifest FROM management_releases WHERE run_id=? AND business_id=?").get(spec.runId!,spec.scope);
+    const pin=decodePinnedMachine(manifest,spec.machineId!);
+    const current=JSON.parse(row.metadata).authoredMachine;
+    if (!pin||!current||pin.releaseId!==guard.frozenReleaseId||pin.releaseId!==spec.releaseId||pin.sourceRef!=="cas://"+spec.inputs[0]
+      ||current.sourceRef!==guard.liveSourceRef||pin.definitionDigest!==hash({...current,sourceRef:null})) return false;
+  }
   return !!row&&(!guard.ownerHash||!!row.owner&&hash(row.owner)===guard.ownerHash);
 }
 function grantVersions(spec:ExecutionSpec,grants:Binding[]) {
@@ -352,7 +361,8 @@ export class ExecutionLedger {
   }
   async requireUnbound(machineId:string) {
     await this.write(async tx=>{
-      const entry=await tx.db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?").get("machine:"+machineId);
+      const key="machine:"+machineId;
+      const entry=await tx.db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?").get(key);
       requireExecution(!entry,"EXECUTION_BOUND_UNSUPPORTED","该 Machine 已指定执行主机，当前调用方式不支持此委托");
     });
   }
@@ -422,13 +432,15 @@ export class ExecutionLedger {
       return binding;
     });
   }
-  async revoke(resourceId:string) {
+  async revoke(resourceId:string,expectedVersion?:unknown) {
     const prior=await this.options.db.query("SELECT host_id FROM execution_bindings WHERE resource_id=?").get(resourceId);
     requireExecution(prior);
     return this.write(async tx=>{
       await lockHost(tx,prior.host_id);
       const binding=(await readGrants(tx.db,prior.host_id)).find(grant=>grant.resourceId===resourceId);
-      requireExecution(binding);
+      requireExecution(binding&&binding.hostId===prior.host_id&&(expectedVersion===undefined||binding.version===expectedVersion),
+        "BINDING_CONFLICT","资源绑定已变化");
+      if (binding.revoked) return binding;
       binding.revoked=true;binding.version++;
       await tx.db.query("UPDATE execution_bindings SET body=? WHERE resource_id=?").run(JSON.stringify(binding),resourceId);
       for (const task of await activeTasks(tx.db,prior.host_id)) {

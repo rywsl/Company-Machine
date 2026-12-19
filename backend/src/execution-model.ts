@@ -69,7 +69,7 @@ export type Requirements = {
   platform?: string; arch?: string; gpu?: { count: number; minimumMemoryMiB:number; backend?: string };
 };
 export type CallerGuard = {
-  requiresMachineGrant?:boolean; frozenReleaseId?:string;
+  requiresMachineGrant?:boolean; frozenReleaseId?:string; liveSourceRef?:string;
   unitId:string; machineUpdatedAt:string; ownerHash?:string; claimSource?:"unit_run_owners"|"session_id";
 };
 export type ExecutionSpec = {

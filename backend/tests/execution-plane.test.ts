@@ -20,6 +20,8 @@ import { canonicalBytes, digestFile, FakeClock } from "../src/legacy/foundation"
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { CommandLedger } from "../src/management-command";
+import { unitIdentity } from "../src/production-lineage";
+import { verifyRegistration } from "../src/machine-call-receipt";
 
 const openDb = () => AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
 const gpuCapacity = ():Capacity => ({...localCapacity(),gpus:[{id:"gpu-1",memoryMiB:32000,backend:"cuda"}]});
@@ -280,8 +282,11 @@ test("authored Machine dispatch binds the approved host, keeps caller ownership 
     const caller={unitId:"operator",unitRunId:"unit-run",runId:"run",ownerToken:"synthetic-owner",businessSystemId:"business"};
     const invoke=(requestId:string)=>runtime.invokeWithReceipt({project,machine,caller,requestId,input:42});
     const {hostId}=await addNode("delegated");
-    expect((await admin("hosts")).remote).toBe(true);
+    const hosts=await admin("hosts");
+    expect(hosts.remote).toBe(true);
+    expect(hosts.items.filter((row:{current:boolean})=>row.current)).toMatchObject([{hostId:plane.ledger.localId}]);
     await admin("resource-bindings",{kind:"service",resourceId:"machine:counter",hostId,scope:"business",action:"machine.call",expiresAt:Date.now()+60000});
+    await expect(runtime.execTerminal({project,machine,caller,requestId:"terminal",argv:["bun","--version"]})).rejects.toHaveProperty("code","EXECUTION_BOUND_UNSUPPORTED");
     const result=await invoke("call-1");
     expect(result.output).toEqual([42,"unit-run",false]);
     expect(result.state).toBe(1);
@@ -295,7 +300,8 @@ test("authored Machine dispatch binds the approved host, keeps caller ownership 
     expect(new TextDecoder().decode(await blob.get(task.spec.inputs[1]))).not.toContain("synthetic-owner");
     await db.query("UPDATE unit_runs SET session_id='other' WHERE id='unit-run'").run();
     await expect(invoke("call-2")).rejects.toHaveProperty("code","AUTHORED_MACHINE_CALL_ENDED");
-    await admin("resource-bindings/machine:counter/revoke",{});
+    await expect(admin("resource-bindings/machine:counter/revoke",{expectedVersion:99})).rejects.toThrow("BINDING_CONFLICT");
+    expect((await admin("resource-bindings/machine:counter/revoke",{expectedVersion:1})).revoked).toBe(true);
     await expect(invoke("call-3")).rejects.toHaveProperty("code","EXECUTION_FENCED");
     expect(await plane.ledger.tasks()).toHaveLength(1);
   } finally {await close();}
@@ -668,6 +674,7 @@ test("host scope limits survive omitted flags and revoked resources move only af
     expect((await first.task("native"))?.state).toBe("result_unknown");
     await expect(first.bind({...service,hostId:"B",expectedVersion:1})).rejects.toHaveProperty("code","BINDING_CONFLICT");
     expect(await first.bind({...service,hostId:"B",expectedVersion:revoked.version})).toMatchObject({version:3,hostId:"B"});
+    await expect(first.revoke(grant.resourceId,revoked.version)).rejects.toHaveProperty("code","BINDING_CONFLICT");
     await expect(first.requireUnbound("app")).rejects.toHaveProperty("code","EXECUTION_BOUND_UNSUPPORTED");
   } finally {await db.close();}
 });
@@ -733,4 +740,55 @@ test("cancelling a pausing native task survives lease loss and cannot be reconci
     expect((await ledger.task("cancel-safe"))?.hold).toBeUndefined();
     await expect(ledger.control("cancel-safe","resume")).rejects.toHaveProperty("code","EXECUTION_STATE_INVALID");
   } finally {await db.close();}
+});
+
+test("frozen Machine sources survive republication while caller grants and tool definitions remain live", {timeout:60_000},async()=>{
+  const {db,plane,close,blob}=await setup();
+  try {
+    await AsyncBusinessStore.open(db);
+    const now="2026-01-02T00:00:00.000Z";
+    const file=async(value:string)=>"cas://"+await blob.put(await createZip(new Map([["entry.ts",new TextEncoder().encode(
+      "export default ()=>({output:"+JSON.stringify(value)+",state:42});")]])));
+    const frozen=await file("approved"),current=await file("newer");
+    const project:Project={id:"p",businessSystemId:"business",name:"Project",metadata:{},secretRequests:[],createdAt:now,updatedAt:now,
+      sources:[{id:"source",projectId:"p",kind:"uploaded_file",fileRef:current,createdAt:now,metadata:{format:authoredProjectSourceFormat}}]};
+    const at=(sourceRef:string,entrypoint="entry.ts"):BusinessUnit=>({id:"tool",kind:"machine",projectId:"p",businessSystemId:"business",name:"Tool",
+      status:"ready",machineRef:sourceRef,createdAt:now,updatedAt:now,metadata:{authoredMachine:{sourceRef,entrypoint,access:"system"}}});
+    const machine=at(current);
+    await db.query("INSERT INTO business_systems(id,name,status,created_at,updated_at) VALUES ('business','A','active',?,?)").run(now,now);
+    await db.query("INSERT INTO business_units(id,business_system_id,project_id,kind,name,machine_ref,status,metadata,created_at,updated_at) VALUES ('tool','business','p','machine','Tool',?,'ready',?,?,?)")
+      .run(current,JSON.stringify(machine.metadata),now,now);
+    await db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,created_at,updated_at) VALUES ('run','business','running','manual',?,?)").run(now,now);
+    await db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,created_at,updated_at) VALUES ('unit-run','run','operator','running','synthetic-owner',?,?)").run(now,now);
+    const manifest={format:"mao.run-release/1",businessId:"business",machines:[unitIdentity(at(frozen))]};
+    const row={release_id:hash(manifest),manifest:JSON.stringify(manifest)};
+    await db.query("INSERT INTO management_releases(run_id,business_id,release_id,manifest,created_at) VALUES ('run','business',?,?,?)")
+      .run(row.release_id,row.manifest,now);
+    const state=asyncAuthoredMachineState(db);
+    const runtime=new AuthoredMachineRuntime({provider:()=>new LocalProvider(),execution:async()=>plane,state,
+      prepareSources:async()=>{throw new Error("unexpected legacy execution");}});
+    const caller={unitId:"operator",unitRunId:"unit-run",runId:"run",ownerToken:"synthetic-owner",businessSystemId:"business"};
+    const request={project,machine,caller,requestId:"frozen",input:42};
+    const result=await runtime.invokeWithReceipt(request);
+    expect(result).toMatchObject({sourceRef:frozen,output:"approved",state:42});
+    expect((await runtime.invokeWithReceipt(request)).replayed).toBe(true);
+    const {spec}=(await plane.ledger.tasks())[0];
+    expect(spec.releaseId).toBe(row.release_id);
+    expect(spec.inputs[0]).toBe(frozen.slice(6));
+    expect((await state.read("tool"))?.revision).toBe(1);
+    const proof={machine:"tool",operator:caller.unitId,runId:caller.runId,unitRunId:caller.unitRunId,attempt:1,callId:result.callId};
+    const unit={...proof,id:caller.unitRunId,unitId:caller.unitId,inputs:[],outputs:[],status:"running" as const,createdAt:now,updatedAt:now};
+    const saved=(await state.replay(result.callId))!;
+    expect(verifyRegistration({...row,production_contract:null,caller_project:null,granted:0,output:saved.output},machine,unit,"business",proof,[]).proof.sourceRef)
+      .toBe(frozen);
+    await expect(runtime.invokeWithReceipt({...request,sourceRef:current})).rejects.toHaveProperty("code","MACHINE_REVISION_FORBIDDEN");
+    await expect(runtime.invokeWithReceipt({...request,machine:at(current,"new.ts")})).rejects.toHaveProperty("code","MACHINE_RELEASE_INCOMPATIBLE");
+    await db.query("INSERT INTO business_resource_grants(unit_id,binding_name,kind,resource_id,updated_at) VALUES ('operator','service','machine','tool',?)").run(now);
+    const delegated={...spec,taskId:"delegation",callerGuard:{...spec.callerGuard!,requiresMachineGrant:true}};
+    await plane.ledger.submit(delegated);
+    const authority=await enter(plane.ledger,delegated.taskId);
+    await db.query("UPDATE business_resource_grants SET revoked_at=? WHERE unit_id='operator'").run(now);
+    await expect(plane.ledger.inspect(authority)).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await expect(plane.ledger.transition(authority,"commit")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+  } finally {await close();}
 });
