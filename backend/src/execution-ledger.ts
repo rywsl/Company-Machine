@@ -7,6 +7,7 @@ import { dbNow, writeTransaction } from "./management-command";
 import { hostCaller, liveOperator, type OperatorClaim } from "./host-service";
 import { browserRoute, ownerMatches } from "./execution-model";
 import { checkOffline, offlineProof } from "./execution-offline";
+import { competition, validPrioritySeconds, type PriorityPolicy } from "./execution-priority";
 import { nativeHarnessApprovals, type NativeGrant, type NativeProfile } from "./execution-native";
 import { approvePlacement, placementGrants, replicaApproval, requestedReplicas } from "./execution-portability";
 import { decodePinnedMachine } from "./production-lineage";
@@ -71,7 +72,7 @@ async function saveHost(db:DB, entry:HostEntry) {
 }
 async function saveTask(tx:Tx, task:Allocation, material=true) {
   task.updatedAt=tx.now;
-  const host=task.authority?.hostId ?? task.waitingFor ?? "";
+  const host=task.waitingFor ?? task.authority?.hostId ?? "";
   await tx.db.query("UPDATE execution_tasks SET state=?,host_id=?,body=? WHERE task_id=?")
     .run(task.state,host,JSON.stringify(task),task.spec.taskId);
   if (task.authority) {
@@ -152,6 +153,22 @@ async function liveCaller(db:DB,spec:ExecutionSpec) {
 function grantVersions(spec:ExecutionSpec,grants:Binding[]) {
   return Object.fromEntries(grants.filter(g=>spec.requirements.bindings.includes(g.resourceId)||spec.placement&&g.replica)
     .map(g=>[g.resourceId,g.version]));
+}
+async function checkedCompetition(tx:Tx,entry:HostEntry,waiter:Allocation,holders:Allocation[],grants:Binding[]) {
+  const owner=ownerFor(entry.host,tx.epoch);
+  const match=competition(entry.host,owner,waiter,holders,grants,tx.now);
+  if(!match||entry.epoch!==tx.epoch||!await liveCaller(tx.db,waiter.spec))return;
+  for(const task of holders) {
+    const claim=task.authority;
+    if(!claim||!sameOwner(claim,owner)||(task.expiresAt??0)<=tx.now||
+      hash(claim.grants)!==hash(grantVersions(task.spec,grants))||!await liveCaller(tx.db,task.spec))return;
+  }
+  return match;
+}
+async function yieldAtCheckpoint(tx:Tx,task:Allocation) {
+  if(task.state!=="running"||task.spec.recoveryClass!=="checkpointable")return;
+  task.state="pausing";task.priorityUntil=tx.now+leaseMs;
+  await saveTask(tx,task);
 }
 function checkpointGrants(spec:ExecutionSpec,versions:Record<string,number>) {
   // The approved pool is immutable within a call. Each allocation also records
@@ -250,6 +267,7 @@ export class ExecutionLedger {
       "CREATE TABLE IF NOT EXISTS execution_tasks(task_id VARCHAR(192) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,state VARCHAR(32) NOT NULL,body TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_allocations(allocation_id VARCHAR(64) PRIMARY KEY,task_id VARCHAR(192) NOT NULL,body TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_offline_evidence(allocation_id VARCHAR(64) PRIMARY KEY,task_id VARCHAR(192) NOT NULL,body TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS execution_priorities(signature VARCHAR(71) PRIMARY KEY, host_id VARCHAR(160) NOT NULL, winner VARCHAR(71) NOT NULL, case_id VARCHAR(64) NOT NULL, expires_at BIGINT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_bindings(resource_id VARCHAR(200) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,body TEXT NOT NULL)",
     ];
     const create=async(tx:DB)=>{for(const sql of schema)await tx.exec(sql);};
@@ -761,11 +779,36 @@ export class ExecutionLedger {
           }
         }
         if (match.busy) {
-          if (running.some(task=>task.hold&&match.blockers.includes(task.spec.taskId))) return;
+          const holders=running.filter(t=>match.blockers.includes(t.spec.taskId));
+          if (holders.some(t=>t.hold)) return;
           if (choices.length>1&&host.hostId!==choices.at(-1)?.host.hostId) return;
-          if (!this.options.onConflict || (task.priorityUntil??0)>tx.now) return;
+          if (!this.options.onConflict || !task.reusedPriority&&(task.priorityUntil??0)>tx.now) return;
+          if (task.reusedPriority&&holders.every(holder=>holder.state==="pausing"))return;
           const taskIds=[task.spec.taskId,...match.blockers].sort();
           if (taskIds.length<2) return;
+          const current=await checkedCompetition(tx,entry,task,holders,grants);
+          if(current) {
+            const rule=await tx.db.query<{winner:string;case_id:string;expires_at:number}>(
+              "SELECT winner,case_id,expires_at FROM execution_priorities WHERE signature=? AND host_id=? AND expires_at>?")
+              .get(current.signature,host.hostId,tx.now);
+            // Leave unrelated cases on the same host independent. Older
+            // waiters without a blocker list conservatively require review.
+            const pending=rule?await tx.db.query<Row>("SELECT body FROM execution_tasks WHERE host_id=? AND state='conflict'").all(host.hostId):[];
+            const reviewing=pending.map(parsed<Allocation>).some(t=>!t.waitingOn||t.waitingOn.some(id=>match.blockers.includes(id)));
+            if(rule&&!reviewing&&[...current.identities.values()].includes(rule.winner)) {
+              const expiresAt=Number(rule.expires_at);
+              if(task.reusedPriority?.caseId===rule.case_id&&(task.priorityUntil??0)>tx.now)return;
+              const preferred=current.identities.get(task.spec.taskId)===rule.winner;
+              if(preferred)for(const holder of holders)await yieldAtCheckpoint(tx,holder);
+              task.reusedPriority={caseId:rule.case_id,expiresAt};
+              task.priorityUntil=Math.min(tx.now+leaseMs*(preferred?2:1),expiresAt);
+              await saveTask(tx,task);
+              return;
+            }
+          }
+          delete task.reusedPriority;delete task.priorityUntil;
+          task.competition=current?.signature;
+          task.waitingOn=match.blockers;
           task.state="conflict";task.waitingFor=host.hostId;
           await saveTask(tx,task);
           const notify=await this.options.onConflict("execution:"+host.hostId,taskIds,tx.db);
@@ -801,11 +844,12 @@ export class ExecutionLedger {
     queued.sort((a,b)=>priority(b)-priority(a)||a.createdAt-b.createdAt);
     for (const item of queued) await this.schedule(item,hosts,active,bindings,now);
   }
-  async prioritize(resourceId:string, taskId:string, taskIds:string[],txDb?:DB):Promise<void> {
-    if (txDb) return new ExecutionLedger({...this.options,db:txDb}).prioritize(resourceId,taskId,taskIds);
+  async prioritize(resourceId:string, taskId:string, taskIds:string[],txDb?:DB,policy?:PriorityPolicy):Promise<number|undefined> {
+    if (txDb) return new ExecutionLedger({...this.options,db:txDb}).prioritize(resourceId,taskId,taskIds,undefined,policy);
     requireExecution(resourceId.startsWith("execution:")&&taskIds.includes(taskId));
+    if(policy)requireExecution(validPrioritySeconds(policy.reuseSeconds));
     const hostId=executionId(resourceId.slice("execution:".length));
-    await this.write(async tx=>{
+    return this.write(async tx=>{
       const entry=await lockHost(tx,hostId);
       const contenders:Allocation[]=[];
       for (const id of [...new Set(taskIds)].sort()) {
@@ -823,6 +867,7 @@ export class ExecutionLedger {
       requireExecution(winner,"EXECUTION_CONFLICT_CHANGED","获选任务已退出竞争，请选择仍在等待的任务");
       const waiting=winner.state==="conflict";
       const blockers=new Set<string>();
+      let reuseUntil:number|undefined;
       if(winner.state!=="completed") {
         const grants=await matchingGrants(tx,hostId,winner.spec);
         const match=rankHost(entry.host,winner.spec,waiting?await activeTasks(tx.db,hostId):[],grants,tx.now);
@@ -831,15 +876,32 @@ export class ExecutionLedger {
         if (winner.authority&&winner.state!=="conflict") await this.check(tx,winner.authority);
         if (winner.checkpoint?.format==="mao.machine/1") assertMachineCheckpoint(winner,entry.host,grants);
       }
+      const waiters=contenders.filter(t=>t.state==="conflict");
+      if(policy&&waiters.length===1&&contenders.length===taskIds.length&&waiters[0].competition) {
+        const waiter=waiters[0],grants=await matchingGrants(tx,hostId,waiter.spec);
+        const active=await activeTasks(tx.db,hostId);
+        const match=rankHost(entry.host,waiter.spec,active,grants,tx.now);
+        const holders=active.filter(t=>match?.blockers.includes(t.spec.taskId));
+        const current=await checkedCompetition(tx,entry,waiter,holders,grants);
+        if(current&&current.signature===waiter.competition&&current.identities.size===taskIds.length&&
+          taskIds.every(id=>current.identities.has(id))) {
+          await tx.db.query("DELETE FROM execution_priorities WHERE host_id=? AND (signature=? OR expires_at<=?)")
+            .run(hostId,current.signature,tx.now);
+          if(policy.reuseSeconds) {
+            reuseUntil=tx.now+policy.reuseSeconds*1000;
+            await tx.db.query("INSERT INTO execution_priorities(signature,host_id,winner,case_id,expires_at) VALUES(?,?,?,?,?)")
+              .run(current.signature,hostId,current.identities.get(taskId)!,policy.caseId,reuseUntil);
+          }
+        }
+      }
       for (const task of contenders) {
         if (task.state==="conflict") {
           task.state="queued";task.priorityUntil=tx.now+(task===winner?leaseMs*2:leaseMs);
-          delete task.waitingFor;
+          delete task.waitingFor;delete task.competition;delete task.waitingOn;
           await saveTask(tx,task);
-        } else if (blockers.has(task.spec.taskId)&&task.state==="running"&&task.spec.recoveryClass==="checkpointable") {
-          task.state="pausing";task.priorityUntil=tx.now+leaseMs;await saveTask(tx,task);
-        }
+        } else if (blockers.has(task.spec.taskId)) await yieldAtCheckpoint(tx,task);
       }
+      return reuseUntil;
     });
   }
   async offers(owner:Owner) {
@@ -1114,7 +1176,7 @@ export class ExecutionLedger {
     const current=await this.task(taskId);
     requireExecution(current);
     return this.write(async tx=>{
-      const host=current.authority?.hostId??current.waitingFor;
+      const host=current.waitingFor??current.authority?.hostId;
       if (host) await lockHost(tx,host);
       else if (tx.db.dialect==="sqlite") await tx.db.query("UPDATE execution_tasks SET state=state WHERE task_id=?").run(taskId);
       const task=await getTask(tx.db,taskId,true);

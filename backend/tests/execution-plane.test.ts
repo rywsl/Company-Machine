@@ -28,6 +28,7 @@ import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { CommandLedger } from "../src/management-command";
 import { ResourceManager } from "../src/management-resources";
+import { arbitrationMailbox } from "../src/foreman-arbitration";
 import { createForemanConversation } from "../src/foreman-sessions";
 import { executeHostGit } from "../src/host-git";
 import { delegatedHarness } from "../src/host-service";
@@ -1584,7 +1585,9 @@ test("independent account contention on one host has separate cases and preempts
     expect(b.candidates.sort()).toEqual(["b1","b2"]);
     expect(a.sessionId).not.toBe(b.sessionId);
     const claim=(await resources.claim(a.id,"claim-a")).result;
-    await resources.decide(a.id,{requestId:"decide-a",decision:"prioritize",candidate:"a2",expectedGeneration:claim.generation,token:claim.token});
+    const decision={requestId:"decide-a",decision:"prioritize" as const,candidate:"a2",expectedGeneration:claim.generation,token:claim.token};
+    await expect(resources.decide(a.id,{...decision,reuseSeconds:901})).rejects.toHaveProperty("code","MANAGEMENT_DECISION_INVALID");
+    expect((await resources.decide(a.id,decision)).result).toMatchObject({reuseUntil:null});
     expect((await ledger.task("a1"))?.state).toBe("pausing");
     expect((await ledger.task("a2"))?.state).toBe("queued");
     expect((await ledger.task("b1"))?.state).toBe("running");
@@ -1597,6 +1600,79 @@ test("independent account contention on one host has separate cases and preempts
     expect((await ledger.task("b1"))?.state).toBe("pausing");
     expect((await ledger.task("c1"))?.state).toBe("running");
   } finally {await db.close();await rm(root,{recursive:true,force:true});}
+});
+
+test("Foreman precedence is reusable only for unique live matches and expires without renewal",{timeout:30000},async()=>{
+  const scenarios=["repeat","incumbent","short","once","expired","release","capacity","grant","epoch","restart","phase","ambiguous","changed-before-decision"];
+  for(const scenario of scenarios) {
+    const db=openDb(),clock=new FakeClock(),root=await mkdtemp(join(tmpdir(),"mao-priority-"));
+    try {
+      await AsyncBusinessStore.open(db);
+      const capacity={...localCapacity(),cpu:12,memoryMiB:8192};
+      let epoch="epoch-1";
+      const create=():ExecutionLedger=>new ExecutionLedger({db,clock,localCapacity:capacity,authorityEpoch:async()=>epoch,
+        onConflict:async(target,ids,tx)=>{await resources.contention(target,ids,tx);}});
+      let ledger=create();
+      const resources:ResourceManager=new ResourceManager(new CommandLedger(db),new LocalBlobProvider(root),{
+        prioritize:(...args)=>ledger.prioritize(...args)});
+      await resources.open();
+      await ledger.start();
+      const grant={resourceId:"account",kind:"account",scope:"project-1",action:"cas.verify",limit:1,
+        hostId:"local",expiresAt:clock.now().getTime()+3_600_000};
+      await ledger.bind(grant);
+      const work=(id:string,releaseId:string)=>({...task(id,{bindings:["account"]}),releaseId});
+      const second=scenario==="ambiguous"?"alpha":"beta";
+      await ledger.submit(work("old-holder","alpha"));
+      const first=await enter(ledger,"old-holder");
+      await ledger.submit(work("old-waiter",second));
+      await ledger.dispatch();
+      const [item]=await resources.conflicts();
+      const owner={inboxId:item.inboxId!,sessionId:item.sessionId,claimToken:"review"};
+      expect(await new AsyncBusinessStore(db).claimForemanMessage(owner.inboxId,owner.claimToken)).toBeDefined();
+      const mailbox=arbitrationMailbox(owner,async()=>resources,resources.blob);
+      const ask=(op:string,args:Record<string,unknown>)=>mailbox({id:crypto.randomUUID(),op,args},value=>value);
+      for(const candidate of item.candidates)expect((await ask("conflict.inspect",{candidate})).result)
+        .toMatchObject({details:{action:"cas.verify",releaseId:candidate==="old-holder"?"alpha":second}});
+      const decision={decision:"prioritize",candidate:scenario==="incumbent"?"old-holder":"old-waiter",
+        expectedGeneration:item.generation,reason:"Staged test"};
+      for(const reuseSeconds of [-1,901,1.5,"60",null])expect((await ask("conflict.resolve",{...decision,reuseSeconds})).error)
+        .toMatchObject({code:"MANAGEMENT_DECISION_INVALID"});
+      const ttl=scenario==="once"?0:scenario==="short"?3:900;
+      const options=ttl===900?{}:{reuseSeconds:ttl};
+      if(scenario==="short") {
+        expect((await ask("conflict.recommend",{...decision,...options})).result).toMatchObject({recommendation:options});
+        expect(await db.query("SELECT 1 FROM execution_priorities").get()).toBeFalsy();
+        expect((await ledger.task("old-holder"))?.state).toBe("running");
+      }
+      if(scenario==="changed-before-decision") await ledger.heartbeat(ledger.localOwner,{...capacity,cpu:10});
+      const resolved=await ask("conflict.resolve",{...decision,...options});
+      const reusable=ttl>0&&scenario!=="ambiguous"&&scenario!=="changed-before-decision";
+      expect(resolved.result).toMatchObject({state:"resolved",reuseSeconds:ttl,
+        reuseUntil:reusable?clock.now().getTime()+ttl*1000:null});
+      await ledger.control("old-waiter","cancel");
+      await ledger.transition(first,"failed");
+      if(scenario==="expired"||scenario==="short")clock.advance(ttl);
+      if(scenario==="repeat")clock.advance(899);
+      if(scenario==="grant")await ledger.bind({...grant,expectedVersion:1});
+      if(scenario==="capacity")await ledger.heartbeat(ledger.localOwner,{...capacity,cpu:8});
+      if(scenario==="epoch"||scenario==="restart"){
+        if(scenario==="epoch")epoch="epoch-2";
+        ledger=create();await ledger.start();
+      }
+      await ledger.submit(work("new-holder","alpha"));
+      if(scenario==="phase")await ledger.dispatch();
+      else await enter(ledger,"new-holder");
+      await ledger.submit(work("new-waiter",scenario==="release"?"gamma":second));
+      await ledger.dispatch();
+      const reused=["repeat","incumbent"].includes(scenario);
+      const pending=await ledger.task("new-waiter");
+      expect({scenario,state:pending?.state}).toEqual({scenario,state:reused?"queued":"conflict"});
+      expect((await ledger.task("new-holder"))?.state).toBe(scenario==="repeat"?"pausing":scenario==="phase"?"allocated":"running");
+      expect((await resources.conflicts()).length).toBe(reused?1:2);
+      if(reused)expect(pending?.reusedPriority).toEqual({caseId:item.id,expiresAt:clock.now().getTime()+(scenario==="repeat"?1000:900000)});
+      else expect(pending?.reusedPriority).toBeUndefined();
+    } finally {await db.close();await rm(root,{recursive:true,force:true});}
+  }
 });
 
 test("arbitration releases live waiters when another contender fails or is cancelled without replaying departed work",async()=>{

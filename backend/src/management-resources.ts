@@ -1,6 +1,7 @@
 import { AsyncBusinessStore } from "./async-db";
 import { insertArbitrationSession } from "./foreman-sessions";
 import { attachRecommendations, assignedCase, type ArbitrationOwner } from "./foreman-arbitration";
+import { prioritySeconds, validPrioritySeconds, type PriorityPolicy } from "./execution-priority";
 import { canonicalJson, randomUuid } from "./legacy/foundation";
 import { type CommandContext, CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId, writeTransaction } from "./management-command";
 import { patchResourceTree, readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
@@ -37,11 +38,16 @@ type Metadata = {requestId:string;intentId?:string;sessionId?:string};
 export type ResourceFilePatch=string|{base64:string;executable?:boolean}|null;
 type Write = Metadata & {workspaceId:string; expectedDraft:string|null; changes:Record<string,ResourceFilePatch>; submit:boolean};
 type SavedWrite={revisionId:string;treeDigest:string;conflict:{id:string;inboxId:string|null}|null;status:string};
-type Arbitration = {mergeDraft?:string;decision:"retain"|"adopt"|"merge"|"revise"|"escalate"|"prioritize"; candidate?:string; expectedGeneration:number; token:string};
+type Arbitration = {mergeDraft?:string;decision:"retain"|"adopt"|"merge"|"revise"|"escalate"|"prioritize"; candidate?:string; expectedGeneration:number; token:string;reuseSeconds?:number};
+function reuse(input:Pick<Arbitration,"decision"|"reuseSeconds">) {
+  if(input.reuseSeconds===undefined)return {};
+  if(input.decision!=="prioritize"||!validPrioritySeconds(input.reuseSeconds))rejectManagement("MANAGEMENT_DECISION_INVALID");
+  return {reuseSeconds:input.reuseSeconds};
+}
 type Options = {
   businessCatalog?:"local"|"provider";
   notify?:(inboxId:string)=>void;
-  prioritize?:(resourceId:string,taskId:string,taskIds:string[],db:DB)=>Promise<void>;
+  prioritize?:(resourceId:string,taskId:string,taskIds:string[],db:DB,policy:PriorityPolicy)=>Promise<number|undefined>;
 };
 const admin="administrator";
 const resourceKey=(id:string)=>{
@@ -266,6 +272,7 @@ export class ResourceManager {
       role:"system",body:"请核对案件 "+id+" 的竞争变更。通过邮箱 conflict.inspect {} 读取案件，再用 conflict.inspect {candidate} 核对各候选的证据。"
         +"通过 conflict.resolve {expectedGeneration,decision,reason,candidate?} 在现有权限和预算内直接裁决。"
         +"版本变更可选 retain、adopt、revise、escalate，执行资源可选 prioritize、escalate。仅 adopt 和 prioritize 携带 candidate。"
+        +(target.startsWith("execution:")?"prioritize 仅对可唯一匹配的相同竞争默认复用 900 秒，可传整数 reuseSeconds 设为 0 至 900 秒，0 表示仅本次生效。":"")
         +(target.startsWith("git-ref:")?"Git 远端分支竞争仅允许 retain、revise 或 escalate。结案后需要重新授权并核对远端才能推送。":"")
         +(target.startsWith("production:")?"生产变更采用候选只确认拟议方案。必须重新读取业务、检查依赖并通过原有审批、回放和发布验证，不能直接改变生产。":"")
         +"证据不足、需要原有审批或超出权限时用 escalate 转人工。仅需提出建议时用 conflict.recommend，参数相同。不得增加授权或预算。",
@@ -404,7 +411,7 @@ export class ResourceManager {
     await this.open();
     if(!["retain","adopt","merge","revise","escalate","prioritize"].includes(input.decision))
       rejectManagement("MANAGEMENT_DECISION_INVALID");
-    const decision={decision:input.decision,candidate:input.candidate??null,mergeDraft:input.mergeDraft??null};
+    const decision={decision:input.decision,candidate:input.candidate??null,mergeDraft:input.mergeDraft??null,...reuse(input)};
     return this.ledger.run({requestId:input.requestId,actor:admin,scope:"case:"+requiredId(id,64),operation:"case.decide",
       input:{...decision,generation:input.expectedGeneration,token:input.token}},async ctx=>{
       const {db,now,epoch}=ctx;
@@ -422,7 +429,7 @@ export class ResourceManager {
     if(decision==="merge" || !reason.trim())rejectManagement("MANAGEMENT_DECISION_INVALID");
     return this.ledger.run({actor:"foreman",operation:"conflict.resolve",scope:"case:"+requiredId(id,64),
       requestId:input.requestId,intentId:"decision-"+expectedGeneration,
-      input:{expectedGeneration,decision,candidate:candidate??null,reason,session:owner.sessionId,inbox:owner.inboxId}},
+      input:{expectedGeneration,decision,candidate:candidate??null,reason,session:owner.sessionId,inbox:owner.inboxId,...reuse(input)}},
       async ctx=>{
         const item=await this.lockedCase(ctx.db,id);
         const current=await assignedCase(ctx.db,owner,true);
@@ -441,6 +448,7 @@ export class ResourceManager {
   private async applyDecision({db,now,intentHash}:CommandContext,item:Conflict,input:Omit<Arbitration,"token">,
     actor:"foreman"|"administrator",reason?:string) {
       const id=item.id;
+      let rule:{reuseSeconds:number;reuseUntil:number|null}|undefined;
       const decision={decision:input.decision,candidate:input.candidate??null,mergeDraft:input.mergeDraft??null,
         actor,...(reason?{reason}:{})};
       const conflict=publicConflict(item);
@@ -451,7 +459,12 @@ export class ResourceManager {
       }
       let head:string|null=null;
       if(resourceId.startsWith("execution:")) {
-        if (action==="prioritize" && this.options.prioritize) await this.options.prioritize(resourceId,candidate!,candidates,db);
+        if (action==="prioritize" && this.options.prioritize) {
+          const reuseSeconds=input.reuseSeconds??prioritySeconds;
+          const until=await this.options.prioritize(resourceId,candidate!,candidates,db,{caseId:id,reuseSeconds});
+          rule={reuseSeconds,reuseUntil:until??null};
+          Object.assign(decision,rule);
+        }
         else if (action!=="escalate") rejectManagement("MANAGEMENT_DECISION_INVALID");
       } else {
         const actual=await version(db,resourceId,true);
@@ -501,7 +514,7 @@ export class ResourceManager {
           .run(new Date(now).toISOString(),item.session_id);
         await db.query("UPDATE foreman_conversations SET status='closed' WHERE id=? AND kind='arbitration'").run(item.session_id);
       }
-      return {result:{id,state,head},evidence:{...conflict,...decision}};
+      return {result:{id,state,head,...rule},evidence:{...conflict,...decision}};
   }
 
   async conflicts() {

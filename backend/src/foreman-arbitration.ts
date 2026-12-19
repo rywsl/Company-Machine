@@ -9,12 +9,13 @@ import type { BlobProvider } from "./providers";
 import { resourceTreeIndex, type TreeFile } from "./resource-tree";
 import { sanitizePortableText } from "./portable-sanitizer";
 import type { Allocation } from "./execution-model";
+import { validPrioritySeconds } from "./execution-priority";
 
 export type ArbitrationLedger = () => Promise<ResourceManager>;
 export type ArbitrationOwner = { inboxId: string; claimToken: string; sessionId: string };
 type Version = { resourceId: string; head: string | null; generation: number };
 type Review = { id: string; resourceId: string; generation: number; candidates: string[]; baseline: Version[] };
-type Recommendation = { caseId: string; generation: number; decision: string; candidate: string | null; reason: string };
+type Recommendation = { caseId: string; generation: number; decision: string; candidate: string | null; reason: string; reuseSeconds?: number };
 const operation = "conflict.recommend";
 const scope = (id: string) => "case:" + id;
 const intent = (generation: number) => "recommendation-" + generation;
@@ -54,7 +55,8 @@ async function evidence(db: AsyncStateDatabase, item: Review, candidate: string,
     const { spec, state, attempt, createdAt, checkpoint } = JSON.parse(row.body) as Allocation;
     // The task's payload, inputs, credentials, grants and authority stay outside the mailbox.
     const { cpu, memoryMiB, gpu } = spec.requirements;
-    return { candidate, complete:true, state, attempt, createdAt, cpu, memoryMiB, gpu, business: spec.scope, recoveryClass: spec.recoveryClass,
+    return { candidate, complete:true, state, attempt, createdAt, cpu, memoryMiB, gpu, business: spec.scope,
+      releaseId:spec.releaseId, action:spec.action, recoveryClass: spec.recoveryClass,
       checkpoint: checkpoint ? { status: checkpoint.status, completed: checkpoint.completed } : null };
   }
   if (!blob) rejectManagement("FOREMAN_ARBITRATION_UNAVAILABLE");
@@ -119,16 +121,18 @@ export function arbitrationMailbox(owner: ArbitrationOwner, provider: Arbitratio
       }
       if (!observed || args.expectedGeneration !== observed.generation) return failure("MANAGEMENT_CONFLICT_MOVED");
       const item = observed;
-      const { decision, candidate, reason } = args;
+      const { decision, candidate, reason, reuseSeconds } = args;
       const actions = item.resourceId.startsWith("execution:") ? ["prioritize", "escalate"]
         : item.resourceId.startsWith("git-ref:") ? ["retain", "revise", "escalate"] : ["retain", "adopt", "revise", "escalate"];
-      if (Object.keys(args).some(key => !["candidate", "decision", "reason", "expectedGeneration"].includes(key)) ||
+      if (Object.keys(args).some(key => !["candidate", "decision", "reason", "expectedGeneration", "reuseSeconds"].includes(key)) ||
+        reuseSeconds !== undefined && (decision !== "prioritize" || !validPrioritySeconds(reuseSeconds)) ||
         typeof decision !== "string" || !actions.includes(decision) || typeof reason !== "string" || !reason.trim() || reason.length > 2000)
         return failure("MANAGEMENT_DECISION_INVALID");
       if (decision === "adopt" || decision === "prioritize") {
         if (typeof candidate !== "string" || !item.candidates.includes(candidate)) return failure("MANAGEMENT_CANDIDATE_REQUIRED");
       } else if (candidate !== undefined) return failure("MANAGEMENT_DECISION_INVALID");
       const input: Recommendation = { caseId: item.id, generation: item.generation, decision,
+        ...(typeof reuseSeconds === "number" ? {reuseSeconds} : {}),
         candidate: typeof candidate === "string" ? candidate : null, reason: sanitizePortableText(redact(reason.trim())) };
       if (op === "conflict.resolve") {
         if (decision !== "escalate" && item.candidates.some(id=>!inspected.has(id)))
@@ -137,6 +141,7 @@ export function arbitrationMailbox(owner: ArbitrationOwner, provider: Arbitratio
           requestId: "foreman-" + id, expectedGeneration: item.generation, reason: input.reason,
           decision: decision as "retain" | "adopt" | "prioritize" | "revise" | "escalate",
           candidate: input.candidate ?? undefined,
+          reuseSeconds: input.reuseSeconds,
         });
         return reply({ ...resolved.result, replay: resolved.replay, status: resolved.result.state });
       }

@@ -8,6 +8,7 @@ import type { CommandLedger } from "./management-command";
 import type { BlobProvider } from "./providers";
 import { invokeBoundService, hostResult, type Invocation } from "./host-service";
 import { ExecutionLedger, type ExecutionStoreOptions } from "./execution-ledger";
+import type { PriorityPolicy } from "./execution-priority";
 import { pureBudget } from "./execution-portability";
 import { restoredAllocations, reviewRestoredAllocation } from "./execution-restore";
 import {
@@ -334,8 +335,8 @@ export class ExecutionPlane {
         this.ledger.applyMachine(authority,specDigest,idReceived,commit)};
     } finally { if (this.active.get(taskId)===active) this.active.delete(taskId); }
   }
-  prioritize(resourceId:string, taskId:string,taskIds:string[],txDb?:AsyncStateDatabase) {
-    return this.ledger.prioritize(resourceId,taskId,taskIds,txDb);
+  prioritize(resourceId:string, taskId:string,taskIds:string[],txDb?:AsyncStateDatabase,policy?:PriorityPolicy) {
+    return this.ledger.prioritize(resourceId,taskId,taskIds,txDb,policy);
   }
 
   /** Called only after normal administrator authentication and cross-origin write checks. */

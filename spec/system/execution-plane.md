@@ -12,6 +12,9 @@
 - 实现：`backend/src/execution-restore.ts#reviewRestoredAllocation`
 - 实现：`backend/src/execution-ledger.ts#nativeHarnessGrant`
 - 实现：`backend/src/execution-model.ts#rankHost`
+- 实现：`backend/src/execution-priority.ts#competition`
+- 实现：`backend/src/execution-priority.ts#validPrioritySeconds`
+- 实现：`backend/src/execution-ledger.ts#prioritize`
 - 实现：`backend/src/execution-model.ts#allocationFits`
 - 实现：`backend/src/execution-model.ts#scopeMatches`
 - 实现：`backend/src/execution-ledger.ts#recheckOffers`
@@ -61,6 +64,8 @@
 
 `execution_hosts` 记录主机、公钥、连接与启动代次，`execution_invites` 仅存邀请摘要及有效期。`execution_bindings` 保存资源授权，限定主机、业务范围、动作、并发槽、到期时间和版本。`execution_tasks` 保存当前状态，`execution_allocations` 保留各次领取的代次、设备、检查点和执行结果引用。任务身份与领取代次分离。
 
+`execution_priorities` 在裁决事务内保存竞争条件摘要、主机、获选方摘要、原案件和绝对到期时间。任务的 `reusedPriority` 保留命中的案件与到期时间。规则只决定同类争用的执行顺序，不保存凭据或代替授权。
+
 ## 5. 行为
 
 1. 一次性邀请 10 分钟有效。主机登记后须管理员批准，节点用本地生成的 Ed25519 身份签署一次性挑战，重新连接使旧连接令牌失效。撤销主机同时撤销资源授权。心跳周期 15 秒，失联 45 秒停止新派发，租约默认 60 秒。
@@ -89,6 +94,7 @@
 15. 主机只允许一个主业务空间和一个额外受托业务空间。主空间内项目共用该空间授权边界，必须逐项核对委托。普通未委托的本机业务沿用原有执行方式。禁止利用省略 shared 参数增加第三个业务空间。GPU 物理设备按实际登记的 deviceId 独占预留。主机间更换绑定前必须撤销原授权，确认旧任务已停止并携带最新绑定版本。
     建立主空间后，其他空间的任务必须携带范围、动作和主机均匹配的有效委托，包含仅核验 CAS 的任务。共享 Machine 还需引用对应程序的服务授权和版本。调度、输入读取、续约和结果提交均核对授权。撤销或过期后，仍可能运行的旧任务占用原共享名额直至确认停止。变更主空间前须排空全部任务。
 16. 争用登记和待裁决状态在同一事务中写入，仅把真实占用受限资源的任务列为候选。同机候选没有交集时分案处理，各自拥有独立的裁决会话。同一占用者的新竞争者加入原案。执行任务等待裁决时保留调用方。决定生效前在持有主机锁的事务中重验容量、授权及任务所有权，优先派发胜出任务。只有仍实际阻塞胜出任务的候选才可以被请求让出。撤销和取消后保留尚未确认停止的原生任务资源，显式取消的任务禁止从检查点重新开始。
+    对 `prioritize`，厂长邮箱与管理员裁决允许整数 `reuseSeconds`，默认 900，范围 0 至 900。0 只处理本次竞争。建议不会写入规则。只有一个等待方、实际占用者与候选完全一致、各方身份可以唯一区分，且裁决时条件与立案时一致才可登记。使用时在同一主机事务内复核权威代次、主机与连接代次、业务范围、发布、工作内容与资源需求、设备和主机容量、绑定及授权版本、调用者、执行阶段、租约及现有竞争。相同条件的首次领取可复用，重试接管、已有检查点、跨主机备选池、重复身份及已有相关待裁决案件不可套用。复用不延长有效期，不绕过任务执行前的容量检查与授权。
 
 17. 普通业务运行按冻结清单中的 Machine 源码生成调用、任务和产物证明。重新发布只能替换后续运行的源码。执行前和提交时复核当前状态与调用方授权。若工具契约、访问范围或入口变化则拒绝使用旧清单。撤销绑定可提供 `expectedVersion`，版本不符时拒绝修改。主机列表的 `current` 标记当前控制面所在主机。
 
@@ -186,6 +192,7 @@
 - 验收：`backend/tests/execution-plane.test.ts#preparation failure cancels and settles distinct Machine downloads before releasing reservations`
 - 验收：`backend/tests/execution-plane.test.ts#arbitration releases live waiters when another contender fails or is cancelled without replaying departed work`
 - 验收：`backend/tests/execution-plane.test.ts#independent account contention on one host has separate cases and preempts only current blockers`
+- 验收：`backend/tests/execution-plane.test.ts#Foreman precedence is reusable only for unique live matches and expires without renewal`
 - 验收：`backend/tests/execution-plane.test.ts#HTTP snapshot uploads resume missing confirmations and verify the authorized node-local file before sealing`
 - 验收：`backend/tests/execution-plane.test.ts#snapshot progress is not a receipt and an interrupted seal stream cannot complete the task`
 - 验收：`backend/tests/execution-plane.test.ts#local snapshot seals into one CAS staging file and rejects incomplete or corrupt publication`
