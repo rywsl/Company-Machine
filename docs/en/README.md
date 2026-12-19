@@ -11,8 +11,9 @@ Start with [your first delivery](getting-started.md). If you already have a pack
 | Configure container networking, authentication and storage, or investigate readiness and delivery failures | [Runtime and operations](runtime.md) |
 | Inspect status, diagnose runs, migrate or restore a platform backup | [CLI](cli.md) |
 | Export and install a business package, replace credentials and accept members | [Orchestration archives](business-archives.md) |
-| Freeze external resources or move PostgreSQL and Wikibase data | [Business data resources in Chinese](../zh-CN/business-data-resources.md) |
-| Publish an application through a port, path or reverse proxy | [Web Machine gateway in Chinese](../zh-CN/machine-web-gateway.md) |
+| Preview and evaluate Foreman and Operator instructions | [Prompt evaluation](prompt-evaluation.md) |
+| Freeze external resources or move PostgreSQL and Wikibase data | [Business data resources](business-data-resources.md) |
+| Publish an application through a port, path or reverse proxy | [Web Machine gateway](machine-web-gateway.md) |
 | Configure system services, browser and managed releases | [Deployment](../../deploy/README.md) |
 | Trace implementation, update specifications and run checks | [Architecture in Chinese](../architecture.md) · [Specifications](../../spec/README.md) · [Development](development.md) |
 

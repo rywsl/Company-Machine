@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/README.md) · [English](../en/README.md) · [日本語](../ja/README.md) · [한국어](../ko/README.md) · [Français](../fr/README.md) · **Deutsch** · [Español](../es/README.md) · [Português (BR)](../pt-BR/README.md) · [Русский](../ru/README.md)
+
 # Fabrikhandbuch
 
 Machen Sie aus einem Projekt einen wiederholbaren Ablauf. Beschreiben Sie Foreman das Ziel und prüfen Sie den Plan. Ein Operator verarbeitet die Eingaben mit den Werkzeugen einer Machine. Kontrollieren Sie Dateien und Herkunft vor der Auslieferung.
@@ -10,6 +12,9 @@ Machen Sie aus einem Projekt einen wiederholbaren Ablauf. Beschreiben Sie Forema
 
 ## Ausführliche Anleitungen
 
-[English](../en/README.md) · [简体中文](../zh-CN/README.md)
+- [Orchestrierungsarchive](business-archives.md)
+- [Geschäftsdaten](business-data-resources.md)
+- [Web-Machine-Gateway](machine-web-gateway.md)
+- [Prompt-Auswertung](prompt-evaluation.md)
 
 [Projektstartseite](../../README_de.md)

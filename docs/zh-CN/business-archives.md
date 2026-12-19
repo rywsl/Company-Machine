@@ -1,4 +1,4 @@
-[English](../en/business-archives.md) | **简体中文**
+**简体中文** · [English](../en/business-archives.md) · [日本語](../ja/business-archives.md) · [한국어](../ko/business-archives.md) · [Français](../fr/business-archives.md) · [Deutsch](../de/business-archives.md) · [Español](../es/business-archives.md) · [Português (BR)](../pt-BR/business-archives.md) · [Русский](../ru/business-archives.md)
 
 # 编排归档
 

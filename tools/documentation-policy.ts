@@ -10,7 +10,8 @@ import { guideLocales } from "../shared/locales";
 const read = (root: string, path: string) => readFileSync(join(root, path), "utf8");
 const local = (root: string, path: string) => relative(root, path).replaceAll("\\", "/");
 const locales = Object.values(guideLocales);
-const pages = ["README", "getting-started", "runtime", "development", "concepts", "cli"];
+const pages = ["README", "getting-started", "runtime", "development", "concepts", "cli",
+  "business-archives", "business-data-resources", "machine-web-gateway", "prompt-evaluation"];
 export const chapters = [
   "目的与范围", "依赖", "接口", "数据格式", "行为", "错误",
   "验收测试", "错误示范与正确示范", "风险与注意事项",
@@ -86,7 +87,7 @@ export function inspectComponents(root: string, files: string[], mapped: Set<str
         }
         const [, , file, name] = parts;
         const valid = test ? mapped.has(file)
-          : (file === "backend/src/operator-machine-client.mjs" || file === "shared/locales.ts"
+          : (file === "backend/src/operator-machine-client.mjs" || file === "shared/locales.ts" || file === "shared/api-messages.ts"
             || /^(?:(?:backend\/(?:src|runtime|mrl)|frontend\/src|tools)\/[\w./-]+\.tsx?|deploy\/harness\/[\w-]+\.mjs)$/.test(file))
             && !/\.test\.tsx?$/.test(file) && /^[a-zA-Z_$][\w$]*$/.test(name);
         if (!valid || local(root, resolve(root, file)) !== file || !existsSync(join(root, file))) {

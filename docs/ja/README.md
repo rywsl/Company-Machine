@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/README.md) · [English](../en/README.md) · **日本語** · [한국어](../ko/README.md) · [Français](../fr/README.md) · [Deutsch](../de/README.md) · [Español](../es/README.md) · [Português (BR)](../pt-BR/README.md) · [Русский](../ru/README.md)
+
 # 工場ガイド
 
 プロジェクトを繰り返し実行できる工程にします。Foreman に目標を伝え、計画を確認します。Operator は Machine のツールで入力を処理します。納品前に成果物とその出所を確認できます。
@@ -10,6 +12,9 @@
 
 ## 詳細ガイド
 
-[English](../en/README.md) · [简体中文](../zh-CN/README.md)
+- [編成アーカイブ](business-archives.md)
+- [業務データリソース](business-data-resources.md)
+- [Web Machine ゲートウェイ](machine-web-gateway.md)
+- [プロンプトの評価](prompt-evaluation.md)
 
 [プロジェクトに戻る](../../README_ja.md)

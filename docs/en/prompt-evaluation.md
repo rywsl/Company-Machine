@@ -1,4 +1,4 @@
-**English** · [简体中文](../zh-CN/prompt-evaluation.md)
+[简体中文](../zh-CN/prompt-evaluation.md) · **English** · [日本語](../ja/prompt-evaluation.md) · [한국어](../ko/prompt-evaluation.md) · [Français](../fr/prompt-evaluation.md) · [Deutsch](../de/prompt-evaluation.md) · [Español](../es/prompt-evaluation.md) · [Português (BR)](../pt-BR/prompt-evaluation.md) · [Русский](../ru/prompt-evaluation.md)
 
 # Evaluating MAO prompts
 
