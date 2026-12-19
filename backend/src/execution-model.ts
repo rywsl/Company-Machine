@@ -48,7 +48,16 @@ export type Host = {
   local: boolean; state: "pending" | "authorized" | "ready" | "draining" | "revoked" | "incompatible" | "offline";
   version: string; capability: Capacity; lastSeen: number; grantVersion: number;
 };
+export type CheckpointContract = { format:"mao.machine/1"; mode:"pure"; sourceDigest:string; entrypoint:string };
+export function checkpointContract(value:unknown):CheckpointContract {
+  requireExecution(record(value)&&value.format==="mao.machine/1"&&value.mode==="pure"&&
+    typeof value.entrypoint==="string"&&value.entrypoint.length<=512&&/^[\w./-]+$/.test(value.entrypoint)
+    &&value.entrypoint.split("/").every(part=>part&&part!==".."&&part!=="."));
+  return {format:"mao.machine/1",mode:"pure",sourceDigest:digest(value.sourceDigest),entrypoint:value.entrypoint};
+}
+export const runtimeFingerprint=(cap:Capacity)=>hash([cap.platform,cap.arch,cap.bun,"mao.machine/1"]);
 export type Binding = {
+  checkpoint?:CheckpointContract;
   resourceId: string; hostId:string; kind: "gpu" | "account" | "browser" | "git" | "harness" | "directory" | "service";
   scope: string; action: string; limit: number; expiresAt: number; version: number; revoked:boolean;
 };
@@ -63,7 +72,7 @@ export type ExecutionSpec = {
   machineId?:string; runId?:string; unitRunId?:string; callerGuard?:CallerGuard;
   taskId:string; releaseId:string; scope:string; action:string; inputs:string[];
   recoveryClass:"migratable"|"checkpointable"|"host_bound"; requirements:Requirements;
-  operation: { kind:"verify" } | { kind:"machine"; entrypoint:string };
+  operation: { kind:"verify" } | { kind:"machine"; entrypoint:string; checkpoint?:CheckpointContract };
 };
 export type TaskState = "queued" | "allocated" | "preparing" | "running" | "committing" | "completed" |
   "paused" | "pausing" | "cancelling" | "cancelled" | "failed" | "result_unknown" | "host_bound" | "conflict";
@@ -77,9 +86,12 @@ export type Allocation = {
   spec:ExecutionSpec; state:TaskState; attempt:number; createdAt:number; updatedAt:number;
   authority?:ExecutionAuthority; expiresAt?:number; devices?:string[]; result?:string;
   checkpoint?:Checkpoint; reason?:string; waitingFor?:string; priorityUntil?:number;
+  reconciliation?:{allocationId:string;checkpointId:string;evidenceRef:string;confirmedAt:number};
+  provisionalReceipt?:{allocationId:string;digest:string;receivedAt:number};
 };
 export type Checkpoint = {
-  id:string; taskId:string; releaseId:string; inputs:string[]; format:"mao.verify/1";
+  id:string; taskId:string; releaseId:string; inputs:string[]; format:"mao.verify/1"|"mao.machine/1";
+  stateDigest?:string; runtimeFingerprint?:string; bindingDigest?:string;
   completed:number; sourceAllocationId:string; sourceGeneration:number; sealedAt:number;
   digest:string; status:"sealed"|"adopted"; adoptedBy?:string;
 };
@@ -88,7 +100,7 @@ export const terminal: TaskState[] = ["cancelled","failed","completed","result_u
 
 export function localCapacity(): Capacity {
   const api = os as typeof os & { availableParallelism():number; totalmem():number };
-  const capabilities = ["cas.verify", "machine.bun"];
+  const capabilities = ["cas.verify", "machine.bun", "machine.checkpoint.v1"];
   for (const name of ["git","podman","kiri","chromium","google-chrome","chrome","codex","claude","kimi","qwen","agy","pi","dsh-acp","zcode"]) {
     if (Bun.which(name)) capabilities.push("executable." + name);
   }

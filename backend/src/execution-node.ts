@@ -1,13 +1,14 @@
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { FactoryError } from "./legacy/errors";
-import { canonicalBytes, randomUuid, SystemClock } from "./legacy/foundation";
+import { canonicalBytes, digestBytes, randomUuid, SystemClock } from "./legacy/foundation";
 import { capacity, executionId, executionProtocol, executionVersion, frameLimit, heartbeatMs, localCapacity, record, requireExecution,
   type Allocation, type Capacity, type ExecutionAuthority, type Owner } from "./execution-model";
 import { ExecutionCache } from "./execution-transfer";
-import { ExecutionWorker } from "./execution-worker";
+import { ExecutionWorker, resultLimit } from "./execution-worker";
 
 type Identity={hostId:string;address:string;publicKey:string;privateKey:string};
 type NodeOptions={root:string;address:string;name?:string;capability?:Capacity;cacheBytes?:number};
@@ -75,9 +76,48 @@ export class ExecutionNode {
     return authorization;
   }
 
+  private receiptFile(id:string) {
+    requireExecution(/^[a-f0-9-]{36}$/.test(id));
+    return join(this.root,"receipts",id+".json");
+  }
+  private async prepareReceipt(authority:ExecutionAuthority,bytes:Uint8Array) {
+    const file=this.receiptFile(authority.allocationId),temp=file+"."+randomUuid()+".part";
+    await mkdir(join(this.root,"receipts"),{recursive:true,mode:0o700});
+    try {
+      const output=await open(temp,"wx",0o600);
+      try {
+        await output.writeFile(canonicalBytes({allocationId:authority.allocationId,taskId:authority.taskId,
+          hostId:authority.hostId,digest:digestBytes(bytes),body:Buffer.from(bytes).toString("base64")}));
+        await output.sync();
+      } finally {await output.close();}
+      await rename(temp,file);
+    } finally {await rm(temp,{force:true});}
+  }
+  private async reconcileReceipts(auth:Auth) {
+    const root=join(this.root,"receipts");
+    if (!existsSync(root)) return;
+    for (const name of await readdir(root)) {
+      if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
+      const file=join(root,name);
+      try {
+        const pending=JSON.parse(await readFile(file,"utf8"));
+        requireExecution(pending.hostId===auth.owner.hostId&&this.receiptFile(pending.allocationId)===file);
+        const bytes=Buffer.from(pending.body,"base64");
+        requireExecution(bytes.length<=resultLimit&&digestBytes(bytes)===pending.digest);
+        const response=await fetch(this.endpoint+"receipt",{method:"PUT",body:bytes,redirect:"error",
+          headers:{...hostHeaders(auth),"x-mao-task":executionId(pending.taskId),"x-mao-allocation":pending.allocationId,
+            "x-mao-result":pending.digest},signal:AbortSignal.timeout(10_000)});
+        if (response.status===204) await rm(file,{force:true});
+      } catch {
+        // Preserve corruption or missing acknowledgement for explicit local inspection.
+        continue;
+      }
+    }
+  }
   async start(upgrade=false) {
     requireExecution(!this.socket&&!this.stopped);
     const auth=await this.authenticate(upgrade);
+    if (!upgrade) await this.reconcileReceipts(auth);
     requireExecution(!this.stopped);
     const WebSocketClient=WebSocket as unknown as new (url:string, options:{headers:Record<string,string>})=>WebSocket;
     const ws=new WebSocketClient(this.endpoint.replace(/^http/,"ws")+"socket",{headers:hostHeaders(auth)});
@@ -95,11 +135,23 @@ export class ExecutionNode {
       ws.send(frame);
     });
     const worker=new ExecutionWorker(join(this.root,"work"),{
-      update:(event,authority,detail)=>send("task."+event,{authority,detail}),
+      prepareOutput:(authority,bytes)=>this.prepareReceipt(authority,bytes),
+      update:async(event,authority,detail)=>{
+        const result=await send("task."+event,{authority,detail});
+        if (event==="complete"&&result.spec.operation.kind==="machine") {
+          await rm(this.receiptFile(authority.allocationId),{force:true}).catch(()=>undefined);
+        }
+        return result;
+      },
       input:(authority,id,signal)=>this.cache.obtain(id,async part=>{
         const url=this.endpoint+"objects/"+id+(part===undefined?"":"/"+part);
         return fetch(url,{headers:hostHeaders(auth,authority),redirect:"error",signal});
       }),
+      checkpoint:async(authority,bytes,signal)=>{
+        const response=await fetch(this.endpoint+"checkpoint",{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
+          headers:hostHeaders(auth,authority)});
+        requireExecution(response.ok,"MACHINE_CHECKPOINT_INVALID","检查点尚未封存");
+      },
       output:async(authority,bytes,signal)=>{
         const response=await fetch(this.endpoint+"result",{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
           headers:hostHeaders(auth,authority)});
@@ -127,7 +179,7 @@ export class ExecutionNode {
             const task=frame.payload as Allocation;
             requireExecution(task.authority?.hostId===auth.owner.hostId&&task.authority.nodeId===this.nodeId&&
               task.authority.connectionGeneration===auth.owner.connectionGeneration&&task.authority.authorityEpoch===auth.owner.authorityEpoch);
-            const release=this.cache.retain(task.spec.inputs);
+            const release=this.cache.retain(task.checkpoint?.stateDigest?[...task.spec.inputs,task.checkpoint.stateDigest]:task.spec.inputs);
             void worker.offer(task).finally(release).catch(()=>undefined);
           } else if (frame.type==="cancel"&&record(frame.payload)) {
             void worker.cancel(frame.payload as ExecutionAuthority).catch(()=>undefined);

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -5,7 +6,7 @@ import { extractAuthoredProjectSource, readAuthoredProjectSourceArchive } from "
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes, digestFile } from "./legacy/foundation";
 import { prepareLocalMachine } from "./machine-local";
-import { hash, heartbeatMs, record, requireExecution, type Allocation, type Capacity, type ExecutionAuthority } from "./execution-model";
+import { hash, heartbeatMs, record, requireExecution, runtimeFingerprint, type Allocation, type Capacity, type ExecutionAuthority } from "./execution-model";
 
 export type MachineValue={output:unknown;state:unknown;products:Record<string,unknown>[]};
 export const resultLimit=1024*1024;
@@ -14,6 +15,8 @@ export interface TaskChannel {
   update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string):Promise<Allocation>;
   input(authority:ExecutionAuthority,id:string,signal:AbortSignal):Promise<string>;
   output(authority:ExecutionAuthority,bytes:Uint8Array,signal:AbortSignal):Promise<void>;
+  prepareOutput?(authority:ExecutionAuthority,bytes:Uint8Array):Promise<void>;
+  checkpoint(authority:ExecutionAuthority,bytes:Uint8Array,signal:AbortSignal):Promise<void>;
 }
 
 export function machineValue(bytes:Uint8Array):MachineValue {
@@ -25,17 +28,33 @@ export function machineValue(bytes:Uint8Array):MachineValue {
   return {output:value.output,state:value.state,products:value.products};
 }
 
+export function machineCheckpoint(bytes:Uint8Array):{step:number;state:unknown} {
+  requireExecution(bytes.byteLength<=resultLimit);
+  const value=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+  requireExecution(record(value)&&Object.hasOwn(value,"state")&&Number.isSafeInteger(value.step)
+    &&Number(value.step)>0&&Number(value.step)<=1024&&Object.keys(value).length===2,
+    "MACHINE_CHECKPOINT_INVALID","检查点必须包含递增步骤和可恢复状态");
+  return {step:Number(value.step),state:value.state};
+}
+
 // A generated runner delegates only to the exact entry from the authorized archive.
 // Machine code, its dependencies and tool calls never execute inside the management process.
 const runner=[
-  'const { entrypoint, request } = await Bun.file(process.argv[2]).json();',
+  'const { entrypoint, request, checkpointable } = await Bun.file(process.argv[2]).json();',
   'const { default: run } = await import(entrypoint);',
   'const result = await run(request);',
+  'if (checkpointable && result && Object.hasOwn(result,"checkpoint")) {',
+  '  if (Object.keys(result).length!==1) throw Error("A checkpoint cannot include final output");',
+  '  const text = JSON.stringify(result.checkpoint);',
+  '  if (Buffer.byteLength(text)>1048576) throw Error("Checkpoint too large");',
+  '  await Bun.write(process.argv[4],text);',
+  '} else {',
   'if (!result || !Object.hasOwn(result,"output")) throw Error("Machine returned no output");',
   'const {output, products=[], state=request.state} = result;',
   'const bytes = JSON.stringify({output,products,state});',
   'if (Buffer.byteLength(bytes)>1048576) throw Error("Machine result too large");',
   'await Bun.write(process.argv[3],bytes);',
+  '}',
 ].join("\n");
 
 async function executeMachine(task:Allocation,root:string,channel:TaskChannel,signal:AbortSignal) {
@@ -57,10 +76,23 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
     const env=await prepareLocalMachine(work,source);
     const script=join(work,"run.ts"),requestPath=join(work,"request.json"),result=join(work,"result.json");
     await Bun.write(script,runner);
-    await Bun.write(requestPath,JSON.stringify({entrypoint:pathToFileURL(join(source,entry)).href,request:JSON.parse(payload.toString("utf8"))}));
+    const checkpointable=!!spec.operation.checkpoint;
+    const checkpoint=join(work,"checkpoint.json");
+    const request=JSON.parse(payload.toString("utf8"));
+    if (checkpointable) request.resume=null;
+    if (task.checkpoint) {
+      const adopted=(await channel.update("adopt",authority)).checkpoint;
+      requireExecution(checkpointable&&adopted?.format==="mao.machine/1"&&adopted.stateDigest);
+      const file=await channel.input(authority,adopted.stateDigest,signal);
+      const bytes=await readFile(file);
+      requireExecution(digestBytes(bytes)===adopted.stateDigest);
+      request.resume=machineCheckpoint(bytes);
+      requireExecution(request.resume.step===adopted.completed);
+    }
+    await Bun.write(requestPath,JSON.stringify({entrypoint:pathToFileURL(join(source,entry)).href,request,checkpointable}));
     await channel.update("start",authority);
     signal.throwIfAborted();
-    const child=Bun.spawn([process.execPath,"--no-env-file","--no-install",script,requestPath,result],{
+    const child=Bun.spawn([process.execPath,"--no-env-file","--no-install",script,requestPath,result,checkpoint],{
       env,cwd:source,stdin:"ignore",stdout:"ignore",stderr:"ignore",timeout:30_000,
     });
     const cancel=()=>{if(child.exitCode===null) child.kill();};
@@ -73,6 +105,14 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
         // a missing receipt or loss of the channel remains uncertain.
         if (exit>0&&exit<128&&!(child as {signalCode?:string}).signalCode) await channel.update("exited",authority,exit);
         throw new FactoryError("AUTHORED_MACHINE_FAILED","Machine 执行失败");
+      }
+      // The child must have exited before its safe point can release a reservation.
+      if (checkpointable&&existsSync(checkpoint)) {
+        const info=await lstat(checkpoint);
+        requireExecution(info.isFile()&&info.nlink===1&&info.size<=resultLimit&&!existsSync(result));
+        const bytes=canonicalBytes(machineCheckpoint(await readFile(checkpoint)));
+        await channel.checkpoint(authority,bytes,signal);
+        return;
       }
       const info=await lstat(result);
       requireExecution(info.isFile()&&info.nlink===1&&info.size<=resultLimit,"AUTHORED_MACHINE_RESULT","Machine 返回的数据无效或过大");
@@ -127,6 +167,7 @@ export class ExecutionWorker {
       active.reduce((sum,v)=>sum+v.task.spec.requirements.memoryMiB,req.memoryMiB)>cap.memoryMiB ||
       task.devices?.some(id=>!cap.gpus.some(g=>g.id===id)||active.some(item=>item.task.devices?.includes(id))) ||
       req.capabilities.some(value=>!cap.capabilities.includes(value)) ||
+      task.checkpoint?.format==="mao.machine/1"&&task.checkpoint.runtimeFingerprint!==runtimeFingerprint(cap) ||
       active.some(other=>other.task.spec.taskId===task.spec.taskId)) {
       await this.channel.update("reject",owner);
       return;
@@ -142,6 +183,7 @@ export class ExecutionWorker {
         ?await executeMachine(task,this.root,this.channel,signal)
         :await verify(task,this.channel,signal);
       if (!bytes) return;
+      if (task.spec.operation.kind==="machine") await this.channel.prepareOutput?.(owner,bytes);
       signal.throwIfAborted();
       await this.channel.update("commit",owner);
       await this.channel.output(owner,bytes,signal);

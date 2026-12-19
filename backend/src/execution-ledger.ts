@@ -5,7 +5,8 @@ import type { AsyncStateDatabase as DB } from "./state-database";
 import { insertIgnore, upsert } from "./sql";
 import { dbNow } from "./management-command";
 import {
-  assigned, capacity, compatible, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
+  assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
+  runtimeFingerprint,
   positive, rankHost, requireExecution, staleMs, type Allocation, type Binding, type Capacity,
   type ExecutionAuthority, type ExecutionSpec, type Host, type Owner,
 } from "./execution-model";
@@ -93,6 +94,25 @@ async function liveCaller(db:DB,spec:ExecutionSpec) {
       AND (u.error IS NULL OR u.error<>'project-secret-updated')${db.dialect==="sqlite"?"":" FOR UPDATE"}`)
     .get(spec.scope,spec.machineId!,"cas://"+spec.inputs[0],guard.machineUpdatedAt,spec.unitRunId!,guard.unitId,spec.runId!);
   return !!row&&(!guard.ownerHash||!!row.owner&&hash(row.owner)===guard.ownerHash);
+}
+function grantVersions(spec:ExecutionSpec,grants:Binding[]) {
+  return Object.fromEntries(grants.filter(g=>spec.requirements.bindings.includes(g.resourceId)).map(g=>[g.resourceId,g.version]));
+}
+function assertMachineContract(spec:ExecutionSpec,grants:Binding[]) {
+  const operation=spec.operation;
+  authorize(operation.kind==="machine"&&operation.checkpoint&&spec.recoveryClass==="checkpointable"&&spec.machineId);
+  const approval=grants.find(g=>g.resourceId==="machine:"+spec.machineId);
+  authorize(approval?.checkpoint&&!approval.revoked&&approval.kind==="service"&&approval.hostId===spec.requirements.hostId
+    &&approval.checkpoint.sourceDigest===spec.inputs[0]&&approval.checkpoint.entrypoint===operation.entrypoint
+    &&hash(approval.checkpoint)===hash(operation.checkpoint)&&spec.requirements.bindings.includes(approval.resourceId));
+}
+function assertMachineCheckpoint(task:Allocation,host:Host,grants:Binding[]) {
+  const cp=task.checkpoint,spec=task.spec;
+  assertMachineContract(spec,grants);
+  authorize(cp&&cp.format==="mao.machine/1"&&cp.taskId===spec.taskId&&cp.releaseId===spec.releaseId
+    &&hash(cp.inputs)===hash(spec.inputs)&&cp.runtimeFingerprint===runtimeFingerprint(host.capability)
+    &&cp.bindingDigest===hash(grantVersions(spec,grants))&&cp.stateDigest
+    &&cp.digest===hash([spec,cp.completed,cp.stateDigest,cp.runtimeFingerprint,cp.bindingDigest]));
 }
 function invalidate(task:Allocation,reason:string) {
   // Ownership expires, not the immutable checkpoint. A successor must be able to
@@ -303,11 +323,14 @@ export class ExecutionLedger {
     const kind=input.kind as Binding["kind"];
     requireExecution(["gpu","account","browser","git","harness","directory","service"].includes(kind));
     const hostId=executionId(input.hostId), resourceId=executionId(input.resourceId);
+    const checkpoint=input.checkpoint===undefined?undefined:checkpointContract(input.checkpoint);
+    requireExecution(!checkpoint||kind==="service"&&resourceId.startsWith("machine:")&&input.action==="machine.call");
     return this.write(async tx=>{
       const host=(await lockHost(tx,hostId)).host;
       requireExecution(!["pending","revoked"].includes(host.state)&&positive(input.expiresAt)>tx.now);
       const existing=(await readGrants(tx.db,hostId)).find(grant=>grant.resourceId===resourceId);
       const binding:Binding={resourceId,hostId,kind,scope:executionId(input.scope),action:executionId(input.action),
+        ...(checkpoint&&{checkpoint}),
         limit:positive(input.limit??1,65536),expiresAt:positive(input.expiresAt),version:(existing?.version??0)+1,revoked:false};
       if (existing) {
         requireExecution(input.expectedVersion===existing.version,"BINDING_CONFLICT","资源绑定已变化");
@@ -350,6 +373,7 @@ export class ExecutionLedger {
         requireExecution(epoch===tx.epoch,"EXECUTION_WAITING","等待主机重新连接");
         const grants=await readGrants(tx.db,host.hostId);
         requireExecution(rankHost(host,spec,[],grants,tx.now),"EXECUTION_WAITING","等待指定主机或资源授权");
+        if (spec.operation.checkpoint) assertMachineContract(spec,grants);
       }
       requireExecution(await liveCaller(tx.db,spec),"AUTHORED_MACHINE_CALL_ENDED","工位授权已失效");
       const task:Allocation={spec,state:"queued",attempt:0,createdAt:tx.now,updatedAt:tx.now};
@@ -387,6 +411,16 @@ export class ExecutionLedger {
         }
         const match=rankHost(entry.host,task.spec,running,grants,tx.now);
         if (!match) return;
+        if (task.spec.operation.kind==="machine"&&task.spec.operation.checkpoint) {
+          try {
+            if (task.checkpoint) assertMachineCheckpoint(task,entry.host,grants);
+            else assertMachineContract(task.spec,grants);
+          } catch {
+            task.state="host_bound";task.reason="checkpoint_incompatible";
+            await saveTask(tx,task);
+            return;
+          }
+        }
         if (match.busy) {
           if (choices.length>1&&host.hostId!==choices.at(-1)?.host.hostId) return;
           if (!this.options.onConflict || (task.priorityUntil??0)>tx.now) return;
@@ -402,10 +436,10 @@ export class ExecutionLedger {
         await saveHost(tx.db,entry);
         const authority:ExecutionAuthority={...ownerFor(entry.host,tx.epoch),attempt:task.attempt+1,
           allocationId:randomUuid(),taskId:task.spec.taskId,fencingToken:entry.fence,
-          grants:Object.fromEntries(grants.filter(g=>task.spec.requirements.bindings.includes(g.resourceId)).map(g=>[g.resourceId,g.version]))};
+          grants:grantVersions(task.spec,grants)};
         task.attempt++;task.authority=authority;task.devices=match.devices;
         task.state="allocated";task.expiresAt=tx.now+leaseMs;
-        delete task.reason;delete task.waitingFor;delete task.priorityUntil;delete task.result;
+        delete task.reason;delete task.waitingFor;delete task.priorityUntil;delete task.result;delete task.provisionalReceipt;
         await saveTask(tx,task);
         return {task};
       });
@@ -499,6 +533,10 @@ export class ExecutionLedger {
         task.state="queued";
       } else if (event==="start") {
         authorize(state==="preparing"||state==="running");
+        if (task.spec.operation.kind==="machine"&&task.checkpoint) {
+          authorize(task.checkpoint.status==="adopted"&&task.checkpoint.adoptedBy===authority.allocationId);
+          assertMachineCheckpoint(task,(await lockHost(tx,authority.hostId)).host,await readGrants(tx.db,authority.hostId));
+        }
         task.state="running";
       } else if (event==="commit") {
         authorize(["running","pausing","committing"].includes(state));
@@ -510,7 +548,7 @@ export class ExecutionLedger {
         authorize(state==="committing"&&result&&task.result===result);
         task.result=result;task.state="completed";
       } else if (event==="pause") {
-        authorize(state==="pausing"&&task.checkpoint?.status==="sealed");
+        authorize(task.spec.operation.kind==="verify"&&state==="pausing"&&task.checkpoint?.status==="sealed");
         task.state="paused";
       } else if (event==="failed") {
         task.state=task.spec.operation.kind==="machine"&&state!=="preparing"?"result_unknown":"failed";
@@ -543,6 +581,26 @@ export class ExecutionLedger {
       return task;
     });
   }
+  async sealMachine(authority:ExecutionAuthority,completed:number,stateDigest:string) {
+    return this.write(async tx=>{
+      const task=await this.check(tx,authority);
+      const {spec}=task;
+      authorize(task.state==="running"||task.state==="pausing");
+      const grants=await readGrants(tx.db,authority.hostId);
+      assertMachineContract(spec,grants);
+      if (task.checkpoint) authorize(task.checkpoint.adoptedBy===authority.allocationId);
+      requireExecution(positive(completed,1024)===(task.checkpoint?.completed??0)+1);
+      const runtime=runtimeFingerprint((await lockHost(tx,authority.hostId)).host.capability);
+      const bindingDigest=hash(authority.grants);
+      task.checkpoint={id:randomUuid(),taskId:spec.taskId,releaseId:spec.releaseId,inputs:spec.inputs,completed,format:"mao.machine/1",
+        sourceAllocationId:authority.allocationId,sourceGeneration:authority.nodeGeneration,sealedAt:tx.now,status:"sealed",
+        stateDigest:digest(stateDigest),bindingDigest,runtimeFingerprint:runtime,
+        digest:hash([spec,completed,stateDigest,runtime,bindingDigest])};
+      task.state=task.state==="pausing"?"paused":"queued";
+      await saveTask(tx,task);
+      return task;
+    });
+  }
   async seal(authority:ExecutionAuthority,completed:number) {
     return this.write(async tx=>{
       const task=await this.check(tx,authority);
@@ -563,9 +621,46 @@ export class ExecutionLedger {
     return this.write(async tx=>{
       const task=await this.check(tx,authority);
       const cp=task.checkpoint;
-      authorize(task.state==="preparing"&&cp&&cp.status==="sealed"&&cp.sourceAllocationId!==authority.allocationId&&
-        cp.digest===hash([task.spec.taskId,task.spec.releaseId,task.spec.inputs,cp.completed,"mao.verify/1"]));
+      authorize(task.state==="preparing"&&cp&&cp.status==="sealed"&&cp.sourceAllocationId!==authority.allocationId);
+      if (task.spec.operation.kind==="machine") {
+        assertMachineCheckpoint(task,(await lockHost(tx,authority.hostId)).host,await readGrants(tx.db,authority.hostId));
+      } else authorize(cp.format==="mao.verify/1"&&cp.digest===hash([task.spec.taskId,task.spec.releaseId,task.spec.inputs,cp.completed,"mao.verify/1"]));
       cp.status="adopted";cp.adoptedBy=authority.allocationId;
+      await saveTask(tx,task);
+      return task;
+    });
+  }
+  async observeReceipt(owner:Owner,taskId:string,allocationId:string,id:string) {
+    return this.write(async tx=>{
+      await this.owned(tx,owner);
+      const task=await getTask(tx.db,taskId,true);
+      authorize(task&&task.spec.operation.kind==="machine"&&task.authority?.hostId===owner.hostId
+        &&task.authority.allocationId===allocationId&&(!task.result||task.result===id));
+      if (task.state==="completed"&&task.result===id) return;
+      authorize(task.state==="result_unknown"&&(!task.provisionalReceipt||task.provisionalReceipt.digest===id));
+      // This is evidence for an administrator. It never releases a receipt or advances a business run.
+      if (!task.provisionalReceipt) {
+        task.provisionalReceipt={allocationId,digest:digest(id),receivedAt:tx.now};
+        await saveTask(tx,task);
+      }
+    });
+  }
+  async reconcile(taskId:string,allocationId:string,checkpointId:string,evidenceRef:string) {
+    const prior=await this.task(taskId);
+    authorize(prior?.authority);
+    const hostId=prior.authority.hostId;
+    return this.write(async tx=>{
+      const entry=await lockHost(tx,hostId);
+      const task=await getTask(tx.db,taskId,true);
+      authorize(task&&task.state==="result_unknown"&&task.authority?.allocationId===allocationId&&task.authority.hostId===hostId
+        &&task.checkpoint?.id===checkpointId&&task.reason!=="cancel_after_start"&&await liveCaller(tx.db,task.spec));
+      const grants=await readGrants(tx.db,hostId);
+      authorize(entry.epoch===tx.epoch&&rankHost(entry.host,task.spec,[],grants,tx.now));
+      assertMachineCheckpoint(task,entry.host,grants);
+      task.checkpoint.status="sealed";
+      delete task.checkpoint.adoptedBy;
+      task.reconciliation={allocationId,checkpointId,evidenceRef,confirmedAt:tx.now};
+      task.state="queued";
       await saveTask(tx,task);
       return task;
     });

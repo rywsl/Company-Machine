@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -139,7 +139,7 @@ test("execution expiry and authority epochs fence old workers before retry or ou
   } finally {await db.close();}
 });
 
-async function setup() {
+async function setup(dropResult=false) {
   const db=openDb(),root=await mkdtemp(join(tmpdir(),"mao-execution-")),blob=new LocalBlobProvider(join(root,"cas"));
   const plane=new ExecutionPlane({db,blob,root,mode:"distributed"});
   await plane.start();
@@ -148,7 +148,11 @@ async function setup() {
     websocket:{...viewerWebSocket,maxPayloadLength:256*1024},
     async fetch(request,listener) {
       if(new URL(request.url).pathname==="/api/node/v1/socket") return plane.upgrade(request,listener);
-      if(new URL(request.url).pathname.startsWith("/api/node/v1/")) return plane.node(request);
+      if(new URL(request.url).pathname.startsWith("/api/node/v1/")) {
+        const response=await plane.node(request);
+        if(dropResult&&new URL(request.url).pathname==="/api/node/v1/result"&&response.ok) return new Response(null,{status:503});
+        return response;
+      }
       return (await plane.admin(request))??new Response(null,{status:404});
     }});
   const nodes:ExecutionNode[]=[];
@@ -492,4 +496,125 @@ test("cache hits reauthorize every consumer and eviction retains active input le
     await cache.retain([])();
     expect(cache.cached()).toEqual([first]);
   } finally {await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
+test("a Bun Machine resumes its sealed application state after worker loss only with explicit reconciliation",{timeout:60_000},async()=>{
+  const {plane,admin,root,server,nodes,addNode,close,blob}=await setup();
+  const taskId="machine:resume";
+  const wait=async(state:string,attempt:number)=>{
+    for(let i=0;i<500;i++){
+      const item=await plane.ledger.task(taskId);
+      if (item?.state===state&&item.attempt===attempt) return item;
+      await new Promise(resolve=>setTimeout(resolve,40));
+    }
+    throw Error("Expected "+state+" at "+attempt+" but saw "+JSON.stringify(await plane.ledger.task(taskId)));
+  };
+  try {
+    const {hostId}=await addNode("resumable");
+    const sourceRef="cas://"+await blob.put(await createZip(new Map([["job.ts",new TextEncoder().encode([
+      "export default async ({input,resume})=>{",
+      "  if(!resume) {await Bun.sleep(600); return {checkpoint:{step:1,state:{sum:input.first}}};}",
+      "  await Bun.sleep(1100);",
+      "  return {output:resume.state.sum+input.second,state:resume.step};",
+      "};",
+    ].join("\n"))]])));
+    await admin("resource-bindings",{kind:"service",hostId,resourceId:"machine:worker",scope:"business",action:"machine.call",
+      expiresAt:Date.now()+120000,checkpoint:{mode:"pure",format:"mao.machine/1",sourceDigest:sourceRef.slice(6),entrypoint:"job.ts"}});
+    const result=plane.runMachine({sourceRef,machineId:"worker",releaseId:"release-1",callId:"resume",entrypoint:"job.ts",
+      request:{state:null,caller:{businessSystemId:"business"},input:{first:7,second:8}}});
+    void result.catch(()=>undefined);
+    await wait("running",1);
+    await admin("allocations/"+taskId+"/pause",{});
+    const sealed=await wait("paused",1);
+    expect(sealed.checkpoint).toMatchObject({status:"sealed",format:"mao.machine/1",releaseId:"release-1",completed:1,inputs:sealed.spec.inputs});
+    expect(JSON.parse(new TextDecoder().decode(await blob.get(sealed.checkpoint!.stateDigest!)))).toEqual({step:1,state:{sum:7}});
+    await admin("allocations/"+taskId+"/resume",{});
+    const interrupted=await wait("running",2);
+    expect(interrupted.checkpoint?.adoptedBy).toBe(interrupted.authority!.allocationId);
+    await nodes[0].close();
+    await wait("result_unknown",2);
+    const recovered=new ExecutionNode({root:join(root,"resumable"),address:server.url.origin});
+    nodes.push(recovered);
+    await recovered.start();
+    await plane.tick();
+    expect((await plane.ledger.task(taskId))?.state).toBe("result_unknown");
+    await expect(plane.ledger.control(taskId,"resume")).rejects.toHaveProperty("code","EXECUTION_STATE_INVALID");
+    const proof="cas://"+await blob.put(canonicalBytes({scope:"test",stopped:true,effect:"none"}));
+    const request={outcome:"not_applied",allocationId:interrupted.authority!.allocationId,checkpointId:sealed.checkpoint!.id,evidenceRef:proof};
+    await expect(admin("allocations/"+taskId+"/reconcile",{...request,checkpointId:"wrong"})).rejects.toThrow("EXECUTION_FENCED");
+    await admin("allocations/"+taskId+"/reconcile",request);
+    expect(await result).toEqual({output:15,state:1,products:[]});
+    const final=await wait("completed",3);
+    expect(final.reconciliation?.evidenceRef).toBe(proof);
+    expect(final.authority!.nodeGeneration).toBeGreaterThan(interrupted.authority!.nodeGeneration);
+    expect(final.authority!.fencingToken).toBeGreaterThan(interrupted.authority!.fencingToken);
+    await expect(plane.ledger.transition(interrupted.authority!,"complete",final.result)).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await expect(admin("allocations/"+taskId+"/reconcile",request)).rejects.toThrow("EXECUTION_FENCED");
+  } finally {await close();}
+});
+
+test("an unacknowledged native result survives node restart as evidence without completing the business",{timeout:60_000},async()=>{
+  const {plane,root,server,nodes,addNode,close,blob}=await setup(true);
+  try {
+    const {hostId}=await addNode("journal");
+    const sourceRef="cas://"+await blob.put(await createZip(new Map([["job.ts",new TextEncoder().encode(
+      "export default ()=>({output:123,state:null})")]])));
+    const taskId="machine:unacknowledged";
+    await expect(plane.runMachine({sourceRef,hostId,callId:"unacknowledged",entrypoint:"job.ts",releaseId:"r",
+      request:{state:null,caller:{businessSystemId:"business"}}})).rejects.toHaveProperty("code","AUTHORED_MACHINE_OUTCOME_UNKNOWN");
+    const first=await plane.ledger.task(taskId);
+    expect(first?.provisionalReceipt).toBeUndefined();
+    const directory=join(root,"journal","receipts");
+    expect(await readdir(directory)).toEqual([first!.authority!.allocationId+".json"]);
+    await nodes[0].close();
+    const replacement=new ExecutionNode({root:join(root,"journal"),address:server.url.origin});
+    nodes.push(replacement);
+    const owner=await replacement.start();
+    const task=await plane.ledger.task(taskId);
+    expect(task?.state).toBe("result_unknown");
+    expect(task?.attempt).toBe(1);
+    expect(task?.provisionalReceipt).toMatchObject({allocationId:first!.authority!.allocationId,digest:first!.result});
+    expect(await readdir(directory)).toEqual([]);
+    await expect(plane.ledger.observeReceipt(owner,taskId,first!.authority!.allocationId,hash("different"))).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await expect(plane.ledger.control(taskId,"resume")).rejects.toHaveProperty("code","EXECUTION_STATE_INVALID");
+  } finally {await close();}
+});
+
+test("machine checkpoints reject a changed runtime, authorization, release or immutable input",async()=>{
+  const db=openDb(),clock=new FakeClock();
+  const ledger=new ExecutionLedger({db,clock});
+  try {
+    await ledger.start();
+    const contract={format:"mao.machine/1" as const,mode:"pure" as const,entrypoint:"job.ts",sourceDigest:hash("first")};
+    const binding={resourceId:"machine:worker",hostId:"local",scope:"project-1",kind:"service",action:"machine.call",
+      expiresAt:clock.now().getTime()+100000,checkpoint:contract};
+    await ledger.bind(binding);
+    const spec:ExecutionSpec={...task("checkpoint-test",{hostId:"local",bindings:[binding.resourceId]}),machineId:"worker",
+      action:"machine.call",operation:{kind:"machine",entrypoint:"job.ts",checkpoint:contract}};
+    await ledger.submit(spec);
+    const first=await enter(ledger,spec.taskId);
+    await ledger.control(spec.taskId,"pause");
+    await ledger.sealMachine(first,1,hash({step:1,state:{}}));
+    const original=(await ledger.task(spec.taskId))!;
+    const restore=async(body:typeof original)=>{
+      await db.query("UPDATE execution_tasks SET state=?,body=? WHERE task_id=?").run(body.state,JSON.stringify(body),spec.taskId);
+    };
+    for (const change of [{releaseId:"changed"},{inputs:[hash("first"),hash("other")]}]) {
+      await restore({...original,spec:{...spec,...change}});
+      await ledger.control(spec.taskId,"resume");
+      await ledger.dispatch();
+      expect((await ledger.task(spec.taskId))?.reason).toBe("checkpoint_incompatible");
+    }
+    await restore(original);
+    await ledger.heartbeat(ledger.localOwner,{...localCapacity(),bun:"other"});
+    await ledger.control(spec.taskId,"resume");
+    await ledger.dispatch();
+    expect((await ledger.task(spec.taskId))?.state).toBe("host_bound");
+    await ledger.heartbeat(ledger.localOwner,localCapacity());
+    await ledger.bind({...binding,expectedVersion:1});
+    await ledger.control(spec.taskId,"resume");
+    await ledger.dispatch();
+    expect((await ledger.task(spec.taskId))?.reason).toBe("checkpoint_incompatible");
+    expect((await ledger.task(spec.taskId))?.attempt).toBe(1);
+  } finally {await db.close();}
 });

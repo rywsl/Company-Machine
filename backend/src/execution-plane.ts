@@ -8,9 +8,9 @@ import type { BlobProvider } from "./providers";
 import { ExecutionLedger, type ExecutionStoreOptions } from "./execution-ledger";
 import {
   capacity, digest, executionId, executionProtocol, frameLimit, hash, heartbeatMs, localCapacity, record, requireExecution,
-  requirements, terminal, type CallerGuard, type ExecutionAuthority, type ExecutionSpec, type Owner,
+  requirements, terminal, type Allocation, type CallerGuard, type CheckpointContract, type ExecutionAuthority, type ExecutionSpec, type Owner,
 } from "./execution-model";
-import { checkResult, ExecutionWorker, machineValue, resultLimit, type TaskOperation } from "./execution-worker";
+import { checkResult, ExecutionWorker, machineCheckpoint, machineValue, resultLimit, type TaskOperation } from "./execution-worker";
 import { ExecutionObjects } from "./execution-transfer";
 
 export type ExecutionOptions=ExecutionStoreOptions & {blob:BlobProvider;root:string};
@@ -55,7 +55,11 @@ function bound(owner:Owner,authority:ExecutionAuthority) {
 function wire(owner:Owner,sequence:number,type:string,payload:unknown,messageId=randomUuid()) {
   return JSON.stringify({protocol:executionProtocol,...owner,sequence,messageId,type,payload});
 }
-function workerView(task:import("./execution-model").Allocation) {
+function readable(task:Allocation,id:string) {
+  return task.spec.inputs.includes(id)||task.checkpoint?.stateDigest===id
+    &&task.checkpoint.status==="adopted"&&task.checkpoint.adoptedBy===task.authority?.allocationId;
+}
+function workerView(task:Allocation) {
   const {callerGuard,...spec}=task.spec;
   return {...task,spec};
 }
@@ -91,7 +95,7 @@ export class ExecutionPlane {
       update:(event,authority,detail)=>this.update(event,authority,detail),
       input:async(authority,id)=>{
         const task=await this.ledger.inspect(authority);
-        requireExecution(task.spec.inputs.includes(id));
+        requireExecution(readable(task,id));
         if (options.blob.kind==="local") return options.blob.blobPath(id);
         const directory=join(options.root,"execution-inputs",authority.allocationId);
         await mkdir(directory,{recursive:true,mode:0o700});
@@ -99,6 +103,7 @@ export class ExecutionPlane {
         await options.blob.getFile(id,file);
         return file;
       },
+      checkpoint:(authority,bytes)=>this.checkpoint(authority,bytes),
       output:(authority,bytes)=>this.output(authority,bytes),
     },()=>options.localCapacity??localCapacity());
   }
@@ -140,6 +145,16 @@ export class ExecutionPlane {
     }
     requireExecution(["accept","start","reject","renew","pause","commit","complete","failed"].includes(event));
     return this.ledger.transition(authority,event,event==="complete"?digest(detail):undefined);
+  }
+  private async checkpoint(authority:ExecutionAuthority,bytes:Uint8Array) {
+    const task=await this.ledger.inspect(authority);
+    requireExecution(task.spec.operation.kind==="machine"&&task.spec.operation.checkpoint&&["running","pausing"].includes(task.state));
+    const {step}=machineCheckpoint(bytes);
+    requireExecution(step===(task.checkpoint?.completed??0)+1);
+    const id=digestBytes(bytes);
+    requireExecution(await this.options.blob.put(bytes,id)===id&&digestBytes(await this.options.blob.get(id))===id,
+      "TRANSFER_CORRUPT","检查点摘要不符");
+    await this.ledger.sealMachine(authority,step,id);
   }
   private async output(authority:ExecutionAuthority,bytes:Uint8Array) {
     const task=await this.ledger.inspect(authority);
@@ -193,6 +208,7 @@ export class ExecutionPlane {
     const source=digest(input.sourceRef.startsWith("cas://")?input.sourceRef.slice(6):"");
     requireExecution(await this.options.blob.head(source),"AUTHORED_MACHINE_SOURCE","源码不可用");
     const req=requirements({...input.requirements,...(input.hostId&&{hostId:input.hostId})},"machine");
+    let checkpoint:CheckpointContract|undefined;
     if (input.machineId) {
       const key="machine:"+executionId(input.machineId);
       const grant=(await this.ledger.bindings()).find(g=>g.resourceId===key);
@@ -201,6 +217,10 @@ export class ExecutionPlane {
           && (!req.hostId||req.hostId===grant.hostId),"EXECUTION_FENCED","Machine 主机授权已失效");
         req.hostId=grant.hostId;
         if (!req.bindings.includes(key)) req.bindings.push(key);
+        if (grant.checkpoint?.sourceDigest===source&&grant.checkpoint.entrypoint===input.entrypoint) {
+          checkpoint=grant.checkpoint;
+          if (!req.capabilities.includes("machine.checkpoint.v1")) req.capabilities.push("machine.checkpoint.v1");
+        }
       } else {
         // Keep the default native execution boundary until a Machine has an explicit delegation.
         req.hostId??=this.ledger.localId;
@@ -210,20 +230,21 @@ export class ExecutionPlane {
     const id=digestBytes(bytes);
     requireExecution(await this.options.blob.put(bytes,id)===id);
     const spec:ExecutionSpec={taskId,releaseId:executionId(input.releaseId),scope,action:"machine.call",inputs:[source,id],
-      recoveryClass:"host_bound",requirements:req,
+      recoveryClass:checkpoint?"checkpointable":"host_bound",requirements:req,
       ...(input.machineId&&{machineId:input.machineId}),
       ...(input.callerGuard&&{callerGuard:input.callerGuard,runId:executionId(request.caller.runId),unitRunId:executionId(request.caller.unitRunId)}),
-      operation:{kind:"machine",entrypoint:input.entrypoint}};
+      operation:{kind:"machine",entrypoint:input.entrypoint,...(checkpoint&&{checkpoint})}};
     if (active) this.active.set(taskId,active);
     try {
       let task=await this.ledger.submit(spec);
       const deadline=this.clock.monotonic()+210;
-      while (!terminal.includes(task.state)) {
+      while (!terminal.includes(task.state)||task.state==="result_unknown"&&task.checkpoint?.format==="mao.machine/1") {
         if (this.stopped||this.clock.monotonic()>deadline||active&&!await active()) {
+          if (task.state==="result_unknown") break;
           await this.cancel(taskId);
           throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED","工位授权失效或等待执行超时");
         }
-        if (task.state==="host_bound"||task.state==="paused"||task.state==="conflict") {
+        if (task.state==="host_bound"||task.state==="paused"&&!checkpoint||task.state==="conflict") {
           throw new FactoryError("EXECUTION_WAITING","等待主机、资源授权或厂长裁决");
         }
         if (task.state==="queued"||!this.remote&&task.state==="allocated") await this.tick();
@@ -277,6 +298,14 @@ export class ExecutionPlane {
       }
       if (group==="resource-bindings"&&!id) return json(await this.ledger.bind(input),201);
       if (group==="resource-bindings"&&id&&action==="revoke") return json(await this.ledger.revoke(id));
+      if (group==="allocations"&&id&&action==="reconcile") {
+        requireExecution(input.outcome==="not_applied"&&typeof input.evidenceRef==="string"&&input.evidenceRef.startsWith("cas://"));
+        const proof=digest(input.evidenceRef.slice(6));
+        requireExecution(await this.options.blob.head(proof),"TRANSFER_MISSING","没有可核对的恢复凭据");
+        const task=await this.ledger.reconcile(id,executionId(input.allocationId),executionId(input.checkpointId),input.evidenceRef);
+        await this.tick();
+        return json(task);
+      }
       if (group==="allocations"&&id&&action) {
         const task=action==="cancel"?await this.cancel(id):await this.ledger.control(id,action);
         if (action==="resume") await this.tick();
@@ -312,14 +341,29 @@ export class ExecutionPlane {
       const task=await this.ledger.task(executionId(request.headers.get("x-mao-task")));
       requireExecution(task?.authority&&task.authority.allocationId===request.headers.get("x-mao-allocation"),"NODE_AUTH_INVALID","任务分配无效");
       const authority=task.authority;
+      if (request.method==="PUT"&&path==="receipt") {
+        requireExecution(authority.hostId===owner.hostId&&task.spec.operation.kind==="machine"&&
+          (task.state==="completed"||task.state==="result_unknown"),"EXECUTION_FENCED","没有待核对的执行结果");
+        const bytes=await limited(request,resultLimit);
+        const id=digestBytes(bytes);
+        requireExecution(id===request.headers.get("x-mao-result")&&(!task.result||task.result===id));
+        machineValue(bytes);
+        if (task.state==="result_unknown") requireExecution(await this.options.blob.put(bytes,id)===id);
+        await this.ledger.observeReceipt(owner,authority.taskId,authority.allocationId,id);
+        return new Response(null,{status:204});
+      }
       bound(owner,authority);
       const read=/^objects\/(sha256:[a-f0-9]{64})(?:\/(\d+))?$/.exec(path);
       if (read&&request.method==="GET") {
-        requireExecution(task.spec.inputs.includes(read[1]),"NODE_AUTH_INVALID","任务未授权此输入");
+        requireExecution(readable(task,read[1]),"NODE_AUTH_INVALID","任务未授权此输入");
         await this.ledger.inspect(authority);
         const response=await this.objects.fetch(read[1],read[2]===undefined?undefined:Number(read[2]),request.headers.get("range"));
         await this.ledger.inspect(authority);
         return response;
+      }
+      if (request.method==="PUT"&&path==="checkpoint") {
+        await this.checkpoint(authority,await limited(request,resultLimit));
+        return new Response(null,{status:204});
       }
       if (request.method==="PUT"&&path==="result") {
         await this.output(authority,await limited(request,resultLimit));
