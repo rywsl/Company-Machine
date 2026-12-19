@@ -178,16 +178,28 @@ export class ExecutionNode {
     const ws=new WebSocketClient(this.endpoint.replace(/^http/,"ws")+"socket",{headers:hostHeaders(auth)});
     this.socket=ws;
     const pending=new Map<string,Pending>();
-    let sent=0,received=0;
+    let sent=0,received=0,lost=false;
+    // A heartbeat or checkpoint timeout can reject its promise before onclose.
+    // Mark eligible running verifications offline synchronously before rejection.
+    const loseTransport=()=>{
+      if(lost)return;
+      lost=true;
+      if(this.online===auth)this.online=undefined;
+      if(!this.stopped)void worker.disconnect();
+      ws.close(4001,"transport unavailable");
+    };
     const send=(type:string,payload:unknown)=>new Promise<Allocation>((resolve,reject)=>{
       const messageId=randomUuid();
       const frame=JSON.stringify({protocol:executionProtocol,...auth.owner,type,payload,messageId,sequence:++sent});
-      if (ws.readyState!==WebSocket.OPEN||ws.bufferedAmount>2*frameLimit||Buffer.byteLength(frame)>frameLimit) {
-        ws.close();reject(closed());return;
+      if(lost||this.stopped){reject(closed());return;}
+      if(Buffer.byteLength(frame)>frameLimit){ws.close(1008,"invalid control frame");reject(closed());return;}
+      if(ws.readyState!==WebSocket.OPEN||ws.bufferedAmount>2*frameLimit){
+        loseTransport();reject(closed());return;
       }
-      const timer=setTimeout(()=>{pending.delete(messageId);reject(closed());ws.close();},20_000);
+      const timer=setTimeout(()=>{pending.delete(messageId);loseTransport();reject(closed());},20_000);
       pending.set(messageId,{resolve,reject,timer});
-      ws.send(frame);
+      try {ws.send(frame);}
+      catch {clearTimeout(timer);pending.delete(messageId);loseTransport();reject(closed());}
     });
     const worker=new ExecutionWorker(join(this.root,"work"),{
       service:kind=>{const run=this.services[kind];return run?{root:this.root,run,check:resources.check.bind(resources)}:undefined;},
@@ -247,6 +259,7 @@ export class ExecutionNode {
       const opening=setTimeout(()=>{ws.close();reject(closed());},20_000);
       let heartbeat:ReturnType<typeof setInterval>|undefined;
       ws.onmessage=event=>{
+        if(lost)return;
         try {
           requireExecution(typeof event.data==="string"&&Buffer.byteLength(event.data)<=frameLimit);
           const frame=JSON.parse(event.data);
@@ -282,8 +295,9 @@ export class ExecutionNode {
           }
         } catch {ws.close(1008,"invalid control frame");}
       };
-      ws.onerror=()=>{reject(closed());ws.close();};
+      ws.onerror=()=>{loseTransport();reject(closed());};
       ws.onclose=event=>{
+        lost=true;
         clearTimeout(opening);clearInterval(heartbeat);
         if(this.online===auth) this.online=undefined;
         const closing=this.stopped||event.code===1000||event.code===1008?worker.close():worker.disconnect();

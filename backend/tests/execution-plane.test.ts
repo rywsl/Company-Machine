@@ -359,7 +359,8 @@ test("execution expiry and authority epochs fence old workers before retry or ou
   } finally {await db.close();}
 });
 
-async function setup(dropResult=false,uploads?:string[],breakAfterStart=false,interruptDownload=false) {
+async function setup(dropResult=false,uploads?:string[],breakAfterStart:boolean|"silent"=false,interruptDownload=false) {
+  let silent=false;
   const downloads:string[]=[];
   const db=openDb(),root=await mkdtemp(join(tmpdir(),"mao-execution-")),blob=new LocalBlobProvider(join(root,"cas"));
   const plane=new ExecutionPlane({db,blob,root,mode:"distributed"});
@@ -367,7 +368,9 @@ async function setup(dropResult=false,uploads?:string[],breakAfterStart=false,in
   const cert=process.env.MAO_EXECUTION_TEST_CERT,key=process.env.MAO_EXECUTION_TEST_KEY;
   const server=Bun.serve({hostname:"127.0.0.1",port:0,...(cert&&key&&{tls:{cert:Bun.file(cert),key:Bun.file(key)}}),
     websocket:{...viewerWebSocket,maxPayloadLength:256*1024,message(socket,message) {
+      if(silent)return;
       if (breakAfterStart&&typeof message==="string"&&JSON.parse(message).type==="task.seal") {
+        if(breakAfterStart==="silent"){silent=true;return;}
         breakAfterStart=false;
         socket.close(1012,"interrupted");
         return;
@@ -1870,6 +1873,29 @@ test("offline verification requires an explicit bounded grant and excludes scrip
     expect(()=>window.elapsed()).toThrow();
     window.finish();
   } finally {await db.close();}
+});
+
+test("an unacknowledged checkpoint detaches an authorized verifier before rejecting the timed out control call",{timeout:45_000},async()=>{
+  const {plane,admin,addNode,root,blob,close}=await setup(false,undefined,"silent");
+  try {
+    const {hostId}=await addNode("silent");
+    const inputs=await Promise.all(["first","second"].map(value=>blob.put(canonicalBytes(value))));
+    await admin("allocations",{taskId:"no-ack",releaseId:"release",scope:"test",inputs,requirements:{hostId},offline:{seconds:5}});
+    const journal=join(root,"silent","offline-evidence");
+    for(let i=0;i<350;i++) {
+      const files=await readdir(journal).catch(()=>[] as string[]);
+      if(files.some(file=>file.endsWith(".json")))break;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    const task=await plane.ledger.task("verify:no-ack");
+    expect(task?.result).toBeUndefined();
+    expect(task?.checkpoint).toBeUndefined();
+    const file=join(journal,task!.authority!.allocationId+".json");
+    const item=await Bun.file(file).json() as {proof:ReturnType<typeof offlineProof>};
+    expect(item.proof.result).toBe(hash({verified:inputs}));
+    expect(item.proof.elapsedMs).toBeLessThanOrEqual(5000);
+    expect(await plane.ledger.offlineHistory("verify:no-ack")).toEqual([]);
+  } finally {await close();}
 });
 
 test("a disconnected pure verification journals local evidence and only the new owner may complete after reconnect",{timeout:45_000},async()=>{
