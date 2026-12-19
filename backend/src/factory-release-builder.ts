@@ -100,6 +100,8 @@ async function authorizeCandidate(reg: SourceReleaseRegistration, revision: stri
   return { source: "registered-source-workspace", repository };
 }
 
+// The isolated build and the sealed slot must carry the same runtime source trees.
+const runtimeTrees = ["deploy", "spec", "tools", "shared", "prompts", "skills"] as const;
 const compile = [
   "set -eu",
   "mkdir /tmp/mao-source",
@@ -115,9 +117,13 @@ const compile = [
   "(cd /tmp/mao-runtime && BUN_INSTALL_CACHE_DIR=/tmp/mao-install-cache bun install --frozen-lockfile --ignore-scripts --production --linker hoisted)",
   "cp -RL /tmp/mao-runtime/node_modules /output/node_modules",
   "cp -R backend/src backend/runtime backend/mrl /output/backend/",
-  "cp -R deploy spec tools /output/",
+  "cp -R " + runtimeTrees.join(" ") + " /output/",
   "cp package.json bun.lock /output/",
   "cp -R frontend/dist /output/frontend/dist",
+  // Resolve the candidate's own imports and skill mirrors before leaving the container.
+  "cd /output",
+  "bun --no-env-file --no-install tools/prompt-index.ts --check",
+  "bun --no-env-file --no-install backend/src/cli.ts --help >/dev/null",
 ].join("\n");
 
 // Check the actual candidate before publication. Existing release inventories
@@ -131,9 +137,13 @@ export function checkBunReleaseArtifacts(files: readonly { path: string }[]) {
     "deepseek-bun.mjs", "deepseek-ptc.mjs", "deepseek-ptc-types.mjs"]) {
     if (!paths.has("deploy/harness/" + name)) throw new Error("source-release-harness-entry-missing: " + name);
   }
+  for (const path of ["shared/locales.ts", "backend/src/prompt-resources.ts", "prompts/manifest.yaml",
+    "skills/mao-factory/SKILL.md", "skills/mao-foreman/SKILL.md", "skills/mao-operator/SKILL.md"]) {
+    if (!paths.has(path)) throw new Error("source-release-resource-missing: " + path);
+  }
 }
 
-function stageArtifacts(input: string, output: string) {
+export function stageArtifacts(input: string, output: string) {
   const files: Array<{ path: string; digest: string }> = [];
   let bytes = 0;
   function copy(path: string) {
@@ -156,7 +166,7 @@ function stageArtifacts(input: string, output: string) {
     files.push({ path, digest: digestFileSync(target) });
   }
   mkdirSync(join(output, "frontend"));
-  for (const path of ["backend", "deploy", "spec", "tools", "node_modules", "package.json", "bun.lock"]) copy(path);
+  for (const path of ["backend", ...runtimeTrees, "node_modules", "package.json", "bun.lock"]) copy(path);
   copy("frontend/dist");
   checkBunReleaseArtifacts(files);
   return files;

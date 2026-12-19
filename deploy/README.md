@@ -76,6 +76,8 @@ bun run backend/src/cli.ts maintenance serve
 
 Run `factory maintenance launch` as the registered runtime service account. The launcher checks the selected build against the protected inventory, passes the signed Constitution version floor and starts the sealed `backend/src/index.ts`. The slot contains the CLI, worker bridges, MRL specifications, Harness build assets, browser dependency and compiled frontend. The process manager should stop the launcher and its child together.
 
+Update the trusted maintenance checkout and restart its supervisor before building the first candidate that imports shared language resources. The supervisor packages the complete `shared/`, `prompts/` and `skills/` directories. The isolated build checks the prompt index and skill files and loads the CLI help from the packaged output with automatic installation disabled. Previously registered slots remain eligible for rollback under their original inventories.
+
 After independent CI moves the protected source reference to an eligible candidate, request and observe a rollout.
 
 ```bash
