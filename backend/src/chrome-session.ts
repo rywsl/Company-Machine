@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { ensureBrowserDriver } from "./browser-driver";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, type Clock } from "./legacy/foundation";
 import { pinnedChromeMajor } from "./chrome-locate";
@@ -109,11 +110,15 @@ export class ChromeSession {
   }
 
   static async start(executable: string, profile: string, clock: Clock,
-    options: { native?: boolean; pinnedMajor?: number; offline?: boolean } = {}): Promise<ChromeSession> {
+    options: { native?: boolean; pinnedMajor?: number; offline?: boolean; signal?: AbortSignal } = {}): Promise<ChromeSession> {
+    const host = browserHostPath();
+    options.signal?.throwIfAborted();
+    await ensureBrowserDriver(resolve(dirname(host), "../.."));
+    options.signal?.throwIfAborted();
     await mkdir(profile, { recursive: true, mode: 0o700 });
     const native = options.native !== false;
     const pinnedMajor = options.pinnedMajor ?? pinnedChromeMajor();
-    const child = Bun.spawn([process.execPath, browserHostPath(),
+    const child = Bun.spawn([process.execPath, "--no-install", host,
       "--executable", executable, "--profile", profile, "--pinned-major", String(pinnedMajor ?? "auto"),
       ...(native ? [] : ["--headless"]), ...(options.offline ? ["--offline"] : [])],
     { stdout: "pipe", stderr: "pipe", stdin: "pipe" });

@@ -14,6 +14,7 @@
 - 实现：`backend/src/chrome-locate.ts#locateChrome`
 - 实现：`backend/src/chrome-install.ts#resolveChrome`
 - 实现：`backend/src/chrome-install.ts#installChrome`
+- 实现：`backend/src/browser-driver.ts#ensureBrowserDriver`
 - 实现：`backend/src/chrome-session.ts#ChromeSession`
 - 实现：`backend/src/managed-browser.ts#ManagedBrowser`
 - 实现：`backend/src/managed-browser-page.ts#browserPageAction`
@@ -112,6 +113,7 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 ### 5.3 本机浏览器
 
 - 工作台、研究会话和打印共用浏览器查找顺序。先检查显式指定的程序或 `MAO_CHROME_EXECUTABLE`，再查找系统安装的 Chrome、Chromium 和 MAO 已缓存的 Chrome for Testing。指定的路径无效时直接报告错误。启动使用 Bun 和独立档案，保留个人浏览器的窗口与登录数据。
+- 实际启动浏览器宿主前才检查 `rebrowser-puppeteer-core`。启用工作台、恢复已启用的浏览器、调研或打印时共用这一步。只查询状态或定位浏览器不会安装驱动。使用锁定版本且可加载时直接复用，否则 Bun 只安装根项目的生产依赖，禁用安装脚本并重新核验。并发启动共享一次准备过程，失败返回 `BROWSER_DRIVER_UNAVAILABLE`，后续可以重试。
 - 默认通过无头探针读取浏览器实际版本，账号会话使用本次探测到的主版本。设置 `MAO_CHROME_MAJOR` 时严格核验主版本。设置 `MAO_CHROME_CFT_VERSION` 只约束托管安装包及缓存。打印使用临时档案，渲染页面时禁止联网。启动握手失败时，先通知浏览器宿主取消未完成的启动，等待宿主退出并释放档案。
 - 无可用程序时，启用浏览器或执行打印会按需下载当前平台的 Chrome for Testing，校验后由 Bun 流式解压至用户缓存。解压限定包内路径、文件类型、条目数量和展开大小，校验 CRC，保留可执行位，最后才创建受限相对链接。平台需提供匹配的安装包和浏览器所需的系统库与沙箱能力。
 
@@ -150,6 +152,7 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 - 验收：`backend/tests/research-browser.test.ts#anonymous Operator research returns only the current script value without recording page evidence in events`
 - 验收：`backend/tests/research-browser.test.ts#research keeps named accounts, other owners, subframes and non-script actions snapshot-only`
 - 验收：`backend/tests/research-browser.test.ts#anonymous research script values enforce byte limits, public pages and live ownership`
+- 验收：`backend/tests/bun-runtime.test.ts#Bun runtime shares browser driver installation, retries a broken package and reuses a verified version offline`
 - 验收：`backend/tests/managed-browser.test.ts#host Chrome uses its reported version unless a major is explicitly pinned`
 - 验收：`backend/tests/managed-browser.test.ts#Chrome installs from a verified ZIP with Bun alone and rejects paths outside its package`
 - 验收：`backend/tests/managed-browser.test.ts#an existing Chrome installation can be reused offline without reporting download progress`
