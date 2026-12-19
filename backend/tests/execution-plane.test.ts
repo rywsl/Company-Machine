@@ -95,6 +95,66 @@ test("execution hosts authenticate invitations once and fence replaced connectio
   } finally {await db.close();}
 });
 
+test("capacity shrink and draining return unstarted offers without releasing running work",async()=>{
+  const db=openDb(),clock=new FakeClock(),cap={...gpuCapacity(),cpu:2,memoryMiB:128};
+  try {
+    const ledger=new ExecutionLedger({db,clock,localCapacity:cap});
+    await ledger.start();
+    await ledger.submit(task("first"));
+    const first=await enter(ledger,"first");
+    await ledger.submit(task("next"));
+    const prepare=async()=>{
+      await ledger.dispatch();
+      const owner=(await ledger.task("next"))!.authority!;
+      await ledger.transition(owner,"accept");
+      return owner;
+    };
+    for(const change of [{cpu:1},{memoryMiB:64},{capabilities:[]}]) {
+      const old=await prepare();
+      await ledger.heartbeat(ledger.localOwner,{...cap,...change});
+      await expect(ledger.transition(old,"start")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+      await ledger.dispatch();
+      expect(await ledger.task("next")).toMatchObject({state:"queued",reason:"capacity_changed"});
+      expect((await ledger.transition(first,"renew")).state).toBe("running");
+      await ledger.heartbeat(ledger.localOwner,cap);
+    }
+    const drained=await prepare();
+    await ledger.hostAction("local","drain");
+    await expect(ledger.transition(drained,"start")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    expect((await ledger.transition(first,"renew")).state).toBe("running");
+    await ledger.dispatch();
+    expect((await ledger.task("next"))?.state).toBe("queued");
+    await ledger.hostAction("local","resume");
+    const replacement=await prepare();
+    expect(replacement.fencingToken).toBeGreaterThan(drained.fencingToken);
+    expect((await ledger.transition(replacement,"start")).state).toBe("running");
+  } finally {await db.close();}
+});
+
+test("the node rechecks assigned devices between acceptance and actual start",async()=>{
+  const db=openDb(),clock=new FakeClock(),cap=gpuCapacity(),events:string[]=[];
+  try {
+    const ledger=new ExecutionLedger({db,clock,localCapacity:cap});
+    await ledger.start();
+    await ledger.submit(task("changed",{platform:cap.platform,arch:cap.arch,gpu:{count:1,backend:"cuda",minimumMemoryMiB:1024}}));
+    await ledger.dispatch();
+    const worker=new ExecutionWorker(".",{
+      update:async(event,authority)=>{
+        events.push(event);
+        if(event==="accept") cap.gpus[0].id="replacement";
+        if(event==="accept"||event==="reject")return ledger.transition(authority,event);
+        throw new Error("unexpected event");
+      },
+      input:async()=>{throw new Error("unexpected input");},
+      output:async()=>{throw new Error("unexpected output");},
+      checkpoint:async()=>{throw new Error("unexpected checkpoint");},
+    },()=>cap);
+    await expect(worker.offer((await ledger.task("changed"))!)).rejects.toHaveProperty("code","EXECUTION_CAPACITY_CHANGED");
+    expect(events).toEqual(["accept","reject"]);
+    expect((await ledger.task("changed"))?.state).toBe("queued");
+  } finally {await db.close();}
+});
+
 test("execution allocations serialize GPU inventory and yield only from a sealed safe point",async()=>{
   const db=openDb(),clock=new FakeClock();
   const conflicts:string[][]=[];

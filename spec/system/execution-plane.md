@@ -8,6 +8,8 @@
 
 - 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
 - 实现：`backend/src/execution-model.ts#rankHost`
+- 实现：`backend/src/execution-model.ts#allocationFits`
+- 实现：`backend/src/execution-ledger.ts#recheckOffers`
 - 实现：`backend/src/execution-model.ts#requirements`
 - 实现：`backend/src/execution-model.ts#configuredCapacity`
 - 实现：`backend/src/execution-model.ts#approveReservation`
@@ -54,6 +56,7 @@
 
 1. 一次性邀请 10 分钟有效。主机登记后须管理员批准，节点用本地生成的 Ed25519 身份签署一次性挑战，重新连接使旧连接令牌失效。撤销主机同时撤销资源授权。心跳周期 15 秒，失联 45 秒停止新派发，租约默认 60 秒。
 2. 按平台、架构、能力、资源绑定以及 GPU、CPU、内存要求过滤，按缓存命中、容量余量、计算速度、环境、网络条件评分。主机行锁内重读分配与授权，避免超额分配。原生 CPU 和内存是调度预算；硬性资源限制另需操作系统或容器支持。
+   领取和启动分别复核主机状态与容量。心跳缩减资源时先保留在途工作和待确认占用，按领取代次复核尚未启动的分配。超出新额度、缺少原设备或能力的分配退回队列。排空也退回准备中的分配，恢复检查点并拒绝旧令牌启动。执行端在接收和准备完成后分别核对实时可用内存、系统环境、登记的 GPU 及运行中和离线计算的占用。
 3. 独占冲突通过管理面裁决。可恢复任务只在已封存检查点让出。竞争决定不得越过容量与凭据授权。失权或换代后拒绝提交。可重算任务重新排队，主机绑定任务保留等待，已开始的 Machine 在结果不确定时转入 `result_unknown`，不能直接重放。
 4. 核验任务在已确认输入边界保存 `mao.verify/1` 检查点。校验发布、输入和进度摘要后由下一有效领取者独占采用。登录资源、浏览器档案、原生 Harness 会话和显存不属于该检查点。
 
@@ -126,6 +129,8 @@
 - 验收：`backend/tests/execution-plane.test.ts#a delegated Foreman turn follows its original host and claim through the outbound worker protocol`
 
 - 验收：`backend/tests/execution-plane.test.ts#execution hosts authenticate invitations once and fence replaced connections and revoked grants`
+- 验收：`backend/tests/execution-plane.test.ts#capacity shrink and draining return unstarted offers without releasing running work`
+- 验收：`backend/tests/execution-plane.test.ts#the node rechecks assigned devices between acceptance and actual start`
 - 验收：`backend/tests/execution-plane.test.ts#a host accepts one shared business scope alongside local grants and fences changed Machine reservations`
 - 验收：`backend/tests/execution-plane.test.ts#execution allocations serialize GPU inventory and yield only from a sealed safe point`
 - 验收：`backend/tests/execution-plane.test.ts#execution expiry and authority epochs fence old workers before retry or outcome review`

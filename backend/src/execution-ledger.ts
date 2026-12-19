@@ -10,7 +10,7 @@ import { checkOffline, offlineProof } from "./execution-offline";
 import { approvePlacement, placementGrants, replicaApproval, requestedReplicas } from "./execution-portability";
 import { decodePinnedMachine } from "./production-lineage";
 import {
-  assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
+  allocationFits, assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
   runtimeFingerprint, reserved, approveReservation, approvedService, supportedGpu,
   positive, rankHost, requireExecution, requirements, staleMs, type Allocation, type Binding, type Capacity,
   type ExecutionAuthority, type ExecutionSpec, type Host, type Owner,
@@ -196,6 +196,28 @@ async function invalidateHost(tx:Tx, hostId:string, reason:string) {
     await saveTask(tx,task);
   }
 }
+
+function capacityKey(cap:Capacity) {
+  return hash([cap.cpu,cap.memoryMiB,cap.gpus,cap.capabilities,cap.platform,cap.arch,cap.bun]);
+}
+
+async function recheckOffers(tx:Tx,host:Host) {
+  // A capacity reduction cannot prove that an already started process stopped.
+  // Retain those reservations and return only excess pre-start offers.
+  const active=await activeTasks(tx.db,host.hostId);
+  const pending=(task:Allocation)=>task.state==="allocated"||task.state==="preparing";
+  const kept=active.filter(task=>!pending(task));
+  for(const task of active.filter(pending).sort((a,b)=>a.authority!.fencingToken-b.authority!.fencingToken)) {
+    if(allocationFits(task,host.capability,kept)) {
+      kept.push(task);
+      continue;
+    }
+    returnCheckpoint(task);
+    task.state="queued";
+    task.reason="capacity_changed";
+    await saveTask(tx,task);
+  }
+}
 const localEntry = (hostId:string, name:string, capability:Capacity):HostEntry => ({
   host:{hostId,name,capability,nodeId:randomUuid(),nodeGeneration:1,connectionGeneration:1,local:true,
     state:"ready",grantVersion:1,lastSeen:0,version:executionVersion},
@@ -300,7 +322,8 @@ export class ExecutionLedger {
         entry.drain=true;
         host.state="draining";
         for (const task of await activeTasks(tx.db,host.hostId)) {
-          if (task.state!=="allocated") continue;
+          if (task.state!=="allocated"&&task.state!=="preparing") continue;
+          returnCheckpoint(task);
           task.state="queued";
           await saveTask(tx,task);
         }
@@ -401,6 +424,7 @@ export class ExecutionLedger {
         entry.host.capability=next;
         if(hash([prior.ownerResources??[],prior.capabilities])!==hash([next.ownerResources??[],next.capabilities]))
           await this.withdrawMissing(tx,entry.host);
+        if(capacityKey(prior)!==capacityKey(next)) await recheckOffers(tx,entry.host);
       }
       await saveHost(tx.db,entry);
       return entry.host.state;
@@ -769,7 +793,7 @@ export class ExecutionLedger {
         &&(t.hold||t.state==="cancelling"||entry.host.state==="ready"&&t.state==="allocated"&&(t.expiresAt??0)>tx.now));
     });
   }
-  private async check(tx:Tx,authority:ExecutionAuthority,mode:"live"|"ack"|"apply"="live") {
+  private async check(tx:Tx,authority:ExecutionAuthority,mode:"live"|"ack"|"apply"|"prepare"="live") {
     if(Object.keys(authority.grants??{}).some(id=>id.startsWith("machine-replica:"))) {
       const prior=await getTask(tx.db,authority.taskId);
       authorize(prior&&prior.authority?.allocationId===authority.allocationId);
@@ -782,6 +806,11 @@ export class ExecutionLedger {
     if (mode==="ack"&&task.state==="completed") return task;
     authorize((mode==="apply"?task.state==="completed":assigned.includes(task.state)&&task.state!=="cancelling")
       &&(task.expiresAt??0)>tx.now);
+    if(mode==="prepare"&&(task.state==="allocated"||task.state==="preparing")) {
+      const others=(await activeTasks(tx.db,authority.hostId)).filter(other=>other.authority!.allocationId!==authority.allocationId);
+      authorize(entry.host.state==="ready"&&(entry.host.local||entry.host.lastSeen+staleMs>tx.now)
+        &&allocationFits(task,entry.host.capability,others));
+    }
     authorize(await liveCaller(tx.db,task.spec));
     const grants=await matchingGrants(tx,authority.hostId,task.spec);
     if(task.spec.placement)authorize(grants.length&&hash(grantVersions(task.spec,grants))===hash(authority.grants));
@@ -824,7 +853,7 @@ export class ExecutionLedger {
   }
   async transition(authority:ExecutionAuthority, event:"accept"|"reject"|"start"|"renew"|"commit"|"stage"|"complete"|"pause"|"failed",result?:string) {
     return this.write(async tx=>{
-      const task=await this.check(tx,authority,event==="complete"?"ack":"live");
+      const task=await this.check(tx,authority,event==="complete"?"ack":event==="accept"||event==="start"?"prepare":"live");
       if (task.state==="completed") { authorize(task.result===result);return task; }
       const state=task.state;
       if (event==="accept") {

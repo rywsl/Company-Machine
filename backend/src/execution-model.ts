@@ -263,6 +263,23 @@ export function ownerMatches(host:Host,grant:Binding) {
 }
 
 export type Match = {host:Host; devices:string[]; score:number; busy:boolean; blockers:string[]};
+
+// Recheck the exact devices that were assigned. A replacement GPU, even with
+// the same backend and memory, is not the device the administrator approved.
+export function allocationFits(task:Allocation,cap:Capacity,others:Allocation[]) {
+  const req=task.spec.requirements, devices=task.devices??[], gpu=req.gpu;
+  return (!req.hostId||req.hostId===task.authority?.hostId)&&(!req.arch||req.arch===cap.arch)&&(!req.platform||req.platform===cap.platform)
+    &&others.reduce((sum,v)=>sum+v.spec.requirements.cpu,req.cpu)<=cap.cpu
+    &&others.reduce((sum,v)=>sum+v.spec.requirements.memoryMiB,req.memoryMiB)<=cap.memoryMiB
+    &&devices.length===(gpu?.count??0)&&new Set(devices).size===devices.length
+    &&(!gpu||task.spec.operation.kind!=="machine"||!!gpu.backend&&supportedGpu(gpu.backend))
+    &&devices.every(id=>cap.gpus.some(g=>g.id===id&&g.memoryMiB>=(gpu?.minimumMemoryMiB??0)
+      &&(!gpu?.backend||g.backend===gpu.backend))&&!others.some(other=>other.devices?.includes(id)))
+    &&req.capabilities.every(value=>cap.capabilities.includes(value))
+    &&(task.checkpoint?.format!=="mao.machine/1"||task.checkpoint.runtimeFingerprint===runtimeFingerprint(cap))
+    &&!others.some(other=>other.spec.taskId===task.spec.taskId);
+}
+
 export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], grants:Binding[], now:number):Match | undefined {
   const cap = host.capability;
   const req = spec.requirements;

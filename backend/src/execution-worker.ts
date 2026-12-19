@@ -1,6 +1,7 @@
 import { hostResult, type HostHandler, type HostOperation } from "./host-service";
 import { checkOffline, offlineProof, OfflineWindow, type OfflineProof } from "./execution-offline";
 import { existsSync } from "node:fs";
+import * as os from "node:os";
 import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,7 +9,7 @@ import { extractAuthoredProjectSource, readAuthoredProjectSourceArchive } from "
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes, digestFile } from "./legacy/foundation";
 import { prepareLocalMachine } from "./machine-local";
-import { hash, heartbeatMs, record, requireExecution, runtimeFingerprint, supportedGpu, type Allocation, type Capacity, type ExecutionAuthority } from "./execution-model";
+import { allocationFits, hash, heartbeatMs, record, requireExecution, type Allocation, type Capacity, type ExecutionAuthority } from "./execution-model";
 
 export type MachineValue={output:unknown;state:unknown;products:Record<string,unknown>[]};
 export const resultLimit=1024*1024;
@@ -63,7 +64,8 @@ const runner=[
   '}',
 ].join("\n");
 
-async function executeMachine(task:Allocation,root:string,channel:TaskChannel,signal:AbortSignal,cap:Capacity) {
+type Start=()=>Promise<Allocation>;
+async function executeMachine(task:Allocation,root:string,channel:TaskChannel,signal:AbortSignal,cap:Capacity,start:Start) {
   const {spec,authority}=task;
   requireExecution(authority&&spec.operation.kind==="machine"&&spec.inputs.length===2);
   const preparation=new AbortController();
@@ -116,7 +118,7 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
       requireExecution(request.resume.step===adopted.completed);
     }
     await Bun.write(requestPath,JSON.stringify({entrypoint:pathToFileURL(join(source,entry)).href,request,checkpointable}));
-    await channel.update("start",authority);
+    await start();
     signal.throwIfAborted();
     const child=Bun.spawn([process.execPath,"--no-env-file","--no-install",script,requestPath,result,checkpoint],{
       env,cwd:source,stdin:"ignore",stdout:"ignore",stderr:"ignore",timeout:30_000,
@@ -147,15 +149,15 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
   } finally {await rm(work,{recursive:true,force:true,maxRetries:3});}
 }
 
-async function snapshot(task:Allocation,channel:TaskChannel,signal:AbortSignal) {
+async function snapshot(task:Allocation,channel:TaskChannel,signal:AbortSignal,start:Start) {
   const op=task.spec.operation;
   requireExecution(channel.snapshot&&op.kind==="snapshot"&&task.authority);
-  await channel.update("start",task.authority);
+  await start();
   await channel.snapshot(task,signal);
   return canonicalBytes({snapshot:op.digest,size:op.size});
 }
 
-async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal,window?:OfflineWindow) {
+async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal,start:Start,window?:OfflineWindow) {
   const owner=task.authority!;
   const adopted=task.checkpoint?.status==="sealed"?await channel.update("adopt",owner):undefined;
   const files=new Map<string,string>();
@@ -168,7 +170,7 @@ async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal,win
     }
   }
   signal.throwIfAborted();
-  const started=await channel.update("start",owner);
+  const started=await start();
   window?.arm(started);
   for (let completed=adopted?.checkpoint?.completed??0;completed<task.spec.inputs.length;completed++) {
     signal.throwIfAborted();
@@ -192,7 +194,7 @@ async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal,win
   return canonicalBytes({verified:task.spec.inputs});
 }
 
-async function executeService(task:Allocation,channel:TaskChannel,signal:AbortSignal) {
+async function executeService(task:Allocation,channel:TaskChannel,signal:AbortSignal,start:Start) {
   const {authority,spec}=task;
   const op=spec.operation;
   requireExecution(authority&&op.kind==="host"&&spec.inputs.length===1&&spec.requirements.hostId===authority.hostId
@@ -207,7 +209,7 @@ async function executeService(task:Allocation,channel:TaskChannel,signal:AbortSi
   requireExecution(digestBytes(data)===spec.inputs[0]);
   const input=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(data));
   await handler.check(op,spec.scope);
-  await channel.update("start",authority);
+  await start();
   signal.throwIfAborted();
   await handler.check(op,spec.scope);
   const value=await handler.run(input,signal,{resourceId:op.resourceId,hostId:authority.hostId,root:handler.root,scope:spec.scope,
@@ -260,19 +262,20 @@ export class ExecutionWorker {
     this.running.set(id,{controller,work,task,window});
     return work;
   }
+  private fits(task:Allocation,cap:Capacity) {
+    const api=os as typeof os & { availableParallelism():number; totalmem():number; freemem():number };
+    const current=[...this.running.values()].map(entry=>entry.task);
+    const others=current.concat(this.channel.detached?.()??[])
+      .filter(other=>other.authority!.allocationId!==task.authority!.allocationId);
+    return cap.arch===process.arch&&cap.platform===process.platform&&cap.bun===Bun.version
+      &&task.spec.requirements.memoryMiB<=Math.floor(api.freemem()/1048576)
+      &&allocationFits(task,{...cap,cpu:Math.min(cap.cpu,api.availableParallelism()),
+        memoryMiB:Math.min(cap.memoryMiB,Math.floor(api.totalmem()/1048576))},others);
+  }
   private async perform(task:Allocation,controller:AbortController,window?:OfflineWindow) {
-    const owner=task.authority!,req=task.spec.requirements,cap=this.capabilities();
+    const owner=task.authority!,cap=this.capabilities();
     if(window) checkOffline(task.spec);
-    const active=[...this.running.values(),...(this.channel.detached?.()??[]).map(task=>({task}))];
-    if (active.reduce((sum,v)=>sum+v.task.spec.requirements.cpu,req.cpu)>cap.cpu ||
-      active.reduce((sum,v)=>sum+v.task.spec.requirements.memoryMiB,req.memoryMiB)>cap.memoryMiB ||
-      (task.devices?.length??0)!==(req.gpu?.count??0) || new Set(task.devices??[]).size!==(req.gpu?.count??0) ||
-      task.spec.operation.kind==="machine"&&req.gpu&&(!req.gpu.backend||!supportedGpu(req.gpu.backend)) ||
-      task.devices?.some(id=>!cap.gpus.some(g=>g.id===id&&g.memoryMiB>=(req.gpu?.minimumMemoryMiB??0)
-        &&(!req.gpu?.backend||g.backend===req.gpu.backend))||active.some(item=>item.task.devices?.includes(id))) ||
-      req.capabilities.some(value=>!cap.capabilities.includes(value)) ||
-      task.checkpoint?.format==="mao.machine/1"&&task.checkpoint.runtimeFingerprint!==runtimeFingerprint(cap) ||
-      active.some(other=>other.task.spec.taskId===task.spec.taskId)) {
+    if (!this.fits(task,cap)) {
       await this.channel.update("reject",owner);
       return;
     }
@@ -283,10 +286,15 @@ export class ExecutionWorker {
       timer=setInterval(()=>{
         if(!window?.detached) void this.channel.update("renew",owner).catch(()=>{if(!window?.detached)controller.abort();});
       },heartbeatMs);
+      const start=async()=>{
+        signal.throwIfAborted();
+        requireExecution(this.fits(task,this.capabilities()),"EXECUTION_CAPACITY_CHANGED","主机可用资源已变化");
+        return this.channel.update("start",owner);
+      };
       const bytes=task.spec.operation.kind==="machine"
-        ?await executeMachine(task,this.root,this.channel,signal,cap)
-        :task.spec.operation.kind==="host"?await executeService(task,this.channel,signal)
-        :task.spec.operation.kind==="snapshot"?await snapshot(task,this.channel,signal):await verify(task,this.channel,signal,window);
+        ?await executeMachine(task,this.root,this.channel,signal,cap,start)
+        :task.spec.operation.kind==="host"?await executeService(task,this.channel,signal,start)
+        :task.spec.operation.kind==="snapshot"?await snapshot(task,this.channel,signal,start):await verify(task,this.channel,signal,start,window);
       if (!bytes) return;
       if (task.spec.operation.kind==="machine"||task.spec.operation.kind==="host") await this.channel.prepareOutput?.(owner,bytes);
       signal.throwIfAborted();
@@ -296,7 +304,8 @@ export class ExecutionWorker {
     } catch(error) {
       // A failed response is not evidence of a failed external action. The ledger keeps
       // native executions with uncertain outcomes out of the automatic retry queue.
-      if (!signal.aborted&&!window?.detached) await this.channel.update("failed",owner).catch(()=>undefined);
+      if (!signal.aborted&&!window?.detached) await this.channel.update(error instanceof FactoryError&&error.code==="EXECUTION_CAPACITY_CHANGED"
+        ?"reject":"failed",owner).catch(()=>undefined);
       if (error instanceof FactoryError) throw error;
       throw new FactoryError("EXECUTION_INCOMPLETE","执行未完成，请核对节点和任务状态");
     } finally {clearInterval(timer);}
