@@ -1,5 +1,5 @@
 id: operator.inputs
-version: 2
+version: 3
 metadata:
   role: operator
   name: 来源与输入物料
@@ -32,3 +32,10 @@ content:
     以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。questionAnswers 已是本次确认的答复，直接沿用对应 answer，不重问或代厂长回填。
   en-US: |-
     The following JSON describes project sources and input materials. Use it to complete this task. In questionAnswers use the matching confirmed answer directly. Do not re-ask or answer on behalf of the Foreman.
+  ja-JP: "次の JSON のプロジェクト情報と入力資料を使って作業します。questionAnswers の確定済みの answer をそのまま使い、再質問や Foreman に代わる回答はしません。"
+  ko-KR: "다음 JSON의 프로젝트 출처와 입력 자료를 사용하세요. questionAnswers에서 확인된 answer를 그대로 사용하고 다시 묻거나 Foreman을 대신해 답하지 마세요."
+  fr-FR: "Utilisez les sources du projet et les données du JSON suivant. Reprenez directement la réponse confirmée dans questionAnswers (answer), sans reposer la question ni répondre à la place du Foreman."
+  de-DE: "Nutzen Sie Projektquellen und Eingaben aus dem folgenden JSON. Übernehmen Sie die bestätigte answer aus questionAnswers. Fragen Sie nicht erneut und antworten Sie nicht für den Foreman."
+  es-ES: "Usa las fuentes del proyecto y los datos del siguiente JSON. Aplica directamente la respuesta confirmada en questionAnswers (answer). No vuelvas a preguntar ni respondas por el Foreman."
+  pt-BR: "Use as fontes do projeto e os dados do JSON a seguir. Use a resposta confirmada em questionAnswers (answer). Não repita a pergunta nem responda pelo Foreman."
+  ru-RU: "Используйте источники проекта и данные из следующего JSON. Примените подтверждённый ответ answer из questionAnswers. Не спрашивайте повторно и не отвечайте за Foreman."

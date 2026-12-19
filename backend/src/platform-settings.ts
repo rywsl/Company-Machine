@@ -1,10 +1,11 @@
 import { officialHarness, type HarnessTransportKind, type OfficialHarnessName } from "./harness";
+import { isLocale, locales, type Locale } from "../../shared/locales";
 
 export type PlatformContainerRuntime = "local" | "podman" | "kiri";
 export type PlatformKiriMode = "auto" | "linux-socket" | "wsl";
 export type PlatformAutonomyMode = "standard" | "bypass";
 export type PlatformSignoffMode = "auto" | "review" | "human";
-export type PlatformLocale = "zh-CN" | "en-US";
+export type PlatformLocale = Locale;
 
 export interface HarnessRuntimeOverride {
   executable?: string;
@@ -194,7 +195,7 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
 
   const locale = (value: unknown, field: string): PlatformLocale | undefined => {
     if (value === undefined) return undefined;
-    if (value !== "zh-CN" && value !== "en-US") throw new Error(`${field} must be zh-CN or en-US`);
+    if (!isLocale(value)) throw new Error(`${field} must be one of ${locales.join(", ")}`);
     return value;
   };
   patch.uiLocale = locale(source.ui_locale ?? source.uiLocale, "ui_locale");

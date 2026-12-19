@@ -28,7 +28,7 @@ test("the CLI is offline by default, rejects accidental broad runs and never eva
   console.log = message => { logs.push(String(message)); };
   try {
     expect(await main(["eval","--scenario","operator.throttled","--repeat","2","--all-locales"])).toBe(0);
-    expect(JSON.parse(logs.pop()!)).toMatchObject({ evaluated: false, samples: 4, live: false, transport: "MAO ACP" });
+    expect(JSON.parse(logs.pop()!)).toMatchObject({ evaluated: false, samples: 18, live: false, transport: "MAO ACP" });
     expect(await main(["dependencies", "--id", "operator.diagnose"])).toBe(0);
     expect(JSON.parse(logs.pop()!).scenarios).toContain("operator.throttled");
     for (const options of [["--scenario", "missing"], ["--role", "unknown"], ["--repeat", "0"], ["--jobs","-1"], ["--locale","fr"], ["--level","L8"]]) {

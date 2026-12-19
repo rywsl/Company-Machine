@@ -26,6 +26,16 @@ test("scenario tasks render in both languages without exposing expectations or s
     expect(chinese.text).toContain(step.task["zh-CN"]);
     expect(english.text).not.toContain(step.task["zh-CN"]);
     expect(chinese.text).not.toContain(step.task["en-US"]);
+    for (const locale of locales) {
+      const rendered = prepare(step, locale);
+      expect(rendered.ids).toEqual(english.ids);
+      expect(rendered.mounted).toEqual(english.mounted);
+      expect(rendered.text).toContain(step.task[locale] ?? step.task["en-US"]);
+      if (locale !== "zh-CN" && locale !== "en-US") {
+        expect(rendered.contract).not.toBe(english.contract);
+        expect(rendered.contract).not.toBe(chinese.contract);
+      }
+    }
     expect(judge(step.expect, [], "OK").passed).toBe(false);
     if (item.level !== "L5" && step.role === "operator") {
       for (const id of item.targets) expect([...english.ids, ...english.mounted]).toContain(id);

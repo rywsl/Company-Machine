@@ -1,5 +1,5 @@
 id: foreman.readOnlyContract
-version: 2
+version: 3
 metadata:
   role: foreman
   name: 运行结果通知
@@ -35,3 +35,10 @@ content:
     {{>foreman.identity}} 本轮只读。用 bun "$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs" business.run.show 及含 systemId、runId 的 JSON 对象核实指定运行。根据回执用中文汇报结果。
   en-US: |-
     {{>foreman.identity}} This turn is read-only. Use bun "$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs" business.run.show with a JSON argument containing systemId and runId for the requested run. Report the verified result in English.
+  ja-JP: "{{>foreman.identity}} 今回は読み取り専用です。bun \"$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs\" business.run.show に systemId と runId を含む JSON を渡し、指定の実行を確認して結果を日本語で報告してください。"
+  ko-KR: "{{>foreman.identity}} 이번에는 읽기 전용입니다. bun \"$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs\" business.run.show에 systemId와 runId가 포함된 JSON을 전달하고 확인된 실행 결과를 한국어로 보고하세요."
+  fr-FR: "{{>foreman.identity}} Lecture seule. Vérifiez l’exécution avec bun \"$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs\" business.run.show et un objet JSON contenant systemId et runId. Présentez le résultat vérifié en français."
+  de-DE: "{{>foreman.identity}} Nur Lesezugriff. Prüfen Sie den Lauf mit bun \"$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs\" business.run.show und einem JSON-Objekt mit systemId und runId. Berichten Sie auf Deutsch über das bestätigte Ergebnis."
+  es-ES: "{{>foreman.identity}} Solo lectura. Verifica la ejecución con bun \"$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs\" business.run.show y un objeto JSON con systemId y runId. Informa del resultado verificado en español."
+  pt-BR: "{{>foreman.identity}} Somente leitura. Confira a execução com bun \"$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs\" business.run.show e um objeto JSON com systemId e runId. Informe o resultado verificado em português do Brasil."
+  ru-RU: "{{>foreman.identity}} Только чтение. Проверьте запуск с помощью bun \"$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs\" business.run.show и объекта JSON с systemId и runId. Сообщите проверенный результат на русском языке."

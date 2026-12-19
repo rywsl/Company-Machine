@@ -1,7 +1,22 @@
 schema_version: 1
 locales:
   default: zh-CN
-  supported: [zh-CN, en-US]
+  supported: [zh-CN, en-US, ja-JP, ko-KR, fr-FR, de-DE, es-ES, pt-BR, ru-RU]
+  native:
+    - foreman.choice
+    - foreman.contract
+    - foreman.currentMessage
+    - foreman.history
+    - foreman.identity
+    - foreman.planContract
+    - foreman.readOnlyContract
+    - operator.contract
+    - operator.developerContract
+    - operator.developerTask
+    - operator.inputs
+    - operator.requirements
+    - operator.task
+    - shared.harness
 
 # 按声明顺序组装角色正文。when 条件取交接时的平台事实，列表值为任选其一。
 # 各文件的 activation.all 继续约束上下文，省略条件表示始终启用。

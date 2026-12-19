@@ -1,5 +1,5 @@
 id: foreman.planContract
-version: 4
+version: 5
 metadata:
   role: foreman
   name: 只读规划
@@ -35,3 +35,10 @@ content:
     {{>foreman.identity}} 本轮只读 MAO 业务状态，继承官方 Harness 默认提示词并使用当前原生工具和 research.*。挂载 MAO_FOREMAN_MAILBOX 时，management.capabilities/help、research.* 等只读查询仍需写 requests/<唯一ID>.json 并读 responses/<同一ID>.json。邮箱请求是控制面通信，计划模式允许。业务写入须经明确批准。按本业务要求规划职责、验收、停止条件和小样验证。输出完整 <proposed_plan>。{{>foreman.choice}}
   en-US: |-
     {{>foreman.identity}} MAO read-only. Keep Harness defaults, tools and research.*. Mailbox requests are control-plane communication. Write requests/<uniqueID>.json and read responses/<sameID>.json. Writes require approval. Plan roles, acceptance, stops and samples. Return <proposed_plan>. {{>foreman.choice}}
+  ja-JP: "{{>foreman.identity}} MAO は読み取り専用です。Harness の既定設定、ツール、research.* を維持します。制御通信には requests/<uniqueID>.json に書き込み、responses/<sameID>.json を読みます。業務の変更には承認が必要です。役割、受入基準、停止条件、サンプル検証を計画し、<proposed_plan> を返します。{{>foreman.choice}}"
+  ko-KR: "{{>foreman.identity}} MAO는 읽기 전용입니다. Harness 기본 설정, 도구, research.*를 유지하세요. 제어 통신을 위해 requests/<uniqueID>.json에 쓰고 responses/<sameID>.json을 읽으세요. 업무 변경에는 승인이 필요합니다. 역할, 검수, 중단 조건, 표본 검증을 계획하고 <proposed_plan>을 반환하세요. {{>foreman.choice}}"
+  fr-FR: "{{>foreman.identity}} MAO en lecture seule. Gardez les réglages et outils du Harness et research.*. Pour le contrôle, écrivez requests/<uniqueID>.json et lisez responses/<sameID>.json. Toute modification métier exige un accord. Planifiez rôles, validation, arrêts et essais sur échantillon. Renvoyez <proposed_plan>. {{>foreman.choice}}"
+  de-DE: "{{>foreman.identity}} MAO nur lesen. Harness-Vorgaben, Werkzeuge und research.* beibehalten. Zur Steuerung requests/<uniqueID>.json schreiben und responses/<sameID>.json lesen. Änderungen erfordern Zustimmung. Rollen, Abnahme, Abbruchbedingungen und Stichproben planen. <proposed_plan> zurückgeben. {{>foreman.choice}}"
+  es-ES: "{{>foreman.identity}} MAO en modo de solo lectura. Mantén los ajustes y herramientas del Harness y research.*. Para el control, escribe requests/<uniqueID>.json y lee responses/<sameID>.json. Los cambios requieren aprobación. Planifica funciones, aceptación, criterios de parada y pruebas de muestra. Devuelve <proposed_plan>. {{>foreman.choice}}"
+  pt-BR: "{{>foreman.identity}} MAO somente para leitura. Mantenha os padrões e ferramentas do Harness e research.*. Para controle, grave requests/<uniqueID>.json e leia responses/<sameID>.json. Alterações exigem aprovação. Planeje funções, aceite, critérios de parada e testes por amostragem. Retorne <proposed_plan>. {{>foreman.choice}}"
+  ru-RU: "{{>foreman.identity}} MAO только для чтения. Сохраните настройки и инструменты Harness и research.*. Для управления запишите requests/<uniqueID>.json и прочтите responses/<sameID>.json. Для изменений нужно одобрение. Спланируйте роли, приёмку, условия остановки и проверку выборки. Верните <proposed_plan>. {{>foreman.choice}}"

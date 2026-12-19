@@ -1,4 +1,5 @@
 import type { PlatformLocale } from "./platform-settings";
+import { baseLocale } from "../../shared/locales";
 import { promptResources } from "./prompt-resources";
 
 export type PromptRole = "foreman" | "operator";
@@ -14,11 +15,11 @@ export type PromptRecord = {
   activation: { all: PromptRule[] };
   dependencies: { prompts: string[]; skills: string[]; context: string[]; capabilities: string[];
     code: { path: string; symbol: string; purpose: string }[] };
-  content: Record<PlatformLocale, string>;
+  content: Record<ReturnType<typeof baseLocale>, string> & Partial<Record<PlatformLocale, string>>;
 };
 export type PromptManifest = {
   schema_version: number;
-  locales: { default: PlatformLocale; supported: PlatformLocale[] };
+  locales: { default: PlatformLocale; supported: PlatformLocale[]; native: string[] };
   roles: Record<PromptRole, { description: string; facts: string[]; task: string;
     contract: { id: string; when?: Record<string, Scalar | Scalar[]> }[] }>;
 };
@@ -68,7 +69,9 @@ export class PromptLibrary {
   render(id: string, locale: PlatformLocale, values: Values = {}, chain: string[] = []): string {
     if (chain.includes(id)) throw Error("Cyclic MAO prompt " + [...chain, id].join(" -> "));
     const record = this.get(id);
-    const source = record.content[locale];
+    // Technical contracts share a base translation. A native entry must never
+    // silently change language, including when it is nested in another prompt.
+    const source = record.content[this.manifest.locales.native?.includes(id) ? locale : baseLocale(locale)];
     if (typeof source !== "string" || !source.trim()) throw Error("Missing MAO prompt translation " + id + "/" + locale);
     return source.replace(placeholder, (_, include: string, key: string) => {
       if (include) {
