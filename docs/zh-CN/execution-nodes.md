@@ -131,6 +131,54 @@ export default function run({ input, resume }) {
 
 管理端重新验证当前运行、授权版本、主机、Bun 版本、系统架构、发布和输入。恢复使用新的执行令牌，同一份核对结果不能再次用于其他分配。该机制不能透明迁移浏览器登录、SSH 身份或任意进程内存。
 
+## 为纯计算 Machine 指定备选主机
+
+普通 Machine 仍只使用原绑定主机。只有审核过的无副作用 Bun 程序才适合跨主机执行。请确认源码、输入、正式状态和检查点都可以交给每台备选主机。原生子进程使用本机系统账号，标记 `pure` 不能限制其文件或网络访问。
+
+以下两步都使用管理端的 `POST /api/v1/resource-bindings`。先在每台备选主机单独登记，替换示例的源码归档摘要、主机、业务范围、入口和有效期。每个登记使用独立资源 ID。
+
+```json
+{
+  "kind": "service",
+  "hostId": "host-b",
+  "scope": "studio",
+  "resourceId": "machine-replica:reports-b",
+  "action": "machine.call",
+  "expiresAt": 1893456000000,
+  "replica": {
+    "machineId": "reports",
+    "mode": "pure",
+    "sourceDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "entrypoint": "job.ts"
+  }
+}
+```
+
+再在原主机的 Machine 服务绑定中明确列出这些登记返回的资源 ID 和授权版本。已有绑定须另附当前的 `expectedVersion`。主机的业务范围仍限于主空间和一个共享空间。
+
+```json
+{
+  "kind": "service",
+  "hostId": "host-a",
+  "scope": "studio",
+  "resourceId": "machine:reports",
+  "action": "machine.call",
+  "expiresAt": 1893456000000,
+  "portability": {
+    "mode": "pure",
+    "sourceDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "entrypoint": "job.ts",
+    "replicas": [{"resourceId": "machine-replica:reports-b", "version": 1}]
+  }
+}
+```
+
+主授权的 `limit` 限制整个 Machine 的总并发数，备选授权另外限制各自主机。最多列出 16 台不同的备选主机。主机可用时优先使用原主机。备选授权单独登记不会改变任何现行绑定，更新备选授权后须在主授权中重新确认其版本。撤销主授权会阻止整个范围继续执行。调用指定了原主机时始终受硬绑定限制。GPU、账号、目录、浏览器、Harness、Git、其他资源授权以及声明外部读写的调用不适用。
+
+未启动时，原主机不可用可改派到有效备选。对于分段程序，在第二步同时添加上一节的 `checkpoint`，其中源码摘要和入口须一致。原程序在安全点退出、上传并封存检查点后，系统会在运行环境匹配的主机上继续执行。可将原主机设为排空状态，让后续步骤交给备选。
+
+若在执行中失联，仍须核对外部结果，按上一节完成停止确认与 `reconcile`。仅对明确开启跨主机纯计算且尚无检查点的任务，核对时省略 `checkpointId`，系统从冻结输入重新执行。已暂存最终结果、收到待核对回执、已取消、原授权失效或原工位已经退出的任务不能通过此方式重放。核对必须在调用等待期内完成。
+
 ## 共享任务的资源额度
 
 管理端签发跨业务委托时在绑定中指定 `shared: true`。同一主机可以保留本机业务的多项绑定，所有有效的共享委托须属于同一 scope。更换共享范围前先撤销或等待原范围授权到期。浏览器档案并发上限为 1。

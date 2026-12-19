@@ -472,6 +472,7 @@ export class AuthoredMachineRuntime {
         }
         const dispatched = eligible ? await (await this.options.execution!()).runMachineWithReceipt({
           machineId: machine.id, callId, releaseId: pin?.releaseId ?? binding.definition, sourceRef: selectedSourceRef, entrypoint,
+          effects: selectedTool?.effects,
           request: { input: input ?? null, state: priorState, tool, caller: { unitId, runId, unitRunId, businessSystemId, projectId } },
           active,
           callerGuard: { unitId, machineUpdatedAt: machine.updatedAt,

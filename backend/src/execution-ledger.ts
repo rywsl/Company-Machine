@@ -7,6 +7,7 @@ import { dbNow, writeTransaction } from "./management-command";
 import { hostCaller } from "./host-service";
 import { ownerMatches } from "./execution-model";
 import { checkOffline, offlineProof } from "./execution-offline";
+import { approvePlacement, placementGrants, replicaApproval, requestedReplicas } from "./execution-portability";
 import { decodePinnedMachine } from "./production-lineage";
 import {
   assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
@@ -87,6 +88,30 @@ async function activeTasks(db:DB, hostId:string) {
 async function readGrants(db:DB, hostId:string) {
   return (await db.query<Row>("SELECT body FROM execution_bindings WHERE host_id=?"+(db.dialect==="sqlite"?"":" FOR UPDATE")).all(hostId)).map(parsed<Binding>);
 }
+async function matchingGrants(tx:Tx,hostId:string,spec:ExecutionSpec) {
+  const grants=await readGrants(tx.db,hostId);
+  if(spec.placement&&spec.placement.primary!==hostId) grants.push(...await readGrants(tx.db,spec.placement.primary));
+  return placementGrants(spec,hostId,grants,tx.now);
+}
+async function lockPlacement(tx:Tx,spec:ExecutionSpec,hostId:string) {
+  const primary=spec.placement?.primary;
+  if(!primary||primary===hostId)return lockHost(tx,hostId);
+  if(primary<hostId)await lockHost(tx,primary);
+  const entry=await lockHost(tx,hostId);
+  if(primary>hostId)await lockHost(tx,primary);
+  return entry;
+}
+async function serviceConsumers(db:DB,grant:Binding) {
+  const hosts=[grant.hostId,...(grant.portability?.replicas.map(pin=>pin.hostId)??[])];
+  const consumers:Allocation[]=[];
+  for(const id of hosts.sort()) {
+    for(const task of await activeTasks(db,id)) {
+      if(task.spec.requirements.bindings.includes(grant.resourceId)||Object.hasOwn(task.authority?.grants??{},grant.resourceId))
+        consumers.push(task);
+    }
+  }
+  return consumers;
+}
 async function liveCaller(db:DB,spec:ExecutionSpec) {
   if (spec.operation.kind==="host") return hostCaller(db,spec);
   if (spec.machineId&&spec.serviceGrantVersion===undefined&&!spec.requirements.bindings.includes("machine:"+spec.machineId)) {
@@ -120,13 +145,19 @@ async function liveCaller(db:DB,spec:ExecutionSpec) {
   return !!row&&(!guard.ownerHash||!!row.owner&&hash(row.owner)===guard.ownerHash);
 }
 function grantVersions(spec:ExecutionSpec,grants:Binding[]) {
-  return Object.fromEntries(grants.filter(g=>spec.requirements.bindings.includes(g.resourceId)).map(g=>[g.resourceId,g.version]));
+  return Object.fromEntries(grants.filter(g=>spec.requirements.bindings.includes(g.resourceId)||spec.placement&&g.replica)
+    .map(g=>[g.resourceId,g.version]));
+}
+function checkpointGrants(spec:ExecutionSpec,versions:Record<string,number>) {
+  // The approved pool is immutable within a call. Each allocation also records
+  // the active replica version, which may change at the next safe point.
+  return spec.placement?hash([spec.serviceGrantVersion,spec.placement]):hash(versions);
 }
 function assertMachineContract(spec:ExecutionSpec,grants:Binding[]) {
   const operation=spec.operation;
   authorize(operation.kind==="machine"&&operation.checkpoint&&spec.recoveryClass==="checkpointable"&&spec.machineId);
   const approval=grants.find(g=>g.resourceId==="machine:"+spec.machineId);
-  authorize(approval?.checkpoint&&!approval.revoked&&approval.kind==="service"&&approval.hostId===spec.requirements.hostId
+  authorize(approval?.checkpoint&&!approval.revoked&&approval.kind==="service"&&(spec.placement||approval.hostId===spec.requirements.hostId)
     &&approval.checkpoint.sourceDigest===spec.inputs[0]&&approval.checkpoint.entrypoint===operation.entrypoint
     &&hash(approval.checkpoint)===hash(operation.checkpoint)&&spec.requirements.bindings.includes(approval.resourceId));
 }
@@ -135,7 +166,7 @@ function assertMachineCheckpoint(task:Allocation,host:Host,grants:Binding[]) {
   assertMachineContract(spec,grants);
   authorize(cp&&cp.format==="mao.machine/1"&&cp.taskId===spec.taskId&&cp.releaseId===spec.releaseId
     &&hash(cp.inputs)===hash(spec.inputs)&&cp.runtimeFingerprint===runtimeFingerprint(host.capability)
-    &&cp.bindingDigest===hash(grantVersions(spec,grants))&&cp.stateDigest
+    &&cp.bindingDigest===checkpointGrants(spec,grantVersions(spec,grants))&&cp.stateDigest
     &&cp.digest===hash([spec,cp.completed,cp.stateDigest,cp.runtimeFingerprint,cp.bindingDigest]));
 }
 function returnCheckpoint(task:Allocation) {
@@ -264,10 +295,7 @@ export class ExecutionLedger {
       else if (action==="revoke"&&!host.local) {
         host.state="revoked"; host.grantVersion++; entry.tokenHash=""; entry.challenge="";
         await invalidateHost(tx,hostId,"host_revoked");
-        for (const grant of await readGrants(tx.db,hostId)) {
-          grant.revoked=true;grant.version++;
-          await tx.db.query("UPDATE execution_bindings SET body=? WHERE resource_id=?").run(JSON.stringify(grant),grant.resourceId);
-        }
+        for (const grant of await readGrants(tx.db,hostId)) if(!grant.revoked) await this.withdraw(tx,grant);
       } else if (action==="drain"&&["ready","incompatible"].includes(host.state)) {
         entry.drain=true;
         host.state="draining";
@@ -416,6 +444,11 @@ export class ExecutionLedger {
     requireExecution(["gpu","account","browser","git","harness","directory","service"].includes(kind));
     const hostId=executionId(input.hostId), resourceId=executionId(input.resourceId);
     const checkpoint=input.checkpoint===undefined?undefined:checkpointContract(input.checkpoint);
+    const replica=input.replica===undefined?undefined:replicaApproval(input.replica);
+    requireExecution(!resourceId.startsWith("machine-replica:")||replica);
+    requireExecution(!replica||kind==="service"&&input.action==="machine.call"&&resourceId.startsWith("machine-replica:")
+      &&resourceId.length>"machine-replica:".length&&!checkpoint&&!input.reservation&&!input.portability);
+    const candidates=input.portability===undefined?[]:requestedReplicas(input.portability);
     const scope=executionId(input.scope);
     const deviceId=kind==="gpu"?executionId(input.deviceId??resourceId):undefined;
     requireExecution(kind==="gpu"||input.deviceId===undefined);
@@ -425,10 +458,16 @@ export class ExecutionLedger {
       &&(!reservation.hostId||reservation.hostId===hostId)&&!reservation.bindings.includes(resourceId));
     requireExecution(!checkpoint||kind==="service"&&resourceId.startsWith("machine:")&&input.action==="machine.call");
     const prior=await this.options.db.query<{host_id:string}>("SELECT host_id FROM execution_bindings WHERE resource_id=?").get(resourceId);
+    const peers:string[]=[];
+    for(const {resourceId} of candidates) {
+      const row=await this.options.db.query<{host_id:string}>("SELECT host_id FROM execution_bindings WHERE resource_id=?").get(resourceId);
+      requireExecution(row,"BINDING_CONFLICT","请先单独登记每台备选主机");
+      peers.push(row.host_id);
+    }
     return this.write(async tx=>{
       const previousHost=prior?.host_id??hostId;
       const locked=new Map<string,HostEntry>();
-      for(const id of [...new Set([previousHost,hostId])].sort()) locked.set(id,await lockHost(tx,id));
+      for(const id of [...new Set([previousHost,hostId,...peers])].sort()) locked.set(id,await lockHost(tx,id));
       const entry=locked.get(hostId)!,host=entry.host;
       requireExecution(!["pending","revoked"].includes(host.state)&&positive(input.expiresAt)>tx.now);
       const grants=await readGrants(tx.db,hostId);
@@ -438,7 +477,7 @@ export class ExecutionLedger {
         requireExecution(existing?.revoked&&existing.version===input.expectedVersion&&existing.kind===kind,
           "BINDING_CONFLICT","跨主机重新绑定前必须撤销原授权并核对版本");
       }
-      if (existing) requireExecution(!(await activeTasks(tx.db,previousHost)).some(t=>t.spec.requirements.bindings.includes(resourceId)),
+      if (existing) requireExecution(!(await serviceConsumers(tx.db,existing)).length,
         "BINDING_BUSY","请先停止原任务并核对资源释放");
       if (deviceId) {
         requireExecution(host.capability.gpus.some(g=>g.id===deviceId&&supportedGpu(g.backend))&&!grants.some(g=>g.kind==="gpu"&&g.resourceId!==resourceId
@@ -465,8 +504,13 @@ export class ExecutionLedger {
       const binding:Binding={resourceId,hostId,kind,scope,action:executionId(input.action),
         ...(input.ownerVersion!==undefined&&{ownerVersion:digest(input.ownerVersion)}),
         ...(deviceId&&{deviceId}),...(shared&&{shared:true}),...(reservation&&{reservation,reservationVersions}),
-        ...(checkpoint&&{checkpoint}),
+        ...(checkpoint&&{checkpoint}),...(replica&&{replica}),
         limit:positive(input.limit??1,65536),expiresAt:positive(input.expiresAt),version:(existing?.version??0)+1,revoked:false};
+      if(candidates.length) {
+        const grants:Binding[]=[];
+        for(const peer of peers) grants.push(...await readGrants(tx.db,peer));
+        binding.portability=approvePlacement(input.portability,binding,grants,tx.now);
+      }
       requireExecution(ownerMatches(host,binding)&&(!binding.ownerVersion||
         (host.state==="ready"&&host.lastSeen+staleMs>tx.now&&entry.epoch===tx.epoch)),
         "HOST_OWNER_REQUIRED","请先在执行主机登记并核对资源、业务范围、动作和版本");
@@ -498,8 +542,7 @@ export class ExecutionLedger {
   private async withdraw(tx:Tx,binding:Binding) {
     binding.revoked=true;binding.version++;
     await tx.db.query("UPDATE execution_bindings SET body=? WHERE resource_id=?").run(JSON.stringify(binding),binding.resourceId);
-    for (const task of await activeTasks(tx.db,binding.hostId)) {
-      if (!task.spec.requirements.bindings.includes(binding.resourceId)) continue;
+    for (const task of await serviceConsumers(tx.db,binding)) {
       invalidate(task,"binding_revoked");
       if (task.state==="queued") task.state="host_bound";
       await saveTask(tx,task);
@@ -525,7 +568,13 @@ export class ExecutionLedger {
         const {host,epoch}=await lockHost(tx,spec.requirements.hostId);
         authorize(epoch===tx.epoch&&rankHost(host,spec,[],await readGrants(tx.db,host.hostId),tx.now));
       }
-      if (spec.operation.kind==="machine"&&spec.requirements.hostId) {
+      if(spec.placement) {
+        const hostId=spec.placement.primary;
+        await lockHost(tx,hostId);
+        const grants=await matchingGrants(tx,hostId,spec);
+        authorize(grants.length&&spec.operation.kind==="machine");
+        if(spec.operation.checkpoint) assertMachineContract(spec,grants);
+      } else if (spec.operation.kind==="machine"&&spec.requirements.hostId) {
         const {host,epoch}=await lockHost(tx,spec.requirements.hostId);
         requireExecution(epoch===tx.epoch,"EXECUTION_WAITING","等待主机重新连接");
         const grants=await readGrants(tx.db,host.hostId);
@@ -551,11 +600,12 @@ export class ExecutionLedger {
     return rows.map(parsed<Allocation>);
   }
   private async schedule(item:Allocation,hosts:Host[],active:Allocation[],bindings:Binding[],now:number) {
-    if(item.spec.serviceGrantVersion!==undefined && item.spec.requirements.hostId) {
+    const primary=item.spec.placement?.primary??item.spec.requirements.hostId;
+    if(item.spec.serviceGrantVersion!==undefined && primary) {
       const service=bindings.find(g=>g.resourceId==="machine:"+item.spec.machineId);
       if(!service||service.version!==item.spec.serviceGrantVersion||!approvedService(service,bindings,now)) {
         await this.write(async tx=>{
-          const hostId=item.spec.requirements.hostId!;
+          const hostId=primary;
           await lockHost(tx,hostId);
           const task=await getTask(tx.db,item.spec.taskId,true);
           if(task?.state!=="queued")return;
@@ -569,20 +619,33 @@ export class ExecutionLedger {
         return;
       }
     }
-    const choices=hosts.map(host=>rankHost(host,item.spec,active,bindings,now)).filter(value=>value!==undefined)
-      .sort((a,b)=>Number(a.busy)-Number(b.busy)||b.score-a.score||a.host.hostId.localeCompare(b.host.hostId));
+    const choices=hosts.map(host=>{
+      if(item.spec.placement&&item.checkpoint&&item.checkpoint.runtimeFingerprint!==runtimeFingerprint(host.capability))return;
+      const grants=placementGrants(item.spec,host.hostId,bindings,now);
+      if(item.spec.placement&&!grants.length)return;
+      return rankHost(host,item.spec,active,grants,now);
+    }).filter(value=>value!==undefined)
+      .sort((a,b)=>Number(a.busy)-Number(b.busy)||Number(b.host.hostId===primary)-Number(a.host.hostId===primary)
+        ||b.score-a.score||a.host.hostId.localeCompare(b.host.hostId));
     for (const {host} of choices) {
       const result=await this.write(async tx=>{
-        const entry=await lockHost(tx,host.hostId);
+        const entry=await lockPlacement(tx,item.spec,host.hostId);
         const task=await getTask(tx.db,item.spec.taskId,true);
         if (!task || task.state!=="queued") return;
-        const grants=await readGrants(tx.db,host.hostId);
+        const grants=await matchingGrants(tx,host.hostId,task.spec);
         const running=await activeTasks(tx.db,host.hostId);
         if (entry.epoch!==tx.epoch||entry.host.hostId!==this.localId&&entry.host.lastSeen+staleMs<=tx.now) return;
         if (!await liveCaller(tx.db,task.spec)) {
           task.state="cancelled";task.reason="owner_expired";
           await saveTask(tx,task);
           return;
+        }
+        if(task.spec.placement) {
+          if(!grants.length||task.checkpoint&&task.checkpoint.runtimeFingerprint!==runtimeFingerprint(entry.host.capability))return;
+          const service=(await readGrants(tx.db,task.spec.placement.primary)).find(g=>g.resourceId==="machine:"+task.spec.machineId);
+          if(!service)return;
+          const consumers=await serviceConsumers(tx.db,service);
+          if(consumers.length>=service.limit&&consumers.some(t=>t.authority?.hostId!==host.hostId))return;
         }
         const match=rankHost(entry.host,task.spec,running,grants,tx.now);
         if (!match) {
@@ -664,7 +727,7 @@ export class ExecutionLedger {
       requireExecution(winner,"EXECUTION_CONFLICT_CHANGED","获选任务已退出竞争，请选择仍在等待的任务");
       const waiting=winner.state==="conflict";
       if(winner.state!=="completed") {
-        const grants=await readGrants(tx.db,hostId);
+        const grants=await matchingGrants(tx,hostId,winner.spec);
         authorize(entry.epoch===tx.epoch&&await liveCaller(tx.db,winner.spec)&&rankHost(entry.host,winner.spec,[],grants,tx.now));
         if (winner.authority&&winner.state!=="conflict") await this.check(tx,winner.authority);
         if (winner.checkpoint?.format==="mao.machine/1") assertMachineCheckpoint(winner,entry.host,grants);
@@ -688,6 +751,11 @@ export class ExecutionLedger {
     });
   }
   private async check(tx:Tx,authority:ExecutionAuthority,mode:"live"|"ack"|"apply"="live") {
+    if(Object.keys(authority.grants??{}).some(id=>id.startsWith("machine-replica:"))) {
+      const prior=await getTask(tx.db,authority.taskId);
+      authorize(prior&&prior.authority?.allocationId===authority.allocationId);
+      await lockPlacement(tx,prior.spec,authority.hostId);
+    }
     const entry=await this.owned(tx,authority);
     authorize(entry.host.state==="ready"||entry.host.state==="draining");
     const task=await getTask(tx.db,authority.taskId,true);
@@ -696,7 +764,8 @@ export class ExecutionLedger {
     authorize((mode==="apply"?task.state==="completed":assigned.includes(task.state)&&task.state!=="cancelling")
       &&(task.expiresAt??0)>tx.now);
     authorize(await liveCaller(tx.db,task.spec));
-    const grants=await readGrants(tx.db,authority.hostId);
+    const grants=await matchingGrants(tx,authority.hostId,task.spec);
+    if(task.spec.placement)authorize(grants.length&&hash(grantVersions(task.spec,grants))===hash(authority.grants));
     for (const id of task.spec.requirements.bindings) {
       const grant=grants.find(g=>g.resourceId===id);
       authorize(grant&&!grant.revoked&&grant.expiresAt>tx.now&&grant.version===authority.grants[id]&&ownerMatches(entry.host,grant));
@@ -750,7 +819,7 @@ export class ExecutionLedger {
         authorize(state==="preparing"||state==="running");
         if (task.spec.operation.kind==="machine"&&task.checkpoint) {
           authorize(task.checkpoint.status==="adopted"&&task.checkpoint.adoptedBy===authority.allocationId);
-          assertMachineCheckpoint(task,(await lockHost(tx,authority.hostId)).host,await readGrants(tx.db,authority.hostId));
+          assertMachineCheckpoint(task,(await lockHost(tx,authority.hostId)).host,await matchingGrants(tx,authority.hostId,task.spec));
         }
         if(task.spec.offlineSeconds!==undefined) {checkOffline(task.spec);task.offlineStarted=true;}
         task.state="running";
@@ -771,6 +840,7 @@ export class ExecutionLedger {
       } else if (event==="failed") {
         task.state=(task.spec.operation.kind==="machine"||task.spec.operation.kind==="host")&&state!=="preparing"?"result_unknown":
           task.spec.operation.kind==="snapshot"?"host_bound":"failed";
+        if(task.spec.placement&&task.state==="result_unknown")task.hold=true;
       }
       task.expiresAt=tx.now+leaseMs;
       await saveTask(tx,task,event!=="renew");
@@ -808,12 +878,12 @@ export class ExecutionLedger {
       const task=await this.check(tx,authority);
       const {spec}=task;
       authorize(task.state==="running"||task.state==="pausing");
-      const grants=await readGrants(tx.db,authority.hostId);
+      const grants=await matchingGrants(tx,authority.hostId,spec);
       assertMachineContract(spec,grants);
       if (task.checkpoint) authorize(task.checkpoint.adoptedBy===authority.allocationId);
       requireExecution(positive(completed,1024)===(task.checkpoint?.completed??0)+1);
       const runtime=runtimeFingerprint((await lockHost(tx,authority.hostId)).host.capability);
-      const bindingDigest=hash(authority.grants);
+      const bindingDigest=checkpointGrants(spec,authority.grants);
       task.checkpoint={id:randomUuid(),taskId:spec.taskId,releaseId:spec.releaseId,inputs:spec.inputs,completed,format:"mao.machine/1",
         sourceAllocationId:authority.allocationId,sourceGeneration:authority.nodeGeneration,sealedAt:tx.now,status:"sealed",
         stateDigest:digest(stateDigest),bindingDigest,runtimeFingerprint:runtime,
@@ -845,7 +915,7 @@ export class ExecutionLedger {
       const cp=task.checkpoint;
       authorize(task.state==="preparing"&&cp&&cp.status==="sealed"&&cp.sourceAllocationId!==authority.allocationId);
       if (task.spec.operation.kind==="machine") {
-        assertMachineCheckpoint(task,(await lockHost(tx,authority.hostId)).host,await readGrants(tx.db,authority.hostId));
+        assertMachineCheckpoint(task,(await lockHost(tx,authority.hostId)).host,await matchingGrants(tx,authority.hostId,task.spec));
       } else authorize(cp.format==="mao.verify/1"&&cp.digest===hash([task.spec.taskId,task.spec.releaseId,task.spec.inputs,cp.completed,"mao.verify/1"]));
       cp.status="adopted";cp.adoptedBy=authority.allocationId;
       await saveTask(tx,task);
@@ -905,21 +975,28 @@ export class ExecutionLedger {
       return task;
     });
   }
-  async reconcile(taskId:string,allocationId:string,checkpointId:string,evidenceRef:string) {
+  async reconcile(taskId:string,allocationId:string,checkpointId:string|undefined,evidenceRef:string) {
     const prior=await this.task(taskId);
     authorize(prior?.authority);
     const hostId=prior.authority.hostId;
     return this.write(async tx=>{
-      const entry=await lockHost(tx,hostId);
+      const entry=await lockPlacement(tx,prior.spec,hostId);
       const task=await getTask(tx.db,taskId,true);
       authorize(task&&task.state==="result_unknown"&&!task.hold&&task.authority?.allocationId===allocationId&&task.authority.hostId===hostId
         &&task.checkpoint?.id===checkpointId&&!task.cancelRequested&&task.reason!=="cancel_after_start"&&await liveCaller(tx.db,task.spec));
-      const grants=await readGrants(tx.db,hostId);
-      authorize(entry.epoch===tx.epoch&&rankHost(entry.host,task.spec,[],grants,tx.now));
-      assertMachineCheckpoint(task,entry.host,grants);
-      task.checkpoint.status="sealed";
-      delete task.checkpoint.adoptedBy;
-      task.reconciliation={allocationId,checkpointId,evidenceRef,confirmedAt:tx.now};
+      const grants=await matchingGrants(tx,hostId,task.spec);
+      if(task.spec.placement) {
+        // An offline origin may not be able to return. Recheck its authorization
+        // now and the successor's eligibility under lock at actual dispatch.
+        authorize(grants.length&&hash(grantVersions(task.spec,grants))===hash(task.authority.grants)
+          &&task.authority.authorityEpoch===tx.epoch&&!task.provisionalReceipt&&!task.result);
+      } else authorize(task.checkpoint&&entry.epoch===tx.epoch&&rankHost(entry.host,task.spec,[],grants,tx.now));
+      if(task.checkpoint) {
+        assertMachineCheckpoint(task,entry.host,grants);
+        task.checkpoint.status="sealed";
+        delete task.checkpoint.adoptedBy;
+      }
+      task.reconciliation={allocationId,...(checkpointId&&{checkpointId}),evidenceRef,confirmedAt:tx.now};
       task.state="queued";
       await saveTask(tx,task);
       return task;

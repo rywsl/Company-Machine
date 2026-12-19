@@ -7,6 +7,7 @@ import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider } from "./providers";
 import { invokeBoundService, hostResult, type Invocation } from "./host-service";
 import { ExecutionLedger, type ExecutionStoreOptions } from "./execution-ledger";
+import { pureBudget } from "./execution-portability";
 import {
   capacity, digest, executionId, executionProtocol, frameLimit, hash, heartbeatMs, localCapacity, record, requireExecution,
   requirements, terminal, type Allocation, type CallerGuard, type CheckpointContract, type ExecutionAuthority, type ExecutionSpec, type Owner,
@@ -18,6 +19,7 @@ import { ExecutionUploads, snapshotSpec, uploadSnapshot, type SnapshotFiles } fr
 
 export type ExecutionOptions=ExecutionStoreOptions & {blob:BlobProvider;root:string;files?:SnapshotFiles};
 export type MachineExecution = {
+  effects?:string[];
   callId:string;releaseId:string;sourceRef:string;entrypoint:string;request:Record<string,unknown>;hostId?:string;
   requirements?:Record<string,unknown>;active?:()=>boolean|Promise<boolean>;machineId?:string;callerGuard?:CallerGuard;
 };
@@ -63,7 +65,7 @@ function readable(task:Allocation,id:string) {
     &&task.checkpoint.status==="adopted"&&task.checkpoint.adoptedBy===task.authority?.allocationId;
 }
 function workerView(task:Allocation) {
-  const {callerGuard,...spec}=task.spec;
+  const {callerGuard,placement,...spec}=task.spec;
   return {...task,spec};
 }
 function newProbe(data:Record<string,unknown>):ExecutionSpec {
@@ -229,6 +231,7 @@ export class ExecutionPlane {
     requireExecution(await this.options.blob.head(source),"AUTHORED_MACHINE_SOURCE","源码不可用");
     const req=requirements({...input.requirements,...(input.hostId&&{hostId:input.hostId})},"machine");
     let checkpoint:CheckpointContract|undefined;
+    let placement:ExecutionSpec["placement"];
     let serviceGrantVersion:number|undefined;
     if (input.machineId) {
       const key="machine:"+executionId(input.machineId);
@@ -254,7 +257,11 @@ export class ExecutionPlane {
               minimumMemoryMiB:Math.max(gpu?.minimumMemoryMiB??0,budget.gpu.minimumMemoryMiB)};
           }
         }
-        req.hostId=grant.hostId;
+        if(grant.portability&&!req.hostId) {
+          requireExecution(pureBudget(req)&&grant.portability.sourceDigest===source&&grant.portability.entrypoint===input.entrypoint
+            &&!input.effects?.some(value=>value!=="none"),"EXECUTION_FENCED","跨主机执行仅限已授权的无副作用程序");
+          placement={...grant.portability,primary:grant.hostId};
+        } else req.hostId=grant.hostId;
         if (!req.bindings.includes(key)) req.bindings.push(key);
         if (grant.checkpoint?.sourceDigest===source&&grant.checkpoint.entrypoint===input.entrypoint) {
           checkpoint=grant.checkpoint;
@@ -269,7 +276,8 @@ export class ExecutionPlane {
     const id=digestBytes(bytes);
     requireExecution(await this.options.blob.put(bytes,id)===id);
     const spec:ExecutionSpec={taskId,releaseId:executionId(input.releaseId),scope,action:"machine.call",inputs:[source,id],
-      recoveryClass:checkpoint?"checkpointable":"host_bound",requirements:req,
+      recoveryClass:checkpoint?"checkpointable":placement?"migratable":"host_bound",requirements:req,
+      ...(placement&&{placement}),
       ...(input.machineId&&{machineId:input.machineId}),...(serviceGrantVersion!==undefined&&{serviceGrantVersion}),
       ...(input.callerGuard&&{callerGuard:input.callerGuard,runId:executionId(request.caller.runId),unitRunId:executionId(request.caller.unitRunId)}),
       operation:{kind:"machine",entrypoint:input.entrypoint,...(checkpoint&&{checkpoint})}};
@@ -277,7 +285,7 @@ export class ExecutionPlane {
     try {
       let task=await this.ledger.submit(spec);
       let deadline=this.clock.monotonic()+210;
-      while (!terminal.includes(task.state)||task.state==="result_unknown"&&task.checkpoint?.format==="mao.machine/1") {
+      while (!terminal.includes(task.state)||task.state==="result_unknown"&&(placement||task.checkpoint?.format==="mao.machine/1")) {
         // An open arbitration case is a wait for a business decision. Keep the
         // caller and grant guard alive without spending the execution budget.
         if (task.state==="conflict") deadline=this.clock.monotonic()+210;
@@ -366,7 +374,8 @@ export class ExecutionPlane {
         requireExecution(input.outcome==="not_applied"&&typeof input.evidenceRef==="string"&&input.evidenceRef.startsWith("cas://"));
         const proof=digest(input.evidenceRef.slice(6));
         requireExecution(await this.options.blob.head(proof),"TRANSFER_MISSING","没有可核对的恢复凭据");
-        const task=await this.ledger.reconcile(id,executionId(input.allocationId),executionId(input.checkpointId),input.evidenceRef);
+        const task=await this.ledger.reconcile(id,executionId(input.allocationId),
+          input.checkpointId===undefined?undefined:executionId(input.checkpointId),input.evidenceRef);
         await this.tick();
         return json(task);
       }

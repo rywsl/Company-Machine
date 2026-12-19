@@ -1,6 +1,7 @@
 import * as os from "node:os";
 import { resolve } from "node:path";
 import type { HostOperation } from "./host-service";
+import type { MachinePortability, MachineReplica, Placement } from "./execution-portability";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 
@@ -63,6 +64,8 @@ export function checkpointContract(value:unknown):CheckpointContract {
 }
 export const runtimeFingerprint=(cap:Capacity)=>hash([cap.platform,cap.arch,cap.bun,"mao.machine/1"]);
 export type Binding = {
+  replica?:MachineReplica;
+  portability?:MachinePortability;
   ownerVersion?:string;
   deviceId?:string;
   shared?:boolean;
@@ -81,6 +84,7 @@ export type CallerGuard = {
   unitId:string; machineUpdatedAt:string; ownerHash?:string; claimSource?:"unit_run_owners"|"session_id";
 };
 export type ExecutionSpec = {
+  placement?:Placement;
   offlineSeconds?:number;
   machineId?:string; runId?:string; unitRunId?:string; callerGuard?:CallerGuard; serviceGrantVersion?:number;
   taskId:string; releaseId:string; scope:string; action:string; inputs:string[];
@@ -104,7 +108,7 @@ export type Allocation = {
   spec:ExecutionSpec; state:TaskState; attempt:number; createdAt:number; updatedAt:number;
   authority?:ExecutionAuthority; expiresAt?:number; devices?:string[]; result?:string;
   checkpoint?:Checkpoint; reason?:string; waitingFor?:string; priorityUntil?:number;
-  reconciliation?:{allocationId:string;checkpointId:string;evidenceRef:string;confirmedAt:number};
+  reconciliation?:{allocationId:string;checkpointId?:string;evidenceRef:string;confirmedAt:number};
   provisionalReceipt?:{allocationId:string;digest:string;receivedAt:number};
 };
 export type Checkpoint = {
@@ -207,7 +211,7 @@ export function approveReservation(host:Host,grants:Binding[],scope:string,reser
   const devices=new Set<string>();
   for(const id of reservation.bindings) {
     const grant=grants.find(g=>g.resourceId===id);
-    requireExecution(grant&&grant.hostId===host.hostId&&grant.scope===scope&&grant.action==="machine.call"&&!grant.revoked,
+    requireExecution(grant&&!grant.replica&&!grant.portability&&grant.hostId===host.hostId&&grant.scope===scope&&grant.action==="machine.call"&&!grant.revoked,
       "BINDING_CONFLICT","预留资源必须使用同一主机和业务范围内有效的 Machine 授权");
     versions[id]=grant.version;
     if(grant.kind!=="gpu") continue;

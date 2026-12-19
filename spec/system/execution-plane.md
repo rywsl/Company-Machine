@@ -12,6 +12,8 @@
 - 实现：`backend/src/execution-model.ts#configuredCapacity`
 - 实现：`backend/src/execution-model.ts#approveReservation`
 - 实现：`backend/src/execution-model.ts#approvedService`
+- 实现：`backend/src/execution-portability.ts#approvePlacement`
+- 实现：`backend/src/execution-portability.ts#placementGrants`
 - 实现：`backend/src/execution-plane.ts#ExecutionPlane`
 - 实现：`backend/src/execution-node.ts#ExecutionNode`
 - 实现：`backend/src/owner-resources.ts#OwnerResources`
@@ -66,7 +68,7 @@
 11. 每次获取输入需确认该分配权限，即使本地已有缓存或其他任务正在下载。节点默认保留至多 20 GiB 的已完成对象，按近期使用顺序回收。执行中输入和未完成分块保留，空间占用可能暂时超过额度。
 
 12. 只有管理员按源码摘要、入口和业务范围明确委托的纯计算 Bun Machine 才允许返回 `mao.machine/1` 检查点。每步子进程停止后，校验并封存 CAS 内容，事务内绑定任务、输入、发布、运行时、主机限制及授权版本，再让出预留。首次步骤为 1，每个检查点仅可递增一步。接管时先独占采用检查点，再读取并校验对应 CAS 对象。任何约束失效都不重放已开始的工作。
-13. 已封存的 Machine 遇到下一步执行中断后进入 `result_unknown`，需管理员核对实际结果，提供原分配、最后检查点和 CAS 证据，明确确认未生效后才允许从安全点继续。运行中任务的工位授权仍须有效。没有检查点的程序不得通过该接口恢复。
+13. 已封存的 Machine 遇到下一步执行中断后进入 `result_unknown`，需管理员核对实际结果，提供原分配、最后检查点和 CAS 证据，明确确认未生效后才允许从安全点继续。运行中任务的工位授权仍须有效。未显式批准跨主机纯计算的程序必须具备检查点才能通过该接口恢复。
 14. 远程执行节点在上传 Machine 结果前把摘要和内容写入本机持久回执。确认提交后删除本地副本。若确认丢失，重连时核对主机和原分配。未确认的结果仅登记为待核对证据，不能由旧节点直接推进业务完成。
 
 15. 主机只允许一个主业务空间和一个额外受托业务空间。主空间内项目共用该空间授权边界，必须逐项核对委托。普通未委托的本机业务沿用原有执行方式。禁止利用省略 shared 参数增加第三个业务空间。GPU 物理设备按实际登记的 deviceId 独占预留。主机间更换绑定前必须撤销原授权，确认旧任务已停止并携带最新绑定版本。
@@ -93,11 +95,18 @@
 
 27. 节点只可在分配和准备阶段拒绝任务。准备阶段退回已采用的检查点时，事务内清除旧分配的采用标记并保留原封存内容。重新分配后旧令牌不能启动任务。
 
+28. 纯计算服务按每台备选主机分别登记 `machine-replica:*`，包含 Machine、业务范围、源码摘要、入口及有效期。主授权须在 `portability.replicas` 中逐项指定资源 ID 和当前版本。主服务和备选授权均需有效，冻结后备选变更不会自动加入旧任务。并发上限同时受主授权总额和各备选授权限制。硬指定主机、嵌套绑定、GPU 和声明外部作用的工具不能迁移。
+29. 原主机不可用时，准备中的纯计算任务可以在新令牌下改派。支持检查点的程序只在退出并封存后从兼容主机恢复，检查点绑定整个授权范围和冻结规格。已启动任务失联仍进入 `result_unknown`。停止证据只释放预留，确认未生效须单独提供 CAS 证据。显式批准的纯计算任务在无检查点且无待确认结果时才可以省略检查点 ID 从头重算。取消、版本变化、原授权过期、主机撤销和管理权威切换均不能通过旧许可重试。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/execution-plane.test.ts#an explicitly approved Machine hands sealed work to a second worker when the first drains`
+- 验收：`backend/tests/execution-plane.test.ts#a pure Machine changes hosts before start and retries a lost run only after explicit evidence`
+- 验收：`backend/tests/execution-plane.test.ts#portable Machine permits fence stale replicas, enforce a global limit and retain prepared takeover rights`
 
 - 验收：`backend/tests/execution-plane.test.ts#rejecting a prepared takeover returns the same checkpoint and fences the old allocation`
 

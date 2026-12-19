@@ -647,6 +647,148 @@ test("cache hits reauthorize every consumer and eviction retains active input le
   } finally {await rm(root,{recursive:true,force:true,maxRetries:3});}
 });
 
+test("an explicitly approved Machine hands sealed work to a second worker when the first drains",{timeout:45_000},async()=>{
+  const {plane,admin,addNode,close,blob,db}=await setup();
+  try {
+    const primary=await addNode("primary"),replacement=await addNode("replacement");
+    const sourceRef="cas://"+await blob.put(await createZip(new Map([["job.ts",new TextEncoder().encode([
+      "export default async ({input,resume})=>{",
+      " if(!resume){await Bun.sleep(1200);return {checkpoint:{step:1,state:{sum:input.first}}};}",
+      " return {output:resume.state.sum+input.second,state:resume.step};",
+      "};",
+    ].join("\n"))]])));
+    const pure={mode:"pure",sourceDigest:sourceRef.slice(6),entrypoint:"job.ts"};
+    const grant={kind:"service",scope:"business",action:"machine.call",expiresAt:Date.now()+120_000};
+    const {resourceId,version}=await admin("resource-bindings",{...grant,hostId:replacement.hostId,
+      resourceId:"machine-replica:second",replica:{machineId:"sum",...pure}});
+    await admin("resource-bindings",{...grant,hostId:primary.hostId,resourceId:"machine:sum",
+      checkpoint:{...pure,format:"mao.machine/1"},portability:{...pure,replicas:[{resourceId,version}]}});
+    const input={sourceRef,machineId:"sum",callId:"sum",releaseId:"v1",entrypoint:"job.ts",
+      request:{state:null,caller:{businessSystemId:"business"},input:{first:17,second:9}}};
+    const result=plane.runMachine(input);
+    void result.catch(()=>undefined);
+    for(let i=0;i<250&&(await plane.ledger.task("machine:sum"))?.state!=="running";i++) await new Promise(resolve=>setTimeout(resolve,40));
+    const first=(await plane.ledger.task("machine:sum"))!;
+    expect(first).toMatchObject({state:"running",attempt:1,authority:{hostId:primary.hostId}});
+    await admin("hosts/"+primary.hostId+"/drain",{});
+    expect(await result).toEqual({output:26,state:1,products:[]});
+    const last=(await plane.ledger.task("machine:sum"))!;
+    expect(last).toMatchObject({state:"completed",attempt:2,authority:{hostId:replacement.hostId,
+      grants:{"machine:sum":1,[resourceId]:version}},spec:{recoveryClass:"checkpointable"},
+      checkpoint:{sourceAllocationId:first.authority!.allocationId,adoptedBy:last.authority!.allocationId}});
+    expect(last.authority!.fencingToken).toBeGreaterThan(first.authority!.fencingToken);
+    expect(await db.query("SELECT task_id FROM execution_allocations WHERE task_id=?").all(first.spec.taskId)).toHaveLength(2);
+    await expect(plane.ledger.transition(first.authority!,"commit")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await expect(plane.runMachine({...input,hostId:primary.hostId,callId:"pinned"})).rejects.toHaveProperty("code","EXECUTION_WAITING");
+    await expect(plane.runMachine({...input,callId:"external",effects:["read"]})).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await expect(plane.runMachine({...input,callId:"account",requirements:{bindings:["login"]}})).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await expect(plane.runMachine({...input,callId:"other",entrypoint:"other.ts"})).rejects.toHaveProperty("code","EXECUTION_FENCED");
+  } finally {await close();}
+});
+
+test("a pure Machine changes hosts before start and retries a lost run only after explicit evidence",{timeout:45_000},async()=>{
+  const {plane,admin,addNode,nodes,close,blob}=await setup();
+  try {
+    const origin=await addNode("origin"),peer=await addNode("peer");
+    const sourceRef="cas://"+await blob.put(await createZip(new Map([["job.ts",new TextEncoder().encode(
+      "export default async ({input})=>{await Bun.sleep(1200);return {output:input*3}};")]])));
+    const pure={mode:"pure",sourceDigest:sourceRef.slice(6),entrypoint:"job.ts"};
+    const grant={kind:"service",scope:"business",action:"machine.call",expiresAt:Date.now()+120_000};
+    const replica={...grant,hostId:peer.hostId,resourceId:"machine-replica:peer",replica:{machineId:"product",...pure}};
+    const {resourceId,version}=await admin("resource-bindings",replica);
+    const service={...grant,hostId:origin.hostId,resourceId:"machine:product",
+      portability:{...pure,replicas:[{resourceId,version}]}};
+    await expect(admin("resource-bindings",{...service,scope:"unrelated"})).rejects.toThrow("BINDING_CONFLICT");
+    await expect(admin("resource-bindings",{...service,reservation:{hostId:origin.hostId}})).rejects.toThrow("BINDING_CONFLICT");
+    await expect(admin("resource-bindings",{...service,portability:{...pure,replicas:[{resourceId,version:9}]}})).rejects.toThrow("BINDING_CONFLICT");
+    await expect(admin("resource-bindings",{...service,resourceId:"machine:other"})).rejects.toThrow("BINDING_CONFLICT");
+    await admin("resource-bindings",service);
+    const input={sourceRef,machineId:"product",callId:"three",releaseId:"v1",entrypoint:"job.ts",
+      request:{state:null,caller:{businessSystemId:"business"},input:3}};
+    const taskId="machine:three";
+    const result=plane.runMachine(input);
+    void result.catch(()=>undefined);
+    for(let i=0;i<250&&(await plane.ledger.task(taskId))?.state!=="running";i++) await new Promise(resolve=>setTimeout(resolve,40));
+    const first=(await plane.ledger.task(taskId))!;
+    expect(first).toMatchObject({state:"running",authority:{hostId:origin.hostId},spec:{recoveryClass:"migratable"}});
+    await nodes[0].close();
+    for(let i=0;i<250&&(await plane.ledger.task(taskId))?.state!=="result_unknown";i++) await new Promise(resolve=>setTimeout(resolve,40));
+    await plane.tick();
+    expect(await plane.ledger.task(taskId)).toMatchObject({state:"result_unknown",hold:true,attempt:1});
+    const allocationId=first.authority!.allocationId;
+    const proof={allocationId,outcome:"not_applied",evidenceRef:"cas://"+await blob.put(canonicalBytes({allocationId,effects:"none"}))};
+    const path="allocations/"+taskId;
+    await expect(admin(path+"/reconcile",proof)).rejects.toThrow("EXECUTION_FENCED");
+    await admin(path+"/release",{allocationId,outcome:"stopped",evidenceRef:"cas://"+await blob.put(canonicalBytes({allocationId,stopped:true}))});
+    await plane.tick();
+    expect((await plane.ledger.task(taskId))?.state).toBe("result_unknown");
+    await admin(path+"/reconcile",proof);
+    expect(await result).toEqual({output:9,state:null,products:[]});
+    expect(await plane.ledger.task(taskId)).toMatchObject({state:"completed",attempt:2,authority:{hostId:peer.hostId},
+      reconciliation:{allocationId,evidenceRef:proof.evidenceRef}});
+    await expect(admin(path+"/reconcile",proof)).rejects.toThrow("EXECUTION_FENCED");
+    const next=await plane.runMachine({...input,callId:"direct"});
+    expect(next.output).toBe(9);
+    expect(await plane.ledger.task("machine:direct")).toMatchObject({authority:{hostId:peer.hostId},attempt:1});
+  } finally {await close();}
+});
+
+test("portable Machine permits fence stale replicas, enforce a global limit and retain prepared takeover rights",async()=>{
+  const db=openDb(),clock=new FakeClock();
+  const local=new ExecutionLedger({db,clock,hostId:"one",mode:"ha"});
+  const peer=new ExecutionLedger({db,clock,hostId:"two",mode:"ha"});
+  try {
+    await local.start();await peer.start();
+    const pure={mode:"pure",sourceDigest:hash("first"),entrypoint:"job.ts"};
+    const common={kind:"service",scope:"project-1",action:"machine.call",expiresAt:clock.now().getTime()+250_000};
+    const remote={...common,hostId:"two",resourceId:"machine-replica:two",replica:{...pure,machineId:"report"}};
+    const {resourceId,version}=await local.bind(remote);
+    const grant={...common,hostId:"one",resourceId:"machine:report",portability:{...pure,replicas:[{resourceId,version}]}};
+    const service=await local.bind(grant);
+    const portable=(id:string):ExecutionSpec=>({...task(id),machineId:"report",action:"machine.call",serviceGrantVersion:service.version,
+      operation:{kind:"machine",entrypoint:pure.entrypoint},recoveryClass:"migratable",
+      requirements:requirements({bindings:[service.resourceId]},"machine"),placement:{primary:"one",...service.portability!}});
+    await local.submit(portable("first"));
+    await local.dispatch();
+    const old=(await local.task("first"))!.authority!;
+    expect(old.hostId).toBe("one");
+    await local.transition(old,"accept");
+    await local.submit(portable("next"));
+    await local.dispatch();
+    expect((await local.task("next"))?.state).toBe("queued");
+    await local.hostAction("one","drain");
+    clock.advance(61);
+    await peer.heartbeat(peer.localOwner);
+    await peer.recover();
+    await peer.dispatch();
+    const current=(await local.task("first"))!.authority!;
+    expect(current).toMatchObject({hostId:"two",attempt:2});
+    expect(current.fencingToken).toBeGreaterThan(old.fencingToken);
+    await expect(local.transition(old,"start")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await peer.transition(current,"accept");
+    await peer.transition(current,"start");
+    await expect(local.bind({...grant,expectedVersion:1})).rejects.toHaveProperty("code","BINDING_BUSY");
+    await expect(local.bind({...remote,expectedVersion:1})).rejects.toHaveProperty("code","BINDING_BUSY");
+    await local.revoke(resourceId,1);
+    expect(await local.task("first")).toMatchObject({state:"result_unknown",hold:true});
+    await expect(peer.transition(current,"commit")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await peer.stopped(current);
+    await local.bind({...remote,expectedVersion:2});
+    await peer.dispatch();
+    expect((await local.task("next"))?.state).toBe("queued");
+    const fresh=await local.bind({...grant,expectedVersion:1,portability:{...pure,replicas:[{resourceId,version:3}]}});
+    await local.dispatch();
+    expect((await local.task("next"))?.state).toBe("host_bound");
+    const approved={...portable("fresh"),serviceGrantVersion:fresh.version,placement:{primary:"one",...fresh.portability!}};
+    await local.submit(approved);
+    const owner=await enter(peer,"fresh");
+    expect(owner.hostId).toBe("two");
+    await local.revoke(service.resourceId,2);
+    await expect(peer.transition(owner,"commit")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    expect(await local.task("fresh")).toMatchObject({state:"result_unknown",hold:true});
+  }finally{await db.close();}
+});
+
 test("a Bun Machine resumes its sealed application state after worker loss only with explicit reconciliation",{timeout:60_000},async()=>{
   const {plane,admin,root,server,nodes,addNode,close,blob}=await setup();
   const taskId="machine:resume";
