@@ -27,6 +27,7 @@ import { canonicalBytes, digestFile, FakeClock } from "../src/legacy/foundation"
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { CommandLedger } from "../src/management-command";
+import { ResourceManager } from "../src/management-resources";
 import { createForemanConversation } from "../src/foreman-sessions";
 import { executeHostGit } from "../src/host-git";
 import { delegatedHarness } from "../src/host-service";
@@ -1556,6 +1557,46 @@ test("preparation failure cancels and settles distinct Machine downloads before 
     expect(events).toEqual(["accept","settled","failed"]);
     expect((await ledger.task(spec.taskId))!.state).toBe("failed");
   } finally {await db.close();}
+});
+
+test("independent account contention on one host has separate cases and preempts only current blockers",async()=>{
+  const db=openDb(),clock=new FakeClock(),root=await mkdtemp(join(tmpdir(),"mao-competition-"));
+  try {
+    await AsyncBusinessStore.open(db);
+    const ledger:ExecutionLedger=new ExecutionLedger({db,clock,localCapacity:{...localCapacity(),cpu:12,memoryMiB:8192},
+      onConflict:async(target,ids,tx)=>{await resources.contention(target,ids,tx);}});
+    const resources=new ResourceManager(new CommandLedger(db),new LocalBlobProvider(root),{
+      prioritize:(...args)=>ledger.prioritize(...args)});
+    await resources.open();
+    await ledger.start();
+    for(const key of ["a","b"]) {
+      await ledger.bind({resourceId:key,kind:"account",scope:"project-1",action:"cas.verify",limit:1,
+        hostId:"local",expiresAt:clock.now().getTime()+600000});
+      await ledger.submit(task(key+"1",{bindings:[key]}));
+      await enter(ledger,key+"1");
+    }
+    for(const id of ["a2","b2","a3"]) await ledger.submit(task(id,{bindings:[id[0]]}));
+    await ledger.dispatch();
+    const cases=await resources.conflicts();
+    expect(cases).toHaveLength(2);
+    const a=cases.find(item=>item.candidates.includes("a1"))!,b=cases.find(item=>item.candidates.includes("b1"))!;
+    expect(a.candidates.sort()).toEqual(["a1","a2","a3"]);
+    expect(b.candidates.sort()).toEqual(["b1","b2"]);
+    expect(a.sessionId).not.toBe(b.sessionId);
+    const claim=(await resources.claim(a.id,"claim-a")).result;
+    await resources.decide(a.id,{requestId:"decide-a",decision:"prioritize",candidate:"a2",expectedGeneration:claim.generation,token:claim.token});
+    expect((await ledger.task("a1"))?.state).toBe("pausing");
+    expect((await ledger.task("a2"))?.state).toBe("queued");
+    expect((await ledger.task("b1"))?.state).toBe("running");
+    expect((await ledger.task("b2"))?.state).toBe("conflict");
+    // A historical case can contain stale blockers. A task that currently
+    // needs no extra CPU must not preempt another account on that evidence.
+    await ledger.submit(task("c1"));
+    await enter(ledger,"c1");
+    await ledger.prioritize("execution:local","b2",["b1","b2","c1"]);
+    expect((await ledger.task("b1"))?.state).toBe("pausing");
+    expect((await ledger.task("c1"))?.state).toBe("running");
+  } finally {await db.close();await rm(root,{recursive:true,force:true});}
 });
 
 test("arbitration releases live waiters when another contender fails or is cancelled without replaying departed work",async()=>{

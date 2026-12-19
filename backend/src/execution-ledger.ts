@@ -822,9 +822,12 @@ export class ExecutionLedger {
       if (!winner&&!contenders.some(task=>task.state==="conflict")) return;
       requireExecution(winner,"EXECUTION_CONFLICT_CHANGED","获选任务已退出竞争，请选择仍在等待的任务");
       const waiting=winner.state==="conflict";
+      const blockers=new Set<string>();
       if(winner.state!=="completed") {
         const grants=await matchingGrants(tx,hostId,winner.spec);
-        authorize(entry.epoch===tx.epoch&&await liveCaller(tx.db,winner.spec)&&rankHost(entry.host,winner.spec,[],grants,tx.now));
+        const match=rankHost(entry.host,winner.spec,waiting?await activeTasks(tx.db,hostId):[],grants,tx.now);
+        authorize(entry.epoch===tx.epoch&&await liveCaller(tx.db,winner.spec)&&match);
+        for(const id of match.blockers) blockers.add(id);
         if (winner.authority&&winner.state!=="conflict") await this.check(tx,winner.authority);
         if (winner.checkpoint?.format==="mao.machine/1") assertMachineCheckpoint(winner,entry.host,grants);
       }
@@ -833,7 +836,7 @@ export class ExecutionLedger {
           task.state="queued";task.priorityUntil=tx.now+(task===winner?leaseMs*2:leaseMs);
           delete task.waitingFor;
           await saveTask(tx,task);
-        } else if (task!==winner&&waiting&&task.state==="running"&&task.spec.recoveryClass==="checkpointable") {
+        } else if (blockers.has(task.spec.taskId)&&task.state==="running"&&task.spec.recoveryClass==="checkpointable") {
           task.state="pausing";task.priorityUntil=tx.now+leaseMs;await saveTask(tx,task);
         }
       }

@@ -244,7 +244,11 @@ export class ResourceManager {
   }
 
   private async newConflict(db:DB,target:string,ids:string[],baseline:Version[],now:number) {
-    const prior=await db.query<Conflict>("SELECT * FROM management_conflicts WHERE resource_id=? AND state IN ('open','escalated')"+lockSuffix(db)).get(target);
+    const cases=db.query<Conflict>("SELECT * FROM management_conflicts WHERE resource_id=? AND state IN ('open','escalated') ORDER BY id"+lockSuffix(db));
+    // A host may have several independent queues. Only overlapping contenders
+    // can extend an existing execution case. Revisions still share one head.
+    const prior=target.startsWith("execution:")?(await cases.all(target)).find(item=>
+      (JSON.parse(item.candidates) as string[]).some(id=>ids.includes(id))):await cases.get(target);
     const id=prior?.id??randomUuid();
     const candidates:string[]=prior?JSON.parse(prior.candidates):[];
     const added=ids.filter(key=>!candidates.includes(key));
