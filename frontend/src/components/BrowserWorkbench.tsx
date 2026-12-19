@@ -2,7 +2,7 @@ import { tr } from "../translations";
 import { t } from "../i18n";
 import { documentLocale, useLocale } from "../locale";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { WorkbenchConnection, verificationLabel, type BrowserDialog, type Snapshot, type Tab, type Status } from "./workbench-connection";
+import { WorkbenchConnection, browserTabTitle, verificationLabel, type BrowserDialog, type Snapshot, type Tab, type Status } from "./workbench-connection";
 import { api } from "../api";
 import { chromeFramePoint, displayChromeFrame } from "./chrome-projection";
 import "./browser-workbench.css";
@@ -314,7 +314,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
     {status?.state==="ready" && <section className="browser-window">
       <div className="browser-tabs" role="tablist" aria-label={tr(locale, "浏览器标签页")}>
         {workspace.tabs.map(t=>{
-          const path=tabPath(t), title=t.title || (t.url==="about:blank" ? tr(locale, "新标签页") : t.url) || tr(locale, "新标签页");
+          const path=tabPath(t), title=browserTabTitle(t, Boolean(authorizationId), locale);
           return <div className="browser-tab" data-active={activePath===path} key={path} onAuxClick={e=>{if(!authorizationId && e.button===1){e.preventDefault();guarded(()=>close(t));}}}>
             <button role="tab" className="browser-tab-select" aria-selected={activePath===path} title={title} onClick={()=>setSelected(path)}
               onKeyDown={e=>{if(!authorizationId && e.key==="Delete"){e.preventDefault();guarded(()=>close(t));}}}><span className="browser-globe" aria-hidden="true"/><span>{title}</span></button>

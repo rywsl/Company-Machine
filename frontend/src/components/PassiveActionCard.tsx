@@ -162,6 +162,7 @@ export function PassiveActionCard({
   const referenceButton = onAskForeman && (
     <AskForemanButton
       compact
+      title={tr(locale, "引用「{0}」向厂长提要求", display.title)}
       reference={{
         kind: "human_action",
         id: card.id,
