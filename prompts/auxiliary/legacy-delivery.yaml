@@ -1,5 +1,5 @@
 id: operator.legacy-delivery
-version: 1
+version: 2
 metadata:
   role: operator
   name: "工位执行阶段"
@@ -31,3 +31,31 @@ content:
     - Required outputs
     {{ports}}
       Submit with factoryctl submit <port> <path>. If unable to complete, run factoryctl fail "<reason>".
+  ja-JP: |-
+    - 必須の出力
+    {{ports}}
+      factoryctl submit <port> <path> で提出します。完了できない場合は factoryctl fail "<reason>" を実行してください。
+  ko-KR: |-
+    - 필수 출력
+    {{ports}}
+      factoryctl submit <port> <path>로 제출하세요. 완료할 수 없으면 factoryctl fail "<reason>"을 실행하세요.
+  fr-FR: |-
+    - Sorties obligatoires
+    {{ports}}
+      Soumettez avec factoryctl submit <port> <path>. Si vous ne pouvez pas terminer, exécutez factoryctl fail "<reason>".
+  de-DE: |-
+    - Erforderliche Ausgaben
+    {{ports}}
+      Reichen Sie das Ergebnis mit factoryctl submit <port> <path> ein. Falls Sie nicht abschließen können, führen Sie factoryctl fail "<reason>" aus.
+  es-ES: |-
+    - Salidas obligatorias
+    {{ports}}
+      Entrega con factoryctl submit <port> <path>. Si no puedes terminar, ejecuta factoryctl fail "<reason>".
+  pt-BR: |-
+    - Saídas obrigatórias
+    {{ports}}
+      Entregue com factoryctl submit <port> <path>. Se não puder concluir, execute factoryctl fail "<reason>".
+  ru-RU: |-
+    - Обязательные результаты
+    {{ports}}
+      Отправьте через factoryctl submit <port> <path>. Если завершить задачу невозможно, выполните factoryctl fail "<reason>".

@@ -1,5 +1,5 @@
 id: operator.legacy-no-guarantees
-version: 1
+version: 2
 metadata:
   role: operator
   name: "端口无保证声明"
@@ -27,3 +27,17 @@ content:
     （无）
   en-US: |-
     (none)
+  ja-JP: |-
+    （なし）
+  ko-KR: |-
+    (없음)
+  fr-FR: |-
+    (aucune)
+  de-DE: |-
+    (keine)
+  es-ES: |-
+    (ninguna)
+  pt-BR: |-
+    (nenhuma)
+  ru-RU: |-
+    (нет)

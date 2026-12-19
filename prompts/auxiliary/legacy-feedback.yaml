@@ -1,5 +1,5 @@
 id: operator.legacy-feedback
-version: 1
+version: 2
 metadata:
   role: operator
   name: "上次退回意见"
@@ -25,6 +25,27 @@ dependencies:
 content:
   zh-CN: |-
     # 上次退回的反馈（第 {{attempt}} 次尝试）
+    {{feedback}}
+  ja-JP: |-
+    # 前回のフィードバック（試行 {{attempt}}）
+    {{feedback}}
+  ko-KR: |-
+    # 이전 피드백(시도 {{attempt}})
+    {{feedback}}
+  fr-FR: |-
+    # Retour précédent (tentative {{attempt}})
+    {{feedback}}
+  de-DE: |-
+    # Vorherige Rückmeldung (Versuch {{attempt}})
+    {{feedback}}
+  es-ES: |-
+    # Comentarios anteriores (intento {{attempt}})
+    {{feedback}}
+  pt-BR: |-
+    # Feedback anterior (tentativa {{attempt}})
+    {{feedback}}
+  ru-RU: |-
+    # Предыдущий отзыв (попытка {{attempt}})
     {{feedback}}
   en-US: |-
     # Previous feedback (attempt {{attempt}})

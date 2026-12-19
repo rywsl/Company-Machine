@@ -1,5 +1,5 @@
 id: operator.legacy-no-ports
-version: 1
+version: 2
 metadata:
   role: operator
   name: "工位无输出端口"
@@ -27,3 +27,17 @@ content:
     （本工位没有输出端口）
   en-US: |-
     (This station has no output ports.)
+  ja-JP: |-
+    （この作業ステーションには出力ポートがありません。）
+  ko-KR: |-
+    (이 작업대에는 출력 포트가 없습니다.)
+  fr-FR: |-
+    (Ce poste n’a aucun port de sortie.)
+  de-DE: |-
+    (Diese Arbeitsstation hat keine Ausgabeports.)
+  es-ES: |-
+    (Esta estación no tiene puertos de salida.)
+  pt-BR: |-
+    (Esta estação não tem portas de saída.)
+  ru-RU: |-
+    (У этого рабочего места нет выходных портов.)

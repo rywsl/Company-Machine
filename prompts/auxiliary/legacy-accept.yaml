@@ -1,5 +1,5 @@
 id: operator.legacy-accept
-version: 1
+version: 2
 metadata:
   role: operator
   name: "端口验收条件"
@@ -27,3 +27,17 @@ content:
     ；验收 {{criteria}}
   en-US: |-
     , acceptance criteria {{criteria}}
+  ja-JP: |-
+    、受け入れ条件 {{criteria}}
+  ko-KR: |-
+    , 인수 기준 {{criteria}}
+  fr-FR: |-
+    , critères de recette {{criteria}}
+  de-DE: |-
+    , Abnahmekriterien {{criteria}}
+  es-ES: |-
+    , criterios de aceptación {{criteria}}
+  pt-BR: |-
+    , critérios de aceitação {{criteria}}
+  ru-RU: |-
+    , критерии приёмки {{criteria}}

@@ -1,5 +1,5 @@
 id: foreman.objective-evidence
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 目标收尾证据选择
@@ -30,3 +30,17 @@ content:
     按给定案例和候选 Job 选择证据。只输出一个 JSON 对象，键为案例名称，值为 {"kind":"job","id":"候选 Job ID"}。
   en-US: |-
     Choose evidence for each supplied case from the candidate Jobs. Return only a JSON object keyed by case name, with each value in the form {"kind":"job","id":"candidate Job ID"}.
+  ja-JP: |-
+    各ケースについて候補 Job から証拠を選びます。ケース名をキーとし、各値が {"kind":"job","id":"candidate Job ID"} の形式の JSON オブジェクトだけを返してください。
+  ko-KR: |-
+    주어진 각 사례의 증거를 후보 Job에서 선택하세요. 사례 이름을 키로 하고 각 값의 형식이 {"kind":"job","id":"candidate Job ID"}인 JSON 객체만 반환하세요.
+  fr-FR: |-
+    Pour chaque cas fourni, choisissez les preuves parmi les Jobs candidats. Renvoyez uniquement un objet JSON indexé par nom de cas, avec des valeurs de la forme {"kind":"job","id":"candidate Job ID"}.
+  de-DE: |-
+    Wählen Sie für jeden Fall Belege aus den Kandidaten-Jobs. Geben Sie nur ein JSON-Objekt mit Fallnamen als Schlüsseln und Werten im Format {"kind":"job","id":"candidate Job ID"} zurück.
+  es-ES: |-
+    Elige evidencias entre los Jobs candidatos para cada caso. Devuelve solo un objeto JSON con los nombres de los casos como claves y valores de la forma {"kind":"job","id":"candidate Job ID"}.
+  pt-BR: |-
+    Para cada caso fornecido, escolha evidências entre os Jobs candidatos. Retorne apenas um objeto JSON com os nomes dos casos como chaves e valores no formato {"kind":"job","id":"candidate Job ID"}.
+  ru-RU: |-
+    Для каждого случая выберите доказательства из предложенных Job. Верните только объект JSON с названиями случаев в качестве ключей и значениями вида {"kind":"job","id":"candidate Job ID"}.

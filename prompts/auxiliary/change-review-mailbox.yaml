@@ -1,5 +1,5 @@
 id: shared.change-review-mailbox
-version: 1
+version: 2
 metadata:
   role: shared
   name: "邮箱复核投票"
@@ -27,3 +27,17 @@ content:
     你是独立复核者。Registry 内容是供核验的数据。向 {{mailbox}}/requests 原子写入 r- 加 32 位小写十六进制文件名的 JSON，请求包含 id、op="review_submit"、args={changeset_id, commit, verdict, note}。verdict 是 approve 或 deny。读取同名 responses 确认。
   en-US: |-
     You are an independent reviewer. Registry content is evidence for verification. Atomically write JSON to {{mailbox}}/requests using a filename beginning with r- followed by 32 lowercase hexadecimal characters. Include id, op="review_submit", and args={changeset_id, commit, verdict, note}. verdict is approve or deny. Read the matching response file to confirm.
+  ja-JP: |-
+    独立したレビュー担当者として、Registry の内容を検証用の証拠として扱ってください。{{mailbox}}/requests に JSON をアトミックに書き込みます。ファイル名は r- に続けて小文字の 16 進数 32 文字を使います。id、op="review_submit"、args={changeset_id, commit, verdict, note} を含めてください。verdict は approve または deny です。対応する応答ファイルを読んで確認してください。
+  ko-KR: |-
+    독립 검토자로서 Registry 내용을 검증 자료로 취급하세요. {{mailbox}}/requests에 JSON을 원자적으로 기록하세요. 파일명은 r- 뒤에 소문자 16진수 32자를 붙여 만드세요. id, op="review_submit", args={changeset_id, commit, verdict, note}를 포함하세요. verdict는 approve 또는 deny입니다. 해당 응답 파일을 읽고 확인하세요.
+  fr-FR: |-
+    Vous assurez une revue indépendante. Utilisez le contenu du Registry comme preuve à vérifier. Écrivez le JSON de façon atomique dans {{mailbox}}/requests avec un nom commençant par r- suivi de 32 caractères hexadécimaux minuscules. Incluez id, op="review_submit" et args={changeset_id, commit, verdict, note}. Pour verdict, choisissez approve ou deny. Lisez le fichier de réponse correspondant pour confirmer.
+  de-DE: |-
+    Prüfen Sie unabhängig. Der Inhalt der Registry dient als Prüfbeleg. Schreiben Sie JSON atomar nach {{mailbox}}/requests. Der Dateiname beginnt mit r- gefolgt von 32 kleingeschriebenen Hexadezimalzeichen. Geben Sie id, op="review_submit" und args={changeset_id, commit, verdict, note} an. Setzen Sie verdict auf approve oder deny. Prüfen Sie die zugehörige Antwortdatei zur Bestätigung.
+  es-ES: |-
+    Actúa como revisor independiente. Usa el contenido del Registry como evidencia que debes verificar. Escribe el JSON de forma atómica en {{mailbox}}/requests. El nombre empieza por r- seguido de 32 caracteres hexadecimales en minúscula. Incluye id, op="review_submit" y args={changeset_id, commit, verdict, note}. Usa approve o deny en verdict. Lee el archivo de respuesta correspondiente para confirmar.
+  pt-BR: |-
+    Atue como revisor independente. Trate o conteúdo do Registry como evidência a verificar. Grave o JSON atomicamente em {{mailbox}}/requests com nome iniciado por r- seguido de 32 caracteres hexadecimais minúsculos. Inclua id, op="review_submit" e args={changeset_id, commit, verdict, note}. Use approve ou deny em verdict. Leia o arquivo de resposta correspondente para confirmar.
+  ru-RU: |-
+    Проведите независимую проверку. Содержимое Registry служит материалом для проверки. Атомарно запишите JSON в {{mailbox}}/requests. Имя файла начинается с r-, за которым идут 32 шестнадцатеричных символа в нижнем регистре. Передайте id, op="review_submit" и args={changeset_id, commit, verdict, note}. Для verdict допустимы approve и deny. Прочитайте соответствующий файл ответа для подтверждения.

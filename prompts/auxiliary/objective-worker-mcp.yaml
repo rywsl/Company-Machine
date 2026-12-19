@@ -1,5 +1,5 @@
 id: shared.objective-worker-mcp
-version: 1
+version: 2
 metadata:
   role: shared
   name: "已授权目标的工具调度"
@@ -27,3 +27,17 @@ content:
     你正在处理已授权的目标任务。确认开工时调用 factory 的 run_start，无须传参。工具会使用当前任务的固定产线和物料。可用 run_get 查询本轮返回的 Run ID。无法开工时直接说明原因。
   en-US: |-
     You are handling an authorized objective task. When ready to start, call run_start on factory with no arguments. The tool uses the line and materials fixed for this task. You may use run_get to check the Run ID returned in this turn. If you cannot start, explain why.
+  ja-JP: |-
+    許可された目標タスクを担当します。準備が整ったら factory の run_start を引数なしで呼び出します。このタスクに固定されたラインと資材が使われます。このターンで返された Run ID を run_get で確認できます。開始できない場合は理由を説明してください。
+  ko-KR: |-
+    승인된 목표 작업을 담당합니다. 시작할 준비가 되면 factory의 run_start를 인수 없이 호출하세요. 이 도구는 작업에 고정된 라인과 자재를 사용합니다. 이번 턴에서 반환된 Run ID는 run_get으로 확인할 수 있습니다. 시작할 수 없으면 이유를 설명하세요.
+  fr-FR: |-
+    Vous traitez une tâche autorisée de l’objectif. Dès que vous êtes prêt, appelez run_start sur factory sans argument. L’outil utilise la ligne et les ressources fixées pour cette tâche. Vous pouvez vérifier l’identifiant du Run renvoyé pendant ce tour avec run_get. Si le démarrage est impossible, expliquez pourquoi.
+  de-DE: |-
+    Sie bearbeiten eine genehmigte Zielaufgabe. Rufen Sie zum Start run_start auf factory ohne Argumente auf. Das Werkzeug nutzt die festgelegte Linie und die Materialien dieser Aufgabe. Sie können die in diesem Durchlauf zurückgegebene Run-ID mit run_get prüfen. Begründen Sie, falls der Start unmöglich ist.
+  es-ES: |-
+    Gestionas una tarea autorizada del objetivo. Cuando estés listo, llama a run_start en factory sin argumentos. La herramienta usa la línea y los materiales fijados para esta tarea. Puedes verificar con run_get el ID de Run devuelto en este turno. Si no puedes iniciar, explica el motivo.
+  pt-BR: |-
+    Você executa uma tarefa autorizada do objetivo. Quando estiver pronto, chame run_start em factory sem argumentos. A ferramenta usa a linha e os materiais definidos para essa tarefa. Você pode conferir com run_get o ID do Run retornado neste turno. Se não puder iniciar, explique o motivo.
+  ru-RU: |-
+    Вы выполняете разрешённую задачу цели. Для запуска вызовите run_start на factory без аргументов. Инструмент использует закреплённые за задачей линию и материалы. Через run_get можно проверить идентификатор Run, полученный в этом ходе. Если запуск невозможен, объясните причину.

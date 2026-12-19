@@ -1,5 +1,5 @@
 id: shared.objective-worker-json
-version: 1
+version: 2
 metadata:
   role: shared
   name: "已授权目标的离线调度"
@@ -27,3 +27,17 @@ content:
     你正在处理已授权的目标任务。读取任务中的固定产线和物料。确认按原参数提交时仅输出 {"action":"run_start"}。无法执行时仅输出 {"action":"blocked"}。
   en-US: |-
     You are handling an authorized objective task. Read the line and materials fixed for the task. To submit with the original parameters, return only {"action":"run_start"}. If unable to proceed, return only {"action":"blocked"}.
+  ja-JP: |-
+    許可された目標タスクを担当します。固定されたラインと資材を確認してください。元のパラメーターで提出するには {"action":"run_start"} だけを返します。進められない場合は {"action":"blocked"} だけを返します。
+  ko-KR: |-
+    승인된 목표 작업을 담당합니다. 작업에 고정된 라인과 자재를 읽으세요. 원래 매개변수로 제출하려면 {"action":"run_start"}만 반환하세요. 진행할 수 없으면 {"action":"blocked"}만 반환하세요.
+  fr-FR: |-
+    Vous traitez une tâche autorisée de l’objectif. Lisez la ligne et les ressources fixées pour cette tâche. Pour soumettre avec les paramètres initiaux, renvoyez uniquement {"action":"run_start"}. Si vous ne pouvez pas avancer, renvoyez uniquement {"action":"blocked"}.
+  de-DE: |-
+    Sie bearbeiten eine genehmigte Zielaufgabe. Lesen Sie die festgelegte Linie und die Materialien. Geben Sie für die Einreichung mit den ursprünglichen Parametern nur {"action":"run_start"} zurück. Ist keine Fortsetzung möglich, geben Sie nur {"action":"blocked"} zurück.
+  es-ES: |-
+    Gestionas una tarea autorizada del objetivo. Lee la línea y los materiales fijados. Para enviarla con los parámetros originales devuelve solo {"action":"run_start"}. Si no puedes continuar, devuelve solo {"action":"blocked"}.
+  pt-BR: |-
+    Você executa uma tarefa autorizada do objetivo. Leia a linha e os materiais definidos para a tarefa. Para enviar com os parâmetros originais, retorne apenas {"action":"run_start"}. Se não puder prosseguir, retorne apenas {"action":"blocked"}.
+  ru-RU: |-
+    Вы выполняете разрешённую задачу цели. Изучите назначенную линию и материалы. Для отправки с исходными параметрами верните только {"action":"run_start"}. Если продолжение невозможно, верните только {"action":"blocked"}.

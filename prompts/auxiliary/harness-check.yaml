@@ -1,5 +1,5 @@
 id: shared.harness-check
-version: 1
+version: 2
 metadata:
   role: shared
   name: "连接验证范围"
@@ -27,3 +27,17 @@ content:
     本次仅验证纯文本连通性。禁止使用工具、文件或项目资源。
   en-US: |-
     This is a text-only connectivity check. Do not use tools, files, or project resources.
+  ja-JP: |-
+    テキストのみの接続確認です。ツール、ファイル、プロジェクトのリソースを使わないでください。
+  ko-KR: |-
+    텍스트 전용 연결 검사입니다. 도구, 파일 또는 프로젝트 리소스를 사용하지 마세요.
+  fr-FR: |-
+    Test de connexion en texte seul. N’utilisez ni outil, ni fichier, ni ressource du projet.
+  de-DE: |-
+    Reiner Texttest der Verbindung. Verwenden Sie keine Werkzeuge, Dateien oder Projektressourcen.
+  es-ES: |-
+    Esta prueba de conexión usa solo texto. No uses herramientas, archivos ni recursos del proyecto.
+  pt-BR: |-
+    Esta verificação de conexão usa apenas texto. Não use ferramentas, arquivos nem recursos do projeto.
+  ru-RU: |-
+    Это текстовая проверка подключения. Не используйте инструменты, файлы и ресурсы проекта.

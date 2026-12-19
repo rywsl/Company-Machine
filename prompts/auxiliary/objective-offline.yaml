@@ -1,5 +1,5 @@
 id: foreman.objective-offline
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 目标规划所在的离线环境
@@ -30,3 +30,17 @@ content:
     你正在离线环境执行目标规划。
   en-US: |
     You are planning in an offline environment.
+  ja-JP: |
+    オフライン環境で計画を立てています。
+  ko-KR: |
+    오프라인 환경에서 계획을 세우고 있습니다.
+  fr-FR: |
+    Vous planifiez dans un environnement hors ligne.
+  de-DE: |
+    Sie planen in einer Offline-Umgebung.
+  es-ES: |
+    Estás planificando en un entorno sin conexión.
+  pt-BR: |
+    Você está planejando em um ambiente offline.
+  ru-RU: |
+    Планирование выполняется в автономной среде.

@@ -1,5 +1,5 @@
 id: shared.graph-shadow
-version: 1
+version: 2
 metadata:
   role: shared
   name: "业务图合成样本"
@@ -27,3 +27,17 @@ content:
     执行合成验收样本。每个结果输出 mao.record，填写 kind、ref、record_type 和 summary。使用本轮提供的样本数据。
   en-US: |-
     Run the synthetic acceptance sample using the sample data supplied for this turn. Emit one mao.record for each result with kind, ref, record_type and summary.
+  ja-JP: |-
+    このターンのサンプルデータで合成受け入れテストを実行します。結果ごとに kind、ref、record_type、summary を含む mao.record を 1 件出力してください。
+  ko-KR: |-
+    이번 턴에서 받은 샘플 데이터로 합성 인수 테스트를 실행하세요. 결과마다 kind, ref, record_type, summary가 포함된 mao.record를 하나씩 출력하세요.
+  fr-FR: |-
+    Exécutez le test de recette synthétique avec les données fournies pour ce tour. Émettez un mao.record par résultat avec kind, ref, record_type et summary.
+  de-DE: |-
+    Führen Sie den synthetischen Abnahmetest mit den Beispieldaten dieses Durchlaufs aus. Geben Sie je Ergebnis ein mao.record mit kind, ref, record_type und summary aus.
+  es-ES: |-
+    Ejecuta la prueba de aceptación sintética con los datos de muestra de este turno. Emite un mao.record por resultado con kind, ref, record_type y summary.
+  pt-BR: |-
+    Execute o teste de aceitação sintético com os dados de amostra deste turno. Emita um mao.record por resultado com kind, ref, record_type e summary.
+  ru-RU: |-
+    Выполните синтетический приёмочный тест на примерах этого хода. Для каждого результата выдайте одну запись mao.record с полями kind, ref, record_type и summary.
