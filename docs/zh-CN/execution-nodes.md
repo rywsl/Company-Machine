@@ -178,7 +178,9 @@ export default function run({ input, resume }) {
 
 该节点仅使用其身份目录下 `browser/` 中已有的专用 MAO 档案。不要把个人 Chrome 目录、正在由其他进程使用的档案或任何密钥写入配置。检查会使用本机 Chrome 打开指定页面，按需准备浏览器驱动。请仅选择打开即只读的页面。网址不能带查询参数、片段或登录信息。标记使用单个元素 ID 和精确的可见文字。检查时不执行登录或交互操作。
 
-登记后启动节点，在管理端为同一资源建立 `kind` 为 `browser`、`action` 为 `browser.check` 的限时授权。向 `POST /api/v1/resource-bindings/browser:shop/check` 提交 `{"scope":"studio","requestId":"check-01","expectedVersion":1}`，请按实际绑定填写版本。使用新的请求 ID 发起新的检查。结果仅含 `state`。标记匹配为 `verified`，缺少本机账号档案为 `missing`，页面跳转、遇到验证、标记不符或浏览器不可用时为 `unknown`。这项检查无法证明账号具备特定业务操作权限。
+登记后启动节点，在「绑定资源」选择对应的业务范围和浏览器账号。「资源标识」仅列出设备所有者为该业务登记的浏览器资源。使用 API 时，从 `GET /api/v1/hosts` 的该主机 `capability.ownerResources` 找到对应条目，连同原样的 `ownerVersion` 建立 `kind` 为 `browser`、`action` 为 `browser.check` 的限时授权。删除本机条目或设置 `"enabled": false` 可停止后续使用。等待下次心跳或重新连接后刷新列表。更换账号、网址或标记后，管理员须重新核对并授权。
+
+向 `POST /api/v1/resource-bindings/browser:shop/check` 提交 `{"scope":"studio","requestId":"check-01","expectedVersion":1}`，请按实际绑定填写版本。使用新的请求 ID 发起新的检查。结果仅含 `state`。标记匹配为 `verified`，缺少本机账号档案为 `missing`，页面跳转、遇到验证、标记不符或浏览器不可用时为 `unknown`。这项检查无法证明账号具备特定业务操作权限。
 
 ## 限时离线核验
 

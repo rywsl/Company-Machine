@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -73,7 +73,9 @@ test("execution hosts authenticate invitations once and fence replaced connectio
     await expect(ledger.heartbeat(old.owner)).rejects.toHaveProperty("code","EXECUTION_FENCED");
     expect(await ledger.authenticate(hostId,connected.access)).toEqual(connected.owner);
     await expect(ledger.heartbeat(connected.owner)).rejects.toHaveProperty("code","EXECUTION_FENCED");
-    await ledger.bind({resourceId:"browser-1",hostId,scope:"project-1",action:"cas.verify",kind:"browser",expiresAt:clock.now().getTime()+20000});
+    const unregistered={resourceId:"browser-1",hostId,scope:"project-1",action:"cas.verify",kind:"browser",expiresAt:clock.now().getTime()+20000};
+    await expect(ledger.bind(unregistered)).rejects.toHaveProperty("code","HOST_OWNER_REQUIRED");
+    await ledger.bind({...unregistered,kind:"account"});
     await ledger.submit(task("task1",{bindings:["browser-1"]}));
     await ledger.dispatch();
     expect((await ledger.task("task1"))?.state).toBe("queued");
@@ -155,6 +157,7 @@ test("execution expiry and authority epochs fence old workers before retry or ou
 });
 
 async function setup(dropResult=false,uploads?:string[],breakAfterStart=false) {
+  const downloads:string[]=[];
   const db=openDb(),root=await mkdtemp(join(tmpdir(),"mao-execution-")),blob=new LocalBlobProvider(join(root,"cas"));
   const plane=new ExecutionPlane({db,blob,root,mode:"distributed"});
   await plane.start();
@@ -171,6 +174,7 @@ async function setup(dropResult=false,uploads?:string[],breakAfterStart=false) {
     async fetch(request,listener) {
       if(new URL(request.url).pathname==="/api/node/v1/socket") return plane.upgrade(request,listener);
       if(new URL(request.url).pathname.startsWith("/api/node/v1/")) {
+        if(new URL(request.url).pathname.startsWith("/api/node/v1/objects/")) downloads.push(request.url);
         const response=await plane.node(request);
         const part=/^\/api\/node\/v1\/uploads\/(.+)$/.exec(new URL(request.url).pathname);
         if(uploads&&part&&response.ok) {
@@ -228,7 +232,7 @@ async function setup(dropResult=false,uploads?:string[],breakAfterStart=false) {
     await db.close();
     await rm(root,{recursive:true,force:true,maxRetries:4});
   };
-  return {db,root,blob,plane,server,admin,addNode,addProcess,close,nodes};
+  return {db,root,blob,plane,server,admin,addNode,addProcess,close,nodes,downloads};
 }
 
 test("host checks use local approved targets and return only validated Git or browser evidence",{timeout:35_000},async()=>{
@@ -251,6 +255,8 @@ test("host checks use local approved targets and return only validated Git or br
     await admin("hosts/"+hostId+"/approve",{});
     const policy={hostId,enabled:true,scope:"biz",account:"git",login:"ssh-agent",branch:"main",url:"ssh://git@forge.invalid/team/repo.git"};
     await Bun.write(join(folder,"git.json"),JSON.stringify({repository:policy}));
+    await Bun.write(join(folder,"browser.json"),JSON.stringify({account:{hostId,scope:"biz",accountId:"owner",
+      target:"https://example.test/shop",marker:{selector:"#owner",text:"Only owner"}}}));
     const context={root:folder,resourceId:"repository",hostId,scope:"biz"};
     const inspect=(input:unknown)=>executeHostGit(input,new AbortController().signal,context,async()=>{throw Error("must not be called");});
     await expect(inspect({operation:"git.read",url:"https://other.invalid/team/repo"})).rejects.toHaveProperty("code","EXECUTION_INVALID");
@@ -258,7 +264,14 @@ test("host checks use local approved targets and return only validated Git or br
     for(const kind of ["git","browser"]) {
       const resourceId=kind==="git"?"repository":"account";
       const action=kind==="git"?"git.read":"browser.check";
-      const grant=await admin("resource-bindings",{hostId,scope:"biz",resourceId,kind,action,expiresAt:Date.now()+60000});
+      const host=(await admin("hosts")).items.find((h:{hostId:string})=>h.hostId===hostId);
+      const owner=host.capability.ownerResources.find((r:{resourceId:string})=>r.resourceId===resourceId);
+      expect(Object.keys(owner).sort()).toEqual(["action","ownerVersion","resourceId","scope"]);
+      const bind={hostId,scope:"biz",resourceId,kind,action,expiresAt:Date.now()+60000,ownerVersion:owner.ownerVersion};
+      for(const bad of [{ownerVersion:undefined},{ownerVersion:hash("stale")},{scope:"other"},{resourceId:"other"},{action:"other"}])
+        await expect(admin("resource-bindings",{...bind,...bad})).rejects.toThrow("HOST_OWNER_REQUIRED");
+      const grant=await admin("resource-bindings",bind);
+      await expect(admin("resource-bindings",bind)).rejects.toThrow("BINDING_CONFLICT");
       const call=(input:object)=>admin("resource-bindings/"+resourceId+"/check",{scope:"biz",requestId:"check1",expectedVersion:grant.version,...input});
       await expect(call({scope:"other"})).rejects.toThrow();
       await expect(call({expectedVersion:grant.version+1})).rejects.toThrow();
@@ -275,7 +288,7 @@ test("host checks use local approved targets and return only validated Git or br
 });
 
 test("a delegated Foreman turn follows its original host and claim through the outbound worker protocol",{timeout:35_000},async()=>{
-  const {db,plane,root,admin,server,nodes,close}=await setup();
+  const {db,plane,root,admin,server,nodes,close,downloads}=await setup();
   try {
     const store=await AsyncBusinessStore.open(db);
     const sessionId=await createForemanConversation(db,store.timestamp(),"Remote");
@@ -292,10 +305,18 @@ test("a delegated Foreman turn follows its original host and claim through the o
     nodes.push(node);
     const {hostId}=await node.pair((await admin("hosts/invitations",{})).invitation);
     await admin("hosts/"+hostId+"/approve",{});
+    const folder=join(root,"trusted"),profile=join(folder,"harness-profiles","dedicated");
+    await mkdir(profile,{recursive:true});
+    await writeFile(join(profile,".credentials.json"),"synthetic",{mode:0o600});
+    const localPolicy=(enabled:boolean)=>Bun.write(join(folder,"harness.json"),JSON.stringify({[resourceId]:{
+      hostId,enabled,scope:"factory",profile:"dedicated",model:"synthetic",runtime:"claude-code"}}));
+    await localPolicy(true);
     await node.start();
     const {hasRemoteHarness,remoteHarness}=delegatedHarness(async()=>plane);
     expect(await hasRemoteHarness(sessionId)).toBe(false);
-    const grant=await admin("resource-bindings",{kind:"harness",resourceId,hostId,scope:"factory",action:"harness.chat",
+    const host=(await plane.ledger.hosts()).find(h=>h.hostId===hostId)!;
+    const [{ownerVersion}]=host.capability.ownerResources!;
+    const grant=await admin("resource-bindings",{kind:"harness",resourceId,hostId,scope:"factory",action:"harness.chat",ownerVersion,
       limit:1,expiresAt:Date.now()+300_000});
     const turnId=(await store.enqueueForemanTalk({body:"requested",metadata:{foreman_session_id:sessionId}})).envelope.id;
     const claimToken="private-turn-claim";
@@ -311,6 +332,13 @@ test("a delegated Foreman turn follows its original host and claim through the o
     expect((await plane.ledger.tasks())[0].authority?.hostId).toBe(hostId);
     expect(JSON.stringify(await plane.ledger.tasks())).not.toContain(claimToken);
     await expect(remoteHarness({...request,prompt:"other"})).rejects.toHaveProperty("code","EXECUTION_INTENT_CONFLICT");
+    const count=downloads.length;
+    await localPolicy(false);
+    await store.replyForemanMessage(turnId,"done",{},claimToken,"no_change");
+    const next=(await store.enqueueForemanTalk({body:"private",metadata:{foreman_session_id:sessionId}})).envelope.id;
+    await store.claimForemanMessage(next,claimToken);
+    await expect(remoteHarness({...request,turnId:next,prompt:"private"})).rejects.toHaveProperty("code","HOST_SERVICE_INCOMPLETE");
+    expect(downloads.length).toBe(count);
     await admin("resource-bindings/"+encodeURIComponent(resourceId)+"/revoke",{expectedVersion:grant.version});
     expect(await hasRemoteHarness(sessionId)).toBe(true);
     await expect(remoteHarness(request)).rejects.toHaveProperty("code","EXECUTION_FENCED");

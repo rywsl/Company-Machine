@@ -11,6 +11,8 @@
 - 实现：`backend/src/execution-model.ts#requirements`
 - 实现：`backend/src/execution-plane.ts#ExecutionPlane`
 - 实现：`backend/src/execution-node.ts#ExecutionNode`
+- 实现：`backend/src/owner-resources.ts#OwnerResources`
+- 实现：`backend/src/execution-model.ts#ownerMatches`
 - 实现：`backend/src/execution-worker.ts#ExecutionWorker`
 - 实现：`backend/src/execution-offline.ts#OfflineWindow`
 - 实现：`backend/src/execution-offline.ts#OfflineJournal`
@@ -36,6 +38,8 @@
 执行端独立使用 `/api/node/v1/`。配对、签名挑战、认证和对象走 HTTPS，节点主动建立 `mao.execution/1` 的 WSS 控制连接。节点不需要对外开放端口。默认控制帧最多 256 KiB。回环连接允许本机测试使用 HTTP。
 
 ## 4. 数据格式
+
+远程 Git、浏览器和 Harness 通过签名的连接挑战及绑定连接代次、帧序号的心跳上报 `capability.ownerResources`。每台主机最多上报 128 条，字段限定为逻辑资源 ID、业务范围、动作和设备本地生成的登记版本。主机本地账号、地址、登录目录和标记留在设备。登记缺失、重复或无效时不开放该资源。绑定须携带登记版本，重复绑定还要核验原授权版本。变更和撤回在同步时使旧授权失效。调度、任务领取、输入下载和结果提交复核登记与绑定。执行端在获取输入前、开始前后及输出前重新核对本机规则，具名会话额外核对项目、模型及运行时。历史回执仅用于同一请求的重放。
 
 `execution_hosts` 记录主机、公钥、连接与启动代次，`execution_invites` 仅存邀请摘要及有效期。`execution_bindings` 保存资源授权，限定主机、业务范围、动作、并发槽、到期时间和版本。`execution_tasks` 保存当前状态，`execution_allocations` 保留各次领取的代次、设备、检查点和执行结果引用。任务身份与领取代次分离。
 
@@ -86,6 +90,7 @@
 - 验收：`backend/tests/execution-plane.test.ts#a disconnected pure verification journals local evidence and only the new owner may complete after reconnect`
 
 - 验收：`backend/tests/execution-plane.test.ts#host checks use local approved targets and return only validated Git or browser evidence`
+- 验收：`backend/tests/host-browser.test.ts#a browser health request crosses the node channel without disclosing the local account or target`
 - 验收：`backend/tests/execution-plane.test.ts#a delegated Foreman turn follows its original host and claim through the outbound worker protocol`
 
 - 验收：`backend/tests/execution-plane.test.ts#execution hosts authenticate invitations once and fence replaced connections and revoked grants`

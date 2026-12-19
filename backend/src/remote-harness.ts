@@ -56,9 +56,19 @@ function approvedProfile(input: ChatInput,opts: Worker) {
   if (!object(config) || !Object.hasOwn(config,opts.resourceId)) return deny();
   const row=config[opts.resourceId];
   const scope=input.businessSystemId??"factory";
+  const approval=approvedHarness(row,{...opts,root,scope});
+  if (opts.scope!==undefined && opts.scope!==scope || approval.projectId!==input.projectId
+    || approval.runtime!==input.runtime || approval.model!==input.model) return deny();
+  return {profile:approval.profile,root};
+}
+
+export function approvedHarness(row:unknown,opts:Worker) {
+  const {root}=opts;
   if (!object(row) || Object.keys(row).some(key=>!approvedKeys.includes(key))
-    || row.enabled!==true || row.hostId!==opts.hostId || row.scope!==scope || opts.scope!==undefined && opts.scope!==scope
-    || row.projectId!==input.projectId || row.runtime!==input.runtime || row.model!==input.model
+    || !/^harness:fs-[0-9a-f-]{36}$/.test(opts.resourceId)
+    || row.enabled!==true || row.hostId!==opts.hostId || row.scope!==opts.scope
+    || row.projectId!==undefined && (typeof row.projectId!=="string" || !scopeId.test(row.projectId))
+    || row.runtime!=="claude-code" || typeof row.model!=="string" || !/^[a-zA-Z0-9][\w.-]{0,127}$/.test(row.model)
     || typeof row.profile!=="string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(row.profile)) return deny();
   const profile=join(root,"harness-profiles",row.profile);
   if (!lstatSync(profile).isDirectory() || realpathSync(profile)!==profile) return deny();
@@ -68,7 +78,7 @@ function approvedProfile(input: ChatInput,opts: Worker) {
   const stat=lstatSync(login);
   if (!stat.isFile() || stat.size===0 || realpathSync(login)!==login || stat.nlink!==1 ||
     process.platform!=="win32" && (stat.mode&0o077)!==0) return deny();
-  return {profile,root};
+  return {profile,projectId:row.projectId,runtime:row.runtime,model:row.model};
 }
 
 async function limitedOutput(stream: ReadableStream<Uint8Array>,capture: boolean) {

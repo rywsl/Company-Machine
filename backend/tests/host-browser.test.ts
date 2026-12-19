@@ -35,7 +35,7 @@ test("host browser checks require owner approval and allow neither arbitrary tar
     }
     const abort=new AbortController();abort.abort();
     await expect(executeHostBrowser({operation:"browser.check"},abort.signal,ctx)).rejects.toThrow();
-    const op={service:"browser" as const,kind:"host" as const,resourceId:ctx.resourceId,grantVersion:1};
+    const op={service:"browser" as const,kind:"host" as const,resourceId:ctx.resourceId,grantVersion:1,ownerVersion:"synthetic"};
     expect(hostResult(op,canonicalBytes({state:"verified"}))).toEqual({state:"verified"});
     expect(()=>hostResult(op,canonicalBytes({state:"verified",title:"synthetic"}))).toThrow();
   } finally {await rm(root,{recursive:true,force:true,maxRetries:3});}
@@ -95,8 +95,12 @@ test("a browser health request crosses the node channel without disclosing the l
     await writeFile(join(root,"worker","browser.json"),JSON.stringify({[resourceId]:{hostId,scope,accountId:"own-account",
       target:"https://example.test/approved",marker:{selector:"#owner",text:"Synthetic owner"}}}));
     active=new ExecutionNode({root:join(root,"worker"),address:server.url.origin});
-    await active.start();
-    const grant=await plane.ledger.bind({hostId,scope,resourceId,action:"browser.check",kind:"browser",expiresAt:Date.now()+60000});
+    const owner=await active.start();
+    const host=(await plane.ledger.hosts()).find(h=>h.hostId===hostId)!;
+    const [{ownerVersion}]=host.capability.ownerResources!;
+    await expect(plane.ledger.heartbeat(owner,{...host.capability,ownerResources:[]},
+      {sequence:1,signature:"unsigned"})).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    const grant=await plane.ledger.bind({hostId,scope,resourceId,ownerVersion,action:"browser.check",kind:"browser",expiresAt:Date.now()+60000});
     const check=(extra:object={})=>plane.admin(new Request(new URL("/api/v1/resource-bindings/browser:shop/check",server.url),{
       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({scope,expectedVersion:grant.version,requestId:"check",...extra})}));
     expect((await check({target:"https://example.test"}))?.ok).toBe(false);
@@ -107,8 +111,22 @@ test("a browser health request crosses the node channel without disclosing the l
     expect(JSON.stringify(task)).not.toContain("own-account");
     expect(JSON.parse(new TextDecoder().decode(await blob.get(task.spec.inputs[0])))).toEqual({operation:"browser.check"});
     expect(JSON.parse(new TextDecoder().decode(await blob.get(task.result!)))).toEqual({state:"missing"});
-    await plane.ledger.revoke(resourceId,grant.version);
+    await writeFile(join(root,"worker","browser.json"),JSON.stringify({[resourceId]:{hostId,scope,accountId:"different-account",
+      target:"https://example.test/approved",marker:{selector:"#owner",text:"Different owner"}}}));
+    const deadline=performance.now()+20000;
+    while(performance.now()<deadline&&!(await plane.ledger.bindings())[0].revoked) await Bun.sleep(200);
+    const [revoked]=await plane.ledger.bindings();
+    expect(revoked).toMatchObject({revoked:true,version:grant.version+1});
     expect((await check())?.ok).toBe(false);
+    const updated=(await plane.ledger.hosts()).find(h=>h.hostId===hostId)!;
+    const replacement=updated.capability.ownerResources![0];
+    expect(replacement.ownerVersion).not.toEqual(ownerVersion);
+    expect(JSON.stringify(updated)).not.toContain("different-account");
+    await expect(plane.ledger.bind({...grant,expectedVersion:revoked.version})).rejects.toHaveProperty("code","HOST_OWNER_REQUIRED");
+    const renewed=await plane.ledger.bind({...grant,...replacement,expectedVersion:revoked.version});
+    expect(renewed.revoked).toBe(false);
+    await plane.ledger.revoke(resourceId,renewed.version);
+    expect((await check({expectedVersion:renewed.version}))?.ok).toBe(false);
   } finally {
     await active?.close();await node.close();await server.stop(true);
     await plane.close();await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});

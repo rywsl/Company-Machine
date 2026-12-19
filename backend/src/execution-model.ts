@@ -40,7 +40,11 @@ function ids(input: unknown) {
 }
 
 export type Gpu = { id: string; memoryMiB: number; backend: string };
+export type OwnerResource = {
+  resourceId:string; scope:string; action:"git.read"|"browser.check"|"harness.chat"; ownerVersion:string;
+};
 export type Capacity = {
+  ownerResources?:OwnerResource[];
   platform: string; arch: string; bun: string; cpu: number; memoryMiB: number; gpus: Gpu[];
   capabilities: string[]; cache: string[]; speed: number; bandwidth: number;
 };
@@ -58,6 +62,7 @@ export function checkpointContract(value:unknown):CheckpointContract {
 }
 export const runtimeFingerprint=(cap:Capacity)=>hash([cap.platform,cap.arch,cap.bun,"mao.machine/1"]);
 export type Binding = {
+  ownerVersion?:string;
   deviceId?:string;
   shared?:boolean;
   reservation?:Requirements;
@@ -132,7 +137,16 @@ export function capacity(input: unknown): Capacity {
     return { id:executionId(gpu.id), memoryMiB:positive(gpu.memoryMiB), backend:executionId(gpu.backend) };
   });
   requireExecution(new Set(gpus.map(gpu => gpu.id)).size === gpus.length);
+  const resources=input.ownerResources??[];
+  requireExecution(Array.isArray(resources)&&resources.length<=128);
+  const ownerResources=resources.map((item):OwnerResource=>{
+    requireExecution(record(item)&&Object.keys(item).length===4&&
+      (item.action==="git.read"||item.action==="browser.check"||item.action==="harness.chat"));
+    return {resourceId:executionId(item.resourceId),scope:executionId(item.scope),action:item.action,ownerVersion:digest(item.ownerVersion)};
+  });
+  requireExecution(new Set(ownerResources.map(item=>item.resourceId)).size===ownerResources.length);
   return { cpu:positive(input.cpu,65536), memoryMiB:positive(input.memoryMiB), capabilities:ids(input.capabilities),
+    ...(input.ownerResources!==undefined&&{ownerResources}),
     platform:executionId(input.platform), arch:executionId(input.arch), bun:executionId(input.bun),
     speed:fraction(input.speed), bandwidth:fraction(input.bandwidth), cache:input.cache.map(digest), gpus };
 }
@@ -197,6 +211,15 @@ export function approvedService(grant:Binding,grants:Binding[],now:number) {
     &&!g.revoked&&g.expiresAt>now&&g.version===grant.reservationVersions?.[id]));
 }
 
+export function ownerMatches(host:Host,grant:Binding) {
+  const kind=grant.kind;
+  if(kind!=="git"&&kind!=="browser"&&kind!=="harness") return !grant.ownerVersion;
+  const action=kind==="git"?"git.read":kind==="browser"?"browser.check":"harness.chat";
+  return !host.local&&grant.hostId===host.hostId&&grant.action===action&&host.capability.capabilities.includes("host."+kind+".1")
+    &&host.capability.ownerResources?.some(row=>row.action===action&&row.scope===grant.scope
+      &&row.resourceId===grant.resourceId&&row.ownerVersion===grant.ownerVersion)===true;
+}
+
 export type Match = {host:Host; devices:string[]; score:number; busy:boolean; blockers:string[]};
 export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], grants:Binding[], now:number):Match | undefined {
   const cap = host.capability;
@@ -227,7 +250,9 @@ export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], 
     if (spec.serviceGrantVersion!==undefined && resourceId==="machine:"+spec.machineId
       &&(grant.version!==spec.serviceGrantVersion||!approvedService(grant,grants,now)
         ||grant.reservation?.bindings.some(id=>!req.bindings.includes(id)))) return;
-    if (spec.operation.kind==="host"&&(grant.kind!==spec.operation.service||grant.resourceId!==spec.operation.resourceId
+    if (!ownerMatches(host,grant)) return;
+    if (spec.operation.kind==="host"&&(spec.operation.ownerVersion!==grant.ownerVersion
+      ||grant.kind!==spec.operation.service||grant.resourceId!==spec.operation.resourceId
       ||grant.version!==spec.operation.grantVersion)) return;
     if (spec.operation.kind==="snapshot"&&(grant.kind!=="directory"||grant.resourceId!==spec.operation.resourceId
       ||grant.version!==spec.operation.grantVersion)) return;

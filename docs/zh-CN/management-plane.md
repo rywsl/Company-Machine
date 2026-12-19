@@ -82,6 +82,10 @@ bun --no-env-file tools/management-cutover.ts activate D:\MAO\staged D:\Archive\
 
 ## 执行节点上的受托检查
 
+Git、浏览器和 Harness 均需主机所有者先登记，再由管理员授权。在「设置 → 运行环境 → 绑定资源」选择业务范围和类型后，「资源标识」只列出该主机在此业务范围下登记的对应资源。首次新增配置文件后重启节点。之后可在本机删除资源条目或将 `enabled` 改为 `false` 禁用它，等待下次心跳或重新连接后刷新列表。已禁用资源不会因为旧绑定仍在列表中就执行新操作。
+
+通过 API 建立绑定时，从 `GET /api/v1/hosts` 的 `capability.ownerResources` 复制 `resourceId`、`scope`、`action` 和 `ownerVersion`，另填写主机、类型、并发上限和到期时间。修改仓库、分支或账号等登记内容后，旧授权会在同步时撤销。重新授权需同时提交最新的 `ownerVersion` 和原绑定的 `expectedVersion`。若在同一登录目录内手动切换实际账号，请先撤销管理端绑定，更换后再明确授权。
+
 「绑定资源」允许通过「查看 · 状态」调用原主机。浏览器只返回登录标记核对状态，Git 只返回指定分支的提交 OID。读取分支不表示拥有写权限。远程纯文本对话的配置和范围见[远程 Harness](remote-harness.md)。
 
 在执行节点身份目录中为仓库登记 `git.json`，以资源 ID 作为键。下例的主机和业务 ID 需换成实际值，管理端使用同一资源 ID、业务范围和动作 `git.read` 进行授权。修改后重新启动该节点。

@@ -1,4 +1,4 @@
-import { hostResult, type HostHandler } from "./host-service";
+import { hostResult, type HostHandler, type HostOperation } from "./host-service";
 import { checkOffline, offlineProof, OfflineWindow, type OfflineProof } from "./execution-offline";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -14,7 +14,7 @@ export type MachineValue={output:unknown;state:unknown;products:Record<string,un
 export const resultLimit=1024*1024;
 export type TaskOperation="accept"|"start"|"reject"|"renew"|"seal"|"adopt"|"pause"|"commit"|"complete"|"failed"|"stopped"|"exited";
 export interface TaskChannel {
-  service?: (kind:"harness"|"git"|"browser")=>{run:HostHandler;root:string}|undefined;
+  service?: (kind:"harness"|"git"|"browser")=>{run:HostHandler;root:string;check(op:HostOperation,scope:string):Promise<void>}|undefined;
   update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string):Promise<Allocation>;
   input(authority:ExecutionAuthority,id:string,signal:AbortSignal):Promise<string>;
   snapshot?(task:Allocation,signal:AbortSignal):Promise<void>;
@@ -199,15 +199,19 @@ async function executeService(task:Allocation,channel:TaskChannel,signal:AbortSi
     &&authority.grants[op.resourceId]===op.grantVersion);
   const handler=channel.service?.(op.service);
   requireExecution(handler,"HOST_SERVICE_UNAVAILABLE","本机未启用此服务");
+  await handler.check(op,spec.scope);
   const file=await channel.input(authority,spec.inputs[0],signal);
   const info=await lstat(file);
   requireExecution(info.isFile()&&info.size<=resultLimit);
   const data=await readFile(file);
   requireExecution(digestBytes(data)===spec.inputs[0]);
   const input=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(data));
+  await handler.check(op,spec.scope);
   await channel.update("start",authority);
   signal.throwIfAborted();
+  await handler.check(op,spec.scope);
   const value=await handler.run(input,signal,{resourceId:op.resourceId,hostId:authority.hostId,root:handler.root,scope:spec.scope});
+  await handler.check(op,spec.scope);
   const bytes=canonicalBytes(value);
   hostResult(op,bytes);
   return bytes;

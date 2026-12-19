@@ -8,6 +8,7 @@ import { canonicalBytes, digestBytes, randomUuid, SystemClock } from "./legacy/f
 import { capacity, executionId, executionProtocol, executionVersion, frameLimit, heartbeatMs, localCapacity, record, requireExecution,
   type Allocation, type Capacity, type ExecutionAuthority, type Owner } from "./execution-model";
 import { serviceCapability, type HostHandlers } from "./host-service";
+import { OwnerResources } from "./owner-resources";
 import { ExecutionCache } from "./execution-transfer";
 import { offlineCapability, OfflineJournal } from "./execution-offline";
 import { uploadSnapshot, type SnapshotFiles } from "./execution-upload";
@@ -56,6 +57,7 @@ export class ExecutionNode {
     this.offline=new OfflineJournal(this.root);
     this.cache=new ExecutionCache(join(this.root,"cache"),options.cacheBytes);
     this.cap=capacity(options.capability??localCapacity());
+    delete this.cap.ownerResources;
     if(!this.cap.capabilities.includes(offlineCapability)) this.cap.capabilities.push(offlineCapability);
     this.services={...options.services};
     if(!this.services.harness&&existsSync(join(this.root,"harness.json")))
@@ -109,12 +111,14 @@ export class ExecutionNode {
     }
     const {hostId,address,privateKey}=identity;
     requireExecution(address===this.endpoint,"NODE_ADDRESS_INVALID","节点已绑定其他管理地址");
+    const resources=new OwnerResources(this.root,hostId,privateKey,this.services);
+    this.cap.ownerResources=await resources.report();
     const {challenge}=await this.post("challenge",{hostId}) as {challenge:string};
     const authorization=await this.post("connect",signed({hostId,nodeId:this.nodeId,version:executionVersion,
       protocol:executionProtocol,challenge,capability:this.cap,...(upgrade&&{upgrade:true})},privateKey)) as Auth;
     if (upgrade) requireExecution(authorization.state==="draining","NODE_NOT_DRAINED","升级前请排空主机");
     requireExecution(authorization.owner.hostId===hostId&&authorization.owner.nodeId===this.nodeId);
-    return authorization;
+    return {authorization,resources,privateKey};
   }
 
   private receiptFile(id:string) {
@@ -167,7 +171,7 @@ export class ExecutionNode {
   }
   async start(upgrade=false) {
     requireExecution(!this.socket&&!this.stopped);
-    const auth=await this.authenticate(upgrade);
+    const {authorization:auth,resources,privateKey}=await this.authenticate(upgrade);
     if (!upgrade) await this.reconcileReceipts(auth);
     requireExecution(!this.stopped);
     const WebSocketClient=WebSocket as unknown as new (url:string, options:{headers:Record<string,string>})=>WebSocket;
@@ -186,7 +190,7 @@ export class ExecutionNode {
       ws.send(frame);
     });
     const worker=new ExecutionWorker(join(this.root,"work"),{
-      service:kind=>{const run=this.services[kind];return run?{root:this.root,run}:undefined;},
+      service:kind=>{const run=this.services[kind];return run?{root:this.root,run,check:resources.check.bind(resources)}:undefined;},
       prepareOutput:(authority,bytes)=>this.prepareReceipt(authority,bytes),
       offline:async proof=>{await this.offline.save(proof);this.flushOffline();},
       detached:()=>[...this.detached].flatMap(worker=>worker.detached()),
@@ -236,7 +240,11 @@ export class ExecutionNode {
             clearTimeout(opening);
             if(!upgrade) {this.online=auth;this.flushOffline();}
             heartbeat=setInterval(()=>{
-              void send("heartbeat",{capability:{...this.cap,cache:this.cache.cached()}}).then(()=>this.flushOffline()).catch(()=>ws.close());
+              void resources.report().then(ownerResources=>{
+                this.cap.ownerResources=ownerResources;
+                const {signature}=signed({owner:auth.owner,sequence:sent+1,ownerResources},privateKey);
+                return send("heartbeat",{capability:{...this.cap,cache:this.cache.cached()},signature});
+              }).then(()=>this.flushOffline()).catch(()=>ws.close());
             },heartbeatMs);
             resolve(auth.owner);
           } else if (frame.type==="task.offer") {

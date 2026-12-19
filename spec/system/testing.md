@@ -88,7 +88,7 @@
 | `backend/tests/operator-skills.test.ts` | 工位自存技能、独立运行验证、并发试用与授权分享 |
 | `backend/tests/bun-runtime.test.ts` | 验证启动与前端构建不安装浏览器驱动、驱动按需安装与重试。核对根包、前端和全部受管 Harness 的清单、锁定依赖及候选发布文件，防止重新附带 Node 运行程序 |
 | `backend/tests/management-core.test.ts` | 管理命令、会话竞争、权威切换、外部结果和审计 |
-| `backend/tests/execution-plane.test.ts` | 主机登记、资源匹配、任务执行、接管与传输 |
+| `backend/tests/execution-plane.test.ts` | 主机登记、资源匹配、任务执行、接管与传输，受托服务逐项登记及下载前撤销检查 |
 | `backend/tests/deepseek-ptc.test.ts` | DeepSeek PTC 的 Bun 类型擦除、末表达式、异步函数体、禁用宏、受管子进程启动及私有管道多轮收发 |
 | `backend/tests/operator-tools.test.ts` | Bun 工具发现、直接打印禁令、尝试所有权和托管程序交接前后的邮箱反馈语言 |
 | `backend/tests/legacy-async.test.ts` | Promise-only AsyncJobRepository 的 Job 创建、状态迁移、领域错误恢复和并发事件序号 |

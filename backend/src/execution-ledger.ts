@@ -5,6 +5,7 @@ import type { AsyncStateDatabase as DB } from "./state-database";
 import { insertIgnore, upsert } from "./sql";
 import { dbNow, writeTransaction } from "./management-command";
 import { hostCaller } from "./host-service";
+import { ownerMatches } from "./execution-model";
 import { checkOffline, offlineProof } from "./execution-offline";
 import { decodePinnedMachine } from "./production-lineage";
 import {
@@ -239,6 +240,9 @@ export class ExecutionLedger {
     invalid(proof(publicKey,{publicKey,invitation,name},signature));
     const hostId=hostKey(publicKey);
     const entry=localEntry(hostId,safeHostName(name),capacity(input.capability));
+    // The invitation proves identity only. Per-resource offers first arrive
+    // in the signed connect challenge, never in an unsigned pairing field.
+    delete entry.host.capability.ownerResources;
     Object.assign(entry.host,{state:"pending",local:false,nodeGeneration:0,connectionGeneration:0});
     entry.publicKey=publicKey;
     return this.write(async tx=>{
@@ -311,6 +315,7 @@ export class ExecutionLedger {
       if (!compatible(version)) host.state="incompatible";
       else host.state=entry.drain?"draining":"authorized";
       await invalidateHost(tx,host.hostId,"connection_replaced");
+      await this.withdrawMissing(tx,host);
       await saveHost(tx.db,entry);
       return {owner:ownerFor(host,tx.epoch),access,state:host.state};
     });
@@ -344,11 +349,28 @@ export class ExecutionLedger {
       await saveHost(tx.db,entry);
     });
   }
-  async heartbeat(owner:Owner,cap?:Capacity) {
+  private async withdrawMissing(tx:Tx,host:Host) {
+    const grants=await readGrants(tx.db,host.hostId);
+    for(const grant of grants) {
+      if(grant.revoked||ownerMatches(host,grant)) continue;
+      await this.withdraw(tx,grant);
+    }
+  }
+  async heartbeat(owner:Owner,cap?:Capacity,report?:{sequence:number;signature:unknown}) {
     return this.write(async tx=>{
       const entry=await this.owned(tx,owner);
       entry.host.lastSeen=tx.now;
-      if (cap) entry.host.capability=capacity(cap);
+      if (cap) {
+        const next=capacity(cap);
+        const prior=entry.host.capability;
+        if(next.ownerResources!==undefined||prior.ownerResources!==undefined) {
+          authorize(report&&next.ownerResources&&proof(entry.publicKey,
+            {owner,sequence:report.sequence,ownerResources:next.ownerResources},report.signature));
+        }
+        entry.host.capability=next;
+        if(hash([prior.ownerResources??[],prior.capabilities])!==hash([next.ownerResources??[],next.capabilities]))
+          await this.withdrawMissing(tx,entry.host);
+      }
       await saveHost(tx.db,entry);
       return entry.host.state;
     });
@@ -408,6 +430,7 @@ export class ExecutionLedger {
       requireExecution(!["pending","revoked"].includes(host.state)&&positive(input.expiresAt)>tx.now);
       const grants=await readGrants(tx.db,hostId);
       const existing=(previousHost===hostId?grants:await readGrants(tx.db,previousHost)).find(grant=>grant.resourceId===resourceId);
+      requireExecution(!existing||existing.kind===kind,"BINDING_CONFLICT","资源类型与原登记不一致");
       if (previousHost!==hostId) {
         requireExecution(existing?.revoked&&existing.version===input.expectedVersion&&existing.kind===kind,
           "BINDING_CONFLICT","跨主机重新绑定前必须撤销原授权并核对版本");
@@ -437,9 +460,13 @@ export class ExecutionLedger {
       requireExecution(kind!=="browser"&&kind!=="gpu" || (input.limit??1)===1);
       const reservationVersions=reservation?approveReservation(host,valid,scope,reservation):undefined;
       const binding:Binding={resourceId,hostId,kind,scope,action:executionId(input.action),
+        ...(input.ownerVersion!==undefined&&{ownerVersion:digest(input.ownerVersion)}),
         ...(deviceId&&{deviceId}),...(shared&&{shared:true}),...(reservation&&{reservation,reservationVersions}),
         ...(checkpoint&&{checkpoint}),
         limit:positive(input.limit??1,65536),expiresAt:positive(input.expiresAt),version:(existing?.version??0)+1,revoked:false};
+      requireExecution(ownerMatches(host,binding)&&(!binding.ownerVersion||
+        (host.state==="ready"&&host.lastSeen+staleMs>tx.now&&entry.epoch===tx.epoch)),
+        "HOST_OWNER_REQUIRED","请先在执行主机登记并核对资源、业务范围、动作和版本");
       if (existing) {
         requireExecution(input.expectedVersion===existing.version,"BINDING_CONFLICT","资源绑定已变化");
         const changed=await tx.db.query("UPDATE execution_bindings SET host_id=?,body=? WHERE resource_id=? AND host_id=?")
@@ -461,17 +488,19 @@ export class ExecutionLedger {
       const binding=(await readGrants(tx.db,prior.host_id)).find(grant=>grant.resourceId===resourceId);
       requireExecution(binding&&binding.hostId===prior.host_id&&(expectedVersion===undefined||binding.version===expectedVersion),
         "BINDING_CONFLICT","资源绑定已变化");
-      if (binding.revoked) return binding;
-      binding.revoked=true;binding.version++;
-      await tx.db.query("UPDATE execution_bindings SET body=? WHERE resource_id=?").run(JSON.stringify(binding),resourceId);
-      for (const task of await activeTasks(tx.db,prior.host_id)) {
-        if (!task.spec.requirements.bindings.includes(resourceId)) continue;
-        invalidate(task,"binding_revoked");
-        if (task.state==="queued") task.state="host_bound";
-        await saveTask(tx,task);
-      }
+      if (!binding.revoked) await this.withdraw(tx,binding);
       return binding;
     });
+  }
+  private async withdraw(tx:Tx,binding:Binding) {
+    binding.revoked=true;binding.version++;
+    await tx.db.query("UPDATE execution_bindings SET body=? WHERE resource_id=?").run(JSON.stringify(binding),binding.resourceId);
+    for (const task of await activeTasks(tx.db,binding.hostId)) {
+      if (!task.spec.requirements.bindings.includes(binding.resourceId)) continue;
+      invalidate(task,"binding_revoked");
+      if (task.state==="queued") task.state="host_bound";
+      await saveTask(tx,task);
+    }
   }
   async bindings() {
     return (await this.options.db.query<Row>("SELECT body FROM execution_bindings ORDER BY resource_id").all()).map(parsed<Binding>);
@@ -666,7 +695,7 @@ export class ExecutionLedger {
     const grants=await readGrants(tx.db,authority.hostId);
     for (const id of task.spec.requirements.bindings) {
       const grant=grants.find(g=>g.resourceId===id);
-      authorize(grant&&!grant.revoked&&grant.expiresAt>tx.now&&grant.version===authority.grants[id]);
+      authorize(grant&&!grant.revoked&&grant.expiresAt>tx.now&&grant.version===authority.grants[id]&&ownerMatches(entry.host,grant));
     }
     return task;
   }

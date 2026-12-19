@@ -491,7 +491,8 @@ export class ExecutionPlane {
         requireExecution(record(payload));
         try {
           if (type==="heartbeat"||type==="capability.report") {
-            const state=await this.ledger.heartbeat(owner,payload.capability?capacity(payload.capability):undefined);
+            const state=await this.ledger.heartbeat(owner,payload.capability?capacity(payload.capability):undefined,
+              {sequence:received,signature:payload.signature});
             send("ack",{state},messageId);
           } else {
             const authority=payload.authority as ExecutionAuthority;

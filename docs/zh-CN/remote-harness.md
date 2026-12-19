@@ -30,7 +30,7 @@
 
 ## 在管理端绑定
 
-管理员向 `POST /api/v1/resource-bindings` 提交以下字段。请把示例过期时间换成此次授权的实际截止时间，使用 Unix 毫秒时间戳。
+在「绑定资源」选择所属业务和 Harness，「资源标识」只列出该业务已在主机上登记且具备专用登录文件的会话。全厂范围可使用 API。管理员从 `GET /api/v1/hosts` 中该主机的 `capability.ownerResources` 找到会话，复制条目的 `ownerVersion`。向 `POST /api/v1/resource-bindings` 提交以下字段。请替换示例版本和此次授权的实际截止时间，时间使用 Unix 毫秒时间戳。
 
 ```json
 {
@@ -39,6 +39,7 @@
   "scope": "business-A",
   "kind": "harness",
   "action": "harness.chat",
+  "ownerVersion": "sha256:请填入该主机返回的完整登记摘要",
   "limit": 1,
   "expiresAt": 1800000000000
 }
@@ -49,5 +50,7 @@
 ## 撤销和恢复
 
 主机所有者将该条目的 `enabled` 改为 `false`，可停止后续授权。管理员通过 `GET /api/v1/resource-bindings` 核对版本，向 `POST /api/v1/resource-bindings/{资源编号}/revoke` 提交 `expectedVersion`。已经发送给外部服务的消息无法撤回。
+
+下次心跳或重新连接后，在管理端刷新列表。修改模型、项目或专用登录目录后须由管理员重新授权，同时传入最新的登记版本 `ownerVersion` 和原绑定的当前版本 `expectedVersion`。
 
 绑定过期或撤销后，此会话不会自动转回管理主机。需要本地工具或计划模式时，请使用另一个未绑定的会话。出现 `REMOTE_HARNESS_DENIED` 时核对授权范围、模型及消息类型。出现 `REMOTE_HARNESS_UNKNOWN` 时先检查执行记录和服务方结果，避免重复提交。

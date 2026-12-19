@@ -24,15 +24,19 @@ async function approved(context:HostServiceContext):Promise<Check> {
     allowed(info.isFile()&&info.size<=65536);
     const registry=JSON.parse(await readFile(path,"utf8"));
     allowed(record(registry)&&Object.hasOwn(registry,context.resourceId));
-    const item=registry[context.resourceId];
-    allowed(record(item)&&item.scope===context.scope&&item.hostId===context.hostId);
+    return approvedBrowser(registry[context.resourceId],context);
+  } catch {throw new FactoryError("HOST_BROWSER_FORBIDDEN","本机未授权此浏览器检查");}
+}
+export function approvedBrowser(item:unknown,context:HostServiceContext):Check {
+    allowed(record(item)&&item.scope===context.scope&&item.hostId===context.hostId
+      &&(item.enabled===undefined||item.enabled===true)
+      &&Object.keys(item).every(key=>["enabled","scope","hostId","accountId","target","marker"].includes(key)));
     const {accountId,target,marker}=item;
     allowed(typeof accountId==="string"&&/^[a-zA-Z0-9][\w.:-]{0,127}$/.test(accountId));
     allowed(typeof target==="string"&&target.startsWith("https://")&&!/[?#]/.test(target)&&browserAddress(target)===target);
     allowed(record(marker)&&typeof marker.selector==="string"&&/^#[a-zA-Z][\w-]{0,95}$/.test(marker.selector)
       &&typeof marker.text==="string"&&marker.text.trim().length>0&&marker.text.length<=160&&!/[\x00-\x1f]/.test(marker.text));
     return {accountId,target,marker:{selector:marker.selector,text:marker.text}};
-  } catch {throw new FactoryError("HOST_BROWSER_FORBIDDEN","本机未授权此浏览器检查");}
 }
 
 /** Only an already-open managed tab can be examined. No page text leaves this host. */

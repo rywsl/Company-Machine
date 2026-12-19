@@ -1,6 +1,6 @@
 import type { ExecutionPlane } from "./execution-plane";
 import type { ExecutionLedger } from "./execution-ledger";
-import { executionId, hash, record, requireExecution, terminal, type ExecutionSpec } from "./execution-model";
+import { executionId, hash, ownerMatches, record, requireExecution, terminal, type ExecutionSpec } from "./execution-model";
 import { canonicalBytes, digestBytes, SystemClock } from "./legacy/foundation";
 import { dbNow, lockSuffix } from "./management-command";
 import type { BlobProvider } from "./providers";
@@ -11,7 +11,7 @@ export type HostService =
   | { service:"harness"; sessionId:string; turnId:string; claimDigest:string }
   | { service:"git" }
   | { service:"browser" };
-export type HostOperation = HostService & {kind:"host"; resourceId:string; grantVersion:number};
+export type HostOperation = HostService & {kind:"host"; resourceId:string; grantVersion:number;ownerVersion:string;profileDigest?:string};
 export type HostServiceContext = {root:string;resourceId:string;hostId:string;scope:string};
 export type HostHandler = (input:unknown,signal:AbortSignal,context:HostServiceContext)=>Promise<unknown>;
 export type HostHandlers = Partial<Record<HostService["service"],HostHandler>>;
@@ -57,7 +57,9 @@ export async function invokeBoundService({ledger,blob,tick,cancel}:Target,input:
     requireExecution(grant && grant.scope===scope && grant.kind===kind && grant.action===action && !grant.revoked
       && (input.expectedVersion===undefined || input.expectedVersion===grant.version)
       && grant.expiresAt>await dbNow(ledger.options.db),"EXECUTION_FENCED","主机资源授权已失效");
-    return grant;
+    const host=(await ledger.hosts()).find(item=>item.hostId===grant.hostId);
+    requireExecution(host&&grant.ownerVersion&&ownerMatches(host,grant),"EXECUTION_FENCED","主机资源登记已失效");
+    return {...grant,ownerVersion:grant.ownerVersion};
   };
   signal?.throwIfAborted();
   const grant=await check();
@@ -69,7 +71,12 @@ export async function invokeBoundService({ledger,blob,tick,cancel}:Target,input:
   const data=canonicalBytes(input.payload);
   requireExecution(data.byteLength<=1024*1024);
   const digest=digestBytes(data);
-  const operation:HostOperation={kind:"host",resourceId,grantVersion:grant.version,...service};
+  const operation:HostOperation={kind:"host",resourceId,grantVersion:grant.version,ownerVersion:grant.ownerVersion,...service};
+  if(kind==="harness") {
+    const payload=input.payload;
+    requireExecution(record(payload));
+    operation.profileDigest=hash([payload.projectId??null,payload.runtime,payload.model]);
+  }
   const spec:ExecutionSpec={taskId:id,scope,inputs:[digest],operation,action,releaseId:hash([action,grant.version,digest]),
     recoveryClass:"host_bound",requirements:{cpu:1,memoryMiB:256,hostId:grant.hostId,capabilities:[capability],bindings:[resourceId]}};
   requireExecution(await hostCaller(ledger.options.db,spec),"EXECUTION_FENCED","原请求已失效");
