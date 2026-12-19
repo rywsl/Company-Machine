@@ -69,3 +69,64 @@ test("three control instances refuse stale authority after a failover or lost di
     expect((await stores[2].query("SELECT state FROM management_effects").get())!.state).toBe("uncertain");
   } finally {for(const db of stores)await db.close();rmSync(tmp,{recursive:true,force:true});}
 });
+
+import { ResourceManager } from "../src/management-resources";
+import { AsyncBusinessStore } from "../src/async-db";
+import { LocalBlobProvider } from "../src/providers";
+
+async function withResources(test:(resources:ResourceManager,db:ReturnType<typeof open>)=>Promise<void>) {
+  const root=mkdtempSync(join(tmpdir(),"mao-resources-"));
+  const db=open();
+  try {
+    await AsyncBusinessStore.open(db);
+    await test(new ResourceManager(new CommandLedger(db),new LocalBlobProvider(root)),db);
+  } finally {await db.close();rmSync(root,{force:true,recursive:true});}
+}
+
+test("100 competing workspaces retain every candidate with one arbitration inbox and one valid claim",{timeout:30000},()=>withResources(async(r,db)=>{
+  const resourceId="project:shared";
+  const drafts=await Promise.all(Array.from({length:100},(_,i)=>r.checkout({resourceId,requestId:"checkout"+i})));
+  const commands=drafts.map(({result},i)=>({requestId:"write"+i,workspaceId:result.workspaceId,expectedDraft:null,
+    changes:{"src/main.ts":String(i)},submit:true}));
+  const results=await Promise.all(commands.map(command=>r.write(command)));
+  const accepted=results.findIndex(row=>row.result.status==="committed");
+  expect(results.filter(row=>row.result.status==="committed")).toHaveLength(1);
+  expect(await r.write(commands[accepted])).toEqual({...results[accepted],replay:true});
+  const cases=await r.conflicts();
+  expect(cases).toHaveLength(1);
+  const item=cases[0];
+  expect(item.candidates).toHaveLength(99);
+  expect(await db.query("SELECT * FROM foreman_outbox WHERE conversation_id=?").all(item.sessionId)).toHaveLength(1);
+  const claims=await Promise.allSettled([r.claim(item.id,"claim1"),r.claim(item.id,"claim2")]);
+  expect(claims.filter(claim=>claim.status==="fulfilled")).toHaveLength(1);
+  const claim=claims.find(x=>x.status==="fulfilled")!;
+  if(claim.status!=="fulfilled") throw Error("missing claim");
+  const {token,generation}=claim.value.result;
+  const decision={requestId:"choose",decision:"adopt" as const,token,expectedGeneration:generation,candidate:item.candidates[0]};
+  await expect(r.decide(item.id,{...decision,token:"wrong"})).rejects.toMatchObject({code:"MANAGEMENT_CONFLICT_MOVED"});
+  const {result}=await r.decide(item.id,decision);
+  expect(result.state).toBe("resolved");
+  expect((await r.decide(item.id,decision)).replay).toBe(true);
+  expect(await r.files(result.head!)).toEqual(await r.files(item.candidates[0]));
+  expect((await r.lineage(result.head!)).filter(edge=>edge.relation==="parent")).toHaveLength(2);
+}));
+
+test("draft heads keep their shared baseline and changed contracts invalidate a pending decision",()=>withResources(async(r)=>{
+  const create=async (target:string,requestId:string)=> (await r.checkout({requestId,resourceId:target})).result.workspaceId;
+  const write=async (workspaceId:string,requestId:string,submit=true,expectedDraft:string|null=null)=>
+    (await r.write({requestId,workspaceId,expectedDraft,changes:{"main.ts":requestId},submit})).result;
+  const contract=await create("contract:upstream","c");
+  await write(contract,"v1");
+  const {workspaceId}= (await r.checkout({resourceId:"business:downstream",dependencies:["contract:upstream"],requestId:"b"})).result;
+  const draft=await write(workspaceId,"draft",false);
+  await write(contract,"v2");
+  const pending=await write(workspaceId,"final",true,draft.revisionId);
+  expect(pending.status).toBe("conflict");
+  const id=pending.conflict!.id;
+  const {result}=await r.claim(id,"claim");
+  await write(contract,"v3");
+  await expect(r.decide(id,{requestId:"move",decision:"adopt",candidate:pending.revisionId,expectedGeneration:result.generation,token:result.token}))
+    .rejects.toMatchObject({code:"MANAGEMENT_CONFLICT_MOVED"});
+  await expect(r.write({workspaceId,requestId:"credentials",expectedDraft:null,changes:{".env":"SECRET=123"},submit:true}))
+    .rejects.toMatchObject({code:"MANAGEMENT_SECRET_FORBIDDEN"});
+}));

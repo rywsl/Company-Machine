@@ -8,6 +8,8 @@
 
 - 实现：`backend/src/management-command.ts#CommandLedger`
 - 实现：`backend/src/management-command.ts#lockResources`
+- 实现：`backend/src/management-resources.ts#ResourceManager`
+- 实现：`backend/src/management-resources.ts#recordLineage`
 - 实现：`tools/management-inventory.ts#managementInventory`
 
 ## 3. 接口
@@ -22,6 +24,8 @@
 
 同一请求和意图在一笔事务内登记。命令变更、回执及待执行动作共同提交。重试不因节点或会话变化而重新执行。按稳定次序协调受影响资源。管理代次采用随机实例标识和递增代次，维护冻结时将已发出尚未确认的操作标记为待核对。切换要求可信维护流程证明旧写端隔离及事务连续，旧进程必须重新加入。
 
+管理工作区保留初始共享版本和私有草稿头。提交前重新检查已登记的上游依赖及目标引用。竞争修订进入同一裁决案件，新增候选使旧领取失效。领取限时 60 秒，决议再次核验管理代次、基线和候选。资源目录不直接激活生产配置，正式生效仍须业务审批。
+
 ## 6. 错误
 
 同键异参拒绝。动作超期后不能直接重领。只有外部证据可以结算待核对的动作。数据库回退后须重建管理代次。
@@ -31,6 +35,8 @@
 - 验收：`backend/tests/management-core.test.ts#management intent executes once for 1000 requests and rejects identity reuse or revoked access`
 - 验收：`backend/tests/management-core.test.ts#effect and command commit together and uncertain delivery cannot be blindly reclaimed`
 - 验收：`backend/tests/management-core.test.ts#three control instances refuse stale authority after a failover or lost dispatch acknowledgement`
+- 验收：`backend/tests/management-core.test.ts#100 competing workspaces retain every candidate with one arbitration inbox and one valid claim`
+- 验收：`backend/tests/management-core.test.ts#draft heads keep their shared baseline and changed contracts invalidate a pending decision`
 
 ## 8. 错误示范与正确示范
 
