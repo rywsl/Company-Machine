@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
 import { createGitGateway, loadRepository } from "../src/git-gateway";
+import type { GitHttp } from "../src/git-authorization";
+import { createHash } from "node:crypto";
 import { randomUuid } from "../src/legacy/foundation";
 import { CommandLedger } from "../src/management-command";
 import { ResourceManager } from "../src/management-resources";
@@ -11,7 +13,7 @@ import { LocalBlobProvider, type SecretProvider } from "../src/providers";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 
-async function fixture() {
+async function fixture(http?:GitHttp) {
   const root=await mkdtemp(join(tmpdir(),"mao-git-api-"));
   const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
   const blob=new LocalBlobProvider(join(root,"cas"));
@@ -20,14 +22,14 @@ async function fixture() {
     put:async(k,v)=>{vault.set(k,v);},delete:async k=>vault.delete(k),has:async k=>vault.has(k),get:async k=>vault.get(k)};
   const ledger=new CommandLedger(db);
   const resources=new ResourceManager(ledger,blob);
-  const gateway=await createGitGateway(db,blob,secret,root,ledger,resources);
+  const gateway=await createGitGateway(db,blob,secret,root,ledger,resources,http);
   const send=async(op:string,body:Record<string,unknown>={},admin=true):Promise<Record<string,any>>=>{
     const req=new Request("http://localhost/api/v1/git/"+op,{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({repoId:"orders",requestId:randomUuid(),...body})});
     const res=(await gateway.handle(req,admin))!;
-    return {status:res.status,...await res.json() as Record<string,any>};
+    return {status:res.status,cookieHeader:res.headers.get("Set-Cookie"),...await res.json() as Record<string,any>};
   };
-  return {gateway,root,db,ledger,resources,blob,send,vault,close:async()=>{
+  return {gateway,root,db,ledger,resources,blob,send,vault,secret,close:async()=>{
     await db.close();
     await rm(root,{recursive:true,force:true,maxRetries:4});
   }};
@@ -134,4 +136,111 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     await expect(git(dir,"fetch","origin")).rejects.toThrow();
     expect(await readFile(join(root,"bundle","main.ts"),"utf8")).toBe("initial\n");
   } finally {await server.stop(true);await close();}
+});
+
+test("GitHub App scopes installation tokens to one repository and fences simultaneous refresh and revocation",{timeout:20_000},async()=>{
+  const keys=await crypto.subtle.generateKey({name:"RSASSA-PKCS1-v1_5",modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:"SHA-256"},true,["sign","verify"]);
+  const pem="-----BEGIN PRIVATE KEY-----\n"+Buffer.from(await crypto.subtle.exportKey("pkcs8",keys.privateKey)).toString("base64")+"\n-----END PRIVATE KEY-----";
+  let calls=0,valid=false;
+  let release!:()=>void,notify!:()=>void;
+  const pending=new Promise<void>(resolve=>{notify=resolve;});
+  const done=new Promise<void>(resolve=>{release=resolve;});
+  const http:GitHttp=async(url,init)=>{
+    calls++;
+    const token=new Headers(init.headers).get("authorization")!.slice(7);
+    const [header,data,sig]=token.split(".");
+    const jwt=JSON.parse(Buffer.from(data,"base64url").toString());
+    const body=JSON.parse(String(init.body));
+    valid=await crypto.subtle.verify("RSASSA-PKCS1-v1_5",keys.publicKey,Buffer.from(sig,"base64url"),Buffer.from(header+"."+data)) &&
+      jwt.iss==="app-id" && jwt.exp-jwt.iat<=600 && init.redirect==="error" &&
+      url==="https://api.github.com/app/installations/42/access_tokens" && body.repository_ids.length===1 && body.repository_ids[0]===9 &&
+      body.permissions.contents==="read";
+    notify();
+    await done;
+    return Response.json({token:"synthetic-installation",expires_at:new Date(Date.now()+3_600_000).toISOString(),
+      repositories:[{id:9,full_name:"org/orders"}],permissions:{contents:"read"}});
+  };
+  const {send,db,close,secret,root,blob,ledger,resources,vault}=await fixture(http);
+  try {
+    await send("repositories");
+    const input={url:"https://github.com/org/orders.git",login:"github-app",account:"org",clientId:"app-id",installationId:42,repositoryId:9,privateKey:pem};
+    expect((await send("connect",{...input,url:"https://example.invalid/org/orders.git"})).status).toBe(400);
+    expect((await send("connect",input)).status).toBe(200);
+    const wrongHost=await createGitGateway(db,blob,secret,join(root,"another"),ledger,resources,http);
+    const rejected=await wrongHost.handle(new Request("http://localhost/api/v1/git/authorize",{method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify({repoId:"orders",requestId:"wrong"})}),true);
+    expect(rejected?.status).toBe(400);
+    expect(calls).toBe(0);
+    const first=send("authorize");
+    await pending;
+    expect((await send("authorize")).code).toBe("GIT_AUTH_BUSY");
+    expect((await send("disconnect")).status).toBe(200);
+    release();
+    expect((await first).code).toBe("GIT_LOGIN_REQUIRED");
+    expect(valid).toBe(true);
+    expect(calls).toBe(1);
+    expect((await loadRepository(db,"orders")).remote).toBeNull();
+    expect(vault.size).toBe(0);
+    await send("connect",input);
+    expect((await send("authorize")).status).toBe("ready");
+    expect((await send("authorize")).status).toBe("ready");
+    expect(calls).toBe(2);
+    const log=JSON.stringify([await loadRepository(db,"orders"),await db.query("SELECT * FROM management_intents").all()]);
+    expect(log).not.toContain("PRIVATE KEY");
+    expect(log).not.toContain("synthetic-installation");
+  } finally {release();await close();}
+});
+
+test("GitLab PKCE binds the browser and account, rotates once and stops after an uncertain refresh",async()=>{
+  const requests:URLSearchParams[]=[];
+  let unavailable=false;
+  const {send,db,close,gateway,vault}=await fixture(async(url,opts)=>{
+    if(url==="https://gitlab.example.invalid/api/v4/user")return Response.json({username:"dev"});
+    if(url!=="https://gitlab.example.invalid/oauth/token" || opts.redirect!=="error")throw Error("Unexpected provider");
+    requests.push(new URLSearchParams(String(opts.body)));
+    if(unavailable)throw Error("Connection lost");
+    return Response.json({scope:"read_user write_repository",token_type:"Bearer",expires_in:7200,
+      access_token:"synthetic-access-"+requests.length,refresh_token:"synthetic-refresh-"+requests.length});
+  });
+  try {
+    await send("repositories");
+    const issued=await send("connect",{url:"https://gitlab.example.invalid/group/project.git",login:"gitlab-oauth",account:"dev",clientId:"mock",write:true});
+    const auth=new URL(issued.authorizeUrl);
+    expect(auth.pathname).toBe("/oauth/authorize");
+    expect(auth.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(issued.cookieHeader).toContain("HttpOnly");
+    expect(issued.cookie).toBeUndefined();
+    const callback=new URL(auth.searchParams.get("redirect_uri")!);
+    callback.searchParams.set("state",auth.searchParams.get("state")!);
+    callback.searchParams.set("code","test-code");
+    const finish=(cookie:string)=>gateway.handle(new Request(callback,{headers:{cookie}}),false);
+    expect((await finish("invalid"))?.status).toBe(401);
+    expect(requests).toHaveLength(0);
+    const cookie=issued.cookieHeader.split(";")[0];
+    expect((await finish(cookie))?.status).toBe(204);
+    expect((await finish(cookie))?.status).toBe(401);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].get("code")).toBe("test-code");
+    expect(createHash("sha256").update(requests[0].get("code_verifier")!).digest("base64url")).toBe(auth.searchParams.get("code_challenge"));
+    const expire=async()=>{
+      const remote=(await loadRepository(db,"orders")).remote!;
+      remote.auth!.accessExpiry=0;
+      await db.query("UPDATE management_git_repositories SET remote_json=? WHERE repo_id=?").run(JSON.stringify(remote),"orders");
+    };
+    await expire();
+    expect((await send("authorize")).status).toBe("ready");
+    expect(requests[1].get("grant_type")).toBe("refresh_token");
+    expect(requests[1].get("refresh_token")).toBe("synthetic-refresh-1");
+    expect(vault.size).toBe(1);
+    expect([...vault.values()][0]).toContain("synthetic-refresh-2");
+    await expire();
+    unavailable=true;
+    expect((await send("authorize")).code).toBe("GIT_LOGIN_REQUIRED");
+    expect((await send("authorize")).code).toBe("GIT_LOGIN_REQUIRED");
+    expect(requests).toHaveLength(3);
+    expect((await loadRepository(db,"orders")).remote?.auth?.status).toBe("reauthorize");
+    const history=JSON.stringify(await db.query("SELECT * FROM management_intents").all());
+    expect(history).not.toContain("synthetic-refresh");
+    expect(history).not.toContain("test-code");
+  } finally {await close();}
 });

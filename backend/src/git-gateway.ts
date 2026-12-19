@@ -6,6 +6,7 @@ import { ResourceManager, recordLineage, type ResourceFilePatch } from "./manage
 import type { BlobProvider, SecretProvider } from "./providers";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { GitConnections, type Connection } from "./git-connections";
+import { cookieHeader,type GitHttp } from "./git-authorization";
 
 const schema=[
   "CREATE TABLE IF NOT EXISTS management_git_deliveries (effect_id VARCHAR(71) PRIMARY KEY,repo_id VARCHAR(100) NOT NULL,connection_id VARCHAR(64) NOT NULL,branch VARCHAR(191) NOT NULL,expected_oid VARCHAR(40),target_oid VARCHAR(40) NOT NULL)",
@@ -29,7 +30,8 @@ const asPublic=(repo:Repository)=>({
   repoId:repo.id,generation:repo.generation,refs:repo.refs,
   tokens:repo.grants.map(({id,write,expiresAt})=>({id,write,expiresAt})),
   remote:repo.remote && {id:repo.remote.id,url:repo.remote.url,account:repo.remote.account,login:repo.remote.login,
-    write:repo.remote.write,autoFetchMinutes:repo.remote.autoFetchMinutes,expiresAt:repo.remote.expiresAt},
+    write:repo.remote.write,autoFetchMinutes:repo.remote.autoFetchMinutes,expiresAt:repo.remote.expiresAt,
+    authorization:repo.remote.auth?.status,accessExpiry:repo.remote.auth?.accessExpiry},
 });
 
 export async function loadRepository(db:DB,id:string,locked=false):Promise<Repository> {
@@ -63,17 +65,17 @@ async function mapRevision(db:DB,id:string,mapping:Mapping) {
   await recordLineage(db,"git:"+id+"/"+oid,revisionId,"git-projection");
 }
 
-export async function createGitGateway(db:DB,blob:BlobProvider,secret:SecretProvider,root:string,ledger:CommandLedger,resources:ResourceManager) {
+export async function createGitGateway(db:DB,blob:BlobProvider,secret:SecretProvider,root:string,ledger:CommandLedger,resources:ResourceManager,http?:GitHttp) {
   await ledger.open();
   await resources.open();
   for(const ddl of schema)await db.exec(ddl);
-  return new GitGateway(db,blob,secret,root,ledger,resources);
+  return new GitGateway(db,blob,secret,root,ledger,resources,http);
 }
 
 export class GitGateway {
   private readonly connections:GitConnections;
-  constructor(readonly db:DB,readonly blob:BlobProvider,secret:SecretProvider,root:string,readonly ledger:CommandLedger,private readonly resources:ResourceManager) {
-    this.connections=new GitConnections(this,secret,root);
+  constructor(readonly db:DB,readonly blob:BlobProvider,secret:SecretProvider,root:string,readonly ledger:CommandLedger,private readonly resources:ResourceManager,http?:GitHttp) {
+    this.connections=new GitConnections(this,secret,root,http);
   }
 
   async syncDue() {return this.connections.syncDue();}
@@ -81,6 +83,8 @@ export class GitGateway {
   async handle(request:Request,administrator:boolean):Promise<Response|undefined> {
     const url=new URL(request.url);
     try {
+      const callback=/^\/git\/oauth\/([a-z0-9_-]+)\/callback$/.exec(url.pathname);
+      if(callback)return await this.connections.authorization.callback(callback[1],request);
       if(url.pathname.startsWith("/git/"))return await this.smart(request,url);
       const match=/^\/api\/v1\/git\/([a-z-]+)$/.exec(url.pathname);
       if(!match)return;
@@ -92,13 +96,21 @@ export class GitGateway {
       if(request.method!=="POST" || !request.headers.get("content-type")?.toLowerCase().startsWith("application/json"))return json({code:"GIT_JSON_REQUIRED"},400);
       const data=JSON.parse((await limitedBytes(request.body,64*1024)).toString("utf8"));
       if(!data || Array.isArray(data) || typeof data!=="object")return json({code:"GIT_JSON_REQUIRED"},400);
-      return json(await this.manage(match[1],data));
+      const result=await this.manage(match[1],data,url.origin);
+      if("cookie" in result && typeof result.cookie==="string") {
+        const {cookie,...body}=result;
+        const response=json(body);
+        response.headers.set("Set-Cookie",cookieHeader(data.repoId,cookie,url.protocol==="https:"));
+        return response;
+      }
+      return json(result);
     } catch(error) {
       const code=error instanceof FactoryError?error.code:"GIT_OPERATION_FAILED";
+      if(url.pathname.startsWith("/git/oauth/"))return json({code:"GIT_LOGIN_REQUIRED"},401);
       if(url.pathname.startsWith("/git/") && ["GIT_FORBIDDEN","GIT_REPOSITORY_UNKNOWN"].includes(code))
         return new Response(null,{status:401,headers:{...headers,"WWW-Authenticate":'Basic realm="MAO Git"'}});
       return json({code},code==="GIT_TOOL_REQUIRED"?503:code==="GIT_SIZE_LIMIT"?413:
-        ["GIT_REF_MOVED","GIT_REF_PROTECTED","MANAGEMENT_FENCED","GIT_RESULT_UNKNOWN"].includes(code)?409:400);
+        ["GIT_REF_MOVED","GIT_REF_PROTECTED","MANAGEMENT_FENCED","GIT_RESULT_UNKNOWN","GIT_AUTH_BUSY"].includes(code)?409:400);
     }
   }
 
@@ -147,7 +159,7 @@ export class GitGateway {
     },async db=>authorize(db,await loadRepository(db,repo.id,true)));
   }
 
-  private async manage(op:string,data:Data) {
+  private async manage(op:string,data:Data,origin:string) {
     const id=repoName(data.repoId);
     const requestId=requiredId(data.requestId);
     const cmd={scope:scope(id),requestId,actor:admin,operation:"git."+op};
@@ -210,6 +222,6 @@ export class GitGateway {
         return {result:{...written.result,workspaceId:ws.workspaceId,oid,resourceId}};
       });
     }
-    return this.connections.manage(op,repo,requestId,data);
+    return this.connections.manage(op,repo,requestId,data,origin);
   }
 }

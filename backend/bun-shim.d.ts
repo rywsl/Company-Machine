@@ -66,7 +66,7 @@ declare module "node:crypto" {
   }
   export function createPrivateKey(input: string): KeyObject;
   export function createPublicKey(input: string | KeyObject): KeyObject;
-  export function sign(algorithm: null, data: Uint8Array, key: KeyObject): Buffer;
+  export function sign(algorithm: null | "RSA-SHA256", data: Uint8Array, key: KeyObject): Buffer;
   export function verify(algorithm: null, data: Uint8Array, key: KeyObject, signature: Uint8Array): boolean;
   export function generateKeyPairSync(algorithm: "ed25519", options: {
     publicKeyEncoding: { type: "spki"; format: "pem" };

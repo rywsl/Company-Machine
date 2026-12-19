@@ -1,4 +1,5 @@
 import { hostname } from "node:os";
+import { GitAuthorization,type Authorization,type GitHttp } from "./git-authorization";
 import { GitProjection, branchName, gitOid, type GitEnv } from "./git-projection";
 import { loadRepository, saveRepository, type GitGateway, type Repository } from "./git-gateway";
 import { randomUuid } from "./legacy/foundation";
@@ -7,7 +8,8 @@ import type { SecretProvider } from "./providers";
 import type { AsyncStateDatabase as DB } from "./state-database";
 
 export type Connection={
-  id:string;url:string;account:string;login:"public"|"token"|"manager"|"ssh-agent";write:boolean;expiresAt:number;
+  id:string;url:string;account:string;login:"public"|"token"|"manager"|"ssh-agent"|"github-app"|"gitlab-oauth";write:boolean;expiresAt:number;
+  auth?:Authorization;
   secretRef?:string;host?:string;autoFetchMinutes:number;nextAt:number;
 };
 type Input=Record<string,unknown>;
@@ -26,8 +28,10 @@ function parseRemote(raw:unknown,login:Connection["login"],account:string) {
 
 export class GitConnections {
   private readonly host:string;
-  constructor(private readonly gateway:GitGateway,private readonly secret:SecretProvider,root:string) {
+  readonly authorization:GitAuthorization;
+  constructor(private readonly gateway:GitGateway,private readonly secret:SecretProvider,root:string,http?:GitHttp) {
     this.host=fingerprint([process.env.MAO_EXECUTION_HOST_ID??hostname(),root]);
+    this.authorization=new GitAuthorization(gateway,secret,this.host,http);
   }
 
   private async check(db:DB,repo:Repository,expected:Connection,write=false) {
@@ -35,14 +39,15 @@ export class GitConnections {
       || repo.remote.host && repo.remote.host!==this.host || write && !repo.remote.write) forbidden();
   }
 
-  private async environment(remote:Connection):Promise<GitEnv> {
+  private async environment(id:string,remote:Connection):Promise<GitEnv> {
     const env:GitEnv={};
-    if(remote.login==="token") {
-      const token=remote.secretRef && await this.secret.get(remote.secretRef);
+    if(remote.login==="token" || remote.auth) {
+      const token=remote.auth ? await this.authorization.access(id,remote) : remote.secretRef && await this.secret.get(remote.secretRef);
       if(!token)forbidden();
+      const account=remote.login==="github-app"?"x-access-token":remote.login==="gitlab-oauth"?"oauth2":remote.account;
       env.GIT_CONFIG_COUNT="1";
       env.GIT_CONFIG_KEY_0="http."+remote.url+".extraheader";
-      env.GIT_CONFIG_VALUE_0="Authorization: Basic "+Buffer.from(remote.account+":"+token).toString("base64");
+      env.GIT_CONFIG_VALUE_0="Authorization: Basic "+Buffer.from(account+":"+token).toString("base64");
     }
     if(remote.login==="manager") {
       env.GIT_CONFIG_COUNT="2";
@@ -64,12 +69,14 @@ export class GitConnections {
     return env;
   }
 
-  private async configure(repo:Repository,requestId:string,data:Input,disconnect=false) {
+  private async configure(repo:Repository,requestId:string,data:Input,origin:string,disconnect=false) {
     const now=await dbNow(this.gateway.db);
     let next:Connection|null=null;
+    let loginFlow:{url:string;cookie:string}|undefined;
     if(!disconnect) {
       const login=data.login;
-      if(login!=="public" && login!=="token" && login!=="manager" && login!=="ssh-agent")rejectManagement("GIT_LOGIN_INVALID");
+      if(login!=="public" && login!=="token" && login!=="manager" && login!=="ssh-agent"
+        && login!=="github-app" && login!=="gitlab-oauth")rejectManagement("GIT_LOGIN_INVALID");
       const account=login==="public"?"public":data.account;
       if(typeof account!=="string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.@+-]{0,127}$/.test(account))rejectManagement("GIT_LOGIN_INVALID");
       const url=parseRemote(data.url,login,account);
@@ -85,10 +92,12 @@ export class GitConnections {
         next.secretRef="vault://secret/"+randomUuid();
         await this.secret.put(next.secretRef,data.token);
       }
+      if(login==="github-app" || login==="gitlab-oauth")loginFlow=await this.authorization.prepare(repo.id,next,data,origin);
     }
     const outcome=await this.gateway.ledger.run({actor:"administrator",operation:disconnect?"git.disconnect":"git.connect",
       scope:"git:"+repo.id,requestId,input:{account:next?.account??null,url:next?.url??null,login:next?.login??null,
-        write:next?.write??false,minutes:next?.autoFetchMinutes??0,ttl:data.ttlSeconds??86400,credential:next?.secretRef?fingerprint(data.token):null}},
+        write:next?.write??false,minutes:next?.autoFetchMinutes??0,ttl:data.ttlSeconds??86400,
+        credential:fingerprint([data.token??null,data.clientId??null,data.privateKey??null,data.installationId??null,data.repositoryId??null,next?.host??null])}},
       async({db})=>{
         const current=await loadRepository(db,repo.id,true);
         if(current.generation!==repo.generation)rejectManagement("GIT_REF_MOVED");
@@ -97,18 +106,25 @@ export class GitConnections {
       });
     const old=outcome.replay?next?.secretRef:repo.remote?.secretRef;
     if(old)await this.secret.delete(old).catch(()=>false);
-    return outcome;
+    return loginFlow?.url && !outcome.replay ? {...outcome,authorizeUrl:loginFlow.url,cookie:loginFlow.cookie} : outcome;
   }
 
-  async manage(op:string,repo:Repository,requestId:string,data:Input) {
-    if(op==="connect"||op==="disconnect")return this.configure(repo,requestId,data,op==="disconnect");
-    if(!["fetch","push","reconcile"].includes(op))rejectManagement("GIT_REQUEST_INVALID");
+  async manage(op:string,repo:Repository,requestId:string,data:Input,origin:string) {
+    if(op==="connect"||op==="disconnect")return this.configure(repo,requestId,data,origin,op==="disconnect");
+    if(!["fetch","push","reconcile","authorize"].includes(op))rejectManagement("GIT_REQUEST_INVALID");
     const connection=repo.remote;
     if(!connection)return forbidden();
     const {ledger,db,blob}=this.gateway;
     await this.check(db,repo,connection,op==="push");
     const verify=async(tx:DB)=>this.check(tx,await loadRepository(tx,repo.id,true),connection,op==="push");
-    const env=await this.environment(connection);
+    if(op==="authorize") {
+      if(!connection.auth)return forbidden();
+      await this.authorization.access(repo.id,connection);
+      const current=await loadRepository(db,repo.id);
+      await this.check(db,current,connection);
+      return {connectionId:connection.id,status:current.remote!.auth!.status,accessExpiry:current.remote!.auth!.accessExpiry};
+    }
+    const env=await this.environment(repo.id,connection);
     return GitProjection.with(blob,{bundleRef:repo.bundleRef,refs:repo.refs},async git=>{
       if(op==="fetch") {
         await verify(db);
@@ -185,7 +201,7 @@ export class GitConnections {
           await saveRepository(ctx.db,current);
           return {result:true};
         });
-      if(!claimed.replay && claimed.result)await this.manage("fetch",await loadRepository(db,repo.id),request+"-fetch",{}).catch(()=>{
+      if(!claimed.replay && claimed.result)await this.manage("fetch",await loadRepository(db,repo.id),request+"-fetch",{},"").catch(()=>{
         console.warn("Git tracking fetch failed for repository",repo.id);
       });
     }

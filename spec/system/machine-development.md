@@ -21,6 +21,7 @@
 - 实现：`backend/src/git-gateway.ts#createGitGateway`
 - 实现：`backend/src/git-projection.ts#GitProjection`
 - 实现：`backend/src/git-connections.ts#GitConnections`
+- 实现：`backend/src/git-authorization.ts#GitAuthorization`
 - 实现：`backend/src/authored-project-source.ts#readWorkspaceFiles`
 - 实现：`backend/src/machine-git-pack.ts#readGitBundle`
 - 实现：`backend/src/machine-development-types.ts#parseMachineScope`
@@ -49,6 +50,9 @@ Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管
 - `export` 指定 `resourceId`、`revisionId`、`branch` 和 `expectedOid`，空分支指定 null。生成确定性提交。仅显式导出的修订对该仓库读者可见，管理员须按读取权限划分仓库。
 - `import` 指定 `resourceId`、`branch` 和 `expectedOid`，将文本和二进制普通文件按字节导入为待提交草稿。资源修改可使用 `{base64: "..."}` 传输原始字节，解码后仍检查凭据。原始对象、分支、签名和标签留在 Git 包中。特殊模式、符号链接和子模块不能直接转换为运行文件。Git 仓库内的 LFS 指针保持原样。
 - `connect` 使用 `url`、`account`、`login`、`ttlSeconds`、`write`、`autoFetchMinutes` 及按需的 `token`。支持 HTTPS 的 `public`、`token`、`manager` 和 SSH 的 `ssh-agent`。本机登录限制在登记它的控制面主机，按仓库路径匹配，SSH 必须已信任远端。令牌仅存在于保险箱，登录过期后需要重新授权。`disconnect` 取消对应连接。
+- `login=github-app` 仅接受 github.com HTTPS 仓库，`account` 为仓库所有者。提供 `clientId`、数字 `installationId`、数字 `repositoryId` 和 RSA PEM `privateKey`。通过 `authorize` 或首次访问换取单仓库安装令牌，核对完整仓库名、仓库编号及内容权限。只允许附加只读元数据权限。
+- `login=gitlab-oauth` 使用 GitLab 公共 OAuth 应用、账号用户名和 `clientId`。浏览器发起 `connect` 后保留 HttpOnly Cookie，打开响应的 `authorizeUrl`。回调地址固定为当前管理入口的 `/git/oauth/<repo>/callback`。回调在十分钟内匹配浏览器、一次性状态和 PKCE 后，核对账号及 `read_user` 和所需的仓库读取或写入范围。
+- 两种托管授权均绑定发起连接的控制主机。使用 `authorize` 可检查或刷新登录凭据，不代表已经验证远端写入权。访问令牌到期前一分钟进入刷新窗口。刷新前在 SQL 内独占领取，外部交互后重新验权并一次切换保险箱引用。竞争者收到 `GIT_AUTH_BUSY`。撤销后返回的旧授权无效。刷新结果不明时停止并要求重新登录，不自动重复使用旧刷新令牌。
 - `fetch` 只更新 `refs/remotes/origin/*`。`push` 需要连接写授权、`branch`、`oid` 和 `expectedRemoteOid`，必须快进并按预期远端引用推送。结果未知时通过 `reconcile` 提供 `effectId` 查询当前远端，不能证明结果时继续等待。
 
 ## 4. 数据格式
@@ -88,6 +92,8 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git persists sparse edits, explicit deletes and competing commits across control nodes`
 - 验收：`backend/tests/git-gateway.test.ts#Git repository grants are independently scoped, revocable and separate from remote vault bindings`
 - 验收：`backend/tests/git-gateway.test.ts#real Git Smart HTTP round trips refs, merges, bundles and protected revision mappings`
+- 验收：`backend/tests/git-gateway.test.ts#GitHub App scopes installation tokens to one repository and fences simultaneous refresh and revocation`
+- 验收：`backend/tests/git-gateway.test.ts#GitLab PKCE binds the browser and account, rotates once and stops after an uncertain refresh`
 
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs real tools and terminals with isolated state, stdin and a private environment`
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs package scripts with Bun even when they name node`
