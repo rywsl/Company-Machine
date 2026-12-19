@@ -1,5 +1,5 @@
 id: management.resource.request-invalid
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 资源请求无效
@@ -29,3 +29,10 @@ content:
     请核对资源类型及对应的参数。
   en-US: |-
     Check the resource kind and its corresponding parameters.
+  ja-JP: "リソースの種類と対応するパラメーターを確認してください。"
+  ko-KR: "리소스 종류와 해당 매개변수를 확인하세요."
+  fr-FR: "Vérifiez le type de ressource et ses paramètres."
+  de-DE: "Ressourcentyp und zugehörige Parameter prüfen."
+  es-ES: "Revisa el tipo de recurso y sus parámetros."
+  pt-BR: "Confira o tipo de recurso e os parâmetros correspondentes."
+  ru-RU: "Проверьте тип ресурса и его параметры."

@@ -1,5 +1,5 @@
 id: management.resource.target-unavailable
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 资源所属工位不可用
@@ -29,3 +29,10 @@ content:
     请检查工位的状态及本轮项目范围。
   en-US: |-
     Check the Operator status and project scope of this turn.
+  ja-JP: "Operator の状態とこのターンのプロジェクト範囲を確認してください。"
+  ko-KR: "Operator 상태와 이번 턴의 프로젝트 범위를 확인하세요."
+  fr-FR: "Vérifiez l’état de l’Operator et le périmètre du projet de ce tour."
+  de-DE: "Prüfen Sie den Operator-Status und den Projektumfang dieses Durchgangs."
+  es-ES: "Revisa el estado del Operator y el ámbito de proyecto de este turno."
+  pt-BR: "Confira o status do Operator e o escopo do projeto neste turno."
+  ru-RU: "Проверьте состояние Operator и область проекта в этом ходе."

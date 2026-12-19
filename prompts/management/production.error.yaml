@@ -1,5 +1,5 @@
 id: management.production.error
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 生产请求错误字段
@@ -29,3 +29,10 @@ content:
     {{op}} 缺少参数或格式无效 {{fields}}
   en-US: |-
     {{op}} has missing or invalid fields {{fields}}
+  ja-JP: "{{op}} の項目が不足または無効です {{fields}}"
+  ko-KR: "{{op}} 필드 누락 또는 오류 {{fields}}"
+  fr-FR: "Champs absents ou incorrects pour {{op}} : {{fields}}"
+  de-DE: "Fehlende oder ungültige Felder für {{op}}: {{fields}}"
+  es-ES: "Campos ausentes o no válidos en {{op}}: {{fields}}"
+  pt-BR: "Campos ausentes ou inválidos em {{op}}: {{fields}}"
+  ru-RU: "Отсутствующие или неверные поля {{op}}: {{fields}}"

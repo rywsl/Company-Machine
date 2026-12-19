@@ -1,5 +1,5 @@
 id: management.resource.name-invalid
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 绑定名无效
@@ -29,3 +29,10 @@ content:
     请使用该信号申请的资源绑定名。
   en-US: |-
     Use the resource binding name requested by this signal.
+  ja-JP: "このシグナルが要求したリソースの関連付け名を使ってください。"
+  ko-KR: "이 신호에서 요청한 리소스 바인딩 이름을 사용하세요."
+  fr-FR: "Utilisez le nom de liaison de la ressource demandée par ce signal."
+  de-DE: "Verwenden Sie den vom Signal angeforderten Ressourcenbindungsnamen."
+  es-ES: "Usa el nombre de vinculación del recurso solicitado por esta señal."
+  pt-BR: "Use o nome do vínculo do recurso solicitado por este sinal."
+  ru-RU: "Укажите имя привязки ресурса из этого сигнала."

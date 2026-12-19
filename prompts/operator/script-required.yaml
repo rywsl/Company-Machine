@@ -1,5 +1,5 @@
 id: operator.script-required
-version: 1
+version: 2
 metadata:
   role: operator
   name: "模型尝试代替程序调用主机"
@@ -27,3 +27,10 @@ content:
     由托管程序调用主 Machine 并检查回执。复用适用版本，或先用 operator.skill.save 保存 SKILL.md 和程序。调用 operator.script.start 受理后立即结束本轮。
   en-US: |-
     The managed program calls the primary Machine and checks receipts. Reuse a suitable version or save SKILL.md and executable code via operator.skill.save. End the turn immediately on accepted operator.script.start.
+  ja-JP: "管理プログラムが主 Machine を呼び出し、受領記録を確認します。適切な版を再利用するか、operator.skill.save で SKILL.md と実行コードを保存してください。operator.script.start が受理されたら直ちにターンを終了します。"
+  ko-KR: "관리 프로그램이 기본 Machine을 호출하고 증빙을 확인합니다. 적합한 버전을 재사용하거나 operator.skill.save 로 SKILL.md 와 실행 코드를 저장하세요. operator.script.start 가 접수되면 즉시 턴을 종료하세요."
+  fr-FR: "Le programme géré appelle la Machine principale et vérifie les reçus. Réutilisez une version adaptée ou enregistrez SKILL.md et le code exécutable avec operator.skill.save. Terminez le tour dès que operator.script.start est accepté."
+  de-DE: "Das verwaltete Programm ruft die primäre Machine auf und prüft Belege. Nutzen Sie eine passende Version erneut oder speichern Sie SKILL.md und ausführbaren Code mit operator.skill.save. Beenden Sie den Durchgang sofort nach Annahme von operator.script.start."
+  es-ES: "El programa gestionado llama a la Machine principal y comprueba los recibos. Reutiliza una versión adecuada o guarda SKILL.md y el código ejecutable con operator.skill.save. Termina el turno en cuanto se acepte operator.script.start."
+  pt-BR: "O programa gerenciado chama a Machine principal e confere os recibos. Reutilize uma versão adequada ou salve SKILL.md e o código executável com operator.skill.save. Encerre o turno assim que operator.script.start for aceito."
+  ru-RU: "Управляемая программа вызывает основную Machine и проверяет квитанции. Используйте подходящую версию или сохраните SKILL.md и исполняемый код через operator.skill.save. После принятия operator.script.start немедленно завершите ход."

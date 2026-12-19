@@ -1,5 +1,5 @@
 id: operator.repair-required
-version: 1
+version: 2
 metadata:
   role: operator
   name: "缺交付后拒绝补交或重新启动"
@@ -27,3 +27,10 @@ content:
     请用 operator.script.status 和 operator.skill.read 查看原程序，修复交付逻辑并用 operator.skill.save 保存新代码，再用新 requestId 调用 operator.script.start。禁止代交或原样恢复。
   en-US: |-
     Read the original program via operator.script.status and operator.skill.read. Fix delivery and save the new code via operator.skill.save. Call operator.script.start with a fresh requestId. Never deliver manually or resume this defect.
+  ja-JP: "operator.script.status と operator.skill.read で元のプログラムを確認し、納品処理を修正して operator.skill.save で保存します。新しい requestId で operator.script.start を呼び出します。手動納品や不具合を残した再開は禁止です。"
+  ko-KR: "operator.script.status 와 operator.skill.read 로 원래 프로그램을 읽고 납품 처리를 수정한 뒤 operator.skill.save 로 저장하세요. 새 requestId 로 operator.script.start 를 호출하세요. 수동 납품이나 결함을 그대로 둔 재개는 금지됩니다."
+  fr-FR: "Lisez le programme avec operator.script.status et operator.skill.read. Corrigez la livraison, enregistrez avec operator.skill.save et appelez operator.script.start avec un nouveau requestId. Aucune livraison manuelle ni reprise du programme défectueux."
+  de-DE: "Lesen Sie das ursprüngliche Programm über operator.script.status und operator.skill.read. Korrigieren Sie die Lieferung und speichern Sie mit operator.skill.save. Rufen Sie operator.script.start mit neuer requestId auf. Keine manuelle Lieferung oder Fortsetzung mit diesem Fehler."
+  es-ES: "Lee el programa original con operator.script.status y operator.skill.read. Corrige la entrega y guarda el código con operator.skill.save. Llama a operator.script.start con un requestId nuevo. No entregues manualmente ni reanudes el programa defectuoso."
+  pt-BR: "Leia o programa original com operator.script.status e operator.skill.read. Corrija a entrega, salve com operator.skill.save e chame operator.script.start com novo requestId. Não entregue manualmente nem retome o programa com defeito."
+  ru-RU: "Прочтите исходную программу через operator.script.status и operator.skill.read. Исправьте поставку, сохраните код через operator.skill.save и вызовите operator.script.start с новым requestId. Не поставляйте вручную и не возобновляйте работу с тем же дефектом."

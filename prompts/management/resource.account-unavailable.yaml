@@ -1,5 +1,5 @@
 id: management.resource.account-unavailable
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 缺少已登录账号
@@ -29,3 +29,10 @@ content:
     账号不可用。请查询 factory.resources，缺少已登录账号时使用 browser.authorization.start。
   en-US: |-
     The account is unavailable. Check factory.resources. If no signed-in account is available, use browser.authorization.start.
+  ja-JP: "アカウントが利用できません。factory.resources を確認し、ログイン済みアカウントがなければ browser.authorization.start を使ってください。"
+  ko-KR: "계정을 사용할 수 없습니다. factory.resources 를 확인하고 로그인된 계정이 없으면 browser.authorization.start 를 사용하세요."
+  fr-FR: "Compte indisponible. Consultez factory.resources. Sans compte connecté, utilisez browser.authorization.start."
+  de-DE: "Konto nicht verfügbar. Prüfen Sie factory.resources. Wenn kein angemeldetes Konto verfügbar ist, nutzen Sie browser.authorization.start."
+  es-ES: "Cuenta no disponible. Consulta factory.resources. Si no hay ninguna cuenta con sesión iniciada, usa browser.authorization.start."
+  pt-BR: "Conta indisponível. Consulte factory.resources. Se não houver conta conectada, use browser.authorization.start."
+  ru-RU: "Аккаунт недоступен. Проверьте factory.resources. Если нет аккаунта с активным входом, используйте browser.authorization.start."

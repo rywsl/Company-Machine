@@ -1,5 +1,5 @@
 id: operator.machine-publish
-version: 1
+version: 2
 metadata:
   role: operator
   name: "主机没有就绪版本"
@@ -27,3 +27,10 @@ content:
     没有就绪的可调用定义。新建时请用 business.machine.publish 省略 unitId，再用 business.graph 将返回的 unitId 绑定到 primaryMachineId。原故障或主 Machine 资源申请轮次内，请用 business.run.rebuild 安全重建。
   en-US: |-
     has no callable release. For a new Machine, omit unitId in business.machine.publish, then bind the returned unitId as primaryMachineId with business.graph. In the original fault or primary Machine resource turn use business.run.rebuild to rebuild safely.
+  ja-JP: "呼び出し可能な公開版がありません。新規作成時は business.machine.publish で unitId を省略し、business.graph で返された unitId を primaryMachineId に関連付けます。元の障害または主 Machine のリソース申請ターンで business.run.rebuild を使い、安全に再構築します。"
+  ko-KR: "호출 가능한 릴리스 없음. 새 Machine은 business.machine.publish 에서 unitId 를 생략하고 반환된 unitId 를 business.graph 으로 primaryMachineId 에 연결하세요. 원래 장애 또는 기본 Machine 요청 턴에서 business.run.rebuild 로 안전하게 재구성하세요."
+  fr-FR: "n’a aucune version appelable. Pour une nouvelle Machine, omettez unitId dans business.machine.publish, puis liez le unitId renvoyé à primaryMachineId via business.graph. Utilisez business.run.rebuild dans le tour initial d’incident ou de demande de Machine principale pour reconstruire en sécurité."
+  de-DE: "Keine aufrufbare Version. Bei neuer Machine unitId in business.machine.publish weglassen, dann die zurückgegebene unitId mit business.graph als primaryMachineId binden. Für den sicheren Neuaufbau business.run.rebuild im ursprünglichen Störungsfall oder in der Anfrage zur primären Machine verwenden."
+  es-ES: "no tiene una versión invocable. Para una nueva Machine, omite unitId en business.machine.publish y vincula el unitId devuelto como primaryMachineId mediante business.graph. Usa business.run.rebuild en el turno original de fallo o solicitud de Machine principal para reconstruir de forma segura."
+  pt-BR: "não tem versão disponível para chamada. Para uma nova Machine, omita unitId em business.machine.publish e vincule o unitId retornado como primaryMachineId via business.graph. Use business.run.rebuild no turno original de falha ou solicitação da Machine principal para reconstruir com segurança."
+  ru-RU: "не имеет доступного для вызова выпуска. Для новой Machine опустите unitId в business.machine.publish и привяжите возвращённый unitId как primaryMachineId через business.graph. Используйте business.run.rebuild для безопасной пересборки в исходном ходе сбоя или запроса основной Machine."

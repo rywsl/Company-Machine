@@ -90,6 +90,36 @@ describe("locale settings and prompt catalog", () => {
     }
   });
 
+  test("native feedback and diagnostics preserve protocol fields, literal escapes and structured examples", () => {
+    for (const record of prompts.records.values()) {
+      if (!["feedback", "diagnostic"].includes(record.metadata.category)) continue;
+      expect(Object.keys(record.content).sort()).toEqual([...locales].sort());
+    }
+    const raw = "opaque-$&-{{>foreman.identity}}";
+    for (const locale of locales) {
+      const feedback = prompts.render("capability.error-skill-files", locale);
+      for (const token of ["{path,content}", "SKILL.md", "200000", "OPERATOR_SKILL_SYNTAX_INVALID", "\\n", "operator.skill.save"]) {
+        expect(feedback).toContain(token);
+      }
+      expect(feedback.split("\n")).toHaveLength(2);
+      const diagnostic = prompts.render("management.production.error", locale, { op: "business.graph", fields: raw });
+      expect(diagnostic).toContain("business.graph");
+      expect(diagnostic).toContain(raw);
+      const signal = prompts.render("operator.invalid-signal", locale, { field: "options" });
+      expect(signal).toContain("OPERATOR_SIGNAL_INVALID: options");
+      const example = JSON.parse(signal.slice(signal.indexOf("{")));
+      expect(example).toMatchObject({ kind: "question", requires_action: true });
+      expect(example.summary.length).toBeGreaterThan(0);
+      const binding = prompts.render("management.resource.arguments", locale);
+      for (const field of ["name", "signalId", "factory.resources", "kind", "items[].id", "resourceId",
+        "browser.authorization.start", "request_human"]) expect(binding).toContain(field);
+      if (locale !== "en-US") {
+        expect(binding).not.toBe(prompts.render("management.resource.arguments", "en-US"));
+        expect(feedback).not.toBe(prompts.render("capability.error-skill-files", "en-US"));
+      }
+    }
+  });
+
   test("renders equivalent Foreman and Operator prompts in English", () => {
     expect(promptText("en-US", "foreman.contract")).toContain("You are this factory's Foreman");
     expect(promptText("en-US", "operator.task", { runId: "run-1", operator: "Builder", projectId: "project-1" })).toBe("Execute business run run-1. Operator Builder is responsible for project project-1.");

@@ -1,5 +1,5 @@
 id: operator.machine-help
-version: 1
+version: 2
 metadata:
   role: operator
   name: "工位缺少可用主机"
@@ -27,3 +27,10 @@ content:
     {{problem}}，请检查 {{primaryMachineId}} 的发布和授权。
   en-US: |-
     {{problem}}. Check the release and access grants for {{primaryMachineId}}.
+  ja-JP: "{{problem}}。{{primaryMachineId}} の公開状況と権限を確認してください。"
+  ko-KR: "{{problem}}. {{primaryMachineId}}의 게시 상태와 접근 권한을 확인하세요."
+  fr-FR: "{{problem}}. Vérifiez la publication et les droits d’accès de {{primaryMachineId}}."
+  de-DE: "{{problem}}. Prüfen Sie die Veröffentlichung und Zugriffsrechte für {{primaryMachineId}}."
+  es-ES: "{{problem}}. Comprueba la publicación y los permisos de {{primaryMachineId}}."
+  pt-BR: "{{problem}}. Confira a publicação e as permissões de acesso de {{primaryMachineId}}."
+  ru-RU: "{{problem}}. Проверьте публикацию и права доступа к {{primaryMachineId}}."

@@ -1,5 +1,5 @@
 id: management.browser.authorization.account-name-required
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 缺少新账号名称
@@ -29,3 +29,10 @@ content:
     创建新的浏览器账号需要提供 accountName。
   en-US: |-
     Creating a new browser account requires accountName.
+  ja-JP: "新しいブラウザアカウントの作成には accountName が必要です。"
+  ko-KR: "새 브라우저 계정을 만들려면 accountName 이 필요합니다."
+  fr-FR: "La création d’un compte de navigateur exige accountName."
+  de-DE: "Ein neues Browserkonto erfordert accountName."
+  es-ES: "Se requiere accountName para crear una cuenta del navegador."
+  pt-BR: "Para criar uma conta no navegador, informe accountName."
+  ru-RU: "Для нового аккаунта браузера требуется accountName."
