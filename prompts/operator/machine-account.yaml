@@ -1,5 +1,5 @@
 id: operator.machine-account
-version: 1
+version: 2
 metadata:
   role: operator
   name: "主机或账号不可用"
@@ -27,3 +27,10 @@ content:
     主 Machine 或其依赖账号未授权或不可用
   en-US: |-
     Primary Machine or required account unavailable or unauthorized
+  ja-JP: "主 Machine または必要なアカウントが利用できないか、権限がありません。"
+  ko-KR: "기본 Machine 또는 필요한 계정을 사용할 수 없거나 권한이 없습니다."
+  fr-FR: "Machine principale ou compte requis indisponible ou non autorisé."
+  de-DE: "Primäre Machine oder erforderliches Konto nicht verfügbar oder nicht zugelassen."
+  es-ES: "La Machine principal o la cuenta necesaria no están disponibles o no están autorizadas."
+  pt-BR: "A Machine principal ou a conta necessária está indisponível ou sem autorização."
+  ru-RU: "Основная Machine или требуемая учётная запись недоступна либо не авторизована."

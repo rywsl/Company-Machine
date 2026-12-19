@@ -1,5 +1,5 @@
 id: foreman.feedback-run-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "业务系统范围"
@@ -27,3 +27,10 @@ content:
     目标业务系统超出当前轮次范围。
   en-US: |-
     The target business system is outside the current turn’s scope.
+  ja-JP: "対象の業務システムは今回の範囲外です。"
+  ko-KR: "대상 업무 시스템이 이번 범위를 벗어납니다."
+  fr-FR: "Le système métier visé est hors du périmètre de ce tour."
+  de-DE: "Das Zielsystem liegt außerhalb des aktuellen Bereichs."
+  es-ES: "El sistema de negocio está fuera del alcance de este turno."
+  pt-BR: "O sistema de negócio está fora do escopo deste turno."
+  ru-RU: "Целевая система за пределами текущих полномочий."

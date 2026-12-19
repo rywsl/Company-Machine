@@ -13,6 +13,8 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 - 实现：`backend/src/prompt-resources.ts#promptResources`
 - 实现：`backend/src/prompt-catalog.ts#promptText`
 - 实现：`backend/src/prompt-catalog.ts#promptLocale`
+- 实现：`backend/src/foreman-resource-reply.ts#resourceTurnReply`
+- 实现：`backend/src/foreman-resource-reply.ts#foremanNotice`
 - 实现：`backend/src/prompt-composition.ts#foremanContract`
 - 实现：`backend/src/prompt-composition.ts#operatorContract`
 - 实现：`backend/src/prompt-composition.ts#composeForemanTask`
@@ -52,6 +54,7 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 
 1. 界面语言和提示词语言独立设置，默认均为简体中文。当前轮次选择一种提示词语言，并用于[厂长](foreman.md)或 [Operator](operator.md) 的契约、任务、[平台文件](platform-contract.md)和 [Harness](runtimes.md) 共享前缀。操作名、请求字段及错误码保留原协议拼写。
    两项设置都接受 `zh-CN`、`en-US`、`ja-JP`、`ko-KR`、`fr-FR`、`de-DE`、`es-ES`、`pt-BR` 和 `ru-RU`。角色职责、提问、任务说明和结果汇报使用清单指定的本地化模板，缺译时渲染报错。其他技术协议和挂载文件使用中英基础模板，新七种语言共用英文版。用户输入、代码及指定输出格式保持原样。
+   同步和异步 Foreman 依据本轮提示词语言生成平台回复，包括资源等待、登录确认、重试、重建和业务验收进度。轮次执行期间修改语言只影响后续轮次。新运行结束后仍须有验收凭据才能报告通过。
 2. 按角色清单的 `when` 及模板的 `activation.all` 筛选契约。列表条件表示任选其一，比较保留类型。要嵌入 `{{>foreman.project-system}}`，父模板必须声明对 `foreman.project-system` 的依赖。片段条件从本次渲染参数读取。普通变量 `{{field}}` 只替换一次，消息、历史和项目资料里的同形文本原样保留。
 3. 运行时从静态导入的 YAML 生成角色文件。外部 `skills/mao-foreman/SKILL.md`、`skills/mao-factory/SKILL.md`、`skills/mao-operator/SKILL.md` 均从各自的双语源生成英文入口。修改源文件后同步索引和镜像，部署时使用同一版本。
 4. 静态审计核对代码声明、工具注册、技能、角色条件、上下文字段和模板依赖。声明某个工具不会授予调用权限，邮箱仍按本轮实际授权检查操作。
@@ -77,6 +80,8 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 - 验收：`backend/tests/prompt-catalog.test.ts#defaults both locales to Simplified Chinese`
 - 验收：`backend/tests/prompt-catalog.test.ts#validates independent UI and prompt locales`
 - 验收：`backend/tests/prompt-catalog.test.ts#all nine prompt locales preserve role protocols, native replies and shared technical help`
+- 验收：`backend/tests/operator-handoff.test.ts#resource replies distinguish pause, queue, changed Machine, and verified replacement`
+- 验收：`backend/tests/operator-handoff.test.ts#resource replies keep the selected prompt language across a mid-turn settings change`
 - 验收：`backend/tests/prompt-catalog.test.ts#renders equivalent Foreman and Operator prompts in English`
 - 验收：`backend/tests/prompt-catalog.test.ts#project context and source preparation honor the YAML activation facts in both languages`
 - 验收：`backend/tests/prompt-catalog.test.ts#keeps history boundaries and interpolated messages opaque in the localized catalog`

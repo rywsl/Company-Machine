@@ -1,5 +1,5 @@
 id: operator.kernelUnbound
-version: 1
+version: 2
 metadata:
   role: operator
   name: 无旧版内核绑定
@@ -29,3 +29,10 @@ content:
     本次运行未声明 legacy MAO Registry 绑定。
   en-US: |-
     This run does not declare a legacy MAO Registry binding.
+  ja-JP: "この実行には旧 MAO Registry の関連付けがありません。"
+  ko-KR: "이 실행에는 기존 MAO Registry 바인딩이 없습니다."
+  fr-FR: "Aucune liaison à l’ancien MAO Registry pour cette exécution."
+  de-DE: "Keine Bindung an die alte MAO Registry für diesen Lauf."
+  es-ES: "Esta ejecución no declara vínculo con el antiguo MAO Registry."
+  pt-BR: "Esta execução não declara vínculo com o MAO Registry antigo."
+  ru-RU: "Для запуска не указана привязка к прежнему MAO Registry."

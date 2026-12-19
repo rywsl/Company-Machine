@@ -17,12 +17,14 @@ bun run prompt:render --scenario operator.throttled --all-locales
 bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-mode --all-locales
 ```
 
-- `inspect` shows the source path, situation, purpose, expected and prohibited behavior, bilingual text and directly associated scenarios. Use `--role foreman` or `--role operator` to include that role and shared entries.
+- `inspect` shows the source path, situation, purpose, expected and prohibited behavior, localized text and directly associated scenarios. Use `--role foreman` or `--role operator` to include that role and shared entries.
 - `dependencies` traces skills, capabilities, context fields and source declarations. `parents` lists referring prompts, `scenarios` follows target dependencies and `impacted` also considers rendered or mounted material.
 - `render` shows the `text` sent to the Harness, the prompt `ids` and the `mounted` resource IDs available on demand for each step. A collaboration preview has no prior live receipt. Assertions and script holdout inputs stay out of the task.
 - `eval:prompt` checks the configuration and renders a plan by default. With `evaluated: false`, no model behavior was observed. Review `profiles`, `scenarios`, `languages` and `samples` before starting a live run.
 
 The [role manifest](../../prompts/manifest.yaml) sets contract order and conditions. The [prompt specification](../../spec/system/prompts.md) describes fields, variables and dependencies. Maintain `zh-CN` and `en-US` together in each YAML record, updating the version and related scenarios. Run `bun run prompt:index` to regenerate the import index and three published skill files, then repeat the audit. Edit the YAML sources because generation overwrites `SKILL.md`. MAO ships prompts with its code.
+
+`--all-locales` covers nine prompt languages. Use `--locale ja-JP` to check just Japanese. Entries listed under `locales.native` require all nine translations with matching variables and references. They cover role instructions, task guidance and common receipts. Other technical contracts and mounted files use Chinese or English, with English shared by the seven additional languages. Scenarios require Chinese and English tasks and may include other translations. If a task lacks a translation, the runner pairs the English sample with the selected role language. The interface language is independent. Changes apply to subsequent turns.
 
 ### Check business isolation offline
 
@@ -34,7 +36,7 @@ bun test --no-env-file ./backend/tests/foreman-skill.test.ts
 
 Have the Foreman check the current architecture and use `business.units` with a single Operator ID to inspect `operatorInstructions`. Compare the rules with the frozen design when diagnosing a past attempt. Keep the business's decision criteria, scope, exceptions and stopping rules in its contract, instructions and private skills.
 
-Use two units with conflicting requirements. A research unit may require checking replies and counterevidence, while a stock report may deliberately return only the highest ranked item. Verify both languages, including the mounted files. Each task must receive its own rules only. Review access checks, receipts, role boundaries and recovery independently. Offline rendering verifies the supplied context. Model decisions and production acceptance require separate evidence.
+Use two units with conflicting requirements. A research unit may require checking replies and counterevidence, while a stock report may deliberately return only the highest ranked item. Verify the selected languages, including the mounted files. Each task must receive its own rules only. Review access checks, receipts, role boundaries and recovery independently. Offline rendering verifies the supplied context. Model decisions and production acceptance require separate evidence.
 
 ## Select scenarios and assertions
 
@@ -50,7 +52,7 @@ Repeat `--scenario` to select several IDs. Other filters include `--level L3`, `
 
 For new scenarios, see [Operator recovery](../../evals/scenarios/operator/recovery.yaml) and [role handoffs](../../evals/scenarios/collaboration/escalation.yaml). Specify a unique ID, level, description, target prompts and the role, mode and bilingual task for each step. Supply platform facts in `context` and synthetic replies in `fixtures`. In `expect`, use `required` for ordered successful calls, `args` for fields that must match in one successful call, `firstWrite` for the first mutation, `forbidden` for prohibited calls and `stopAfter` to check that calls stop after acceptance. Use `all` and `none` for regular expressions on the answer.
 
-These offline tests exercise the auditor, bilingual rendering, simulated mailbox, handoffs and replay evidence checks. They do not start a real model or establish whether it can write a working script.
+These offline tests exercise the auditor, rendering in nine locales, simulated mailbox, handoffs and replay evidence checks. They do not start a real model or establish whether it can write a working script.
 
 ```bash
 bun test --no-env-file ./tools/prompt-audit.test.ts ./tools/prompt-scenarios.test.ts ./tools/prompt-execution.test.ts ./tools/prompt.test.ts

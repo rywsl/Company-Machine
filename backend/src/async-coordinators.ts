@@ -1,3 +1,4 @@
+import { foremanNotice } from "./foreman-resource-reply";
 import { composeOperatorTask, effectiveOperatorRequirements, operatorContract } from "./prompt-composition";
 import { OperatorProgram } from "./operator-program";
 import { runManagedProgram } from "./operator-program-runtime";
@@ -411,7 +412,7 @@ export class AsyncForemanCoordinator {
         && await store.db.query(currentProjectSourceWait).get(id, metadata.signal_id, metadata.run_id, metadata.unit_run_id, metadata.business_system_id, projectId)) {
         const claimToken = randomUuid();
         if (!await store.claimForemanMessage(id, claimToken)) return;
-        const reply = await store.replyForemanMessage(id, "已核对项目的文本需求，当前可以恢复 Machine。",
+        const reply = await store.replyForemanMessage(id, foremanNotice("source", getActivePlatformSettings().promptLocale),
           { source: "platform" }, claimToken, "applied", undefined, true);
         if (reply && await store.resumeForemanAction(metadata.run_id, metadata.unit_run_id, id)) {
           void this.onProgress?.(metadata.run_id).catch(() => undefined);
@@ -743,8 +744,8 @@ export class AsyncForemanCoordinator {
       }
       if (!mailbox?.faultRetryAccepted && !mailbox?.rebuildAccepted) await mailbox?.flush();
       if (!mailbox?.faultRetryAccepted && !mailbox?.rebuildAccepted) await mailbox?.recoverRepair();
-      if (mailbox?.rebuildAccepted) text = "已受理运行重建，等待业务验收。";
-      else if (mailbox?.faultRetryAccepted) text = "已重新调度原任务，平台将跟进业务验收结果。";
+      if (mailbox?.rebuildAccepted) text = renderPrompt("foreman.feedback-rebuild-accepted", locale);
+      else if (mailbox?.faultRetryAccepted) text = renderPrompt("foreman.feedback-retry-accepted", locale);
       else text += redactor.finish();
       await plan.complete(text);
       let projectSourceReady = false;
@@ -761,10 +762,10 @@ export class AsyncForemanCoordinator {
         }
       }
       const applied = plan.canWrite && (sourceWait ? projectSourceReady : Boolean(mailbox?.operationCount));
-      const reply = await store.replyForemanMessage(id, plan.reply(text).trim() || "已完成本轮处理。", {
+      const reply = await store.replyForemanMessage(id, plan.reply(text).trim() || foremanNotice("done", locale), {
         harness: definition.id, session_id: officialSessionId, ...(planning && { foreman_mode: "plan" }),
       }, claimToken,
-        applied ? "applied" : sourceWait ? "blocked_input" : "no_change", persistentSession ? officialSessionId : undefined, projectSourceReady, mailbox?.recoveryReason);
+        applied ? "applied" : sourceWait ? "blocked_input" : "no_change", persistentSession ? officialSessionId : undefined, projectSourceReady, mailbox?.recoveryReason, locale);
       const runId = message?.metadata.run_id;
       const unitRunId = message?.metadata.unit_run_id;
       if (handlingResourceRequest || mailbox?.rebuildAccepted) {
@@ -798,11 +799,12 @@ export class AsyncForemanCoordinator {
 
   private async runObjectivePlan(id: string, objective: NonNullable<Awaited<ReturnType<AsyncBusinessStore["getObjectiveCycleInbox"]>>>, profile?: AsyncHarnessProfile) {
     const { store, commitObjectivePlan } = this.options;
+    const locale = getActivePlatformSettings().promptLocale;
     const claimToken = randomUuid();
     if (!objective.active) {
       if (objective.committedPlan) {
         if (await store.claimForemanMessage(id, claimToken)) {
-          await store.replyForemanMessage(id, `目标计划已保存，周期状态为 ${objective.state}。`, { plan_asset: objective.committedPlan }, claimToken, "applied");
+          await store.replyForemanMessage(id, foremanNotice("plan", locale, objective.state), { plan_asset: objective.committedPlan }, claimToken, "applied");
         }
       } else await store.cancelForemanMessage(id);
       return;
@@ -818,14 +820,14 @@ export class AsyncForemanCoordinator {
     try {
       await this.options.ensureRuntime?.();
       if (!await store.ownsForemanClaim(id, claimToken) || !(await store.getObjectiveCycleInbox(id))?.active) return;
-      const contract = renderPrompt("foreman.objective-plan", getActivePlatformSettings().promptLocale, {
+      const contract = renderPrompt("foreman.objective-plan", locale, {
         objectiveId: objective.objectiveId, cycleId: objective.cycleId,
         environment: isLocalObjectiveProfile(profile) ? "local" : "offline",
         workEnabled: String(this.options.objectiveWorkEnabled?.() === true),
       });
       const plan = await runOfflineObjectiveHarness(turn, profile, objective.context, contract, this.options);
       const result = await commitObjectivePlan({ inboxId: id, cycleId: objective.cycleId, claimToken }, plan, offlineObjectiveProfileDigest(profile));
-      await store.replyForemanMessage(id, `目标计划已保存，周期状态为 ${result.state}。`, { plan_asset: result.plan_asset }, claimToken, "applied");
+      await store.replyForemanMessage(id, foremanNotice("plan", locale, result.state), { plan_asset: result.plan_asset }, claimToken, "applied");
     } catch {
       await store.failForemanMessage(id, "objective-planner-failed", claimToken);
     } finally {

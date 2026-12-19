@@ -1,5 +1,5 @@
 id: operator.already-delivered
-version: 1
+version: 2
 metadata:
   role: operator
   name: "再次提交已收货工作"
@@ -27,3 +27,10 @@ content:
     本次必交端口已有验收回执。请核对 operator.task.get 并结束本轮，禁止重复启动。
   en-US: |-
     Required ports already have accepted receipts. Check operator.task.get and end this turn without relaunching.
+  ja-JP: "必須ポートに受入済みの記録があります。operator.task.get を確認し、再起動せずに終了してください。"
+  ko-KR: "필수 포트에 검수 기록이 있습니다. operator.task.get을 확인한 뒤 재시작하지 말고 종료하세요."
+  fr-FR: "Les ports requis ont déjà des reçus validés. Vérifiez operator.task.get et terminez sans relancer."
+  de-DE: "Für Pflichtanschlüsse liegen bestätigte Belege vor. Prüfen Sie operator.task.get und beenden Sie ohne Neustart."
+  es-ES: "Los puertos obligatorios ya tienen recibos aceptados. Consulta operator.task.get y termina sin reiniciar."
+  pt-BR: "As portas obrigatórias já têm recibos aceitos. Confira operator.task.get e encerre sem reiniciar."
+  ru-RU: "По обязательным портам уже есть подтверждения приёмки. Проверьте operator.task.get и завершите ход без перезапуска."

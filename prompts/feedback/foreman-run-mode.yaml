@@ -1,5 +1,5 @@
 id: foreman.feedback-run-mode
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "运行模式"
@@ -27,3 +27,10 @@ content:
     mode 须为 debug 或 start
   en-US: |-
     Set mode to debug or start.
+  ja-JP: "mode に debug または start を指定してください。"
+  ko-KR: "mode를 debug 또는 start로 설정하세요."
+  fr-FR: "Réglez mode sur debug ou start."
+  de-DE: "Setzen Sie mode auf debug oder start."
+  es-ES: "Asigna debug o start a mode."
+  pt-BR: "Defina mode como debug ou start."
+  ru-RU: "Задайте для mode значение debug или start."

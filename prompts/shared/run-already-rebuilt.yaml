@@ -1,5 +1,5 @@
 id: shared.run-already-rebuilt
-version: 1
+version: 2
 metadata:
   role: shared
   name: 已重建的原运行
@@ -27,3 +27,10 @@ content:
     该运行已重建，请在关联的新运行中继续处理。
   en-US: |-
     This run has already been rebuilt. Continue in the linked replacement run.
+  ja-JP: "この実行は再作成済みです。関連付けられた新しい実行で続けてください。"
+  ko-KR: "이미 다시 만든 실행입니다. 연결된 새 실행에서 계속하세요."
+  fr-FR: "Cette exécution a déjà été recréée. Continuez dans la nouvelle exécution associée."
+  de-DE: "Dieser Lauf wurde bereits neu erstellt. Fahren Sie im verknüpften neuen Lauf fort."
+  es-ES: "Esta ejecución ya se recreó. Continúa en la nueva ejecución vinculada."
+  pt-BR: "Esta execução já foi recriada. Continue na nova execução vinculada."
+  ru-RU: "Запуск уже создан заново. Продолжайте в связанном новом запуске."

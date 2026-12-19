@@ -1,5 +1,5 @@
 id: operator.kernelBound
-version: 1
+version: 2
 metadata:
   role: operator
   name: 已固定内核快照
@@ -29,3 +29,10 @@ content:
     本次运行已固定 MAO 内核快照：{{kernel}}
   en-US: |-
     This run is pinned to the MAO kernel snapshot: {{kernel}}
+  ja-JP: "今回の実行では次の MAO カーネルスナップショットを使用します。{{kernel}}"
+  ko-KR: "이번 실행은 다음 MAO 커널 스냅샷으로 고정됩니다. {{kernel}}"
+  fr-FR: "Cette exécution utilise l’instantané figé du noyau MAO {{kernel}}."
+  de-DE: "Dieser Lauf ist an den MAO-Kernel-Snapshot {{kernel}} gebunden."
+  es-ES: "Esta ejecución está vinculada a la instantánea del núcleo MAO {{kernel}}."
+  pt-BR: "Esta execução está vinculada ao instantâneo do núcleo MAO {{kernel}}."
+  ru-RU: "За запуском закреплён снимок ядра MAO {{kernel}}."

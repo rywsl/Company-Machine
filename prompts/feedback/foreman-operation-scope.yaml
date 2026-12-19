@@ -1,5 +1,5 @@
 id: foreman.feedback-operation-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "操作范围与参数"
@@ -27,3 +27,10 @@ content:
     操作参数无效，或目标不在当前轮的范围内
   en-US: |-
     The operation arguments are invalid, or the target is outside this turn’s scope.
+  ja-JP: "操作の引数が無効か、対象が今回の範囲外です。"
+  ko-KR: "작업 인수가 잘못되었거나 대상이 이번 범위를 벗어났습니다."
+  fr-FR: "Arguments invalides ou cible hors du périmètre de ce tour."
+  de-DE: "Ungültige Argumente oder Ziel außerhalb des aktuellen Bereichs."
+  es-ES: "Los argumentos no son válidos o el destino queda fuera del alcance de este turno."
+  pt-BR: "Os argumentos são inválidos ou o destino está fora do escopo deste turno."
+  ru-RU: "Недопустимые аргументы или цель за пределами текущих полномочий."

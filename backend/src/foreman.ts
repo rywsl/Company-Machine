@@ -1,3 +1,4 @@
+import { foremanNotice } from "./foreman-resource-reply";
 import { renderPrompt } from "./prompt-library";
 import { composeForemanTask, foremanContract } from "./prompt-composition";
 import { mkdirSync } from "node:fs";
@@ -230,7 +231,7 @@ export class ForemanCoordinator {
       const claimToken = randomUuid();
       if (!this.options.store.claimForemanMessage(id, claimToken)) return;
       const committed = this.options.store.finishForemanTurn(id, {
-        reply: { body: "已核对项目的文本需求，当前可以恢复 Machine。", metadata: { source: "platform" } },
+        reply: { body: foremanNotice("source", getActivePlatformSettings().promptLocale), metadata: { source: "platform" } },
         businessStatus: "applied", projectSourceReady: true, claimToken,
       });
       for (const event of committed) this.options.events.notifyCommitted(event);
@@ -692,8 +693,8 @@ export class ForemanCoordinator {
       });
       if (stopped()) return;
       if (!recoveryAccepted()) await mailbox?.recoverRepair();
-      if (mailbox?.rebuildAccepted) result.reply = "已受理运行重建，等待业务验收。";
-      else if (mailbox?.faultRetryAccepted) result.reply = "已重新调度原任务，平台将跟进业务验收结果。";
+      if (mailbox?.rebuildAccepted) result.reply = renderPrompt("foreman.feedback-rebuild-accepted", locale);
+      else if (mailbox?.faultRetryAccepted) result.reply = renderPrompt("foreman.feedback-retry-accepted", locale);
       await plan.complete(result.reply);
       const latestProject = project && this.options.store.getProject(project.id);
       const factoryRoot = this.options.factoryEnv?.FACTORY_ROOT;
@@ -705,10 +706,11 @@ export class ForemanCoordinator {
       const applied = !resultNotification && plan.canWrite && (sourceWait ? projectSourceReady : Boolean(mailbox?.operationCount || result.sideEffect || adopted.length));
       const replyBody = plan.reply(result.reply).trim();
       const committed = this.options.store.finishForemanTurn(id, {
+        promptLocale: locale,
         reply: replyBody ? { body: replyBody, metadata: { turn_id: officialId ?? id, harness: definition.id, ...(planning && { foreman_mode: "plan" }) } } : undefined,
         session: persistent && officialId ? { profileId: profile.id, sessionId: officialId } : undefined,
         businessStatus: applied ? "applied" : sourceWait ? "blocked_input" : "no_change",
-        businessReason: mailbox?.recoveryReason ?? (applied ? undefined : sourceWait ? "project-source-unavailable" : "本轮没有观察到业务写操作"),
+        businessReason: mailbox?.recoveryReason ?? (applied ? undefined : sourceWait ? "project-source-unavailable" : foremanNotice("noChange", locale)),
         projectSourceReady,
         claimToken,
       });

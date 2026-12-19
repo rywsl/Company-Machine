@@ -1,5 +1,5 @@
 id: foreman.feedback-result-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "结果通知操作范围"
@@ -27,3 +27,10 @@ content:
     运行结果通知仅允许读取当前运行状态
   en-US: |-
     In a run result notification, only read the status of the current run.
+  ja-JP: "結果通知では現在の実行状態の参照のみが許可されます。"
+  ko-KR: "결과 알림에서는 현재 실행 상태만 조회할 수 있습니다."
+  fr-FR: "Pour cette notification, consultez uniquement l’état de l’exécution en cours."
+  de-DE: "Bei einer Ergebnismeldung dürfen Sie nur den aktuellen Laufstatus lesen."
+  es-ES: "En una notificación de resultado, consulta solo el estado de la ejecución actual."
+  pt-BR: "Em uma notificação de resultado, consulte apenas o estado da execução atual."
+  ru-RU: "В уведомлении о результате можно читать только состояние текущего запуска."

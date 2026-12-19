@@ -1,5 +1,5 @@
 id: foreman.feedback-retry-accepted
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "原任务重试已受理"
@@ -27,3 +27,10 @@ content:
     原任务已重新调度，由平台跟进验收结果。
   en-US: |-
     The original task has been rescheduled. MAO will follow up on acceptance.
+  ja-JP: "元のタスクを再スケジュールしました。MAO が受入結果を確認します。"
+  ko-KR: "원래 작업을 다시 예약했습니다. MAO가 검수 결과를 확인합니다."
+  fr-FR: "La tâche initiale a été reprogrammée. MAO suivra la validation."
+  de-DE: "Die ursprüngliche Aufgabe wurde neu eingeplant. MAO verfolgt die Abnahme."
+  es-ES: "Se reprogramó la tarea original. MAO supervisará la validación."
+  pt-BR: "A tarefa original foi reagendada. O MAO acompanhará a validação."
+  ru-RU: "Исходная задача назначена повторно. MAO отследит приёмку."

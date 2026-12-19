@@ -1,34 +1,273 @@
+import { getActivePlatformSettings, type PlatformLocale } from "./platform-settings";
+
+// Platform-authored receipts are selected from verified state, independently of the model's prose.
+const messages = {
+  "zh-CN": {
+    rebuilt: "原运行已取消，已按当前架构创建新运行{id}。",
+    accepted: "业务验收已通过。",
+    queued: "新运行已排队，等待执行和业务验收。",
+    running: "新运行正在执行，等待业务验收。",
+    paused: "新运行已暂停，尚未确认业务验收结果。",
+    failed: "新运行执行失败，业务验收未通过。",
+    cancelled: "新运行已取消，尚未确认业务验收结果。",
+    completed: "新运行已结束，尚未确认业务验收结果。",
+    pending: "尚未确认业务验收结果。",
+    login: "已发出「浏览器授权」卡。请在卡片中打开网页并完成登录。平台确认授权后会核对其余资源，再恢复原任务。",
+    verified: "已确认网页登录授权，",
+    resources: "已核实所需资源，",
+    loginQueue: "原任务已重新排队。请查看关联运行，核对实际执行和验收结果。",
+    loginPause: "授权时业务处于暂停状态，平台未自动派发工位。",
+    requeued: "原任务已重新排队，等待执行和业务验收。",
+    stillPaused: "原任务仍处于暂停状态，恢复后才能继续执行。",
+    rebind: "主 Machine 绑定已变更，原运行仍在等待资源。需要按当前架构重建运行，才能继续执行。",
+    unavailable: "主 Machine 尚未就绪，原任务仍在等待资源。",
+    waiting: "尚未核实所需资源已就绪，原任务仍在等待资源，未重新调度。",
+    appended: "已收到追加内容，等待继续核实资源。",
+    source: "已核对项目的文本需求，当前可以恢复 Machine。",
+    done: "已完成本轮处理。",
+    plan: "目标计划已保存，周期状态为 {state}。",
+    noChange: "本轮没有观察到业务写操作",
+  },
+  "en-US": {
+    rebuilt: "The original run was cancelled. A new run{id} was created using the current architecture.",
+    accepted: "Business acceptance passed.",
+    queued: "The new run is queued for execution and acceptance.",
+    running: "The new run is in progress. Business acceptance is pending.",
+    paused: "The new run is paused. Acceptance remains unconfirmed.",
+    failed: "The new run failed and did not pass acceptance.",
+    cancelled: "The new run was cancelled. Acceptance remains unconfirmed.",
+    completed: "The new run ended. Acceptance remains unconfirmed.",
+    pending: "Business acceptance remains unconfirmed.",
+    login: "Open the site from the browser authorization card and sign in. Once access is confirmed, MAO will check the remaining resources before resuming the task.",
+    verified: "Browser access confirmed.",
+    resources: "Required resources verified.",
+    loginQueue: "The original task was requeued. Check the linked run for execution and acceptance results.",
+    loginPause: "Work was paused at authorization, so the station was not dispatched automatically.",
+    requeued: "The original task was requeued for execution and acceptance.",
+    stillPaused: "The original task remains paused. Resume it to continue.",
+    rebind: "The primary Machine binding changed. The original run is waiting for resources. Rebuild it with the current architecture to continue.",
+    unavailable: "The primary Machine is not ready. The original task is waiting for resources.",
+    waiting: "Resource readiness is unconfirmed. The original task is still waiting and has not been rescheduled.",
+    appended: "Additional input received. Resource verification will continue.",
+    source: "Project requirements verified. The Machine can now resume.",
+    done: "This turn is complete.",
+    plan: "Objective plan saved. Cycle status is {state}.",
+    noChange: "No business changes were observed this turn.",
+  },
+  "ja-JP": {
+    rebuilt: "元の実行をキャンセルし、現在の構成で新しい実行{id}を作成しました。",
+    accepted: "業務の受入検証に合格しました。",
+    queued: "新しい実行はキューで処理と受入検証を待っています。",
+    running: "新しい実行は進行中で、受入検証待ちです。",
+    paused: "新しい実行は一時停止中で、受入結果は未確認です。",
+    failed: "新しい実行は失敗し、受入検証に合格しませんでした。",
+    cancelled: "新しい実行はキャンセルされ、受入結果は未確認です。",
+    completed: "新しい実行は終了しましたが、受入結果は未確認です。",
+    pending: "受入結果は未確認です。",
+    login: "ブラウザー認証カードからサイトを開いてログインしてください。認証完了後、MAO が残りのリソースを確認して元のタスクを再開します。",
+    verified: "ブラウザーのログインを確認しました。",
+    resources: "必要なリソースを確認しました。",
+    loginQueue: "元のタスクをキューに戻しました。関連する実行で処理と受入結果を確認してください。",
+    loginPause: "認証時に業務が一時停止していたため、作業は自動で割り当てられませんでした。",
+    requeued: "元のタスクをキューに戻しました。処理と受入検証を待っています。",
+    stillPaused: "元のタスクは一時停止中です。続けるには再開してください。",
+    rebind: "主 Machine の割り当てが変更され、元の実行はリソース待ちです。続けるには現在の構成で実行を再作成してください。",
+    unavailable: "主 Machine が未準備のため、元のタスクはリソース待ちです。",
+    waiting: "必要なリソースの準備が確認できないため、元のタスクは待機中で、再スケジュールされていません。",
+    appended: "追加入力を受け取りました。リソースの確認を続けます。",
+    source: "プロジェクトの要件を確認しました。Machine を再開できます。",
+    done: "今回の処理が完了しました。",
+    plan: "目標の計画を保存しました。サイクルの状態は {state} です。",
+    noChange: "今回の処理では業務の変更を確認できませんでした。",
+  },
+  "ko-KR": {
+    rebuilt: "기존 실행을 취소하고 현재 구조에 따라 새 실행{id}을 만들었습니다.",
+    accepted: "업무 검수를 통과했습니다.",
+    queued: "새 실행이 대기열에서 처리와 검수를 기다립니다.",
+    running: "새 실행이 진행 중이며 검수를 기다립니다.",
+    paused: "새 실행이 일시 중지되었으며 검수 결과는 미확인 상태입니다.",
+    failed: "새 실행이 실패하여 검수를 통과하지 못했습니다.",
+    cancelled: "새 실행이 취소되었으며 검수 결과는 미확인 상태입니다.",
+    completed: "새 실행은 종료되었지만 검수 결과는 미확인 상태입니다.",
+    pending: "업무 검수 결과는 미확인 상태입니다.",
+    login: "브라우저 인증 카드에서 사이트를 열고 로그인하세요. 인증이 확인되면 MAO가 나머지 리소스를 점검한 뒤 원래 작업을 재개합니다.",
+    verified: "브라우저 로그인 권한을 확인했습니다.",
+    resources: "필요한 리소스를 확인했습니다.",
+    loginQueue: "원래 작업을 대기열에 다시 넣었습니다. 연결된 실행에서 처리 및 검수 결과를 확인하세요.",
+    loginPause: "인증 시 업무가 일시 중지되어 자동으로 작업을 배정하지 않았습니다.",
+    requeued: "원래 작업이 대기열에 다시 들어가 처리와 검수를 기다립니다.",
+    stillPaused: "원래 작업은 여전히 일시 중지 상태입니다. 계속하려면 재개하세요.",
+    rebind: "기본 Machine 연결이 바뀌어 기존 실행이 리소스를 기다립니다. 계속하려면 현재 구조로 실행을 다시 만드세요.",
+    unavailable: "기본 Machine이 준비되지 않아 원래 작업이 리소스를 기다립니다.",
+    waiting: "리소스 준비가 확인되지 않았습니다. 원래 작업은 대기 중이며 다시 예약되지 않았습니다.",
+    appended: "추가 내용을 받았습니다. 리소스 확인을 계속합니다.",
+    source: "프로젝트 요구 사항을 확인했습니다. 이제 Machine을 재개할 수 있습니다.",
+    done: "이번 처리가 완료되었습니다.",
+    plan: "목표 계획을 저장했습니다. 주기 상태는 {state}입니다.",
+    noChange: "이번 처리에서 업무 변경이 관찰되지 않았습니다.",
+  },
+  "fr-FR": {
+    rebuilt: "L’exécution initiale a été annulée. Une nouvelle exécution{id} a été créée avec l’architecture actuelle.",
+    accepted: "La validation métier a réussi.",
+    queued: "La nouvelle exécution est en file d’attente avant traitement et validation.",
+    running: "La nouvelle exécution est en cours. La validation métier est en attente.",
+    paused: "La nouvelle exécution est en pause. La validation reste à confirmer.",
+    failed: "La nouvelle exécution a échoué et n’a pas été validée.",
+    cancelled: "La nouvelle exécution a été annulée. La validation reste à confirmer.",
+    completed: "La nouvelle exécution est terminée. La validation reste à confirmer.",
+    pending: "La validation métier reste à confirmer.",
+    login: "Ouvrez le site depuis la carte d’autorisation du navigateur et connectez-vous. Après confirmation, MAO vérifiera les autres ressources avant de reprendre la tâche.",
+    verified: "Accès au navigateur confirmé.",
+    resources: "Ressources requises vérifiées.",
+    loginQueue: "La tâche initiale est de nouveau en file d’attente. Consultez l’exécution associée pour vérifier les résultats et la validation.",
+    loginPause: "L’activité était en pause lors de l’autorisation. Le poste n’a pas été affecté automatiquement.",
+    requeued: "La tâche initiale a été remise en file d’attente pour traitement et validation.",
+    stillPaused: "La tâche initiale reste en pause. Reprenez-la pour continuer.",
+    rebind: "La liaison de la Machine principale a changé. L’exécution attend des ressources. Recréez-la avec l’architecture actuelle pour continuer.",
+    unavailable: "La Machine principale n’est pas prête. La tâche initiale attend des ressources.",
+    waiting: "La disponibilité des ressources reste à confirmer. La tâche initiale est en attente et n’a pas été reprogrammée.",
+    appended: "Complément reçu. La vérification des ressources va se poursuivre.",
+    source: "Les exigences du projet ont été vérifiées. La Machine peut reprendre.",
+    done: "Ce tour est terminé.",
+    plan: "Plan de l’objectif enregistré. État du cycle : {state}.",
+    noChange: "Aucune modification métier observée pendant ce tour.",
+  },
+  "de-DE": {
+    rebuilt: "Der ursprüngliche Lauf wurde abgebrochen. Ein neuer Lauf{id} wurde mit der aktuellen Architektur erstellt.",
+    accepted: "Die fachliche Abnahme war erfolgreich.",
+    queued: "Der neue Lauf wartet in der Warteschlange auf Ausführung und Abnahme.",
+    running: "Der neue Lauf wird ausgeführt. Die Abnahme steht noch aus.",
+    paused: "Der neue Lauf ist pausiert. Die Abnahme ist noch unbestätigt.",
+    failed: "Der neue Lauf ist fehlgeschlagen und hat die Abnahme nicht bestanden.",
+    cancelled: "Der neue Lauf wurde abgebrochen. Die Abnahme ist noch unbestätigt.",
+    completed: "Der neue Lauf ist beendet. Die Abnahme ist noch unbestätigt.",
+    pending: "Die Abnahme ist noch unbestätigt.",
+    login: "Öffnen Sie die Website über die Karte zur Browserfreigabe und melden Sie sich an. Nach Bestätigung prüft MAO die übrigen Ressourcen und setzt die Aufgabe fort.",
+    verified: "Browserzugriff bestätigt.",
+    resources: "Erforderliche Ressourcen geprüft.",
+    loginQueue: "Die Aufgabe wurde erneut eingereiht. Prüfen Sie Ausführung und Abnahme im verknüpften Lauf.",
+    loginPause: "Bei der Freigabe war der Betrieb pausiert. Der Auftrag wurde nicht automatisch zugewiesen.",
+    requeued: "Die Aufgabe wurde erneut zur Ausführung und Abnahme eingereiht.",
+    stillPaused: "Die ursprüngliche Aufgabe ist noch pausiert. Setzen Sie sie fort, um weiterzuarbeiten.",
+    rebind: "Die primäre Machine wurde neu zugeordnet. Der Lauf wartet auf Ressourcen. Erstellen Sie ihn mit der aktuellen Architektur neu.",
+    unavailable: "Die primäre Machine ist noch nicht bereit. Die Aufgabe wartet auf Ressourcen.",
+    waiting: "Die Verfügbarkeit der Ressourcen ist unbestätigt. Die Aufgabe wartet weiter und wurde nicht neu eingeplant.",
+    appended: "Ergänzung erhalten. Die Ressourcenprüfung wird fortgesetzt.",
+    source: "Die Projektanforderungen wurden geprüft. Die Machine kann fortfahren.",
+    done: "Dieser Durchgang ist abgeschlossen.",
+    plan: "Zielplan gespeichert. Zyklusstatus ist {state}.",
+    noChange: "Keine fachlichen Änderungen in diesem Durchgang festgestellt.",
+  },
+  "es-ES": {
+    rebuilt: "Se canceló la ejecución original y se creó otra{id} con la arquitectura actual.",
+    accepted: "Se superó la validación de negocio.",
+    queued: "La nueva ejecución está en cola a la espera del procesamiento y la validación.",
+    running: "La nueva ejecución está en curso y la validación sigue pendiente.",
+    paused: "La nueva ejecución está en pausa. La validación sigue sin confirmarse.",
+    failed: "La nueva ejecución falló y no superó la validación.",
+    cancelled: "Se canceló la nueva ejecución. La validación sigue sin confirmarse.",
+    completed: "La nueva ejecución terminó. La validación sigue sin confirmarse.",
+    pending: "La validación sigue sin confirmarse.",
+    login: "Abre el sitio desde la tarjeta de autorización del navegador e inicia sesión. Tras confirmar el acceso, MAO revisará los demás recursos antes de reanudar la tarea.",
+    verified: "Acceso al navegador confirmado.",
+    resources: "Recursos necesarios verificados.",
+    loginQueue: "La tarea original volvió a la cola. Revisa los resultados de ejecución y validación en la ejecución vinculada.",
+    loginPause: "La actividad estaba en pausa al autorizar el acceso y el puesto no se asignó automáticamente.",
+    requeued: "La tarea original volvió a la cola para su ejecución y validación.",
+    stillPaused: "La tarea original sigue en pausa. Reanúdala para continuar.",
+    rebind: "Cambió la asignación de la Machine principal. La ejecución sigue esperando recursos. Vuelve a crearla con la arquitectura actual.",
+    unavailable: "La Machine principal aún no está lista. La tarea original espera recursos.",
+    waiting: "No se ha confirmado la disponibilidad de recursos. La tarea sigue en espera y no se ha reprogramado.",
+    appended: "Se recibió la información adicional. Continuará la verificación de recursos.",
+    source: "Se verificaron los requisitos del proyecto. La Machine puede reanudar el trabajo.",
+    done: "Este turno ha terminado.",
+    plan: "Se guardó el plan del objetivo. Estado del ciclo: {state}.",
+    noChange: "No se observaron cambios en la actividad durante este turno.",
+  },
+  "pt-BR": {
+    rebuilt: "A execução original foi cancelada. Uma nova execução{id} foi criada com a arquitetura atual.",
+    accepted: "A validação de negócio foi aprovada.",
+    queued: "A nova execução está na fila, aguardando processamento e validação.",
+    running: "A nova execução está em andamento e aguarda validação.",
+    paused: "A nova execução está pausada. A validação ainda não foi confirmada.",
+    failed: "A nova execução falhou e não passou na validação.",
+    cancelled: "A nova execução foi cancelada. A validação ainda não foi confirmada.",
+    completed: "A nova execução terminou. A validação ainda não foi confirmada.",
+    pending: "A validação ainda não foi confirmada.",
+    login: "Abra o site pelo cartão de autorização do navegador e entre na conta. Após a confirmação, o MAO verificará os demais recursos antes de retomar a tarefa.",
+    verified: "Acesso pelo navegador confirmado.",
+    resources: "Recursos necessários verificados.",
+    loginQueue: "A tarefa original voltou à fila. Confira os resultados e a validação na execução vinculada.",
+    loginPause: "A atividade estava pausada durante a autorização e o posto não foi acionado automaticamente.",
+    requeued: "A tarefa original voltou à fila para execução e validação.",
+    stillPaused: "A tarefa original continua pausada. Retome-a para prosseguir.",
+    rebind: "O vínculo da Machine principal mudou. A execução aguarda recursos. Recrie-a com a arquitetura atual para continuar.",
+    unavailable: "A Machine principal ainda não está pronta. A tarefa original aguarda recursos.",
+    waiting: "A disponibilidade dos recursos ainda não foi confirmada. A tarefa continua em espera e não foi reagendada.",
+    appended: "Informações adicionais recebidas. A verificação dos recursos continuará.",
+    source: "Os requisitos do projeto foram verificados. A Machine pode retomar o trabalho.",
+    done: "Este turno foi concluído.",
+    plan: "Plano do objetivo salvo. Estado do ciclo: {state}.",
+    noChange: "Nenhuma alteração de negócio foi observada neste turno.",
+  },
+  "ru-RU": {
+    rebuilt: "Исходный запуск отменён. Создан новый запуск{id} с текущей архитектурой.",
+    accepted: "Бизнес-приёмка пройдена.",
+    queued: "Новый запуск в очереди на выполнение и приёмку.",
+    running: "Новый запуск выполняется. Приёмка ещё не состоялась.",
+    paused: "Новый запуск приостановлен. Результат приёмки не подтверждён.",
+    failed: "Новый запуск завершился ошибкой и не прошёл приёмку.",
+    cancelled: "Новый запуск отменён. Результат приёмки не подтверждён.",
+    completed: "Новый запуск завершён. Результат приёмки не подтверждён.",
+    pending: "Результат приёмки не подтверждён.",
+    login: "Откройте сайт из карточки авторизации браузера и войдите в систему. После подтверждения MAO проверит оставшиеся ресурсы и возобновит исходную задачу.",
+    verified: "Вход через браузер подтверждён.",
+    resources: "Необходимые ресурсы проверены.",
+    loginQueue: "Исходная задача снова в очереди. Проверьте результаты выполнения и приёмки в связанном запуске.",
+    loginPause: "В момент авторизации работа была приостановлена, поэтому автоматического назначения не произошло.",
+    requeued: "Исходная задача возвращена в очередь на выполнение и приёмку.",
+    stillPaused: "Исходная задача всё ещё приостановлена. Возобновите её для продолжения.",
+    rebind: "Привязка основной Machine изменилась. Запуск ждёт ресурсов. Создайте его заново с текущей архитектурой.",
+    unavailable: "Основная Machine пока не готова. Исходная задача ждёт ресурсов.",
+    waiting: "Готовность ресурсов не подтверждена. Исходная задача ждёт ресурсов и не была назначена повторно.",
+    appended: "Дополнение получено. Проверка ресурсов продолжится.",
+    source: "Требования проекта проверены. Machine может продолжить работу.",
+    done: "Этот ход завершён.",
+    plan: "План цели сохранён. Состояние цикла — {state}.",
+    noChange: "За этот ход изменений в работе не зафиксировано.",
+  },
+} satisfies Record<PlatformLocale, Record<string, string>>;
+
+export function foremanNotice(key: "source" | "done" | "plan" | "noChange", locale: PlatformLocale, state = "") {
+  return messages[locale][key].replace("{state}", () => state);
+}
+
 /** Neither Harness prose nor a successful mailbox write proves that the Operator can proceed. */
 export function resourceTurnReply(input: {
-  status: "waiting" | "queued" | "paused" | "rebuilt";
+  status: "waiting" | "queued" | "paused" | "rebuilt" | "appended";
   reason?: string;
   replacementRunId?: string;
   replacementStatus?: string;
   verified?: boolean;
   login?: "pending" | "verified" | "invalid";
-}): string {
+}, locale: PlatformLocale = getActivePlatformSettings().promptLocale): string {
+  const copy = messages[locale];
+  const space = locale === "zh-CN" || locale === "ja-JP" ? "" : " ";
+  if (input.status === "appended") return copy.appended;
   if (input.status === "rebuilt") {
-    const prefix = `原运行已取消，已按当前架构创建新运行${input.replacementRunId ? " " + input.replacementRunId : ""}。`;
-    if (input.verified) return prefix + "业务验收已通过。";
+    const prefix = copy.rebuilt.replace("{id}", () => input.replacementRunId ? " " + input.replacementRunId : "") + space;
+    if (input.verified) return prefix + copy.accepted;
     switch (input.replacementStatus) {
-      case "queued": return prefix + "新运行已排队，等待执行和业务验收。";
-      case "running": return prefix + "新运行正在执行，等待业务验收。";
-      case "paused": return prefix + "新运行已暂停，尚未确认业务验收结果。";
-      case "failed": return prefix + "新运行执行失败，业务验收未通过。";
-      case "cancelled": return prefix + "新运行已取消，尚未确认业务验收结果。";
-      case "completed": return prefix + "新运行已结束，尚未确认业务验收结果。";
-      default: return prefix + "尚未确认业务验收结果。";
+      case "queued": case "running": case "paused": case "failed": case "cancelled": case "completed":
+        return prefix + copy[input.replacementStatus];
+      default: return prefix + copy.pending;
     }
   }
-  if (input.login === "pending") return "已发出「浏览器授权」卡。请在卡片中打开网页并完成登录。平台确认授权后会核对其余资源，再恢复原任务。";
-  const ready = input.login === "verified" ? "已确认网页登录授权，" : "已核实所需资源，";
-  if (input.login === "verified" && input.status === "queued") return ready + "原任务已重新排队。请查看关联运行，核对实际执行和验收结果。";
-  if (input.login === "verified" && input.status === "paused") return ready + "授权时业务处于暂停状态，平台未自动派发工位。";
-  if (input.status === "queued") return ready + "原任务已重新排队，等待执行和业务验收。";
-  if (input.status === "paused") return ready + "原任务仍处于暂停状态，恢复后才能继续执行。";
-  if (input.reason === "operator-resource-rebuild-required") {
-    return (input.login === "verified" ? ready : "") + "主 Machine 绑定已变更，原运行仍在等待资源。需要按当前架构重建运行，才能继续执行。";
-  }
-  if (input.reason === "operator-browser-machine-unavailable") return ready + "主 Machine 尚未就绪，原任务仍在等待资源。";
-  return "尚未核实所需资源已就绪，原任务仍在等待资源，未重新调度。";
+  if (input.login === "pending") return copy.login;
+  const ready = (input.login === "verified" ? copy.verified : copy.resources) + space;
+  if (input.status === "queued") return ready + (input.login === "verified" ? copy.loginQueue : copy.requeued);
+  if (input.status === "paused") return ready + (input.login === "verified" ? copy.loginPause : copy.stillPaused);
+  if (input.reason === "operator-resource-rebuild-required") return (input.login === "verified" ? ready : "") + copy.rebind;
+  if (input.reason === "operator-browser-machine-unavailable") return ready + copy.unavailable;
+  return copy.waiting;
 }

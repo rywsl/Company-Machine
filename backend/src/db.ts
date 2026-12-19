@@ -1,3 +1,5 @@
+import { resourceTurnReply } from "./foreman-resource-reply";
+import type { PlatformLocale } from "./platform-settings";
 import { sqliteEventIndexes } from "./sqlite-event-log";
 import { countRecentIngress } from "./ingress-policy";
 import { addAttachment, attachmentKey } from "./foreman-attachments";
@@ -4347,7 +4349,7 @@ export class SqliteStore {
     if (!signal) return;
     const resumed = resumedBrowserOutcome(signal);
     if (resumed) return resumed;
-    if (appended) return { businessStatus: "not_started" as const, reason: "appended", body: "已收到追加内容，等待继续核实资源。" };
+    if (appended) return { businessStatus: "not_started" as const, reason: "appended", reply: { status: "appended" } as const };
     const wait = this.db.query<ResourceWait>(operatorResourceWait + " AND signal.id=?").get(id, signal.id);
     if (!wait) return resourceTurnOutcome(null);
     return this.applyOrdinaryWait(id, wait, at, false);
@@ -4387,6 +4389,7 @@ export class SqliteStore {
   }
 
   finishForemanTurn(id: string, result: {
+    promptLocale?: PlatformLocale;
     reply?: Pick<TalkMessage, "body" | "metadata">;
     session?: { profileId: string; sessionId: string };
     businessStatus?: ForemanEnvelope["businessStatus"];
@@ -4456,7 +4459,7 @@ export class SqliteStore {
       if (result.session) this.saveForemanSession(result.session.profileId, result.session.sessionId, id);
       if (result.reply || settlement) {
         const { business_system_id, project_id } = this.talkMessageMetadata(current.message_id);
-        const message = this.addTalkMessage({ role: "foreman", body: settlement?.body ?? result.reply!.body, metadata: {
+        const message = this.addTalkMessage({ role: "foreman", body: settlement ? resourceTurnReply(settlement.reply, result.promptLocale) : result.reply!.body, metadata: {
           ...result.reply?.metadata, business_system_id, project_id, inbox_id: id,
         } });
         if (settlement) events.push(this.appendEvent("foreman.reply.delta", {

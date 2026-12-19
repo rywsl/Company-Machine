@@ -1,5 +1,5 @@
 id: capability.error-mailbox
-version: 1
+version: 2
 metadata:
   role: operator
   name: 工位邮箱操作不可用
@@ -29,3 +29,10 @@ content:
     工位不支持此操作。
   en-US: |-
     This Operator does not support this operation.
+  ja-JP: "この Operator はこの操作に対応していません。"
+  ko-KR: "이 Operator는 해당 작업을 지원하지 않습니다."
+  fr-FR: "Cet Operator ne prend pas en charge cette opération."
+  de-DE: "Dieser Operator unterstützt den Vorgang nicht."
+  es-ES: "Este Operator no admite la operación."
+  pt-BR: "Este Operator não oferece suporte a esta operação."
+  ru-RU: "Этот Operator не поддерживает операцию."

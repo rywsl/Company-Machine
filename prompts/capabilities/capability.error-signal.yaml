@@ -1,5 +1,5 @@
 id: capability.error-signal
-version: 1
+version: 2
 metadata:
   role: operator
   name: 信号未提交
@@ -29,3 +29,10 @@ content:
     信号未提交，请使用相同 requestId 重试。
   en-US: |-
     Signal not committed. Retry with the same requestId.
+  ja-JP: "シグナルが確定されていません。同じ requestId で再試行してください。"
+  ko-KR: "신호가 확정되지 않았습니다. 같은 requestId로 다시 시도하세요."
+  fr-FR: "Signal non enregistré. Réessayez avec le même requestId."
+  de-DE: "Signal nicht gespeichert. Mit derselben requestId erneut versuchen."
+  es-ES: "No se registró la señal. Reintenta con el mismo requestId."
+  pt-BR: "O sinal não foi registrado. Tente novamente com o mesmo requestId."
+  ru-RU: "Сигнал не сохранён. Повторите с тем же requestId."

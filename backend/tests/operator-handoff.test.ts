@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { resourceTurnReply } from "../src/foreman-resource-reply";
+import { locales } from "../../shared/locales";
+import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { operatorLoginTicket } from "../src/operator-browser-login";
 import { RuntimeRevisionStore } from "../src/runtime-revisions";
 import { SqliteStore } from "../src/db";
@@ -807,6 +809,38 @@ test("resource replies distinguish pause, queue, changed Machine, and verified r
     expect(resourceTurnReply({ ...replacement, replacementStatus })).not.toContain("业务验收已通过");
   }
   expect(resourceTurnReply({ ...replacement, verified: true })).toContain("业务验收已通过");
+  const statuses = ["queued", "running", "failed", "cancelled", "paused", "completed"];
+  for (const locale of locales) {
+    const progress = statuses.map(replacementStatus => resourceTurnReply({ ...replacement, replacementStatus }, locale));
+    expect(new Set(progress).size).toBe(statuses.length);
+    expect(progress).not.toContain(resourceTurnReply({ ...replacement, verified: true }, locale));
+    expect(progress.every(text => text.includes("replacement"))).toBe(true);
+  }
+  for (const status of ["queued", "paused", "waiting", "rebuilt", "appended"] as const) {
+    expect(new Set(locales.map(locale => resourceTurnReply({ status }, locale))).size).toBe(9);
+  }
+});
+
+test("resource replies keep the selected prompt language across a mid-turn settings change", async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const f = await ordinaryWait(mode, "render");
+    const foreman = await foremanFixture(f, async () => {
+      setActivePlatformSettingsOverride({ promptLocale: "de-DE" });
+      await f.grant("resolve", "render");
+      return output({ type: "assistant", text: "unverified" }, done);
+    });
+    try {
+      await f.publish("render");
+      setActivePlatformSettingsOverride({ promptLocale: "ja-JP", uiLocale: "fr-FR" });
+      await foreman.dispatch(f.inbox);
+      const replies = (await f.store.listTalkMessages()).filter(item => item.role === "foreman" && item.metadata.inbox_id === f.inbox);
+      expect(replies.map(item => item.body)).toEqual([resourceTurnReply({ status: "queued" }, "ja-JP")]);
+    } finally {
+      setActivePlatformSettingsOverride({});
+      await foreman.close();
+      await f.close();
+    }
+  }
 });
 
 async function pendingOrdinaryLogin(mode: "sync" | "async") {
