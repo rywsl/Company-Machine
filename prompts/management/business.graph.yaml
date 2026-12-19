@@ -1,5 +1,5 @@
 id: management.business.graph
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 提交业务架构
@@ -29,3 +29,17 @@ content:
     预检 valid=true 后一次提交互相依赖的单元、端口和转换，expectedRevision 填预检回执的 baseRevision。出现版本冲突时重新读取并合并。
   en-US: |-
     After preflight reports valid=true, submit interdependent units, ports and conversions together. Set expectedRevision to baseRevision from the preflight receipt. On a version conflict, reread and merge.
+  ja-JP: |-
+    事前検証で valid=true が返されたら、相互に依存するユニット、ポート、変換をまとめて送信します。expectedRevision に事前検証結果の baseRevision を設定します。競合時は再読み込みしてマージしてください。
+  ko-KR: |-
+    사전 검사 결과가 valid=true이면 서로 의존하는 단위, 포트, 변환을 한 번에 제출하세요. expectedRevision에 사전 검사 결과의 baseRevision을 설정하세요. 버전 충돌 시 다시 읽고 병합하세요.
+  fr-FR: |-
+    Après un contrôle préalable avec valid=true, soumettez ensemble les unités, ports et conversions interdépendants. Affectez à expectedRevision le champ baseRevision du contrôle. En cas de conflit de versions, relisez puis fusionnez.
+  de-DE: |-
+    Bei valid=true in der Vorabprüfung reichen Sie voneinander abhängige Einheiten, Ports und Konvertierungen gemeinsam ein. Setzen Sie expectedRevision auf baseRevision aus der Vorabprüfung. Bei Versionskonflikten erneut lesen und zusammenführen.
+  es-ES: |-
+    Cuando la comprobación previa devuelva valid=true, envía juntas las unidades, los puertos y las conversiones interdependientes. Asigna a expectedRevision el valor baseRevision de la comprobación. Si hay conflicto de versiones, vuelve a leer y combinar.
+  pt-BR: |-
+    Quando a verificação prévia retornar valid=true, envie em conjunto as unidades, portas e conversões interdependentes. Atribua a expectedRevision o valor baseRevision da verificação. Em caso de conflito de versões, leia novamente e mescle.
+  ru-RU: |-
+    Если предварительная проверка вернула valid=true, отправьте взаимозависимые единицы, порты и преобразования вместе. Установите expectedRevision равным baseRevision из результата проверки. При конфликте версий перечитайте данные и объедините изменения.

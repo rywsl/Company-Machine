@@ -1,5 +1,5 @@
 id: management.example.business.material.register.summary
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 示例输入材料摘要
@@ -35,3 +35,17 @@ content:
     输入材料
   en-US: |-
     Input material
+  ja-JP: |-
+    入力用の資材
+  ko-KR: |-
+    입력 자재
+  fr-FR: |-
+    Ressource d’entrée
+  de-DE: |-
+    Eingabematerial
+  es-ES: |-
+    Material de entrada
+  pt-BR: |-
+    Material de entrada
+  ru-RU: |-
+    Входной материал

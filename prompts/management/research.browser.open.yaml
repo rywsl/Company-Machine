@@ -1,5 +1,5 @@
 id: management.research.browser.open
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 打开研究浏览器
@@ -29,3 +29,17 @@ content:
     url 必须指向公开 HTTPS 地址，调用助手时传纯文本网址。accountId 可省略，省略时使用无登录的匿名研究浏览器 profile。需要复用已登录账号时，查询 factory.resources，将匹配的 browser_account 的 items[].id 填入 accountId。
   en-US: |-
     Use a public HTTPS URL for url and pass it to the helper as plain text. Omit accountId for an anonymous research browser profile with no login. To reuse a signed-in account, query factory.resources and copy the matching browser_account items[].id into accountId.
+  ja-JP: |-
+    url には公開 HTTPS アドレスを指定し、ヘルパーにプレーンテキストで渡します。accountId を省略すると、ログインしていない匿名の調査用ブラウザープロファイルを使います。ログイン済みのアカウントを使うには factory.resources を照会し、該当する browser_account の items[].id を accountId にコピーします。
+  ko-KR: |-
+    url에는 공개 HTTPS 주소를 지정하고 도우미에 일반 텍스트로 전달하세요. accountId를 생략하면 로그인하지 않은 익명 조사용 브라우저 프로필을 사용합니다. 로그인된 계정을 재사용하려면 factory.resources를 조회해 일치하는 browser_account의 items[].id를 accountId에 복사하세요.
+  fr-FR: |-
+    Définissez url sur une adresse HTTPS publique et transmettez-la en texte brut à l’assistant. Omettez accountId pour utiliser un profil de recherche anonyme sans connexion. Pour réutiliser un compte connecté, consultez factory.resources et copiez le champ items[].id du browser_account correspondant dans accountId.
+  de-DE: |-
+    Verwenden Sie für url eine öffentliche HTTPS-Adresse und übergeben Sie sie als Klartext an die Hilfsfunktion. Ohne accountId wird ein anonymes Rechercheprofil ohne Anmeldung verwendet. Für ein bereits angemeldetes Konto fragen Sie factory.resources ab und kopieren items[].id des passenden browser_account nach accountId.
+  es-ES: |-
+    Usa en url una dirección HTTPS pública y pásala al asistente como texto plano. Omite accountId para usar un perfil de navegador de investigación anónimo sin sesión iniciada. Para reutilizar una cuenta conectada, consulta factory.resources y copia items[].id del browser_account correspondiente en accountId.
+  pt-BR: |-
+    Use um endereço HTTPS público em url e passe-o ao auxiliar como texto simples. Omita accountId para usar um perfil de pesquisa anônimo sem login no navegador. Para reutilizar uma conta conectada, consulte factory.resources e copie items[].id do browser_account correspondente para accountId.
+  ru-RU: |-
+    Укажите в url публичный HTTPS-адрес и передайте его помощнику обычным текстом. Без accountId используется анонимный профиль исследовательского браузера без входа. Чтобы использовать уже подключённую учётную запись, запросите factory.resources и скопируйте items[].id нужного browser_account в accountId.

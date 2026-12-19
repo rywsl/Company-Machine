@@ -1,5 +1,5 @@
 id: management.business.graph.architecture
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 说明业务架构协议
@@ -29,3 +29,17 @@ content:
     使用 mao.business-architecture/1 的业务架构。
   en-US: |-
     Business architecture using mao.business-architecture/1.
+  ja-JP: |-
+    mao.business-architecture/1 形式の業務アーキテクチャ。
+  ko-KR: |-
+    mao.business-architecture/1 형식의 업무 아키텍처입니다.
+  fr-FR: |-
+    Architecture métier au format mao.business-architecture/1.
+  de-DE: |-
+    Geschäftsarchitektur im Format mao.business-architecture/1.
+  es-ES: |-
+    Arquitectura de negocio en formato mao.business-architecture/1.
+  pt-BR: |-
+    Arquitetura de negócio no formato mao.business-architecture/1.
+  ru-RU: |-
+    Бизнес-архитектура в формате mao.business-architecture/1.

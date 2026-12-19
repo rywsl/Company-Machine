@@ -1,5 +1,5 @@
 id: management.business.artifact.record
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 登记普通业务产物
@@ -29,3 +29,17 @@ content:
     按 unitId 登记普通业务产物，ref 可以是 artifact://captured/1 等业务引用。实际交付需要 Machine 证明。
   en-US: |-
     Register a regular business artifact by unitId. ref may be a business reference such as artifact://captured/1. Actual delivery requires Machine evidence.
+  ja-JP: |-
+    unitId で通常の業務成果物を登録します。ref には artifact://captured/1 などの業務参照を使えます。実際の納品には Machine の証跡が必要です。
+  ko-KR: |-
+    unitId로 일반 업무 산출물을 등록하세요. ref에는 artifact://captured/1 같은 업무 참조를 사용할 수 있습니다. 실제 납품에는 Machine 증거가 필요합니다.
+  fr-FR: |-
+    Enregistrez un livrable métier ordinaire avec unitId. Le champ ref peut contenir une référence métier comme artifact://captured/1. La livraison effective exige une preuve de la Machine.
+  de-DE: |-
+    Registrieren Sie ein reguläres Geschäftsartefakt über unitId. Als ref ist ein Geschäftsverweis wie artifact://captured/1 möglich. Die tatsächliche Lieferung erfordert einen Nachweis der Machine.
+  es-ES: |-
+    Registra un artefacto de negocio normal mediante unitId. En ref puedes usar una referencia como artifact://captured/1. La entrega real requiere evidencia de la Machine.
+  pt-BR: |-
+    Registre um artefato de negócio comum por unitId. O campo ref aceita uma referência como artifact://captured/1. A entrega efetiva exige evidência da Machine.
+  ru-RU: |-
+    Зарегистрируйте обычный бизнес-артефакт по unitId. В ref допустима ссылка вида artifact://captured/1. Для фактической поставки нужно подтверждение от Machine.

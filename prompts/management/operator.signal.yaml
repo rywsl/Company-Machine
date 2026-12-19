@@ -1,5 +1,5 @@
 id: management.operator.signal
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 发起用户问题
@@ -29,3 +29,17 @@ content:
     提交 kind=question 和 summary。需要用户选择时提供 options[{value,label}]，自由回答可加 allow_custom=true。仅在需要用户本地项目时使用 input=project_upload，说明用途，省略选项和 signalId。暂停后用户回答或上传会续接原会话。
   en-US: |-
     Send kind=question and summary. For a choice, include options[{value,label}]. For free-form answers, add allow_custom=true. Only use input=project_upload when the user's local project is needed. Explain why and omit options and signalId. The answer or upload resumes the paused session.
+  ja-JP: |-
+    kind=question と summary を送信します。選択式では options[{value,label}] を指定し、自由回答を認めるには allow_custom=true を追加します。ユーザーのローカルプロジェクトが必要なときだけ input=project_upload を指定し、用途を説明して options と signalId は省略します。回答またはアップロード後に元のセッションを再開します。
+  ko-KR: |-
+    kind=question과 summary를 보내세요. 선택형 질문은 options[{value,label}]을 제공하고 자유 응답을 허용하려면 allow_custom=true를 추가하세요. 사용자의 로컬 프로젝트가 필요할 때만 input=project_upload를 사용하고 목적을 설명한 후 options와 signalId를 생략하세요. 답변 또는 업로드 후 중지된 세션이 재개됩니다.
+  fr-FR: |-
+    Envoyez kind=question et summary. Pour un choix, fournissez options[{value,label}]. Pour les réponses libres, ajoutez allow_custom=true. Utilisez input=project_upload uniquement si le projet local de l’utilisateur est nécessaire. Expliquez pourquoi et omettez options et signalId. La réponse ou l’envoi relance la session suspendue.
+  de-DE: |-
+    Senden Sie kind=question und summary. Geben Sie bei Auswahlfragen options[{value,label}] an. Für freie Antworten ergänzen Sie allow_custom=true. Verwenden Sie input=project_upload nur, wenn das lokale Benutzerprojekt benötigt wird. Erklären Sie den Zweck und lassen Sie options und signalId weg. Antwort oder Upload setzen die pausierte Sitzung fort.
+  es-ES: |-
+    Envía kind=question y summary. Para una elección, incluye options[{value,label}]. Para respuestas libres, añade allow_custom=true. Usa input=project_upload solo si necesitas el proyecto local del usuario. Explica el motivo y omite options y signalId. La respuesta o la carga reanuda la sesión en pausa.
+  pt-BR: |-
+    Envie kind=question e summary. Para uma escolha, inclua options[{value,label}]. Para respostas livres, adicione allow_custom=true. Use input=project_upload apenas se precisar do projeto local do usuário. Explique o motivo e omita options e signalId. A resposta ou o envio retoma a sessão pausada.
+  ru-RU: |-
+    Передайте kind=question и summary. Для выбора добавьте options[{value,label}], для свободного ответа — allow_custom=true. Используйте input=project_upload только когда нужен локальный проект пользователя. Объясните цель, опустите options и signalId. Ответ или загрузка возобновит приостановленный сеанс.

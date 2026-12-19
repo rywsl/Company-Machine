@@ -1,5 +1,5 @@
 id: management.business.operator.ensure
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 预留生产工位
@@ -29,3 +29,17 @@ content:
     当前项目执行轮复用或预留普通生产工位，返回 primaryOperatorId。提交架构后使用 business.script.update 或 business.bind 配置。阶段键跨项目冲突时可显式指定 requestSystemReview=true，请本业务系统厂长独立审核。
   en-US: |-
     In the current project's execution turn, reuse or reserve a standard production Operator and obtain primaryOperatorId. After submitting the architecture, configure it with business.script.update or business.bind. If the stage key conflicts across projects, explicitly set requestSystemReview=true for independent review by this system's Foreman.
+  ja-JP: |-
+    現在のプロジェクトの実行ターンで通常の生産用 Operator を再利用または予約し、primaryOperatorId を取得します。構成の送信後に business.script.update または business.bind で設定します。ステージキーが別プロジェクトと競合する場合は requestSystemReview=true を明示して、このシステムの Foreman に独立した審査を依頼できます。
+  ko-KR: |-
+    현재 프로젝트의 실행 턴에서 일반 생산용 Operator를 재사용하거나 예약하고 primaryOperatorId를 받으세요. 아키텍처 제출 후 business.script.update 또는 business.bind로 설정하세요. 다른 프로젝트와 단계 키가 충돌하면 requestSystemReview=true를 명시하여 이 시스템의 Foreman에게 독립적인 검토를 요청할 수 있습니다.
+  fr-FR: |-
+    Pendant le tour d’exécution du projet actuel, réutilisez ou réservez un Operator de production standard et récupérez primaryOperatorId. Après soumission de l’architecture, configurez-le avec business.script.update ou business.bind. Si la clé d’étape entre en conflit avec un autre projet, indiquez explicitement requestSystemReview=true pour demander un examen indépendant au Foreman du système.
+  de-DE: |-
+    Verwenden oder reservieren Sie im aktuellen Projektdurchlauf einen regulären Produktions-Operator und lesen Sie primaryOperatorId aus. Konfigurieren Sie ihn nach Einreichen der Architektur mit business.script.update oder business.bind. Bei projektübergreifenden Konflikten des Phasenschlüssels können Sie mit requestSystemReview=true ausdrücklich eine unabhängige Prüfung durch den Foreman dieses Systems anfordern.
+  es-ES: |-
+    En el turno de ejecución del proyecto actual, reutiliza o reserva un Operator de producción estándar y obtén primaryOperatorId. Tras enviar la arquitectura, configúralo con business.script.update o business.bind. Si la clave de etapa entra en conflicto con otro proyecto, indica explícitamente requestSystemReview=true para solicitar una revisión independiente al Foreman del sistema.
+  pt-BR: |-
+    No turno de execução do projeto atual, reutilize ou reserve um Operator de produção padrão e obtenha primaryOperatorId. Após enviar a arquitetura, configure-o com business.script.update ou business.bind. Se a chave da etapa conflitar com outro projeto, defina explicitamente requestSystemReview=true para solicitar uma revisão independente ao Foreman do sistema.
+  ru-RU: |-
+    В ходе выполнения текущего проекта используйте существующий или зарезервируйте обычный производственный Operator и получите primaryOperatorId. После отправки архитектуры настройте его через business.script.update или business.bind. При конфликте ключей этапов разных проектов явно задайте requestSystemReview=true для независимой проверки со стороны Foreman этой системы.

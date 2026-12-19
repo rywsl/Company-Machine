@@ -1,5 +1,5 @@
 id: management.example.business.unit.declare.purpose
-version: 2
+version: 3
 metadata:
   role: foreman
   name: 示例单元用途
@@ -29,3 +29,17 @@ content:
     将输入文本封装为结构化记录
   en-US: |-
     Wrap input text in a structured record
+  ja-JP: |-
+    入力テキストを構造化レコードにまとめる
+  ko-KR: |-
+    입력 텍스트를 구조화된 레코드로 묶기
+  fr-FR: |-
+    Placer le texte d’entrée dans un enregistrement structuré
+  de-DE: |-
+    Eingabetext in einem strukturierten Datensatz ablegen
+  es-ES: |-
+    Encapsular el texto de entrada en un registro estructurado
+  pt-BR: |-
+    Agrupar o texto de entrada em um registro estruturado
+  ru-RU: |-
+    Оформить входной текст как структурированную запись

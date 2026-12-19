@@ -1,5 +1,5 @@
 id: management.machine.gateway.settings.configure
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 配置共享监听端口
@@ -29,3 +29,17 @@ content:
     在全厂执行轮次设置供路径映射使用的共享监听。传入 1 到 65535 之间的整数端口，传 null 可禁用此监听。
   en-US: |-
     Set the shared listener used by path mappings from a factory-wide execution turn. Pass an integer port from 1 to 65535, or null to disable this listener.
+  ja-JP: |-
+    工場全体の実行ターンで、パスマッピング用の共有リスナーを設定します。ポートは 1～65535 の整数で指定します。null を渡すとリスナーを無効にできます。
+  ko-KR: |-
+    공장 전체 실행 턴에서 경로 매핑용 공유 리스너를 설정하세요. 포트에는 1~65535 사이의 정수를 전달하고 비활성화하려면 null을 전달하세요.
+  fr-FR: |-
+    Lors d’un tour d’exécution à l’échelle de l’usine, configurez le point d’écoute partagé pour les chemins. Indiquez un port entier de 1 à 65535 ou null pour le désactiver.
+  de-DE: |-
+    Konfigurieren Sie den gemeinsamen Listener für Pfadzuordnungen in einem fabrikweiten Ausführungsdurchlauf. Übergeben Sie eine ganzzahlige Portnummer von 1 bis 65535 oder null zum Deaktivieren.
+  es-ES: |-
+    Configura el receptor compartido de las rutas en un turno de ejecución de toda la fábrica. Pasa un puerto entero de 1 a 65535 o null para desactivarlo.
+  pt-BR: |-
+    Configure o listener compartilhado dos caminhos em um turno de execução de toda a fábrica. Informe uma porta inteira de 1 a 65535 ou null para desativá-lo.
+  ru-RU: |-
+    В ходе выполнения на уровне всей фабрики настройте общий обработчик привязок путей. Укажите целый номер порта от 1 до 65535 или null для отключения.

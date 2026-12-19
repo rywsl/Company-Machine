@@ -1,5 +1,5 @@
 id: management.business.unit.declare
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 声明生产单元
@@ -29,3 +29,17 @@ content:
     按物料和产物的价值边界声明一个生产单元。具有归档、阶段、复用、分叉、独立重试或实现替换价值的生成物必须形成边界；当前可由 AI Operator 先跑通，但输入输出契约必须允许 script/program 替换。stageKey 是幂等键。
   en-US: |-
     Declare a production unit at a meaningful material or artifact boundary. Outputs that merit archiving, staging, reuse, branching, independent retry or implementation replacement need a boundary. An AI Operator may run first, but the input and output contract must allow script/program replacement. stageKey is the idempotency key.
+  ja-JP: |-
+    資材や成果物に意味のある区切りで生産ユニットを宣言します。アーカイブ、中間成果、再利用、分岐、独立した再試行、実装の置き換えに価値のある出力では、必ずユニットを区切ります。最初に AI Operator で動かしても、入出力契約は script/program への置き換えに対応させます。stageKey は冪等性キーです。
+  ko-KR: |-
+    자재나 산출물에 의미 있는 경계마다 생산 단위를 선언하세요. 보관, 중간 단계, 재사용, 분기, 독립 재시도 또는 구현 교체가 필요한 출력에는 경계가 필요합니다. AI Operator로 먼저 실행해도 입출력 계약은 script/program으로 교체할 수 있어야 합니다. stageKey는 멱등성 키입니다.
+  fr-FR: |-
+    Déclarez une unité de production à chaque séparation pertinente des ressources ou livrables. Une sortie à archiver, conserver comme étape, réutiliser, distribuer entre branches, relancer séparément ou produire avec une autre implémentation exige une telle séparation. Un Operator IA peut commencer, mais le contrat d’entrée et de sortie doit permettre son remplacement par script/program. La clé d’idempotence est stageKey.
+  de-DE: |-
+    Definieren Sie Produktionseinheiten an sinnvollen Material- oder Artefaktgrenzen. Für Ausgaben, die sich zum Archivieren, als Zwischenstand, zur Wiederverwendung, Verzweigung, unabhängigen Wiederholung oder zum Austausch der Implementierung eignen, ist eine Grenze erforderlich. Ein KI-Operator darf zuerst laufen, aber der Ein- und Ausgabevertrag muss den Ersatz durch script/program zulassen. stageKey ist der Idempotenzschlüssel.
+  es-ES: |-
+    Declara una unidad de producción en cada límite significativo de materiales o artefactos. Las salidas que convenga archivar, conservar como etapa, reutilizar, ramificar, reintentar por separado o producir con otra implementación requieren un límite. Puede empezar un Operator de IA, pero el contrato de entrada y salida debe permitir sustituirlo por script/program. stageKey es la clave de idempotencia.
+  pt-BR: |-
+    Declare uma unidade de produção em cada limite significativo de materiais ou artefatos. Saídas que mereçam arquivamento, armazenamento intermediário, reúso, ramificação, nova tentativa independente ou troca de implementação exigem um limite. Um Operator de IA pode executar primeiro, mas o contrato de entrada e saída deve permitir a substituição por script/program. stageKey é a chave de idempotência.
+  ru-RU: |-
+    Объявляйте производственную единицу на значимой границе материалов или артефактов. Отдельная граница обязательна для результатов, которые стоит архивировать, фиксировать как этап, использовать повторно, разветвлять, независимо повторять или получать другой реализацией. Первым может работать Operator на базе ИИ, но контракт входов и выходов должен допускать замену на script/program. stageKey — ключ идемпотентности.

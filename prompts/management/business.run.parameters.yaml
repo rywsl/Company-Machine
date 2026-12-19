@@ -1,5 +1,5 @@
 id: management.business.run.parameters
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 读取启动表单
@@ -29,3 +29,17 @@ content:
     读取已发布的运行表单字段 parameters、类型、约束与选项，以及独立的物料输入 materialInputs。
   en-US: |-
     Read the published run form fields (parameters), types, constraints, choices and separate material inputs (materialInputs).
+  ja-JP: |-
+    公開済み実行フォームの項目 parameters、型、制約、選択肢と、別枠の資材入力 materialInputs を読み取ります。
+  ko-KR: |-
+    게시된 실행 양식의 필드 parameters, 유형, 제약 조건, 선택지와 별도 자재 입력 materialInputs를 조회하세요.
+  fr-FR: |-
+    Lisez les champs parameters du formulaire d’exécution publié, leurs types, contraintes et choix, ainsi que les entrées de ressources distinctes materialInputs.
+  de-DE: |-
+    Lesen Sie die Felder parameters des veröffentlichten Ausführungsformulars, ihre Typen, Einschränkungen und Optionen sowie die getrennten Materialeingaben materialInputs.
+  es-ES: |-
+    Consulta los campos parameters del formulario de ejecución publicado, sus tipos, restricciones y opciones, y las entradas de materiales independientes materialInputs.
+  pt-BR: |-
+    Leia os campos parameters do formulário de execução publicado, seus tipos, restrições e opções, além das entradas de materiais separadas em materialInputs.
+  ru-RU: |-
+    Прочитайте поля parameters опубликованной формы запуска, их типы, ограничения, варианты выбора и отдельные входные материалы materialInputs.

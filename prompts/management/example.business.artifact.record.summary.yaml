@@ -1,5 +1,5 @@
 id: management.example.business.artifact.record.summary
-version: 2
+version: 3
 metadata:
   role: foreman
   name: 示例业务产物摘要
@@ -35,3 +35,17 @@ content:
     转换结果
   en-US: |-
     Converted record
+  ja-JP: |-
+    変換されたレコード
+  ko-KR: |-
+    변환된 레코드
+  fr-FR: |-
+    Enregistrement converti
+  de-DE: |-
+    Konvertierter Datensatz
+  es-ES: |-
+    Registro convertido
+  pt-BR: |-
+    Registro convertido
+  ru-RU: |-
+    Преобразованная запись

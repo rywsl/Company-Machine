@@ -1,5 +1,5 @@
 id: management.business.run
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 启动或验证业务运行
@@ -29,3 +29,17 @@ content:
     先用 business.run.parameters 查询表单字段。表单值写入 parameters 对象，物料引用写入 inputs 字符串数组。验证故障须使用 debug 模式，并在 verificationFor 中提供 runId、unitRunId 和 attempt。
   en-US: |-
     Use business.run.parameters to discover form fields. Pass form values in the parameters object and material references in the inputs string array. A fault verification needs debug mode and verificationFor with runId, unitRunId and attempt.
+  ja-JP: |-
+    business.run.parameters でフォーム項目を確認します。フォーム値は parameters オブジェクトに、資材参照は文字列配列 inputs に入れます。障害検証には debug モードを使い、verificationFor に runId、unitRunId、attempt を指定します。
+  ko-KR: |-
+    business.run.parameters로 양식 필드를 조회하세요. 양식 값은 parameters 객체에, 자재 참조는 inputs 문자열 배열에 넣으세요. 장애 검증은 debug 모드에서 실행하고 verificationFor에 runId, unitRunId, attempt를 지정하세요.
+  fr-FR: |-
+    Consultez les champs du formulaire avec business.run.parameters. Placez les valeurs du formulaire dans l’objet parameters et les références des ressources dans le tableau de chaînes inputs. Pour vérifier un incident, utilisez le mode debug et indiquez runId, unitRunId et attempt dans verificationFor.
+  de-DE: |-
+    Ermitteln Sie die Formularfelder mit business.run.parameters. Übergeben Sie Formularwerte im Objekt parameters und Materialverweise im Zeichenkettenarray inputs. Eine Fehlerprüfung erfordert den Modus debug sowie runId, unitRunId und attempt in verificationFor.
+  es-ES: |-
+    Consulta los campos del formulario con business.run.parameters. Pasa sus valores en el objeto parameters y las referencias de materiales en el arreglo de cadenas inputs. Para verificar un fallo, usa el modo debug e incluye runId, unitRunId y attempt en verificationFor.
+  pt-BR: |-
+    Consulte os campos do formulário com business.run.parameters. Passe os valores no objeto parameters e as referências de materiais no vetor de strings inputs. Para verificar uma falha, use o modo debug e inclua runId, unitRunId e attempt em verificationFor.
+  ru-RU: |-
+    Получите поля формы через business.run.parameters. Передайте их значения в объекте parameters, а ссылки на материалы в массиве строк inputs. Для проверки сбоя используйте режим debug и укажите runId, unitRunId и attempt в verificationFor.

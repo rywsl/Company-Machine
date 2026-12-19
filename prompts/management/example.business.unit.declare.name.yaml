@@ -1,5 +1,5 @@
 id: management.example.business.unit.declare.name
-version: 2
+version: 3
 metadata:
   role: foreman
   name: 示例单元名称
@@ -29,3 +29,17 @@ content:
     转换
   en-US: |-
     Convert
+  ja-JP: |-
+    データ変換
+  ko-KR: |-
+    변환
+  fr-FR: |-
+    Conversion
+  de-DE: |-
+    Umwandlung
+  es-ES: |-
+    Conversión
+  pt-BR: |-
+    Conversão
+  ru-RU: |-
+    Преобразование

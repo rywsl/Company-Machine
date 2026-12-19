@@ -1,5 +1,5 @@
 id: management.business.architecture.validate.architecture
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 选择预检目标
@@ -29,3 +29,17 @@ content:
     mao.business-architecture/1；省略时校验系统当前架构
   en-US: |-
     mao.business-architecture/1. Omit to validate the system's current architecture.
+  ja-JP: |-
+    mao.business-architecture/1 形式です。省略するとシステムの現在の構成を検証します。
+  ko-KR: |-
+    mao.business-architecture/1 형식입니다. 생략하면 시스템의 현재 아키텍처를 검증합니다.
+  fr-FR: |-
+    Format mao.business-architecture/1. Omettez ce champ pour valider l’architecture actuelle du système.
+  de-DE: |-
+    Format mao.business-architecture/1. Ohne diese Angabe wird die aktuelle Systemarchitektur geprüft.
+  es-ES: |-
+    Formato mao.business-architecture/1. Omite el campo para validar la arquitectura actual del sistema.
+  pt-BR: |-
+    Formato mao.business-architecture/1. Omita o campo para validar a arquitetura atual do sistema.
+  ru-RU: |-
+    Формат mao.business-architecture/1. Пропустите поле для проверки текущей архитектуры системы.
