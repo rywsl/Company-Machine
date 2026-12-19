@@ -72,7 +72,7 @@
 | `backend/tests/secret-validator.test.ts` | 固定非 LLM 项目密钥 validator 的 Vault 回读、验证摘要、失败后卡片重开与成功后请求可用，覆盖同步和异步控制面 |
 | `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭，复用已安装版本，持久化账号并校验目标地址。配置 `MAO_TEST_CHROME` 后用真实 Chrome 验证正式 Chrome 定位与版本固定、普通浏览无头桌面指纹（`navigator.webdriver`、User-Agent、屏幕/窗口关系）、headed 授权探针指纹、国内/国外下载镜像选择、登录、弹出标签页、高分屏截图、连续投影及断开后的页面操作、账号隔离与重启恢复；`MAO_TEST_ZHIHU=1` 时实时验收知乎问题页正常内容 |
 | `backend/tests/host-browser.test.ts` | 主机所有者与工位双向授权、专用登录与登记轮换、提交结果核对和阻止重放。配置 `MAO_TEST_CHROME` 后以本机合成页面验证精确地址、账号标志和原生表单。 |
-| `backend/tests/host-git.test.ts` | 已配对主机的单分支拉取、授权撤销、分块推送与断线后的远端引用核对。 |
+| `backend/tests/host-git.test.ts` | 已配对主机的单分支拉取、单仓库部署密钥、授权撤销、分块推送与断线后的远端引用核对。 |
 | `backend/tests/capability-resolution.test.ts` | 同步和异步 SANDBOX_GRANT_UNSUPPORTED capability resolution 的结构化动作、运行恢复和无镜像权限边界 |
 | `backend/tests/constitution-action.test.ts` | 同步和异步 Constitution 修改申请卡片、结构化选项和治理边界，不直接写入 Registry |
 | `backend/tests/constitution-governance.test.ts` | 核对默认正文、修改方案与完整草案的厂长对话、发起人、原子签批、生效基线及历史记录迁移 |
@@ -91,7 +91,7 @@
 | `backend/tests/bun-runtime.test.ts` | 验证启动与前端构建不安装浏览器驱动、驱动按需安装与重试。核对根包、前端和全部受管 Harness 的清单、锁定依赖及候选发布文件，防止重新附带 Node 运行程序 |
 | `backend/tests/management-writer.test.ts` | HA 配置缺失、权威记录丢失、写端未知时冻结与外部动作核对 |
 | `backend/tests/management-core.test.ts` | 管理命令、会话竞争、写端身份核对、权威切换、外部结果和审计 |
-| `backend/tests/execution-plane.test.ts` | 主机登记、资源匹配、任务执行、接管与传输，受托服务逐项登记及下载前撤销检查 |
+| `backend/tests/execution-plane.test.ts` | 主机登记、资源匹配、任务执行、接管与传输，受托服务逐项登记、共享范围、节点缓存与撤销检查、历史任务核对及安全点让出 |
 | `backend/tests/deepseek-ptc.test.ts` | DeepSeek PTC 的 Bun 类型擦除、末表达式、异步函数体、禁用宏、受管子进程启动及私有管道多轮收发 |
 | `backend/tests/operator-tools.test.ts` | Bun 工具发现、直接打印禁令、尝试所有权和托管程序交接前后的邮箱反馈语言 |
 | `backend/tests/legacy-async.test.ts` | Promise-only AsyncJobRepository 的 Job 创建、状态迁移、领域错误恢复和并发事件序号 |
@@ -118,12 +118,12 @@
 | `backend/tests/objective-dispatch.test.ts` | 固定 Worker 运行时、跨连接认领、单次 Run 绑定、Job 来源、预算保留和结算、终态及撤销拒绝 |
 | `backend/tests/objective-worker-mcp.test.ts` | 经离线 Worker 注册 MCP，按 ACP 会话及工具消耗单次授权，拒绝越权参数与其他 Run，重放开单并读取已持久化终态 |
 | `backend/tests/objective-evaluation.test.ts` | 受控 Job 证据、实际脚本和 Gate、来源链与事实校验、收尾租约接管和原子结算 |
-| `backend/tests/objective-worker.test.ts` | 双语目标规划和证据选择的环境与授权分支、两个异步入口的离线发现、Worker 开单、Registry 实际脚本工位、唯一 Run 及 Foreman 契约结案 |
-| `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、新建会话时保留在途任务并隔离历史续聊、缺失 Harness 时 queued waiting 以及配置后的自动恢复 |
+| `backend/tests/objective-worker.test.ts` | 双语目标规划和证据选择的环境与授权分支、两个异步入口的离线发现、Worker 开单、Registry 实际脚本工位、唯一 Run 及 Foreman 契约结案，双控制面按主机分别授权规划、Registry Worker 和收尾 |
+| `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、新建会话时保留在途任务并隔离历史续聊、缺失 Harness 时的等待和恢复，HA 原生账号授权和跨主机会话隔离 |
 | `backend/tests/async-foreman-control.test.ts` | 反馈与厂长轮次关联、幂等创建改进运行、修订生效、精确终止和重派 |
 | `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS、文件下载和 AsyncIngressService Repository 边界、事务内并发限流、重启与同键异文冲突 |
 | `backend/tests/delivery-webhooks.test.ts` | 项目范围、回执防递归、Webhook HMAC 签名、状态持久化、失败重试和取消，以及 AsyncDeliveryWebhookManager 通过 AsyncBusinessStore Repository 访问 SQL 的边界、按可见范围倒序查询最近投递 |
-| `backend/tests/backup.test.ts` | SQLite、CAS 与 Registry Git bundle 备份，检查原 ID、仓库与上传文件字节、Git 引用、凭据边界和损坏情况 |
+| `backend/tests/backup.test.ts` | SQLite、CAS 与 Registry Git bundle 备份，检查原 ID、仓库与上传文件字节、Git 引用、凭据边界和损坏情况，历史队列及在途工作逐项核对 |
 | `backend/tests/platform-backup.test.ts` | `mao-platform-backup/1` 多业务系统导出、CAS 闭集、目标 provider 导入、业务标识重映射以及多系统事务失败回滚 |
 | `backend/tests/business-records.test.ts` | 物料查询、业务 产线 迁移与长链环路校验、跨平台 URI 凭据脱敏，以及同一 Conversion 从 planned/running 幂等升级为 completed 的状态合并 |
 | `backend/tests/business-runtime.test.ts` | 业务 产线 节点集合限定执行范围、Operator 来源只读交接、缺少来源工具时的 waiting_resources 和资源请求、暂存物料的成功登记和下游挂载、文件下载授权、超时清理、启动前的运行时就绪和容器 Operator 的 ACP 能力边界 |

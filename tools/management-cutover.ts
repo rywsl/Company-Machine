@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createBackup, restoreBackup, verifyBackup } from "../backend/src/backup";
+import { stageDrainedBackup } from "../backend/src/backup";
 import { SqliteStore } from "../backend/src/db";
 import { AsyncBusinessStore } from "../backend/src/async-db";
 import { CommandLedger, rejectManagement } from "../backend/src/management-command";
@@ -64,9 +64,7 @@ export async function stageCutover(root:string,checkpoint:string,target:string,b
   const asyncMode=inspectSource(businessPath);
   const before=await managementInventory(source,businessPath);
   if(before.running||before.unassignedRepositories)rejectManagement("MANAGEMENT_DRAIN_REQUIRED");
-  await createBackup({root:source,businessDatabase:businessPath},checkpoint);
-  if(!(await verifyBackup(checkpoint)).ok)return mismatch();
-  const restored=await restoreBackup(checkpoint,target);
+  const restored=await stageDrainedBackup({root:source,businessDatabase:businessPath},checkpoint,target);
   const path=restored.business_database??mismatch();
   const blob=new LocalBlobProvider(join(target,"cas"));
   const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://"+path}));

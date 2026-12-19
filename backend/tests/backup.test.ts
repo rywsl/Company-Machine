@@ -6,6 +6,8 @@ import { join, resolve } from "node:path";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncBusinessKernel } from "../src/async-kernel";
 import { assertObjectiveOperationsResolved, createBackup, restoreBackup, verifyBackup } from "../src/backup";
+import { reviewEffect } from "../src/effect-review";
+import { pendingUnitRecovery, resolveUnitRecovery } from "../src/unit-recovery-admin";
 import { SqliteStore } from "../src/db";
 import { Context } from "../src/legacy/context";
 import { canonicalJson } from "../src/legacy/foundation";
@@ -183,7 +185,7 @@ test("backs up a shared WAL database and warehouse and restores business IDs and
   }
 }));
 
-test("restores execution ownership and requeues claimed work", async () => inTemporaryDirectory(async (root) => {
+test("historical recovery holds queued and in-flight units, Foreman turns and deliveries until verified",{timeout:30000},async () => inTemporaryDirectory(async (root) => {
   const source = join(root, "source");
   const destination = join(root, "backup");
   const restoreRoot = join(root, "restored");
@@ -202,16 +204,77 @@ test("restores execution ownership and requeues claimed work", async () => inTem
     const envelope = store.queueForemanMessage(message.id, message.body);
     expect(store.claimForemanMessage(envelope.id)?.status).toBe("claimed");
 
+    const fresh=store.createBusinessRun(system.id,"manual",{},[],true)!;
+    const waiting=store.createBusinessRun(system.id,"manual",{},[],true)!;
+    store.db.query("UPDATE unit_runs SET status='waiting_resources',error='SANDBOX_GRANT_UNSUPPORTED' WHERE run_id=?").run(waiting.id);
+    const paused=store.createBusinessRun(system.id,"manual",{},[],true)!;
+    store.pauseBusinessRun(paused.id);
+    const next=store.addTalkMessage({role:"user",body:"尚未派发"});
+    const unopened=store.queueForemanMessage(next.id,next.body);
+    store.ensureDeliverySchema();
+    for(const id of ["before","sent"])store.createDelivery({id,subscriptionId:"sub",eventId:id,eventType:"run.completed",
+      payload:"{}",createdAt:store.timestamp(),updatedAt:store.timestamp()});
+    store.db.exec("UPDATE deliveries SET status='delivering',claim_token='old' WHERE id='sent'");
     await createBackup({ root: source }, destination);
     await restoreBackup(destination, restoreRoot);
 
     const restored = new SqliteStore(join(restoreRoot, "factory.db"), join(restoreRoot, "factory.db"));
+    const db=managementDatabase(restored);
+    const blob=new LocalBlobProvider(join(restoreRoot,"cas"));
+    const ledger=new CommandLedger(db);
     try {
-      expect(restored.listUnitRuns(run.id)[0]?.status).toBe("queued");
+      const frozen=await ledger.status();
+      expect(frozen.phase).toBe("frozen");
+      expect(restored.listRecoverableBusinessRunIds()).toEqual([]);
+      for(const id of [run.id,fresh.id])
+        expect(restored.listUnitRuns(id)[0]).toMatchObject({status:"waiting_resources",error:"UNIT_RESULT_UNKNOWN"});
       expect(restored.db.query("SELECT * FROM unit_run_owners").all()).toEqual([]);
       expect(restored.db.query("SELECT status,error FROM machine_attempts WHERE unit_run_id=?").get(unitRun.id)).toEqual({ status: "failed", error: "restore-reset" });
-      expect(restored.getForemanMessage(envelope.id)).toMatchObject({ status: "queued", claimedAt: undefined, businessStatus: "not_started" });
-    } finally { restored.close(); }
+      expect(restored.getForemanMessage(envelope.id)).toMatchObject({ status: "paused", claimedAt: undefined, businessReason:"restore-review" });
+      expect(restored.getForemanMessage(unopened.id)?.status).toBe("paused");
+      expect(restored.listRecoverableDeliveries()).toEqual([]);
+      await ledger.activateNewAuthority(frozen.epoch,{oldWriterIsolated:true,continuityVerified:true});
+      const current=new CommandLedger(db);
+      await current.open();
+      const provider=await AsyncBusinessStore.open(db);
+      expect(restored.resumeForemanTurn(envelope.id)?.foremanTurn.status).toBe("paused");
+      expect((await provider.resumeForemanMessage(unopened.id))?.status).toBe("paused");
+      expect(restored.retryDelivery("before")).toBe(false);
+      expect(await provider.retryDelivery("sent")).toBe(false);
+      const evidence={reference:"manual:test",conclusion:"checked the recipient"};
+      const pending=await pendingUnitRecovery(db);
+      expect(pending).toHaveLength(4);
+      for(const row of pending) {
+        const details={runId:row.run_id,attempt:row.attempt,reviewId:row.id};
+        const claim=await resolveUnitRecovery(current,blob,row.unit_run_id,"claim",{...details,requestId:randomUUID()});
+        if(!("token" in claim.result))throw Error("missing review claim");
+        const data={...details,token:claim.result.token,requestId:randomUUID(),requeue:true,resolution:"not_applied"};
+        await expect(resolveUnitRecovery(current,blob,row.unit_run_id,"resolve",data)).rejects.toThrow();
+        await resolveUnitRecovery(current,blob,row.unit_run_id,"resolve",{...data,evidence});
+      }
+      expect(restored.listUnitRuns(run.id)[0]?.status).toBe("queued");
+      expect(restored.listRecoverableBusinessRunIds()).toEqual([fresh.id]);
+      expect(restored.listUnitRuns(waiting.id)[0]).toMatchObject({status:"waiting_resources",error:"SANDBOX_GRANT_UNSUPPORTED"});
+      expect(restored.listUnitRuns(paused.id)[0]?.status).toBe("paused");
+      const effects=await db.query("SELECT * FROM management_effects WHERE state='uncertain'").all();
+      expect(effects).toHaveLength(4);
+      for(const row of effects) {
+        const applied=["foreman:"+envelope.id,"delivery:sent"].includes(row.target_id);
+        const data={requestId:randomUUID(),target:row.target_id,specHash:row.spec_hash,fence:row.fence,state:applied?"confirmed":"failed"};
+        await expect(reviewEffect(current,blob,row.effect_id,data)).rejects.toMatchObject({code:"MANAGEMENT_EVIDENCE_REQUIRED"});
+        await reviewEffect(current,blob,row.effect_id,{...data,evidence});
+        expect((await reviewEffect(current,blob,row.effect_id,{...data,evidence})).replay).toBe(true);
+      }
+      expect(restored.getForemanMessage(envelope.id)?.status).toBe("done");
+      expect(restored.resumeForemanTurn(envelope.id)?.foremanTurn.status).toBe("done");
+      expect(restored.getForemanMessage(unopened.id)?.status).toBe("paused");
+      expect((await provider.resumeForemanMessage(unopened.id))?.status).toBe("queued");
+      expect(restored.listRecoverableDeliveries()).toEqual([]);
+      expect(restored.retryDelivery("sent")).toBe(false);
+      expect(restored.retryDelivery("before")).toBe(true);
+      expect(store.getForemanMessage(envelope.id)?.status).toBe("claimed");
+      expect(store.listUnitRuns(run.id)[0]?.status).toBe("running");
+    } finally { await db.close();restored.close(); }
   } finally { store.close(); context.close(); }
 }));
 

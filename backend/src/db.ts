@@ -816,7 +816,7 @@ export class SqliteStore {
   retryDelivery(id: string): boolean {
     return Boolean(this.db.query(`UPDATE deliveries SET attempts=CASE WHEN status='failed' THEN 0 ELSE attempts END,
       status='queued',next_attempt_at=NULL,last_error=NULL,response_status=NULL,response_summary=NULL,updated_at=?
-      WHERE id=? AND status IN ('queued','failed') AND ${visibleDelivery}`).run(this.timestamp(), id).changes);
+      WHERE id=? AND status IN ('queued','failed') AND COALESCE(last_error,'')<>'restore-review' AND ${visibleDelivery}`).run(this.timestamp(), id).changes);
   }
 
   cancelDelivery(id: string): boolean {
@@ -4658,7 +4658,7 @@ export class SqliteStore {
   resumeForemanTurn(id: string) {
     return this.db.transaction(() => {
       const at = this.timestamp();
-      const changed = this.db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='not_started',business_reason='resumed' WHERE id=? AND status='paused' AND NOT EXISTS (SELECT 1 FROM foreman_plans WHERE id=? AND status='executing' AND execution_id<>?)").run(at, id, id, id);
+      const changed = this.db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='not_started',business_reason='resumed' WHERE id=? AND status='paused' AND COALESCE(business_reason,'')<>'restore-review' AND NOT EXISTS (SELECT 1 FROM foreman_plans WHERE id=? AND status='executing' AND execution_id<>?)").run(at, id, id, id);
       if (changed.changes) this.db.query(clearNativeReview).run(id, id);
       const row = this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
       if (!row) return undefined;

@@ -8,6 +8,7 @@ import { resolveGitExecutable } from "../runtime/git";
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson, randomUuid, SystemClock, utcIso, type Clock } from "./legacy/foundation";
 import { readGovernedRegistry } from "./legacy/registry-config";
+import { holdRestoredWork } from "./backup-recovery";
 import { ManagedDatabase } from "./sqlite";
 import { assertAllowedTable } from "./sql";
 import { LocalMachineGit } from "./machine-git-local";
@@ -821,7 +822,7 @@ function resetObjectiveState(db: Database, known: Set<string>, at: string): numb
   return generation;
 }
 
-function clearHostState(stage: string, name: string, at: string): { governed: boolean; restoreGeneration?: number } {
+function clearHostState(stage: string, name: string, at: string, historical:boolean): { governed: boolean; restoreGeneration?: number } {
   const db = new ManagedDatabase(join(stage, name));
   try {
     db.exec("PRAGMA trusted_schema=OFF");
@@ -830,6 +831,8 @@ function clearHostState(stage: string, name: string, at: string): { governed: bo
     const restoreGeneration = db.transaction(() => {
       const generation = resetObjectiveState(db, known, at);
       if(known.has("management_authority")){
+        if(!historical && !db.query("SELECT 1 FROM management_authority WHERE id=1 AND phase='frozen'").get())
+          throw new FactoryError("MANAGEMENT_DRAIN_REQUIRED","切换前需先冻结管理写入");
         db.query("UPDATE management_authority SET incarnation=?,generation=generation+1,phase='frozen',changed_at=? WHERE id=1").run(randomUuid(),Date.parse(at));
         if(known.has("management_effects"))db.exec("UPDATE management_effects SET state='uncertain' WHERE state IN ('dispatching','authorized')");
         if(known.has("management_conflicts"))db.exec("UPDATE management_conflicts SET owner_token=NULL,expires_at=NULL");
@@ -840,21 +843,18 @@ function clearHostState(stage: string, name: string, at: string): { governed: bo
         if(known.has("execution_bindings"))db.exec("UPDATE execution_bindings SET body=json_set(body,'$.revoked',json('true'))");
         if(known.has("execution_tasks"))db.exec(`UPDATE execution_tasks SET state='result_unknown',body=json_set(body,'$.state','result_unknown','$.reason','restore-review')
           WHERE state NOT IN ('completed','cancelled','failed','result_unknown')`);
-        if(known.has("deliveries"))db.exec("UPDATE deliveries SET status='failed',last_error='result_unknown',claim_token=NULL,claim_until=NULL WHERE status='delivering'");
-        if(known.has("unit_runs"))db.exec("UPDATE unit_runs SET status='paused',session_id=NULL,error='restore-review' WHERE status='running'");
       }
+      if(historical)holdRestoredWork(db,known,at);
+      else if(known.has("unit_runs")&&db.query("SELECT 1 FROM unit_runs WHERE status='running'").get()
+        ||known.has("foreman_outbox")&&db.query("SELECT 1 FROM foreman_outbox WHERE status IN ('claimed','processing')").get()
+        ||known.has("deliveries")&&db.query("SELECT 1 FROM deliveries WHERE status='delivering'").get())
+        throw new FactoryError("MANAGEMENT_DRAIN_REQUIRED","切换副本中存在未完成的任务");
       for (const table of hostStateTables) {
         if (known.has(table)) db.exec(`DELETE FROM ${assertAllowedTable(table, hostStateTables)}`);
       }
       if (known.has("unit_run_owners")) db.exec("DELETE FROM unit_run_owners");
-      if (known.has("unit_runs")) {
-        db.exec("UPDATE unit_runs SET status='queued', session_id=NULL, error=coalesce(error, 'restore-reset') WHERE status='running'");
-      }
       if (known.has("machine_attempts")) {
         db.exec("UPDATE machine_attempts SET status='failed', error=coalesce(error, 'restore-reset'), finished_at=coalesce(finished_at, started_at) WHERE status='running'");
-      }
-      if (known.has("foreman_outbox")) {
-        db.exec("UPDATE foreman_outbox SET status='queued', claimed_at=NULL, started_at=NULL, last_event_at=NULL, completed_at=NULL, elapsed_ms=NULL, business_status='not_started', business_reason='restore-reset' WHERE status='claimed'");
       }
       if (known.has("secret_requests")) db.exec("UPDATE secret_requests SET status='requested' WHERE status='available'");
       return generation;
@@ -864,6 +864,17 @@ function clearHostState(stage: string, name: string, at: string): { governed: bo
 }
 
 export async function restoreBackup(destination: string, root: string) {
+  return restoreSnapshot(destination,root,true);
+}
+
+/** Take a fresh copy of the drained source in this maintenance window.
+ * Historical backup files can never opt in to preserving dispatch rights. */
+export async function stageDrainedBackup(options:BackupOptions,destination:string,root:string) {
+  await createBackup(options,destination);
+  return restoreSnapshot(destination,root,false);
+}
+
+async function restoreSnapshot(destination:string,root:string,historical:boolean) {
   assertSqliteBackupProvider();
   const source = resolve(destination);
   const target = resolve(root);
@@ -891,8 +902,8 @@ export async function restoreBackup(destination: string, root: string) {
       }
     }
     const at = utcIso(new SystemClock().now());
-    const factory = clearHostState(stage, factoryName, at);
-    const business = manifest.databases.business === businessName ? clearHostState(stage, businessName, at) : undefined;
+    const factory = clearHostState(stage, factoryName, at,historical);
+    const business = manifest.databases.business === businessName ? clearHostState(stage, businessName, at,historical) : undefined;
     const restoreGeneration = business?.restoreGeneration ?? factory.restoreGeneration;
     if (business?.restoreGeneration !== undefined && factory.restoreGeneration !== undefined) {
       throw new FactoryError("BACKUP_UNSUPPORTED", "一个检查点只能恢复一份目标状态库");

@@ -1,0 +1,62 @@
+import type { ManagedDatabase } from "./sqlite";
+import { canonicalJson, randomUuid } from "./legacy/foundation";
+import { fingerprint, managementSchema } from "./management-command";
+import { insertReview, recoveryReview, unitRecoverySchema } from "./unit-recovery";
+
+// A snapshot proves nothing about work performed between its creation and
+// disaster recovery. Register uncertainty even for work that was still queued.
+export function holdRestoredWork(db:ManagedDatabase,known:Set<string>,at:string) {
+  const units=known.has("unit_runs")?db.query<{id:string;run_id:string;attempt:number;status:string;error:string|null}>(`SELECT u.id,u.run_id,u.attempt,u.status,u.error
+    FROM unit_runs u JOIN business_runs b ON u.run_id=b.id WHERE b.status NOT IN ('completed','cancelled')
+    AND (u.status IN ('queued','running','paused') OR (u.status='waiting_resources' AND
+      COALESCE(u.error,'') NOT IN ('UNIT_HOST_BOUND','UNIT_RESULT_UNKNOWN')))`).all():[];
+  const messages=known.has("foreman_outbox")?db.query<{id:string;message_id:string;text:string}>(`SELECT id,message_id,text
+    FROM foreman_outbox WHERE status IN ('queued','claimed','processing')`).all():[];
+  const deliveries=known.has("deliveries")?db.query<{id:string;subscription_id:string;event_id:string;payload:string}>(`SELECT id,subscription_id,event_id,payload
+    FROM deliveries WHERE status IN ('queued','delivering')`).all():[];
+  if(!units.length&&!messages.length&&!deliveries.length)return;
+  for(const sql of managementSchema)db.exec(sql);
+  const time=Date.parse(at);
+  if(!known.has("management_authority"))
+    db.query("INSERT INTO management_authority(id,incarnation,generation,phase,changed_at) VALUES(1,?,1,'frozen',?)").run(randomUuid(),time);
+  const owner=db.query<{incarnation:string;generation:number}>("SELECT incarnation,generation FROM management_authority WHERE id=1 AND phase='frozen'").get();
+  if(!owner)throw new Error("MANAGEMENT_RECOVERY_REQUIRED");
+  const epoch=owner.incarnation+"."+owner.generation;
+  const pending=(operation:string,target:string,spec:unknown)=>{
+    if(db.query("SELECT 1 FROM management_effects WHERE operation=? AND target_id=? AND state='uncertain'").get(operation,target))return;
+    const intent=fingerprint(["restore",epoch,operation,target]);
+    const effect=fingerprint([intent,operation,target]);
+    const digest=fingerprint(spec);
+    db.query(`INSERT INTO management_intents(intent_hash,input_hash,scope_id,operation,actor_id,authority_epoch,evidence,outcome,recorded_at)
+      VALUES(?,?,?,'restore.hold','maintenance',?,?,?,?)`)
+      .run(intent,digest,target,epoch,canonicalJson({effects:[effect]}),canonicalJson({state:"uncertain"}),time);
+    db.query(`INSERT INTO management_effects(effect_id,intent_hash,operation,target_id,spec_hash,state,fence,authority_epoch,updated_at)
+      VALUES(?,?,?,?,?,'uncertain',0,?,?)`).run(effect,intent,operation,target,digest,epoch,time);
+  };
+  if(units.length) {
+    db.exec(unitRecoverySchema);
+    // Restored factories retain prior waits so a receipt cannot silently grant
+    // a missing credential, answer a question or resume a paused business.
+    const columns=db.query<{name:string}>("PRAGMA table_info(unit_recovery_reviews)").all();
+    if(!columns.some(column=>column.name==="restore_state"))db.exec("ALTER TABLE unit_recovery_reviews ADD COLUMN restore_state TEXT");
+  }
+  for(const unit of units) {
+    db.query(`UPDATE unit_runs SET status='waiting_resources',session_id=NULL,error='UNIT_RESULT_UNKNOWN',updated_at=? WHERE id=?`).run(at,unit.id);
+    const review=recoveryReview(unit.id,unit.run_id,unit.attempt,"UNIT_RESULT_UNKNOWN",at);
+    db.query(insertReview).run(...review.args);
+    db.query("UPDATE unit_recovery_reviews SET restore_state=? WHERE id=?")
+      .run(canonicalJson({status:unit.status,error:unit.error}),review.event.reviewId);
+  }
+  if(messages.length) {
+    const columns=db.query<{name:string}>("PRAGMA table_info(foreman_outbox)").all();
+    if(columns.some(col=>col.name==="claim_token"))db.exec("UPDATE foreman_outbox SET claim_token=NULL WHERE status IN ('queued','claimed','processing')");
+    db.query(`UPDATE foreman_outbox SET status='paused',claimed_at=NULL,last_event_at=?,business_reason='restore-review'
+      WHERE status IN ('queued','claimed','processing')`).run(at);
+    for(const message of messages)pending("foreman.restore","foreman:"+message.id,[message.message_id,message.text]);
+  }
+  if(deliveries.length) {
+    db.query(`UPDATE deliveries SET status='failed',last_error='restore-review',claim_token=NULL,claim_until=NULL,next_attempt_at=NULL,
+      updated_at=? WHERE status IN ('queued','delivering')`).run(at);
+    for(const delivery of deliveries)pending("webhook","delivery:"+delivery.id,[delivery.subscription_id,delivery.event_id,delivery.payload]);
+  }
+}

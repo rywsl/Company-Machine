@@ -44,6 +44,9 @@ test("maintenance rehearses legacy Machine conversion in a frozen copy and rejec
     const first=await git.commit({root,container:false},"src","main",null,"initial","operator");
     await new MachineGit(root,empty.id,blob,false).ensure();
     old.db.query("UPDATE business_units SET status='archived' WHERE id=?").run(unit.id);
+    const run=old.createBusinessRun(business.id,"manual",{},[],true)!;
+    const message=old.addTalkMessage({role:"user",body:"Preserve this queued task"});
+    const pending=old.queueForemanMessage(message.id,message.body);
     old.db.query("INSERT INTO machine_development(machine_id,business_system_id,revision,state) VALUES(?,?,1,?)")
       .run(empty.id,business.id,JSON.stringify({editors:[],decisions:[],releases:[]}));
     old.db.exec("CREATE TABLE management_git_destinations(effect_id TEXT PRIMARY KEY,destination_id TEXT,account_hash TEXT); INSERT INTO management_git_destinations VALUES('id','protected','account')");
@@ -62,6 +65,8 @@ test("maintenance rehearses legacy Machine conversion in a frozen copy and rejec
       expect(versions.refs["refs/heads/main"]).toBe(first.commit);
       expect(copy.db.query("SELECT status FROM business_units WHERE id=?").get(unit.id)?.status).toBe("archived");
       expect(JSON.parse(copy.db.query("SELECT state FROM machine_development WHERE machine_id=?").get(empty.id)!.state).versions.refs).toEqual({});
+      expect(copy.getForemanMessage(pending.id)?.status).toBe("queued");
+      expect(copy.listRecoverableBusinessRunIds()).toContain(run.id);
       const ledger=new CommandLedger(db);
       const verified={oldWriterIsolated:true,continuityVerified:true};
       expect((await ledger.status()).writer).toBe(false);

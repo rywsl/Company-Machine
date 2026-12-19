@@ -1,5 +1,5 @@
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
-import { type CommandLedger, lockResources, lockSuffix, rejectManagement, requiredId } from "./management-command";
+import { type CommandLedger, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId } from "./management-command";
 import { recordLineage } from "./management-resources";
 import { sanitizePortableText } from "./portable-sanitizer";
 import type { BlobProvider } from "./providers";
@@ -20,17 +20,41 @@ export async function reviewEffect(ledger:CommandLedger,blob:BlobProvider,id:str
   const row=await ledger.db.query("SELECT operation,target_id,spec_hash,fence FROM management_effects WHERE effect_id=?").get(id);
   if(!row)rejectManagement("MANAGEMENT_NOT_FOUND");
   const browser=row.operation==="browser.operator.submit";
-  if(typeof target!=="string"||(browser?browserRoute(target)?.type!=="submit":row.operation!=="webhook"||!target.startsWith("delivery:"))||row.target_id!==target||
+  const foreman=row.operation==="foreman.restore";
+  if(typeof target!=="string"||(browser?browserRoute(target)?.type!=="submit":foreman?!target.startsWith("foreman:"):
+    row.operation!=="webhook"||!target.startsWith("delivery:"))||row.target_id!==target||
     specHash!==row.spec_hash||!Number.isSafeInteger(fence)||Number(row.fence)!==fence)
     rejectManagement("MANAGEMENT_EFFECT_MISMATCH");
   const proof=data.evidence as Record<string,unknown>|undefined;
-  const input={format:browser?"mao.browser-review/1":"mao.delivery-review/1",effectId:id,target,specHash,fence,state,
+  const input={format:foreman?"mao.foreman-restore-review/1":browser?"mao.browser-review/1":"mao.delivery-review/1",effectId:id,target,specHash,fence,state,
     reference:checked(proof?.reference,512),conclusion:checked(proof?.conclusion,2000)};
   const bytes=canonicalBytes(input);
   const digest=digestBytes(bytes);
   if(await blob.put(bytes,digest)!==digest||digestBytes(await blob.get(digest))!==digest)
     rejectManagement("MANAGEMENT_EVIDENCE_INVALID");
   const evidenceRef="cas://"+digest;
+  if(foreman)return ledger.run({requestId,actor:"administrator",scope:target,operation:"foreman.restore.review",input:{id,evidenceRef}},
+    async({db,now})=>{
+      await lockResources(db,[target]);
+      const inbox=target.slice("foreman:".length);
+      const turn=await db.query(`SELECT message_id,text,status,business_reason FROM foreman_outbox WHERE id=?${lockSuffix(db)}`).get(inbox);
+      if(!turn || fingerprint([turn.message_id,turn.text])!==specHash ||
+        !(turn.status==="paused"&&turn.business_reason==="restore-review" || turn.status==="cancelled"))
+        rejectManagement("MANAGEMENT_EFFECT_MISMATCH");
+      const changed=await db.query(`UPDATE management_effects SET state=?,result_ref=?,updated_at=? WHERE effect_id=?
+        AND target_id=? AND operation='foreman.restore' AND spec_hash=? AND fence=? AND state='uncertain'`)
+        .run(state,evidenceRef,now,id,target,specHash,fence);
+      if(!changed.changes)rejectManagement("MANAGEMENT_EFFECT_NOT_UNCERTAIN");
+      if(turn.status==="paused") {
+        const at=new Date(now).toISOString();
+        if(state==="confirmed")await db.query(`UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,
+          business_status='applied',business_reason='restore-confirmed' WHERE id=?`).run(at,at,inbox);
+        else await db.query(`UPDATE foreman_outbox SET business_reason='restore-not-applied',last_event_at=? WHERE id=?`).run(at,inbox);
+      }
+      await recordLineage(db,target,"effect:"+id,"held");
+      await recordLineage(db,"effect:"+id,evidenceRef,"reviewed");
+      return {result:{effectId:id,state,evidenceRef},evidence:{target,specHash,fence,evidenceRef}};
+    });
   if(browser)return ledger.run({requestId,actor:"administrator",scope:target,operation:"browser.operator.review",input:{id,evidenceRef}},
     async({db,now})=>{
       await lockResources(db,[target]);

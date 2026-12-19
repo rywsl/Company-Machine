@@ -7,6 +7,7 @@ import type { AsyncStateDatabase } from "./state-database";
 import { pendingUnitCalls, type RecoveryCall } from "./unit-recovery";
 
 type Review = {
+  restore_state?: string | null;
   id: string; reason: string; state: string; expires_at: number | null; claim_token: string | null;
   unit_run_id: string; run_id: string; attempt: number; evidence_ref: string | null;
 };
@@ -67,13 +68,14 @@ export async function resolveUnitRecovery(ledger: CommandLedger, blob: BlobProvi
   const context = { reviewId, runId, unitRunId, attempt };
   const current = async (db: AsyncStateDatabase) => {
     const run = await db.query(`SELECT status FROM business_runs WHERE id=?${lockSuffix(db)}`).get(runId);
-    if (run?.status !== "running" && run?.status !== "queued") rejectManagement("UNIT_RECOVERY_RUN_INACTIVE");
+    if (!run || !["queued","running","paused","failed"].includes(run.status)) rejectManagement("UNIT_RECOVERY_RUN_INACTIVE");
     const row = await db.query<Review>(`SELECT r.* FROM unit_recovery_reviews r
       JOIN unit_runs u ON u.id=r.unit_run_id AND u.run_id=r.run_id AND u.attempt=r.attempt AND u.error=r.reason
       WHERE r.id=? AND r.run_id=? AND r.unit_run_id=? AND r.attempt=? AND r.state IN ('open','reviewed')
       AND u.status='waiting_resources' AND u.session_id IS NULL${lockSuffix(db)}`).get(reviewId, runId, unitRunId, attempt);
     if (!row) rejectManagement("UNIT_RECOVERY_STALE");
-    return row;
+    if (!row.restore_state && run.status!=="running" && run.status!=="queued") rejectManagement("UNIT_RECOVERY_RUN_INACTIVE");
+    return {...row,businessPaused:run.status==="paused"};
   };
   if (action === "claim") return ledger.run({ operation: "recovery.claim", scope, requestId, actor: "administrator", input: context },
     async ({ db, now, epoch }) => {
@@ -123,9 +125,13 @@ export async function resolveUnitRecovery(ledger: CommandLedger, blob: BlobProvi
         rejectManagement("UNIT_RECOVERY_RECEIPT_REVIEW_REQUIRED");
     }
     if (requeue) {
-      const result = await db.query(`UPDATE unit_runs SET status='queued',error=NULL,updated_at=?
+      const original=row.restore_state?JSON.parse(row.restore_state):undefined;
+      const waiting=original?.status==="waiting_resources";
+      const nextStatus=waiting?"waiting_resources":row.businessPaused?"paused":"queued";
+      const error=waiting?original.error:row.businessPaused?"run-paused":null;
+      const result = await db.query(`UPDATE unit_runs SET status=?,error=?,updated_at=?
         WHERE id=? AND run_id=? AND attempt=? AND status='waiting_resources' AND error=? AND session_id IS NULL`)
-        .run(new Date(now).toISOString(), unitRunId, runId, attempt, row.reason);
+        .run(nextStatus,error,new Date(now).toISOString(), unitRunId, runId, attempt, row.reason);
       if (!result.changes) rejectManagement("UNIT_RECOVERY_STALE");
     }
     const state = requeue ? "released" : resolution === "applied" ? "confirmed" : "reviewed";
