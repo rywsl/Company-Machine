@@ -22,6 +22,8 @@
 - 实现：`backend/src/production-lineage.ts#freezeRunHistory`
 - 实现：`backend/src/production-lineage.ts#recordExecutionHistory`
 - 实现：`backend/src/production-lineage.ts#artifactHistory`
+- 实现：`backend/src/production-lineage.ts#machineProductHistory`
+- 实现：`backend/src/lineage-query.ts#traceLineage`
 - 实现：`backend/src/delivery-webhooks.ts#sendWebhook`
 - 实现：`backend/src/effect-review.ts#reviewEffect`
 - 实现：`backend/src/management-resources.ts#recordLineage`
@@ -40,6 +42,10 @@
 
 ## 5. 行为
 
+只有管理员可通过 `GET /api/v1/lineage` 从 `resourceId` 追踪上游、下游或两个方向。默认查双向一层，`depth` 限 1 至 8，`limit` 默认 100、最大 256。各方向独立按层查找并防环，合计最多保留 512 条不同关系。同一设备的其他工作不属于当前运行的来源。返回的 `nextCursor` 供下一页使用，遍历结果变化后拒绝旧游标。`boundary` 指示深度或总数截断，存在后续页或截断时 `truncated` 为真。
+
+新运行从当前业务可见的物料和受托上游输入解析真实记录 ID。Machine 登记产物时同时记录已核验的输入引用和登记文件摘要。有结果的已完成分配可追溯到任务，失败尝试不能作为完成凭证。历史缺少证据的关联不以当前配置补写。
+
 文件型 SQLite 工厂在同一事务中创建业务表、索引和历史回填。兼容入口在处理首个请求前固定管理代次。异步入口完成旧内核初始化后才对外提供管理写入。管理账本与执行表分别在短事务内初始化，Git 网关按需载入。提供方托管的数据库保留自身事务边界。 同库的多个 SQLite 连接在更改账本前先取得写锁。仅对可重复建表或尚未进入业务回调的锁竞争执行有界退避。
 
 同一请求和意图在一笔事务内登记。命令变更、回执及待执行动作共同提交。重试不因节点或会话变化而重新执行。按稳定次序协调受影响资源。管理代次采用随机实例标识和递增代次，维护冻结时将已发出尚未确认的操作标记为待核对。切换要求可信维护流程证明旧写端隔离及事务连续，旧进程必须重新加入。
@@ -55,6 +61,9 @@ HA 的写端指纹以 `writer:` 为前缀保存在 `management_fences`，和普�
 同键异参拒绝。动作超期后不能直接重领。只有外部证据可以结算待核对的动作。数据库回退后须重建管理代次。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/production-releases.test.ts#both lineage APIs page directed paths, stop at shared hosts and bound cycles without inventing producers`
+- 验收：`backend/tests/production-releases.test.ts#a high fanout lineage query limits the whole walk across pages`
 
 - 验收：`backend/tests/management-writer.test.ts#omitting HA mode cannot authorize management, claim an effect or downgrade a frozen writer`
 - 验收：`backend/tests/management-writer.test.ts#HA recovery retains the writer requirement with a missing marker or a legacy incarnation`

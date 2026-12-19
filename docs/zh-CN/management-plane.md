@@ -60,7 +60,7 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 旧 HTTP 客户端仍可省略版本号。此时系统只能核对请求处理期间的变化。多人编辑时建议明确提供读取版本，避免覆盖请求发出前已经完成的修改。
 
 通过 `GET /api/v1/releases?businessId=业务编号` 查看新运行的图版本、工位配置摘要、运行时修订和生产契约。该清单记录创建运行时的事实。未设置的修订显示为空，历史运行没有清单时不进行推定。
-通过 `GET /api/v1/lineage?resourceId=run:运行编号` 查询直接关联。使用返回的 source_id 或 target_id 继续追踪。可按 project、business、artifact、unit-run、task、allocation、host 或 node 前缀查询。
+管理员可通过 `GET /api/v1/lineage?resourceId=run:运行编号&depth=4` 查询四层关联。使用返回的 `source_id` 或 `target_id` 继续追踪。可按 project、business、artifact、unit-run、task、allocation、host 或 node 前缀查询。方向、分页和截断规则见[生产发布](production-releases.md)。
 
 ## 投递结果核对
 

@@ -57,7 +57,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import { fenceLocalWrites, type StateDatabase } from "./state-database";
-import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
+import { artifactHistory, freezeRunHistory, machineProductHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
 import { assertPublicationResources, checkPublicationAuthority, localCatalog, previousPublication, publicationAuthority, localPublication, localRunPublication, publishedUnit, publicationWrites, type PublicationRequest } from "./production-releases";
 import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
 import { graphOwnerParams, graphOwnerQuery, pendingProduction, priorScriptKey, scriptRevision, scriptTarget, type ScriptGuard, type GraphGuard } from "./production-coordination";
@@ -1687,7 +1687,9 @@ export class SqliteStore {
         .run(run.id, json(edges), graph.nodes ? json([...graph.nodes]) : null);
       this.indexRunEdges(run.id, edges);
       const definitions = new Map(availableUnits.map(unit => [unit.id, unit]));
-      const contracts = freezeProduction(architecture, architecture ? this.resolveBusinessRunMaterialRefs(businessSystemId, run.id, runInputs) : [], definitions);
+      const selectedRecords=this.resolveBusinessRunMaterialRefs(businessSystemId,run.id,architecture?runInputs:
+        runInputs.filter(ref=>/^(?:material|artifact|record):\/\//.test(ref)));
+      const contracts = freezeProduction(architecture, selectedRecords, definitions);
       if (dispatch) requireProductionMachines(businessSystemId, contracts.values(), definitions);
       const captured:CapturedUnit[]=[];
       const activeRevision=hasTable(this.db,"runtime_revisions") ? this.db.query<{id:string}>(
@@ -1700,7 +1702,7 @@ export class SqliteStore {
         insert.run(unitRunId, run.id, unit.id, json(contract ? externalInputs(contract) : runInputs), timestamp, timestamp, contract ? json(contract) : null);
       }
       for(const write of freezeRunHistory("sqlite",run,edges,captured,availableUnits.filter(m=>
-        publication?.strict && m.kind==="machine" && m.status!=="archived" || [...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture,publication))
+        publication?.strict && m.kind==="machine" && m.status!=="archived" || [...contracts.values()].some(c=>c.primaryMachineId===m.id)),selectedRecords,architecture,publication))
         this.db.query(write.sql).run(...write.args);
       if (options?.verificationFor) {
         const source = options.verificationFor;
@@ -3243,8 +3245,9 @@ export class SqliteStore {
         const ref = typeof product.ref === "string" && product.ref.trim() ? product.ref : `machine://${machine.id}/${input.callId}/${index}`;
         const productInputs = Array.isArray(product.inputs) ? product.inputs.filter((value): value is string => typeof value === "string") : unitRun.inputs;
         const productLineage = Array.isArray(product.lineage) ? product.lineage.filter((value): value is string => typeof value === "string") : unitRun.inputs;
-        const invalid = this.invalidBusinessRunInputRefs(run.businessSystemId, input.runId, [...productInputs, ...productLineage]);
-        if (invalid.length) throw new Error("MACHINE_PRODUCT_INPUT_INVALID");
+        const records=this.resolveBusinessRunMaterialRefs(run.businessSystemId,input.runId,
+          [...new Set([...productInputs,...productLineage])].filter(ref=>/^(?:material|artifact|record):\/\//.test(ref)));
+        if(records.some(row=>!row.record))throw new Error("MACHINE_PRODUCT_INPUT_INVALID");
         const declaredFiles = product.files;
         if (declaredFiles !== undefined && (!Array.isArray(declaredFiles) || declaredFiles.some((file) => {
           if (!file || typeof file !== "object" || Array.isArray(file)) return true;
@@ -3295,6 +3298,7 @@ export class SqliteStore {
         const fileGrants = (artifact.files ?? []).flatMap((file, position) => typeof file.digest === "string" && typeof file.size === "number"
           ? [{ position, digest: file.digest, size: file.size }] : []);
         if (fileGrants.length) this.registerArtifactFiles(artifact.id, fileGrants);
+        for(const write of machineProductHistory("sqlite",artifact,records))this.db.query(write.sql).run(...write.args);
         const conversionInputs = [...new Set([...productInputs, ...productLineage])];
         if (conversionInputs.length) {
           const conversionKind = typeof product.conversionKind === "string" && product.conversionKind.trim() ? product.conversionKind : "record-production";

@@ -49,7 +49,7 @@ import { repositoryReference, repositorySourcesToRemove } from "./project-source
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, fenceAsyncWrites, readSnapshot, type WriteGuard, type AsyncStateDatabase } from "./state-database";
-import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
+import { artifactHistory, freezeRunHistory, machineProductHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
 import { assertPublicationResources, checkPublicationAuthority, providerCatalog, previousPublication, publicationAuthority, providerPublication, providerRunPublication, publishedUnit, publicationWrites, type PublicationRequest } from "./production-releases";
 import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
 import { graphOwnerParams, graphOwnerQuery, pendingProductionReview, priorScriptKey, scriptRevision, scriptTarget, type ScriptGuard, type GraphGuard } from "./production-coordination";
@@ -2008,8 +2008,9 @@ export class AsyncBusinessStore {
         const ref = typeof product.ref === "string" && product.ref.trim() ? product.ref : `machine://${machine.id}/${input.callId}/${index}`;
         const productInputs = Array.isArray(product.inputs) ? product.inputs.filter((value): value is string => typeof value === "string") : unitRun.inputs;
         const productLineage = Array.isArray(product.lineage) ? product.lineage.filter((value): value is string => typeof value === "string") : unitRun.inputs;
-        const invalid = await this.invalidBusinessRunInputRefs(run.businessSystemId, input.runId, [...productInputs, ...productLineage], transaction);
-        if (invalid.length) throw new Error("MACHINE_PRODUCT_INPUT_INVALID");
+        const records=await this.resolveBusinessRunMaterialRefs(run.businessSystemId,input.runId,
+          [...new Set([...productInputs,...productLineage])].filter(ref=>/^(?:material|artifact|record):\/\//.test(ref)),transaction);
+        if(records.some(row=>!row.record))throw new Error("MACHINE_PRODUCT_INPUT_INVALID");
         const declaredFiles = product.files;
         if (declaredFiles !== undefined && (!Array.isArray(declaredFiles) || declaredFiles.some((file) => {
           if (!file || typeof file !== "object" || Array.isArray(file)) return true;
@@ -2060,6 +2061,7 @@ export class AsyncBusinessStore {
         const fileGrants = (artifact.files ?? []).flatMap((file, position) => typeof file.digest === "string" && typeof file.size === "number"
           ? [{ position, digest: file.digest, size: file.size }] : []);
         if (fileGrants.length) await this.registerUnitArtifactFiles(transaction, artifact, fileGrants);
+        for(const write of machineProductHistory(this.dbDialect,artifact,records))await transaction.query(write.sql).run(...write.args);
         const conversionInputs = [...new Set([...productInputs, ...productLineage])];
         if (conversionInputs.length) {
           const conversionKind = typeof product.conversionKind === "string" && product.conversionKind.trim() ? product.conversionKind : "record-production";
@@ -2567,7 +2569,9 @@ export class AsyncBusinessStore {
     await transaction.query("INSERT INTO async_business_run_plans(run_id,edges,dispatch_allowed) VALUES (?,?,?)")
       .run(value.id, json(edges), input.dispatch === false ? 0 : 1);
     if (input.factory?.mode === "start" && value.status === "queued") await this.planFactoryRunContinuations(transaction, value, factoryRootRunId, input.factory.canStartTarget, input.factory.join);
-    const contracts = freezeProduction(architecture, architecture ? await this.resolveBusinessRunMaterialRefs(input.businessSystemId, value.id, runInputs, transaction) : [], machines);
+    const selectedRecords=await this.resolveBusinessRunMaterialRefs(input.businessSystemId,value.id,architecture?runInputs:
+      runInputs.filter(ref=>/^(?:material|artifact|record):\/\//.test(ref)),transaction);
+    const contracts = freezeProduction(architecture, selectedRecords, machines);
     if (input.dispatch !== false) requireProductionMachines(input.businessSystemId, contracts.values(), machines);
     const captured:CapturedUnit[]=[];
     for (const unit of executionUnits) {
@@ -2583,7 +2587,7 @@ export class AsyncBusinessStore {
       captured.push({unit:definition,unitRunId,revisionId:binding.revision?.id,profileId:binding.profile?.id,contractDigest:contract?.digest});
     }
     for(const write of freezeRunHistory(this.dbDialect,value,edges,captured,[...machines.values()].filter(m=>
-      publication?.strict||[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture,publication))
+      publication?.strict||[...contracts.values()].some(c=>c.primaryMachineId===m.id)),selectedRecords,architecture,publication))
       await transaction.query(write.sql).run(...write.args);
     await this.appendEventWith(transaction, "run.created", {
       runId: value.id, businessSystemId: value.businessSystemId, externalId: value.externalId, idempotencyKey: value.idempotencyKey,

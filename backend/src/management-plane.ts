@@ -13,6 +13,7 @@ import type { AsyncBusinessStore } from "./async-db";
 import { productionReleases, promoteProductionRelease } from "./production-releases";
 import { reviewFrozenDraft } from "./production-coordination";
 import { recordExecutionHistory } from "./production-lineage";
+import { traceLineage } from "./lineage-query";
 import { ResourceManager } from "./management-resources";
 import type { BlobProvider, SecretProvider } from "./providers";
 import { AsyncProviderStateDatabase, type AsyncStateDatabase, type StateDatabase } from "./state-database";
@@ -201,7 +202,7 @@ export class ManagementPlane {
             :await db.query("SELECT * FROM management_effects ORDER BY updated_at DESC LIMIT 500").all();
           return json({effects});
         }
-        if(group==="lineage"&&!id)return json({edges:await resources.lineage(requiredId(url.searchParams.get("resourceId")))});
+        if(group==="lineage"&&!id)return json(await traceLineage(db,url.searchParams));
         if(group==="revisions"&&!id)return json({revisions:await resources.history(requiredId(url.searchParams.get("resourceId")))});
         if(group==="revisions"&&id) {
           const paths=url.searchParams.getAll("path");

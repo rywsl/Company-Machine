@@ -52,4 +52,6 @@
 
 ## 追溯执行
 
-使用 `GET /api/v1/lineage?resourceId={标识}` 查询一层关联，标识作为查询参数编码。由 `run:{运行编号}` 可查关联发布、工位运行和任务。沿 `task:{任务编号}` 与 `allocation:{分配编号}` 查看具体主机、检查点接管与结果。失败或结果待核对的记录不能当作交付成功证明。
+管理员可从 `run:{运行编号}` 追踪关联发布、工位运行和任务，也可从 `artifact:{产物编号}` 查询来源。比如 `GET /api/v1/lineage?resourceId=artifact%3Aexample&direction=upstream&depth=5&limit=100` 会查询产物的五层上游。将 `direction` 改为 `downstream` 查询影响范围，改为 `both` 分别查询上下游。省略参数时默认双向一层。失败或结果待核对的记录不能当作交付成功证明。
+
+返回 `nextCursor` 时，把它编码后作为 `cursor` 参数追加到原查询继续翻页。如果期间关联发生变化，请重新查询第一页。单页最多 256 条，单次遍历最多八层、512 条关系。`boundary` 为 `depth` 或 `capacity` 表示分别达到层数或总数限制。可以选取返回的 `source_id` 或 `target_id` 作为新起点。主机和节点是执行位置，若要查询同一主机的其他分配，需以它的标识重新查询。

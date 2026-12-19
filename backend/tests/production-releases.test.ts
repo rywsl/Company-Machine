@@ -7,7 +7,8 @@ import { createApp } from "../src/server";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
-import { decodePinnedMachine, pinnedMachineSource, recordExecutionHistory, unitIdentity } from "../src/production-lineage";
+import { decodePinnedMachine, link, machineProductHistory, pinnedMachineSource, recordExecutionHistory, unitIdentity } from "../src/production-lineage";
+import { traceLineage } from "../src/lineage-query";
 import { fingerprint } from "../src/management-command";
 import type { Allocation } from "../src/execution-model";
 import { OperatorSkills } from "../src/operator-skills";
@@ -239,5 +240,98 @@ test("frozen Machine sources and failed attempts retain verified checkpoint and 
     expect(links).toContainEqual({source_id:"allocation:A1",target_id:"proof-1",relation:"reconciled"});
     expect(links.filter(row=>row.relation==="failed")).toHaveLength(1);
     expect(links.some(row=>row.relation==="receipt")).toBe(false);
+    expect(links.some(row=>row.relation==="fulfilled")).toBe(false);
+    await recordExecutionHistory(db,{...task,state:"completed",result:fingerprint("receipt")});
+    const graph=await traceLineage(db,new URLSearchParams({resourceId:"task:T",depth:"4",direction:"upstream"}));
+    expect(graph.edges).toContainEqual({source_id:"allocation:A2",target_id:"task:T",relation:"fulfilled"});
+    expect(graph.edges).toContainEqual({source_id:"host:H",target_id:"allocation:A2",relation:"executed"});
+    expect(graph.edges).toContainEqual({source_id:"allocation:A1",target_id:"checkpoint:C",relation:"sealed"});
+  } finally {await store.close();}
+});
+
+test("both lineage APIs page directed paths, stop at shared hosts and bound cycles without inventing producers",async()=>{
+  for(const mode of ["sync","async"]) {
+    const root=mkdtempSync(join(tmpdir(),"mao-lineage-"));
+    const app=mode==="sync"?createApp({storageRoot:root,dbPath:":memory:",legacyPath:":memory:",dispatchWork:false}):
+      createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},dispatchers:{}});
+    try {
+      const store=await app.store;
+      const put=async(source:string,target:string,kind:string)=>{
+        const write=link("sqlite",source,target,kind);
+        await store.db.query(write.sql).run(...write.args);
+      };
+      const path="http://localhost/api/v1/lineage?resourceId=";
+      const get=async(id:string,query="")=>{
+        const response=await app.fetch(new Request(path+encodeURIComponent(id)+query));
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      const business=await store.createBusinessSystem({name:"trace"});
+      const project="dbPath" in store?store.createIntake({name:"project",business_system_id:business.id}):
+        await store.createProject({name:"project",businessSystemId:business.id});
+      await store.createBusinessUnit({id:"unit",businessSystemId:business.id,projectId:project.id,kind:"operator",name:"unit",status:"ready",metadata:{}});
+      const input={projectId:project.id,kind:"sample",ref:"material://business-alias",recordType:"material" as const,metadata:{},status:"sealed"};
+      const material="dbPath" in store?store.recordBusinessArtifact(input):await store.createArtifact(input);
+      const run="dbPath" in store?store.createBusinessRun(business.id,"manual",{},[material.ref])!:
+        await store.createBusinessRun({businessSystemId:business.id,inputs:[material.ref]});
+      const node="run:"+run.id;
+      expect((await get(node)).edges).toContainEqual({source_id:"artifact:"+material.id,target_id:node,relation:"consumed"});
+      expect(JSON.stringify(await get(node))).not.toContain("business-alias");
+      const digest=fingerprint("file");
+      for(const write of machineProductHistory("sqlite",{...material,id:"product",files:[{digest,ref:"cas://"+digest},
+        {digest,ref:"cas://"+fingerprint("forged")}]},[{record:material},{record:material},{}]))
+        await store.db.query(write.sql).run(...write.args);
+      await put(node,"artifact:product","produced");
+      await put(node,"host:shared","location");
+      await put("host:shared","allocation:unrelated","executed");
+      await put("run:unrelated","host:shared","location");
+      await put(node,"artifact:sibling","produced");
+      const direct=await get("artifact:product");
+      expect(direct.edges).toHaveLength(3);
+      expect(direct.boundary).toBe("depth");
+      const upstream=await get("artifact:product","&direction=upstream&depth=4");
+      expect(upstream.edges).toContainEqual({source_id:"artifact:"+material.id,target_id:"artifact:product",relation:"derived"});
+      expect(JSON.stringify(upstream)).not.toContain("sibling");
+      expect(JSON.stringify(upstream)).not.toContain("cas://");
+      expect((await get("artifact:product","&direction=downstream&depth=4")).edges).toEqual([
+        {source_id:"artifact:product",target_id:"cas://"+digest,relation:"file"}]);
+      expect(JSON.stringify(await get(node,"&depth=8"))).not.toContain("unrelated");
+      await put("A","B","parent");await put("B","C","parent");await put("C","A","parent");
+      const all=await get("A","&depth=8");
+      expect(all.edges).toHaveLength(3);
+      expect(all.truncated).toBe(false);
+      const page=await get("A","&depth=8&limit=2");
+      expect(page.truncated).toBe(true);
+      const more="A&depth=8&limit=2&cursor="+encodeURIComponent(page.nextCursor);
+      const last=await (await app.fetch(new Request(path+more))).json();
+      expect([...page.edges,...last.edges]).toEqual(all.edges);
+      expect(last.nextCursor).toBeNull();
+      await put("C","D","parent");
+      for(const query of [more,"A&depth=9","A&depth=-1","A&direction=all","A&limit=257","A&cursor=bad","A&depth=2&depth=3"])
+        expect((await app.fetch(new Request(path+query))).status).toBe(409);
+      expect((await app.fetch(new Request(path+"A",{headers:{"x-mao-host":"worker"}}))).status).toBe(403);
+      expect((await app.fetch(new Request("http://outside.invalid/api/v1/lineage?resourceId=A"))).status).toBe(401);
+    } finally {await app.shutdown();rmSync(root,{recursive:true,force:true,maxRetries:3});}
+  }
+});
+
+test("a high fanout lineage query limits the whole walk across pages",async()=>{
+  const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
+  const store=await AsyncBusinessStore.open(db);
+  try {
+    await db.transaction(async tx=>{
+      for(let i=0;i<520;i++) {
+        const write=link("sqlite","host:H","allocation:"+i,"executed");
+        await tx.query(write.sql).run(...write.args);
+      }
+    });
+    const params=new URLSearchParams({resourceId:"host:H",depth:"8",limit:"256"});
+    const first=await traceLineage(db,params);
+    expect(first.boundary).toBe("capacity");
+    params.set("cursor",first.nextCursor!);
+    const second=await traceLineage(db,params);
+    expect(second.nextCursor).toBeNull();
+    expect(second.truncated).toBe(true);
+    expect(new Set([...first.edges,...second.edges].map(row=>row.target_id)).size).toBe(512);
   } finally {await store.close();}
 });
