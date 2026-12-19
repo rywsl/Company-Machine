@@ -1,5 +1,5 @@
 id: capability.resources
-version: 1
+version: 2
 metadata:
   role: shared
   name: 工位资源请求
@@ -43,3 +43,45 @@ content:
     For website login use browser.authorization.request as documented in machines.md. Scripts can also emit mao.signal with kind=resource_request and browserAuthorization containing name, entry and purpose. Report other missing credentials, tools and permissions through the Operator message port.
     A request becomes a durable Foreman task. Do not place secret values in messages, files or logs.
     Foreman uses business.permission.grant when approving an Operator request and business.permission.respond with reason and nextStep when returning it for revision or denying it.
+  ja-JP: |-
+    # リソース
+
+    サイトのログインには machines.md に従い browser.authorization.request を使います。スクリプトは kind=resource_request と name、entry、purpose を含む browserAuthorization を指定して mao.signal を出力することもできます。ほかの認証情報、ツール、権限の不足は Operator のメッセージポートで報告してください。
+    申請は永続的な Foreman タスクになります。メッセージ、ファイル、ログに秘密値を含めないでください。
+    Foreman は承認時に business.permission.grant を、修正差し戻しや拒否時には reason と nextStep を付けて business.permission.respond を使います。
+  ko-KR: |-
+    # 리소스
+
+    사이트 로그인에는 machines.md에 따라 browser.authorization.request를 사용합니다. 스크립트는 kind=resource_request와 name, entry, purpose가 담긴 browserAuthorization을 포함하여 mao.signal을 출력할 수도 있습니다. 그 밖의 자격 증명, 도구, 권한 부족은 Operator 메시지 포트로 보고하세요.
+    요청은 영구 저장되는 Foreman 작업이 됩니다. 메시지, 파일, 로그에 비밀 값을 포함하지 마세요.
+    Foreman은 Operator 요청 승인 시 business.permission.grant를 사용하고 수정 요청이나 거절 시 reason과 nextStep을 담아 business.permission.respond를 사용합니다.
+  fr-FR: |-
+    # Ressources
+
+    Pour la connexion à un site, utilisez browser.authorization.request selon machines.md. Les scripts peuvent aussi émettre mao.signal avec kind=resource_request et browserAuthorization contenant name, entry et purpose. Signalez les autres identifiants, outils et droits manquants via le port de messages d’Operator.
+    La demande devient une tâche persistante de Foreman. Ne placez aucune valeur secrète dans les messages, fichiers ou journaux.
+    Foreman approuve la demande d’Operator avec business.permission.grant. Pour une révision ou un refus, il utilise business.permission.respond avec reason et nextStep.
+  de-DE: |-
+    # Ressourcen
+
+    Zur Website-Anmeldung verwenden Sie browser.authorization.request gemäß machines.md. Skripte können auch mao.signal mit kind=resource_request und browserAuthorization mit name, entry und purpose ausgeben. Melden Sie andere fehlende Zugangsdaten, Werkzeuge und Rechte über den Operator-Nachrichtenkanal.
+    Eine Anfrage wird zur dauerhaften Foreman-Aufgabe. Keine Geheimnisse in Nachrichten, Dateien oder Protokolle schreiben.
+    Foreman genehmigt Operator-Anträge mit business.permission.grant und verwendet bei Rückgabe zur Überarbeitung oder Ablehnung business.permission.respond mit reason und nextStep.
+  es-ES: |-
+    # Recursos
+
+    Para iniciar sesión en sitios, usa browser.authorization.request según machines.md. Los scripts también pueden emitir mao.signal con kind=resource_request y browserAuthorization con name, entry y purpose. Informa de otras credenciales, herramientas o permisos ausentes por el canal de mensajes de Operator.
+    La solicitud se convierte en una tarea persistente de Foreman. No incluyas secretos en mensajes, archivos ni registros.
+    Foreman usa business.permission.grant para aprobar solicitudes de Operator y business.permission.respond con reason y nextStep para devolverlas a revisión o rechazarlas.
+  pt-BR: |-
+    # Recursos
+
+    Para entrar em sites, use browser.authorization.request conforme machines.md. Scripts também podem emitir mao.signal com kind=resource_request e browserAuthorization contendo name, entry e purpose. Informe outras credenciais, ferramentas e permissões ausentes pelo canal de mensagens do Operator.
+    A solicitação vira uma tarefa persistente do Foreman. Não inclua valores secretos em mensagens, arquivos ou logs.
+    O Foreman usa business.permission.grant para aprovar solicitações do Operator e business.permission.respond com reason e nextStep para pedir revisão ou rejeitá-las.
+  ru-RU: |-
+    # Ресурсы
+
+    Для входа на сайт используйте browser.authorization.request согласно machines.md. Скрипты также могут выдавать mao.signal с kind=resource_request и объектом browserAuthorization с полями name, entry и purpose. Об остальных недостающих учётных данных, инструментах и правах сообщайте по каналу сообщений Operator.
+    Запрос сохраняется как задача Foreman. Не включайте секретные значения в сообщения, файлы или журналы.
+    Для одобрения запроса Operator Foreman использует business.permission.grant. При возврате на доработку или отказе — business.permission.respond с reason и nextStep.

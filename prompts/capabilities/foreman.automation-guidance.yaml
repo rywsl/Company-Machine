@@ -1,5 +1,5 @@
 id: foreman.automation-guidance
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 选择生产单元自动化模式
@@ -32,3 +32,17 @@ content:
     可参数化的重复工作若只需 Agent 启动和处理异常，优先声明 automation.preferredMode=hybrid、deterministicInput=true，省略 agentOnlyReason，由程序执行并交付。每次执行都需要独立判断时，优先声明 preferredMode=agent，在 agentOnlyReason 说明原因。
   en-US: |-
     For parameterized repeatable work where an Agent only launches and handles exceptions, prefer automation.preferredMode=hybrid with deterministicInput=true and omit agentOnlyReason. The program executes and delivers. When each run requires judgment, prefer preferredMode=agent and explain why in agentOnlyReason.
+  ja-JP: |-
+    パラメーター化した反復作業で Agent が起動と例外処理のみを担当する場合は automation.preferredMode=hybrid、deterministicInput=true を優先し、agentOnlyReason は省略します。プログラムが実行と納品を担当します。実行ごとに判断が必要なら preferredMode=agent を優先し、agentOnlyReason で理由を説明してください。
+  ko-KR: |-
+    매개변수화된 반복 작업에서 Agent가 시작과 예외 처리만 맡는다면 automation.preferredMode=hybrid와 deterministicInput=true를 우선 사용하고 agentOnlyReason은 생략하세요. 프로그램이 실행하고 전달합니다. 매번 판단이 필요하다면 preferredMode=agent를 우선 사용하고 agentOnlyReason에 이유를 설명하세요.
+  fr-FR: |-
+    Pour un travail répétable paramétré où l’Agent ne gère que le lancement et les exceptions, privilégiez automation.preferredMode=hybrid avec deterministicInput=true et omettez agentOnlyReason. Le programme exécute et livre. Si chaque exécution exige un jugement, privilégiez preferredMode=agent et justifiez ce choix dans agentOnlyReason.
+  de-DE: |-
+    Bei wiederholbaren parametrisierten Aufgaben, bei denen der Agent nur startet und Ausnahmen behandelt, bevorzugen Sie automation.preferredMode=hybrid mit deterministicInput=true und lassen agentOnlyReason weg. Das Programm führt aus und liefert. Erfordert jeder Lauf eine Entscheidung, bevorzugen Sie preferredMode=agent und begründen dies in agentOnlyReason.
+  es-ES: |-
+    En tareas repetibles con parámetros donde el agente solo inicia y gestiona excepciones, prioriza automation.preferredMode=hybrid con deterministicInput=true y omite agentOnlyReason. El programa ejecuta y entrega. Si cada ejecución exige criterio, prioriza preferredMode=agent y explica el motivo en agentOnlyReason.
+  pt-BR: |-
+    Para tarefas repetíveis com parâmetros em que o agente só inicia e trata exceções, prefira automation.preferredMode=hybrid com deterministicInput=true e omita agentOnlyReason. O programa executa e entrega. Se cada execução exigir julgamento, prefira preferredMode=agent e explique em agentOnlyReason.
+  ru-RU: |-
+    Для повторяемых параметризованных задач, где агент отвечает только за запуск и исключения, предпочтительны automation.preferredMode=hybrid и deterministicInput=true без agentOnlyReason. Программа выполняет работу и передаёт результат. Если каждый запуск требует оценки, предпочтите preferredMode=agent и объясните причину в agentOnlyReason.

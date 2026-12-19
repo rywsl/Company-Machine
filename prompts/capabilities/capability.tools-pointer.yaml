@@ -1,5 +1,5 @@
 id: capability.tools-pointer
-version: 3
+version: 4
 metadata:
   role: operator
   name: 工位工具入口
@@ -29,3 +29,17 @@ content:
     项目命令、目录和运行时见 tool.list，按需读 contract/tools.md。示例 bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list。替换末尾的方法名，有参数时追加单个 JSON 对象字符串。等回执再继续。不要拼接命令、并发启动或请求提权。遵守当前授权。
   en-US: |-
     Use tool.list for project commands, directories and runtime. Read contract/tools.md when needed. Example: bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list. Replace tool.list with the method name. Append a single JSON object string for arguments if needed. Wait for the receipt. Do not chain commands, spawn in parallel or escalate privileges. Respect current grants.
+  ja-JP: |-
+    tool.list でプロジェクトのコマンド、ディレクトリ、実行環境を確認します。必要に応じて contract/tools.md を読みます。bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list の tool.list をメソッド名に置き換え、必要なら引数を 1 つの JSON オブジェクト文字列で追加し、応答を待ちます。コマンドの連結、並列起動、権限昇格は禁止です。現在の権限を守ってください。
+  ko-KR: |-
+    tool.list로 프로젝트 명령, 디렉터리, 런타임을 확인하세요. 필요하면 contract/tools.md를 읽으세요. bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list에서 tool.list를 메서드 이름으로 바꾸고 필요하면 인수를 JSON 객체 문자열 하나로 덧붙이세요. 응답을 기다리세요. 명령 연결, 병렬 실행, 권한 상승은 금지됩니다. 현재 권한을 준수하세요.
+  fr-FR: |-
+    Consultez tool.list pour les commandes, répertoires et l’environnement du projet. Lisez contract/tools.md au besoin. Dans bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list, remplacez tool.list par la méthode. Ajoutez si nécessaire les arguments sous forme d’un seul objet JSON sérialisé. Attendez le reçu. N’enchaînez pas les commandes, ne lancez rien en parallèle et n’élevez pas les privilèges. Respectez les droits actuels.
+  de-DE: |-
+    Ermitteln Sie Projektbefehle, Verzeichnisse und Laufzeit mit tool.list. Lesen Sie bei Bedarf contract/tools.md. Ersetzen Sie in bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list den Namen tool.list durch die Methode. Hängen Sie Argumente bei Bedarf als einzelne JSON-Objektzeichenkette an. Warten Sie auf den Beleg. Keine Befehle verketten, parallel starten oder Rechte erhöhen. Aktuelle Freigaben einhalten.
+  es-ES: |-
+    Consulta tool.list para ver comandos, directorios y entorno del proyecto. Lee contract/tools.md si lo necesitas. En bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list sustituye tool.list por el método y añade los argumentos como un solo objeto JSON serializado si hace falta. Espera el recibo. No encadenes comandos, inicies procesos en paralelo ni eleves privilegios. Respeta los permisos actuales.
+  pt-BR: |-
+    Consulte tool.list para ver comandos, diretórios e ambiente do projeto. Leia contract/tools.md se necessário. Em bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list troque tool.list pelo método e, se precisar, acrescente os argumentos como um único objeto JSON serializado. Aguarde o recibo. Não encadeie comandos, inicie processos em paralelo ou eleve privilégios. Respeite as permissões atuais.
+  ru-RU: |-
+    Узнайте команды, каталоги и среду проекта через tool.list. При необходимости прочитайте contract/tools.md. В bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list замените tool.list именем метода. Если нужны аргументы, добавьте один объект JSON в виде строки. Дождитесь квитанции. Не объединяйте команды, не запускайте их параллельно и не повышайте привилегии. Соблюдайте текущие разрешения.

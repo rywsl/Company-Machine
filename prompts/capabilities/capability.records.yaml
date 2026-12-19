@@ -1,5 +1,5 @@
 id: capability.records
-version: 1
+version: 2
 metadata:
   role: shared
   name: 记录和物料引用
@@ -35,3 +35,31 @@ content:
 
     Every produced record is a human-readable material or artifact with a stable reference.
     Files are represented by references, paths and digests. File contents stay in the managed workspace or CAS.
+  ja-JP: |-
+    # 記録と資材
+
+    作成する記録はすべて、人が読める資材または成果物で、固定の参照を持ちます。ファイルは参照、パス、ダイジェストで表します。内容は管理対象ワークスペースまたは CAS に保管してください。
+  ko-KR: |-
+    # 기록과 자료
+
+    생성하는 각 기록은 사람이 읽을 수 있는 자료나 산출물이며 고정된 참조가 있습니다. 파일은 참조, 경로, 다이제스트로 나타냅니다. 파일 내용은 관리형 작업 공간이나 CAS에 보관하세요.
+  fr-FR: |-
+    # Enregistrements et données
+
+    Chaque enregistrement produit est une donnée ou un livrable lisible par une personne, avec une référence stable. Représentez les fichiers par leurs références, chemins et empreintes. Gardez le contenu dans l’espace de travail géré ou le CAS.
+  de-DE: |-
+    # Einträge und Materialien
+
+    Jeder erzeugte Eintrag ist ein für Menschen lesbares Material oder Artefakt mit stabilem Verweis. Geben Sie Dateien durch Verweise, Pfade und Prüfsummen an. Die Inhalte bleiben im verwalteten Arbeitsbereich oder im CAS.
+  es-ES: |-
+    # Registros y materiales
+
+    Cada registro generado es un material o artefacto legible por las personas con una referencia estable. Representa los archivos mediante referencias, rutas y resúmenes. Conserva su contenido en el espacio de trabajo administrado o en el CAS.
+  pt-BR: |-
+    # Registros e materiais
+
+    Cada registro produzido é um material ou artefato legível por pessoas, com referência estável. Represente os arquivos por referências, caminhos e resumos. Mantenha o conteúdo na área de trabalho gerenciada ou no CAS.
+  ru-RU: |-
+    # Записи и материалы
+
+    Каждая созданная запись представляет собой понятный человеку материал или артефакт с постоянной ссылкой. Для файлов указывайте ссылки, пути и контрольные суммы. Содержимое храните в управляемой рабочей области или CAS.

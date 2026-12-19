@@ -1,5 +1,5 @@
 id: capability.feedback
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 产物反馈与修订
@@ -38,3 +38,31 @@ content:
 
     When a person references an unsatisfactory artifact or material, the Foreman may retry the run, create an improvement run, patch a Machine or patch an Operator.
     A patch records its target, reason, scope and revision. Keep the visible business Machine and Operator identity stable while their internal revisions change.
+  ja-JP: |-
+    # 成果物へのフィードバック
+
+    人が不満のある成果物や資材を参照した場合、Foreman は再試行、改善用の実行の作成、Machine または Operator の修正を選べます。修正には対象、理由、範囲、リビジョンを記録します。内部のリビジョンが変わっても業務上の Machine と Operator の識別情報は維持してください。
+  ko-KR: |-
+    # 산출물 피드백
+
+    사람이 만족스럽지 않은 산출물이나 자료를 참조하면 Foreman은 실행을 재시도하거나 개선 실행을 만들거나 Machine 또는 Operator를 수정할 수 있습니다. 수정 시 대상, 이유, 범위와 리비전을 기록합니다. 내부 리비전이 바뀌어도 업무에 표시되는 Machine과 Operator의 식별 정보는 유지하세요.
+  fr-FR: |-
+    # Retours sur les livrables
+
+    Si une personne indique un livrable ou une donnée insatisfaisante, Foreman peut relancer l’exécution, créer une exécution d’amélioration ou corriger une Machine ou un Operator. Chaque correctif consigne sa cible, sa raison, sa portée et sa révision. Conservez l’identité métier visible de Machine et d’Operator lorsque leurs révisions internes changent.
+  de-DE: |-
+    # Rückmeldungen zu Artefakten
+
+    Verweist eine Person auf ein unzureichendes Artefakt oder Material, kann Foreman den Lauf wiederholen, einen Verbesserungslauf anlegen oder eine Machine bzw. einen Operator korrigieren. Halten Sie Ziel, Grund, Umfang und Revision der Korrektur fest. Die sichtbaren fachlichen Identitäten von Machine und Operator bleiben bei internen Revisionen stabil.
+  es-ES: |-
+    # Comentarios sobre artefactos
+
+    Cuando una persona señale un artefacto o material insatisfactorio, Foreman puede reintentar la ejecución, crear una ejecución de mejora o aplicar un parche a una Machine o a un Operator. Registra destino, motivo, alcance y revisión del parche. Mantén la identidad visible de Machine y Operator en el negocio aunque cambien sus revisiones internas.
+  pt-BR: |-
+    # Feedback sobre artefatos
+
+    Quando uma pessoa indicar um artefato ou material insatisfatório, o Foreman pode repetir a execução, criar uma execução de melhoria ou corrigir uma Machine ou um Operator. Registre alvo, motivo, escopo e revisão da correção. Mantenha a identidade visível da Machine e do Operator no negócio mesmo com mudanças nas revisões internas.
+  ru-RU: |-
+    # Отзывы об артефактах
+
+    Когда человек указывает на неудовлетворительный артефакт или материал, Foreman может повторить запуск, создать запуск для улучшения либо исправить Machine или Operator. Запишите цель, причину, область и ревизию исправления. При изменении внутренних ревизий сохраняйте видимые идентификаторы Machine и Operator в бизнес-процессе.
