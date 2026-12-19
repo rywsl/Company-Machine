@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalBytes } from "./legacy/foundation";
 import { executionId, hash, record, requireExecution, type OwnerResource } from "./execution-model";
-import { serviceActions, type HostHandlers, type HostOperation } from "./host-service";
+import { serviceAction, type HostHandlers, type HostOperation } from "./host-service";
 
 type Service=keyof HostHandlers;
 type Approval=OwnerResource & {profileDigest?:string};
@@ -34,7 +34,7 @@ export class OwnerResources {
             profileDigest=hash([policy.projectId??null,policy.runtime,policy.model]);
           } else if(kind==="browser") (await import("./host-browser")).approvedBrowser(row,context);
           else (await import("./host-git")).approvedGit(row,context);
-          const action=serviceActions[kind];
+          const action=serviceAction(kind,resourceId);
           const ownerVersion="sha256:"+createHmac("sha256",this.key)
             .update(canonicalBytes(["mao.owner/1",resourceId,action,row])).digest("hex");
           results.push({resourceId,scope:context.scope,action,ownerVersion,profileDigest});

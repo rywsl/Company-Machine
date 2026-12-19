@@ -4,7 +4,7 @@ import { canonicalBytes, randomBearerToken, randomUuid, type Clock } from "./leg
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { insertIgnore, upsert } from "./sql";
 import { dbNow, writeTransaction } from "./management-command";
-import { hostCaller } from "./host-service";
+import { hostCaller, liveOperator, type OperatorClaim } from "./host-service";
 import { ownerMatches } from "./execution-model";
 import { checkOffline, offlineProof } from "./execution-offline";
 import { approvePlacement, placementGrants, replicaApproval, requestedReplicas } from "./execution-portability";
@@ -547,6 +547,21 @@ export class ExecutionLedger {
       if (task.state==="queued") task.state="host_bound";
       await saveTask(tx,task);
     }
+  }
+  async binding(resourceId:string) {
+    const row=await this.options.db.query<Row>("SELECT body FROM execution_bindings WHERE resource_id=?").get(resourceId);
+    return row ? parsed<Binding>(row) : undefined;
+  }
+  async operatorAuthority(initial:Binding,operator:OperatorClaim,digest:string) {
+    return this.write(async tx=>{
+      const {host,epoch,awaitingSocket}=await lockHost(tx,initial.hostId);
+      authorize(!awaitingSocket && epoch===tx.epoch && host.state==="ready" && host.lastSeen+staleMs>tx.now && compatible(host.version));
+      const grant=(await readGrants(tx.db,host.hostId)).find(item=>item.resourceId==="harness:operator:"+operator.unitId);
+      authorize(grant && grant.kind==="harness" && grant.action==="harness.operator" && grant.scope===initial.scope
+        && grant.version===initial.version && !grant.revoked && grant.expiresAt>tx.now && ownerMatches(host,grant)
+        && await liveOperator(tx.db,grant.scope,operator,digest));
+      return hash(ownerFor(host,epoch));
+    });
   }
   async bindings() {
     return (await this.options.db.query<Row>("SELECT body FROM execution_bindings ORDER BY resource_id").all()).map(parsed<Binding>);

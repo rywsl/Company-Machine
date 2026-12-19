@@ -1,14 +1,18 @@
 import type { ExecutionPlane } from "./execution-plane";
 import type { ExecutionLedger } from "./execution-ledger";
-import { executionId, hash, ownerMatches, record, requireExecution, terminal, type ExecutionSpec } from "./execution-model";
+import { executionId, harnessAction, hash, ownerMatches, record, requireExecution, terminal, type ExecutionSpec } from "./execution-model";
 import { canonicalBytes, digestBytes, SystemClock } from "./legacy/foundation";
 import { dbNow, lockSuffix } from "./management-command";
 import type { BlobProvider } from "./providers";
 import type { AsyncStateDatabase } from "./state-database";
 import type { RemoteHarnessRun } from "./remote-harness";
 
+export type OperatorClaim = {
+  unitId:string; projectId:string; runId:string; unitRunId:string; attempt:number; releaseId:string;
+  claimSource:"unit_run_owners"|"session_id";
+};
 export type HostService =
-  | { service:"harness"; sessionId:string; turnId:string; claimDigest:string }
+  | { service:"harness"; sessionId:string; turnId:string; claimDigest:string; operator?:OperatorClaim }
   | { service:"git" }
   | { service:"browser" };
 export type HostOperation = HostService & {kind:"host"; resourceId:string; grantVersion:number;ownerVersion:string;profileDigest?:string};
@@ -16,14 +20,39 @@ export type HostServiceContext = {root:string;resourceId:string;hostId:string;sc
 export type HostHandler = (input:unknown,signal:AbortSignal,context:HostServiceContext)=>Promise<unknown>;
 export type HostHandlers = Partial<Record<HostService["service"],HostHandler>>;
 export const serviceActions = {harness:"harness.chat",git:"git.read",browser:"browser.check"} as const;
+export function serviceAction(kind:HostService["service"],resourceId:string) {
+  return kind==="harness"?harnessAction(resourceId):serviceActions[kind];
+}
 export const serviceCapability=(kind:HostService["service"])=>"host."+kind+".1";
+
+export async function liveOperator(db:AsyncStateDatabase,scope:string,proof:OperatorClaim,digest:string) {
+  const owned=proof.claimSource==="unit_run_owners";
+  const row=await db.query<{token:string}>(`SELECT ${owned?"o.token":"u.session_id"} AS token
+    FROM unit_runs u ${owned?"JOIN unit_run_owners o ON o.unit_run_id=u.id":""}
+    JOIN business_runs r ON r.id=u.run_id AND r.status='running' AND r.business_system_id=?
+    JOIN business_systems s ON s.id=r.business_system_id AND s.status='active'
+    JOIN business_units b ON b.id=u.unit_id AND b.business_system_id=s.id AND b.kind='operator'
+      AND b.status IN ('ready','running') AND b.project_id=?
+    JOIN management_releases m ON m.run_id=r.id AND m.business_id=s.id AND m.release_id=?
+    WHERE u.id=? AND u.unit_id=? AND u.run_id=? AND u.attempt=? AND u.status='running'
+      AND (u.error IS NULL OR u.error<>'project-secret-updated')${lockSuffix(db)}`)
+    .get(scope,proof.projectId,proof.releaseId,proof.unitRunId,proof.unitId,proof.runId,proof.attempt);
+  return !!row?.token && hash(row.token)===digest;
+}
 
 export async function hostCaller(db:AsyncStateDatabase,spec:ExecutionSpec) {
   const op=spec.operation;
   if(op.kind!=="host")return false;
-  if(spec.action!==serviceActions[op.service]||spec.recoveryClass!=="host_bound"||!spec.requirements.hostId||
+  if(spec.action!==serviceAction(op.service,op.resourceId)||spec.recoveryClass!=="host_bound"||!spec.requirements.hostId||
     spec.requirements.bindings.length!==1||spec.requirements.bindings[0]!==op.resourceId||spec.inputs.length!==1)return false;
   if(op.service!=="harness")return true;
+  if(op.operator) {
+    const caller=op.operator;
+    return op.sessionId==="operator:"+caller.unitId && op.resourceId==="harness:"+op.sessionId
+      && spec.unitRunId===caller.unitRunId && spec.runId===caller.runId && spec.releaseId===caller.releaseId
+      && liveOperator(db,spec.scope,caller,op.claimDigest);
+  }
+  if(spec.action!=="harness.chat")return false;
   const row=await db.query(`SELECT t.claim_token,c.business_system_id FROM foreman_conversations c
     JOIN foreman_outbox t ON t.conversation_id=c.id WHERE c.id=? AND c.kind='chat' AND c.status='active'
     AND t.id=? AND t.status='claimed'${lockSuffix(db)}`).get(op.sessionId,op.turnId);
@@ -51,7 +80,7 @@ export async function invokeBoundService({ledger,blob,tick,cancel}:Target,input:
   const {service,signal}=input;
   const kind=service.service;
   const resourceId=executionId(input.resourceId),scope=executionId(input.scope);
-  const action=serviceActions[kind];
+  const action=serviceAction(kind,resourceId);
   const check=async()=>{
     const grant=(await ledger.bindings()).find(g=>g.resourceId===resourceId);
     requireExecution(grant && grant.scope===scope && grant.kind===kind && grant.action===action && !grant.revoked
@@ -79,6 +108,10 @@ export async function invokeBoundService({ledger,blob,tick,cancel}:Target,input:
   }
   const spec:ExecutionSpec={taskId:id,scope,inputs:[digest],operation,action,releaseId:hash([action,grant.version,digest]),
     recoveryClass:"host_bound",requirements:{cpu:1,memoryMiB:256,hostId:grant.hostId,capabilities:[capability],bindings:[resourceId]}};
+  if(service.service==="harness" && service.operator) {
+    const {releaseId,runId,unitRunId}=service.operator;
+    Object.assign(spec,{releaseId,runId,unitRunId});
+  }
   requireExecution(await hostCaller(ledger.options.db,spec),"EXECUTION_FENCED","原请求已失效");
   requireExecution(await blob.put(data,digest)===digest);
   let task=await ledger.submit(spec);
@@ -127,5 +160,5 @@ export function delegatedHarness(plane:()=>Promise<ExecutionPlane>) {
       scope:businessSystemId??"factory",resourceId:"harness:"+sessionId,requestId:turnId,payload,signal:input.signal});
     return {text:result.text as string};
   };
-  return {hasRemoteHarness,remoteHarness};
+  return {hasRemoteHarness,remoteHarness,operatorPlane:plane};
 }

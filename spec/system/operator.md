@@ -7,6 +7,9 @@
 ## 2. 依赖
 
 - 实现：`backend/src/execution-model.ts#ownerMatches`
+- 实现：`backend/src/remote-harness.ts#approvedHarness`
+- 实现：`backend/src/host-service.ts#liveOperator`
+- 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
 
 - 实现：`backend/src/operator-skills.ts#operatorSkillCandidate`
 
@@ -127,6 +130,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/remote-harness.test.ts#worker registers a project-bound Operator and rejects cross-role or cross-project prompts`
 - 验收：`backend/tests/remote-harness.test.ts#Operator and Foreman logins require distinct signed scopes and actions`
 
 - 验收：`backend/tests/operator-tools.test.ts#Operator tooling is discoverable through its real Bun client and fenced to one active claim`

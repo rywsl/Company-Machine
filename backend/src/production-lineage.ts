@@ -117,7 +117,8 @@ export function artifactHistory(dialect:Dialect,value:Artifact,originRun?:string
 
 export async function recordExecutionHistory(db:AsyncStateDatabase,task:Allocation) {
   const {spec,authority}=task;
-  if(!authority||spec.operation.kind!=="machine"||!spec.runId||!spec.unitRunId)return;
+  const operator=spec.operation.kind==="host"&&spec.operation.service==="harness"&&spec.operation.operator;
+  if(!authority||(!operator&&spec.operation.kind!=="machine")||!spec.runId||!spec.unitRunId)return;
   const id="task:"+spec.taskId;
   const allocation="allocation:"+authority.allocationId;
   const edges=[

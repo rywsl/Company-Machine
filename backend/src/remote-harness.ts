@@ -17,6 +17,7 @@ type ChatInput = {
 export type RemoteHarnessRun = (request: ChatInput & { claimToken: string; signal: AbortSignal }) =>
   Promise<{ text: string } | undefined>;
 export type RemoteHarnessOptions = {
+  operatorPlane?: () => Promise<import("./execution-plane").ExecutionPlane>;
   remoteHarness?: RemoteHarnessRun;
   hasRemoteHarness?: (sessionId: string) => Promise<boolean>;
 };
@@ -30,19 +31,22 @@ const unknown = (): never => { throw new FactoryError("REMOTE_HARNESS_UNKNOWN","
 function object(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value==="object" && !Array.isArray(value);
 }
-function safeText(value: unknown): value is string {
+export function safeHarnessText(value: unknown): value is string {
   return typeof value==="string" && Boolean(value.trim()) && Buffer.byteLength(value)<=maxText
     && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value)
     && value===redactForemanText(value)
     && !/["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|cookie|authorization|private[_-]?key)["']?\s*[:=]|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i.test(value)
     && !/-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+[a-z0-9_+/.-]{6,}|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_.-]{8,}|\b(?:vault|secret):\/\/|:\/\/[^\s/]+:[^\s/]+@/i.test(value);
 }
-function validatePayload(input: unknown): ChatInput {
+const operatorSession = /^operator:[a-zA-Z0-9_][a-zA-Z0-9.:@_-]{0,174}$/;
+export function validateHarnessPayload(input: unknown): ChatInput {
   if (!object(input) || Object.keys(input).some(key=>!payloadKeys.includes(key))
-    || input.role!=="foreman" || typeof input.sessionId!=="string" || !/^fs-[0-9a-f-]{36}$/.test(input.sessionId)
+    || typeof input.sessionId!=="string" || (input.role==="operator"
+      ? !operatorSession.test(input.sessionId) || !input.projectId || !input.businessSystemId
+      : input.role!=="foreman" || !/^fs-[0-9a-f-]{36}$/.test(input.sessionId))
     || typeof input.turnId!=="string" || !scopeId.test(input.turnId)
     || input.runtime!=="claude-code" || typeof input.model!=="string" || !/^[a-zA-Z0-9][\w.-]{0,127}$/.test(input.model)
-    || !safeText(input.prompt) || /^\s*\//.test(input.prompt)
+    || !safeHarnessText(input.prompt) || /^\s*\//.test(input.prompt)
     || [input.businessSystemId,input.projectId].some(id=>id!==undefined && (typeof id!=="string" || !scopeId.test(id)))) return deny();
   return input as ChatInput;
 }
@@ -66,6 +70,7 @@ export function approvedHarness(row:unknown,opts:Worker) {
   const {root}=opts;
   if (!object(row) || Object.keys(row).some(key=>!approvedKeys.includes(key))
     || !/^harness:fs-[0-9a-f-]{36}$/.test(opts.resourceId)
+      && !(opts.resourceId.startsWith("harness:") && operatorSession.test(opts.resourceId.slice(8)) && row.projectId && opts.scope)
     || row.enabled!==true || row.hostId!==opts.hostId || row.scope!==opts.scope
     || row.projectId!==undefined && (typeof row.projectId!=="string" || !scopeId.test(row.projectId))
     || row.runtime!=="claude-code" || typeof row.model!=="string" || !/^[a-zA-Z0-9][\w.-]{0,127}$/.test(row.model)
@@ -120,7 +125,7 @@ const localChatProcess: OfficialSpawn = (argv,options) => {
 };
 
 export async function executeRemoteHarness(input: unknown,signal:AbortSignal,opts:Worker): Promise<{text:string}> {
-  const chat=validatePayload(input);
+  const chat=validateHarnessPayload(input);
   let profile:string,root:string;
   try { ({profile,root}=approvedProfile(chat,opts)); } catch { return deny(); }
   const runtime=resolveOfficialHarness(chat.runtime);
@@ -151,7 +156,7 @@ export async function executeRemoteHarness(input: unknown,signal:AbortSignal,opt
     ]),stopped);
     const data=JSON.parse(stdout);
     if(stopped.aborted || status!==0 || !object(data) || data.type!=="result" || data.subtype!=="success" ||
-      data.is_error!==false || data.num_turns!==1 || !safeText(data.result)) return unknown();
+      data.is_error!==false || data.num_turns!==1 || !safeHarnessText(data.result)) return unknown();
     // Revocation while the CLI was busy also blocks disclosure of its answer.
     if(approvedProfile(chat,opts).profile!==profile) return unknown();
     return {text:data.result};
@@ -196,12 +201,12 @@ export async function dispatchRemoteConversation(options:Dispatch):Promise<boole
     if (!options.remoteHarness || source?.role!=="user" || !object(meta) || meta.foreman_session_id!==session || meta.inbox_id!==id
       || meta.foreman_mode!==undefined && meta.foreman_mode!=="default" || Object.keys(meta).some(key=>!allowed.includes(key))
       || await store.getPlatformRecord(attachmentKey(id))) deny();
-    const request=validatePayload({role:"foreman",sessionId:session,turnId:id,runtime:options.runtime,model:options.model,
+    const request=validateHarnessPayload({role:"foreman",sessionId:session,turnId:id,runtime:options.runtime,model:options.model,
       businessSystemId:meta.business_system_id,projectId:meta.project_id,prompt:source!.body});
     if (!await store.ownsForemanClaim(id,token) || turn.controller.signal.aborted) return true;
     attempted=true;
     const result=await turn.wait(options.remoteHarness!({...request,claimToken:token,signal:turn.controller.signal}));
-    if (!result || !safeText(result.text)) unknown();
+    if (!result || !safeHarnessText(result.text)) unknown();
     if (options.stopped() || turn.controller.signal.aborted || !await store.ownsForemanClaim(id,token)) return true;
     const metadata={source:"remote-harness",harness:options.runtime};
     if ("finishForemanTurn" in store) {

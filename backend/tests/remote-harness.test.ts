@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { OwnerResources } from "../src/owner-resources";
 import { SqliteStore } from "../src/db";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -40,6 +41,30 @@ function fixture() {
   patch(grant);
   return {root,profile,patch,cleanup:()=>rmSync(root,{recursive:true,force:true,maxRetries:3})};
 }
+
+test("worker registers a project-bound Operator and rejects cross-role or cross-project prompts",async()=>{
+  const {root,cleanup}=fixture();
+  const resourceId="harness:operator:reporter";
+  const sessionId="operator:reporter";
+  const owner=new OwnerResources(root,grant.hostId,"fixture",{harness:async()=>({})});
+  const set=(value:object)=>writeFileSync(join(root,"harness.json"),JSON.stringify({[resourceId]:value}));
+  const payload={...request,role:"operator",sessionId};
+  const spawn:OfficialSpawn=argv=>{
+    expect(argv[argv.indexOf("--tools")+1]).toBe("");
+    return {stdout:new Response(JSON.stringify({...result,result:'{"op":"complete"}'})).body!,
+      stdin:{write(){},end(){}},exited:Promise.resolve(0),kill(){}};
+  };
+  const run=(value:unknown)=>executeRemoteHarness(value,new AbortController().signal,{root,resourceId,hostId:grant.hostId,scope:"A",spawn});
+  try {
+    set({...grant,projectId:undefined});
+    expect(await owner.report()).toEqual([]);
+    set(grant);
+    expect(await owner.report()).toMatchObject([{resourceId,scope:"A",action:"harness.operator"}]);
+    expect(await run(payload)).toEqual({text:'{"op":"complete"}'});
+    for(const change of [{role:"foreman"},{sessionId:"operator:other"},{businessSystemId:"B"},{projectId:"Q"},{projectId:undefined}])
+      await expect(run({...payload,...change})).rejects.toMatchObject({code:"REMOTE_HARNESS_DENIED"});
+  } finally {cleanup();}
+});
 
 test("node chat requires the exact local login grant and forwards only isolated plain text",async()=>{
   const {root,profile,patch,cleanup}=fixture();

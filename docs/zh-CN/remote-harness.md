@@ -49,6 +49,10 @@
 
 请在这个会话中仅发送普通文本。文本会经过管理端和执行节点，并提交给该登录对应的模型服务，可能产生费用。不要输入任何密钥或敏感信息。系统会阻止常见凭据格式，无法保证识别所有敏感内容。
 
+## 登记工位专用登录
+
+在相同的 `harness.json` 中另设 `harness:operator:reporter` 条目，用实际工位 ID 替换 `reporter`。工位登记必须指定所属业务的 `scope` 和项目的 `projectId`。管理员在同一业务范围内选择这条登记，允许动作使用 `harness.operator`。模型、业务或项目不匹配时节点会拒绝读取工位指令。
+
 ## 撤销和恢复
 
 主机所有者将该条目的 `enabled` 改为 `false`，可停止后续授权。管理员通过 `GET /api/v1/resource-bindings` 核对版本，向 `POST /api/v1/resource-bindings/{资源编号}/revoke` 提交 `expectedVersion`。已经发送给外部服务的消息无法撤回。
