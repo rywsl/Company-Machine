@@ -31,3 +31,10 @@ content:
     {{header}}
     {{context}}
     {{completion}}
+  ja-JP: "{{header}}\n{{context}}\n{{completion}}"
+  ko-KR: "{{header}}\n{{context}}\n{{completion}}"
+  fr-FR: "{{header}}\n{{context}}\n{{completion}}"
+  de-DE: "{{header}}\n{{context}}\n{{completion}}"
+  es-ES: "{{header}}\n{{context}}\n{{completion}}"
+  pt-BR: "{{header}}\n{{context}}\n{{completion}}"
+  ru-RU: "{{header}}\n{{context}}\n{{completion}}"
