@@ -2,7 +2,8 @@ import { GitProjection, branchName, gitOid, limitedBytes, type Projection } from
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson, digestBytes, randomBearerToken, randomUuid } from "./legacy/foundation";
 import { CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId } from "./management-command";
-import { ResourceManager, recordLineage, type ResourceFilePatch } from "./management-resources";
+import { ResourceManager } from "./management-resources";
+import { historySchema, importGitHistory, mapRevision, type Mapping } from "./git-history";
 import type { BlobProvider, SecretProvider } from "./providers";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { GitConnections, type Connection } from "./git-connections";
@@ -10,6 +11,7 @@ import { cookieHeader,type GitHttp } from "./git-authorization";
 import { promoteGitCandidate } from "./git-promotion";
 
 const schema=[
+  historySchema,
   "CREATE TABLE IF NOT EXISTS management_git_destinations (effect_id VARCHAR(71) PRIMARY KEY,destination_id VARCHAR(71) NOT NULL,account_hash VARCHAR(71) NOT NULL)",
   "CREATE TABLE IF NOT EXISTS management_git_deliveries (effect_id VARCHAR(71) PRIMARY KEY,repo_id VARCHAR(100) NOT NULL,connection_id VARCHAR(64) NOT NULL,branch VARCHAR(191) NOT NULL,expected_oid VARCHAR(40),target_oid VARCHAR(40) NOT NULL)",
   "CREATE TABLE IF NOT EXISTS management_git_repositories (repo_id VARCHAR(100) PRIMARY KEY,generation BIGINT NOT NULL,bundle_ref VARCHAR(80),refs_json TEXT NOT NULL,grants_json TEXT NOT NULL,remote_json TEXT)",
@@ -17,7 +19,6 @@ const schema=[
 ];
 type Grant={id:string;digest:string;write:boolean;expiresAt:number};
 export type Repository=Projection & {id:string;generation:number;grants:Grant[];remote:Connection|null};
-type Mapping={oid:string;revisionId:string;treeDigest:string};
 type Data=Record<string,unknown>;
 const admin="administrator";
 const scope=(repo:string)=>"git:"+repo;
@@ -55,16 +56,6 @@ async function grant(db:DB,repo:Repository,token:string,write:boolean) {
   const current=repo.grants.find(g=>g.digest===digest && g.expiresAt>now);
   if(!current || write && !current.write)rejectManagement("GIT_FORBIDDEN");
   return current;
-}
-
-async function mapRevision(db:DB,id:string,mapping:Mapping) {
-  const {oid,revisionId,treeDigest}=mapping;
-  const key=fingerprint([id,oid,revisionId]);
-  if(!await db.query("SELECT mapping_id FROM management_git_mappings WHERE mapping_id=?").get(key)) {
-    await db.query("INSERT INTO management_git_mappings(mapping_id,repo_id,git_oid,revision_id,tree_digest) VALUES(?,?,?,?,?)")
-      .run(key,id,oid,revisionId,treeDigest);
-  }
-  await recordLineage(db,"git:"+id+"/"+oid,revisionId,"git-projection");
 }
 
 export async function createGitGateway(db:DB,blob:BlobProvider,secret:SecretProvider,root:string,ledger:CommandLedger,resources:ResourceManager,http?:GitHttp) {
@@ -208,26 +199,7 @@ export class GitGateway {
           async()=>{},{oid,revisionId,treeDigest:row.tree_digest});
       });
     }
-    if(op==="import") {
-      const name=branchName(data.branch??"main");
-      const ref=data.tracking===true?name.replace("refs/heads/","refs/remotes/origin/"):name;
-      const oid=repo.refs[ref];
-      if(!oid || oid!==data.expectedOid || !gitOid.test(oid))rejectManagement("GIT_REF_MOVED");
-      const resourceId=requiredId(data.resourceId);
-      const modes=new Map<string,boolean>();
-      const files=await GitProjection.with(this.blob,projection(repo),git=>git.files(oid,modes));
-      const ws=(await this.resources.checkout({requestId:fingerprint([id,"checkout",requestId,oid]),resourceId})).result;
-      const changes:Record<string,ResourceFilePatch>=Object.create(null);
-      if(ws.baseline.head)for(const path of Object.keys(await this.resources.index(ws.baseline.head)))changes[path]=null;
-      for(const [path,bytes] of files)changes[path]={base64:Buffer.from(bytes).toString("base64"),executable:modes.get(path)!};
-      // Imported history stays available for Git clients. Promotion uses the usual version and dependency checks.
-      const written=await this.resources.write({requestId:fingerprint([id,"draft",requestId,oid]),workspaceId:ws.workspaceId,changes,expectedDraft:null,submit:false});
-      return this.ledger.run({...cmd,input:{oid,resourceId}},async({db})=>{
-        if((await loadRepository(db,id,true)).refs[ref]!==oid)rejectManagement("GIT_REF_MOVED");
-        await mapRevision(db,id,{oid,revisionId:written.result.revisionId,treeDigest:written.result.treeDigest});
-        return {result:{...written.result,workspaceId:ws.workspaceId,oid,resourceId}};
-      });
-    }
+    if(op==="import")return importGitHistory(this,repo,requestId,data);
     return this.connections.manage(op,repo,requestId,data,origin);
   }
 }

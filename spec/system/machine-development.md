@@ -20,6 +20,8 @@
 - 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
 - 实现：`backend/src/machine-git.ts#MachineGit`
 - 实现：`backend/src/git-gateway.ts#createGitGateway`
+- 实现：`backend/src/git-history.ts#importGitHistory`
+- 实现：`backend/src/management-resources.ts#openWorkspace`
 - 实现：`backend/src/git-projection.ts#GitProjection`
 - 实现：`backend/src/git-connections.ts#GitConnections`
 - 实现：`backend/src/git-authorization.ts#GitAuthorization`
@@ -53,7 +55,7 @@
 Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管理请求使用 JSON，写请求须带 `requestId`、`repoId`。GET `repositories` 查询可用性和公开授权元数据。POST `repositories` 创建隔离仓库，`tokens` 签发限时读令牌，明确指定 `write=true` 才允许写。POST `revoke` 按 `tokenId` 撤销。Git 客户端使用独立 Basic 密码令牌或 Bearer 令牌。
 
 - `export` 指定 `resourceId`、`revisionId`、`branch` 和 `expectedOid`，空分支指定 null。生成确定性提交。仅显式导出的修订对该仓库读者可见，管理员须按读取权限划分仓库。
-- `import` 指定 `resourceId`、`branch` 和 `expectedOid`，将文本和二进制普通文件按字节导入为待提交草稿。资源修改可使用 `{base64: "..."}` 传输原始字节，解码后仍检查凭据。原始对象、分支、签名和标签留在 Git 包中。特殊模式、符号链接和子模块不能直接转换为运行文件。Git 仓库内的 LFS 指针保持原样。
+- `import` 指定 `resourceId`、`branch` 和 `expectedOid`。按拓扑顺序读取可达提交，使用第一父提交计算文件增量，同时保留原始顺序的全部父边。每个提交有独立修订号，同一棵树可复用，原始对象、签名和标签由隔离仓库的 Git 包保留。先准备文件 CAS，再在同一事务校验分支、登记修订、映射、工作区和唯一草稿。草稿保留共享基线且不推进发布。重复导入同一仓库、资源和对象时复用工作区。请求重放先核对已提交结果，新请求须重新核对当前分支。历史中存在无法物化的特殊模式、符号链接或子模块时停止转换。Git 仓库内的 LFS 指针保持原样。详见[用户指南](../../docs/zh-CN/git-history.md)。
 - `promote` 仅处理 `machine:<machineId>` 的已映射修订，管理员指定 `systemId`、`machineId`、`branch`、`expectedOid`、`revisionId`、`expectedHead`。远端追踪分支在导入和送审时均指定 `tracking=true`。同时校验 Git 引用和共享基线，将完整源码及删除项登记为待审代码申请。只在厂长通过 `machine.dev.decide` 批准后快进共享分支。外部入口审批和显式发布保持独立。
 - `connect` 使用 `url`、`account`、`login`、`ttlSeconds`、`write`、`autoFetchMinutes` 及按需的 `token`。支持 HTTPS 的 `public`、`token`、`manager` 和 SSH 的 `ssh-agent`。本机登录限制在登记它的控制面主机，按仓库路径匹配，SSH 必须已信任远端。令牌仅存在于保险箱，登录过期后需要重新授权。`disconnect` 取消对应连接。
 - `login=github-app` 仅接受 github.com HTTPS 仓库，`account` 为仓库所有者。提供 `clientId`、数字 `installationId`、数字 `repositoryId` 和 RSA PEM `privateKey`。通过 `authorize` 或首次访问换取单仓库安装令牌，核对完整仓库名、仓库编号及内容权限。只允许附加只读元数据权限。

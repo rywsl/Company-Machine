@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
 import { validateFileNames } from "./authored-project-source";
+import { patchResourceTree, writeResourceTree } from "./resource-tree";
 import { canonicalJson, digestBytes } from "./legacy/foundation";
 import { rejectManagement } from "./management-command";
 import type { BlobProvider } from "./providers";
@@ -156,28 +157,48 @@ export class GitProjection {
     }
   }
 
-  async files(id:string,modes:Map<string,boolean>) {
-    if(!gitOid.test(id)) rejectManagement("GIT_REF_INVALID");
-    const list:string=(await this.run(["ls-tree","-rz",id])).toString();
-    const entries=list.split("\0").filter(Boolean).map(line=>{
-      const m=/^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/.exec(line);
-      if(!m)rejectManagement("GIT_RESOURCE_MODE_UNSUPPORTED");
-      modes.set(m[2],line.startsWith("100755 "));
-      return {oid:m[1],path:m[2]};
+  /** Git supplies topological ordering, including the original order of every merge's parents. */
+  async ancestry(id:string) {
+    if(!gitOid.test(id))rejectManagement("GIT_REF_INVALID");
+    const log:string=(await this.run(["log","--reverse","--topo-order","--format=%H %T %P",id,"--"])).toString("ascii");
+    return log.trim().split("\n").map(line=>{
+      const [oid,tree,...parents]=line.trim().split(" ");
+      if(!gitOid.test(oid)||!gitOid.test(tree)||parents.some(p=>!gitOid.test(p)))rejectManagement("GIT_OBJECT_INVALID");
+      return {oid,tree,parents};
     });
-    validateFileNames(entries.map(e=>e.path));
-    const raw=await this.run(["cat-file","--batch"],{input:Buffer.from(entries.map(e=>e.oid+"\n").join(""))});
-    const result=new Map<string,Uint8Array>();
+  }
+
+  /** Merge content is a diff against parent zero. All parents are independently retained as history. */
+  async importTree(id:string,parent?:{oid:string;treeDigest:string}) {
+    if(!gitOid.test(id)||parent&&!gitOid.test(parent.oid))rejectManagement("GIT_REF_INVALID");
+    const bytes=await this.run(["diff-tree","-r","-z","--no-renames","--no-commit-id","--no-abbrev","--raw",
+      ...(parent?[parent.oid]:["--root"]),id,"--"]);
+    const fields=new TextDecoder("utf-8",{fatal:true}).decode(bytes).split("\0");
+    const entries:Array<{oid:string;path:string}>=[];
+    const modes=new Map<string,boolean>(),changes=new Map<string,Uint8Array|null>();
+    for(let i=0;i+1<fields.length;i+=2) {
+      const m=/^:\d{6} (100644|100755|000000) [0-9a-f]{40} ([0-9a-f]{40}) ([ADM])$/.exec(fields[i]);
+      if(!m)rejectManagement("GIT_RESOURCE_MODE_UNSUPPORTED");
+      const path=fields[i+1];
+      validateFileNames([path]);
+      if(m[3]==="D"){changes.set(path,null);continue;}
+      modes.set(path,m[1]==="100755");
+      entries.push({oid:m[2],path});
+    }
+    const raw=entries.length?await this.run(["cat-file","--batch"],{input:Buffer.from(entries.map(e=>e.oid+"\n").join(""))}):Buffer.alloc(0);
     let pos=0;
     for(const {oid,path} of entries) {
       const at=raw.indexOf(10,pos);
       const [hash,kind,size]=raw.toString("ascii",pos,at).split(" ");
       const end=at+1+Number(size);
       if(hash!==oid || kind!=="blob" || raw[end]!==10)rejectManagement("GIT_OBJECT_INVALID");
-      result.set(path,raw.subarray(at+1,end));
+      const data=raw.subarray(at+1,end);
+      if(path.split("/").some(part=>restrictedPath.test(part))||secretContent.test(data.toString("utf8")))forbidden();
+      changes.set(path,data);
       pos=end+1;
     }
-    return result;
+    if(parent)return patchResourceTree(this.blob,parent.treeDigest,changes,modes);
+    return writeResourceTree(this.blob,new Map([...changes].flatMap(([key,value])=>value?[[key,value] as const]:[])),modes);
   }
 
   async exportRevision(files:Map<string,Uint8Array>, revisionId:string, ref:string, parent:string|null, modes:ReadonlyMap<string,boolean>) {
