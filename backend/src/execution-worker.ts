@@ -276,7 +276,7 @@ export class ExecutionWorker {
     const owner=task.authority!,cap=this.capabilities();
     if(window) checkOffline(task.spec);
     if (!this.fits(task,cap)) {
-      await this.channel.update("reject",owner);
+      await this.channel.update("reject",owner,"capacity");
       return;
     }
     const {signal}=controller;
@@ -304,8 +304,10 @@ export class ExecutionWorker {
     } catch(error) {
       // A failed response is not evidence of a failed external action. The ledger keeps
       // native executions with uncertain outcomes out of the automatic retry queue.
-      if (!signal.aborted&&!window?.detached) await this.channel.update(error instanceof FactoryError&&error.code==="EXECUTION_CAPACITY_CHANGED"
-        ?"reject":"failed",owner).catch(()=>undefined);
+      if (!signal.aborted&&!window?.detached) {
+        const decline=error instanceof FactoryError&&error.code==="EXECUTION_CAPACITY_CHANGED";
+        await this.channel.update(decline?"reject":"failed",owner,decline?"capacity":undefined).catch(()=>undefined);
+      }
       if (error instanceof FactoryError) throw error;
       throw new FactoryError("EXECUTION_INCOMPLETE","执行未完成，请核对节点和任务状态");
     } finally {clearInterval(timer);}

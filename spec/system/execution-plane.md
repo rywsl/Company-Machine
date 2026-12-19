@@ -59,9 +59,11 @@
 ## 5. 行为
 
 1. 一次性邀请 10 分钟有效。主机登记后须管理员批准，节点用本地生成的 Ed25519 身份签署一次性挑战，重新连接使旧连接令牌失效。撤销主机同时撤销资源授权。心跳周期 15 秒，失联 45 秒停止新派发，租约默认 60 秒。
+   超过失联阈值的远程连接不得续租、读取对象、提交结果或凭旧心跳恢复。重新连接必须再次证明主机身份。原租约过期或连接明确中断后，内置核验任务按已封存进度重新调度。单机启动及结束排空时触发调度，无需持续后台轮询。
 2. 按平台、架构、能力、资源绑定以及 GPU、CPU、内存要求过滤，按缓存命中、容量余量、计算速度、环境、网络条件评分。主机行锁内重读分配与授权，避免超额分配。原生 CPU 和内存是调度预算；硬性资源限制另需操作系统或容器支持。
    领取和启动分别复核主机状态与容量。心跳缩减资源时先保留在途工作和待确认占用，按领取代次复核尚未启动的分配。超出新额度、缺少原设备或能力的分配退回队列。排空也退回准备中的分配，恢复检查点并拒绝旧令牌启动。执行端在接收和准备完成后分别核对实时可用内存、系统环境、登记的 GPU 及运行中和离线计算的占用。
 3. 独占冲突通过管理面裁决。可恢复任务只在已封存检查点让出。竞争决定不得越过容量与凭据授权。失权或换代后拒绝提交。可重算任务重新排队，主机绑定任务保留等待，已开始的 Machine 在结果不确定时转入 `result_unknown`，不能直接重放。
+   执行节点因本机容量不足退回分配后，同一节点代次对该任务等待一个心跳周期，其他符合条件的主机仍可接手。单主机和跨主机检查点恢复均要求原执行令牌属于当前管理权威代次，且没有暂存结果或迟到回执。
 4. 核验任务在已确认输入边界保存 `mao.verify/1` 检查点。校验发布、输入和进度摘要后由下一有效领取者独占采用。登录资源、浏览器档案、原生 Harness 会话和显存不属于该检查点。
 
 5. 普通本机 Bun Machine 在进程内节点上调度，由独立子进程执行。委托执行时，管理员为 `machine:<Machine ID>` 建立 `service` 绑定，指定主机、调用方业务 ID、`machine.call`、过期时间和并发上限。撤销后禁止回退本机。运行前和结果确认时重新核对原工位所有权，业务状态仍经原 Machine 回执事务提交。数据库、容器、试运行、程序文件、质检及声明写入的工具沿用各自原有执行边界。
@@ -144,6 +146,9 @@
 - 验收：`backend/tests/execution-plane.test.ts#shared execution requires a matching grant and retains the scope while a revoked Machine may still run`
 - 验收：`backend/tests/execution-plane.test.ts#execution allocations serialize GPU inventory and yield only from a sealed safe point`
 - 验收：`backend/tests/execution-plane.test.ts#execution expiry and authority epochs fence old workers before retry or outcome review`
+- 验收：`backend/tests/execution-plane.test.ts#stale heartbeats cannot extend an allocation and a live worker adopts its sealed progress`
+- 验收：`backend/tests/execution-plane.test.ts#local startup and host resume wake queued checks without an unrelated request`
+- 验收：`backend/tests/execution-plane.test.ts#single-host checkpoint reconciliation cannot discard staged or late receipts or revive an earlier authority`
 
 - 验收：`backend/tests/execution-plane.test.ts#execution plane runs the same Bun machine locally and on three outbound WebSocket workers`
 - 验收：`backend/tests/execution-plane.test.ts#execution cache resumes verified chunks, checks ranges and never publishes a corrupt input`

@@ -87,6 +87,7 @@ export class ExecutionPlane {
   private readonly uploads:ExecutionUploads;
   private readonly worker:ExecutionWorker;
   private timer?:ReturnType<typeof setInterval>;
+  private readonly retries=new Set<ReturnType<typeof setTimeout>>();
   private opening?:Promise<void>;
   private scheduling?:Promise<void>;
   private readonly active=new Map<string,NonNullable<MachineExecution["active"]>>();
@@ -127,15 +128,19 @@ export class ExecutionPlane {
   private get remote() {return this.options.mode==="distributed"||this.options.mode==="ha";}
   get commands(){return this.options.commands;}
   start() {
-    return this.opening??=this.ledger.start().then(()=>{
+    return this.opening??=this.ledger.start().then(async()=>{
       this.heartbeatAt=this.clock.monotonic()+heartbeatMs/1000;
       // Local work is dispatched on demand and does not need an idle polling loop.
       if (this.remote&&!this.stopped) this.timer=setInterval(()=>{void this.tick().catch(()=>undefined);},1000);
+      if (!this.remote&&!this.stopped&&await this.options.db.query("SELECT 1 FROM execution_tasks WHERE state='queued' LIMIT 1").get())
+        queueMicrotask(()=>{if(!this.stopped)void this.tick().catch(()=>undefined);});
     }).catch(error=>{this.opening=undefined;throw error;});
   }
   async close() {
     this.stopped=true;
     clearInterval(this.timer);
+    for(const timer of this.retries)clearTimeout(timer);
+    this.retries.clear();
     for (const socket of this.sockets.values()) socket.close(1001,"shutdown");
     this.sockets.clear();
     await this.scheduling?.catch(()=>undefined);
@@ -167,6 +172,17 @@ export class ExecutionPlane {
       }
     }
     requireExecution(["accept","start","reject","renew","pause","commit","complete","failed"].includes(event));
+    if(event==="reject"&&detail==="capacity") {
+      const returned=await this.ledger.transition(authority,event,detail);
+      if(!this.remote&&!this.stopped) {
+        const timer=setTimeout(()=>{
+          this.retries.delete(timer);
+          if(!this.stopped)void this.tick().catch(()=>undefined);
+        },heartbeatMs+50);
+        this.retries.add(timer);
+      }
+      return returned;
+    }
     return this.ledger.transition(authority,event,event==="complete"?digest(detail):undefined);
   }
   private async checkpoint(authority:ExecutionAuthority,bytes:Uint8Array) {
@@ -355,6 +371,7 @@ export class ExecutionPlane {
       if (group==="hosts"&&id&&action) {
         const host=await this.ledger.hostAction(id,action);
         if (host.state==="revoked") this.sockets.get(id)?.close(1008,"revoked");
+        if (action==="resume"&&host.state==="ready")await this.tick();
         return json(host);
       }
       if (group==="resource-bindings"&&!id) return json(await this.ledger.bind(input),201);

@@ -11,7 +11,7 @@ import { nativeHarnessApprovals, type NativeGrant, type NativeProfile } from "./
 import { approvePlacement, placementGrants, replicaApproval, requestedReplicas } from "./execution-portability";
 import { decodePinnedMachine } from "./production-lineage";
 import {
-  allocationFits, assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
+  allocationFits, assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, heartbeatMs, inviteMs, leaseMs, localCapacity,
   runtimeFingerprint, reserved, approveReservation, approvedService, supportedGpu,
   positive, rankHost, requireExecution, requirements, scopeMatches, staleMs, type Allocation, type Binding, type Capacity,
   type ExecutionAuthority, type ExecutionSpec, type Host, type Owner,
@@ -202,6 +202,10 @@ async function invalidateHost(tx:Tx, hostId:string, reason:string) {
 
 function capacityKey(cap:Capacity) {
   return hash([cap.cpu,cap.memoryMiB,cap.gpus,cap.capabilities,cap.platform,cap.arch,cap.bun]);
+}
+function declined(task:Allocation,host:Host,now:number) {
+  return task.reason==="capacity_declined"&&task.authority?.hostId===host.hostId
+    &&task.authority.nodeGeneration===host.nodeGeneration&&task.updatedAt+heartbeatMs>now;
 }
 
 async function recheckOffers(tx:Tx,host:Host) {
@@ -420,6 +424,7 @@ export class ExecutionLedger {
   async heartbeat(owner:Owner,cap?:Capacity,report?:{sequence:number;signature:unknown}) {
     return this.write(async tx=>{
       const entry=await this.owned(tx,owner);
+      authorize(entry.host.local||entry.host.lastSeen+staleMs>tx.now);
       entry.host.lastSeen=tx.now;
       const native=entry.host.local&&owner.hostId===this.localId&&this.options.mode==="ha"&&this.options.localResources;
       if(native) {
@@ -707,6 +712,7 @@ export class ExecutionLedger {
       }
     }
     const choices=hosts.map(host=>{
+      if(declined(item,host,now))return;
       if(item.spec.placement&&item.checkpoint&&item.checkpoint.runtimeFingerprint!==runtimeFingerprint(host.capability))return;
       const grants=placementGrants(item.spec,host.hostId,bindings,now);
       if(item.spec.placement&&!grants.length)return;
@@ -719,6 +725,7 @@ export class ExecutionLedger {
         const entry=await lockPlacement(tx,item.spec,host.hostId);
         const task=await getTask(tx.db,item.spec.taskId,true);
         if (!task || task.state!=="queued") return;
+        if(declined(task,entry.host,tx.now))return;
         const grants=await matchingGrants(tx,host.hostId,task.spec);
         const running=await activeTasks(tx.db,host.hostId);
         if (entry.epoch!==tx.epoch||entry.host.hostId!==this.localId&&entry.host.lastSeen+staleMs<=tx.now) return;
@@ -833,6 +840,7 @@ export class ExecutionLedger {
   async offers(owner:Owner) {
     return this.write(async tx=>{
       const entry=await this.owned(tx,owner);
+      authorize(entry.host.local||entry.host.lastSeen+staleMs>tx.now);
       return (await activeTasks(tx.db,owner.hostId)).filter(t=>sameOwner(t.authority!,owner)
         &&(t.hold||t.state==="cancelling"||entry.host.state==="ready"&&t.state==="allocated"&&(t.expiresAt??0)>tx.now));
     });
@@ -845,6 +853,7 @@ export class ExecutionLedger {
     }
     const entry=await this.owned(tx,authority);
     authorize(entry.host.state==="ready"||entry.host.state==="draining");
+    authorize(entry.host.local||entry.host.lastSeen+staleMs>tx.now);
     const task=await getTask(tx.db,authority.taskId,true);
     authorize(task&&task.authority&&hash(task.authority)===hash(authority));
     if (mode==="ack"&&task.state==="completed") return task;
@@ -852,8 +861,7 @@ export class ExecutionLedger {
       &&(task.expiresAt??0)>tx.now);
     if(mode==="prepare"&&(task.state==="allocated"||task.state==="preparing")) {
       const others=(await activeTasks(tx.db,authority.hostId)).filter(other=>other.authority!.allocationId!==authority.allocationId);
-      authorize(entry.host.state==="ready"&&(entry.host.local||entry.host.lastSeen+staleMs>tx.now)
-        &&allocationFits(task,entry.host.capability,others));
+      authorize(entry.host.state==="ready"&&allocationFits(task,entry.host.capability,others));
     }
     authorize(await liveCaller(tx.db,task.spec));
     const grants=await matchingGrants(tx,authority.hostId,task.spec);
@@ -909,6 +917,7 @@ export class ExecutionLedger {
         authorize(["allocated","preparing"].includes(state));
         returnCheckpoint(task);
         task.state="queued";
+        if(result==="capacity")task.reason="capacity_declined";
       } else if (event==="start") {
         authorize(state==="preparing"||state==="running");
         if (task.spec.operation.kind==="machine"&&task.checkpoint) {
@@ -1077,13 +1086,13 @@ export class ExecutionLedger {
       const entry=await lockPlacement(tx,prior.spec,hostId);
       const task=await getTask(tx.db,taskId,true);
       authorize(task&&task.state==="result_unknown"&&!task.hold&&task.authority?.allocationId===allocationId&&task.authority.hostId===hostId
+        &&task.authority.authorityEpoch===tx.epoch&&!task.provisionalReceipt&&!task.result
         &&task.checkpoint?.id===checkpointId&&!task.cancelRequested&&task.reason!=="cancel_after_start"&&await liveCaller(tx.db,task.spec));
       const grants=await matchingGrants(tx,hostId,task.spec);
       if(task.spec.placement) {
         // An offline origin may not be able to return. Recheck its authorization
         // now and the successor's eligibility under lock at actual dispatch.
-        authorize(grants.length&&hash(grantVersions(task.spec,grants))===hash(task.authority.grants)
-          &&task.authority.authorityEpoch===tx.epoch&&!task.provisionalReceipt&&!task.result);
+        authorize(grants.length&&hash(grantVersions(task.spec,grants))===hash(task.authority.grants));
       } else authorize(task.checkpoint&&entry.epoch===tx.epoch&&rankHost(entry.host,task.spec,[],grants,tx.now));
       if(task.checkpoint) {
         assertMachineCheckpoint(task,entry.host,grants);

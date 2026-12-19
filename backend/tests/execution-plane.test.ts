@@ -139,10 +139,10 @@ test("the node rechecks assigned devices between acceptance and actual start",as
     await ledger.submit(task("changed",{platform:cap.platform,arch:cap.arch,gpu:{count:1,backend:"cuda",minimumMemoryMiB:1024}}));
     await ledger.dispatch();
     const worker=new ExecutionWorker(".",{
-      update:async(event,authority)=>{
+      update:async(event,authority,detail)=>{
         events.push(event);
         if(event==="accept") cap.gpus[0].id="replacement";
-        if(event==="accept"||event==="reject")return ledger.transition(authority,event);
+        if(event==="accept"||event==="reject")return ledger.transition(authority,event,detail as string);
         throw new Error("unexpected event");
       },
       input:async()=>{throw new Error("unexpected input");},
@@ -151,7 +151,11 @@ test("the node rechecks assigned devices between acceptance and actual start",as
     },()=>cap);
     await expect(worker.offer((await ledger.task("changed"))!)).rejects.toHaveProperty("code","EXECUTION_CAPACITY_CHANGED");
     expect(events).toEqual(["accept","reject"]);
-    expect((await ledger.task("changed"))?.state).toBe("queued");
+    await ledger.dispatch();
+    expect(await ledger.task("changed")).toMatchObject({state:"queued",reason:"capacity_declined",attempt:1});
+    clock.advance(16);
+    await ledger.dispatch();
+    expect(await ledger.task("changed")).toMatchObject({state:"allocated",attempt:2});
   } finally {await db.close();}
 });
 
@@ -192,6 +196,73 @@ test("execution allocations serialize GPU inventory and yield only from a sealed
     await expect(ledger.adopt(next)).rejects.toHaveProperty("code","EXECUTION_FENCED");
     await expect(ledger.transition(first,"commit")).rejects.toHaveProperty("code","EXECUTION_FENCED");
   } finally {await db.close();}
+});
+
+test("stale heartbeats cannot extend an allocation and a live worker adopts its sealed progress",async()=>{
+  const db=openDb(),clock=new FakeClock();
+  try {
+    const ledger=new ExecutionLedger({db,clock});
+    await ledger.start();
+    const {privateKey,publicKey}=keys();
+    const {invitation}=await ledger.invite();
+    const {hostId}=await ledger.enroll({...signed({invitation,publicKey,name:"stale"},privateKey),capability:localCapacity()});
+    await ledger.hostAction(hostId,"approve");
+    const {owner}=await ledger.connect(signed({hostId,nodeId:"first",protocol:executionProtocol,version:executionVersion,
+      challenge:(await ledger.challenge(hostId)).challenge,capability:localCapacity()},privateKey));
+    await ledger.activate(owner);
+    await ledger.hostAction("local","drain");
+    await ledger.submit(task("resume-verified"));
+    const old=await enter(ledger,"resume-verified");
+    const prior=(await ledger.seal(old,1)).checkpoint!;
+    expect(old.hostId).toBe(hostId);
+    clock.advance(46);
+    await expect(ledger.transition(old,"renew")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await expect(ledger.heartbeat(owner)).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await expect(ledger.inspect(old)).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await ledger.hostAction("local","resume");
+    await ledger.recover();
+    expect((await ledger.task(old.taskId))?.state).toBe("running");
+    clock.advance(15);
+    await ledger.recover();
+    await ledger.dispatch();
+    const fresh=(await ledger.task(old.taskId))!.authority!;
+    expect(fresh).toMatchObject({hostId:"local",attempt:2});
+    expect(fresh.fencingToken).toBeGreaterThan(old.fencingToken);
+    await ledger.transition(fresh,"accept");
+    expect((await ledger.adopt(fresh)).checkpoint).toMatchObject({id:prior.id,completed:1,adoptedBy:fresh.allocationId});
+    await expect(ledger.transition(old,"commit")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+  } finally {await db.close();}
+});
+
+test("local startup and host resume wake queued checks without an unrelated request",{timeout:20_000},async()=>{
+  const db=openDb(),root=await mkdtemp(join(tmpdir(),"mao-resume-check-")),blob=new LocalBlobProvider(join(root,"blob"));
+  const plane=new ExecutionPlane({db,blob,root});
+  try {
+    const previous=new ExecutionLedger({db});
+    await previous.start();
+    for(const input of ["first","second"]) await blob.put(canonicalBytes(input));
+    await previous.submit(task("restart"));
+    const old=await enter(previous,"restart");
+    await previous.seal(old,1);
+    const finished=async(id:string)=>{
+      for(let i=0;i<200;i++) {
+        const item=await plane.ledger.task(id);
+        if(item?.state==="completed")return item;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+    };
+    await plane.start();
+    expect(await finished("restart")).toMatchObject({attempt:2,state:"completed",authority:{nodeGeneration:2}});
+    await expect(previous.transition(old,"renew")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await plane.ledger.hostAction("local","drain");
+    await plane.ledger.submit(task("wake"));
+    await plane.tick();
+    expect((await plane.ledger.task("wake"))?.state).toBe("queued");
+    const response=await plane.admin(new Request("http://localhost/api/v1/hosts/local/resume",{
+      method:"POST",headers:{"content-type":"application/json"},body:"{}"}));
+    expect(response?.status).toBe(200);
+    expect(await finished("wake")).toMatchObject({attempt:1,state:"completed"});
+  } finally {await plane.close();await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
 });
 
 test("execution expiry and authority epochs fence old workers before retry or outcome review",async()=>{
@@ -1030,6 +1101,46 @@ test("rejecting a prepared takeover returns the same checkpoint and fences the o
     expect((await ledger.transition(next,"start")).state).toBe("running");
     await expect(ledger.transition(next,"reject")).rejects.toHaveProperty("code","EXECUTION_FENCED");
   } finally {await db.close();}
+});
+
+test("single-host checkpoint reconciliation cannot discard staged or late receipts or revive an earlier authority",async()=>{
+  for(const variant of ["staged","late","epoch"]) {
+    const db=openDb(),clock=new FakeClock();
+    let epoch="original";
+    const options={db,clock,authorityEpoch:async()=>epoch};
+    try {
+      const ledger=new ExecutionLedger(options);
+      await ledger.start();
+      const checkpoint={format:"mao.machine/1" as const,mode:"pure" as const,entrypoint:"job.ts",sourceDigest:hash("first")};
+      const service=await ledger.bind({resourceId:"machine:worker",hostId:"local",scope:"project-1",kind:"service",
+        action:"machine.call",expiresAt:clock.now().getTime()+180000,checkpoint});
+      const spec:ExecutionSpec={...task("pending",{hostId:"local",bindings:[service.resourceId]}),machineId:"worker",
+        action:"machine.call",serviceGrantVersion:service.version,operation:{kind:"machine",entrypoint:"job.ts",checkpoint}};
+      await ledger.submit(spec);
+      const first=await enter(ledger,spec.taskId);
+      const cp=(await ledger.sealMachine(first,1,hash({step:1,state:{}}))).checkpoint!;
+      await ledger.dispatch();
+      const owner=(await ledger.task(spec.taskId))!.authority!;
+      await ledger.transition(owner,"accept");
+      await ledger.adopt(owner);
+      await ledger.transition(owner,"start");
+      const receipt=hash({output:123});
+      if(variant==="staged") {
+        await ledger.transition(owner,"commit");
+        await ledger.transition(owner,"stage",receipt);
+      }
+      clock.advance(61);
+      await ledger.recover();
+      await ledger.releaseStopped(spec.taskId,owner.allocationId,"proof");
+      if(variant==="late")await ledger.observeReceipt(ledger.localOwner,spec.taskId,owner.allocationId,receipt);
+      if(variant==="epoch")epoch="replacement";
+      const next=new ExecutionLedger(options);
+      await next.start();
+      await expect(next.reconcile(spec.taskId,owner.allocationId,cp.id,"not-applied")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+      await next.dispatch();
+      expect(await next.task(spec.taskId)).toMatchObject({state:"result_unknown",attempt:2});
+    } finally {await db.close();}
+  }
 });
 
 test("machine checkpoints reject a changed runtime, authorization, release or immutable input",async()=>{
