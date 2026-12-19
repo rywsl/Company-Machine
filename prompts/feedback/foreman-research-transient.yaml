@@ -1,5 +1,5 @@
 id: foreman.feedback-research-transient
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "研究短暂中断"
@@ -27,3 +27,10 @@ content:
     继续研究，必要时使用 research.browser.* 或切换研究路径
   en-US: |-
     Continue the research. Use research.browser.* or switch research paths if necessary.
+  ja-JP: "調査を続け、必要に応じて research.browser.* を使うか調査経路を変更してください。"
+  ko-KR: "조사를 계속하고 필요하면 research.browser.* 를 사용하거나 조사 경로를 바꾸세요."
+  fr-FR: "Poursuivez la recherche. Utilisez research.browser.* ou changez de piste si nécessaire."
+  de-DE: "Setzen Sie die Recherche fort. Nutzen Sie bei Bedarf research.browser.* oder wechseln Sie den Rechercheweg."
+  es-ES: "Continúa la investigación. Usa research.browser.* o cambia de vía si es necesario."
+  pt-BR: "Continue a pesquisa. Use research.browser.* ou mude de caminho se necessário."
+  ru-RU: "Продолжайте исследование. При необходимости используйте research.browser.* или смените способ поиска."

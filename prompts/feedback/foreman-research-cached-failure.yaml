@@ -1,5 +1,5 @@
 id: foreman.feedback-research-cached-failure
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "不可重试的研究请求"
@@ -27,3 +27,10 @@ content:
     研究请求需要先修正参数
   en-US: |-
     Correct the research parameters first.
+  ja-JP: "先に調査パラメーターを修正してください。"
+  ko-KR: "조사 매개변수를 먼저 수정하세요."
+  fr-FR: "Corrigez d’abord les paramètres de recherche."
+  de-DE: "Zuerst die Rechercheparameter korrigieren."
+  es-ES: "Corrige primero los parámetros de investigación."
+  pt-BR: "Corrija primeiro os parâmetros da pesquisa."
+  ru-RU: "Сначала исправьте параметры исследования."

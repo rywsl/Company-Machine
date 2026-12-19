@@ -1,5 +1,5 @@
 id: foreman.feedback-diagnostics
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "当前轮诊断范围"
@@ -27,3 +27,10 @@ content:
     仅允许查询当前轮次的诊断结果，args 必须为空
   en-US: |-
     Only this turn’s diagnostics may be queried. Pass an empty args object.
+  ja-JP: "現在のターンの診断結果だけを照会できます。空の args オブジェクトを渡してください。"
+  ko-KR: "현재 턴의 진단만 조회할 수 있습니다. 빈 args 객체를 전달하세요."
+  fr-FR: "Seul le diagnostic de ce tour est accessible. Passez un objet args vide."
+  de-DE: "Nur Diagnosen des aktuellen Durchgangs sind abrufbar. Übergeben Sie ein leeres args-Objekt."
+  es-ES: "Solo puedes consultar el diagnóstico de este turno. Envía un objeto args vacío."
+  pt-BR: "Consulte apenas o diagnóstico deste turno. Envie um objeto args vazio."
+  ru-RU: "Доступна только диагностика текущего хода. Передайте пустой объект args."

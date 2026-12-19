@@ -1,5 +1,5 @@
 id: capability.error-tool-busy
-version: 1
+version: 2
 metadata:
   role: operator
   name: 打印工具忙
@@ -29,3 +29,10 @@ content:
     本次尝试已有 PDF 渲染在执行。
   en-US: |-
     A PDF render is already running for this attempt.
+  ja-JP: "この試行ではすでに PDF を生成中です。"
+  ko-KR: "이번 시도에서 이미 PDF를 렌더링하고 있습니다."
+  fr-FR: "Un rendu PDF est déjà en cours pour cette tentative."
+  de-DE: "Für diesen Versuch läuft bereits eine PDF-Erstellung."
+  es-ES: "Ya se está generando un PDF para este intento."
+  pt-BR: "Já há uma renderização de PDF nesta tentativa."
+  ru-RU: "Для этой попытки PDF уже формируется."

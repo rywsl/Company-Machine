@@ -1,5 +1,5 @@
 id: foreman.feedback-run-required
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 主 Machine 已换绑
@@ -27,3 +27,10 @@ content:
     主 Machine 绑定已更换，原运行仍绑定旧版本。请在本轮使用 business.run.rebuild，沿用原运行、工位和尝试编号。
   en-US: |-
     The primary Machine binding changed. The original run is still bound to the old version. Use business.run.rebuild in this turn with the original runId, unitRunId and attempt.
+  ja-JP: "主 Machine の関連付けが変わりました。元の実行は旧版のままです。このターンで元の runId、unitRunId、attempt を使い business.run.rebuild を呼び出してください。"
+  ko-KR: "기본 Machine 바인딩이 바뀌었지만 원래 실행은 이전 버전에 연결되어 있습니다. 이번 턴에서 원래 runId, unitRunId, attempt 로 business.run.rebuild 를 호출하세요."
+  fr-FR: "La Machine principale a changé. L’exécution initiale reste liée à l’ancienne version. Appelez business.run.rebuild pendant ce tour avec les valeurs initiales de runId, unitRunId et attempt."
+  de-DE: "Die primäre Machine wurde geändert. Der ursprüngliche Lauf verwendet noch die alte Version. Rufen Sie jetzt business.run.rebuild mit den ursprünglichen Werten für runId, unitRunId und attempt auf."
+  es-ES: "Cambió la Machine principal. La ejecución sigue vinculada a la versión anterior. Usa business.run.rebuild en este turno con los valores originales de runId, unitRunId y attempt."
+  pt-BR: "A Machine principal mudou. A execução continua vinculada à versão anterior. Use business.run.rebuild neste turno com os valores originais de runId, unitRunId e attempt."
+  ru-RU: "Основная Machine изменилась. Исходный запуск по-прежнему связан со старой версией. В этом ходе вызовите business.run.rebuild с исходными runId, unitRunId и attempt."

@@ -1,5 +1,5 @@
 id: foreman.feedback-question-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "工位答复授权"
@@ -27,3 +27,10 @@ content:
     当前轮次没有可回答的工位问题或未获写入授权
   en-US: |-
     There is no Operator question to answer in this turn, or this turn lacks write authorization.
+  ja-JP: "このターンには回答できる Operator の質問がないか、書き込み権限がありません。"
+  ko-KR: "이번 턴에 답변할 Operator 질문이 없거나 쓰기 권한이 없습니다."
+  fr-FR: "Aucune question de l’Operator à traiter ou droits d’écriture insuffisants pour ce tour."
+  de-DE: "Keine beantwortbare Operator-Frage oder keine Schreibrechte für diesen Durchgang."
+  es-ES: "No hay preguntas de Operator que responder o faltan permisos de escritura en este turno."
+  pt-BR: "Não há pergunta do Operator a responder ou faltam permissões de escrita neste turno."
+  ru-RU: "В этом ходе нет вопроса Operator для ответа или нет прав на запись."

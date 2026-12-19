@@ -1,5 +1,5 @@
 id: foreman.feedback-research-source
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "研究来源不可用"
@@ -27,3 +27,10 @@ content:
     先对同一来源使用 research.browser.open、research.browser.observe 或 research.browser.step，再切换其他来源
   en-US: |-
     Try research.browser.open, research.browser.observe or research.browser.step for the same source before switching to a different source.
+  ja-JP: "別の情報源に切り替える前に、同じ情報源で research.browser.open、research.browser.observe または research.browser.step を試してください。"
+  ko-KR: "다른 출처로 전환하기 전에 같은 출처에서 research.browser.open, research.browser.observe 또는 research.browser.step 을 시도하세요."
+  fr-FR: "Avant de changer de source, essayez research.browser.open, research.browser.observe ou research.browser.step sur cette même source."
+  de-DE: "Vor dem Quellenwechsel research.browser.open, research.browser.observe oder research.browser.step mit derselben Quelle versuchen."
+  es-ES: "Antes de cambiar de fuente, prueba research.browser.open, research.browser.observe o research.browser.step en la misma fuente."
+  pt-BR: "Antes de trocar de fonte, tente research.browser.open, research.browser.observe ou research.browser.step na mesma fonte."
+  ru-RU: "Перед сменой источника попробуйте для него research.browser.open, research.browser.observe или research.browser.step."

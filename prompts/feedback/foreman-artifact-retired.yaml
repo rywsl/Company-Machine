@@ -1,5 +1,5 @@
 id: foreman.feedback-artifact-retired
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "停用产物操作"
@@ -27,3 +27,10 @@ content:
     business.artifact 已停用。通过 business.artifacts 查询产物，获准登记时使用 business.artifact.record。登记不能替代 Machine 交付。
   en-US: |-
     business.artifact is retired. Use business.artifacts to query artifacts or business.artifact.record for authorized registration. A record cannot replace a Machine delivery.
+  ja-JP: "business.artifact は廃止されました。参照には business.artifacts、許可された登録には business.artifact.record を使用してください。登録で Machine の納品を代替できません。"
+  ko-KR: "business.artifact 는 폐기됐습니다. 조회에는 business.artifacts, 승인된 등록에는 business.artifact.record 를 사용하세요. 등록이 Machine 납품을 대신할 수 없습니다."
+  fr-FR: "business.artifact a été retiré. Consultez les livrables avec business.artifacts et enregistrez-les avec business.artifact.record si autorisé. L’enregistrement ne remplace pas la livraison par une Machine."
+  de-DE: "business.artifact ist eingestellt. Nutzen Sie business.artifacts zur Abfrage und business.artifact.record für die genehmigte Registrierung. Eine Registrierung ersetzt keine Machine-Lieferung."
+  es-ES: "Se retiró business.artifact. Usa business.artifacts para consultar artefactos y business.artifact.record para registrarlos con autorización. El registro no sustituye la entrega de una Machine."
+  pt-BR: "business.artifact foi desativado. Consulte artefatos com business.artifacts e use business.artifact.record para registros autorizados. O registro não substitui a entrega por uma Machine."
+  ru-RU: "business.artifact выведен из эксплуатации. Для поиска используйте business.artifacts, для разрешённой регистрации — business.artifact.record. Запись не заменяет поставку через Machine."

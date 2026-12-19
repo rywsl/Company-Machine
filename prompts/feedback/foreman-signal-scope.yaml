@@ -1,5 +1,5 @@
 id: foreman.feedback-signal-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "工位问题转交范围"
@@ -27,3 +27,10 @@ content:
     当前轮次不能转交此工位问题
   en-US: |-
     This turn cannot forward that Operator question.
+  ja-JP: "このターンではこの Operator の質問を転送できません。"
+  ko-KR: "이번 턴에서는 이 Operator 질문을 전달할 수 없습니다."
+  fr-FR: "Impossible de transmettre cette question de l’Operator pendant ce tour."
+  de-DE: "Diese Operator-Frage kann in diesem Durchgang nicht weitergeleitet werden."
+  es-ES: "No puedes reenviar esta pregunta del Operator en este turno."
+  pt-BR: "Não é possível encaminhar esta pergunta do Operator neste turno."
+  ru-RU: "В этом ходе нельзя переслать вопрос Operator."

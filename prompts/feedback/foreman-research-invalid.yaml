@@ -1,5 +1,5 @@
 id: foreman.feedback-research-invalid
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "研究请求无效"
@@ -27,3 +27,10 @@ content:
     修正研究请求后继续
   en-US: |-
     Correct the research request before continuing.
+  ja-JP: "調査リクエストを修正してから続行してください。"
+  ko-KR: "조사 요청을 수정한 후 계속하세요."
+  fr-FR: "Corrigez la demande de recherche avant de poursuivre."
+  de-DE: "Korrigieren Sie die Rechercheanfrage vor dem Fortfahren."
+  es-ES: "Corrige la solicitud de investigación antes de continuar."
+  pt-BR: "Corrija a solicitação de pesquisa antes de continuar."
+  ru-RU: "Перед продолжением исправьте запрос исследования."

@@ -1,5 +1,5 @@
 id: foreman.feedback-release-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "工厂发布范围"
@@ -27,3 +27,10 @@ content:
     发布权限属于工厂维护范围
   en-US: |-
     Release permissions belong to factory maintenance.
+  ja-JP: "リリース権限は工場の保守管理に属します。"
+  ko-KR: "릴리스 권한은 공장 유지 관리에 속합니다."
+  fr-FR: "Les droits de publication relèvent de la maintenance de l’usine."
+  de-DE: "Freigaberechte gehören zur Fabrikwartung."
+  es-ES: "La publicación requiere permisos de mantenimiento de la fábrica."
+  pt-BR: "A publicação exige permissões de manutenção da fábrica."
+  ru-RU: "Права на выпуск относятся к обслуживанию фабрики."

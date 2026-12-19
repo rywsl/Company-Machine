@@ -1,5 +1,5 @@
 id: foreman.feedback-verification-required
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "故障验证关联"
@@ -27,3 +27,10 @@ content:
     请使用 business.run.retry 重试原故障，或在 debug 运行的 verificationFor 中关联原运行、工位和尝试编号
   en-US: |-
     Use business.run.retry for the original fault, or link the original run, UnitRun and attempt in verificationFor on a debug run.
+  ja-JP: "元の障害には business.run.retry を使うか、debug 実行の verificationFor に元の実行、UnitRun、試行を関連付けてください。"
+  ko-KR: "원래 장애는 business.run.retry 로 재시도하거나 debug 실행의 verificationFor 에 원래 실행, UnitRun, 시도를 연결하세요."
+  fr-FR: "Utilisez business.run.retry pour l’incident initial ou liez l’exécution, le UnitRun et la tentative d’origine dans verificationFor d’une exécution debug."
+  de-DE: "Für den ursprünglichen Fehler business.run.retry verwenden oder im Laufmodus debug den ursprünglichen Lauf, UnitRun und Versuch in verificationFor verknüpfen."
+  es-ES: "Usa business.run.retry para el fallo original o vincula la ejecución, UnitRun e intento originales en verificationFor de una ejecución debug."
+  pt-BR: "Use business.run.retry para a falha original ou vincule a execução, UnitRun e tentativa originais em verificationFor de uma execução debug."
+  ru-RU: "Для исходного сбоя используйте business.run.retry или укажите исходные запуск, UnitRun и попытку в verificationFor запуска в режиме debug."

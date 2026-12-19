@@ -1,5 +1,5 @@
 id: foreman.feedback-maintenance-write
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "维护写入权限"
@@ -27,3 +27,10 @@ content:
     当前轮次无维护写权限
   en-US: |-
     This turn has no maintenance write permission.
+  ja-JP: "このターンには保守用の書き込み権限がありません。"
+  ko-KR: "이번 턴에는 유지 관리 쓰기 권한이 없습니다."
+  fr-FR: "Ce tour ne permet pas l’écriture de maintenance."
+  de-DE: "Dieser Durchgang hat keine Schreibrechte für Wartungsarbeiten."
+  es-ES: "Este turno no tiene permiso de escritura de mantenimiento."
+  pt-BR: "Este turno não tem permissão de escrita para manutenção."
+  ru-RU: "В этом ходе нет прав на запись при обслуживании."

@@ -1,5 +1,5 @@
 id: foreman.feedback-gateway-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "共享网关权限"
@@ -27,3 +27,10 @@ content:
     共享应用端口由工厂级执行轮管理
   en-US: |-
     The shared application port is managed in a factory-level execution turn.
+  ja-JP: "共有アプリポートは工場レベルの実行ターンで管理します。"
+  ko-KR: "공유 앱 포트는 공장 수준의 실행 턴에서 관리합니다."
+  fr-FR: "Le port partagé se gère dans un tour d’exécution au niveau de l’usine."
+  de-DE: "Der gemeinsame App-Port wird in einem Ausführungsdurchgang auf Fabrikebene verwaltet."
+  es-ES: "El puerto compartido se gestiona en un turno de ejecución a nivel de fábrica."
+  pt-BR: "Gerencie a porta compartilhada em um turno de execução no nível da fábrica."
+  ru-RU: "Общий порт приложений настраивается в ходе выполнения на уровне фабрики."

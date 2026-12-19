@@ -7,23 +7,70 @@ locales:
     - capability.agent-operator
     - capability.agents
     - capability.error-mailbox
+    - capability.error-print
     - capability.error-signal
+    - capability.error-skill
+    - capability.error-skill-entry
+    - capability.error-skill-files
+    - capability.error-tool-busy
+    - capability.error-tool-forbidden
+    - capability.error-tool-unavailable
     - foreman.choice
     - foreman.contract
     - foreman.currentMessage
     - foreman.decisionState
+    - foreman.feedback-action-unavailable
+    - foreman.feedback-artifact-retired
+    - foreman.feedback-capability-name
+    - foreman.feedback-configuration-scope
+    - foreman.feedback-diagnostics
+    - foreman.feedback-experience-scope
+    - foreman.feedback-fault-ownership
+    - foreman.feedback-gateway-read
+    - foreman.feedback-gateway-scope
+    - foreman.feedback-gateway-write
+    - foreman.feedback-machine-scope
+    - foreman.feedback-maintenance-write
     - foreman.feedback-operation-scope
     - foreman.feedback-plan-read-only
+    - foreman.feedback-project-checkout
+    - foreman.feedback-project-publish
+    - foreman.feedback-project-register
     - foreman.feedback-question-answer
     - foreman.feedback-question-fields
+    - foreman.feedback-question-scope
     - foreman.feedback-rebuild-accepted
+    - foreman.feedback-rebuild-receipt
+    - foreman.feedback-release-commit
+    - foreman.feedback-release-scope
+    - foreman.feedback-research-cached-failure
+    - foreman.feedback-research-invalid
+    - foreman.feedback-research-policy
+    - foreman.feedback-research-read-only
+    - foreman.feedback-research-source
+    - foreman.feedback-research-transient
+    - foreman.feedback-resource-rebuild
     - foreman.feedback-result-scope
     - foreman.feedback-retry-accepted
+    - foreman.feedback-run-incompatible
+    - foreman.feedback-run-input-invalid
+    - foreman.feedback-run-inputs
     - foreman.feedback-run-mode
+    - foreman.feedback-run-parameters
+    - foreman.feedback-run-rebuild-scope
+    - foreman.feedback-run-required
     - foreman.feedback-run-retry-unavailable
     - foreman.feedback-run-scope
     - foreman.feedback-run-system
+    - foreman.feedback-run-unavailable
+    - foreman.feedback-run-unchanged
+    - foreman.feedback-run-unsafe
     - foreman.feedback-run-wait-unavailable
+    - foreman.feedback-signal-format
+    - foreman.feedback-signal-mismatch
+    - foreman.feedback-signal-scope
+    - foreman.feedback-verification-format
+    - foreman.feedback-verification-required
     - foreman.history
     - foreman.identity
     - foreman.planContract

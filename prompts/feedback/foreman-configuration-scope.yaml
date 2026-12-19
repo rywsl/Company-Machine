@@ -1,5 +1,5 @@
 id: foreman.feedback-configuration-scope
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "配置修复范围"
@@ -27,3 +27,10 @@ content:
     配置故障轮只能修复指定工位的 Harness 配置
   en-US: |-
     A configuration fault turn can repair only the designated Operator’s Harness configuration.
+  ja-JP: "設定障害のターンでは指定された Operator の Harness 設定だけを修復できます。"
+  ko-KR: "설정 장애 처리 턴에는 지정된 Operator의 Harness 설정만 수정할 수 있습니다."
+  fr-FR: "Ce tour de correction ne peut modifier que la configuration du Harness de l’Operator désigné."
+  de-DE: "Bei einem Konfigurationsfehler darf nur die Harness-Konfiguration des angegebenen Operator repariert werden."
+  es-ES: "En este turno de reparación solo puedes corregir el Harness del Operator designado."
+  pt-BR: "Neste turno de correção, altere apenas a configuração do Harness do Operator indicado."
+  ru-RU: "В ходе исправления конфигурации можно менять только настройки Harness указанного Operator."
