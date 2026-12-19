@@ -9,6 +9,7 @@ import type { BlobProvider } from "./providers";
 import { invokeBoundService, hostResult, type Invocation } from "./host-service";
 import { ExecutionLedger, type ExecutionStoreOptions } from "./execution-ledger";
 import { pureBudget } from "./execution-portability";
+import { restoredAllocations, reviewRestoredAllocation } from "./execution-restore";
 import {
   capacity, digest, executionId, executionProtocol, frameLimit, hash, heartbeatMs, localCapacity, record, requireExecution,
   requirements, terminal, type Allocation, type CallerGuard, type CheckpointContract, type ExecutionAuthority, type ExecutionSpec, type Owner,
@@ -359,7 +360,7 @@ export class ExecutionPlane {
         const tasks=(await this.ledger.tasks(url.searchParams.get("state")??undefined))
           .filter(t=>(!taskId||t.spec.taskId===taskId)&&(!runId||t.spec.runId===runId)
             &&(!resourceId||"execution:"+(t.waitingFor??t.authority?.hostId)===resourceId));
-        return json({items:group==="checkpoints"?tasks.flatMap(t=>t.checkpoint?[t.checkpoint]:[]):tasks});
+        return json({items:group==="checkpoints"?tasks.flatMap(t=>t.checkpoint?[t.checkpoint]:[]):await restoredAllocations(this.commands,tasks)});
       }
       if (request.method!=="POST") return json({code:"EXECUTION_METHOD"},405);
       const input=await body(request);
@@ -394,6 +395,10 @@ export class ExecutionPlane {
         return json(task);
       }
       if (group==="allocations"&&id&&action==="reconcile") {
+        if(input.reviewId!==undefined) {
+          requireExecution(this.commands,"EXECUTION_FENCED","请通过管理入口核对历史任务");
+          return json(await reviewRestoredAllocation(this.commands,this.options.blob,id,input));
+        }
         requireExecution(input.outcome==="not_applied"&&typeof input.evidenceRef==="string"&&input.evidenceRef.startsWith("cas://"));
         const proof=digest(input.evidenceRef.slice(6));
         requireExecution(await this.options.blob.head(proof),"TRANSFER_MISSING","没有可核对的恢复凭据");

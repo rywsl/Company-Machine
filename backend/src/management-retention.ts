@@ -117,6 +117,7 @@ export async function collectManagementRoots(db:Database,reader:Reader,auditing=
         for(const input of task.spec.inputs)roots.keep("execution",input);
         if(task.result)roots.keep("execution",task.result);
         if(task.reconciliation?.evidenceRef)roots.keep("evidence",task.reconciliation.evidenceRef);
+        if(task.restoreReview?.evidenceRef)roots.keep("evidence",task.restoreReview.evidenceRef);
         if(task.stopEvidence)roots.keep("evidence",task.stopEvidence);
         if(task.upload) {
           const upload=task.upload;

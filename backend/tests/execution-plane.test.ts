@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AsyncBusinessStore } from "../src/async-db";
+import { createBackup, restoreBackup, verifyBackup } from "../src/backup";
 import { LocalProvider } from "../src/legacy/sandbox";
 import { AuthoredMachineRuntime, asyncAuthoredMachineState, syncAuthoredMachineState } from "../src/authored-machine";
 import { SqliteStore } from "../src/db";
@@ -263,6 +264,72 @@ test("local startup and host resume wake queued checks without an unrelated requ
     expect(response?.status).toBe(200);
     expect(await finished("wake")).toMatchObject({attempt:1,state:"completed"});
   } finally {await plane.close();await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
+test("historical backups retire queued and active executions only after a fresh administrator review",{timeout:60_000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-historical-execution-"));
+  const source=join(root,"source"),backup=join(root,"backup"),restored=join(root,"restored");
+  const path=join(source,"factory.db"),store=new SqliteStore(path,path),db=managementDatabase(store);
+  const blob=new LocalBlobProvider(join(source,"cas"));
+  const commands=new CommandLedger(db);
+  try {
+    await commands.open();
+    const original=new ExecutionLedger({db,authorityEpoch:tx=>commands.authority(tx)});
+    await original.start();
+    for(const input of ["first","second"])await blob.put(canonicalBytes(input));
+    await original.submit(task("inflight"));
+    const previous=await enter(original,"inflight");
+    await original.submit(task("unassigned"));
+    await createBackup({root:source},backup);
+    await restoreBackup(backup,restored);
+    const restoredDb=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://"+join(restored,"factory.db")}));
+    const restoredBlob=new LocalBlobProvider(join(restored,"cas"));
+    const frozen=new CommandLedger(restoredDb);
+    const current=new CommandLedger(restoredDb);
+    const plane=new ExecutionPlane({db:restoredDb,root:restored,blob:restoredBlob,commands:current,authorityEpoch:tx=>current.authority(tx)});
+    try {
+      const before=await frozen.status();
+      expect(before.phase).toBe("frozen");
+      await frozen.activateNewAuthority(before.epoch,{oldWriterIsolated:true,continuityVerified:true});
+      await current.open();
+      await plane.start();
+      await plane.tick();
+      const api=async(path:string,body?:object)=>(await plane.admin(new Request("http://localhost/api/v1/allocations"+path,body?
+        {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)}:{})))!;
+      const rows=await (await api("?state=result_unknown")).json();
+      expect(rows.items).toHaveLength(2);
+      await expect(plane.ledger.transition(previous,"renew")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+      const history=()=>restoredDb.query("SELECT body FROM execution_allocations WHERE allocation_id=?").get(previous.allocationId);
+      const prior=await history();
+      const decisions=[];
+      for(const row of rows.items) {
+        const taskId=row.spec.taskId,route="/"+taskId+"/reconcile";
+        expect(row.reason).toBe("restore-review");
+        expect(row.reviewId).toMatch(/^sha256:/);
+        expect((await api("/"+taskId+"/resume",{})).status).toBe(409);
+        const decision={requestId:"confirm",reviewId:row.reviewId,stopped:true,outcome:taskId==="inflight"?"applied":"not_applied",
+          evidence:{reference:"review-1",conclusion:"The old runtime is stopped and its receipt was checked."}};
+        expect((await api(route,{...decision,stopped:false})).status).toBe(409);
+        expect((await api(route,{...decision,evidence:{}})).status).toBe(409);
+        expect((await api(route,{...decision,reviewId:hash("stale")})).status).toBe(409);
+        const result=await (await api(route,decision)).json();
+        expect(result).toMatchObject({taskId,state:"cancelled",action:taskId==="inflight"?"do_not_replay":"rebuild_required",replay:false});
+        expect(await restoredBlob.head(result.evidenceRef.slice(6))).toBeTruthy();
+        decisions.push(result);
+        expect((await (await api(route,decision)).json()).replay).toBe(true);
+        expect((await api(route,{...decision,requestId:"rival"})).status).toBe(409);
+        expect((await api("/"+taskId+"/resume",{})).status).toBe(409);
+      }
+      await plane.tick();
+      expect(await history()).toEqual(prior);
+      expect(await plane.ledger.tasks("cancelled")).toHaveLength(2);
+      const next=join(root,"reviewed");
+      await createBackup({root:restored},next);
+      expect((await verifyBackup(next)).ok).toBe(true);
+      await rm(restoredBlob.blobPath(decisions[0].evidenceRef.slice(6)));
+      await expect(createBackup({root:restored},join(root,"missing-proof"))).rejects.toThrow();
+    } finally {await plane.close();await restoredDb.close();}
+  } finally {await db.close();store.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
 });
 
 test("execution expiry and authority epochs fence old workers before retry or outcome review",async()=>{

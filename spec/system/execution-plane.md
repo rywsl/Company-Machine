@@ -8,6 +8,8 @@
 
 - 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
 - 实现：`backend/src/execution-native.ts#nativeHarnessApprovals`
+- 实现：`backend/src/execution-restore.ts#restoredAllocations`
+- 实现：`backend/src/execution-restore.ts#reviewRestoredAllocation`
 - 实现：`backend/src/execution-ledger.ts#nativeHarnessGrant`
 - 实现：`backend/src/execution-model.ts#rankHost`
 - 实现：`backend/src/execution-model.ts#allocationFits`
@@ -114,6 +116,7 @@
 31. HA 控制面的本机 Harness 登录通过独立的 `MAO_NODE_RESOURCES` 文件登记。设备仅公开资源 ID、范围、动作 `harness.login` 和策略摘要。登录原文与配置地址不得写入能力清单。远程节点不能登记该动作。管理员对报告的版本签发绑定后，消费方在同一事务内锁定主机与授权，核对控制面代次、主机、时效、角色、配置 ID、运行时、地址和当前文件。厂长全局登录只允许 `factory`，不占业务委托名额。Operator 登录只接受具体业务范围。主机排空、文件失效或绑定撤销后，拒绝新的登录使用。
 
 32. 原生 Registry Worker 使用 `login:worker:<agent_key>` 选择器和具体 Objective 范围，地址必须为空，运行时与包含版本的 Agent 键必须精确匹配。禁止复用 `factory` 范围或使用其他角色的登录。Objective ID 不参与主机业务空间名额计算。
+33. 历史恢复中带 `restore-review` 标记的待派发及在途执行全部保持隔离。新写入权威激活后，管理员通过分配查询获取绑定当前权威和完整任务记录的核对编号，通过原 `reconcile` 接口确认旧执行停止并提交证据。证据在 CAS 校验后纳入备份引用根。管理员命令事务只注销旧派发权，保留原分配历史。已生效的操作禁止重放，确证未生效也必须重新授权并创建新运行。无法证明旧分配身份、状态变化或仍在冻结时不得解除。
 
 ## 6. 错误
 
@@ -152,6 +155,7 @@
 - 验收：`backend/tests/execution-plane.test.ts#stale heartbeats cannot extend an allocation and a live worker adopts its sealed progress`
 - 验收：`backend/tests/execution-plane.test.ts#local startup and host resume wake queued checks without an unrelated request`
 - 验收：`backend/tests/execution-plane.test.ts#single-host checkpoint reconciliation cannot discard staged or late receipts or revive an earlier authority`
+- 验收：`backend/tests/execution-plane.test.ts#historical backups retire queued and active executions only after a fresh administrator review`
 
 - 验收：`backend/tests/execution-plane.test.ts#execution plane runs the same Bun machine locally and on three outbound WebSocket workers`
 - 验收：`backend/tests/execution-plane.test.ts#execution cache resumes verified chunks, checks ranges and never publishes a corrupt input`

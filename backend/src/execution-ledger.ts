@@ -1073,7 +1073,7 @@ export class ExecutionLedger {
     return this.write(async tx=>{
       await lockHost(tx,prior.authority!.hostId);
       const task=await getTask(tx.db,taskId,true);
-      authorize(task?.state==="result_unknown"&&task.hold&&task.authority?.allocationId===allocationId);
+      authorize(task?.state==="result_unknown"&&task.reason!=="restore-review"&&task.hold&&task.authority?.allocationId===allocationId);
       task.stopEvidence=evidenceRef;
       delete task.hold;
       await saveTask(tx,task);
@@ -1087,7 +1087,7 @@ export class ExecutionLedger {
     return this.write(async tx=>{
       const entry=await lockPlacement(tx,prior.spec,hostId);
       const task=await getTask(tx.db,taskId,true);
-      authorize(task&&task.state==="result_unknown"&&!task.hold&&task.authority?.allocationId===allocationId&&task.authority.hostId===hostId
+      authorize(task&&task.state==="result_unknown"&&task.reason!=="restore-review"&&!task.hold&&task.authority?.allocationId===allocationId&&task.authority.hostId===hostId
         &&task.authority.authorityEpoch===tx.epoch&&!task.provisionalReceipt&&!task.result
         &&task.checkpoint?.id===checkpointId&&!task.cancelRequested&&task.reason!=="cancel_after_start"&&await liveCaller(tx.db,task.spec));
       const grants=await matchingGrants(tx,hostId,task.spec);

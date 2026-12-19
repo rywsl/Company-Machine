@@ -166,6 +166,24 @@ export default function run({ input, resume }) {
 
 如果原分配已有暂存结果、迟到回执或属于旧管理权威代次，不可用 `not_applied` 直接恢复检查点。请先核对原尝试、产物和外部操作记录。中断的工位参阅[工位中断核对 API](cli.md#工位中断核对-api)。
 
+### 历史备份恢复后的任务
+
+恢复历史备份时，原队列和在途执行进入 `result_unknown`，原因是 `restore-review`。先隔离原写入端和执行进程，完成新管理权威的核验与激活。管理员通过 `GET /api/v1/allocations?state=result_unknown` 查询当前 `reviewId`。无法确定执行是否结束或原操作是否生效时，继续保留隔离。
+
+确认旧任务无法继续执行且已核实外部结果后，向 `POST /api/v1/allocations/{taskId}/reconcile` 提交核对记录。下例仅适用于服务方确认未生效的情况。请替换编号和证据，勿填写登录信息。
+
+```json
+{
+  "requestId": "historical-check-1",
+  "reviewId": "sha256:替换为本次查询返回的摘要",
+  "outcome": "not_applied",
+  "stopped": true,
+  "evidence": {"reference": "ticket-227", "conclusion": "原执行已停止，服务方核实未收到该操作"}
+}
+```
+
+已生效时选择 `applied`，收到 `do_not_replay` 后保留原回执，禁止再次提交。未生效时返回 `rebuild_required`，请核对主机、账号、资源和业务授权后创建新运行。两种结果都会注销旧派发，保留分配历史。网络中断重发时复用原请求编号和内容。若核对编号失效，重新查询并检查是否出现新的执行证据。
+
 ## 为纯计算 Machine 指定备选主机
 
 普通 Machine 仍只使用原绑定主机。只有审核过的无副作用 Bun 程序才适合跨主机执行。请确认源码、输入、正式状态和检查点都可以交给每台备选主机。原生子进程使用本机系统账号，标记 `pure` 不能限制其文件或网络访问。

@@ -110,6 +110,7 @@ export type Allocation = {
   authority?:ExecutionAuthority; expiresAt?:number; devices?:string[]; result?:string;
   checkpoint?:Checkpoint; reason?:string; waitingFor?:string; priorityUntil?:number;
   reconciliation?:{allocationId:string;checkpointId?:string;evidenceRef:string;confirmedAt:number};
+  restoreReview?:{reviewId:string;outcome:"applied"|"not_applied";action:"rebuild_required"|"do_not_replay";evidenceRef:string;reviewedAt:number};
   provisionalReceipt?:{allocationId:string;digest:string;receivedAt:number};
 };
 export type Checkpoint = {
