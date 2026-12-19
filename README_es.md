@@ -6,7 +6,7 @@ Convierte un proyecto en un proceso repetible. Describe el objetivo a Foreman y 
 
 ## Primera ejecución
 
-En Windows, macOS o Linux, ejecuta este comando con Bun 1.4.5 desde la raíz del repositorio. Al arrancar por primera vez, MAO descarga las dependencias que faltan y compila la aplicación web si hace falta.
+En Windows, macOS o Linux, ejecuta este comando con Bun 1.4.5 desde la raíz del repositorio. Si falta la aplicación web precompilada, MAO instala las dependencias de compilación y la genera. El controlador solo se necesita al iniciar el navegador integrado.
 
 ```bash
 bun start

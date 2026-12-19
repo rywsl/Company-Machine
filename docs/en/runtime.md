@@ -11,7 +11,7 @@ Build and start the service at the repository root using [the first-run guide](g
 
 ## Container runtimes
 
-New factories default to local Bun execution. Run `bun start` in a writable checkout. It installs missing locked runtime packages and initializes local storage. Set `BUN_CONFIG_REGISTRY` before launch to select a package mirror.
+New factories default to local Bun execution. Run `bun start` in a writable checkout. Startup initializes local storage without installing the browser driver. Set `BUN_CONFIG_REGISTRY` before launch to select a package mirror.
 
 In Settings, choose the local host, Podman or Kiri and save the runtime. This choice overrides the initial `MAO_CONTAINER_RUNTIME` value of `local`, `podman` or `kiri`. Newly started source Machines, web Machines and Registry workstations use the saved runtime. Running apps stay where they are.
 
@@ -29,7 +29,7 @@ MAO reuses local Codex and Claude executables and installed ACP adapters. It fet
 
 The managed DeepSeek adapter runs optional PTC programs in a separate Bun process. It supports `per-call`, `persistent-in-memory`, and `vm-script` without a Node.js installation. Execution fails if the selected file sandbox is unavailable. Full access grants the program the current OS user's permissions. Bun periodically checks growth in resident memory. Set hard limits through the container or OS when required.
 
-The built-in browser has separate settings and always runs on the MAO host. The workbench, research sessions and browser Machines share this browser. MAO reuses local Chrome or Chromium with isolated profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. Otherwise MAO can install Chrome for Testing independently. `MAO_CHROME_CFT_VERSION` selects the download version. Check package availability, OS libraries and sandbox support on Linux.
+The built-in browser has separate settings and always runs on the MAO host. The workbench, research sessions and browser Machines share this browser. When the built-in browser first starts, MAO reuses the pinned version of `rebrowser-puppeteer-core` if available. Otherwise, Bun installs it on demand. MAO reuses local Chrome or Chromium with isolated profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. Otherwise MAO can install Chrome for Testing independently. `MAO_CHROME_CFT_VERSION` selects the download version. Check package availability, OS libraries and sandbox support on Linux.
 
 MAO periodically checks open Operator tabs without refreshing pages or extending sign-in. In `browser.session.list`, `health` reports a fresh check and `lastCheck` shows the most recent background result. A reachable page can still require sign-in. When `recoverable=true`, call `browser.session.observe` with the existing `sessionId` to reopen the registered entry in the same dedicated account. Request a new authorization only when sign-in or renewed confirmation is required. Save progress and stop if the site restricts access.
 

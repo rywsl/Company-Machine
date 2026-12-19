@@ -12,7 +12,7 @@ From the repository root, use Bun (the [manifest](package.json) pins 1.4.5).
 bun start
 ```
 
-Leave the server running and open [the Web App](http://127.0.0.1:3000/). The default factory lives in `.factory`. New factories run locally. Startup installs the locked dependencies and initializes local storage. Use trusted projects because tasks run with your OS account permissions. Choose a Harness and sign in or supply an API key. To use containers, choose Podman or Kiri under Settings. Provider usage may incur charges.
+Leave the server running and open [the Web App](http://127.0.0.1:3000/). The default factory lives in `.factory`. New factories run locally. Startup initializes local storage. MAO installs the browser driver on demand when you first launch the built-in browser. Use trusted projects because tasks run with your OS account permissions. Choose a Harness and sign in or supply an API key. To use containers, choose Podman or Kiri under Settings. Provider usage may incur charges.
 
 If MAO opens in Simplified Chinese, select **MAO → 设置 → 界面语言 → English**. To use English for future Foreman and Operator turns, also select **Prompt language → English**.
 

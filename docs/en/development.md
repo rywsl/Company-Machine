@@ -26,7 +26,7 @@ Use the [prompt evaluation guide](prompt-evaluation.md) to trace YAML resources 
 
 ## Local acceptance
 
-Run `bun run verify:local` with an isolated home and a Bun-only PATH. Add `--install` to include cold dependency installation and real HTTP checks for both control planes. The Windows, macOS and Linux workflow uses `bun run verify:local --install --chrome`. This also requires a real browser to pass profile isolation, version and print checks. It downloads Chrome if needed. Verify the external model and login separately.
+Run `bun run verify:local` with an isolated home and a Bun-only PATH. Add `--install` to run HTTP checks against both control planes in a clean release copy and verify that startup leaves the browser driver uninstalled. The Windows, macOS and Linux workflow uses `bun run verify:local --install --chrome`. This also requires a real browser to pass profile isolation, version and print checks. The browser test installs the driver and Chrome as needed. Verify the external model and login separately.
 
 Only the Linux browser check exposes the system utilities used by the Chrome launcher (`readlink`, `dirname`, `mkdir`, `touch` and `cat`). Both environments check that Node, npm, npx, Git and container tools remain unavailable.
 

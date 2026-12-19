@@ -101,7 +101,7 @@ The built-in browser prefers installed **Google Chrome or Chromium** and never d
 
 - Optionally set `MAO_CHROME_EXECUTABLE` to the browser executable and `MAO_CHROME_MAJOR` to require a specific major version. By default MAO detects the actual browser version. The control plane validates the actual version and reports a clear error when it differs.
 - Without a configured installation, the existing installer downloads Chrome for Testing and keeps the install progress in the browser settings. The GeoIP lookup selects `https://cdn.npmmirror.com/binaries/chrome-for-testing` for mainland China and `https://storage.googleapis.com/chrome-for-testing-public` elsewhere. Override with `MAO_CHROME_DOWNLOAD_MIRROR`; pin a version with `MAO_CHROME_CFT_VERSION`, or force the region with `MAO_GEOIP_COUNTRY`.
-- `rebrowser-puppeteer-core` is a browser-control dependency only; it does not download a browser. The browser host runs on Bun, not Node.
+- Control-plane startup skips browser driver installation. On first browser launch, MAO reuses a working copy of the pinned `rebrowser-puppeteer-core` package if available, including one supplied by the deployment. Otherwise, Bun installs the driver on demand. The browser host runs on Bun. Chrome installation remains separate.
 - Ordinary browser tabs run headless with a normal desktop User-Agent and virtual screen, so the workbench does not open a visible Chrome window. Only an explicit authorization handoff opens a headed Chrome window when a display is available. A container without a display keeps the headless path for authorization too.
 
 ## Registry rollout continuation

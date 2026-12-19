@@ -12,7 +12,7 @@ Use Bun 1.4.5 as specified in the [manifest](../../package.json). Run these comm
 bun start
 ```
 
-The first launch installs missing runtime packages over the network. If the bundled Web build is missing, Bun installs build dependencies and compiles it too. Use a writable directory. New factories default to local execution without a container engine.
+If the bundled Web build is missing, Bun installs the build dependencies and compiles the Web App. MAO installs the browser driver on demand when you first launch the built-in browser. Use a writable directory. New factories default to local execution without a container engine.
 
 Keep the server running and open [the Web App](http://127.0.0.1:3000/). In another terminal, check the default local factory from the same directory with the same environment.
 

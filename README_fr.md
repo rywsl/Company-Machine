@@ -6,7 +6,7 @@ Transformez un projet en processus reproductible. Décrivez le résultat à Fore
 
 ## Première exécution
 
-Sous Windows, macOS ou Linux, exécutez cette commande avec Bun 1.4.5 à la racine du dépôt. Au premier démarrage, MAO télécharge les dépendances manquantes et compile au besoin l’application web.
+Sous Windows, macOS ou Linux, exécutez cette commande avec Bun 1.4.5 à la racine du dépôt. Si la version précompilée de l’application web manque, MAO installe les dépendances de compilation et génère l’application. Le pilote du navigateur est nécessaire uniquement au lancement du navigateur intégré.
 
 ```bash
 bun start
