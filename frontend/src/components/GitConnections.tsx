@@ -6,10 +6,10 @@ import { post } from "./ForemanSessions";
 
 const base = "/api/v1/git/";
 const methods = { public: "HTTPS", token: "Personal Access Token", manager: "Git Credential Manager",
-  "ssh-agent": "SSH Agent", "github-app": "GitHub App", "gitlab-oauth": "GitLab OAuth" };
+  "ssh-agent": "SSH Agent", "deploy-key": "Deploy Key", "github-app": "GitHub App", "gitlab-oauth": "GitLab OAuth" };
 type Login = keyof typeof methods;
 type HostChoice = {hostId:string; name:string; scope:string; resourceId:string; version:number; branch:string;
-  action:"git.fetch"|"git.push";login:"manager"|"ssh-agent"};
+  action:"git.fetch"|"git.push";login:"manager"|"ssh-agent"|"deploy-key"};
 type HostTarget = Omit<HostChoice,"name"|"version"|"login"> & {expectedVersion:number};
 type Repo = { repoId: string; hostBindings?:HostChoice[]; remote?: { url: string; account: string; login: Login; write: boolean; expiresAt: number;
   authorization?: string; autoFetchMinutes: number; hostBinding?: HostTarget }; tokens: { id: string; write: boolean; expiresAt: number }[] };
@@ -22,7 +22,7 @@ export function gitHostKey(option:HostChoice|HostTarget) {
 
 export function gitGrant(form: FormData, login: Login, host?:HostChoice) {
   const key = (name: string) => String(form.get(name) ?? "").trim();
-  if(host) return {url:key("url"),login:host.login,account:key("account"),write:host.action==="git.push",
+  if(host) return {...(host.login!=="deploy-key"&&{url:key("url"),account:key("account")}),login:host.login,write:host.action==="git.push",
     ttlSeconds:Number(form.get("hours"))*3600,autoFetchMinutes:host.action==="git.fetch"?Number(form.get("interval")):0,
     hostBinding:{resourceId:host.resourceId,scope:host.scope,expectedVersion:host.version,branch:host.branch}};
   return { url: key("url"), login, write: login !== "public" && form.get("access") === "write",
@@ -51,7 +51,7 @@ export function GitConnections({locale}: { locale: Locale }) {
   const target = selection??(remote?.hostBinding?gitHostKey(remote.hostBinding):"local");
   const host = choices.find(entry=>gitHostKey(entry)===target);
   const unavailable = target!=="local"&&!host;
-  const login = host?.login??localLogin;
+  const login = host?.login??(unavailable&&remote?.login==="deploy-key"?"deploy-key":localLogin);
   const permission = (action:HostChoice["action"]) => tr(locale,action==="git.fetch"?"拉取":"推送");
   const access = (write:boolean) => tr(locale,write?"读写":"只读");
   useEffect(()=>{
@@ -102,7 +102,7 @@ export function GitConnections({locale}: { locale: Locale }) {
       {repo && <div key={id} className="control-entry">
         <code>{window.location.origin}/git/{id}.git</code>
         {remote && <>
-          <p>{remote.url} · {remote.account} · {methods[remote.login]}</p>
+          <p>{remote.login==="deploy-key"?remote.hostBinding?.resourceId:<>{remote.url} · {remote.account}</>} · {methods[remote.login]}</p>
           <small>{remote.hostBinding && <>{tr(locale,"执行位置")} · {remote.hostBinding.hostId} · {remote.hostBinding.branch} · </>}
             {tr(locale,"允许动作")} · {remote.hostBinding?permission(remote.hostBinding.action):access(remote.write)} · {tr(locale,"有效期至 {0}",new Date(remote.expiresAt).toLocaleString(locale))}
             {remote.authorization && " · "+tr(locale,remote.authorization==="ready"?"已授权":"待处理")}</small>
@@ -112,7 +112,7 @@ export function GitConnections({locale}: { locale: Locale }) {
             {remote.login==="github-app" && <button type="button" className="text-button" disabled={busy}
               onClick={()=>void act("authorize")}>{tr(locale,"确认")}</button>}
             <button type="button" className="text-button" disabled={busy}
-              onClick={()=>{if(window.confirm(tr(locale,"取消授权")+" · "+remote.url))void act("disconnect");}}>{tr(locale,"取消授权")}</button>
+              onClick={()=>{if(window.confirm(tr(locale,"取消授权")+" · "+(remote.url||remote.hostBinding?.resourceId||id)))void act("disconnect");}}>{tr(locale,"取消授权")}</button>
           </div>
         </>}
         {link && <a href={link} target="_blank" rel="noopener noreferrer">GitLab OAuth · {tr(locale,"等待你确认登录")}</a>}
@@ -121,7 +121,7 @@ export function GitConnections({locale}: { locale: Locale }) {
           const form = e.currentTarget;
           if(unavailable)return;
           const input = gitGrant(new FormData(form),login,host);
-          if(remote&&!window.confirm(tr(locale,"保存绑定")+" · "+id+" → "+input.url)) return;
+          if(remote&&!window.confirm(tr(locale,"保存绑定")+" · "+id+" → "+(input.url||host?.resourceId||id))) return;
           for(const key of ["privateKey","token"]) {
             const field=form.elements.namedItem(key) as HTMLInputElement|null;
             if(field)field.value="";
@@ -134,17 +134,17 @@ export function GitConnections({locale}: { locale: Locale }) {
                 <option value="local">{tr(locale,"本机")}</option>
                 {unavailable&&<option disabled value={target}>{tr(locale,"不可用")}</option>}
                 {choices.map(row=><option key={gitHostKey(row)} value={gitHostKey(row)}>
-                  {row.name} · {row.branch} · {permission(row.action)} · {row.resourceId}
+                  {row.name} · {row.branch} · {permission(row.action)} · {row.resourceId}{row.login==="deploy-key"&&" · Deploy Key"}
                 </option>)}
               </select></label>}
-            <label className="config-field"><span>{tr(locale,"服务地址")}</span>
-              <input required name="url" type="url" defaultValue={remote?.url} placeholder={login==="ssh-agent"?"ssh://git@example.org/org/repo.git":"https://example.org/org/repo.git"} /></label>
+            {login!=="deploy-key"&&<label className="config-field"><span>{tr(locale,"服务地址")}</span>
+              <input required name="url" type="url" defaultValue={remote?.url} placeholder={login==="ssh-agent"?"ssh://git@example.org/org/repo.git":"https://example.org/org/repo.git"} /></label>}
             <label className="config-field"><span>{tr(locale,"凭据来源")}</span>
               <select value={login} disabled={target!=="local"} onChange={e=>setLogin(e.target.value as Login)}>
-                {Object.entries(methods).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+                {Object.entries(methods).filter(([value])=>value!=="deploy-key"||target!=="local"&&login===value).map(([value,label])=><option key={value} value={value}>{label}</option>)}
               </select></label>
             {login!=="public" && <>
-              <label className="config-field"><span>{tr(locale,"账号")}</span><input key={target} name="account" defaultValue={remote?.hostBinding&&target===gitHostKey(remote.hostBinding)?remote.account:undefined} required /></label>
+              {login!=="deploy-key"&&<label className="config-field"><span>{tr(locale,"账号")}</span><input key={target} name="account" defaultValue={remote?.hostBinding&&target===gitHostKey(remote.hostBinding)?remote.account:undefined} required /></label>}
               <label className="config-field"><span>{tr(locale,"允许动作")}</span>{host?<span>{permission(host.action)}</span>:<select name="access">
                 <option value="read">{access(false)}</option><option value="write">{access(true)}</option></select>}</label>
             </>}

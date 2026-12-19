@@ -77,7 +77,7 @@
 
 既有 `git.json` 中省略 `action` 的记录仅允许检查分支。需要传输代码时，在登录主机上分别登记 `git.fetch` 或 `git.push`，并填写 `repoId`、`branch` 和业务范围。主机能力报告只公开选择授权所需的仓库标识、分支和登录方式，账号及仓库地址留在本机配置中。
 
-1. 在管理机和执行主机上准备 Git。只在执行主机登录 Git Credential Manager，或准备已加载的 SSH Agent 和受信任的远端主机密钥。先配对主机，取得实际主机编号。
+1. 在管理机和执行主机上准备 Git。先配对主机，取得实际主机编号。在执行主机上准备 Deploy Key、已加载的 SSH Agent 或 Git Credential Manager 登录。SSH 连接需提前核对并信任远端主机密钥。
 2. 在执行节点身份目录的 `git.json` 中登记下例并重启节点。请替换示例值。需要推送时另建一条资源记录，设置独立资源编号及 `"action": "git.push"`。每条授权只覆盖一个分支和一种动作。
 
 ```json
@@ -88,7 +88,7 @@
     "scope": "business-1",
     "repoId": "orders",
     "account": "git",
-    "login": "ssh-agent",
+    "login": "deploy-key",
     "url": "ssh://git@example.org/team/orders.git",
     "branch": "main",
     "action": "git.fetch"
@@ -96,16 +96,14 @@
 }
 ```
 
-3. 在管理端按资源登记授权。选择该主机的仓库连接时，管理员独立填写同一账号和规范化地址。连接保存后，管理员可以查看填写的账号和地址。私钥、凭据助手和 SSH Agent 留在原主机。设置错误时，节点会在访问远端前拒绝请求。
-4. 通过 API 配置时，从 `GET /api/v1/git/repositories` 的 `hostBindings` 选择所需资源。把其中的 `version` 作为 `expectedVersion`，向 `POST /api/v1/git/connect` 提交下例。
+3. 在管理端按资源登记授权。打开“Git 连接”，在“执行位置”里选择对应的主机、分支和动作。示例中节点只使用本机的 `git-keys/orders.key`，管理端无需填写账号、地址或密钥。
+4. 通过 API 配置时，从 `GET /api/v1/git/repositories` 的 `hostBindings` 选择所需资源。把其中的 `version` 作为 `expectedVersion`，向 `POST /api/v1/git/connect` 提交下例。Deploy Key 连接禁止提交账号、地址、私钥或文件路径。
 
 ```json
 {
   "repoId": "orders",
   "requestId": "connect-orders-001",
-  "account": "git",
-  "login": "ssh-agent",
-  "url": "ssh://git@example.org/team/orders.git",
+  "login": "deploy-key",
   "write": false,
   "hostBinding": {
     "resourceId": "orders-reader",
@@ -115,6 +113,8 @@
   }
 }
 ```
+
+如果使用 SSH Agent 或 Git Credential Manager，将节点策略和连接中的 `login` 同时设为 `ssh-agent` 或 `manager`。管理员还需在连接中填写与主机策略一致的 `account` 和 `url`，前者使用 SSH 地址，后者使用 HTTPS 地址。连接保存后管理员可以查看所填的账号和地址。私钥、凭据助手和 SSH Agent 留在原主机。
 
 拉取只更新 `refs/remotes/origin/main`。导入时带上 `tracking: true`。需要推送时改用对应的写授权，设置 `write: true` 并关闭自动拉取。每个仓库同一时间使用一个连接。推送须显式指定目标分支、已批准的提交号 `oid` 和远端当前提交号 `expectedRemoteOid`，新分支的预期提交号填 null。主机传输所选分支可达的对象包，单包上限为 128 MiB。节点在后续传输准备时清理超过一小时的暂存文件。
 

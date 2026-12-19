@@ -1,6 +1,6 @@
 import { test,expect } from "bun:test";
 import { generateKeyPairSync,randomBytes } from "node:crypto";
-import { mkdir,mkdtemp,rm,writeFile } from "node:fs/promises";
+import { mkdir,mkdtemp,realpath,rm,writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { viewerWebSocket } from "../src/browser-socket";
@@ -66,8 +66,11 @@ test("Deploy Key registration stays local and rotation or cross-repository reuse
   } finally {await rm(root,{recursive:true,force:true,maxRetries:4});}
 });
 
-test("paired Git host transfers only the approved branch and reconciles a lost push reply after reconnect",{timeout:300_000},async()=>{
-  const root=await mkdtemp(join(tmpdir(),"mao-host-git-")),folder=join(root,"worker"),bare=join(root,"bare");
+test("paired Git host transfers only the approved branch and reconciles a lost push reply after reconnect",{timeout:300_000},()=>pairedTransfer("manager"));
+test("paired Deploy Key fetch and push use owner targets and reconcile without transmitting private identity",{timeout:300_000},()=>pairedTransfer("deploy-key"));
+
+async function pairedTransfer(login:"manager"|"deploy-key"){
+  const root=await realpath(await mkdtemp(join(tmpdir(),"mao-host-git-"))),folder=join(root,"worker"),bare=join(root,"bare");
   const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
   const blob=new LocalBlobProvider(join(root,"cas"));
   const ledger=new CommandLedger(db);
@@ -79,7 +82,9 @@ test("paired Git host transfers only the approved branch and reconciles a lost p
     if(new URL(request.url).pathname==="/api/node/v1/socket")return plane.upgrade(request,listener);
     return plane.node(request);
   }});
-  const url="https://example.invalid/team/orders.git",login="manager",account="git-test-user",repoId="orders",branch="main",scope="biz";
+  const account="git-test-user",repoId="orders",branch="main",scope="biz";
+  const deploy=login==="deploy-key",secret=fixtureKey(),keyPath=join(folder,"git-keys",repoId+".key");
+  const url=deploy?"ssh://git-test-user@example.invalid/team/orders.git":"https://example.invalid/team/orders.git";
   const send=async(op:string,data:Record<string,unknown>={})=>{
     const request=new Request("http://localhost/api/v1/git/"+op,{method:"POST",headers:{"content-type":"application/json"},
       body:JSON.stringify({repoId,requestId:randomUuid(),...data})});
@@ -93,8 +98,13 @@ test("paired Git host transfers only the approved branch and reconciles a lost p
   let drop=false;
   const network:GitNetwork=async(git,args,env,signal)=>{
     expect(args).toContain(url);
-    expect(env.GIT_CONFIG_VALUE_1).toBe(account);
-    expect(env.GCM_INTERACTIVE).toBe("never");
+    if(deploy) {
+      expect(env).toEqual(deployGitEnv(keyPath));
+      expect(JSON.stringify([args,env])).not.toContain(secret);
+    } else {
+      expect(env.GIT_CONFIG_VALUE_1).toBe(account);
+      expect(env.GCM_INTERACTIVE).toBe("never");
+    }
     calls.push(args[0]);
     // The test transport replaces just the approved origin. No credential helper or external service is invoked.
     const output=await git.run(args.map(v=>v===url?bare:v),{signal,env:{GIT_ALLOW_PROTOCOL:"file"}});
@@ -124,6 +134,10 @@ test("paired Git host transfers only the approved branch and reconciles a lost p
     await plane.ledger.hostAction(hostId,"approve");
     const rule={hostId,url,branch,scope,repoId,account,login,enabled:true};
     const policy={reader:{...rule,action:"git.fetch"},writer:{...rule,action:"git.push"}};
+    if(deploy) {
+      await mkdir(join(folder,"git-keys"),{mode:0o700});
+      await writeFile(keyPath,secret,{mode:0o600});
+    }
     await Bun.write(join(folder,"git.json"),JSON.stringify(policy));
     await node.start();
     const host=(await plane.ledger.hosts()).find(h=>h.hostId===hostId)!;
@@ -135,9 +149,12 @@ test("paired Git host transfers only the approved branch and reconciles a lost p
     expect(repository.hostBindings).toHaveLength(2);
     for(const secret of ["ownerVersion",url,account])expect(JSON.stringify(repository)).not.toContain(secret);
     const bind=(resourceId:string)=>({resourceId,scope,expectedVersion:1,branch});
-    const read={url,login,account,hostBinding:bind("reader")};
-    const write={url,login,account,write:true,hostBinding:bind("writer")};
-    for(const invalid of [{write:true},{login:"token",token:"fake"},{hostBinding:{...read.hostBinding,scope:"other"}},
+    const connection=deploy?{login}:{login,account,url};
+    const read={...connection,hostBinding:bind("reader")};
+    const write={...connection,write:true,hostBinding:bind("writer")};
+    if(deploy)for(const override of [{url},{account},{keyPath},{privateKey:"invalid"},{token:"no"},{hostBinding:undefined}])
+      expect((await send("connect",{...read,...override})).code).toBe("GIT_HOST_GRANT_INVALID");
+    for(const invalid of [{write:true},{login:"token",token:"fake",account,url:"https://example.invalid/team/orders.git"},{hostBinding:{...read.hostBinding,scope:"other"}},
       {hostBinding:{...read.hostBinding,branch:"other"}},{hostBinding:{...read.hostBinding,expectedVersion:2}}]){
       expect((await send("connect",{...read,...invalid})).code).toBe("GIT_HOST_GRANT_INVALID");
     }
@@ -208,8 +225,14 @@ test("paired Git host transfers only the approved branch and reconciles a lost p
     expect((await send("push",last)).code).toBe("GIT_HOST_GRANT_INVALID");
     expect(calls.filter(c=>c==="push")).toHaveLength(2);
     expect(JSON.stringify(await db.query("SELECT body FROM execution_tasks").all())).not.toContain(account);
+    if(deploy){
+      const persisted=JSON.stringify([await list(),await db.query("SELECT * FROM management_git_repositories").all(),
+        await db.query("SELECT * FROM execution_tasks").all(),await db.query("SELECT * FROM execution_hosts").all(),
+        await db.query("SELECT * FROM management_intents").all()]);
+      for(const item of [keyPath,secret,"PRIVATE KEY","git-keys",url,account])expect(persisted).not.toContain(item);
+    }
   } finally {
     await node.close();server.stop(true);await plane.close();await db.close();
     await rm(root,{recursive:true,force:true,maxRetries:4});
   }
-});
+}

@@ -31,6 +31,7 @@
 - 实现：`backend/src/git-delivery.ts#deliverGitPush`
 - 实现：`backend/src/host-git.ts#approvedGit`
 - 实现：`backend/src/host-git-deploy.ts#deployIdentity`
+- 实现：`backend/src/host-git-deploy.ts#deployGitEnv`
 - 实现：`backend/src/owner-resources.ts#OwnerResources`
 - 实现：`backend/src/host-git-protocol.ts#liveGitConnection`
 - 实现：`backend/src/git-host-transfer.ts#transferGit`
@@ -124,6 +125,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/git-gateway.test.ts#Git push preflight leaves no dispatch record and reconciles only provable descendants`
 - 验收：`backend/tests/host-git.test.ts#paired Git host transfers only the approved branch and reconciles a lost push reply after reconnect`
 - 验收：`backend/tests/host-git.test.ts#Deploy Key registration stays local and rotation or cross-repository reuse revokes the approval`
+- 验收：`backend/tests/host-git.test.ts#paired Deploy Key fetch and push use owner targets and reconcile without transmitting private identity`
 
 - 验收：`backend/tests/machine-development.test.ts#resource trees reuse immutable files, preserve sparse paths and verify all referenced objects`
 - 验收：`backend/tests/machine-development.test.ts#resource tree replacements require explicit leaf deletes and preserve executable mode across sparse edits`
