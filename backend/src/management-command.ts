@@ -210,9 +210,9 @@ export class CommandLedger {
     });
   }
 
-  async claimEffect(id:string,spec:EffectSpec,authorize:(db:DB)=>Promise<void>,ttl=60_000):Promise<EffectClaim> {
+  async claimEffect(id:string,spec:EffectSpec,authorize:(db:DB)=>Promise<void>,ttl=60_000,transaction?:DB):Promise<EffectClaim> {
     await this.open();
-    return writeTransaction(this.db,async db=>{
+    const claim=async (db:DB)=>{
       const active=await this.authority(db);
       await authorize(db);
       const item=await db.query(`SELECT * FROM management_effects WHERE effect_id=?${lockSuffix(db)}`).get(id);
@@ -225,7 +225,8 @@ export class CommandLedger {
         .run(expiresAt,now,id,item.fence);
       if (!updated.changes) rejectManagement("MANAGEMENT_EFFECT_NOT_DISPATCHABLE");
       return {effectId:id,epoch:active,fence:Number(item.fence)+1,expiresAt};
-    });
+    };
+    return transaction ? claim(transaction) : writeTransaction(this.db,claim);
   }
 
   async finishEffect(claim:EffectClaim, state:"confirmed"|"failed"|"uncertain",receipt?:string) {

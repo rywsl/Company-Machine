@@ -47,7 +47,7 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 若接收端断开且响应无法确认，投递失败详情显示 `result_unknown`。先查看 `GET /api/v1/effects`，按投递 ID 和对端事件号核对。
 正常切换仅在确认事务连续、旧写端已隔离后接管从未领取的待发动作。新管理端在实际发送前再次核对权限。已领取且没有回执的动作进入待核对状态。
 
-在待办中核对外部操作，或先用 `GET /api/v1/effects?state=uncertain` 获取待核对项。对 Webhook 投递，管理员向 `POST /api/v1/effects/{effectId}/reconcile` 提交 requestId、state（confirmed 或 failed）、target、specHash、fence 与 evidence（reference、conclusion）。系统把操作标识、目标、载荷摘要、执行令牌和人工结论封存到 CAS，并校验摘要。人工结论需要依据接收方实际记录，系统无法代替接收方核实事实。确认未生效后仍须显式重试。Git 推送使用 `POST /api/v1/git/reconcile` 查询远端，不接受手工确认。
+在待办中核对外部操作，或先用 `GET /api/v1/effects?state=uncertain` 获取待核对项。对 Webhook 投递，管理员向 `POST /api/v1/effects/{effectId}/reconcile` 提交 requestId、state（confirmed 或 failed）、target、specHash、fence 与 evidence（reference、conclusion）。系统把操作标识、目标、载荷摘要、执行令牌和人工结论封存到 CAS，并校验摘要。人工结论需要依据接收方实际记录，系统无法代替接收方核实事实。确认未生效后仍须显式重试。Git 推送使用 `POST /api/v1/git/reconcile` 查询远端，不接受手工确认。若分支已继续推进，先拉取远端历史，再核对目标提交是否仍在该分支的历史中。若连续迁移已取消从未领取的旧推送，核对远端后使用新的 requestId 和 `retryCancelled`（旧 effectId）重新申请同一推送。历史备份恢复后无法推断备份之后是否发生了推送，仍需核对远端。
 核对前不会再次发送同一投递。仅凭超时或管理员希望重试，无法推断对端是否已生效。
 
 ## 备份与恢复

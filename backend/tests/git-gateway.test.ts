@@ -67,6 +67,59 @@ test("Git repository grants are independently scoped, revocable and separate fro
   } finally {await close();}
 });
 
+test("Git push preflight leaves no dispatch record and reconciles only provable descendants",async()=>{
+  const {send,db,ledger,close}=await fixture();
+  try {
+    await send("repositories");
+    await send("connect",{url:"https://example.invalid/org/repo.git",login:"token",account:"owner",token:"synthetic",write:true});
+    const before="a".repeat(40),target="b".repeat(40),later="c".repeat(40),other="d".repeat(40);
+    await db.query("UPDATE management_git_repositories SET refs_json=? WHERE repo_id=?").run(JSON.stringify({"refs/heads/main":target}),"orders");
+    const repo=await loadRepository(db,"orders");
+    let remote=other,sends=0,checks=0;
+    const run=(op:"push"|"reconcile",args:Record<string,unknown>,requestId=randomUuid())=>
+      deliverGitPush(ledger,repo,repo.remote!,op,requestId,args,async()=>{},{
+        observe:async()=>{checks++;return remote;},
+        includes:async(a,b)=>a===before && b===target || a===target && b===later,
+        send:async()=>{
+          sends++;
+          expect(await db.query("SELECT fence,state FROM management_effects WHERE operation='git.push' AND state='dispatching'").get())
+            .toMatchObject({fence:1,state:"dispatching"});
+          throw Error("lost reply");
+        }
+      });
+    const data={oid:target,expectedRemoteOid:before};
+    await expect(run("push",data)).rejects.toHaveProperty("code","GIT_REF_MOVED");
+    await expect(run("push",{...data,expectedRemoteOid:other})).rejects.toHaveProperty("code","GIT_REF_MOVED");
+    expect(await db.query("SELECT * FROM management_effects WHERE operation='git.push'").all()).toHaveLength(0);
+    expect(sends).toBe(0);
+    remote=before;
+    const result=await run("push",data);
+    expect(result.status).toBe("uncertain");
+    const effectId=result.effectId;
+    await expect(run("push",{...data,retryCancelled:effectId})).rejects.toHaveProperty("code","GIT_RESULT_UNKNOWN");
+    remote=other;
+    await expect(run("reconcile",{effectId})).rejects.toHaveProperty("code","GIT_RESULT_UNKNOWN");
+    remote=later;
+    expect(await run("reconcile",{effectId},"review")).toMatchObject({oid:target,status:"confirmed"});
+    const observed=checks;
+    remote=other;
+    expect(await run("reconcile",{effectId},"review")).toMatchObject({oid:target,status:"confirmed"});
+    expect((await run("push",data)).status).toBe("confirmed");
+    expect(checks).toBe(observed);
+    expect(sends).toBe(1);
+    expect(await db.query("SELECT result_ref FROM management_effects WHERE effect_id=?").get(effectId)).toMatchObject({result_ref:later});
+    // A verified continuous migration may cancel a never-claimed legacy intent.
+    await db.query("UPDATE management_effects SET state='cancelled',fence=0,result_ref=NULL WHERE effect_id=?").run(effectId);
+    expect((await run("push",data)).status).toBe("cancelled");
+    remote=before;
+    const resumed=await run("push",{...data,retryCancelled:effectId});
+    expect(resumed.effectId).not.toBe(effectId);
+    expect(sends).toBe(2);
+    expect((await run("push",{...data,retryCancelled:effectId})).status).toBe("uncertain");
+    expect(sends).toBe(2);
+  }finally{await close();}
+});
+
 test("uncertain Git pushes survive login rotation and prevent competing sends until the target ref is confirmed",async()=>{
   const {send,db,ledger,close}=await fixture();
   try {
