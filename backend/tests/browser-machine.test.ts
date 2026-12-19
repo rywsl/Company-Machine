@@ -637,6 +637,67 @@ test("only a direct dedicated Operator grant can restore its missing root tab fo
   } finally { store.close(); }
 });
 
+test("cold Operator observation waits for the committed document and stops on timeout, revocation or redirect", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  const clock = new FakeClock();
+  try {
+    const system = store.createBusinessSystem({name:"Dormant grant"});
+    const project = store.createIntake({name:"Console", business_system_id:system.id, skip_default_units:true});
+    const unit = store.createBusinessUnit({id:"cold-operator",businessSystemId:system.id,projectId:project.id,
+      kind:"operator",name:"Reader",status:"ready",metadata:{}});
+    const sessionId = "cold-session";
+    const config = {mode:"web",projectId:project.id,signalId:sessionId,accountId:"profile",name:"CONSOLE",entry:origin+"/start"};
+    store.db.query(`INSERT INTO operator_foreman_signals
+      (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,source,dedupe_key,status,created_at,updated_at)
+      VALUES (?,'earlier','attempt',?,?,?,'resource_request','blocking','Sign in','resource_dispatch',?,'resolved',?,?)`)
+      .run(sessionId,unit.id,system.id,project.id,sessionId,unit.updatedAt,unit.updatedAt);
+    store.db.query(`INSERT INTO browser_authorizations (id,status,config,tab_id,expires,next_poll,poll_seconds,detail)
+      VALUES (?,'applied',?,'confirmed',?,0,5,'confirmed-by-admin')`).run(sessionId,JSON.stringify(config),unit.updatedAt);
+    store.db.query(`INSERT INTO business_resource_grants (unit_id,binding_name,kind,resource_id,updated_at)
+      VALUES (?,?,'browser_account','profile',?)`).run(unit.id,config.name,unit.updatedAt);
+    const { browser, tabs, clicks } = pageFixture();
+    const tab = {id:"confirmed",url:config.entry,title:"Ready"};
+    tabs.set(tab.id,tab);
+    const caller = {unitId:unit.id,unitRunId:"attempt",runId:"run",businessSystemId:system.id};
+    const runtime = new BrowserMachineRuntime(store.db,browser,clock);
+    const observe = () => runtime.operatorSession("browser.session.observe",{sessionId},caller,async () => true);
+    let live = false, probes = 0, snapshots = 0;
+    browser.hasLiveAuthorizationTab = async () => live;
+    const perform = browser.perform;
+    browser.perform = async (...args) => {
+      snapshots++;
+      if (probes < 2) throw new FactoryError("BROWSER_ORIGIN_NOT_GRANTED","The document is still blank");
+      return perform(...args);
+    };
+    browser.observe = async (_,id,condition,scope) => {
+      expect(id).toBe(tab.id);
+      expect(condition?.origin).toBe(origin);
+      expect(scope?.origins).toEqual([origin]);
+      // The Chrome target already advertises the destination while the document is blank.
+      return {...tab,matches:++probes >= 2};
+    };
+    expect(await observe()).toMatchObject({page:{title:"Ready"}});
+    expect([probes,snapshots]).toEqual([2,1]);
+    live = true;
+    await observe();
+    expect([probes,snapshots]).toEqual([2,2]);
+    live = false;
+    const start = clock.monotonic();
+    browser.observe = async () => ({...tab,matches:false});
+    await expect(observe()).rejects.toHaveProperty("code","BROWSER_SESSION_LOADING");
+    expect(clock.monotonic()-start).toBeGreaterThanOrEqual(3);
+    expect(clock.monotonic()-start).toBeLessThan(3.2);
+    browser.observe = async () => { throw new FactoryError("BROWSER_ORIGIN_NOT_GRANTED","Redirected"); };
+    await expect(observe()).rejects.toHaveProperty("code","BROWSER_ORIGIN_NOT_GRANTED");
+    browser.observe = async () => {
+      store.db.query("UPDATE business_resource_grants SET revoked_at=? WHERE unit_id=?").run(unit.updatedAt,unit.id);
+      return {...tab,matches:true};
+    };
+    await expect(observe()).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    expect([snapshots,clicks()]).toEqual([2,0]);
+  } finally { store.close(); }
+});
+
 test("Operator uses a manually confirmed business tab without a verification selector", async () => {
   const store = new SqliteStore(":memory:", ":memory:");
   try {

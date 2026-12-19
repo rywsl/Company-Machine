@@ -30,7 +30,7 @@ type Step =
 type Recipe = { steps: Step[]; verify: BrowserCondition };
 type Definition = { accountId: string; entryUrl: string; access: "system" | "factory"; usage?: string };
 type Publication = Definition & { projectId: string; name: string; recipe?: Recipe };
-type Browser = Pick<ManagedBrowser, "hasAccount" | "openTab" | "incarnation" | "claim" | "release" | "perform" | "observe" | "tabs" | "subscribe" | "watchLogin"> & Partial<Pick<ManagedBrowser,"visualSource" | "sessionHealth" | "lastSessionCheck">>;
+type Browser = Pick<ManagedBrowser, "hasAccount" | "openTab" | "incarnation" | "claim" | "release" | "perform" | "observe" | "tabs" | "subscribe" | "watchLogin"> & Partial<Pick<ManagedBrowser,"visualSource" | "sessionHealth" | "lastSessionCheck" | "hasLiveAuthorizationTab">>;
 type Context = {
   machine: BusinessUnit;
   vision?: AttemptBrowserVision;
@@ -441,6 +441,8 @@ export class BrowserMachineRuntime {
     };
     await check();
     if (op === "browser.session.capabilities" || op === "browser.capabilities") return browserCapabilities(this.browser as ManagedBrowser, "browser.session");
+    const observing = op === "browser.session.observe";
+    const cold = observing && await this.browser.hasLiveAuthorizationTab?.(accountId,tabId) === false;
     let onGrantedOrigin = false;
     let tabMissing = false;
     let loading = false;
@@ -452,17 +454,22 @@ export class BrowserMachineRuntime {
       if ((error as {code?:string}).code !== "BROWSER_TAB_MISSING") throw error;
       tabMissing = true;
     }
-    if ((tabMissing || loading) && entry && op === "browser.session.observe") {
+    if (tabMissing && entry && observing) {
       // Only a read can recreate the dedicated original slot. Never replay an action on a fresh document.
       await check();
-      if (tabMissing) await this.browser.openTab(accountId,entry,tabId);
+      await this.browser.openTab(accountId,entry,tabId);
+      tabMissing = false;
+      loading = true;
+    }
+    // Chrome can report the saved target URL while the document is still about:blank.
+    // Probe the document itself before the first snapshot, without reloading or retrying actions.
+    if (observing && ((cold && onGrantedOrigin) || (loading && (cold || entry)))) {
       const deadline = this.clock.monotonic() + 3;
       for (;;) {
         await check();
-        const page = await this.browser.observe(accountId,tabId);
-        if (page.url !== "about:blank") {
-          onGrantedOrigin = new URL(page.url).origin === origin;
-          tabMissing = false;
+        const page = await this.browser.observe(accountId,tabId,{origin},{origins:[origin]});
+        if (page.matches && new URL(page.url).origin === origin) {
+          onGrantedOrigin = true;
           break;
         }
         if (this.clock.monotonic() >= deadline) throw failed("BROWSER_SESSION_LOADING", "原授权页面仍在加载，稍后重试观察。");

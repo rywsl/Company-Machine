@@ -99,6 +99,8 @@ Qwen Code 厂长可使用本配置保存的 API Key。默认通过 `OPENAI_API_K
 
 浏览器启用后，MAO 定期只读检查已打开的工位授权页面，不会刷新网站或延长登录期限。`browser.session.list` 的 `health` 显示本次检查，`lastCheck` 显示最近一次后台检查。页面可达仍需核对登录状态。工位专属账号的原标签丢失且 `recoverable=true` 时，用原 `sessionId` 执行 `browser.session.observe`，平台会在同一账号中重新打开已登记的入口。仅在页面确实要求登录或授权范围需要重新确认时申请授权。遇到站点限制时保留进度并停止。
 
+浏览器重启后，首次观察会等待原标签页的实际文档加载到获准站点。若收到 `BROWSER_SESSION_LOADING`，请稍后在同一会话重新观察，无需因此重新扫码。平台不会重放之前的点击或输入。
+
 申请示例为 `{"name":"SEARCH_BROWSER","entry":"https://example.org/login","purpose":"读取搜索结果"}`。请将地址替换为实际站点的 HTTPS 登录页，移除查询参数和片段。授权后，会话单步和批量填写使用 `{"type":"fill","selector":"#search","text":"示例"}`，也兼容 `value`。Machine 配方使用 `input` 指定输入字段名。邮箱返回 `available` 时使用返回的 `sessionId` 继续操作。该会话仍提示登录时，带上 `reauthorize: true` 和新 `requestId` 重新申请。若还需绑定特定 Machine，请附上 `machineId`。工位技能支持根目录 `SKILL.md`，同一目录中的文件名不能仅靠大小写区分。
 
 普通资源申请会在厂长本轮结束时核对绑定。若申请仍未解决，请核对申请中的资源名、工位与授权状态，再重试原待办。运行启动时已确定交付用的主 Machine。若已换成新 ID，需按新架构重建运行，使用旧名称绑定新 Machine 无法恢复原任务。
