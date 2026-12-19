@@ -32,3 +32,10 @@ content:
     交付物须符合 outputGate 的 kind 和必选暂存文件路径，输入及血缘须引用当前业务系统物料。
   en-US: |-
     Deliverables must match the outputGate kind and required staged file paths. Inputs and lineage must reference materials from the current business system.
+  ja-JP: "納品物は outputGate の種類と必須のステージングファイルパスに一致させる。入力と来歴は現在の業務システムの素材を参照する。"
+  ko-KR: "납품물은 outputGate 유형 및 필수 스테이징 파일 경로와 일치해야 한다. 입력과 계보는 현재 업무 시스템의 소재를 참조해야 한다."
+  fr-FR: "Les livrables doivent respecter le type outputGate et les chemins de fichiers préparés exigés. Les entrées et la traçabilité doivent référencer les matériaux du système métier actuel."
+  de-DE: "Lieferungen müssen dem Typ von outputGate und den geforderten Pfaden bereitgestellter Dateien entsprechen. Eingaben und Herkunft müssen auf Materialien des aktuellen Geschäftssystems verweisen."
+  es-ES: "Las entregas deben coincidir con el tipo de outputGate y las rutas requeridas de los archivos preparados. Las entradas y el linaje deben referirse a materiales del sistema de negocio actual."
+  pt-BR: "As entregas devem corresponder ao tipo de outputGate e aos caminhos obrigatórios dos arquivos preparados. As entradas e a linhagem devem referenciar materiais do sistema de negócios atual."
+  ru-RU: "Результаты должны соответствовать типу outputGate и требуемым путям подготовленных файлов. Входы и сведения о происхождении должны ссылаться на материалы текущей бизнес-системы."
