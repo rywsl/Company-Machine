@@ -18,6 +18,8 @@
 - 实现：`backend/src/chrome-session.ts#ChromeSession`
 - 实现：`backend/src/managed-browser.ts#ManagedBrowser`
 - 实现：`backend/src/managed-browser-page.ts#browserPageAction`
+- 实现：`backend/src/host-browser.ts#executeHostBrowser`
+- 实现：`backend/src/host-browser.ts#checkBrowserMarker`
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
 - 实现：`backend/src/operator-print.ts#operatorPrintChrome`
 - 实现：`backend/src/browser-machine.ts#BrowserMachineRuntime`
@@ -119,11 +121,17 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 交互式浏览器在校验动作和取得必要的标签页租约后登记工位、尝试和调用摘要。非法批次在执行前拒绝，不创建待核对调用。执行中断后按该次调用归属核对外部结果。
 
+远程执行节点仅在本机登记和有效的 `browser.check` 授权同时存在时检查已登记的 MAO 浏览器账号。执行主机自行指定准确的 HTTPS 地址、账号和可见标记，管理请求不得传递这些参数。检查只在本机专用账号目录启动已安装的 Chrome，打开目标页、确认标记后关闭，返回值只包含状态。仅完整页面地址一致、无验证挑战且唯一标记的可见文字匹配时报告 `verified`。缺少本机档案报告 `missing`，证据不足或浏览器不可用报告 `unknown`。
+
 ## 6. 错误
 
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/host-browser.test.ts#host browser checks require owner approval and allow neither arbitrary targets nor page data in results`
+- 验收：`backend/tests/host-browser.test.ts#a browser health request crosses the node channel without disclosing the local account or target`
+- 验收：`backend/tests/host-browser.test.ts#real managed Chrome verifies the exact visible owner marker and rejects URL variants on a synthetic page`
 
 - 验收：`backend/tests/browser-authorization.test.ts#applied web health rules stay scoped and independent of authorization on both stores`
 

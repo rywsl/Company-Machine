@@ -159,3 +159,23 @@ export default function run({ input, resume }) {
 ### 离线上传验收
 
 在仓库根目录运行 `bun --no-env-file tools/verify-execution-upload.ts 44`，可用 352 MiB 的合成文件快速验证上传。运行 `bun --no-env-file tools/verify-execution-upload.ts 1280` 则生成 10 GiB 文件，需要 `output` 所在磁盘至少 42 GiB 可用。脚本仅使用临时目录、内存 SQLite、回环 HTTP 和 WebSocket，不访问生产服务。测试在管理端保存分块之后模拟 10 次确认丢失，要求单次任务内完成续传、重复分块为零、仅封存一次且全部内容摘要一致。脚本退出时清理本次测试目录。此项只验证传输协议，跨网络 TLS 和真实异地主机需要另外验证。
+
+## 检查指定浏览器账号
+
+仅在设备所有者主动登记后启用。节点读取其身份目录中的 `browser.json`，以资源 ID 为键。每条记录须指定登记主机、业务空间、现有 MAO 浏览器账号、规范的完整 HTTPS 网址和仅该账号登录后才可见的标记。示例使用虚构账号。
+
+```json
+{
+  "browser:shop": {
+    "hostId": "host-01",
+    "scope": "studio",
+    "accountId": "shop",
+    "target": "https://example.test/dashboard",
+    "marker": { "selector": "#owner", "text": "示例店铺" }
+  }
+}
+```
+
+该节点仅使用其身份目录下 `browser/` 中已有的专用 MAO 档案。不要把个人 Chrome 目录、正在由其他进程使用的档案或任何密钥写入配置。检查会使用本机 Chrome 打开指定页面，按需准备浏览器驱动。请仅选择打开即只读的页面。网址不能带查询参数、片段或登录信息。标记使用单个元素 ID 和精确的可见文字。检查时不执行登录或交互操作。
+
+登记后启动节点，在管理端为同一资源建立 `kind` 为 `browser`、`action` 为 `browser.check` 的限时授权。向 `POST /api/v1/resource-bindings/browser:shop/check` 提交 `{"scope":"studio","requestId":"check-01","expectedVersion":1}`，请按实际绑定填写版本。使用新的请求 ID 发起新的检查。结果仅含 `state`。标记匹配为 `verified`，缺少本机账号档案为 `missing`，页面跳转、遇到验证、标记不符或浏览器不可用时为 `unknown`。这项检查无法证明账号具备特定业务操作权限。

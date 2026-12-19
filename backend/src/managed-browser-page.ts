@@ -6,7 +6,7 @@ import {
   sanitizeCaptchaScan, type CaptchaScan,
 } from "./browser-captcha";
 
-export type BrowserCondition = { origin: string; pathPrefix?: string; selector?: string; text?: string; exactText?: boolean };
+export type BrowserCondition = { origin: string; pathPrefix?: string; exactUrl?: string; selector?: string; text?: string; exactText?: boolean };
 export type BrowserCheckedState = boolean | "mixed";
 export type BrowserDocumentCheck = (frame: { url: string; urlFragment?: string; loaderId: string }) => Promise<void>;
 export type CardControl = { id: string; name: string; role?: "button" | "link" | "tab" | "checkbox" | "radio"; selector?: string; expectedChecked?: BrowserCheckedState };
@@ -390,6 +390,8 @@ async function inspectPage(
   if (origins && !origins.includes("*") && !origins.includes(location.origin)) return { ...result, failure: "origin" };
   const captcha = await scanCaptcha({ patterns, settleMs, gateTexts, deep: action.type === "captcha" && action.deep === true });
   if (action.type === "captcha") return { ...result, captcha: captcha as never };
+  if (action.type==="probe"&&action.condition.exactUrl!==undefined
+      &&(captcha.found||location.href!==action.condition.exactUrl)) return {...result,matches:false};
   if (captcha.found && action.type !== "probe" && !allowChallenge) {
     return { ...result, captcha: captcha as never, failure: "captcha" };
   }
@@ -496,6 +498,10 @@ async function inspectPage(
   if (action.type === "probe" || action.type === "waitFor") {
     const text = action.type === "probe" ? action.condition.text : action.text;
     const exact = action.type === "probe" && action.condition.exactText;
+    if (action.type==="probe"&&action.condition.exactUrl!==undefined) {
+      if (location.href!==action.condition.exactUrl||matches.length!==1||matches[0].closest(privateField)
+        ||matches[0].querySelector(privateField)) return {...result,matches:false};
+    }
     const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
     return { ...result, matches: matches.some(element => text === undefined
       || (exact ? normalize(textOf(element)) === normalize(text) : textOf(element).trim().includes(text))) };
