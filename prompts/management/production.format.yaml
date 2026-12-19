@@ -1,5 +1,5 @@
 id: management.production.format
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 生产请求引用格式
@@ -29,3 +29,10 @@ content:
     实体 ID 用字母或数字开头，可含 . _ : @ - 。物料引用可用 material://source/1、artifact://captured/1 或业务引用，禁止本地路径及秘密引用。
   en-US: |-
     Start entity IDs with a letter or digit. They may include . _ : @ - . Use material://source/1, artifact://captured/1 or another business reference for materials. Local paths and secret references are forbidden.
+  ja-JP: "エンティティ ID は英数字で始め、. _ : @ - も使用できます。素材には material://source/1、artifact://captured/1 などの業務参照を使用し、ローカルパスやシークレット参照は禁止です。"
+  ko-KR: "엔터티 ID는 문자나 숫자로 시작하고 . _ : @ - 를 포함할 수 있습니다. 자재에는 material://source/1, artifact://captured/1 등 업무 참조를 사용하세요. 로컬 경로와 비밀 값 참조는 금지됩니다."
+  fr-FR: "Les ID commencent par une lettre ou un chiffre et peuvent contenir . _ : @ - . Pour les ressources, utilisez material://source/1, artifact://captured/1 ou une référence métier. Chemins locaux et références de secrets interdits."
+  de-DE: "Entitäts-IDs beginnen mit einem Buchstaben oder einer Ziffer und dürfen . _ : @ - enthalten. Material über material://source/1, artifact://captured/1 oder andere Geschäftsreferenzen angeben. Lokale Pfade und Geheimnisverweise sind verboten."
+  es-ES: "Los ID empiezan por una letra o cifra y admiten . _ : @ - . Para materiales usa material://source/1, artifact://captured/1 u otra referencia de negocio. Se prohíben las rutas locales y referencias a secretos."
+  pt-BR: "Os IDs começam com letra ou número e aceitam . _ : @ - . Para materiais, use material://source/1, artifact://captured/1 ou outra referência de negócio. Caminhos locais e referências a segredos são proibidos."
+  ru-RU: "ID объекта начинается с буквы или цифры и допускает . _ : @ - . Для материалов используйте material://source/1, artifact://captured/1 или другую бизнес-ссылку. Локальные пути и ссылки на секреты запрещены."

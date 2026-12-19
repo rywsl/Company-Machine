@@ -1,5 +1,5 @@
 id: operator.invalid-login
-version: 1
+version: 2
 metadata:
   role: operator
   name: "登录申请格式修正"
@@ -27,3 +27,10 @@ content:
     browser.authorization.request 参数 {{field}} 无效。请提供资源标识 name、无查询参数的 HTTPS 登录页 entry 和用途 purpose。账号与工位由平台确定。
   en-US: |-
     Invalid browser.authorization.request field {{field}}. Supply resource name, HTTPS login entry without query parameters and purpose. The platform selects the account and Operator.
+  ja-JP: "browser.authorization.request の {{field}} が無効です。リソース名 name、クエリ引数のない HTTPS ログイン先 entry、用途 purpose を指定してください。アカウントと Operator はプラットフォームが選択します。"
+  ko-KR: "browser.authorization.request 의 {{field}} 필드가 잘못되었습니다. 리소스 name, 쿼리 매개변수가 없는 HTTPS 로그인 entry, 용도 purpose 를 제공하세요. 계정과 Operator는 플랫폼이 선택합니다."
+  fr-FR: "Champ {{field}} incorrect dans browser.authorization.request. Indiquez la ressource name, l’adresse HTTPS de connexion entry sans paramètres de requête et l’usage purpose. La plateforme choisit le compte et l’Operator."
+  de-DE: "Ungültiges Feld {{field}} in browser.authorization.request. Geben Sie den Ressourcennamen name, die HTTPS-Anmeldeseite entry ohne Abfrageparameter und den Zweck purpose an. Die Plattform wählt Konto und Operator."
+  es-ES: "Campo {{field}} no válido en browser.authorization.request. Indica el nombre del recurso name, el acceso HTTPS entry sin parámetros de consulta y la finalidad purpose. La plataforma elige la cuenta y el Operator."
+  pt-BR: "Campo {{field}} inválido em browser.authorization.request. Informe o nome do recurso em name, a página de login HTTPS sem parâmetros de consulta em entry e o uso em purpose. A plataforma escolhe a conta e o Operator."
+  ru-RU: "Неверное поле {{field}} в browser.authorization.request. Укажите имя ресурса name, HTTPS-страницу входа entry без параметров запроса и назначение purpose. Аккаунт и Operator выбирает платформа."

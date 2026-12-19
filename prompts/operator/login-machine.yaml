@@ -1,5 +1,5 @@
 id: operator.login-machine
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "登录申请附带的 Machine 绑定"
@@ -27,3 +27,10 @@ content:
     浏览器授权卡由平台处理。请核实 Machine {{machineId}} 已发布，使用 business.resource.resolve 绑定 kind=machine，name 和 resourceId 均为该 Machine ID。
   en-US: |-
     The platform handles the browser authorization card. Confirm Machine {{machineId}} is published, then bind kind=machine via business.resource.resolve using its Machine ID for both name and resourceId.
+  ja-JP: "ブラウザ認証カードはプラットフォームが処理します。Machine {{machineId}} が公開済みか確認後、business.resource.resolve で kind=machine を関連付け、name と resourceId に同じ Machine ID を指定します。"
+  ko-KR: "브라우저 인증 카드는 플랫폼이 처리합니다. Machine {{machineId}} 게시 여부를 확인하고 business.resource.resolve 로 kind=machine 을 연결하세요. name 과 resourceId 에 동일한 Machine ID를 넣으세요."
+  fr-FR: "La plateforme gère la carte d’autorisation du navigateur. Vérifiez la publication de la Machine {{machineId}}, puis liez kind=machine via business.resource.resolve en donnant son ID à name et resourceId."
+  de-DE: "Die Plattform verwaltet die Browserfreigabe. Prüfen Sie die Veröffentlichung der Machine {{machineId}}. Binden Sie dann kind=machine über business.resource.resolve mit derselben Machine-ID für name und resourceId."
+  es-ES: "La plataforma gestiona la tarjeta de autorización del navegador. Verifica que la Machine {{machineId}} esté publicada y vincula kind=machine con business.resource.resolve usando su ID tanto en name como en resourceId."
+  pt-BR: "A plataforma gerencia o cartão de autorização do navegador. Confirme a publicação da Machine {{machineId}} e vincule kind=machine via business.resource.resolve usando o ID da Machine em name e resourceId."
+  ru-RU: "Карточку авторизации браузера обрабатывает платформа. Проверьте публикацию Machine {{machineId}}, затем привяжите kind=machine через business.resource.resolve, указав ID Machine в name и resourceId."

@@ -1,5 +1,5 @@
 id: management.browser.authorization.already-requested
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 授权卡已发送
@@ -29,3 +29,10 @@ content:
     本次申请已有浏览器授权卡。等待用户登录，单独处理所需的 Machine。
   en-US: |-
     This request already has a browser authorization card. Wait for the user to sign in and handle any required Machine separately.
+  ja-JP: "この申請にはすでにブラウザ認証カードがあります。ユーザーのログインを待ち、必要な Machine は別に処理してください。"
+  ko-KR: "이 요청에는 이미 브라우저 인증 카드가 있습니다. 사용자가 로그인할 때까지 기다리고 필요한 Machine은 별도로 처리하세요."
+  fr-FR: "Cette demande a déjà une carte d’autorisation du navigateur. Attendez la connexion de l’utilisateur et traitez séparément toute Machine nécessaire."
+  de-DE: "Für diese Anfrage besteht bereits eine Browserfreigabekarte. Warten Sie auf die Benutzeranmeldung und bearbeiten Sie benötigte Machines separat."
+  es-ES: "Esta solicitud ya tiene una tarjeta de autorización del navegador. Espera a que el usuario inicie sesión y gestiona por separado cualquier Machine necesaria."
+  pt-BR: "Já existe um cartão de autorização do navegador para esta solicitação. Aguarde o login do usuário e trate separadamente as Machines necessárias."
+  ru-RU: "Для этого запроса уже есть карточка авторизации браузера. Дождитесь входа пользователя и отдельно обработайте нужную Machine."

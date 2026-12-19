@@ -1,5 +1,5 @@
 id: shared.continue
-version: 1
+version: 2
 metadata:
   role: shared
   name: "截断后续写"
@@ -27,3 +27,10 @@ content:
     请从中断处继续回复。保留已完成的工作，核实回执，不要重复外部操作。
   en-US: |-
     Continue your interrupted response from where it stopped. Preserve completed work. Check receipts and do not repeat external actions.
+  ja-JP: "中断した箇所から回答を続けてください。完了済みの作業を維持し、受領記録を確認して外部操作の重複を避けてください。"
+  ko-KR: "중단된 지점부터 응답을 계속하세요. 완료한 작업을 유지하고 증빙을 확인하며 외부 작업을 반복하지 마세요."
+  fr-FR: "Reprenez votre réponse au point d’interruption. Conservez le travail accompli, vérifiez les reçus et ne répétez pas les actions externes."
+  de-DE: "Setzen Sie Ihre Antwort an der Unterbrechung fort. Bewahren Sie erledigte Arbeit, prüfen Sie Belege und wiederholen Sie keine externen Aktionen."
+  es-ES: "Continúa la respuesta donde se interrumpió. Conserva el trabajo hecho, comprueba los recibos y no repitas acciones externas."
+  pt-BR: "Continue a resposta de onde parou. Preserve o trabalho concluído, confira os recibos e não repita ações externas."
+  ru-RU: "Продолжите ответ с места прерывания. Сохраните выполненную работу, проверьте квитанции и не повторяйте внешние действия."

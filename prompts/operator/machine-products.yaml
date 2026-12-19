@@ -1,5 +1,5 @@
 id: operator.machine-products
-version: 1
+version: 2
 metadata:
   role: operator
   name: "主机缺少产物能力"
@@ -27,3 +27,10 @@ content:
     无法交付 {{missing}}。请发布能返回这些产物的自编 Machine，核对工具的 productKinds 和主 Machine 绑定。
   en-US: |-
     cannot deliver {{missing}}. Publish a code Machine able to produce these outputs. Check tool productKinds and the primary Machine binding.
+  ja-JP: "{{missing}} を納品できません。これらの出力を生成できるコード実装の Machine を公開し、ツールの productKinds と主 Machine の関連付けを確認してください。"
+  ko-KR: "{{missing}} 납품 불가. 이 결과물을 생성할 코드 기반 Machine을 게시하고 도구의 productKinds 와 기본 Machine 바인딩을 확인하세요."
+  fr-FR: "ne peut pas livrer {{missing}}. Publiez une Machine programmée pour produire ces sorties. Vérifiez productKinds de l’outil et la liaison de la Machine principale."
+  de-DE: "{{missing}} kann nicht geliefert werden. Veröffentlichen Sie eine programmierte Machine für diese Ausgaben. Prüfen Sie productKinds des Werkzeugs und die Bindung der primären Machine."
+  es-ES: "no puede entregar {{missing}}. Publica una Machine con código que genere estas salidas. Revisa productKinds de la herramienta y el vínculo de la Machine principal."
+  pt-BR: "não pode entregar {{missing}}. Publique uma Machine com código capaz de gerar essas saídas. Confira productKinds da ferramenta e o vínculo da Machine principal."
+  ru-RU: "не может предоставить {{missing}}. Опубликуйте программную Machine, которая создаёт эти результаты. Проверьте productKinds инструмента и привязку основной Machine."

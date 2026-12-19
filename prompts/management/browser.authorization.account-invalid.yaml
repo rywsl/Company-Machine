@@ -1,5 +1,5 @@
 id: management.browser.authorization.account-invalid
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 浏览器账号参数无效
@@ -29,3 +29,10 @@ content:
     请检查 accountId 和 accountName 的格式。
   en-US: |-
     Check the formats of accountId and accountName.
+  ja-JP: "accountId と accountName の形式を確認してください。"
+  ko-KR: "accountId 및 accountName 형식을 확인하세요."
+  fr-FR: "Vérifiez le format de accountId et accountName."
+  de-DE: "Format von accountId und accountName prüfen."
+  es-ES: "Comprueba los formatos de accountId y accountName."
+  pt-BR: "Confira os formatos de accountId e accountName."
+  ru-RU: "Проверьте форматы accountId и accountName."

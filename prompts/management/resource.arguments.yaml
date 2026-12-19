@@ -1,5 +1,5 @@
 id: management.resource.arguments
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 绑定资源参数无效
@@ -29,3 +29,10 @@ content:
     使用原申请的 name 和 signalId。绑定已有资源时沿用 factory.resources 返回的 kind，将匹配项的 items[].id 填入 resourceId。缺少网页登录账号且尚无授权卡时使用 browser.authorization.start，request_human 只申请密钥。
   en-US: |-
     Use name and signalId from the original request. To bind an existing resource, keep kind from factory.resources and copy the matching items[].id into resourceId. Use browser.authorization.start for missing web logins only when there is no existing card. request_human only requests a secret.
+  ja-JP: "元の申請の name と signalId を使います。既存のリソースには factory.resources の kind を保ち、該当する items[].id を resourceId に指定します。Web ログインがなく既存カードもない場合のみ browser.authorization.start を使用します。request_human はシークレット申請専用です。"
+  ko-KR: "원래 요청의 name 과 signalId 를 사용하세요. 기존 리소스는 factory.resources 의 kind 를 유지하고 일치하는 items[].id 를 resourceId 에 넣으세요. 웹 로그인이 필요하고 기존 카드가 없을 때만 browser.authorization.start 를 사용하세요. request_human 은 비밀 값 요청 전용입니다."
+  fr-FR: "Utilisez name et signalId de la demande initiale. Pour une ressource existante, gardez le kind de factory.resources et copiez le bon items[].id dans resourceId. Utilisez browser.authorization.start uniquement si la connexion web et la carte manquent. request_human ne demande qu’un secret."
+  de-DE: "Verwenden Sie name und signalId der ursprünglichen Anfrage. Für vorhandene Ressourcen kind aus factory.resources beibehalten und passendes items[].id nach resourceId kopieren. browser.authorization.start nur bei fehlender Webanmeldung ohne vorhandene Karte nutzen. request_human fordert nur ein Geheimnis an."
+  es-ES: "Usa name y signalId de la solicitud original. Para recursos existentes conserva el kind de factory.resources y copia el items[].id correspondiente en resourceId. Usa browser.authorization.start solo si faltan el acceso web y la tarjeta. request_human solo solicita secretos."
+  pt-BR: "Use name e signalId da solicitação original. Para recursos existentes, preserve o kind de factory.resources e copie o items[].id correspondente para resourceId. Use browser.authorization.start apenas se faltarem o login web e o cartão. request_human só solicita segredos."
+  ru-RU: "Используйте name и signalId исходного запроса. Для существующего ресурса сохраните kind из factory.resources и скопируйте нужный items[].id в resourceId. Вызывайте browser.authorization.start только при отсутствии входа на сайт и карточки. request_human запрашивает только секрет."

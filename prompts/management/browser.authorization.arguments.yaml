@@ -1,5 +1,5 @@
 id: management.browser.authorization.arguments
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 登录授权参数无效
@@ -29,3 +29,10 @@ content:
     扫码和普通网页登录请使用 mode=web，提供 entry 和原申请的 name，新账号还需 accountName。pkce 与 device 需 clientId、authorizeUrl、tokenUrl。
   en-US: |-
     For QR or ordinary web login, use mode=web, provide entry and the original request's name, and include accountName for a new account. pkce and device require clientId, authorizeUrl and tokenUrl.
+  ja-JP: "QR コードまたは通常の Web ログインには mode=web を使い、entry と元の申請の name、新規アカウントには accountName も指定します。pkce と device には clientId、authorizeUrl、tokenUrl が必要です。"
+  ko-KR: "QR 또는 일반 웹 로그인은 mode=web 으로 설정하고 entry 와 원래 요청의 name 을 제공하세요. 새 계정에는 accountName 도 필요합니다. pkce 및 device 에는 clientId, authorizeUrl, tokenUrl 이 필요합니다."
+  fr-FR: "Pour la connexion web ou par code QR, utilisez mode=web avec entry et le name de la demande initiale. Ajoutez accountName pour un nouveau compte. pkce et device exigent clientId, authorizeUrl et tokenUrl."
+  de-DE: "Für QR- oder Webanmeldung mode=web verwenden, entry und name der ursprünglichen Anfrage angeben. Neue Konten erfordern zusätzlich accountName. Für pkce und device sind clientId, authorizeUrl und tokenUrl erforderlich."
+  es-ES: "Para acceder por QR o web, usa mode=web con entry y el name de la solicitud original. Añade accountName si la cuenta es nueva. pkce y device requieren clientId, authorizeUrl y tokenUrl."
+  pt-BR: "Para login por QR ou web, use mode=web com entry e o name da solicitação original. Inclua accountName para uma conta nova. pkce e device exigem clientId, authorizeUrl e tokenUrl."
+  ru-RU: "Для входа по QR-коду или через сайт используйте mode=web, укажите entry и name из исходного запроса, для нового аккаунта добавьте accountName. Для pkce и device нужны clientId, authorizeUrl и tokenUrl."

@@ -81,8 +81,13 @@ locales:
     - foreman.skill-pointer
     - foreman.sourceTask
     - foreman.systemSummary
+    - management.browser.authorization.account-invalid
+    - management.browser.authorization.account-name-required
     - management.browser.authorization.accountName
+    - management.browser.authorization.already-requested
+    - management.browser.authorization.arguments
     - management.browser.authorization.endpoint
+    - management.browser.authorization.invalid
     - management.browser.authorization.name
     - management.browser.authorization.start
     - management.business.architecture.validate
@@ -110,24 +115,46 @@ locales:
     - management.machine.gateway.settings.get
     - management.operator.signal
     - management.platform.credential.prompt
+    - management.production.error
+    - management.production.format
     - management.research.browser.open
+    - management.resource.account-unavailable
+    - management.resource.arguments
+    - management.resource.machine-unavailable
     - management.resource.name
+    - management.resource.name-invalid
+    - management.resource.request-invalid
     - management.resource.resolve
+    - management.resource.secret-unavailable
+    - management.resource.signal-unavailable
+    - management.resource.target-unavailable
     - operator.already-delivered
     - operator.contract
     - operator.developerContract
     - operator.developerTask
     - operator.inputs
+    - operator.invalid-login
+    - operator.invalid-signal
     - operator.kernelBound
     - operator.kernelUnbound
+    - operator.login-machine
     - operator.machine-account
+    - operator.machine-binding
+    - operator.machine-help
+    - operator.machine-products
+    - operator.machine-publish
     - operator.machine-runtime
     - operator.program-blocked
     - operator.program-invalid
+    - operator.receipts-missing
     - operator.received
+    - operator.repair-required
     - operator.requirements
     - operator.resume
+    - operator.review-rejected
+    - operator.script-required
     - operator.task
+    - shared.continue
     - shared.harness
     - shared.run-already-rebuilt
 

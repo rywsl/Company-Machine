@@ -1,5 +1,5 @@
 id: operator.review-rejected
-version: 1
+version: 2
 metadata:
   role: operator
   name: "产物质检不通过"
@@ -27,3 +27,10 @@ content:
     请厂长核对验收条件和独立质检 Machine。修正后重新生产，检查数值证据与质检回执。
   en-US: |-
     Have the Foreman check acceptance and the independent reviewer. After correction, rerun and check metrics and review receipts.
+  ja-JP: "Foreman に受け入れ条件と独立した検査担当の確認を依頼してください。修正後に再実行し、数値と検査記録を確認してください。"
+  ko-KR: "Foreman에게 인수 조건과 독립 검토자를 확인하도록 요청하세요. 수정 후 다시 실행하고 지표와 검토 증빙을 확인하세요."
+  fr-FR: "Demandez au Foreman de vérifier les critères d’acceptation et le contrôleur indépendant. Après correction, relancez et vérifiez les mesures et reçus de contrôle."
+  de-DE: "Lassen Sie den Foreman Abnahme und unabhängige Prüfstelle kontrollieren. Nach der Korrektur erneut ausführen und Messwerte sowie Prüfbelege prüfen."
+  es-ES: "Pide al Foreman que revise la aceptación y el revisor independiente. Tras corregir, ejecuta de nuevo y comprueba métricas y recibos de revisión."
+  pt-BR: "Peça ao Foreman que verifique o aceite e o revisor independente. Após corrigir, execute novamente e confira métricas e recibos de revisão."
+  ru-RU: "Попросите Foreman проверить условия приёмки и независимого проверяющего. После исправления повторите запуск и проверьте метрики и квитанции проверки."

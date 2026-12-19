@@ -1,5 +1,5 @@
 id: management.resource.signal-unavailable
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 原资源信号不可用
@@ -29,3 +29,10 @@ content:
     请在原资源申请所属的厂长轮次处理仍在等待的申请。普通消息和其他轮次无法代办。
   en-US: |-
     Handle the pending request in its original Foreman resource request turn. Ordinary messages and other turns cannot handle it.
+  ja-JP: "未処理の申請は元の Foreman リソース申請ターンで処理します。通常のメッセージや他のターンでは処理できません。"
+  ko-KR: "대기 중인 요청은 원래 Foreman 리소스 요청 턴에서 처리하세요. 일반 메시지나 다른 턴에서는 처리할 수 없습니다."
+  fr-FR: "Traitez la demande en attente dans son tour de ressource initial du Foreman. Les messages ordinaires et les autres tours ne peuvent pas la traiter."
+  de-DE: "Bearbeiten Sie die offene Anfrage im ursprünglichen Foreman-Ressourcendurchgang. Normale Nachrichten und andere Durchgänge sind dafür unzulässig."
+  es-ES: "Gestiona la solicitud pendiente en su turno original de recursos de Foreman. No se admite hacerlo en mensajes normales ni en otros turnos."
+  pt-BR: "Trate a solicitação pendente no turno de recursos original do Foreman. Mensagens comuns e outros turnos não podem resolvê-la."
+  ru-RU: "Обработайте ожидающий запрос в исходном ходе Foreman для этого ресурса. Через обычные сообщения или другие ходы это сделать нельзя."

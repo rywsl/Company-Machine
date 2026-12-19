@@ -1,5 +1,5 @@
 id: management.browser.authorization.invalid
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 授权参数或规则无效
@@ -29,3 +29,10 @@ content:
     请核对授权类型、官方 HTTPS 地址和验证规则。扫码登录使用 mode=web 和 entry。
   en-US: |-
     Check the authorization mode, official HTTPS URL and verification rules. For QR login use mode=web and entry.
+  ja-JP: "認証方式、公式 HTTPS URL、検証ルールを確認してください。QR ログインには mode=web と entry を使用します。"
+  ko-KR: "인증 방식, 공식 HTTPS URL 및 검증 규칙을 확인하세요. QR 로그인에는 mode=web 및 entry 를 사용하세요."
+  fr-FR: "Vérifiez le mode d’autorisation, l’URL HTTPS officielle et les règles de vérification. Pour le QR, utilisez mode=web et entry."
+  de-DE: "Prüfen Sie Autorisierungsmodus, offizielle HTTPS-URL und Prüfregeln. Nutzen Sie für QR-Anmeldung mode=web und entry."
+  es-ES: "Revisa el modo de autorización, la URL HTTPS oficial y las reglas de verificación. Para el acceso por QR usa mode=web y entry."
+  pt-BR: "Confira o modo de autorização, a URL HTTPS oficial e as regras de verificação. Para login por QR, use mode=web e entry."
+  ru-RU: "Проверьте режим авторизации, официальный URL HTTPS и правила проверки. Для входа по QR используйте mode=web и entry."

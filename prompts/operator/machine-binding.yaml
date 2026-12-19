@@ -1,5 +1,5 @@
 id: operator.machine-binding
-version: 1
+version: 2
 metadata:
   role: operator
   name: "主机绑定故障"
@@ -27,3 +27,10 @@ content:
     生产单元 {{unitId}} 的主 Machine {{primaryMachineId}} {{message}}
   en-US: |-
     Primary Machine {{primaryMachineId}} for unit {{unitId}} {{message}}
+  ja-JP: "ユニット {{unitId}} の主 Machine {{primaryMachineId}} は{{message}}"
+  ko-KR: "단위 {{unitId}}의 기본 Machine {{primaryMachineId}} {{message}}"
+  fr-FR: "La Machine principale {{primaryMachineId}} de l’unité {{unitId}} {{message}}"
+  de-DE: "Primäre Machine {{primaryMachineId}} der Einheit {{unitId}}: {{message}}"
+  es-ES: "La Machine principal {{primaryMachineId}} de la unidad {{unitId}} {{message}}"
+  pt-BR: "A Machine principal {{primaryMachineId}} da unidade {{unitId}} {{message}}"
+  ru-RU: "Основная Machine {{primaryMachineId}} модуля {{unitId}} {{message}}"

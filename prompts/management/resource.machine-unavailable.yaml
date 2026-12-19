@@ -1,5 +1,5 @@
 id: management.resource.machine-unavailable
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 缺少可用 Machine
@@ -29,3 +29,10 @@ content:
     请查询 factory.resources 并核对 Machine 已发布且就绪。
   en-US: |-
     Check factory.resources and verify that the Machine is published and ready.
+  ja-JP: "factory.resources で Machine が公開済みで利用可能か確認してください。"
+  ko-KR: "factory.resources 에서 Machine이 게시되어 준비되었는지 확인하세요."
+  fr-FR: "Consultez factory.resources et vérifiez que la Machine est publiée et prête."
+  de-DE: "Prüfen Sie in factory.resources, ob die Machine veröffentlicht und bereit ist."
+  es-ES: "Consulta factory.resources y verifica que la Machine esté publicada y lista."
+  pt-BR: "Consulte factory.resources e confira se a Machine está publicada e pronta."
+  ru-RU: "Проверьте в factory.resources, что Machine опубликована и готова."

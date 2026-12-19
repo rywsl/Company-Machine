@@ -1,5 +1,5 @@
 id: operator.invalid-signal
-version: 1
+version: 2
 metadata:
   role: operator
   name: "工位信号格式错误"
@@ -27,3 +27,10 @@ content:
     OPERATOR_SIGNAL_INVALID: {{field}}。示例 {"kind":"question","summary":"选择币种","requires_action":true}
   en-US: |-
     OPERATOR_SIGNAL_INVALID: {{field}}. Example: {"kind":"question","summary":"Select the currency","requires_action":true}
+  ja-JP: "OPERATOR_SIGNAL_INVALID: {{field}}. 例として {\"kind\":\"question\",\"summary\":\"通貨を選択してください\",\"requires_action\":true}"
+  ko-KR: "OPERATOR_SIGNAL_INVALID: {{field}}. 예시 {\"kind\":\"question\",\"summary\":\"통화를 선택하세요\",\"requires_action\":true}"
+  fr-FR: "OPERATOR_SIGNAL_INVALID: {{field}}. Exemple : {\"kind\":\"question\",\"summary\":\"Choisissez la devise\",\"requires_action\":true}"
+  de-DE: "OPERATOR_SIGNAL_INVALID: {{field}}. Beispiel: {\"kind\":\"question\",\"summary\":\"Währung auswählen\",\"requires_action\":true}"
+  es-ES: "OPERATOR_SIGNAL_INVALID: {{field}}. Ejemplo: {\"kind\":\"question\",\"summary\":\"Selecciona la moneda\",\"requires_action\":true}"
+  pt-BR: "OPERATOR_SIGNAL_INVALID: {{field}}. Exemplo: {\"kind\":\"question\",\"summary\":\"Selecione a moeda\",\"requires_action\":true}"
+  ru-RU: "OPERATOR_SIGNAL_INVALID: {{field}}. Пример: {\"kind\":\"question\",\"summary\":\"Выберите валюту\",\"requires_action\":true}"
