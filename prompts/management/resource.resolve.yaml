@@ -1,5 +1,5 @@
 id: management.resource.resolve
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 处理资源申请
@@ -29,3 +29,17 @@ content:
     仅限当前资源申请。name 取自原信号。secret、machine、browser_account 均将资源目录中匹配项的 items[].id 填入 resourceId。request_human 仅用于人工提供密钥。缺少已登录账号且尚无授权卡时用 browser.authorization.start。
   en-US: |-
     Only resolve the current resource request. Use name from the original signal. For secret, machine and browser_account, copy the matching items[].id from the resource catalog into resourceId. Use request_human only for a person to supply a secret. If no signed-in account or authorization card is available, use browser.authorization.start.
+  ja-JP: |-
+    現在のリソース申請だけを処理します。name は元のシグナルから取得します。secret、machine、browser_account ではリソース一覧の該当する items[].id を resourceId にコピーします。request_human は人がシークレットを提供する場合だけ使います。ログイン済みアカウントも認証カードもない場合は browser.authorization.start を使います。
+  ko-KR: |-
+    현재 리소스 요청만 처리하세요. 원래 신호에서 name을 가져오세요. secret, machine, browser_account는 리소스 목록에서 일치하는 items[].id를 resourceId에 복사하세요. request_human은 사람이 비밀 정보를 제공할 때만 사용하세요. 로그인된 계정과 인증 카드가 모두 없으면 browser.authorization.start를 사용하세요.
+  fr-FR: |-
+    Traitez uniquement la demande de ressource actuelle. Reprenez name du signal initial. Pour secret, machine et browser_account, copiez le champ items[].id correspondant du catalogue dans resourceId. Réservez request_human à la saisie d’un secret par une personne. Sans compte connecté ni carte d’autorisation, utilisez browser.authorization.start.
+  de-DE: |-
+    Bearbeiten Sie nur die aktuelle Ressourcenanfrage. Übernehmen Sie name aus dem ursprünglichen Signal. Kopieren Sie bei secret, machine und browser_account die passende items[].id aus dem Ressourcenkatalog nach resourceId. Verwenden Sie request_human nur, wenn eine Person ein Geheimnis bereitstellen soll. Fehlen sowohl angemeldetes Konto als auch Autorisierungskarte, verwenden Sie browser.authorization.start.
+  es-ES: |-
+    Atiende solo la solicitud de recursos actual. Toma name de la señal original. Para secret, machine y browser_account, copia el valor items[].id correspondiente del catálogo de recursos en resourceId. Usa request_human solo para que una persona proporcione un secreto. Si no hay cuenta conectada ni tarjeta de autorización, usa browser.authorization.start.
+  pt-BR: |-
+    Resolva apenas a solicitação de recurso atual. Use name do sinal original. Para secret, machine e browser_account, copie o valor de items[].id correspondente do catálogo para resourceId. Use request_human apenas para uma pessoa fornecer um segredo. Se não houver conta conectada nem cartão de autorização, use browser.authorization.start.
+  ru-RU: |-
+    Обрабатывайте только текущий запрос ресурса. Возьмите name из исходного сигнала. Для secret, machine и browser_account скопируйте подходящий items[].id из каталога ресурсов в resourceId. Используйте request_human только для передачи секрета человеком. Если нет ни подключённой учётной записи, ни карточки авторизации, используйте browser.authorization.start.

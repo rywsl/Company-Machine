@@ -1,5 +1,5 @@
 id: management.business.run.rebuild
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 重建故障运行
@@ -29,3 +29,17 @@ content:
     仅限原故障或资源申请轮次。主 Machine 绑定已更换时，用原输入在新业务图上重建。相同尝试只关联一个新运行。若平台拒绝重放，禁止另起运行绕过检查。
   en-US: |-
     Use only during the original fault or resource request turn. If the primary Machine binding changed, rebuild on the new business graph with the original inputs. One original attempt can link to only one new run. If the platform refuses replay, do not start a separate run to bypass the check.
+  ja-JP: |-
+    元の障害またはリソース申請のターンでのみ使用します。主 Machine の割り当てが変わった場合は、元の入力で新しい業務グラフ上に実行を再構築します。元の試行 1 件に関連付けられる新規実行は 1 件だけです。プラットフォームが再実行を拒否した場合、別の実行を開始して検査を回避してはいけません。
+  ko-KR: |-
+    원래 장애 또는 리소스 요청 턴에서만 사용하세요. 주 Machine 연결이 변경되면 원래 입력으로 새 업무 그래프에서 실행을 재구성하세요. 원래 시도 하나에는 새 실행 하나만 연결할 수 있습니다. 플랫폼이 재실행을 거부하면 별도 실행으로 검사를 우회하지 마세요.
+  fr-FR: |-
+    Utilisez cette opération uniquement pendant le tour initial de l’incident ou de la demande de ressource. Si l’affectation de la Machine principale a changé, reconstruisez l’exécution sur le nouveau graphe métier avec les entrées d’origine. Une tentative initiale ne peut être liée qu’à une seule nouvelle exécution. Si la plateforme refuse la reprise, ne lancez pas d’autre exécution pour contourner ce contrôle.
+  de-DE: |-
+    Nur im ursprünglichen Durchlauf der Störung oder Ressourcenanfrage verwenden. Hat sich die Zuordnung der primären Machine geändert, erstellen Sie den Lauf im neuen Geschäftsgraphen mit den ursprünglichen Eingaben neu. Jeder ursprüngliche Versuch darf nur mit einem neuen Lauf verknüpft sein. Lehnt die Plattform die Wiederholung ab, umgehen Sie die Prüfung nicht durch einen separaten Lauf.
+  es-ES: |-
+    Úsalo solo en el turno original del fallo o de la solicitud de recursos. Si cambió la asignación de la Machine principal, reconstruye la ejecución en el nuevo grafo de negocio con las entradas originales. Cada intento original solo puede vincularse a una ejecución nueva. Si la plataforma rechaza la repetición, no inicies otra ejecución para eludir el control.
+  pt-BR: |-
+    Use somente no turno original da falha ou da solicitação de recursos. Se o vínculo da Machine principal mudou, reconstrua a execução no novo grafo de negócio com as entradas originais. Cada tentativa original só pode ser vinculada a uma nova execução. Se a plataforma recusar a repetição, não inicie outra execução para contornar a verificação.
+  ru-RU: |-
+    Используйте только в исходном ходе сбоя или запроса ресурса. Если привязка основной Machine изменилась, пересоздайте запуск на новом бизнес-графе с исходными входными данными. Каждой исходной попытке может соответствовать только один новый запуск. Если платформа отклонила повтор, запрещено обходить проверку отдельным запуском.

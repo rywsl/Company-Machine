@@ -1,4 +1,4 @@
-import { cliText, unknownCommand } from "./cli-messages";
+import { cliLocale, cliText, unknownCommand } from "./cli-messages";
 import { readFileSync, statSync } from "node:fs";
 import { enrollRegisteredRelease, launchRegisteredRelease, runMaintenance } from "./factory-maintenance";
 import { request as maintenanceRequest } from "./legacy/factoryctl";
@@ -312,16 +312,17 @@ async function runCommand(argv: string[]): Promise<number> {
   }
   if (command === "management") {
     const [action, value, prefix] = args;
+    const locale = process.env.MAO_LOCALE?.trim() ? cliLocale() : undefined;
     if (!action || action === "--help" || (action === "help" && args.length === 1)) {
       console.log(usage("management"));
       return 0;
     }
     if (action === "discover" && (args.length === 1 || (args.length === 3 && value === "--prefix" && prefix))) {
-      console.log(JSON.stringify(managementCapabilityDocument({ prefix }), null, 2));
+      console.log(JSON.stringify(managementCapabilityDocument({ prefix }, undefined, locale), null, 2));
       return 0;
     }
     if (action === "help" && args.length === 2 && managementCapabilities.has(value)) {
-      console.log(JSON.stringify(managementCapabilityDocument({ op: value }), null, 2));
+      console.log(JSON.stringify(managementCapabilityDocument({ op: value }, undefined, locale), null, 2));
       return 0;
     }
     throw new CliUsageError(usage("management"));

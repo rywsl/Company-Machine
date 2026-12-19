@@ -1,5 +1,4 @@
 import { getActivePlatformSettings, type PlatformLocale } from "./platform-settings";
-import { baseLocale } from "../../shared/locales";
 import { prompts } from "./prompt-library";
 import { productionExamples } from "./production-arguments";
 import { resourceSchemas } from "./resource-arguments";
@@ -275,12 +274,21 @@ function capabilityEntries(locale: PlatformLocale, library = prompts): Capabilit
 }
 
 // The operation registry is independent of the active locale and never resolves platform settings at import time.
-const entries = { "zh-CN": capabilityEntries("zh-CN"), "en-US": capabilityEntries("en-US") };
-export const managementCapabilities = new Map(entries["zh-CN"].map((entry) => [entry.op, entry]));
+const entries = new Map<PlatformLocale, Capability[]>();
+function localizedEntries(locale: PlatformLocale, library = prompts) {
+  if (library !== prompts) return capabilityEntries(locale, library);
+  let items = entries.get(locale);
+  if (!items) {
+    items = capabilityEntries(locale);
+    entries.set(locale, items);
+  }
+  return items;
+}
+export const managementCapabilities = new Map(localizedEntries("zh-CN").map((entry) => [entry.op, entry]));
 
 export function managementCapabilityDocument(query: { op?: string; prefix?: string }, available?: (entry: Capability) => boolean,
   locale: PlatformLocale = getActivePlatformSettings().promptLocale, library = prompts) {
-  const items = (library === prompts ? entries[baseLocale(locale)] : capabilityEntries(locale, library)).filter(({ op }) => (!query.op || query.op === op) && (!query.prefix || op.startsWith(query.prefix)))
+  const items = localizedEntries(locale, library).filter(({ op }) => (!query.op || query.op === op) && (!query.prefix || op.startsWith(query.prefix)))
     .map(entry => ({ ...entry, ...(available && { available: available(entry) }) }));
   return {
     schema: "mao.management-capabilities/1",

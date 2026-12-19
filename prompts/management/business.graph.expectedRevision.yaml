@@ -1,5 +1,5 @@
 id: management.business.graph.expectedRevision
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 传递预检版本
@@ -29,3 +29,17 @@ content:
     读取或预检返回的 baseRevision，覆盖已有架构时必填
   en-US: |-
     Use baseRevision from the read or preflight result. Required when replacing an existing architecture.
+  ja-JP: |-
+    読み取りまたは事前検証で返された baseRevision を使います。既存の構成を上書きする場合は必須です。
+  ko-KR: |-
+    조회 또는 사전 검사에서 반환된 baseRevision을 사용하세요. 기존 아키텍처를 덮어쓸 때 필수입니다.
+  fr-FR: |-
+    Utilisez la valeur baseRevision renvoyée par la lecture ou le contrôle préalable. Elle est obligatoire pour remplacer une architecture existante.
+  de-DE: |-
+    Verwenden Sie baseRevision aus dem Lesevorgang oder der Vorabprüfung. Beim Ersetzen einer bestehenden Architektur ist der Wert erforderlich.
+  es-ES: |-
+    Usa el valor baseRevision devuelto por la lectura o la comprobación previa. Es obligatorio al sustituir una arquitectura existente.
+  pt-BR: |-
+    Use o valor baseRevision retornado pela leitura ou verificação prévia. Ele é obrigatório para substituir uma arquitetura existente.
+  ru-RU: |-
+    Используйте baseRevision из результата чтения или предварительной проверки. При замене существующей архитектуры поле обязательно.

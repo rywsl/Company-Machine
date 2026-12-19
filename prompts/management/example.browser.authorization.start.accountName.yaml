@@ -1,5 +1,5 @@
 id: management.example.browser.authorization.start.accountName
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 示例账号名称
@@ -29,3 +29,17 @@ content:
     业务账号
   en-US: |-
     Business account
+  ja-JP: |-
+    業務用アカウント
+  ko-KR: |-
+    업무 계정
+  fr-FR: |-
+    Compte professionnel
+  de-DE: |-
+    Geschäftskonto
+  es-ES: |-
+    Cuenta de empresa
+  pt-BR: |-
+    Conta empresarial
+  ru-RU: |-
+    Рабочая учётная запись

@@ -22,6 +22,9 @@ import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { productionArgumentError } from "../src/production-arguments";
 import { resourceArgumentError, resourceResponseError } from "../src/resource-arguments";
 import { promptText } from "../src/prompt-catalog";
+import { prompts, PromptLibrary } from "../src/prompt-library";
+import { promptResources } from "../src/prompt-resources";
+import { locales } from "../../shared/locales";
 import { FactoryError } from "../src/legacy/errors";
 
 test("the management catalog covers Foreman, Machine development and maintenance operations without stale readback links", async () => {
@@ -100,6 +103,45 @@ test("Foreman resource guidance maps catalog IDs to binding and research paramet
       }
     }
   }
+});
+
+test("management help and examples use all nine prompt locales without changing operation arguments", () => {
+  const native = [...prompts.records.values()].filter(record => ["tool-help", "example"].includes(record.metadata.category));
+  expect(native.length).toBeGreaterThanOrEqual(28);
+  const contract = (document: ReturnType<typeof managementCapabilityDocument>) => JSON.stringify(document, (key, value) =>
+    typeof value === "string" && ["description", "name", "accountName", "purpose", "summary"].includes(key) ? "<localized>" : value);
+  const stable = contract(managementCapabilityDocument({}, undefined, "en-US"));
+  const seen = new Set<string>();
+  for (const locale of locales) {
+    const doc = managementCapabilityDocument({}, undefined, locale);
+    const serialized = JSON.stringify(doc);
+    expect(contract(doc)).toBe(stable);
+    for (const record of native) {
+      expect(record.content[locale]).toBeTruthy();
+      expect(serialized).toContain(JSON.stringify(record.content[locale]));
+    }
+    const description = (op: string) => doc.items.find(item => item.op === op)!.description!;
+    seen.add(description("machine.dev.request"));
+    for (const term of ["scope.port", "65535", "/orders", "onManagementPort=false", "onSharedPort=false", "machine.dev.decide"]) {
+      expect(description("machine.dev.request")).toContain(term);
+    }
+    expect(description("business.architecture.validate")).toContain("total >= 100");
+    expect(description("operator.signal")).toContain("options[{value,label}]");
+    expect(description("business.resource.resolve")).toContain("items[].id");
+    expect(description("business.artifact.record")).toContain("artifact://captured/1");
+    expect(description("business.material.register")).toContain("material://source/1");
+  }
+  expect(seen.size).toBe(locales.length);
+  const custom = new PromptLibrary(promptResources);
+  const op = "business.operator.ensure";
+  const original = managementCapabilityDocument({ op }, undefined, "ja-JP");
+  custom.get("management." + op).content["ja-JP"] = "独立した評価用の説明";
+  expect(managementCapabilityDocument({ op }, undefined, "ja-JP", custom).items[0].description).toBe("独立した評価用の説明");
+  expect(managementCapabilityDocument({ op }, undefined, "ja-JP")).toEqual(original);
+  const result = Bun.spawnSync([process.execPath, "--no-env-file", join(import.meta.dir, "../src/cli.ts"), "management", "help", op],
+    { env: { ...process.env, MAO_LOCALE: "ja_JP.UTF-8" }, stdout: "pipe", stderr: "pipe" });
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(new TextDecoder().decode(result.stdout))).toEqual(original);
 });
 
 test("management help and static argument diagnostics follow the active prompt locale at request time", () => {

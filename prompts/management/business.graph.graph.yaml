@@ -1,5 +1,5 @@
 id: management.business.graph.graph
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 说明旧版业务图参数
@@ -29,3 +29,17 @@ content:
     兼容图结构；建议改用 architecture
   en-US: |-
     Legacy graph format. Prefer architecture.
+  ja-JP: |-
+    旧形式のグラフです。architecture を優先してください。
+  ko-KR: |-
+    이전 그래프 형식입니다. architecture를 우선 사용하세요.
+  fr-FR: |-
+    Ancien format de graphe. Privilégiez architecture.
+  de-DE: |-
+    Älteres Graphformat. Bevorzugen Sie architecture.
+  es-ES: |-
+    Formato de grafo heredado. Da preferencia a architecture.
+  pt-BR: |-
+    Formato de grafo legado. Prefira architecture.
+  ru-RU: |-
+    Старый формат графа. Предпочтительно использовать architecture.

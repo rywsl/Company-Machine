@@ -1,5 +1,5 @@
 id: management.browser.authorization.start
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 发起浏览器授权
@@ -29,3 +29,17 @@ content:
     仅在原资源申请轮次发卡，name 使用信号中的资源名。扫码、验证码等网页登录均用 mode=web 和官方 HTTPS entry，新账号还需 accountName。pkce 和 device 需要 clientId、authorizeUrl 和 tokenUrl。回执中的 cardId 是授权事项，登录后再验证业务结果。
   en-US: |-
     Issue a card only in the original resource request turn, with name from the signal. For QR codes, verification codes and other web logins, use mode=web and the official HTTPS entry. New accounts also need accountName. pkce and device require clientId, authorizeUrl and tokenUrl. The returned cardId identifies the authorization request. Verify business results after login.
+  ja-JP: |-
+    元のリソース申請ターンでのみカードを発行し、name にはシグナルのリソース名を使います。QR コード、確認コードなどのウェブログインは mode=web と公式 HTTPS の entry を指定します。新規アカウントには accountName も必要です。pkce と device では clientId、authorizeUrl、tokenUrl が必須です。応答の cardId が認証依頼の識別子です。ログイン後に業務結果を確認してください。
+  ko-KR: |-
+    원래 리소스 요청 턴에서만 카드를 발급하고 name에는 신호의 리소스 이름을 사용하세요. QR 코드, 인증 코드 등 웹 로그인에는 mode=web과 공식 HTTPS 주소인 entry를 지정하세요. 새 계정에는 accountName도 필요합니다. pkce와 device에는 clientId, authorizeUrl, tokenUrl이 필요합니다. 반환된 cardId는 인증 요청의 식별자입니다. 로그인 후 업무 결과를 확인하세요.
+  fr-FR: |-
+    Émettez une carte uniquement pendant le tour de la demande initiale de ressource. Reprenez le champ name du signal. Pour les connexions web par code QR, code de vérification ou autre, utilisez mode=web et l’adresse HTTPS officielle dans entry. Un nouveau compte exige aussi accountName. Les modes pkce et device exigent clientId, authorizeUrl et tokenUrl. Le cardId renvoyé identifie la demande d’autorisation. Après connexion, vérifiez les résultats métier.
+  de-DE: |-
+    Erstellen Sie eine Karte nur im ursprünglichen Durchlauf der Ressourcenanfrage. Übernehmen Sie name aus dem Signal. Verwenden Sie bei Webanmeldungen per QR-Code, Bestätigungscode oder anderen Verfahren mode=web und die offizielle HTTPS-Adresse in entry. Neue Konten benötigen auch accountName. Für pkce und device sind clientId, authorizeUrl und tokenUrl erforderlich. Die zurückgegebene cardId identifiziert die Autorisierungsanfrage. Prüfen Sie nach der Anmeldung die Geschäftsergebnisse.
+  es-ES: |-
+    Emite una tarjeta solo en el turno de la solicitud original del recurso. Copia name de la señal. Para inicios de sesión web mediante código QR, código de verificación u otros métodos, usa mode=web y la dirección HTTPS oficial en entry. Las cuentas nuevas también requieren accountName. Los modos pkce y device requieren clientId, authorizeUrl y tokenUrl. El cardId devuelto identifica la solicitud de autorización. Verifica los resultados de negocio tras iniciar sesión.
+  pt-BR: |-
+    Emita um cartão apenas no turno da solicitação original do recurso. Use o valor de name do sinal. Para logins na Web por QR code, código de verificação ou outros métodos, use mode=web e o endereço HTTPS oficial em entry. Contas novas também exigem accountName. Os modos pkce e device exigem clientId, authorizeUrl e tokenUrl. O cardId retornado identifica a solicitação de autorização. Após o login, confira os resultados do negócio.
+  ru-RU: |-
+    Создавайте карточку только в исходном ходе запроса ресурса. Возьмите name из сигнала. Для веб-входа по QR-коду, коду подтверждения или другим способом задайте mode=web и официальный HTTPS-адрес в entry. Для новой учётной записи также нужен accountName. Для pkce и device нужны clientId, authorizeUrl и tokenUrl. Возвращённый cardId обозначает запрос авторизации. После входа проверьте результаты бизнес-процесса.

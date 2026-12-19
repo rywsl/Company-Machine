@@ -1,5 +1,5 @@
 id: management.business.material.register
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 登记项目材料
@@ -29,3 +29,17 @@ content:
     登记项目材料，ref 可以是 material://source/1 等业务引用，禁止本机路径和秘密引用。
   en-US: |-
     Register project material. ref may be a business reference such as material://source/1. Local paths and secret references are forbidden.
+  ja-JP: |-
+    プロジェクトの資材を登録します。ref には material://source/1 などの業務参照を使えます。ローカルパスとシークレット参照は禁止です。
+  ko-KR: |-
+    프로젝트 자재를 등록하세요. ref에는 material://source/1 같은 업무 참조를 사용할 수 있습니다. 로컬 경로와 비밀 정보 참조는 금지됩니다.
+  fr-FR: |-
+    Enregistrez une ressource du projet. Le champ ref accepte une référence métier comme material://source/1. Les chemins locaux et les références à des secrets sont interdits.
+  de-DE: |-
+    Registrieren Sie Projektmaterial. Als ref ist ein Geschäftsverweis wie material://source/1 zulässig. Lokale Pfade und Verweise auf Geheimnisse sind verboten.
+  es-ES: |-
+    Registra material del proyecto. En ref puedes utilizar una referencia como material://source/1. Se prohíben las rutas locales y las referencias a secretos.
+  pt-BR: |-
+    Registre o material do projeto. O campo ref aceita uma referência como material://source/1. Caminhos locais e referências a segredos são proibidos.
+  ru-RU: |-
+    Зарегистрируйте материал проекта. В ref допустима ссылка вида material://source/1. Локальные пути и ссылки на секреты запрещены.

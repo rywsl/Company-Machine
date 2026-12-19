@@ -1,5 +1,5 @@
 id: management.example.business.operator.ensure.name
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 示例工位名称
@@ -35,3 +35,17 @@ content:
     复核
   en-US: |-
     Review
+  ja-JP: |-
+    内容の確認
+  ko-KR: |-
+    검토
+  fr-FR: |-
+    Vérification
+  de-DE: |-
+    Prüfung
+  es-ES: |-
+    Revisión
+  pt-BR: |-
+    Revisão
+  ru-RU: |-
+    Проверка

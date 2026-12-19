@@ -1,5 +1,5 @@
 id: management.business.question.answer
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 答复工位问题
@@ -29,3 +29,17 @@ content:
     仅依据已确认的决定回答本轮工位普通问题。需要用户选择时用 operator.signal 转交原 signalId、选项和自定义规则。
   en-US: |-
     Use confirmed decisions only to answer the Operator's ordinary question in this turn. For a user choice, use operator.signal and forward the original signalId, options and custom-answer rules.
+  ja-JP: |-
+    このターンの Operator の通常の質問には確定済みの決定だけに基づいて回答します。ユーザーの選択が必要な場合は operator.signal で元の signalId、選択肢、自由回答の規則を転送してください。
+  ko-KR: |-
+    이번 턴에서 Operator의 일반 질문에는 확정된 결정만 근거로 답하세요. 사용자 선택이 필요하면 operator.signal로 원래 signalId와 선택지 및 직접 답변 규칙을 전달하세요.
+  fr-FR: |-
+    Répondez aux questions ordinaires de l’Operator de ce tour uniquement à partir des décisions confirmées. Si l’utilisateur doit choisir, transmettez le signalId d’origine, les options et les règles de réponse libre via operator.signal.
+  de-DE: |-
+    Beantworten Sie gewöhnliche Fragen des Operator in diesem Durchlauf nur anhand bestätigter Entscheidungen. Muss der Benutzer wählen, leiten Sie die ursprüngliche signalId, die Optionen und die Regeln für freie Antworten über operator.signal weiter.
+  es-ES: |-
+    Responde a las preguntas ordinarias del Operator de este turno solo con decisiones confirmadas. Si el usuario debe elegir, reenvía el signalId original, las opciones y las reglas de respuesta libre mediante operator.signal.
+  pt-BR: |-
+    Responda às perguntas comuns do Operator neste turno apenas com base em decisões confirmadas. Se o usuário precisar escolher, encaminhe o signalId original, as opções e as regras de resposta livre por operator.signal.
+  ru-RU: |-
+    Отвечайте на обычные вопросы Operator в этом ходе только на основе подтверждённых решений. Для выбора пользователем передайте через operator.signal исходный signalId, варианты и правила свободного ответа.

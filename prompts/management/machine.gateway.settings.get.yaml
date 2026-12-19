@@ -1,5 +1,5 @@
 id: management.machine.gateway.settings.get
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 读取共享监听配置
@@ -29,3 +29,17 @@ content:
     读取共享监听配置及可见 Web Machine 生效的端口和路径映射。单台 Machine 的授权范围用 machine.dev.status 查询。
   en-US: |-
     Read the shared listener and the effective port and path mappings for visible Web Machines. Use machine.dev.status for the approved scope of a single Machine.
+  ja-JP: |-
+    共有リスナーと、表示できる Web Machine で有効なポートとパスのマッピングを読み取ります。個々の Machine の承認済み範囲は machine.dev.status で確認します。
+  ko-KR: |-
+    공유 리스너와 표시 가능한 Web Machine에 적용된 포트 및 경로 매핑을 조회하세요. 개별 Machine의 승인 범위는 machine.dev.status로 확인하세요.
+  fr-FR: |-
+    Consultez le point d’écoute partagé et les associations de ports et de chemins actives des Web Machine visibles. Pour connaître le périmètre approuvé d’une Machine, utilisez machine.dev.status.
+  de-DE: |-
+    Lesen Sie den gemeinsamen Listener und die aktiven Port- und Pfadzuordnungen sichtbarer Web Machines aus. Verwenden Sie machine.dev.status für den genehmigten Umfang einer einzelnen Machine.
+  es-ES: |-
+    Consulta el receptor compartido y las asignaciones de puertos y rutas activas de las Web Machine visibles. Usa machine.dev.status para conocer el alcance aprobado de una Machine.
+  pt-BR: |-
+    Consulte o listener compartilhado e os mapeamentos de portas e caminhos ativos das Web Machines visíveis. Use machine.dev.status para consultar o escopo aprovado de uma Machine.
+  ru-RU: |-
+    Прочитайте настройки общего обработчика и действующие привязки портов и путей видимых Web Machine. Область разрешений отдельной Machine уточняйте через machine.dev.status.
