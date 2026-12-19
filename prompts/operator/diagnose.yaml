@@ -1,5 +1,5 @@
 id: operator.diagnose
-version: 3
+version: 4
 metadata:
   role: operator
   name: "外部条件诊断"
@@ -27,3 +27,17 @@ content:
     读取 operator.script.status 核对断点。外部故障仍在且已无可行的本地恢复方案时，唯一下一步是 operator.signal，向厂长传 kind=blocked、reason、summary、refs（程序标识）及已知恢复时间，受理即停。不得用 resume 或 machine.call 探测恢复，未来的 resumeAt 不代表故障已解除。只有当前尝试、程序正确且已有外部恢复证据时才可 resume。
   en-US: |-
     Check the checkpoint with operator.script.status. If the outage persists and local options are exhausted, the only next action is operator.signal to the Foreman with kind=blocked, reason, summary, refs (script ID) and any known recovery time. End on acceptance. Never probe recovery by resume or machine.call. A future resumeAt is not proof of recovery. Resume only a sound current-attempt program after confirmed recovery.
+  ja-JP: |-
+    operator.script.status でチェックポイントを確認します。外部障害が続きローカルの手段を使い果たした場合、次の操作は Foreman への operator.signal だけです。kind=blocked, reason, summary, refs（スクリプト ID）と既知の復旧時刻を渡し、受理されたら停止します。resume や machine.call で復旧を探らないでください。未来の resumeAt は復旧の証明ではありません。復旧が確認され、今回の試行のプログラムが正常な場合のみ再開します。
+  ko-KR: |-
+    operator.script.status 로 체크포인트를 확인하세요. 외부 장애가 지속되고 로컬 복구 수단이 없으면 유일한 다음 작업은 operator.signal 로 Foreman에게 kind=blocked, reason, summary, refs (스크립트 ID) 및 알려진 복구 시각을 보내는 것입니다. 접수되면 종료하세요. resume 또는 machine.call 로 복구를 확인하지 마세요. 미래의 resumeAt 은 복구 증거가 아닙니다. 복구가 확인되고 현재 시도의 프로그램이 정상일 때만 재개하세요.
+  fr-FR: |-
+    Vérifiez le point de reprise avec operator.script.status. Si la panne persiste et les solutions locales sont épuisées, la seule action suivante est operator.signal au Foreman avec kind=blocked, reason, summary, refs (ID du script) et l’heure de reprise connue. Arrêtez dès acceptation. Ne testez jamais la reprise avec resume ou machine.call. Un resumeAt futur ne prouve aucun rétablissement. Reprenez uniquement un programme sain de cette tentative après rétablissement confirmé.
+  de-DE: |-
+    Prüfpunkt mit operator.script.status prüfen. Dauert der Ausfall an und sind lokale Mittel erschöpft, ist nur operator.signal an den Foreman mit kind=blocked, reason, summary, refs (Skript-ID) und bekannter Wiederherstellungszeit zulässig. Nach Annahme stoppen. Wiederherstellung nie mit resume oder machine.call testen. Ein künftiges resumeAt belegt keine Wiederherstellung. Nur intaktes Programm des aktuellen Versuchs nach bestätigter Wiederherstellung fortsetzen.
+  es-ES: |-
+    Comprueba el punto de control con operator.script.status. Si persiste la caída y se agotaron las opciones locales, la única acción siguiente es operator.signal al Foreman con kind=blocked, reason, summary, refs (ID del script) y la hora de recuperación conocida. Termina al aceptarse. No pruebes la recuperación con resume ni machine.call. Un resumeAt futuro no demuestra recuperación. Reanuda solo un programa correcto del intento actual tras confirmar la recuperación.
+  pt-BR: |-
+    Confira o ponto de controle com operator.script.status. Se a falha persistir e as opções locais se esgotarem, a única próxima ação é operator.signal ao Foreman com kind=blocked, reason, summary, refs (ID do script) e horário de recuperação conhecido. Encerre no aceite. Nunca teste a recuperação com resume ou machine.call. Um resumeAt futuro não comprova a recuperação. Retome apenas um programa correto da tentativa atual após confirmar a recuperação.
+  ru-RU: |-
+    Проверьте контрольную точку через operator.script.status. Если сбой продолжается и местные возможности исчерпаны, единственное следующее действие — operator.signal для Foreman с kind=blocked, reason, summary, refs (ID скрипта) и известным временем восстановления. Остановитесь при принятии. Не проверяйте восстановление через resume или machine.call. Будущий resumeAt не служит доказательством. Возобновляйте только исправную программу текущей попытки после подтверждения восстановления.
