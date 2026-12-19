@@ -45,6 +45,8 @@
 - 实现：`backend/src/authored-machine-state.ts#asyncAuthoredMachineState`
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
 - 实现：`backend/src/machine-development-archive.ts#restoreMachineDevelopmentArchive`
+- 实现：`backend/src/archive-linked-git.ts#rewriteLinkedGitBundle`
+- 实现：`backend/src/archive-workflow.ts#prepareArchiveDocument`
 
 ## 3. 接口
 
@@ -93,7 +95,7 @@ Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生
 2. Operator 提交到 `main` 时转入其草稿分支。未匹配的路径归厂长。仅涉及本人负责路径的提交产生私有 `revisionId`，对已发布的自编 Machine，按已发布源码核对全部差异和路径归属。私有修订分别保存执行源码、已发布源码、发布版本与归属摘要。
 3. 涉及厂长路径时保留草稿，并登记基线、目标提交、变更路径、归属摘要和原因。批准时只有共享 `main` 仍在登记基线且目标提交包含该基线才可快进。拒绝保留草稿，决定记录双方主体。入口授权不能代替代码审批。历史仓库缺失时中止迁移。运行中的管理服务在发布准备前和 SQL 提交事务中核对权威代次，冻结后丢弃尚未激活的候选。
 4. 共享发布和回滚均需厂长身份及有效范围批准。范围改变需重新批准。先准备候选，再核对授权和版本后切换。若数据库版本变化，双方 `reads` 均须声明可读对方版本。回滚切换代码，保留业务数据。
-5. 包含平台连续性内容的归档可携带 Git 历史、来源引用和镜像摘要。目标按新 Machine 标识建立独立仓库，历史发布成为待恢复候选，目标本地重新授权。原工作区和开发者授权不迁移。
+5. 同一 Machine 的获授权开发者可以互读草稿，试用和写入仍按对应所有者与审批校验。跨工厂业务分享先选择 `main` 和已发布提交，再从这些入口枚举可达对象。未合入主线或发布历史的草稿、竞争候选和其他分支不进入分享包。离开主线的已发布提交通过 `refs/mao/releases/<oid>` 保留，替换关联凭据后同步更新编号，再次分享时保留历史发布。业务文档只携带筛选后的包引用与恢复候选，不携带完整版本索引或私有草稿引用。目标按新 Machine 标识建立独立仓库，历史发布成为待恢复候选，目标本地重新授权。工厂灾备继续保留全部分支和历史。
 6. `machine.call` 指定私有 `revisionId` 时，在执行前、读取回执和提交时核对当前开发者身份、工位领取权、编辑授权、修订所有者、归属与发布基线。试运行的状态按 Machine、所有者和修订隔离。回执带有 `trial=true`、`revisionId`、`ownershipDigest`、`sourceRef` 和 `publishedSourceRef`。试运行不能连接生产数据库或登记正式产物。相同请求复用试运行回执，授权、版本和提交异常不得自动重跑。
 7. 本机模式使用 Bun 子进程执行可信 Machine。每次调用在单独的临时目录和用户目录中使用源码副本，运行依赖安装在副本内，禁用安装脚本，有 Bun 锁文件时冻结版本。执行前仍需核验来源、调用者、授权和共享范围。终端工作目录限定在源码内。已批准的数据库连接须使用平台分配的本机回环中继。
 8. 本机 Web Machine 在工厂目录外使用发布源码中的 Bun 或兼容 JavaScript 入口，分配独立回环端口。网关转发和 `healthPath` 检查使用每个实例独立的内部凭据，直接访问该端口或使用其他实例的凭据均被拒绝。发布摘要绑定源码和运行配置。关闭实例或控制面退出时回收服务进程。仅有容器镜像、依赖容器构建且缺少本机入口的服务返回 `MACHINE_LOCAL_ENTRY_REQUIRED`。

@@ -12,6 +12,7 @@ import { machineFailure, type MachineWorkspace, type MachineDevelopmentState } f
 import type { BlobProvider } from "./providers";
 import { createZip } from "./zip";
 import { LocalMachineGit } from "./machine-git-local";
+import { publishedPrefix,validRef } from "./machine-git-pack";
 import { MachineRevisionStore } from "./machine-git-store";
 import { patchResourceTree, readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
 
@@ -19,7 +20,6 @@ const text = new TextDecoder();
 const oid = /^[0-9a-f]{40}$/;
 const empty = "0".repeat(40);
 const refName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}(?:\/[A-Za-z0-9][A-Za-z0-9_-]{0,62})*$/;
-const bundleRef = /^refs\/(?:heads\/[A-Za-z0-9][A-Za-z0-9_/-]{0,149}|mao\/drafts\/[0-9a-f]{40})$/;
 
 async function git(args: string[], options: { cwd?: string; input?: string; env?: Record<string, string>; max?: number; allow?: boolean } = {}) {
   const env = Object.fromEntries(["PATH", "Path", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"].flatMap(key =>
@@ -343,9 +343,9 @@ export class MachineGit {
     return { sourceRef: `cas://${digest}`, files };
   }
 
-  async bundle(knownSecrets: readonly string[] = []): Promise<string | undefined> {
-    if (this.local) {
-      const bytes = await this.local.bundle(knownSecrets);
+  async bundle(knownSecrets: readonly string[] = [],published?:readonly string[]): Promise<string | undefined> {
+    if (this.local||published) {
+      const bytes = await (this.local??new LocalMachineGit(this.path)).bundle(knownSecrets,published);
       if (!bytes) return;
       const digest = digestBytes(bytes);
       if (await this.blob.put(bytes,digest) !== digest) machineFailure("MACHINE_GIT_TREE","Git 归档存储校验失败");
@@ -367,7 +367,7 @@ export class MachineGit {
     }
     return temp(async dir => {
       const file = join(dir, "machine.bundle");
-      await this.call(["bundle", "create", file, "--branches", "--glob=refs/mao/drafts/*"]);
+      await this.call(["bundle", "create", file, "--branches", "--glob=refs/mao/drafts/*","--glob="+publishedPrefix+"*"]);
       const digest = this.blob.putFile
         ? await this.blob.putFile(file)
         : await this.blob.put(await readFile(file));
@@ -389,7 +389,8 @@ export class MachineGit {
       const listed = await command(["bundle", "list-heads", file]);
       const refs = text.decode(listed).trim().split("\n").map(line => {
         const [id, ref, ...extra] = line.split(" ");
-        if (extra.length || !oid.test(id) || !bundleRef.test(ref)) machineFailure("MACHINE_GIT_TREE", "Git 归档包含未识别引用");
+        if (extra.length || !oid.test(id) || !validRef(ref) || ref.startsWith(publishedPrefix)&&ref!==publishedPrefix+id)
+          machineFailure("MACHINE_GIT_TREE", "Git 归档包含未识别引用");
         return ref;
       });
       await command(["fetch", "--no-tags", file, ...refs.map(ref => `${ref}:${ref}`)]);

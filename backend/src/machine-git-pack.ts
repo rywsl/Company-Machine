@@ -15,7 +15,8 @@ export const deflate = (bytes: Uint8Array) => zlib.deflateSync(bytes);
 export const sha1 = (bytes: Uint8Array): string => createHash("sha1").update(bytes).digest("hex");
 export const loose = ({ kind, body }: GitObject): Buffer => Buffer.concat([Buffer.from(kind + " " + body.length + "\0"), body]);
 export function invalidGit(): never { machineFailure("MACHINE_GIT_TREE", "Machine Git 归档不完整或格式无效"); }
-export const validRef = (ref: string) => /^refs\/(?:heads\/[A-Za-z0-9][A-Za-z0-9_/-]{0,149}|mao\/drafts\/[0-9a-f]{40})$/.test(ref)
+export const publishedPrefix="refs/mao/releases/";
+export const validRef = (ref: string) => /^refs\/(?:heads\/[A-Za-z0-9][A-Za-z0-9_/-]{0,149}|mao\/(?:drafts|releases)\/[0-9a-f]{40})$/.test(ref)
   && !ref.includes("//") && !ref.endsWith("/");
 
 // A bundle contains a closed, SHA-1 object graph. Write ordinary objects so
@@ -152,6 +153,7 @@ export function readGitBundle(input: Uint8Array, gatewayRef?:(ref:string)=>boole
     if (version === "# v3 git bundle" && line === "@object-format=sha1") continue;
     const [id,ref,...extra] = line.split(" ");
     if (!/^[a-f0-9]{40}$/.test(id) || !ref || !(gatewayRef??validRef)(ref) || extra.length || refs.has(ref)) invalidGit();
+    if(ref.startsWith(publishedPrefix)&&ref!==publishedPrefix+id)invalidGit();
     refs.set(ref,id);
   }
   if (!refs.size) invalidGit();

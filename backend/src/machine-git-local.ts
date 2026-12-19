@@ -5,7 +5,7 @@ import { inflateSync } from "node:zlib";
 import { SystemClock, randomUuid } from "./legacy/foundation";
 import { machineFailure } from "./machine-development-types";
 import { directoryPatch } from "./resource-tree";
-import { deflate, gitBundle, invalidGit, loose, readGitBundle, sha1, unpackGit, validRef, type GitObject, type GitObjects } from "./machine-git-pack";
+import { deflate, gitBundle, invalidGit, loose, publishedPrefix, readGitBundle, sha1, unpackGit, validRef, type GitObject, type GitObjects } from "./machine-git-pack";
 
 const oid = /^[a-f0-9]{40}$/;
 function commitData(body: Buffer) {
@@ -276,8 +276,19 @@ export class LocalMachineGit {
     return objects;
   }
 
-  async bundle(secrets:readonly string[]) {
+  async bundle(secrets:readonly string[],published?:readonly string[]) {
     const refs = await this.refs();
+    if(published) {
+      // Never seed a portable pack with all objects, or filter refs after packing.
+      // Preserve release tips from earlier imports, including detached releases.
+      for(const [ref,id] of refs) {
+        if(ref!=="refs/heads/main"&&ref!==publishedPrefix+id)refs.delete(ref);
+      }
+      for(const id of published){
+        if(!oid.test(id))invalidGit();
+        refs.set(publishedPrefix+id,id);
+      }
+    }
     if (!refs.size) return;
     for (const ref of refs.keys()) {
       if (ref.startsWith("refs/heads/") && secrets.some(value=>value && ref.slice("refs/heads/".length).includes(value))) {

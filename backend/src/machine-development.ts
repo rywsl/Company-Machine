@@ -493,7 +493,8 @@ export class MachineDevelopment {
     if (!record) return;
     const git = new MachineGit(this.options.root, machineId, this.options.blob, false);
     await git.openVersions(record.state);
-    const gitBundleRef = await git.bundle(knownSecrets);
+    const published=[...record.state.releases,record.state.active,record.state.restored].flatMap(release=>release?[release.commit]:[]);
+    const gitBundleRef = await git.bundle(knownSecrets,published);
     const active = record.state.active ?? record.state.restored;
     const restored = active && { id: active.id, machineId, businessSystemId: active.businessSystemId,
       projectId: active.projectId, scope: { ...active.scope, publishers: [] }, runtime: active.runtime,

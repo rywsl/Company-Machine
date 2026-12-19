@@ -60,6 +60,10 @@ export async function prepareArchiveDocument(document: Json, context: Capture, o
   const source: Json = JSON.parse(JSON.stringify(document));
   delete source.archiveReview;
   delete source.externalResources;
+  // A re-export must never carry forward an older unrestricted repository, even
+  // if there are no longer any shareable commits in this factory.
+  const continuity=machineObject(source.continuity);
+  if(continuity)delete continuity.machineDevelopment;
   const systemId = String((source.system as Json)?.id);
   const selection = { ...options, includeSensitive: archiveSelection(systemId, options) };
   if (options.requireDefinitions || selectedArchiveResource(selection.includeSensitive, "platform/continuity", systemId)) {

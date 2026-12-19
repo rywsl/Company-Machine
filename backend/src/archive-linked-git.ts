@@ -5,12 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
 import type { BlobProvider } from "./providers";
-import { gitBundle, loose, readGitBundle, sha1 as objectDigest, type GitObjects } from "./machine-git-pack";
+import { gitBundle, loose, publishedPrefix, readGitBundle, sha1 as objectDigest, validRef, type GitObjects } from "./machine-git-pack";
 
 const sha1 = /^[a-f0-9]{40}$/;
 const branchPrefix = "refs/heads/";
 const draftPrefix = "refs/mao/drafts/";
-const machineRef = /^refs\/(?:heads\/[A-Za-z0-9][A-Za-z0-9_/-]{0,149}|mao\/drafts\/[0-9a-f]{40})$/;
 const commitIdentity = /^(?:author|committer) (.+) -?\d+ [+-]\d{4}$/;
 const jsonFilename = /\.(?:json|jsonl|ndjson)$/i;
 const operationTimeout = 120_000;
@@ -146,7 +145,7 @@ Promise<{ digest: string; size: number; commits: Map<string, string> } | undefin
       : (await git.git(["bundle", "list-heads", original])).trim();
     for (const row of heads.split("\n")) {
       const [id, ref, ...extra] = row.trimEnd().split(" ");
-      if (!sha1.test(id) || !machineRef.test(ref) || extra.length || refs.has(ref)) invalid();
+      if (!sha1.test(id) || !validRef(ref) || ref.startsWith(publishedPrefix)&&ref!==publishedPrefix+id || extra.length || refs.has(ref)) invalid();
       if (ref.startsWith(branchPrefix)) checkMetadata(Buffer.from(ref.slice(branchPrefix.length)));
       refs.set(ref, id);
     }
@@ -218,7 +217,7 @@ Promise<{ digest: string; size: number; commits: Map<string, string> } | undefin
     try {
       for (const [ref, id] of refs) {
         const next = await rewrite(id, "commit");
-        const updatedRef = ref === draftPrefix + id ? draftPrefix + next : ref;
+        const updatedRef = ref === draftPrefix + id ? draftPrefix + next : ref===publishedPrefix+id?publishedPrefix+next:ref;
         const existing = updatedRefs.get(updatedRef);
         if (existing && existing !== next) invalid();
         updatedRefs.set(updatedRef, next);
@@ -231,7 +230,7 @@ Promise<{ digest: string; size: number; commits: Map<string, string> } | undefin
       return {digest: await blob.put(bytes), size: bytes.byteLength, commits:mappings.commit};
     }
     await git.git(["update-ref", "--stdin"], [...updatedRefs].map(([ref, id]) => `create ${ref} ${id}\n`).join(""));
-    await git.git(["bundle", "create", replacement, "--branches", "--glob=" + draftPrefix + "*"]);
+    await git.git(["bundle", "create", replacement, "--branches", "--glob=" + draftPrefix + "*","--glob="+publishedPrefix+"*"]);
     const { size } = await stat(replacement);
     return { digest: await blob.putFile(replacement), size, commits: mappings.commit };
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 3 }); }
