@@ -32,3 +32,10 @@ content:
     {{>foreman.skill-pointer}}
   en-US: |-
     {{>foreman.skill-pointer}}
+  ja-JP: "{{>foreman.skill-pointer}}"
+  ko-KR: "{{>foreman.skill-pointer}}"
+  fr-FR: "{{>foreman.skill-pointer}}"
+  de-DE: "{{>foreman.skill-pointer}}"
+  es-ES: "{{>foreman.skill-pointer}}"
+  pt-BR: "{{>foreman.skill-pointer}}"
+  ru-RU: "{{>foreman.skill-pointer}}"

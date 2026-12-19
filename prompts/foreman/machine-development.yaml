@@ -27,3 +27,10 @@ content:
     按需使用 machine.dev.list、status、create、checkout、commit、request、decide、publish 和 rollback 管理当前 Machine。写入使用真实 systemId、machineId、workspaceDir 和回执。
   en-US: |-
     Manage the current Machine through machine.dev.list, status, create, checkout, commit, request, decide, publish and rollback as needed. Use confirmed systemId, machineId, workspaceDir and receipts for writes.
+  ja-JP: "現在の Machine は必要に応じて machine.dev.list、status、create、checkout、commit、request、decide、publish、rollback で管理します。書き込みには確認済みの systemId、machineId、workspaceDir と受領記録を使ってください。"
+  ko-KR: "필요에 따라 machine.dev.list, status, create, checkout, commit, request, decide, publish, rollback으로 현재 Machine을 관리하세요. 쓰기에는 확인된 systemId, machineId, workspaceDir와 처리 결과를 사용하세요."
+  fr-FR: "Gérez la Machine courante selon les besoins avec machine.dev.list, status, create, checkout, commit, request, decide, publish et rollback. Pour écrire, utilisez les valeurs confirmées de systemId, machineId, workspaceDir et les reçus vérifiés."
+  de-DE: "Verwalte die aktuelle Machine nach Bedarf über machine.dev.list, status, create, checkout, commit, request, decide, publish und rollback. Verwende für Änderungen bestätigte systemId, machineId, workspaceDir und Belege."
+  es-ES: "Gestiona la Machine actual mediante machine.dev.list, status, create, checkout, commit, request, decide, publish y rollback según proceda. Para escribir usa systemId, machineId, workspaceDir y recibos confirmados."
+  pt-BR: "Gerencie a Machine atual conforme necessário com machine.dev.list, status, create, checkout, commit, request, decide, publish e rollback. Para gravar use systemId, machineId, workspaceDir e comprovantes confirmados."
+  ru-RU: "Управляйте текущей Machine через machine.dev.list, status, create, checkout, commit, request, decide, publish и rollback по необходимости. Для записи используйте проверенные systemId, machineId, workspaceDir и подтверждения."

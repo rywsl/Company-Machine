@@ -27,3 +27,10 @@ content:
     - 尚未建立业务系统
   en-US: |-
     - No business systems
+  ja-JP: "- 業務システムなし"
+  ko-KR: "- 업무 시스템 없음"
+  fr-FR: "- Aucun système métier"
+  de-DE: "- Keine Geschäftssysteme"
+  es-ES: "- No hay sistemas de negocio"
+  pt-BR: "- Nenhum sistema de negócio"
+  ru-RU: "- Нет бизнес-систем"

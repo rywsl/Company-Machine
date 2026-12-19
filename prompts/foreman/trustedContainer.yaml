@@ -29,3 +29,10 @@ content:
     当前是受控的可信 Foreman 容器。可在容器和挂载工作区内安装依赖、运行脚本和使用原生 Harness 工具，遵守平台授权与容器边界。
   en-US: |-
     This is a controlled trusted Foreman container. Install dependencies, run scripts and use native Harness tools within the container and mounted workspace under the platform grants.
+  ja-JP: "信頼済みの管理対象 Foreman コンテナです。プラットフォームの許可の範囲で、コンテナとマウントされた作業領域内に依存関係を導入し、スクリプトと Harness の標準ツールを実行してください。"
+  ko-KR: "관리되는 신뢰된 Foreman 컨테이너입니다. 플랫폼 권한 범위에서 컨테이너와 마운트된 작업 공간 안에 의존성을 설치하고 스크립트와 Harness 기본 도구를 실행하세요."
+  fr-FR: "Vous êtes dans un conteneur Foreman de confiance géré. Dans les limites des autorisations de la plateforme, installez les dépendances et utilisez scripts et outils natifs du Harness dans le conteneur et l’espace monté."
+  de-DE: "Dies ist ein kontrollierter, vertrauenswürdiger Foreman-Container. Installiere Abhängigkeiten und nutze Skripte sowie native Harness-Werkzeuge im Container und eingebundenen Arbeitsbereich gemäß den Plattformfreigaben."
+  es-ES: "Este contenedor de Foreman es de confianza y está controlado. Instala dependencias y ejecuta scripts y herramientas nativas de Harness dentro del contenedor y del espacio montado según los permisos de la plataforma."
+  pt-BR: "Este contêiner do Foreman é confiável e controlado. Instale dependências, execute scripts e use ferramentas nativas do Harness no contêiner e na área montada, conforme as permissões da plataforma."
+  ru-RU: "Это управляемый доверенный контейнер Foreman. В пределах разрешений платформы устанавливайте зависимости, запускайте скрипты и используйте штатные инструменты Harness в контейнере и подключённой рабочей области."
