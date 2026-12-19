@@ -4,7 +4,11 @@ import { t, type Locale } from "../i18n";
 import { tr } from "../translations";
 import { post } from "./ForemanSessions";
 
-type Host = {
+import type { GraphNode } from "../types";
+import { HostBindings } from "./HostBindings";
+
+export type Host = {
+  current?: boolean; homeScope?: string;
   hostId: string; name: string; state: "ready" | "authorized" | "pending" | "draining" | "offline" | "incompatible" | "revoked";
   local: boolean; version: string; capability: {
     platform: string; arch: string; cpu: number; memoryMiB: number; bun: string; capabilities: string[];
@@ -32,14 +36,14 @@ export function hostActions(host: Pick<Host, "state" | "local">, remote: boolean
   const choices: ("approve" | "drain" | "resume" | "revoke")[] = [];
   if (!remote || host.state === "revoked") return choices;
   if (host.state === "pending") choices.push("approve");
-  if (host.state === "ready") choices.push("drain");
+  if (host.state === "ready" || host.state === "incompatible") choices.push("drain");
   if (host.state === "draining") choices.push("resume");
   if (!host.local) choices.push("revoke");
   return choices;
 }
 const actionTitle = { approve: "批准", drain: "排空", resume: "恢复", revoke: "撤销" } as const;
 
-export function ExecutionHosts({ locale }: { locale: Locale }) {
+export function ExecutionHosts({ locale, spaces }: { locale: Locale; spaces: GraphNode[] }) {
   const [inventory, setInventory] = useState<Inventory>();
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState("");
@@ -96,7 +100,7 @@ export function ExecutionHosts({ locale }: { locale: Locale }) {
       const cap = host.capability;
       return <div className="execution-host" data-state={host.state} key={host.hostId}>
         <div className="session-actions">
-          <span>{host.local ? tr(locale, "本机") : host.name} · {hostState(locale, host.state)}</span>
+          <span>{(host.current ?? host.local) ? tr(locale, "本机") : host.name} · {hostState(locale, host.state)}</span>
           {hostActions(host, Boolean(remote)).map(action =>
             <button className="text-button" type="button" disabled={busy} key={action}
               onClick={() => void act(host, action)}>{tr(locale, actionTitle[action])}</button>)}
@@ -108,6 +112,8 @@ export function ExecutionHosts({ locale }: { locale: Locale }) {
           {cap.gpus.map(gpu => <p key={gpu.id}>GPU {gpu.id} · {gpu.backend} · {gpu.memoryMiB} MiB</p>)}
           <p>{cap.capabilities.join(" · ")}</p>
         </details>}
+        {remote && host.state !== "pending" && <HostBindings host={host} hosts={inventory.items} spaces={spaces} locale={locale}
+          reload={()=>setRevision(n=>n+1)} />}
       </div>;
     })}
     {error && <p role="alert">{error}</p>}

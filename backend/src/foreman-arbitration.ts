@@ -1,3 +1,4 @@
+import { digestBytes } from "./legacy/foundation";
 import type { CtlRequest, CtlResponse } from "./legacy/factoryctl";
 import { FactoryError } from "./legacy/errors";
 import type { ResourceManager } from "./management-resources";
@@ -45,7 +46,7 @@ export async function attachRecommendations<T extends {id: string; generation: n
   return cases;
 }
 
-async function evidence(db: AsyncStateDatabase, item: Review, candidate: string, blob?: Pick<BlobProvider, "get">) {
+async function evidence(db: AsyncStateDatabase, item: Review, candidate: string, redact: (text:string)=>string, blob?: Pick<BlobProvider, "get">) {
   if (!item.candidates.includes(candidate)) rejectManagement("MANAGEMENT_CANDIDATE_REQUIRED");
   if (item.resourceId.startsWith("execution:")) {
     const row = await db.query<{body: string}>("SELECT body FROM execution_tasks WHERE task_id=?").get(candidate);
@@ -67,9 +68,23 @@ async function evidence(db: AsyncStateDatabase, item: Review, candidate: string,
   const base = item.baseline.find(row => row.resourceId === item.resourceId)?.head;
   const [before, after] = await Promise.all([tree(base), tree(candidate)]);
   const paths = [...new Set([...before.keys(), ...after.keys()])].filter(path => before.get(path)?.digest !== after.get(path)?.digest).sort();
-  return { candidate, base, total: paths.length, changes: paths.slice(0, 100).map(path => ({
-    path, before: before.get(path) ?? null, after: after.get(path) ?? null,
-  })) };
+  // Only preview bounded, verified text. An opaque or incomplete comparison should be escalated.
+  let remaining = 24 * 1024;
+  const preview = async (file?: TreeFile) => {
+    if (!file || file.size > remaining) return null;
+    const bytes = await blob.get(file.digest);
+    if (bytes.length !== file.size || digestBytes(bytes) !== file.digest) rejectManagement("RESOURCE_TREE_INVALID");
+    remaining -= file.size;
+    if (bytes.includes(0)) return null;
+    try { return sanitizePortableText(redact(new TextDecoder("utf-8", {fatal:true}).decode(bytes))); }
+    catch { return null; }
+  };
+  const changes = [];
+  for (const path of paths.slice(0,100)) {
+    const old = before.get(path), next = after.get(path);
+    changes.push({ path, before: old ?? null, after: next ?? null, beforeText: await preview(old), afterText: await preview(next) });
+  }
+  return { candidate, base, total: paths.length, changes };
 }
 
 export function arbitrationMailbox(owner: ArbitrationOwner, provider: ArbitrationLedger | undefined, blob?: Pick<BlobProvider, "get">) {
@@ -92,7 +107,7 @@ export function arbitrationMailbox(owner: ArbitrationOwner, provider: Arbitratio
         const item = await inspect();
         const candidate = args.candidate;
         if (candidate !== undefined && typeof candidate !== "string") return failure("MANAGEMENT_CANDIDATE_REQUIRED");
-        const details = candidate ? await evidence(ledger.db, item, candidate, blob) : undefined;
+        const details = candidate ? await evidence(ledger.db, item, candidate, redact, blob) : undefined;
         if (details && (await inspect()).generation !== item.generation) return failure("MANAGEMENT_CONFLICT_MOVED");
         if (observed?.generation !== item.generation) inspected.clear();
         if (candidate && details) inspected.add(candidate);

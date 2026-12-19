@@ -1,4 +1,5 @@
 import { constitutionText, tr } from "../translations";
+import { GitConnections } from "./GitConnections";
 import { ExecutionHosts } from "./ExecutionHosts";
 import { documentLocale, useLocale } from "../locale";
 import { thinkingLabel } from "../useThinkingOptions";
@@ -501,7 +502,7 @@ export function SettingsPage({
             <DependencyState item={runtime} locale={locale} description={runtimeDetails} />
           </div>
         </div>
-        <ExecutionHosts locale={locale} />
+        <ExecutionHosts locale={locale} spaces={bootstrap.graph?.factory.nodes.filter(node=>node.type==="workarea") ?? []} />
         {runtimeDraft && (
           <div className="runtime-choice">
             <label className="config-field" htmlFor="runtime-provider">
@@ -736,6 +737,7 @@ export function SettingsPage({
           </form>
           <SaveStatus message={credMessage} />
         </details>
+        <GitConnections locale={locale} />
         <details className="detail-collapse">
           <summary>{t(locale, "foremanSessionMaintenance")}</summary>
           <p className="settings-help">{t(locale, "foremanFreshSessionHint")}</p>

@@ -86,6 +86,7 @@ import { PassiveActionCard, PassiveSecretRequestCard } from "./components/Passiv
 import { AskForemanButton } from "./components/ReferenceChipBar";
 import { BrowserNavigation, BrowserPreferences, ChromeWorkbench, MonitorIcon, useBrowserPreferences } from "./components/BrowserWorkbench";
 import { SettingsPage } from "./components/SettingsPage";
+import { RecoveryInbox } from "./components/RecoveryInbox";
 import { ResourceLineage } from "./components/ResourceLineage";
 import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
 import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
@@ -751,6 +752,7 @@ function Dashboard({
         </div>
       )}
 
+      <RecoveryInbox locale={locale} />
       <HumanActionCardsPanel
         locale={locale}
         cards={bootstrap.human_action_cards ?? []}

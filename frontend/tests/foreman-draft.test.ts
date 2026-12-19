@@ -8,7 +8,10 @@ import { ReferenceChipBar } from "../src/components/ReferenceChipBar";
 import { createForemanDraft, createForemanDrafts } from "../src/foreman-draft";
 import { sessionTranscript } from "../src/foreman-talk-history";
 import { hostActions } from "../src/components/ExecutionHosts";
-import { conflictActions } from "../src/components/ForemanSessions";
+import { replacementGrant, type Binding } from "../src/components/HostBindings";
+import { gitGrant } from "../src/components/GitConnections";
+import { reviewAction } from "../src/components/RecoveryInbox";
+import { delta, conflictActions } from "../src/components/ForemanSessions";
 import type { Locale } from "../src/i18n";
 import type { Graph } from "../src/types";
 
@@ -30,6 +33,23 @@ test("named drafts and late stream events stay with the selected session", () =>
   expect(sessionTranscript("one", stored, stream, {}, []).talk).toEqual([root, stream[0]]);
   expect(sessionTranscript("two", stored, stream, {}, []).talk).toEqual([]);
   expect(sessionTranscript(undefined, [], [...stream, root], {}, []).talk).toEqual([]);
+});
+
+test("managed host, Git, evidence and revision controls preserve approval boundaries", () => {
+  const prior:Binding={hostId:"h1",resourceId:"machine:m",kind:"service",scope:"biz",action:"machine.call",
+    limit:1,version:7,expiresAt:Date.now()+60_000,revoked:true};
+  expect(replacementGrant(prior,"h2")).toEqual({hostId:"h2",expectedVersion:7,limit:1,kind:"service",scope:"biz",
+    action:"machine.call",resourceId:"machine:m",expiresAt:prior.expiresAt});
+  for (const overrides of [{revoked:false},{expiresAt:0},{checkpoint:{}},{reservation:{}},{deviceId:"gpu-1"}])
+    expect(replacementGrant({...prior,...overrides},"h2")).toBeUndefined();
+  const form=new FormData();
+  form.set("access","write");form.set("token","fixture");form.set("privateKey","fixture-pem");form.set("hours","12");
+  expect(gitGrant(form,"public")).toEqual({url:"",login:"public",write:false,ttlSeconds:43200,autoFetchMinutes:0});
+  expect(gitGrant(form,"token")).not.toHaveProperty("privateKey");
+  expect(gitGrant(form,"ssh-agent")).not.toHaveProperty("token");
+  expect(reviewAction({kind:"delivery",value:{effect_id:"x",operation:"git.push",target_id:"repo",spec_hash:"test",fence:1}})).toBe("git");
+  const a={size:3,digest:"a"}, b={size:3,digest:"b"};
+  expect(delta({keep:a,edit:a,remove:b},{keep:a,edit:b,added:a}).map(row=>row.path)).toEqual(["added","edit","remove"]);
 });
 
 test("host and conflict controls respect deployment and resource state", () => {

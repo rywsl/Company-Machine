@@ -28,6 +28,8 @@ type OfflineShadow = {
 };
 type Release = { id: string; status: string; baseReleaseId?: string; baseRevision: string; graph: DraftGraph; createdAt?: string; publishedAt?: string; shadow?: ShadowReport; offlineShadow?: OfflineShadow };
 type ReleaseList = { activeReleaseId?: string | null; baseGraph?: DraftGraph; baseRevision: string; items: Release[]; canEdit?: boolean };
+type PublicationView = { baseRevision:string; resourcesDigest:string;
+  publications:{graphId:string;publicationId:string}[] };
 type BusinessUnit = { id: string; kind: "operator" | "machine"; name: string };
 type Connection = { source: string; target: string };
 export type GraphCanvasEditor = {
@@ -139,10 +141,13 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
   const [editingCanvas, setEditingCanvas] = useState(false);
   const [canvasError, setCanvasError] = useState("");
   const [releases, setReleases] = useState<ReleaseList>();
+  const [publication,setPublication] = useState<PublicationView>();
+  const publicationPath = "/api/v1/releases?businessId="+encodeURIComponent(graph.id);
   const [units, setUnits] = useState<BusinessUnit[]>([]);
   const [working, setWorking] = useState<DraftGraph>(() => fromProjection(graph));
   const [editRevision, setEditRevision] = useState<string>();
   const [selected, setSelected] = useState<string>();
+  const latest = publication?.publications.find(row=>row.graphId===(selected??releases?.activeReleaseId));
   const [addUnit, setAddUnit] = useState("");
   const [offlineSamples, setOfflineSamples] = useState("");
   const [changed, setChanged] = useState(false);
@@ -166,8 +171,15 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
     void Promise.all([
       api<ReleaseList>(route, { signal: controller.signal }),
       api<BusinessUnit[] | { items: BusinessUnit[] }>(`${base}/units`, { signal: controller.signal }),
-    ]).then(([list, available]) => {
+    ]).then(async ([list, available]) => {
       if (controller.signal.aborted) return;
+      let current: PublicationView|undefined;
+      if(list.canEdit) {
+        try { current=await api<PublicationView>(publicationPath,{signal:controller.signal}); }
+        catch (e) { if(!(e instanceof ApiError && e.status===403)) throw e; }
+      }
+      if (controller.signal.aborted) return;
+      setPublication(current);
       setReleases(list);
       setEditRevision(list.baseRevision);
       const units = Array.isArray(available) ? available : available.items;
@@ -178,7 +190,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
       setError(cause instanceof ApiError && cause.status === 404 ? tr(locale, "当前服务未启用编排版本管理。") : cause instanceof Error ? cause.message : tr(locale, "无法读取编排版本。"));
     });
     return () => controller.abort();
-  }, [base, open, route]);
+  }, [base, open, route, publicationPath]);
 
   const update = (next: DraftGraph) => {
     setWorking(next);
@@ -224,21 +236,29 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
     setError("");
     setNotice("");
     try {
-      const path = action === "save" ? route : `${route}/${encodeURIComponent(target!.id)}/${action}`;
+      // Scoped editors stay on the compatible graph route. Both routes use the same release transaction.
+      const managed = action !== "save" && publication;
+      const path = action === "save" ? route : `${managed?"/api/v1/releases":route}/${encodeURIComponent(target!.id)}/${action}`;
       const draft = action === "save" ? { graph: working, expectedRevision: editRevision,
         ...(offlineSamples.trim() ? { offlineSamples: JSON.parse(offlineSamples) } : {}) } : undefined;
-      const response = await api<Release | { release: Release }>(path, {
+      const instruction = managed ? {businessId:graph.id, requestId:crypto.randomUUID(), expectedRevision:editRevision,
+        expectedResources:managed.resourcesDigest, expectedInputChanges} :
+        (action === "rollback" ? { expectedRevision: editRevision } : { expectedInputChanges });
+      const response = await api<Release | { release: Release } | {publication:{graphId:string}}>(path, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(draft ?? (action === "rollback" ? { expectedRevision: editRevision } : { expectedInputChanges })),
+        body: JSON.stringify(draft ?? instruction),
       });
-      const release = "release" in response ? response.release : response;
+      const [list,current]=await Promise.all([api<ReleaseList>(route),publication?api<PublicationView>(publicationPath):undefined]);
+      setPublication(current);
+      setReleases(list);
+      const release = "publication" in response ? list.items.find(row=>row.id===response.publication.graphId)
+        : "release" in response ? response.release : response;
+      if(!release)throw new Error(tr(locale,"无法读取编排版本。"));
       setSelected(release.id);
       setWorking(release.graph);
       setChanged(false);
       setOfflineSamples("");
       setRollback(undefined);
-      const list = await api<ReleaseList>(route);
-      setReleases(list);
       // A second publisher may already have advanced the active graph during this request.
       if (action !== "save" && list.activeReleaseId === release.id) setEditRevision(list.baseRevision);
       setNotice(action === "save" ? tr(locale, "草案已保存。") : action === "publish" ? tr(locale, "版本已发布。") : tr(locale, "已从历史版本发布新的生效版本。"));
@@ -291,6 +311,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
             {release.id === releases.activeReleaseId ? tr(locale, "生效") : release.status === "draft" ? tr(locale, "草案") : tr(locale, "历史")} · {release.publishedAt ?? release.createdAt ?? release.id}
           </option>)}
         </select></label>
+        {latest && <div className="control-entry"><small>{tr(locale,"版本")} · {latest.publicationId}</small></div>}
         {canEdit && <button type="button" className="secondary-button" disabled={busy || working.nodes.length < 2} onClick={() => setEditingCanvas(true)}>{tr(locale, "在画布编辑连接")}</button>}
         <details className="detail-collapse" open><summary>{tr(locale, "运行单元和坐标")}</summary>
           {working.nodes.map((node) => <fieldset key={node.id} className="config-advanced" disabled={!canEdit || busy}>

@@ -9,6 +9,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 ## 2. 依赖
 
 - 实现：`frontend/src/components/ExecutionHosts.tsx#ExecutionHosts`
+- 实现：`frontend/src/components/HostBindings.tsx#HostBindings`
+- 实现：`frontend/src/components/GitConnections.tsx#GitConnections`
+- 实现：`frontend/src/components/RecoveryInbox.tsx#RecoveryInbox`
+- 实现：`frontend/src/components/ForemanSessions.tsx#delta`
 - 实现：`frontend/src/components/ForemanSessions.tsx#SessionList`
 - 实现：`frontend/src/components/ForemanSessions.tsx#ConflictReview`
 - 实现：`frontend/src/components/ResourceLineage.tsx#ResourceLineage`
@@ -167,6 +171,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 5. 行为
 
+主机授权区只在远程执行已启用时显示。替换主机检查原绑定版本，仅允许已经撤销的普通授权。Git 客户端令牌与出站登录分开操作，敏感输入不会进入持久化前端状态。裁决区读取两个不可变修订的目录，按文件展开文本差异。业务发布和历史回滚同时校验业务图与资源摘要。管理入口的待核对事项区分 Git 远端核验、Webhook 收据和工位恢复，默认不重新排队。
+
 界面语言和提示词语言可分别选择简体中文、英语、日语、韩语、法语、德语、西班牙语、巴西葡萄牙语和俄语。设置页用两组原名选项。语言标识、指南目录和删除确认模板由 `shared/locales.ts` 统一登记。浏览器内有效的明确选择优先于平台默认值，缺省使用简体中文。可管理平台设置的账号修改界面语言时同步更新平台默认值，未取得平台设置的受限账号只切换当前浏览器，不能借此修改提示词语言。
 
 组件按当前界面语言渲染标题、控件、读屏标签、日期和状态。只对应用定义的文案做一次参数替换，不改写已渲染的 DOM 文本。仅在事项类型、参数和平台模板一致时翻译内置文案。授权工作台使用本地化的授权页签和操作提示。普通网页标题、用户填写的事项内容、用户对话、原始工具输出、未声明字段名和自定义宪法保留原文。内置宪法仅在来源和原文均匹配内置版本时提供译文，保存及签署依据仍为实际提交文本。
@@ -274,6 +280,10 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/web-runtime-settings.test.ts#Git settings register a repository and isolate revoked client tokens from remote login`
+
+前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `managed host, Git, evidence and revision controls preserve approval boundaries` 核对重新绑定条件、登录字段隔离、核对路径和文件差异。
 
 Web 回归 `frontend/tests/foreman-draft.test.ts` 的 `named drafts and late stream events stay with the selected session` 和 `host and conflict controls respect deployment and resource state` 核对隔离与操作约束。构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `named sessions switch drafts and stream only the selected inbox` 和 `Foreman conflict review claims and decides the selected candidate through the management API`，分别验证实际切换和竞争修订的裁决。
 

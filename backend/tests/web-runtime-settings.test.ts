@@ -634,6 +634,35 @@ if (chrome) {
     expect(await page.$eval(turn, el => el.textContent)).toContain("private progress");
   }));
 
+  test("Git settings register a repository and isolate revoked client tokens from remote login", { timeout: 45_000 }, () => withPage(async (page,url) => {
+    await page.goto(url,{waitUntil:"domcontentloaded"});
+    await openSidebar(page);
+    await page.evaluate(()=>document.querySelectorAll<HTMLButtonElement>(".sidebar .nav-item")[4].click());
+    await page.waitForSelector(".git-connections summary");
+    await page.click(".git-connections summary");
+    await page.waitForSelector(".git-connections input[name=name]");
+    await page.type(".git-connections input[name=name]","ui-repo");
+    const created=page.waitForResponse(r=>r.request().method()==="POST"&&r.url().endsWith("/git/repositories"));
+    await page.click(".git-connections button[type=submit]");
+    expect((await created).ok()).toBe(true);
+    await page.waitForSelector(".git-connections .control-entry details summary");
+    await page.click(".git-connections .control-entry details summary");
+    const granted=page.waitForResponse(r=>r.url().endsWith("/git/tokens"));
+    await page.click(".git-connections details button[type=submit]");
+    expect((await granted).ok()).toBe(true);
+    await page.waitForSelector(".git-connections details input[readonly]");
+    expect(await page.$eval(".git-connections details input[readonly]",el=>(el as HTMLInputElement).value.startsWith("mao_git_"))).toBe(true);
+    await page.waitForSelector(".git-connections details .text-button:enabled");
+    page.once("dialog",dialog=>void dialog.accept());
+    const revoked=page.waitForResponse(r=>r.url().endsWith("/git/revoke"));
+    await page.click(".git-connections details .text-button");
+    expect((await revoked).ok()).toBe(true);
+    await page.waitForSelector(".git-connections details input[readonly]",{hidden:true});
+    const inventory=await page.evaluate(async()=>await (await fetch("/api/v1/git/repositories")).json());
+    expect(inventory.repositories[0]).toMatchObject({repoId:"ui-repo",tokens:[],remote:null});
+    expect(JSON.stringify(inventory)).not.toContain("mao_git_");
+  }));
+
   test("Foreman conflict review claims and decides the selected candidate through the management API", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
     const post = async (path: string, input: object) => {
       const response = await app.fetch(new Request(new URL("/api/v1/" + path, url), {
@@ -664,6 +693,14 @@ if (chrome) {
     await page.select('.conflict-review select[aria-label="冲突裁决"]', "adopt");
     expect(await page.$eval(".conflict-review .primary-button", el => (el as HTMLButtonElement).disabled)).toBe(true);
     await page.select('.conflict-review select[aria-label="候选"]', competing.revisionId);
+    await page.click(".conflict-review details summary");
+    await page.waitForSelector(".conflict-review .control-entry");
+    expect(await page.$eval(".conflict-review .control-entry",el=>el.textContent)).toContain("README.md");
+    await page.click(".conflict-review .control-entry details summary");
+    await page.waitForSelector(".conflict-review pre");
+    const differences=await page.$eval(".conflict-review .control-entry",node=>node.textContent);
+    expect(differences).toContain("− version-a");
+    expect(differences).toContain("+ version-b");
     const decided = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/decide"));
     await page.click(".conflict-review .primary-button");
     const response = await decided;

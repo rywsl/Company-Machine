@@ -1,0 +1,134 @@
+import { useEffect, useState } from "react";
+import { api } from "../api";
+import { t, type Locale } from "../i18n";
+import { tr } from "../translations";
+import { post } from "./ForemanSessions";
+import type { Host } from "./ExecutionHosts";
+import type { GraphNode } from "../types";
+
+const endpoint = "/api/v1/resource-bindings";
+const kinds = ["service","gpu","account","browser","git","harness","directory"] as const;
+type Kind = typeof kinds[number];
+export type Binding = { resourceId: string; hostId: string; scope: string; kind: Kind; action: string;
+  limit: number; expiresAt: number; version: number; revoked: boolean; deviceId?: string; reservation?: unknown; checkpoint?: unknown };
+
+export function replacementGrant(previous: Binding, hostId: string) {
+  if (!previous.revoked || !hostId || previous.hostId === hostId || previous.expiresAt <= Date.now()) return;
+  // The replacement must separately authorize device, login, and any checkpoint requirements.
+  if (previous.deviceId || previous.reservation || previous.checkpoint) return;
+  return { resourceId: previous.resourceId, kind: previous.kind, scope: previous.scope, action: previous.action,
+    limit: previous.limit, expiresAt: previous.expiresAt, expectedVersion: previous.version, hostId };
+}
+
+function kindLabel(locale: Locale, kind: Kind) {
+  return kind === "account" ? tr(locale, "账号") : kind === "browser" ? tr(locale, "浏览器账号")
+    : kind === "directory" ? tr(locale, "本地目录") : kind === "service" ? "Machine" : {git: "Git", gpu: "GPU", harness: "Harness"}[kind];
+}
+
+export function HostBindings({ locale, host, hosts, spaces, reload }: {
+  locale: Locale; host: Host; hosts: Host[]; spaces: GraphNode[]; reload: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [bindings, setBindings] = useState<Binding[]>([]);
+  const [kind, setKind] = useState<Kind>("service");
+  const [scope, setScope] = useState(host.homeScope ?? spaces[0]?.id ?? "");
+  const [machines,setMachines] = useState<{id:string;name:string}[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [version, setVersion] = useState(0);
+  const writable = host.state !== "revoked" && host.state !== "pending";
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    api<{ items: Binding[] }>(endpoint, { signal }).then(data => {
+      if (!signal.aborted) setBindings(data.items);
+    }).catch(e => { if (!signal.aborted) setError(e.message); });
+    return () => controller.abort();
+  }, [open, version]);
+  useEffect(() => {
+    setMachines([]);
+    if (!writable || !open || !scope || kind !== "service") return;
+    const controller = new AbortController();
+    type Unit = { kind: string; id: string; name: string };
+    api<Unit[] | {items:Unit[]}>("/api/v1/business-systems/" + encodeURIComponent(scope) + "/units", { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setMachines((Array.isArray(data) ? data : data.items).filter(u => u.kind === "machine")); })
+      .catch(e => { if (!controller.signal.aborted) setError(e.message); });
+    return () => controller.abort();
+  }, [writable,open,scope,kind]);
+  const apply = async (action: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try { await action(); reload(); }
+    catch (e) { setError(e instanceof Error ? e.message : tr(locale,"本地服务请求失败")); }
+    finally { setBusy(false); setVersion(n => n + 1); }
+  };
+  const mine = bindings.filter(entry => entry.hostId === host.hostId);
+  const accounts = mine.filter(b => (b.kind === "account" || b.kind === "browser") && !b.revoked && b.expiresAt > Date.now());
+  const targets = hosts.filter(row => row.hostId !== host.hostId && row.state === "ready");
+  return <details className="control-form" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{tr(locale,"绑定资源")}{host.homeScope && " · " + (spaces.find(s=>s.id===host.homeScope)?.label ?? host.homeScope)}</summary>
+    {open && <>
+      <div className="session-actions"><strong>{tr(locale,"可用账号")}</strong>{accounts.map(b => b.resourceId).join(" · ") || "—"}
+        <button className="text-button" type="button" disabled={busy} onClick={()=>setVersion(n=>n+1)}>{t(locale,"gatewayRefresh")}</button>
+      </div>
+      {mine.map(binding => <div className="control-entry" key={binding.resourceId}>
+        <strong>{binding.resourceId}</strong> · {binding.scope} · {binding.action} × {binding.limit}
+        <div className="session-actions">
+          {binding.revoked ? tr(locale,"已撤销") : tr(locale,"有效期至 {0}",new Date(binding.expiresAt).toLocaleString(locale))}
+          {!binding.revoked && <button type="button" className="text-button" disabled={busy}
+            onClick={() => { if(window.confirm(tr(locale,"确认撤销资源 {0}？",binding.resourceId)))
+              void apply(()=>post(endpoint+"/"+encodeURIComponent(binding.resourceId)+"/revoke",{expectedVersion:binding.version})); }}>
+            {tr(locale,"撤销")}</button>}
+          {targets.map(target => {
+            const grant = replacementGrant(binding,target.hostId);
+            return grant && <button key={target.hostId} className="text-button" type="button" disabled={busy}
+              onClick={()=>{ if(window.confirm(tr(locale,"替换主机")+" · "+binding.resourceId+" → "+target.name))
+                void apply(()=>post(endpoint,grant)); }}>{tr(locale,"替换主机")} → {target.name}</button>;
+          })}
+        </div>
+      </div>)}
+      {writable && <form className="floor-form" onSubmit={event => {
+        event.preventDefault();
+        const form = new FormData(event.currentTarget);
+        const resourceId = (kind === "service" ? "machine:" : "") + String(form.get("resource")).trim();
+        const previous = bindings.find(b => b.resourceId === resourceId);
+        const expiresAt = Date.parse(String(form.get("expiresAt")));
+        if (previous && (previous.checkpoint || previous.reservation || previous.kind!==kind || previous.hostId!==host.hostId)) {
+          setError(tr(locale,"操作未通过校验，请核对后重试")); return;
+        }
+        if (previous && !window.confirm(resourceId+" · "+host.name+" · "+scope+" · "+tr(locale,"保存绑定"))) return;
+        void apply(()=>post(endpoint,{hostId:host.hostId,scope,kind,resourceId,expiresAt,limit:1,
+          action:kind==="service"||kind==="gpu"?"machine.call":String(form.get("action")).trim(),
+          deviceId:kind==="gpu"?form.get("gpu"):undefined,expectedVersion:previous?.version}));
+      }}>
+        <div className="config-grid">
+          <label className="config-field"><span>{tr(locale,"业务范围")}</span>
+            <select value={scope} required onChange={e=>setScope(e.target.value)}>
+              {spaces.map(s=><option key={s.id} value={s.id}>{s.label}</option>)}
+            </select>
+          </label>
+          <button type="button" className="text-button" disabled={busy || !scope || scope===host.homeScope}
+            onClick={()=>void apply(()=>post("/api/v1/hosts/"+encodeURIComponent(host.hostId)+"/scope",
+              {homeScope:scope,expectedScope:host.homeScope??null}))}>{tr(locale,"设为主业务空间")}</button>
+          <label className="config-field"><span>{tr(locale,"类型")}</span>
+            <select value={kind} onChange={e=>setKind(e.target.value as Kind)}>
+              {kinds.map(value=><option key={value} value={value}>{kindLabel(locale,value)}</option>)}
+            </select>
+          </label>
+          <label className="config-field"><span>{tr(locale,"资源标识")}</span>
+            {kind==="service"? <select name="resource" required>{machines.map(row=><option key={row.id} value={row.id}>{row.name}</option>)}</select>
+              : <input key={kind} name="resource" required />}
+          </label>
+          {kind==="gpu"?<label className="config-field"><span>GPU</span><select name="gpu" required>
+            {host.capability.gpus.map(g=><option key={g.id} value={g.id}>{g.id}</option>)}</select></label>:
+            kind!=="service" && <label className="config-field"><span>{tr(locale,"允许动作")}</span><input name="action" required /></label>}
+          <label className="config-field"><span>{tr(locale,"到期时间")}</span><input name="expiresAt" type="datetime-local" required /></label>
+        </div>
+        <button className="secondary-button" type="submit" disabled={busy || !scope}>{tr(locale,"保存绑定")}</button>
+      </form>}
+      {error && <p role="alert">{error}</p>}
+    </>}
+  </details>;
+}

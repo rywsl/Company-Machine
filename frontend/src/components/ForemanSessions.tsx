@@ -15,7 +15,7 @@ export type SessionPage = Session & { items: ForemanHistoryItem[] };
 export type Conflict = {
   id: string; resourceId: string; sessionId: string; state: string; generation: number;
   baseline: {resourceId: string; head: string | null; generation: number}[]; candidates: string[];
-  decision?: { decision: string; candidate?: string };
+  decision?: { decision: string; candidate?: string; reason?: string };
   recommendation?: { decision: string; candidate?: string; reason: string; generation: number };
 };
 
@@ -116,6 +116,67 @@ function choiceLabel(locale: Locale, action: string) {
   }
 }
 
+type FileInfo = {digest:string; size:number};
+type Index = Record<string,FileInfo>;
+export function delta(before: Index, after: Index) {
+  return [...new Set([...Object.keys(before),...Object.keys(after)])].sort().flatMap(path=>{
+    const a=Object.hasOwn(before,path)?before[path]:undefined;
+    const b=Object.hasOwn(after,path)?after[path]:undefined;
+    return a?.digest===b?.digest?[]:[{path,before:a,after:b}];
+  });
+}
+
+function FileChanges({path,base,candidate,locale}:{path:string;base?:string;candidate?:string;locale:Locale}) {
+  const [opened,setOpened]=useState(false);
+  const [contents,setContents]=useState<string[]>([]);
+  const [error,setError]=useState("");
+  useEffect(()=>{
+    if(!opened)return;
+    const controller=new AbortController();
+    const read=async(id:string|undefined,prefix:string)=>{
+      if(!id)return "";
+      const url="/api/v1/revisions/"+encodeURIComponent(id)+"?path="+encodeURIComponent(path);
+      const value=(await api<{files:Record<string,unknown>}>(url,{signal:controller.signal})).files[path];
+      return typeof value==="string" && !value.includes("\0") ? value.split("\n").map(line=>prefix+line).join("\n") : "";
+    };
+    Promise.all([read(base,"− "),read(candidate,"+ ")]).then(files=>{
+      if(!controller.signal.aborted)setContents(files.filter(Boolean));
+    }).catch(e=>{if(!controller.signal.aborted)setError(e.message);});
+    return ()=>controller.abort();
+  },[opened,path,base,candidate]);
+  return <details onToggle={e=>setOpened(e.currentTarget.open)}>
+    <summary>{tr(locale,"文件差异")}</summary>
+    {contents.map((text,i)=><pre key={i}>{text}</pre>)}
+    {error && <p role="alert">{error}</p>}
+  </details>;
+}
+
+function Changes({base,candidate,locale}:{base?:string|null;candidate:string;locale:Locale}) {
+  const [open,setOpen]=useState(false);
+  const [items,setItems]=useState<ReturnType<typeof delta>>();
+  const [error,setError]=useState("");
+  useEffect(()=>{
+    if(!open)return;
+    const controller=new AbortController();
+    const index=async(id:string)=>(await api<{files:Index}>("/api/v1/revisions/"+encodeURIComponent(id),{signal:controller.signal})).files;
+    Promise.all([base?index(base):{},index(candidate)]).then(([a,b])=>{
+      if(!controller.signal.aborted)setItems(delta(a,b));
+    }).catch(e=>{if(!controller.signal.aborted)setError(e.message);});
+    return ()=>controller.abort();
+  },[open,base,candidate]);
+  return <details className="control-form" onToggle={e=>setOpen(e.currentTarget.open)}>
+    <summary>{tr(locale,"查看差异")}{items && " · "+items.length}</summary>
+    {items?.map(({path,before,after})=><div className="control-entry" key={path}>
+      <strong>{before?after?"~ ":"− ":"+ "}{path}</strong>
+      {before && <code>− {before.digest}</code>}
+      {after && <code>+ {after.digest}</code>}
+      {(before?.size??0)+(after?.size??0)<=128*1024 && <FileChanges locale={locale} path={path}
+        base={before?base??undefined:undefined} candidate={after?candidate:undefined} />}
+    </div>)}
+    {error && <p role="alert">{error}</p>}
+  </details>;
+}
+
 export function ConflictReview({ session, onChange }: { session: Session; onChange: (value: Session) => void }) {
   const locale = useLocale();
   const [item, setItem] = useState<Conflict>();
@@ -166,6 +227,9 @@ export function ConflictReview({ session, onChange }: { session: Session; onChan
       {item.state === "open" && item.recommendation?.generation === item.generation &&
         <p><strong>{tr(locale, "厂长建议")} · {choiceLabel(locale, item.recommendation.decision)}</strong> {item.recommendation.candidate}
           <br />{item.recommendation.reason}</p>}
+      {item.decision?.reason && <p>{item.decision.reason}</p>}
+      {candidate && !item.resourceId.startsWith("execution:") && <Changes key={candidate+item.generation} locale={locale}
+        base={item.baseline.find(row=>row.resourceId===item.resourceId)?.head} candidate={candidate} />}
       {item.state === "resolved" ? <strong>{choiceLabel(locale, item.decision?.decision ?? "")} {item.decision?.candidate}</strong> :
         <form onSubmit={event => { event.preventDefault(); void submit(); }}>
           <select aria-label={tr(locale, "候选")} disabled={saving} value={candidate} onChange={event => setCandidate(event.target.value)}>

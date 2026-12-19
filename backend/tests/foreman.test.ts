@@ -135,6 +135,7 @@ test("arbitration mailboxes inspect only their own candidates and record one adv
       expect(replies[2].result).toMatchObject({ resourceId, generation: 1, candidates: [revisionId] });
       expect(replies[3].error?.code).toBe("MANAGEMENT_CANDIDATE_REQUIRED");
       expect(replies[4].result).toMatchObject({ details: { candidate: revisionId, total: 1, changes: [{path: "src/index.ts"}] } });
+      expect(replies[4].result).toMatchObject({details:{changes:[{beforeText:"initial",afterText:"competing"}]}});
       expect(replies[7].error?.code).toBe("MANAGEMENT_CONFLICT_MOVED");
       expect(replies[8].error?.code).toBe("MANAGEMENT_CANDIDATE_REQUIRED");
       expect(replies[9].result).toMatchObject({ replay: false, status: "pending_review" });

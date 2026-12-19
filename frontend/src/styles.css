@@ -1897,6 +1897,15 @@ button:disabled {
 .session-option:hover, .session-option[aria-current="true"] { background: var(--bg-hover); color: var(--blue); }
 .execution-hosts, .resource-lineage { margin-block: 8px; font-size: 12px; overflow-wrap: anywhere; }
 .execution-host { padding-block: 6px; }
+.control-form { min-width: 0; overflow-wrap: anywhere; }
+.control-form .config-grid { grid-template-columns: repeat(auto-fit, minmax(min(180px,100%),1fr)); gap: 10px; }
+.control-form .floor-form { margin-block: 10px; }
+.control-entry { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.control-entry code, .control-entry small { display: block; overflow-wrap: anywhere; }
+.control-entry .session-actions { margin-top: 6px; }
+.control-entry input, .control-entry select, .control-form textarea { max-width: 100%; min-width: 0; }
+.control-form textarea { width: 100%; }
+.control-form pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; }
 .execution-host details, .resource-lineage ul { color: var(--muted); }
 .execution-host summary, .resource-lineage summary { color: var(--ink); font-weight: 600; cursor: pointer; padding-block: 6px; }
 .resource-lineage ul { padding-inline-start: 14px; }

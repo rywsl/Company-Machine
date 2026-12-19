@@ -1,0 +1,160 @@
+import { useEffect, useState } from "react";
+import { api, ApiError } from "../api";
+import { t, type Locale } from "../i18n";
+import { tr } from "../translations";
+import { post } from "./ForemanSessions";
+
+const base = "/api/v1/git/";
+const methods = { public: "HTTPS", token: "Personal Access Token", manager: "Git Credential Manager",
+  "ssh-agent": "SSH Agent", "github-app": "GitHub App", "gitlab-oauth": "GitLab OAuth" };
+type Login = keyof typeof methods;
+type Repo = { repoId: string; remote?: { url: string; account: string; login: Login; write: boolean; expiresAt: number;
+  authorization?: string; autoFetchMinutes: number }; tokens: { id: string; write: boolean; expiresAt: number }[] };
+type Inventory = { gitAvailable: boolean; repositories: Repo[] };
+
+export function gitGrant(form: FormData, login: Login) {
+  const key = (name: string) => String(form.get(name) ?? "").trim();
+  return { url: key("url"), login, write: login !== "public" && form.get("access") === "write",
+    ttlSeconds: Number(form.get("hours")) * 3600, autoFetchMinutes: Number(form.get("interval")),
+    ...(login !== "public" && {account:key("account")}),
+    ...(login === "token" && {token:key("token")}),
+    ...((login === "github-app" || login === "gitlab-oauth") && {clientId:key("clientId")}),
+    ...(login === "github-app" && {installationId:Number(form.get("installationId")),repositoryId:Number(form.get("repositoryId")),
+      privateKey:key("privateKey")}) };
+}
+
+export function GitConnections({locale}: { locale: Locale }) {
+  const [open,setOpen] = useState(false);
+  const [data,setData] = useState<Inventory>();
+  const [id,setId] = useState("");
+  const [login,setLogin] = useState<Login>("public");
+  const [version,setVersion] = useState(0);
+  const [error,setError] = useState("");
+  const [busy,setBusy] = useState(false);
+  const [token,setToken] = useState("");
+  const [link,setLink] = useState("");
+  const repo = data?.repositories.find(row=>row.repoId===id);
+  const remote = repo?.remote;
+  const access = (write:boolean) => tr(locale,write?"读写":"只读");
+  useEffect(()=>{
+    if(!open) return;
+    const controller = new AbortController();
+    api<Inventory>(base+"repositories",{signal:controller.signal}).then(result=>{
+      if (!controller.signal.aborted) setData(result);
+    }).catch(e=>{if(!controller.signal.aborted)setError(e.message);});
+    return ()=>controller.abort();
+  },[open,version]);
+  function choose(value:string) {
+    setId(value); setToken(""); setLink(""); setError(""); setLogin("public");
+  }
+  const act = async (action:string, input:object={},repoId=id) => {
+    if(busy) return;
+    setBusy(true); setError(""); setLink(""); setToken("");
+    try {
+      const result=await post<{authorizeUrl?:string;token?:string}>(base+action,{requestId:crypto.randomUUID(),repoId,...input});
+      if(action==="repositories")choose(repoId);
+      if(result.token)setToken(result.token);
+      if(result.authorizeUrl && new URL(result.authorizeUrl).protocol==="https:") setLink(result.authorizeUrl);
+      setVersion(n=>n+1);
+    } catch (e) {
+      const code=e instanceof ApiError ? (e.payload as {code?:string}|null)?.code : null;
+      setError((e instanceof Error ? e.message : tr(locale,"本地服务请求失败"))+(code?" · "+code:""));
+    } finally {setBusy(false);}
+  };
+  return <details className="detail-collapse control-form git-connections" onToggle={e=>{
+    setOpen(e.currentTarget.open);
+    if(!e.currentTarget.open)choose("");
+  }}>
+    <summary>{tr(locale,"Git 连接")}</summary>
+    {open && <>
+      <div className="session-actions">
+        <label>{tr(locale,"代码仓库")} <select disabled={busy} value={id} onChange={e=>choose(e.target.value)}>
+          <option value="">{tr(locale,"新建")}</option>
+          {data?.repositories.map(row=><option key={row.repoId}>{row.repoId}</option>)}
+        </select></label>
+        <button type="button" className="text-button" disabled={busy} onClick={()=>{setError("");setVersion(n=>n+1);}}>{t(locale,"gatewayRefresh")}</button>
+        {data && !data.gitAvailable && <small>Git CLI · {tr(locale,"未配置")}</small>}
+      </div>
+      {!id && <form className="session-actions" onSubmit={e=>{
+        e.preventDefault();
+        void act("repositories",{},String(new FormData(e.currentTarget).get("name")).trim());
+      }}><input name="name" autoComplete="off" aria-label={tr(locale,"名称")} required maxLength={96} pattern="[a-z0-9][a-z0-9_\-]*" />
+        <button className="secondary-button" disabled={busy} type="submit">{tr(locale,"新建")}</button>
+      </form>}
+      {repo && <div key={id} className="control-entry">
+        <code>{window.location.origin}/git/{id}.git</code>
+        {remote && <>
+          <p>{remote.url} · {remote.account} · {methods[remote.login]}</p>
+          <small>{tr(locale,"允许动作")} · {access(remote.write)} · {tr(locale,"有效期至 {0}",new Date(remote.expiresAt).toLocaleString(locale))}
+            {remote.authorization && " · "+tr(locale,remote.authorization==="ready"?"已授权":"待处理")}</small>
+          <div className="session-actions">
+            <button type="button" className="text-button" disabled={busy||!data?.gitAvailable||remote.expiresAt<=Date.now()}
+              onClick={()=>void act("fetch")}>Git fetch</button>
+            {remote.login==="github-app" && <button type="button" className="text-button" disabled={busy}
+              onClick={()=>void act("authorize")}>{tr(locale,"确认")}</button>}
+            <button type="button" className="text-button" disabled={busy}
+              onClick={()=>{if(window.confirm(tr(locale,"取消授权")+" · "+remote.url))void act("disconnect");}}>{tr(locale,"取消授权")}</button>
+          </div>
+        </>}
+        {link && <a href={link} target="_blank" rel="noopener noreferrer">GitLab OAuth · {tr(locale,"等待你确认登录")}</a>}
+        <form autoComplete="off" className="floor-form" key={remote?.url ?? "new"} onSubmit={e=>{
+          e.preventDefault();
+          const form = e.currentTarget;
+          const input = gitGrant(new FormData(form),login);
+          if(remote&&!window.confirm(tr(locale,"保存绑定")+" · "+id+" → "+input.url)) return;
+          for(const key of ["privateKey","token"]) {
+            const field=form.elements.namedItem(key) as HTMLInputElement|null;
+            if(field)field.value="";
+          }
+          void act("connect",input);
+        }}>
+          <div className="config-grid">
+            <label className="config-field"><span>{tr(locale,"服务地址")}</span>
+              <input required name="url" type="url" defaultValue={remote?.url} placeholder={login==="ssh-agent"?"ssh://git@example.org/org/repo.git":"https://example.org/org/repo.git"} /></label>
+            <label className="config-field"><span>{tr(locale,"凭据来源")}</span>
+              <select value={login} onChange={e=>setLogin(e.target.value as Login)}>
+                {Object.entries(methods).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+              </select></label>
+            {login!=="public" && <>
+              <label className="config-field"><span>{tr(locale,"账号")}</span><input name="account" required /></label>
+              <label className="config-field"><span>{tr(locale,"允许动作")}</span><select name="access">
+                <option value="read">{access(false)}</option><option value="write">{access(true)}</option></select></label>
+            </>}
+            {login==="token" && <label className="config-field"><span>Personal Access Token</span>
+              <input name="token" required type="password" autoComplete="new-password" /></label>}
+            {(login==="github-app"||login==="gitlab-oauth") && <label className="config-field"><span>Client ID</span><input name="clientId" required /></label>}
+            {login==="github-app" && <>
+              <label className="config-field"><span>Installation ID</span><input name="installationId" type="number" min={1} required /></label>
+              <label className="config-field"><span>Repository ID</span><input name="repositoryId" type="number" min={1} required /></label>
+              <label className="config-field"><span>PEM · {tr(locale,"凭据")}</span>
+                <textarea name="privateKey" required autoComplete="off" spellCheck={false} /></label>
+            </>}
+            <label className="config-field"><span>{tr(locale,"有效期（小时）")}</span>
+              <input type="number" min={1} max={8760} name="hours" required defaultValue={24} /></label>
+            <label className="config-field"><span>{tr(locale,"自动拉取间隔（分钟，0 关闭）")}</span>
+              <input type="number" min={0} max={10080} name="interval" required defaultValue={remote?.autoFetchMinutes??0} /></label>
+          </div>
+          <button className="secondary-button" disabled={busy} type="submit">{tr(locale,"保存绑定")}</button>
+        </form>
+        <details onToggle={event=>{if(!event.currentTarget.open)setToken("");}}>
+          <summary>{tr(locale,"Git 客户端令牌")}</summary>
+          {repo.tokens.map(row=><div className="session-actions" key={row.id}>
+            <code>{row.id}</code> · {access(row.write)} · {new Date(row.expiresAt).toLocaleString(locale)}
+            <button className="text-button" type="button" disabled={busy}
+              onClick={()=>{if(window.confirm(tr(locale,"撤销")+" · "+row.id))void act("revoke",{tokenId:row.id});}}>{tr(locale,"撤销")}</button>
+          </div>)}
+          <form className="session-actions" onSubmit={e=>{
+            e.preventDefault(); const form=new FormData(e.currentTarget);
+            void act("tokens",{write:form.get("grant")==="write",ttlSeconds:Number(form.get("ttl"))*3600});
+          }}>
+            <label>{tr(locale,"允许动作")} <select name="grant"><option value="read">{access(false)}</option><option value="write">{access(true)}</option></select></label>
+            <label>{tr(locale,"有效期（小时）")} <input required name="ttl" type="number" defaultValue={24} min={1} max={8760} /></label>
+            <button disabled={busy} className="secondary-button" type="submit">{tr(locale,"新建")}</button>
+          </form>
+          {token && <input readOnly type="password" onFocus={e=>e.currentTarget.select()} value={token} aria-label={tr(locale,"Git 客户端令牌")} />}
+        </details>
+      </div>}
+      {error && <p role="alert">{error}</p>}
+    </>}
+  </details>;
+}
