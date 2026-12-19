@@ -5,10 +5,11 @@ import { listFiles } from "../backend/mrl/factory/paths";
 import { factoryCommands } from "../backend/src/cli";
 import { isStationFlag, isStationScope } from "../backend/src/station-cli";
 import { mrlUsage } from "../backend/mrl/cli";
+import { guideLocales } from "../shared/locales";
 
 const read = (root: string, path: string) => readFileSync(join(root, path), "utf8");
 const local = (root: string, path: string) => relative(root, path).replaceAll("\\", "/");
-const locales = ["en", "zh-CN", "ja", "ko", "de", "es", "fr", "pt-BR", "ru"];
+const locales = Object.values(guideLocales);
 const pages = ["README", "getting-started", "runtime", "development", "concepts", "cli"];
 export const chapters = [
   "目的与范围", "依赖", "接口", "数据格式", "行为", "错误",
@@ -85,7 +86,7 @@ export function inspectComponents(root: string, files: string[], mapped: Set<str
         }
         const [, , file, name] = parts;
         const valid = test ? mapped.has(file)
-          : (file === "backend/src/operator-machine-client.mjs"
+          : (file === "backend/src/operator-machine-client.mjs" || file === "shared/locales.ts"
             || /^(?:(?:backend\/(?:src|runtime|mrl)|frontend\/src|tools)\/[\w./-]+\.tsx?|deploy\/harness\/[\w-]+\.mjs)$/.test(file))
             && !/\.test\.tsx?$/.test(file) && /^[a-zA-Z_$][\w$]*$/.test(name);
         if (!valid || local(root, resolve(root, file)) !== file || !existsSync(join(root, file))) {

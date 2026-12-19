@@ -6,6 +6,7 @@ import type { SecretProvider } from "./providers";
 import type { Event } from "./models";
 import { recoverableOperatorFaultParams, recoverableOperatorFaults } from "./operator-faults";
 import { ownedProjectSecretRef } from "./project-secret-update";
+import { deletionPhrase, locales } from "../../shared/locales";
 import { insertIgnore, upsert, type SqlDialect } from "./sql";
 
 export const businessRecycleSchema = `
@@ -138,7 +139,7 @@ function planChange(action: Mutation, row: SystemRow | null, entry: BinRow | nul
     return { type: "business-system.restored", statements,
       data: { id, businessSystemId: id, scope: entry.deletion_scope, projectCount: Number(entry.project_count) } };
   }
-  if (confirmation !== "确认删除 " + row.name && confirmation !== "Confirm delete " + row.name) {
+  if (!locales.some(locale => confirmation === deletionPhrase(locale, row.name))) {
     return { code: "RECYCLE_CONFIRMATION_INVALID", status: 400 };
   }
   if (scope !== "unit_only" && scope !== "unit_and_projects") return { code: "RECYCLE_SCOPE_INVALID", status: 400 };

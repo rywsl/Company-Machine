@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeClock } from "../src/legacy/foundation";
 import { createApp, startServer, type BackendApp } from "../src/server";
 import { VaultStore } from "../src/vault";
+import { deletionPhrase, guideLocales, isLocale, locales, resolveLocale } from "../../shared/locales";
 
 const bin = "/api/v1/recycle-bin";
 const systemPath = (id: string) => "/api/v1/business-systems/" + encodeURIComponent(id);
@@ -23,6 +24,33 @@ async function request(app: BackendApp, path: string, method = "GET", body?: unk
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }));
 }
+
+test("every README language requires its exact recycle confirmation with the original unit name", async () => {
+  const homepage = readFileSync("README.md", "utf8").split("\n")[0];
+  const guides = ["en", ...Array.from(homepage.matchAll(/\(README_([\w-]+)\.md\)/g), match => match[1])];
+  expect(locales.map(id => guideLocales[id]).sort()).toEqual(guides.sort());
+  expect(isLocale("ja")).toBe(false);
+  expect(resolveLocale("de_AT.UTF-8")).toBe("de-DE");
+  expect(resolveLocale("bogus", "pt-BR")).toBe("pt-BR");
+  const options = fixture();
+  const app = createApp(options);
+  try {
+    for (const locale of locales) {
+      expect(resolveLocale(guideLocales[locale])).toBe(locale);
+      const unit = app.store.createBusinessSystem({ name: "日報 $& {name} " + locale });
+      const path = systemPath(unit.id);
+      const phrase = deletionPhrase(locale, unit.name);
+      expect(phrase).toContain(unit.name);
+      const remove = (confirmation: string) => request(app, path, "DELETE", { confirmation, scope: "unit_only" });
+      expect((await remove(phrase + " ")).status).toBe(400);
+      expect((await remove(unit.name)).status).toBe(400);
+      expect((await remove(phrase)).status).toBe(200);
+    }
+  } finally {
+    await app.shutdown();
+    rmSync(options.storageRoot, { recursive: true, force: true });
+  }
+});
 
 for (const scope of ["unit_only", "unit_and_projects"]) {
   test("recycle and restore " + scope + " exactly once, preserving the next unit and cancelling work", async () => {
