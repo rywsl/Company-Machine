@@ -28,6 +28,8 @@
 - 实现：`backend/src/git-authorization.ts#GitAuthorization`
 - 实现：`backend/src/git-promotion.ts#promoteGitCandidate`
 - 实现：`backend/src/git-delivery.ts#deliverGitPush`
+- 实现：`backend/src/host-git.ts#approvedGit`
+- 实现：`backend/src/host-git-protocol.ts#liveGitConnection`
 - 实现：`backend/src/foreman-arbitration.ts#arbitrationMailbox`
 - 实现：`backend/src/management-resources.ts#ResourceManager`
 - 实现：`backend/src/authored-project-source.ts#readWorkspaceFiles`
@@ -109,6 +111,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/machine-development.test.ts#Machine Git keeps mode-only proposals and bidirectional file directory swaps in CAS and bundles`
 - 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git persists sparse edits, explicit deletes and competing commits across control nodes`
 - 验收：`backend/tests/git-gateway.test.ts#Git repository grants are independently scoped, revocable and separate from remote vault bindings`
+- 验收：`backend/tests/execution-plane.test.ts#host checks use local approved targets and return only validated Git or browser evidence`
 - 验收：`backend/tests/git-gateway.test.ts#uncertain Git pushes survive login rotation and prevent competing sends until the target ref is confirmed`
 - 验收：`backend/tests/git-gateway.test.ts#real Git Smart HTTP round trips refs, merges, bundles and protected revision mappings`
 - 验收：`backend/tests/git-gateway.test.ts#authorized history export preserves internal merge parents and isolates unapproved draft ancestors`
