@@ -9,7 +9,7 @@ import { checkOffline, offlineProof } from "./execution-offline";
 import { decodePinnedMachine } from "./production-lineage";
 import {
   assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
-  runtimeFingerprint, reserved,
+  runtimeFingerprint, reserved, approveReservation, approvedService, supportedGpu,
   positive, rankHost, requireExecution, requirements, staleMs, type Allocation, type Binding, type Capacity,
   type ExecutionAuthority, type ExecutionSpec, type Host, type Owner,
 } from "./execution-model";
@@ -415,7 +415,7 @@ export class ExecutionLedger {
       if (existing) requireExecution(!(await activeTasks(tx.db,previousHost)).some(t=>t.spec.requirements.bindings.includes(resourceId)),
         "BINDING_BUSY","请先停止原任务并核对资源释放");
       if (deviceId) {
-        requireExecution(host.capability.gpus.some(g=>g.id===deviceId)&&!grants.some(g=>g.kind==="gpu"&&g.resourceId!==resourceId
+        requireExecution(host.capability.gpus.some(g=>g.id===deviceId&&supportedGpu(g.backend))&&!grants.some(g=>g.kind==="gpu"&&g.resourceId!==resourceId
           &&!g.revoked&&g.expiresAt>tx.now&&(g.deviceId??g.resourceId)===deviceId),"BINDING_CONFLICT","设备不可用或已绑定");
       }
       const valid=grants.filter(g=>g.resourceId!==resourceId&&!g.revoked&&g.expiresAt>tx.now);
@@ -435,8 +435,9 @@ export class ExecutionLedger {
       const additional=new Set([...valid.map(g=>g.scope),scope].filter(id=>id!==home));
       requireExecution(additional.size<=1,"EXECUTION_SHARED_SCOPE","主机已有其他有效共享范围");
       requireExecution(kind!=="browser"&&kind!=="gpu" || (input.limit??1)===1);
+      const reservationVersions=reservation?approveReservation(host,valid,scope,reservation):undefined;
       const binding:Binding={resourceId,hostId,kind,scope,action:executionId(input.action),
-        ...(deviceId&&{deviceId}),...(shared&&{shared:true}),...(reservation&&{reservation}),
+        ...(deviceId&&{deviceId}),...(shared&&{shared:true}),...(reservation&&{reservation,reservationVersions}),
         ...(checkpoint&&{checkpoint}),
         limit:positive(input.limit??1,65536),expiresAt:positive(input.expiresAt),version:(existing?.version??0)+1,revoked:false};
       if (existing) {
@@ -520,14 +521,15 @@ export class ExecutionLedger {
   private async schedule(item:Allocation,hosts:Host[],active:Allocation[],bindings:Binding[],now:number) {
     if(item.spec.serviceGrantVersion!==undefined && item.spec.requirements.hostId) {
       const service=bindings.find(g=>g.resourceId==="machine:"+item.spec.machineId);
-      if(!service||service.revoked||service.version!==item.spec.serviceGrantVersion||service.expiresAt<=now) {
+      if(!service||service.version!==item.spec.serviceGrantVersion||!approvedService(service,bindings,now)) {
         await this.write(async tx=>{
           const hostId=item.spec.requirements.hostId!;
           await lockHost(tx,hostId);
           const task=await getTask(tx.db,item.spec.taskId,true);
           if(task?.state!=="queued")return;
-          const current=(await readGrants(tx.db,hostId)).find(g=>g.resourceId==="machine:"+item.spec.machineId);
-          if(!current||current.revoked||current.version!==task.spec.serviceGrantVersion||current.expiresAt<=tx.now) {
+          const grants=await readGrants(tx.db,hostId);
+          const current=grants.find(g=>g.resourceId==="machine:"+item.spec.machineId);
+          if(!current||current.version!==task.spec.serviceGrantVersion||!approvedService(current,grants,tx.now)) {
             task.state="host_bound";task.reason="service_grant_changed";
             await saveTask(tx,task);
           }
@@ -587,7 +589,7 @@ export class ExecutionLedger {
           grants:grantVersions(task.spec,grants)};
         task.attempt++;task.authority=authority;task.devices=match.devices;
         task.state="allocated";task.expiresAt=tx.now+leaseMs;
-        delete task.reason;delete task.waitingFor;delete task.priorityUntil;delete task.result;delete task.provisionalReceipt;delete task.offlineStarted;
+        delete task.reason;delete task.waitingFor;delete task.priorityUntil;delete task.result;delete task.provisionalReceipt;delete task.offlineStarted;delete task.stopEvidence;
         await saveTask(tx,task);
         return {task};
       });
@@ -860,7 +862,7 @@ export class ExecutionLedger {
     return this.write(async tx=>{
       const entry=await lockHost(tx,hostId);
       const task=await getTask(tx.db,taskId,true);
-      authorize(task&&task.state==="result_unknown"&&task.authority?.allocationId===allocationId&&task.authority.hostId===hostId
+      authorize(task&&task.state==="result_unknown"&&!task.hold&&task.authority?.allocationId===allocationId&&task.authority.hostId===hostId
         &&task.checkpoint?.id===checkpointId&&!task.cancelRequested&&task.reason!=="cancel_after_start"&&await liveCaller(tx.db,task.spec));
       const grants=await readGrants(tx.db,hostId);
       authorize(entry.epoch===tx.epoch&&rankHost(entry.host,task.spec,[],grants,tx.now));
@@ -868,7 +870,6 @@ export class ExecutionLedger {
       task.checkpoint.status="sealed";
       delete task.checkpoint.adoptedBy;
       task.reconciliation={allocationId,checkpointId,evidenceRef,confirmedAt:tx.now};
-      delete task.hold;
       task.state="queued";
       await saveTask(tx,task);
       return task;

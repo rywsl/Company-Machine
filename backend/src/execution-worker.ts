@@ -8,7 +8,7 @@ import { extractAuthoredProjectSource, readAuthoredProjectSourceArchive } from "
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes, digestFile } from "./legacy/foundation";
 import { prepareLocalMachine } from "./machine-local";
-import { hash, heartbeatMs, record, requireExecution, runtimeFingerprint, type Allocation, type Capacity, type ExecutionAuthority } from "./execution-model";
+import { hash, heartbeatMs, record, requireExecution, runtimeFingerprint, supportedGpu, type Allocation, type Capacity, type ExecutionAuthority } from "./execution-model";
 
 export type MachineValue={output:unknown;state:unknown;products:Record<string,unknown>[]};
 export const resultLimit=1024*1024;
@@ -94,13 +94,11 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
     await extractAuthoredProjectSource(files,source);
     signal.throwIfAborted();
     const env=await prepareLocalMachine(work,source);
-    if (task.devices?.length) {
-      const ids=task.devices.join(",");
-      Object.assign(env,{MAO_GPU_DEVICES:ids});
-      for(const [backend,key] of [["cuda","CUDA_VISIBLE_DEVICES"],["rocm","ROCR_VISIBLE_DEVICES"]]) {
-        const devices=task.devices.filter(id=>cap.gpus.some(g=>g.id===id&&g.backend===backend));
-        Object.assign(env,{[key]:devices.join(",")});
-      }
+    if (cap.gpus.length) {
+      const ids=(task.devices??[]).join(",");
+      const backend=task.spec.requirements.gpu?.backend;
+      Object.assign(env,{MAO_GPU_DEVICES:ids,CUDA_VISIBLE_DEVICES:backend==="cuda"?ids:"",
+        ROCR_VISIBLE_DEVICES:backend==="rocm"?ids:"",HIP_VISIBLE_DEVICES:backend==="rocm"?ids:""});
     }
     const script=join(work,"run.ts"),requestPath=join(work,"request.json"),result=join(work,"result.json");
     await Bun.write(script,runner);
@@ -257,7 +255,8 @@ export class ExecutionWorker {
     const active=[...this.running.values(),...(this.channel.detached?.()??[]).map(task=>({task}))];
     if (active.reduce((sum,v)=>sum+v.task.spec.requirements.cpu,req.cpu)>cap.cpu ||
       active.reduce((sum,v)=>sum+v.task.spec.requirements.memoryMiB,req.memoryMiB)>cap.memoryMiB ||
-      (task.devices?.length??0)!==(req.gpu?.count??0) ||
+      (task.devices?.length??0)!==(req.gpu?.count??0) || new Set(task.devices??[]).size!==(req.gpu?.count??0) ||
+      task.spec.operation.kind==="machine"&&req.gpu&&(!req.gpu.backend||!supportedGpu(req.gpu.backend)) ||
       task.devices?.some(id=>!cap.gpus.some(g=>g.id===id&&g.memoryMiB>=(req.gpu?.minimumMemoryMiB??0)
         &&(!req.gpu?.backend||g.backend===req.gpu.backend))||active.some(item=>item.task.devices?.includes(id))) ||
       req.capabilities.some(value=>!cap.capabilities.includes(value)) ||

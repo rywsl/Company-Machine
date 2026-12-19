@@ -61,6 +61,7 @@ export type Binding = {
   deviceId?:string;
   shared?:boolean;
   reservation?:Requirements;
+  reservationVersions?:Record<string,number>;
   checkpoint?:CheckpointContract;
   resourceId: string; hostId:string; kind: "gpu" | "account" | "browser" | "git" | "harness" | "directory" | "service";
   scope: string; action: string; limit: number; expiresAt: number; version: number; revoked:boolean;
@@ -164,6 +165,38 @@ export function compatible(version:string) {
   return !!match && Number(match[1]) === major && Number(match[2]) <= minor && Number(match[2]) >= minor-1;
 }
 
+export const supportedGpu=(backend:string)=>backend==="cuda"||backend==="rocm";
+
+// Pin nested permissions as part of the Machine service approval. Rebinding a
+// logical GPU handle must not silently change which device a service can use.
+export function approveReservation(host:Host,grants:Binding[],scope:string,reservation:Requirements) {
+  const versions:Record<string,number>=Object.create(null);
+  const devices=new Set<string>();
+  for(const id of reservation.bindings) {
+    const grant=grants.find(g=>g.resourceId===id);
+    requireExecution(grant&&grant.hostId===host.hostId&&grant.scope===scope&&grant.action==="machine.call"&&!grant.revoked,
+      "BINDING_CONFLICT","预留资源必须使用同一主机和业务范围内有效的 Machine 授权");
+    versions[id]=grant.version;
+    if(grant.kind!=="gpu") continue;
+    const device=host.capability.gpus.find(g=>g.id===(grant.deviceId??id));
+    const gpu=reservation.gpu;
+    requireExecution(gpu&&device&&supportedGpu(device.backend)&&device.memoryMiB>=gpu.minimumMemoryMiB
+      &&(!gpu.backend||gpu.backend===device.backend),"BINDING_CONFLICT","GPU 后端、显存或授权不符");
+    gpu.backend=device.backend;
+    devices.add(device.id);
+  }
+  requireExecution(devices.size===(reservation.gpu?.count??0),"BINDING_CONFLICT","GPU 数量必须匹配指定的独占设备授权");
+  return versions;
+}
+
+export function approvedService(grant:Binding,grants:Binding[],now:number) {
+  if(grant.revoked||grant.expiresAt<=now) return false;
+  const ids=grant.reservation?.bindings??[];
+  if(!ids.length) return !grant.reservation?.gpu;
+  return ids.every(id=>grants.some(g=>g.resourceId===id&&g.hostId===grant.hostId&&g.scope===grant.scope&&g.action===grant.action
+    &&!g.revoked&&g.expiresAt>now&&g.version===grant.reservationVersions?.[id]));
+}
+
 export type Match = {host:Host; devices:string[]; score:number; busy:boolean; blockers:string[]};
 export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], grants:Binding[], now:number):Match | undefined {
   const cap = host.capability;
@@ -176,6 +209,7 @@ export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], 
   const required=gpuGrants.filter(g=>req.bindings.includes(g.resourceId));
   const named=new Set(required.map(g=>g.deviceId??g.resourceId));
   if (required.length&&(!gpu||named.size!==gpu.count)) return;
+  if (spec.operation.kind==="machine"&&gpu&&(!named.size||!gpu.backend||!supportedGpu(gpu.backend))) return;
   const eligible = gpu ? cap.gpus.filter(device => device.memoryMiB >= gpu.minimumMemoryMiB &&
     (!gpu.backend || device.backend === gpu.backend) &&
     (named.size?named.has(device.id):!gpuGrants.some(g=>(g.deviceId??g.resourceId)===device.id))) : [];
@@ -190,7 +224,9 @@ export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], 
   for (const resourceId of req.bindings) {
     const grant = grants.find(entry => entry.resourceId === resourceId);
     if (!grant || grant.hostId !== host.hostId || grant.revoked || grant.scope !== spec.scope || grant.action !== spec.action || grant.expiresAt <= now) return;
-    if (spec.serviceGrantVersion!==undefined && resourceId==="machine:"+spec.machineId && grant.version!==spec.serviceGrantVersion) return;
+    if (spec.serviceGrantVersion!==undefined && resourceId==="machine:"+spec.machineId
+      &&(grant.version!==spec.serviceGrantVersion||!approvedService(grant,grants,now)
+        ||grant.reservation?.bindings.some(id=>!req.bindings.includes(id)))) return;
     if (spec.operation.kind==="host"&&(grant.kind!==spec.operation.service||grant.resourceId!==spec.operation.resourceId
       ||grant.version!==spec.operation.grantVersion)) return;
     if (spec.operation.kind==="snapshot"&&(grant.kind!=="directory"||grant.resourceId!==spec.operation.resourceId

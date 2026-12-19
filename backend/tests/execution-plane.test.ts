@@ -659,6 +659,11 @@ test("a Bun Machine resumes its sealed application state after worker loss only 
     await expect(plane.ledger.control(taskId,"resume")).rejects.toHaveProperty("code","EXECUTION_STATE_INVALID");
     const proof="cas://"+await blob.put(canonicalBytes({scope:"test",stopped:true,effect:"none"}));
     const request={outcome:"not_applied",allocationId:interrupted.authority!.allocationId,checkpointId:sealed.checkpoint!.id,evidenceRef:proof};
+    await expect(admin("allocations/"+taskId+"/reconcile",request)).rejects.toThrow("EXECUTION_FENCED");
+    expect((await plane.ledger.task(taskId))?.hold).toBe(true);
+    const stopEvidence="cas://"+await blob.put(canonicalBytes({allocationId:request.allocationId,stopped:true}));
+    await admin("allocations/"+taskId+"/release",{outcome:"stopped",allocationId:request.allocationId,evidenceRef:stopEvidence});
+    expect((await plane.ledger.task(taskId))?.state).toBe("result_unknown");
     await expect(admin("allocations/"+taskId+"/reconcile",{...request,checkpointId:"wrong"})).rejects.toThrow("EXECUTION_FENCED");
     await admin("allocations/"+taskId+"/reconcile",request);
     expect(await result).toEqual({output:15,state:1,products:[]});
@@ -743,13 +748,15 @@ test("a host accepts one shared business scope alongside local grants and fences
     const ledger=new ExecutionLedger({db,clock,localCapacity:gpuCapacity()});
     await ledger.start();
     const hostId=ledger.localId;
+    const gpu={hostId,kind:"gpu",scope:"space-a",action:"machine.call",shared:true,resourceId:"gpu-one",deviceId:"gpu-1",expiresAt:clock.now().getTime()+60_000};
     const grant={hostId,kind:"service",scope:"space-a",action:"machine.call",shared:true,resourceId:"machine:one",
-      expiresAt:clock.now().getTime()+60_000,reservation:{cpu:1,gpu:{count:1,minimumMemoryMiB:1000,backend:"cuda"}}};
+      expiresAt:gpu.expiresAt,reservation:{cpu:1,bindings:[gpu.resourceId],gpu:{count:1,minimumMemoryMiB:1000,backend:"cuda"}}};
+    await ledger.bind(gpu);
     const first=await ledger.bind(grant);
-    await ledger.bind({...grant,shared:false,scope:"local",resourceId:"machine:local"});
+    await ledger.bind({...grant,shared:false,scope:"local",resourceId:"machine:local",reservation:{cpu:1}});
     await expect(ledger.bind({...grant,scope:"space-b",resourceId:"machine:two"})).rejects.toMatchObject({code:"EXECUTION_SHARED_SCOPE"});
     const spec:ExecutionSpec={...task("machine:one-call"),action:"machine.call",machineId:"one",scope:"space-a",
-      requirements:{...first.reservation!,hostId,bindings:[first.resourceId]},serviceGrantVersion:first.version,
+      requirements:{...first.reservation!,hostId,bindings:[first.resourceId,gpu.resourceId]},serviceGrantVersion:first.version,
       operation:{kind:"machine",entrypoint:"index.ts"},recoveryClass:"host_bound"};
     await ledger.submit(spec);
     await ledger.bind({...grant,expectedVersion:first.version});
@@ -757,6 +764,8 @@ test("a host accepts one shared business scope alongside local grants and fences
     expect((await ledger.task(spec.taskId))?.authority).toBeUndefined();
     expect((await ledger.task(spec.taskId))?.state).toBe("host_bound");
     await ledger.revoke(first.resourceId);
+    const revoked=await ledger.revoke(gpu.resourceId);
+    await ledger.bind({...gpu,expectedVersion:revoked.version,scope:"space-b"});
     expect((await ledger.bind({...grant,scope:"space-b",resourceId:"machine:two"})).scope).toBe("space-b");
     await expect(ledger.bind({kind:"browser",hostId,scope:"space-b",action:"browser.open",limit:2,resourceId:"profile",expiresAt:grant.expiresAt})).rejects.toThrow();
   }finally{await db.close();}
