@@ -4,52 +4,31 @@ import { join, resolve } from "node:path";
 import { createBackup, restoreBackup, verifyBackup } from "../backend/src/backup";
 import { SqliteStore } from "../backend/src/db";
 import { AsyncBusinessStore } from "../backend/src/async-db";
-import { CommandLedger, fingerprint, lockSuffix, rejectManagement } from "../backend/src/management-command";
+import { CommandLedger, rejectManagement } from "../backend/src/management-command";
+import { frozenAuthorityReceipt, type FrozenReceipt } from "../backend/src/storage-migration";
 import { ResourceManager } from "../backend/src/management-resources";
 import { MachineGit } from "../backend/src/machine-git";
 import type { MachineDevelopmentState } from "../backend/src/machine-development-types";
 import { managementRetention } from "../backend/src/management-retention";
-import { assertIdentifier } from "../backend/src/sql";
 import { LocalBlobProvider } from "../backend/src/providers";
-import { AsyncProviderStateDatabase, type AsyncStateDatabase } from "../backend/src/state-database";
+import { AsyncProviderStateDatabase } from "../backend/src/state-database";
 import { BunSqliteStateProvider } from "../backend/src/storage-bun-sql";
 import { createAsyncStorageProviders, closeAsyncStorage } from "../backend/src/storage-factory";
 import { managementInventory } from "./management-inventory";
 
-type Receipt={format:"mao.frozen-authority/1";epoch:string;digest:string};
 const mismatch=():never=>rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
-async function receipt(db:AsyncStateDatabase):Promise<Receipt> {
-  const a=await db.query("SELECT * FROM management_authority WHERE id=1"+(db.dialect==="sqlite"?"":lockSuffix(db))).get();
-  if(a?.phase!=="frozen") return mismatch();
-  const epoch=a.incarnation+"."+a.generation;
-  // Read the complete catalog under the authority lock, including grants, Git delivery fences and archived sessions.
-  const catalog=await db.query<{name:string}>(db.dialect==="mysql"
-    ? "SELECT TABLE_NAME AS name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
-    : db.dialect==="postgres" ? "SELECT table_name AS name FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'"
-      : "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
-  const evidence=[];
-  for(const name of Array.from(catalog,t=>assertIdentifier(t.name)).sort()){
-    const safeTable=db.dialect==="mysql"?"`"+name+"`":'"'+name+'"';
-    const rows=await db.query(`SELECT * FROM ${safeTable}`).all();
-    const hashes=Array.from(rows,row=>fingerprint(Object.entries(row).sort(([a],[b])=>a<b?-1:a>b?1:0)
-      .map(([column,value])=>[column,typeof value==="bigint"?{bigint:String(value)}:
-        value instanceof Uint8Array?{binary:Buffer.from(value).toString("base64")}:value])));
-    evidence.push([name,fingerprint(hashes.sort())]);
-  }
-  return {format:"mao.frozen-authority/1",epoch,digest:fingerprint([epoch,evidence])};
-}
 
 export async function freezeAuthority(ledger:CommandLedger) {
   const status=await ledger.status();
   if(status.writer)await ledger.freeze(status.epoch);
-  return ledger.db.transaction(receipt);
+  return ledger.db.transaction(frozenAuthorityReceipt);
 }
 
-export async function acceptAuthority(ledger:CommandLedger,expected:Receipt,proof:{oldWriterIsolated:boolean;continuityVerified:boolean}) {
+export async function acceptAuthority(ledger:CommandLedger,expected:FrozenReceipt,proof:{oldWriterIsolated:boolean;continuityVerified:boolean}) {
   if(!proof.oldWriterIsolated||!proof.continuityVerified||expected?.format!=="mao.frozen-authority/1")return mismatch();
   await ledger.open();
   return ledger.db.transaction(async tx=>{
-    const checked=await receipt(tx);
+    const checked=await frozenAuthorityReceipt(tx);
     if(checked.epoch!==expected.epoch||checked.digest!==expected.digest)return mismatch();
     return ledger.activateNewAuthority(checked.epoch,proof,tx);
   });

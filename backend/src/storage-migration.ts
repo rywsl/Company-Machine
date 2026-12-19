@@ -5,17 +5,48 @@ import { assertObjectiveOperationsResolved } from "./backup";
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson, randomUuid, utcIso, SystemClock, type Clock } from "./legacy/foundation";
 import { ManagedDatabase } from "./sqlite";
-import { VaultStore } from "./vault";
+import { VaultStore, openBaoVaultKey } from "./vault";
+import { managementRetention } from "./management-retention";
 import { ProviderError } from "./provider-errors";
 import type { AsyncStorageProviders, StorageProviders } from "./storage-factory";
 import { normalizeSql } from "./storage-sql";
 import { assigned } from "./execution-model";
+import { fingerprint, lockSuffix, rejectManagement } from "./management-command";
+import { AsyncProviderStateDatabase, type AsyncStateDatabase } from "./state-database";
+import { assertIdentifier } from "./sql";
+
+export type FrozenReceipt={format:"mao.frozen-authority/1";epoch:string;digest:string};
+const mismatch=():never=>rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
+export async function frozenAuthorityReceipt(db:AsyncStateDatabase, inspect?:(name:string,rows:Array<Record<string,unknown>>)=>void):Promise<FrozenReceipt> {
+  const a=await db.query("SELECT * FROM management_authority WHERE id=1"+(db.dialect==="sqlite"?"":lockSuffix(db))).get();
+  if(a?.phase!=="frozen") return mismatch();
+  const epoch=a.incarnation+"."+a.generation;
+  // Read the complete catalog under the authority lock, including grants, Git delivery fences and archived sessions.
+  const catalog=await db.query<{name:string}>(db.dialect==="mysql"
+    ? "SELECT TABLE_NAME AS name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
+    : db.dialect==="postgres" ? "SELECT table_name AS name FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'"
+      : "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+  const evidence=[];
+  for(const name of Array.from(catalog,t=>assertIdentifier(t.name)).sort()){
+    const safeTable=db.dialect==="mysql"?"`"+name+"`":'"'+name+'"';
+    const rows=await db.query(`SELECT * FROM ${safeTable}`).all();
+    const hashes=Array.from(rows,row=>fingerprint(Object.entries(row).sort(([a],[b])=>a<b?-1:a>b?1:0)
+      .map(([column,value])=>[column,typeof value==="bigint"?{bigint:String(value)}:
+        value instanceof Uint8Array?{binary:Buffer.from(value).toString("base64")}:value])));
+    inspect?.(name,Array.from(rows,row=>({...row})));
+    evidence.push([name,fingerprint(hashes.sort())]);
+  }
+  return {format:"mao.frozen-authority/1",epoch,digest:fingerprint([epoch,evidence])};
+}
 
 export interface StorageMigrationOptions {
   root: string;
   sourceDatabase?: string;
+  factoryDatabase?: string;
   sourceCas?: string;
   sourceVault?: VaultStore;
+  sourceVaultPath?: string;
+  sourceVaultKeyPath?: string;
   target: StorageProviders;
   dryRun?: boolean;
   clock?: Clock;
@@ -33,32 +64,39 @@ export interface StorageMigrationReport {
   digest: string;
   dryRun: boolean;
   switched: boolean;
+  requiresActivation?: boolean;
+  consolidated?: boolean;
+  receipt?: FrozenReceipt;
 }
 
 type SqliteTable = { name: string; sql: string };
-type SqliteColumn = { name: string };
+type SqliteColumn = { name: string; pk?:number };
 type TableSnapshot = {
-  table: SqliteTable; columns: string[]; references: string[]; rows: Array<Record<string, unknown>>;
+  table: SqliteTable; columns: string[]; primaryKey:string[]; references: string[]; rows: Array<Record<string, unknown>>;
   indexed: Set<string>; uniqueIndexes: string[];
 };
 
-function stopMigration(reason: string): never {
-  throw new ProviderError("MIGRATE_UNSUPPORTED", "Storage migration requires a frozen, drained source and an empty target", { reason });
+function stopMigration(reason: string,table?:string): never {
+  throw new ProviderError("MIGRATE_UNSUPPORTED", "Storage migration requires a frozen, drained source and an empty target", { reason,...(table?{table}:{}) });
 }
 
 /** Change only the staged snapshot. The source stays frozen and can still be restored before target activation. */
-function fenceSnapshot(tables: TableSnapshot[], now: number) {
+function fenceSnapshot(tables: TableSnapshot[], now: number, requireAuthority:boolean) {
   const rows = (name: string) => tables.find(t => t.table.name === name)?.rows ?? [];
   const [authority] = rows("management_authority");
-  if (!authority && !tables.some(t => ["management_commands","management_git_repositories","execution_hosts","execution_tasks"].includes(t.table.name))) return;
-  if (!authority || authority.phase !== "frozen") stopMigration("management_not_frozen");
-  if (rows("execution_tasks").some(row => assigned.some(state => row.state === state))) stopMigration("execution_not_drained");
+  if (!authority && !requireAuthority && !tables.some(t => ["management_commands","management_git_repositories","execution_hosts","execution_tasks"].includes(t.table.name))) return;
+  if (!authority || authority.id!==1 || rows("management_authority").length!==1 || authority.phase !== "frozen") stopMigration("management_not_frozen");
+  if (rows("execution_tasks").some(row => assigned.some(state => row.state === state) || row.state==="result_unknown")
+    || ["business_runs","unit_runs","machine_attempts"].some(table => rows(table).some(row=>row.status==="running"))
+    || rows("deliveries").some(row=>row.status==="delivering")
+    || rows("foreman_outbox").some(row=>row.status==="claimed"||row.status==="processing"))stopMigration("execution_not_drained");
   authority.incarnation = randomUuid();
   authority.generation = Number(authority.generation) + 1;
   authority.changed_at = now;
   for (const row of rows("management_effects")) {
-    if (row.state === "dispatching") { row.state = "uncertain"; row.updated_at = now; }
+    if (row.state === "dispatching" || row.state==="authorized") { row.state = "uncertain"; row.expires_at=null; row.updated_at = now; }
   }
+  for (const row of rows("management_conflicts")) row.owner_token=row.expires_at=null;
   for (const row of rows("execution_invites")) row.expires_at = 0;
   for (const row of rows("execution_hosts")) {
     const entry = JSON.parse(String(row.body));
@@ -77,6 +115,81 @@ function fenceSnapshot(tables: TableSnapshot[], now: number) {
     if (row.remote_json) row.remote_json = canonicalJson({ ...JSON.parse(String(row.remote_json)), expiresAt: 0 });
     row.generation = Number(row.generation) + 1;
   }
+}
+
+function vaultForMigration(root:string,options:StorageMigrationOptions|AsyncMigrationOptions) {
+  if(options.sourceVault)return options.sourceVault;
+  const path=options.sourceVaultPath??join(root,"vault.json");
+  if(!existsSync(path))return undefined;
+  const keyPath=options.sourceVaultKeyPath??join(root,"vault.key");
+  // Never let the normal fresh-install constructor replace a missing or damaged recovery key.
+  if(process.env.MAO_VAULT_KEY)return new VaultStore(path,keyPath);
+  if(!existsSync(keyPath))stopMigration("source_key_missing");
+  const key=readFileSync(keyPath);
+  if(key.length!==32)stopMigration("source_key_invalid");
+  return new VaultStore(path,keyPath,undefined,{MAO_VAULT_KEY:key.toString("hex")} as NodeJS.ProcessEnv);
+}
+
+function verifyLegacySource(root:string,tables:TableSnapshot[],refs:string[]){
+  const rows=(table:string)=>tables.find(item=>item.table.name===table)?.rows??[];
+  const repositories=new Set<string>();
+  for(const machine of rows("machine_development")){
+    if(!JSON.parse(String(machine.state)).versions)stopMigration("machine_history_not_staged");
+    repositories.add(createHash("sha256").update(String(machine.machine_id)).digest("hex"));
+  }
+  const dir=join(root,"machine-git");
+  if(existsSync(dir)&&readdirSync(dir).some(name=>/^[a-f0-9]{64}$/.test(name)&&!repositories.has(name)))
+    stopMigration("machine_history_unassigned");
+  const known=new Set(refs);
+  for(const repo of rows("management_git_repositories"))if(repo.remote_json){
+    const remote=JSON.parse(String(repo.remote_json));
+    if(remote.secretRef&&!known.has(remote.secretRef))stopMigration("source_secret_missing");
+  }
+  for(const request of rows("secret_requests"))if(request.status==="available"&&!known.has(String(request.vault_ref)))
+    stopMigration("source_secret_missing");
+}
+
+const sourceSignature=(tables:TableSnapshot[])=>digest(tables.map(t=>[t.table,t.uniqueIndexes,tableDigest(t.rows)]));
+
+/** Merge only proven identities. A conflicting legacy key must never replace a business row. */
+function consolidateSnapshots(business:TableSnapshot[],factory:TableSnapshot[]) {
+  const merged=new Map(business.map(t=>[t.table.name.toLowerCase(),t]));
+  for(const legacy of factory){
+    const name=legacy.table.name;
+    const current=merged.get(name.toLowerCase());
+    if(!current){merged.set(name.toLowerCase(),legacy);continue;}
+    if(legacy.table.sql!==current.table.sql || canonicalJson(legacy.uniqueIndexes)!==canonicalJson(current.uniqueIndexes))
+      stopMigration("split_schema_conflict",name);
+    if(!legacy.rows.length)continue;
+    if(!current.rows.length){current.rows=legacy.rows;continue;}
+    if(!current.primaryKey.length){
+      if(tableDigest(current.rows)!==tableDigest(legacy.rows))stopMigration("split_unkeyed_conflict",name);
+      continue;
+    }
+    const key=(row:Record<string,unknown>)=>{
+      const values=current.primaryKey.map(k=>row[k]);
+      if(values.includes(null))stopMigration("split_null_key",name);
+      return canonicalJson(values);
+    };
+    const existing=new Map(current.rows.map(row=>[key(row),canonicalJson({...row})]));
+    for(const row of legacy.rows){
+      const prior=existing.get(key(row));
+      if(prior===undefined)current.rows.push(row);
+      else if(prior!==canonicalJson({...row}))stopMigration("split_row_conflict",name);
+    }
+    // Check secondary uniqueness before the target is touched, including multi-column indexes.
+    const check=new ManagedDatabase(":memory:");
+    try {
+      check.exec("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=OFF");
+      check.exec(current.table.sql);
+      for(const sql of current.uniqueIndexes)check.exec(sql);
+      const safeTable=identifier(name);
+      const insert=check.query(`INSERT INTO ${safeTable} VALUES (${current.columns.map(()=>"?").join(",")})`);
+      for(const row of current.rows)insert.run(...current.columns.map(c=>row[c] as string|number|null));
+    } catch {stopMigration("split_constraint_conflict",name);}
+    finally {check.close();}
+  }
+  return [...merged.values()];
 }
 
 const remoteIdentifier = (name: string, mysql: boolean) => mysql ? "`" + identifier(name).slice(1,-1) + "`" : identifier(name);
@@ -129,9 +242,7 @@ async function importTables(target: AsyncStorageProviders, tables: TableSnapshot
   });
 }
 
-async function asyncTargetRows(target: AsyncStorageProviders, table: TableSnapshot) {
-  const safeTable = remoteIdentifier(table.table.name, target.state.kind === "mysql");
-  const rows = await target.state.query(`SELECT * FROM ${safeTable}`);
+function typedRows(rows:Array<Record<string,unknown>>, table: TableSnapshot) {
   // Bun.SQL may return BIGINT as a decimal string. Do not coerce numeric-looking TEXT.
   const numeric = table.columns.filter(col => table.rows.some(row => typeof row[col] === "number") &&
     table.rows.every(row => row[col] === null || typeof row[col] === "number"));
@@ -174,7 +285,9 @@ function sourceTables(database: ManagedDatabase): TableSnapshot[] {
   const tables = database.query<SqliteTable>("SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
   return tables.flatMap((table) => {
     if (!table.sql) return [];
-    const columns = database.query<SqliteColumn>(`PRAGMA table_info(${identifier(table.name)})`).all().map(({ name }) => name);
+    const schema = database.query<SqliteColumn>(`PRAGMA table_info(${identifier(table.name)})`).all();
+    const columns=schema.map(c=>c.name);
+    const primaryKey=schema.filter(c=>c.pk).sort((a,b)=>a.pk!-b.pk!).map(c=>c.name);
     const keys = database.query<{table:string; from:string}>(`PRAGMA foreign_key_list(${identifier(table.name)})`).all();
     const references = keys.map(({ table: referenced }) => referenced.toLowerCase());
     const indexed = new Set(keys.map(key => key.from));
@@ -188,7 +301,7 @@ function sourceTables(database: ManagedDatabase): TableSnapshot[] {
       }
     }
     const rows = database.query<Record<string, unknown>>(`SELECT * FROM ${identifier(table.name)}`).all();
-    return [{ table, columns, references, rows, indexed, uniqueIndexes }];
+    return [{ table, columns, primaryKey, references, rows, indexed, uniqueIndexes:uniqueIndexes.sort() }];
   });
 }
 
@@ -283,9 +396,15 @@ function writePointer(root: string, report: StorageMigrationReport, config: Stor
 
 export async function migrateStorage(options: (StorageMigrationOptions & { asyncTarget?:false }) | AsyncMigrationOptions): Promise<StorageMigrationReport> {
   const root = resolve(options.root);
-  const sourceDatabase = resolve(options.sourceDatabase ?? join(root, "factory.db"));
+  const factory = resolve(options.factoryDatabase ?? join(root,"factory.db"));
+  const staged=join(root,"business.db");
+  const sourceDatabase = resolve(options.sourceDatabase ?? (options.asyncTarget&&existsSync(staged)?staged:factory));
   const sourceCas = resolve(options.sourceCas ?? join(root, "cas"));
   const clock = options.clock ?? new SystemClock();
+  const split=options.asyncTarget&&factory!==sourceDatabase&&existsSync(factory);
+  if(options.asyncTarget && existsSync(staged)&&staged!==sourceDatabase && staged!==factory)
+    stopMigration("split_business_database_ambiguous");
+  if(options.asyncTarget && options.factoryDatabase && !existsSync(factory))stopMigration("factory_database_missing");
   if (!existsSync(sourceDatabase)) throw new ProviderError("PROVIDER_UNAVAILABLE", "source SQLite database is missing", { reason: sourceDatabase });
   mkdirSync(root, { recursive: true });
   const lockPath = join(root, "storage-migration.lock");
@@ -301,29 +420,54 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
     try { unlinkSync(lockPath); } catch { /* the lock was not published */ }
     throw error;
   }
-  let source: ManagedDatabase | undefined;
+  let source: ManagedDatabase | undefined,warehouse:ManagedDatabase|undefined;
   try {
-    const database = source = new ManagedDatabase(sourceDatabase, { readonly: true });
-    const tables = database.transaction(() => {
-      const snapshot = sourceTables(database);
-      if (!options.dryRun && (options.asyncTarget || options.target.config.state !== "sqlite")) {
-        assertObjectiveMigrationSafe(database, new Set(snapshot.map(({ table }) => table.name)), utcIso(clock.now()));
-        fenceSnapshot(snapshot, clock.now().getTime());
-      }
-      return snapshot;
-    })();
+    source = new ManagedDatabase(sourceDatabase, { readonly: true });
+    if(split)warehouse=new ManagedDatabase(factory,{readonly:true});
+    const inputs=warehouse?[source,warehouse]:[source];
+    const fullCopy=options.asyncTarget&&!options.dryRun;
+    const snapshots=inputs.map(database=>{
+      database.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
+      return database.transaction(()=>{
+        const snapshot=sourceTables(database);
+        if(!options.dryRun && (options.asyncTarget || options.target.config.state!=="sqlite"))
+          assertObjectiveMigrationSafe(database,new Set(snapshot.map(({table})=>table.name)),utcIso(clock.now()));
+        return snapshot;
+      })();
+    });
+    const original=fullCopy?snapshots.map(sourceSignature):[];
+    const tables=split?consolidateSnapshots(snapshots[0],snapshots[1]):snapshots[0];
+    if(!options.dryRun&&(options.asyncTarget||options.target.config.state!=="sqlite"))
+      fenceSnapshot(tables,clock.now().getTime(),Boolean(options.asyncTarget));
     const tableReports = tables.map(({ table, rows }) => ({ name: table.name, rows: rows.length, digest: tableDigest(rows) }));
+    const sourceVault=vaultForMigration(root,options);
+    const refs=sourceVault?.refs()??[];
+    if(options.asyncTarget){
+      verifyLegacySource(root,tables,refs);
+      if(!(await managementRetention(root,sourceDatabase,sourceCas)).ok)stopMigration("source_cas_invalid");
+      if(split && !(await managementRetention(root,factory,sourceCas)).ok)stopMigration("factory_cas_invalid");
+      const destinations=new Set<string>();
+      for(const ref of refs){
+        const name=options.target.config.secret==="openbao"?openBaoVaultKey(ref):ref;
+        if(destinations.has(name))stopMigration("secret_name_collision");
+        destinations.add(name);
+        const value=sourceVault!.get(ref);
+        if(value===undefined)stopMigration("source_secret_missing");
+        if(fullCopy && await options.target.secret.has(ref) && await options.target.secret.get(ref)!==value)
+          stopMigration("target_secret_conflict");
+      }
+    }
     const blobs = blobRecords(sourceCas);
-    const sourceVault = options.sourceVault ?? new VaultStore(join(root, "vault.json"), join(root, "vault.key"));
-    const refs = sourceVault.refs();
     const reportBase = {
       schema: "mao.storage-migration/1" as const,
+      ...(options.asyncTarget?{requiresActivation:true,consolidated:split}:{}),
       source: { state: "sqlite", blob: "local", secret: "local" },
       target: { state: options.target.config.state, blob: options.target.config.blob, secret: options.target.config.secret },
       tables: tableReports,
       blobs: { count: blobs.length, digest: digest(blobs.map(({ digest: value, size }) => ({ digest: value, size }))) },
       secrets: { count: refs.length, digest: digest(refs) },
     };
+    let receipt:FrozenReceipt|undefined;
     if (!options.dryRun) {
       const ordered = orderTables(tables, options.target.config.state);
       if (options.asyncTarget) await importTables(options.target, ordered);
@@ -344,22 +488,36 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
         if (stored !== blob.digest) throw new ProviderError("CAS_CONFLICT", "migrated blob digest does not match", { digest: blob.digest });
       }
       for (const ref of refs) {
-        const value = sourceVault.get(ref);
-        if (value !== undefined) await options.target.secret.put(ref, value);
+        const value = sourceVault!.get(ref);
+        if (value === undefined)stopMigration("source_secret_missing");
+        if (options.asyncTarget && await options.target.secret.has(ref)){
+          if(await options.target.secret.get(ref)!==value)stopMigration("target_secret_conflict");
+        }else await options.target.secret.put(ref, value);
       }
       const stateProblems = await options.target.state.verify();
       const blobProblems = await options.target.blob.verify(blobs.map(({ digest: value }) => value));
       const tableProblems: Array<Record<string, string>> = [];
-      for (const [index, table] of tables.entries()) {
-        const expected = tableReports[index]!;
-        const rows = options.asyncTarget ? await asyncTargetRows(options.target, table) : targetTableRows(options.target, table);
+      const verifyRows=(index:number,rows:Array<Record<string,unknown>>)=>{
+        const expected=tableReports[index]!;
         if (rows.length !== expected.rows || tableDigest(rows) !== expected.digest) {
           tableProblems.push({ kind: "table_mismatch", table: expected.name, expected_rows: String(expected.rows), actual_rows: String(rows.length) });
         }
+      };
+      if(options.asyncTarget){
+        const expected=new Map(tables.map((t,i)=>[t.table.name,i]));
+        receipt=await AsyncProviderStateDatabase.from(options.target.state).transaction(tx=>frozenAuthorityReceipt(tx,(name,rows)=>{
+          const index=expected.get(name);
+          if(index===undefined)stopMigration("unexpected_target_table",name);
+          verifyRows(index,typedRows(rows,tables[index]));
+          expected.delete(name);
+        }));
+        if(expected.size)stopMigration("missing_target_table");
+      }else{
+        for(const [index,table] of tables.entries())verifyRows(index,targetTableRows(options.target,table));
       }
       const secretProblems: Array<Record<string, string>> = [];
       for (const ref of refs) {
-        if (!(await options.target.secret.has(ref)) || await options.target.secret.get(ref) !== sourceVault.get(ref))
+        if (!(await options.target.secret.has(ref)) || await options.target.secret.get(ref) !== sourceVault!.get(ref))
           secretProblems.push({ kind: "secret_mismatch", ref });
       }
       if (stateProblems.length || blobProblems.length || tableProblems.length || secretProblems.length) {
@@ -370,8 +528,12 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
           secret_problems: secretProblems.length,
         });
       }
+      if(fullCopy && (inputs.some((db,i)=>db.transaction(()=>sourceSignature(sourceTables(db)))()!==original[i]) ||
+        digest(vaultForMigration(root,options)?.refs()??[])!==reportBase.secrets.digest ||
+        digest(blobRecords(sourceCas).map(({digest,size})=>({digest,size})))!==reportBase.blobs.digest))
+        stopMigration("source_changed");
     }
-    const reportWithoutDigest = { ...reportBase, dryRun: Boolean(options.dryRun), switched: false };
+    const reportWithoutDigest = { ...reportBase,...(receipt?{receipt}:{}), dryRun: Boolean(options.dryRun), switched: false };
     const report: StorageMigrationReport = { ...reportWithoutDigest, digest: digest(reportWithoutDigest), switched: false };
     if (!options.dryRun) {
       writePointer(root, report, options.target.config, clock);
@@ -379,6 +541,7 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
     }
     return report;
   } finally {
+    warehouse?.close();
     source?.close();
     if (lockHandle !== undefined) closeSync(lockHandle);
     try { unlinkSync(lockPath); } catch { /* preserve the migration result when the lock was removed externally */ }

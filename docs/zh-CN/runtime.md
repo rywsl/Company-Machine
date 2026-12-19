@@ -50,6 +50,8 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 - 通过受信管理入口配置 GitHub App 或 GitLab OAuth。前者按指定安装和单个仓库签发令牌。后者使用公共应用和 PKCE，在 GitLab 登记回调路径 `/git/oauth/仓库名/callback`，在发起授权的同一浏览器完成登录。集群中需将回调和后续 Git 操作送到登记登录的控制主机。若刷新结果待确认，重新授权后再继续。
 - 将 Git 分支交给 Machine 时，先用 `/api/v1/git/import` 导入到 `machine:<Machine ID>`，再用 `/api/v1/git/promote` 提交返回的修订号和最新共享提交号。送审按完整目录比对，Git 中缺少的原文件将列为删除项。厂长需单独审批代码、核对入口授权并发布。普通 Git 推送不会改变已部署版本。
 - 向共享存储迁移时，先备份工厂并排空任务，冻结管理写入。配置独立的空目标数据库、对象存储与密钥服务。先用 `factory storage migrate --dry-run --root 工厂目录` 盘点，再去掉 `--dry-run` 复制并核验。命令使用 Bun 内置 SQL 客户端。若迁移中断，保留原环境并换用干净目标库重试。存储指针更新后目标仍冻结，核对旧写端隔离、事务连续性及待确认投递，再激活新代次。重新配对远程主机并按需授权资源和 Git 连接。
+- 分库工厂请同时停止两个库的写入。默认合并恢复目录中的 `factory.db` 和 `business.db`，其他路径用 `FACTORY_DB_PATH` 与 `BUSINESS_DB_PATH` 指定。`MAO_SQLITE_DSN` 优先指定源业务库。先按[维护窗口内转换](management-plane.md)转换旧 Machine，并用 `MAO_VAULT_PATH`、`MAO_VAULT_KEY_PATH` 指定单独恢复的保险箱。表结构、主键内容或唯一约束冲突会中止，需先核对两边的数据。
+- 迁移、激活和启动所有控制面时，统一设置 `MAO_STORAGE_MODE=production`、`MAO_ASYNC_SQL=1`、`MAO_STATE_PROVIDER=postgres` 或 `mysql`、相应 DSN、`MAO_BLOB_PROVIDER=s3` 和 `MAO_SECRET_PROVIDER=openbao` 及服务配置。保存正式迁移命令的完整 JSON 输出到独立的 `migration.json`。确认旧写端隔离及事务连续后，用 `bun --no-env-file tools/management-cutover.ts activate 工厂目录 migration.json --old-writer-isolated --continuity-verified` 在相同目标环境激活。该命令读取进程环境变量，`storage-active.json` 不会自动切换服务配置。请保留原始收据，禁止用事后重新冻结的报告代替。
 - 对停止写入的本地工厂或其离线副本运行 `bun run tools/management-retention.ts 工厂目录`，可只读核验 CAS 并查看各类文件占用。默认读 `factory.db`，可在目录后指定其他 SQLite 文件。若多个数据库共用同一目录，分别检查各库。请保留 `unclassified` 下的对象和 `staging` 文件，其中可能有其他数据库或未完成传输仍需要的数据。出现缺失或损坏时先核对原始备份。
 
 ## 容器运行时

@@ -8,21 +8,116 @@ import { ExecutionLedger } from "../src/execution-ledger";
 import { createForemanConversation } from "../src/foreman-sessions";
 import { createGitGateway,loadRepository } from "../src/git-gateway";
 import { randomUuid } from "../src/legacy/foundation";
+import { Context } from "../src/legacy/context";
+import { ManagedDatabase } from "../src/sqlite";
+import { LocalBlobProvider } from "../src/providers";
 import { CommandLedger } from "../src/management-command";
 import { ResourceManager } from "../src/management-resources";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { createAsyncStorageProviders } from "../src/storage-factory";
 import { migrateStorage,readActiveStoragePointer } from "../src/storage-migration";
+import { freezeAuthority,acceptAuthority } from "../../tools/management-cutover";
+
+test("split migration preserves distinct typed rows and refuses conflicting schemas, keys and constraints",{timeout:30000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-split-"));
+  const old=new ManagedDatabase(join(root,"factory.db"),{create:true});
+  const current=new ManagedDatabase(join(root,"business.db"),{create:true});
+  const target=createAsyncStorageProviders({root:join(root,"target"),env:{} as NodeJS.ProcessEnv});
+  const source=createAsyncStorageProviders({root,env:{BUSINESS_DB_PATH:join(root,"business.db")} as NodeJS.ProcessEnv});
+  const options={root,asyncTarget:true as const,target};
+  const refuses=async(reason:string)=>{
+    await expect(migrateStorage(options)).rejects.toMatchObject({code:"MIGRATE_UNSUPPORTED",detail:{reason}});
+    expect(readActiveStoragePointer(root)).toBeUndefined();
+    expect(await target.state.query("SELECT name FROM sqlite_master WHERE type='table'")).toEqual([]);
+  };
+  try {
+    const schema="CREATE TABLE migrants (id TEXT PRIMARY KEY, alias TEXT UNIQUE, amount INTEGER)";
+    current.exec(schema);
+    current.exec("INSERT INTO migrants VALUES('01','business',1),('03','common',3)");
+    old.exec("CREATE TABLE migrants(id TEXT)");
+    const ledger=new CommandLedger(AsyncProviderStateDatabase.from(source.state));
+    await ledger.freeze((await ledger.status()).epoch);
+    await refuses("split_schema_conflict");
+    old.exec("DROP TABLE migrants");
+    old.exec(schema);
+    old.exec("INSERT INTO migrants VALUES('01','legacy',2),('03','common',3)");
+    await refuses("split_row_conflict");
+    old.exec("UPDATE migrants SET id='02',alias='business' WHERE id='01'");
+    await refuses("split_constraint_conflict");
+    old.exec("UPDATE migrants SET alias='legacy' WHERE id='02'");
+    const copy=await migrateStorage({...options,dryRun:true});
+    expect(copy.consolidated).toBe(true);
+    expect(copy.tables.find(t=>t.name==="migrants")?.rows).toBe(3);
+    const result=await migrateStorage(options);
+    expect(result.consolidated).toBe(true);
+    const received=await target.state.query("SELECT id,alias,amount FROM migrants ORDER BY id");
+    expect(received.map(r=>[r.id,r.alias,r.amount])).toEqual([["01","business",1],["02","legacy",2],["03","common",3]]);
+    expect(old.query("SELECT count(*) AS count FROM migrants").get()?.count).toBe(2);
+    expect(current.query("SELECT count(*) AS count FROM migrants").get()?.count).toBe(2);
+  }finally{
+    old.close();current.close();await source.state.close();await target.state.close();
+    await rm(root,{recursive:true,force:true,maxRetries:4});
+  }
+});
+
+test("remote migration blocks unstaged history, missing objects, vault collisions and concurrent source changes",{timeout:30000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-stale-"));
+  const source=createAsyncStorageProviders({root,env:{} as NodeJS.ProcessEnv});
+  const target=createAsyncStorageProviders({root:join(root,"target"),env:{} as NodeJS.ProcessEnv});
+  const options={root,asyncTarget:true as const,target};
+  const refuses=async(reason:string)=>{
+    await expect(migrateStorage(options)).rejects.toMatchObject({code:"MIGRATE_UNSUPPORTED",detail:{reason}});
+    expect(readActiveStoragePointer(root)).toBeUndefined();
+  };
+  try {
+    const db=AsyncProviderStateDatabase.from(source.state);
+    const ledger=new CommandLedger(db);
+    const resources=new ResourceManager(ledger,source.blob);
+    const {result:ws}=await resources.checkout({requestId:"ws",resourceId:"project:test"});
+    const {result:revision}=await resources.write({requestId:"save",workspaceId:ws.workspaceId,expectedDraft:null,submit:true,changes:{"one.txt":"1"}});
+    await db.exec("CREATE TABLE machine_development(machine_id TEXT PRIMARY KEY,state TEXT)");
+    await db.exec("INSERT INTO machine_development VALUES('machine','{}')");
+    await ledger.freeze((await ledger.status()).epoch);
+    await refuses("machine_history_not_staged");
+    await db.exec("DELETE FROM machine_development");
+    const tree=await source.blob.get(revision.treeDigest);
+    await rm((source.blob as LocalBlobProvider).blobPath(revision.treeDigest));
+    await refuses("source_cas_invalid");
+    await source.blob.put(tree);
+    const ref="vault://secret/test";
+    await source.secret.put(ref,"synthetic-source");
+    await target.secret.put(ref,"synthetic-target");
+    await refuses("target_secret_conflict");
+    expect(await target.secret.get(ref)).toBe("synthetic-target");
+    await target.secret.delete(ref);
+    const verify=target.state.verify.bind(target.state);
+    target.state.verify=async()=>{
+      await db.exec("INSERT INTO machine_development VALUES('changed','{}')");
+      return verify();
+    };
+    await refuses("source_changed");
+    expect((await target.state.query("SELECT phase FROM management_authority"))[0]?.phase).toBe("frozen");
+  }finally{
+    await source.state.close();await target.state.close();
+    await rm(root,{recursive:true,force:true,maxRetries:4});
+  }
+});
 
 test("frozen storage cutover preserves Foreman history and CAS, renews authority and invalidates host and Git grants", {timeout:120_000}, async()=>{
   const sourceRoot=await mkdtemp(join(tmpdir(),"mao-cutover-src-"));
   const targetRoot=await mkdtemp(join(tmpdir(),"mao-cutover-dst-"));
-  const dbPath=join(sourceRoot,"factory.db");
-  const legacy=new SqliteStore(dbPath,dbPath);
+  const split=process.env.MAO_MIGRATION_SPLIT==="1";
+  const dbPath=join(sourceRoot,split?"business.db":"factory.db");
+  const warehouse=Context.open(sourceRoot);
+  await Bun.write(join(sourceRoot,"material.txt"),"frozen warehouse bytes");
+  const bean=await warehouse.warehouse.add({type:"note.text@1.0",files:{"note.txt":join(sourceRoot,"material.txt")}});
+  warehouse.warehouse.sealMany([[bean.id,{chars:22}]],null,"sha256:"+"a".repeat(64));
+  warehouse.close();
+  const legacy=new SqliteStore(dbPath,join(sourceRoot,"factory.db"));
   const system=legacy.createBusinessSystem({name:"Cutover"});
   const session=await createForemanConversation(legacy.db,legacy.timestamp(),"History",{businessSystemId:system.id});
   legacy.close();
-  const source=createAsyncStorageProviders({root:sourceRoot,env:{} as NodeJS.ProcessEnv});
+  const source=createAsyncStorageProviders({root:sourceRoot,env:{BUSINESS_DB_PATH:dbPath} as NodeJS.ProcessEnv});
   const live=process.env.MAO_MIGRATION_FIXTURE;
   const env=live?process.env:{} as NodeJS.ProcessEnv;
   if(live) {
@@ -53,6 +148,8 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     const ref="vault://secret/"+randomUuid();
     await source.secret.put(ref,"synthetic-cutover");
     const authority=await ledger.status();
+    const pending=await ledger.run({scope:"orders",operation:"test",actor:"foreman",requestId:"first",input:{}},
+      async ctx=>({result:await ctx.effect({kind:"delivery",target:"test",payload:{}})}));
     const options={root:sourceRoot,target,asyncTarget:true as const};
     await expect(migrateStorage(options)).rejects.toMatchObject({code:"MIGRATE_UNSUPPORTED",detail:{reason:"management_not_frozen"}});
     expect(readActiveStoragePointer(sourceRoot)).toBeUndefined();
@@ -60,6 +157,8 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     await source.state.close();
     const result=await migrateStorage(options);
     expect(result.switched).toBe(true);
+    expect(result.requiresActivation).toBe(true);
+    expect(result.consolidated).toBe(split);
     expect(result.blobs.count).toBeGreaterThanOrEqual(2);
     const dst=AsyncProviderStateDatabase.from(target.state);
     const next=new CommandLedger(dst);
@@ -69,12 +168,17 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     expect(await dst.query("SELECT name FROM foreman_conversations WHERE id=?").get(session)).toMatchObject({name:"History"});
     expect(await dst.query("SELECT name FROM business_systems WHERE id=?").get(system.id)).toMatchObject({name:"Cutover"});
     expect((await loadRepository(dst,"fixture")).grants).toEqual([]);
+    expect(await dst.query("SELECT state FROM management_effects WHERE effect_id=?").get(pending.result)).toMatchObject({state:"uncertain"});
+    expect(await dst.query("SELECT digest FROM payload_files WHERE bean_id=?").get(bean.id)).toMatchObject({digest:bean.payload[0].digest});
+    expect(new TextDecoder().decode(await target.blob.get(bean.payload[0].digest))).toBe("frozen warehouse bytes");
     expect(Number((await dst.query("SELECT expires_at FROM execution_invites").get())!.expires_at)).toBe(0);
     const transferred=new ResourceManager(next,target.blob);
     expect(new TextDecoder().decode((await transferred.files(revision.revisionId)).get("main.ts"))).toBe("export const orders = 1;");
     expect(await target.secret.get(ref)).toBe("synthetic-cutover");
     expect(JSON.stringify(result)).not.toContain("synthetic-cutover");
-    await next.activateNewAuthority(status.epoch,{oldWriterIsolated:true,continuityVerified:true});
+    const receipt=await freezeAuthority(next);
+    expect(result.receipt).toEqual(receipt);
+    await acceptAuthority(next,result.receipt!,{oldWriterIsolated:true,continuityVerified:true});
     const business=await AsyncBusinessStore.open(dst);
     expect((await business.getBusinessSystem(system.id))?.name).toBe("Cutover");
     expect((await business.createBusinessSystem({name:"New production"})).name).toBe("New production");

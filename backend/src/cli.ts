@@ -761,7 +761,11 @@ async function runStorageCommand(args: string[]): Promise<number> {
   if (operation === "migrate" && resolveStorageProviderConfig(providerEnvironment).state !== "sqlite") {
     const target = createAsyncStorageProviders({ root, env: providerEnvironment });
     try {
-      const report = await migrateStorage({ root, target, asyncTarget: true, dryRun: args.includes("--dry-run") });
+      const dsn=providerEnvironment.MAO_SQLITE_DSN;
+      if(dsn && !/^sqlite:\/\/[^?#]+$/i.test(dsn))throw new ProviderError("PROVIDER_CONFIG_INVALID","Invalid source SQLite DSN");
+      const report = await migrateStorage({ root, target, asyncTarget: true, dryRun: args.includes("--dry-run"),
+        sourceDatabase:dsn?.slice(9)??providerEnvironment.BUSINESS_DB_PATH, factoryDatabase:providerEnvironment.FACTORY_DB_PATH,
+        sourceVaultPath:providerEnvironment.MAO_VAULT_PATH, sourceVaultKeyPath:providerEnvironment.MAO_VAULT_KEY_PATH });
       console.log(JSON.stringify({ ok: true, ...report }, null, 2));
       return 0;
     } finally { await closeAsyncStorage(target); }

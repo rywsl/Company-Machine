@@ -11,6 +11,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 实现：`backend/src/storage-s3.ts#S3BlobProvider`
 - 实现：`backend/src/storage-openbao.ts#OpenBaoKmsProvider`
 - 实现：`backend/src/storage-migration.ts#migrateStorage`
+- 实现：`backend/src/storage-migration.ts#frozenAuthorityReceipt`
+- 实现：`tools/management-cutover.ts#acceptAuthority`
 - 实现：`backend/src/management-retention.ts#collectManagementRoots`
 - 实现：`backend/src/management-retention.ts#managementRetention`
 - 实现：`backend/src/remote-storage-preflight.ts#inspectRemoteObjectiveMigration`
@@ -44,6 +46,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 1. 本地和 S3 都按 SHA-256 发布不可变内容，重复写入相同字节保持幂等。文件传输须核对摘要，大文件分片上传失败应中止。OpenBao 就绪检查还要验证应用令牌。
 2. 迁移取得独占锁并从源事务读取表及适用的目标保护条件。迁移报告 `mao.storage-migration/1` 含来源、目标、各表行数与摘要、对象及密钥引用的数量与摘要。试运行不切换指针。远程来源预检将保护条件和摘要绑定到同一来源事务。
    迁往 PostgreSQL 或 MySQL 时，命令行使用异步 Bun.SQL 和空目标库。启用管理账本的来源必须冻结且已排空执行分配。目标副本保持冻结并换用新权威代次，失效旧主机凭据、配对邀请、资源委托和 Git 授权。保留历史记录及绑定声明。在途外部操作进入待核验状态。核验每张表、CAS 对象和保险箱内容后才写入存储指针。恢复写入前需单独核验原写端隔离和历史连续性。
+   在维护窗口停止所有写入。恢复目录含 `business.db` 时合并业务库和 `factory.db`。同名表要求建表语句与唯一索引定义一致，主键相同的行须全字段一致，无主键且两端均非空时要求内容一致。另用临时 SQLite 校验唯一约束。发现冲突返回 `MIGRATE_UNSUPPORTED` 及表名和原因，保留原文件。旧 Machine 必须先在副本中转换版本。缺少活动 CAS、存在目标同名异值密钥或来源在复制期间改变时不发布指针。
+   远迁报告 `consolidated` 标识双库合并，`switched` 仅表示已写入存储记录。`requiresActivation` 为真时，须使用与运行时一致的目标提供方配置及该报告中的 `receipt` 激活。表校验与收据生成共用目标事务，整数按源列类型校验，数字字符串不转型。激活时重新校验全库表名、行摘要及权威代次。
 3. 正式迁移按外键依赖顺序写表，复制 CAS 和保险箱值，复核每张表、对象摘要和密钥引用。全部验证成功后才发布 `storage-active.json`。远程目标不得接管仍需停机或移交的 Objective 状态。
 4. 业务包导入另行重映射业务身份、图关系、来源和文件授权。历史运行不入队。平台备份恢复保留可能被其他状态库采用的共享内容。协议边界见 [备份与归档](backup.md)，查询与迁移兼容条件见 [SQL 兼容性](sql-compatibility.md)。
 
@@ -75,6 +79,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 验收：`backend/tests/storage-providers.test.ts#S3 CAS uses signed multipart uploads for large files and aborts rejected uploads`
 - 验收：`backend/tests/storage-providers.test.ts#remote migration rejects actionable Objective state before mutating the target`
 - 验收：`backend/tests/storage-cutover.test.ts#frozen storage cutover preserves Foreman history and CAS, renews authority and invalidates host and Git grants`
+- 验收：`backend/tests/storage-cutover.test.ts#split migration preserves distinct typed rows and refuses conflicting schemas, keys and constraints`
+- 验收：`backend/tests/storage-cutover.test.ts#remote migration blocks unstaged history, missing objects, vault collisions and concurrent source changes`
 - 验收：`backend/tests/management-retention.test.ts#offline CAS audit pins revisions, archives, grants and checkpoint evidence while retaining every unclassified byte`
 - 验收：`backend/tests/management-retention.test.ts#CAS audit rejects corrupt tree metadata and dangling heads without deleting objects or creating missing storage`
 - 验收：`backend/tests/storage-providers.test.ts#migration verification failure leaves the active provider pointer untouched`
