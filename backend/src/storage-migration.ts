@@ -1,6 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { providerProfilesSchema, providerRunPlansSchema } from "./provider-business-schema";
 import { assertObjectiveOperationsResolved } from "./backup";
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson, digestFile, randomBearerToken, randomUuid, utcIso, SystemClock, type Clock } from "./legacy/foundation";
@@ -217,12 +218,109 @@ function verifyLegacySource(root:string,tables:TableSnapshot[],refs:string[]){
   if(existsSync(dir)&&readdirSync(dir).some(name=>/^[a-f0-9]{64}$/.test(name)&&!repositories.has(name)))
     stopMigration("machine_history_unassigned");
   const known=new Set(refs);
+  for(const profile of rows("async_harness_profiles"))
+    if(profile.secret_ref&&!known.has(String(profile.secret_ref)))stopMigration("source_secret_missing","async_harness_profiles");
   for(const repo of rows("management_git_repositories"))if(repo.remote_json){
     const remote=JSON.parse(String(repo.remote_json));
     if(remote.secretRef&&!known.has(remote.secretRef))stopMigration("source_secret_missing");
   }
   for(const request of rows("secret_requests"))if(request.status==="available"&&!known.has(String(request.vault_ref)))
     stopMigration("source_secret_missing");
+}
+
+/** Project only the frozen copy. Local archives may have created some of the
+ * provider tables already. Never let a second record silently replace a binding. */
+function projectProviderState(tables:TableSnapshot[],now:string) {
+  const byName=new Map(tables.map(t=>[t.table.name,t]));
+  const rows=(name:string)=>byName.get(name)?.rows??[];
+  const ensure=(name:string,schema:string)=>{
+    const prior=byName.get(name);
+    if(prior)return prior;
+    const scratch=new ManagedDatabase(":memory:");
+    try {
+      scratch.exec(schema);
+      const [created]=sourceTables(scratch);
+      if(created.table.name!==name)stopMigration("provider_schema_mismatch",name);
+      tables.push(created);
+      byName.set(name,created);
+      return created;
+    } finally {scratch.close();}
+  };
+
+  const profiles=rows("harness_profiles");
+  if(profiles.length) {
+    const target=ensure("async_harness_profiles",providerProfilesSchema);
+    const prior=new Map(target.rows.map(row=>[row.id,row]));
+    for(const p of profiles) {
+      const settings=canonicalJson({context_tokens:p.context_tokens,context:p.context_tokens,max_turns:p.max_turns,
+        thinking_effort:p.thinking_effort||null,verification:JSON.parse(String(p.verification??"{}"))});
+      // Keep the original revision timestamp. It is part of the publication's
+      // configuration digest. No native cursor or login is inferred from it.
+      const row:Record<string,unknown>={id:p.id,runtime:p.runtime,role:p.role,interface_type:p.interface_type,
+        base_url:p.base_url,model:p.model,mode:p.mode,execution_mode:p.execution_mode,image:p.image,image_origin:p.image_origin,
+        network:p.network,harness_access:p.harness_access,secret_ref:p.secret_ref,settings,updated_at:p.updated_at};
+      if(Object.keys(row).some(key=>!target.columns.includes(key)))stopMigration("provider_schema_mismatch",target.table.name);
+      const existing=prior.get(p.id);
+      if(!existing)target.rows.push(row);
+      else if(canonicalJson({...existing,settings:canonicalJson(JSON.parse(String(existing.settings)))})!==canonicalJson(row))
+        stopMigration("provider_profile_conflict",target.table.name);
+    }
+  }
+
+  // Falling back to today's graph would change a queued run. A run explicitly
+  // created without dispatch must not become dispatchable during the conversion.
+  const graphs=rows("business_run_graphs");
+  if(graphs.length) {
+    const target=ensure("async_business_run_plans",providerRunPlansSchema);
+    const plans=new Map(target.rows.map(plan=>[plan.run_id,plan]));
+    const history=new Map(rows("management_releases").map(row=>[row.run_id,row]));
+    const authorized=new Set(rows("business_run_dispatch").map(row=>row.run_id));
+    for(const run of graphs) {
+      const prior=plans.get(run.run_id);
+      const edges=JSON.parse(String(run.edges));
+      if(!Array.isArray(edges))stopMigration("run_graph_invalid",target.table.name);
+      const release=history.get(run.run_id);
+      if(release) {
+        const manifest=JSON.parse(String(release.manifest));
+        if(fingerprint(manifest)!==release.release_id || manifest.graphDigest!==fingerprint(edges))
+          stopMigration("run_graph_invalid","business_run_graphs");
+      }
+      const allowed=authorized.has(run.run_id)?1:0;
+      if(!prior)target.rows.push({run_id:run.run_id,edges:run.edges,dispatch_allowed:allowed});
+      else if(prior.dispatch_allowed!==allowed || canonicalJson(JSON.parse(String(prior.edges)))!==canonicalJson(edges))
+        stopMigration("provider_plan_conflict",target.table.name);
+    }
+  }
+
+  const captured=new Set(rows("async_business_run_plans").map(row=>row.run_id));
+  const pending=new Set(rows("unit_runs").filter(row=>["queued","paused","waiting_resources"].includes(String(row.status))).map(row=>row.run_id));
+  for(const run of rows("business_runs")) {
+    if(!captured.has(run.id)&&pending.has(run.id)&&!["completed","cancelled"].includes(String(run.status)))
+      stopMigration("run_graph_missing","business_runs");
+  }
+
+  const grants=byName.get("runtime_permission_grants");
+  if(grants?.columns.includes("grant")) {
+    if(grants.columns.includes("grant_json"))stopMigration("provider_schema_mismatch",grants.table.name);
+    grants.table.sql=grants.table.sql.replace(/\bgrant\b(?=\s+TEXT\b)/i,"grant_json");
+    grants.columns[grants.columns.indexOf("grant")]="grant_json";
+    for(const row of grants.rows){row.grant_json=row.grant;delete row.grant;}
+  }
+
+  const boundary=rows("business_sequences").find(row=>row.name==="foreman_session_reset");
+  if(boundary) {
+    const kv=byName.get("platform_kv")??stopMigration("provider_schema_mismatch","platform_kv");
+    const key="foreman_session_reset";
+    const current=kv.rows.find(row=>row.key===key);
+    const queueSeq=Number(boundary.value);
+    const saved=current?Number(JSON.parse(String(current.value)).queueSeq):0;
+    if(!Number.isSafeInteger(queueSeq)||!Number.isSafeInteger(saved))stopMigration("invalid_session_reset",kv.table.name);
+    if(!current||saved<queueSeq) {
+      const value=canonicalJson({queueSeq});
+      if(current)Object.assign(current,{value,updated_at:now});
+      else kv.rows.push({key,value,updated_at:now});
+    }
+  }
 }
 
 const sourceSignature=(tables:TableSnapshot[])=>digest(tables.map(t=>[t.table,t.uniqueIndexes,tableDigest(t.rows)]));
@@ -518,6 +616,7 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
     const sourceVault=vaultForMigration(root,options);
     const refs=sourceVault?.refs()??[];
     if(options.asyncTarget){
+      projectProviderState(tables,utcIso(clock.now()));
       verifyLegacySource(root,tables,refs);
       if(!(await managementRetention(root,sourceDatabase,sourceCas)).ok)stopMigration("source_cas_invalid");
       if(split && !(await managementRetention(root,factory,sourceCas)).ok)stopMigration("factory_cas_invalid");

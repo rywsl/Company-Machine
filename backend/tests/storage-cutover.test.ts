@@ -2,6 +2,10 @@ import { test, expect } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { RuntimeRevisionStore } from "../src/runtime-revisions";
+import { activeForemanProfileKey } from "../src/harness-verification";
+import { localCatalog, providerCatalog } from "../src/production-releases";
+import { sqlWriterIdentity } from "../src/management-writer";
 import { SqliteStore } from "../src/db";
 import { AsyncBusinessStore } from "../src/async-db";
 import { ExecutionLedger } from "../src/execution-ledger";
@@ -137,6 +141,45 @@ test("activation binds the actual store location and rejects same-sized corrupti
   }
 });
 
+test("provider projection rejects conflicting profiles, missing credentials and unproven run plans before import",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-projection-"));
+  const source=createAsyncStorageProviders({root,env:{} as NodeJS.ProcessEnv});
+  const target=createAsyncStorageProviders({root:join(root,"target"),env:{} as NodeJS.ProcessEnv});
+  const local=new SqliteStore(join(root,"factory.db"),join(root,"factory.db"));
+  try{
+    const system=local.createBusinessSystem({name:"Migration"});
+    const profile=local.saveHarnessProfile({role:"operator",runtime:"codex",id:"operator:source",model:"model-a",
+      mode:"session",baseUrl:"",secretRef:"vault://secret/test"});
+    local.createBusinessUnit({id:"work",name:"Work",kind:"operator",status:"ready",profileId:profile.id,businessSystemId:system.id,metadata:{}});
+    const run=local.createBusinessRun(system.id)!;
+    const db=AsyncProviderStateDatabase.from(source.state);
+    const provider=await AsyncBusinessStore.open(db);
+    await provider.saveHarnessProfile({id:profile.id,runtime:profile.runtime,role:profile.role,model:"model-b"});
+    await freezeAuthority(new CommandLedger(db));
+    const reject=async(reason:string)=>{
+      await expect(migrateStorage({root,asyncTarget:true,target})).rejects.toMatchObject({code:"MIGRATE_UNSUPPORTED",detail:{reason}});
+      expect(await target.state.query("SELECT name FROM sqlite_schema WHERE type='table' AND name='management_authority'")).toEqual([]);
+      expect(readActiveStoragePointer(root)).toBeUndefined();
+    };
+    await reject("provider_profile_conflict");
+    await db.exec("DELETE FROM async_harness_profiles");
+    await reject("source_secret_missing");
+    await source.secret.put("vault://secret/test","synthetic");
+    await db.query("INSERT INTO async_business_run_plans VALUES(?, '[]',1)").run(run.id);
+    await reject("provider_plan_conflict");
+    await db.exec("DELETE FROM async_business_run_plans");
+    await db.query("UPDATE business_run_graphs SET edges=? WHERE run_id=?").run('[{"source":"work","target":"work"}]',run.id);
+    await reject("run_graph_invalid");
+    await db.exec("DELETE FROM business_run_graphs");
+    await reject("run_graph_missing");
+    expect(local.listHarnessProfiles()[0].model).toBe("model-a");
+  }finally{
+    local.close();
+    await source.state.close();await target.state.close();
+    await rm(root,{recursive:true,force:true,maxRetries:4});
+  }
+});
+
 test("frozen storage cutover preserves Foreman history and CAS, renews authority and invalidates host and Git grants", {timeout:120_000}, async()=>{
   const sourceRoot=await mkdtemp(join(tmpdir(),"mao-cutover-src-"));
   const targetRoot=await mkdtemp(join(tmpdir(),"mao-cutover-dst-"));
@@ -150,6 +193,35 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
   const legacy=new SqliteStore(dbPath,join(sourceRoot,"factory.db"));
   const system=legacy.createBusinessSystem({name:"Cutover"});
   const session=await createForemanConversation(legacy.db,legacy.timestamp(),"History",{businessSystemId:system.id});
+  const ref="vault://secret/"+randomUuid();
+  const profile={runtime:"claude-code",mode:"session",model:"fixture-only",interfaceType:"anthropic" as const,
+    baseUrl:"https://example.invalid",executionMode:"trusted_container" as const,image:"fixture-image",
+    imageOrigin:"pinned" as const,contextTokens:54321,maxTurns:7,network:"none",secretRef:ref};
+  legacy.saveHarnessProfile({...profile,role:"foreman",id:"foreman:first"});
+  const activeProfile=legacy.saveHarnessProfile({...profile,role:"foreman",id:"foreman:release"});
+  const operator=legacy.saveHarnessProfile({...profile,role:"operator",id:"operator:release"});
+  legacy.setPlatformRecord(activeForemanProfileKey,{id:activeProfile.id});
+  legacy.clearForemanSessions();
+  const reset=legacy.db.query("SELECT value FROM business_sequences WHERE name='foreman_session_reset'").get()!;
+  new RuntimeRevisionStore(legacy);
+  legacy.db.query("INSERT INTO runtime_permission_grants VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run("g","s","r","c",system.id,"first","u",'{"scope":"verified"}',"digest","test","admin",legacy.timestamp());
+  for(const id of ["first","last"])legacy.createBusinessUnit({id,businessSystemId:system.id,name:id,kind:"operator",
+    profileId:operator.id,status:"ready",metadata:{}});
+  const edges=[{source:"first",target:"last"}];
+  legacy.updateBusinessSystemMetadata(system.id,{graph:{edges}});
+  const paused=legacy.createBusinessRun(system.id,"manual",{},[],false)!;
+  const queued=legacy.createBusinessRun(system.id,"manual",{},[],true)!;
+  legacy.updateBusinessSystemMetadata(system.id,{graph:{edges:[]}});
+  const catalog=localCatalog(legacy.db,system.id);
+  const pinned=legacy.createBusinessSystem({name:"Pinned"});
+  const project=legacy.createIntake({name:"Before conversion",business_system_id:pinned.id});
+  const station=legacy.createBusinessUnit({id:"sealed",businessSystemId:pinned.id,projectId:project.id,
+    name:"Order",kind:"operator",status:"ready",metadata:{operator_mode:"script",script:{language:"javascript",source:"// PUBLISHED"}}});
+  const draft=legacy.changeGraphRelease(pinned.id,{kind:"draft",graph:{nodes:[{id:station.id,type:"operator"}],edges:[]}});
+  expect(legacy.changeGraphRelease(pinned.id,{kind:"publish",id:draft.release!.id}).release?.id).toBe(draft.release!.id);
+  const frozenRun=legacy.createBusinessRun(pinned.id)!;
+  legacy.updateBusinessUnitScript(pinned.id,station.id,"// LATER","foreman");
   legacy.close();
   const source=createAsyncStorageProviders({root:sourceRoot,env:{BUSINESS_DB_PATH:dbPath} as NodeJS.ProcessEnv});
   const live=process.env.MAO_MIGRATION_FIXTURE;
@@ -179,7 +251,6 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     const checkout=(await resources.checkout({requestId:"ws",resourceId:"project:orders"})).result;
     const revision=(await resources.write({requestId:"save",workspaceId:checkout.workspaceId,expectedDraft:null,submit:true,
       changes:{"main.ts":"export const orders = 1;"}})).result;
-    const ref="vault://secret/"+randomUuid();
     await source.secret.put(ref,"synthetic-cutover");
     const authority=await ledger.status();
     const pending=await ledger.run({scope:"orders",operation:"test",actor:"foreman",requestId:"first",input:{}},
@@ -200,7 +271,8 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     expect(result.consolidated).toBe(split);
     expect(result.blobs.count).toBeGreaterThanOrEqual(2);
     const dst=AsyncProviderStateDatabase.from(target.state);
-    const next=new CommandLedger(dst);
+    const probe=live?sqlWriterIdentity:undefined;
+    const next=new CommandLedger(dst,probe);
     const status=await next.status();
     expect(status.phase).toBe("frozen");
     expect(status.epoch).not.toBe(authority.epoch);
@@ -243,7 +315,26 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     const business=await AsyncBusinessStore.open(dst);
     expect((await business.getBusinessSystem(system.id))?.name).toBe("Cutover");
     expect((await business.createBusinessSystem({name:"New production"})).name).toBe("New production");
-    const active=new CommandLedger(dst);
+    const profiles=await business.listHarnessProfiles(dst,false);
+    expect(profiles.map(p=>p.id)).toEqual([activeProfile.id,"foreman:first",operator.id]);
+    expect(profiles[0]).toMatchObject({model:"fixture-only",execution_mode:"trusted_container",image_origin:"pinned",
+      context_tokens:54321,max_turns:7,api_key_configured:true,updated_at:activeProfile.updatedAt});
+    expect(await business.getHarnessProfileSecretRef(operator.id)).toBe(ref);
+    expect((await providerCatalog(dst,system.id,false)).resourcesDigest).toBe(catalog.resourcesDigest);
+    expect((await business.getPlatformRecord("foreman_session_reset"))?.value.queueSeq).toBe(reset.value);
+    expect(await business.getBusinessRunPlan(paused.id)).toEqual({edges,dispatchAllowed:false});
+    expect(await business.getBusinessRunPlan(queued.id)).toEqual({edges,dispatchAllowed:true});
+    expect(await business.listRecoverableBusinessRunIds()).toEqual([queued.id]);
+    expect(await dst.query("SELECT grant_json FROM runtime_permission_grants WHERE id='g'").get())
+      .toEqual({grant_json:'{"scope":"verified"}'});
+    const afterCutover=await business.createBusinessRun({businessSystemId:pinned.id,dispatch:false});
+    for(const run of [frozenRun,afterCutover!]){
+      const [work]=await business.listUnitRuns(run.id);
+      const bound=await business.prepareUnitExecution(work);
+      expect(bound?.unit.metadata.script).toMatchObject({source:"// PUBLISHED"});
+      expect(run.metadata.publishedReleaseId).toBe(frozenRun.metadata.publishedReleaseId);
+    }
+    const active=new CommandLedger(dst,probe);
     await active.open();
     const worker=new ExecutionLedger({db:dst,authorityEpoch:tx=>active.authority(tx)});
     await worker.start();
@@ -252,7 +343,7 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     expect(worker.localOwner.authorityEpoch).not.toBe(execution.localOwner.authorityEpoch);
     const peers=[0,1].map(()=>createAsyncStorageProviders({root:targetRoot,env}));
     try {
-      const other=peers.map(p=>new CommandLedger(AsyncProviderStateDatabase.from(p.state)));
+      const other=peers.map(p=>new CommandLedger(AsyncProviderStateDatabase.from(p.state),probe));
       await Promise.all(other.map(p=>p.open()));
       const command={scope:"project:orders",operation:"verify",actor:"foreman",requestId:"failover",input:{revision:revision.revisionId}};
       const receipt=await other[0].run(command,async()=>({result:{receipt:randomUuid()}}));
