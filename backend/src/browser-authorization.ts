@@ -105,6 +105,8 @@ export class BrowserAuthorizations {
   private unsub?: () => void;
   private dirty = false;
   private retryMillis = 0;
+  private nextHealthCheck = 0;
+  private healthCursor = "";
   private failedWork = false;
   private work?: Promise<void>;
   private stopped = false;
@@ -163,6 +165,7 @@ export class BrowserAuthorizations {
         delay = Math.min(delay, Number(row.next_poll) - now);
       }
     }
+    if (typeof this.chrome.sessionHealth === "function" && this.chrome.status().state === "ready") delay = Math.min(delay, this.nextHealthCheck - now);
     if (Number.isFinite(delay)) this.alarm(Math.max(this.retryMillis, delay));
   }
   private transitioned() { this.options.changed?.(); this.wake(); }
@@ -730,6 +733,28 @@ export class BrowserAuthorizations {
     await db.query("UPDATE browser_authorizations SET next_poll=? WHERE id=?").run(next,row.id);
     if (ownedProjectSecretRef(secret.vaultRef) && !await this.store.hasProjectSecretReference(secret.vaultRef)) await this.vault.delete(secret.vaultRef);
   }
+  // Keep web checks separate from OAuth renewal. A failed probe never queues a login or changes a grant.
+  private async checkWebSessions() {
+    const now = this.store.clock.now().getTime();
+    if (!this.chrome.sessionHealth || this.chrome.status().state !== "ready" || this.stopped || now < this.nextHealthCheck) return;
+    this.nextHealthCheck = now + 300_000;
+    const rows = await this.store.db.query<Pick<Ticket,"id"|"config"|"tab_id"> & {account:string; project:string; binding:string}>(`
+      SELECT t.id,t.config,t.tab_id,g.resource_id AS account,s.project_id AS project,g.binding_name AS binding
+      FROM browser_authorizations t JOIN operator_foreman_signals s ON s.id=t.id
+      JOIN business_resource_grants g ON g.unit_id=s.unit_id AND g.binding_name=s.required_resource
+        AND g.kind='browser_account' AND g.revoked_at IS NULL
+      WHERE t.status='applied' AND s.requested_action='browser.authorization.request'
+        AND s.status='resolved' AND t.id>? AND t.tab_id<>'' ORDER BY t.id LIMIT 17`).all(this.healthCursor);
+    this.healthCursor = rows.length > 16 ? rows[15].id : "";
+    for (const row of rows.slice(0,16)) {
+      if (this.stopped) break;
+      const spec = storedSpec(row.config);
+      if (spec.mode !== "web" || spec.signalId !== row.id || spec.accountId !== row.account ||
+        spec.name !== row.binding || spec.projectId !== row.project || !this.chrome.hasAccount(spec.accountId)) continue;
+      const origin = webBusinessOrigin(spec);
+      if (origin) await this.chrome.sessionHealth(spec.accountId,row.tab_id,origin,webVerificationMatch(spec),true);
+    }
+  }
   async tick() {
     if (!this.reconciledWebCards) {
       await this.reconcileLegacyWebCards();
@@ -831,5 +856,6 @@ export class BrowserAuthorizations {
         }
       } catch { this.failedWork = true; }
     }
+    await this.checkWebSessions();
   }
 }

@@ -1,5 +1,5 @@
 id: capability.error-skill-files
-version: 1
+version: 2
 metadata:
   role: operator
   name: 技能文件格式
@@ -27,5 +27,7 @@ dependencies:
 content:
   zh-CN: |-
     请提供 1 到 12 个不重复的 {path,content} 文件。路径使用 SKILL.md 或小写相对路径，内容非空且合计不超过 200000 字节。
+    OPERATOR_SKILL_SYNTAX_INVALID 表示脚本无法解析。检查是否把源码换行重复转义成了字面量 \n。保留字符串中的合法转义，直接读取修正后的文件内容并只序列化一次。先用离线样例验证，再用原 key 和完整文件集调用 operator.skill.save 保存新版本。
   en-US: |-
     Provide 1 to 12 distinct {path,content} files. Use SKILL.md or lowercase relative paths. Content must be nonempty, up to 200000 bytes in total.
+    OPERATOR_SKILL_SYNTAX_INVALID means the script could not be parsed. Check for double-encoded line breaks such as literal \n. Preserve valid string escapes. Read the corrected source as text and serialize once. Test offline and use operator.skill.save with the same key and all files to save a new version.

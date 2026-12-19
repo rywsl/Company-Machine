@@ -62,7 +62,8 @@ type SkillVersion = Scope & { id: string; key: string; baseId: string | null; do
 type VersionRow = { id: string; business_system_id: string; unit_id: string; skill_key: string; base_id: string | null; document: string;
   base_generation: number; source_run_id: string; source_unit_run_id: string; source_attempt: number; created_at: string };
 type AttemptRow = { versions: string; trial_version_id: string | null; evidence: string | null; outcome: string | null };
-type TerminalTrialRow = AttemptRow & { unit_run_id: string; attempt: number; status: string; accepted_output_contract: string | null;
+type TerminalTrialRow = AttemptRow & Pick<VersionRow, "document" | "skill_key" | "base_generation"> & {
+  unit_run_id: string; attempt: number; status: string; accepted_output_contract: string | null;
   outputs: string; program_status: string | null };
 type SkillAccess = { path: string; digest: string; kind: "bun-execution" | "read" | "managed-script"; repairRequired?: true };
 export type OperatorSkillSelection = { version: SkillVersion; trial: boolean };
@@ -84,6 +85,18 @@ function skillKey(value: unknown): string {
 }
 
 const executableFile = (path: string) => /\.(?:m?js|ts)$/.test(path);
+const programEntry = (path: string) => executableFile(path) && !/\.(?:test|spec)\.(?:m?js|ts)$/.test(path);
+const invalidSyntax = "OPERATOR_SKILL_SYNTAX_INVALID";
+
+// A double-encoded file can look like a valid single-line program with escaped strings.
+// Only reject a suspect source if Bun cannot parse it. Never expand escapes or run macros.
+function brokenLineBreaks({ path, content }: { path: string; content: string }) {
+  if (!executableFile(path) || /[\r\n]/.test(content.trim()) || content.indexOf("\\n") === content.lastIndexOf("\\n")) return false;
+  try {
+    new Bun.Transpiler({ loader: path.endsWith(".ts") ? "ts" : "js", macro: false }).scan(content);
+    return false;
+  } catch { return true; }
+}
 // A new description, skill key or file order does not repair executable code.
 const codeDigest = (document: SkillDocument) => digest(JSON.stringify(document.files
   .filter(file => executableFile(file.path)).map(file => file.digest).sort()));
@@ -130,6 +143,7 @@ export function operatorSkillCandidate(args: Record<string, unknown>, redact: (v
   if (texts.some(value => redact(value) !== value || /\[REDACTED\]/i.test(value))) throw new Error("OPERATOR_SKILL_SECRET");
   const files = parsed.files.map(file => ({ path: file.path, digest: digest(file.bytes), size: file.bytes.length }));
   checkSkillFiles(files);
+  if (parsed.files.some(brokenLineBreaks)) throw new Error(invalidSyntax);
   const document: SkillDocument = { summary: parsed.summary, applicability: parsed.applicability, files };
   return { key: parsed.key, document, parsed };
 }
@@ -256,8 +270,9 @@ export class OperatorSkills {
     // Login and other resumable waits still own their original trial.
     const rows = await this.db.query<TerminalTrialRow>(`
       SELECT a.*, CASE WHEN r.attempt=a.attempt THEN r.status ELSE 'superseded' END AS status,
-        r.accepted_output_contract, r.outputs, p.status AS program_status
+        r.accepted_output_contract, r.outputs, p.status AS program_status, v.document, v.skill_key, v.base_generation
       FROM operator_skill_attempts AS a JOIN unit_runs AS r ON r.id=a.unit_run_id
+      JOIN operator_skill_versions AS v ON v.id=a.trial_version_id
       LEFT JOIN operator_programs p ON p.unit_run_id=a.unit_run_id AND p.attempt=a.attempt
       WHERE a.unit_id=? AND a.trial_version_id IS NOT NULL AND a.outcome IS NULL
         AND (r.attempt<>a.attempt OR r.status IN ('completed','failed','cancelled','blocked')
@@ -267,17 +282,17 @@ export class OperatorSkills {
       // A shell probe before handing off to another version does not verify this trial.
       const successfulUse = use?.success === true && (use.kind === "read" || (use.kind === "managed-script"
         ? row.program_status === "completed" : !row.program_status));
-      if (!successfulUse || row.status !== "completed" || !row.accepted_output_contract || JSON.parse(row.outputs).length === 0) {
-        const outcome = row.evidence ? "unverified" : "skipped";
+      // A legacy malformed module cannot be verified by running a different file in the bundle.
+      const source = await this.checkTrialSource(JSON.parse(row.document));
+      if (source !== "ok" || !successfulUse || row.status !== "completed" || !row.accepted_output_contract || JSON.parse(row.outputs).length === 0) {
+        const outcome = source === "repair" || row.evidence ? "unverified" : "skipped";
         await this.db.query("UPDATE operator_skill_attempts SET outcome=?,active_trial_unit_id=NULL WHERE unit_run_id=? AND attempt=? AND outcome IS NULL")
           .run(outcome, row.unit_run_id, row.attempt);
         continue;
       }
-      const trial = await this.db.query<{ skill_key: string; base_generation: number }>("SELECT skill_key,base_generation FROM operator_skill_versions WHERE id=?").get(row.trial_version_id);
-      if (!trial) continue;
       await this.db.query("UPDATE operator_skill_heads SET version_id=?,generation=generation+1,review_pending_at=COALESCE(review_pending_at,?) WHERE unit_id=? AND skill_key=? AND generation=?")
-        .run(row.trial_version_id, this.now(), unitId, trial.skill_key, trial.base_generation);
-      const outcome = (await this.head(unitId, trial.skill_key)).id === row.trial_version_id ? "promoted" : "superseded";
+        .run(row.trial_version_id, this.now(), unitId, row.skill_key, row.base_generation);
+      const outcome = (await this.head(unitId, row.skill_key)).id === row.trial_version_id ? "promoted" : "superseded";
       await this.db.query("UPDATE operator_skill_attempts SET outcome=?,active_trial_unit_id=NULL WHERE unit_run_id=? AND attempt=? AND outcome IS NULL")
         .run(outcome, row.unit_run_id, row.attempt);
     }
@@ -357,7 +372,7 @@ export class OperatorSkills {
     const draft = selected.runId === scope.runId && selected.unitRunId === scope.unitRunId && selected.attempt === scope.attempt;
     if (!draft && !JSON.parse(row.versions).includes(selected.id)) throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
     checkVersion(selected);
-    const programs = selected.document.files.filter(file => executableFile(file.path));
+    const programs = selected.document.files.filter(file => programEntry(file.path));
     const file = entry === undefined
       ? programs.find(file => /^main\.(ts|m?js)$/.test(file.path)) ?? (programs.length === 1 ? programs[0] : undefined)
       : programs.find(file => file.path === entry);
@@ -372,6 +387,7 @@ export class OperatorSkills {
     const files = await Promise.all(selection.version.document.files.map(async source => ({
       path: source.path, content: decoder.decode(await this.readFile(source)),
     })));
+    if (files.some(brokenLineBreaks)) throw new Error(invalidSyntax);
     return { key: selection.version.key, versionId, entry: file.path, trial: selection.trial,
       codeDigest: codeDigest(selection.version.document), files };
   }
@@ -461,6 +477,18 @@ export class OperatorSkills {
     return bytes;
   }
 
+  private async checkTrialSource(document: SkillDocument) {
+    const decoder = new TextDecoder();
+    for (const file of document.files) {
+      if (!executableFile(file.path)) continue;
+      // Unavailable CAS bytes cannot justify promotion or keep an ended attempt in the trial slot.
+      const bytes = await this.readFile(file).catch(() => null);
+      if (!bytes) return "unavailable";
+      if (brokenLineBreaks({ path: file.path, content: decoder.decode(bytes) })) return "repair";
+    }
+    return "ok";
+  }
+
   async stage(root: string, selections: OperatorSkillSelection[], _container: boolean): Promise<void> {
     const deployed = [];
     for (const selection of selections) {
@@ -468,13 +496,17 @@ export class OperatorSkills {
       const { key, id, document } = selection.version;
       const directory = join(root, skillFolder, key);
       const files = document.files;
+      const invalid: string[] = [];
       for (const file of files) {
         const destination = join(directory, ...file.path.split("/"));
+        const bytes = await this.readFile(file);
+        if (brokenLineBreaks({ path: file.path, content: new TextDecoder().decode(bytes) })) invalid.push(file.path);
         mkdirSync(join(destination, ".."), { recursive: true, mode: 0o755 });
-        writeFileSync(destination, await this.readFile(file), { mode: 0o444 });
+        writeFileSync(destination, bytes, { mode: 0o444 });
         chmodSync(destination, 0o444);
       }
       deployed.push({ key, versionId: id, trial: selection.trial, summary: document.summary, applicability: document.applicability,
+        ...(invalid.length && { repair: { code: invalidSyntax, files: invalid, action: "operator.skill.save" } }),
         files: files.map(file => ({ ...file, path: [skillFolder, key, file.path].join("/") })) });
     }
     writeFileSync(join(root, operatorSkillManifest), JSON.stringify({ schema: "mao.operator-skills/1", skills: deployed }) + "\n", { encoding: "utf8", mode: 0o444 });
@@ -610,7 +642,7 @@ function matchSkillAccess(emitted: unknown, reads: unknown[], selection: Operato
   if (words?.length === 3 && shellWrapper.test(words[0]) && /^-l?c$/.test(words[1])) words = skillCommandWords(words[2], root);
   const normalizePath = (path: string) => /^[a-z]:[\\/]/i.test(root) ? path.replaceAll("\\", "/") : path;
   const executable = selection.version.document.files.filter(file => executableFile(file.path));
-  const files = executable.length ? executable : selection.version.document.files;
+  const files = executable.length ? executable.filter(file => programEntry(file.path)) : selection.version.document.files;
   const tool = words?.[0] ?? "";
   const bun = executable.length > 0 && bunCommand.test(tool);
   const read = !executable.length && (catCommand.test(tool) || tool.toLowerCase() === "get-content");

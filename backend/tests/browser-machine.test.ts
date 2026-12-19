@@ -574,6 +574,69 @@ test("Operator resumes the exact verified tab and loses that session after revoc
   }
 });
 
+test("only a direct dedicated Operator grant can restore its missing root tab for observation", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  const clock = new FakeClock();
+  try {
+    const system = store.createBusinessSystem({name:"Direct login"});
+    const project = store.createIntake({name:"Shipping",business_system_id:system.id,skip_default_units:true});
+    const unit = store.createBusinessUnit({id:"shipping",businessSystemId:system.id,projectId:project.id,
+      kind:"operator",name:"Shipping",status:"ready",metadata:{}});
+    const sessionId = "authorization";
+    const accountId = "web-00000000-0000-4000-8000-123456789abc";
+    const config = {mode:"web",projectId:project.id,signalId:sessionId,accountId,name:"SHIPMENTS",entry:origin+"/start",businessOrigin:origin};
+    const page = pageFixture();
+    const browser = page.browser;
+    browser.hasAccount = id => id === accountId;
+    browser.sessionHealth = async (_, id) => ({state:page.tabs.has(id) ? "reachable" : "missing", checkedAt:clock.now().toISOString()});
+    const runtime = new BrowserMachineRuntime(store.db,browser,clock);
+    const caller = {unitId:unit.id,unitRunId:"next-attempt",runId:"next-run",businessSystemId:system.id};
+    const call = (op:string,args:Record<string,unknown> = {}) => runtime.operatorSession(op,args,caller,async () => true);
+    const observe = () => call("browser.session.observe",{sessionId});
+    store.db.query(`INSERT INTO operator_foreman_signals
+      (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,source,dedupe_key,status,
+       created_at,updated_at,required_resource,requested_action)
+      VALUES (?,'earlier','attempt',?,?,?,'resource_request','blocking','Sign in','resource_dispatch',?,'resolved',?,?,?,'browser.authorization.request')`)
+      .run(sessionId,unit.id,system.id,project.id,sessionId,unit.updatedAt,unit.updatedAt,config.name);
+    store.db.query(`INSERT INTO browser_authorizations (id,status,config,tab_id,expires,next_poll,poll_seconds,detail)
+      VALUES (?,'applied',?,?,?,0,5,'confirmed-by-admin')`).run(sessionId,JSON.stringify(config),sessionId,unit.updatedAt);
+    const grant = (name:string) => store.db.query(`INSERT INTO business_resource_grants
+      (unit_id,binding_name,kind,resource_id,updated_at) VALUES (?,?,'browser_account',?,?)`).run(unit.id,name,accountId,unit.updatedAt);
+    grant(config.name);
+    page.tabs.set("other",{id:"other",url:origin+"/other",title:"Other tab"});
+    await expect(observe()).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    store.db.query("INSERT INTO business_resource_resolutions (signal_id,name,kind,resource_id) VALUES (?,?,'browser_account',?)")
+      .run(sessionId,config.name,accountId);
+    grant("SHARED");
+    await expect(observe()).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    store.db.query("DELETE FROM business_resource_grants WHERE binding_name='SHARED'").run();
+    expect(await call("browser.session.list")).toMatchObject({items:[{id:sessionId,health:{state:"missing"},recoverable:true}]});
+    await expect(call("browser.session.step",{sessionId,action:{type:"click",selector:"#ship"}})).rejects.toHaveProperty("code","BROWSER_SESSION_OBSERVE_REQUIRED");
+    expect(page.tabs.size).toBe(1);
+    const original = browser.observe;
+    let loading = true;
+    browser.observe = async (...args) => {
+      if (loading) { loading = false; return {id:sessionId, url:"about:blank", title:""}; }
+      return original(...args);
+    };
+    expect(await observe()).toMatchObject({page:{url:config.entry}});
+    expect(page.tabs.get(sessionId)?.url).toBe(config.entry);
+    expect(page.tabs.get("other")?.url).toBe(origin+"/other");
+    expect(page.clicks()).toBe(0);
+    page.tabs.get(sessionId)!.url = origin+"/login";
+    expect(await observe()).toMatchObject({page:{url:origin+"/login"}});
+    page.tabs.get(sessionId)!.url = "https://other.example/";
+    await expect(observe()).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    page.tabs.delete(sessionId);
+    store.db.query("UPDATE browser_authorizations SET config=?").run(JSON.stringify({...config,entry:"https://other.example/"}));
+    await expect(observe()).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    store.db.query("UPDATE browser_authorizations SET config=?").run(JSON.stringify(config));
+    store.db.query("UPDATE business_resource_grants SET revoked_at=?").run(unit.updatedAt);
+    await expect(observe()).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    expect(page.tabs.size).toBe(1);
+  } finally { store.close(); }
+});
+
 test("Operator uses a manually confirmed business tab without a verification selector", async () => {
   const store = new SqliteStore(":memory:", ":memory:");
   try {

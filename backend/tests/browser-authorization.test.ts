@@ -558,6 +558,20 @@ test("an Operator login survives restart, confirms only the requested site and r
         {name:"SEARCH_BROWSER",entry,purpose:"搜索主题",...extra},{ctl:mailbox.root,timeoutMs:3000,pollIntervalMs:5});
       expect(await ask({})).toMatchObject({ok:true,result:{status:"available",sessionId:id}});
       expect([requests,stops]).toEqual([0,0]);
+      const checks:string[] = [];
+      f.chrome.sessionHealth = async (_,tabId,site,_marker,background) => {
+        if (background) checks.push(site);
+        return { state:f.tabs.has(tabId) ? "reachable" : "missing",checkedAt:f.store.clock.now().toISOString() };
+      };
+      f.tabs.delete(id);
+      await workbench.auth.tick();
+      await workbench.auth.tick();
+      expect(checks).toEqual(["https://service.example"]);
+      expect(f.tabs.has(id)).toBe(false);
+      expect(await list(unit.id)).toMatchObject({items:[{id,health:{state:"missing"},recoverable:true}]});
+      expect(await ask({reauthorize:true,requestId:"lost-tab"})).toMatchObject({ok:true,result:{status:"available",sessionId:id}});
+      expect([requests,stops]).toEqual([0,0]);
+      f.tabs.set(id,{id,url:entry,title:"Please log in"});
       expect(await ask({entry:"https://unrelated.example/login"})).toMatchObject({ok:true,result:{status:"waiting_human"}});
       expect(await ask({reauthorize:true,requestId:"expired"})).toMatchObject({ok:true,result:{status:"waiting_human"}});
       expect([requests,stops]).toEqual([2,2]);

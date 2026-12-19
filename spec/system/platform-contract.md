@@ -11,6 +11,7 @@
 - 实现：`backend/src/machine-call-receipt.ts#verifyRegistration`
 
 - 实现：`backend/src/platform-contract.ts#writePlatformContract`
+- 实现：`backend/src/operator-skills.ts#OperatorSkills`
 - 实现：`backend/src/platform-contract.ts#platformPromptFiles`
 - 实现：`backend/src/platform-contract.ts#platformPromptIds`
 - 实现：`backend/src/platform-contract.ts#platformAuthorityId`
@@ -41,6 +42,8 @@
 契约根由 `MAO_PLATFORM_CONTRACT_ROOT` 指定，在容器内只读挂载到 `/factory/ctl/platform`。入口为 `AGENTS.md`，按需读取 `contract/`。厂长使用[受信邮箱](foreman.md)。Operator 通过 `MAO_OPERATOR_MAILBOX` 访问 `operator.signal`、`operator.task.get`、`machine.list`、`machine.call`、`machine.exec` 和授权工具。
 
 ## 4. 数据格式
+
+`operator-skills.json` 中的版本可包含 `repair`。其中 `code=OPERATOR_SKILL_SYNTAX_INVALID` 表示检测到无法解析的重复转义脚本，`files` 列出技能目录内的相对路径，`action=operator.skill.save` 指示工位以完整文件集另存修订。邮箱拒绝保存或启动此类程序时，按当前语言返回修复指引。修订和试用规则见 [Operator 执行](operator.md)。
 
 同一业务系统内对已发布 Machine 的普通 `machine.call` 可附 `programFiles`，按顺序列出当前工位运行保存的 `{digest,size}`。一次允许 1 至 64 片，每片不超过 512 KiB。平台检查归属、大小和摘要，将只读副本路径交给 Machine，按顺序将分片清单计入请求摘要。外部共享、试运行、浏览器和质检入口均不能借此读取文件。业务交付仍走 Machine 的生产和验收协议。
 
@@ -100,6 +103,7 @@
 
 - 验收：`backend/tests/operator-machine-client.test.ts#single delivery checks receipts before and after calling the primary Machine and respects retry hints`
 - 验收：`backend/tests/operator-skills.test.ts#Operator methodology and script receipts support event-driven handoff`
+- 验收：`backend/tests/operator-skills.test.ts#skill save rejects double-encoded programs with localized repair advice and preserves valid escapes`
 
 - 验收：`backend/tests/authored-machine.test.ts#program files are scoped to one UnitRun and bind ordered verified inputs to Machine calls`
 

@@ -23,6 +23,10 @@ export type BrowserStatus = {
 };
 export type BrowserAccount = { id: string; name: string };
 export type BrowserTab = { id: string; url: string; title: string; openerId?: string };
+export type BrowserSessionHealth = {
+  state: "missing" | "dormant" | "off_origin" | "reachable" | "verified" | "unknown";
+  checkedAt: string;
+};
 export type BrowserOwner = { kind: "human" | "agent" | "script" | "captcha"; id: string; origins?: string[] };
 export type BrowserLease = { token: string; owner: BrowserOwner; expiresAt: number };
 type Scope = { origins: readonly string[] };
@@ -87,6 +91,7 @@ export class ManagedBrowser {
   private readonly leases = new Map<string, BrowserLease & { projectionOwner?: string }>();
   private readonly privateProjections = new Map<string, { authorizationId: string; owners: Set<string>; viewport?: Viewport }>();
   private readonly nativeHandoffs = new Map<string, string>();
+  private readonly lastProbes = new Map<string, BrowserSessionHealth>();
   private readonly projections = new Map<string, SharedProjection>();
   private readonly actions = new Map<string, Promise<unknown>>();
   private readonly transfers = new Map<string, BrowserTransfer>();
@@ -192,6 +197,7 @@ export class ManagedBrowser {
     this.leases.clear();
     this.privateProjections.clear();
     this.nativeHandoffs.clear();
+    this.lastProbes.clear();
     for (const transfer of this.transfers.values()) rmSync(transfer.path, { force: true });
     this.transfers.clear();
     rmSync(join(this.options.root, "transfers"), { recursive: true, force: true, maxRetries: 3 });
@@ -205,6 +211,46 @@ export class ManagedBrowser {
 
   hasAccount(id: string): boolean {
     return this.records.some(account => account.id === id);
+  }
+
+  lastSessionCheck(accountId: string, tabId: string) {
+    return this.lastProbes.get(this.key(accountId, tabId));
+  }
+
+  // A passive probe must never launch a profile, create a target, focus a page or renew a lease.
+  async sessionHealth(accountId: string, tabId: string, origin: string, marker?: BrowserCondition, background = false): Promise<BrowserSessionHealth> {
+    const key = this.key(accountId, tabId);
+    const result = (state: BrowserSessionHealth["state"]) => {
+      const health = { state, checkedAt: this.clock.now().toISOString() };
+      if (background && this.state.state === "ready") {
+        this.lastProbes.delete(key);
+        if (this.lastProbes.size >= 128) this.lastProbes.delete(this.lastProbes.keys().next().value!);
+        this.lastProbes.set(key, health);
+      }
+      return health;
+    };
+    try {
+      return await this.serial(accountId, tabId, async () => {
+        if (this.state.state !== "ready") return result("unknown");
+        const slot = this.account(accountId).tabs.find(tab => tab.id === tabId);
+        if (!slot) return result("missing");
+        const running = await this.profiles.get(accountId);
+        const live = running?.tabs.get(tabId);
+        if (!running?.chrome.alive || !live) return result("dormant");
+        if (this.nativeHandoffs.has(key) || this.privateProjections.has(key) ||
+          (this.leases.get(key)?.expiresAt ?? 0) > this.clock.now().getTime()) return result("unknown");
+        const info = (await running.chrome.targets(tabId)).find(target => target.targetId === live.targetId);
+        if (!info || !info.url || info.url === "about:blank") return result("unknown");
+        if (new URL(info.url).origin !== origin) return result("off_origin");
+        if (marker?.origin === origin && live.sessionId && !running.chrome.dialogInfo(tabId)) {
+          const page = await browserPageAction(running.chrome, live.sessionId, {type:"probe",condition:marker}, [origin]);
+          if (page.matches && !page.captcha?.found) return result("verified");
+        }
+        return result("reachable");
+      });
+    } catch {
+      return result("unknown");
+    }
   }
 
   createAccount(input: { name: string; id?: string }): BrowserAccount {
