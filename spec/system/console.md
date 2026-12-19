@@ -7,6 +7,9 @@
 ## 2. 依赖
 
 - 实现：`backend/src/web-static.ts#webStaticResponse`
+- 实现：`backend/src/machine-web-messages.ts#gatewayLocale`
+- 实现：`backend/src/machine-web-gateway.ts#tokenPage`
+- 实现：`backend/src/machine-web-gateway.ts#gatewayProblem`
 - 实现：`backend/src/server.ts#authenticateRequest`
 - 实现：`backend/src/server.ts#authorizedRequest`
 - 实现：`backend/src/async-server.ts#authenticateRequest`
@@ -25,12 +28,15 @@
 1. 优先读取范围配置，再检查单管理员令牌。启用任一配置后，受保护请求使用 `Authorization: Bearer …`，写请求还须提供与 `MAO_CSRF_TOKEN` 一致的 `x-mao-csrf`。
 2. 未配置令牌时，服务按请求 URL 主机名识别本机单用户访问。角色校验和资源范围校验共同决定可访问的数据与操作。项目授权不会自动赋予所有业务系统写权限。
 3. 静态页面路由对无扩展名的前端路径使用入口文件，对缺失的具体静态文件返回 404。API 使用独立路由。
+4. Machine 网关生成的外层页面、访问凭据表单及访问错误按请求的 `Accept-Language` 选择支持的最高正权重语言，同权时采用最先出现的语言。无匹配项时使用平台界面语言。响应通过 `Content-Language` 和 `Vary` 标记所选语言与协商依据。网关不翻译业务名称、应用正文或上游响应，访问校验与授权范围保持不变。
 
 ## 6. 错误
 
 身份不成立或受保护写请求缺少必要凭据时拒绝请求。没有资源权限时可返回 403、隐藏记录或只返回范围内的列表。管理 UI 必须展示服务错误，不得把拒绝当成写入成功。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/machine-web-gateway.test.ts#Machine access pages negotiate all nine languages without translating application data`
 
 - 验收：`backend/tests/api.test.ts#keeps loopback single-user access and protects token deployments`
 - 验收：`backend/tests/async-security.test.ts#async control plane requires bearer auth and CSRF on protected writes`

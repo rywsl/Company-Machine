@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { viewerWebSocket, type ViewerSocket } from "../src/browser-socket";
 import { machineBrowserLabel, MachineWebGateway } from "../src/machine-web-gateway";
+import { locales, type Locale } from "../../shared/locales";
+import { getActivePlatformSettings } from "../src/platform-settings";
 
 const host = "127.0.0.1";
 const label = (id: string) => machineBrowserLabel(id) + ".localhost";
@@ -277,6 +279,51 @@ test("redirects, streaming request bodies, SSE and WebSocket stay on approved ro
     gateway.replace({ routes: [], sharedPort });
     expect(await disconnected).toBe(1008);
     expect(await (await fetch(url(admin.port, "/orders"), { signal: AbortSignal.timeout(2000) })).text()).toBe("admin");
+  } finally { close(); }
+});
+
+test("Machine access pages negotiate all nine languages without translating application data", async () => {
+  const { gateway, route, admin, close } = await setup();
+  const buttons: Record<Locale, string> = {
+    "zh-CN": "访问", "en-US": "Open", "ja-JP": "開く", "ko-KR": "열기", "fr-FR": "Ouvrir",
+    "de-DE": "Öffnen", "es-ES": "Abrir", "pt-BR": "Acessar", "ru-RU": "Открыть",
+  };
+  const isolatedHost = label(route.machineId) + ":" + admin.port;
+  const protectedRoute = { ...route, name: "Orders & 账单", access: "token" as const, tokenDigest: digest("fixture") };
+  try {
+    gateway.replace({ routes: [protectedRoute] });
+    for (const locale of locales) {
+      const page = await fetch(url(admin.port, "/"), { headers: {
+        host: isolatedHost, accept: "text/html", "accept-language": "it, de;q=0, ja;q=0.1, " + locale + ";q=0.9",
+      } });
+      expect(page.status).toBe(401);
+      expect(page.headers.get("content-language")).toBe(locale);
+      expect(page.headers.get("vary")).toBe("Accept-Language");
+      expect(page.headers.get("content-security-policy")).toContain("form-action http://" + isolatedHost);
+      const body = await page.text();
+      expect(body).toContain('<html lang="' + locale + '">');
+      expect(body).toContain("<button>" + buttons[locale] + "</button>");
+      expect(body).toContain("Orders &amp; 账单");
+    }
+    const failed = await fetch(url(admin.port, "/.mao-machine/access"), {
+      method: "POST", headers: { host: isolatedHost, origin: "http://" + isolatedHost, "accept-language": "fr-CA" },
+      body: new URLSearchParams({ token: "wrong", return: "/" }),
+    });
+    expect(failed.status).toBe(401);
+    expect(await failed.text()).toContain("Jeton d’accès invalide");
+    const rejected = await fetch(url(admin.port, "/orders"), { headers: { "accept-language": "pt" } });
+    expect(rejected.headers.get("www-authenticate")).toBe("Bearer");
+    expect(await rejected.text()).toContain("requer um token de acesso");
+    const wrapper = await fetch(url(admin.port, "/orders"), { method: "HEAD", headers: { accept: "text/html", "accept-language": "de;q=0, xx, fr;q=bad" } });
+    expect(wrapper.headers.get("content-language")).toBe(getActivePlatformSettings().uiLocale);
+    expect(await wrapper.text()).toBe("");
+    const api = await fetch(url(admin.port, "/orders/original"), { headers: { "accept-language": "ru", "x-machine-token": "fixture" } });
+    expect(api.headers.has("content-language")).toBe(false);
+    expect(await api.json()).toMatchObject({ pathname: "/original" });
+    gateway.replace({ routes: [{ ...route, upstreamPort: undefined }] });
+    const waiting = await fetch(url(admin.port, "/orders"), { headers: { "accept-language": "es-MX" } });
+    expect(waiting.status).toBe(503);
+    expect(await waiting.text()).toContain("aún no está listo");
   } finally { close(); }
 });
 
