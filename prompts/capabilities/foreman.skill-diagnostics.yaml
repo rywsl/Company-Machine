@@ -1,5 +1,5 @@
 id: foreman.skill-diagnostics
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 核验工具故障
@@ -40,3 +40,45 @@ content:
     Read this file when a Harness tool, mailbox operation or external research call fails.
     Call `foreman.diagnostics.get` with an empty object. Use its receipts to distinguish Harness review, MAO mailbox denial and ordinary tool failure.
     Do not infer a successful operation from a process exit code or from a missing response file.
+  ja-JP: |-
+    # Foreman の診断
+
+    Harness ツール、メールボックス操作、外部調査の呼び出しに失敗した場合に読んでください。
+    空のオブジェクトで `foreman.diagnostics.get` を呼び、応答を基に Harness の審査、MAO メールボックスの拒否、通常のツール障害を区別します。
+    プロセスの終了コードや応答ファイルの欠如から成功を推測しないでください。
+  ko-KR: |-
+    # Foreman 진단
+
+    Harness 도구, 사서함 작업 또는 외부 조사 호출이 실패하면 이 파일을 읽으세요.
+    빈 객체로 `foreman.diagnostics.get` 을 호출하고 응답을 바탕으로 Harness 심사, MAO 사서함 거부 및 일반 도구 오류를 구분하세요.
+    프로세스 종료 코드나 응답 파일 누락만으로 성공을 판단하지 마세요.
+  fr-FR: |-
+    # Diagnostic du Foreman
+
+    Lisez ce fichier après l’échec d’un outil du Harness, d’une opération de messagerie ou d’une recherche externe.
+    Appelez `foreman.diagnostics.get` avec un objet vide. Les reçus permettent de distinguer un contrôle du Harness, un refus de la messagerie MAO et une erreur d’outil ordinaire.
+    Ne déduisez pas la réussite d’un code de sortie ou de l’absence de fichier de réponse.
+  de-DE: |-
+    # Foreman-Diagnose
+
+    Lesen Sie diese Datei, wenn ein Harness-Werkzeug, ein Postfachvorgang oder eine externe Recherche fehlschlägt.
+    Rufen Sie `foreman.diagnostics.get` mit einem leeren Objekt auf. Unterscheiden Sie anhand der Belege zwischen Harness-Prüfung, Ablehnung durch das MAO-Postfach und einem gewöhnlichen Werkzeugfehler.
+    Leiten Sie aus dem Exitcode des Prozesses oder einer fehlenden Antwortdatei keinen Erfolg ab.
+  es-ES: |-
+    # Diagnóstico de Foreman
+
+    Lee este archivo si falla una herramienta del Harness, una operación del buzón o una llamada de investigación externa.
+    Llama a `foreman.diagnostics.get` con un objeto vacío. Usa los recibos para distinguir la revisión del Harness, el rechazo del buzón de MAO y un fallo ordinario de la herramienta.
+    No deduzcas el éxito del código de salida ni de la ausencia de un archivo de respuesta.
+  pt-BR: |-
+    # Diagnóstico do Foreman
+
+    Leia este arquivo se falhar uma ferramenta do Harness, uma operação da caixa de entrada ou uma chamada de pesquisa externa.
+    Chame `foreman.diagnostics.get` com um objeto vazio. Use os recibos para diferenciar a revisão do Harness, a recusa da caixa de entrada do MAO e uma falha comum da ferramenta.
+    Não deduza sucesso pelo código de saída nem pela falta do arquivo de resposta.
+  ru-RU: |-
+    # Диагностика Foreman
+
+    Прочтите файл при сбое инструмента Harness, почтовой операции или обращения к внешнему источнику.
+    Вызовите `foreman.diagnostics.get` с пустым объектом. По квитанциям отличите проверку Harness, отказ почты MAO и обычный сбой инструмента.
+    Не делайте вывод об успехе по коду выхода процесса или отсутствию файла ответа.

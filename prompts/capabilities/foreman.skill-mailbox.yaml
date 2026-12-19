@@ -1,5 +1,5 @@
 id: foreman.skill-mailbox
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 管理邮箱协议
@@ -56,3 +56,101 @@ content:
     For a user choice, call `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })`. Read the accepted response, stop the current turn and wait for the user's answer. Do not render the choices as a Markdown list.
     Start with the user's goal. Use a supplied repository or requirements directly. Only when local project files are needed, call `request("operator.signal", { kind: "question", input: "project_upload", summary: "Explain why the files are needed", requestId: "local-source" })`. Omit options, signalId and decisionKey. Stop when paused. Use the supplied source directory on resume. Upload never grants execution approval.
     Keep one request ID per logical call and do not retry a write whose response is unknown. Use a new request ID only for a new logical call.
+  ja-JP: |-
+    # Foreman のメールボックスプロトコル
+
+    `MAO_FOREMAN_MAILBOX` が設定されている場合はマウント済みのヘルパー `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs` を使用します。
+    ヘルパーの `request(op, args)` を呼び出すか `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'` を実行します。
+    ヘルパーは `$MAO_FOREMAN_MAILBOX/requests/<id>.json` をアトミックに書き込み、`$MAO_FOREMAN_MAILBOX/responses/<id>.json` を待ちます。
+    リクエスト JSON のフィールドは厳密に `{"id":"r-<32 lowercase hex>","op":"<registered operation>","args":{}}` とします。ファイル名から拡張子を除いた部分は `id` と一致させます。
+    `id` と `op` を使い、`requestId` や `operation` で置き換えないでください。`args` は必ずオブジェクトです。
+    応答の形式は `{id,ok,result,error}` です。次の依存操作に進む前に応答を読んでください。エラー応答は正式な結果で、固定のエラーコードを含みます。
+    `foreman.diagnostics.get` には `request("foreman.diagnostics.get", {})` を使用します。未知の操作はまず `request("management.capabilities", {})` で調べます。
+    Operator の質問には決定が確認済みの場合のみ business.question.answer に signalId と value を渡します。ユーザーに尋ねるには元の signalId、options、allowCustomInput を付けて operator.signal を送信してください。新しい質問ごとに固有の requestId を使い、同じ質問の再試行時のみ再利用します。paused=false なら返された回答を読んで続行します。
+    ユーザーの選択が必要な場合は `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })` を呼び出します。受理の応答を読み、このターンを終了して回答を待ちます。選択肢を Markdown リストで代替しないでください。
+    最初にユーザーの目標を把握します。提供されたリポジトリや要件はそのまま使えます。ローカルのプロジェクトファイルが必要な場合のみ `request("operator.signal", { kind: "question", input: "project_upload", summary: "Explain why the files are needed", requestId: "local-source" })` を呼び出します。options、signalId、decisionKey を省略してください。保留時は停止し、再開後に提供されたソースディレクトリを使用します。アップロード自体に実行許可は含まれません。
+    論理呼び出しごとに同じリクエスト ID を維持します。結果不明の書き込みは再試行せず、新しい論理呼び出しにだけ新しい ID を使います。
+  ko-KR: |-
+    # Foreman 사서함 프로토콜
+
+    `MAO_FOREMAN_MAILBOX` 가 설정되어 있으면 마운트된 도우미 `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs` 를 사용하세요.
+    도우미의 `request(op, args)` 를 호출하거나 `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'` 를 실행하세요.
+    도우미는 `$MAO_FOREMAN_MAILBOX/requests/<id>.json` 를 원자적으로 기록하고 `$MAO_FOREMAN_MAILBOX/responses/<id>.json` 를 기다립니다.
+    요청 JSON 필드는 정확히 `{"id":"r-<32 lowercase hex>","op":"<registered operation>","args":{}}` 입니다. 확장자를 제외한 파일 이름과 `id` 가 일치해야 합니다.
+    `id` 와 `op` 를 사용하고 `requestId` 또는 `operation` 으로 바꾸지 마세요. `args` 는 항상 객체입니다.
+    응답 형식은 `{id,ok,result,error}` 입니다. 다음 의존 작업 전에 응답을 읽으세요. 오류 응답은 최종 판단 기준이며 고정 오류 코드를 포함합니다.
+    `foreman.diagnostics.get` 에는 `request("foreman.diagnostics.get", {})` 를 사용하세요. 모르는 작업은 먼저 `request("management.capabilities", {})` 를 호출하세요.
+    Operator 질문에 대한 결정이 확인된 경우에만 business.question.answer 에 signalId 와 value 를 전달하세요. 사용자에게 물을 때는 원래 signalId, options, allowCustomInput 으로 operator.signal 을 보내세요. 새 질문마다 고유한 requestId 를 쓰고 같은 질문을 재시도할 때만 재사용하세요. paused=false 이면 반환된 답변을 읽고 계속하세요.
+    사용자 선택에는 `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })` 을 호출하세요. 접수 응답을 읽은 뒤 이번 턴을 종료하고 답변을 기다리세요. 선택지를 Markdown 목록으로 표시하지 마세요.
+    사용자 목표부터 확인하세요. 제공된 저장소나 요구사항을 바로 사용하세요. 로컬 프로젝트 파일이 필요할 때만 `request("operator.signal", { kind: "question", input: "project_upload", summary: "Explain why the files are needed", requestId: "local-source" })` 을 호출하세요. options, signalId, decisionKey 는 생략하세요. 일시 중지 시 멈추고 재개할 때 제공된 소스 디렉터리를 사용하세요. 업로드 자체는 실행 승인이 아닙니다.
+    논리 호출마다 하나의 요청 ID를 유지하세요. 응답을 알 수 없는 쓰기는 재시도하지 말고 새 논리 호출에만 새 ID를 사용하세요.
+  fr-FR: |-
+    # Protocole de messagerie du Foreman
+
+    Si `MAO_FOREMAN_MAILBOX` est défini, utilisez l’utilitaire monté `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs`.
+    Appelez `request(op, args)` depuis l’utilitaire ou exécutez `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'`.
+    L’utilitaire écrit `$MAO_FOREMAN_MAILBOX/requests/<id>.json` de façon atomique puis attend `$MAO_FOREMAN_MAILBOX/responses/<id>.json`.
+    Les champs JSON de la requête sont exactement `{"id":"r-<32 lowercase hex>","op":"<registered operation>","args":{}}`. Le nom du fichier sans extension doit correspondre à `id`.
+    Utilisez `id` et `op`. Ne les remplacez jamais par `requestId` ou `operation`. `args` est toujours un objet.
+    Le format de réponse est `{id,ok,result,error}`. Lisez la réponse avant toute opération qui en dépend. Une réponse d’erreur fait foi et contient un code stable.
+    Pour `foreman.diagnostics.get`, appelez `request("foreman.diagnostics.get", {})`. Pour une opération inconnue, appelez d’abord `request("management.capabilities", {})`.
+    Pour une question de l’Operator, appelez business.question.answer avec signalId et value uniquement si la décision est confirmée. Pour interroger l’utilisateur, envoyez operator.signal avec les signalId, options et allowCustomInput d’origine. Attribuez un requestId distinct à chaque question et réutilisez-le seulement pour ses nouvelles tentatives. Si paused=false, lisez la réponse et continuez.
+    Pour un choix utilisateur, appelez `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })`. Lisez l’accusé de réception, terminez le tour et attendez la réponse. Ne présentez pas les choix en liste Markdown.
+    Partez de l’objectif de l’utilisateur. Exploitez directement le dépôt ou les exigences fournis. Appelez `request("operator.signal", { kind: "question", input: "project_upload", summary: "Explain why the files are needed", requestId: "local-source" })` uniquement si les fichiers locaux sont nécessaires. Omettez options, signalId et decisionKey. Arrêtez-vous en cas de pause. À la reprise, utilisez le répertoire source fourni. Le transfert ne vaut jamais autorisation d’exécution.
+    Gardez un ID par appel logique. Ne répétez pas une écriture au résultat inconnu. Réservez un nouvel ID à un nouvel appel logique.
+  de-DE: |-
+    # Postfachprotokoll für Foreman
+
+    Wenn `MAO_FOREMAN_MAILBOX` gesetzt ist, verwenden Sie das eingebundene Hilfsprogramm `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs`.
+    Rufen Sie `request(op, args)` im Hilfsprogramm auf oder führen Sie `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'` aus.
+    Das Hilfsprogramm schreibt `$MAO_FOREMAN_MAILBOX/requests/<id>.json` atomar und wartet auf `$MAO_FOREMAN_MAILBOX/responses/<id>.json`.
+    Die JSON-Anfrage hat genau die Felder `{"id":"r-<32 lowercase hex>","op":"<registered operation>","args":{}}`. Der Dateiname ohne Erweiterung muss mit `id` übereinstimmen.
+    Verwenden Sie `id` und `op`. Ersetzen Sie diese niemals durch `requestId` oder `operation`. `args` ist immer ein Objekt.
+    Das Antwortformat ist `{id,ok,result,error}`. Lesen Sie die Antwort vor dem nächsten abhängigen Schritt. Eine Fehlerantwort ist verbindlich und enthält einen stabilen Fehlercode.
+    Rufen Sie für `foreman.diagnostics.get` den Befehl `request("foreman.diagnostics.get", {})` auf. Für unbekannte Vorgänge zuerst `request("management.capabilities", {})` aufrufen.
+    Nur bei bestätigter Entscheidung eine Operator-Frage mit business.question.answer, signalId und value beantworten. Für eine Benutzerfrage operator.signal mit ursprünglicher signalId, options und allowCustomInput senden. Jede neue Frage erhält eine eigene requestId. Diese nur bei Wiederholungen derselben Frage verwenden. Bei paused=false Antwort lesen und fortfahren.
+    Für eine Benutzerauswahl `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })` aufrufen. Bestätigung lesen, den Durchgang beenden und auf die Antwort warten. Keine Markdown-Liste als Auswahl verwenden.
+    Klären Sie das Benutzerziel. Nutzen Sie vorhandene Repositories oder Anforderungen direkt. Nur bei Bedarf an lokalen Projektdateien `request("operator.signal", { kind: "question", input: "project_upload", summary: "Explain why the files are needed", requestId: "local-source" })` aufrufen. Lassen Sie options, signalId und decisionKey weg. Bei Pause stoppen. Nach Wiederaufnahme das bereitgestellte Quellverzeichnis verwenden. Hochladen erteilt keine Ausführungsfreigabe.
+    Pro logischem Aufruf dieselbe Anfrage-ID verwenden. Keine Schreibvorgänge mit unbekanntem Ergebnis wiederholen. Neue IDs nur für neue logische Aufrufe verwenden.
+  es-ES: |-
+    # Protocolo del buzón de Foreman
+
+    Si está definido `MAO_FOREMAN_MAILBOX`, usa el asistente montado en `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs`.
+    Llama a `request(op, args)` desde el asistente o ejecuta `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'`.
+    El asistente escribe `$MAO_FOREMAN_MAILBOX/requests/<id>.json` de forma atómica y espera a `$MAO_FOREMAN_MAILBOX/responses/<id>.json`.
+    Los campos JSON de la solicitud son exactamente `{"id":"r-<32 lowercase hex>","op":"<registered operation>","args":{}}`. El nombre del archivo sin extensión debe coincidir con `id`.
+    Usa `id` y `op`. No los sustituyas por `requestId` ni `operation`. `args` siempre es un objeto.
+    La respuesta tiene la forma `{id,ok,result,error}`. Léela antes de la siguiente operación dependiente. Una respuesta de error es definitiva e incluye un código estable.
+    Para `foreman.diagnostics.get` llama a `request("foreman.diagnostics.get", {})`. Ante operaciones desconocidas, llama primero a `request("management.capabilities", {})`.
+    Para una pregunta del Operator, usa business.question.answer con signalId y value solo si la decisión está confirmada. Para preguntar al usuario, envía operator.signal con signalId, options y allowCustomInput originales. Asigna un requestId por pregunta nueva y reutilízalo solo para reintentarla. Si paused=false, lee la respuesta y continúa.
+    Para que el usuario elija, llama a `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })`. Lee la aceptación, termina el turno y espera la respuesta. No muestres las opciones como lista Markdown.
+    Parte del objetivo del usuario. Usa directamente el repositorio o los requisitos disponibles. Solo si necesitas archivos locales del proyecto, llama a `request("operator.signal", { kind: "question", input: "project_upload", summary: "Explain why the files are needed", requestId: "local-source" })`. Omite options, signalId y decisionKey. Detente en pausa y al reanudar usa el directorio fuente facilitado. La subida no autoriza la ejecución.
+    Conserva un ID por llamada lógica. No repitas escrituras de resultado desconocido. Usa un ID nuevo solo para una llamada lógica nueva.
+  pt-BR: |-
+    # Protocolo da caixa de entrada do Foreman
+
+    Se `MAO_FOREMAN_MAILBOX` estiver definido, use o auxiliar montado em `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs`.
+    Chame `request(op, args)` pelo auxiliar ou execute `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'`.
+    O auxiliar grava `$MAO_FOREMAN_MAILBOX/requests/<id>.json` de forma atômica e aguarda `$MAO_FOREMAN_MAILBOX/responses/<id>.json`.
+    Os campos JSON da solicitação são exatamente `{"id":"r-<32 lowercase hex>","op":"<registered operation>","args":{}}`. O nome do arquivo sem extensão deve corresponder a `id`.
+    Use `id` e `op`. Nunca os substitua por `requestId` ou `operation`. `args` é sempre um objeto.
+    O formato da resposta é `{id,ok,result,error}`. Leia a resposta antes da próxima operação dependente. A resposta de erro é definitiva e inclui um código estável.
+    Para `foreman.diagnostics.get` chame `request("foreman.diagnostics.get", {})`. Em operações desconhecidas, chame `request("management.capabilities", {})` primeiro.
+    Para uma pergunta do Operator, use business.question.answer com signalId e value somente se a decisão estiver confirmada. Para perguntar ao usuário, envie operator.signal com signalId, options e allowCustomInput originais. Use um requestId exclusivo por pergunta e reutilize-o só para repeti-la. Se paused=false, leia a resposta e prossiga.
+    Para uma escolha do usuário, chame `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })`. Leia a confirmação, encerre o turno e aguarde a resposta. Não apresente as opções como lista Markdown.
+    Comece pelo objetivo do usuário. Use diretamente o repositório ou os requisitos fornecidos. Só se precisar dos arquivos locais do projeto, chame `request("operator.signal", { kind: "question", input: "project_upload", summary: "Explain why the files are needed", requestId: "local-source" })`. Omita options, signalId e decisionKey. Pare ao receber a pausa. Ao retomar, use o diretório de código fornecido. O envio não autoriza a execução.
+    Mantenha um ID por chamada lógica. Não repita escritas de resultado desconhecido. Use novo ID apenas para uma nova chamada lógica.
+  ru-RU: |-
+    # Протокол почтового ящика Foreman
+
+    Если задано `MAO_FOREMAN_MAILBOX`, используйте подключённый модуль `$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs`.
+    Вызовите `request(op, args)` из модуля или выполните `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs <op> '<json-args>'`.
+    Модуль атомарно записывает `$MAO_FOREMAN_MAILBOX/requests/<id>.json` и ждёт `$MAO_FOREMAN_MAILBOX/responses/<id>.json`.
+    Точные поля JSON запроса — `{"id":"r-<32 lowercase hex>","op":"<registered operation>","args":{}}`. Имя файла без расширения должно совпадать с `id`.
+    Используйте `id` и `op`. Не заменяйте их на `requestId` или `operation`. Поле `args` всегда содержит объект.
+    Формат ответа — `{id,ok,result,error}`. Прочтите его перед зависимой операцией. Ответ об ошибке имеет приоритет и содержит стабильный код.
+    Для `foreman.diagnostics.get` вызовите `request("foreman.diagnostics.get", {})`. При неизвестной операции сначала вызовите `request("management.capabilities", {})`.
+    Отвечайте на вопрос Operator через business.question.answer с signalId и value только при подтверждённом решении. Чтобы спросить пользователя, отправьте operator.signal с исходными signalId, options и allowCustomInput. Назначайте отдельный requestId каждому новому вопросу и сохраняйте его только при повторах. Если paused=false, прочтите ответ и продолжите.
+    Для выбора пользователя вызовите `request("operator.signal", { kind: "question", summary: "...", detail: "...", options: [{ value: "...", label: "..." }] })`. Прочтите подтверждение, завершите ход и дождитесь ответа. Не оформляйте варианты списком Markdown.
+    Начните с цели пользователя. Используйте готовый репозиторий или требования напрямую. Только при необходимости локальных файлов проекта вызовите `request("operator.signal", { kind: "question", input: "project_upload", summary: "Explain why the files are needed", requestId: "local-source" })`. Опустите options, signalId и decisionKey. При паузе остановитесь. После возобновления используйте полученный каталог исходных файлов. Загрузка не даёт разрешения на выполнение.
+    Сохраняйте один ID на логический вызов. Не повторяйте запись с неизвестным результатом. Новый ID нужен только для нового логического вызова.

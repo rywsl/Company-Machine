@@ -1,5 +1,5 @@
 id: foreman.skill-index
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 厂长技能目录
@@ -47,3 +47,80 @@ content:
     - `foreman/business.md` before business or Machine operations
 
     The official Harness prompt and native tools remain active. The fragments supplement the current Foreman scope, authorization and receipt rules.
+  ja-JP: |-
+    # Foreman のスキル索引
+
+    これは Foreman が必要に応じて参照するプラットフォームスキルです。主プロンプトは短くし、次の操作に必要な部分だけ読んでください。
+
+    - `foreman/mailbox.md` はリクエストと応答の正確な仕様
+    - `foreman/diagnostics.md` はツールまたはメールボックスの障害発生時
+    - `foreman/research.md` は外部調査の前
+    - `foreman/business.md` は業務または Machine の操作前
+
+    公式 Harness のプロンプトと標準ツールは引き続き有効です。各文書は Foreman の今回の担当範囲、権限、受領記録のルールを補足します。
+  ko-KR: |-
+    # Foreman 스킬 색인
+
+    Foreman이 필요에 따라 읽는 플랫폼 스킬입니다. 기본 프롬프트는 간결하게 유지하고 다음 작업에 필요한 부분만 읽으세요.
+
+    - `foreman/mailbox.md` 요청과 응답의 정확한 규격
+    - `foreman/diagnostics.md` 도구 또는 사서함 장애 발생 시
+    - `foreman/research.md` 외부 조사 시작 전
+    - `foreman/business.md` 업무 또는 Machine 작업 전
+
+    공식 Harness의 프롬프트와 기본 도구는 계속 유효합니다. 각 문서는 현재 Foreman의 업무 범위, 권한, 응답 확인 규칙을 보완합니다.
+  fr-FR: |-
+    # Index des compétences du Foreman
+
+    Cette compétence de la plateforme se consulte à la demande. Gardez le prompt principal du Foreman bref et ne lisez que la section nécessaire à la prochaine opération.
+
+    - `foreman/mailbox.md` pour le protocole exact des requêtes et réponses
+    - `foreman/diagnostics.md` en cas d’échec d’un outil ou de la messagerie
+    - `foreman/research.md` avant une recherche externe
+    - `foreman/business.md` avant les opérations métier ou sur une Machine
+
+    Le prompt et les outils natifs du Harness officiel restent actifs. Les sections précisent le périmètre actuel du Foreman, ses autorisations et les règles de vérification des reçus.
+  de-DE: |-
+    # Skill-Verzeichnis für Foreman
+
+    Dies ist der bei Bedarf abrufbare Plattform-Skill des Foreman. Halten Sie die Hauptanweisung kurz und lesen Sie nur den Abschnitt für den nächsten Vorgang.
+
+    - `foreman/mailbox.md` für das genaue Anfrage- und Antwortprotokoll
+    - `foreman/diagnostics.md` nach Werkzeug- oder Postfachfehlern
+    - `foreman/research.md` vor externer Recherche
+    - `foreman/business.md` vor Geschäfts- oder Machine-Vorgängen
+
+    Die Anweisungen und nativen Werkzeuge des offiziellen Harness bleiben aktiv. Die Abschnitte ergänzen den aktuellen Zuständigkeitsbereich des Foreman, die Berechtigungen und die Belegregeln.
+  es-ES: |-
+    # Índice de habilidades de Foreman
+
+    Esta habilidad de la plataforma está disponible bajo demanda para Foreman. Mantén breve la instrucción principal y lee solo el apartado necesario para la siguiente operación.
+
+    - `foreman/mailbox.md` para el protocolo exacto de solicitudes y respuestas
+    - `foreman/diagnostics.md` si falla una herramienta o el buzón
+    - `foreman/research.md` antes de investigar fuentes externas
+    - `foreman/business.md` antes de operaciones de negocio o de Machine
+
+    El prompt y las herramientas nativas del Harness oficial siguen activos. Estos apartados complementan el ámbito actual del Foreman, las autorizaciones y las reglas de recibos.
+  pt-BR: |-
+    # Índice de habilidades do Foreman
+
+    Esta habilidade da plataforma está disponível sob demanda para o Foreman. Mantenha o prompt principal curto e leia apenas a seção necessária à próxima operação.
+
+    - `foreman/mailbox.md` para o protocolo exato de solicitações e respostas
+    - `foreman/diagnostics.md` em caso de falha da ferramenta ou da caixa de entrada
+    - `foreman/research.md` antes de pesquisas externas
+    - `foreman/business.md` antes de operações de negócio ou de Machine
+
+    O prompt e as ferramentas nativas do Harness oficial continuam ativos. As seções complementam o escopo atual do Foreman, as autorizações e as regras de recibos.
+  ru-RU: |-
+    # Указатель навыков Foreman
+
+    Это справочник навыков платформы для Foreman. Сохраняйте краткость основной инструкции и читайте только раздел, нужный для следующей операции.
+
+    - `foreman/mailbox.md` — точный протокол запросов и ответов
+    - `foreman/diagnostics.md` — при сбое инструмента или почтового ящика
+    - `foreman/research.md` — перед исследованием внешних источников
+    - `foreman/business.md` — перед бизнес-операциями или действиями с Machine
+
+    Инструкции и встроенные инструменты официального Harness остаются активными. Разделы уточняют текущие обязанности Foreman, полномочия и правила работы с квитанциями.
