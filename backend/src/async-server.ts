@@ -3789,7 +3789,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!constitutionHuman && !(constitutionInbox && method === "POST")) return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
         const input = await body();
         const source = typeof input.source === "string" ? input.source : "";
-        const summary = typeof input.summary === "string" ? redactHumanActionText(input.summary.trim().slice(0, 300)) || "宪法 MRL 修订草案" : "宪法 MRL 修订草案";
+        const summary = typeof input.summary === "string" ? redactHumanActionText(input.summary.trim().slice(0, 300)) ?? "" : undefined;
         try {
           const current = constitutionView(asyncRoot, await business.getPlatformRecord(constitutionActiveKey));
           const origin = constitutionInbox ? constitutionProposalOrigin((await business.getPlatformRecord(constitutionDraftKey))?.value, constitutionInbox, source, current) : { initiator: constitutionHuman! };

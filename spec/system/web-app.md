@@ -119,6 +119,7 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`backend/src/server.ts#createApp`
 - 实现：`backend/src/constitution-governance.ts#describedConstitution`
 - 实现：`backend/src/constitution-governance.ts#constitutionChangeRequest`
+- 实现：`backend/src/constitution-governance.ts#constitutionProposal`
 - 实现：`backend/src/constitution-governance.ts#constitutionDraftUpdate`
 - 实现：`backend/src/constitution-governance.ts#webConstitution`
 - 实现：`backend/src/constitution-text.ts#basicConstitutionText`
@@ -165,6 +166,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 组件按当前界面语言渲染标题、控件、读屏标签、日期和状态。只对应用定义的文案做一次参数替换，不改写已渲染的 DOM 文本。仅在事项类型、参数和平台模板一致时翻译内置文案。授权工作台使用本地化的授权页签和操作提示。普通网页标题、用户填写的事项内容、用户对话、原始工具输出、未声明字段名和自定义宪法保留原文。内置宪法仅在来源和原文均匹配内置版本时提供译文，保存及签署依据仍为实际提交文本。
 
 厂长对话的 `@` 选择器读取当前授权范围的引用树，在浏览器内按界面语言筛选。仅对根节点和直接下属分组中标识与原文匹配的内置文案提供译文。用户节点的名称、摘要及选择后提交的引用保持原样。
+
+宪法签批卡仅为自动填入的摘要记录 `payload.summary_template`，区分厂长提交和普通提案。浏览器核对标记和完整文案后显示译文。手填摘要和没有标记的历史卡保留原文。
 
 设置中的 Harness 表格按有效运行位置显示操作。本机行自动检查安装情况，可以重新检测和下载缺少的组件。容器行可以直接升级，显示进度与结果。未启用的程序也可检查和安装，下载不改变启用状态。同步供应商目录时保留所选 Harness 和已填写的模型 ID，同协议的候选模型不按名称推断结果隐藏。连通性检查仍由正式 Harness 执行。
 

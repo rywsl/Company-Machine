@@ -110,16 +110,19 @@ export function constitutionProposalOrigin(previous: Record<string, unknown> | u
   return { initiator: previous.initiator, naturalText: draft.naturalText };
 }
 
-export function constitutionProposal(source: string, summary: string, current: ReturnType<typeof constitutionView>, origin: { initiator: string; naturalText?: string }, inboxId: string | undefined, id: string) {
+export function constitutionProposal(source: string, summary: string | undefined, current: ReturnType<typeof constitutionView>, origin: { initiator: string; naturalText?: string }, inboxId: string | undefined, id: string) {
   const check = validateConstitutionMrl(source);
   if (!check.ok) return { check };
+  // Record provenance when generating copy. A submitted summary can equal either default.
+  const fromForeman = inboxId && summary === undefined;
   return { check, card: {
     kind: "constitution_proposal" as const,
     title: "确认签署宪法 MRL 修订草案",
-    summary,
+    summary: summary || (fromForeman ? "厂长提交宪法 MRL 修订草案" : "宪法 MRL 修订草案"),
     detail: `已通过 MRL 静态检查（${check.rules} 条规则，${check.limits.length} 项数值上限）。`,
     sourceRef: inboxId,
     payload: { source, previous_source: current.source, base_digest: current.digest, base_version: current.version, initiator: origin.initiator,
+      ...(!summary && { summary_template: fromForeman ? "foreman" : "proposal" }),
       natural_text: redactHumanActionText(origin.naturalText), digest: check.digest, rules: check.rules, limits: check.limits, inbox_id: inboxId },
     answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["approve", "reject", "defer"] }, comment: { type: "string", maxLength: 2000 } } },
     idempotencyKey: `constitution-proposal:${current.version}:${current.digest}:${check.digest}:${inboxId ?? id}`,

@@ -396,7 +396,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       path: "/api/v1/constitution/proposals",
       body: {
         source: mrlSource,
-        summary: typeof args.summary === "string" ? args.summary : "厂长提交宪法 MRL 修订草案",
+        summary: typeof args.summary === "string" ? args.summary : undefined,
         inbox_id: scope.inboxId,
       },
     };
