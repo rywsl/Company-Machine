@@ -101,7 +101,7 @@ export async function deliverGitPush(resources:ResourceManager,repo:Repository,c
     await authorize(tx);
     await idleBranch(tx);
     const conflict="git-ref:"+key.target;
-    if(await tx.query("SELECT 1 FROM management_conflicts WHERE resource_id=? AND state IN ('open','escalated')"+lockSuffix(tx)).get(conflict))
+    if(await tx.query(`SELECT 1 FROM management_conflicts WHERE resource_id=? AND state IN ('open','escalated')${lockSuffix(tx)}`).get(conflict))
       rejectManagement("GIT_REF_MOVED");
   },120_000,transaction);
   // Validation and network reads precede the write. A rejected preflight must

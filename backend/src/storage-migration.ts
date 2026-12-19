@@ -1,9 +1,9 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { assertObjectiveOperationsResolved } from "./backup";
 import { FactoryError } from "./legacy/errors";
-import { canonicalJson, digestFile, randomUuid, utcIso, SystemClock, type Clock } from "./legacy/foundation";
+import { canonicalJson, digestFile, randomBearerToken, randomUuid, utcIso, SystemClock, type Clock } from "./legacy/foundation";
 import { S3BlobProvider } from "./storage-s3";
 import { ManagedDatabase } from "./sqlite";
 import { VaultStore, openBaoVaultKey } from "./vault";
@@ -159,7 +159,7 @@ async function prepareCutover(tables:TableSnapshot[],target:AsyncStorageProvider
   const authority=tables.find(t=>t.table.name==="management_authority")!.rows[0];
   const epoch=authority.incarnation+"."+authority.generation;
   if(!target.locationDigest)return mismatch();
-  const key=randomBytes(32).toString("hex");
+  const key=randomBearerToken();
   const manifest:CutoverManifest={providers:target.locationDigest,objects,references,
     vaultProof:await vaultProof(key,references,ref=>vault?.get(ref))};
   let table=tables.find(t=>t.table.name==="management_cutovers");
