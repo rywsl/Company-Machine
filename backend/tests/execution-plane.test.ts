@@ -7,7 +7,8 @@ import { AsyncBusinessStore } from "../src/async-db";
 import { LocalProvider } from "../src/legacy/sandbox";
 import { AuthoredMachineRuntime, asyncAuthoredMachineState, syncAuthoredMachineState } from "../src/authored-machine";
 import { SqliteStore } from "../src/db";
-import { managementDatabase } from "../src/management-plane";
+import { ManagementPlane, managementDatabase } from "../src/management-plane";
+import { UnavailableVaultStore } from "../src/vault";
 import { authoredProjectSourceFormat } from "../src/authored-project-source";
 import type { BusinessUnit, Project } from "../src/models";
 import { ExecutionLedger } from "../src/execution-ledger";
@@ -18,7 +19,7 @@ import { offlineCapability, offlineLimit, OfflineWindow, offlineProof } from "..
 import { ExecutionUploads, snapshotSpec } from "../src/execution-upload";
 import { ExecutionCache, ExecutionObjects, executionChunkSize } from "../src/execution-transfer";
 import { viewerWebSocket } from "../src/browser-socket";
-import { LocalBlobProvider } from "../src/providers";
+import { LocalBlobProvider, LocalSecretProvider } from "../src/providers";
 import { createZip } from "../src/zip";
 import { executionProtocol, executionVersion, hash, localCapacity, rankHost, requirements, type Capacity, type ExecutionSpec } from "../src/execution-model";
 import { canonicalBytes, digestFile, FakeClock } from "../src/legacy/foundation";
@@ -1219,9 +1220,13 @@ test("GPU masks and Machine grants follow the approved host, device backend, sco
   const db=openDb(),blob=new LocalBlobProvider(join(root,"cas"));
   const cap=localCapacity();
   cap.gpus=[{id:"0",backend:"cuda",memoryMiB:8192},{id:"1",backend:"rocm",memoryMiB:8192},{id:"2",backend:"other",memoryMiB:8192}];
-  const plane=new ExecutionPlane({db,blob,root,localCapacity:cap});
+  const path=join(root,"capabilities.json");
+  const management=new ManagementPlane({database:async()=>db,root,blob,secret:new LocalSecretProvider(new UnavailableVaultStore()),
+    env:{MAO_NODE_CAPABILITIES:path},notify:()=>{}});
   try {
-    await plane.start();
+    await writeFile(path,JSON.stringify(cap));
+    const plane=await management.execution();
+    expect((await plane.ledger.hosts())[0].capability.gpus).toEqual(cap.gpus);
     const sourceRef="cas://"+await blob.put(await createZip(new Map([["job.ts",new TextEncoder().encode(
       "export default ()=>({output:['MAO_GPU_DEVICES','CUDA_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES','HIP_VISIBLE_DEVICES'].map(k=>process.env[k])});")]])));
     const grant={hostId:"local",scope:"studio",action:"machine.call",expiresAt:Date.now()+120000};
@@ -1250,7 +1255,7 @@ test("GPU masks and Machine grants follow the approved host, device backend, sco
     expect(await plane.ledger.task("machine:stale")).toBeUndefined();
     await plane.ledger.bind({...request,expectedVersion:approval.version});
     expect((await run("cuda","renewed")).output).toEqual(["0","0","",""]);
-  } finally {await plane.close();await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
+  } finally {await management.close();await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
 });
 
 test("both Machine entrypoints recheck completed allocations and atomically apply business state and receipts",{timeout:120_000},async()=>{
@@ -1324,4 +1329,35 @@ test("both Machine entrypoints recheck completed allocations and atomically appl
       await plane.close();await db.close();sync?.close();await rm(root,{recursive:true,force:true,maxRetries:3});
     }
   }
+});
+
+test("embedded and standalone nodes validate capacity files without importing delegated owner logins",{timeout:60_000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-capacity-"));
+  const db=openDb(),path=join(root,"node.json"),env={MAO_NODE_CAPABILITIES:path};
+  const create=()=>new ManagementPlane({database:async()=>db,root,blob:new LocalBlobProvider(join(root,"cas")),
+    secret:new LocalSecretProvider(new UnavailableVaultStore()),env,notify:()=>{}});
+  const standalone=async()=>{
+    const child=Bun.spawn([process.execPath,"--no-env-file",join(import.meta.dir,"../../tools/execution-node.ts"),"check","https://example.test"],
+      {stdin:"ignore",stdout:"ignore",stderr:"ignore",env:{...env,MAO_NODE_ROOT:join(root,"node"),PATH:process.env.PATH,SystemRoot:process.env.SystemRoot}});
+    return await child.exited;
+  };
+  const management=create();
+  try {
+    const cap=gpuCapacity();
+    await writeFile(path,JSON.stringify({...cap,gpus:[...cap.gpus,...cap.gpus]}));
+    await expect(management.execution()).rejects.toHaveProperty("code","NODE_CAPACITY_INVALID");
+    expect(await standalone()).not.toBe(0);
+    const resourceId="harness:test",ownerVersion=hash("untrusted"),scope="studio";
+    await writeFile(path,JSON.stringify({...cap,cpu:2,capabilities:["machine.bun","cas.verify","host.browser.1","host.harness.1","host.git.1",offlineCapability],
+      ownerResources:[{resourceId,ownerVersion,scope,action:"harness.chat"}]}));
+    expect(await standalone()).toBe(0);
+    const plane=await management.execution();
+    const [host]=await plane.ledger.hosts();
+    expect(host.capability.gpus).toEqual(cap.gpus);
+    expect(host.capability.cpu).toBe(2);
+    expect(host.capability.ownerResources).toBeUndefined();
+    expect(host.capability.capabilities).toEqual(["cas.verify","machine.bun"]);
+    await expect(plane.ledger.bind({hostId:host.hostId,scope,action:"harness.chat",kind:"harness",resourceId,ownerVersion,
+      expiresAt:Date.now()+60000})).rejects.toHaveProperty("code","HOST_OWNER_REQUIRED");
+  } finally {await management.close();await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
 });

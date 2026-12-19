@@ -3,6 +3,7 @@ import type { UpgradeServer } from "./browser-socket";
 import { resolveUnitRecovery, pendingUnitRecovery } from "./unit-recovery-admin";
 import { reviewEffect } from "./effect-review";
 import { ExecutionPlane } from "./execution-plane";
+import { configuredCapacity } from "./execution-model";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid } from "./legacy/foundation";
 import { CommandLedger, managementSchema, rejectManagement, requiredId } from "./management-command";
@@ -116,6 +117,7 @@ export class ManagementPlane {
       const ledger=this.options.ledger?.()??new CommandLedger(db);
       const resources=new ResourceManager(ledger,blob,{businessCatalog:this.options.ledger?"provider":"local",notify,prioritize:(...args)=>plane.prioritize(...args)});
       const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
+        localCapacity:await configuredCapacity(env.MAO_NODE_CAPABILITIES),
         recordReceipt:recordExecutionHistory,recordProgress:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),
         onConflict:async(target,ids,tx)=>{
           const item=await resources.contention(target,ids,tx);

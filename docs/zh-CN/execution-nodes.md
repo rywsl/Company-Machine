@@ -50,7 +50,24 @@ bun --no-env-file tools/execution-node.ts run $manager
 
 源码和输入会发往指定的受信主机，原生子进程具有执行账号的系统权限。使用专用账号，不在输入中放置密钥、个人目录和登录状态。带数据库中继、质检文件、程序文件、显式写入效果、容器及私有试运行的调用仍由原运行环境负责。已启动的任务失联后须核对其实际结果，不能仅凭执行超时重试。确认退出失败与外部效果是否生效需要分别判断。
 
-节点启动时检测基础环境。需要声明 GPU 等能力时可将 `MAO_NODE_CAPABILITIES` 设为包含完整容量清单的 JSON 文件绝对路径。参考 `GET /api/v1/capabilities` 返回的单个条目，移除 hostId，填写 cpu、memoryMiB、platform、arch、bun、capabilities、gpus、cache、speed 和 bandwidth。GPU 项包含 id、memoryMiB 和 backend。声明容量不提供操作系统级硬限制。
+内置节点和独立节点默认自动探测基础环境。声明 GPU 或限制可调度资源时，在对应主机将 `MAO_NODE_CAPABILITIES` 设为完整 JSON 容量清单的绝对路径，然后重启 MAO 或该执行节点。清单最大 256 KiB。可参考 `GET /api/v1/capabilities` 返回的本机条目，移除 `hostId` 与 `ownerResources`。以下例子适用于一台登记了单张 CUDA 设备的 Windows 主机。请按实际设备、操作系统、Bun 版本和可用预算填写。
+
+```json
+{
+  "cpu": 4,
+  "memoryMiB": 8192,
+  "platform": "win32",
+  "arch": "x64",
+  "bun": "1.4.5",
+  "capabilities": ["cas.verify", "machine.bun", "machine.checkpoint.v1"],
+  "gpus": [{"id":"0","memoryMiB":16384,"backend":"cuda"}],
+  "cache": [],
+  "speed": 0.5,
+  "bandwidth": 0.5
+}
+```
+
+重启后通过 `GET /api/v1/capabilities` 确认登记结果。文件缺失、设备 ID 重复或容量格式错误时，节点报告 `NODE_CAPACITY_INVALID`。本机内置节点可使用同一套 GPU 预留 API，示例中的 `hostId` 换为 `GET /api/v1/hosts` 返回的 `current` 主机。清单只登记容量，不提供操作系统级硬限制，也不能签发设备访问权限、文件授权、浏览器、Git 或 Harness 登录。
 
 节点使用 `MAO_NODE_CACHE_MIB` 指定已完成对象的缓存目标，默认 20480 MiB。任务完成后优先清理近期使用较少的对象，进行中的输入和断点文件不会被清理。大文件需为分块和完整文件预留足够的临时空间。
 

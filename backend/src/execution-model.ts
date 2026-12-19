@@ -1,4 +1,5 @@
 import * as os from "node:os";
+import { resolve } from "node:path";
 import type { HostOperation } from "./host-service";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
@@ -150,6 +151,23 @@ export function capacity(input: unknown): Capacity {
     ...(input.ownerResources!==undefined&&{ownerResources}),
     platform:executionId(input.platform), arch:executionId(input.arch), bun:executionId(input.bun),
     speed:fraction(input.speed), bandwidth:fraction(input.bandwidth), cache:input.cache.map(digest), gpus };
+}
+
+// A capacity file can declare hardware and scheduling limits, never a login,
+// file delegation or private node service. Those require separate local opt-in.
+export async function configuredCapacity(path?:string):Promise<Capacity|undefined> {
+  if(!path) return;
+  try {
+    const file=Bun.file(resolve(path));
+    requireExecution(file.size<=frameLimit);
+    const value=capacity(await file.json());
+    delete value.ownerResources;
+    value.capabilities=value.capabilities.filter(name=>!name.startsWith("host.")
+      &&name!=="cas.snapshot"&&name!=="cas.verify.offline.1");
+    return value;
+  } catch {
+    throw new FactoryError("NODE_CAPACITY_INVALID","请检查 MAO_NODE_CAPABILITIES 指定的节点容量文件");
+  }
 }
 
 export function requirements(value:unknown, kind:"verify"|"machine"):Requirements {

@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { ExecutionNode } from "../backend/src/execution-node";
-import { capacity, executionProtocol, executionVersion, localCapacity } from "../backend/src/execution-model";
+import { capacity, configuredCapacity, executionProtocol, executionVersion, localCapacity } from "../backend/src/execution-model";
 import { activeWorker, changeWorker } from "./execution-update";
 
 const [, , command,address] = process.argv;
@@ -9,8 +9,7 @@ if (!address||!["pair","run","activate","rollback","probe","check","serve"].incl
   process.exit(2);
 }
 const root=resolve(process.env.MAO_NODE_ROOT??".factory/execution-node");
-const capability=process.env.MAO_NODE_CAPABILITIES
-  ?capacity(await Bun.file(resolve(process.env.MAO_NODE_CAPABILITIES)).json()):undefined;
+const capability=await configuredCapacity(process.env.MAO_NODE_CAPABILITIES);
 const cacheBytes=process.env.MAO_NODE_CACHE_MIB===undefined?undefined:Number(process.env.MAO_NODE_CACHE_MIB)*1048576;
 const node=new ExecutionNode({root,address,name:process.env.MAO_NODE_NAME,capability,cacheBytes});
 const receipt={version:executionVersion,protocol:executionProtocol};

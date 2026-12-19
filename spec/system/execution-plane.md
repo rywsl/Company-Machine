@@ -9,6 +9,7 @@
 - 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
 - 实现：`backend/src/execution-model.ts#rankHost`
 - 实现：`backend/src/execution-model.ts#requirements`
+- 实现：`backend/src/execution-model.ts#configuredCapacity`
 - 实现：`backend/src/execution-model.ts#approveReservation`
 - 实现：`backend/src/execution-model.ts#approvedService`
 - 实现：`backend/src/execution-plane.ts#ExecutionPlane`
@@ -88,11 +89,15 @@
 
 25. 生产 Machine 的节点执行完成后，任务中的 `businessReceipt` 先标记为 `pending`。最终写入时，同步、异步入口均在一个执行台账事务内复核管理代次、主机及连接、令牌时限、资源版本、工位归属、冻结规格和输出摘要。通过核验后将 Machine 业务状态、调用回执和 `businessReceipt: "applied"` 原子保存。中途撤销、换代或校验失败只保留已执行的历史证据。事务被中断时原请求可以在授权仍有效且状态未变化的条件下复用已核验的结果，不重新调用程序。
 
+26. 内置执行节点与独立执行节点共享 `MAO_NODE_CAPABILITIES` 文件解析和能力校验。未指定时按原有方式探测。设备 ID 重复等非法清单不启动节点。文件不能登记私有登录、远程服务、离线许可或文件快照授权。设置 GPU 容量不授予应用使用权，Machine 仍需有效的独占设备和服务预留授权。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/execution-plane.test.ts#embedded and standalone nodes validate capacity files without importing delegated owner logins`
 
 - 验收：`backend/tests/execution-plane.test.ts#both Machine entrypoints recheck completed allocations and atomically apply business state and receipts`
 
