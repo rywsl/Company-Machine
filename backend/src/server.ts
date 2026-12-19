@@ -2409,6 +2409,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         if (error instanceof Error && error.message === "FACTORY_LINE_SCOPE_REQUIRED") {
           return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据需要产线上各生产单元的完整权限" }, 403);
         }
+        if (error instanceof FactoryError && error.code.startsWith("PRODUCTION_RELEASE_"))
+          return response({ code:error.code,message:"已发布资源无法重建或授权已变更，请核对后重新发布" },409);
         if (error instanceof Error && ["BUSINESS_ACCEPTANCE_REQUIRED", "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED"].includes(error.message)) {
           return response({ code: error.message, message: "生产单元须完成验收后才能运行" }, 409);
         }
