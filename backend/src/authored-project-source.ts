@@ -1,4 +1,5 @@
 import { constants, mkdtempSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { lstat, mkdir, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -111,7 +112,14 @@ function sameFile(before: FileIdentity, after: FileIdentity): boolean {
     && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
 }
 
-async function snapshotFiles(workspace: string, directory: string, container: boolean, streaming = false, allowEmpty = false, modes?:Map<string,boolean>) {
+type WorkspaceSelection={
+  changedPaths?:readonly string[];
+  deletedPaths:readonly string[];
+  baseline?:ReadonlyMap<string,{size:number;digest:string;executable?:boolean}>;
+};
+
+async function snapshotFiles(workspace: string, directory: string, container: boolean, streaming = false, allowEmpty = false, modes?:Map<string,boolean>,
+  selection?:WorkspaceSelection) {
   const canonicalWorkspace = await realpath(workspace);
   let target = canonicalWorkspace;
   for (const part of workspaceRelativePath(workspace, directory, container).split("/").filter(Boolean)) {
@@ -121,6 +129,22 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
 
   const entries = new Map<string, Uint8Array>();
   const sources = new Map<string, string>();
+  const names=new Set<string>();
+  const deleted=new Set(selection?.deletedPaths);
+  const requested=selection?.changedPaths;
+  const selected=requested&&new Set(requested);
+  const folders=new Set<string>();
+  if(selected) {
+    if(selected.size!==requested.length||!selected.size&&!deleted.size)invalidSource("请列出需要提交的文件");
+    if(selected.size)validateFileNames(selected);
+    for(const path of [...selected,...deleted]){
+      if(selected.has(path)&&deleted.has(path))invalidSource("同一文件不能同时修改和删除");
+      for(let at=path.indexOf("/");at>=0;at=path.indexOf("/",at+1))folders.add(path.slice(0,at));
+    }
+  }
+  if(selection&&deleted.size!==selection.deletedPaths.length)invalidSource("请勿重复指定删除文件");
+  if(deleted.size)validateFileNames(deleted);
+  let scratch:Uint8Array|undefined;
   const visit = async (folder: string, prefix: string, depth: number) => {
     if (depth > 64) invalidSource("项目源码目录层级过深");
     const before = await lstat(folder);
@@ -131,14 +155,19 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
     }
     for (const name of await readdir(folder)) {
       if (excluded(name)) continue;
+      const entry = prefix + name;
+      if(selected&&!selected.has(entry)&&!folders.has(entry)&&!deleted.has(entry))continue;
       if (!validSegment(name)) invalidSource("项目源码包含不可移植路径");
       const path = resolve(folder, name);
-      const entry = prefix + name;
       const info = await lstat(path);
       if (info.isDirectory()) {
-        await visit(path, entry + "/", depth + 1);
+        if(selected?.has(entry))invalidSource("变更路径必须指向普通文件");
+        if(!selected||folders.has(entry))await visit(path, entry + "/", depth + 1);
         continue;
       }
+      if(deleted.has(entry))invalidSource("请先删除要移除的工作区文件");
+      if(selected&&!selected.has(entry))continue;
+      names.add(entry);
       if (!info.isFile() || info.nlink !== 1) invalidSource("项目源码只支持普通文件和目录");
       const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
       try {
@@ -150,6 +179,22 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
           if (!sameFile(opened, await handle.stat())) invalidSource("项目源码在归档时发生改变，请保存后重试");
           sources.set(entry, path);
         } else {
+          // A bytewise digest, never a timestamp alone, decides whether an
+          // unchanged workspace file can be inherited from the immutable tree.
+          const prior=selection?.baseline?.get(entry);
+          if(prior&&prior.size===info.size&&(process.platform==="win32"||!!prior.executable===!!(opened.mode&0o100))) {
+            const hash=createHash("sha256");
+            scratch??=new Uint8Array(512*1024);
+            let offset=0;
+            while(offset<info.size) {
+              const read=await handle.read(scratch,0,Math.min(scratch.length,info.size-offset),offset);
+              if(!read.bytesRead)invalidSource("工作区文件发生变化，请重新提交");
+              hash.update(scratch.subarray(0,read.bytesRead));
+              offset+=read.bytesRead;
+            }
+            if(!sameFile(opened,await handle.stat()))invalidSource("工作区文件发生变化，请重新提交");
+            if("sha256:"+hash.digest("hex")===prior.digest)continue;
+          }
           const data = new Uint8Array(info.size);
           let bytesRead = 0;
           while (bytesRead < data.length) {
@@ -171,13 +216,15 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
     if (!sameFile(before, await lstat(folder))) invalidSource("项目源码目录在归档时发生改变，请保存后重试");
   };
   await visit(target, "", 1);
-  if (streaming) validateFileNames(sources.keys()); else if (entries.size || !allowEmpty) validateFiles(entries);
+  if(selected&&[...selected].some(path=>!names.has(path)))invalidSource("选定的工作区文件不存在");
+  if (streaming) validateFileNames(sources.keys()); else if (names.size || !allowEmpty) validateFileNames(names);
   return { entries, sources, name: basename(target) + ".zip" };
 }
 
 /** Use the same traversal, symlink and concurrent edit checks for file-level Machine commits as for ZIP snapshots. */
-export async function readWorkspaceFiles(workspace: string, directory: string, container: boolean, allowEmpty = false,modes?:Map<string,boolean>) {
-  try { return (await snapshotFiles(workspace, directory, container, false, allowEmpty,modes)).entries; }
+export async function readWorkspaceFiles(workspace: string, directory: string, container: boolean, allowEmpty = false,modes?:Map<string,boolean>,
+  selection?:WorkspaceSelection) {
+  try { return (await snapshotFiles(workspace, directory, container, false, allowEmpty,modes,selection)).entries; }
   catch (error) {
     if (error instanceof AuthoredProjectSourceError) throw error;
     return invalidSource("无法读取当前工作区的源码目录");

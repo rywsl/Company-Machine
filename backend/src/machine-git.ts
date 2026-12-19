@@ -248,12 +248,15 @@ export class MachineGit {
   }
 
   async commit(workspace: MachineWorkspace, directory: string, branch: unknown, expected: unknown, message: string, actor: string,
-    active?: () => Promise<void>, deletedPaths: readonly string[] = []) {
+    active?: () => Promise<void>, deletedPaths: readonly string[] = [],changedPaths?:readonly string[]) {
     const source = workspace.target && (directory === workspace.target || directory.startsWith(`${workspace.target}/`))
       ? directory.slice(workspace.target.length + 1) || "." : directory;
     const modes=new Map<string,boolean>();
-    const files = await readWorkspaceFiles(workspace.root, source, workspace.container, deletedPaths.length > 0,modes);
-    return this.commitFiles(files, branch, expected, message, actor, active, deletedPaths,modes);
+    const base=expected&&this.versions?await this.sourceTree(await this.resolve(expected)):undefined;
+    const baseline=base?await resourceTreeIndex(this.blob,base,changedPaths&&[...changedPaths,...deletedPaths]):undefined;
+    const files = await readWorkspaceFiles(workspace.root, source, workspace.container, deletedPaths.length > 0,modes,
+      {changedPaths,deletedPaths,baseline});
+    return this.commitFiles(files, branch, expected, message, actor, active, deletedPaths,modes,baseline);
   }
 
   async commitArchive(ref: string, branch: unknown, expected: unknown, message: string, actor: string, active?: () => Promise<void>) {
@@ -276,14 +279,15 @@ export class MachineGit {
   }
 
   private async commitFiles(files: Map<string, Uint8Array>, branch: unknown, expected: unknown, message: string,
-    actor: string, active?: () => Promise<void>, deletedPaths: readonly string[] = [],modes?:ReadonlyMap<string,boolean>) {
+    actor: string, active?: () => Promise<void>, deletedPaths: readonly string[] = [],modes?:ReadonlyMap<string,boolean>,
+    baseline?:Awaited<ReturnType<typeof resourceTreeIndex>>) {
     const name = branchRef(branch);
     if (expected !== null && (typeof expected !== "string" || !oid.test(expected))) {
       machineFailure("MACHINE_GIT_REF", "提交需要签出时的 Git HEAD，空分支指定 null");
     }
     const parent = expected ? await this.resolve(expected) : null;
     const base = parent ? await this.sourceTree(parent) : undefined;
-    const index = base ? await resourceTreeIndex(this.blob, base) : undefined;
+    const index = baseline??(base ? await resourceTreeIndex(this.blob, base) : undefined);
     const changes = new Map<string, Uint8Array | null>();
     for (const [path, bytes] of files) {
       const prior=index?.get(path);

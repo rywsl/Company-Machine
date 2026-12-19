@@ -403,6 +403,60 @@ test("Machine manifest exposes tools and explicit ownership with Foreman default
   expect(machinePathOwner(manifest, "main.ts", "operator-a")).toBe("foreman");
 });
 
+test("selected Machine commits ignore other disk edits but approval covers every outstanding draft change",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-explicit-files-"));
+  const store=new SqliteStore(":memory:",":memory:");
+  const blob=new LocalBlobProvider(join(root,"cas"));
+  const system=store.createBusinessSystem({name:"Change selection"});
+  const unit=store.createBusinessUnit({id:"editor",kind:"operator",name:"Editor",status:"ready",businessSystemId:system.id,
+    metadata:{operator_role:"developer"}});
+  const foreman:MachineActor={role:"foreman",id:"foreman",businessSystemId:system.id};
+  const operator:MachineActor={role:"operator",id:unit.id,businessSystemId:system.id};
+  const development=new MachineDevelopment({root,store,blob});
+  const workspace={root,container:false};
+  try {
+    const {machineId}=await development.execute("machine.dev.create",{name:"Source"},foreman) as MachineDevelopmentRecord;
+    const directory=join(root,"src");
+    await mkdir(directory);
+    const file=(name:string,body:string)=>writeFile(join(directory,name),body);
+    const manifest={entrypoint:"main.ts",internalPort:3000,ownership:{default:"foreman",rules:[{path:"app.ts",owner:"operator",operators:[operator.id]}]}};
+    await file("machine.web.json",JSON.stringify(manifest));
+    await file("main.ts","initial");
+    await file("app.ts","first");
+    await file("removed.ts","old");
+    const args={machineId,workspaceDir:"src",message:"Work"};
+    const base=await development.execute("machine.dev.commit",{...args,expectedHead:null},foreman,workspace) as {commit:string};
+    await development.execute("machine.dev.invite",{machineId,operatorId:unit.id},foreman);
+    const commit=(expectedHead:string,changedPaths:string[],deletedPaths?:string[])=>development.execute("machine.dev.commit",
+      {...args,expectedHead,changedPaths,deletedPaths},operator,workspace) as Promise<{commit:string;private:boolean;changedPaths:string[];
+        changeRequest?:{id:string;changedPaths:string[]}}>;
+    for(const paths of [[],["missing"],["../x"],["main.ts","main.ts"]])
+      await expect(commit(base.commit,paths)).rejects.toHaveProperty("code","MACHINE_GIT_WORKSPACE");
+    await expect(commit(base.commit,["app.ts"],["app.ts"])).rejects.toHaveProperty("code","MACHINE_GIT_WORKSPACE");
+    await expect(commit(base.commit,["app.ts"],["removed.ts"])).rejects.toHaveProperty("code","MACHINE_GIT_WORKSPACE");
+    await file("main.ts","pending");
+    await file("app.ts","other");
+    await file("machine.web.json","invalid");
+    await file("unselected.ts","must not be committed");
+    const privateEdit=await commit(base.commit,["app.ts"]);
+    expect(privateEdit).toMatchObject({private:true,changedPaths:["app.ts"]});
+    const requested=await commit(privateEdit.commit,["main.ts"]);
+    expect(requested.changeRequest!.changedPaths).toEqual(["main.ts","app.ts"]);
+    await rm(join(directory,"removed.ts"));
+    const final=await commit(requested.commit,[],["removed.ts"]);
+    expect(final.changedPaths).toEqual(["removed.ts"]);
+    expect([...final.changeRequest!.changedPaths].sort()).toEqual(["app.ts","main.ts","removed.ts"]);
+    expect((await development.get(machineId))!.state.versions!.refs["refs/heads/main"]).toBe(base.commit);
+    await development.execute("machine.dev.decide",{machineId,codeRequestId:final.changeRequest!.id,decision:"approve",reason:"OK"},foreman);
+    await development.execute("machine.dev.checkout",{machineId,workspaceDir:"approved"},operator,workspace);
+    const approved=join(root,"approved");
+    expect(await readFile(join(approved,"machine.web.json"),"utf8")).toBe(JSON.stringify(manifest));
+    expect(await readFile(join(approved,"app.ts"),"utf8")).toBe("other");
+    expect(await readFile(join(approved,"main.ts"),"utf8")).toBe("pending");
+    for(const name of ["removed.ts","unselected.ts"])expect(existsSync(join(approved,name))).toBe(false);
+  } finally {store.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
 test("Operator edits to Foreman-owned paths create a request that Foreman can merge", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-machine-code-request-"));
   const store = new SqliteStore(":memory:", ":memory:");

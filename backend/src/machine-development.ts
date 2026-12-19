@@ -274,7 +274,7 @@ export class MachineDevelopment {
           const current = await this.get(machineId);
           if (!current || !canDevelop(actor, current.state)) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "开发授权已失效");
           await this.checkActor(actor, systemId, unit.projectId);
-        }, pathList(args.deletedPaths));
+        }, pathList(args.deletedPaths),pathList(args.changedPaths));
       const save = async () => {
         try { await this.saveVersions(git, record, row, actor); }
         catch (error) {
@@ -326,7 +326,7 @@ export class MachineDevelopment {
       if (restricted.length) {
         const request: MachineCodeChangeRequest = {
           id: `mcr-${randomUuid()}`, requestedBy: actor.id, requestedAt: createdAt, baseCommit: sharedBase,
-          targetCommit: committed.commit, changedPaths: [...new Set([...changedPaths, ...restricted])], ownershipDigest, reason: message, status: "pending",
+          targetCommit: committed.commit, changedPaths: [...new Set([...changedPaths,...changedFromBaseline,...restricted])], ownershipDigest, reason: message, status: "pending",
         };
         state.codeChangeRequests = [...(state.codeChangeRequests ?? []), request];
         const conflict = await save();

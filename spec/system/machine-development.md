@@ -37,6 +37,7 @@
 - 实现：`backend/src/foreman-arbitration.ts#arbitrationMailbox`
 - 实现：`backend/src/management-resources.ts#ResourceManager`
 - 实现：`backend/src/authored-project-source.ts#readWorkspaceFiles`
+- 实现：`backend/src/management-capabilities.ts#managementCapabilities`
 - 实现：`backend/src/machine-git-pack.ts#readGitBundle`
 - 实现：`backend/src/machine-development-types.ts#parseMachineScope`
 - 实现：`backend/src/machine-development-types.ts#machinePathOwner`
@@ -56,7 +57,7 @@
 |---|---|
 | `list`、`status` | 列出可见应用，查看申请、批准、发布历史和错误 |
 | `create`、`invite` | 提供 `name` 和可选 `projectId`，厂长可接管已固定源码的 Bun Machine 或通过 `operatorId` 邀请开发者 |
-| `checkout`、`commit` | 选择分支或提交 `ref` 和相对 `workspaceDir`，可用 `paths` 指定文件或子目录数组。提交时提供 `branch`、`expectedHead`、`message`，删除文件须列入 `deletedPaths` 数组 |
+| `checkout`、`commit` | 选择分支或提交 `ref` 和相对 `workspaceDir`，可用 `paths` 指定文件或子目录数组。提交时提供 `branch`、`expectedHead`、`message`，可用 `changedPaths` 精确列出新增与修改的文件，删除文件须列入 `deletedPaths` 数组 |
 | `branch`、`history`、`diff` | 按 `branch` 和 `from` 建分支，按 `ref` 查历史，以 `from` 和 `to` 比较差异 |
 | `request`、`decide` | 请求含 `scope`、`reason`。厂长按 `requestId` 批准、拒绝或撤销范围，按 `codeRequestId` 批准或拒绝代码，记录原因 |
 | `publish`、`rollback` | 厂长指定 `commit` 发布，默认 `main`，按 `releaseId` 回滚 |
@@ -102,6 +103,7 @@ Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生
 9. Machine 开发使用内置实现。每次提交先写文件、目录和 Git 原始对象，随后在同一个 SQL 版本检查中写入 `versions.objectRoot`、`versions.refs` 和对应审批或草稿记录。SQL 提交后更新本机裸仓库投影。其他管理节点可从 SQL 与 CAS 读取所有历史。共享基线与草稿头分别保存，后续私有提交仍按完整逻辑差异核验归属。常规提交不创建 ZIP，试用时按树物化源码，发布时为现有运行时保留 ZIP。
 10. 迁移已有 Machine 前须备份每个裸仓库。在具备原目录的管理端使用 `migrateVersions`，导入分支、竞争草稿和可达对象。已迁移的记录不会重复导入。业务归档仍使用 Git bundle，恢复核对摘要、引用和对象关系。内置读取器支持自包含的 SHA-1 包，单包展开数据与增量累计上限为 512 MiB。备份完成前应按 `machineRevisionObjects` 枚举并核验所有引用。
 11. 其他控制面首次提交时，本机裸仓库可能没有父提交。此时只提交 SQL 与 CAS，暂缓更新缺少父对象的本地引用。维护时对已迁移记录调用 `migrateVersions` 会从权威历史显式重建镜像。文件差异比较跳过 Git 树编号相同的子树，路径清单不读取文件正文，正文差异只读取发生变化的文件。
+12. 明确选择 `changedPaths` 时只读取清单中的文件，未选中的磁盘改动不进入候选。缺失、重复、目录或同时声明为删除的变更路径均拒绝。只删除文件时允许 `changedPaths: []`。省略清单时兼容已有工作区扫描，基线大小和权限相同的文件按块计算摘要，相同内容复用原对象。Operator 审批基于完整候选和发布基线的实际内容与权限差异，保留先前未审批的修改。
 
 ## 6. 错误
 
@@ -139,6 +141,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/machine-development-trial.test.ts#private Machine revisions pin the published baseline and isolate trial state and products`
 - 验收：`backend/tests/machine-development.test.ts#Machine Git preserves competing commits, portable branches, history and immutable releases`
 - 验收：`backend/tests/machine-development.test.ts#Operator edits to Foreman-owned paths create a request that Foreman can merge`
+- 验收：`backend/tests/machine-development.test.ts#selected Machine commits ignore other disk edits but approval covers every outstanding draft change`
 - 验收：`backend/tests/machine-development.test.ts#Machine publication rechecks authority after preparation and never initializes a missing legacy repository`
 - 验收：`backend/tests/machine-development.test.ts#published PostgreSQL schema changes require bidirectional compatibility`
 - 验收：`backend/tests/machine-development.test.ts#business archive remaps Machine Git and release pins and reinstates no approval`

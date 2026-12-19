@@ -57,8 +57,8 @@ async function walk(blob: Reader, root: string, paths?: readonly string[], objec
   return files;
 }
 
-export function resourceTreeIndex(blob: Reader, root: string) {
-  return walk(blob, root);
+export function resourceTreeIndex(blob: Reader, root: string, paths?:readonly string[]) {
+  return walk(blob, root, paths);
 }
 
 export async function resourceTreeObjects(blob: Reader, root: string, sizes?: Map<string,number>) {

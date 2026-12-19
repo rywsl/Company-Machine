@@ -49,6 +49,8 @@
 
 使用 `machine.dev.checkout` 时通过 `paths` 选择文件或目录。提交时用 `deletedPaths` 明确列出删除的文件。未检出的内容会继续沿用基线。首次接手的管理主机可以直接使用 SQL 与 CAS 检出、提交和比较差异。若本机裸仓库缺少父提交，MAO 会暂缓同步该引用。需要直接使用该镜像时，可在维护窗口通过 `MachineDevelopment.migrateVersions` 重建。
 
+工作区包含大文件时，可在 `machine.dev.commit` 中填写 `"changedPaths": ["src/parser.ts", "test/parser.ts"]`，只提交这两个文件。请提供相对工作区目录的完整文件名。仅删除文件时填写 `"changedPaths": []` 和 `"deletedPaths": ["src/old.ts"]`。省略 `changedPaths` 会比较整个已检出目录。审批将检查完整草稿，包括之前提交但尚未获批的改动。
+
 ## 跨工厂分享 Machine
 
 同一 Machine 的获授权开发者可以互相查看草稿。跨工厂分享业务时，MAO 只打包 `main`、已发布提交和它们的可达历史。曾经发布后又回滚的版本仍可通过原提交号查阅。未合入这些历史的分支、草稿和竞争候选留在原工厂。接收方需要重新授权才能发布。
