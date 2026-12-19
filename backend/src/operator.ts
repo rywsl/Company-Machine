@@ -517,8 +517,9 @@ export class OperatorCoordinator {
     // for a durable binding even after the deployment returns to local mode:
     // an offline or revoked delegation must still prevent native fallback.
     const db = this.options.store.db;
+    const loginId = "harness:operator:" + unit.id;
     const delegated = this.options.operatorPlane && hasTable(db,"execution_bindings") &&
-      db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?").get("harness:operator:"+unit.id);
+      db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?").get(loginId);
     const remote = delegated ? await operatorRoute(this.options,unit) : undefined;
     if (delegated && !remote) throw new FactoryError("EXECUTION_FENCED","工位授权已变化，请重新核对");
     if (!remote && configuredProfile.executionMode === "trusted_container" && !configuredProfile.image
