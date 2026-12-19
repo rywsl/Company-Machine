@@ -2376,7 +2376,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ code: "BUSINESS_KERNEL_INVALID", message: "请先将所选上游产物绑定到 Registry 输入端口，再启动运行" }, 400);
       }
       const dispatch = body.dispatch !== false;
-      const metadata = { ...(body.metadata && typeof body.metadata === "object" ? body.metadata : {}), ...(typeof body.source_request_id === "string" ? { source_request_id: body.source_request_id } : {}), ...(kernel ? kernelRunMetadata(kernel) : {}) };
+      const metadata:Record<string,unknown> = body.metadata && typeof body.metadata === "object" ? { ...body.metadata } : {};
+      delete metadata.kernel;
+      delete metadata.registry_route;
+      delete metadata.legacy_run_id;
+      if (typeof body.source_request_id === "string") metadata.source_request_id=body.source_request_id;
+      if (kernel) metadata.kernel=kernelRunMetadata(kernel).kernel;
       let run;
       const createdEvents: Event[] = [];
       try {

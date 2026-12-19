@@ -1266,6 +1266,13 @@ describe("Bun business execution loop", () => {
   test("pins a BusinessRun to the validated MAO kernel snapshot", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
     try {
+      const ordinary=app.store.createBusinessSystem({name:"Unbound business"});
+      const unbound=await app.fetch(new Request(`http://localhost/api/v1/business-systems/${ordinary.id}/runs`,{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({dispatch:false,
+          metadata:{kernel:{epoch:"unverified",execution:"legacy"},registry_route:{},legacy_run_id:"unverified",note:"retained"}}),
+      }));
+      expect(unbound.status).toBe(201);
+      expect((await unbound.json() as {metadata:object}).metadata).toEqual({note:"retained"});
       const system = app.store.createBusinessSystem({
         name: "Kernel-bound business",
         metadata: { kernel: { registry_root: resolve("spec/examples/registry"), line: "explainer-multilang@5" } },
