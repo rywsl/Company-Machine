@@ -3,8 +3,10 @@ import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { browserMachineSchema } from "./browser-machine";
 import { machinePostgresSchema } from "./machine-postgres";
 import { archiveInstallationSchema } from "./archive-installation-schema";
+import { trackUnitCall, unitRecoverySchema } from "./unit-recovery";
 
 export const authoredMachineStateSchema = `
+  ${unitRecoverySchema}
   CREATE TABLE IF NOT EXISTS authored_machine_state (
     unit_id VARCHAR(192) PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL
   );
@@ -39,6 +41,7 @@ type Commit = Invocation & {
   callId: string; digest: string; revision: number; state: string; output: string;
 };
 export type AuthoredMachineState = {
+  trackCall?: (caller: Invocation, callId: string, kind: "execution" | "database" | "native") => Promise<void>;
   claimSource?: "unit_run_owners" | "session_id";
   assertTrial?(input: Invocation): void | Promise<void>;
   assertReview?(input: Invocation, callId: string): void | Promise<void>;
@@ -151,6 +154,7 @@ export function syncAuthoredMachineState(db: StateDatabase): AuthoredMachineStat
   };
   return {
     claimSource: "unit_run_owners", assertTrial, assertReview,
+    trackCall: (caller, id, kind) => trackUnitCall(db, caller, id, kind),
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
     databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),
@@ -184,6 +188,7 @@ export function asyncAuthoredMachineState(db: AsyncStateDatabase): AuthoredMachi
   };
   return {
     claimSource: "session_id", assertTrial, assertReview,
+    trackCall: (caller, id, kind) => trackUnitCall(db, caller, id, kind),
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
     databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),

@@ -107,6 +107,8 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["async_unit_execution", unitRunOwned],
     ["async_unit_checkpoint_handoff", unitRunOwned],
     ["business_resource_uses", unitRunOwned],
+    ["unit_recovery_calls", unitRunOwned],
+    ["unit_recovery_reviews", unitRunOwned],
     ["unit_secret_requests", either(unitRunOwned, through("request_id", secrets))],
     ["async_business_registry_runs", through("business_run_id", runs)],
     ["async_business_run_plans", runOwned],

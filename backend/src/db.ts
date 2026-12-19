@@ -61,6 +61,7 @@ import { artifactHistory, freezeRunHistory, productionHistorySchema, type Captur
 import { acceptsConversation, activeConversation, conversationId, conversationKey, foremanSessionsSchema, foremanSessionIndex, pendingConversationScope, retiredQuestion, reviewScope, syncConversationAvailable, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { authoredMachineStateSchema } from "./authored-machine-state";
+import { boundBrowser, insertReview, pendingExecution, pendingReview, pendingUnitCalls, recoveryHolds, recoveryReview, unitRecoveryHold, type RecoveryCall } from "./unit-recovery";
 import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
@@ -1856,6 +1857,7 @@ export class SqliteStore {
     return this.db.transaction(() => {
       const run = this.getBusinessRun(runId);
       if (!run || !["failed", "cancelled"].includes(run.status) || this.db.query(rebuildLink).get(runId)) return run;
+      if (this.db.query(pendingReview).get(runId)) return;
       const timestamp = this.timestamp();
       const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
@@ -2809,6 +2811,33 @@ export class SqliteStore {
     }).immediate();
   }
 
+  holdInterruptedUnit(id: string, ownerToken: string): Event | undefined {
+    return this.db.transaction(() => {
+      if (this.getUnitRunOwnerToken(id) !== ownerToken) return;
+      const row = this.db.query<{ attempt: number; unit_id: string; run_id: string }>(
+        "SELECT attempt,unit_id,run_id FROM unit_runs WHERE id=? AND status='running'").get(id);
+      if (!row) return;
+      const calls = this.db.query<RecoveryCall>(pendingUnitCalls).all(id, row.attempt);
+      const tasks = new Map<string, string>();
+      if (calls.some(call => call.kind === "execution") && hasTable(this.db, "execution_tasks")) {
+        for (const call of calls) if (call.kind === "execution") {
+          const task = this.db.query<{ state: string }>(pendingExecution).get("machine:" + call.call_id);
+          if (task) tasks.set(call.call_id, task.state);
+        }
+      }
+      const unit = this.getBusinessUnit(row.unit_id);
+      const hold = unitRecoveryHold(unit, calls, tasks, Boolean(this.db.query(boundBrowser).get(row.unit_id)));
+      if (!hold) return;
+      const at = this.timestamp();
+      const review = recoveryReview(id, row.run_id, row.attempt, hold, at);
+      this.db.query(insertReview).run(...review.args);
+      this.db.query("UPDATE unit_runs SET status='waiting_resources',session_id=NULL,error=?,updated_at=? WHERE id=?").run(hold, at, id);
+      this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=? AND token=?").run(id, ownerToken);
+      if (unit) this.appendUnitActivityChanged(unit.businessSystemId, unit.projectId);
+      return this.appendEvent("run.unit.waiting_resources", { ...review.event, businessSystemId: unit?.businessSystemId });
+    }).immediate();
+  }
+
   /** Returns a running unit to the durable queue after a Foreman restart control. */
   requeueUnitRun(id: string, secretOwnerToken?: string): UnitRun | undefined {
     return this.db.transaction(() => {
@@ -3572,7 +3601,7 @@ export class SqliteStore {
                OR EXISTS (SELECT 1 FROM unit_runs AS prior WHERE prior.run_id=run.id AND prior.status='completed')
              )
          )`;
-    const otherWaits = new Set(["waiting-foreman-action", "SANDBOX_GRANT_UNSUPPORTED", ...recoverableOperatorFaultParams]);
+    const otherWaits = new Set(["waiting-foreman-action", "SANDBOX_GRANT_UNSUPPORTED", ...recoverableOperatorFaultParams, ...recoveryHolds]);
     return this.db.transaction(() => {
       const rows = this.db.query<{ id: string; run_id: string; error: string | null }>(`
         SELECT id,run_id,error FROM unit_runs

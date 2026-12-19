@@ -58,6 +58,18 @@ bun run factory archive --help
 
 通过 `GET /api/v1/foreman/sessions` 查看列表，追加 `/{id}` 查看历史。向 `/{id}/pause`、`/{id}/resume`、`/{id}/close` 发送 POST 请求可暂停派发、恢复或关闭。暂停时运行中的任务可完成。关闭前需先处理未结轮次和计划。向 `/{id}/plan-mode` 提交 `{"enabled":true}` 只改变该会话。裁决会话由系统建立，不能直接发送聊天消息。
 
+## 工位中断核对 API
+
+管理员通过 `GET /api/v1/recovery` 查询工位中断记录。遇到 `UNIT_RESULT_UNKNOWN` 先核对原服务的业务回执，遇到 `UNIT_HOST_BOUND` 先核对原主机和账号。请勿在核对信息中写入密钥或登录数据。
+
+向 `POST /api/v1/recovery/{unit_run_id}/claim` 发送 `requestId`、`reviewId`（记录的 `id`）、`runId` 和 `attempt`。使用返回的 `result.token` 在 60 秒内向同路径下的 `resolve` 提交以下 JSON。替换示例标识并使用新的请求 ID。同一操作因网络中断重发时复用原请求 ID 和内容。
+
+```json
+{"requestId":"resolve-1","reviewId":"review-id","runId":"run-id","attempt":1,"token":"claim-token","resolution":"not_applied","evidence":{"reference":"service-receipt-7","conclusion":"服务方确认该请求未执行"},"requeue":false}
+```
+
+已生效选择 `applied` 并保留 `requeue:false`，该工位将等待人工处理，系统不代替服务生成交付证明。未生效选择 `not_applied`，恢复主机绑定选择 `rebound`。这两种情况只在明确设置 `requeue:true` 时回到队列。仍有运行中的机器任务会阻止释放。
+
 ## 存储、归档和恢复
 
 **导入或恢复前先隔离目标环境。** `--root` 只指定工厂根目录。`BUSINESS_DB_PATH`、`FACTORY_DB_PATH`、`MAO_SQLITE_DSN` 以及远程数据库、对象存储和保险箱配置仍可指向源环境。单独准备目标进程的环境，移除或替换源端覆盖项，核对实际库、桶或前缀以及密钥存储后再执行。参阅[存储选择逻辑](../../backend/src/storage-factory.ts)。

@@ -9,6 +9,7 @@ import type { CaptchaScan } from "./browser-captcha";
 import { browserBatchLimits, browserCapabilities, browserCapabilityOperations, performBrowserCapability, scriptAction } from "./browser-capabilities";
 import type { BusinessUnit } from "./models";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+import { trackUnitCall } from "./unit-recovery";
 
 export const browserMachineSchema = `
   CREATE TABLE IF NOT EXISTS browser_machine_recipes (
@@ -495,6 +496,12 @@ export class BrowserMachineRuntime {
       tabId = verified;
     }
     await check();
+    // Interactive browser controls have no external idempotency key. A local
+    // success is not proof of the business outcome if the owning worker dies.
+    if (op !== "browser.session.observe" && op !== "browser.session.watch") {
+      await trackUnitCall(this.db, caller, digest([caller.unitRunId, sessionId, "interactive"]), "interactive");
+      await check();
+    }
     if (op === "browser.session.captcha") {
       const action = parseCaptchaAction(args.action);
       if (!action) throw invalid();
@@ -631,6 +638,8 @@ export class BrowserMachineRuntime {
       if (state.candidate) await this.promote(machine.id, state.recipeId, state.headGeneration, state.candidate);
       return { status: "completed" as const, output: state.output! };
     }
+    await trackUnitCall(this.db, caller, callId, "browser");
+    if (!await active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
     const getRecipe = async () => {
       if (!state.recipeId) return;
       const revision = await this.db.query<RecipeRow>("SELECT id,parent_id,recipe FROM browser_machine_recipes WHERE machine_id=? AND id=?").get(machine.id, state.recipeId);

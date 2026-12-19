@@ -229,6 +229,8 @@ export class OperatorCoordinator {
       // persisted PID directly and only recover owners whose process exited.
       if (unitRunProcessScope && !unitRunOwnerExited(owner, unitRunProcessScope)) continue;
       if (!unitRunProcessScope && (owner.scope !== null || !unitRunOwnerExited(owner, null))) continue;
+      const held = store.holdInterruptedUnit(owner.unitRunId, owner.token);
+      if (held) { events.notifyCommitted(held); continue; }
       const resumed = store.db.transaction(() => {
         if (store.getUnitRunOwnerToken(owner.unitRunId) !== owner.token) return;
         if (store.db.query(`SELECT 1 FROM operator_programs p JOIN unit_runs r ON r.id=p.unit_run_id AND r.attempt=p.attempt

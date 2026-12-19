@@ -454,6 +454,10 @@ export class AuthoredMachineRuntime {
           && this.options.provider().name === "local";
         const priorState = current ? JSON.parse(current.value) : null;
         const { unitId, runId, unitRunId, businessSystemId, projectId } = caller;
+        if (eligible) {
+          await state.trackCall?.(invocation, callId, "execution");
+          await checkActive();
+        }
         const result = eligible ? await (await this.options.execution!()).runMachine({
           machineId: machine.id, callId, releaseId: binding.definition, sourceRef: selectedSourceRef, entrypoint,
           request: { input: input ?? null, state: priorState, tool, caller: { unitId, runId, unitRunId, businessSystemId, projectId } },
@@ -462,13 +466,15 @@ export class AuthoredMachineRuntime {
             claimSource: state.claimSource, ownerHash: digestBytes(canonicalBytes(caller.ownerToken)),
           }) },
         }) : await this.execute(project, source, definition, selectedSourceRef, entrypoint, tool, caller, input ?? null, priorState, connection,
-          pg ? async () => {
+          async () => {
+            await state.trackCall?.(invocation, callId, pg ? "database" : "native");
             await checkActive();
+            if (!pg) return;
             await checkGrant();
             const previous = await state.claimDatabaseCall(callId, digest);
             if (previous !== null) throw previous === digest ? uncertain() : conflict();
             started = true;
-          } : trial || review || reviewFiles?.length || programFiles ? checkActive : undefined, reviewFiles, programFiles, trial?.tree);
+          }, reviewFiles, programFiles, trial?.tree);
         if (review && result.products.length) throw new FactoryError("AUTHORED_MACHINE_REVIEW_PRODUCTS", "质检 Machine 只能返回判定和证据，不能生成业务产物");
         validateToolSchema(result.output, selectedTool?.outputSchema, "AUTHORED_MACHINE_OUTPUT_SCHEMA", "Machine 工具输出不符合契约");
         if (sharedScope === "output-only" && result.products.length) {

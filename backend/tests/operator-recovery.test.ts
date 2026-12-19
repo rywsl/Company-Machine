@@ -4,8 +4,83 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db";
-import { startServer } from "../src/server";
+import { createApp, startServer } from "../src/server";
 import { createUnitRunOwner, unitRunProcessScope } from "../src/unit-run-owner";
+import { createAsyncApp } from "../src/async-server";
+import { trackUnitCall } from "../src/unit-recovery";
+
+test("stale UnitRuns fence pending calls until an administrator records evidence and explicitly releases them", { timeout: 20_000 }, async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "mao-unit-review-"));
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const asynchronous = mode === "async" ? createAsyncApp({root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = (sync ?? asynchronous)!;
+    const api = async (suffix: string, body?: object) => app.fetch(new Request("http://localhost/api/v1/recovery" + suffix,
+      body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}));
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({name:"Recovery"});
+      const project = store instanceof SqliteStore ? store.createIntake({name:"Recovery", business_system_id:system.id})
+        : await store.createProject({name:"Recovery", businessSystemId:system.id});
+      const unitId = project.id + ":operator";
+      if (!(store instanceof SqliteStore)) await store.createBusinessUnit({ id: unitId, name: "Caller", kind: "operator",
+        status: "ready", metadata: {}, projectId: project.id, businessSystemId: system.id });
+      const { db } = await app.management.start();
+      for (const kind of ["native", "browser", "database", "execution", "interactive"] as const) {
+        const owner = { ...createUnitRunOwner(), pid: 2147483647 };
+        const run = store instanceof SqliteStore ? store.createBusinessRun(system.id)! : await store.createBusinessRun({businessSystemId: system.id});
+        const active = store instanceof SqliteStore ? store.claimUnitRun(run.id, unitId, "official", owner)!
+          : (await store.claimUnitRun(run.id, unitId, owner.token))!;
+        const caller = { unitId, unitRunId: active.id, runId: run.id };
+        const call = "sha256:" + ({ native:"1", browser:"2", database:"3", execution:"4", interactive:"5" }[kind]).repeat(64);
+        await trackUnitCall(store.db, caller, call, kind);
+        if (kind === "browser") await store.db.query("INSERT INTO browser_machine_calls(id,revision,digest,state) VALUES(?,?,?,?)")
+          .run(call,1,call,JSON.stringify({ phase: "running", steps: [] }));
+        if (kind === "execution") await db.query("INSERT INTO execution_tasks(task_id,state,host_id,body) VALUES(?,?,?,?)")
+          .run("machine:" + call, "running", "fixture", JSON.stringify({state:"running",spec:{ taskId:"machine:" + call }}));
+        if (sync) sync.operator.reconcileInterruptedRuns();
+        else expect(await (await asynchronous!.store).recoverStaleUnitRuns("9999-01-01T00:00:00.000Z")).toEqual([]);
+        const check = async () => (await store.listUnitRuns(run.id)).find(row => row.id === active.id);
+        const reason = kind === "browser" ? "UNIT_HOST_BOUND" : "UNIT_RESULT_UNKNOWN";
+        expect(await check()).toMatchObject({ status:"waiting_resources", error:reason });
+        expect((await check())?.sessionId).toBeUndefined();
+        expect(await store.claimUnitRun(run.id, unitId, "other")).toBeUndefined();
+        expect(await store.resumeResourceRuns()).toEqual([]);
+        const list = await (await api("")).json();
+        const review = list.items.find((row: {unit_run_id: string}) => row.unit_run_id === active.id);
+        expect(review).toMatchObject({state:"open", reason});
+        expect(review).not.toHaveProperty("claim_token");
+        const input = { reviewId:review.id, runId:run.id, attempt:active.attempt };
+        const claim = "/" + active.id + "/claim", resolve = "/" + active.id + "/resolve";
+        const claimed = await (await api(claim, { ...input, requestId:"claim" })).json();
+        expect(claimed.result.token).toBeTruthy();
+        expect((await api(claim, { ...input, requestId:"rival" })).status).toBe(409);
+        const command = { ...input, requestId:"resolve", token:claimed.result.token, requeue:kind !== "database",
+          resolution: kind === "browser" ? "rebound" : kind === "database" ? "applied" : "not_applied" };
+        expect((await api(resolve, command)).status).toBe(409);
+        const evidence = {reference:"review-123", conclusion:"Checked the original receipt."};
+        expect((await api(resolve, {...command,evidence,token:"other"})).status).toBe(409);
+        expect((await api(resolve, {...command,evidence,resolution:"applied",requeue:true})).status).toBe(409);
+        expect((await check())?.status).toBe("waiting_resources");
+        if (kind === "execution") {
+          expect((await api(resolve, { ...command, evidence })).status).toBe(409);
+          await db.query("UPDATE execution_tasks SET state='result_unknown' WHERE task_id=?").run("machine:" + call);
+        }
+        const decided = await (await api(resolve, { ...command,evidence })).json();
+        expect(decided.result.evidenceRef).toMatch(/^cas:\/\/sha256:/);
+        expect((await (await api(resolve, { ...command,evidence })).json()).replay).toBe(true);
+        expect((await check())?.status).toBe(kind === "database" ? "waiting_resources" : "queued");
+        if (kind === "database") {
+          expect((await api(claim, { ...input, requestId:"again" })).status).toBe(409);
+          expect(await store.claimUnitRun(run.id, unitId, "replay")).toBeUndefined();
+        }
+      }
+    } finally {
+      await app.shutdown();
+      await rm(root, { recursive:true, force:true, maxRetries:3 });
+    }
+  }
+});
 
 test("fences Operator outcomes and official session updates to the active claim", () => {
   const store = new SqliteStore(":memory:", ":memory:");

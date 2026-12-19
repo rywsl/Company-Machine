@@ -54,6 +54,7 @@ import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestio
 import { archivePublicationSchema } from "./archive-publications";
 import { archiveInstallationSchema } from "./archive-installation-schema";
 import { authoredMachineStateSchema } from "./authored-machine-state";
+import { boundBrowser, insertReview, pendingExecution, pendingReview, pendingUnitCalls, recoveryReview, unitRecoveryHold, type RecoveryCall } from "./unit-recovery";
 import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryHistory, factoryJoinDecision, insertJoinClaim, releaseJoinWaits, selectFactoryPlan, selectJoinClaim,
   selectJoinSources, selectTargetContinuations, type FactoryAdmission, type FactoryJoin, type FactoryJoinClaim, type FactoryStateRow } from "./factory-run";
@@ -2800,14 +2801,35 @@ export class AsyncBusinessStore {
       for (const row of rows) {
         const businessRun = await this.lockBusinessRun(transaction, row.run_id);
         if (!businessRun || businessRun.status === "cancelled" || businessRun.status === "completed") continue;
-        const result = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error='worker-stale-recovered',updated_at=? WHERE id=? AND status='running' AND updated_at < ?")
-          .run(this.timestamp(), row.id, cutoff);
+        const at = this.timestamp();
+        // Fence the observed owner and lock the row before inspecting outstanding calls.
+        // No reader can claim the temporary queued state before this transaction commits.
+        const result = await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,error='worker-stale-recovered',updated_at=?
+          WHERE id=? AND status='running' AND updated_at < ? AND attempt=? AND ${row.session_id == null ? "session_id IS NULL" : "session_id=?"}`)
+          .run(at, row.id, cutoff, row.attempt, ...(row.session_id == null ? [] : [row.session_id]));
         if (result.changes) {
+          const unit = (await this.getUnitExecution(row.id, transaction))?.unit ?? await this.getExecutionUnit(transaction, row.unit_id);
+          const calls = await transaction.query<RecoveryCall>(pendingUnitCalls + (this.dbDialect === "mysql" ? " FOR UPDATE" : "")).all(row.id, row.attempt);
+          const tasks = new Map<string, string>();
+          if (calls.some(call => call.kind === "execution") && (await asyncTableColumns(transaction, "execution_tasks")).size) {
+            for (const call of calls) if (call.kind === "execution") {
+              const task = await transaction.query<{ state: string }>(pendingExecution).get("machine:" + call.call_id);
+              if (task) tasks.set(call.call_id, task.state);
+            }
+          }
+          const hold = unitRecoveryHold(unit, calls, tasks, Boolean(await transaction.query(boundBrowser).get(row.unit_id)));
+          if (hold) {
+            const review = recoveryReview(row.id, row.run_id, Number(row.attempt), hold, at);
+            await transaction.query(insertReview).run(...review.args);
+            await transaction.query("UPDATE unit_runs SET status='waiting_resources',error=? WHERE id=?").run(hold, row.id);
+            await this.appendUnitActivityByDefinition(transaction, row.unit_id);
+            await this.appendEventWith(transaction, "run.unit.waiting_resources", { ...review.event, businessSystemId: businessRun.businessSystemId });
+            continue;
+          }
           recovered.push(row.id);
           await this.appendUnitActivityByDefinition(transaction, row.unit_id);
           await this.appendEventWith(transaction, "run.unit.recovered", { runId: row.run_id, unitRunId: row.id, reason: "WORKER_STALE_RECOVERED" });
           if (await transaction.query(`SELECT 1 FROM unit_runs unit WHERE unit.id=? AND EXISTS (${resumableProgram})`).get(row.id)) continue;
-          const unit = (await this.getUnitExecution(row.id, transaction))?.unit ?? await this.getExecutionUnit(transaction, row.unit_id);
           if (unit) {
             const pending = this.unitRunFromRow({ ...row, status: "queued", error: "worker-stale-recovered" });
             const details = unitFaultDetails(unit, pending);
@@ -2820,7 +2842,9 @@ export class AsyncBusinessStore {
   }
 
   async noteUnitSession(id: string, sessionId: string): Promise<void> {
-    await this.db.query("UPDATE unit_runs SET session_id=?,updated_at=? WHERE id=?").run(sessionId, this.timestamp(), id);
+    // Async session_id is the claim token. Harness cursors live in async_unit_execution.
+    await this.db.query("UPDATE unit_runs SET updated_at=? WHERE id=? AND status='running' AND session_id=?")
+      .run(this.timestamp(), id, sessionId);
   }
 
   async getBusinessRun(id: string): Promise<BusinessRun | undefined> {
@@ -4800,6 +4824,7 @@ export class AsyncBusinessStore {
   }
 
   private async retryBusinessRunIn(transaction: AsyncStateDatabase, run: BusinessRun): Promise<boolean> {
+    if (await transaction.query(pendingReview).get(run.id)) return false;
     if (run.status !== "failed" && run.status !== "cancelled" && run.status !== "running") return false;
     if (await transaction.query(rebuildLink).get(run.id)) return false;
     const at = this.timestamp();

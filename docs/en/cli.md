@@ -41,6 +41,14 @@ As an administrator, post `{"name":"Development"}` to `/api/v1/foreman/sessions`
 
 Use `GET /api/v1/foreman/sessions` to list sessions and append `/{id}` for history. POST to `/{id}/pause`, `/{id}/resume` or `/{id}/close` to control the queue. Pausing lets current work finish. Resolve outstanding turns and plans before closing. Post `{"enabled":true}` to `/{id}/plan-mode` to enable planning in one session. The system creates arbitration sessions and restricts their input to case work.
 
+## Review interrupted work
+
+Administrators can list interrupted work with `GET /api/v1/recovery`. For `UNIT_RESULT_UNKNOWN`, check the original service receipt. For `UNIT_HOST_BOUND`, verify the host and account. Keep credentials out of the review.
+
+Post `requestId`, `reviewId` (the listed `id`), `runId` and `attempt` to `/api/v1/recovery/{unit_run_id}/claim`. Send the same identifiers with a new request ID to `/api/v1/recovery/{unit_run_id}/resolve` within 60 seconds. Include `token` from `result.token`, an `evidence` object containing a reference and conclusion, `resolution` and a boolean `requeue`. Reuse the exact request ID and content on a network retry.
+
+Select `applied` and `requeue:false` for a confirmed external action. The unit stays on hold and the platform does not create a delivery receipt. Select `not_applied` for a verified non-event or `rebound` after checking the binding. Only those two outcomes permit an explicit `requeue:true` once the old task has stopped.
+
 ## Storage, archives and recovery
 
 **Isolate the destination before importing or restoring.** `--root` sets only the factory root. `BUSINESS_DB_PATH`, `FACTORY_DB_PATH`, `MAO_SQLITE_DSN` and settings for remote databases, object storage and vaults can still point to the source. Prepare a separate environment for the target process, remove or replace source overrides and verify the actual database, bucket or prefix and secret store before proceeding. See [storage selection](../../backend/src/storage-factory.ts).
