@@ -1,5 +1,5 @@
 id: operator.script-repair
-version: 2
+version: 3
 metadata:
   role: operator
   name: "修复缺陷"
@@ -27,3 +27,17 @@ content:
     用 operator.script.status 和 operator.skill.read 查看故障版本，修复后用新 requestId 和 status.input 的原始结构启动。确认检查点兼容才传 resumeFrom。
   en-US: |-
     Inspect the failed version with operator.script.status and operator.skill.read. Start the fix with a new requestId and the original status.input structure. Supply resumeFrom only for a compatible checkpoint.
+  ja-JP: |-
+    operator.script.status と operator.skill.read で失敗したバージョンを調べます。新しい requestId と元の status.input の構造で修正版を起動します。互換性のあるチェックポイントがある場合のみ resumeFrom を指定します。
+  ko-KR: |-
+    operator.script.status와 operator.skill.read로 실패한 버전을 확인하세요. 새 requestId와 원래 status.input 구조로 수정본을 시작합니다. 호환되는 체크포인트가 있을 때만 resumeFrom을 지정하세요.
+  fr-FR: |-
+    Examinez la version défaillante avec operator.script.status et operator.skill.read. Lancez la correction avec un nouveau requestId et la structure initiale de status.input. Indiquez resumeFrom uniquement pour un point de reprise compatible.
+  de-DE: |-
+    Prüfen Sie die fehlerhafte Version mit operator.script.status und operator.skill.read. Starten Sie die Korrektur mit neuer requestId und ursprünglicher Struktur von status.input. Geben Sie resumeFrom nur bei kompatiblem Prüfpunkt an.
+  es-ES: |-
+    Examina la versión fallida con operator.script.status y operator.skill.read. Inicia la corrección con un requestId nuevo y la estructura original de status.input. Indica resumeFrom solo para un punto de control compatible.
+  pt-BR: |-
+    Examine a versão com falha usando operator.script.status e operator.skill.read. Inicie a correção com novo requestId e a estrutura original de status.input. Informe resumeFrom apenas para um ponto de controle compatível.
+  ru-RU: |-
+    Изучите неисправную версию через operator.script.status и operator.skill.read. Запустите исправление с новым requestId и исходной структурой status.input. Указывайте resumeFrom только для совместимой контрольной точки.
