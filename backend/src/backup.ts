@@ -12,9 +12,7 @@ import { ManagedDatabase } from "./sqlite";
 import { assertAllowedTable } from "./sql";
 import { LocalMachineGit } from "./machine-git-local";
 import { readGitBundle } from "./machine-git-pack";
-import { machineRevisionObjects } from "./machine-git-store";
-import { resourceTreeObjects } from "./resource-tree";
-import type { Allocation } from "./execution-model";
+import { collectManagementRoots } from "./management-retention";
 import { resolveStorageProviderConfig } from "./providers";
 import { assertIndependentConstitutionAuthority } from "./constitution-authority";
 
@@ -312,29 +310,8 @@ async function inspectDatabase(root: string, name: string, source=root) {
       if(!regularFile(path)) return sourceCorrupt(digest);
       return new Uint8Array(await Bun.file(path).arrayBuffer());
     }};
-    if(known.has("management_revisions")) {
-      for(const {tree_digest} of db.query<{tree_digest:string}>("SELECT DISTINCT tree_digest FROM management_revisions").all())
-        for(const digest of await resourceTreeObjects(reader,tree_digest))liveBlobs.push(digest);
-    }
-    if(known.has("machine_development")) {
-      for(const {state} of db.query<{state:string}>("SELECT state FROM machine_development").all())
-        for(const digest of await machineRevisionObjects(reader,JSON.parse(state)))liveBlobs.push(digest);
-    }
-    if(known.has("management_git_repositories")) {
-      for(const row of db.query<{bundle_ref:string}>("SELECT bundle_ref FROM management_git_repositories WHERE bundle_ref IS NOT NULL").all())
-        liveBlobs.push(row.bundle_ref.replace(/^cas:\/\//,""));
-    }
-    if(known.has("unit_recovery_reviews")) {
-      for(const row of db.query<{evidence_ref:string}>("SELECT evidence_ref FROM unit_recovery_reviews WHERE evidence_ref IS NOT NULL").all())
-        liveBlobs.push(row.evidence_ref.replace(/^cas:\/\//,""));
-    }
-    if(known.has("execution_tasks")) {
-      for(const row of db.query<{body:string}>("SELECT body FROM execution_tasks").all()){
-        const task=JSON.parse(row.body) as Allocation;
-        liveBlobs.push(...task.spec.inputs);
-        if(task.result)liveBlobs.push(task.result);
-      }
-    }
+    const roots=await collectManagementRoots(db,reader);
+    for (const digest of roots.required) liveBlobs.push(digest);
     const secrets = known.has("secret_requests") ? db.query<{ name: string }>("SELECT DISTINCT name FROM secret_requests").all().map(({ name }) => name) : [];
     return { liveBlobs, secrets, hasBusiness: known.has("business_systems"), objectives };
   } finally { db.close(); }

@@ -7,6 +7,7 @@
 ## 2. 依赖
 
 - 实现：`backend/src/management-command.ts#CommandLedger`
+- 实现：`backend/src/db.ts#SqliteStore`
 - 实现：`backend/src/management-command.ts#lockResources`
 - 实现：`backend/src/management-resources.ts#ResourceManager`
 - 实现：`backend/src/management-plane.ts#ManagementPlane`
@@ -29,6 +30,8 @@
 `management_commands` 绑定请求摘要和意图，`management_intents` 记录规范化输入摘要、决定依据和结果。副作用只在账本记录操作、目标、请求摘要和回执引用，凭据留在保险箱。
 
 ## 5. 行为
+
+文件型 SQLite 工厂在同一事务中创建业务表、索引和历史回填。管理账本与执行表分别在短事务内初始化，Git 网关按需载入。提供方托管的数据库保留自身事务边界。
 
 同一请求和意图在一笔事务内登记。命令变更、回执及待执行动作共同提交。重试不因节点或会话变化而重新执行。按稳定次序协调受影响资源。管理代次采用随机实例标识和递增代次，维护冻结时将已发出尚未确认的操作标记为待核对。切换要求可信维护流程证明旧写端隔离及事务连续，旧进程必须重新加入。
 
