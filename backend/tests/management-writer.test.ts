@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { CommandLedger } from "../src/management-command";
+import { localAuthorityGuard } from "../src/management-plane";
+import { ManagedDatabase } from "../src/sqlite";
+import { CommandLedger, managementSchema } from "../src/management-command";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { acceptAuthority, freezeAuthority } from "../../tools/management-cutover";
@@ -64,6 +66,26 @@ test("a missing authority row cannot silently bootstrap over an existing ledger"
       expect(await db.query("SELECT state FROM management_effects").all()).toEqual([{state:"authorized"}]);
     } finally {await db.close();}
   }
+});
+
+test("the SQLite compatibility entry refuses lost authority metadata and HA writer fingerprints",()=>{
+  const db=new ManagedDatabase(":memory:");
+  try {
+    for(const sql of managementSchema.slice(1))db.exec(sql);
+    db.exec("INSERT INTO management_commands VALUES('prior','intent','input',1)");
+    expect(localAuthorityGuard(db)()).toBe(false);
+    db.exec(managementSchema[0]);
+    expect(db.query("SELECT * FROM management_authority").all()).toEqual([]);
+    db.exec("INSERT INTO management_authority VALUES(1,'ha-prior',1,'active',0)");
+    expect(localAuthorityGuard(db)()).toBe(false);
+    db.exec("UPDATE management_authority SET incarnation='legacy'; INSERT INTO management_fences VALUES('writer:legacy',1)");
+    expect(localAuthorityGuard(db)()).toBe(false);
+    db.exec("DELETE FROM management_fences");
+    const original=localAuthorityGuard(db);
+    expect(original()).toBe(true);
+    db.exec("UPDATE management_authority SET generation=generation+1");
+    expect(original()).toBe(false);
+  }finally{db.close();}
 });
 
 test("an inconclusive writer probe persists a hold and quarantines already dispatched work",async()=>{

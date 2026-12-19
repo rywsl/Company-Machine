@@ -55,6 +55,8 @@
 
 业务运行清单 `mao.run-release/1` 对有可信快照的运行增加 `registry`，冻结 epoch、Line、校验或执行用途、文件树及执行载荷摘要。治理路由同时保留选中提交及 active 或 candidate。同步入口从捕获快照的工厂库读取已核验摘要，异步入口在开单事务核对快照、文件清单完整性及配方归属。摘要、用途和来源均参与运行发布编号计算。运行与血缘同事务写入。运行版本直接关联清单中的工位定义，可从运行沿上游追溯到工位，无需在工位运行记录处反转查询方向。`registry:`、`registry-line:`、`registry-commit:` 直接指向此次 `release:`。不改动已经发布的业务图、脚本、Machine 或技能，不从当前路由推断历史。
 
+SQLite 兼容入口首次建账时与异步入口共用历史检查。若管理权威表缺失但仍有历史命令、意图、动作或锁，不签发新身份。检测到 HA 身份前缀或保留的写端指纹时，兼容入口同样停写。
+
 只有管理员可通过 `GET /api/v1/lineage` 从 `resourceId` 追踪上游、下游或两个方向。默认查双向一层，`depth` 限 1 至 8，`limit` 默认 100、最大 256。各方向独立按层查找并防环，合计最多保留 512 条不同关系。同一设备的其他工作不属于当前运行的来源。返回的 `nextCursor` 供下一页使用，遍历结果变化后拒绝旧游标。`boundary` 指示深度或总数截断，存在后续页或截断时 `truncated` 为真。
 
 新运行从当前业务可见的物料和受托上游输入解析真实记录 ID。Machine 登记产物时同时记录已核验的输入引用和登记文件摘要。有结果的已完成分配可追溯到任务，失败尝试不能作为完成凭证。历史缺少证据的关联不以当前配置补写。
@@ -86,6 +88,7 @@ HA 的写端指纹以 `writer:` 为前缀保存在 `management_fences`，和普�
 
 - 验收：`backend/tests/management-writer.test.ts#omitting HA mode cannot authorize management, claim an effect or downgrade a frozen writer`
 - 验收：`backend/tests/management-writer.test.ts#HA recovery retains the writer requirement with a missing marker or a legacy incarnation`
+- 验收：`backend/tests/management-writer.test.ts#the SQLite compatibility entry refuses lost authority metadata and HA writer fingerprints`
 - 验收：`backend/tests/management-writer.test.ts#a missing authority row cannot silently bootstrap over an existing ledger`
 - 验收：`backend/tests/management-writer.test.ts#an inconclusive writer probe persists a hold and quarantines already dispatched work`
 

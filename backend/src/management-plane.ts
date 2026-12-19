@@ -7,7 +7,7 @@ import { configuredCapacity } from "./execution-model";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid } from "./legacy/foundation";
 import { sqlWriterIdentity } from "./management-writer";
-import { CommandLedger, managementSchema, rejectManagement, requiredId } from "./management-command";
+import { bootstrapConflict, CommandLedger, managementSchema, rejectManagement, requiredId } from "./management-command";
 import type { SqliteStore } from "./db";
 import type { AsyncBusinessStore } from "./async-db";
 import { productionReleases, promoteProductionRelease } from "./production-releases";
@@ -44,18 +44,25 @@ export function managementTLS(env:NodeJS.ProcessEnv) {
 export function localAuthorityGuard(db:StateDatabase) {
   // Pin the incarnation before any compatibility worker is started. Waiting until the first
   // request would let a process created before a switchover adopt the next writer's identity.
-  db.transaction(()=>{
+  const readSql="SELECT incarnation,generation,phase FROM management_authority WHERE id=1";
+  const expected=db.transaction(()=>{
     if(!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='management_authority'").get()) {
-      db.exec(managementSchema[0]);
+      for(const sql of managementSchema)db.exec(sql);
+      if(db.query(bootstrapConflict).get())return;
       db.query(`INSERT INTO management_authority(id,incarnation,generation,phase,changed_at)
         VALUES(1,?,1,'active',CAST((julianday('now')-2440587.5)*86400000 AS INTEGER))`).run(randomUuid());
     }
+    const row=db.query(readSql).get();
+    if(!row||row.incarnation.startsWith("ha-"))return;
+    if(db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='management_fences'").get()
+      &&db.query("SELECT 1 FROM management_fences WHERE lock_id LIKE 'writer:%' LIMIT 1").get())return;
+    return row;
   }).immediate();
-  const read=db.query("SELECT incarnation,generation,phase FROM management_authority WHERE id=1");
-  const expected=read.get();
+  if(!expected)return ()=>false;
+  const read=db.query(readSql);
   return ()=>{
     const row=read.get();
-    return !!row && row.phase==="active" && row.incarnation===expected?.incarnation && row.generation===expected.generation;
+    return !!row && row.phase==="active" && row.incarnation===expected.incarnation && row.generation===expected.generation;
   };
 }
 

@@ -24,6 +24,9 @@ export const managementSchema = [
   `CREATE TABLE IF NOT EXISTS management_fences (
     lock_id VARCHAR(71) PRIMARY KEY, generation BIGINT NOT NULL)`,
 ];
+export const bootstrapConflict=`SELECT 1 WHERE EXISTS(SELECT 1 FROM management_fences)
+  OR EXISTS(SELECT 1 FROM management_commands) OR EXISTS(SELECT 1 FROM management_intents)
+  OR EXISTS(SELECT 1 FROM management_effects) OR EXISTS(SELECT 1 FROM management_authority WHERE id<>1)`;
 export function rejectManagement(code:string): never { throw new FactoryError(code, code); }
 export function requiredId(value:unknown, limit=191):string {
   if (typeof value !== "string" || value.length > limit || !/^[a-zA-Z0-9][a-zA-Z0-9_.:@/-]*$/.test(value))
@@ -121,9 +124,7 @@ export class CommandLedger {
           ["id","incarnation","generation","phase","changed_at"],["id"])).run(1,seed,1,"active",await dbNow(tx));
         const row=(await tx.query<Authority>(authorityQuery).get())!;
         if(row.incarnation===seed) {
-          if(await tx.query(`SELECT 1 WHERE EXISTS(SELECT 1 FROM management_fences)
-            OR EXISTS(SELECT 1 FROM management_commands) OR EXISTS(SELECT 1 FROM management_intents)
-            OR EXISTS(SELECT 1 FROM management_effects) OR EXISTS(SELECT 1 FROM management_authority WHERE id<>1)`).get())
+          if(await tx.query(bootstrapConflict).get())
             rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
           if(this.probe)await registerSqlWriter(tx,epoch(row),this.probe);
         }
