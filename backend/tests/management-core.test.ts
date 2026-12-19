@@ -1,0 +1,71 @@
+import { test, expect } from "bun:test";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { mkdtempSync, rmSync } from "node:fs";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import { CommandLedger } from "../src/management-command";
+
+function open(path=":memory:") {
+  return AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://"+path}));
+}
+const cmd={scope:"project:1",operation:"submit",requestId:"request1",actor:"foreman",intentId:"order:10",input:{amount:7}};
+const spec={kind:"delivery",target:"order:10",payload:{revision:1}};
+
+test("management intent executes once for 1000 requests and rejects identity reuse or revoked access", {timeout:30000}, async()=>{
+  const db=open(), ledger=new CommandLedger(db);
+  try {
+    let calls=0;
+    const run=async()=>{calls++;return {result:{value:calls}};};
+    const outcomes=await Promise.all(Array.from({length:1000},(_,i)=>ledger.run({...cmd,requestId:"req-"+i,actor:"session-"+(i%100)},run)));
+    expect(calls).toBe(1);
+    expect(outcomes.filter(x=>!x.replay)).toHaveLength(1);
+    expect(outcomes.every(x=>x.result.value===1)).toBe(true);
+    await expect(ledger.run({...cmd,input:{amount:8}},run)).rejects.toMatchObject({code:"MANAGEMENT_INTENT_REUSED"});
+    await expect(ledger.run({...cmd,requestId:"req-0",intentId:"different"},run)).rejects.toMatchObject({code:"MANAGEMENT_REQUEST_REUSED"});
+    await expect(ledger.run(cmd,run,async()=>{throw Error("revoked");})).rejects.toThrow("revoked");
+    expect(calls).toBe(1);
+  } finally {await db.close();}
+});
+
+test("effect and command commit together and uncertain delivery cannot be blindly reclaimed",async()=>{
+  const db=open(), ledger=new CommandLedger(db);
+  try {
+    await expect(ledger.run(cmd,async ctx=>{await ctx.effect(spec);throw Error("rollback");})).rejects.toThrow("rollback");
+    expect(await db.query("SELECT * FROM management_effects").all()).toHaveLength(0);
+    expect(await db.query("SELECT * FROM management_commands").all()).toHaveLength(0);
+    const {result:id}=await ledger.run(cmd,async ctx=>({result:await ctx.effect(spec)}));
+    const permit=async()=>{};
+    const claim=await ledger.claimEffect(id,spec,permit);
+    await db.query("UPDATE management_effects SET expires_at=0 WHERE effect_id=?").run(id);
+    expect(await ledger.recoverEffects()).toBe(1);
+    await expect(ledger.finishEffect(claim,"confirmed")).rejects.toMatchObject({code:"MANAGEMENT_FENCED"});
+    await expect(ledger.claimEffect(id,spec,permit)).rejects.toMatchObject({code:"MANAGEMENT_EFFECT_NOT_DISPATCHABLE"});
+    await ledger.reconcileEffect(id,"confirmed","receipt:123");
+    await expect(ledger.reconcileEffect(id,"failed","receipt:stale")).rejects.toMatchObject({code:"MANAGEMENT_EFFECT_NOT_UNCERTAIN"});
+    expect(await db.query("SELECT state,result_ref FROM management_effects").get()).toEqual({state:"confirmed",result_ref:"receipt:123"});
+  } finally {await db.close();}
+});
+
+test("three control instances refuse stale authority after a failover or lost dispatch acknowledgement",async()=>{
+  const tmp=mkdtempSync(join(tmpdir(),"mao-epoch-"));
+  const stores=Array.from({length:3},()=>open(join(tmp,"state.db")));
+  try {
+    const [one,two,three]=stores.map(db=>new CommandLedger(db));
+    for(const ledger of [one,two,three]) await ledger.open();
+    const {result:id}=await one.run(cmd,async ctx=>({result:await ctx.effect(spec)}));
+    const claim=await two.claimEffect(id,spec,async()=>{});
+    const current=await three.status();
+    await three.freeze(current.epoch);
+    await expect(three.activateNewAuthority(current.epoch,{oldWriterIsolated:true,continuityVerified:false})).rejects.toMatchObject({code:"MANAGEMENT_RECOVERY_REQUIRED"});
+    expect((await one.status()).writer).toBe(false);
+    const next=await three.activateNewAuthority(current.epoch,{oldWriterIsolated:true,continuityVerified:true});
+    expect(next).not.toBe(current.epoch);
+    await expect(two.finishEffect(claim,"confirmed")).rejects.toMatchObject({code:"MANAGEMENT_FENCED"});
+    await expect(one.run(cmd,async()=>({result:"stale"}))).rejects.toMatchObject({code:"MANAGEMENT_FENCED"});
+    const fresh=new CommandLedger(stores[2]);
+    expect((await fresh.status()).writer).toBe(true);
+    expect((await fresh.run(cmd,async()=>({result:"wrong"}))).result).toBe(id);
+    expect((await stores[2].query("SELECT state FROM management_effects").get())!.state).toBe("uncertain");
+  } finally {for(const db of stores)await db.close();rmSync(tmp,{recursive:true,force:true});}
+});

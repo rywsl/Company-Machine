@@ -15,6 +15,7 @@
 | 数据与恢复 | [存储提供方](backends.md) · [SQL 兼容](sql-compatibility.md) · [证据资产](assets.md) · [保留与回收](retention.md) · [备份与归档](backup.md) |
 | Registry 输入与交付 | [规范化与标识](foundation.md) · [快照](snapshot.md) · [Bean 仓库](warehouse.md) · [准入](admit.md) · [质检](gate.md) · [缓存](cache.md) |
 | Registry 调度 | [产线](lines.md) · [动态节点](dynamic.md) · [执行边界](closure.md) · [Job 生命周期](runner.md) · [调度](scheduler.md) · [异步恢复](durable.md) · [审批](approvals.md) |
+| 统一管理 | [管理命令](management-core.md) · [执行节点](execution-plane.md) |
 | 变更与运营 | [版本治理](governance.md) · [影子验证](corrections.md) · [契约测试](contract-tests.md) · [状态与指标](observability.md) · [维护与发布](operability.md) · [测试清单](testing.md) |
 
 ## 阅读和维护
