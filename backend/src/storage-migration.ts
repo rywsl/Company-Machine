@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { assertObjectiveOperationsResolved } from "./backup";
 import { FactoryError } from "./legacy/errors";
-import { canonicalJson, randomUuid, utcIso, SystemClock, type Clock } from "./legacy/foundation";
+import { canonicalJson, digestFile, randomUuid, utcIso, SystemClock, type Clock } from "./legacy/foundation";
+import { S3BlobProvider } from "./storage-s3";
 import { ManagedDatabase } from "./sqlite";
 import { VaultStore, openBaoVaultKey } from "./vault";
 import { managementRetention } from "./management-retention";
@@ -15,7 +16,9 @@ import { fingerprint, lockSuffix, rejectManagement } from "./management-command"
 import { AsyncProviderStateDatabase, type AsyncStateDatabase } from "./state-database";
 import { assertIdentifier } from "./sql";
 
-export type FrozenReceipt={format:"mao.frozen-authority/1";epoch:string;digest:string};
+export type FrozenReceipt={epoch:string;digest:string} & (
+  {format:"mao.frozen-authority/1"} | {format:"mao.frozen-authority/2";storageDigest:string}
+);
 const mismatch=():never=>rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
 export async function frozenAuthorityReceipt(db:AsyncStateDatabase, inspect?:(name:string,rows:Array<Record<string,unknown>>)=>void):Promise<FrozenReceipt> {
   const a=await db.query("SELECT * FROM management_authority WHERE id=1"+(db.dialect==="sqlite"?"":lockSuffix(db))).get();
@@ -27,16 +30,24 @@ export async function frozenAuthorityReceipt(db:AsyncStateDatabase, inspect?:(na
     : db.dialect==="postgres" ? "SELECT table_name AS name FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'"
       : "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
   const evidence=[];
+  let storageDigest:string|undefined;
   for(const name of Array.from(catalog,t=>assertIdentifier(t.name)).sort()){
     const safeTable=db.dialect==="mysql"?"`"+name+"`":'"'+name+'"';
     const rows=await db.query(`SELECT * FROM ${safeTable}`).all();
+    if(name==="management_cutovers") {
+      const entry=rows.find(item=>item.epoch===epoch);
+      if(entry)storageDigest=fingerprint(entry.manifest);
+    }
     const hashes=Array.from(rows,row=>fingerprint(Object.entries(row).sort(([a],[b])=>a<b?-1:a>b?1:0)
       .map(([column,value])=>[column,typeof value==="bigint"?{bigint:String(value)}:
         value instanceof Uint8Array?{binary:Buffer.from(value).toString("base64")}:value])));
     inspect?.(name,Array.from(rows,row=>({...row})));
     evidence.push([name,fingerprint(hashes.sort())]);
   }
-  return {format:"mao.frozen-authority/1",epoch,digest:fingerprint([epoch,evidence])};
+  const digest=fingerprint([epoch,evidence]);
+  if(storageDigest)return {format:"mao.frozen-authority/2",epoch,digest,storageDigest};
+  if(epoch.startsWith("cutover-"))return mismatch();
+  return {format:"mao.frozen-authority/1",epoch,digest};
 }
 
 export interface StorageMigrationOptions {
@@ -91,7 +102,7 @@ function fenceSnapshot(tables: TableSnapshot[], now: number, requireAuthority:bo
     || rows("deliveries").some(row=>row.status==="delivering")
     || rows("foreman_outbox").some(row=>row.status==="claimed"||row.status==="processing"))stopMigration("execution_not_drained");
   const sourceEpoch = authority.incarnation+"."+authority.generation;
-  authority.incarnation = randomUuid();
+  authority.incarnation = (requireAuthority?"cutover-":"")+randomUuid();
   authority.generation = Number(authority.generation) + 1;
   authority.changed_at = now;
   for (const row of rows("management_effects")) {
@@ -123,6 +134,63 @@ function fenceSnapshot(tables: TableSnapshot[], now: number, requireAuthority:bo
     if (row.remote_json) row.remote_json = canonicalJson({ ...JSON.parse(String(row.remote_json)), expiresAt: 0 });
     row.generation = Number(row.generation) + 1;
   }
+}
+
+type CutoverManifest={
+  providers:string;
+  objects:Array<{digest:string;size:number}>;
+  references:string[];
+  vaultProof:string;
+};
+const proofKey=(epoch:string)=>"vault://secret/mao-cutover-"+epoch;
+
+async function vaultProof(key:string,references:string[],read:(ref:string)=>Promise<string|undefined>|string|undefined) {
+  const hmac=createHmac("sha256",key);
+  for(const ref of references) {
+    const value=await read(ref);
+    if(!value)return mismatch();
+    hmac.update(canonicalJson([ref,value]));
+  }
+  return hmac.digest("hex");
+}
+
+/** Only the isolated destination gets the activation manifest. No credentials are written to SQL or a CLI report. */
+async function prepareCutover(tables:TableSnapshot[],target:AsyncStorageProviders,objects:CutoverManifest["objects"],references:string[],vault?:VaultStore) {
+  const authority=tables.find(t=>t.table.name==="management_authority")!.rows[0];
+  const epoch=authority.incarnation+"."+authority.generation;
+  if(!target.locationDigest)return mismatch();
+  const key=randomBytes(32).toString("hex");
+  const manifest:CutoverManifest={providers:target.locationDigest,objects,references,
+    vaultProof:await vaultProof(key,references,ref=>vault?.get(ref))};
+  let table=tables.find(t=>t.table.name==="management_cutovers");
+  if(!table){
+    table={table:{name:"management_cutovers",sql:"CREATE TABLE management_cutovers(epoch VARCHAR(96) PRIMARY KEY,manifest TEXT NOT NULL)"},
+      columns:["epoch","manifest"],references:[],rows:[],indexed:new Set(["epoch"]),uniqueIndexes:[],primaryKey:["epoch"]};
+    tables.push(table);
+  }
+  table.rows.push({epoch,manifest:canonicalJson(manifest)});
+  return {epoch,key,manifest};
+}
+
+/** Re-read every object from its origin outside the SQL transaction. The transaction
+ * then checks that the manifest and the complete SQL snapshot still match the receipt. */
+export async function verifyCutoverStorage(target:AsyncStorageProviders,receipt:FrozenReceipt) {
+  if(receipt.format!=="mao.frozen-authority/2"||!target.locationDigest)return mismatch();
+  try {
+    const [row]=await target.state.query<{manifest:string}>("SELECT manifest FROM management_cutovers WHERE epoch=?",[receipt.epoch]);
+    if(!row || fingerprint(row.manifest)!==receipt.storageDigest)return mismatch();
+    const manifest:CutoverManifest=JSON.parse(row.manifest);
+    if(manifest.providers!==target.locationDigest)return mismatch();
+    for(const {digest,size} of manifest.objects) {
+      if(!/^sha256:[0-9a-f]{64}$/.test(digest)||!Number.isSafeInteger(size)||size<0)return mismatch();
+      if(target.blob instanceof S3BlobProvider)await target.blob.verifyRemoteDigest(digest,size);
+      else if(target.blob.kind!=="local" || (await target.blob.head(digest))?.size!==size ||
+        await digestFile(target.blob.blobPath(digest))!==digest)return mismatch();
+    }
+    const key=await target.secret.get(proofKey(receipt.epoch));
+    if(!key||!(/^[a-f0-9]{64}$/.test(key))||
+      await vaultProof(key,manifest.references,ref=>target.secret.get(ref))!==manifest.vaultProof)return mismatch();
+  }catch{return mismatch();}
 }
 
 function vaultForMigration(root:string,options:StorageMigrationOptions|AsyncMigrationOptions) {
@@ -447,7 +515,6 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
     const tables=split?consolidateSnapshots(snapshots[0],snapshots[1]):snapshots[0];
     if(!options.dryRun&&(options.asyncTarget||options.target.config.state!=="sqlite"))
       fenceSnapshot(tables,clock.now().getTime(),Boolean(options.asyncTarget));
-    const tableReports = tables.map(({ table, rows }) => ({ name: table.name, rows: rows.length, digest: tableDigest(rows) }));
     const sourceVault=vaultForMigration(root,options);
     const refs=sourceVault?.refs()??[];
     if(options.asyncTarget){
@@ -466,6 +533,9 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
       }
     }
     const blobs = blobRecords(sourceCas);
+    const cutover=options.asyncTarget&&!options.dryRun
+      ?await prepareCutover(tables,options.target,blobs.map(({digest,size})=>({digest,size})),refs,sourceVault):undefined;
+    const tableReports = tables.map(({ table, rows }) => ({ name: table.name, rows: rows.length, digest: tableDigest(rows) }));
     const reportBase = {
       schema: "mao.storage-migration/1" as const,
       ...(options.asyncTarget?{requiresActivation:true,consolidated:split}:{}),
@@ -490,6 +560,11 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
             for (const row of rows) sync.execute(`INSERT INTO ${identifier(table.name)} (${names}) VALUES (${placeholders})`, columns.map((column) => row[column] ?? null));
           }
         });
+      }
+      if(cutover) {
+        const ref=proofKey(cutover.epoch);
+        if(await options.target.secret.has(ref))stopMigration("target_secret_conflict");
+        await options.target.secret.put(ref,cutover.key);
       }
       for (const blob of blobs) {
         const stored = await options.target.blob.putFile(blob.path);
@@ -540,6 +615,10 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
         digest(vaultForMigration(root,options)?.refs()??[])!==reportBase.secrets.digest ||
         digest(blobRecords(sourceCas).map(({digest,size})=>({digest,size})))!==reportBase.blobs.digest))
         stopMigration("source_changed");
+      if(options.asyncTarget && cutover && receipt) {
+        if(await vaultProof(cutover.key,refs,ref=>sourceVault?.get(ref))!==cutover.manifest.vaultProof)stopMigration("source_changed");
+        await verifyCutoverStorage(options.target,receipt);
+      }
     }
     const reportWithoutDigest = { ...reportBase,...(receipt?{receipt}:{}), dryRun: Boolean(options.dryRun), switched: false };
     const report: StorageMigrationReport = { ...reportWithoutDigest, digest: digest(reportWithoutDigest), switched: false };

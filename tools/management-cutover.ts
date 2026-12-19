@@ -5,7 +5,7 @@ import { createBackup, restoreBackup, verifyBackup } from "../backend/src/backup
 import { SqliteStore } from "../backend/src/db";
 import { AsyncBusinessStore } from "../backend/src/async-db";
 import { CommandLedger, rejectManagement } from "../backend/src/management-command";
-import { frozenAuthorityReceipt, type FrozenReceipt } from "../backend/src/storage-migration";
+import { frozenAuthorityReceipt, verifyCutoverStorage, type FrozenReceipt } from "../backend/src/storage-migration";
 import { ResourceManager } from "../backend/src/management-resources";
 import { MachineGit } from "../backend/src/machine-git";
 import type { MachineDevelopmentState } from "../backend/src/machine-development-types";
@@ -13,7 +13,7 @@ import { managementRetention } from "../backend/src/management-retention";
 import { LocalBlobProvider } from "../backend/src/providers";
 import { AsyncProviderStateDatabase } from "../backend/src/state-database";
 import { BunSqliteStateProvider } from "../backend/src/storage-bun-sql";
-import { createAsyncStorageProviders, closeAsyncStorage } from "../backend/src/storage-factory";
+import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageProviders } from "../backend/src/storage-factory";
 import { managementInventory } from "./management-inventory";
 
 const mismatch=():never=>rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
@@ -24,12 +24,17 @@ export async function freezeAuthority(ledger:CommandLedger) {
   return ledger.db.transaction(frozenAuthorityReceipt);
 }
 
-export async function acceptAuthority(ledger:CommandLedger,expected:FrozenReceipt,proof:{oldWriterIsolated:boolean;continuityVerified:boolean}) {
-  if(!proof.oldWriterIsolated||!proof.continuityVerified||expected?.format!=="mao.frozen-authority/1")return mismatch();
+export async function acceptAuthority(ledger:CommandLedger,expected:FrozenReceipt,proof:{oldWriterIsolated:boolean;continuityVerified:boolean},storage?:AsyncStorageProviders) {
+  if(!proof.oldWriterIsolated||!proof.continuityVerified)return mismatch();
+  if(expected?.format==="mao.frozen-authority/2") {
+    if(!storage||storage.state.kind!==ledger.db.dialect)return mismatch();
+    await verifyCutoverStorage(storage,expected);
+  } else if(expected?.format!=="mao.frozen-authority/1"||expected.epoch?.startsWith("cutover-"))return mismatch();
   await ledger.open();
   return ledger.db.transaction(async tx=>{
     const checked=await frozenAuthorityReceipt(tx);
-    if(checked.epoch!==expected.epoch||checked.digest!==expected.digest)return mismatch();
+    if(checked.format!==expected.format||checked.epoch!==expected.epoch||checked.digest!==expected.digest||
+      checked.format==="mao.frozen-authority/2" && (expected.format!=="mao.frozen-authority/2"||checked.storageDigest!==expected.storageDigest))return mismatch();
     return ledger.activateNewAuthority(checked.epoch,proof,tx);
   });
 }
@@ -128,8 +133,9 @@ async function main() {
       console.log(JSON.stringify({phase:"frozen",epoch:value.epoch}));
     }else{
       const value=JSON.parse(readFileSync(path,"utf8"));
+      if(value.schema==="mao.storage-migration/1" && value.receipt?.format!=="mao.frozen-authority/2")return mismatch();
       const epoch=await acceptAuthority(ledger,value.receipt??value,{oldWriterIsolated:flags.includes("--old-writer-isolated"),
-        continuityVerified:flags.includes("--continuity-verified")});
+        continuityVerified:flags.includes("--continuity-verified")},storage);
       console.log(JSON.stringify({phase:"active",epoch}));
     }
   } finally {await closeAsyncStorage(storage);}

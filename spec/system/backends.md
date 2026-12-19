@@ -12,6 +12,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 实现：`backend/src/storage-openbao.ts#OpenBaoKmsProvider`
 - 实现：`backend/src/storage-migration.ts#migrateStorage`
 - 实现：`backend/src/storage-migration.ts#frozenAuthorityReceipt`
+- 实现：`backend/src/storage-migration.ts#verifyCutoverStorage`
+- 实现：`backend/src/storage-factory.ts#locationDigest`
 - 实现：`backend/src/state-database.ts#fenceLocalWrites`
 - 实现：`backend/src/state-database.ts#fenceAsyncWrites`
 - 实现：`backend/src/cli.ts#openBusinessWriter`
@@ -54,6 +56,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 
 只在冻结的当前写入端迁移时取消同代次且从未领取的 Git 推送。旧代次、已领取和从历史备份恢复的未决推送仍须核对远端。
 
+跨存储迁移的 `mao.frozen-authority/2` 收据同时绑定 SQL 快照和目标清单。清单保存位置指纹、对象摘要与长度、保险箱引用及其整体 HMAC，校验密钥只写入目标保险箱。激活时按当前连接复核位置，逐个从原始存储读取并校验内容，重新计算保险箱凭据证明，最后在 SQL 事务内复核清单和全表摘要。对象存储校验不复用本机缓存。任何差异均阻止切换。普通的同库维护和旧本机转换保留第一版收据。历史迁移报告缺少存储证明时必须重新迁移。
+
 1. 本地和 S3 都按 SHA-256 发布不可变内容，重复写入相同字节保持幂等。文件传输须核对摘要，大文件分片上传失败应中止。OpenBao 就绪检查还要验证应用令牌。
 2. 迁移取得独占锁并从源事务读取表及适用的目标保护条件。迁移报告 `mao.storage-migration/1` 含来源、目标、各表行数与摘要、对象及密钥引用的数量与摘要。试运行不切换指针。远程来源预检将保护条件和摘要绑定到同一来源事务。
    迁往 PostgreSQL 或 MySQL 时，命令行使用异步 Bun.SQL 和空目标库。启用管理账本的来源必须冻结且已排空执行分配。目标副本保持冻结并换用新权威代次，失效旧主机凭据、配对邀请、资源委托和 Git 授权。保留历史记录及绑定声明。在途外部操作进入待核验状态。核验每张表、CAS 对象和保险箱内容后才写入存储指针。恢复写入前需单独核验原写端隔离和历史连续性。
@@ -90,6 +94,7 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 验收：`backend/tests/storage-providers.test.ts#S3 CAS uses signed multipart uploads for large files and aborts rejected uploads`
 - 验收：`backend/tests/storage-providers.test.ts#remote migration rejects actionable Objective state before mutating the target`
 - 验收：`backend/tests/storage-cutover.test.ts#frozen storage cutover preserves Foreman history and CAS, renews authority and invalidates host and Git grants`
+- 验收：`backend/tests/storage-cutover.test.ts#activation binds the actual store location and rejects same-sized corruption after restart`
 - 验收：`backend/tests/storage-cutover.test.ts#split migration preserves distinct typed rows and refuses conflicting schemas, keys and constraints`
 - 验收：`backend/tests/storage-cutover.test.ts#remote migration blocks unstaged history, missing objects, vault collisions and concurrent source changes`
 - 验收：`backend/tests/legacy-authority.test.ts#legacy stores reject already claimed Foreman callbacks after freeze and activation while preserving reads`

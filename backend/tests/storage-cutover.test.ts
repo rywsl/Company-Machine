@@ -103,6 +103,40 @@ test("remote migration blocks unstaged history, missing objects, vault collision
   }
 });
 
+test("activation binds the actual store location and rejects same-sized corruption after restart",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-activation-"));
+  const targetRoot=join(root,"target");
+  const source=createAsyncStorageProviders({root,env:{} as NodeJS.ProcessEnv});
+  const open=(env:NodeJS.ProcessEnv)=>createAsyncStorageProviders({root:targetRoot,env});
+  const target=open({} as NodeJS.ProcessEnv);
+  try{
+    const db=AsyncProviderStateDatabase.from(source.state);
+    const ledger=new CommandLedger(db);
+    const digest=await source.blob.put(new TextEncoder().encode("original"));
+    await ledger.freeze((await ledger.status()).epoch);
+    const result=await migrateStorage({root,target,asyncTarget:true});
+    await target.state.close();
+    const reopened=open({} as NodeJS.ProcessEnv);
+    const other=open({MAO_VAULT_PATH:join(root,"other.json")} as NodeJS.ProcessEnv);
+    try{
+      const next=new CommandLedger(AsyncProviderStateDatabase.from(reopened.state));
+      const proof={oldWriterIsolated:true,continuityVerified:true};
+      const activate=()=>acceptAuthority(next,result.receipt!,proof,reopened);
+      expect(other.locationDigest).not.toBe(reopened.locationDigest);
+      await expect(acceptAuthority(next,result.receipt!,proof,other)).rejects.toMatchObject({code:"MANAGEMENT_RECOVERY_REQUIRED"});
+      const path=reopened.blob.blobPath(digest);
+      await Bun.write(path,"modified");
+      await expect(activate()).rejects.toMatchObject({code:"MANAGEMENT_RECOVERY_REQUIRED"});
+      expect((await next.status()).phase).toBe("frozen");
+      await Bun.write(path,"original");
+      expect(await activate()).not.toBe(result.receipt!.epoch);
+    }finally{await reopened.state.close();await other.state.close();}
+  }finally{
+    await source.state.close();await target.state.close();
+    await rm(root,{recursive:true,force:true,maxRetries:4});
+  }
+});
+
 test("frozen storage cutover preserves Foreman history and CAS, renews authority and invalidates host and Git grants", {timeout:120_000}, async()=>{
   const sourceRoot=await mkdtemp(join(tmpdir(),"mao-cutover-src-"));
   const targetRoot=await mkdtemp(join(tmpdir(),"mao-cutover-dst-"));
@@ -185,7 +219,27 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     expect(JSON.stringify(result)).not.toContain("synthetic-cutover");
     const receipt=await freezeAuthority(next);
     expect(result.receipt).toEqual(receipt);
-    await acceptAuthority(next,result.receipt!,{oldWriterIsolated:true,continuityVerified:true});
+    expect(receipt.format).toBe("mao.frozen-authority/2");
+    expect(JSON.stringify(result)).not.toContain(ref);
+    const proof={oldWriterIsolated:true,continuityVerified:true};
+    const activate=()=>acceptAuthority(next,result.receipt!,proof,target);
+    const blocked=async(work=activate)=>{
+      await expect(work()).rejects.toMatchObject({code:"MANAGEMENT_RECOVERY_REQUIRED"});
+      expect((await next.status()).phase).toBe("frozen");
+    };
+    await blocked(()=>acceptAuthority(next,receipt,proof));
+    await blocked(()=>acceptAuthority(next,{...receipt,format:"mao.frozen-authority/1"},proof,target));
+    await blocked(()=>acceptAuthority(next,receipt,proof,{...target,locationDigest:"different"}));
+    await target.secret.put(ref,"changed-after-copy");
+    await blocked();
+    await target.secret.delete(ref);
+    await blocked();
+    await target.secret.put(ref,"synthetic-cutover");
+    const saved=await target.blob.get(revision.treeDigest);
+    await target.blob.remove!(revision.treeDigest);
+    await blocked();
+    await target.blob.put(saved);
+    await activate();
     const business=await AsyncBusinessStore.open(dst);
     expect((await business.getBusinessSystem(system.id))?.name).toBe("Cutover");
     expect((await business.createBusinessSystem({name:"New production"})).name).toBe("New production");

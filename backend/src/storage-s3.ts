@@ -291,7 +291,9 @@ export class S3BlobProvider implements BlobProvider {
     }
   }
 
-  private async verifyRemoteDigest(digest: string, expectedSize: number): Promise<void> {
+  /** Storage activation must read the authoritative object even if a node cache is warm. */
+  async verifyRemoteDigest(digest: string, expectedSize: number): Promise<void> {
+    this.checkDigest(digest);
     const response = await this.request("GET", digest);
     if (!response.body) throw new ProviderError("CAS_INTEGRITY_FAILED", "remote object has no body", { digest });
     const result = await this.hashResponse(response);

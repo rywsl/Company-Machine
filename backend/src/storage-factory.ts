@@ -19,6 +19,7 @@ import { S3BlobProvider } from "./storage-s3";
 import { MysqlStateProvider, PostgresStateProvider } from "./storage-sql";
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider, type AsyncStateProvider } from "./storage-bun-sql";
 import { VaultStore } from "./vault";
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
 
 export interface StorageProviders {
   readonly config: StorageProviderConfig;
@@ -33,6 +34,27 @@ export interface StorageProviders {
  * New control-plane code must select this bundle and await every state call. */
 export interface AsyncStorageProviders extends Omit<StorageProviders, "state"> {
   readonly state: AsyncStateProvider;
+  /** Only the factory can attest to the configured addresses of its own providers. */
+  readonly locationDigest?: string;
+}
+
+function locationDigest(root:string, env:NodeJS.ProcessEnv, config:StorageProviderConfig) {
+  // Credentials, query strings, process-local caches and TLS options are not storage identities.
+  const address=(value:string|undefined)=>{
+    if(!value)return null;
+    const url=new URL(value);
+    return [url.protocol,url.host,url.pathname.replace(/\/+$/,"")];
+  };
+  const sqlite=env.MAO_SQLITE_DSN?.slice("sqlite://".length)??env.BUSINESS_DB_PATH??env.FACTORY_DB_PATH??join(root,"factory.db");
+  const dsn=config.state==="postgres"?"MAO_POSTGRES_DSN":"MAO_MYSQL_DSN";
+  const mount=(name:string)=>name.replace(/^\/+|\/+$/g,"");
+  return digestBytes(canonicalBytes([
+    [config.state,config.state==="sqlite"?resolve(sqlite):address(env[dsn]??process.env[dsn])],
+    [config.blob,config.blob==="local"?join(root,"cas"):[address(env.MAO_S3_ENDPOINT),env.MAO_S3_BUCKET,
+      mount(env.MAO_S3_PREFIX??""),env.MAO_S3_ADDRESSING??"path",env.MAO_S3_REGION??"us-east-1"]],
+    [config.secret,config.secret==="local"?resolve(env.MAO_VAULT_PATH??join(root,"vault.json")):
+      [address(env.MAO_OPENBAO_ADDR),mount(env.MAO_OPENBAO_KV_MOUNT??"secret"),mount(env.MAO_OPENBAO_TRANSIT_MOUNT??"transit")]]
+  ]));
 }
 
 export interface StorageFactoryOptions {
@@ -116,7 +138,8 @@ export function createAsyncStorageProviders(options: AsyncStorageFactoryOptions 
     if (!vault) throw new ProviderError("PROVIDER_CONFIG_INVALID", "local KMS requires the local SecretProvider");
     return new LocalKmsProvider(vault);
   })();
-  return { config, state, blob, secret, kms };
+  const identity=options.state||options.blob||options.secret||options.kms?undefined:locationDigest(root,env,config);
+  return { config, state, blob, secret, kms, locationDigest:identity };
 }
 
 export function storageStatus(storage: StorageProviders): Record<string, unknown> {
