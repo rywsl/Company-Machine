@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/execution-model.ts#ownerMatches`
+
 - 实现：`backend/src/operator-skills.ts#operatorSkillCandidate`
 
 - 实现：`backend/src/prompt-composition.ts#operatorContract`
@@ -78,6 +80,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ## 5. 行为
 
+远程工位的主机登录登记按 `harness:operator:<工位 ID>` 及 `harness.operator` 动作隔离，厂长的 `harness.chat` 不能代替工位授权。主机、业务范围、角色、资源和登记版本需同时匹配。
+
 同步、异步协调器从同一份[角色清单](prompts.md)选择生产或开发契约，按本次邮箱、Machine、技能、试用版本、授权反馈、恢复状态和 `execution.nextAction` 追加指引。任务布局将冻结上下文序列化为数据，与任务说明和完成条件分开。内置方法以 `prompts/capabilities/capability.operator-skill.yaml` 为源，挂载的 `contract/skills.md` 使用本轮语言。工位在运行中保存的私有技能和程序继续按各自版本验证，不随内置方法生成而改写。
 
 ### 技能程序的调度
@@ -122,6 +126,8 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/remote-harness.test.ts#Operator and Foreman logins require distinct signed scopes and actions`
 
 - 验收：`backend/tests/operator-tools.test.ts#Operator tooling is discoverable through its real Bun client and fenced to one active claim`
 - 验收：`backend/tests/operator-skills.test.ts#Operator guidance accepts SKILL.md and rejects colliding paths`

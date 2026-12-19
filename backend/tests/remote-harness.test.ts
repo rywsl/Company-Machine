@@ -12,6 +12,19 @@ import { AsyncForemanCoordinator } from "../src/async-coordinators";
 import { createForemanConversation } from "../src/foreman-sessions";
 import { executeRemoteHarness, type RemoteHarnessRun } from "../src/remote-harness";
 import type { OfficialSpawn } from "../src/harness";
+import { capacity, localCapacity, ownerMatches, type Binding, type Host } from "../src/execution-model";
+
+test("Operator and Foreman logins require distinct signed scopes and actions",()=>{
+  const registration={resourceId:"harness:operator:report",scope:"A",action:"harness.operator",ownerVersion:"sha256:"+"a".repeat(64)};
+  const capability=capacity({...localCapacity(),capabilities:["host.harness.1"],ownerResources:[registration]});
+  const host={hostId:"h1",local:false,capability} as Host;
+  const grant:Binding={...registration,kind:"harness",hostId:"h1",version:1,revoked:false,limit:1,expiresAt:1};
+  expect(ownerMatches(host,grant)).toBe(true);
+  for(const change of [{action:"harness.chat"},{resourceId:"harness:operator:other"},{scope:"B"},{hostId:"h2"},{ownerVersion:"changed"}])
+    expect(ownerMatches(host,{...grant,...change})).toBe(false);
+  const disguised=capacity({...capability,ownerResources:[{...registration,action:"harness.chat"}]});
+  expect(ownerMatches({...host,capability:disguised},{...grant,action:"harness.chat"})).toBe(false);
+});
 
 const sessionId="fs-3fd5fddc-48ee-4421-8b1d-80d61f674245";
 const request={role:"foreman",sessionId,turnId:"chat-1",runtime:"claude-code",model:"fixture-model",prompt:"请描述流程",businessSystemId:"A",projectId:"P"};

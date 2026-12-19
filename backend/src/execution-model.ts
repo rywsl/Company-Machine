@@ -42,7 +42,7 @@ function ids(input: unknown) {
 
 export type Gpu = { id: string; memoryMiB: number; backend: string };
 export type OwnerResource = {
-  resourceId:string; scope:string; action:"git.read"|"browser.check"|"harness.chat"; ownerVersion:string;
+  resourceId:string; scope:string; action:"git.read"|"browser.check"|"harness.chat"|"harness.operator"; ownerVersion:string;
 };
 export type Capacity = {
   ownerResources?:OwnerResource[];
@@ -143,7 +143,7 @@ export function capacity(input: unknown): Capacity {
   requireExecution(Array.isArray(resources)&&resources.length<=128);
   const ownerResources=resources.map((item):OwnerResource=>{
     requireExecution(record(item)&&Object.keys(item).length===4&&
-      (item.action==="git.read"||item.action==="browser.check"||item.action==="harness.chat"));
+      (item.action==="git.read"||item.action==="browser.check"||item.action==="harness.chat"||item.action==="harness.operator"));
     return {resourceId:executionId(item.resourceId),scope:executionId(item.scope),action:item.action,ownerVersion:digest(item.ownerVersion)};
   });
   requireExecution(new Set(ownerResources.map(item=>item.resourceId)).size===ownerResources.length);
@@ -230,10 +230,12 @@ export function approvedService(grant:Binding,grants:Binding[],now:number) {
     &&!g.revoked&&g.expiresAt>now&&g.version===grant.reservationVersions?.[id]));
 }
 
+export const harnessAction=(id:string)=>id.startsWith("harness:operator:")?"harness.operator":"harness.chat";
+
 export function ownerMatches(host:Host,grant:Binding) {
   const kind=grant.kind;
   if(kind!=="git"&&kind!=="browser"&&kind!=="harness") return !grant.ownerVersion;
-  const action=kind==="git"?"git.read":kind==="browser"?"browser.check":"harness.chat";
+  const action=kind==="git"?"git.read":kind==="browser"?"browser.check":harnessAction(grant.resourceId);
   return !host.local&&grant.hostId===host.hostId&&grant.action===action&&host.capability.capabilities.includes("host."+kind+".1")
     &&host.capability.ownerResources?.some(row=>row.action===action&&row.scope===grant.scope
       &&row.resourceId===grant.resourceId&&row.ownerVersion===grant.ownerVersion)===true;
