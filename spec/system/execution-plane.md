@@ -12,6 +12,10 @@
 - 实现：`backend/src/execution-plane.ts#ExecutionPlane`
 - 实现：`backend/src/execution-node.ts#ExecutionNode`
 - 实现：`backend/src/execution-worker.ts#ExecutionWorker`
+- 实现：`backend/src/host-service.ts#invokeBoundService`
+- 实现：`backend/src/host-service.ts#delegatedHarness`
+- 实现：`backend/src/host-service.ts#hostCaller`
+- 实现：`backend/src/host-git.ts#executeHostGit`
 - 实现：`backend/src/execution-transfer.ts#ExecutionObjects`
 - 实现：`backend/src/execution-transfer.ts#ExecutionCache`
 - 实现：`backend/src/execution-upload.ts#ExecutionUploads`
@@ -63,11 +67,16 @@
 
 20. 管理员通过 `POST /api/v1/allocations` 提交 `operation: "snapshot"`，只允许采集本机操作人列出的指定文件。运行规格固定资源、主机、业务、目录授权版本、长度和完整摘要。任务发起时不传递文件路径。节点和管理端共用上传协议，远程使用 `PUT /api/node/v1/uploads/{prepare|分块号|seal}`。单文件上限 16 GiB。CAS 先收分块，SQL 在核对本次有效分配后记录清单摘要和已确认位置。内容相同的分块只发送一次。丢失确认后重新核对进度，接管者必须满足原授权且重新校验本机文件。管理端逐块复核并按顺序合成，核验完整摘要且封存成功后才能提交完成回执。
 
+21. `POST /api/v1/resource-bindings/{resourceId}/check` 只接受管理员提供的业务范围、授权版本和请求号。Git 和浏览器的检查目标由节点本机登记。控制面不传账户凭据或任意命令，仅接收分支 OID 或固定的健康检查结果。专用厂长对话另外校验当前业务、会话、轮次和领取摘要，禁止转发管理令牌。旧凭据、旧版本或服务退出后禁止自动改用其他节点。远程请求和回执仍由 CAS 校验，控制状态复用同一任务和分配事务。仅通过身份、任务和对象核验后，节点大文件首次建清单和封存允许延长请求处理时间。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/execution-plane.test.ts#host checks use local approved targets and return only validated Git or browser evidence`
+- 验收：`backend/tests/execution-plane.test.ts#a delegated Foreman turn follows its original host and claim through the outbound worker protocol`
 
 - 验收：`backend/tests/execution-plane.test.ts#execution hosts authenticate invitations once and fence replaced connections and revoked grants`
 - 验收：`backend/tests/execution-plane.test.ts#a host accepts one shared business scope alongside local grants and fences changed Machine reservations`

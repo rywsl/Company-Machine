@@ -16,7 +16,7 @@ export type Connection={
 type Input=Record<string,unknown>;
 const forbidden=()=>rejectManagement("GIT_LOGIN_REQUIRED");
 
-function parseRemote(raw:unknown,login:Connection["login"],account:string) {
+export function parseRemote(raw:unknown,login:Connection["login"],account:string) {
   if(typeof raw!=="string" || raw.length>1000 || !/^(?:https|ssh):\/\/[a-zA-Z0-9_.:@-]+\/[a-zA-Z0-9_./-]+$/.test(raw)
     || raw.includes("..") || raw.includes("/./"))rejectManagement("GIT_REMOTE_INVALID");
   const url=new URL(raw);
@@ -24,6 +24,29 @@ function parseRemote(raw:unknown,login:Connection["login"],account:string) {
     || login==="ssh-agent" && (url.protocol!=="ssh:" || url.username!==account)
     || login!=="ssh-agent" && (url.protocol!=="https:" || url.username)) rejectManagement("GIT_REMOTE_INVALID");
   return url.href.replace(/\/$/,"");
+}
+
+/** Used only by explicitly bound Git operations on the account's host. */
+export function hostGitEnv(login:"manager"|"ssh-agent",account:string):GitEnv {
+  const env:GitEnv={};
+  if(login==="manager") {
+    env.GIT_CONFIG_COUNT="2";
+    env.GIT_CONFIG_KEY_0="credential.helper";
+    env.GIT_CONFIG_VALUE_0="manager";
+    env.GIT_CONFIG_KEY_1="credential.username";
+    env.GIT_CONFIG_VALUE_1=account;
+    env.GCM_INTERACTIVE="never";
+    for(const key of ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS"]) {
+      if(process.env[key])env[key]=process.env[key]!;
+    }
+  }
+  if(login==="ssh-agent") {
+    if(!process.env.SSH_AUTH_SOCK && process.platform!=="win32")forbidden();
+    if(process.env.SSH_AUTH_SOCK)env.SSH_AUTH_SOCK=process.env.SSH_AUTH_SOCK;
+    env.GIT_SSH_COMMAND="ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o IdentityFile=none -o PasswordAuthentication=no";
+    env.GIT_SSH_VARIANT="ssh";
+  }
+  return env;
 }
 
 export class GitConnections {
@@ -49,23 +72,7 @@ export class GitConnections {
       env.GIT_CONFIG_KEY_0="http."+remote.url+".extraheader";
       env.GIT_CONFIG_VALUE_0="Authorization: Basic "+Buffer.from(account+":"+token).toString("base64");
     }
-    if(remote.login==="manager") {
-      env.GIT_CONFIG_COUNT="2";
-      env.GIT_CONFIG_KEY_0="credential.helper";
-      env.GIT_CONFIG_VALUE_0="manager";
-      env.GIT_CONFIG_KEY_1="credential.username";
-      env.GIT_CONFIG_VALUE_1=remote.account;
-      env.GCM_INTERACTIVE="never";
-      for(const key of ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS"]) {
-        if(process.env[key])env[key]=process.env[key]!;
-      }
-    }
-    if(remote.login==="ssh-agent") {
-      if(!process.env.SSH_AUTH_SOCK && process.platform!=="win32")forbidden();
-      if(process.env.SSH_AUTH_SOCK)env.SSH_AUTH_SOCK=process.env.SSH_AUTH_SOCK;
-      env.GIT_SSH_COMMAND="ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o IdentityFile=none -o PasswordAuthentication=no";
-      env.GIT_SSH_VARIANT="ssh";
-    }
+    if(remote.login==="manager"||remote.login==="ssh-agent")return hostGitEnv(remote.login,remote.account);
     return env;
   }
 

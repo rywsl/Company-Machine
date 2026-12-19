@@ -4,7 +4,8 @@ import { resolveUnitRecovery, pendingUnitRecovery } from "./unit-recovery-admin"
 import { reviewEffect } from "./effect-review";
 import { ExecutionPlane } from "./execution-plane";
 import { FactoryError } from "./legacy/errors";
-import { CommandLedger, rejectManagement, requiredId } from "./management-command";
+import { randomUuid } from "./legacy/foundation";
+import { CommandLedger, managementSchema, rejectManagement, requiredId } from "./management-command";
 import type { SqliteStore } from "./db";
 import type { AsyncBusinessStore } from "./async-db";
 import { productionReleases, promoteProductionRelease } from "./production-releases";
@@ -33,16 +34,20 @@ export function managementTLS(env:NodeJS.ProcessEnv) {
 
 /** The compatibility entrypoint must also stop dispatch and API writes across a maintenance window. */
 export function localAuthorityGuard(db:StateDatabase) {
-  let expected:string|undefined;
-  let initialized=false;
+  // Pin the incarnation before any compatibility worker is started. Waiting until the first
+  // request would let a process created before a switchover adopt the next writer's identity.
+  db.transaction(()=>{
+    if(!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='management_authority'").get()) {
+      db.exec(managementSchema[0]);
+      db.query("INSERT INTO management_authority(id,incarnation,generation,phase,changed_at) VALUES(1,?,1,'active',?)")
+        .run(randomUuid(),Date.now());
+    }
+  }).immediate();
+  const read=db.query("SELECT incarnation,generation,phase FROM management_authority WHERE id=1");
+  const expected=read.get();
   return ()=>{
-    if (!initialized) initialized=Boolean(db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='management_authority'").get());
-    if (!initialized) return true;
-    const row=db.query("SELECT incarnation,generation,phase FROM management_authority WHERE id=1").get();
-    if (!row) return expected===undefined;
-    const epoch=row.incarnation+"."+row.generation;
-    expected??=epoch;
-    return row.phase==="active" && epoch===expected;
+    const row=read.get();
+    return !!row && row.phase==="active" && row.incarnation===expected?.incarnation && row.generation===expected.generation;
   };
 }
 
@@ -152,9 +157,9 @@ export class ManagementPlane {
     const {git}=await this.start();
     return await (await git()).handle(request,false)??notFound();
   }
-  async node(request:Request) {
+  async node(request:Request,transferAuthorized?:()=>void) {
     if(this.mode==="local") return notFound();
-    return (await this.execution()).node(request);
+    return (await this.execution()).node(request,transferAuthorized);
   }
   async upgrade(request:Request,server:UpgradeServer) {
     if(this.mode==="local") return notFound();

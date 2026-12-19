@@ -5,6 +5,7 @@ import { canonicalBytes, digestBytes, randomUuid, SystemClock } from "./legacy/f
 import type { UpgradeServer, ViewerSocket } from "./browser-socket";
 import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider } from "./providers";
+import { invokeBoundService, hostResult, type Invocation } from "./host-service";
 import { ExecutionLedger, type ExecutionStoreOptions } from "./execution-ledger";
 import {
   capacity, digest, executionId, executionProtocol, frameLimit, hash, heartbeatMs, localCapacity, record, requireExecution,
@@ -130,6 +131,11 @@ export class ExecutionPlane {
     this.sockets.clear();
     await this.scheduling?.catch(()=>undefined);
     await this.worker.close();
+  }
+  async invoke(input:Invocation) {
+    await this.start();
+    requireExecution(this.remote&&!this.stopped,"HOST_SERVICE_UNAVAILABLE","该服务需要已配对的执行节点");
+    return invokeBoundService({ledger:this.ledger,blob:this.options.blob,tick:()=>this.tick(),cancel:id=>this.cancel(id)},input);
   }
   private async cancel(taskId:string) {
     const task=await this.ledger.control(taskId,"cancel");
@@ -328,6 +334,14 @@ export class ExecutionPlane {
         return json(host);
       }
       if (group==="resource-bindings"&&!id) return json(await this.ledger.bind(input),201);
+      if (group==="resource-bindings"&&id&&action==="check") {
+        requireExecution(Object.keys(input).every(k=>["scope","requestId","expectedVersion"].includes(k)));
+        const grant=(await this.ledger.bindings()).find(b=>b.resourceId===id);
+        requireExecution(grant&&!grant.revoked&&grant.version===input.expectedVersion&&grant.scope===input.scope
+          &&(grant.kind==="browser"||grant.kind==="git"),"EXECUTION_FENCED","请重新核对资源授权");
+        return json(await this.invoke({service:{service:grant.kind},resourceId:id,scope:grant.scope,expectedVersion:grant.version,
+          requestId:executionId(input.requestId),payload:{operation:grant.action},signal:request.signal}));
+      }
       if (group==="resource-bindings"&&id&&action==="revoke") return json(await this.ledger.revoke(id,input.expectedVersion));
       if (group==="allocations"&&id&&action==="release") {
         requireExecution(input.outcome==="stopped"&&typeof input.evidenceRef==="string"&&input.evidenceRef.startsWith("cas://"));
@@ -366,7 +380,7 @@ export class ExecutionPlane {
     requireExecution(auth,"NODE_AUTH_INVALID","需要执行节点身份");
     return this.ledger.authenticate(executionId(request.headers.get("x-mao-host")),auth[1]);
   }
-  async node(request:Request):Promise<Response> {
+  async node(request:Request,transferAuthorized?:()=>void):Promise<Response> {
     if (!this.remote||this.stopped) return new Response(null,{status:404});
     const path=new URL(request.url).pathname.slice("/api/node/v1/".length);
     try {
@@ -381,12 +395,13 @@ export class ExecutionPlane {
       requireExecution(task?.authority&&task.authority.allocationId===request.headers.get("x-mao-allocation"),"NODE_AUTH_INVALID","任务分配无效");
       const authority=task.authority;
       if (request.method==="PUT"&&path==="receipt") {
-        requireExecution(authority.hostId===owner.hostId&&task.spec.operation.kind==="machine"&&
+        requireExecution(authority.hostId===owner.hostId&&(task.spec.operation.kind==="machine"||task.spec.operation.kind==="host")&&
           (task.state==="completed"||task.state==="result_unknown"),"EXECUTION_FENCED","没有待核对的执行结果");
         const bytes=await limited(request,resultLimit);
         const id=digestBytes(bytes);
         requireExecution(id===request.headers.get("x-mao-result")&&(!task.result||task.result===id));
-        machineValue(bytes);
+        if(task.spec.operation.kind==="host")hostResult(task.spec.operation,bytes);
+        else machineValue(bytes);
         if (task.state==="result_unknown") requireExecution(await this.options.blob.put(bytes,id)===id);
         await this.ledger.observeReceipt(owner,authority.taskId,authority.allocationId,id);
         return new Response(null,{status:204});
@@ -396,6 +411,7 @@ export class ExecutionPlane {
       if (read&&request.method==="GET") {
         requireExecution(readable(task,read[1]),"NODE_AUTH_INVALID","任务未授权此输入");
         await this.ledger.inspect(authority);
+        if(read[2]===undefined)transferAuthorized?.();
         const response=await this.objects.fetch(read[1],read[2]===undefined?undefined:Number(read[2]),request.headers.get("range"));
         await this.ledger.inspect(authority);
         return response;
@@ -405,6 +421,7 @@ export class ExecutionPlane {
         const step=upload[1]==="prepare"||upload[1]==="seal"?upload[1]:Number(upload[1]);
         requireExecution(task.spec.operation.kind==="snapshot"&&task.state==="running","EXECUTION_FENCED","没有授权文件上传");
         await this.ledger.inspect(authority);
+        if(step==="seal")transferAuthorized?.();
         const bytes=step==="seal"?new Uint8Array():await limited(request,step==="prepare"?frameLimit:executionChunkSize);
         return json(await this.uploads.receive(authority,step,bytes));
       }

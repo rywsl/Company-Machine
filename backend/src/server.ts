@@ -17,6 +17,7 @@ import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
+import { delegatedHarness } from "./host-service";
 import { ManagementPlane, localAuthorityGuard, managementDatabase, managementPath, managementTLS, nodePath } from "./management-plane";
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
@@ -512,8 +513,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     store.close();
     throw new FactoryError("MANAGEMENT_FENCED","管理写入已冻结，请先核对恢复点");
   }
+  const unfencedStore={dbPath:store.dbPath,db:store.db};
+  if(storage.config.state==="sqlite")store.fenceWrites(writable);
   const management = new ManagementPlane({releaseStore:async()=>store,root:storageRoot,blob:storage.blob,secret:storage.secret,env:process.env,
-    ownsDatabase:true,database:async()=>managementDatabase(store),notify:id=>dispatchForemanIfConfigured(id)
+    ownsDatabase:true,database:async()=>managementDatabase(unfencedStore),notify:id=>dispatchForemanIfConfigured(id)
   });
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
   const researchBrowser = new ResearchBrowserRuntime({ root: join(storageRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });
@@ -752,6 +755,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }),
     readSecret: (ref) => storage.secret.get(ref),
     factoryEnv: { FACTORY_ROOT: storageRoot, FACTORY_DB_PATH: databasePath(store.legacyPath), BUSINESS_DB_PATH: databasePath(store.dbPath) },
+    ...delegatedHarness(()=>management.execution()),
     arbitrationLedger: async () => (await management.start()).resources,
     fetchBusiness: (request) => {
       foremanMailboxRequests.add(request);
@@ -5156,6 +5160,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
         if (proxied.matched) return proxied.response;
         const path = new URL(request.url).pathname;
         if (path === nodePath+"socket") return app.management.upgrade(request,server);
+        if (path.startsWith(nodePath)) return app.management.node(request,()=>server.timeout(request,0));
         if (workbenchSocketPath.test(path)) return app.browserWorkbench.sockets.upgrade(request,server);
         if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path)))
           || (request.method === "POST" && (path === harnessUpgradePath || installAdapterPath.test(path))) || isArchiveRoute(path)) server.timeout(request, 0);

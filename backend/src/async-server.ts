@@ -18,6 +18,7 @@ import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAutho
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
 import { CommandLedger } from "./management-command";
+import { delegatedHarness } from "./host-service";
 import { ManagementPlane, managementPath, managementTLS, nodePath } from "./management-plane";
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
@@ -414,6 +415,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider, harnessDirectory }).then(async store => {
     authority=new CommandLedger(store.db);
     if (!(await authority.status()).writer) throw new FactoryError("MANAGEMENT_FENCED","管理写入已冻结，请先核对恢复点");
+    store.fenceWrites(tx=>authority.authority(tx));
     const saved = await store.getPlatformRecord("platform_settings");
     setActivePlatformSettingsOverride(stripRemovedPlatformSettings(saved?.value));
     refreshRuntimeFromSettings();
@@ -425,7 +427,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     return store;
   });
   const management = new ManagementPlane({releaseStore:async()=>storePromise,root:asyncRoot, blob:storage.blob,secret:storage.secret,env,
-    database:async()=> (await storePromise).db, ledger:()=>authority,
+    database:async()=>{await legacyPromise;return authority.db;}, ledger:()=>authority,
     notify:id=>{void Promise.all([storePromise,dispatchersPromise]).then(([store,d])=>dispatch("foreman",id,store,d)).catch(()=>undefined);}
   });
   const machineWeb = storePromise.then(store => new MachineWebPlatform({authority:async()=> (await management.start()).ledger,root:asyncRoot,store,blob:storage.blob,
@@ -561,6 +563,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
     prepareHarnessImage: options.spawn || options.acpSpawn ? undefined : (profile, settings) => prepareHarnessImage(store, profile, settings),
     prepareSources,
+    ...delegatedHarness(()=>management.execution()),
     arbitrationLedger: async () => (await management.start()).resources,
     foremanFetch: (request) => {
       mailboxRequests.add(request);
@@ -4066,6 +4069,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
       if (proxied.matched) return proxied.response;
       const path = new URL(request.url).pathname;
       if (path === nodePath+"socket") return app.management.upgrade(request,server);
+      if (path.startsWith(nodePath)) return app.management.node(request,()=>server.timeout(request,0));
       if (workbenchSocketPath.test(path)) return (await app.browserWorkbench).sockets.upgrade(request,server);
       if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))
         || (request.method === "POST" && (path === harnessUpgradePath || installAdapterPath.test(path)))

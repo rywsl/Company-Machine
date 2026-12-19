@@ -294,6 +294,24 @@ test("manual effect review binds the delivery and immutable proof and cannot set
   } finally {await app.shutdown();rmSync(root,{recursive:true,force:true});}
 });
 
+test("a dormant SQLite compatibility writer cannot acquire the next authority on its first request",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-dormant-"));
+  const path=join(root,"factory.db");
+  const app=createApp({dbPath:path,legacyPath:path,storageRoot:root,dispatchWork:false});
+  const db=open(path);
+  try {
+    const other=new CommandLedger(db);
+    const status=await other.status();
+    await other.freeze(status.epoch);
+    await other.activateNewAuthority(status.epoch,{oldWriterIsolated:true,continuityVerified:true});
+    expect(()=>app.store.enqueueForemanTalk({body:"old controller"})).toThrow();
+    const response=await app.fetch(new Request("http://localhost/api/v1/foreman/sessions",{
+      method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({name:"new session"})}));
+    expect(response.status).toBe(503);
+    expect(await db.query("SELECT id FROM foreman_conversations").all()).toHaveLength(0);
+  } finally {await db.close();await app.shutdown();rmSync(root,{recursive:true,force:true});}
+});
+
 test("maintenance freeze stops writes through both existing HTTP entrypoints",async()=>{
   for(const asyncMode of [false,true]){
     const root=mkdtempSync(join(tmpdir(),"mao-maintenance-"));

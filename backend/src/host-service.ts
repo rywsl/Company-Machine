@@ -1,0 +1,123 @@
+import type { ExecutionPlane } from "./execution-plane";
+import type { ExecutionLedger } from "./execution-ledger";
+import { executionId, hash, record, requireExecution, terminal, type ExecutionSpec } from "./execution-model";
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import { dbNow, lockSuffix } from "./management-command";
+import type { BlobProvider } from "./providers";
+import type { AsyncStateDatabase } from "./state-database";
+import type { RemoteHarnessRun } from "./remote-harness";
+
+export type HostService =
+  | { service:"harness"; sessionId:string; turnId:string; claimDigest:string }
+  | { service:"git" }
+  | { service:"browser" };
+export type HostOperation = HostService & {kind:"host"; resourceId:string; grantVersion:number};
+export type HostServiceContext = {root:string;resourceId:string;hostId:string;scope:string};
+export type HostHandler = (input:unknown,signal:AbortSignal,context:HostServiceContext)=>Promise<unknown>;
+export type HostHandlers = Partial<Record<HostService["service"],HostHandler>>;
+export const serviceActions = {harness:"harness.chat",git:"git.read",browser:"browser.check"} as const;
+export const serviceCapability=(kind:HostService["service"])=>"host."+kind+".1";
+
+export async function hostCaller(db:AsyncStateDatabase,spec:ExecutionSpec) {
+  const op=spec.operation;
+  if(op.kind!=="host")return false;
+  if(spec.action!==serviceActions[op.service]||spec.recoveryClass!=="host_bound"||!spec.requirements.hostId||
+    spec.requirements.bindings.length!==1||spec.requirements.bindings[0]!==op.resourceId||spec.inputs.length!==1)return false;
+  if(op.service!=="harness")return true;
+  const row=await db.query(`SELECT t.claim_token,c.business_system_id FROM foreman_conversations c
+    JOIN foreman_outbox t ON t.conversation_id=c.id WHERE c.id=? AND c.kind='chat' AND c.status='active'
+    AND t.id=? AND t.status='claimed'${lockSuffix(db)}`).get(op.sessionId,op.turnId);
+  return !!row?.claim_token && hash(row.claim_token)===op.claimDigest && (row.business_system_id??"factory")===spec.scope
+    && op.resourceId==="harness:"+op.sessionId;
+}
+
+export function hostResult(op:HostOperation,bytes:Uint8Array) {
+  requireExecution(bytes.byteLength<=1024*1024);
+  const value=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+  requireExecution(record(value));
+  if(op.service==="harness")requireExecution(Object.keys(value).length===1 && typeof value.text==="string" && value.text.trim());
+  if(op.service==="git")requireExecution(Object.keys(value).length===1 &&
+    (value.oid===null||typeof value.oid==="string" && /^[0-9a-f]{40}$/.test(value.oid)));
+  if(op.service==="browser")requireExecution(Object.keys(value).length===1 && ["verified","missing","unknown"].includes(String(value.state))
+    &&typeof value.state==="string");
+  return value;
+}
+
+type Target = { ledger:ExecutionLedger; blob:BlobProvider; tick:()=>Promise<void>; cancel:(id:string)=>Promise<unknown> };
+export type Invocation = { service:HostService; resourceId:string; scope:string; requestId:string; payload:unknown;
+  expectedVersion?:number; signal?:AbortSignal };
+
+export async function invokeBoundService({ledger,blob,tick,cancel}:Target,input:Invocation) {
+  const {service,signal}=input;
+  const kind=service.service;
+  const resourceId=executionId(input.resourceId),scope=executionId(input.scope);
+  const action=serviceActions[kind];
+  const check=async()=>{
+    const grant=(await ledger.bindings()).find(g=>g.resourceId===resourceId);
+    requireExecution(grant && grant.scope===scope && grant.kind===kind && grant.action===action && !grant.revoked
+      && (input.expectedVersion===undefined || input.expectedVersion===grant.version)
+      && grant.expiresAt>await dbNow(ledger.options.db),"EXECUTION_FENCED","主机资源授权已失效");
+    return grant;
+  };
+  signal?.throwIfAborted();
+  const grant=await check();
+  const host=(await ledger.hosts()).find(item=>item.hostId===grant.hostId);
+  const capability=serviceCapability(kind);
+  requireExecution(host&&!host.local&&host.state==="ready"&&host.capability.capabilities.includes(capability),
+    "HOST_SERVICE_UNAVAILABLE","绑定主机未就绪或尚未启用所需的服务");
+  const id="host:"+hash([scope,resourceId,action,executionId(input.requestId)]);
+  const data=canonicalBytes(input.payload);
+  requireExecution(data.byteLength<=1024*1024);
+  const digest=digestBytes(data);
+  const operation:HostOperation={kind:"host",resourceId,grantVersion:grant.version,...service};
+  const spec:ExecutionSpec={taskId:id,scope,inputs:[digest],operation,action,releaseId:hash([action,grant.version,digest]),
+    recoveryClass:"host_bound",requirements:{cpu:1,memoryMiB:256,hostId:grant.hostId,capabilities:[capability],bindings:[resourceId]}};
+  requireExecution(await hostCaller(ledger.options.db,spec),"EXECUTION_FENCED","原请求已失效");
+  requireExecution(await blob.put(data,digest)===digest);
+  let task=await ledger.submit(spec);
+  let deadline=performance.now()+300_000;
+  try {
+    while(!terminal.includes(task.state)) {
+      signal?.throwIfAborted();
+      if(task.state==="conflict")deadline=performance.now()+300_000;
+      requireExecution(performance.now()<deadline && task.state!=="host_bound" && task.state!=="paused",
+        "HOST_SERVICE_UNAVAILABLE","绑定主机尚未完成操作");
+      if(task.state==="queued"||task.state==="conflict") {
+        const current=await check();
+        requireExecution(current.version===grant.version&&current.hostId===grant.hostId&&await hostCaller(ledger.options.db,spec),
+          "EXECUTION_FENCED","原授权已失效");
+        if(task.state==="queued")await tick();
+      }
+      await new Promise<void>(done=>setTimeout(done,200));
+      const updated=await ledger.task(id);
+      requireExecution(updated);
+      task=updated;
+    }
+    requireExecution(task.state==="completed" && task.result,"HOST_SERVICE_INCOMPLETE","执行结果尚未确认，无法自动重试");
+    const bytes=await blob.get(task.result);
+    requireExecution(digestBytes(bytes)===task.result);
+    const result=hostResult(operation,bytes);
+    signal?.throwIfAborted();
+    const current=await check();
+    requireExecution(current.version===grant.version&&current.hostId===grant.hostId&&await hostCaller(ledger.options.db,spec),
+      "EXECUTION_FENCED","原授权已失效");
+    return result;
+  } catch(error) {
+    if(!terminal.includes(task.state))await cancel(id).catch(()=>undefined);
+    throw error;
+  }
+}
+
+export function delegatedHarness(plane:()=>Promise<ExecutionPlane>) {
+  const hasRemoteHarness=async(sessionId:string)=> (await (await plane()).ledger.bindings())
+    .some(binding=>binding.resourceId==="harness:"+sessionId);
+  const remoteHarness:RemoteHarnessRun=async input=>{
+    const {sessionId,turnId,role,runtime,model,prompt,projectId,businessSystemId}=input;
+    requireExecution(role==="foreman"&&/^fs-[\da-f-]{36}$/.test(sessionId)&&!!input.claimToken);
+    const payload={sessionId,turnId,role,runtime,model,prompt,...(projectId&&{projectId}),...(businessSystemId&&{businessSystemId})};
+    const result=await (await plane()).invoke({service:{service:"harness",sessionId,turnId,claimDigest:hash(input.claimToken)},
+      scope:businessSystemId??"factory",resourceId:"harness:"+sessionId,requestId:turnId,payload,signal:input.signal});
+    return {text:result.text as string};
+  };
+  return {hasRemoteHarness,remoteHarness};
+}

@@ -22,6 +22,9 @@ import { canonicalBytes, digestFile, FakeClock } from "../src/legacy/foundation"
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { CommandLedger } from "../src/management-command";
+import { createForemanConversation } from "../src/foreman-sessions";
+import { executeHostGit } from "../src/host-git";
+import { delegatedHarness } from "../src/host-service";
 import { unitIdentity } from "../src/production-lineage";
 import { verifyRegistration } from "../src/machine-call-receipt";
 
@@ -219,6 +222,93 @@ async function setup(dropResult=false,uploads?:string[]) {
   };
   return {db,root,blob,plane,server,admin,addNode,addProcess,close,nodes};
 }
+
+test("host checks use local approved targets and return only validated Git or browser evidence",{timeout:35_000},async()=>{
+  const {root,admin,server,nodes,close}=await setup();
+  try {
+    const folder=join(root,"trusted");
+    const oid="f".repeat(40);
+    const seen:string[][]=[];
+    const node=new ExecutionNode({root:folder,address:server.url.origin,services:{
+      git:(data,signal,context)=>executeHostGit(data,signal,context,async args=>{
+        seen.push(args);return oid+"\trefs/heads/main\n";
+      }),
+      browser:async data=>{
+        expect(data).toEqual({operation:"browser.check"});
+        return {state:"verified"};
+      },
+    }});
+    nodes.push(node);
+    const {hostId}=await node.pair((await admin("hosts/invitations",{})).invitation);
+    await admin("hosts/"+hostId+"/approve",{});
+    const policy={hostId,enabled:true,scope:"biz",account:"git",login:"ssh-agent",branch:"main",url:"ssh://git@forge.invalid/team/repo.git"};
+    await Bun.write(join(folder,"git.json"),JSON.stringify({repository:policy}));
+    const context={root:folder,resourceId:"repository",hostId,scope:"biz"};
+    const inspect=(input:unknown)=>executeHostGit(input,new AbortController().signal,context,async()=>{throw Error("must not be called");});
+    await expect(inspect({operation:"git.read",url:"https://other.invalid/team/repo"})).rejects.toHaveProperty("code","EXECUTION_INVALID");
+    await node.start();
+    for(const kind of ["git","browser"]) {
+      const resourceId=kind==="git"?"repository":"account";
+      const action=kind==="git"?"git.read":"browser.check";
+      const grant=await admin("resource-bindings",{hostId,scope:"biz",resourceId,kind,action,expiresAt:Date.now()+60000});
+      const call=(input:object)=>admin("resource-bindings/"+resourceId+"/check",{scope:"biz",requestId:"check1",expectedVersion:grant.version,...input});
+      await expect(call({scope:"other"})).rejects.toThrow();
+      await expect(call({expectedVersion:grant.version+1})).rejects.toThrow();
+      await expect(call({account:"another"})).rejects.toThrow();
+      expect(await call({})).toEqual(kind==="git"?{oid}:{state:"verified"});
+      expect(await call({})).toEqual(kind==="git"?{oid}:{state:"verified"});
+      await admin("resource-bindings/"+resourceId+"/revoke",{expectedVersion:grant.version});
+      await expect(call({})).rejects.toThrow();
+    }
+    expect(seen).toEqual([["ls-remote","--refs",policy.url,"refs/heads/main"]]);
+    await Bun.write(join(folder,"git.json"),JSON.stringify({repository:{...policy,enabled:false}}));
+    await expect(inspect({operation:"git.read"})).rejects.toHaveProperty("code","GIT_LOGIN_REQUIRED");
+  } finally {await close();}
+});
+
+test("a delegated Foreman turn follows its original host and claim through the outbound worker protocol",{timeout:35_000},async()=>{
+  const {db,plane,root,admin,server,nodes,close}=await setup();
+  try {
+    const store=await AsyncBusinessStore.open(db);
+    const sessionId=await createForemanConversation(db,store.timestamp(),"Remote");
+    const resourceId="harness:"+sessionId;
+    const result:{calls:number;payload?:unknown}={calls:0};
+    const node=new ExecutionNode({root:join(root,"trusted"),address:server.url.origin,
+      services:{harness:async (payload,_signal,context)=>{
+        expect(context.resourceId).toBe(resourceId);
+        expect(context.scope).toBe("factory");
+        result.payload=payload;
+        result.calls++;
+        return {text:"accepted"};
+      }}});
+    nodes.push(node);
+    const {hostId}=await node.pair((await admin("hosts/invitations",{})).invitation);
+    await admin("hosts/"+hostId+"/approve",{});
+    await node.start();
+    const {hasRemoteHarness,remoteHarness}=delegatedHarness(async()=>plane);
+    expect(await hasRemoteHarness(sessionId)).toBe(false);
+    const grant=await admin("resource-bindings",{kind:"harness",resourceId,hostId,scope:"factory",action:"harness.chat",
+      limit:1,expiresAt:Date.now()+300_000});
+    const turnId=(await store.enqueueForemanTalk({body:"requested",metadata:{foreman_session_id:sessionId}})).envelope.id;
+    const claimToken="private-turn-claim";
+    await store.claimForemanMessage(turnId,claimToken);
+    const request={turnId,role:"foreman" as const,sessionId,claimToken,runtime:"claude-code",model:"synthetic",prompt:"requested",
+      signal:new AbortController().signal};
+    expect(await hasRemoteHarness(sessionId)).toBe(true);
+    await expect(remoteHarness({...request,claimToken:"stale"})).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    expect(await remoteHarness(request)).toEqual({text:"accepted"});
+    expect(await remoteHarness(request)).toEqual({text:"accepted"});
+    expect(result.calls).toBe(1);
+    expect(JSON.stringify(result.payload)).not.toContain(claimToken);
+    expect((await plane.ledger.tasks())[0].authority?.hostId).toBe(hostId);
+    expect(JSON.stringify(await plane.ledger.tasks())).not.toContain(claimToken);
+    await expect(remoteHarness({...request,prompt:"other"})).rejects.toHaveProperty("code","EXECUTION_INTENT_CONFLICT");
+    await admin("resource-bindings/"+encodeURIComponent(resourceId)+"/revoke",{expectedVersion:grant.version});
+    expect(await hasRemoteHarness(sessionId)).toBe(true);
+    await expect(remoteHarness(request)).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    expect(result.calls).toBe(1);
+  } finally {await close();}
+});
 
 test("execution plane runs the same Bun machine locally and on three outbound WebSocket workers", {timeout:60_000},async()=>{
   const {plane,admin,addProcess,close,blob,server}=await setup();

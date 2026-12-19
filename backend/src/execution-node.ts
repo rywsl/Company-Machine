@@ -7,12 +7,13 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes, randomUuid, SystemClock } from "./legacy/foundation";
 import { capacity, executionId, executionProtocol, executionVersion, frameLimit, heartbeatMs, localCapacity, record, requireExecution,
   type Allocation, type Capacity, type ExecutionAuthority, type Owner } from "./execution-model";
+import { serviceCapability, type HostHandlers } from "./host-service";
 import { ExecutionCache } from "./execution-transfer";
 import { uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 import { ExecutionWorker, resultLimit } from "./execution-worker";
 
 type Identity={hostId:string;address:string;publicKey:string;privateKey:string};
-type NodeOptions={root:string;address:string;name?:string;capability?:Capacity;cacheBytes?:number;files?:SnapshotFiles};
+type NodeOptions={services?:HostHandlers;root:string;address:string;name?:string;capability?:Capacity;cacheBytes?:number;files?:SnapshotFiles};
 type Auth={owner:Owner;access:string;state:string};
 type Pending={resolve:(value:Allocation)=>void;reject:(reason:Error)=>void;timer:ReturnType<typeof setTimeout>};
 const closed=()=>new FactoryError("NODE_DISCONNECTED","执行节点连接已断开");
@@ -32,6 +33,7 @@ const hostHeaders=({owner,access}:Auth,authority?:ExecutionAuthority):Record<str
 });
 
 export class ExecutionNode {
+  private readonly services:HostHandlers;
   private readonly endpoint:string;
   private readonly root:string;
   private readonly cache:ExecutionCache;
@@ -49,6 +51,18 @@ export class ExecutionNode {
     this.identityFile=join(this.root,"identity.json");
     this.cache=new ExecutionCache(join(this.root,"cache"),options.cacheBytes);
     this.cap=capacity(options.capability??localCapacity());
+    this.services={...options.services};
+    if(!this.services.harness&&existsSync(join(this.root,"harness.json")))
+      this.services.harness=async(...args)=>(await import("./remote-harness")).executeRemoteHarness(...args);
+    if(!this.services.browser&&existsSync(join(this.root,"browser.json")))
+      this.services.browser=async(...args)=>(await import("./host-browser")).executeHostBrowser(...args);
+    if(!this.services.git&&existsSync(join(this.root,"git.json")))
+      this.services.git=async(...args)=>(await import("./host-git")).executeHostGit(...args);
+    for(const key of ["git","browser","harness"] as const) {
+      const name=serviceCapability(key);
+      this.cap.capabilities=this.cap.capabilities.filter(c=>c!==name);
+      if(this.services[key]) this.cap.capabilities.push(name);
+    }
     if ((options.files||process.env.MAO_NODE_FILES)&&!this.cap.capabilities.includes("cas.snapshot")) this.cap.capabilities.push("cas.snapshot");
   }
   private async post(path:string,data:unknown) {
@@ -150,6 +164,7 @@ export class ExecutionNode {
       ws.send(frame);
     });
     const worker=new ExecutionWorker(join(this.root,"work"),{
+      service:kind=>{const run=this.services[kind];return run?{root:this.root,run}:undefined;},
       prepareOutput:(authority,bytes)=>this.prepareReceipt(authority,bytes),
       snapshot:(task,signal)=>uploadSnapshot(task,signal,async(step,bytes)=>{
         const response=await fetch(this.endpoint+"uploads/"+step,{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
@@ -160,7 +175,7 @@ export class ExecutionNode {
       },this.options.files),
       update:async(event,authority,detail)=>{
         const result=await send("task."+event,{authority,detail});
-        if (event==="complete"&&result.spec.operation.kind==="machine") {
+        if (event==="complete"&&(result.spec.operation.kind==="machine"||result.spec.operation.kind==="host")) {
           await rm(this.receiptFile(authority.allocationId),{force:true}).catch(()=>undefined);
         }
         return result;

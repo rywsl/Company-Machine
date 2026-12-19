@@ -37,7 +37,7 @@ export async function limitedBytes(stream:ReadableStream<Uint8Array>|null, limit
 }
 
 export type GitEnv = Record<string,string>;
-type Run = {input?:Uint8Array; env?:GitEnv; allowedFailure?:boolean};
+type Run = {signal?:AbortSignal;input?:Uint8Array; env?:GitEnv; allowedFailure?:boolean};
 const restrictedPath=/(?:^|\/)(?:\.env(?:\..*)?|\.ssh|\.git|\.npmrc|credentials(?:\.json)?|cookies?(?:\.json)?|[^/]+\.(?:pem|key|pfx))$/i;
 const secretContent=/-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:password|access_token|api_key|authorization)["']?\s*[:=]\s*["']?[^\s$\x7b]{6}|https?:\/\/[^/\s]+:[^/\s]+@/i;
 const forbidden=()=>rejectManagement("GIT_SECRET_FORBIDDEN");
@@ -72,13 +72,16 @@ export class GitProjection {
     const env:GitEnv={ GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_NOSYSTEM:"1",GIT_TERMINAL_PROMPT:"0",
       GIT_NO_REPLACE_OBJECTS:"1",GIT_ALLOW_PROTOCOL:"https:ssh",GIT_LFS_SKIP_SMUDGE:"1" };
     for(const key of ["PATH","Path","WINDIR","SystemRoot","TEMP","TMP","TMPDIR"]) if(process.env[key])env[key]=process.env[key]!;
+    options.signal?.throwIfAborted();
     const child=Bun.spawn([resolveGitExecutable(),"-c","core.hooksPath=/dev/null","-c","core.autocrlf=false",
       "-c","transfer.fsckObjects=true","-c","receive.denyNonFastForwards=true","-c","receive.denyDeletes=true",
       "-c","receive.maxInputSize="+maxBytes,"-c","http.followRedirects=false","-c","credential.useHttpPath=true",
       "-c","submodule.recurse=false","-c","fetch.recurseSubmodules=false",...args],{
       env:{...env,...options.env},cwd:this.dir,stdin:options.input ? Buffer.from(options.input) : "ignore",stdout:"pipe",stderr:"ignore",
     });
-    const timeout=setTimeout(()=>child.kill(),45_000);
+    const abort=()=>{if(child.exitCode===null)child.kill();};
+    options.signal?.addEventListener("abort",abort,{once:true});
+    const timeout=setTimeout(abort,45_000);
     try {
       const data=await limitedBytes(child.stdout);
       if (await child.exited!==0) {
@@ -88,6 +91,7 @@ export class GitProjection {
       return data;
     } finally {
       clearTimeout(timeout);
+      options.signal?.removeEventListener("abort",abort);
       if(child.exitCode===null)child.kill();
       await child.exited;
     }

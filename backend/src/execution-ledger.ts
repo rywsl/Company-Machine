@@ -4,6 +4,7 @@ import { canonicalBytes, randomBearerToken, randomUuid, type Clock } from "./leg
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { insertIgnore, upsert } from "./sql";
 import { dbNow, writeTransaction } from "./management-command";
+import { hostCaller } from "./host-service";
 import { decodePinnedMachine } from "./production-lineage";
 import {
   assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
@@ -85,6 +86,7 @@ async function readGrants(db:DB, hostId:string) {
   return (await db.query<Row>("SELECT body FROM execution_bindings WHERE host_id=?"+(db.dialect==="sqlite"?"":" FOR UPDATE")).all(hostId)).map(parsed<Binding>);
 }
 async function liveCaller(db:DB,spec:ExecutionSpec) {
+  if (spec.operation.kind==="host") return hostCaller(db,spec);
   if (spec.machineId&&spec.serviceGrantVersion===undefined&&!spec.requirements.bindings.includes("machine:"+spec.machineId)) {
     const key="machine:"+spec.machineId;
     if (await db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?"+(db.dialect==="sqlite"?"":" FOR UPDATE"))
@@ -144,7 +146,7 @@ function invalidate(task:Allocation,reason:string) {
   if (task.hold) return;
   const beforeRun=task.state==="allocated"||task.state==="preparing";
   if (task.state==="cancelling") task.state=task.reason==="cancel_after_start"?"result_unknown":"cancelled";
-  else if (task.spec.operation.kind==="machine"&&!beforeRun) task.state="result_unknown";
+  else if ((task.spec.operation.kind==="machine"||task.spec.operation.kind==="host")&&!beforeRun) task.state="result_unknown";
   else if (task.spec.recoveryClass==="host_bound") task.state="host_bound";
   else task.state="queued";
   // Losing an execution permit is not evidence that a process or an exclusive device stopped.
@@ -475,6 +477,11 @@ export class ExecutionLedger {
     const body=JSON.stringify(spec);
     requireExecution(Buffer.byteLength(body)<32_768);
     return this.write(async tx=>{
+      if (spec.operation.kind==="host") {
+        authorize(spec.requirements.hostId);
+        const {host,epoch}=await lockHost(tx,spec.requirements.hostId);
+        authorize(!host.local && epoch===tx.epoch && rankHost(host,spec,[],await readGrants(tx.db,host.hostId),tx.now));
+      }
       if (spec.operation.kind==="snapshot") {
         const {resourceId}=spec.operation;
         authorize(spec.action==="cas.snapshot"&&spec.recoveryClass==="host_bound"&&spec.requirements.hostId
@@ -706,7 +713,7 @@ export class ExecutionLedger {
         authorize(task.spec.operation.kind==="verify"&&state==="pausing"&&task.checkpoint?.status==="sealed");
         task.state="paused";
       } else if (event==="failed") {
-        task.state=task.spec.operation.kind==="machine"&&state!=="preparing"?"result_unknown":
+        task.state=(task.spec.operation.kind==="machine"||task.spec.operation.kind==="host")&&state!=="preparing"?"result_unknown":
           task.spec.operation.kind==="snapshot"?"host_bound":"failed";
       }
       task.expiresAt=tx.now+leaseMs;
@@ -793,7 +800,7 @@ export class ExecutionLedger {
     return this.write(async tx=>{
       await this.owned(tx,owner,true);
       const task=await getTask(tx.db,taskId,true);
-      authorize(task&&task.spec.operation.kind==="machine"&&task.authority?.hostId===owner.hostId
+      authorize(task&&(task.spec.operation.kind==="machine"||task.spec.operation.kind==="host")&&task.authority?.hostId===owner.hostId
         &&task.authority.allocationId===allocationId&&(!task.result||task.result===id));
       if (task.state==="completed"&&task.result===id) return;
       authorize(task.state==="result_unknown"&&(!task.provisionalReceipt||task.provisionalReceipt.digest===id));
@@ -850,7 +857,7 @@ export class ExecutionLedger {
       if (action==="cancel"&&!["cancelled","completed","failed","result_unknown"].includes(task.state)) {
         if (task.state==="cancelling") return task;
         task.cancelRequested=true;
-        task.reason=task.spec.operation.kind==="machine"&&["running","pausing","committing"].includes(task.state)?"cancel_after_start":"cancelled";
+        task.reason=(task.spec.operation.kind==="machine"||task.spec.operation.kind==="host")&&["running","pausing","committing"].includes(task.state)?"cancel_after_start":"cancelled";
         task.state=assigned.includes(task.state)&&task.state!=="allocated"?"cancelling":"cancelled";
       } else if (action==="pause"&&task.state==="running"&&task.spec.recoveryClass==="checkpointable") task.state="pausing";
       else if (action==="resume"&&["paused","host_bound"].includes(task.state)) task.state="queued";

@@ -1,4 +1,5 @@
 import * as os from "node:os";
+import type { HostOperation } from "./host-service";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 
@@ -76,7 +77,7 @@ export type ExecutionSpec = {
   machineId?:string; runId?:string; unitRunId?:string; callerGuard?:CallerGuard; serviceGrantVersion?:number;
   taskId:string; releaseId:string; scope:string; action:string; inputs:string[];
   recoveryClass:"migratable"|"checkpointable"|"host_bound"; requirements:Requirements;
-  operation: { kind:"verify" } | { kind:"machine"; entrypoint:string; checkpoint?:CheckpointContract }
+  operation: HostOperation | { kind:"verify" } | { kind:"machine"; entrypoint:string; checkpoint?:CheckpointContract }
     | {kind:"snapshot";resourceId:string;grantVersion:number;size:number;digest:string};
 };
 export type TaskState = "queued" | "allocated" | "preparing" | "running" | "committing" | "completed" |
@@ -188,6 +189,8 @@ export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], 
     const grant = grants.find(entry => entry.resourceId === resourceId);
     if (!grant || grant.hostId !== host.hostId || grant.revoked || grant.scope !== spec.scope || grant.action !== spec.action || grant.expiresAt <= now) return;
     if (spec.serviceGrantVersion!==undefined && resourceId==="machine:"+spec.machineId && grant.version!==spec.serviceGrantVersion) return;
+    if (spec.operation.kind==="host"&&(grant.kind!==spec.operation.service||grant.resourceId!==spec.operation.resourceId
+      ||grant.version!==spec.operation.grantVersion)) return;
     if (spec.operation.kind==="snapshot"&&(grant.kind!=="directory"||grant.resourceId!==spec.operation.resourceId
       ||grant.version!==spec.operation.grantVersion)) return;
     const consumers=active.filter(task=>task.spec.requirements.bindings.includes(resourceId));

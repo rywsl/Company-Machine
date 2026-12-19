@@ -1,3 +1,4 @@
+import { hostResult, type HostHandler } from "./host-service";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ export type MachineValue={output:unknown;state:unknown;products:Record<string,un
 export const resultLimit=1024*1024;
 export type TaskOperation="accept"|"start"|"reject"|"renew"|"seal"|"adopt"|"pause"|"commit"|"complete"|"failed"|"stopped"|"exited";
 export interface TaskChannel {
+  service?: (kind:"harness"|"git"|"browser")=>{run:HostHandler;root:string}|undefined;
   update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string):Promise<Allocation>;
   input(authority:ExecutionAuthority,id:string,signal:AbortSignal):Promise<string>;
   snapshot?(task:Allocation,signal:AbortSignal):Promise<void>;
@@ -169,6 +171,27 @@ async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal) {
   return canonicalBytes({verified:task.spec.inputs});
 }
 
+async function executeService(task:Allocation,channel:TaskChannel,signal:AbortSignal) {
+  const {authority,spec}=task;
+  const op=spec.operation;
+  requireExecution(authority&&op.kind==="host"&&spec.inputs.length===1&&spec.requirements.hostId===authority.hostId
+    &&authority.grants[op.resourceId]===op.grantVersion);
+  const handler=channel.service?.(op.service);
+  requireExecution(handler,"HOST_SERVICE_UNAVAILABLE","本机未启用此服务");
+  const file=await channel.input(authority,spec.inputs[0],signal);
+  const info=await lstat(file);
+  requireExecution(info.isFile()&&info.size<=resultLimit);
+  const data=await readFile(file);
+  requireExecution(digestBytes(data)===spec.inputs[0]);
+  const input=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(data));
+  await channel.update("start",authority);
+  signal.throwIfAborted();
+  const value=await handler.run(input,signal,{resourceId:op.resourceId,hostId:authority.hostId,root:handler.root,scope:spec.scope});
+  const bytes=canonicalBytes(value);
+  hostResult(op,bytes);
+  return bytes;
+}
+
 export class ExecutionWorker {
   private running=new Map<string,{work:Promise<void>;controller:AbortController;task:Allocation}>();
   constructor(private root:string,private channel:TaskChannel,private capabilities:()=>Capacity) {}
@@ -214,9 +237,10 @@ export class ExecutionWorker {
       },heartbeatMs);
       const bytes=task.spec.operation.kind==="machine"
         ?await executeMachine(task,this.root,this.channel,signal,cap)
+        :task.spec.operation.kind==="host"?await executeService(task,this.channel,signal)
         :task.spec.operation.kind==="snapshot"?await snapshot(task,this.channel,signal):await verify(task,this.channel,signal);
       if (!bytes) return;
-      if (task.spec.operation.kind==="machine") await this.channel.prepareOutput?.(owner,bytes);
+      if (task.spec.operation.kind==="machine"||task.spec.operation.kind==="host") await this.channel.prepareOutput?.(owner,bytes);
       signal.throwIfAborted();
       await this.channel.update("commit",owner);
       await this.channel.output(owner,bytes,signal);
@@ -234,6 +258,7 @@ export class ExecutionWorker {
 export function checkResult(task:Allocation,bytes:Uint8Array) {
   requireExecution(task.state==="committing"&&bytes.byteLength<=resultLimit);
   if (task.spec.operation.kind==="machine") machineValue(bytes);
+  else if (task.spec.operation.kind==="host") hostResult(task.spec.operation,bytes);
   else if(task.spec.operation.kind==="snapshot") {
     const {digest,size}=task.spec.operation;
     requireExecution(task.upload?.sealed===digest&&digestBytes(bytes)===hash({snapshot:digest,size}));

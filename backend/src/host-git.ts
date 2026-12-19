@@ -1,0 +1,39 @@
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { hostGitEnv, parseRemote } from "./git-connections";
+import { branchName, gitOid, GitProjection } from "./git-projection";
+import { record, requireExecution } from "./execution-model";
+import type { HostServiceContext } from "./host-service";
+import { LocalBlobProvider } from "./providers";
+
+type Lookup = (args:string[],login:"manager"|"ssh-agent",account:string)=>Promise<string>;
+
+/** Only a branch OID is returned. The control plane cannot supply a URL, helper, command, or credential. */
+export async function executeHostGit(input:unknown,signal:AbortSignal,context:HostServiceContext,lookup?:Lookup) {
+  requireExecution(record(input)&&Object.keys(input).length===1&&input.operation==="git.read");
+  const directory=await realpath(context.root);
+  const policy=join(directory,"git.json");
+  const info=await lstat(policy);
+  requireExecution(info.isFile()&&info.size<=64*1024&&await realpath(policy)===policy);
+  const list:unknown=JSON.parse(await readFile(policy,"utf8"));
+  requireExecution(record(list)&&Object.hasOwn(list,context.resourceId));
+  const binding=list[context.resourceId];
+  requireExecution(record(binding)&&binding.enabled===true&&binding.hostId===context.hostId&&binding.scope===context.scope
+    &&Object.keys(binding).every(key=>["hostId","scope","enabled","account","login","url","branch"].includes(key))
+    &&typeof binding.account==="string"&&/^[a-zA-Z0-9][a-zA-Z0-9_.@+-]{0,127}$/.test(binding.account)
+    &&(binding.login==="manager"||binding.login==="ssh-agent"),"GIT_LOGIN_REQUIRED","该仓库未获本机授权");
+  const url=parseRemote(binding.url,binding.login,binding.account);
+  const ref=branchName(binding.branch);
+  const run:Lookup=lookup??(async (args,login,account)=>{
+    const env=hostGitEnv(login,account);
+    const blob=new LocalBlobProvider(join(directory,"git-cache"));
+    return GitProjection.with(blob,{bundleRef:null,refs:{}},async git=>(await git.run(args,{env,signal})).toString("utf8"));
+  });
+  signal.throwIfAborted();
+  const result=(await run(["ls-remote","--refs",url,ref],binding.login,binding.account)).trim();
+  signal.throwIfAborted();
+  if(!result)return {oid:null};
+  const [oid,name,...other]=result.split("\t");
+  requireExecution(!other.length&&name===ref&&gitOid.test(oid),"GIT_REF_INVALID","远端引用与授权目标不符");
+  return {oid};
+}
