@@ -343,8 +343,17 @@ export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], 
     const consumers=active.filter(task=>task.spec.requirements.bindings.includes(resourceId));
     if(consumers.length>=grant.limit) for(const task of consumers) blockers.add(task.spec.taskId);
   }
-  const hit = spec.inputs.length ? spec.inputs.filter(d => host.local || cap.cache.includes(d)).length / spec.inputs.length : 1;
-  const headroom = Math.max(0, Math.min(1-cpu/cap.cpu,1-memory/cap.memoryMiB));
-  const score = 30*hit + 25*headroom + 20*cap.speed + 15 + 10*cap.bandwidth;
+  // A repeated input is transferred once. Server-side CAS is directly
+  // available to the built-in worker. Cache hints never replace a grant.
+  const inputs=[...new Set(spec.inputs)];
+  const available=(id:string)=>host.local||cap.cache.includes(id);
+  const hit=inputs.length?inputs.filter(available).length/inputs.length:1;
+  const headroom=Math.max(0,Math.min(1-cpu/cap.cpu,1-memory/cap.memoryMiB));
+  // Required tools already passed the capability filter. A Machine additionally
+  // needs its frozen program, which is the first object in its execution spec.
+  const ready=spec.operation.kind!=="machine"||!!inputs.length&&available(inputs[0]);
+  const transfer=spec.operation.kind==="snapshot"&&!host.local?1:1-hit;
+  const network=1-transfer*(1-cap.bandwidth);
+  const score=30*hit+25*headroom+20*cap.speed+(ready?15:0)+10*network;
   return {host,devices:free.slice(0,gpu?.count ?? 0).map(value=>value.id),score,busy:blockers.size>0,blockers:[...blockers]};
 }

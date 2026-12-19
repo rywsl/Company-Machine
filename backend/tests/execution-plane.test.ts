@@ -51,6 +51,26 @@ async function enter(ledger:ExecutionLedger,id:string) {
   return owner;
 }
 
+test("placement scores readiness of the actual Machine package and cost of missing content only",()=>{
+  const cap={...localCapacity(),cpu:4,memoryMiB:1024,speed:0.8,bandwidth:0.4};
+  const first=hash("package"),second=hash("input");
+  const spec:ExecutionSpec={...task("scoring"),action:"machine.call",operation:{kind:"machine",entrypoint:"index.ts"},
+    requirements:requirements({},"machine"),inputs:[first,second,second]};
+  function score(cache:string[],bandwidth=cap.bandwidth,capabilities=cap.capabilities) {
+    return rankHost({hostId:"peer",name:"peer",local:false,version:executionVersion,state:"ready",nodeId:"n",
+      nodeGeneration:1,connectionGeneration:1,grantVersion:1,lastSeen:1,capability:{...cap,cache,bandwidth,capabilities}},
+      spec,[],[],1)?.score;
+  }
+  expect(score([first],1,[])).toBeUndefined();
+  expect(score([first,second],0)).toBe(score([first,second],1));
+  expect(score([first,second],0)).toBe(96);
+  // Same fraction of distinct objects, only one host has the executable.
+  expect(score([first])!-score([second])!).toBeCloseTo(15);
+  expect(score([],1)!-score([],0)!).toBeCloseTo(10);
+  expect(score([first],1)!-score([first],0)!).toBeCloseTo(5);
+  expect(score([second],1)!-score([],1)!).toBeCloseTo(15);
+});
+
 test("execution hosts authenticate invitations once and fence replaced connections and revoked grants",async()=>{
   const db=openDb(),clock=new FakeClock();
   try {
