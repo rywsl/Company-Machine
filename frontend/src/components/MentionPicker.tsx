@@ -10,6 +10,7 @@ import { referenceKindLabel } from "./ReferenceChipBar";
 
 type MentionTreeNode = {
   ref: ContextReference;
+  display?: Pick<ContextReference, "label" | "summary">;
   children?: MentionTreeNode[];
   capabilities?: string[];
 };
@@ -18,9 +19,10 @@ function nodeKey(node: MentionTreeNode): string {
   return `${node.ref.kind}:${node.ref.id}`;
 }
 
-function nodeMatches(node: MentionTreeNode, query: string): boolean {
+export function nodeMatches(node: MentionTreeNode, query: string): boolean {
   if (!query) return true;
-  const text = `${node.ref.label} ${node.ref.summary ?? ""}`.toLowerCase();
+  const { label, summary } = node.display ?? node.ref;
+  const text = `${label} ${summary ?? ""}`.toLowerCase();
   return text.includes(query) || Boolean(node.children?.some((child) => nodeMatches(child, query)));
 }
 
@@ -40,7 +42,7 @@ function renderNode(
   if (!nodeMatches(node, query)) return <></>;
   const key = nodeKey(node);
   const { locale, statusByKey } = presentation;
-  const summary = node.ref.summary;
+  const { label, summary } = node.display ?? node.ref;
   const branch = Boolean(node.children?.length);
   const open = branch && (expanded.has(key) || hasMatchingChild(node, query));
   const selectable = node.capabilities?.includes("ask") || node.capabilities?.includes("inspect");
@@ -51,7 +53,7 @@ function renderNode(
           <button
             type="button"
             className="mention-expand"
-            aria-label={open ? tr(locale, "收起 {0}", node.ref.label) : tr(locale, "展开 {0}", node.ref.label)}
+            aria-label={open ? tr(locale, "收起 {0}", label) : tr(locale, "展开 {0}", label)}
             aria-expanded={open}
             onClick={() => onToggle(key)}
           >
@@ -66,7 +68,7 @@ function renderNode(
           onClick={() => (selectable ? onSelect(node.ref) : branch ? onToggle(key) : undefined)}
         >
           <span className="mention-kind">{referenceKindLabel(node.ref.kind, locale)}</span>
-          <strong>{node.ref.label}</strong>
+          <strong>{label}</strong>
           {(!branch || open) && <small>{summary && summary === statusByKey.get(key) ? statusLabel(summary, locale) : summary}</small>}
         </button>
       </div>
@@ -76,18 +78,21 @@ function renderNode(
 }
 
 export function MentionPicker({ locale = "zh-CN", query, scope, graph, assets, logs, onSelect, onClose }: { locale?: Locale; query: string; scope?: WebScope; graph?: Graph | null; assets: AssetRecord[]; logs: EventRecord[]; onSelect: (ref: ContextReference) => void; onClose: () => void }): ReactElement {
-  const [remoteTree, setRemoteTree] = useState<MentionTreeNode[]>([]);
+  const [remoteNodes, setRemoteNodes] = useState<MentionNode[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   useEffect(() => {
     const controller = new AbortController();
-    void getMentions(query, scope, controller.signal)
-      .then((nodes) => setRemoteTree(nodes.map(toTreeNode)))
-      .catch(() => { if (!controller.signal.aborted) setRemoteTree([]); });
+    // Server filtering only knows the original labels. Search the authorized tree in the UI language.
+    setRemoteNodes([]);
+    void getMentions("", scope, controller.signal)
+      .then((nodes) => { if (!controller.signal.aborted) setRemoteNodes(nodes); })
+      .catch(() => { if (!controller.signal.aborted) setRemoteNodes([]); });
     return () => controller.abort();
-  }, [query, scope?.business_system_id, scope?.project_id]);
+  }, [scope?.business_system_id, scope?.project_id]);
 
-  const localTree = useMemo(() => buildLocalTree(graph, assets, logs, locale), [assets, graph, logs, locale]);
-  const remote = remoteTree.length > 0;
+  const remote = remoteNodes.length > 0;
+  const tree = useMemo(() => remote ? remoteMentionTree(remoteNodes, locale) : buildLocalTree(graph, assets, logs, locale),
+    [remote, remoteNodes, assets, graph, logs, locale]);
   const statusByKey = useMemo(() => {
     const statuses = new Map<string, string>();
     for (const node of graph?.nodes ?? []) {
@@ -98,7 +103,6 @@ export function MentionPicker({ locale = "zh-CN", query, scope, graph, assets, l
     }
     return statuses;
   }, [graph, remote]);
-  const tree = remote ? remoteTree : localTree;
   const normalized = query.trim().toLowerCase();
   const toggle = (key: string) => setExpanded((current) => {
     const next = new Set(current);
@@ -119,6 +123,42 @@ export function MentionPicker({ locale = "zh-CN", query, scope, graph, assets, l
       </div>
     </div>
   );
+}
+
+function factoryLabel(id: string, label: string, locale: Locale): string {
+  return id === "factory" && (label === "工厂" || label === "Factory") ? tr(locale, "工厂") : label;
+}
+
+// Only synthetic roots and their immediate built-in groups have application-owned text.
+export function remoteMentionTree(nodes: MentionNode[], locale: Locale): MentionTreeNode[] {
+  type Message = Parameters<typeof tr>[1];
+  function display(node: MentionTreeNode, label: Message | undefined, summary: Message) {
+    node.display = {
+      label: label ? (node.ref.label === label ? tr(locale, label) : node.ref.label)
+        : factoryLabel(node.ref.id, node.ref.label, locale),
+      summary: node.ref.summary === summary ? tr(locale, summary) : node.ref.summary,
+    };
+  }
+  return nodes.map((node) => {
+    const root = toTreeNode(node);
+    function group(id: string, label: Message, summary: Message) {
+      const child = root.children?.find(({ ref }) => ref.kind === "group" && ref.id === id);
+      if (child) display(child, label, summary);
+    }
+    if (node.kind === "workarea") {
+      display(root, undefined, "当前可见范围");
+      group(`${node.id}:topology`, "产线结构", "按物料和条件连接的工位记录");
+    } else if (node.kind === "assets" && node.id === "assets") {
+      display(root, "资产与物料", "当前权限范围内可引用的输入和输出");
+      group("assets:artifacts", "成品产物", "已封存或正在生成的产物记录");
+      group("assets:materials", "输入物料", "运行输入和上游物料记录");
+    } else if (node.kind === "logs" && node.id === "logs") {
+      display(root, "运行日志", "当前权限范围内的运行和边界事件");
+      group("logs:foreman", "厂长自治", "Foreman 会话、工具和邮箱记录");
+      group("logs:run", "运行与产物", "业务运行、工位和产物记录");
+    }
+    return root;
+  });
 }
 
 function toTreeNode(node: MentionNode): MentionTreeNode {
@@ -154,6 +194,7 @@ function buildLocalTree(graph: Graph | null | undefined, assets: AssetRecord[], 
     }
     roots.push({
       ref: { kind: "workarea", id: graph.id, label: graph.title, summary: tr(locale, "当前范围") },
+      display: { label: factoryLabel(graph.id, graph.title, locale), summary: tr(locale, "当前范围") },
       capabilities: ["ask", "inspect"],
       children: [{ ref: { kind: "group", id: `${graph.id}:topology`, label: tr(locale, "产线结构"), summary: tr(locale, "按连接展开工位记录") }, children, capabilities: ["search"] }],
     });
