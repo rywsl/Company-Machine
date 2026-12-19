@@ -75,7 +75,8 @@ import { BusinessBundleExport, BusinessPackageExport, BusinessPackagePanel } fro
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
-import { createForemanDraft } from "./foreman-draft";
+import { createForemanDrafts } from "./foreman-draft";
+import { changeSession, sessionScope, type Session } from "./components/ForemanSessions";
 import { FaultRefresh, faultUpdates, foremanAppendScope, recoveryEvent } from "./foreman-talk-history";
 import { faultThreadKey, foremanReasonLabel, foremanTurnStatus, mergeForemanTurn, runRecoveryLabel, waitActionReason } from "./foreman-turn-presentation";
 import { isProjectUploadCard } from "./project-upload";
@@ -85,6 +86,7 @@ import { PassiveActionCard, PassiveSecretRequestCard } from "./components/Passiv
 import { AskForemanButton } from "./components/ReferenceChipBar";
 import { BrowserNavigation, BrowserPreferences, ChromeWorkbench, MonitorIcon, useBrowserPreferences } from "./components/BrowserWorkbench";
 import { SettingsPage } from "./components/SettingsPage";
+import { ResourceLineage } from "./components/ResourceLineage";
 import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
 import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
 import { WorkareaDelete } from "./components/WorkareaRecycle";
@@ -1816,6 +1818,7 @@ function BusinessRunDetails({
         <span>{tr(locale, "运行标识")}</span>
         <strong className="breakable">{latest.id}</strong>
       </div>
+      <ResourceLineage id={"run:" + latest.id} businessId={latest.businessSystemId} locale={locale} />
       <div className="context-line">
         <span>{tr(locale, "触发方式")}</span>
         <strong>{runTriggerLabel(latest.trigger, locale)}</strong>
@@ -4358,6 +4361,7 @@ function AssetDrawer({
         <span>{tr(locale, "标识")}</span>
         <strong className="breakable">{asset.id}</strong>
       </div>
+      <ResourceLineage id={asset.project_source ? "project:" + asset.project_source.project_id : "artifact:" + asset.id} locale={locale} />
       <div className="context-line">
         <span>{tr(locale, "说明")}</span>
         <strong>{display(asset.description || asset.summary, t(locale, "hiddenUnitNoDescription"))}</strong>
@@ -4504,7 +4508,9 @@ export function App(): ReactElement {
   const [recoveryRevision, setRecoveryRevision] = useState(0);
   const talkRef = useRef(talk);
   talkRef.current = talk;
-  const [foremanDraft] = useState(createForemanDraft);
+  const [draftFor] = useState(createForemanDrafts);
+  const [selectedSession, setSelectedSession] = useState<Session>();
+  const foremanDraft = draftFor(selectedSession?.id);
   const [settingsSection, setSettingsSection] = useState<string>();
   const [logCategory, setLogCategory] = useState<WebLogCategory>("all");
   const [harnessConfigRole, setHarnessConfigRole] = useState<"operator" | "foreman" | null>(null);
@@ -4543,7 +4549,7 @@ export function App(): ReactElement {
       try {
         const recent = await getTalk(signal);
         if (signal.aborted) return;
-        const load = (cursor?: string) => getForemanHistory(cursor, signal);
+        const load = (cursor?: string) => getForemanHistory(cursor, signal, selectedSession?.id);
         const updates = await faultUpdates(sources, recent, load);
         if (signal.aborted) return;
         if (updates.size) setTalk(current => current.map(item => item.id && updates.get(item.id) || item));
@@ -4556,7 +4562,7 @@ export function App(): ReactElement {
       } catch { /* A later event or reopening the conversation retries the same authorized read. */ }
     }, 80);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [recoveryRevision, foremanOpen, foremanDraft]);
+  }, [recoveryRevision, foremanOpen, foremanDraft, selectedSession?.id]);
   const [recycleRevision, setRecycleRevision] = useState(0);
   const [stopPending, setStopPending] = useState(false);
   const [upstreamRevision, setUpstreamRevision] = useState(0);
@@ -5268,12 +5274,16 @@ export function App(): ReactElement {
   };
 
   const handleAskForeman = useCallback((ref: ContextReference) => {
-    foremanDraft.addReference(ref);
+    if (selectedSession && (selectedSession.kind === "arbitration" || selectedSession.status !== "active"
+      || ref.businessSystemId && ref.businessSystemId !== selectedSession.businessSystemId)) {
+      draftFor().addReference(ref);
+      setSelectedSession(undefined);
+    } else foremanDraft.addReference(ref);
     setForemanOpen(true);
     if (activeActionCardId) dismissedActionCards.current.add(activeActionCardId);
     setActiveActionCardId(null);
     setActiveSecret(null);
-  }, [activeActionCardId, foremanDraft]);
+  }, [activeActionCardId, foremanDraft, selectedSession, draftFor]);
 
   const updateHarnessProfile = (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => {
     setBootstrap((current) => {
@@ -5340,6 +5350,11 @@ export function App(): ReactElement {
   };
 
   const changePlanMode = async (requested: boolean) => {
+    if (selectedSession) {
+      const updated = await changeSession(selectedSession.id, "plan-mode", { enabled: requested });
+      setSelectedSession(previous => previous?.id === updated.id ? updated : previous);
+      return;
+    }
     const { enabled } = await setForemanPlanMode(requested);
     rememberPlanMode(enabled);
   };
@@ -5348,7 +5363,8 @@ export function App(): ReactElement {
     try {
       const { plan: updatedPlan, enabled, message, foremanTurn } = await executeForemanPlan(plan.inboxId, plan.version);
       rememberPlan(plan.inboxId, updatedPlan);
-      rememberPlanMode(enabled);
+      if (selectedSession) setSelectedSession(previous => previous?.id === selectedSession.id ? { ...previous, planMode: enabled } : previous);
+      else rememberPlanMode(enabled);
       if (foremanTurn) rememberTurn(foremanTurn);
       if (message) setTalk((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
     } catch (error) {
@@ -5379,7 +5395,8 @@ export function App(): ReactElement {
       const targetScope = appendToInboxId
         ? foremanAppendScope(appendToInboxId, talk, foremanTurns, foremanDraft.getSnapshot().history)
         : referencedScopes.size > 1 ? undefined : refScope ? { business_system_id: refScope } : activeWebScope();
-      const response = await sendTalk(text, targetScope, attachedRefs, appendToInboxId, attachments);
+      const response = await sendTalk(text, selectedSession ? sessionScope(selectedSession) : targetScope,
+        attachedRefs, appendToInboxId, attachments, selectedSession?.id);
       if (response.foremanTurn) rememberTurn(response.foremanTurn,
         appendToInboxId && response.foremanTurn.status === "queued" ? "foreman.message.requeued" : undefined);
       setTalk((items) => (items.some((item) => item.id === response.message.id) ? items : [...items, response.message]));
@@ -5391,7 +5408,8 @@ export function App(): ReactElement {
 
   const sendAssetFeedback = async (text: string, ref: string, assetScope?: WebScope) => {
     const result = await sendArtifactFeedback(text, ref, assetScope);
-    foremanDraft.update({ history: undefined });
+    setSelectedSession(undefined);
+    draftFor().update({ history: undefined });
     if (result.foremanTurn) rememberTurn(result.foremanTurn);
     setTalk((items) => (items.some((item) => item.id === result.message.id) ? items : [...items, result.message]));
   };
@@ -5652,6 +5670,9 @@ export function App(): ReactElement {
       {foremanOpen && bootstrap && (
         <div className="global-foreman-overlay">
           <ForemanCopilotDock
+            key={selectedSession?.id ?? "default"}
+            session={selectedSession}
+            selectSession={setSelectedSession}
             open={foremanOpen}
             recoveryRevision={recoveryRevision}
             scopeTitle={tr(locale, "全局工厂")}
@@ -5792,7 +5813,8 @@ export function App(): ReactElement {
           currentText={bootstrap.constitution.naturalText || basicConstitutionText}
           onClose={() => setConstitutionOpen(false)}
           onSent={({ message, foremanTurn }) => {
-            foremanDraft.update({ history: undefined });
+            setSelectedSession(undefined);
+            draftFor().update({ history: undefined });
             if (foremanTurn) rememberTurn(foremanTurn);
             if (message) setTalk((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
             else void retry();

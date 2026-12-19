@@ -1,6 +1,8 @@
 import { itemCount, tr, byLocale } from "../translations";
 import { documentLocale, useLocale } from "../locale";
-import { foremanConversation, groupForemanTalk, newForemanBoundary, talkInboxId } from "../foreman-talk-history";
+import { foremanConversation, groupForemanTalk, newForemanBoundary, sessionTranscript, talkInboxId } from "../foreman-talk-history";
+import { ConflictReview, SessionList, sessionTitle, type Session, type SessionPage } from "./ForemanSessions";
+import { api } from "../api";
 import { orderCatalogModels } from "../model-catalog-order";
 import { faultPresentation, foremanReasonLabel, foremanTurnPresentation, foremanTurnStatus, foremanTurnStatusLabel, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
@@ -274,6 +276,7 @@ function TalkHistory({ children, viewport }: { children: ReactNode; viewport: Re
 }
 
 export function ForemanCopilotDock({
+  session, selectSession,
   open,
   recoveryRevision,
   scopeTitle,
@@ -298,6 +301,8 @@ export function ForemanCopilotDock({
   onRetried,
   onUpdateForeman,
 }: {
+  session?: Session;
+  selectSession: (session?: Session) => void;
   open: boolean;
   recoveryRevision?: number;
   scopeTitle?: string;
@@ -338,6 +343,20 @@ export function ForemanCopilotDock({
   const [planAction, setPlanAction] = useState<{ inboxId?: string }>();
   const [planError, setPlanError] = useState<{ inboxId?: string; version?: number; message: string }>();
   const [showHistory, setShowHistory] = useState(false);
+  const [picker, setPicker] = useState<"sessions" | "create">();
+  const [page, setPage] = useState<SessionPage>();
+  const [readFailure, setReadFailure] = useState("");
+  const sessionId = session?.id;
+  useEffect(() => {
+    if (!sessionId) return;
+    const controller = new AbortController();
+    api<SessionPage>("/api/v1/foreman/sessions/" + encodeURIComponent(sessionId), {signal: controller.signal}).then(result => {
+      if (controller.signal.aborted) return;
+      setReadFailure("");
+      setPage(result);
+    }).catch(cause => { if (!controller.signal.aborted) setReadFailure(cause.message); });
+    return () => controller.abort();
+  }, [sessionId, recoveryRevision, session?.status]);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const historyViewport = useRef<HTMLDivElement>(null);
@@ -349,8 +368,10 @@ export function ForemanCopilotDock({
     return () => window.clearInterval(timer);
   }, [open]);
 
-  const { talk, turns, plans } = useMemo(() => foremanConversation(liveTalk, liveTurns, bootstrap.foremanPlans ?? [],
-    snapshot.boundary, snapshot.history), [liveTalk, liveTurns, bootstrap.foremanPlans, snapshot.boundary, snapshot.history]);
+  const { talk, turns, plans } = useMemo(() => {
+    const feed = sessionTranscript(sessionId, page?.items ?? [], liveTalk, liveTurns, bootstrap.foremanPlans ?? []);
+    return foremanConversation(feed.talk, feed.turns, feed.plans, snapshot.boundary, snapshot.history);
+  }, [sessionId, page, liveTalk, liveTurns, bootstrap.foremanPlans, snapshot.boundary, snapshot.history]);
   const visibleTalk = useMemo(() => orderTalkMessages(talk, turns), [talk, turns]);
   const turnList = Object.values(turns);
   const runningIds = new Set(turnList.filter(({ status }) => status === "claimed" || status === "processing").map(({ id }) => id));
@@ -414,7 +435,8 @@ export function ForemanCopilotDock({
   if (!open) return null;
 
   const foreman = bootstrap.foreman;
-  const planMode = foreman.planMode === true;
+  const planMode = session ? session.planMode : foreman.planMode === true;
+  const readOnly = session && (session.kind === "arbitration" || session.status !== "active");
   const profile = foreman.profile;
   const runtimeState = foreman.runtime_state ?? profile?.runtime_state;
   const runtimeReason = foreman.runtime_reason ?? profile?.runtime_reason;
@@ -494,7 +516,7 @@ export function ForemanCopilotDock({
     }
   };
 
-  const canSubmit = chatReady && !historyCancelled && !showHistory && Boolean(text.trim() || attachments.length) && !sending && !startingNewSession && !planAction;
+  const canSubmit = chatReady && !readOnly && !historyCancelled && !showHistory && Boolean(text.trim() || attachments.length) && !sending && !startingNewSession && !planAction;
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
@@ -762,7 +784,7 @@ export function ForemanCopilotDock({
       <div className="foreman-context-bar">
         <span className="foreman-context-machine">{tr(locale, "▱ 此计算机")}</span>
         <span className="foreman-context-divider">/</span>
-        <span className="foreman-context-scope">{(scope?.business_system_id && workareaNames.get(scope.business_system_id)) || scopeTitle || tr(locale, "全局工厂")}</span>
+        <span className="foreman-context-scope">{(session ? workareaNames.get(session.businessSystemId ?? "") : scope?.business_system_id && workareaNames.get(scope.business_system_id)) || scopeTitle || tr(locale, "全局工厂")}</span>
       </div>
       <div className="panel-head">
         <div>
@@ -770,25 +792,38 @@ export function ForemanCopilotDock({
           <h2>{tr(locale, "厂长")}</h2>
         </div>
         <div className="foreman-panel-head-actions">
+          <button type="button" className="text-button session-picker" aria-expanded={picker === "sessions"}
+            disabled={Boolean(sending || startingNewSession || planAction)} onClick={() => setPicker(picker === "sessions" ? undefined : "sessions")}>
+            {session ? sessionTitle(locale, session) : tr(locale, "当前会话")} ▾
+          </button>
+          <button type="button" className="text-button session-create" aria-expanded={picker === "create"}
+            disabled={Boolean(sending || startingNewSession || planAction)} onClick={() => setPicker(picker === "create" ? undefined : "create")}>
+            ＋ {tr(locale, "新建")}
+          </button>
           <button type="button" className="text-button foreman-history-toggle" aria-expanded={showHistory}
             aria-controls={showHistory ? "foreman-history" : undefined} disabled={startingNewSession || sending}
             onClick={() => setShowHistory(value => !value)}>
             {tr(locale, "历史对话")}
           </button>
-          <button
+          {!session && selected && <button
             type="button"
             className="text-button"
             disabled={startingNewSession || sending || Boolean(continuing)}
             onClick={() => void startNewSession()}
           >
             {startingNewSession ? tr(locale, "新建中…") : tr(locale, "新建会话")}
-          </button>
+          </button>}
           <button className="icon-button" onClick={onClose} aria-label={tr(locale, "关闭厂长对话")}>
             ×
           </button>
         </div>
       </div>
 
+      {picker && <SessionList key={picker} selected={session} scope={scope} creating={picker === "create"} onClose={() => setPicker(undefined)}
+        onSelect={next => { setPicker(undefined); selectSession(next); }} />}
+      {readFailure && <div role="alert" className="context-note">{readFailure}</div>}
+      {session?.kind === "arbitration" && <ConflictReview session={session} onChange={selectSession} />}
+      {readOnly && session?.kind === "chat" && <div className="context-note">{tr(locale, session.status === "paused" ? "已暂停" : "已关闭")}</div>}
       <div className="foreman-harness">
         <div className="foreman-harness-info">
           <span>Harness CLI</span>
@@ -833,7 +868,7 @@ export function ForemanCopilotDock({
       )}
 
       {showHistory && (
-        <ForemanHistoryList selectedId={selectedId} recoveryRevision={recoveryRevision}
+        <ForemanHistoryList selectedId={selectedId} recoveryRevision={recoveryRevision} sessionId={sessionId}
           statusLabel={turn => foremanTurnStatusLabel(turn.status, locale)}
           onSelect={item => {
             draft.update({ history: item, target: undefined });
@@ -879,7 +914,7 @@ export function ForemanCopilotDock({
                     {tr(locale, "运行")} {runTarget.runId.slice(0, 8)}
                   </button>}
                 </div>
-                {turn && <>{pauseButton(turn)}{resumeButton(turn)}{cancelButton(turn)}</>}
+                {!readOnly && turn && <>{pauseButton(turn)}{resumeButton(turn)}{cancelButton(turn)}</>}
               </li>;
             })}
           </ul>
@@ -922,7 +957,7 @@ export function ForemanCopilotDock({
               locale={locale}
               collapsed={planCollapsed}
               pending={planAction?.inboxId === plan.inboxId}
-              disabled={Boolean(planAction || sending)}
+              disabled={Boolean(readOnly || planAction || sending)}
               error={planError?.inboxId === plan.inboxId && planError.version === plan.version ? planError.message : undefined}
               onExecute={() => void submitPlanExecution(plan)}
               onRequestRevision={() => requestPlanRevision(plan)}
@@ -1081,6 +1116,7 @@ export function ForemanCopilotDock({
                 <footer className="talk-turn-footer">
                   {historicalOrphan ? tr(locale, "历史孤立记录 · 不参与当前业务") : pendingUpload ? tr(locale, "等待上传") : turn ? turnStatusLine(turn, lastMessage, group) : statusLabel(lastMessage.state, locale, "")}
                   {runTarget && !recovery && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>{tr(locale, "查看关联运行")}</button>}
+                  {!readOnly && <>
                   {turn && !selected && appendButton(turn)}
                   {turn?.status === "cancelled" && selected && <>
                     {selected.retryAvailable
@@ -1093,6 +1129,7 @@ export function ForemanCopilotDock({
                   {active && pauseButton(turn)}
                   {turn && !pendingUpload && resumeButton(turn)}
                   {turn && cancelButton(turn)}
+                  </>}
                 </footer>
               )}
               </>}
@@ -1102,7 +1139,7 @@ export function ForemanCopilotDock({
 
       </TalkHistory>}
 
-      <form
+      {!readOnly && <form
         className={`talk-form ${dragActive ? "is-drag-active" : ""}`}
         onSubmit={submit}
         onDragEnter={(event) => { event.preventDefault(); setDragActive(true); }}
@@ -1252,7 +1289,7 @@ export function ForemanCopilotDock({
           {inlineMessage && <div className="composer-inline-message" role="status">{inlineMessage}</div>}
           {planError && !planError.inboxId && <div className="composer-inline-message" role="alert">{planError.message}</div>}
         </div>
-      </form>
+      </form>}
     </aside>
   );
 }

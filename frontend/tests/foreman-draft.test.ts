@@ -5,7 +5,10 @@ import { buildWebMentionTree } from "../../backend/src/web-mentions";
 import { locales } from "../../shared/locales";
 import { MentionPicker, nodeMatches, remoteMentionTree } from "../src/components/MentionPicker";
 import { ReferenceChipBar } from "../src/components/ReferenceChipBar";
-import { createForemanDraft } from "../src/foreman-draft";
+import { createForemanDraft, createForemanDrafts } from "../src/foreman-draft";
+import { sessionTranscript } from "../src/foreman-talk-history";
+import { hostActions } from "../src/components/ExecutionHosts";
+import { conflictActions } from "../src/components/ForemanSessions";
 import type { Locale } from "../src/i18n";
 import type { Graph } from "../src/types";
 
@@ -13,6 +16,30 @@ const source = { kind: "workarea", id: "a", label: "生产单元 A" };
 const message = { id: "first", role: "user", body: "旧对话", metadata: { business_system_id: "a" } };
 const history = { foremanTurn: { id: "old", messageId: "first", status: "done" as const, cancellable: false },
   message, messages: [message], retryAvailable: false };
+
+test("named drafts and late stream events stay with the selected session", () => {
+  const draft = createForemanDrafts();
+  draft("one").addReference(source);
+  draft("two").update({ input: { text: "pending", mentionQuery: null } });
+  expect(draft().getSnapshot().references).toEqual([]);
+  expect(draft("one").getSnapshot().references).toEqual([source]);
+  expect(draft("two").getSnapshot().references).toEqual([]);
+  const root = { ...message, metadata: { foreman_session_id: "one", inbox_id: "old" } };
+  const stored = [{ ...history, message: root, messages: [root] }];
+  const stream = [{ id: "live-old", metadata: { inbox_id: "old" } }, { id: "live-unknown", metadata: { inbox_id: "unknown" } }];
+  expect(sessionTranscript("one", stored, stream, {}, []).talk).toEqual([root, stream[0]]);
+  expect(sessionTranscript("two", stored, stream, {}, []).talk).toEqual([]);
+  expect(sessionTranscript(undefined, [], [...stream, root], {}, []).talk).toEqual([]);
+});
+
+test("host and conflict controls respect deployment and resource state", () => {
+  expect(hostActions({ local: true, state: "ready" }, false)).toEqual([]);
+  expect(hostActions({ local: true, state: "ready" }, true)).toEqual(["drain"]);
+  expect(hostActions({ local: false, state: "pending" }, true)).toEqual(["approve", "revoke"]);
+  expect(hostActions({ local: false, state: "revoked" }, true)).toEqual([]);
+  expect(conflictActions("execution:GPU1")).toEqual(["prioritize", "escalate"]);
+  expect(conflictActions("project:app")).toEqual(["retain", "adopt", "revise", "escalate"]);
+});
 
 test("mention and reference labels follow the locale without translating user text or reference data", () => {
   const node = { type: "workarea" as const, group: "factory", position: { x: 0, y: 0 }, status: "completed" };

@@ -47,7 +47,7 @@ export async function foremanHistoryPage(store: Store, limit: number, cursor: Hi
       SELECT turn.id AS inbox_id,turn.created_at AS at,m.id,m.role,m.body,m.metadata,m.created_at
       FROM foreman_outbox turn JOIN business_talk_messages m ON m.id=turn.message_id
       WHERE NOT EXISTS (SELECT 1 FROM foreman_plans p WHERE p.execution_id=turn.id AND p.id<>turn.id)
-      ${conversationId ? "AND turn.conversation_id=?" : ""}
+      ${conversationId ? "AND turn.conversation_id=?" : "AND turn.conversation_id IS NULL"}
       ${position ? "AND (turn.created_at,turn.id)<(?,?)" : ""}
       ORDER BY turn.created_at DESC,turn.id DESC LIMIT ?`).all(...(conversationId ? [conversationId] : []),
         ...(position ? [position.at, position.id] : []), batchSize);

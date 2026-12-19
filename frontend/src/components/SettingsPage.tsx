@@ -1,4 +1,5 @@
 import { constitutionText, tr } from "../translations";
+import { ExecutionHosts } from "./ExecutionHosts";
 import { documentLocale, useLocale } from "../locale";
 import { thinkingLabel } from "../useThinkingOptions";
 import { basicConstitutionText } from "../../../backend/src/constitution-text";
@@ -500,6 +501,7 @@ export function SettingsPage({
             <DependencyState item={runtime} locale={locale} description={runtimeDetails} />
           </div>
         </div>
+        <ExecutionHosts locale={locale} />
         {runtimeDraft && (
           <div className="runtime-choice">
             <label className="config-field" htmlFor="runtime-provider">

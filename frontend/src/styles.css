@@ -1862,6 +1862,45 @@ button:disabled {
   align-items: center;
   gap: 10px;
 }
+.session-picker { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; max-width: min(15em, 40cqw); }
+.foreman-session-list, .conflict-review {
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--line-soft);
+  max-height: 32dvh;
+  overflow: auto;
+  flex-shrink: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.session-actions, .foreman-session-list form, .conflict-review form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.foreman-session-list input, .conflict-review select { flex: 1 1 120px; min-width: 0; max-width: 100%; }
+.session-option {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--ink);
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: transparent;
+  border: 0;
+}
+.session-option span { overflow-wrap: anywhere; }
+.session-option small, .conflict-review small { display: block; flex: none; color: var(--muted); }
+.session-option:hover, .session-option[aria-current="true"] { background: var(--bg-hover); color: var(--blue); }
+.execution-hosts, .resource-lineage { margin-block: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.execution-host { padding-block: 6px; }
+.execution-host details, .resource-lineage ul { color: var(--muted); }
+.execution-host summary, .resource-lineage summary { color: var(--ink); font-weight: 600; cursor: pointer; padding-block: 6px; }
+.resource-lineage ul { padding-inline-start: 14px; }
+.resource-lineage li { margin-block: 6px; }
 .foreman-history-toggle[aria-expanded="true"] {
   color: var(--ink);
   text-decoration: underline;

@@ -592,6 +592,87 @@ if (chrome) {
     });
   };
 
+  test("named sessions switch drafts and stream only the selected inbox", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    await enableForemanComposer(page, app);
+    const composer = ".talk-form textarea";
+    await page.setViewport({ width: 1366, height: 800 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".metric-card");
+    await page.click('[aria-label="打开厂长副驾"]');
+    await page.waitForSelector(composer);
+    await page.type(composer, "default draft");
+    await page.click(".session-create");
+    await page.type(".foreman-session-list input", "Development");
+    await page.click(".foreman-session-list .primary-button");
+    await page.waitForFunction(() => document.querySelector(".session-picker")?.textContent?.includes("Development"));
+    expect(await page.$eval(composer, el => (el as HTMLTextAreaElement).value)).toBe("");
+    await page.type(composer, "check data");
+    const sent = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/web/talk");
+    await page.click(".talk-form .composer-submit");
+    const response = await sent;
+    expect(response.ok()).toBe(true);
+    const sessionId = JSON.parse(response.request().postData()!).foreman_session_id;
+    expect(sessionId).toMatch(/^fs-/);
+    const { foremanTurn: { id } } = await response.json();
+    const turn = `.talk-turn[data-inbox-id="${id}"]`;
+    await page.waitForSelector(turn);
+    app.events.publish("foreman.reply.delta", { inboxId: id, text: "private progress" });
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent?.includes("private progress"), {}, turn);
+    await page.type(composer, "named draft");
+    const switchTo = async (name: string) => {
+      await page.click(".session-picker");
+      await page.waitForFunction(value => [...document.querySelectorAll(".session-option")].some(el => el.textContent?.includes(value)), {}, name);
+      await page.evaluate(value => Array.from(document.querySelectorAll<HTMLButtonElement>(".session-option")).find(el => el.textContent?.includes(value))!.click(), name);
+      await page.waitForSelector(".foreman-session-list", { hidden: true });
+    };
+    await switchTo("默认会话");
+    expect(await page.$eval(composer, el => (el as HTMLTextAreaElement).value)).toBe("default draft");
+    expect(await page.$(turn)).toBeNull();
+    await switchTo("Development");
+    await page.waitForSelector(turn);
+    expect(await page.$eval(composer, el => (el as HTMLTextAreaElement).value)).toBe("named draft");
+    expect(await page.$eval(turn, el => el.textContent)).toContain("private progress");
+  }));
+
+  test("Foreman conflict review claims and decides the selected candidate through the management API", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    const post = async (path: string, input: object) => {
+      const response = await app.fetch(new Request(new URL("/api/v1/" + path, url), {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+      }));
+      expect(response.ok).toBe(true);
+      return (await response.json()).result;
+    };
+    const resourceId = "project:fixture";
+    const draftA = await post("workspaces", { requestId: "draft-a", resourceId });
+    const draftB = await post("workspaces", { requestId: "draft-b", resourceId });
+    const write = (workspaceId: string, requestId: string) => post("revisions", {
+      requestId, workspaceId, expectedDraft: null, submit: true, changes: { "README.md": requestId },
+    });
+    expect((await write(draftA.workspaceId, "version-a")).status).toBe("committed");
+    const competing = await write(draftB.workspaceId, "version-b");
+    expect(competing.status).toBe("conflict");
+    await page.setViewport({ width: 1366, height: 800 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".metric-card");
+    await page.click('[aria-label="打开厂长副驾"]');
+    await page.click(".session-picker");
+    await page.waitForSelector(".session-option span");
+    await page.click(".session-option span");
+    await page.waitForSelector(".conflict-review form");
+    expect(await page.$(".talk-form")).toBeNull();
+    expect(await page.$eval(".conflict-review", el => el.textContent)).toContain(resourceId);
+    await page.select('.conflict-review select[aria-label="冲突裁决"]', "adopt");
+    expect(await page.$eval(".conflict-review .primary-button", el => (el as HTMLButtonElement).disabled)).toBe(true);
+    await page.select('.conflict-review select[aria-label="候选"]', competing.revisionId);
+    const decided = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/decide"));
+    await page.click(".conflict-review .primary-button");
+    const response = await decided;
+    expect(response.ok()).toBe(true);
+    expect(JSON.parse(response.request().postData()!)).toMatchObject({ decision: "adopt", candidate: competing.revisionId });
+    await page.waitForSelector(".conflict-review form", { hidden: true });
+    expect(await page.$eval(".conflict-review", el => el.textContent)).toContain(competing.revisionId);
+  }));
+
   test("Foreman keeps factory history, drafts and live replies across workarea navigation", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
     const { id: inboxId } = app.store.enqueueForemanTalk({ body: "准备采集任务" }, true).envelope;
     expect(app.store.claimForemanMessage(inboxId)?.status).toBe("claimed");

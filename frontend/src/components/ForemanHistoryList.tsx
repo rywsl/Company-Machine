@@ -8,13 +8,14 @@ import { mergeFaultHistory } from "../foreman-talk-history";
 import type { ForemanHistoryItem, ForemanTurn } from "../types";
 
 interface Props {
+  sessionId?: string;
   selectedId?: string;
   recoveryRevision?: number;
   statusLabel: (turn: ForemanTurn) => string;
   onSelect: (item: ForemanHistoryItem) => void;
 }
 
-export function ForemanHistoryList({ selectedId, statusLabel, onSelect, recoveryRevision }: Props) {
+export function ForemanHistoryList({ sessionId, selectedId, statusLabel, onSelect, recoveryRevision }: Props) {
   const locale = useLocale();
   const request = useRef<AbortController | null>(null);
   const [items, setItems] = useState<ForemanHistoryItem[]>([]);
@@ -36,7 +37,7 @@ export function ForemanHistoryList({ selectedId, statusLabel, onSelect, recovery
       let next: string | null | undefined = after;
       do {
         const pageCursor: string | undefined = next ?? undefined;
-        const page = await getForemanHistory(pageCursor, controller.signal);
+        const page = await getForemanHistory(pageCursor, controller.signal, sessionId);
         if (controller.signal.aborted) return;
         refreshed.push(...page.items.map(item => ({ ...item, pageCursor })));
         next = page.nextCursor;
@@ -55,7 +56,7 @@ export function ForemanHistoryList({ selectedId, statusLabel, onSelect, recovery
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, []);
+  }, [sessionId]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), loaded.current ? 100 : 0);

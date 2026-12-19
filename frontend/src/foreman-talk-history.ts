@@ -57,6 +57,33 @@ export interface ForemanBoundary {
   messages: Set<string>;
 }
 
+// A delta only carries the inbox ID. Route it through its known source,
+// including when the source has fallen out of the global live window.
+export function sessionTranscript(sessionId: string | undefined, saved: ForemanHistoryItem[],
+  live: TalkMessage[], changes: Record<string, ForemanTurn>, updates: ForemanPlan[]) {
+  const turns: Record<string, ForemanTurn> = {};
+  const messages = new Map<string | TalkMessage, TalkMessage>();
+  const plans = new Map<string, ForemanPlan>();
+  const ids = new Set<string>();
+  for (const item of [...saved].reverse()) {
+    if (item.message.metadata?.foreman_session_id !== sessionId) continue;
+    for (const turn of [item.foremanTurn, item.executionTurn]) if (turn) turns[turn.messageId] = turn;
+    if (item.plan) plans.set(item.plan.inboxId, item.plan);
+    for (const message of item.messages) messages.set(message.id ?? message, message);
+  }
+  for (const message of live) {
+    if (message.metadata?.foreman_session_id === sessionId && !message.id?.startsWith("live-")) messages.set(message.id ?? message, message);
+  }
+  for (const message of messages.values()) {
+    const id = talkInboxId(message, changes) ?? talkInboxId(message, turns);
+    if (id) ids.add(id);
+  }
+  for (const message of live) if (message.id?.startsWith("live-") && ids.has(talkInboxId(message, changes) ?? "")) messages.set(message.id, message);
+  for (const turn of Object.values(changes)) if (ids.has(turn.id)) turns[turn.messageId] = turn;
+  for (const plan of updates) if (ids.has(plan.inboxId)) plans.set(plan.inboxId, plan);
+  return { talk: [...messages.values()], turns, plans: [...plans.values()] };
+}
+
 export function newForemanBoundary(resetAt: string, talk: TalkMessage[], turns: Record<string, ForemanTurn>, plans: ForemanPlan[]): ForemanBoundary {
   const inboxes = new Set(Object.values(turns).map(turn => turn.id));
   const messages = new Set<string>();

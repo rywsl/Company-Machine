@@ -8,6 +8,12 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 
 ## 2. 依赖
 
+- 实现：`frontend/src/components/ExecutionHosts.tsx#ExecutionHosts`
+- 实现：`frontend/src/components/ForemanSessions.tsx#SessionList`
+- 实现：`frontend/src/components/ForemanSessions.tsx#ConflictReview`
+- 实现：`frontend/src/components/ResourceLineage.tsx#ResourceLineage`
+- 实现：`frontend/src/foreman-talk-history.ts#sessionTranscript`
+- 实现：`frontend/src/foreman-draft.ts#createForemanDrafts`
 - 实现：`shared/locales.ts#locales`
 - 实现：`shared/locales.ts#deletionPhrase`
 - 实现：`frontend/src/locale.ts#LocaleContext`
@@ -198,7 +204,9 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
    - 实时对话和历史对话按同一规则合并工具调用，按界面语言显示类型与状态。中文界面将工具的 `completed` 显示为「已完成」，保留执行中、失败、拒绝和取消的区别。邮箱受理与工具待处理分别显示，邮箱失败时可展开查看错误码。引用类型按界面语言显示，工具名、操作标识、用户文本和原始回执保持原值。
    - 工厂和生产单元共用一个厂长面板。切换单元及等待业务图加载时保留当前会话、队列、运行状态、流式回复、计划和工具记录。单元的业务图、日志和资产仍按所在单元读取。新消息默认使用当前业务上下文，引用指定的业务对象可改变目标范围。附加对话、计划修改及历史续聊沿用原轮次的归属，包括从工厂发起且尚未指定单元的轮次。
    - 「历史对话」在厂长面板内展开列表，每行展示标题、状态和时间。选择一项后收起列表，只在对话区展示对应会话。连续发送时沿用该会话的范围和收件箱，已执行计划优先使用执行轮。多次回复时分别显示各条正文，工具及邮箱记录按时间归入对应回复，避免重复显示先前的流式内容。可返回当前对话。已取消会话可查阅，有重试资格时可通过原重试接口重新入队。
-   - 「新建会话」调用会话重置接口。成功后清空全厂共享的对话区、队列显示、历史选择、附加目标和原草稿，浏览器记住服务端返回的 `resetAt` 和旧轮次标识。刷新或收到旧轮次后续消息时继续隔离。重置失败保留原对话和草稿。后台任务、历史数据及待处理事项均保留。
+   - 「＋ 新建」按当前范围新建具名会话。切换后分别保留未发文本、文件、引用、历史选择和附加目标。流式消息仅在收件箱归属可证实时显示。裁决会话可查看案件并提交指定候选的决策，案件代次变化时需重新核对。普通消息不得发往裁决会话。
+   - 默认会话选中历史轮次后，「新建会话」调用兼容重置接口。成功后清空默认对话区、队列显示、历史选择、附加目标和原草稿，浏览器记住服务端返回的 `resetAt` 和旧轮次标识。刷新或收到旧轮次后续消息时继续隔离。重置失败保留原对话和草稿。后台任务、历史数据、具名会话及待处理事项均保留。
+   - 运行环境默认展示本机状态。多主机模式提供配对邀请、待批准设备、能力、排空、恢复和撤销。项目来源、物料与运行详情按需查询版本和血缘。执行位置只取当前业务和运行的真实分配记录。
 4. 计划模式中先呈现草稿。计划可执行时允许提出修改意见或按版本执行。已发起的请求显示执行状态，暂停后仅从关联的轮次恢复。暂停、继续响应直接更新对应轮次，切换页面后仍保留关联的问题和项目上传卡。用户可单独暂停、继续或取消厂长会话。已取消轮次退出当前对话和活动队列，仍可在历史列表查看并按条件重试。仅旧版 `GET /api/web/foreman/cancelled` 接口保留最近 24 小时的查询窗口。
 5. 项目请求按项目和资源标识区分，标明用途、范围、检查及状态。密钥经校验写入保险箱，按绑定注入需要它的执行。已配置的值只有显式替换才更新。来源工具需实际准备后再标为可用。关联请求满足后恢复原工位，保留处理回执。
 6. 工厂和生产单元在同一个页面内共用一份内存草稿。切换单元或收起面板再打开时保留文字、附件、引用和附加目标。发送成功只清理本次提交的内容，保留等待期间的新编辑。失败保留草稿，刷新页面清除。窄面板中设置项可换行，添加附件与发送按钮分别占位。
@@ -266,6 +274,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+Web 回归 `frontend/tests/foreman-draft.test.ts` 的 `named drafts and late stream events stay with the selected session` 和 `host and conflict controls respect deployment and resource state` 核对隔离与操作约束。构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `named sessions switch drafts and stream only the selected inbox` 和 `Foreman conflict review claims and decides the selected candidate through the management API`，分别验证实际切换和竞争修订的裁决。
 
 - 验收：`backend/tests/business-recycle.test.ts#every README language requires its exact recycle confirmation with the original unit name`
 - 验收：`backend/tests/web-runtime-settings.test.ts#settings offer every README language independently with translated browser controls`

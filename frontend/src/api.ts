@@ -272,8 +272,8 @@ export const ensureRuntime = () => api<{ dependency: { state: string; message?: 
   method: "POST",
   headers: { "Content-Type": "application/json" },
 });
-export function sendTalk(text: string, scope?: WebScope, references?: ContextReference[], appendToInboxId?: string, files: readonly File[] = []) {
-  const message = JSON.stringify({ text, ...scope, ...(references?.length ? { references } : {}), ...(appendToInboxId ? { append_to_inbox_id: appendToInboxId } : {}) });
+export function sendTalk(text: string, scope?: WebScope, references?: ContextReference[], appendToInboxId?: string, files: readonly File[] = [], sessionId?: string) {
+  const message = JSON.stringify({ text, ...scope, foreman_session_id: sessionId, ...(references?.length ? { references } : {}), ...(appendToInboxId ? { append_to_inbox_id: appendToInboxId } : {}) });
   const form = files.length ? new FormData() : undefined;
   if (form) {
     form.set("message", message);
@@ -302,9 +302,9 @@ export const continueForemanSession = (id: string) =>
   api<{ foremanTurn: ForemanTurn; message: TalkMessage }>(
     `/api/web/foreman/inbox/${encodeURIComponent(id)}/continue`, { method: "POST" });
 
-export const getForemanHistory = (cursor?: string, signal?: AbortSignal) =>
+export const getForemanHistory = (cursor?: string, signal?: AbortSignal, sessionId?: string) =>
   api<{ items: ForemanHistoryItem[]; nextCursor: string | null }>(
-    `/api/web/foreman/history?limit=30${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { signal });
+    `${sessionId ? "/api/v1/foreman/sessions/" + encodeURIComponent(sessionId) : "/api/web/foreman/history"}?limit=30${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { signal });
 export const retryCancelledForemanSession = (id: string) =>
   api<{ foremanTurn: ForemanTurn; message: TalkMessage; duplicate: boolean }>(
     `/api/web/foreman/cancelled/${encodeURIComponent(id)}/retry`, { method: "POST" });

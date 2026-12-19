@@ -1,0 +1,180 @@
+import { useEffect, useState } from "react";
+import { api, type WebScope } from "../api";
+import { useLocale } from "../locale";
+import { statusLabel } from "../status-labels";
+import { tr } from "../translations";
+import type { ForemanHistoryItem } from "../types";
+import { t, type Locale } from "../i18n";
+
+const path = "/api/v1/foreman/sessions";
+export type Session = {
+  id: string; kind: "chat" | "arbitration"; name: string; status: "active" | "paused" | "closed";
+  projectId: string | null; businessSystemId: string | null; planMode: boolean; running?: boolean; queued?: boolean;
+};
+export type SessionPage = Session & { items: ForemanHistoryItem[] };
+export type Conflict = {
+  id: string; resourceId: string; sessionId: string; state: string; generation: number;
+  baseline: {resourceId: string; head: string | null; generation: number}[]; candidates: string[];
+  decision?: { decision: string; candidate?: string };
+};
+
+export const post = <T,>(target: string, input: object = {}) => api<T>(target, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+});
+
+export const changeSession = (id: string, action: "pause" | "resume" | "plan-mode" | "close", input?: object) =>
+  post<Session>(path + "/" + encodeURIComponent(id) + "/" + action, input);
+
+export function sessionScope(selected: Session): WebScope {
+  return { business_system_id: selected.businessSystemId ?? undefined, project_id: selected.projectId ?? undefined };
+}
+
+export function sessionTitle(locale: Locale, session?: Session) {
+  if (!session) return tr(locale, "默认会话");
+  const suffix = session.id.slice(-6);
+  return session.kind === "arbitration" ? tr(locale, "冲突裁决") + " · " + suffix : session.name || suffix;
+}
+function stateLabel(locale: Locale, session: Session) {
+  if (session.status === "closed") return tr(locale, "已关闭");
+  if (session.status === "paused") return tr(locale, "已暂停");
+  if (session.running) return statusLabel("running", locale);
+  if (session.kind === "arbitration") return tr(locale, "待处理");
+  return tr(locale, session.queued ? "排队中" : "就绪");
+}
+
+type SessionsProps = {
+  selected?: Session; scope?: WebScope; creating: boolean;
+  onSelect: (value?: Session) => void; onClose: () => void;
+};
+
+export function SessionList({ selected, scope, creating, onSelect, onClose }: SessionsProps) {
+  const locale = useLocale();
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    if (creating) return;
+    const controller = new AbortController();
+    api<{ items: Session[] }>(path, { signal: controller.signal }).then(value => {
+      if (!controller.signal.aborted) { setSessions(value.items); setError(""); }
+    }).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
+    return () => controller.abort();
+  }, [creating, revision]);
+  async function act(operation: () => Promise<Session>) {
+    setBusy(true);
+    try { onSelect(await operation()); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : tr(locale, "本地服务请求失败")); }
+    finally { setBusy(false); }
+  }
+  const current = sessions.find(row => row.id === selected?.id) ?? selected;
+  return <section className="foreman-session-list" aria-label={tr(locale, "当前会话")}>
+    {creating ? <form onSubmit={event => {
+      event.preventDefault();
+      if (name.trim() && !busy) void act(() => post<Session>(path, { name: name.trim(), ...scope }));
+    }}>
+      <input aria-label={tr(locale, "会话名称")} placeholder={tr(locale, "会话名称")} value={name} autoFocus maxLength={128}
+        onChange={event => setName(event.target.value)} />
+      <button type="submit" className="primary-button" disabled={!name.trim() || busy}>{tr(locale, "新建")}</button>
+      <button type="button" className="text-button" disabled={busy} onClick={onClose}>{tr(locale, "取消")}</button>
+    </form> : <>
+      <div className="session-actions">
+        <button type="button" className="text-button" disabled={busy} onClick={() => setRevision(n => n + 1)}>{t(locale, "gatewayRefresh")}</button>
+        {current?.kind === "chat" && current.status !== "closed" && <>
+          <button type="button" className="text-button" disabled={busy}
+            onClick={() => void act(() => changeSession(current.id, current.status === "paused" ? "resume" : "pause"))}>
+            {tr(locale, current.status === "paused" ? "恢复" : "暂停")}</button>
+          <button type="button" className="text-button" disabled={busy}
+            onClick={() => void act(() => changeSession(current.id, "close"))}>{tr(locale, "关闭")}</button>
+        </>}
+      </div>
+      <button type="button" className="session-option" aria-current={!selected} disabled={busy}
+        onClick={() => onSelect()}>{tr(locale, "默认会话")}</button>
+      {sessions.map(row => <button type="button" className="session-option" key={row.id} aria-current={row.id === selected?.id}
+        disabled={busy} onClick={() => onSelect(row)}>
+        <span>{sessionTitle(locale, row)}</span><small>{stateLabel(locale, row)}</small>
+      </button>)}
+    </>}
+    {error && <p role="alert">{error}</p>}
+  </section>;
+}
+
+export function conflictActions(resourceId: string) {
+  return resourceId.startsWith("execution:") ? ["prioritize", "escalate"] : ["retain", "adopt", "revise", "escalate"];
+}
+
+function choiceLabel(locale: Locale, action: string) {
+  switch (action) {
+    case "adopt": return tr(locale, "采用候选");
+    case "retain": return tr(locale, "保留当前版本");
+    case "prioritize": return tr(locale, "优先执行");
+    case "revise": return tr(locale, "请求修改");
+    case "escalate": return tr(locale, "转人工决定");
+    default: return action;
+  }
+}
+
+export function ConflictReview({ session, onChange }: { session: Session; onChange: (value: Session) => void }) {
+  const locale = useLocale();
+  const [item, setItem] = useState<Conflict>();
+  const [choice, setChoice] = useState("");
+  const [candidate, setCandidate] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    api<{ conflicts: Conflict[] }>("/api/v1/conflicts", { signal: controller.signal }).then(({ conflicts }) => {
+      if (controller.signal.aborted) return;
+      const entry = conflicts.find(value => value.sessionId === session.id);
+      setItem(entry);
+      setChoice("");
+      setCandidate("");
+      if (!entry) setError(tr(locale, "暂无记录"));
+    }).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
+    return () => controller.abort();
+  }, [session.id, revision, locale]);
+  const needsCandidate = choice === "adopt" || choice === "prioritize";
+  const submit = async () => {
+    if (!item || saving || !choice || (needsCandidate && !candidate)) return;
+    setSaving(true);
+    setError("");
+    try {
+      const base = "/api/v1/conflicts/" + encodeURIComponent(item.id);
+      const { result } = await post<{result: { token: string; generation: number }}>(base + "/claim", {requestId: crypto.randomUUID()});
+      if (result.generation !== item.generation) throw new Error(tr(locale, "裁决已变更，请重新核对"));
+      const decision = await post<{result: {state: string}}>(base + "/decide", {requestId: crypto.randomUUID(),
+        token: result.token, expectedGeneration: result.generation, decision: choice, candidate: needsCandidate ? candidate : undefined });
+      if (decision.result.state === "resolved") onChange({ ...session, status: "closed" });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : tr(locale, "本地服务请求失败"));
+    } finally {
+      setSaving(false);
+      setRevision(n => n + 1);
+    }
+  };
+  return <section className="conflict-review">
+    <div className="session-actions">
+      <strong>{tr(locale, "冲突裁决")}</strong>
+      <button type="button" className="text-button" disabled={saving} onClick={() => { setError(""); setRevision(n => n + 1); }}>{t(locale, "gatewayRefresh")}</button>
+    </div>
+    {item && <>
+      <p>{item.resourceId} · {item.state === "escalated" ? tr(locale, "等待人工决定") : statusLabel(item.state === "resolved" ? "completed" : "pending", locale)}</p>
+      {item.baseline.map(row => <small key={row.resourceId}>{tr(locale, "基线")} · {row.resourceId} · {row.head ?? "—"}</small>)}
+      {item.state === "resolved" ? <strong>{choiceLabel(locale, item.decision?.decision ?? "")} {item.decision?.candidate}</strong> :
+        <form onSubmit={event => { event.preventDefault(); void submit(); }}>
+          <select aria-label={tr(locale, "候选")} disabled={saving} value={candidate} onChange={event => setCandidate(event.target.value)}>
+            <option value="">{tr(locale, "候选")}</option>
+            {item.candidates.map(id => <option key={id} value={id}>{id}</option>)}
+          </select>
+          <select aria-label={tr(locale, "冲突裁决")} disabled={saving} value={choice} onChange={event => setChoice(event.target.value)}>
+            <option value="">{tr(locale, "冲突裁决")}</option>
+            {conflictActions(item.resourceId).map(value => <option key={value} value={value}>{choiceLabel(locale, value)}</option>)}
+          </select>
+          <button type="submit" className="primary-button" disabled={!choice || (needsCandidate && !candidate) || saving}>{tr(locale, "确认")}</button>
+        </form>}
+    </>}
+    {error && <p role="alert">{error}</p>}
+  </section>;
+}

@@ -29,9 +29,10 @@ function readBoundary(): ForemanBoundary {
   }
 }
 
-// Each App owns one draft. Only the open composer subscribes to keystrokes.
-export function createForemanDraft() {
-  let draft: Draft = { input: emptyInput, attachments: [], references: [], sending: false, startingNewSession: false, boundary: readBoundary() };
+// Each App owns one draft per conversation. Never persist a user's pending input or files.
+export function createForemanDraft(named = false) {
+  let draft: Draft = { input: emptyInput, attachments: [], references: [], sending: false, startingNewSession: false,
+    boundary: named ? { resetAt: "", inboxes: new Set(), messages: new Set() } : readBoundary() };
   const listeners = new Set<() => void>();
   const update = (patch: Partial<Draft>) => {
     draft = { ...draft, ...patch };
@@ -69,3 +70,12 @@ export function createForemanDraft() {
 }
 
 export type ForemanDraft = ReturnType<typeof createForemanDraft>;
+
+export function createForemanDrafts() {
+  const drafts = new Map<string, ForemanDraft>();
+  return (id = "") => {
+    const draft = drafts.get(id) ?? createForemanDraft(Boolean(id));
+    drafts.set(id, draft);
+    return draft;
+  };
+}
