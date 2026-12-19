@@ -150,6 +150,11 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     const authority=await ledger.status();
     const pending=await ledger.run({scope:"orders",operation:"test",actor:"foreman",requestId:"first",input:{}},
       async ctx=>({result:await ctx.effect({kind:"delivery",target:"test",payload:{}})}));
+    const push=async(requestId:string)=> (await ledger.run({scope:"git:fixture",operation:"git.push",actor:"administrator",requestId,input:{}},
+      async ctx=>({result:await ctx.effect({kind:"git.push",target:"fixture",payload:{requestId}})}))).result;
+    const unsent=await push("unsent"),historical=await push("historical"),sent=await push("sent");
+    await db.query("UPDATE management_effects SET authority_epoch='old' WHERE effect_id=?").run(historical);
+    await ledger.claimEffect(sent,{kind:"git.push",target:"fixture",payload:{requestId:"sent"}},async()=>{});
     const options={root:sourceRoot,target,asyncTarget:true as const};
     await expect(migrateStorage(options)).rejects.toMatchObject({code:"MIGRATE_UNSUPPORTED",detail:{reason:"management_not_frozen"}});
     expect(readActiveStoragePointer(sourceRoot)).toBeUndefined();
@@ -169,6 +174,8 @@ test("frozen storage cutover preserves Foreman history and CAS, renews authority
     expect(await dst.query("SELECT name FROM business_systems WHERE id=?").get(system.id)).toMatchObject({name:"Cutover"});
     expect((await loadRepository(dst,"fixture")).grants).toEqual([]);
     expect(await dst.query("SELECT state FROM management_effects WHERE effect_id=?").get(pending.result)).toMatchObject({state:"uncertain"});
+    expect(await dst.query("SELECT state FROM management_effects WHERE effect_id=?").get(unsent)).toMatchObject({state:"cancelled"});
+    for(const id of [historical,sent])expect(await dst.query("SELECT state FROM management_effects WHERE effect_id=?").get(id)).toMatchObject({state:"uncertain"});
     expect(await dst.query("SELECT digest FROM payload_files WHERE bean_id=?").get(bean.id)).toMatchObject({digest:bean.payload[0].digest});
     expect(new TextDecoder().decode(await target.blob.get(bean.payload[0].digest))).toBe("frozen warehouse bytes");
     expect(Number((await dst.query("SELECT expires_at FROM execution_invites").get())!.expires_at)).toBe(0);

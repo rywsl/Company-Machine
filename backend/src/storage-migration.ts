@@ -90,11 +90,19 @@ function fenceSnapshot(tables: TableSnapshot[], now: number, requireAuthority:bo
     || ["business_runs","unit_runs","machine_attempts"].some(table => rows(table).some(row=>row.status==="running"))
     || rows("deliveries").some(row=>row.status==="delivering")
     || rows("foreman_outbox").some(row=>row.status==="claimed"||row.status==="processing"))stopMigration("execution_not_drained");
+  const sourceEpoch = authority.incarnation+"."+authority.generation;
   authority.incarnation = randomUuid();
   authority.generation = Number(authority.generation) + 1;
   authority.changed_at = now;
   for (const row of rows("management_effects")) {
-    if (row.state === "dispatching" || row.state==="authorized") { row.state = "uncertain"; row.expires_at=null; row.updated_at = now; }
+    if (row.state !== "dispatching" && row.state!=="authorized") continue;
+    // Only the drained authority itself can prove that no push was claimed. Historical
+    // restores change epoch and mark their outstanding effects uncertain before migration.
+    const unsent = row.operation==="git.push" && row.state==="authorized" &&
+      row.fence===0 && row.authority_epoch===sourceEpoch;
+    row.state = unsent ? "cancelled" : "uncertain";
+    row.expires_at=null;
+    row.updated_at=now;
   }
   for (const row of rows("management_conflicts")) row.owner_token=row.expires_at=null;
   for (const row of rows("execution_invites")) row.expires_at = 0;
