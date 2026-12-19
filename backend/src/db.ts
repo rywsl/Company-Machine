@@ -58,6 +58,8 @@ import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
+import { assertPublicationResources, checkPublicationAuthority, localCatalog, previousPublication, publicationAuthority, publicationForRun, publicationWrites, type PublicationRequest } from "./production-releases";
+import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
 import { acceptsConversation, activeConversation, conversationId, conversationKey, excludeConversationCards, foremanSessionsSchema, foremanSessionIndex, pendingConversationScope, retiredQuestion, reviewScope, syncConversationAvailable, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { authoredMachineStateSchema } from "./authored-machine-state";
@@ -155,8 +157,8 @@ type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_rel
 type GraphReleaseAction =
   | { kind: "draft"; expectedRevision?: unknown; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] }
   | { kind: "apply"; expectedRevision?: unknown; graph: Record<string, unknown>; updatedBy: unknown; publicGraph: unknown }
-  | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] }
-  | { kind: "rollback"; expectedRevision?: unknown; id: string };
+  | { kind: "publish"; id: string; expectedRevision?: unknown; expectedInputChanges?: BusinessGraphInputChange[]; request?: PublicationRequest }
+  | { kind: "rollback"; expectedRevision?: unknown; id: string; request?: PublicationRequest };
 
 const graphRelease = (row: GraphReleaseRow) => ({
   id: row.id, graph: parseJson(row.graph), baseReleaseId: row.base_release_id,
@@ -1061,6 +1063,8 @@ export class SqliteStore {
       const graphReleaseId = this.uuid();
       const { metadata, params } = architectureRelease(system, architecture, plan.version, graphReleaseId, now);
       db.query(insertArchitectureRelease).run(...params);
+      for (const write of publicationWrites("sqlite", {businessId:systemId,graphId:graphReleaseId,graph:params[2],
+        baseId:params[4],at:now,action:"setup"},localCatalog(db,systemId))) db.query(write.sql).run(...write.args);
       db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(metadata), now, systemId);
       const event = this.appendEvent("business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, graphReleaseId, source: request.action });
       return { ...plan, event };
@@ -1137,6 +1141,8 @@ export class SqliteStore {
 
   changeGraphRelease(systemId: string, action: GraphReleaseAction) {
     return this.db.transaction(() => {
+      const request = "request" in action ? action.request : undefined;
+      if (request) checkPublicationAuthority(request,this.db.query(publicationAuthority).get());
       const system = this.getBusinessSystem(systemId);
       if (!system) return { error: "system" as const };
       const metadata = system.metadata;
@@ -1161,11 +1167,14 @@ export class SqliteStore {
         if (prior.published_at || prior.base_release_id !== activeId || prior.base_graph !== currentGraph) return { error: "stale" as const };
       }
       if (action.kind === "rollback" && !prior?.published_at) return { error: "release" as const };
+      const resources = localCatalog(this.db, systemId);
+      if (request) assertPublicationResources(resources,request,
+        action.kind === "rollback" ? this.db.query(previousPublication).get(systemId,action.id) : undefined);
       const graph = "graph" in action
         ? redactStoredValue(preserveBusinessRunParameters(metadata.graph, action.graph)) as Record<string, unknown>
         : parseJson(prior?.graph);
       if (!architecture && containsProductionArchitecture(graph)) return { error: "architecture" as const };
-      if (action.kind === "draft" || action.kind === "publish") {
+      if (action.kind === "draft" || action.kind === "publish" || action.kind === "rollback" && request) {
         const allowed = new Map(units.map(({ id, kind }) => [id, kind]));
         if (!Array.isArray(graph.nodes) || graph.nodes.some((node) => !node || !allowed.has(node.id) || node.type !== undefined && node.type !== allowed.get(node.id))) {
           return { error: "units" as const };
@@ -1185,6 +1194,8 @@ export class SqliteStore {
       if (action.kind !== "draft" && offlinePlan.cases.length && (priorOffline?.digest !== offlinePlan.digest || priorOffline.state !== "passed")) {
         return { error: "offline-required" as const };
       }
+      if (prior && this.db.query(readReleaseInputs).get(prior.id, systemId)?.input_hash !== releaseInputDigest(prior.graph, resources))
+        return { error: "stale" as const };
       const offlineEvidence = priorOffline ?? (offlinePlan.cases.length ? {
         digest: offlinePlan.digest, state: "not_performed", cases: offlinePlan.cases.map(({ sample }) => ({ unitId: sample.unitId, state: "not_performed" })),
       } satisfies OfflineGraphEvidence : undefined);
@@ -1193,11 +1204,15 @@ export class SqliteStore {
       const aliases = new Map<string, string>();
       for (const unit of units) if (!aliases.has(unit.kind)) aliases.set(unit.kind, unit.id);
       const normalize = (id: string) => aliases.get(id) ?? id;
-      const shadow = action.kind === "rollback" ? graphRelease(prior!).shadow : this.shadowBusinessGraph(systemId, {
+      const shadow = this.shadowBusinessGraph(systemId, {
         nodes: (graph.nodes as Array<{ id: string }>).map(({ id }) => ({ id: normalize(id) })),
         edges: (graph.edges as BusinessRunEdge[]).map(({ source, target }) => ({ source: normalize(source), target: normalize(target) })),
       }, action.kind === "publish" ? action.expectedInputChanges : undefined);
       const shadowReport = shadow ? json(shadow) : null;
+      if (action.kind === "rollback" && shadow.state === "failed") {
+        const event=this.appendEvent("business.graph.shadow.failed",{businessSystemId:systemId,releaseId:action.id,shadow});
+        return {error:"shadow" as const,shadow,event};
+      }
       if (shadow?.state === "failed" && (action.kind === "apply" || action.kind === "publish")) {
         const releaseId = prior?.id ?? this.uuid();
         if (prior) this.db.query("UPDATE business_graph_releases SET shadow_report=? WHERE id=?").run(shadowReport, releaseId);
@@ -1208,6 +1223,7 @@ export class SqliteStore {
       if (action.kind !== "draft" && !activeId) {
         activeId = this.uuid();
         insert.run(activeId, systemId, currentGraph, currentGraph, null, now, now, null);
+        this.db.query(recordReleaseInputs).run(activeId,systemId,releaseInputDigest(currentGraph,resources));
       }
       const release = action.kind === "publish" && prior ? { ...prior, base_release_id: activeId, published_at: now, shadow_report: shadowReport } : {
         id: this.uuid(), graph: json(graph), base_graph: currentGraph, base_release_id: activeId, created_at: now, published_at: action.kind === "draft" ? null : now, shadow_report: shadowReport,
@@ -1216,8 +1232,14 @@ export class SqliteStore {
         this.db.query("UPDATE business_graph_releases SET published_at=?,base_release_id=?,shadow_report=? WHERE id=?").run(now, activeId, shadowReport, release.id);
       } else {
         insert.run(release.id, systemId, release.graph, release.base_graph, release.base_release_id, release.created_at, release.published_at, shadowReport);
+        this.db.query(recordReleaseInputs).run(release.id,systemId,releaseInputDigest(release.graph,resources));
       }
       if (offlineShadow) this.db.query("UPDATE business_graph_releases SET offline_shadow=? WHERE id=?").run(offlineShadow, release.id);
+      if (action.kind !== "draft") {
+        for (const write of publicationWrites("sqlite", {businessId:systemId,graphId:release.id,graph:release.graph,
+          baseId:release.base_release_id,at:now,action:action.kind,request,rollbackOf:action.kind==="rollback"?action.id:undefined,
+          shadow:shadowReport,offline:offlineShadow},resources)) this.db.query(write.sql).run(...write.args);
+      }
       const updated = release.published_at ? this.updateBusinessSystemMetadata(systemId, {
         graph, graphReleaseId: release.id, ...(action.kind === "apply" ? { graph_updated_by: action.updatedBy } : {}),
       })! : system;
@@ -1636,7 +1658,9 @@ export class SqliteStore {
         captured.push({unit,unitRunId,revisionId:activeRevision?.get(businessSystemId,unit.kind,unit.id)?.id,contractDigest:contract?.digest});
         insert.run(unitRunId, run.id, unit.id, json(contract ? externalInputs(contract) : runInputs), timestamp, timestamp, contract ? json(contract) : null);
       }
-      for(const write of freezeRunHistory("sqlite",run,edges,captured,availableUnits.filter(m=>[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture))
+      const publication=typeof releaseId==="string" ? publicationForRun(
+        this.db.query(previousPublication).get(businessSystemId,releaseId),localCatalog(this.db,businessSystemId)) : undefined;
+      for(const write of freezeRunHistory("sqlite",run,edges,captured,availableUnits.filter(m=>[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture,publication))
         this.db.query(write.sql).run(...write.args);
       if (options?.verificationFor) {
         const source = options.verificationFor;

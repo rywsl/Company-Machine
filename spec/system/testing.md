@@ -131,6 +131,7 @@
 | `backend/tests/business-purge.test.ts` | 同步与异步永久清除、外键顺序、共享记录与其他生产单元保护 |
 | `backend/tests/recycle-executions.test.ts` | 删除正在运行的生产单元时中止脚本和 Registry 沙箱，恢复后保持旧运行已取消 |
 | `backend/tests/business-graph-shadow.test.ts` | 同步和异步发布回放已封存物料，校验输入变化、未覆盖工位、预期改线与拒绝时的生效版本 |
+| `backend/tests/production-releases.test.ts` | 两个控制面的发布与回滚、事务中断、请求重放、资源变更、运行版本冻结、检查点接管及失败尝试血缘 |
 | `backend/tests/production-setup.test.ts` | 两套控制面的架构预检、工位预留、项目隔离、版本冲突与引用校验、发布版本与实际执行一致、旧画布冲突 |
 | `backend/tests/production-delivery.test.ts` | 两种控制面按端口收货、数值条件、独立质检发布与文件复核、篡改和旧回执拒绝、手动物料筛选、ACP 空交付拦截、主 Machine 查询、替换后受控重建、邮箱重建反馈语言及新旧运行验收关联、领取权、血缘校验、重试、故障核销、历史契约升级和只读待核对清单 |
 | `backend/tests/production-architecture.test.ts` | 以物料/产物价值边界划分生产单元、隐含多阶段与多价值产物警告、空输入契约、AI bootstrap 的 script/program 替换目标、同步架构投影及产物 supersedes 血缘、显式端口隔离、类型与结构兼容校验 |

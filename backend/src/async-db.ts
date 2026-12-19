@@ -49,6 +49,8 @@ import { authoredProjectPublication, authoredProjectSourceReceipt, type Authored
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
+import { assertPublicationResources, checkPublicationAuthority, providerCatalog, previousPublication, publicationAuthority, publicationForRun, publicationWrites, type PublicationRequest } from "./production-releases";
+import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
 import { acceptsConversation, activeConversation, conversationId, conversationKey, excludeConversationCards, foremanSessionsSchema, foremanSessionIndex, lockConversationTurn, pendingConversationScope, retiredQuestion, reviewScope, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { archivePublicationSchema } from "./archive-publications";
@@ -893,6 +895,8 @@ export class AsyncBusinessStore {
       const graphReleaseId = this.uuid();
       const { metadata, params } = architectureRelease(system, architecture, plan.version, graphReleaseId, now);
       await db.query(insertArchitectureRelease).run(...params);
+      for (const write of publicationWrites(this.dbDialect, {businessId:systemId,graphId:graphReleaseId,graph:params[2],
+        baseId:params[4],at:now,action:"setup"},await providerCatalog(db,systemId))) await db.query(write.sql).run(...write.args);
       await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(metadata), now, systemId);
       const event = await this.appendEventWith(db, "business.architecture.updated", { businessSystemId: systemId, revisionId: architecture.revisionId, graphReleaseId, source: request.action });
       return { ...plan, event };
@@ -976,9 +980,17 @@ export class AsyncBusinessStore {
 
   async changeGraphRelease(
     systemId: string,
-    action: { kind: "draft"; expectedRevision?: unknown; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] } | { kind: "apply"; expectedRevision?: unknown; graph: Record<string, unknown> } | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] } | { kind: "rollback"; expectedRevision?: unknown; id: string },
+    action: { kind: "draft"; expectedRevision?: unknown; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] }
+      | { kind: "apply"; expectedRevision?: unknown; graph: Record<string, unknown> }
+      | { kind: "publish"; id: string; expectedRevision?: unknown; expectedInputChanges?: BusinessGraphInputChange[]; request?: PublicationRequest }
+      | { kind: "rollback"; expectedRevision?: unknown; id: string; request?: PublicationRequest },
   ) {
     return this.atomic(async (db) => {
+      const request = "request" in action ? action.request : undefined;
+      if (request) {
+        const lock=this.dbDialect==="postgres"?" FOR SHARE":this.dbDialect==="mysql"?" LOCK IN SHARE MODE":"";
+        checkPublicationAuthority(request,await db.query(publicationAuthority+lock).get());
+      }
       const system = await this.lockAvailableBusinessSystem(db, systemId);
       if (!system) return { error: "system" as const };
       const metadata = system.metadata;
@@ -1007,6 +1019,9 @@ export class AsyncBusinessStore {
         if (prior.published_at || prior.base_release_id !== activeReleaseId || prior.base_graph !== currentGraph) return { error: "stale" as const };
       }
       if (action.kind === "rollback" && !prior?.published_at) return { error: "release" as const };
+      const resources = await providerCatalog(db, systemId);
+      if (request) assertPublicationResources(resources,request,
+        action.kind === "rollback" ? await db.query(previousPublication).get(systemId,action.id) : undefined);
       const graph = "graph" in action ? preserveBusinessRunParameters(metadata.graph, action.graph) : parseJson(prior?.graph);
       if (!architecture && containsProductionArchitecture(graph)) return { error: "architecture" as const };
       const allowed = new Map(units.map(({ id, kind }) => [id, kind]));
@@ -1026,13 +1041,18 @@ export class AsyncBusinessStore {
       if (action.kind !== "draft" && offlinePlan.cases.length && (priorOffline?.digest !== offlinePlan.digest || priorOffline.state !== "passed")) {
         return { error: "offline-required" as const };
       }
+      if (prior && (await db.query(readReleaseInputs).get(prior.id, systemId))?.input_hash !== releaseInputDigest(prior.graph, resources))
+        return { error: "stale" as const };
       const offlineEvidence = priorOffline ?? (offlinePlan.cases.length ? {
         digest: offlinePlan.digest, state: "not_performed", cases: offlinePlan.cases.map(({ sample }) => ({ unitId: sample.unitId, state: "not_performed" })),
       } satisfies OfflineGraphEvidence : undefined);
       const offlineShadow = offlineEvidence ? json(offlineEvidence) : null;
-      const shadow = action.kind === "rollback" ? graphRelease(prior!).shadow
-        : await this.shadowBusinessGraph(db, systemId, graph, action.kind === "publish" ? action.expectedInputChanges : undefined);
+      const shadow = await this.shadowBusinessGraph(db, systemId, graph, action.kind === "publish" ? action.expectedInputChanges : undefined);
       const shadowReport = shadow ? json(shadow) : null;
+      if (action.kind === "rollback" && shadow.state === "failed") {
+        await this.appendEventWith(db,"business.graph.shadow.failed",{businessSystemId:systemId,releaseId:action.id,shadow});
+        return {error:"shadow" as const,shadow};
+      }
       if (shadow?.state === "failed" && (action.kind === "apply" || action.kind === "publish")) {
         const releaseId = prior?.id ?? this.uuid();
         if (prior) await db.query("UPDATE business_graph_releases SET shadow_report=? WHERE id=?").run(shadowReport, releaseId);
@@ -1045,6 +1065,7 @@ export class AsyncBusinessStore {
         activeReleaseId = this.uuid();
         await db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)")
           .run(activeReleaseId, systemId, currentGraph, currentGraph, null, now, now);
+        await db.query(recordReleaseInputs).run(activeReleaseId,systemId,releaseInputDigest(currentGraph,resources));
       }
       const release = action.kind === "publish" && prior ? { ...prior, published_at: now, shadow_report: shadowReport } : {
         id: this.uuid(), graph: json(graph), base_graph: currentGraph, base_release_id: activeReleaseId, created_at: now,
@@ -1057,8 +1078,14 @@ export class AsyncBusinessStore {
       } else {
         await db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at,shadow_report) VALUES (?,?,?,?,?,?,?,?)")
           .run(release.id, systemId, release.graph, release.base_graph, release.base_release_id, release.created_at, release.published_at, shadowReport);
+        await db.query(recordReleaseInputs).run(release.id,systemId,releaseInputDigest(release.graph,resources));
       }
       if (offlineShadow) await db.query("UPDATE business_graph_releases SET offline_shadow=? WHERE id=?").run(offlineShadow, release.id);
+      if (action.kind !== "draft") {
+        for (const write of publicationWrites(this.dbDialect, {businessId:systemId,graphId:release.id,graph:release.graph,
+          baseId:release.base_release_id,at:now,action:action.kind,request,rollbackOf:action.kind==="rollback"?action.id:undefined,
+          shadow:shadowReport,offline:offlineShadow},resources)) await db.query(write.sql).run(...write.args);
+      }
       if (release.published_at) {
         await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
           .run(json({ ...metadata, graph, graphReleaseId: release.id }), now, systemId);
@@ -2502,7 +2529,9 @@ export class AsyncBusinessStore {
       await this.writeUnitExecution(transaction,unitRunId,binding);
       captured.push({unit:definition,unitRunId,revisionId:binding.revision?.id,profileId:binding.profile?.id,contractDigest:contract?.digest});
     }
-    for(const write of freezeRunHistory(this.dbDialect,value,edges,captured,[...machines.values()].filter(m=>[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture))
+    const publication=graphReleaseId ? publicationForRun(
+      await transaction.query(previousPublication).get(input.businessSystemId,graphReleaseId),await providerCatalog(transaction,input.businessSystemId)) : undefined;
+    for(const write of freezeRunHistory(this.dbDialect,value,edges,captured,[...machines.values()].filter(m=>[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture,publication))
       await transaction.query(write.sql).run(...write.args);
     await this.appendEventWith(transaction, "run.created", {
       runId: value.id, businessSystemId: value.businessSystemId, externalId: value.externalId, idempotencyKey: value.idempotencyKey,

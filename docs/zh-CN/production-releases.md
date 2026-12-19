@@ -1,0 +1,45 @@
+# 生产发布与回滚
+
+管理员可在同一个业务中查询生效版本、发布候选图，或从已发布的历史版本发起回滚。新建运行使用当前有效的图。既有运行保留创建时的快照和交付记录。
+
+## 查看生效版本
+
+请求 `GET /api/v1/releases?businessId={业务编号}`，核对以下字段。
+
+| 字段 | 用途 |
+|---|---|
+| `activeGraphId` 和 `active` | 当前生效图及其正式发布清单。没有可证明的发布记录时，清单为空。 |
+| `baseRevision` 和 `resourcesDigest` | 当前图和资源的校验值，提交时按原值传回。 |
+| `resourcesChanged` | 当前资源和生效清单是否有差异。可用于发现新增技能、授权变动和工位调整。 |
+| `publications` | 最近 500 条发布清单，包含版本、配置摘要、验证摘要及回滚来源。 |
+| `releases` | 最近 500 条运行快照。可通过 `manifest.publicationId` 对照正式发布记录。 |
+| `architectureManaged` | 为真时，请通过生产架构配置预览、校验和提交变更。普通图接口不接受此类业务的发布或回滚。 |
+
+## 发布普通图
+
+1. 用 `POST /api/v1/business-systems/{业务编号}/graph/releases` 保存图草案，记下返回的图编号。声明了离线样本时，先在该草案的 `/shadow` 接口完成验证。
+2. 核对图、工位、主 Machine、授权和资源变化。读取最新的 `baseRevision` 和 `resourcesDigest`。
+3. 请求 `POST /api/v1/releases/{草案图编号}/publish`，使用 JSON 请求体。
+
+```json
+{
+  "businessId": "business-01",
+  "requestId": "publish-20261219-01",
+  "expectedRevision": "<baseRevision>",
+  "expectedResources": "<resourcesDigest>"
+}
+```
+
+有意变更历史样本输入时，另附逐个运行和工位核对过的 `expectedInputChanges`。不要将凭据填入请求体。已有 Machine 审批、运行时授权与预算规则继续生效。
+
+连接中断后，使用相同请求编号和内容重试。响应的 `replay` 为真时，返回的是原发布记录。查询当前生效版本可确认是否已有后续发布。
+
+## 回滚普通图
+
+从 `publications` 选取同一业务的历史 `graphId`，以新的请求编号和当前校验值请求 `POST /api/v1/releases/{历史图编号}/rollback`。回滚会重新核对样本和资源，生成新图版本，并在 `rollbackOf` 标出来源。它不撤销已发生的业务动作，也不恢复已撤销的账号权限。
+
+升级前没有输入证明的旧版本可继续查看。遇到 `GRAPH_RELEASE_STALE`、`PRODUCTION_RESOURCES_MOVED` 或 `PRODUCTION_ROLLBACK_REVALIDATION_REQUIRED` 时，先核对当前资源，把目标图保存为新草案，再执行验收和发布。不要使用历史配置推测旧账号授权。
+
+## 追溯执行
+
+使用 `GET /api/v1/lineage?resourceId={标识}` 查询一层关联，标识作为查询参数编码。由 `run:{运行编号}` 可查关联发布、工位运行和任务。沿 `task:{任务编号}` 与 `allocation:{分配编号}` 查看具体主机、检查点接管与结果。失败或结果待核对的记录不能当作交付成功证明。

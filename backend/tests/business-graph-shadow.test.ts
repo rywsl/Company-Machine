@@ -17,7 +17,7 @@ function graphRequests(fetch: (request: Request) => Response | Promise<Response>
 
 async function verifyRelease(
   request: ReturnType<typeof graphRequests>, graph: { nodes: { id: string; type: string }[]; edges: { source: string; target: string }[] },
-  runId: string, activeReleaseId: string,
+  runId: string, activeReleaseId: string, fetch: (request: Request) => Response | Promise<Response>, businessId: string,
 ) {
   const draft = await request("/releases", { graph: { ...graph, edges: [] } });
   expect(draft.status).toBe(201);
@@ -27,6 +27,14 @@ async function verifyRelease(
   });
   const rejected = await request("/releases/" + draft.data.id + "/publish", {});
   expect(rejected).toMatchObject({ status: 409, data: { code: "GRAPH_SHADOW_FAILED" } });
+  const base="http://localhost/api/v1/releases";
+  const release=await (await fetch(new Request(base+"?businessId="+businessId))).json();
+  const managed=await fetch(new Request(base+"/"+draft.data.id+"/publish", {
+    method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({businessId,requestId:"shadow-rejection",
+      expectedRevision:release.baseRevision,expectedResources:release.resourcesDigest}),
+  }));
+  expect(managed.status).toBe(409);
+  expect(await managed.json()).toMatchObject({code:"GRAPH_SHADOW_FAILED",shadow:{issues:draft.data.shadow.issues}});
   const rejectedDirect = await request("", { graph: { ...graph, edges: [] } });
   expect(rejectedDirect).toMatchObject({ status: 409, data: { code: "GRAPH_SHADOW_FAILED" } });
   expect((await request("/releases")).data.activeReleaseId).toBe(activeReleaseId);
@@ -70,7 +78,7 @@ test("local graph publishing replays committed material and blocks a disconnecte
     app.store.claimUnitRun(run.id, target, "sample-operator");
     app.store.completeUnitRun(operator.id, "completed", [record.ref]);
     expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
-    await verifyRelease(request, graph, run.id, activeReleaseId);
+    await verifyRelease(request, graph, run.id, activeReleaseId, app.fetch, system.id);
     expect(app.store.listBusinessRunsWithUnits(system.id)).toHaveLength(1);
     expect(app.store.listBusinessSystemArtifacts(system.id)).toHaveLength(1);
   } finally {
@@ -105,7 +113,7 @@ test("async graph publishing records coverage and keeps replay out of the produc
     const operator = (await store.claimUnitRun(run.id, target, "sample-operator", [record.ref]))!;
     await store.completeUnitRun(operator.id, "completed", [record.ref], undefined, "sample-operator");
     expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
-    await verifyRelease(request, graph, run.id, initial.data.metadata.graphReleaseId as string);
+    await verifyRelease(request, graph, run.id, initial.data.metadata.graphReleaseId as string, app.fetch, system.id);
     const extra = { id: "unsampled-machine", type: "machine" as const };
     await store.createBusinessUnit({ id: extra.id, kind: extra.type, name: "Extra machine", status: "ready", businessSystemId: system.id, projectId: project.id, metadata: {} });
     const uncovered = await request("/releases", { graph: { ...graph, nodes: [...graph.nodes, extra] } });
