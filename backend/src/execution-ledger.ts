@@ -31,7 +31,9 @@ type HostEntry = {host:Host; publicKey:string; tokenHash:string; challenge:strin
 type Row = {body:string};
 const parsed = <T>(row:Row):T => JSON.parse(row.body);
 const token = randomBearerToken;
-const factoryLogin=(grant:Binding)=>grant.action==="harness.login"&&grant.scope==="factory";
+// Factory and Objective selectors are not business space identifiers.
+const outsideBusiness=(grant:Pick<Binding,"action"|"resourceId">)=>grant.action==="harness.login"&&
+  (grant.resourceId.startsWith("login:foreman:")||grant.resourceId.startsWith("login:worker:"));
 const hostKey = (key:string) => "host-" + hash(key).slice(7,39);
 
 const invalid = (value:unknown) => requireExecution(value,"NODE_AUTH_INVALID","节点身份不可用");
@@ -467,7 +469,7 @@ export class ExecutionLedger {
       requireExecution(!["pending","revoked"].includes(entry.host.state)&&input.expectedScope===(entry.host.homeScope??null),
         "BINDING_CONFLICT","主机所属业务空间已变化");
       if(entry.host.homeScope===scope) return entry.host;
-      const grants=(await readGrants(tx.db,hostId)).filter(g=>!factoryLogin(g)&&!g.revoked&&g.expiresAt>tx.now);
+      const grants=(await readGrants(tx.db,hostId)).filter(g=>!outsideBusiness(g)&&!g.revoked&&g.expiresAt>tx.now);
       requireExecution(grants.every(g=>g.shared?g.scope!==scope:g.scope===scope)
         &&!(await activeTasks(tx.db,hostId)).length,
         "BINDING_BUSY","变更所属空间前需要排空任务并撤销冲突授权");
@@ -527,8 +529,8 @@ export class ExecutionLedger {
         requireExecution(host.capability.gpus.some(g=>g.id===deviceId&&supportedGpu(g.backend))&&!grants.some(g=>g.kind==="gpu"&&g.resourceId!==resourceId
           &&!g.revoked&&g.expiresAt>tx.now&&(g.deviceId??g.resourceId)===deviceId),"BINDING_CONFLICT","设备不可用或已绑定");
       }
-      const valid=grants.filter(g=>!factoryLogin(g)&&g.resourceId!==resourceId&&!g.revoked&&g.expiresAt>tx.now);
-      const globalLogin=input.action==="harness.login"&&scope==="factory";
+      const valid=grants.filter(g=>!outsideBusiness(g)&&g.resourceId!==resourceId&&!g.revoked&&g.expiresAt>tx.now);
+      const separateScope=outsideBusiness({action:executionId(input.action),resourceId});
       let home=host.homeScope??valid.find(g=>!g.shared)?.scope;
       if (kind==="service"&&resourceId.startsWith("machine:")) {
         const catalog=tx.db.dialect==="sqlite"?"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='business_units'":
@@ -539,8 +541,8 @@ export class ExecutionLedger {
           if (row&&!home&&input.shared!==true) home=row.business_system_id;
         }
       }
-      const shared=!globalLogin&&(!!(input.shared??existing?.shared)||!!home&&home!==scope);
-      if (!home&&!shared&&!globalLogin) home=scope;
+      const shared=!separateScope&&(!!(input.shared??existing?.shared)||!!home&&home!==scope);
+      if (!home&&!shared&&!separateScope) home=scope;
       const running=await activeTasks(tx.db,hostId);
       if (home&&!host.homeScope) {
         requireExecution(!running.some(task=>task.spec.scope!==home&&!task.spec.requirements.bindings.length),
@@ -551,7 +553,7 @@ export class ExecutionLedger {
       // Revocation prevents future access, but does not release a running
       // process or a held reservation in the previous shared space.
       const occupied=running.filter(task=>task.spec.requirements.bindings.length).map(task=>task.spec.scope);
-      const additional=new Set([...valid.map(g=>g.scope),...occupied,...(globalLogin?[]:[scope])].filter(id=>id!==home));
+      const additional=new Set([...valid.map(g=>g.scope),...occupied,...(separateScope?[]:[scope])].filter(id=>id!==home));
       requireExecution(additional.size<=1,"EXECUTION_SHARED_SCOPE","主机已有其他有效共享范围");
       requireExecution(kind!=="browser"&&kind!=="gpu" || (input.limit??1)===1);
       const reservationVersions=reservation?approveReservation(host,valid,scope,reservation):undefined;

@@ -107,6 +107,10 @@ bun --no-env-file tools/execution-node.ts activate $manager $release $digest
   "login:operator:reader": {
     "enabled": true, "hostId": "control-a", "scope": "business-01",
     "runtime": "codex", "baseUrl": "", "revision": "approval-2"
+  },
+  "login:worker:Agent:text-worker@1": {
+    "enabled": true, "hostId": "control-a", "scope": "objective-101",
+    "runtime": "claude", "baseUrl": "", "revision": "approval-3"
   }
 }
 ```
@@ -114,6 +118,8 @@ bun --no-env-file tools/execution-node.ts activate $manager $release $digest
 从 `GET /api/v1/hosts` 的目标主机 `capability.ownerResources` 中取得对应资源。管理员将原样的 `resourceId`、`ownerVersion`、`scope` 和 `action: "harness.login"` 连同 `kind: "harness"`、`hostId`、`limit` 和过期时间 `expiresAt` 提交至 `POST /api/v1/resource-bindings`。厂长全局登录仅限 `factory`，Operator 只能使用指定业务。普通容量文件和独立执行节点不提供这项权限。
 
 变更账号时先将对应项改为 `"enabled": false` 并撤销管理端授权。完成本机登录后更换 `revision` 标识，再按新的 `ownerVersion` 和当前绑定版本重新授权。请勿向其他主机复制原生登录目录。此机制核对的是本机使用许可，不能判断第三方登录是否已过期。
+
+Objective 使用 Registry 原生 Worker 时，`login:worker:` 后填写包含版本的完整 Agent 键。将 `scope` 设为实际 Objective ID，`runtime` 填写对应的原生运行时，`baseUrl` 固定为空字符串。更换 Objective、Agent 版本或运行时需要重新授权。这项许可不能用于其他目标、厂长或 Operator，也不占用主机的业务共享名额。
 
 ## 让 Bun Machine 保存长期计算的进度
 

@@ -113,6 +113,8 @@
 30. `browser.operator` 与 `browser.check` 分别授权。前者始终核对活动工位、任务尝试、发布和设备本机登记，提交动作另验外部操作领取。Git 拉取或推送须核对当前连接，推送前再次核对目标和生效中的副作用领取。开放写入前由节点主动续约并复核本机许可。设备不得通过普通健康检查接口提交浏览器表单或执行 Git 同步。
 31. HA 控制面的本机 Harness 登录通过独立的 `MAO_NODE_RESOURCES` 文件登记。设备仅公开资源 ID、范围、动作 `harness.login` 和策略摘要。登录原文与配置地址不得写入能力清单。远程节点不能登记该动作。管理员对报告的版本签发绑定后，消费方在同一事务内锁定主机与授权，核对控制面代次、主机、时效、角色、配置 ID、运行时、地址和当前文件。厂长全局登录只允许 `factory`，不占业务委托名额。Operator 登录只接受具体业务范围。主机排空、文件失效或绑定撤销后，拒绝新的登录使用。
 
+32. 原生 Registry Worker 使用 `login:worker:<agent_key>` 选择器和具体 Objective 范围，地址必须为空，运行时与包含版本的 Agent 键必须精确匹配。禁止复用 `factory` 范围或使用其他角色的登录。Objective ID 不参与主机业务空间名额计算。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
@@ -127,6 +129,7 @@
 
 - 验收：`backend/tests/execution-plane.test.ts#embedded and standalone nodes validate capacity files without importing delegated owner logins`
 - 验收：`backend/tests/execution-plane.test.ts#HA native logins require matching host policy, local identity and a live administrator binding`
+- 验收：`backend/tests/execution-plane.test.ts#Registry worker login is pinned to its Objective, Agent key and native runtime`
 
 - 验收：`backend/tests/execution-plane.test.ts#both Machine entrypoints recheck completed allocations and atomically apply business state and receipts`
 

@@ -16,12 +16,13 @@ export function nativeHarnessApprovals(file:string|undefined,hostId:string,profi
     if(!record(entries)||Object.keys(entries).length>128)return [];
     const permissions:OwnerResource[]=[];
     for(const [resourceId,entry] of Object.entries(entries)) {
-      const role=resourceId.startsWith("login:foreman:")?"foreman":resourceId.startsWith("login:operator:")?"operator":undefined;
+      const role=/^login:(foreman|operator|worker):/.exec(resourceId)?.[1];
       if(!role||!idPattern.test(resourceId)||!idPattern.test(resourceId.slice(("login:"+role+":").length)))continue;
+      if(role==="worker"&&!/^login:worker:Agent:[^@]+@[^@]+$/.test(resourceId))continue;
       if(!record(entry)||Object.keys(entry).length!==6||entry.enabled!==true||entry.hostId!==hostId||
         typeof entry.runtime!=="string"||!idPattern.test(entry.runtime)||typeof entry.scope!=="string"||!idPattern.test(entry.scope)||
         typeof entry.revision!=="string"||!idPattern.test(entry.revision)||typeof entry.baseUrl!=="string"||
-        (role==="foreman")!==(entry.scope==="factory"))continue;
+        (role==="foreman")!==(entry.scope==="factory")||role==="worker"&&entry.baseUrl!=="")continue;
       if(entry.baseUrl) {
         const url=URL.parse(entry.baseUrl);
         if(!url||!["https:","http:"].includes(url.protocol)||url.username||url.password||url.search||url.hash)continue;

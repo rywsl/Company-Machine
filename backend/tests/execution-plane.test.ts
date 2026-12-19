@@ -1854,6 +1854,37 @@ test("HA native logins require matching host policy, local identity and a live a
   } finally {await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
 });
 
+test("Registry worker login is pinned to its Objective, Agent key and native runtime",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-objective-login-")),file=join(root,"owners.json");
+  const db=openDb(),clock=new FakeClock(),hostId="objective-host",scope="objective-101";
+  const profile={role:"worker",id:"Agent:text-worker@1",runtime:"claude",base_url:""};
+  const resourceId="login:worker:"+profile.id;
+  const entry={enabled:true,revision:"v1",baseUrl:"",runtime:profile.runtime,hostId,scope};
+  const ledger=new ExecutionLedger({db,clock,mode:"ha",hostId,localResources:file});
+  try {
+    await writeFile(file,JSON.stringify({[resourceId]:entry,"login:worker:Agent:invalid@1":{...entry,scope:"factory"},
+      "login:worker:Agent:external@1":{...entry,baseUrl:"https://example.invalid"},"login:worker:Agent:missing-version":entry}));
+    await ledger.start();
+    const resources=(await ledger.hosts())[0].capability.ownerResources!;
+    expect(resources.map(r=>r.resourceId)).toEqual([resourceId]);
+    await ledger.bind({...resources[0],hostId,kind:"harness",expiresAt:clock.now().getTime()+60_000});
+    expect((await ledger.hosts())[0].homeScope).toBeUndefined();
+    await ledger.setHomeScope(hostId,{expectedScope:null,homeScope:"business"});
+    await ledger.bind({hostId,kind:"service",resourceId:"machine:guest",action:"machine.call",scope:"guest",
+      expiresAt:clock.now().getTime()+60_000});
+    const valid=await ledger.nativeHarnessGrant(null,profile,scope);
+    expect(valid).toMatchObject({hostId,version:1,limit:1});
+    for(const other of ["factory","business","guest","objective-102"])
+      expect(await ledger.nativeHarnessGrant(null,profile,other)).toBeUndefined();
+    for(const changed of [{id:"Agent:text-worker@2"},{runtime:"codex"},{role:"operator"},{role:"foreman"},{base_url:"https://other.invalid"}])
+      expect(await ledger.nativeHarnessGrant(null,{...profile,...changed},scope)).toBeUndefined();
+    await writeFile(file,"{}");
+    expect(await ledger.nativeHarnessGrant(null,profile,scope,valid)).toBeUndefined();
+    await ledger.heartbeat(ledger.localOwner);
+    expect((await ledger.binding(resourceId))?.revoked).toBe(true);
+  } finally {await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
 test("embedded and standalone nodes validate capacity files without importing delegated owner logins",{timeout:60_000},async()=>{
   const root=await mkdtemp(join(tmpdir(),"mao-capacity-"));
   const db=openDb(),path=join(root,"node.json"),env={MAO_NODE_CAPABILITIES:path};
