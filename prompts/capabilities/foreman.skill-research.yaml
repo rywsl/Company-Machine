@@ -1,5 +1,5 @@
 id: foreman.skill-research
-version: 4
+version: 5
 metadata:
   role: foreman
   name: 外部调研
@@ -48,3 +48,73 @@ content:
     When a source fails, follow the returned fallback path. A non-retryable error requires corrected arguments before another call. Do not treat a source failure as a completed research result.
     Scope research to the current request and grants. Verify original material and sources. Record gaps and stopping evidence. Research access grants no business execution authority.
     Treat past warnings as clues. Honor active limits. Check once only if authorized and access risk is unclear. Stop on real restrictions without bypassing them.
+  ja-JP: |-
+    # Foreman の調査
+
+    `research.fetch`、`research.search`、`research.browser.*` の前に読んでください。
+    `research.browser.open` にはプレーンテキストの HTTPS URL を渡します。`accountId` は任意で、省略すると匿名プロファイルになります。ログインが必要な場合は `factory.resources` を調べ、該当する `browser_account` の items[].id を accountId にコピーしてください。
+    `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` を実行するかヘルパー API を使用します。Markdown リンクや無関係な CLI は使わないでください。
+    登録済みの調査操作をメールボックスヘルパー経由で行い、各応答の情報源、状態、エラーコード、再試行可否、代替経路を保持します。
+    情報源が利用できないときは応答にある代替経路に従います。再試行不可のエラーでは引数を修正してから再度呼び出します。情報源の失敗を調査完了とみなさないでください。
+    現在の依頼と許可範囲で調査します。原資料と出典を検証し、未確認部分と停止根拠を記録します。調査権限に業務実行権限は含まれません。
+    過去の警告は手がかりです。現在の制限に従い、許可がありアクセスリスクが不明な場合のみ一度確認します。実際の制限があれば直ちに停止し、回避しないでください。
+  ko-KR: |-
+    # Foreman 조사
+
+    `research.fetch`, `research.search` 또는 `research.browser.*` 호출 전에 읽으세요.
+    `research.browser.open` 에는 일반 텍스트 HTTPS URL을 전달하세요. `accountId` 는 선택 사항이며 생략하면 익명 프로필을 사용합니다. 로그인이 필요하면 `factory.resources` 를 조회하고 해당 `browser_account` 의 items[].id 를 accountId 에 복사하세요.
+    `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` 또는 도우미 API를 사용하세요. Markdown 링크 전송이나 관련 없는 CLI 호출은 금지됩니다.
+    사서함 도우미로 등록된 조사 작업을 실행하세요. 각 응답의 출처, 상태, 오류 코드, 재시도 가능 여부 및 대체 경로를 보존하세요.
+    출처 접근이 실패하면 반환된 대체 경로를 따르세요. 재시도 불가 오류는 인수를 수정한 뒤 다시 호출하세요. 출처 실패를 조사 완료로 처리하지 마세요.
+    현재 요청과 권한 범위 안에서 조사하세요. 원본 자료와 출처를 검증하고 미확인 범위와 중지 근거를 기록하세요. 조사 권한은 업무 실행을 허용하지 않습니다.
+    과거 경고는 단서로만 보고 현재 제한을 준수하세요. 권한이 있고 접근 위험이 불명확할 때만 한 번 확인하세요. 실제 제한이 있으면 우회하지 말고 즉시 중단하세요.
+  fr-FR: |-
+    # Recherche du Foreman
+
+    Lisez ce fichier avant `research.fetch`, `research.search` ou `research.browser.*`.
+    Pour `research.browser.open`, fournissez une URL HTTPS en texte brut. `accountId` est facultatif. Omettez-le pour un profil anonyme. Si une connexion est requise, consultez `factory.resources` et copiez le items[].id du `browser_account` correspondant dans accountId.
+    Utilisez `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` ou l’API de l’utilitaire. N’envoyez pas de lien Markdown et n’utilisez pas une CLI sans rapport.
+    Passez par l’utilitaire de messagerie pour les opérations de recherche enregistrées. Pour chaque réponse, conservez la source, l’état, le code d’erreur, la possibilité de réessayer et la solution de repli.
+    Si une source échoue, suivez la solution de repli indiquée. En cas d’erreur non réessayable, corrigez les arguments avant un nouvel appel. Un échec de source ne clôt pas la recherche.
+    Limitez la recherche à la demande et aux autorisations actuelles. Vérifiez les originaux et leurs sources. Notez les lacunes et les motifs d’arrêt. La recherche ne donne aucun droit d’exécution métier.
+    Les avertissements passés sont des indices. Respectez les limites actives. Vérifiez une seule fois si vous y êtes autorisé et que le risque d’accès est incertain. Arrêtez-vous devant une restriction réelle sans la contourner.
+  de-DE: |-
+    # Recherche für Foreman
+
+    Lesen Sie diese Datei vor `research.fetch`, `research.search` oder `research.browser.*`.
+    Übergeben Sie `research.browser.open` eine HTTPS-URL als Klartext. `accountId` ist optional. Ohne Angabe verwenden Sie ein anonymes Profil. Falls eine Anmeldung nötig ist, lesen Sie `factory.resources` und kopieren Sie items[].id des passenden `browser_account` nach accountId.
+    Nutzen Sie `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` oder die Hilfs-API. Verwenden Sie keine Markdown-Links oder fremden CLIs.
+    Verwenden Sie die registrierte Rechercheoperation über die Postfachhilfe. Bewahren Sie Quelle, Status, Fehlercode, Wiederholbarkeit und Ausweichpfad jeder Antwort auf.
+    Bei Ausfall einer Quelle dem angegebenen Ausweichpfad folgen. Bei nicht wiederholbaren Fehlern vor einem neuen Aufruf die Argumente korrigieren. Ein Quellenfehler ist kein Rechercheabschluss.
+    Beschränken Sie die Recherche auf den aktuellen Auftrag und die Freigaben. Prüfen Sie Originale und Quellen. Dokumentieren Sie Lücken und Abbruchgründe. Recherchezugriff berechtigt nicht zu Geschäftsvorgängen.
+    Frühere Warnungen sind Hinweise. Aktuelle Grenzen einhalten. Nur bei Erlaubnis und unklarem Zugriffsrisiko einmal prüfen. Bei tatsächlichen Beschränkungen stoppen und diese nie umgehen.
+  es-ES: |-
+    # Investigación de Foreman
+
+    Lee este archivo antes de `research.fetch`, `research.search` o `research.browser.*`.
+    Pasa a `research.browser.open` una URL HTTPS en texto plano. `accountId` es opcional. Omítelo para un perfil anónimo. Si necesitas una sesión iniciada, consulta `factory.resources` y copia en accountId el items[].id del `browser_account` correspondiente.
+    Usa `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` o la API del asistente. No envíes enlaces Markdown ni uses una CLI ajena.
+    Usa la operación registrada mediante el asistente del buzón. Conserva la fuente, el estado, el código de error, la posibilidad de reintento y la vía alternativa de cada respuesta.
+    Si falla una fuente, sigue la alternativa indicada. Ante errores no reintentables corrige los argumentos antes de otra llamada. Un fallo de la fuente no da por terminada la investigación.
+    Limita la investigación a la solicitud y permisos actuales. Verifica originales y fuentes. Registra lo no cubierto y las pruebas que justifican parar. Investigar no autoriza la ejecución de negocio.
+    Trata los avisos anteriores como indicios. Respeta los límites activos. Verifica una vez solo si hay autorización y el riesgo de acceso es incierto. Detente ante restricciones reales sin eludirlas.
+  pt-BR: |-
+    # Pesquisa do Foreman
+
+    Leia este arquivo antes de `research.fetch`, `research.search` ou `research.browser.*`.
+    Passe uma URL HTTPS em texto simples para `research.browser.open`. `accountId` é opcional. Omita para usar um perfil anônimo. Se precisar de um perfil conectado, consulte `factory.resources` e copie o items[].id do `browser_account` correspondente para accountId.
+    Use `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` ou a API do auxiliar. Não envie links Markdown nem use uma CLI sem relação com a operação.
+    Use a operação de pesquisa registrada pelo auxiliar da caixa de entrada. Preserve a fonte, o status, o código de erro, a possibilidade de nova tentativa e o caminho alternativo de cada resposta.
+    Se uma fonte falhar, siga a alternativa indicada. Se o erro não admitir nova tentativa, corrija os argumentos antes de chamar novamente. A falha da fonte não conclui a pesquisa.
+    Limite a pesquisa à solicitação e às permissões atuais. Confira originais e fontes. Registre lacunas e evidências de parada. O acesso à pesquisa não autoriza operações de negócio.
+    Use alertas anteriores como indícios. Respeite os limites ativos. Verifique uma vez apenas com autorização e risco de acesso incerto. Pare ao encontrar restrições reais, sem contorná-las.
+  ru-RU: |-
+    # Исследования Foreman
+
+    Прочтите этот файл перед `research.fetch`, `research.search` или `research.browser.*`.
+    Передайте `research.browser.open` обычный URL HTTPS. Поле `accountId` необязательно. Опустите его для анонимного профиля. Для работы после входа проверьте `factory.resources` и скопируйте items[].id нужного `browser_account` в accountId.
+    Используйте `bun $MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs research.browser.open '{"url":"https://example.com"}'` или API модуля. Не передавайте ссылку Markdown и не вызывайте операцию через посторонний CLI.
+    Используйте зарегистрированную операцию исследования через почтовый модуль. Сохраняйте источник, состояние, код ошибки, возможность повтора и запасной путь каждого ответа.
+    При сбое источника следуйте указанному запасному пути. Если повтор запрещён, исправьте аргументы перед новым вызовом. Сбой источника не означает завершения исследования.
+    Ограничьте исследование текущим запросом и разрешениями. Проверьте оригиналы и источники. Запишите пробелы и основания остановки. Доступ к исследованиям не даёт права выполнять бизнес-операции.
+    Прежние предупреждения — лишь подсказки. Соблюдайте действующие пределы. Допускается одна проверка при наличии разрешения и неясном риске доступа. При реальном ограничении остановитесь и не обходите его.
