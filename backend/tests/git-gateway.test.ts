@@ -106,6 +106,127 @@ test("gitlinks and LFS pointers survive type changes, sparse edits and isolated 
   } finally {await close();}
 });
 
+const readExternal=async(gateway:Awaited<ReturnType<typeof fixture>>["gateway"],body:Record<string,unknown>,admin=true)=>
+  (await gateway.handle(new Request("http://localhost/api/v1/git/reference-read",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({repoId:"orders",requestId:randomUuid(),...body})}),admin))!;
+
+test("submodule reads require a live grant for the pinned parent, branch, action and business",{timeout:180_000},async()=>{
+  if(!Bun.which("git"))return;
+  const f=await fixture(async()=>{throw Error("no implicit external network");}),{send,gateway,db,blob,ledger,close}=f;
+  try {
+    const {resourceId,path,child,revisionId}=await referencedProject(f);
+    const source={resourceId,path,revisionId,scope:"orders"};
+    const request={...source,action:"git.submodule.read",oid:child,targetRepoId:"library",targetBranch:"main"};
+    const approved={...request,expectedVersion:1};
+    const read={...approved,file:"a.txt",requestId:"read-file"};
+    expect((await send("reference",source)).result).toEqual({action:request.action,oid:child,version:0,grant:null});
+    expect((await send("reference-grant",{...request,expectedVersion:0},false)).status).toBe(403);
+    expect((await send("reference-resolve",approved)).code).toBe("GIT_REFERENCE_FORBIDDEN");
+    expect((await send("reference-grant",{...request,expectedVersion:0,url:"https://example.invalid"})).code).toBe("GIT_REFERENCE_INVALID");
+    expect((await send("reference-grant",{...request,expectedVersion:0})).result.version).toBe(1);
+    expect((await send("reference-grant",{...request,expectedVersion:0})).code).toBe("GIT_REFERENCE_FORBIDDEN");
+    expect((await send("reference-read",read)).code).toBe("GIT_REFERENCE_UNRESOLVED");
+    const resolve={...approved,requestId:"resolve-child"};
+    const resolved=await send("reference-resolve",resolve);
+    expect(resolved).toMatchObject({status:200,result:{kind:"tree",version:1},files:{"a.txt":{size:7},"b.txt":{size:6}}});
+    expect((await send("reference-resolve",resolve)).replay).toBe(true);
+    for(const override of [{scope:"another"},{targetRepoId:"another"},{targetBranch:"other"},{targetTracking:true},
+      {expectedVersion:0},{resourceId:"project:other"},{path:"asset.bin"},{action:"git.push"},{oid:"0".repeat(40)}])
+      expect((await send("reference-resolve",{...approved,...override})).code).toBe("GIT_REFERENCE_FORBIDDEN");
+    expect((await readExternal(gateway,read,false)).status).toBe(403);
+    expect(await (await readExternal(gateway,read)).text()).toBe("private");
+    expect(await (await readExternal(gateway,{...read,requestId:"read-second",file:"b.txt"})).text()).toBe("second");
+    expect((await send("reference-read",{...read,file:"../a.txt"})).code).toBe("GIT_REFERENCE_INVALID");
+    expect((await send("reference-read",{...read,file:"missing.txt"})).code).toBe("GIT_REFERENCE_FORBIDDEN");
+    expect((await send("reference-revoke",{...source,expectedVersion:1})).result.version).toBe(2);
+    expect((await send("reference-read",read)).code).toBe("GIT_REFERENCE_FORBIDDEN");
+    expect((await send("reference-resolve",resolve)).code).toBe("GIT_REFERENCE_FORBIDDEN");
+    await send("repositories",{repoId:"empty"});
+    const empty=await loadRepository(db,"empty");
+    await GitProjection.with(blob,empty,async git=>{
+      const oid=await git.exportRevision(new Map([["other.txt",Buffer.from("different")]]),"unrelated",[],new Map());
+      await git.run(["update-ref","refs/heads/main",oid]);
+      await gateway.publish(empty,await git.snapshot("push"),"git.receive",randomUuid(),"administrator",async()=>{});
+    });
+    const other={...request,targetRepoId:"empty"};
+    expect((await send("reference-grant",{...other,expectedVersion:2})).result.version).toBe(3);
+    expect((await send("reference-resolve",{...other,expectedVersion:3})).code).toBe("GIT_REFERENCE_FORBIDDEN");
+    expect((await send("reference-grant",{...request,expectedVersion:3})).result.version).toBe(4);
+    const epoch=(await ledger.status()).epoch;
+    await ledger.freeze(epoch);
+    await ledger.activateNewAuthority(epoch,{oldWriterIsolated:true,continuityVerified:true});
+    const next=await createGitGateway(db,blob,f.secret,f.root,new CommandLedger(db),f.resources);
+    expect((await readExternal(next,{...read,expectedVersion:4})).status).toBe(400);
+    expect(await (await readExternal(next,{...read,expectedVersion:4})).json()).toEqual({code:"GIT_REFERENCE_FORBIDDEN"});
+  }finally{await close();}
+});
+
+test("LFS reads reuse only verified objects for the active target connection and explicit origin policy",{timeout:120_000},async()=>{
+  if(!Bun.which("git"))return;
+  const payload=Buffer.alloc(8*1024*1024+123).fill(65);
+  const size=payload.length,oid=createHash("sha256").update(payload).digest("hex");
+  const bytes=Buffer.from("version https://git-lfs.github.com/spec/v1\noid sha256:"+oid+"\nsize "+size+"\n");
+  const calls:string[]=[];
+  const f=await fixture(async url=>{
+    calls.push(url);
+    if(url==="https://objects.invalid/team/lfs.git/info/lfs/objects/batch")
+      return Response.json({objects:[{oid,size,actions:{download:{href:"https://objects.invalid/objects/"+oid}}}]});
+    if(url==="https://objects.invalid/objects/"+oid)return new Response(payload);
+    throw Error("unexpected network");
+  });
+  const {send,gateway,resources,blob,close}=f;
+  try {
+    await send("repositories");
+    const resourceId="project:parent",path="asset.bin";
+    const workspace=(await resources.checkout({requestId:randomUuid(),resourceId})).result;
+    const {revisionId}=(await resources.write({requestId:randomUuid(),workspaceId:workspace.workspaceId,expectedDraft:null,
+      submit:true,changes:{[path]:bytes.toString(),".lfsconfig":"[lfs]\nurl = https://unregistered.invalid\n"}})).result;
+    await send("export",{resourceId,revisionId,expectedOid:null});
+    await send("repositories",{repoId:"objects"});
+    const connection={repoId:"objects",login:"public",url:"https://objects.invalid/team/lfs.git"};
+    const targetConnectionId=(await send("connect",connection)).result.connectionId;
+    const source={resourceId,revisionId,path,scope:"accounting"};
+    const request={...source,oid,action:"git.lfs.read",targetRepoId:"objects",targetConnectionId};
+    expect((await send("reference",source)).result).toMatchObject({oid,size,action:request.action});
+    expect((await send("reference-grant",{...request,expectedVersion:0,downloadOrigins:["https://cdn.invalid"]})).result.version).toBe(1);
+    expect((await send("reference",source)).result.grant.downloadOrigins).toEqual(["https://cdn.invalid"]);
+    const approved={...request,expectedVersion:1};
+    expect((await send("reference-resolve",{...approved,downloadOrigins:["https://another.invalid"]})).code).toBe("GIT_REFERENCE_INVALID");
+    await blob.put(payload);
+    expect((await send("reference-read",approved)).code).toBe("GIT_REFERENCE_UNRESOLVED");
+    expect(calls).toHaveLength(0);
+    const resolved=await send("reference-resolve",approved);
+    expect(resolved).toMatchObject({result:{kind:"lfs",digest:"sha256:"+oid,size}});
+    expect(Buffer.from(await (await readExternal(gateway,approved)).arrayBuffer()).equals(payload)).toBe(true);
+    expect((await send("reference-resolve",approved)).result).toEqual(resolved.result);
+    expect(calls).toHaveLength(2);
+    expect((await resources.files(revisionId)).get(path)).toEqual(new Uint8Array(bytes));
+    const rotated=(await send("connect",connection)).result.connectionId;
+    expect((await send("reference-read",approved)).code).toBe("GIT_REFERENCE_FORBIDDEN");
+    expect((await send("reference-read",{...approved,targetConnectionId:rotated})).code).toBe("GIT_REFERENCE_FORBIDDEN");
+    expect((await send("reference-grant",{...approved,targetConnectionId:rotated})).result.version).toBe(2);
+    const second={...approved,expectedVersion:2,targetConnectionId:rotated};
+    expect((await send("reference-read",second)).code).toBe("GIT_REFERENCE_UNRESOLVED");
+    expect((await send("reference-resolve",second)).result.digest).toBe("sha256:"+oid);
+    expect(calls).toHaveLength(4);
+    const active=(await readExternal(gateway,second)).body!.getReader();
+    const first=await active.read();
+    expect(first.done).toBe(false);
+    await send("reference-revoke",{...source,expectedVersion:2});
+    let received=first.value!.length;
+    const consume=async()=>{
+      for(;;){
+        const chunk=await active.read();
+        if(chunk.done)return;
+        received+=chunk.value.length;
+      }
+    };
+    await expect(consume()).rejects.toHaveProperty("code","GIT_REFERENCE_FORBIDDEN");
+    expect(received).toBeLessThan(payload.length);
+    expect((await send("reference-read",second)).code).toBe("GIT_REFERENCE_FORBIDDEN");
+  }finally{await close();}
+});
+
 test("Git repository grants are independently scoped, revocable and separate from remote vault bindings",async()=>{
   const {send,db,vault,gateway,close}=await fixture();
   try {

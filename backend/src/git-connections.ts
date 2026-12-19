@@ -71,18 +71,43 @@ export class GitConnections {
     return repo;
   }
 
+  private async httpAuthorization(id:string,remote:Connection) {
+    const token=remote.auth ? await this.authorization.access(id,remote) : remote.secretRef && await this.secret.get(remote.secretRef);
+    if(!token)return forbidden();
+    const account=remote.login==="github-app"?"x-access-token":remote.login==="gitlab-oauth"?"oauth2":remote.account;
+    return "Basic "+Buffer.from(account+":"+token).toString("base64");
+  }
+
   private async environment(id:string,remote:Connection):Promise<GitEnv> {
     const env:GitEnv={};
     if(remote.login==="token" || remote.auth) {
-      const token=remote.auth ? await this.authorization.access(id,remote) : remote.secretRef && await this.secret.get(remote.secretRef);
-      if(!token)forbidden();
-      const account=remote.login==="github-app"?"x-access-token":remote.login==="gitlab-oauth"?"oauth2":remote.account;
       env.GIT_CONFIG_COUNT="1";
       env.GIT_CONFIG_KEY_0="http."+remote.url+".extraheader";
-      env.GIT_CONFIG_VALUE_0="Authorization: Basic "+Buffer.from(account+":"+token).toString("base64");
+      env.GIT_CONFIG_VALUE_0="Authorization: "+await this.httpAuthorization(id,remote);
     }
     if(remote.login==="manager"||remote.login==="ssh-agent")return hostGitEnv(remote.login,remote.account);
     return env;
+  }
+
+  // Use only the repository's own HTTPS connection. A paired workstation's
+  // credential manager, SSH agent and deploy keys never authorize an LFS origin.
+  async lfsBatch(target:Repository,pointer:{oid:string;size:number},authorize:()=>Promise<void>) {
+    const expected=target.remote;
+    if(!expected || expected.hostBinding || !["public","token","github-app","gitlab-oauth"].includes(expected.login))
+      return forbidden();
+    await authorize();
+    const current=await this.check(this.gateway.db,await loadRepository(this.gateway.db,target.id),expected);
+    const remote=current.remote!;
+    const repo=parseRemote(remote.url,remote.login,remote.account);
+    if(remote.hostBinding || remote.login!==expected.login || repo!==expected.url || remote.account!==expected.account)return forbidden();
+    const endpoint=repo+(repo.endsWith(".git")?"":".git")+"/info/lfs/objects/batch";
+    const headers=new Headers({accept:"application/vnd.git-lfs+json","content-type":"application/vnd.git-lfs+json"});
+    if(remote.login!=="public")headers.set("authorization",await this.httpAuthorization(target.id,remote));
+    await authorize();
+    await this.check(this.gateway.db,await loadRepository(this.gateway.db,target.id),remote);
+    const request=this.gateway.http??((url:string,init:RequestInit)=>fetch(url,init));
+    return request(endpoint,{method:"POST",headers,redirect:"error",credentials:"omit",signal:AbortSignal.timeout(30_000),
+      body:JSON.stringify({operation:"download",transfers:["basic"],objects:[{oid:pointer.oid,size:pointer.size}],hash_algo:"sha256"})});
   }
 
   private async configure(repo:Repository,requestId:string,data:Input,origin:string,disconnect=false) {

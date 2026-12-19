@@ -62,6 +62,13 @@ export async function collectManagementRoots(db:Database,reader:Reader,auditing=
   if(known.has("management_git_mappings")) {
     for(const row of db.query("SELECT DISTINCT tree_digest FROM management_git_mappings").all())trees.add(row.tree_digest);
   }
+  if(known.has("management_git_reference_objects")) {
+    for(const row of db.query("SELECT kind,digest,size_bytes FROM management_git_reference_objects").all()) {
+      if(row.kind==="tree"&&Number(row.size_bytes)===0)trees.add(row.digest);
+      else if(row.kind==="lfs")roots.keep("git-reference",row.digest,true,Number(row.size_bytes));
+      else roots.issue("invalid_git_reference");
+    }
+  }
   for(const root of trees) {
     roots.keep("revision",root);
     try {

@@ -27,6 +27,11 @@
 - 实现：`backend/src/management-resources.ts#openWorkspace`
 - 实现：`backend/src/git-projection.ts#GitProjection`
 - 实现：`backend/src/git-connections.ts#GitConnections`
+- 实现：`backend/src/git-references.ts#gitReference`
+- 实现：`backend/src/git-lfs.ts#parseGitLfsPointer`
+- 实现：`backend/src/git-lfs.ts#gitLfsOrigins`
+- 实现：`backend/src/git-lfs.ts#resolveGitLfs`
+- 实现：`backend/src/management-retention.ts#collectManagementRoots`
 - 实现：`backend/src/git-authorization.ts#GitAuthorization`
 - 实现：`backend/src/git-promotion.ts#promoteGitCandidate`
 - 实现：`backend/src/git-delivery.ts#deliverGitPush`
@@ -74,6 +79,8 @@ Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管
 - `connect` 使用 `url`、`account`、`login`、`ttlSeconds`、`write`、`autoFetchMinutes` 及按需的 `token`。支持 HTTPS 的 `public`、`token`、`manager` 和 SSH 的 `ssh-agent`。本机登录限制在登记它的控制面主机，按仓库路径匹配，SSH 必须已信任远端。令牌仅存在于保险箱，登录过期后需要重新授权。`disconnect` 取消对应连接。
 - 使用配对主机时，`repositories` 的 `hostBindings` 只列当前仓库在线且授权有效的选项。`connect` 额外指定 `hostBinding` 的 `resourceId`、`scope`、`expectedVersion` 和 `branch`。支持 `manager`、`ssh-agent` 和 `deploy-key`。主机策略、中心授权、仓库连接必须同时允许同一动作。拉取授权只允许单分支跟踪，推送授权只允许该分支的核对与受控快进，不能用来自动拉取。主机从本机策略构造 Git 参数，逐次核对目标摘要与授权版本。旧的 `git.read` 保持只读引用检查。
 - `deploy-key` 仅限已授权的配对主机。主机所有者在 `git.json` 中给出 SSH 远端和账号，在节点目录的 `git-keys/<repoId>.key` 登记专用私钥。管理端只接收授权选择信息和目标摘要，不接受路径、密钥、账号或地址。换钥改变授权版本，同一节点用相同私钥登记不同仓库时停用冲突的授权。SSH 使用严格主机身份校验，禁用 Agent 回退和转发。
+- `reference`、`reference-grant`、`reference-revoke`、`reference-resolve`、`reference-read` 仅由管理员调用。只读委托限定已映射的父仓、资源修订、路径、业务范围、动作、指针、目标仓库和分支或连接。每次访问复核当前管理代次、有效期、授权版本和实际目标。撤销、换绑、恢复后旧委托不能使用已解析对象。缓存按委托版本和目标隔离，不允许凭裸摘要取回。私有解析结果独立计入备份与血缘，不回填父树或分享包。
+- `git.submodule.read` 仅允许从独立登记仓库的指定分支读取可达的固定提交，不递归。分支头变化后重新核验可达性。`git.lfs.read` 只接受规范 v1 基本指针，从目标仓库自身的 HTTPS 连接请求 Batch。默认只允许同源下载，额外 HTTPS 来源由管理员逐项登记在该委托上。下载不继承仓库凭据，同源动作可另给 Authorization，跨源下载不转发认证头。拒绝重定向，校验对象大小和 SHA-256 后才能登记。普通 Git 命令保持禁用自动展开，未提供对外 LFS 上传服务。
 - 主机受托传输按 512 KiB 分块，整包限 128 MiB，按 SHA-256 校验，双方在独立临时仓库校验可达历史。推送前先暂存所选分支可达对象，最后一步单独关联生效中的 `git.push` 领取、仓库连接、目标与预期引用。主机重新查询远端并检查快进，网络调用前再次续验。登录取消、主机撤销、授权变更、目标不符或断线均禁止改用其他登录。推送回执丢失进入待核对状态，重连后通过原目标的查询结果核对。
 - `login=github-app` 仅接受 github.com HTTPS 仓库，`account` 为仓库所有者。提供 `clientId`、数字 `installationId`、数字 `repositoryId` 和 RSA PEM `privateKey`。通过 `authorize` 或首次访问换取单仓库安装令牌，核对完整仓库名、仓库编号及内容权限。只允许附加只读元数据权限。
 - `login=gitlab-oauth` 使用 GitLab 公共 OAuth 应用、账号用户名和 `clientId`。浏览器发起 `connect` 后保留 HttpOnly Cookie，打开响应的 `authorizeUrl`。回调地址固定为当前管理入口的 `/git/oauth/<repo>/callback`。回调在十分钟内匹配浏览器、一次性状态和 PKCE 后，核对账号及 `read_user` 和所需的仓库读取或写入范围。
@@ -127,6 +134,13 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/host-git.test.ts#paired Git host transfers only the approved branch and reconciles a lost push reply after reconnect`
 - 验收：`backend/tests/host-git.test.ts#Deploy Key registration stays local and rotation or cross-repository reuse revokes the approval`
 - 验收：`backend/tests/git-gateway.test.ts#gitlinks and LFS pointers survive type changes, sparse edits and isolated Git history export`
+- 验收：`backend/tests/git-gateway.test.ts#submodule reads require a live grant for the pinned parent, branch, action and business`
+- 验收：`backend/tests/git-gateway.test.ts#LFS reads reuse only verified objects for the active target connection and explicit origin policy`
+- 验收：`backend/tests/git-lfs.test.ts#LFS recognizes only canonical pointers and exact HTTPS origins`
+- 验收：`backend/tests/git-lfs.test.ts#LFS sends repository credentials only to Batch and verifies the downloaded object`
+- 验收：`backend/tests/git-lfs.test.ts#LFS requires explicit external origins and refuses redirects and forwarded headers`
+- 验收：`backend/tests/git-lfs.test.ts#LFS rejects unrelated Batch replies and incomplete or corrupt content before CAS publication`
+- 验收：`backend/tests/git-lfs.test.ts#LFS rechecks revocation before download, during transfer and before confirmation`
 - 验收：`backend/tests/host-git.test.ts#paired Deploy Key fetch and push use owner targets and reconcile without transmitting private identity`
 
 - 验收：`backend/tests/machine-development.test.ts#resource trees reuse immutable files, preserve sparse paths and verify all referenced objects`

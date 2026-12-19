@@ -24,6 +24,38 @@ Git LFS 指针按原始文件保存。子模块在修订索引中显示为 `gitl
 
 将代码交给 Machine 时，按 `machine:<ID>` 选择资源，使用 `/api/v1/git/promote` 送审。代码审批、入口授权和发布仍分别执行。
 
+## 单独授权读取子模块或 LFS 内容
+
+管理员可为导入或导出过的修订授予持续只读权限。先将子仓库独立登记到 MAO 并同步所需分支，或为存放 LFS 对象的目标仓库配置 HTTPS 连接。解析不会访问 `.gitmodules` 或 `.lfsconfig` 指定的地址，也不会自动复用父仓登录。
+
+以下操作均使用 `POST /api/v1/git/<操作名>`，每次新操作更换 `requestId`。先向 `reference` 提交父仓库和业务范围。
+
+```json
+{
+  "repoId": "orders",
+  "requestId": "inspect-lib-001",
+  "resourceId": "project:orders",
+  "revisionId": "replace-with-imported-revision",
+  "path": "vendor/lib",
+  "scope": "business-1"
+}
+```
+
+返回值中的 `result` 提供只读动作 `action`、目标提交号或对象摘要 `oid` 和当前授权版本 `version`。登记时将下列字段并入上例，发给 `reference-grant`。用真实值替换示例中的编号，首次登记时 `expectedVersion` 为 0。默认有效期 24 小时。
+
+| 用途 | 需要追加的字段 |
+| --- | --- |
+| 子模块 | `"action":"git.submodule.read"`、`"oid":"<40 位提交号>"`、`"targetRepoId":"library"`、`"targetBranch":"main"`、`"expectedVersion":0` |
+| Git LFS | `"action":"git.lfs.read"`、`"oid":"<64 位 SHA-256，不带前缀>"`、`"targetRepoId":"assets"`、`"targetConnectionId":"<连接编号>"`、`"expectedVersion":0` |
+
+子模块读取目标分支可达的指定提交。目标是远端追踪分支时追加 `"targetTracking":true`。子仓内的嵌套引用也需要单独登记。
+
+LFS 目标连接编号取自 `GET /api/v1/git/repositories` 中对应仓库的 `remote.id`。支持公开 HTTPS、Personal Access Token、GitHub App 和 GitLab OAuth。仅处理规范的三行 v1 指针。默认只允许仓库同源下载。若 LFS 服务使用对象存储，可在登记时添加 `"downloadOrigins":["https://objects.example.org"]`，逐项列出完整 HTTPS 来源，最多 32 个，不带路径或通配符。跨源下载需使用服务返回的预签名地址，不转发认证头。同源下载仅接受下载动作单独给出的 Authorization。仓库凭据只用于 Batch 请求，下载拒绝重定向。
+
+1. 取登记返回的新 `version`，更新 `expectedVersion`。保留其余目标与范围字段，移除仅在登记时使用的 `ttlSeconds` 和 `downloadOrigins`，发送给 `reference-resolve`。成功后返回对象摘要，子模块还返回文件索引 `files`。
+2. 将相同参数发送给 `reference-read` 读取二进制内容。读取子仓文件时追加 `"file":"src/index.ts"`。分支头变化后先重新解析。命中缓存仍会检查授权、管理代次和目标连接。
+3. 撤销时向 `reference-revoke` 发送最初的查询字段及当前 `expectedVersion`。换绑连接、权限失效或灾备恢复后，重新查询版本并登记。接收分享包的工厂须自行登记目标仓库和授权。
+
 ## 导出修订和合并历史
 
 向 `POST /api/v1/git/export` 提交所选修订和目标分支。新分支的 `expectedOid` 填 null，已有分支填当前提交号。默认只发布所选修订。同仓已有完整映射时复用原提交和签名，否则在父链不完整时生成单独的内容快照。回执中 `history` 为 `complete` 表示保留了完整父链，`snapshot` 表示只导出了文件快照。
