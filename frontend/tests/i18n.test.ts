@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import ts from "typescript";
 import { deletionPhrase, locales } from "../../shared/locales";
 import { formatMessage, messages, t, type TranslationKey } from "../src/i18n";
 import { improvementDecisionLabel, runTriggerLabel, statusLabel } from "../src/status-labels";
@@ -14,6 +17,29 @@ import { preferences } from "../src/copy/preferences";
 import { shell } from "../src/copy/shell";
 
 const slots = (message: string) => (message.match(/\{\w+\}/g) ?? []).sort();
+
+test("JSX text and accessible labels do not bypass translation with literal Chinese copy", () => {
+  const root = join(import.meta.dir, "../src");
+  const labels = new Set(["title", "aria-label", "aria-description", "placeholder", "alt"]);
+  const found: string[] = [];
+  for (const path of new Bun.Glob("**/*.tsx").scanSync({ cwd: root })) {
+    const source = ts.createSourceFile(path, readFileSync(join(root, path), "utf8"), ts.ScriptTarget.Latest, true);
+    function check(node: ts.Node | undefined) {
+      const value = node && ts.isJsxExpression(node) ? node.expression : node;
+      if (value && (ts.isJsxText(value) || ts.isStringLiteralLike(value)) && /\p{Script=Han}/u.test(value.text)) {
+        const { line } = source.getLineAndCharacterOfPosition(value.getStart(source));
+        found.push(`${path}:${line + 1} ${value.text.trim()}`);
+      }
+    }
+    function visit(node: ts.Node) {
+      if (ts.isJsxAttribute(node) && labels.has(node.name.getText(source))) check(node.initializer);
+      if (ts.isJsxElement(node) || ts.isJsxFragment(node)) node.children.forEach(check);
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+  }
+  expect(found).toEqual([]);
+});
 
 test("application messages are unique, complete and interpolate opaque values once in every locale", () => {
   const expected = [activity, assets, composition, preferences, shell].flatMap(section => Object.keys(section));
