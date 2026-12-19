@@ -124,7 +124,7 @@ export class ManagementPlane {
       if(db.dialect!=="sqlite" && !(await ledger.status()).writer)rejectManagement("MANAGEMENT_FENCED");
       const resources=new ResourceManager(ledger,blob,{businessCatalog:this.options.ledger?"provider":"local",notify,prioritize:(...args)=>plane.prioritize(...args)});
       const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,commands:ledger,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
-        localCapacity:await configuredCapacity(env.MAO_NODE_CAPABILITIES),
+        localCapacity:await configuredCapacity(env.MAO_NODE_CAPABILITIES),localResources:env.MAO_NODE_RESOURCES,
         recordReceipt:recordExecutionHistory,recordProgress:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),
         onConflict:async(target,ids,tx)=>{
           const item=await resources.contention(target,ids,tx);

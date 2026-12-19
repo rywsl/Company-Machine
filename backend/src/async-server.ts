@@ -422,7 +422,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
   const storePromise = (async()=>{
     if(ha || db.dialect!=="sqlite") await checkAuthority();
-    const store=await AsyncBusinessStore.open(db,{graphShadowProvider,harnessDirectory});
+    const store=await AsyncBusinessStore.open(db,{graphShadowProvider,harnessDirectory,
+      harnessHost:ha?{id:env.MAO_EXECUTION_HOST_ID??"",grant:async(...args)=>
+        (await management.execution()).ledger.nativeHarnessGrant(...args)}:undefined});
     await checkAuthority();
     store.fenceWrites(tx=>authority.authority(tx));
     const saved = await store.getPlatformRecord("platform_settings");
@@ -435,7 +437,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     runtimeClock = store.clock;
     return store;
   })();
-  const management = new ManagementPlane({releaseStore:async()=>storePromise,root:asyncRoot, blob:storage.blob,secret:storage.secret,env,
+  const management:ManagementPlane = new ManagementPlane({releaseStore:async()=>storePromise,root:asyncRoot, blob:storage.blob,secret:storage.secret,env,
     database:async()=>{await legacyPromise;return authority.db;}, ledger:()=>authority,
     notify:id=>{void Promise.all([storePromise,dispatchersPromise]).then(([store,d])=>dispatch("foreman",id,store,d)).catch(()=>undefined);}
   });

@@ -85,6 +85,8 @@ import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExter
   isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
   type FaultExternalAction, type FaultExternalWait, type FaultExternalWaitCancellation } from "./operator-faults";
 import { operatorCredentialKey } from "./operator-credential-delegation";
+import { currentHarnessOrigin, reserveNativeLogin, type HarnessOrigin, type HarnessHost } from "./foreman-host";
+import { harnessCredentialVariable, resolveOfficialHarness } from "./harness";
 import { operatorCredentialWait, wakeCredentialDiagnosis } from "./harness-credential-card";
 import { cancelOperatorCredentialCards } from "./operator-faults";
 import { validateOperatorSandboxGrant, type ImprovementRequest, type OperatorSandboxGrant, type RuntimeControlRequest, type RuntimePermissionGrant, type RuntimeRevision } from "./runtime-revisions";
@@ -165,6 +167,7 @@ const graphRelease = (row: GraphReleaseRow) => ({
 });
 export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; interface_type?: string; model?: string; base_url?: string; image?: string; image_origin?: "managed" | "pinned"; network?: string; harness_access?: "standard" | "full_container" };
 type ForemanExecution = {
+  origin?:HarnessOrigin;
   profile: AsyncHarnessProfile;
   credentialRef?: string;
   scopeKey: string;
@@ -172,6 +175,7 @@ type ForemanExecution = {
   resumeId?: string;
 };
 type UnitExecution = {
+  origin?:HarnessOrigin;
   unit: BusinessUnit; profile?: AsyncHarnessProfile; credentialRef?: string;
   bindingFailure?: OperatorBindingFailure;
   bindingEvidence?: ReturnType<typeof dispatchBindingEvidence>;
@@ -262,6 +266,7 @@ function splitSqlScript(script: string): string[] {
  * `AsyncStateDatabase`, so PostgreSQL, MySQL and SQLite use identical code.
  */
 type BusinessStoreOptions = {
+  harnessHost?:HarnessHost;
   clock?: Clock;
   uuid?: () => string;
   graphShadowProvider?: GraphShadowProviderApproval;
@@ -283,6 +288,7 @@ const visibleDelivery = `NOT EXISTS (
 )`;
 
 export class AsyncBusinessStore {
+  readonly harnessHost?:HarnessHost;
   readonly clock: Clock;
   readonly uuid: () => string;
   private readonly eventListeners = new Set<(event: Event) => void | Promise<void>>();
@@ -300,6 +306,7 @@ export class AsyncBusinessStore {
     this.connection=fenceAsyncWrites(this.connection,guard);
   }
   constructor(private connection: AsyncStateDatabase, options: BusinessStoreOptions = {}) {
+    this.harnessHost=options.harnessHost;
     this.graphShadowProvider = options.graphShadowProvider;
     this.harnessDirectory = options.harnessDirectory;
     this.clock = options.clock ?? new SystemClock();
@@ -1759,7 +1766,7 @@ export class AsyncBusinessStore {
   private async lockCheckpointClaim(db: AsyncStateDatabase, unitRunId: string, claimId: string): Promise<void> {
     const owner = await db.query("SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=?"
       + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(unitRunId, claimId);
-    if (!owner) throw new Error("unit-run-claim-lost");
+    if (!owner || !await this.validHarnessHost("operator",unitRunId,db)) throw new Error("unit-run-claim-lost");
   }
 
   private async checkpointHandoff(unitRunId: string, db = this.db): Promise<DeepSeekCheckpointWriter | DeepSeekCheckpointReceipt | undefined> {
@@ -1907,6 +1914,10 @@ export class AsyncBusinessStore {
   }
 
   async saveUnitOfficialSession(unitRunId: string, claimId: string, sessionId: string) {
+    if(this.harnessHost)return this.atomic(async db=>{
+      await this.lockCheckpointClaim(db,unitRunId,claimId);
+      await db.query("UPDATE async_unit_execution SET official_session_id=? WHERE unit_run_id=?").run(sessionId,unitRunId);
+    });
     await this.db.query(`UPDATE async_unit_execution SET official_session_id=? WHERE unit_run_id=?
       AND EXISTS (SELECT 1 FROM unit_runs WHERE id=? AND status='running' AND session_id=?)`)
       .run(sessionId, unitRunId, unitRunId, claimId);
@@ -2779,7 +2790,8 @@ export class AsyncBusinessStore {
 
   /** Atomically claims one queued unit for an async worker. */
   async claimUnitRun(runId: string, unitId: string, sessionId: string, upstreamOutputs: readonly string[] = [],
-    preparedProfile?: { expected: UnitExecution; prepared: AsyncHarnessProfile; expectedError?: string }, expectedAttempt?: number): Promise<UnitRun | undefined> {
+    preparedProfile?: { expected: UnitExecution; prepared: AsyncHarnessProfile; expectedError?: string }, expectedAttempt?: number,
+    route?:{remote:boolean;checkpointHandoff:boolean}): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     return this.atomic(async (transaction) => {
       const owningSystem = await this.lockBusinessRunSystem(transaction, runId);
@@ -2803,6 +2815,35 @@ export class AsyncBusinessStore {
         if (preparedProfile.prepared.image !== binding.profile.image) {
           if (binding.resumeId || binding.checkpointEngine || pending.error === "worker-stale-recovered") return undefined;
           preparedBinding = { ...binding, profile: { ...binding.profile, image: preparedProfile.prepared.image, image_origin: preparedProfile.prepared.image_origin } };
+        }
+      }
+      const host=this.harnessHost;
+      if(host) {
+        const binding=preparedBinding??await this.getUnitExecution(pending.id,transaction);
+        if(binding?.unit.kind==="operator"&&binding.unit.metadata.operator_mode!=="script") {
+          const {profile,unit,origin,credentialRef}=binding;
+          if(!host.id||profile?.role!=="operator")return;
+          const recovering=!!(binding.resumeId||binding.checkpointEngine||pending.error==="worker-stale-recovered");
+          if((recovering||origin)&&route?.remote)return;
+          if(recovering&&origin?.hostId!==host.id) {
+            const checkpoint=route?.checkpointHandoff&&profile.runtime==="deepseek-harness"&&profile.image
+              ? await this.checkpointHandoff(pending.id,transaction):undefined;
+            if(!checkpoint||checkpoint.kind!=="published"||!binding.resumeId
+              ||checkpoint.source.scope.sessionId!==binding.resumeId||origin?.login)return;
+          }
+          if(!route?.remote) {
+            if(credentialRef!==await this.getHarnessProfileSecretRef(profile.id,transaction))return;
+            const definition=resolveOfficialHarness(profile.runtime);
+            const variable=definition&&harnessCredentialVariable(definition);
+            const delegated=variable&&!credentialRef&&await this.getPlatformRecord(operatorCredentialKey(profile.id),transaction);
+            const supplied=variable&&!credentialRef&&unit.projectId&&await transaction.query(
+              "SELECT id FROM secret_requests WHERE project_id=? AND name=? AND status='available' LIMIT 1").get(unit.projectId,variable);
+            const useVault=!!variable&&!!(credentialRef||delegated||supplied);
+            if(recovering&&origin&&!!origin.login===useVault)return;
+            const next=useVault?{hostId:host.id}:await reserveNativeLogin(transaction,host,profile,unit.businessSystemId,origin);
+            if(!next)return;
+            preparedBinding={...binding,origin:next};
+          }
         }
       }
       const contract = frozenProduction(pending);
@@ -2846,6 +2887,7 @@ export class AsyncBusinessStore {
 
   async ownsUnitRunClaim(id: string, claimId: string): Promise<boolean> {
     if(this.writeGuard&&!await this.writeGuard(this.db).then(()=>true,()=>false))return false;
+    if(!await this.validHarnessHost("operator",id))return false;
     return Boolean(await this.db.query("SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=? AND (error IS NULL OR error<>'project-secret-updated')").get(id, claimId));
   }
 
@@ -3190,7 +3232,7 @@ export class AsyncBusinessStore {
     return this.atomic(async (db) => {
       await this.lockQuestionRun(db, inboxId);
       const owned = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId, claimToken);
-      if (!owned) throw new Error("OPERATOR_QUESTION_STALE");
+      if (!owned || !await this.validHarnessHost("foreman",inboxId,db)) throw new Error("OPERATOR_QUESTION_STALE");
       const row = await db.query<QuestionRow>(questionByInbox).get(inboxId, signalId);
       if (!row) throw new Error("OPERATOR_QUESTION_STALE");
       return this.returnQuestionAnswer(db, inboxId, row, value.trim(), "foreman");
@@ -3202,7 +3244,7 @@ export class AsyncBusinessStore {
     return this.atomic(async (db) => {
       await this.lockQuestionRun(db, inboxId);
       const owned = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId, claimToken);
-      if (!owned) throw new Error("FOREMAN_QUESTION_CLAIM_LOST");
+      if (!owned || !await this.validHarnessHost("foreman",inboxId,db)) throw new Error("FOREMAN_QUESTION_CLAIM_LOST");
       if (await db.query(executionFaultInbox).get(inboxId)) throw new Error("FOREMAN_QUESTION_EXECUTION_FAULT");
       const row = question.signalId ? await db.query<QuestionRow>(questionByInbox).get(inboxId, question.signalId) : undefined;
       const history = (await db.query(questionHistory).all(inboxId)).map(card => this.humanActionCardFromRow(card));
@@ -4256,7 +4298,7 @@ export class AsyncBusinessStore {
         }
         const claim = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?"
           + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId, claimToken);
-        if (!claim) return reject("FOREMAN_CLAIM_INACTIVE", "当前工单租约已失效");
+        if (!claim || !await this.validHarnessHost("foreman",inboxId,db)) return reject("FOREMAN_CLAIM_INACTIVE", "当前工单租约已失效");
         const existing = await db.query<{ digest: string; reply: string }>(
           "SELECT digest,reply FROM foreman_mailbox_receipts WHERE message_id=? AND request_id=?",
         ).get(inboxId, request.id);
@@ -4324,7 +4366,7 @@ export class AsyncBusinessStore {
       "SELECT scope_key,profile_key,binding,official_session_id FROM async_foreman_execution WHERE inbox_id=?",
     ).get(id);
     if (!row) return undefined;
-    const binding = JSON.parse(row.binding) as Pick<ForemanExecution, "profile" | "credentialRef">;
+    const binding = JSON.parse(row.binding) as Pick<ForemanExecution, "profile" | "credentialRef" | "origin">;
     return { ...binding, scopeKey: row.scope_key, profileKey: row.profile_key, resumeId: row.official_session_id ?? undefined };
   }
 
@@ -4337,9 +4379,6 @@ export class AsyncBusinessStore {
 
   async claimForemanExecution(id: string, claimToken: string, scope: { systemId?: string; projectId?: string },
     profile: AsyncHarnessProfile, credentialRef?: string, expectPinned?: boolean): Promise<{ envelope: ForemanEnvelope; execution: ForemanExecution } | undefined> {
-    const profileKey = createHash("sha256").update(json([
-      profile.id, profile.runtime, profile.model, profile.base_url, profile.image, profile.network, profile.execution_mode, credentialRef,
-    ])).digest("hex");
     return this.atomic(async (db) => {
       if (await this.cancelPausedForemanPatrol(db, id)) return;
       const conversation = await this.lockForemanConversation(db, id);
@@ -4352,6 +4391,21 @@ export class AsyncBusinessStore {
       const prior = await this.getForemanExecution(id, db);
       if (prior && prior.scopeKey !== scopeKey) throw new Error("foreman-execution-scope-changed");
       if (expectPinned !== undefined && (Boolean(prior) !== expectPinned || (prior && prior.profile.image !== profile.image))) return undefined;
+      let origin:HarnessOrigin|undefined;
+      const host=this.harnessHost;
+      if(host) {
+        if(!host.id||profile.role!=="foreman"||prior&&prior.origin?.hostId!==host.id)return;
+        if(queued.business_reason==="worker-stale-recovered"&&!prior?.resumeId)return;
+        if(credentialRef!==await this.getHarnessProfileSecretRef(profile.id,db))return;
+        if(credentialRef)origin={hostId:host.id};
+        else origin=await reserveNativeLogin(db,host,profile,"factory",prior?.origin);
+        if(!origin)return;
+      }
+      const profileKey = createHash("sha256").update(json([
+        profile.id, profile.runtime, profile.model, profile.base_url, profile.image, profile.network, profile.execution_mode, credentialRef,
+        ...(origin?[origin.hostId,origin.login?.ownerVersion,origin.login?.version]:[]),
+      ])).digest("hex");
+      if(host&&prior&&prior.profileKey!==profileKey)return;
       const installed = await db.query(insertIgnore(this.dbDialect, "async_foreman_sessions", ["scope_key"], ["scope_key"])).run(scopeKey);
       await db.query("UPDATE async_foreman_sessions SET inbox_id=inbox_id WHERE scope_key=?").run(scopeKey);
       const scopeRow = await db.query<{ inbox_id: string | null; source_inbox_id: string | null; profile_key: string | null; official_session_id: string | null }>(
@@ -4365,13 +4419,13 @@ export class AsyncBusinessStore {
       const followUp = queued.business_reason === "appended";
       const historical = (reset && queued.queue_seq <= Number(reset.value.queueSeq))
         || (followUp && scopeRow?.source_inbox_id != null && scopeRow.source_inbox_id !== id);
-      const legacySession = !conversation && !reset && !followUp && installed.changes && !scope.systemId && !scope.projectId && typeof profile.foreman_session_id === "string"
+      const legacySession = !host && !conversation && !reset && !followUp && installed.changes && !scope.systemId && !scope.projectId && typeof profile.foreman_session_id === "string"
         ? profile.foreman_session_id : undefined;
       const resumeId = !historical && scopeRow?.profile_key === profileKey ? scopeRow?.official_session_id ?? undefined : legacySession;
-      const execution = prior ?? { profile, credentialRef, scopeKey, profileKey, resumeId };
+      const execution = prior ?? { profile, credentialRef, scopeKey, profileKey, resumeId,origin };
       if (!prior) {
         await db.query("INSERT INTO async_foreman_execution(inbox_id,scope_key,profile_key,binding,official_session_id) VALUES (?,?,?,?,?)")
-          .run(id, scopeKey, profileKey, json({ profile, credentialRef }), resumeId ?? null);
+          .run(id, scopeKey, profileKey, json({ profile, credentialRef,origin }), resumeId ?? null);
       } else if (historical && followUp && prior.resumeId) {
         // A shared native session may have acquired unrelated turns since this
         // inbox finished. Rebuild a follow-up from its own transcript instead.
@@ -4394,8 +4448,20 @@ export class AsyncBusinessStore {
     });
   }
 
+  private async validHarnessHost(role:"foreman"|"operator",id:string,tx?:AsyncStateDatabase) {
+    if(!this.harnessHost)return true;
+    const binding=role==="foreman"?await this.getForemanExecution(id,tx):await this.getUnitExecution(id,tx);
+    // Platform notifications, remote dispatch and scripts have no local login.
+    if(!binding)return true;
+    if("unit" in binding&&!binding.origin)return !binding.resumeId&&!binding.checkpointEngine;
+    if(!binding.profile||binding.credentialRef!==await this.getHarnessProfileSecretRef(binding.profile.id,tx))return false;
+    const scope="unit" in binding?binding.unit.businessSystemId:"factory";
+    return currentHarnessOrigin(this.harnessHost,binding,scope,tx);
+  }
+
   async ownsForemanClaim(id: string, claimToken: string, executionPlanId?: string): Promise<boolean> {
     if(this.writeGuard&&!await this.writeGuard(this.db).then(()=>true,()=>false))return false;
+    if(!await this.validHarnessHost("foreman",id))return false;
     if (executionPlanId !== undefined) return Boolean(await this.db.query(`SELECT t.id FROM foreman_outbox t
       JOIN foreman_plans p ON p.execution_id=t.id WHERE t.id=? AND t.status='claimed' AND t.claim_token=?
       AND p.id=? AND p.status='executing'`).get(id, claimToken, executionPlanId));
@@ -4420,7 +4486,7 @@ export class AsyncBusinessStore {
         : local ? "SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=?"
           : "SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=? FOR UPDATE";
       const owner = await db.query(claimQuery).get(ownerId, claimId);
-      if (!owner) return false;
+      if (!owner || !await this.validHarnessHost(role,ownerId,db)) return false;
       const previous = await db.query<{ source: string; official_session_id: string; amount_microusd: number | bigint | string }>(
         "SELECT source,official_session_id,amount_microusd FROM async_harness_cost_receipts WHERE invocation_id=?").get(invocationId);
       if (previous) {
@@ -4440,6 +4506,7 @@ export class AsyncBusinessStore {
       const owner = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"))
         .get(id, claimToken);
       if (!owner) return false;
+      if(!await this.validHarnessHost("foreman",id,db))return false;
       await db.query("UPDATE async_foreman_execution SET official_session_id=? WHERE inbox_id=?").run(sessionId, id);
       return true;
     });
@@ -4509,6 +4576,7 @@ export class AsyncBusinessStore {
       if (this.dbDialect !== "sqlite") await transaction.query(lockResourceRuns).all(id);
       const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id) as any;
       if (!current || !["queued", "claimed"].includes(String(current.status)) || (claimToken && current.claim_token !== claimToken)) return undefined;
+      if(!await this.validHarnessHost("foreman",id,transaction))return;
       const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const scope = parseJson(original?.metadata);
       const appended = scope.append_pending === true;
@@ -4588,6 +4656,7 @@ export class AsyncBusinessStore {
   }
 
   async touchForemanClaim(id: string, claimToken: string): Promise<boolean> {
+    if(this.harnessHost&&!await this.ownsForemanClaim(id,claimToken))return false;
     const at = this.timestamp();
     const changed = await this.db.query("UPDATE foreman_outbox SET claimed_at=?,last_event_at=? WHERE id=? AND status='claimed' AND claim_token=?").run(at, at, id, claimToken);
     return Boolean(changed.changes) || await this.ownsForemanClaim(id, claimToken);
@@ -4625,7 +4694,7 @@ export class AsyncBusinessStore {
   async resumeForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
     return this.atomic(async (db) => {
       const at = this.timestamp();
-      const changed = await db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='not_started',business_reason='resumed' WHERE id=? AND status='paused' AND NOT EXISTS (SELECT 1 FROM foreman_plans WHERE id=? AND status='executing' AND execution_id<>?)").run(at, id, id, id);
+      const changed = await db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='not_started',business_reason='resumed' WHERE id=? AND status='paused' AND COALESCE(business_reason,'')<>'restore-review' AND NOT EXISTS (SELECT 1 FROM foreman_plans WHERE id=? AND status='executing' AND execution_id<>?)").run(at, id, id, id);
       if (changed.changes) await db.query(clearNativeReview).run(id, id);
       const row = await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id);
       if (!row) return undefined;
@@ -4955,6 +5024,7 @@ export class AsyncBusinessStore {
       const row = await transaction.query(`SELECT * FROM unit_runs WHERE id=? AND ${claim}`
         + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(...params) as any;
       if (!row || (expectedAttempt !== undefined && Number(row.attempt) !== expectedAttempt)) return undefined;
+      if(expectedSessionId!==undefined&&!await this.validHarnessHost("operator",id,transaction))return;
       const committedOutputs = new Set(outputs);
       if (status === "completed") {
         for (const { fileGrants, conversion, ...draft } of artifacts) {
@@ -5220,7 +5290,7 @@ export class AsyncBusinessStore {
       const current = await transaction.query<{ message_id: string; status: string; started_at: string | null; queued_at: string | null; created_at: string }>(
         "SELECT message_id,status,started_at,queued_at,created_at FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"),
       ).get(id);
-      if (!current || current.status !== "claimed") return undefined;
+      if (!current || current.status !== "claimed" || !await this.validHarnessHost("foreman",id,transaction)) return undefined;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
       const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status='claimed'";
       const params = claimToken ? [at, at, elapsedMs, safeReason, id, claimToken] : [at, at, elapsedMs, safeReason, id];
@@ -6118,7 +6188,7 @@ export class AsyncBusinessStore {
   async retryDelivery(id: string): Promise<boolean> {
     const updated = await this.db.query(`UPDATE deliveries SET attempts=CASE WHEN status='failed' THEN 0 ELSE attempts END,status='queued',
       next_attempt_at=NULL,last_error=NULL,response_status=NULL,response_summary=NULL,updated_at=?
-      WHERE id=? AND status IN ('queued','failed')`).run(this.timestamp(), id);
+      WHERE id=? AND status IN ('queued','failed') AND COALESCE(last_error,'')<>'restore-review'`).run(this.timestamp(), id);
     return Boolean(updated.changes);
   }
 
@@ -6196,7 +6266,7 @@ export class AsyncBusinessStore {
   async saveForemanPlan(inboxId: string, claimToken: string, patch: ForemanPlanPatch) {
     const result = await this.atomic(async (db) => {
       const owner = await db.query(planOwnerQuery + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId);
-      if (owner?.status !== "claimed" || owner.claim_token !== claimToken) return;
+      if (owner?.status !== "claimed" || owner.claim_token !== claimToken || !await this.validHarnessHost("foreman",inboxId,db)) return;
       const row = await db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId);
       const previous = row ? projectForemanPlan(row) : undefined;
       const plan = nextForemanPlan(inboxId, previous, patch);
@@ -6221,7 +6291,7 @@ export class AsyncBusinessStore {
   async setForemanPlanExecutionEntries(executionInboxId: string, claimToken: string, entries: ForemanPlanEntry[]) {
     const updated = await this.atomic(async (db) => {
       const owner = await db.query(planOwnerQuery + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(executionInboxId);
-      if (owner?.status !== "claimed" || owner.claim_token !== claimToken) return;
+      if (owner?.status !== "claimed" || owner.claim_token !== claimToken || !await this.validHarnessHost("foreman",executionInboxId,db)) return;
       const row = await db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE execution_id=? AND status='executing'" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(executionInboxId);
       if (!row || row.entries === json(entries)) return;
       await db.query("UPDATE foreman_plans SET entries=? WHERE id=?").run(json(entries), row.id);

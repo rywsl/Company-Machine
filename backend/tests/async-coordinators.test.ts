@@ -7,6 +7,7 @@ import { createApp } from "../src/server";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "../src/business-resource-grants";
 import { AsyncForemanCoordinator, AsyncOperatorCoordinator, executeAsyncMachine } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
+import { ExecutionLedger } from "../src/execution-ledger";
 import { createForemanConversation, foremanDirectories } from "../src/foreman-sessions";
 import { FakeClock } from "../src/legacy/foundation";
 import { LocalProvider } from "../src/legacy/sandbox";
@@ -1224,6 +1225,129 @@ test("async Operator cannot bypass Machine output collection with records or sta
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("HA Foreman continuations use verified history on another controller and keep interrupted turns on their original host",async()=>{
+  const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
+  const clock=new FakeClock();
+  const control=(id:string)=>new AsyncBusinessStore(db,{clock,harnessHost:{id,grant:async()=>undefined}});
+  const [first,second,third]=["A","B","C"].map(control);
+  const calls:string[][]=[];
+  const workers=[first,second,third].map(store=>new AsyncForemanCoordinator({store,readSecret:async()=>"synthetic-only",spawn:argv=>{
+    calls.push(argv);
+    return processFor([JSON.stringify({role:"assistant",content:"answer-"+calls.length}),
+      JSON.stringify({type:"result",result:"answer-"+calls.length,session_id:"cursor-"+calls.length})]);
+  }}));
+  try {
+    await first.init();
+    const secret_ref="vault://secret/fixture";
+    await first.saveHarnessProfile({id:"shared",role:"foreman",runtime:"claude-code",model:"fixture",secret_ref,foreman_session_id:"legacy"});
+    const [profile]=await first.listHarnessProfiles();
+    const session=await createForemanConversation(db,first.timestamp(),"HA");
+    const next=async(body:string)=>(await first.enqueueForemanTalk({body,metadata:{foreman_session_id:session}})).envelope.id;
+    await workers[0].dispatch(await next("alpha"));
+    await workers[1].dispatch(await next("beta"));
+    expect(calls[0]).not.toContain("--resume");
+    expect(calls[1]).not.toContain("--resume");
+    expect(calls[1].at(-1)).toContain("alpha");
+    expect(calls[1].at(-1)).toContain("answer-1");
+    await workers[1].dispatch(await next("gamma"));
+    expect(calls[2]).toContain("cursor-2");
+    const interrupted=await next("delta");
+    expect(await second.claimForemanExecution(interrupted,"B-claim",{},profile,secret_ref)).toBeDefined();
+    expect(await second.saveForemanExecutionSession(interrupted,"B-claim","B-only")).toBe(true);
+    expect(await third.saveForemanExecutionSession(interrupted,"B-claim","C")).toBe(false);
+    clock.advance(1000);
+    expect(await first.recoverStaleForemanClaims(first.timestamp())).toEqual([interrupted]);
+    await workers[2].dispatch(interrupted);
+    expect(calls).toHaveLength(3);
+    expect((await first.getForemanMessage(interrupted))?.status).toBe("queued");
+    expect((await second.claimForemanExecution(interrupted,"B-new",{},profile,secret_ref))?.execution.resumeId).toBe("B-only");
+    await second.replyForemanMessage(interrupted,"restored",{},"B-new");
+    const legacyTurn=await next("legacy");
+    expect(await first.claimForemanExecution(legacyTurn,"A-claim",{},profile,secret_ref)).toBeDefined();
+    await first.saveForemanExecutionSession(legacyTurn,"A-claim","unknown-owner");
+    await db.query("UPDATE async_foreman_execution SET binding=? WHERE inbox_id=?").run(JSON.stringify({profile,credentialRef:secret_ref}),legacyTurn);
+    clock.advance(1000);
+    await first.recoverStaleForemanClaims(first.timestamp());
+    expect(await first.claimForemanExecution(legacyTurn,"new",{},profile,secret_ref)).toBeUndefined();
+    expect(await third.claimForemanExecution(legacyTurn,"new",{},profile,secret_ref)).toBeUndefined();
+    const old=process.env.MAO_FOREMAN_ANTHROPIC_API_KEY;
+    const fallback=new AsyncForemanCoordinator({store:first,readSecret:async()=>undefined,spawn:argv=>{
+      calls.push(argv);return processFor([]);
+    }});
+    try {
+      process.env.MAO_FOREMAN_ANTHROPIC_API_KEY="synthetic-host-only";
+      const pending=await first.enqueueForemanTalk({body:"missing key"});
+      await fallback.dispatch(pending.envelope.id);
+      expect(calls).toHaveLength(3);
+      expect((await first.getForemanMessage(pending.envelope.id))?.status).toBe("failed");
+    } finally {
+      if(old===undefined)delete process.env.MAO_FOREMAN_ANTHROPIC_API_KEY;
+      else process.env.MAO_FOREMAN_ANTHROPIC_API_KEY=old;
+      await fallback.close();
+    }
+  } finally {await Promise.all(workers.map(worker=>worker.close()));await db.close();}
+});
+
+test("HA native login requires two live approvals, limits claims and rejects another controller's Operator cursor",async()=>{
+  const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
+  const clock=new FakeClock(),root=mkdtempSync(join(tmpdir(),"mao-login-claim-")),file=join(root,"approvals.json");
+  const local=new ExecutionLedger({db,clock,mode:"ha",hostId:"A",localResources:file});
+  const peer=new ExecutionLedger({db,clock,mode:"ha",hostId:"B"});
+  const storeFor=(ledger:ExecutionLedger)=>new AsyncBusinessStore(db,{clock,harnessHost:{id:ledger.localId,grant:ledger.nativeHarnessGrant.bind(ledger)}});
+  const a=storeFor(local),b=storeFor(peer);
+  try {
+    await a.init();
+    const system=await a.createBusinessSystem({name:"demo"});
+    const project=await a.createProject({businessSystemId:system.id,name:"sample"});
+    const policy={hostId:"A",enabled:true,revision:"v1",runtime:"claude-code",baseUrl:""};
+    writeFileSync(file,JSON.stringify({"login:foreman:chief":{...policy,scope:"factory"},"login:operator:worker":{...policy,scope:system.id}}));
+    await local.start();await peer.start();
+    await a.saveHarnessProfile({id:"chief",role:"foreman",runtime:"claude-code",model:"fixture",foreman_session_id:"legacy-login"});
+    await a.saveHarnessProfile({id:"worker",role:"operator",runtime:"claude-code",model:"fixture"});
+    const profile=(await a.listHarnessProfiles()).find(p=>p.id==="chief")!;
+    const pending=async()=>{
+      const session=await createForemanConversation(db,a.timestamp(),"native");
+      return (await a.enqueueForemanTalk({body:"hello",metadata:{foreman_session_id:session}})).envelope.id;
+    };
+    const first=await pending(),other=await pending();
+    const claim=(store:AsyncBusinessStore,id:string)=>store.claimForemanExecution(id,"claim"+id,{},profile);
+    expect(await claim(a,first)).toBeUndefined();
+    const resources=(await local.hosts()).find(h=>h.hostId==="A")!.capability.ownerResources!;
+    expect(resources).toHaveLength(2);
+    for(const approval of resources)await peer.bind({...approval,hostId:"A",kind:"harness",limit:1,expiresAt:clock.now().getTime()+90000});
+    expect(await claim(b,first)).toBeUndefined();
+    expect((await claim(a,first))?.execution.origin?.hostId).toBe("A");
+    expect(await claim(a,other)).toBeUndefined();
+    await a.replyForemanMessage(first,"done",{},"claim"+first,"applied");
+    expect(await claim(a,other)).toBeDefined();
+    await a.createBusinessUnit({id:"worker",name:"worker",businessSystemId:system.id,projectId:project.id,kind:"operator",
+      profileId:"worker",harnessRuntime:"claude-code",status:"ready",metadata:{}});
+    const run=await a.createBusinessRun({businessSystemId:system.id});
+    expect(await b.claimUnitRun(run.id,"worker","B")).toBeUndefined();
+    const claimed=await a.claimUnitRun(run.id,"worker","A");
+    expect(claimed?.status).toBe("running");
+    await a.saveUnitOfficialSession(claimed!.id,"A","operator-A");
+    expect(await b.ownsUnitRunClaim(claimed!.id,"A")).toBe(false);
+    await expect(b.saveUnitOfficialSession(claimed!.id,"A","B")).rejects.toThrow("unit-run-claim-lost");
+    clock.advance(1);
+    await b.recoverStaleUnitRuns(b.timestamp());
+    expect(await b.claimUnitRun(run.id,"worker","B-new")).toBeUndefined();
+    expect((await a.claimUnitRun(run.id,"worker","A-new"))?.status).toBe("running");
+    expect((await a.getUnitExecution(claimed!.id))?.resumeId).toBe("operator-A");
+    await peer.revoke("login:operator:worker",1);
+    expect(await a.ownsUnitRunClaim(claimed!.id,"A-new")).toBe(false);
+    expect(await a.completeUnitRun(claimed!.id,"completed",[],undefined,"A-new")).toBeUndefined();
+    const mail=()=>a.applyForemanMailboxWrite(other,"claim"+other,{id:"ha",digest:"same"},async()=>({
+      id:"ha",ok:true,result:{},error:null
+    }));
+    expect((await mail()).ok).toBe(true);
+    writeFileSync(file,"{}");
+    expect(await a.ownsForemanClaim(other,"claim"+other)).toBe(false);
+    expect((await mail()).error?.code).toBe("FOREMAN_CLAIM_INACTIVE");
+    expect(await a.replyForemanMessage(other,"invalid",{},"claim"+other)).toBeUndefined();
+  } finally {await db.close();rmSync(root,{recursive:true,force:true,maxRetries:3});}
 });
 
 test("async Foreman persists and resumes the official Harness session", async () => {

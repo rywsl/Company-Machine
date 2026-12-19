@@ -410,7 +410,9 @@ export class AsyncForemanCoordinator {
     if (!envelope || envelope.status !== "queued") return;
     const metadata = message?.metadata ?? {};
     const remoteSession = conversationId(metadata);
-    if (remoteSession?.startsWith("fs-") && this.options.hasRemoteHarness) {
+    const pinned = await store.getForemanExecution(id);
+    if (store.harnessHost && pinned && pinned.origin?.hostId !== store.harnessHost.id) return;
+    if (remoteSession?.startsWith("fs-") && this.options.hasRemoteHarness && !(store.harnessHost && pinned)) {
       const configured = (await store.listHarnessProfiles()).find(item=>item.role==="foreman");
       if (configured && await dispatchRemoteConversation({
         store,id,session:remoteSession,runtime:configured.runtime,model:profileText(configured,"model",""),
@@ -440,7 +442,6 @@ export class AsyncForemanCoordinator {
         return;
       }
     }
-    const pinned = await store.getForemanExecution(id);
     const selectedProfile = pinned?.profile ?? (await store.listHarnessProfiles()).find((item) => item.role === "foreman");
     if (this.options.commitObjectivePlan) {
       const objective = await store.getObjectiveCycleInbox(id);
@@ -489,7 +490,15 @@ export class AsyncForemanCoordinator {
       const profile = execution.profile;
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn, this.options.factoryRoot);
       const useAcp = transport instanceof AcpTransport;
-      credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", executionMode: profile.execution_mode === "native_host" ? "native_host" : undefined, secretRef: execution.credentialRef }, this.options.readSecret);
+      if (!execution.origin?.login) {
+        const readSecret = store.harnessHost ? async (ref: string) => {
+          const key = await this.options.readSecret?.(ref);
+          if (!key?.trim()) throw new Error("foreman-profile-credential-unavailable");
+          return key;
+        } : this.options.readSecret;
+        credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", executionMode: profile.execution_mode === "native_host" ? "native_host" : undefined, secretRef: execution.credentialRef }, readSecret);
+        if (store.harnessHost && !credential?.value) throw new Error("foreman-profile-credential-unavailable");
+      }
       const redactor = new ForemanReplyRedactor(credential?.value);
       const plan = new ForemanPlanTurn(turn, store.clock, {
         get: () => store.getForemanPlan(id),
@@ -967,7 +976,8 @@ export class AsyncOperatorCoordinator {
       if (!remote && prepared?.execution_mode === "trusted_container" && !prepared.image && !this.options.spawn && !this.options.acpSpawn) continue;
       const claimId = randomUuid();
       const claimed = await store.claimUnitRun(runId, queued.unitId, claimId, predecessors.flatMap(({ outputs }) => outputs),
-        profile && prepared && this.options.prepareHarnessImage ? { expected: execution, prepared, expectedError: queued.error } : undefined, queued.attempt)
+        profile && prepared && this.options.prepareHarnessImage ? { expected: execution, prepared, expectedError: queued.error } : undefined, queued.attempt,
+        {remote:!!remote,checkpointHandoff:!!(this.options.deepSeekHandoff&&this.options.deepSeekCheckpointRoot)})
         .catch(async error=>{
           if(!(error instanceof FactoryError) || !error.code.startsWith("PRODUCTION_RELEASE_"))throw error;
           progressed=Boolean(await store.completeUnitRun(queued.id,"blocked",[],error.code,undefined,[],queued.attempt))||progressed;
@@ -1421,6 +1431,12 @@ export class AsyncOperatorCoordinator {
       const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined, execution: undefined };
       for (const receipt of productionTask.receipts) machineOutputs.add(receipt.ref);
       const driveAgent = async () => {
+        if(store.harnessHost) {
+          await verifyOwnership();
+          const hasCredential = !!(credentialName && credentials[credentialName]?.trim());
+          if(!execution.origin || !!execution.origin.login === hasCredential)
+            throw new Error("operator-profile-credential-unavailable");
+        }
         const session = await turn.start(transport, {
           task: composeOperatorTask(operatorLocale, {
             developer, runId: claimed.runId, operator: unit.name, projectId: projectId ?? "", requirements,
