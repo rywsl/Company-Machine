@@ -1,3 +1,4 @@
+import { deletionPhrase } from "../../../shared/locales";
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactElement } from "react";
 import { ApiError, getRecycledWorkareas, restoreRecycledWorkarea } from "../api";
 import { t, type Locale, type TranslationKey } from "../i18n";
@@ -34,7 +35,7 @@ function DeleteWorkareaConfirmation({ name, scopeDescription, locale, onDelete, 
   const [confirmation, setConfirmation] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<TranslationKey>();
-  const expected = t(locale, "recycleConfirmPhrase").replace("{name}", () => name);
+  const expected = deletionPhrase(locale, name);
   const canSubmit = !pending && confirmation === expected;
 
   useEffect(() => {

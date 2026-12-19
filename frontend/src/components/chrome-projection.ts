@@ -1,3 +1,5 @@
+import { tr } from "../translations";
+import { documentLocale } from "../locale";
 // The received bitmap can have a different aspect ratio from the requested view.
 // Size the canvas element itself so its hit area matches the visible page.
 export function fitChromeFrame(canvas: HTMLCanvasElement, width: number, height: number) {
@@ -47,7 +49,7 @@ export function displayChromeFrame(canvas: HTMLCanvasElement, width: number, hei
   return {
     receive(bytes:ArrayBuffer, ack:()=>void) {
       latest={bytes,ack};
-      if (!busy) void paint().catch(() => { ack(); onError("画面解码失败"); });
+      if (!busy) void paint().catch(() => { ack(); onError(tr(documentLocale(), "画面解码失败")); });
     },
     close() { closed=true; latest=undefined; }
   };

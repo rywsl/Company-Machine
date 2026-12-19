@@ -1,3 +1,6 @@
+import { tr } from "./translations";
+import { documentLocale } from "./locale";
+import { apiMessageHeader, localizedApiMessage } from "../../shared/api-messages";
 import type { WebLogCategory } from "../../backend/src/web-log-category";
 import { archiveSha256 } from "./archive-sha256";
 import type { ProjectUploadFile } from "./project-upload";
@@ -102,8 +105,9 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   }
   if (!response.ok) {
     const detail = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
-    const message = typeof detail.message === "string" ? detail.message
-      : typeof detail.error === "string" ? detail.error : "本地服务请求失败";
+    const message = localizedApiMessage(documentLocale(), payload, response.headers.get(apiMessageHeader))
+      ?? (typeof detail.message === "string" ? detail.message
+        : typeof detail.error === "string" ? detail.error : tr(documentLocale(), "本地服务请求失败"));
     throw new ApiError(message, response.status, payload);
   }
   return payload as T;
@@ -323,7 +327,7 @@ export const answerHumanActionCard = (id: string, claimToken: string, answer: Re
   });
 
 export function answerProjectUpload(id: string, claimToken: string, entries: ProjectUploadFile[]) {
-  if (!entries.length) throw new Error("请选择项目文件或文件夹。");
+  if (!entries.length) throw new Error(tr(documentLocale(), "请选择项目文件或文件夹。"));
   const body = new FormData();
   body.set("claim_token", claimToken);
   for (const { file, path } of entries) {
@@ -362,7 +366,7 @@ export const saveConstitutionDraft = (payload: { change_request: string } | {
 export function sendConstitutionToForeman(change: string, currentText: string) {
   // Local sessions can discuss the text without gaining authority to submit a proposal.
   if (!authHeaders().Authorization) {
-    return sendTalk(change, undefined, [{ kind: "constitution", id: "constitution:boundary", label: "宪法修改方案", summary: currentText }]);
+    return sendTalk(change, undefined, [{ kind: "constitution", id: "constitution:boundary", label: tr(documentLocale(), "宪法修改方案"), summary: currentText }]);
   }
   return saveConstitutionDraft({ change_request: change });
 }
@@ -486,11 +490,13 @@ export const getRunWorkLog = (systemId: string, runId: string, signal: AbortSign
 
 async function downloadFile(path: string, name: string, fallback: string, showServerError = false): Promise<void> {
   const target = new URL(path, window.location.origin);
-  if (target.origin !== window.location.origin) throw new Error("文件下载地址无效");
+  if (target.origin !== window.location.origin) throw new Error(tr(documentLocale(), "文件下载地址无效"));
   const response = await fetch(target, { headers: authHeaders(), redirect: "error" });
   if (!response.ok) {
     const payload = showServerError ? await response.json().catch(() => null) : null;
-    throw new ApiError(typeof payload?.message === "string" ? payload.message : fallback, response.status, payload);
+    const message = localizedApiMessage(documentLocale(), payload, response.headers.get(apiMessageHeader))
+      ?? (typeof payload?.message === "string" ? payload.message : fallback);
+    throw new ApiError(message, response.status, payload);
   }
   const disposition = response.headers.get("content-disposition") ?? "";
   const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
@@ -512,7 +518,7 @@ async function downloadFile(path: string, name: string, fallback: string, showSe
 async function downloadArchive(path: string, init: RequestInit = {}): Promise<BusinessBundleExportSummary | undefined> {
   const { download, summary } = await api<{ download: string; summary?: BusinessBundleExportSummary }>(path, { ...init, redirect: "error" });
   const target = new URL(download, window.location.origin);
-  if (target.origin !== window.location.origin || !target.pathname.startsWith("/api/archive-downloads/")) throw new Error("归档下载地址无效");
+  if (target.origin !== window.location.origin || !target.pathname.startsWith("/api/archive-downloads/")) throw new Error(tr(documentLocale(), "归档下载地址无效"));
   const link = document.createElement("a");
   link.href = target.href;
   link.download = "";
@@ -648,18 +654,18 @@ async function sniffDownloadExtension(blob: Blob): Promise<string | undefined> {
 }
 
 async function completeDownloadName(name: string, serverName: string | undefined, contentType: string | undefined, blob: Blob): Promise<string> {
-  const candidate = hasFileExtension(name) ? name : serverName || name || "下载文件";
+  const candidate = hasFileExtension(name) ? name : serverName || name || tr(documentLocale(), "下载文件");
   if (hasFileExtension(candidate)) return candidate;
   const extension = (contentType && DOWNLOAD_EXTENSION_BY_MEDIA_TYPE[contentType]) ?? await sniffDownloadExtension(blob);
   return extension ? `${candidate}.${extension}` : candidate;
 }
 
-export const downloadAssetFile = (path: string, name: string) => downloadFile(path, name, "无法下载资产文件");
+export const downloadAssetFile = (path: string, name: string) => downloadFile(path, name, tr(documentLocale(), "无法下载资产文件"));
 export const fetchAssetFile = async (path: string): Promise<Blob> => {
   const target = new URL(path, window.location.origin);
-  if (target.origin !== window.location.origin) throw new Error("文件预览地址无效");
+  if (target.origin !== window.location.origin) throw new Error(tr(documentLocale(), "文件预览地址无效"));
   const response = await fetch(target, { headers: authHeaders(), redirect: "error" });
-  if (!response.ok) throw new ApiError("无法读取资产文件", response.status, null);
+  if (!response.ok) throw new ApiError(tr(documentLocale(), "无法读取资产文件"), response.status, null);
   return response.blob();
 };
 export const downloadBusinessPackage = (systemId: string) =>

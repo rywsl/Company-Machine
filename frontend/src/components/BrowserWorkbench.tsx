@@ -1,10 +1,13 @@
+import { tr } from "../translations";
+import { t } from "../i18n";
+import { documentLocale, useLocale } from "../locale";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { WorkbenchConnection, verificationLabel, type BrowserDialog, type Snapshot, type Tab, type Status } from "./workbench-connection";
 import { api } from "../api";
 import { chromeFramePoint, displayChromeFrame } from "./chrome-projection";
 import "./browser-workbench.css";
 
-const message = (reason: unknown) => reason instanceof Error ? reason.message : "操作未完成";
+const message = (reason: unknown) => reason instanceof Error ? reason.message : tr(documentLocale(), "操作未完成");
 export const BrowserNavigation = createContext<(authorizationId?: string) => void>(() => {});
 export function MonitorIcon() { return <span aria-hidden="true" className="browser-monitor-icon" />; }
 
@@ -23,6 +26,7 @@ export function BrowserSettings() {
   return connection && <BrowserSettingControl connection={connection}/>;
 }
 function BrowserSettingControl({connection}:{connection:ReturnType<typeof useWorkbench>}) {
+  const locale = useLocale();
   const {status,error,setError,link,network}=connection;
   const write=link.command;
   const [saving,setSaving] = useState(false);
@@ -33,27 +37,28 @@ function BrowserSettingControl({connection}:{connection:ReturnType<typeof useWor
   };
   return <><div className="browser-setting">
     <span className="browser-setting-icon"><MonitorIcon/></span>
-    <div><strong>内置浏览器</strong><small>{status?.state === "ready" ? "Chrome 已就绪" + (status.version ? " · " + status.version : "") :
-      status?.state === "starting" ? "正在启动 Chrome…" :
-      status?.state === "installing" ? "正在安装 Chrome" + (status.progress != null ? " · " + Math.round(status.progress) + "%" : "") :
-      status?.state === "failed" ? (status.error || "Chrome 启动失败") : "优先使用本机 Chrome 或 Chromium，未找到时会单独下载 Chrome。"}</small>
+    <div><strong>{tr(locale, "内置浏览器")}</strong><small>{status?.state === "ready" ? tr(locale, "Chrome 已就绪") + (status.version ? " · " + status.version : "") :
+      status?.state === "starting" ? tr(locale, "正在启动 Chrome…") :
+      status?.state === "installing" ? tr(locale, "正在安装 Chrome") + (status.progress != null ? " · " + Math.round(status.progress) + "%" : "") :
+      status?.state === "failed" ? (status.error || tr(locale, "Chrome 启动失败")) : tr(locale, "优先使用本机 Chrome 或 Chromium，未找到时会单独下载 Chrome。")}</small>
       {(error || network) && <small role="alert">{error || network}</small>}</div>
-    {status?.state === "failed" && <button onClick={() => void update("retry")}>重试</button>}
-    <button className="browser-switch" type="button" role="switch" aria-label="启用内置浏览器" aria-checked={!!status?.enabled} disabled={!status || saving}
+    {status?.state === "failed" && <button onClick={() => void update("retry")}>{t(locale, "recycleRetry")}</button>}
+    <button className="browser-switch" type="button" role="switch" aria-label={tr(locale, "启用内置浏览器")} aria-checked={!!status?.enabled} disabled={!status || saving}
       onClick={() => void update({enabled:!status?.enabled})}><span/></button>
   </div>
     {status?.enabled && <div className="browser-setting-child">
-      <span>显示浏览器工作台</span>
-      <button className="browser-switch" type="button" role="switch" aria-label="显示浏览器工作台"
+      <span>{tr(locale, "显示浏览器工作台")}</span>
+      <button className="browser-switch" type="button" role="switch" aria-label={tr(locale, "显示浏览器工作台")}
         aria-checked={status.showWorkbench === true} disabled={saving}
         onClick={() => void update({showWorkbench:!status.showWorkbench})}><span/></button>
     </div>}
   </>;
 }
 export function BrowserCardAction({id, disabled, secondary}:{id:string; disabled:boolean; secondary:boolean}) {
+  const locale = useLocale();
   const open = useContext(BrowserNavigation);
   return <button type="button" className="auth-open-site" data-secondary={secondary} onClick={() => open(disabled ? undefined : id)}>
-    {disabled ? "打开浏览器设置" : "在 MAO 浏览器中继续"}<MonitorIcon/>
+    {disabled ? tr(locale, "打开浏览器设置") : tr(locale, "在 MAO 浏览器中继续")}<MonitorIcon/>
   </button>;
 }
 type Workspace = { tabs: Tab[]; defaultAccountId: string };
@@ -61,6 +66,7 @@ const tabsPath = (account: string) => "/accounts/" + encodeURIComponent(account)
 const tabPath = (tab: Pick<Tab, "id" | "accountId">) => tabsPath(tab.accountId) + "/" + encodeURIComponent(tab.id);
 
 function useTabInput(onError: (message: string) => void, link:WorkbenchConnection) {
+  const locale = useLocale();
   const write=link.command;
   const client = useRef(Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,"0")).join(""));
   const queue = useRef(Promise.resolve());
@@ -82,13 +88,13 @@ function useTabInput(onError: (message: string) => void, link:WorkbenchConnectio
     const epoch=link.epoch;
     const generation=link.displayGeneration;
     const run = queue.current.then(async () => {
-      if (!mounted.current || epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
+      if (!mounted.current || epoch !== link.epoch) throw Error(tr(locale, "连接已改变，请检查页面后重试"));
       clearTimeout(releaseTimer.current);
       if (lease.current?.path !== path || lease.current.epoch !== epoch) {
         await release();
-        if (epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
+        if (epoch !== link.epoch) throw Error(tr(locale, "连接已改变，请检查页面后重试"));
         const result = await write<{token: string}>(path + "/claim", {clientId: client.current, takeover: true},generation);
-        if (epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
+        if (epoch !== link.epoch) throw Error(tr(locale, "连接已改变，请检查页面后重试"));
         lease.current = {path, token: result.token,epoch};
       }
       try {
@@ -108,6 +114,7 @@ function useTabInput(onError: (message: string) => void, link:WorkbenchConnectio
 }
 
 function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType<typeof useTabInput>["act"];onError:(err:string)=>void;link:WorkbenchConnection;tab:Tab}) {
+  const locale = useLocale();
   const viewport = useRef<HTMLDivElement>(null);
   const keyboard = useRef<HTMLTextAreaElement>(null);
   const image = useRef<HTMLCanvasElement>(null);
@@ -175,10 +182,10 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
     send({type:"key",action,key:e.key,code:e.code,keyCode:e.keyCode,modifiers:(e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0)});
   };
   return <div ref={viewport} className="browser-viewport">
-    <canvas ref={image} role="img" aria-label="Chrome 页面投影" hidden={!connected} onContextMenu={e=>e.preventDefault()}
+    <canvas ref={image} role="img" aria-label={tr(locale, "Chrome 页面投影")} hidden={!connected} onContextMenu={e=>e.preventDefault()}
       onPointerDown={e=>pointer(e,"down")} onPointerMove={e=>pointer(e,"move")} onPointerUp={e=>pointer(e,"up")} onPointerCancel={e=>pointer(e,"up")}/>
-    {!connected && <span>正在连接页面…</span>}
-    <textarea ref={keyboard} className="browser-keyboard" aria-label="向浏览器页面输入" autoComplete="off" spellCheck={false}
+    {!connected && <span>{tr(locale, "正在连接页面…")}</span>}
+    <textarea ref={keyboard} className="browser-keyboard" aria-label={tr(locale, "向浏览器页面输入")} autoComplete="off" spellCheck={false}
       onKeyDown={e=>key(e,"down")} onKeyUp={e=>key(e,"up")} onInput={e=>{
         if ((e.nativeEvent as InputEvent).isComposing) return;
         if (e.currentTarget.value) send({type:"text",text:e.currentTarget.value});
@@ -191,6 +198,7 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
 }
 
 function RemoteDialog({dialog,respond}:{dialog:BrowserDialog; respond:(accept:boolean,text?:string)=>Promise<void>}) {
+  const locale = useLocale();
   const [text,setText]=useState("");
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
@@ -198,20 +206,21 @@ function RemoteDialog({dialog,respond}:{dialog:BrowserDialog; respond:(accept:bo
     if (busy) return;
     setBusy(true);
     try { await respond(accept,dialog.type==="prompt" && accept ? text : undefined); }
-    catch { setError("对话框状态已改变，请检查当前页面"); }
+    catch { setError(tr(locale, "对话框状态已改变，请检查当前页面")); }
     finally { setText(""); setBusy(false); }
   };
-  return <div className="browser-dialog-backdrop"><section className="browser-js-dialog" role="alertdialog" aria-modal="true" aria-label="网站对话框">
-    <strong>{dialog.origin || "网站对话框"}</strong>
-    <p>{dialog.message || (dialog.type==="beforeunload" ? "离开当前页面？" : "网站请求确认")}</p>
-    {dialog.type==="prompt" && <input autoFocus aria-label="回应网站对话框" autoComplete="off" maxLength={4096} value={text} onChange={e=>setText(e.target.value)}/>}
+  return <div className="browser-dialog-backdrop"><section className="browser-js-dialog" role="alertdialog" aria-modal="true" aria-label={tr(locale, "网站对话框")}>
+    <strong>{dialog.origin || tr(locale, "网站对话框")}</strong>
+    <p>{dialog.message || (dialog.type==="beforeunload" ? tr(locale, "离开当前页面？") : tr(locale, "网站请求确认"))}</p>
+    {dialog.type==="prompt" && <input autoFocus aria-label={tr(locale, "回应网站对话框")} autoComplete="off" maxLength={4096} value={text} onChange={e=>setText(e.target.value)}/>}
     {error && <small role="alert">{error}</small>}
-    <div>{dialog.type!=="alert" && <button type="button" disabled={busy} onClick={()=>void answer(false)}>取消</button>}
-      <button type="button" className="primary-button" disabled={busy} onClick={()=>void answer(true)}>确定</button></div>
+    <div>{dialog.type!=="alert" && <button type="button" disabled={busy} onClick={()=>void answer(false)}>{t(locale, "recycleCancel")}</button>}
+      <button type="button" className="primary-button" disabled={busy} onClick={()=>void answer(true)}>{tr(locale, "确定")}</button></div>
   </section></div>;
 }
 
 export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:string;onClose:()=>void}) {
+  const locale = useLocale();
   const closeRef=useRef(onClose);
   closeRef.current=onClose;
   const finish=useCallback(()=>closeRef.current(),[]);
@@ -267,12 +276,12 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   };
   const upload=async(file:File)=>{
     if (!activePath) return;
-    if (file.size > 128 * 1024 * 1024) throw Error("上传文件不能超过 128 MB");
+    if (file.size > 128 * 1024 * 1024) throw Error(tr(locale, "上传文件不能超过 128 MB"));
     const bytes=new Uint8Array(await file.arrayBuffer());
     const chunk=0x6000;
     const start=await act(activePath,"file-upload",{phase:"start",name:file.name,mimeType:file.type,size:file.size});
     const transferId=(start as {transferId?:unknown}).transferId;
-    if (typeof transferId !== "string") throw Error("浏览器文件暂存未返回传输标识");
+    if (typeof transferId !== "string") throw Error(tr(locale, "浏览器文件暂存未返回传输标识"));
     for(let offset=0;offset<bytes.length;offset+=chunk) {
       let binary="";
       const part=bytes.subarray(offset,Math.min(bytes.length,offset+chunk));
@@ -281,38 +290,38 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
     }
     const completed=await act(activePath,"file-upload",{phase:"complete",transferId});
     const fileHandle=(completed as {id?:unknown}).id;
-    if (typeof fileHandle !== "string") throw Error("浏览器文件暂存未返回文件句柄");
+    if (typeof fileHandle !== "string") throw Error(tr(locale, "浏览器文件暂存未返回文件句柄"));
     await act(activePath,"file-upload",{fileHandle});
   };
-  return <section className="page browser-page" aria-label="浏览器工作台">
-    <header className="browser-titlebar"><button className="browser-back" aria-label="返回上一工作区" title="返回上一工作区" onClick={onClose}>‹</button><MonitorIcon/><h1>{authorizationId ? "MAO 浏览器 · 授权页面" : "浏览器工作台"}</h1></header>
+  return <section className="page browser-page" aria-label={tr(locale, "浏览器工作台")}>
+    <header className="browser-titlebar"><button className="browser-back" aria-label={tr(locale, "返回上一工作区")} title={tr(locale, "返回上一工作区")} onClick={onClose}>‹</button><MonitorIcon/><h1>{authorizationId ? tr(locale, "MAO 浏览器 · 授权页面") : tr(locale, "浏览器工作台")}</h1></header>
     {!authorizationId && status && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
-    {authorizationId && !status && !network && <div className="browser-empty" role="status">正在连接 MAO 浏览器…</div>}
-    {authorizationId && <div className="browser-auth-strip"><strong>浏览器授权</strong>
-      <span role="status">{location?.verification ? verificationLabel(location.verification) : location?.canConfirmLogin ? "登录完成后，请在这里确认" : location?.detail || "正在连接授权页面…"}</span>
+    {authorizationId && !status && !network && <div className="browser-empty" role="status">{tr(locale, "正在连接 MAO 浏览器…")}</div>}
+    {authorizationId && <div className="browser-auth-strip"><strong>{tr(locale, "浏览器授权")}</strong>
+      <span role="status">{location?.verification ? verificationLabel(location.verification, locale) : location?.canConfirmLogin ? tr(locale, "登录完成后，请在这里确认") : location?.detail || tr(locale, "正在连接授权页面…")}</span>
       {location?.userCode && <code>{location.userCode}</code>}
       <div className="browser-auth-actions">
         {location?.canConfirmLogin && <button type="button" className="primary-button browser-confirm-login" disabled={!!requesting}
-          onClick={()=>void authorizationAction("confirm-login")}>{requesting==="confirm-login" ? "正在确认…" : "我已登录，继续任务"}</button>}
+          onClick={()=>void authorizationAction("confirm-login")}>{requesting==="confirm-login" ? tr(locale, "正在确认…") : tr(locale, "我已登录，继续任务")}</button>}
         {location?.canOpenVerification && <button type="button" className="secondary-button" disabled={!!requesting}
-          title={location.verification?.verificationOriginPath} onClick={()=>void authorizationAction("open-verification")}>打开验证页</button>}
+          title={location.verification?.verificationOriginPath} onClick={()=>void authorizationAction("open-verification")}>{tr(locale, "打开验证页")}</button>}
         <button type="button" className="browser-cancel" disabled={!!requesting} onClick={()=>void authorizationAction("cancel")}>
-          {requesting==="cancel" ? "正在取消…" : "取消授权"}
+          {requesting==="cancel" ? tr(locale, "正在取消…") : tr(locale, "取消授权")}
         </button>
       </div>
     </div>}
     {(error || network) && <p role="status" className={status?.state==="ready" ? "browser-connection-notice" : "browser-error"}>{network || error}</p>}
     {status?.state==="ready" && <section className="browser-window">
-      <div className="browser-tabs" role="tablist" aria-label="浏览器标签页">
+      <div className="browser-tabs" role="tablist" aria-label={tr(locale, "浏览器标签页")}>
         {workspace.tabs.map(t=>{
-          const path=tabPath(t), title=t.title || (t.url==="about:blank" ? "新标签页" : t.url) || "新标签页";
+          const path=tabPath(t), title=t.title || (t.url==="about:blank" ? tr(locale, "新标签页") : t.url) || tr(locale, "新标签页");
           return <div className="browser-tab" data-active={activePath===path} key={path} onAuxClick={e=>{if(!authorizationId && e.button===1){e.preventDefault();guarded(()=>close(t));}}}>
             <button role="tab" className="browser-tab-select" aria-selected={activePath===path} title={title} onClick={()=>setSelected(path)}
               onKeyDown={e=>{if(!authorizationId && e.key==="Delete"){e.preventDefault();guarded(()=>close(t));}}}><span className="browser-globe" aria-hidden="true"/><span>{title}</span></button>
-            {!authorizationId && <button className="browser-tab-close" aria-label={"关闭标签页 "+title} title="关闭标签页" onClick={()=>guarded(()=>close(t))}>×</button>}
+            {!authorizationId && <button className="browser-tab-close" aria-label={tr(locale, "关闭标签页") + " "+title} title={tr(locale, "关闭标签页")} onClick={()=>guarded(()=>close(t))}>×</button>}
           </div>;
         })}
-        {!authorizationId && <button className="browser-tab-add" aria-label="新建标签页" title="新建标签页" onClick={()=>guarded(()=>create())}>＋</button>}
+        {!authorizationId && <button className="browser-tab-add" aria-label={tr(locale, "新建标签页")} title={tr(locale, "新建标签页")} onClick={()=>guarded(()=>create())}>＋</button>}
       </div>
       {authorizationId ? <div className="browser-toolbar"><div className="browser-omnibox auth-origin"><span aria-hidden="true" className="browser-globe"/><bdi>{url}</bdi></div></div> :
       <form className="browser-toolbar" onSubmit={e=>{e.preventDefault();guarded(async()=>{
@@ -320,10 +329,10 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
         const next=/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || raw==="about:blank" ? raw : "https://"+raw;
         if (activePath) await act(activePath,"navigate",{url:next}); else await create(next);
       });}}>
-        <div className="browser-omnibox"><span aria-hidden="true" className="browser-globe"/><input ref={input} aria-label="网页地址" placeholder="输入网址" autoCapitalize="off" autoComplete="off" spellCheck={false} value={address}
+        <div className="browser-omnibox"><span aria-hidden="true" className="browser-globe"/><input ref={input} aria-label={tr(locale, "网页地址")} placeholder={tr(locale, "输入网址")} autoCapitalize="off" autoComplete="off" spellCheck={false} value={address}
           onChange={e=>setAddress(e.target.value)} onFocus={e=>e.target.select()}/>
-          <button type="submit" aria-label="前往" title="前往" disabled={!address.trim()}>→</button>
-          <button type="button" className="browser-upload-button" aria-label="上传文件" title="上传文件" disabled={!activePath}
+          <button type="submit" aria-label={tr(locale, "前往")} title={tr(locale, "前往")} disabled={!address.trim()}>→</button>
+          <button type="button" className="browser-upload-button" aria-label={tr(locale, "上传文件")} title={tr(locale, "上传文件")} disabled={!activePath}
             onClick={()=>fileInput.current?.click()}>⇧</button>
           <input ref={fileInput} type="file" className="browser-file-input" onChange={e=>{const file=e.target.files?.[0];e.currentTarget.value="";if(file) guarded(()=>upload(file));}} />
         </div>

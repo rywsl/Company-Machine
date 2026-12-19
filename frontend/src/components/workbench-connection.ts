@@ -1,13 +1,15 @@
+import { tr } from "../translations";
+import { documentLocale } from "../locale";
 import { api } from "../api";
 import type { WebVerificationProgress } from "../../../backend/src/browser-authorization-status";
 
 export type Status = {enabled:boolean; showWorkbench:boolean; state:"disabled"|"starting"|"installing"|"ready"|"failed"; progress?:number; error?:string; version?:string};
 export type Tab = {accountId:string; id:string; title:string; url:string; openerId?:string};
-export function verificationLabel(progress?:WebVerificationProgress) {
-  if (progress?.code==="no_verification_page") return "等待访问业务验证页";
-  if (progress?.code==="account_marker_missing") return "等待站点显示已登录内容";
-  if (progress?.code==="verifying") return "正在完成授权";
-  return "等待站点确认登录";
+export function verificationLabel(progress?:WebVerificationProgress, locale = documentLocale()) {
+  if (progress?.code==="no_verification_page") return tr(locale, "等待访问业务验证页");
+  if (progress?.code==="account_marker_missing") return tr(locale, "等待站点显示已登录内容");
+  if (progress?.code==="verifying") return tr(locale, "正在完成授权");
+  return tr(locale, "等待站点确认登录");
 }
 export type Location = {id:string; status:string; detail:string; accountId:string; tabId:string; userCode?:string; canEnterCode:boolean;
   verification?:WebVerificationProgress; canOpenVerification?:boolean; canConfirmLogin?:boolean};
@@ -16,7 +18,7 @@ export type BrowserCapabilities = {protocol:string;cdp:boolean;script:boolean;ta
 export type Snapshot = {status:Status; workspace?:{tabs:Tab[]; defaultAccountId:string}; location?:Location;dialog?:BrowserDialog;capabilities?:BrowserCapabilities;events?:Array<Record<string,unknown>>;viewRevision?:number};
 type View = {account:string;tab:string;width:number;height:number;scale:number};
 type FrameSink = (image:ArrayBuffer,ack:()=>void) => void;
-const disconnected = () => Error("工作台连接中断，请检查操作结果");
+const disconnected = () => Error(tr(documentLocale(), "工作台连接中断，请检查操作结果"));
 
 export class WorkbenchConnection {
   private socket?: WebSocket;
@@ -76,7 +78,7 @@ export class WorkbenchConnection {
           } else if (m.type === "result") {
             const pending = this.pending.get(m.id);
             this.pending.delete(m.id);
-            if (m.ok) pending?.resolve(m.result); else pending?.reject(Error(m.result?.error ?? "操作未完成"));
+            if (m.ok) pending?.resolve(m.result); else pending?.reject(Error(m.result?.error ?? tr(documentLocale(), "操作未完成")));
           }
         };
         ws.onclose = event => {
@@ -84,20 +86,20 @@ export class WorkbenchConnection {
           const shouldFallback = useV2 && !this.synchronized && (event.code === 1002 || event.code === 1006 || event.code === 1008);
           this.disconnect();
           if (shouldFallback) { useV2=false; delay=400; retry(); return; }
-          if (authorization && event.code===1008) { state(undefined); clearTimeout(warning); connectionStatus("授权页面已关闭，请返回看板查看当前状态"); void checkFinished(); return; }
+          if (authorization && event.code===1008) { state(undefined); clearTimeout(warning); connectionStatus(tr(documentLocale(), "授权页面已关闭，请返回看板查看当前状态")); void checkFinished(); return; }
           retry();
         };
       } catch (error) {
         if (!active) return;
         if (error && typeof error === "object" && "status" in error && [401,403,404,409,410].includes(Number(error.status))) {
           state(undefined); clearTimeout(warning);
-          connectionStatus(authorization ? "当前授权页面不可用，请返回看板查看事项" : "当前身份无法访问工作台"); void checkFinished(); return;
+          connectionStatus(authorization ? tr(documentLocale(), "当前授权页面不可用，请返回看板查看事项") : tr(documentLocale(), "当前身份无法访问工作台")); void checkFinished(); return;
         }
         retry();
       }
     };
     const retry = () => {
-      if (!warning) warning = window.setTimeout(() => connectionStatus("工作台连接中断，正在重连…"),1500);
+      if (!warning) warning = window.setTimeout(() => connectionStatus(tr(documentLocale(), "工作台连接中断，正在重连…")),1500);
       timer = window.setTimeout(run,delay);
       delay = Math.min(5000,delay * 2);
     };
@@ -118,7 +120,7 @@ export class WorkbenchConnection {
     const ws = this.socket;
     if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(disconnected());
     if (this.scoped && (path.endsWith("/input") || path.endsWith("/claim")) && (!this.synchronized || this.painted!==generation || this.generation!==generation)) {
-      return Promise.reject(Error("等待当前页面连接后再操作"));
+      return Promise.reject(Error(tr(documentLocale(), "等待当前页面连接后再操作")));
     }
     const id=++this.id;
     return new Promise((resolve,reject) => {

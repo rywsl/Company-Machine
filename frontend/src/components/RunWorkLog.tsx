@@ -1,3 +1,6 @@
+import { tr, byLocale } from "../translations";
+import { t } from "../i18n";
+import { useLocale } from "../locale";
 import { useEffect, useRef, useState } from "react";
 import { getRunWorkLog } from "../api";
 import type { RunWorkEvent, UnitRun } from "../types";
@@ -33,10 +36,9 @@ export function groupCalls(events: RunWorkEvent[]) {
   return result;
 }
 
-const callLabels = { script: "脚本调用 Machine", machine: "Machine", tool: "Operator 工具", message: "Operator 发言" };
-const statusLabels = { running: "执行中", completed: "已完成", failed: "失败" };
+const callLabels = byLocale((locale) => ({ script: tr(locale, "脚本调用 Machine"), machine: "Machine", tool: tr(locale, "Operator 工具"), message: tr(locale, "Operator 发言") }));
+const statusLabels = byLocale((locale) => ({ running: tr(locale, "执行中"), completed: t(locale, "foremanPlanCompleted"), failed: tr(locale, "失败") }));
 const detailText = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
-const timeText = (at: string) => new Date(at).toLocaleString();
 
 export function RunWorkLog({ systemId, runId, units, active }: {
   systemId: string;
@@ -44,6 +46,8 @@ export function RunWorkLog({ systemId, runId, units, active }: {
   units: readonly UnitRun[];
   active: boolean;
 }) {
+  const locale = useLocale();
+  const timeText = (at: string) => new Date(at).toLocaleString(locale);
   const [open, setOpen] = useState(false);
   const [events, setEvents] = useState<RunWorkEvent[]>([]);
   const [before, setBefore] = useState<number | null>(null);
@@ -74,7 +78,7 @@ export function RunWorkLog({ systemId, runId, units, active }: {
         newest.current = page.cursor ?? page.items.reduce((max, item) => Math.max(max, item.seq), seq ?? 0);
         setError("");
       } catch {
-        if (!controller.signal.aborted) setError("无法读取工作日志");
+        if (!controller.signal.aborted) setError(tr(locale, "无法读取工作日志"));
       } finally {
         if (!controller.signal.aborted) {
           setLoading(false);
@@ -103,7 +107,7 @@ export function RunWorkLog({ systemId, runId, units, active }: {
       setBefore(page.olderCursor);
       setError("");
     } catch {
-      if (!request.signal.aborted) setError("无法读取更早的工作日志");
+      if (!request.signal.aborted) setError(tr(locale, "无法读取更早的工作日志"));
     } finally {
       olderRequest.current = null;
       if (!request.signal.aborted) setLoading(false);
@@ -113,18 +117,18 @@ export function RunWorkLog({ systemId, runId, units, active }: {
   const unitsById = new Map(units.map((unit) => [unit.id, unit]));
   return (
     <details className="run-unit-card run-work-log" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary><strong>工作日志</strong><span aria-hidden="true">{open ? "▴" : "▾"}</span></summary>
+      <summary><strong>{tr(locale, "工作日志")}</strong><span aria-hidden="true">{open ? "▴" : "▾"}</span></summary>
       {open && (
         <div className="run-work-log-list">
-          {loading && <LoadingIndicator label="正在读取工作日志…" />}
-          {error && <div className="context-note" role="status">{error} <button className="text-button" onClick={() => setRetry((value) => value + 1)}>重试</button></div>}
-          {!events.length && !loading && !error && <div className="context-note">暂无可见发言或调用记录。</div>}
+          {loading && <LoadingIndicator label={tr(locale, "正在读取工作日志…")} />}
+          {error && <div className="context-note" role="status">{error} <button className="text-button" onClick={() => setRetry((value) => value + 1)}>{t(locale, "recycleRetry")}</button></div>}
+          {!events.length && !loading && !error && <div className="context-note">{tr(locale, "暂无可见发言或调用记录。")}</div>}
           {groupCalls(events).map(({ key, first, last }) => {
             const unit = unitsById.get(last.unitRunId);
-            const source = [unit?.unitId ?? last.unitRunId, last.attempt && `第 ${last.attempt} 次尝试`].filter(Boolean).join(" · ");
+            const source = [unit?.unitId ?? last.unitRunId, last.attempt && tr(locale, "第 {0} 次尝试", last.attempt)].filter(Boolean).join(" · ");
             if (last.type === "message") return (
               <article className="run-work-message" key={key}>
-                <strong>{last.status === "failed" ? "Operator 会话异常" : "Operator 发言"}</strong>
+                <strong>{last.status === "failed" ? tr(locale, "Operator 会话异常") : tr(locale, "Operator 发言")}</strong>
                 <small>{source} · <time dateTime={first.at}>{timeText(first.at)}</time></small>
                 <p>{detailText(last.output)}</p>
               </article>
@@ -137,24 +141,24 @@ export function RunWorkLog({ systemId, runId, units, active }: {
               <details className="run-work-call" key={key}>
                 <summary>
                   <span className="run-unit-heading">
-                    <strong className="breakable">{first.name ?? last.name ?? callLabels[last.type]}</strong>
-                    <small>{callLabels[last.type]} · <time dateTime={first.at}>{timeText(first.at)}</time></small>
+                    <strong className="breakable">{first.name ?? last.name ?? callLabels[locale][last.type]}</strong>
+                    <small>{callLabels[locale][last.type]} · <time dateTime={first.at}>{timeText(first.at)}</time></small>
                   </span>
                   <span className={`status-badge ${last.status === "failed" ? "bad" : last.status === "completed" ? "good" : "warn"}`}>
-                    {interrupted ? "未记录结束" : statusLabels[last.status]}
+                    {interrupted ? tr(locale, "未记录结束") : statusLabels[locale][last.status]}
                   </span>
                 </summary>
-                <div className="context-line"><span>工位</span><strong className="breakable">{source}</strong></div>
+                <div className="context-line"><span>{tr(locale, "工位")}</span><strong className="breakable">{source}</strong></div>
                 {(last.machineId || first.machineId) && <div className="context-line"><span>Machine</span><strong className="breakable">{last.machineId ?? first.machineId}</strong></div>}
-                {last.phase === "finished" && first !== last && <div className="context-line"><span>结束时间</span><time dateTime={last.at}>{timeText(last.at)}</time></div>}
-                {last.exitCode !== undefined && <div className="context-line"><span>退出码</span><strong>{last.exitCode}</strong></div>}
-                {input !== undefined && <div><strong>调用参数</strong><pre className="markdown-code">{detailText(input)}</pre></div>}
-                {output !== undefined && <div><strong>返回结果</strong><pre className="markdown-code">{detailText(output)}</pre></div>}
-                {input === undefined && output === undefined && <p className="context-note">该调用没有记录参数或返回结果。</p>}
+                {last.phase === "finished" && first !== last && <div className="context-line"><span>{tr(locale, "结束时间")}</span><time dateTime={last.at}>{timeText(last.at)}</time></div>}
+                {last.exitCode !== undefined && <div className="context-line"><span>{tr(locale, "退出码")}</span><strong>{last.exitCode}</strong></div>}
+                {input !== undefined && <div><strong>{tr(locale, "调用参数")}</strong><pre className="markdown-code">{detailText(input)}</pre></div>}
+                {output !== undefined && <div><strong>{tr(locale, "返回结果")}</strong><pre className="markdown-code">{detailText(output)}</pre></div>}
+                {input === undefined && output === undefined && <p className="context-note">{tr(locale, "该调用没有记录参数或返回结果。")}</p>}
               </details>
             );
           })}
-          {before !== null && <button type="button" className="text-button" disabled={loading} onClick={() => void loadOlder()}>加载更早的记录</button>}
+          {before !== null && <button type="button" className="text-button" disabled={loading} onClick={() => void loadOlder()}>{tr(locale, "加载更早的记录")}</button>}
         </div>
       )}
     </details>

@@ -9,6 +9,7 @@ import type { Bootstrap } from "../../frontend/src/types";
 import { chromeFramePoint, fitChromeFrame } from "../../frontend/src/components/chrome-projection";
 import { basicConstitutionText } from "../src/constitution-text";
 import { defaultPlatformSettings, type PlatformContainerRuntime, type PlatformLocale } from "../src/platform-settings";
+import { localeNames, locales } from "../../shared/locales";
 
 // Resolve the same React instance as the Web app, outside the backend's non-JSX TypeScript project.
 const { createRequire } = await import("node:module" as string);
@@ -17,6 +18,9 @@ const { createElement } = fromWeb("react");
 const { renderToStaticMarkup } = fromWeb("react-dom/server");
 const { SettingsPage } = fromWeb("./src/components/SettingsPage.tsx");
 const { BrowserPreferences } = fromWeb("./src/components/BrowserWorkbench.tsx");
+const { LocaleContext } = fromWeb("./src/locale.ts");
+const { t } = fromWeb("./src/i18n.ts");
+const { tr } = fromWeb("./src/translations.ts");
 
 test("production canvas shows the bound Machine and contract without changing released edges or mixing versions", () => {
   const { ProductionCard, ProductionDetails, RunDesign, stationHistory, productionCanvas } = fromWeb("./src/components/ProductionGraph.tsx");
@@ -118,9 +122,31 @@ function renderSettings(provider: PlatformContainerRuntime, locale: PlatformLoca
     }),
   };
   const value = { link: {}, status: { enabled: true, showWorkbench: true, state: "ready" } };
-  return renderToStaticMarkup(createElement(BrowserPreferences.Provider, { value },
-    createElement(SettingsPage, { bootstrap, locale })));
+  return renderToStaticMarkup(createElement(LocaleContext.Provider, { value: locale },
+    createElement(BrowserPreferences.Provider, { value }, createElement(SettingsPage, { bootstrap, locale }))));
 }
+
+test("settings offer every README language independently with translated browser controls", () => {
+  for (const locale of locales) {
+    const html = renderSettings("local", locale);
+    expect(html).toContain("<h1>" + t(locale, "settings") + "</h1>");
+    expect(html).toContain('aria-label="' + tr(locale, "启用内置浏览器") + '"');
+    for (const field of ["ui_locale", "prompt_locale"]) {
+      const select = html.split('name="' + field + '"')[1].split("</select>")[0];
+      expect(select.match(/<option /g)).toHaveLength(locales.length);
+      for (const id of locales) {
+        expect(select).toContain('lang="' + id + '" value="' + id + '"');
+        expect(select).toContain(">" + localeNames[id] + "</option>");
+      }
+      expect(select).toContain('value="' + (field === "ui_locale" ? locale : "zh-CN") + '" selected=""');
+    }
+    if (locale !== "zh-CN") {
+      expect(html).not.toContain("存储与密钥");
+      expect(html).not.toContain("内置浏览器");
+      expect(html).not.toContain("点击修改自然语言");
+    }
+  }
+});
 
 test("keeps runtime controls in one panel and explains the selected execution boundary", () => {
   for (const provider of ["local", "podman", "kiri"] as const) {
@@ -279,6 +305,57 @@ if (chrome) {
     await page.waitForSelector(".sidebar.is-open:not([inert])");
     await page.waitForFunction(() => !document.querySelector(".sidebar")!.getAnimations().length);
   };
+
+  test("web switches through nine languages without rewriting user content or resetting the prompt language", { timeout: 60_000 }, () => withPage(async (page, url, app) => {
+    // A real unit deliberately has the same name as a built-in label.
+    app.store.createBusinessSystem({ name: "名称" });
+    await page.setViewport({ width: 1366, height: 800 });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await openSidebar(page);
+    const navigate = (index: number) => page.evaluate((i: number) => {
+      document.querySelectorAll<HTMLButtonElement>(".sidebar .nav-item")[i].click();
+    }, index);
+    const ui = 'select[name="ui_locale"]';
+    const prompt = 'select[name="prompt_locale"]';
+    const select = async (field: string, id: string) => {
+      await page.waitForSelector(field + ":enabled");
+      const saved = page.waitForResponse(r => r.url().endsWith("/api/v1/platform/settings") && r.request().method() === "PATCH");
+      await page.select(field, id);
+      expect((await saved).status()).toBe(200);
+      await page.waitForFunction((selector: string, value: string) => {
+        const element = document.querySelector<HTMLSelectElement>(selector);
+        return element && !element.disabled && element.value === value;
+      }, {}, field, id);
+    };
+    await navigate(4);
+    await select(prompt, "ja-JP");
+    for (const id of [...locales.slice(1), "zh-CN"] as const) {
+      await select(ui, id);
+      await page.waitForFunction((lang: string) => document.documentElement.lang === lang, {}, id);
+      const snapshot = await page.evaluate(() => ({
+        heading: document.querySelector(".settings-page h1")?.textContent,
+        prompt: document.querySelector<HTMLSelectElement>('select[name="prompt_locale"]')?.value,
+        title: document.title, text: document.querySelector(".settings-page")?.textContent,
+      }));
+      expect(snapshot.heading).toBe(t(id, "settings"));
+      expect(snapshot.title).toContain(t(id, "dashboardHint"));
+      expect(snapshot.prompt).toBe("ja-JP");
+      expect(snapshot.text).toContain(tr(id, "存储与密钥"));
+      expect(snapshot.text).toContain(tr(id, "界面语言已保存"));
+      if (id === "en-US" || id === "zh-CN") {
+        await navigate(0);
+        await page.waitForSelector(".overview-panel");
+        expect(await page.$eval(".overview-panel", node => node.textContent)).toContain("名称");
+        expect(await page.$eval(".dashboard-page h1", node => node.textContent)).toBe(t(id, "navDashboard"));
+        await navigate(4);
+      }
+    }
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".metric-card");
+    expect(await page.evaluate(() => document.documentElement.lang)).toBe("zh-CN");
+    const saved = await (await app.fetch(new Request(url + "api/v1/platform/settings"))).json();
+    expect(saved).toMatchObject({ uiLocale: "zh-CN", promptLocale: "ja-JP" });
+  }));
 
   test("recovers failed bootstrap and keeps keyboard and mobile navigation reachable", { timeout: 45_000 }, () => withPage(async (page, url) => {
     await page.setViewport({ width: 1366, height: 768 });

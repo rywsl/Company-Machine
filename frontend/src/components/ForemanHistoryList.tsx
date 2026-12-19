@@ -1,3 +1,6 @@
+import { tr } from "../translations";
+import { t } from "../i18n";
+import { useLocale } from "../locale";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getForemanHistory } from "../api";
 import { faultPresentation, foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
@@ -12,6 +15,7 @@ interface Props {
 }
 
 export function ForemanHistoryList({ selectedId, statusLabel, onSelect, recoveryRevision }: Props) {
+  const locale = useLocale();
   const request = useRef<AbortController | null>(null);
   const [items, setItems] = useState<ForemanHistoryItem[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -47,7 +51,7 @@ export function ForemanHistoryList({ selectedId, statusLabel, onSelect, recovery
       });
       setCursor(next ?? null);
     } catch (cause) {
-      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "读取历史对话失败");
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : tr(locale, "读取历史对话失败"));
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
@@ -59,11 +63,11 @@ export function ForemanHistoryList({ selectedId, statusLabel, onSelect, recovery
   }, [load, recoveryRevision]);
 
   return (
-    <section className="foreman-history-list" id="foreman-history" aria-label="历史对话" aria-busy={loading}>
+    <section className="foreman-history-list" id="foreman-history" aria-label={tr(locale, "历史对话")} aria-busy={loading}>
       <ul>
         {mergeFaultHistory(items).map(item => {
           const turn = item.executionTurn ?? item.foremanTurn;
-          const { title } = foremanTurnPresentation(item.message, item.messages.filter(isForemanReply).at(-1), turn);
+          const { title } = foremanTurnPresentation(item.message, item.messages.filter(isForemanReply).at(-1), turn, locale);
           const at = item.foremanTurn.createdAt ?? item.message.createdAt ?? item.foremanTurn.queuedAt;
           const id = item.foremanTurn.id;
           return (
@@ -71,18 +75,18 @@ export function ForemanHistoryList({ selectedId, statusLabel, onSelect, recovery
               <button type="button" className="foreman-history-row" data-inbox-id={id} data-status={turn.status}
                 aria-current={selectedId === id ? "true" : undefined} onClick={() => onSelect(item)}>
                 <strong title={title}>{title}</strong>
-                <span>{faultPresentation(item.message, turn)?.label ?? statusLabel(turn)}</span>
-                <time dateTime={at}>{at && new Date(at).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}</time>
+                <span>{faultPresentation(item.message, turn, locale)?.label ?? statusLabel(turn)}</span>
+                <time dateTime={at}>{at && new Date(at).toLocaleString(locale, { dateStyle: "short", timeStyle: "short" })}</time>
               </button>
             </li>
           );
         })}
       </ul>
-      {loading && <p role="status">正在读取…</p>}
-      {!loading && !error && !items.length && <p>暂无历史对话</p>}
+      {loading && <p role="status">{tr(locale, "正在读取…")}</p>}
+      {!loading && !error && !items.length && <p>{tr(locale, "暂无历史对话")}</p>}
       {error && <p role="alert">{error}</p>}
       {!loading && (error || cursor) && <button type="button" className="text-button" onClick={() => void load(cursor ?? undefined)}>
-        {error ? "重试" : "加载更多"}
+        {error ? t(locale, "recycleRetry") : tr(locale, "加载更多")}
       </button>}
     </section>
   );

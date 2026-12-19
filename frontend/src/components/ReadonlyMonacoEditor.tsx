@@ -1,8 +1,12 @@
+import { tr } from "../translations";
+import { useLocale } from "../locale";
 import { useEffect, useRef, type ReactElement } from "react";
 import * as monaco from "monaco-editor/editor/editor.api.js";
 import "../../node_modules/monaco-editor/min/vs/editor/editor.main.css";
 
-export function ReadonlyMonacoEditor({ value, ariaLabel = "JavaScript 脚本" }: { value: string; ariaLabel?: string }): ReactElement {
+export function ReadonlyMonacoEditor({ value, ariaLabel: suppliedLabel }: { value: string; ariaLabel?: string }): ReactElement {
+  const locale = useLocale();
+  const ariaLabel = suppliedLabel ?? tr(locale, "JavaScript 脚本");
   const container = useRef<HTMLDivElement>(null);
   const editor = useRef<monaco.editor.IStandaloneCodeEditor | undefined>(undefined);
 

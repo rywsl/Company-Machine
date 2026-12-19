@@ -509,8 +509,8 @@ export interface HarnessRuntimeOverride {
 }
 
 export interface PlatformSettings {
-  uiLocale: "zh-CN" | "en-US";
-  promptLocale: "zh-CN" | "en-US";
+  uiLocale: import("../../shared/locales").Locale;
+  promptLocale: import("../../shared/locales").Locale;
   runtime: {
     provider: "local" | "podman" | "kiri";
     podmanExecutable?: string;
@@ -953,7 +953,7 @@ export interface LayoutGraph {
 export interface LayoutState {
   theme?: ThemeMode;
   showCatBackground?: boolean;
-  uiLocale?: "zh-CN" | "en-US";
+  uiLocale?: import("../../shared/locales").Locale;
   sidebarDock?: "left" | "right";
   sidebarCollapsed?: boolean;
   foremanOpen?: boolean;
