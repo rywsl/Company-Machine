@@ -5702,7 +5702,7 @@ export function App(): ReactElement {
             }}
           >
             <div className="action-modal-head">
-              <h2 id="browser-authorization-modal-title">{activeActionCard.title}</h2>
+              <h2 id="browser-authorization-modal-title">{actionMessages(activeActionCard, locale).title}</h2>
               <button type="button" className="icon-button" onClick={dismissActiveActionCard} aria-label={tr(locale, "暂时关闭事项")} autoFocus>×</button>
             </div>
             <PassiveActionCard
