@@ -247,7 +247,7 @@
 
 `frontend/tests/action-messages.test.tsx` 验证事项卡片仅本地化类型、参数与模板全部匹配的平台通知和上传回执，保留用户原文。`frontend/tests/project-upload.test.tsx` 检查只有待处理的厂长上传卡提供本地项目选择，以及浏览器端的私密文件过滤、相对路径和答复内容。
 
-`frontend/tests/browser-authorization.test.ts` 检查普通登录卡缺少活动页面时的操作提示及原有验证状态。
+`frontend/tests/browser-authorization.test.ts` 检查普通登录卡缺少活动页面时的操作提示、验证状态、九语授权页签及工作台错误提示。
 
 `frontend/tests/asset-preview.test.tsx` 覆盖按需读取单项产物正文、预览身份匹配、嵌套记录与来源展示、链接安全、表格和截断提示。
 

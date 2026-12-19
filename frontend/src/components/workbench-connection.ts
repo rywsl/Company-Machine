@@ -5,6 +5,16 @@ import type { WebVerificationProgress } from "../../../backend/src/browser-autho
 
 export type Status = {enabled:boolean; showWorkbench:boolean; state:"disabled"|"starting"|"installing"|"ready"|"failed"; progress?:number; error?:string; version?:string};
 export type Tab = {accountId:string; id:string; title:string; url:string; openerId?:string};
+export function browserTabTitle(tab: Pick<Tab, "title" | "url">, authorization: boolean, locale = documentLocale()) {
+  if (authorization && (tab.title === "授权弹窗" || tab.title === "授权页面")) return tr(locale, tab.title);
+  return tab.title || (tab.url && tab.url !== "about:blank" ? tab.url : tr(locale, "新标签页"));
+}
+
+export function workbenchError(error: string | undefined, locale = documentLocale()) {
+  if (error === "浏览器操作未完成" || error === "请等待当前授权页面显示后再操作") return tr(locale, error);
+  return error ?? tr(locale, "操作未完成");
+}
+
 export function verificationLabel(progress?:WebVerificationProgress, locale = documentLocale()) {
   if (progress?.code==="no_verification_page") return tr(locale, "等待访问业务验证页");
   if (progress?.code==="account_marker_missing") return tr(locale, "等待站点显示已登录内容");
@@ -78,7 +88,7 @@ export class WorkbenchConnection {
           } else if (m.type === "result") {
             const pending = this.pending.get(m.id);
             this.pending.delete(m.id);
-            if (m.ok) pending?.resolve(m.result); else pending?.reject(Error(m.result?.error ?? tr(documentLocale(), "操作未完成")));
+            if (m.ok) pending?.resolve(m.result); else pending?.reject(Error(workbenchError(m.result?.error)));
           }
         };
         ws.onclose = event => {

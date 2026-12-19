@@ -15,6 +15,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/translations.ts#tr`
 - 实现：`frontend/src/translations.ts#constitutionText`
 - 实现：`frontend/src/action-messages.ts#actionMessages`
+- 实现：`frontend/src/components/workbench-connection.ts#browserTabTitle`
+- 实现：`frontend/src/components/workbench-connection.ts#workbenchError`
 - 实现：`shared/api-messages.ts#apiMessageKey`
 - 实现：`shared/api-messages.ts#localizedApiMessage`
 - 实现：`backend/src/business-recycle.ts#planChange`
@@ -160,7 +162,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 界面语言和提示词语言可分别选择简体中文、英语、日语、韩语、法语、德语、西班牙语、巴西葡萄牙语和俄语。设置页用两组原名选项。语言标识、指南目录和删除确认模板由 `shared/locales.ts` 统一登记。浏览器内有效的明确选择优先于平台默认值，缺省使用简体中文。可管理平台设置的账号修改界面语言时同步更新平台默认值，未取得平台设置的受限账号只切换当前浏览器，不能借此修改提示词语言。
 
-组件按当前界面语言渲染标题、控件、读屏标签、日期和状态。只对应用定义的文案做一次参数替换，不改写已渲染的 DOM 文本。事项、用户对话、原始工具输出、未声明字段名和自定义宪法保留原文。内置宪法仅在来源和原文均匹配内置版本时提供译文，保存及签署依据仍为实际提交文本。
+组件按当前界面语言渲染标题、控件、读屏标签、日期和状态。只对应用定义的文案做一次参数替换，不改写已渲染的 DOM 文本。仅在事项类型、参数和平台模板一致时翻译内置文案。授权工作台使用本地化的授权页签和操作提示。普通网页标题、用户填写的事项内容、用户对话、原始工具输出、未声明字段名和自定义宪法保留原文。内置宪法仅在来源和原文均匹配内置版本时提供译文，保存及签署依据仍为实际提交文本。
 
 厂长对话的 `@` 选择器读取当前授权范围的引用树，在浏览器内按界面语言筛选。仅对根节点和直接下属分组中标识与原文匹配的内置文案提供译文。用户节点的名称、摘要及选择后提交的引用保持原样。
 
@@ -353,7 +355,7 @@ Web 回归 `frontend/tests/asset-preview.test.tsx` 验证正文按需读取、�
 - 验收：`backend/tests/browser-authorization.test.ts#OAuth callback cannot commit when cancellation wins the active exchange`
 - 验收：`backend/tests/browser-authorization.test.ts#an Operator login survives restart, confirms only the requested site and reuses its tab once`
 
-Web 回归 `frontend/tests/browser-authorization.test.ts` 核对普通登录页缺失、可确认、站点验证、设备码、OAuth 和终态文案。
+Web 回归 `frontend/tests/browser-authorization.test.ts` 核对普通登录页缺失、可确认、站点验证、设备码、OAuth 和终态文案，以及授权标签与真实网页标题的区别。设置 `MAO_TEST_CHROME` 后，`backend/tests/web-runtime-settings.test.ts` 还核对授权弹窗的读屏标题和账号名称。
 - 验收：`backend/tests/archive-transfer.test.ts#archive tickets check the full digest before resuming, installing and replaying a receipt`
 - 验收：`backend/tests/async-business-recycle.test.ts#recycling preserves projected terminal ingress history and cancels only unfinished work`
 
