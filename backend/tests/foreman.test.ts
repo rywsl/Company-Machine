@@ -18,6 +18,7 @@ import { OperatorSkills } from "../src/operator-skills";
 import { readForemanTimeline } from "../src/foreman-timeline";
 import { checkConversationTarget } from "../src/foreman-session-routes";
 import { createForemanConversation, insertArbitrationSession } from "../src/foreman-sessions";
+import { hash, requirements } from "../src/execution-model";
 import type { MachineDevelopmentRecord } from "../src/machine-development";
 
 function fakeProcess(lines: string[]): OfficialProcess {
@@ -218,6 +219,67 @@ test("assigned Foreman resolves a reviewed candidate once on both control planes
       await app.shutdown();
       await rm(root, { recursive: true, force: true, maxRetries: 3 });
     }
+  }
+});
+
+test("both Foreman mailboxes prioritize real allocations and wait for the previous checkpoint before reassignment", {timeout:30000},async()=>{
+  for(const mode of ["sync","async"]) {
+    const root=mkdtempSync(join(tmpdir(),"mao-arbitrate-capacity-"));
+    const replies:MailboxReply[]=[];
+    const spawn:OfficialSpawn=async(_,options)=>{
+      const ask=async(op:string,args:Record<string,unknown>={})=>
+        replies.push(await askMailbox(options.foremanMailbox!,replies.length+1,op,args));
+      const decision={decision:"prioritize",candidate:"waiting",expectedGeneration:1,reason:"Approved priority"};
+      await ask("conflict.inspect");
+      await ask("conflict.inspect",{candidate:"waiting"});
+      await ask("conflict.resolve",decision);
+      await ask("conflict.inspect",{candidate:"active"});
+      await ask("conflict.resolve",decision);
+      await ask("conflict.resolve",decision);
+      return fakeProcess([JSON.stringify({type:"result",result:"已裁决",session_id:"capacity-review"})]);
+    };
+    const sync=mode==="sync"?createApp({dbPath:":memory:",legacyPath:":memory:",storageRoot:root,dispatchWork:false,
+      runtime:{health:async()=>({available:true,platform:"linux",executable:"fixture",machine:null,rootless:null})},foreman:{spawn}}):undefined;
+    const asyncApp=mode==="async"?createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},
+      ensureRuntime:async()=>{},spawn}):undefined;
+    const app=(sync??asyncApp)!;
+    try {
+      const store=await app.store;
+      const {plane,resources}=await app.management.start();
+      const ledger=plane.ledger;
+      const [local]=await ledger.hosts();
+      const submit=(taskId:string)=>ledger.submit({taskId,scope:"studio",action:"cas.verify",releaseId:"release",
+        requirements:requirements({cpu:local.capability.cpu},"verify"),inputs:[hash("a"),hash("b")],
+        operation:{kind:"verify"},recoveryClass:"checkpointable"});
+      await submit("active");
+      await ledger.dispatch();
+      const first=(await ledger.task("active"))!.authority!;
+      await ledger.transition(first,"accept");
+      await ledger.transition(first,"start");
+      await submit("waiting");
+      await ledger.dispatch();
+      expect((await ledger.task("waiting"))?.state).toBe("conflict");
+      const [item]=await resources.conflicts();
+      expect(item.candidates).toEqual(["active","waiting"]);
+      await store.saveHarnessProfile({role:"foreman",runtime:"claude-code",model:"fixture",mode:"session",baseUrl:""});
+      if(sync)await sync.foreman.dispatch(item.inboxId!);
+      else {
+        await asyncApp!.recoverQueuedWork();
+        for(let i=0;i<300&&(await store.getForemanMessage(item.inboxId!))?.status!=="done";i++)
+          await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      expect(replies[2].error?.code).toBe("MANAGEMENT_CANDIDATE_UNREVIEWED");
+      expect(replies[4]).toMatchObject({ok:true,result:{state:"resolved",replay:false}});
+      expect(replies[5]).toMatchObject({ok:true,result:{state:"resolved",replay:true}});
+      expect((await resources.conflicts())[0]).toMatchObject({state:"resolved",decision:{actor:"foreman",candidate:"waiting"}});
+      await ledger.dispatch();
+      expect((await ledger.task("active"))?.state).toBe("pausing");
+      expect((await ledger.task("waiting"))?.state).toBe("queued");
+      await ledger.seal(first,1);
+      await ledger.transition(first,"pause");
+      await ledger.dispatch();
+      expect((await ledger.task("waiting"))?.state).toBe("allocated");
+    } finally {await app.shutdown();await rm(root,{recursive:true,force:true,maxRetries:3});}
   }
 });
 

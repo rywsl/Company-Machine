@@ -64,8 +64,8 @@ async function ownership(db:DB,key:string,lock=false) {
   const [kind,id]=key.split(/:(.*)/);
   const suffix=lock?lockSuffix(db):"";
   if(kind==="business")return {business_system_id:id,project_id:null};
-  if(kind==="project") return db.query("SELECT id AS project_id,business_system_id FROM projects WHERE id=?"+suffix).get(id);
-  if(kind==="operator"||kind==="machine")return db.query("SELECT project_id,business_system_id FROM business_units WHERE id=? AND kind=?"+suffix).get(id,kind);
+  if(kind==="project") return db.query(`SELECT id AS project_id,business_system_id FROM projects WHERE id=?${suffix}`).get(id);
+  if(kind==="operator"||kind==="machine")return db.query(`SELECT project_id,business_system_id FROM business_units WHERE id=? AND kind=?${suffix}`).get(id,kind);
   return null;
 }
 async function implicitReads(db:DB,keys:string[]) {
@@ -229,7 +229,7 @@ export class ResourceManager {
       const actual=await version(db,target,true);
       const observed=await this.readVersions(db,reads.map(r=>r.resourceId));
       const changed=actual.head!==ws.base_id||actual.generation!==Number(ws.base_generation)||canonicalJson(observed)!==canonicalJson(reads)
-        || input.submit && !!await db.query("SELECT id FROM management_conflicts WHERE resource_id=? AND state IN ('open','escalated')"+lockSuffix(db)).get(target);
+        || input.submit && !!await db.query(`SELECT id FROM management_conflicts WHERE resource_id=? AND state IN ('open','escalated')${lockSuffix(db)}`).get(target);
       const evidence={readSet:reads,writeSet:[{resourceId:target,expectedHead:ws.base_id,generation:ws.base_generation}],observed,actual};
       let conflict:{id:string;inboxId:string|null}|null=null;
       if(input.submit && changed) conflict=await this.newConflict(db,target,[id],[actual,...observed],now);

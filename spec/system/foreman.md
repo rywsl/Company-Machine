@@ -83,6 +83,8 @@
 
 裁决轮次的专用邮箱只接受当前案件的 `conflict.inspect`、`conflict.resolve`、`conflict.recommend` 和受限能力查询。普通轮次不能使用上述裁决操作。直接采用候选或调整任务顺序前须读取相应证据。管理事务核验唯一厂长的会话、收件箱、有效领取权、案件代次、管理员持有的限时领取和资源基线，记录决定与理由。仅推进已提交的目录候选或调整已有授权任务的顺序，原有生产审批、预算、执行授权仍独立核验。需要真人决定时使用 escalate，后续候选追加到同一案件，不自动撤销人工接管。建议不产生业务变更。新增候选使旧建议和领取失效，已有待处理轮次复用，处理中的轮次或已结束的轮次在同一会话追加一次复审。
 
+执行容量竞争要求先核对全部候选。选择等待中的任务后，仍在运行的可恢复任务先进入暂停准备。原任务封存检查点并确认暂停后，调度器才会释放其容量并分配新的执行令牌。相同裁决重放不会再次抢占。
+
 两个控制面共用 `/api/v1/foreman/sessions`，管理员可以新建、列出和读取具名会话。每个会话锁定创建时的业务和项目范围。消息通过 `foreman_session_id` 选择会话，同一会话只允许最早排队的轮次领取，重复领取和旧令牌写入失败。工作区、临时文件、容器主目录、原生续聊游标、计划和待确认问题按会话隔离。确认后的决定按原业务范围共享。所有会话共用厂长身份和审批权限，裁决会话只允许由案件创建并接收受控任务。
 
 暂停具名会话时允许已领取轮次完成，恢复时派发排队轮次。有未处理的轮次或计划时拒绝关闭。关闭保留历史。旧数据的会话列为空，继续沿用默认对话。默认对话重置不清理具名会话的游标。
@@ -141,6 +143,7 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 - 验收：`backend/tests/foreman-cancelled.test.ts#named Foreman turns remain private across scoped chat, events, actions and controls`
 - 验收：`backend/tests/foreman.test.ts#arbitration mailboxes inspect only their own candidates and record one advisory decision`
 - 验收：`backend/tests/foreman.test.ts#assigned Foreman resolves a reviewed candidate once on both control planes without a human claim`
+- 验收：`backend/tests/foreman.test.ts#both Foreman mailboxes prioritize real allocations and wait for the previous checkpoint before reassignment`
 - 验收：`backend/tests/async-coordinators.test.ts#one hundred named Foreman sessions keep ordered claims and fenced cursors across two stores`
 - 验收：`backend/tests/management-capabilities.test.ts#management help and examples use all nine prompt locales without changing operation arguments`
 
