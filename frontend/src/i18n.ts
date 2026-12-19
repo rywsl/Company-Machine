@@ -1,4 +1,13 @@
-export type Locale = "zh-CN" | "en-US";
+import { deletionPhrases, type Locale } from "../../shared/locales";
+import ja from "./locales/ja-JP";
+import ko from "./locales/ko-KR";
+import fr from "./locales/fr-FR";
+import de from "./locales/de-DE";
+import es from "./locales/es-ES";
+import pt from "./locales/pt-BR";
+import ru from "./locales/ru-RU";
+
+export type { Locale } from "../../shared/locales";
 
 const catalog = {
   "zh-CN": {
@@ -70,7 +79,7 @@ const catalog = {
     recycleRetention: "删除后 24 小时内可恢复，到期后自动永久删除。若 MAO 已关闭，将在下次启动时清理。",
     recycleStopRuns: "删除会停止此生产单元的业务运行。相连的其他生产单元会保留。",
     recycleConfirmTitle: "确认删除生产单元", recycleConfirmPrompt: "请输入以下文字以确认删除。",
-    recycleConfirmPhrase: "确认删除 {name}", recycleConfirmInput: "删除确认文字",
+    recycleConfirmPhrase: deletionPhrases["zh-CN"], recycleConfirmInput: "删除确认文字",
     recycleCancel: "取消", recycleBin: "回收站", recycleBinLoading: "正在读取回收站…",
     recycleBinEmpty: "回收站为空。", recycleExpiresAt: "到期时间", recycleRestore: "恢复", recycleRestoring: "正在恢复…",
     recycleEntryUnitOnly: "仅生产单元",
@@ -185,7 +194,7 @@ const catalog = {
     recycleRetention: "You have 24 hours to restore deleted items. MAO permanently deletes expired items automatically or at the next startup if it was closed.",
     recycleStopRuns: "Deleting will stop this production unit’s runs. Connected production units will stay in place.",
     recycleConfirmTitle: "Confirm production unit deletion", recycleConfirmPrompt: "Enter the phrase below to confirm deletion.",
-    recycleConfirmPhrase: "Confirm delete {name}", recycleConfirmInput: "Deletion confirmation phrase",
+    recycleConfirmPhrase: deletionPhrases["en-US"], recycleConfirmInput: "Deletion confirmation phrase",
     recycleCancel: "Cancel", recycleBin: "Recycle Bin", recycleBinLoading: "Loading Recycle Bin…",
     recycleBinEmpty: "The Recycle Bin is empty.", recycleExpiresAt: "Expires", recycleRestore: "Restore", recycleRestoring: "Restoring…",
     recycleEntryUnitOnly: "Production unit only",
@@ -298,6 +307,33 @@ export function translateDom(locale: Locale): void {
 
 export type TranslationKey = keyof typeof catalog["zh-CN"];
 
+export const messages: Record<Locale, Record<TranslationKey, string>> = {
+  ...catalog, "ja-JP": ja, "ko-KR": ko, "fr-FR": fr, "de-DE": de,
+  "es-ES": es, "pt-BR": pt, "ru-RU": ru,
+};
+
 export function t(locale: Locale, key: TranslationKey): string {
-  return catalog[locale]?.[key] ?? catalog["zh-CN"][key];
+  return messages[locale]?.[key] ?? catalog["zh-CN"][key];
+}
+
+/** Substitute named parameters in one pass so user text never becomes a second placeholder. */
+export function formatMessage<T extends Record<keyof T, string | number>>(locale: Locale, key: TranslationKey, values: T): string {
+  const params: Record<string, string | number> = values;
+  const numbers = new Intl.NumberFormat(locale);
+  let pattern = t(locale, key);
+  if (locale === "en-US" && key === "factorySelectedCount" && params.count === 1) {
+    pattern = "{count} production unit selected";
+  }
+  if (locale === "en-US" && key === "factoryExportSummary") {
+    const unit = params.systems === 1 ? "production unit" : "production units";
+    const station = params.units === 1 ? "workstation" : "workstations";
+    const record = params.records === 1 ? "business record" : "business records";
+    const file = params.files === 1 ? "file" : "files";
+    const resource = params.omitted === 1 ? "external resource" : "external resources";
+    pattern = `Exported {systems} ${unit}, {units} ${station}, {records} ${record}, and {files} ${file}. {omitted} ${resource} could not be exported.`;
+  }
+  return pattern.replace(/\{(\w+)\}/g, (token, name: string) => {
+    const value = params[name];
+    return !Object.hasOwn(params, name) ? token : typeof value === "number" ? numbers.format(value) : value;
+  });
 }
