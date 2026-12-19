@@ -215,6 +215,9 @@ export class ExecutionPlane {
     }
   }
   async runMachine(input:MachineExecution) {
+    return (await this.runMachineWithReceipt(input)).value;
+  }
+  async runMachineWithReceipt(input:MachineExecution) {
     await this.start();
     const taskId=executionId("machine:"+input.callId);
     const {request}=input;
@@ -294,7 +297,11 @@ export class ExecutionPlane {
       requireExecution(task.state==="completed"&&task.result,"AUTHORED_MACHINE_FAILED","Machine 执行失败");
       const result=await this.options.blob.get(task.result);
       requireExecution(digestBytes(result)===task.result);
-      return machineValue(result);
+      const {authority,result:idReceived}=task;
+      requireExecution(authority&&idReceived&&hash(spec)===hash(task.spec));
+      const specDigest=hash(task.spec);
+      return {value:machineValue(result),apply:(commit:(tx:AsyncStateDatabase)=>Promise<boolean>)=>
+        this.ledger.applyMachine(authority,specDigest,idReceived,commit)};
     } finally { if (this.active.get(taskId)===active) this.active.delete(taskId); }
   }
   prioritize(resourceId:string, taskId:string,taskIds:string[],txDb?:AsyncStateDatabase) {

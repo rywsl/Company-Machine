@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AsyncBusinessStore } from "../src/async-db";
 import { LocalProvider } from "../src/legacy/sandbox";
-import { AuthoredMachineRuntime, asyncAuthoredMachineState } from "../src/authored-machine";
+import { AuthoredMachineRuntime, asyncAuthoredMachineState, syncAuthoredMachineState } from "../src/authored-machine";
+import { SqliteStore } from "../src/db";
+import { managementDatabase } from "../src/management-plane";
 import { authoredProjectSourceFormat } from "../src/authored-project-source";
 import type { BusinessUnit, Project } from "../src/models";
 import { ExecutionLedger } from "../src/execution-ledger";
@@ -1043,14 +1045,13 @@ test("arbitration releases live waiters when another contender fails or is cance
     const req={gpu:{count:1,minimumMemoryMiB:1,backend:"cuda"}};
     for (const action of ["cancel","failed","unknown"]) {
       const ids=[action+"-first",action+"-second",action+"-third"];
-      const first=task(ids[0],req);
-      if (action==="unknown") {
-        first.operation={kind:"machine",entrypoint:"main.ts"};
-        first.action="machine.call";first.recoveryClass="host_bound";
-      }
-      await ledger.submit(first);
+      if (action==="unknown") await ledger.bind({resourceId:"card",kind:"gpu",deviceId:"gpu-1",hostId:"local",
+        scope:"project-1",action:"machine.call",expiresAt:clock.now().getTime()+60000});
+      const candidate=(id:string):ExecutionSpec=>action==="unknown"?{...task(id),action:"machine.call",recoveryClass:"host_bound",
+        operation:{kind:"machine",entrypoint:"main.ts"},requirements:requirements({...req,bindings:["card"]},"machine")}:task(id,req);
+      await ledger.submit(candidate(ids[0]));
       const owner=await enter(ledger,ids[0]);
-      for(const id of ids.slice(1)) await ledger.submit(task(id,req));
+      for(const id of ids.slice(1)) await ledger.submit(candidate(id));
       await ledger.dispatch();
       expect((await ledger.task(ids[2]))?.state).toBe("conflict");
       await ledger.control(ids[1],"cancel");
@@ -1250,4 +1251,77 @@ test("GPU masks and Machine grants follow the approved host, device backend, sco
     await plane.ledger.bind({...request,expectedVersion:approval.version});
     expect((await run("cuda","renewed")).output).toEqual(["0","0","",""]);
   } finally {await plane.close();await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
+test("both Machine entrypoints recheck completed allocations and atomically apply business state and receipts",{timeout:120_000},async()=>{
+  for(const kind of ["sync","async"]) {
+    const root=await mkdtemp(join(tmpdir(),"mao-machine-fence-"));
+    const sync=kind==="sync"?new SqliteStore(":memory:",":memory:"):undefined;
+    const db=sync?managementDatabase(sync):openDb();
+    if(!sync) await AsyncBusinessStore.open(db);
+    const blob=new LocalBlobProvider(join(root,"cas"));
+    let epoch="active";
+    const plane=new ExecutionPlane({db,blob,root,authorityEpoch:async()=>epoch});
+    try {
+      await plane.start();
+      const now="2026-01-02T00:00:00.000Z";
+      const sourceRef="cas://"+await blob.put(await createZip(new Map([["entry.ts",new TextEncoder().encode(
+        "export default ({state})=>({state:(state??0)+1,output:'ready'});")]])));
+      const machine:BusinessUnit={id:"counter",kind:"machine",projectId:"p",businessSystemId:"studio",name:"Counter",status:"ready",
+        machineRef:sourceRef,createdAt:now,updatedAt:now,metadata:{authoredMachine:{sourceRef,entrypoint:"entry.ts",access:"system"}}};
+      const project:Project={id:"p",businessSystemId:"studio",name:"Project",metadata:{},secretRequests:[],createdAt:now,updatedAt:now,
+        sources:[{id:"entry",projectId:"p",kind:"uploaded_file",fileRef:sourceRef,createdAt:now,metadata:{format:authoredProjectSourceFormat}}]};
+      await db.query("INSERT INTO business_systems(id,name,status,created_at,updated_at) VALUES ('studio','A','active',?,?)").run(now,now);
+      await db.query("INSERT INTO business_units(id,business_system_id,project_id,kind,name,machine_ref,status,metadata,created_at,updated_at) VALUES ('counter','studio','p','machine','Counter',?,'ready',?,?,?)")
+        .run(sourceRef,JSON.stringify(machine.metadata),now,now);
+      await db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,created_at,updated_at) VALUES ('run','studio','running','manual',?,?)").run(now,now);
+      await db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,created_at,updated_at) VALUES ('unit','run','operator','running',?,?,?)")
+        .run(sync?"not-the-owner":"synthetic",now,now);
+      if(sync) await db.query("INSERT INTO unit_run_owners(unit_run_id,token,pid) VALUES ('unit','synthetic',1)").run();
+      const grant={kind:"service",resourceId:"machine:counter",hostId:"local",scope:"studio",action:"machine.call",expiresAt:Date.now()+240000};
+      await plane.ledger.bind(grant);
+      const state=sync?syncAuthoredMachineState(sync.db):asyncAuthoredMachineState(db);
+      let fault="",callId="";
+      const runtime=new AuthoredMachineRuntime({provider:()=>new LocalProvider(),execution:async()=>plane,
+        prepareSources:async()=>{throw Error("unexpected native fallback");},
+        state:{...state,commit:async input=>{
+          callId=input.callId;
+          const taskId="machine:"+callId;
+          const current=(await plane.ledger.task(taskId))!;
+          expect(current).toMatchObject({state:"completed",businessReceipt:"pending",attempt:1});
+          if(fault==="revocation") await plane.ledger.revoke(grant.resourceId);
+          if(fault==="cutover") epoch="new";
+          if(fault==="result"||fault==="expiry") {
+            if(fault==="result") current.result=hash("replaced");
+            else current.expiresAt=0;
+            await db.query("UPDATE execution_tasks SET body=? WHERE task_id=?").run(JSON.stringify(current),taskId);
+          }
+          if(fault==="rollback") return state.commit({...input,applyExecution:work=>input.applyExecution!(async tx=>{
+            expect(await work(tx)).toBe(true);
+            throw Error("interrupted receipt transaction");
+          })});
+          return state.commit(input);
+        }}});
+      const invoke=(requestId:string)=>runtime.invokeWithReceipt({machine,project,requestId,input:42,caller:{
+        unitId:"operator",unitRunId:"unit",runId:"run",businessSystemId:"studio",ownerToken:"synthetic"}});
+      for(fault of ["revocation","result","expiry","rollback"]) {
+        if(fault==="rollback") await expect(invoke(fault)).rejects.toThrow("interrupted receipt transaction");
+        else await expect(invoke(fault)).rejects.toHaveProperty("code","EXECUTION_FENCED");
+        expect(await state.read(machine.id)).toBeNull();
+        expect(await state.replay(callId)).toBeNull();
+        expect((await plane.ledger.task("machine:"+callId))?.businessReceipt).toBe("pending");
+        if(fault==="revocation") await plane.ledger.bind({...grant,expectedVersion:2});
+      }
+      fault="";
+      expect((await invoke("rollback")).state).toBe(1);
+      expect((await plane.ledger.task("machine:"+callId))).toMatchObject({state:"completed",businessReceipt:"applied",attempt:1});
+      expect((await invoke("rollback")).replayed).toBe(true);
+      fault="cutover";
+      await expect(invoke("new")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+      expect((await state.read(machine.id))?.revision).toBe(1);
+      expect(await state.replay(callId)).toBeNull();
+    } finally {
+      await plane.close();await db.close();sync?.close();await rm(root,{recursive:true,force:true,maxRetries:3});
+    }
+  }
 });

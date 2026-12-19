@@ -97,6 +97,7 @@ export type ExecutionAuthority = Owner & {
 };
 export type Allocation = {
   offlineStarted?:boolean;
+  businessReceipt?:"pending"|"applied";
   cancelRequested?:boolean; hold?:boolean; stopEvidence?:string;
   upload?:{manifest:string;confirmed:number[];sealed?:string};
   spec:ExecutionSpec; state:TaskState; attempt:number; createdAt:number; updatedAt:number;

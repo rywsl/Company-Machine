@@ -470,7 +470,7 @@ export class AuthoredMachineRuntime {
           await state.trackCall?.(invocation, callId, "execution");
           await checkActive();
         }
-        const result = eligible ? await (await this.options.execution!()).runMachine({
+        const dispatched = eligible ? await (await this.options.execution!()).runMachineWithReceipt({
           machineId: machine.id, callId, releaseId: pin?.releaseId ?? binding.definition, sourceRef: selectedSourceRef, entrypoint,
           request: { input: input ?? null, state: priorState, tool, caller: { unitId, runId, unitRunId, businessSystemId, projectId } },
           active,
@@ -479,7 +479,8 @@ export class AuthoredMachineRuntime {
             ...(accessGranted && { requiresMachineGrant: true }), ...(caller.ownerToken && {
             claimSource: state.claimSource, ownerHash: digestBytes(canonicalBytes(caller.ownerToken)),
           }) },
-        }) : await this.execute(project, source, definition, selectedSourceRef, entrypoint, tool, caller, input ?? null, priorState, connection,
+        }) : undefined;
+        const result = dispatched ? dispatched.value : await this.execute(project, source, definition, selectedSourceRef, entrypoint, tool, caller, input ?? null, priorState, connection,
           async () => {
             await requireUnbound();
             await state.trackCall?.(invocation, callId, pg ? "database" : "native");
@@ -505,6 +506,7 @@ export class AuthoredMachineRuntime {
         await checkGrant();
         if (await state.commit({
           ...invocation,
+          ...(dispatched && { applyExecution: dispatched.apply }),
           callId, digest, revision: Number(current?.revision ?? 0), state: JSON.stringify(result.state),
           output: JSON.stringify({ __maoMachineResult: true, binding, attempt: caller.attempt ?? 1, ...trialReceipt, ...(trial && { revisionId, ownershipDigest, sourceRef: selectedSourceRef }),
             ...(review && { review, reviewFilesDigest }),
@@ -601,12 +603,13 @@ export class AuthoredMachineRuntime {
 }
 
 async function materializeTrial(blob: Pick<BlobProvider, "get">, ref: string, entrypoint: string) {
-  const files = await readResourceTree(blob, ref.slice("cas://".length));
+  const modes=new Map<string,boolean>();
+  const files = await readResourceTree(blob, ref.slice("cas://".length),undefined,modes);
   if (!files.has(entrypoint)) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到试运行入口文件");
   const directory = mkdtempSync(join(tmpdir(), "mao-trial-tree-"));
   const close = () => rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
   try {
-    await extractAuthoredProjectSource(files, directory);
+    await extractAuthoredProjectSource(files, directory,modes);
     chmodSync(directory, 0o755);
     return { directory, close };
   } catch (error) { close(); throw error; }

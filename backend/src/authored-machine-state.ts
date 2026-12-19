@@ -40,6 +40,7 @@ type Invocation = {
   review?: { attempt: number; artifactId: string };
 };
 type Commit = Invocation & {
+  applyExecution?: (commit: (tx: AsyncStateDatabase) => Promise<boolean>) => Promise<boolean>;
   callId: string; digest: string; revision: number; state: string; output: string;
 };
 const releaseForCaller="SELECT release_id,manifest FROM management_releases WHERE run_id=? AND business_id=?";
@@ -153,6 +154,23 @@ function writeState(dialect: StateDatabase["dialect"], input: Commit, asyncClaim
     ...key, input.state, ...check];
 }
 
+// Both entrypoints use the execution ledger's transaction for dispatched calls.
+async function writeCall(tx:AsyncStateDatabase,input:Commit,asyncClaims:boolean) {
+  const [sql,...parameters]=writeState(tx.dialect,input,asyncClaims);
+  const written=tx.dialect==="mysql"
+    ? (await tx.query(sql).run(...parameters)).changes
+    : await tx.query(sql+" RETURNING unit_id").get(...parameters);
+  if(!written) return false;
+  if(await tx.query<Receipt>(readReceipt).get(input.callId)) throw replayedCall;
+  await tx.query(insertReceipt).run(input.callId,input.digest,input.output);
+  if(input.review) await tx.query(insertReview).run(...reviewKey(input),input.callId);
+  return true;
+}
+function replayOrFail(error:unknown) {
+  if(error===replayedCall) return false;
+  throw error;
+}
+
 export function syncAuthoredMachineState(db: StateDatabase): AuthoredMachineState {
   const assertReview = (input: Invocation, callId: string) => {
     const [sql, ...params] = reviewAuthorization(input, false);
@@ -174,7 +192,7 @@ export function syncAuthoredMachineState(db: StateDatabase): AuthoredMachineStat
       if (db.query(databaseClaim(db.dialect)).run(id, digest).changes) return null;
       return db.query<{ digest: string }>(readDatabaseClaim).get(id)?.digest ?? digest;
     }).immediate(),
-    commit: (input) => db.transaction(() => {
+    commit: (input) => input.applyExecution ? input.applyExecution(tx=>writeCall(tx,input,false)).catch(replayOrFail) : db.transaction(() => {
       if (input.trial) assertTrial(input);
       if (input.review) assertReview(input, input.callId);
       const [sql, ...parameters] = writeState(db.dialect, input, false);
@@ -209,24 +227,13 @@ export function asyncAuthoredMachineState(db: AsyncStateDatabase): AuthoredMachi
       if ((await transaction.query(databaseClaim(db.dialect)).run(id, digest)).changes) return null;
       return (await transaction.query<{ digest: string }>(readDatabaseClaim).get(id))?.digest ?? digest;
     }),
-    commit: (input) => db.transaction(async (transaction) => {
+    commit: (input) => input.applyExecution ? input.applyExecution(tx=>writeCall(tx,input,true)).catch(replayOrFail) : db.transaction(async (transaction) => {
       if (input.trial) await assertTrial(input, transaction, true);
       if (input.review) await assertReview(input, input.callId, transaction, true);
       // Update first so a concurrent writer cannot change this state between
       // the compare-and-swap and the receipt insert.
-      const [sql, ...parameters] = writeState(db.dialect, input, true);
-      const written = db.dialect === "mysql"
-        ? (await transaction.query(sql).run(...parameters)).changes
-        : await transaction.query(sql + " RETURNING unit_id").get(...parameters);
-      if (!written) return false;
-      if (await transaction.query<Receipt>(readReceipt).get(input.callId)) throw replayedCall;
-      await transaction.query(insertReceipt).run(input.callId, input.digest, input.output);
-      if (input.review) await transaction.query(insertReview).run(...reviewKey(input), input.callId);
-      return true;
-    }).catch((error) => {
-      if (error === replayedCall) return false;
-      throw error;
-    }),
+      return writeCall(transaction,input,true);
+    }).catch(replayOrFail),
   };
 }
 

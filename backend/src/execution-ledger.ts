@@ -684,13 +684,14 @@ export class ExecutionLedger {
         &&(t.hold||t.state==="cancelling"||entry.host.state==="ready"&&t.state==="allocated"&&(t.expiresAt??0)>tx.now));
     });
   }
-  private async check(tx:Tx,authority:ExecutionAuthority,allowTerminal=false) {
+  private async check(tx:Tx,authority:ExecutionAuthority,mode:"live"|"ack"|"apply"="live") {
     const entry=await this.owned(tx,authority);
     authorize(entry.host.state==="ready"||entry.host.state==="draining");
     const task=await getTask(tx.db,authority.taskId,true);
     authorize(task&&task.authority&&hash(task.authority)===hash(authority));
-    if (allowTerminal&&task.state==="completed") return task;
-    authorize(assigned.includes(task.state)&&task.state!=="cancelling"&&(task.expiresAt??0)>tx.now);
+    if (mode==="ack"&&task.state==="completed") return task;
+    authorize((mode==="apply"?task.state==="completed":assigned.includes(task.state)&&task.state!=="cancelling")
+      &&(task.expiresAt??0)>tx.now);
     authorize(await liveCaller(tx.db,task.spec));
     const grants=await readGrants(tx.db,authority.hostId);
     for (const id of task.spec.requirements.bindings) {
@@ -700,6 +701,21 @@ export class ExecutionLedger {
     return task;
   }
   async inspect(authority:ExecutionAuthority) { return this.write(tx=>this.check(tx,authority)); }
+  // A durable worker acknowledgement alone does not apply Machine business state.
+  // Host and grant locks must cover the final write to both the state and receipt.
+  async applyMachine(authority:ExecutionAuthority,specDigest:string,result:string,apply:(tx:DB)=>Promise<boolean>) {
+    return this.write(async tx=>{
+      const task=await this.check(tx,authority,"apply");
+      authorize(task.spec.operation.kind==="machine"&&task.spec.machineId&&task.spec.callerGuard
+        &&hash(task.spec)===specDigest&&task.result===result);
+      if(task.businessReceipt==="applied") return false;
+      authorize(task.businessReceipt==="pending");
+      if(!await apply(tx.db)) return false;
+      task.businessReceipt="applied";
+      await saveTask(tx,task,false);
+      return true;
+    });
+  }
   async acknowledgeUpload(authority:ExecutionAuthority,manifest:string,indices:number[]=[],sealed?:string) {
     return this.write(async tx=>{
       const task=await this.check(tx,authority);
@@ -717,7 +733,7 @@ export class ExecutionLedger {
   }
   async transition(authority:ExecutionAuthority, event:"accept"|"reject"|"start"|"renew"|"commit"|"stage"|"complete"|"pause"|"failed",result?:string) {
     return this.write(async tx=>{
-      const task=await this.check(tx,authority,event==="complete");
+      const task=await this.check(tx,authority,event==="complete"?"ack":"live");
       if (task.state==="completed") { authorize(task.result===result);return task; }
       const state=task.state;
       if (event==="accept") {
@@ -744,6 +760,7 @@ export class ExecutionLedger {
       } else if (event==="complete") {
         authorize(state==="committing"&&result&&task.result===result);
         task.result=result;task.state="completed";
+        if(task.spec.operation.kind==="machine"&&task.spec.callerGuard) task.businessReceipt="pending";
       } else if (event==="pause") {
         authorize(task.spec.operation.kind==="verify"&&state==="pausing"&&task.checkpoint?.status==="sealed");
         task.state="paused";

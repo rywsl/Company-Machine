@@ -28,6 +28,8 @@
 - 实现：`backend/src/execution-upload.ts#ExecutionUploads`
 - 实现：`backend/src/execution-upload.ts#uploadSnapshot`
 - 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
+- 实现：`backend/src/authored-machine-state.ts#syncAuthoredMachineState`
+- 实现：`backend/src/authored-machine-state.ts#asyncAuthoredMachineState`
 - 实现：`backend/src/machine-call-receipt.ts#pinnedDefinition`
 - 实现：`backend/src/production-lineage.ts#decodePinnedMachine`
 
@@ -84,11 +86,15 @@
 
 24. Machine 服务预留须引用等量、同一主机和业务空间、同一受支持后端的有效 GPU 授权。服务授权固化依赖版本，授权变动后须重新核准。已登记 GPU 的主机对内置运行的 Machine 设置设备可见性环境变量，没有授权的后端默认不可见。该措施属于协作式约束。恢复时若仍占用预留，必须先由执行节点确认停止或管理员提交独立停止凭据，结果核对本身不能释放占用。
 
+25. 生产 Machine 的节点执行完成后，任务中的 `businessReceipt` 先标记为 `pending`。最终写入时，同步、异步入口均在一个执行台账事务内复核管理代次、主机及连接、令牌时限、资源版本、工位归属、冻结规格和输出摘要。通过核验后将 Machine 业务状态、调用回执和 `businessReceipt: "applied"` 原子保存。中途撤销、换代或校验失败只保留已执行的历史证据。事务被中断时原请求可以在授权仍有效且状态未变化的条件下复用已核验的结果，不重新调用程序。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/execution-plane.test.ts#both Machine entrypoints recheck completed allocations and atomically apply business state and receipts`
 
 - 验收：`backend/tests/execution-plane.test.ts#GPU masks and Machine grants follow the approved host, device backend, scope and nested binding version`
 
