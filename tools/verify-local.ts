@@ -51,7 +51,8 @@ async function checkIsolation(PATH: string) {
 
 async function startup(asyncSql: boolean) {
   const child = Bun.spawn([bun, "--no-install", "tools/start.ts"], {
-    cwd: checkout, env: { ...env, MAO_ASYNC_SQL: asyncSql ? "1" : "0", FACTORY_ROOT: factory + (asyncSql ? "-async" : "") },
+    cwd: checkout, env: { ...env, BUN_CONFIG_REGISTRY: "http://127.0.0.1:1",
+      MAO_ASYNC_SQL: asyncSql ? "1" : "0", FACTORY_ROOT: factory + (asyncSql ? "-async" : "") },
     stdout: "pipe", stderr: "inherit", timeout: 180_000,
   });
   try {
@@ -76,6 +77,7 @@ async function startup(asyncSql: boolean) {
       assert.equal(boot.dependencies.kiri.state, "inactive");
       assert.equal(boot.harnesses.find((item: any) => item.id === "codex").execution_scope, "local");
       assert(existsSync(join(env.FACTORY_ROOT + (asyncSql ? "-async" : ""), "factory.db")));
+      assert(!existsSync(join(checkout, "node_modules")), "prebuilt startup installed dependencies");
       console.log(`Bun ${Bun.version} ${process.platform}/${process.arch} ${asyncSql ? "async" : "sync"} startup OK`);
       return;
     }
@@ -113,6 +115,10 @@ try {
       cwd, env: { ...env, PATH, MAO_TEST_CHROME: executable }, stdout: "inherit", stderr: "inherit",
     });
     assert.equal(await live.exited, 0, "real Chrome smoke test");
+    const driver = "rebrowser-puppeteer-core";
+    const manifest = await Bun.file(join(cwd, "package.json")).json();
+    const installed = await Bun.file(join(cwd, "node_modules", driver, "package.json")).json();
+    assert.equal(installed.version, manifest.dependencies[driver], "real Chrome used the pinned browser driver");
   }
   await run("test", "--no-env-file", "./backend/tests/local-runtime.test.ts", "./backend/tests/local-business-matrix.test.ts",
     "./backend/tests/async-db.test.ts", "./backend/tests/bun-runtime.test.ts", "./backend/tests/deepseek-ptc.test.ts",

@@ -4,7 +4,7 @@ Em “运行模式”, nas configurações, escolha “本机” para execução
 
 Sem um endpoint personalizado, o MAO pode usar a sessão local do Codex CLI ou do Claude Code. Se faltar o adaptador ACP, o MAO o baixa com as dependências necessárias no primeiro uso.
 
-O MAO detecta a versão instalada do Chrome ou Chromium e usa perfis próprios. Se não encontrar o navegador, baixa o Chrome for Testing sob demanda nas plataformas compatíveis. No Linux, o sistema precisa fornecer as bibliotecas necessárias e permitir o uso da sandbox do navegador.
+Ao iniciar o navegador integrado pela primeira vez, o MAO reutiliza a versão de `rebrowser-puppeteer-core` definida pelo projeto, se estiver disponível. Caso contrário, instala essa versão com o Bun. O MAO detecta a versão instalada do Chrome ou Chromium e usa perfis próprios. Se não encontrar o navegador, baixa o Chrome for Testing sob demanda nas plataformas compatíveis. No Linux, o sistema precisa fornecer as bibliotecas necessárias e permitir o uso da sandbox do navegador.
 
 `/healthz` indica o estado do serviço. `/readyz` verifica o banco de dados e o ambiente de execução selecionado. Retome uma sessão pausada no registro original. Antes de tentar novamente, confira a causa da falha e os efeitos externos. O contêiner do Foreman usa `bridge` mesmo com `none` selecionado.
 
