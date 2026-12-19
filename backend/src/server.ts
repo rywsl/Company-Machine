@@ -29,6 +29,7 @@ import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
 import { cancelledForemanMessage, cancelledForemanPage, cancelledRetryInfo, cancelledRetryKey, cancelledSource, readCancelledCursor, type CancelledSourceRow } from "./foreman-cancelled";
 import { foremanHistoryPage } from "./foreman-history";
+import { checkConversationTarget, conversationUnavailable, handleForemanSessions, sessionPath } from "./foreman-session-routes";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, unitActivityChangedEvent, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
@@ -373,6 +374,7 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
       .map((item) => portableValue(item))
     : undefined;
   return { metadata: {
+    ...(body.foreman_session_id !== undefined ? { foreman_session_id: body.foreman_session_id } : {}),
     ...(systemId ? { business_system_id: systemId } : {}), ...(requestedProject ? { project_id: requestedProject } : {}),
     ...(runId ? { run_id: runId } : {}), ...(artifactRefs?.length ? { artifact_refs: artifactRefs } : {}),
     ...(materialRefs?.length ? { material_refs: materialRefs } : {}), ...(feedback ? { feedback } : {}),
@@ -2800,6 +2802,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (scope.error) return response(scope.error, scope.status);
       const metadata = { ...(scope.metadata ?? {}) };
       const appendToInboxId = typeof metadata.append_to_inbox_id === "string" ? metadata.append_to_inbox_id : undefined;
+      const rejected = await checkConversationTarget(store, principal?.role === "admin" && !trustedMailbox,
+        metadata.foreman_session_id, metadata.business_system_id, metadata.project_id, appendToInboxId);
+      if (rejected) return rejected;
       if (appendToInboxId) {
         const appended = foreman.append(appendToInboxId, redactText(text), metadata);
         if (!appended) return response({ code: "FOREMAN_SESSION_NOT_AVAILABLE", message: "目标厂长会话当前不能附加对话" }, 409);
@@ -3064,6 +3069,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const text = typeof body.text === "string" ? body.text : body.body;
       if (typeof text !== "string" || text.length === 0 || typeof body.turn_id !== "string") return response({ error: "text and turn_id are required" }, 400);
       const envelope = store.getForemanMessage(body.turn_id);
+      if (envelope && store.talkMessageMetadata(envelope.messageId).foreman_session_id) return conversationUnavailable();
       if (principal?.scoped && (!envelope || !talkEnvelopeVisible(principal, store, envelope))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该厂长轮次权限" }, 403);
       const message = store.addTalkMessage({ role: "foreman", body: redactText(text), metadata: { turn_id: body.turn_id, by: typeof body.by === "string" ? body.by : "foreman" } });
       events.publish("talk.foreman.replied", message);
@@ -3077,6 +3083,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (foremanAck && request.method === "POST") {
       const current = store.getForemanMessage(foremanAck[1]);
       if (!current) return response({ error: "foreman message was not found" }, 404);
+      if (store.talkMessageMetadata(current.messageId).foreman_session_id) return conversationUnavailable();
       if (principal?.scoped && !talkEnvelopeVisible(principal, store, current)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该厂长轮次权限" }, 403);
       const envelope = foremanAck[2] === "claim" ? store.claimForemanMessage(foremanAck[1]) : store.completeForemanMessage(foremanAck[1]);
       if (!envelope) {
@@ -3535,6 +3542,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       return response({ ...next, affectedUnits, faultInboxIds: tasks.map(({ envelope }) => envelope.id) });
     }
+    if (sessionPath(url.pathname)) return handleForemanSessions(request, store,
+      principal?.role === "admin" && !foremanMailboxRequests.has(request), dispatchForemanIfConfigured);
     if (url.pathname === "/api/v1/foreman/sessions/reset" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以重置厂长会话游标" }, 403);
       const cleared = store.clearForemanSessions();
@@ -3919,6 +3928,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (typeof content !== "string" || !content.trim() && !files.length) return response({ error: "text is required" }, 400);
       const scope = talkScopeMetadata(body, principal, store);
       if (scope.error) return response(scope.error, scope.status);
+      const rejected = await checkConversationTarget(store, principal?.role === "admin" && !trustedMailbox,
+        body.foreman_session_id, scope.metadata?.business_system_id, scope.metadata?.project_id,
+        typeof scope.metadata?.append_to_inbox_id === "string" ? scope.metadata.append_to_inbox_id : undefined);
+      if (rejected) return rejected;
       const upload = await saveTalkFiles(files, content, storage.blob);
       if (upload instanceof Response) return upload;
       const text = redactText(upload.text);
@@ -4053,7 +4066,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     return response({ error: "not found" }, 404);
   };
   const fetch = async (request: Request): Promise<Response> => {
-    const result = await handleRequest(request);
+    const result = await handleRequest(request).catch(error => {
+      if (error instanceof Error && error.message === "FOREMAN_SESSION_NOT_AVAILABLE") return conversationUnavailable();
+      throw error;
+    });
     const cors = corsHeaders(request);
     if (!Object.keys(cors).length) return result;
     const responseHeaders = new Headers(result.headers);

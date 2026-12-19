@@ -39,6 +39,7 @@ import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
 import { cancelledForemanPage, cancelledRetryInfo, cancelledRetryKey, readCancelledCursor } from "./foreman-cancelled";
 import { foremanHistoryPage } from "./foreman-history";
+import { checkConversationTarget, conversationUnavailable, handleForemanSessions, sessionPath } from "./foreman-session-routes";
 import { foremanPatrolEnabled } from "./operator-experience-review";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { architectureGraphConflict, staleGraphConflict } from "./business-graph-authority";
@@ -1577,6 +1578,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (!(await visibleAsyncProject(projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
         }
         const appendToInboxId = typeof input.append_to_inbox_id === "string" && input.append_to_inbox_id.trim() ? input.append_to_inbox_id.trim() : undefined;
+        const rejected = await checkConversationTarget(business, principal?.role === "admin" && !mailboxRequest,
+          input.foreman_session_id, businessSystemId, projectId, appendToInboxId);
+        if (rejected) return rejected;
         if (appendToInboxId) {
           const target = await business.getForemanMessage(appendToInboxId);
           if (!target) return response({ code: "FOREMAN_SESSION_NOT_FOUND", message: "目标厂长会话不存在" }, 404);
@@ -1609,6 +1613,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             .slice(0, 16)
           : undefined;
         const metadata = {
+          ...(input.foreman_session_id !== undefined ? { foreman_session_id: input.foreman_session_id } : {}),
           ...(businessSystemId ? { business_system_id: businessSystemId } : {}),
           ...(projectId ? { project_id: projectId } : {}),
           ...(feedback ? { feedback, artifact_refs: Array.isArray(input.artifact_refs) ? input.artifact_refs : [] } : {}),
@@ -2649,6 +2654,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const metadata = input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {};
         const metadataSystemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined;
         const metadataProjectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
+        if (input.foreman_session_id !== undefined && metadata.foreman_session_id !== undefined
+          && metadata.foreman_session_id !== input.foreman_session_id) return conversationUnavailable();
+        if (input.foreman_session_id !== undefined) metadata.foreman_session_id = input.foreman_session_id;
+        // This route always creates a new root. Only the append route can bind to an existing inbox.
+        if (metadata.append_to_inbox_id !== undefined) return conversationUnavailable();
+        const rejected = await checkConversationTarget(business, principal?.role === "admin" && !mailboxRequest,
+          metadata.foreman_session_id, metadataSystemId, metadataProjectId);
+        if (rejected) return rejected;
         if (metadataSystemId && !(await visibleAsyncSystem(metadataSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
         if (metadataProjectId) {
           const project = await business.getProject(metadataProjectId);
@@ -2679,6 +2692,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const denied = roleDenied("foreman");
         if (denied) return denied;
         const existing = await business.getForemanMessage(id(foremanAction[1]));
+        if (existing && (await business.getTalkMessage(existing.messageId))?.metadata.foreman_session_id) return conversationUnavailable();
         if (existing && !(await visibleForeman(existing))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务范围权限" }, 403);
         const item = foremanAction[2] === "claim"
           ? await business.claimForemanMessage(foremanAction[1])
@@ -2690,6 +2704,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const denied = roleDenied("foreman");
         if (denied) return denied;
         const existing = await business.getForemanMessage(id(foremanReply[1]));
+        if (existing && (await business.getTalkMessage(existing.messageId))?.metadata.foreman_session_id) return conversationUnavailable();
         if (existing && !(await visibleForeman(existing))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务范围权限" }, 403);
         const input = await body();
         if (typeof input.body !== "string" || !input.body.trim()) return response({ error: "body is required" }, 400);
@@ -3848,6 +3863,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         await business.appendEvent("human-action.created", { id: card.id, kind: card.kind, status: card.status });
         return response({ id: card.id, status: card.status, card }, 201);
       }
+      if (sessionPath(new URL(request.url).pathname)) return handleForemanSessions(request, business,
+        principal?.role === "admin" && !mailboxRequest, id => dispatch("foreman", id, business, dispatchers));
       if ((url.pathname === "/api/async/foreman/sessions/reset" || url.pathname === "/api/v1/foreman/sessions/reset") && method === "POST") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -3976,6 +3993,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (method === "GET" && !url.pathname.startsWith("/api/")) return webStaticResponse(url.pathname, options.env?.MAO_WEB_DIST);
       return response({ error: "route not found" }, 404);
     } catch (error) {
+      if (error instanceof Error && error.message === "FOREMAN_SESSION_NOT_AVAILABLE") return conversationUnavailable();
       if (error instanceof FactoryError && error.code === "BUSINESS_SYSTEM_NOT_FOUND") return response({ code: error.code }, 404);
       const message = redactError(error instanceof Error ? error.message : String(error));
       return response({ code: "INTERNAL_ERROR", message: "异步控制面处理失败", detail: { diagnostic: message.slice(0, 240) } }, 500);

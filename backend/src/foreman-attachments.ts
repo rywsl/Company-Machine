@@ -35,7 +35,7 @@ export async function readWebTalk(request: Request): Promise<WebTalk | Response>
   let input: Record<string, unknown>;
   try { input = JSON.parse(raw); } catch { return invalid("附件消息格式无效"); }
   if (!input || typeof input !== "object" || Array.isArray(input) || typeof input.text !== "string"
-    || Object.keys(input).some(key => !["text", "business_system_id", "project_id", "references", "append_to_inbox_id"].includes(key))) {
+    || Object.keys(input).some(key => !["text", "business_system_id", "project_id", "references", "append_to_inbox_id", "foreman_session_id"].includes(key))) {
     return invalid("附件消息格式无效");
   }
   const files = form.getAll("files");

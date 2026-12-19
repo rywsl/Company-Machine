@@ -39,6 +39,7 @@ import { foremanConstitutionPrompt, promptText } from "./prompt-catalog";
 import { constitutionDraftKey } from "./constitution-governance";
 import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
+import { conversationId, conversationProfile, foremanDirectories } from "./foreman-sessions";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepositoryAsync } from "./project-registration";
 import { adoptForemanCheckouts, projectSourceRoot, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
@@ -51,7 +52,7 @@ import { foremanDecisionContext, foremanPlanScope } from "./foreman-plans";
 import { readBusinessArchitecture, validateBusinessArchitecture } from "./production-architecture";
 import type { MachineWebPlatform } from "./machine-web-platform";
 import { join } from "node:path";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { AsyncProviderStateDatabase } from "./state-database";
 import type { AsyncStateProvider } from "./storage-bun-sql";
@@ -350,7 +351,7 @@ export class AsyncForemanCoordinator {
       const projectId = typeof metadata?.project_id === "string" ? metadata.project_id : undefined;
       const systemId = typeof metadata?.business_system_id === "string" ? metadata.business_system_id
         : projectId ? (await store.getProject(projectId))?.businessSystemId : undefined;
-      const scope = JSON.stringify([systemId, projectId]);
+      const scope = conversationId(metadata) ?? JSON.stringify([systemId, projectId]);
       const run = (this.scopeTails.get(scope) ?? Promise.resolve()).then(() => this.run(id, message, systemId, projectId));
       const tail = run.catch(() => undefined).finally(() => {
         if (this.scopeTails.get(scope) === tail) this.scopeTails.delete(scope);
@@ -490,11 +491,10 @@ export class AsyncForemanCoordinator {
         Boolean(profile.image), planMode, this.options.prepareSources, locale, credential?.value))
         + (readOnlyResult ? "" : await turn.wait(sources.prepareUploads(store.db, this.options.projectUploadBlob,
           { inboxId: id, systemId, projectId }, Boolean(profile.image), locale)));
-      const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
-      const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
-        ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
-        : undefined;
-      if (workspace) mkdirSync(workspace, { recursive: true });
+      const conversation = conversationId(metadata);
+      const cursor = conversationProfile(profile.id, conversation);
+      const { workspace, home: foremanHome, contract: directory, tmp } = foremanDirectories(this.options.foremanWorkspaceRoot,
+        profile.id, projectId, conversation, Boolean(profile.image), Boolean(this.options.captureProjectSource));
       const fault = await foremanFaultEvidence(store.db, id, systemId, projectId, metadata);
       const originalQuestion = typeof metadata.signal_id === "string" && metadata.signal_kind === "question"
         ? await store.getPendingOperatorQuestion(id, metadata.signal_id) : undefined;
@@ -585,20 +585,14 @@ export class AsyncForemanCoordinator {
       const ephemeralKimiSession = definition.id === "kimi-code" && Boolean(credential?.value && providerBase);
       persistentSession = !ephemeralKimiSession && definition.supportsResume;
       resumeId = persistentSession ? execution.resumeId : undefined;
-      const foremanHome = profile.image && this.options.foremanWorkspaceRoot
-        ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), ".home")
-        : undefined;
-      if (foremanHome) mkdirSync(foremanHome, { recursive: true });
-      const platformContractRoot = this.options.foremanWorkspaceRoot
-        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(projectId ?? "general")), "foreman", locale)
-        : undefined;
+      const platformContractRoot = directory ? writePlatformContract(directory, "foreman", locale) : undefined;
       const recovering = envelope.businessReason === "worker-stale-recovered";
       const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({
-        projectId, systemId, excludeMessageId: claimed.messageId, inboxId: id, followUp: envelope.businessReason === "appended",
+        projectId, systemId, conversationId: conversation, excludeMessageId: claimed.messageId, inboxId: id, followUp: envelope.businessReason === "appended",
       }))
         .map(({ role, body }) => ({ role, body: redactForemanText(body, credential?.value) }));
       const system = systemId ? await store.getBusinessSystem(systemId) : undefined;
-      const decisionRows = await store.listForemanDecisions(foremanPlanScope({ business_system_id: systemId, project_id: projectId }));
+      const decisionRows = await store.listForemanDecisions(foremanPlanScope({ business_system_id: systemId, project_id: projectId }), conversation);
       const decisionState = foremanDecisionContext(decisionRows);
       const architecture = system ? readBusinessArchitecture(system) : undefined;
       const architectureValidation = architecture ? validateBusinessArchitecture(architecture, await store.listBusinessUnits(architecture.systemId)) : { errors: [], warnings: [] };
@@ -634,7 +628,7 @@ export class AsyncForemanCoordinator {
         if (persistentSession && !await store.saveForemanExecutionSession(id, claimToken, sessionId)) throw new Error("foreman-execution-claim-lost");
         officialSessionId = sessionId;
       };
-      const priorMode = resumeId ? (await store.getPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, resumeId)))?.value.mode : undefined;
+      const priorMode = resumeId ? (await store.getPlatformRecord(foremanNativeModeKey(cursor, profile.runtime, resumeId)))?.value.mode : undefined;
       if (!await store.ownsForemanClaim(id, claimToken)) return;
       const requestSession = (attemptResumeId?: string, requireResume = false) => turn.start(transport, {
         task,
@@ -655,6 +649,7 @@ export class AsyncForemanCoordinator {
         projectSources: sources.mounts,
         foremanHome,
         env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase),
+          ...(tmp ? { TMPDIR: tmp, TEMP: tmp, TMP: tmp } : {}),
           ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}) },
         foremanMailbox: mailbox?.root,
         platformContractRoot,
@@ -667,7 +662,7 @@ export class AsyncForemanCoordinator {
           foremanMode: planMode ? "plan" : "default",
           foremanPreviousMode: typeof priorMode === "string" ? priorMode : undefined,
           onForemanPreviousMode: async (mode: string, sessionId: string) => {
-            await store.setPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, sessionId), { mode });
+            await store.setPlatformRecord(foremanNativeModeKey(cursor, profile.runtime, sessionId), { mode });
           },
           onForemanPlanReview: (body: string) => plan.review(body),
         } as const : {}),

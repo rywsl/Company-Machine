@@ -1,8 +1,7 @@
 import { foremanNotice } from "./foreman-resource-reply";
 import { renderPrompt } from "./prompt-library";
 import { composeForemanTask, foremanContract } from "./prompt-composition";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { conversationId, conversationProfile, foremanDirectories } from "./foreman-sessions";
 import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
 import { businessSystemHidden, type ForemanEnvelope, type ForemanTurnState, type HarnessProfile } from "./models";
@@ -99,11 +98,12 @@ export class ForemanCoordinator {
   dispatch(id: string): Promise<void> {
     const existing = this.active.get(id);
     if (existing) return existing;
-    // Every resumable Foreman profile must remain ordered, including trusted
-    // containers. A single official session cannot safely accept concurrent
-    // prompts, and the persisted cursor must always point at the latest turn.
+    // Anonymous turns retain the legacy profile queue. A named conversation
+    // has its own persistent ordering fence and dedicated resume cursor.
     const profile = this.options.store.listHarnessProfiles().find((item) => item.role === "foreman");
-    const serializedProfile = profile?.id;
+    const envelope = this.options.store.getForemanMessage(id);
+    const session = envelope && conversationId(this.options.store.talkMessageMetadata(envelope.messageId));
+    const serializedProfile = session ?? profile?.id;
     const prior = serializedProfile ? this.profileTails.get(serializedProfile) : undefined;
     const work = (prior ?? Promise.resolve()).then(() => this.run(id)).finally(() => {
       this.active.delete(id);
@@ -294,6 +294,8 @@ export class ForemanCoordinator {
     const claimToken = randomUuid();
     const claimed = this.options.store.claimForemanMessage(id, claimToken);
     if (!claimed) return;
+    const conversation = conversationId(message);
+    const cursor = conversationProfile(profile.id, conversation);
     const sessionId = `${definition.id}:${claimed.messageId}`;
     let turn = new HarnessTurn();
     const owner: ActiveForemanTurn = { turn, claimToken };
@@ -317,7 +319,7 @@ export class ForemanCoordinator {
     const fail = (reason: string, recoverableSessionId = officialId) => {
       const recoverable = Boolean(persistentProfile && definition.supportsResume && recoverableSessionId);
       const event = this.options.store.failForemanMessage(id, { sessionId: recoverableSessionId ?? sessionId, harness: definition.id, reason, recoverable }, claimToken);
-      if (event && recoverable) this.options.store.saveForemanSession(profile.id, recoverableSessionId!, id);
+      if (event && recoverable) this.options.store.saveForemanSession(cursor, recoverableSessionId!, id);
       if (event) this.options.events.notifyCommitted(event);
     };
     // Cover quiet tools and model calls even at the shortest supported claim timeout (30 s).
@@ -344,11 +346,11 @@ export class ForemanCoordinator {
       const persistent = definition.supportsResume && !(definition.id === "kimi-code" && Boolean(credential?.value && profile.baseUrl));
       const historical = this.options.store.isPreviousForemanSession(id);
       const followUp = envelope.businessReason === "appended";
-      const resumeId = persistent && !historical && !this.activeProfiles.has(profile.id)
-        ? this.options.store.foremanSession(profile.id, followUp ? id : undefined) : undefined;
+      const resumeId = persistent && !historical && !this.activeProfiles.has(cursor)
+        ? this.options.store.foremanSession(cursor, followUp ? id : undefined) : undefined;
       if (persistent) {
         persistentProfile = true;
-        this.activeProfiles.add(profile.id);
+        this.activeProfiles.add(cursor);
       }
       const intake = message.source === "project-intake";
       const prior = historical || followUp ? this.options.store.previousInboxReplies(id) : this.options.store.previousForemanTurns(id);
@@ -362,21 +364,12 @@ export class ForemanCoordinator {
         Boolean(profile.image), planMode, this.options.prepareSources, locale, credential?.value))
         + (resultNotification ? "" : await turn.wait(sources.prepareUploads(this.options.store.db, this.options.projectUploadBlob,
           { inboxId: id, systemId: referencedSystemId, projectId }, Boolean(profile.image), locale)));
-      const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
-      const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
-        ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(project?.id ?? "general"))
-        : undefined;
-      if (workspace) mkdirSync(workspace, { recursive: true });
-      const foremanHome = profile.image && this.options.foremanWorkspaceRoot
-        ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), ".home")
-        : undefined;
-      if (foremanHome) mkdirSync(foremanHome, { recursive: true });
+      const { workspace, home: foremanHome, contract: directory, tmp } = foremanDirectories(this.options.foremanWorkspaceRoot,
+        profile.id, project?.id, conversation, Boolean(profile.image), Boolean(this.options.captureProjectSource));
       // Keep the platform role contract outside the project source tree. The
       // container sees it as a read-only mount while project files remain
       // ordinary business input under /workspace or /factory/in.
-      const platformContractRoot = this.options.foremanWorkspaceRoot
-        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman", locale)
-        : undefined;
+      const platformContractRoot = directory ? writePlatformContract(directory, "foreman", locale) : undefined;
       const scopedSystem = referencedSystemId ? this.options.store.getBusinessSystem(referencedSystemId) : undefined;
       const fault = await foremanFaultEvidence(this.options.store.db, id, referencedSystemId, projectId, message);
       const systems = scopedSystem ? [scopedSystem] : intake || referencedSystemId ? [] : this.options.store.listBusinessSystems();
@@ -486,7 +479,7 @@ export class ForemanCoordinator {
       const waits = referencedSystemId ? await foremanActionContext(this.options.store.db, {
         systemId: referencedSystemId, projectId, metadata: message, credential: credential?.value,
       }) : [];
-      const decisionRows = this.options.store.listForemanDecisions(foremanPlanScope({ business_system_id: referencedSystemId, project_id: projectId }));
+      const decisionRows = this.options.store.listForemanDecisions(foremanPlanScope({ business_system_id: referencedSystemId, project_id: projectId }), conversation);
       const decisionState = foremanDecisionContext(decisionRows);
       const architecture = scopedSystem ? readBusinessArchitecture(scopedSystem) : undefined;
       const architectureValidation = architecture ? validateBusinessArchitecture(architecture, this.options.store.listBusinessUnits(architecture.systemId)) : { errors: [], warnings: [] };
@@ -515,7 +508,7 @@ export class ForemanCoordinator {
         mailbox: !!mailbox, mounted: !!platformContractRoot, container: !!profile.image, intake: intake,
         authored: !!(workspace && this.options.captureProjectSource), development: !!this.options.machineDevelopment,
       });
-      const priorMode = resumeId ? this.options.store.getPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, resumeId))?.value.mode : undefined;
+      const priorMode = resumeId ? this.options.store.getPlatformRecord(foremanNativeModeKey(cursor, profile.runtime, resumeId))?.value.mode : undefined;
       const request = (attemptResumeId?: string): HarnessSessionRequest => ({
         task,
         contract, promptLocale: locale,
@@ -527,6 +520,7 @@ export class ForemanCoordinator {
           ...(!profile.image && !planMode ? this.options.factoryEnv : undefined), ...harnessEndpointEnv(definition, credential?.baseUrl ?? profile.baseUrl),
           ...(credential ? { [credential.variable]: credential.value } : undefined),
           MAO_FOREMAN_TURN_ID: id,
+          ...(tmp ? { TMPDIR: tmp, TEMP: tmp, TMP: tmp } : {}),
           ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}),
         },
         cwd: !profile.image && workspace ? workspace : this.cwd,
@@ -548,7 +542,7 @@ export class ForemanCoordinator {
         ...(useAcp && (planMode || message.foreman_mode === "default" || executingPlan || typeof priorMode === "string") ? {
           foremanMode: planMode ? "plan" : "default",
           foremanPreviousMode: attemptResumeId === resumeId && typeof priorMode === "string" ? priorMode : undefined,
-          onForemanPreviousMode: (mode, sessionId) => { this.options.store.setPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, sessionId), { mode }); },
+          onForemanPreviousMode: (mode, sessionId) => { this.options.store.setPlatformRecord(foremanNativeModeKey(cursor, profile.runtime, sessionId), { mode }); },
           onForemanPlanReview: async (body) => {
             const lease = setInterval(() => {
               try {
@@ -581,7 +575,7 @@ export class ForemanCoordinator {
           return { reply: "", failure: error instanceof Error ? redactForemanText(error.message, credential?.value) : "official-harness-failed", officialId: undefined, sideEffect: false };
         }
         let attemptOfficialId = attemptUsesAcp ? safeSessionId(session.id) : safeSessionId(attemptResumeId);
-        if (attemptOfficialId && persistentProfile) owner.resume = { profileId: profile.id, sessionId: attemptOfficialId };
+        if (attemptOfficialId && persistentProfile) owner.resume = { profileId: cursor, sessionId: attemptOfficialId };
         let reply = "";
         let failure: string | undefined;
         let receivedDelta = false;
@@ -601,7 +595,7 @@ export class ForemanCoordinator {
           const eventSession = safeSessionId(event.sessionId);
           if (eventSession) {
             attemptOfficialId = eventSession;
-            if (persistentProfile) owner.resume = { profileId: profile.id, sessionId: eventSession };
+            if (persistentProfile) owner.resume = { profileId: cursor, sessionId: eventSession };
           }
           if (event.type === "plan.update" && event.plan) {
             await plan.observeUpdate(event.plan);
@@ -676,7 +670,7 @@ export class ForemanCoordinator {
         }
         return { reply, failure, officialId: attemptOfficialId, sideEffect };
       };
-      if (resumeId) owner.resume = { profileId: profile.id, sessionId: resumeId };
+      if (resumeId) owner.resume = { profileId: cursor, sessionId: resumeId };
       const recoveryAccepted = () => Boolean(mailbox?.faultRetryAccepted || mailbox?.rebuildAccepted);
       let result = await executeAttempt(resumeId).catch(error => {
         if (!recoveryAccepted()) throw error;
@@ -708,7 +702,7 @@ export class ForemanCoordinator {
       const committed = this.options.store.finishForemanTurn(id, {
         promptLocale: locale,
         reply: replyBody ? { body: replyBody, metadata: { turn_id: officialId ?? id, harness: definition.id, ...(planning && { foreman_mode: "plan" }) } } : undefined,
-        session: persistent && officialId ? { profileId: profile.id, sessionId: officialId } : undefined,
+        session: persistent && officialId ? { profileId: cursor, sessionId: officialId } : undefined,
         businessStatus: applied ? "applied" : sourceWait ? "blocked_input" : "no_change",
         businessReason: mailbox?.recoveryReason ?? (applied ? undefined : sourceWait ? "project-source-unavailable" : foremanNotice("noChange", locale)),
         projectSourceReady,
@@ -748,7 +742,7 @@ export class ForemanCoordinator {
         try { mailbox?.remove(); }
         finally {
           this.turns.delete(id);
-          if (persistentProfile) this.activeProfiles.delete(profile.id);
+          if (persistentProfile) this.activeProfiles.delete(cursor);
           sources.close();
           if (!this.closed && message.source === "production-stage-review") {
             const origin = this.options.store.setupReviewOriginId(id);

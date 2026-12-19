@@ -94,7 +94,7 @@ export function nextForemanPlan(inboxId: string, old: ForemanPlan | undefined, p
 
 export function planExecutionInput(plan: ForemanPlan, original: Record<string, unknown>) {
   const metadata: Record<string, unknown> = { foreman_mode: "default", foreman_plan_source: plan.inboxId, foreman_plan_version: plan.version };
-  for (const key of ["business_system_id", "project_id", "references", "run_id", "unit_run_id"]) {
+  for (const key of ["business_system_id", "project_id", "references", "run_id", "unit_run_id", "foreman_session_id"]) {
     if (original[key] !== undefined) metadata[key] = original[key];
   }
   const body = plan.body || plan.entries.map((step, i) => `${i + 1}. ${step.content}`).join("\n");

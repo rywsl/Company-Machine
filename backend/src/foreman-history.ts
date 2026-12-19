@@ -23,7 +23,7 @@ export function inboxExpression(dialect?: SqlDialect) {
 // an approved plan folds into the plan even when they straddle a page boundary.
 export async function foremanHistoryPage(store: Store, limit: number, cursor: HistoryCursor | undefined,
   visible: Visible, mayControl: boolean, patrolEnabled: boolean,
-  projectTurn: (turn: Omit<ForemanTurnState, "cancellable">) => ForemanTurnState) {
+  projectTurn: (turn: Omit<ForemanTurnState, "cancellable">) => ForemanTurnState, conversationId?: string) {
   const db = store.db;
   const count = Number.isSafeInteger(limit) ? Math.max(1, Math.min(100, limit)) : 30;
   const batchSize = Math.max(50, count + 1);
@@ -33,6 +33,7 @@ export async function foremanHistoryPage(store: Store, limit: number, cursor: Hi
   const acceptSource = async (row: Source) => {
     const message = cancelledSource(row);
     if (!message) return false;
+    if (conversationId && message.metadata.foreman_session_id !== conversationId) return false;
     message.metadata.inbox_id = row.inbox_id;
     const key = JSON.stringify([message.metadata.business_system_id, message.metadata.project_id]);
     if (!permissions.has(key)) permissions.set(key, await visible(message));
@@ -46,8 +47,10 @@ export async function foremanHistoryPage(store: Store, limit: number, cursor: Hi
       SELECT turn.id AS inbox_id,turn.created_at AS at,m.id,m.role,m.body,m.metadata,m.created_at
       FROM foreman_outbox turn JOIN business_talk_messages m ON m.id=turn.message_id
       WHERE NOT EXISTS (SELECT 1 FROM foreman_plans p WHERE p.execution_id=turn.id AND p.id<>turn.id)
+      ${conversationId ? "AND turn.conversation_id=?" : ""}
       ${position ? "AND (turn.created_at,turn.id)<(?,?)" : ""}
-      ORDER BY turn.created_at DESC,turn.id DESC LIMIT ?`).all(...(position ? [position.at, position.id] : []), batchSize);
+      ORDER BY turn.created_at DESC,turn.id DESC LIMIT ?`).all(...(conversationId ? [conversationId] : []),
+        ...(position ? [position.at, position.id] : []), batchSize);
     for (const row of batch) {
       position = { id: row.inbox_id, at: row.at };
       if (await acceptSource(row)) roots.push(position);
@@ -87,7 +90,7 @@ export async function foremanHistoryPage(store: Store, limit: number, cursor: Hi
     const id = message.metadata.inbox_id ?? message.metadata.turn_id;
     if (typeof id !== "string") continue;
     const source = sources.get(id);
-    if (!source || row.id === source.id) continue;
+    if (!source || row.id === source.id || message.metadata.foreman_session_id !== source.metadata.foreman_session_id) continue;
     // Legacy replies carry only turn_id. Explicitly conflicting scope tags
     // must never borrow permission from the requested inbox.
     if (["business_system_id", "project_id"].some(key => message.metadata[key] != null

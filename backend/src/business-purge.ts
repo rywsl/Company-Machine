@@ -130,6 +130,8 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["human_action_cards", cards.filter],
     ["secret_requests", projectOwned],
     ["foreman_mailbox_receipts", through("message_id", inboxes)],
+    ["business_foreman_sessions", through("source_inbox_id", inboxes)],
+    ["foreman_conversations", systemOrProject("business_system_id", "project_id")],
     ["foreman_outbox", inboxes.filter],
     ["business_talk_messages", messages.filter],
     ["artifact_file_grants", through("artifact_id", artifacts)],
@@ -217,6 +219,11 @@ function* statements(known: Set<string>, dialect: SqlDialect | undefined, id: st
     if (!known.has(table)) continue;
     const safeTable = assertIdentifier(table, "table");
     const safeColumn = assertIdentifier(column, "column");
+    if (known.has("foreman_conversations") && known.has("projects")) {
+      const owner = systemOrProject("business_system_id", "project_id");
+      yield { sql: `DELETE FROM ${safeTable} WHERE ${safeColumn} IN (SELECT scope_key FROM foreman_conversations WHERE ${owner.sql})`,
+        params: Array<string>(owner.bindings).fill(id) };
+    }
     for (let offset = 0; offset < digests.length; offset += 500) {
       const list = buildInClause(digests.slice(offset, offset + 500));
       yield { sql: `DELETE FROM ${safeTable} WHERE ${safeColumn} IN (${list.sql})`, params: list.params };

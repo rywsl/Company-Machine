@@ -52,6 +52,12 @@ bun run factory archive --help
 
 常用的本地命令在当前进程内打开工厂，后台执行依赖常驻服务。生产 PostgreSQL 或 MySQL 的常规控制操作请使用异步 HTTP 服务。启用 HTTP 认证后也应使用带凭据的客户端。业务产物和转换记录由 Machine 工具生成，见[核心概念](concepts.md)。
 
+## 厂长会话 API
+
+管理员向 `POST /api/v1/foreman/sessions` 提交 `{"name":"业务开发"}`，保存响应里的 `id`。可选的 `business_system_id` 和 `project_id` 在创建时固定。向 `POST /api/web/talk` 发送 `text`、`foreman_session_id` 及相同的业务范围。省略会话 ID 时沿用默认对话。
+
+通过 `GET /api/v1/foreman/sessions` 查看列表，追加 `/{id}` 查看历史。向 `/{id}/pause`、`/{id}/resume`、`/{id}/close` 发送 POST 请求可暂停派发、恢复或关闭。暂停时运行中的任务可完成。关闭前需先处理未结轮次和计划。向 `/{id}/plan-mode` 提交 `{"enabled":true}` 只改变该会话。裁决会话由系统建立，不能直接发送聊天消息。
+
 ## 存储、归档和恢复
 
 **导入或恢复前先隔离目标环境。** `--root` 只指定工厂根目录。`BUSINESS_DB_PATH`、`FACTORY_DB_PATH`、`MAO_SQLITE_DSN` 以及远程数据库、对象存储和保险箱配置仍可指向源环境。单独准备目标进程的环境，移除或替换源端覆盖项，核对实际库、桶或前缀以及密钥存储后再执行。参阅[存储选择逻辑](../../backend/src/storage-factory.ts)。

@@ -7,6 +7,7 @@ import { createApp } from "../src/server";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "../src/business-resource-grants";
 import { AsyncForemanCoordinator, AsyncOperatorCoordinator, executeAsyncMachine } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
+import { createForemanConversation, foremanDirectories } from "../src/foreman-sessions";
 import { FakeClock } from "../src/legacy/foundation";
 import { LocalProvider } from "../src/legacy/sandbox";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -1422,6 +1423,47 @@ test("native Foreman resumes the exact scoped session after a coordinator restar
   } finally {
     await foreman.close();
     await store.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("one hundred named Foreman sessions keep ordered claims and fenced cursors across two stores", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-foreman-conversations-"));
+  const dsn = "sqlite://" + join(root, "state.db");
+  const open = () => AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
+  const first = await open();
+  const second = await open();
+  try {
+    await first.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture" });
+    const profile = (await first.listHarnessProfiles())[0];
+    const sessions = await Promise.all(Array.from({ length: 100 }, async (_, i) => {
+      const id = await createForemanConversation(first.db, first.timestamp(), "session " + i);
+      const metadata = { foreman_session_id: id };
+      const initial = await first.enqueueForemanTalk({ body: "initial " + i, metadata });
+      const next = await first.enqueueForemanTalk({ body: "next " + i, metadata });
+      const { workspace } = foremanDirectories(root, profile.id, undefined, id, false, false);
+      return { initial: initial.envelope.id, next: next.envelope.id, workspace };
+    }));
+    expect(new Set(sessions.map(s => s.workspace)).size).toBe(100);
+    const acquire = (store: AsyncBusinessStore, id: string, token: string) => store.claimForemanExecution(id, token, {}, profile);
+    expect(await acquire(second, sessions[0].next, "too-early")).toBeUndefined();
+    const claims = await Promise.all(sessions.map(({ initial }, i) => acquire(first, initial, "owner-" + i)));
+    expect(claims.every(c => c?.execution.profile.id === profile.id && !c.execution.resumeId)).toBe(true);
+    expect(new Set(claims.map(c => c!.execution.scopeKey)).size).toBe(100);
+    const { initial, next } = sessions[0];
+    expect(await acquire(second, initial, "rival")).toBeUndefined();
+    expect(await acquire(second, next, "rival")).toBeUndefined();
+    expect(await first.saveForemanExecutionSession(initial, "owner-0", "native-0")).toBe(true);
+    expect((await second.recoverStaleForemanClaims("9999-01-01T00:00:00.000Z")).length).toBe(100);
+    expect(await acquire(second, next, "rival")).toBeUndefined();
+    expect((await acquire(second, initial, "replacement"))?.execution.resumeId).toBe("native-0");
+    expect(await first.saveForemanExecutionSession(initial, "owner-0", "stale")).toBe(false);
+    expect(await first.replyForemanMessage(initial, "stale", {}, "owner-0")).toBeUndefined();
+    await second.replyForemanMessage(initial, "current", {}, "replacement", "no_change", "native-0");
+    expect((await acquire(first, next, "next-turn"))?.execution.resumeId).toBe("native-0");
+  } finally {
+    await second.close();
+    await first.close();
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });

@@ -35,6 +35,12 @@ To check a production Operator's current instructions, the Foreman can call `bus
 
 Common local commands open a factory in the current process. Keep the service running for background work. For ordinary control operations with production PostgreSQL or MySQL, use the asynchronous HTTP service. When HTTP authentication is enabled use a client that supplies the credentials. Machine tools produce business artifacts and conversion records. See [concepts](concepts.md).
 
+## Foreman session API
+
+As an administrator, post `{"name":"Development"}` to `/api/v1/foreman/sessions` and save the returned `id`. The optional `business_system_id` and `project_id` fix the scope at creation. Send `text`, `foreman_session_id` and that scope to `POST /api/web/talk`. Omit the session ID for the default conversation.
+
+Use `GET /api/v1/foreman/sessions` to list sessions and append `/{id}` for history. POST to `/{id}/pause`, `/{id}/resume` or `/{id}/close` to control the queue. Pausing lets current work finish. Resolve outstanding turns and plans before closing. Post `{"enabled":true}` to `/{id}/plan-mode` to enable planning in one session. The system creates arbitration sessions and restricts their input to case work.
+
 ## Storage, archives and recovery
 
 **Isolate the destination before importing or restoring.** `--root` sets only the factory root. `BUSINESS_DB_PATH`, `FACTORY_DB_PATH`, `MAO_SQLITE_DSN` and settings for remote databases, object storage and vaults can still point to the source. Prepare a separate environment for the target process, remove or replace source overrides and verify the actual database, bucket or prefix and secret store before proceeding. See [storage selection](../../backend/src/storage-factory.ts).

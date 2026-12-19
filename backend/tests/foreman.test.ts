@@ -15,6 +15,8 @@ import { createAsyncApp } from "../src/async-server";
 import { ForemanExperience } from "../src/foreman-experience";
 import { OperatorSkills } from "../src/operator-skills";
 import { readForemanTimeline } from "../src/foreman-timeline";
+import { checkConversationTarget } from "../src/foreman-session-routes";
+import { insertArbitrationSession } from "../src/foreman-sessions";
 import type { MachineDevelopmentRecord } from "../src/machine-development";
 
 function fakeProcess(lines: string[]): OfficialProcess {
@@ -73,6 +75,105 @@ test("Foreman timeline limits authorized turns and advances only through the cap
     expect(tail.cursor).toBe(end);
     expect((await app.fetch(new Request(path + "&limit=1001"))).status).toBe(400);
   } finally { await app.shutdown(); }
+});
+
+test("named Foreman sessions isolate history, cursors and parallel work under one profile", { timeout: 20_000 }, async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "mao-named-foreman-"));
+    const seen: Array<{ argv: string[]; workspace?: string; contract?: string; tmp?: string }> = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const spawn: OfficialSpawn = async (argv, options) => {
+      const index = seen.push({ argv, workspace: options.env.MAO_FOREMAN_WORKSPACE, contract: options.platformContractRoot, tmp: options.env.TMPDIR });
+      await gate;
+      return fakeProcess([
+        JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "回复-" + index }] } }),
+        JSON.stringify({ type: "result", result: "回复-" + index, session_id: "cursor-" + index }),
+      ]);
+    };
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : undefined;
+    const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+      ensureRuntime: async () => {}, spawn }) : undefined;
+    const app = (sync ?? asynchronous)!;
+    const request = (path: string, input?: object) => app.fetch(new Request("http://localhost/api/" + path,
+      input ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) } : {}));
+    const session = (suffix = "", input?: object) => request("v1/foreman/sessions" + suffix, input);
+    const waitFor = async (condition: () => boolean | Promise<boolean>) => {
+      for (let n = 0; n < 250; n++) {
+        if (await condition()) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      throw new Error("Foreman fixture did not complete, invocation count " + seen.length);
+    };
+    try {
+      const store = await app.store;
+      const create = async (name: string) => {
+        const response = await session("", { name });
+        expect(response.status).toBe(201);
+        const value = await response.json();
+        expect(value).toMatchObject({ foremanId: "foreman", name, status: "active", planMode: false, kind: "chat" });
+        return value.id as string;
+      };
+      expect((await session("", { id: "injected" })).status).toBe(400);
+      const a = await create("A");
+      const b = await create("B");
+      expect(a).not.toEqual(b);
+      expect((await (await session()).json()).items).toHaveLength(2);
+      expect((await checkConversationTarget(store, false, a, undefined, undefined))?.status).toBe(403);
+      if (asynchronous) {
+        const db = (await asynchronous.store).db;
+        const arb = await insertArbitrationSession(db, "case-1", store.timestamp());
+        expect(await insertArbitrationSession(db, "case-1", store.timestamp())).toEqual(arb);
+        expect((await request("web/talk", { text: "cross", foreman_session_id: arb })).status).toBe(409);
+      }
+      expect((await session("/" + a + "/plan-mode", { enabled: true })).status).toBe(200);
+      expect((await (await session("/" + b)).json()).planMode).toBe(false);
+      expect((await (await session("/" + a + "/plan-mode", { enabled: false })).json()).planMode).toBe(false);
+      const enqueue = async (id: string, body: string) => (await store.enqueueForemanTalk({ body, metadata: { foreman_session_id: id } })).envelope.id;
+      const x = await enqueue(a, "A-secret");
+      const y = await enqueue(b, "B-secret");
+      expect((await request("web/talk", { text: "cross", foreman_session_id: b, append_to_inbox_id: x })).status).toBe(409);
+      expect((await session("/" + a + "/pause", {})).status).toBe(200);
+      expect(await store.claimForemanMessage(x, "paused")).toBeUndefined();
+      expect((await request("web/talk", { text: "paused", foreman_session_id: a })).status).toBe(409);
+      expect((await session("/" + a + "/close", {})).status).toBe(409);
+      expect((await session("/" + a + "/resume", {})).status).toBe(200);
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "session", baseUrl: "" });
+      const dispatch = (ids: string[]) => sync ? Promise.all(ids.map(id => sync.foreman.dispatch(id))) : asynchronous!.recoverQueuedWork();
+      const first = dispatch([x, y]);
+      await waitFor(() => seen.length === 2);
+      expect((await (await session()).json()).items.filter((item: {running: boolean}) => item.running)).toHaveLength(2);
+      for (const key of ["workspace", "contract", "tmp"] as const) {
+        expect(seen[0][key]).toBeTruthy();
+        expect(seen[0][key]).not.toEqual(seen[1][key]);
+      }
+      release();
+      await first;
+      for (const id of [x, y]) await waitFor(async () => (await store.getForemanMessage(id))?.status === "done");
+      expect(await store.clearForemanSessions()).toBe(0);
+      const z = await enqueue(a, "A-followup");
+      await dispatch([z]);
+      await waitFor(async () => (await store.getForemanMessage(z))?.status === "done");
+      const ai = seen.findIndex(item => item.argv.at(-1)!.includes("A-secret"));
+      expect(ai).toBeGreaterThanOrEqual(0);
+      expect(seen[2].workspace).toEqual(seen[ai].workspace);
+      expect(seen[2].argv).toContain("cursor-" + (ai + 1));
+      expect(seen[2].argv.at(-1)).not.toContain("B-secret");
+      const history = await (await session("/" + a)).json();
+      expect(history.items).toHaveLength(2);
+      expect(JSON.stringify(history)).not.toContain("B-secret");
+      expect(JSON.stringify(history)).toContain("回复-" + (ai + 1));
+      expect((await session("/" + a + "/close", {})).status).toBe(200);
+      expect((await request("web/talk", { text: "closed", foreman_session_id: a })).status).toBe(409);
+      expect((await session("/" + a + "/resume", {})).status).toBe(409);
+    } finally {
+      release();
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
 });
 
 for (const mode of ["sync", "async"] as const) {

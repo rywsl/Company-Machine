@@ -57,6 +57,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
+import { acceptsConversation, activeConversation, conversationId, conversationKey, foremanSessionsSchema, foremanSessionIndex, pendingConversationScope, retiredQuestion, reviewScope, syncConversationAvailable, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { authoredMachineStateSchema } from "./authored-machine-state";
 import { machineDevelopmentSchema } from "./machine-development-types";
@@ -274,6 +275,7 @@ export class SqliteStore {
       ${factoryLinksSchema}
       ${businessRecycleSchema}
       ${foremanPlansSchema}
+      ${foremanSessionsSchema}
       ${browserAuthorizationSchema}
       ${businessResourceGrantSchema}
       CREATE TABLE IF NOT EXISTS business_graph_releases (
@@ -580,6 +582,8 @@ export class SqliteStore {
     this.addColumnIfMissing("foreman_outbox", "business_reason", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queue_seq", "INTEGER");
     this.addColumnIfMissing("foreman_outbox", "claim_token", "TEXT");
+    this.addColumnIfMissing("foreman_outbox", "conversation_id", "VARCHAR(128)");
+    if (sqlite) this.db.exec(foremanSessionIndex);
     this.addColumnIfMissing("foreman_outbox", "runtime_block", "TEXT");
     this.addColumnIfMissing("human_action_cards", "correlation_id", "TEXT");
     this.addColumnIfMissing("human_action_cards", "expires_at", "TEXT");
@@ -1103,8 +1107,10 @@ export class SqliteStore {
     return { scopeKey, decisionKey, ...(value === undefined ? {} : { value }), ...(sourceTurnId ? { sourceTurnId } : {}), ...(status === "confirmed" ? { confirmedAt: at } : {}), status };
   }
 
-  listForemanDecisions(scopeKey: string): ForemanDecision[] {
-    return this.db.query("SELECT * FROM foreman_decisions WHERE scope_key=? ORDER BY decision_key").all(scopeKey).map((row: any) => ({
+  listForemanDecisions(scopeKey: string, conversation?: string): ForemanDecision[] {
+    const pendingScope = conversation ? conversationKey(conversation) : scopeKey;
+    return this.db.query(`SELECT * FROM foreman_decisions WHERE (scope_key=? AND status<>'pending')
+      OR (scope_key=? AND status='pending') ORDER BY decision_key`).all(scopeKey, pendingScope).map((row: any) => ({
       scopeKey: row.scope_key, decisionKey: row.decision_key, ...(row.value === null ? {} : { value: parseForemanDecision(row.value) }),
       ...(row.source_turn_id ? { sourceTurnId: row.source_turn_id } : {}), ...(row.confirmed_at ? { confirmedAt: row.confirmed_at } : {}), status: row.status,
     }));
@@ -3904,10 +3910,15 @@ export class SqliteStore {
   enqueueForemanTalk(input: Parameters<SqliteStore["addTalkMessage"]>[0], humanChat = false, attachmentDigest?: string): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } {
     return this.db.transaction(() => {
       const reviewEvents: Event[] = [];
+      const id = conversationId(input.metadata);
+      const session = id ? this.db.query<Conversation>("SELECT * FROM foreman_conversations WHERE id=?").get(id) : null;
+      if (id && (!acceptsConversation(session, input.metadata?.business_system_id, input.metadata?.project_id)
+        || humanChat && session?.kind !== "chat")) throw new Error("FOREMAN_SESSION_NOT_AVAILABLE");
       if (humanChat) {
-        const metadata = { ...input.metadata, foreman_mode: this.getForemanPlanMode() ? "plan" : "default" };
+        const planMode = session ? Boolean(session.plan_mode) : this.getForemanPlanMode();
+        const metadata = { ...input.metadata, foreman_mode: planMode ? "plan" : "default" };
         input = { ...input, metadata };
-        const reviews = this.db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE scope_key=? AND status='ready' AND review_token IS NOT NULL").all(foremanPlanScope(metadata));
+        const reviews = this.db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE scope_key=? AND status='ready' AND review_token IS NOT NULL").all(reviewScope(metadata, foremanPlanScope(metadata)));
         for (const review of reviews) {
           this.db.query("UPDATE foreman_plans SET review_token=NULL WHERE id=?").run(review.id);
           reviewEvents.push(this.appendEvent("foreman.plan.updated", { inboxId: review.id, plan: { ...projectForemanPlan(review), nativeReview: false },
@@ -3916,7 +3927,7 @@ export class SqliteStore {
       }
       const message = this.addTalkMessage(input);
       this.bridgeHumanTalk(message.id, message.body, "human");
-      const envelope = this.queueForemanMessage(message.id, message.body);
+      const envelope = this.queueForemanMessage(message.id, message.body, "queued", id);
       if (attachmentDigest) this.setPlatformRecord(attachmentKey(envelope.id), addAttachment(attachmentDigest));
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
       this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
@@ -3960,12 +3971,20 @@ export class SqliteStore {
         "SELECT id,message_id,text,status FROM foreman_outbox WHERE id=?",
       ).get(id);
       if (!current || current.status === "cancelled") return undefined;
+      const original = this.db.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
+      const sourceMetadata = parseJson(original?.metadata);
+      const conversation = conversationId(sourceMetadata);
+      if (metadata.foreman_session_id !== undefined && metadata.foreman_session_id !== conversation) return;
+      if (conversation) {
+        const session = this.db.query<Conversation>("SELECT * FROM foreman_conversations WHERE id=?").get(conversation);
+        if (!session || session.status === "closed" || session.status === "paused" && role === "user" && !metadata.foreman_question_id
+          || metadata.business_system_id !== undefined && metadata.business_system_id !== session.business_system_id
+          || metadata.project_id !== undefined && metadata.project_id !== session.project_id) return;
+      }
       if (attachmentDigest) {
         const key = attachmentKey(id);
         this.setPlatformRecord(key, addAttachment(attachmentDigest, this.getPlatformRecord(key)?.value));
       }
-      const original = this.db.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
-      const sourceMetadata = parseJson(original?.metadata);
       const message: TalkMessage = {
         id: this.uuid(), role, body,
         metadata: { ...sourceMetadata, ...metadata, inbox_id: id, append_to_inbox_id: id },
@@ -4124,7 +4143,9 @@ export class SqliteStore {
       JOIN business_talk_messages AS message ON message.id = prior.message_id
       JOIN foreman_outbox AS current ON current.id = ?
       WHERE prior.queue_seq < current.queue_seq
-        AND prior.queue_seq > COALESCE((SELECT value FROM business_sequences WHERE name='foreman_session_reset'), -1)
+        AND (prior.conversation_id=current.conversation_id OR
+          (prior.conversation_id IS NULL AND current.conversation_id IS NULL AND
+          prior.queue_seq > COALESCE((SELECT value FROM business_sequences WHERE name='foreman_session_reset'), -1)))
         AND prior.status = 'done' AND message.role IN ('user','human','operator')
       ORDER BY prior.queue_seq DESC,prior.id DESC LIMIT 4
     `).all(inboxId);
@@ -4143,7 +4164,7 @@ export class SqliteStore {
     return previous.reverse().map(({ id, user }) => ({ user, foreman: byInbox.get(id) }));
   }
 
-  queueForemanMessage(messageId: string, text: string, status: "queued" | "done" = "queued"): ForemanEnvelope {
+  queueForemanMessage(messageId: string, text: string, status: "queued" | "done" = "queued", conversation?: string): ForemanEnvelope {
     const queuedAt = this.timestamp();
     const queueSeq = this.nextSequence("foreman_outbox");
     const recorded = status === "done";
@@ -4152,9 +4173,9 @@ export class SqliteStore {
       businessStatus: recorded ? "no_change" : "not_started",
       ...(recorded && { completedAt: queuedAt, lastEventAt: queuedAt, elapsedMs: 0 }),
     };
-    this.db.query("INSERT INTO foreman_outbox (id,message_id,text,status,created_at,queued_at,business_status,queue_seq,completed_at,last_event_at,elapsed_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+    this.db.query("INSERT INTO foreman_outbox (id,message_id,text,status,created_at,queued_at,business_status,queue_seq,completed_at,last_event_at,elapsed_ms,conversation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(value.id, value.messageId, value.text, value.status, value.createdAt, value.queuedAt, value.businessStatus, queueSeq,
-        value.completedAt ?? null, value.lastEventAt ?? null, value.elapsedMs ?? null);
+        value.completedAt ?? null, value.lastEventAt ?? null, value.elapsedMs ?? null, conversation ?? null);
     return value;
   }
 
@@ -4239,7 +4260,7 @@ export class SqliteStore {
     const now = this.timestamp();
     this.db.query(recoverMissingQuestionCards).run(now, now, now);
     return this.db.query<{ id: string }>(
-      `SELECT id FROM foreman_outbox WHERE status='queued' AND ${availableForemanTurn(this.db.dialect)} ORDER BY queue_seq, id`,
+      `SELECT id FROM foreman_outbox WHERE status='queued' AND ${activeConversation} AND ${availableForemanTurn(this.db.dialect)} ORDER BY queue_seq, id`,
     ).all().map(({ id }) => id);
   }
 
@@ -4260,6 +4281,7 @@ export class SqliteStore {
 
   claimForemanMessage(id: string, claimToken = randomUuid()): ForemanEnvelope | undefined {
     return this.db.transaction(() => {
+      if (!syncConversationAvailable(this.db, id)) return;
       if (!foremanPatrolEnabled(this.getPlatformRecord("platform_settings")?.value)) {
         const source = this.db.query<{ metadata: string }>(queuedSystemTurns + " AND inbox.id=?").get(id);
         if (source && isForemanPatrolKind(parseJson(source.metadata).kind)) return;
@@ -4313,7 +4335,7 @@ export class SqliteStore {
 
   isPreviousForemanSession(inboxId: string): boolean {
     return Boolean(this.db.query(`SELECT 1 FROM foreman_outbox t JOIN business_sequences b
-      ON b.name='foreman_session_reset' AND t.queue_seq<=b.value WHERE t.id=?`).get(inboxId));
+      ON b.name='foreman_session_reset' AND t.queue_seq<=b.value WHERE t.id=? AND t.conversation_id IS NULL`).get(inboxId));
   }
 
   previousInboxReplies(inboxId: string) {
@@ -4460,7 +4482,7 @@ export class SqliteStore {
       if (result.reply || settlement) {
         const { business_system_id, project_id } = this.talkMessageMetadata(current.message_id);
         const message = this.addTalkMessage({ role: "foreman", body: settlement ? resourceTurnReply(settlement.reply, result.promptLocale) : result.reply!.body, metadata: {
-          ...result.reply?.metadata, business_system_id, project_id, inbox_id: id,
+          ...result.reply?.metadata, business_system_id, project_id, inbox_id: id, foreman_session_id: sourceMetadata.foreman_session_id,
         } });
         if (settlement) events.push(this.appendEvent("foreman.reply.delta", {
           inboxId: id, text: message.body, businessSystemId: business_system_id, projectId: project_id,
@@ -4600,7 +4622,8 @@ export class SqliteStore {
       this.db.query("INSERT INTO human_action_cards(id,correlation_id,kind,status,business_system_id,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,expires_at,claim_expires_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(value.id, value.correlationId, value.kind, value.status, value.businessSystemId ?? null, value.projectId ?? null, value.sourceRef ?? null, value.title, value.summary, value.detail ?? null, json(value.payload), json(value.answerSchema), value.idempotencyKey, value.expiresAt ?? null, null, at, at);
       if (value.kind === "foreman_question" && typeof value.payload.decisionKey === "string") {
-        this.saveForemanDecision(foremanQuestionScope(value), value.payload.decisionKey, undefined, value.sourceRef, "pending");
+        const owningSession = value.sourceRef ? this.db.query<{ scope_key: string }>(pendingConversationScope).get(value.sourceRef) : null;
+        this.saveForemanDecision(owningSession?.scope_key ?? foremanQuestionScope(value), value.payload.decisionKey, undefined, value.sourceRef, "pending");
       }
       return value;
     }).immediate();
@@ -4822,6 +4845,8 @@ export class SqliteStore {
       const appended = this.appendForemanConversation(card.sourceRef, answer.value, { foreman_question_id: id });
       if (!appended) throw new Error("FOREMAN_QUESTION_INBOX_CHANGED");
       if (typeof card.payload.decisionKey === "string") {
+        const pendingScope = reviewScope(metadata, scope);
+        if (pendingScope !== scope) this.db.query(retiredQuestion).run(pendingScope, card.payload.decisionKey, card.sourceRef);
         this.saveForemanDecision(scope, card.payload.decisionKey, answer.value, card.sourceRef);
       }
       const updated = this.appendEvent("human-action.updated", {
@@ -5255,11 +5280,11 @@ export class SqliteStore {
       const plan = nextForemanPlan(inboxId, previous, patch);
       if (plan.status === "executing") return { plan };
       const metadata = parseJson(owner.metadata);
-      const scope = foremanPlanScope(metadata);
+      const scope = reviewScope(metadata, foremanPlanScope(metadata));
       if (plan.nativeReview) {
         // A revision may have been queued while this proposal was still streaming.
         const newer = this.db.query("SELECT m.metadata FROM foreman_outbox t JOIN business_talk_messages m ON t.message_id=m.id WHERE t.queue_seq>? AND m.role='user'").all(owner.queue_seq);
-        if (newer.some((item) => { const next = parseJson(item.metadata); return next.foreman_mode && foremanPlanScope(next) === scope; })) plan.nativeReview = false;
+        if (newer.some((item) => { const next = parseJson(item.metadata); return next.foreman_mode && reviewScope(next, foremanPlanScope(next)) === scope; })) plan.nativeReview = false;
       }
       if (previous && JSON.stringify(previous) === JSON.stringify(plan) && row?.review_token === (plan.nativeReview ? claimToken : null)) return { plan };
       const columns = ["id", "scope_key", "version", "body", "entries", "status", "review_token"];
@@ -5315,10 +5340,14 @@ export class SqliteStore {
       const replay = plan.status === "executing";
       const live = Boolean(row.review_token && row.review_token === owner.claim_token && owner.status === "claimed");
       if (!replay && (owner.status === "paused" || owner.status === "cancelled")) return { code: 409 as const };
-      if (replay && (!row.review_token || row.execution_id !== inboxId || ["cancelled", "paused", "claimed", "processing"].includes(owner.status))) {
-        return { code: 200 as const, plan, events: [] as Event[], enabled: this.getForemanPlanMode() };
-      }
       const metadata = parseJson(owner.metadata);
+      const conversation = conversationId(metadata);
+      const session = conversation ? this.db.query<Conversation>("SELECT * FROM foreman_conversations WHERE id=?").get(conversation) : null;
+      const enabled = replay && (session ? Boolean(Number(session.plan_mode)) : this.getForemanPlanMode());
+      if (replay && (!row.review_token || row.execution_id !== inboxId || ["cancelled", "paused", "claimed", "processing"].includes(owner.status))) {
+        return { code: 200 as const, plan, events: [] as Event[], enabled };
+      }
+      if (conversation && session?.status !== "active") return { code: 409 as const };
       const queued = live ? undefined : this.enqueueForemanTalk(planExecutionInput(plan, metadata));
       if (queued) this.inheritTalkAttachments(inboxId, queued.envelope.id);
       const retired: Event[] = [];
@@ -5335,9 +5364,9 @@ export class SqliteStore {
       plan.executionInboxId = queued?.envelope.id ?? inboxId;
       this.db.query("UPDATE foreman_plans SET status='executing',review_token=?,execution_id=? WHERE id=?")
         .run(live ? row.review_token : null, queued?.envelope.id ?? inboxId, inboxId);
-      const enabled = replay && this.getForemanPlanMode();
-      if (!replay) this.setPlatformRecord(foremanPlanModeKey, { enabled: false });
-      const events = [...(queued?.events ?? []), ...retired, this.appendEvent("foreman.plan-mode.updated", { enabled }),
+      if (!replay && conversation) this.db.query("UPDATE foreman_conversations SET plan_mode=0 WHERE id=?").run(conversation);
+      else if (!replay) this.setPlatformRecord(foremanPlanModeKey, { enabled: false });
+      const events = [...(queued?.events ?? []), ...retired, ...(conversation ? [] : [this.appendEvent("foreman.plan-mode.updated", { enabled })]),
         this.appendEvent("foreman.plan.updated", { inboxId, plan, businessSystemId: metadata.business_system_id, projectId: metadata.project_id })];
       return { code: 200 as const, plan, enabled, queued, events };
     }).immediate();
@@ -5348,7 +5377,8 @@ export class SqliteStore {
       const boundary = this.db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='foreman_outbox'").get()!;
       this.db.query(upsert(this.db.dialect ?? "sqlite", "business_sequences", ["name", "value"], ["name"], ["value"]))
         .run("foreman_session_reset", boundary.value);
-      return Number(this.db.query("DELETE FROM business_foreman_sessions").run().changes);
+      return Number(this.db.query(`DELETE FROM business_foreman_sessions WHERE NOT EXISTS (
+        SELECT 1 FROM foreman_outbox t WHERE t.id=business_foreman_sessions.source_inbox_id AND t.conversation_id IS NOT NULL)`).run().changes);
     }).immediate();
   }
 
