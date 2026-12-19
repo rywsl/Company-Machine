@@ -1,5 +1,5 @@
 id: foreman.systemSummary
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 业务系统清单
@@ -35,3 +35,10 @@ content:
 
     Business system summary
     {{summary}}
+  ja-JP: "\n\n業務システムの概要\n{{summary}}"
+  ko-KR: "\n\n업무 시스템 요약\n{{summary}}"
+  fr-FR: "\n\nRésumé du système métier\n{{summary}}"
+  de-DE: "\n\nZusammenfassung des Geschäftssystems\n{{summary}}"
+  es-ES: "\n\nResumen del sistema de negocio\n{{summary}}"
+  pt-BR: "\n\nResumo do sistema de negócio\n{{summary}}"
+  ru-RU: "\n\nСводка по бизнес-системе\n{{summary}}"

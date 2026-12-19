@@ -1,5 +1,5 @@
 id: foreman.projectContext
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 项目身份
@@ -33,3 +33,10 @@ content:
 
 
     Project ID {{projectId}}{{>foreman.project-system}}
+  ja-JP: "\n\nプロジェクト ID {{projectId}}{{>foreman.project-system}}"
+  ko-KR: "\n\n프로젝트 ID {{projectId}}{{>foreman.project-system}}"
+  fr-FR: "\n\nID du projet {{projectId}}{{>foreman.project-system}}"
+  de-DE: "\n\nProjekt-ID {{projectId}}{{>foreman.project-system}}"
+  es-ES: "\n\nID del proyecto {{projectId}}{{>foreman.project-system}}"
+  pt-BR: "\n\nID do projeto {{projectId}}{{>foreman.project-system}}"
+  ru-RU: "\n\nID проекта {{projectId}}{{>foreman.project-system}}"

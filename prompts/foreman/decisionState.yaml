@@ -1,5 +1,5 @@
 id: foreman.decisionState
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 持久化决策与执行状态
@@ -39,6 +39,13 @@ content:
     pendingDecisions={{pendingDecisions}}
     architectureWarnings={{architectureWarnings}}
     executionState={{executionState}}
+  ja-JP: "\n\nプラットフォームの保存済み状態（会話からの推測を含まない）\nconfirmedDecisions={{confirmedDecisions}}\npendingDecisions={{pendingDecisions}}\narchitectureWarnings={{architectureWarnings}}\nexecutionState={{executionState}}"
+  ko-KR: "\n\n플랫폼에 저장된 상태(대화에서 추론한 내용 제외)\nconfirmedDecisions={{confirmedDecisions}}\npendingDecisions={{pendingDecisions}}\narchitectureWarnings={{architectureWarnings}}\nexecutionState={{executionState}}"
+  fr-FR: "\n\nÉtat enregistré par la plateforme, sans déduction tirée du dialogue\nconfirmedDecisions={{confirmedDecisions}}\npendingDecisions={{pendingDecisions}}\narchitectureWarnings={{architectureWarnings}}\nexecutionState={{executionState}}"
+  de-DE: "\n\nGespeicherter Plattformzustand ohne Annahmen aus dem Gespräch\nconfirmedDecisions={{confirmedDecisions}}\npendingDecisions={{pendingDecisions}}\narchitectureWarnings={{architectureWarnings}}\nexecutionState={{executionState}}"
+  es-ES: "\n\nEstado guardado por la plataforma, sin inferencias de la conversación\nconfirmedDecisions={{confirmedDecisions}}\npendingDecisions={{pendingDecisions}}\narchitectureWarnings={{architectureWarnings}}\nexecutionState={{executionState}}"
+  pt-BR: "\n\nEstado salvo pela plataforma, sem inferências da conversa\nconfirmedDecisions={{confirmedDecisions}}\npendingDecisions={{pendingDecisions}}\narchitectureWarnings={{architectureWarnings}}\nexecutionState={{executionState}}"
+  ru-RU: "\n\nСохранённое состояние платформы без предположений на основе диалога\nconfirmedDecisions={{confirmedDecisions}}\npendingDecisions={{pendingDecisions}}\narchitectureWarnings={{architectureWarnings}}\nexecutionState={{executionState}}"
   en-US: |-
 
 

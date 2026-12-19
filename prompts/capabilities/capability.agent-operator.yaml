@@ -1,5 +1,5 @@
 id: capability.agent-operator
-version: 1
+version: 2
 metadata:
   role: operator
   name: 工位职责边界
@@ -29,3 +29,10 @@ content:
     厂长是业务运行的最高负责人。遇到能力边界时报告厂长，待厂长处理后继续。
   en-US: |-
     The Foreman is the highest business authority. Report capability boundaries to the Foreman and continue when the Foreman resolves them.
+  ja-JP: "業務運用の最高責任者は Foreman です。権限や機能の制約は Foreman に報告し、解決後に続行してください。"
+  ko-KR: "업무 운영의 최고 책임자는 Foreman입니다. 기능이나 권한에 제약이 있으면 Foreman에게 보고하고 해결된 후 계속하세요."
+  fr-FR: "Le Foreman est l’autorité métier suprême. Signalez-lui les limites de vos capacités et reprenez une fois le problème résolu."
+  de-DE: "Der Foreman trägt die oberste fachliche Verantwortung. Melden Sie ihm Fähigkeitsgrenzen und fahren Sie nach der Klärung fort."
+  es-ES: "El Foreman es la máxima autoridad de negocio. Infórmale de los límites de tus capacidades y continúa cuando los resuelva."
+  pt-BR: "O Foreman é a autoridade máxima do negócio. Informe a ele os limites de suas capacidades e prossiga após a resolução."
+  ru-RU: "Foreman несёт высшую ответственность за бизнес-процессы. Сообщайте ему об ограничениях возможностей и продолжайте после их устранения."

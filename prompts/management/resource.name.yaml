@@ -1,5 +1,5 @@
 id: management.resource.name
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 资源绑定名
@@ -32,3 +32,10 @@ content:
     原申请中的绑定名，不能填业务显示名
   en-US: |-
     Binding name from the original request. Do not use the business display name.
+  ja-JP: "元の申請の関連付け名を使用し、業務の表示名は使用しないでください。"
+  ko-KR: "원래 요청의 바인딩 이름을 사용하세요. 업무 표시 이름은 사용할 수 없습니다."
+  fr-FR: "Utilisez le nom de liaison de la demande initiale. Le nom d’affichage métier est interdit."
+  de-DE: "Bindungsname der ursprünglichen Anfrage. Verwenden Sie keinen Anzeigenamen des Geschäftsprozesses."
+  es-ES: "Usa el nombre de vinculación de la solicitud original. No uses el nombre visible del negocio."
+  pt-BR: "Use o nome do vínculo da solicitação original. Não use o nome de exibição do negócio."
+  ru-RU: "Имя привязки из исходного запроса. Не используйте отображаемое название бизнес-процесса."

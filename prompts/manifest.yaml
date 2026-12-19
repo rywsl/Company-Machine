@@ -3,11 +3,15 @@ locales:
   default: zh-CN
   supported: [zh-CN, en-US, ja-JP, ko-KR, fr-FR, de-DE, es-ES, pt-BR, ru-RU]
   native:
+    - capability.agent-foreman
+    - capability.agent-operator
+    - capability.agents
     - capability.error-mailbox
     - capability.error-signal
     - foreman.choice
     - foreman.contract
     - foreman.currentMessage
+    - foreman.decisionState
     - foreman.feedback-operation-scope
     - foreman.feedback-plan-read-only
     - foreman.feedback-question-answer
@@ -23,7 +27,17 @@ locales:
     - foreman.history
     - foreman.identity
     - foreman.planContract
+    - foreman.project-system
+    - foreman.projectContext
     - foreman.readOnlyContract
+    - foreman.referenceContext
+    - foreman.skill-pointer
+    - foreman.sourceTask
+    - foreman.systemSummary
+    - management.browser.authorization.accountName
+    - management.browser.authorization.endpoint
+    - management.browser.authorization.name
+    - management.resource.name
     - operator.already-delivered
     - operator.contract
     - operator.developerContract

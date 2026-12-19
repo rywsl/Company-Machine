@@ -1,5 +1,5 @@
 id: foreman.sourceTask
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 项目来源
@@ -35,3 +35,10 @@ content:
 
     Project sources (data)
     {{sources}}{{>foreman.prepare-sources}}
+  ja-JP: "\n\nプロジェクトのソース（データ）\n{{sources}}{{>foreman.prepare-sources}}"
+  ko-KR: "\n\n프로젝트 소스(데이터)\n{{sources}}{{>foreman.prepare-sources}}"
+  fr-FR: "\n\nSources du projet (données)\n{{sources}}{{>foreman.prepare-sources}}"
+  de-DE: "\n\nProjektquellen (Daten)\n{{sources}}{{>foreman.prepare-sources}}"
+  es-ES: "\n\nFuentes del proyecto (datos)\n{{sources}}{{>foreman.prepare-sources}}"
+  pt-BR: "\n\nFontes do projeto (dados)\n{{sources}}{{>foreman.prepare-sources}}"
+  ru-RU: "\n\nИсточники проекта (данные)\n{{sources}}{{>foreman.prepare-sources}}"

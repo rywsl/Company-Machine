@@ -1,5 +1,5 @@
 id: foreman.project-system
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 项目所属业务系统
@@ -33,3 +33,10 @@ content:
   en-US: |-
 
     Business system ID {{systemId}}
+  ja-JP: "\n業務システムの ID {{systemId}}"
+  ko-KR: "\n업무 시스템 ID {{systemId}}"
+  fr-FR: "\nID du système métier {{systemId}}"
+  de-DE: "\nID des Geschäftssystems {{systemId}}"
+  es-ES: "\nID del sistema de negocio {{systemId}}"
+  pt-BR: "\nID do sistema de negócio {{systemId}}"
+  ru-RU: "\nID бизнес-системы {{systemId}}"
