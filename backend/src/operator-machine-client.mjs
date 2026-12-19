@@ -145,7 +145,7 @@ export function createBrowseReview({ scope, limit, checkpoint } = {}) {
       // Retain application parameters (including ?id=) and client-side routes.
       for (const key of [...url.searchParams.keys()]) if (/^utm_|^(gclid|fbclid)$/i.test(key)) url.searchParams.delete(key);
       url.searchParams.sort();
-      // Multiple comments and replies routinely share the same page URL.
+      // Child records may share one page URL.
       if (!child) keys.push(hash("url", url.href));
     }
     if (required(item.key)) keys.push(hash("key", item.key.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase()));
@@ -185,7 +185,7 @@ export function createBrowseReview({ scope, limit, checkpoint } = {}) {
       const [identity] = identities({id, parentId});
       const matches = parentId === undefined && !candidates.has(identity)
         ? [...candidates.values()].filter(entry => entry.item.id === id) : [];
-      if (matches.length > 1) throw Error("Specify the parentId for this ambiguous comment id");
+      if (matches.length > 1) throw Error("Specify the parentId for this ambiguous item id");
       const entry = candidates.get(identity) ?? matches[0];
       const result = select(entry, reason);
       candidates.delete(entry.keys[0]);

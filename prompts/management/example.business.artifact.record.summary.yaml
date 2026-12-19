@@ -1,5 +1,5 @@
 id: management.example.business.artifact.record.summary
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 示例业务产物摘要
@@ -32,6 +32,6 @@ dependencies:
       purpose: 返回字段错误及对应示例
 content:
   zh-CN: |-
-    采集产物
+    转换结果
   en-US: |-
-    Captured artifact
+    Converted record

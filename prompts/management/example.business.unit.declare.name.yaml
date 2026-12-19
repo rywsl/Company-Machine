@@ -1,5 +1,5 @@
 id: management.example.business.unit.declare.name
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 示例单元名称
@@ -26,6 +26,6 @@ dependencies:
       purpose: 列出可用操作和参数契约
 content:
   zh-CN: |-
-    采集
+    转换
   en-US: |-
-    Capture
+    Convert

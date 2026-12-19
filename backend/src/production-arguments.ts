@@ -16,9 +16,9 @@ export const productionReference = (value: unknown): value is string => {
 export function productionExamples(locale: PlatformLocale, library = prompts) {
   const renderPrompt = library.render.bind(library);
   return {
-    "business.artifact.record": { projectId: "project", unitId: "unit:collect", kind: "captured", ref: "artifact://captured/1", summary: renderPrompt("management.example.business.artifact.record.summary", locale) },
+    "business.artifact.record": { projectId: "project", unitId: "unit:convert", kind: "result", ref: "artifact://result/1", summary: renderPrompt("management.example.business.artifact.record.summary", locale) },
     "business.material.register": { projectId: "project", kind: "source", ref: "material://source/1", summary: renderPrompt("management.example.business.material.register.summary", locale) },
-    "business.conversion.register": { systemId: "system", sourceUnitId: "unit:collect", sourcePortId: "captured", targetUnitId: "unit:review", targetPortId: "source", materialKind: "captured" },
+    "business.conversion.register": { systemId: "system", sourceUnitId: "unit:convert", sourcePortId: "result", targetUnitId: "unit:review", targetPortId: "source", materialKind: "result" },
     "business.operator.ensure": { systemId: "system", stageKey: "review", name: renderPrompt("management.example.business.operator.ensure.name", locale) },
   };
 }

@@ -138,12 +138,12 @@ import p135 from "../../prompts/foreman/publish-sequence.yaml" with { type: "tex
 import p136 from "../../prompts/foreman/question.yaml" with { type: "text" };
 import p137 from "../../prompts/foreman/readOnlyContract.yaml" with { type: "text" };
 import p138 from "../../prompts/foreman/referenceContext.yaml" with { type: "text" };
-import p139 from "../../prompts/foreman/site-review.yaml" with { type: "text" };
-import p140 from "../../prompts/foreman/sourceTask.yaml" with { type: "text" };
-import p141 from "../../prompts/foreman/staleConstitutionDraft.yaml" with { type: "text" };
-import p142 from "../../prompts/foreman/systemSummary.yaml" with { type: "text" };
-import p143 from "../../prompts/foreman/task-layout.yaml" with { type: "text" };
-import p144 from "../../prompts/foreman/trustedContainer.yaml" with { type: "text" };
+import p139 from "../../prompts/foreman/sourceTask.yaml" with { type: "text" };
+import p140 from "../../prompts/foreman/staleConstitutionDraft.yaml" with { type: "text" };
+import p141 from "../../prompts/foreman/systemSummary.yaml" with { type: "text" };
+import p142 from "../../prompts/foreman/task-layout.yaml" with { type: "text" };
+import p143 from "../../prompts/foreman/trustedContainer.yaml" with { type: "text" };
+import p144 from "../../prompts/foreman/unit-contract.yaml" with { type: "text" };
 import p145 from "../../prompts/foreman/uploadTask.yaml" with { type: "text" };
 import p146 from "../../prompts/foreman/workspace.yaml" with { type: "text" };
 import p147 from "../../prompts/management/browser.authorization.account-invalid.yaml" with { type: "text" };
@@ -235,7 +235,7 @@ import p232 from "../../prompts/operator/task.yaml" with { type: "text" };
 import p233 from "../../prompts/shared/continue.yaml" with { type: "text" };
 import p234 from "../../prompts/shared/harness.yaml" with { type: "text" };
 import p235 from "../../prompts/shared/run-already-rebuilt.yaml" with { type: "text" };
-import p236 from "../../prompts/shared/site-review.yaml" with { type: "text" };
+import p236 from "../../prompts/shared/work-contract.yaml" with { type: "text" };
 export const promptResources: Record<string, string> = {
   "prompts/auxiliary/archive-review.yaml": p0,
   "prompts/auxiliary/change-review-mailbox.yaml": p1,
@@ -376,12 +376,12 @@ export const promptResources: Record<string, string> = {
   "prompts/foreman/question.yaml": p136,
   "prompts/foreman/readOnlyContract.yaml": p137,
   "prompts/foreman/referenceContext.yaml": p138,
-  "prompts/foreman/site-review.yaml": p139,
-  "prompts/foreman/sourceTask.yaml": p140,
-  "prompts/foreman/staleConstitutionDraft.yaml": p141,
-  "prompts/foreman/systemSummary.yaml": p142,
-  "prompts/foreman/task-layout.yaml": p143,
-  "prompts/foreman/trustedContainer.yaml": p144,
+  "prompts/foreman/sourceTask.yaml": p139,
+  "prompts/foreman/staleConstitutionDraft.yaml": p140,
+  "prompts/foreman/systemSummary.yaml": p141,
+  "prompts/foreman/task-layout.yaml": p142,
+  "prompts/foreman/trustedContainer.yaml": p143,
+  "prompts/foreman/unit-contract.yaml": p144,
   "prompts/foreman/uploadTask.yaml": p145,
   "prompts/foreman/workspace.yaml": p146,
   "prompts/management/browser.authorization.account-invalid.yaml": p147,
@@ -473,5 +473,5 @@ export const promptResources: Record<string, string> = {
   "prompts/shared/continue.yaml": p233,
   "prompts/shared/harness.yaml": p234,
   "prompts/shared/run-already-rebuilt.yaml": p235,
-  "prompts/shared/site-review.yaml": p236,
+  "prompts/shared/work-contract.yaml": p236,
 };

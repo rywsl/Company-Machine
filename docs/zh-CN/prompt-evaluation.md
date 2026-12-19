@@ -24,17 +24,17 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 
 [角色清单](../../prompts/manifest.yaml)定义契约顺序和条件。[提示词规格](../../spec/system/prompts.md)说明双语字段、变量及依赖。修改提示词时在同一条 YAML 中维护 `zh-CN` 和 `en-US`，更新关联情景和版本。运行 `bun run prompt:index` 同步源码索引和三个外部技能镜像，再复查审计。请直接修改 YAML 源文件，生成的 `SKILL.md` 会被覆盖。提示词随 MAO 代码发布。
 
-### 离线核对网站分析指引
-
-在测试样本中放入标题与链接不符、回复指向错误父评论、同一回复重复出现等情况。核对 Operator 能保留原页记录并按实际证据计数。验收时抽查引用与原始记录，不能只看输出格式或流程完成标志。
+### 离线核对业务隔离
 
 ```bash
-bun run prompt:inspect --id shared.site-review
-bun run prompt:dependencies --id shared.site-review
+bun run prompt:inspect --id shared.work-contract
+bun run prompt:dependencies --id shared.work-contract
 bun test --no-env-file ./backend/tests/foreman-skill.test.ts
 ```
 
-检查新建和优化工位时，厂长是否把目标和明确限制写入 Operator 操作要求。用小样核对 Operator 能否自主选读正文、获取评论与回复、追查反证，并回看相似内容。例如要求交付三条发现时，同一页仍可选读更多内容。Machine 只提示重复，不按排名、分数或交付数量拦截选读。复用私有程序前核对适用范围，主 Machine 改动走平台开发与审批流程。测试还会检查两种语言下的实际挂载内容、任务来源、浏览器证据和登录回执说明。离线通过只说明指引已写入对应入口，无法证明模型会遵守、目标网站可用或业务已通过验收。
+让厂长先核对本业务架构，再给 `business.units` 指定单个生产 Operator 的 ID，读取 `operatorInstructions`。历史故障要与当次冻结设计对照。把业务的判断标准、范围、例外和停止条件写入本业务契约、工位操作要求与私有技能。
+
+用两个要求冲突的工位核验。例如调研要求复核回复与反证，库存报表明确只保留排名第一项。分别核对中英文任务和挂载文件，确保两边只收到自己的规则。另行核对权限、回执、执行分工和恢复条件。离线渲染能验证送给模型的上下文，模型实际决策和真实业务交付需单独验收。
 
 ## 选择情景与断言
 

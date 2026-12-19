@@ -141,17 +141,17 @@ export function emptyBusinessArchitecture(systemId: string, revisionId = `archit
 }
 
 export function architectureSchemaHelp() {
-  const topic = { portId: "topic", materialKind: "search.topic", schema: { type: "string", title: "采集主题", minLength: 1 }, required: true };
+  const inputText = { portId: "inputText", materialKind: "input.text", schema: { type: "string", title: "输入文本", minLength: 1 }, required: true };
   return { schema: businessArchitectureSchema, example: {
     schemaVersion: "mao.business-architecture/1", revisionId: "architecture:revision",
-    units: [{ unitId: "unit:collect", systemId: "system", stageKey: "collect", name: "采集", purpose: "形成可归档采集物料",
-      design: { rationale: "Operator 判断相关性，Machine 去重并归档", failurePolicy: "来源不可用时保留进度并停止",
-        validation: "核对来源、去重结果和 captured 的产物回执", changeNote: "首次发布主题采集" },
-      primaryOperatorId: "operator:collect", primaryMachineId: "machine:collect", retryBoundary: "unit", archivePolicy: "retain",
-      inputs: [topic],
-      outputs: [{ portId: "captured", artifactKind: "captured.material", phaseKey: "captured", boundaryReasons: ["archive", "phase", "reuse"], schema: { type: "object" }, acceptance: { required: true } }],
+    units: [{ unitId: "unit:convert", systemId: "system", stageKey: "convert", name: "转换", purpose: "将输入文本封装为结构化记录",
+      design: { rationale: "Operator 调用 Machine 封装输入", failurePolicy: "无效输入不产生记录",
+        validation: "核对原文、输出结构和 result 端口回执", changeNote: "发布记录转换" },
+      primaryOperatorId: "operator:convert", primaryMachineId: "machine:convert", retryBoundary: "unit", archivePolicy: "retain",
+      inputs: [inputText],
+      outputs: [{ portId: "result", artifactKind: "result", phaseKey: "result", boundaryReasons: ["archive", "phase", "reuse"], schema: { type: "object" }, acceptance: { required: true } }],
       automation: { preferredMode: "script", replacementMode: "script", replaceable: true, deterministicInput: true } }],
-    conversions: [], systemInputs: [{ ...topic, inputMode: "manual" }], systemOutputs: [],
+    conversions: [], systemInputs: [{ ...inputText, inputMode: "manual" }], systemOutputs: [],
   } };
 }
 

@@ -373,7 +373,7 @@ test("manual port checks reject unusable forms and preserve unchanged historical
     const preview = (architecture: object) => app.store.applyProductionSetup({ action: "validate", systemId: id, input: { architecture } });
     const original = { ...example, systemId: id, units: [stage] };
     const parameter = example.systemInputs[0];
-    expect(preview(original).body).toMatchObject({ valid: true, parameters: [{ key: "topic", required: true }] });
+    expect(preview(original).body).toMatchObject({ valid: true, parameters: [{ key: "inputText", required: true }] });
     for (const schema of [{ type: "string", enum: [] }, { type: "string", enum: [""] },
       { type: "string", maxLength: 0 }, { type: "integer", minimum: 1.2, maximum: 1.4 }, { type: "array" }]) {
       expect(preview({ ...original, systemInputs: [{ ...parameter, schema }],
@@ -495,9 +495,13 @@ async function scenario(mode: "sync" | "async") {
     const units = await store.listBusinessUnits(systemId);
     const operator = units.find(u => u.projectId === project.id && u.kind === "operator")!;
     const machine = units.find(u => u.projectId === project.id && u.kind === "machine")!;
-    const foreign = unit("outside", units.find(u => u.projectId === other.id && u.kind === "operator")!.id,
+    const conversionUnit = (stage: string, operatorId: string, machineId: string) => ({
+      ...unit(stage, operatorId, machineId), purpose: "convert input",
+      outputs: [{ portId: "result", artifactKind: "result", phaseKey: "result", schema: {}, acceptance: {} }],
+    });
+    const foreign = conversionUnit("outside", units.find(u => u.projectId === other.id && u.kind === "operator")!.id,
       units.find(u => u.projectId === other.id && u.kind === "machine")!.id);
-    const first = unit("collect", operator.id, machine.id);
+    const first = conversionUnit("convert", operator.id, machine.id);
     const basic = { schemaVersion: "mao.business-architecture/1", systemId, revisionId: "r1", units: [first], conversions: [], systemInputs: [], systemOutputs: [] };
     const validate = (architecture: object) => ask("business.architecture.validate", { systemId, architecture });
     const reserve = (stageKey: string) => ask("business.operator.ensure", { systemId, stageKey, name: stageKey });
@@ -506,7 +510,7 @@ async function scenario(mode: "sync" | "async") {
       ok: true, result: { valid: false, errors: ["primary operator is invalid: missing"], field: "units[0].primaryOperatorId", nextAction: "business.units" },
     });
     expect(await validate(basic)).toMatchObject({ ok: true, result: { valid: true, machineReadiness: [
-      { ready: false, reason: "primary-machine-unavailable", primaryMachineId: machine.id, required: ["captured"] },
+      { ready: false, reason: "primary-machine-unavailable", primaryMachineId: machine.id, required: ["result"] },
     ] } });
     expect(await validate({})).toMatchObject({ ok: false, error: { detail: { field: "architecture" } } });
     expect(mailbox.operationCount).toBe(0);
@@ -525,13 +529,13 @@ async function scenario(mode: "sync" | "async") {
     expect((await store.getForemanMessage(origin.id))?.text).toContain("no_change");
     expect((await store.getForemanMessage(origin.id))?.text).not.toContain("private review");
     expect(await review()).toMatchObject({ ok: true, result: { reviewId, status: "review_completed", idempotent: true } });
-    expect(await reserve("collect")).toMatchObject({ ok: true, result: { unitId: operator.id } });
+    expect(await reserve("convert")).toMatchObject({ ok: true, result: { unitId: operator.id } });
     const reservations = await Promise.all([reserve("review"), reserve("review")]);
     expect(reservations[0]).toMatchObject({ ok: true, result: { reserved: true, missing: ["architecture", "scriptOrHarness"] } });
     const reviewOperatorId = reservations[0].result.unitId;
     expect(reservations[1].result.unitId).toBe(reviewOperatorId);
     expect(await store.getBusinessUnit(reviewOperatorId)).toBeUndefined();
-    const second = { ...unit("review", reviewOperatorId, machine.id), inputs: [{ portId: "source", materialKind: "captured", schema: {}, required: true }] };
+    const second = { ...conversionUnit("review", reviewOperatorId, machine.id), inputs: [{ portId: "source", materialKind: "result", schema: {}, required: true }] };
     expect(await ask("business.unit.declare", { systemId, ...second })).toMatchObject({
       ok: false, error: { detail: { nextAction: "business.graph", missingInputs: [{ targetPortId: "source" }] } },
     });
@@ -580,7 +584,7 @@ async function scenario(mode: "sync" | "async") {
     const sourceRef = "cas://sha256:" + "a".repeat(64);
     await store.db.query("UPDATE business_units SET status='ready',machine_ref=?,metadata=? WHERE id=?").run(sourceRef,
       JSON.stringify({ ...(await store.getBusinessUnit(machine.id))!.metadata, authoredMachine: {
-        sourceRef, entrypoint: "main.ts", access: "system", tools: [{ name: "collect", entrypoint: "main.ts", productKinds: ["captured"] }],
+        sourceRef, entrypoint: "main.ts", access: "system", tools: [{ name: "convert", entrypoint: "main.ts", productKinds: ["result"] }],
       } }), machine.id);
     expect(await reserve("review")).toMatchObject({ ok: true, result: { ready: true, missing: [], unitId: reviewOperatorId } });
     expect((await post("conversions", { ...edge, systemId })).status).toBe(200);
@@ -615,7 +619,7 @@ async function scenario(mode: "sync" | "async") {
     expect(await ask("business.graph", { systemId, architecture: basic, expectedRevision: latest.result.baseRevision }))
       .toMatchObject({ ok: false, error: { code: "FORBIDDEN_SCOPE" } });
     expect((await post("graph", { architecture, expectedRevision: latest.result.baseRevision })).status).toBe(200);
-    expect(await ask("business.script.update", { systemId, unitId: operator.id, source: "console.log('collect')" })).toMatchObject({ ok: true });
+    expect(await ask("business.script.update", { systemId, unitId: operator.id, source: "console.log('convert')" })).toMatchObject({ ok: true });
     const run = await debug();
     expect((await store.listUnitRuns(run!.id)).map(u => u.unitId).sort()).toEqual([operator.id, reviewOperatorId].sort());
   } finally {

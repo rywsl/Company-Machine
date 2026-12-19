@@ -24,15 +24,17 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 
 The [role manifest](../../prompts/manifest.yaml) sets contract order and conditions. The [prompt specification](../../spec/system/prompts.md) describes fields, variables and dependencies. Maintain `zh-CN` and `en-US` together in each YAML record, updating the version and related scenarios. Run `bun run prompt:index` to regenerate the import index and three published skill files, then repeat the audit. Edit the YAML sources because generation overwrites `SKILL.md`. MAO ships prompts with its code.
 
-### Check site analysis guidance offline
+### Check business isolation offline
 
 ```bash
-bun run prompt:inspect --id shared.site-review
-bun run prompt:dependencies --id shared.site-review
+bun run prompt:inspect --id shared.work-contract
+bun run prompt:dependencies --id shared.work-contract
 bun test --no-env-file ./backend/tests/foreman-skill.test.ts
 ```
 
-Check that the Foreman places goals and explicit constraints in Operator instructions for new and revised units. Use small samples to check independent selection of posts, collection of comments and replies, investigation of counterevidence and review of similar content. A request for three findings still allows more reading on one page. The Machine flags duplicates without excluding material by rank, score or output count. Check the scope before reusing private programs. Primary Machine changes follow platform development and approval workflows. The test checks mounted instructions in both languages, including run origin, browser evidence and login receipts. Passing confirms where the guidance appears. Model behavior, site availability and business acceptance require separate evidence.
+Have the Foreman check the current architecture and use `business.units` with a single Operator ID to inspect `operatorInstructions`. Compare the rules with the frozen design when diagnosing a past attempt. Keep the business's decision criteria, scope, exceptions and stopping rules in its contract, instructions and private skills.
+
+Use two units with conflicting requirements. A research unit may require checking replies and counterevidence, while a stock report may deliberately return only the highest ranked item. Verify both languages, including the mounted files. Each task must receive its own rules only. Review access checks, receipts, role boundaries and recovery independently. Offline rendering verifies the supplied context. Model decisions and production acceptance require separate evidence.
 
 ## Select scenarios and assertions
 

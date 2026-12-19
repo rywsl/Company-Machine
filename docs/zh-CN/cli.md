@@ -32,6 +32,8 @@ bun run factory archive --help
 | `management help business.resource.resolve` | 查看如何使用原资源申请绑定已有账号、Machine 或密钥。 |
 | `management help business.run.rebuild` | 查看厂长按新业务图重建原任务所需的运行、工位和尝试编号。 |
 
+核对某个生产工位的操作要求时，厂长可在授权轮次中通过邮箱调用 `business.units`，同时传入 `systemId` 和 `unitId`。查看 `operatorInstructions.requirements` 及其来源。若 `source=revision`，可用 `revisionId` 定位当前生效的版本。若 `source=project`，则沿用项目要求。列表命令不展示正文。排查旧运行时，请另行核对该次运行启动时冻结的要求。
+
 运行会保留启动时的主 Machine、工位职责与设计。仅变更脚本或 Harness 绑定时，厂长可在故障轮调用 `business.run.retry`。如果主 Machine 或职责设计已变化，厂长需在原故障或符合条件的资源申请轮次内调用 `business.run.rebuild`。平台检查能否安全重放，再沿用原输入创建关联运行并取消旧运行。重复申请只返回已关联的运行。运行诊断中，旧工位的 `replacementRunId` 指向新运行，新工位的 `rebuiltFrom` 指向原运行。旧运行已重建后，请在新运行中继续处理。
 
 操作工可在初始任务或 `operator.task.get` 的 `runOrigin.kind` 中区分独立运行（`independent`）、同一工位重试（`retry`）、关联重建（`rebuild`）和故障验证（`verification`）。来源无法确认时显示 `unknown`。例如，从 Web 独立发起相同输入的任务时，上一次的风险停止记录只供参考，不能证明本次也遇到了风险。触发渠道 `web` 本身不授予访问权限。

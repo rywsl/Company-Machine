@@ -29,6 +29,8 @@ bun run factory archive --help
 | `business runs SYSTEM` / `business run-show SYSTEM RUN` | List runs or inspect diagnostics. |
 | `foreman inbox` | Inspect the Foreman inbox. |
 
+To check a production Operator's current instructions, the Foreman can call `business.units` with both `systemId` and `unitId` through its authorized mailbox. Read `operatorInstructions.requirements` and check the source. With `source=revision`, `revisionId` identifies the active revision. With `source=project`, the project requirements apply. The list command omits this text. When investigating a past run, check the instructions frozen for that run separately.
+
 Common local commands open a factory in the current process. Keep the service running for background work. For ordinary control operations with production PostgreSQL or MySQL, use the asynchronous HTTP service. When HTTP authentication is enabled use a client that supplies the credentials. Machine tools produce business artifacts and conversion records. See [concepts](concepts.md).
 
 ## Storage, archives and recovery
