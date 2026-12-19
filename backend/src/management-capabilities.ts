@@ -251,8 +251,8 @@ function capabilityEntries(locale: PlatformLocale, library = prompts): Capabilit
     machine("machine.dev.invite", "write", "systemId machineId operatorId", "", "machine.dev.status"),
     machine("machine.dev.history", "read", "systemId machineId", "ref"),
     machine("machine.dev.diff", "read", "systemId machineId from to"),
-    machine("machine.dev.checkout", "write", "systemId machineId workspaceDir", "ref branch"),
-    machine("machine.dev.commit", "write", "systemId machineId workspaceDir expectedHead message", "branch", "machine.dev.history"),
+    machine("machine.dev.checkout", "write", "systemId machineId workspaceDir", "ref branch paths"),
+    machine("machine.dev.commit", "write", "systemId machineId workspaceDir expectedHead message", "branch deletedPaths", "machine.dev.history"),
     machine("machine.dev.branch", "write", "systemId machineId", "branch from", "machine.dev.history"),
     {
       ...machine("machine.dev.request", "write", "systemId machineId scope reason", "", "machine.dev.status"),

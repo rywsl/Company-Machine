@@ -110,10 +110,15 @@ export type MachineDecision = {
 
 export type MachineDevelopmentState = {
   editors: string[];
+  /** SQL owns the heads. CAS retains the Git object index and immutable source trees. */
+  versions?: { refs: Record<string, string>; objectRoot: string };
+  draftBases?: Record<string, { head: string; sharedBase: string | null }>;
+  authoredBaseline?: { sourceRef: string; root: string };
   privateRevisions?: Array<{
     id: string;
     commit: string;
     sourceRef?: string;
+    tree?: boolean;
     publishedSourceRef?: string;
     publishedReleaseId?: string | null;
     publishedOwnershipDigest?: string;
@@ -259,6 +264,7 @@ export function machineOwnershipDigest(manifest: MachineRuntimeManifest): string
 
 export type MachineTrial = {
   revisionId: string; owner: string; sourceRef: string; publishedSourceRef: string; ownershipDigest: string; key: string;
+  tree?: boolean;
 };
 
 export function privateMachineTrial(state: MachineDevelopmentState | undefined, owner: string, revisionId: string,
@@ -276,6 +282,7 @@ export function privateMachineTrial(state: MachineDevelopmentState | undefined, 
     machineFailure("MACHINE_REVISION_STALE", "发布基线或归属已变更，请用 machine.dev.checkout 重新检出，合并后提交新修订");
   }
   return { revisionId, owner, sourceRef: revision.sourceRef, publishedSourceRef, ownershipDigest: revision.ownershipDigest,
+    ...(revision.tree && { tree: true }),
     key: digestBytes(canonicalBytes([owner, revisionId])) };
 }
 

@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db";
 import { assertDatabaseCompatibility, MachineDevelopment, machinePathOwner, parseMachineManifest, type MachineActor, type MachineDevelopmentRecord, type MachineScope } from "../src/machine-development";
 import { MachineGit } from "../src/machine-git";
+import { machineRevisionObjects } from "../src/machine-git-store";
 import { patchResourceTree, readResourceTree, resourceTreeIndex, resourceTreeObjects, writeResourceTree } from "../src/resource-tree";
 import { rewriteLinkedGitBundle } from "../src/archive-linked-git";
 import { LocalBlobProvider, type SecretProvider } from "../src/providers";
@@ -116,6 +117,67 @@ test("Bun-only Machine Git preserves history, conflicting drafts and interoperab
     broken[broken.length-1] ^= 1;
     await expect(new MachineGit(root,"invalid",blob,false).ensure("cas://" + await blob.put(broken))).rejects.toHaveProperty("code","MACHINE_GIT_TREE");
   } finally { await rm(root,{recursive:true,force:true,maxRetries:5}); }
+});
+
+test("Bun-only Machine Git persists sparse edits, explicit deletes and competing commits across control nodes", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(),"mao-sql-trees-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const local = new LocalBlobProvider(join(root, "cas"));
+  const payloads: number[] = [];
+  const blob = {
+    get: (key: string) => local.get(key),
+    head: (key: string) => local.head(key),
+    put: async (data: string | Uint8Array | ArrayBuffer, key?: string) => {
+      if (typeof data !== "string") {
+        if (data.byteLength >= 16 * 1024) payloads.push(data.byteLength);
+        expect(Buffer.from(data).subarray(0, 4).toString("hex")).not.toBe("504b0304");
+      }
+      return local.put(data, key);
+    },
+  };
+  try {
+    const system = store.createBusinessSystem({ name: "Sparse" });
+    const foreman: MachineActor = { role: "foreman", id: "foreman", businessSystemId: system.id };
+    const a = new MachineDevelopment({ root, blob, store });
+    const b = new MachineDevelopment({ root: join(root, "another"), blob, store });
+    const { machineId } = await a.execute("machine.dev.create", { name: "Fixture" }, foreman) as MachineDevelopmentRecord;
+    const workspace = { root, container: false };
+    await mkdir(join(root, "src"));
+    for (let i = 0; i < 256; i++) {
+      const name = i === 0 ? "main.ts" : i + ".txt";
+      await writeFile(join(root, "src", name), new Uint8Array(16384).fill(i));
+    }
+    const commit = async (service: MachineDevelopment, workspaceDir: string, expectedHead: string | null, message: string, deletedPaths?: string[]) =>
+      service.execute("machine.dev.commit", { machineId, workspaceDir, expectedHead, message, deletedPaths }, foreman, workspace) as
+        Promise<{ status: string; commit: string; changedPaths: string[]; rootTreeDigest: string }>;
+    const base = await commit(a, "src", null, "Initial");
+    await a.execute("machine.dev.checkout", { machineId, paths: ["main.ts"], workspaceDir: "one" }, foreman, workspace);
+    expect(existsSync(join(root, "one", "1.txt"))).toBe(false);
+    const changed = new Uint8Array(16384);
+    changed[0] = 111;
+    await writeFile(join(root, "one", "main.ts"), changed);
+    payloads.length = 0;
+    const second = await commit(a, "one", base.commit, "One byte");
+    expect(second.changedPaths).toEqual(["main.ts"]);
+    expect(payloads.filter(size => size === 16384)).toEqual([16384]);
+    expect((await resourceTreeIndex(blob, second.rootTreeDigest)).size).toBe(256);
+    const third = await commit(a, "one", second.commit, "Delete one", ["2.txt"]);
+    expect(third.changedPaths).toEqual(["2.txt"]);
+    expect((await resourceTreeIndex(blob, third.rootTreeDigest)).size).toBe(255);
+    await b.execute("machine.dev.checkout", { machineId, paths: ["1.txt"], workspaceDir: "two" }, foreman, workspace);
+    expect(await readFile(join(root, "two", "1.txt"))).toEqual(Buffer.from(new Uint8Array(16384).fill(1)));
+    const results = await Promise.all([commit(a,"one",third.commit,"Candidate A"),commit(b,"two",third.commit,"Candidate B")]);
+    expect(results.map(r => r.status).sort()).toEqual(["committed","conflict"]);
+    const state = (await a.get(machineId))!.state;
+    for (const candidate of results) {
+      expect(Object.values(state.versions!.refs)).toContain(candidate.commit);
+      const history = await b.execute("machine.dev.history", { machineId, ref: candidate.commit }, foreman) as { commits: { commit: string }[] };
+      expect(history.commits.map(item => item.commit)).toEqual([candidate.commit, third.commit, second.commit, base.commit]);
+    }
+    expect((await machineRevisionObjects(blob, state)).has(base.rootTreeDigest)).toBe(true);
+    await expect(a.execute("machine.dev.checkout", { machineId, paths:["../secret"], workspaceDir:"forbidden" }, foreman, workspace))
+      .rejects.toHaveProperty("code","MACHINE_GIT_WORKSPACE");
+  } finally { store.close(); await rm(root, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test("Machine Git preserves competing commits, portable branches, history and immutable releases", { timeout: 45_000 }, async () => {
@@ -243,10 +305,17 @@ test("Operator edits to Foreman-owned paths create a request that Foreman can me
     await writeFile(join(workspace.root, "operator", "main.ts"), "export default () => ({ output: 'two' });\n");
     const draft = await service.execute("machine.dev.commit", { ...args, workspaceDir: "operator", expectedHead: initial.commit, message: "Operator change" }, operator, workspace) as { commit: string; changeRequest?: { id: string; status: string } };
     expect(draft.changeRequest?.status).toBe("pending");
-    const approved = await service.execute("machine.dev.decide", { ...args, codeRequestId: draft.changeRequest!.id, decision: "approve", reason: "Reviewed" }, foreman) as MachineDevelopmentRecord;
-    expect(approved.state.codeChangeRequests?.[0]).toMatchObject({ status: "approved", decidedBy: foreman.id });
+    await writeFile(join(workspace.root, "operator", "other.ts"), "export {}");
+    const next = await service.execute("machine.dev.commit", { ...args, workspaceDir: "operator", expectedHead: draft.commit, message: "More work" }, operator, workspace) as { commit: string; changeRequest: { id: string } };
+    expect(next.changeRequest).toMatchObject({ baseCommit: initial.commit, changedPaths: ["other.ts", "main.ts"] });
+    const stale = await service.execute("machine.dev.commit", { ...args, workspaceDir: "operator", expectedHead: initial.commit, message: "Stale" }, operator, workspace);
+    expect(stale).toMatchObject({ status: "conflict", head: next.commit });
+    const approved = await service.execute("machine.dev.decide", { ...args, codeRequestId: next.changeRequest.id, decision: "approve", reason: "Reviewed" }, foreman) as MachineDevelopmentRecord;
+    expect(approved.state.codeChangeRequests?.[1]).toMatchObject({ status: "approved", decidedBy: foreman.id });
+    await expect(service.execute("machine.dev.decide", { ...args, codeRequestId: draft.changeRequest!.id, decision: "approve", reason: "Outdated" }, foreman))
+      .rejects.toHaveProperty("code","MACHINE_DEVELOPMENT_CONFLICT");
     const git = new MachineGit(root, created.machineId, blob);
-    expect(await git.head("main")).toBe(draft.commit);
+    expect(await git.head("main")).toBe(next.commit);
   } finally {
     store.close();
     await rm(root, { recursive: true, force: true });

@@ -5,13 +5,15 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
 import {
-  captureAuthoredProjectSource, extractAuthoredProjectSource, readAuthoredProjectSourceArchive,
+  extractAuthoredProjectSource, readAuthoredProjectSourceArchive, readWorkspaceFiles, validateFileNames,
 } from "./authored-project-source";
 import { digestBytes } from "./legacy/foundation";
-import { machineFailure, type MachineWorkspace } from "./machine-development-types";
+import { machineFailure, type MachineWorkspace, type MachineDevelopmentState } from "./machine-development-types";
 import type { BlobProvider } from "./providers";
 import { createZip } from "./zip";
 import { LocalMachineGit } from "./machine-git-local";
+import { MachineRevisionStore } from "./machine-git-store";
+import { patchResourceTree, readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
 
 const text = new TextDecoder();
 const oid = /^[0-9a-f]{40}$/;
@@ -64,7 +66,8 @@ async function temp<T>(work: (directory: string) => Promise<T>): Promise<T> {
 
 export class MachineGit {
   readonly path: string;
-  private readonly local?: LocalMachineGit;
+  private local?: LocalMachineGit;
+  private versions?: MachineRevisionStore;
 
   constructor(root: string, machineId: string, private readonly blob: Pick<BlobProvider, "put" | "get" | "head"> & Partial<Pick<BlobProvider, "putFile" | "getFile">>,
     hasGit = Boolean(Bun.which("git"))) {
@@ -73,6 +76,35 @@ export class MachineGit {
   }
 
   private call(args: string[], options?: Parameters<typeof git>[1]) { return git([`--git-dir=${this.path}`, ...args], options); }
+
+  async openVersions(state: MachineDevelopmentState) {
+    await this.ensure(state.versions ? undefined : state.gitBundleRef);
+    const versions = new MachineRevisionStore(this.path, this.blob);
+    await versions.open(state.versions);
+    this.local = this.versions = versions;
+  }
+
+  async seal(state: MachineDevelopmentState) {
+    if (!this.versions) machineFailure("MACHINE_GIT_TREE", "缺少 Machine 修订记录");
+    state.versions = await this.versions.seal();
+  }
+
+  async retainDraft(state: MachineDevelopmentState, commit: string, branch: string) {
+    if (!this.versions) machineFailure("MACHINE_GIT_TREE", "缺少 Machine 修订记录");
+    await this.versions.retainDraft(state, commit);
+    return state.versions!.refs[branchRef(branch)] ?? null;
+  }
+
+  async project() {
+    await this.versions?.project().catch(() => {
+      // The SQL revision is committed. A stale local mirror must never cause a caller to replay the write.
+      console.warn("Machine Git projection is pending. The next operation can restore it from CAS.");
+    });
+  }
+
+  async sourceTree(commit: string) {
+    return this.versions ? this.versions.tree(commit) : writeResourceTree(this.blob, await this.files(commit));
+  }
 
   async ensure(bundle?: string) {
     if (await stat(join(this.path, "HEAD")).catch(() => undefined)) return;
@@ -168,14 +200,18 @@ export class MachineGit {
     return files;
   }
 
-  async checkout(ref: unknown, workspace: MachineWorkspace, folder: unknown) {
+  async checkout(ref: unknown, workspace: MachineWorkspace, folder: unknown, paths?: readonly string[]) {
     if (typeof folder !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(folder)) {
       machineFailure("MACHINE_GIT_WORKSPACE", "请指定工作区中尚未创建的子目录");
     }
     const commit = await this.resolve(ref);
     const directory = join(await realpath(workspace.root), folder);
-    const files = await this.files(commit);
-    const verified = files.size ? await readAuthoredProjectSourceArchive(await createZip(files)) : files;
+    const verified = this.versions ? await readResourceTree(this.blob, await this.versions.tree(commit), paths)
+      : paths ? await new LocalMachineGit(this.path).files(commit, paths) : await this.files(commit);
+    if (verified.size) validateFileNames(verified.keys());
+    if (paths?.some(path => ![...verified.keys()].some(file => file === path || file.startsWith(path + "/")))) {
+      machineFailure("MACHINE_GIT_WORKSPACE", "选择的签出路径不存在");
+    }
     await mkdir(directory, { mode: 0o700 }).catch(() => machineFailure("MACHINE_GIT_WORKSPACE", "无法创建 Git 工作区，请使用新的子目录"));
     await extractAuthoredProjectSource(verified, directory);
     if (workspace.container) {
@@ -191,54 +227,52 @@ export class MachineGit {
     return { commit, workspaceDir: folder };
   }
 
-  async commit(workspace: MachineWorkspace, directory: string, branch: unknown, expected: unknown, message: string, actor: string, active?: () => Promise<void>) {
+  async commit(workspace: MachineWorkspace, directory: string, branch: unknown, expected: unknown, message: string, actor: string,
+    active?: () => Promise<void>, deletedPaths: readonly string[] = []) {
     const source = workspace.target && (directory === workspace.target || directory.startsWith(`${workspace.target}/`))
       ? directory.slice(workspace.target.length + 1) || "." : directory;
-    const archive = await captureAuthoredProjectSource(this.blob, workspace.root, source, workspace.container);
-    return this.commitArchive(archive.ref, branch, expected, message, actor, active);
+    const files = await readWorkspaceFiles(workspace.root, source, workspace.container, deletedPaths.length > 0);
+    return this.commitFiles(files, branch, expected, message, actor, active, deletedPaths);
   }
 
   async commitArchive(ref: string, branch: unknown, expected: unknown, message: string, actor: string, active?: () => Promise<void>) {
-    const name = branchRef(branch);
-    if (expected !== null && (typeof expected !== "string" || !oid.test(expected))) {
-      machineFailure("MACHINE_GIT_REF", "提交需要签出时的 Git HEAD，空分支指定 null");
-    }
     const digest = /^cas:\/\/(sha256:[a-f0-9]{64})$/.exec(ref)?.[1];
     if (!digest) machineFailure("MACHINE_GIT_TREE", "源码归档引用无效");
     const info = await this.blob.head(digest);
     if (!info) machineFailure("MACHINE_GIT_TREE", "源码归档不可用");
     const archive = await this.blob.get(digest);
     if (digestBytes(archive) !== digest) machineFailure("MACHINE_GIT_TREE", "源码归档校验失败");
-    const files = await readAuthoredProjectSourceArchive(archive);
-    if (this.local) {
-      const parent = expected ? await this.resolve(expected) : null;
-      const commit = await this.local.commit(files,parent,message,actor);
-      await active?.();
-      if (!await this.local.update(name,commit,parent)) {
-        await this.local.update("refs/mao/drafts/" + commit,commit,null);
-        return { status: "conflict" as const, commit, branch, head: await this.head(branch) };
-      }
-      return { status: "committed" as const, commit, branch, head: commit };
+    return this.commitFiles(await readAuthoredProjectSourceArchive(archive), branch, expected, message, actor, active);
+  }
+
+  private async commitFiles(files: Map<string, Uint8Array>, branch: unknown, expected: unknown, message: string,
+    actor: string, active?: () => Promise<void>, deletedPaths: readonly string[] = []) {
+    const name = branchRef(branch);
+    if (expected !== null && (typeof expected !== "string" || !oid.test(expected))) {
+      machineFailure("MACHINE_GIT_REF", "提交需要签出时的 Git HEAD，空分支指定 null");
     }
-    return temp(async work => {
-      const treeDir = join(work, "tree");
-      await mkdir(treeDir);
-      await extractAuthoredProjectSource(files, treeDir);
-      const env = { GIT_INDEX_FILE: join(work, "index"), GIT_AUTHOR_NAME: actor, GIT_COMMITTER_NAME: actor,
-        GIT_AUTHOR_EMAIL: "machine@factory.invalid", GIT_COMMITTER_EMAIL: "machine@factory.invalid" };
-      await this.call([`--work-tree=${treeDir}`, "add", "--force", "--", "."], { env, cwd: treeDir });
-      const tree = (await this.call(["write-tree"], { env }))!.toString().trim();
-      const commit = (await this.call(["commit-tree", tree, ...(expected ? ["-p", await this.resolve(expected)] : []), "-F", "-"], {
-        env, input: message,
-      }))!.toString().trim();
-      await active?.();
-      const advanced = await this.call(["update-ref", name, commit, expected ?? empty], { allow: true });
-      if (!advanced) {
-        await this.call(["update-ref", `refs/mao/drafts/${commit}`, commit]);
-        return { status: "conflict" as const, commit, branch, head: await this.head(branch) };
-      }
-      return { status: "committed" as const, commit, branch, head: commit };
-    });
+    const parent = expected ? await this.resolve(expected) : null;
+    const base = parent ? await this.sourceTree(parent) : undefined;
+    const index = base ? await resourceTreeIndex(this.blob, base) : undefined;
+    const changes = new Map<string, Uint8Array | null>();
+    for (const [path, bytes] of files) {
+      if (index?.get(path)?.digest !== digestBytes(bytes)) changes.set(path,bytes);
+    }
+    for (const path of deletedPaths) {
+      if (files.has(path) || !index?.has(path)) machineFailure("MACHINE_GIT_WORKSPACE", "请仅列出基线中存在且工作区已移除的文件");
+      changes.set(path,null);
+    }
+    const rootTreeDigest = base ? await patchResourceTree(this.blob, base, changes) : await writeResourceTree(this.blob, files);
+    const repository = this.local ?? new LocalMachineGit(this.path);
+    const commit = await repository.commit(changes, parent, message, actor);
+    this.versions?.remember(commit, rootTreeDigest);
+    const result = { commit, branch, rootTreeDigest, changedPaths: [...changes.keys()].sort() };
+    await active?.();
+    if (!await repository.update(name,commit,parent)) {
+      await repository.update("refs/mao/drafts/" + commit,commit,null);
+      return { ...result, status: "conflict" as const, head: await this.head(branch) };
+    }
+    return { ...result, status: "committed" as const, head: commit };
   }
 
   async history(ref: unknown, limit: number) {

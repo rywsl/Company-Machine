@@ -19,8 +19,9 @@ function commitData(body: Buffer) {
   return { tree, parents, author: author[1], date: new Date(Number(author[2])*1000).toISOString(), message: raw.slice(end+2).split("\n")[0] };
 }
 
+type TreeEntry = { kind: "tree" | "blob"; id: string; mode: string };
 function treeEntries(bytes: Buffer) {
-  const entries = new Map<string,{kind:"tree"|"blob";id:string}>();
+  const entries = new Map<string,TreeEntry>();
   for (let at = 0; at < bytes.length;) {
     const space = bytes.indexOf(32,at);
     const end = bytes.indexOf(0,at);
@@ -29,7 +30,7 @@ function treeEntries(bytes: Buffer) {
     const name = bytes.toString("utf8",space+1,end);
     if (!["40000","100644","100755"].includes(mode) || /[\\/\0]/.test(name)
       || [".","..",".git"].includes(name.toLowerCase()) || entries.has(name)) invalidGit();
-    entries.set(name,{kind:mode === "40000" ? "tree" : "blob",id:bytes.toString("hex",end+1,end+21)});
+    entries.set(name,{kind:mode === "40000" ? "tree" : "blob",id:bytes.toString("hex",end+1,end+21), mode});
     at = end+21;
   }
   return entries;
@@ -93,7 +94,7 @@ export class LocalMachineGit {
     } finally { if (!moved) await rm(lock,{force:true}); }
   }
 
-  private async write(object: GitObject) {
+  async write(object: GitObject): Promise<string> {
     const raw = loose(object);
     const id = sha1(raw);
     const path = join(this.root,"objects",id.slice(0,2),id.slice(2));
@@ -107,7 +108,7 @@ export class LocalMachineGit {
     return id;
   }
 
-  async object(id:string, kind:GitObject["kind"]) {
+  async object(id:string, kind:GitObject["kind"]): Promise<Buffer> {
     if (!oid.test(id)) invalidGit();
     const path = join(this.root,"objects",id.slice(0,2),id.slice(2));
     if (existsSync(path)) {
@@ -130,41 +131,62 @@ export class LocalMachineGit {
     return obj.body;
   }
 
-  async commit(files: Map<string,Uint8Array>, parent:string|null, message:string, actor:string) {
-    type Tree = Map<string,Tree|Uint8Array>;
+  async commit(files: ReadonlyMap<string,Uint8Array|null>, parent:string|null, message:string, actor:string) {
+    type Tree = Map<string,Tree|Uint8Array|null>;
     const root:Tree = new Map();
     for (const [path,bytes] of files) {
       let tree = root;
       const parts = path.split("/");
       for (const part of parts.slice(0,-1)) {
         if (!tree.has(part)) tree.set(part,new Map());
+        if (!(tree.get(part) instanceof Map)) invalidGit();
         tree = tree.get(part) as Tree;
       }
+      if (tree.has(parts.at(-1)!)) invalidGit();
       tree.set(parts.at(-1)!,bytes);
     }
-    const writeTree = async (tree:Tree):Promise<string> => {
-      const sorted = [...tree].map(([name,value])=>({name,value,key:Buffer.from(name+(value instanceof Map ? "/" : ""))}))
+    const writeTree = async (tree:Tree, previous?:string):Promise<string|undefined> => {
+      const entries = previous ? treeEntries(await this.object(previous,"tree")) : new Map<string,TreeEntry>();
+      for (const [name,value] of tree) {
+        const prior = entries.get(name);
+        if (value instanceof Map) {
+          if (prior && prior.kind !== "tree") invalidGit();
+          const id = await writeTree(value,prior?.id);
+          if (id) entries.set(name,{ kind:"tree",id,mode:"40000" });
+          else entries.delete(name);
+        } else if (value === null) {
+          if (prior?.kind !== "blob") invalidGit();
+          entries.delete(name);
+        } else {
+          if (prior?.kind === "tree") invalidGit();
+          const id = await this.write({kind:"blob",body:Buffer.from(value)});
+          entries.set(name,{kind:"blob",id,mode:prior?.mode ?? "100644"});
+        }
+      }
+      if (!entries.size) return;
+      const sorted = [...entries].map(([name,entry])=>({name,entry,key:Buffer.from(name+(entry.kind === "tree" ? "/" : ""))}))
         .sort((a,b)=>a.key.compare(b.key));
       const chunks:Buffer[] = [];
-      for (const {name,value} of sorted) {
-        const dir = value instanceof Map;
-        const id = dir ? await writeTree(value) : await this.write({kind:"blob",body:Buffer.from(value)});
-        chunks.push(Buffer.from((dir ? "40000 " : "100644 ")+name+"\0"),Buffer.from(id,"hex"));
+      for (const {name,entry} of sorted) {
+        chunks.push(Buffer.from(entry.mode+" "+name+"\0"),Buffer.from(entry.id,"hex"));
       }
       return this.write({kind:"tree",body:Buffer.concat(chunks)});
     };
-    const tree = await writeTree(root);
+    const tree = await writeTree(root, parent ? commitData(await this.object(parent,"commit")).tree : undefined);
+    if (!tree) invalidGit();
     const stamp = Math.floor(new SystemClock().now().getTime()/1000);
     const author = actor.replace(/[<>\r\n\0]/g,"") + " <machine@factory.invalid> " + stamp + " +0000";
     const body = ["tree "+tree,...(parent ? ["parent "+parent] : []),"author "+author,"committer "+author,"",message,""].join("\n");
     return this.write({kind:"commit",body:Buffer.from(body)});
   }
 
-  async files(commit:string) {
+  async files(commit:string, paths?: readonly string[]) {
     const files = new Map<string,Uint8Array>();
     const visit = async (tree:string, prefix:string, depth:number) => {
       if (depth > 64) invalidGit();
       for (const [name,{kind,id}] of treeEntries(await this.object(tree,"tree"))) {
+        const path = prefix + name;
+        if (paths && !paths.some(p => p === path || path.startsWith(p + "/") || (kind === "tree" && p.startsWith(path + "/")))) continue;
         if (kind === "tree") await visit(id,prefix+name+"/",depth+1);
         else files.set(prefix+name,await this.object(id,"blob"));
       }

@@ -44,6 +44,7 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 - 内置浏览器在设置中单独管理，始终在 MAO 所在主机上运行。浏览器工作台、调研和浏览器 Machine 都使用这个浏览器。首次启动内置浏览器时，MAO 会检查驱动 `rebrowser-puppeteer-core`。如果项目锁定的版本已安装且能正常加载，就直接复用，否则用 Bun 安装。平台优先复用本机 Chrome 或 Chromium。各账号使用独立资料目录。可用 `MAO_CHROME_EXECUTABLE` 指定程序，按需用 `MAO_CHROME_MAJOR` 固定主版本。缺少浏览器时独立安装 Chrome for Testing，`MAO_CHROME_CFT_VERSION` 只指定下载版本。Linux 还需要浏览器所需的系统库和可用的沙箱。安装包取决于平台与架构。
 - 浏览器工作台和登录授权页会按原比例居中显示完整画面。窗口较宽时左右留边，较高时上下留边。二维码保持正方形。点击或滚动留白处不会操作网页。
 - Machine 自带源码版本管理可在没有 Git 的环境运行。未装 Git 时，厂长执行轮可下载已登记的公开 GitHub 仓库归档。私有源、其他 Git 主机或外部 Registry 操作可能需要 Git 和相应授权。
+- 开发 Machine 时，`machine.dev.checkout` 的 `paths` 可限定检出路径。提交只更新工作区中的文件，删除文件须在 `deletedPaths` 中逐项列出。连续提交时将上次返回的草稿提交作为 `expectedHead`。如遇竞争，请保留候选提交号供厂长审查。迁移旧工厂前请连同 `machine-git` 目录一起备份。
 
 ## 容器运行时
 

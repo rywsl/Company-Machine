@@ -1,6 +1,6 @@
 import type { AsyncBusinessStore } from "./async-db";
 import { authoredMachineDefinition } from "./authored-machine";
-import { AuthoredProjectSourceError, readAuthoredProjectSourceArchive } from "./authored-project-source";
+import { AuthoredProjectSourceError, readAuthoredProjectSourceArchive, validateFileNames } from "./authored-project-source";
 import { isDeveloperOperator } from "./operator-binding";
 import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
@@ -11,6 +11,7 @@ import {
   type MachinePublishPrepared, type MachineRelease, type MachineRequest, type MachineWorkspace,
 } from "./machine-development-types";
 import { MachineGit } from "./machine-git";
+import { readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
 import type { BusinessUnit } from "./models";
 import type { BlobProvider } from "./providers";
 
@@ -105,19 +106,48 @@ export class MachineDevelopment {
     const name = existing?.name ?? detail(args.name, 160, "需要填写 Machine 名称");
     if (existing && await this.row(existing.id)) return this.get(existing.id);
     const machineId = existing?.id ?? `machine-${randomUuid()}`;
-    const git = new MachineGit(this.options.root, machineId, this.options.blob);
-    await git.ensure();
+    const git = new MachineGit(this.options.root, machineId, this.options.blob, false);
+    const state: MachineDevelopmentState = { editors: actor.role === "operator" ? [actor.id] : [], releases: [], decisions: [] };
+    await git.openVersions(state);
     const definition = existing && authoredMachineDefinition(existing);
-    if (definition && !await git.head()) await git.commitArchive(definition.sourceRef, "main", null, "Import authored Machine source", actor.id);
+    if (definition && !await git.head()) {
+      const imported = await git.commitArchive(definition.sourceRef, "main", null, "Import authored Machine source", actor.id);
+      state.authoredBaseline = { sourceRef: definition.sourceRef, root: imported.rootTreeDigest };
+    }
+    await git.seal(state);
     await this.checkActor(actor, systemId, projectId);
     if (!existing) await this.store.createBusinessUnit({ id: machineId, businessSystemId: systemId, projectId, kind: "machine",
       name, status: "ready", metadata: { webMachine: true } });
-    const state: MachineDevelopmentState = { editors: actor.role === "operator" ? [actor.id] : [], releases: [], decisions: [] };
     const command = this.store.db.dialect === "mysql" ? "INSERT IGNORE INTO" : "INSERT INTO";
     const conflict = this.store.db.dialect === "mysql" ? "" : " ON CONFLICT(machine_id) DO NOTHING";
-    await this.store.db.query(`${command} machine_development(machine_id,business_system_id,revision,state) VALUES (?,?,1,?)${conflict}`)
+    const inserted = await this.store.db.query(`${command} machine_development(machine_id,business_system_id,revision,state) VALUES (?,?,1,?)${conflict}`)
       .run(machineId, systemId, JSON.stringify(state));
+    if (inserted.changes) await git.project();
     return this.get(machineId);
+  }
+
+  private async saveVersions(git: MachineGit, record: MachineDevelopmentRecord, row: Row, actor: MachineActor) {
+    await git.seal(record.state);
+    await this.update(record.machineId, row, record.state, actor, record.projectId);
+    await git.project();
+  }
+
+  /** Import legacy bare repositories during maintenance without changing their Git IDs. */
+  async migrateVersions(machineId: string, actor: MachineActor) {
+    this.requireForeman(actor);
+    const row = await this.row(machineId);
+    const unit = row && await this.store.getBusinessUnit(machineId);
+    if (!row || !unit || unit.kind !== "machine") machineFailure("MACHINE_DEVELOPMENT_UNAVAILABLE", "Machine 不存在");
+    await this.checkActor(actor, unit.businessSystemId, unit.projectId);
+    const record = this.decode(row, unit);
+    if (record.state.versions) return record;
+    const git = new MachineGit(this.options.root, machineId, this.options.blob, false);
+    await git.openVersions(record.state);
+    for (const release of [...record.state.releases, record.state.restored, ...record.state.privateRevisions ?? []]) {
+      if (release) await git.resolve(release.commit);
+    }
+    await this.saveVersions(git, record, row, actor);
+    return record;
   }
 
   async execute(op: string, args: Record<string, unknown>, actor: MachineActor, workspace?: MachineWorkspace): Promise<unknown> {
@@ -171,60 +201,92 @@ export class MachineDevelopment {
       return record;
     }
     if (op === "machine.dev.decide") return this.decide(record, row, args, actor);
-    const git = new MachineGit(this.options.root, machineId, this.options.blob);
-    await git.ensure(state.gitBundleRef);
+    const git = new MachineGit(this.options.root, machineId, this.options.blob, false);
+    await git.openVersions(state);
     if (op === "machine.dev.publish" || op === "machine.dev.rollback") return this.release(git, record, row, op, args, actor);
     const branch = args.branch ?? "main";
-    if (op === "machine.dev.branch") return git.branch(branch, args.from ?? "main");
+    if (op === "machine.dev.branch") {
+      if (actor.role === "operator" && (branch === "main" || String(branch).startsWith("operator-"))) {
+        machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "不能替换共享分支或其他开发者的草稿");
+      }
+      const result = await git.branch(branch, args.from ?? "main");
+      await this.saveVersions(git, record, row, actor);
+      return result;
+    }
     if (op === "machine.dev.history") {
       const ref = args.ref;
       return { branches: await git.listBranches(), commits: ref ? await git.history(ref, 50) : await git.head() ? await git.history("main", 50) : [] };
     }
     if (op === "machine.dev.diff") return git.diff(args.from, args.to);
     if (!workspace) machineFailure("MACHINE_GIT_WORKSPACE", "该操作需要当前 Agent 的工作区");
-    if (op === "machine.dev.checkout") return git.checkout(args.ref ?? branch, workspace, args.workspaceDir);
+    if (op === "machine.dev.checkout") return git.checkout(args.ref ?? branch, workspace, args.workspaceDir, pathList(args.paths));
     try {
       const workspaceDir = detail(args.workspaceDir, 4096, "需要工作区目录");
       const message = detail(args.message, 1000, "需要提交说明", true);
       const expectedHead = args.expectedHead === null || args.expectedHead === undefined ? null : await git.resolve(args.expectedHead);
       let commitBranch = typeof branch === "string" ? branch : "main";
-      let commitExpected = expectedHead;
-      if (actor.role === "operator" && commitBranch === "main") {
-        commitBranch = `operator-${actor.id.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 48)}`;
-        const existingDraft = await git.head(commitBranch);
-        if (!existingDraft) {
-          await git.branch(commitBranch, expectedHead ?? "main");
-          commitExpected = await git.head(commitBranch);
-        } else {
-          commitExpected = existingDraft;
+      let sharedBase = expectedHead;
+      if (actor.role === "operator") {
+        const shared = await git.head("main");
+        const own = "operator-" + digestBytes(new TextEncoder().encode(actor.id)).slice(7, 39);
+        if (commitBranch === "main") commitBranch = own;
+        if (commitBranch.startsWith("operator-") && commitBranch !== own) {
+          machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "不能修改其他开发者的草稿");
         }
+        const existingDraft = await git.head(commitBranch);
+        const prior = state.draftBases?.["refs/heads/" + commitBranch];
+        sharedBase = prior && prior.head === existingDraft && existingDraft !== shared ? prior.sharedBase : shared;
+        if (!existingDraft && expectedHead) await git.branch(commitBranch, expectedHead);
       }
-      const committed = await git.commit(workspace, workspaceDir, commitBranch, commitExpected,
+      const committed = await git.commit(workspace, workspaceDir, commitBranch, expectedHead,
         message, actor.id, async () => {
           const current = await this.get(machineId);
           if (!current || !canDevelop(actor, current.state)) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "开发授权已失效");
           await this.checkActor(actor, systemId, unit.projectId);
-        });
-      if (committed.status !== "committed") return committed;
-      const changedPaths = await git.changedPaths(commitExpected, committed.commit) as string[];
-      const { files, sourceRef } = await git.snapshot(committed.commit);
-      const runtime = manifestFor(files);
+        }, pathList(args.deletedPaths));
+      const save = async () => {
+        try { await this.saveVersions(git, record, row, actor); }
+        catch (error) {
+          if (!(error instanceof FactoryError) || error.code !== "MACHINE_DEVELOPMENT_CONFLICT") throw error;
+          // A parallel SQL writer won. Preserve only the candidate on top of the new object index.
+          for (let retry = 0; retry < 8; retry++) {
+            const latest = await this.row(machineId);
+            if (!latest) throw error;
+            const other = this.decode(latest, unit);
+            if (!canDevelop(actor, other.state)) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "开发授权已失效");
+            if (actor.role === "operator") await this.checkOperator(actor.id, systemId, unit.projectId);
+            const head = await git.retainDraft(other.state, committed.commit, commitBranch);
+            try {
+              await this.update(machineId, latest, other.state, actor, unit.projectId);
+              return { ...committed, status: "conflict", head };
+            } catch (cause) {
+              if (!(cause instanceof FactoryError) || cause.code !== "MACHINE_DEVELOPMENT_CONFLICT") throw cause;
+            }
+          }
+          throw error;
+        }
+      };
+      if (committed.status !== "committed") return (await save()) ?? committed;
+      const { changedPaths, rootTreeDigest } = committed;
+      const sourceRef = "cas://" + rootTreeDigest;
+      const files = await resourceTreeIndex(this.options.blob, rootTreeDigest);
+      const runtime = await this.treeManifest(rootTreeDigest, files);
       const ownershipDigest = machineOwnershipDigest(runtime);
-      if (actor.role !== "operator") return { ...committed, private: false, changedPaths, ownershipDigest };
+      if (actor.role !== "operator") return (await save()) ?? { ...committed, private: false, changedPaths, ownershipDigest };
+      (state.draftBases ??= {})["refs/heads/" + commitBranch] = { head: committed.commit, sharedBase };
       const publishedSourceRef = authoredMachineDefinition(unit)?.sourceRef;
       let ownership = state.active?.runtime ?? runtime;
-      let changedFromBaseline = changedPaths;
-      if (publishedSourceRef) {
+      if (publishedSourceRef && state.authoredBaseline?.sourceRef !== publishedSourceRef) {
         const bytes = await this.options.blob.get(publishedSourceRef.slice("cas://".length));
         if ("cas://" + digestBytes(bytes) !== publishedSourceRef) machineFailure("MACHINE_REVISION_STALE", "请核对已发布源码并重新检出");
         const published = await readAuthoredProjectSourceArchive(bytes);
-        ownership = manifestFor(published);
-        // A draft may include an earlier restricted change. Check the complete delta against the published tree.
-        changedFromBaseline = [...new Set([...published.keys(), ...files.keys()])].filter(path => {
-          const before = published.get(path), after = files.get(path);
-          return !before || !after || !Buffer.from(before).equals(after);
-        });
+        state.authoredBaseline = { sourceRef: publishedSourceRef, root: await writeResourceTree(this.options.blob, published) };
       }
+      const baseline = publishedSourceRef ? state.authoredBaseline!.root : sharedBase && await git.sourceTree(sharedBase);
+      const published = baseline ? await resourceTreeIndex(this.options.blob, baseline) : new Map();
+      if (baseline) ownership = await this.treeManifest(baseline, published);
+      const changedFromBaseline = [...new Set([...published.keys(), ...files.keys()])].filter(path =>
+        published.get(path)?.digest !== files.get(path)?.digest);
       const publishedOwnershipDigest = machineOwnershipDigest(ownership);
       const restricted = changedFromBaseline.filter(path => machinePathOwner(ownership, path, actor.id) !== "operator"
         || machinePathOwner(runtime, path, actor.id) !== "operator");
@@ -232,26 +294,31 @@ export class MachineDevelopment {
       const createdAt = this.store.timestamp();
       if (restricted.length) {
         const request: MachineCodeChangeRequest = {
-          id: `mcr-${randomUuid()}`, requestedBy: actor.id, requestedAt: createdAt, baseCommit: commitExpected,
+          id: `mcr-${randomUuid()}`, requestedBy: actor.id, requestedAt: createdAt, baseCommit: sharedBase,
           targetCommit: committed.commit, changedPaths: [...new Set([...changedPaths, ...restricted])], ownershipDigest, reason: message, status: "pending",
         };
-        state.codeChangeRequests = [...(state.codeChangeRequests ?? []), request].slice(-128);
-        await this.update(machineId, row, state, actor, unit.projectId);
+        state.codeChangeRequests = [...(state.codeChangeRequests ?? []), request];
+        const conflict = await save();
+        if (conflict) return conflict;
         await this.options.notifyForeman?.(record, {
           id: request.id, scope: state.approval?.scope ?? { onManagementPort: false, access: "machine", publishers: [] },
           requestedBy: actor.id, requestedAt: createdAt, reason: `Machine 代码变更申请: ${message}`,
         }, actor);
         return { ...committed, private: false, draft: true, changedPaths, ownershipDigest, changeRequest: request };
       }
-      const privateRevision = { id: `mrev-${randomUuid()}`, commit: committed.commit, sourceRef, publishedSourceRef,
+      const privateRevision = { id: `mrev-${randomUuid()}`, commit: committed.commit, sourceRef, tree: true, publishedSourceRef,
         publishedReleaseId: state.active?.id ?? null, publishedOwnershipDigest, owner: actor.id, ownershipDigest, createdAt };
       state.privateRevisions = [...(state.privateRevisions ?? []), privateRevision].slice(-128);
-      await this.update(machineId, row, state, actor, unit.projectId);
-      return { ...committed, private: true, revisionId: privateRevision.id, changedPaths, ownershipDigest };
+      return (await save()) ?? { ...committed, private: true, revisionId: privateRevision.id, changedPaths, ownershipDigest };
     } catch (error) {
       if (error instanceof AuthoredProjectSourceError) machineFailure("MACHINE_GIT_WORKSPACE", error.message);
       throw error;
     }
+  }
+
+  private async treeManifest(root: string, files: { has(key: string): boolean }) {
+    const raw = files.has("machine.web.json") ? (await readResourceTree(this.options.blob, root, ["machine.web.json"])).get("machine.web.json") : undefined;
+    return parseManifest(files, raw);
   }
 
   private requireForeman(actor: MachineActor) {
@@ -270,9 +337,9 @@ export class MachineDevelopment {
       const request = state.codeChangeRequests?.find((item) => item.id === codeRequestId && item.status === "pending");
       if (!request) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "代码变更申请已变化，请读取最新状态");
       const decisionReason = detail(args.reason, 1500, "需要填写审批理由");
+      const git = new MachineGit(this.options.root, record.machineId, this.options.blob, false);
       if (decision === "approve") {
-        const git = new MachineGit(this.options.root, record.machineId, this.options.blob);
-        await git.ensure(state.gitBundleRef);
+        await git.openVersions(state);
         const current = await git.head("main");
         if (current !== request.baseCommit) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "共享分支已发生变化，请重新提交代码变更申请");
         await git.fastForward("main", request.targetCommit, current);
@@ -280,7 +347,8 @@ export class MachineDevelopment {
       const decidedAt = this.store.timestamp();
       state.codeChangeRequests = (state.codeChangeRequests ?? []).map((item) => item.id === codeRequestId
         ? { ...item, status: decision === "approve" ? "approved" : "rejected", decidedBy: actor.id, decidedAt, decisionReason } : item);
-      await this.update(record.machineId, row, state, actor, record.projectId);
+      if (decision === "approve") await this.saveVersions(git, record, row, actor);
+      else await this.update(record.machineId, row, state, actor, record.projectId);
       return record;
     }
     if (decision !== "approve" && decision !== "reject" && decision !== "revoke") {
@@ -365,7 +433,7 @@ export class MachineDevelopment {
       state.active = release;
       state.releases.push(release);
       state.error = undefined;
-      await this.update(machineId, row, state, actor, projectId);
+      await this.saveVersions(git, record, row, actor);
     } catch (error) {
       await prepared.discard();
       throw error;
@@ -377,8 +445,8 @@ export class MachineDevelopment {
   async archive(machineId: string, knownSecrets: readonly string[] = []) {
     const record = await this.get(machineId);
     if (!record) return;
-    const git = new MachineGit(this.options.root, machineId, this.options.blob);
-    await git.ensure(record.state.gitBundleRef);
+    const git = new MachineGit(this.options.root, machineId, this.options.blob, false);
+    await git.openVersions(record.state);
     const gitBundleRef = await git.bundle(knownSecrets);
     const active = record.state.active ?? record.state.restored;
     const restored = active && { id: active.id, machineId, businessSystemId: active.businessSystemId,
@@ -399,8 +467,19 @@ function detail(value: unknown, max: number, error: string, multiline = false) {
   return value.trim();
 }
 
+function pathList(value: unknown): string[] | undefined {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || !value.every(path => typeof path === "string")) machineFailure("MACHINE_GIT_WORKSPACE", "请指定文件路径数组");
+  try { for (const path of value) validateFileNames([path]); }
+  catch { machineFailure("MACHINE_GIT_WORKSPACE", "文件路径无效"); }
+  return value;
+}
+
 function manifestFor(files: ReadonlyMap<string, Uint8Array>) {
-  const raw = files.get("machine.web.json");
+  return parseManifest(files, files.get("machine.web.json"));
+}
+
+function parseManifest(files: { has(key: string): boolean }, raw?: Uint8Array) {
   let value: unknown = { internalPort: 3000, entrypoint: "main.ts", ...(files.has("Containerfile") && { containerfile: "Containerfile", entrypoint: undefined }) };
   if (raw) {
     try { value = JSON.parse(new TextDecoder().decode(raw)); }

@@ -15,6 +15,10 @@
 - 实现：`backend/src/machine-local.ts#prepareLocalMachine`
 - 实现：`backend/src/machine-web-local.ts#startLocalWebMachine`
 - 实现：`backend/src/machine-git-local.ts#LocalMachineGit`
+- 实现：`backend/src/machine-git-store.ts#MachineRevisionStore`
+- 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
+- 实现：`backend/src/machine-git.ts#MachineGit`
+- 实现：`backend/src/authored-project-source.ts#readWorkspaceFiles`
 - 实现：`backend/src/machine-git-pack.ts#readGitBundle`
 - 实现：`backend/src/machine-development-types.ts#parseMachineScope`
 - 实现：`backend/src/machine-development-types.ts#machinePathOwner`
@@ -32,7 +36,7 @@
 |---|---|
 | `list`、`status` | 列出可见应用，查看申请、批准、发布历史和错误 |
 | `create`、`invite` | 提供 `name` 和可选 `projectId`，厂长可接管已固定源码的 Bun Machine 或通过 `operatorId` 邀请开发者 |
-| `checkout`、`commit` | 选择分支或提交 `ref` 和相对 `workspaceDir`，提交时提供 `branch`、`expectedHead`、`message` |
+| `checkout`、`commit` | 选择分支或提交 `ref` 和相对 `workspaceDir`，可用 `paths` 指定文件或子目录数组。提交时提供 `branch`、`expectedHead`、`message`，删除文件须列入 `deletedPaths` 数组 |
 | `branch`、`history`、`diff` | 按 `branch` 和 `from` 建分支，按 `ref` 查历史，以 `from` 和 `to` 比较差异 |
 | `request`、`decide` | 请求含 `scope`、`reason`。厂长按 `requestId` 批准、拒绝或撤销范围，按 `codeRequestId` 批准或拒绝代码，记录原因 |
 | `publish`、`rollback` | 厂长指定 `commit` 发布，默认 `main`，按 `releaseId` 回滚 |
@@ -57,7 +61,8 @@
 6. `machine.call` 指定私有 `revisionId` 时，在执行前、读取回执和提交时核对当前开发者身份、工位领取权、编辑授权、修订所有者、归属与发布基线。试运行的状态按 Machine、所有者和修订隔离。回执带有 `trial=true`、`revisionId`、`ownershipDigest`、`sourceRef` 和 `publishedSourceRef`。试运行不能连接生产数据库或登记正式产物。相同请求复用试运行回执，授权、版本和提交异常不得自动重跑。
 7. 本机模式使用 Bun 子进程执行可信 Machine。每次调用在单独的临时目录和用户目录中使用源码副本，运行依赖安装在副本内，禁用安装脚本，有 Bun 锁文件时冻结版本。执行前仍需核验来源、调用者、授权和共享范围。终端工作目录限定在源码内。已批准的数据库连接须使用平台分配的本机回环中继。
 8. 本机 Web Machine 在工厂目录外使用发布源码中的 Bun 或兼容 JavaScript 入口，分配独立回环端口。网关转发和 `healthPath` 检查使用每个实例独立的内部凭据，直接访问该端口或使用其他实例的凭据均被拒绝。发布摘要绑定源码和运行配置。关闭实例或控制面退出时回收服务进程。仅有容器镜像、依赖容器构建且缺少本机入口的服务返回 `MACHINE_LOCAL_ENTRY_REQUIRED`。
-9. 检测到 Git 时使用已有可执行文件。缺少 Git 时由 Bun 读写 Machine 的 SHA-1 裸仓库，支持普通文件的检出、提交、分支、冲突草稿、历史、差异与归档恢复。归档仍使用 Git bundle，恢复核对摘要、引用和对象关系。内置读取器支持自包含的 SHA-1 包，单包展开数据与增量累计上限为 512 MiB。外部仓库的克隆、远程推送等不属于该本机仓库实现。
+9. Machine 开发使用内置实现。每次提交先写文件、目录和 Git 原始对象，随后在同一个 SQL 版本检查中写入 `versions.objectRoot`、`versions.refs` 和对应审批或草稿记录。SQL 提交后更新本机裸仓库投影。其他管理节点可从 SQL 与 CAS 读取所有历史。共享基线与草稿头分别保存，后续私有提交仍按完整逻辑差异核验归属。常规提交不创建 ZIP，试用时按树物化源码，发布时为现有运行时保留 ZIP。
+10. 迁移已有 Machine 前须备份每个裸仓库。在具备原目录的管理端使用 `migrateVersions`，导入分支、竞争草稿和可达对象。已迁移的记录不会重复导入。业务归档仍使用 Git bundle，恢复核对摘要、引用和对象关系。内置读取器支持自包含的 SHA-1 包，单包展开数据与增量累计上限为 512 MiB。备份完成前应按 `machineRevisionObjects` 枚举并核验所有引用。
 
 ## 6. 错误
 
@@ -68,6 +73,7 @@
 ## 7. 验收测试
 
 - 验收：`backend/tests/machine-development.test.ts#resource trees reuse immutable files, preserve sparse paths and verify all referenced objects`
+- 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git persists sparse edits, explicit deletes and competing commits across control nodes`
 
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs real tools and terminals with isolated state, stdin and a private environment`
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs package scripts with Bun even when they name node`

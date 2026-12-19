@@ -50,6 +50,7 @@ async function trial(mode: "sync" | "async") {
     expect(revision).toMatchObject({ private: true, status: "committed" });
     const record = (await service.get(machine.id))!;
     const binding = privateMachineTrial(record.state, operator.id, revision.revisionId, snapshot.ref);
+    expect(binding.tree).toBe(true);
     expect(binding.sourceRef).not.toBe(snapshot.ref);
     expect(() => privateMachineTrial({ ...record.state, privateRevisions: record.state.privateRevisions!.map(row =>
       ({ ...row, ownershipDigest: "sha256:" + "0".repeat(64) })) }, operator.id, revision.revisionId, snapshot.ref)).toThrow();
@@ -69,6 +70,11 @@ async function trial(mode: "sync" | "async") {
     const provider: ContainerProvider = {
       name: "fixture",
       async open(spec) {
+        if (mode === "async") {
+          const code = spec.mounts[0].source;
+          expect(code).not.toBe(join(root, "draft"));
+          expect(await Bun.file(join(code, "main.ts")).text()).toContain("output: 2");
+        }
         const input = spec.mounts.find(mount => mount.target.endsWith("-input"))!;
         const { state: prior } = await Bun.file(join(input.source, "request.json")).json() as { state: number | null };
         return { name: spec.name, async close() {}, async exec(argv, { stdout }) {
@@ -82,7 +88,7 @@ async function trial(mode: "sync" | "async") {
         } };
       },
     } as ContainerProvider;
-    const runtime = new AuthoredMachineRuntime({ state, provider: () => provider, prepareSources: async project => {
+    const runtime = new AuthoredMachineRuntime({ state, provider: () => provider, reviewBlob: mode === "async" ? blob : undefined, prepareSources: async project => {
       expect(project.sources[0].fileRef).toBe(binding.sourceRef);
       return { facts: [], mounts: [{ index: 1, source: join(root, "draft") }], close() {} };
     } });

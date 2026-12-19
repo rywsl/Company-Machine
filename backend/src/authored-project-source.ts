@@ -111,7 +111,7 @@ function sameFile(before: FileIdentity, after: FileIdentity): boolean {
     && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
 }
 
-async function snapshotFiles(workspace: string, directory: string, container: boolean, streaming = false) {
+async function snapshotFiles(workspace: string, directory: string, container: boolean, streaming = false, allowEmpty = false) {
   const canonicalWorkspace = await realpath(workspace);
   let target = canonicalWorkspace;
   for (const part of workspaceRelativePath(workspace, directory, container).split("/").filter(Boolean)) {
@@ -169,8 +169,17 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
     if (!sameFile(before, await lstat(folder))) invalidSource("项目源码目录在归档时发生改变，请保存后重试");
   };
   await visit(target, "", 1);
-  if (streaming) validateFileNames(sources.keys()); else validateFiles(entries);
+  if (streaming) validateFileNames(sources.keys()); else if (entries.size || !allowEmpty) validateFiles(entries);
   return { entries, sources, name: basename(target) + ".zip" };
+}
+
+/** Use the same traversal, symlink and concurrent edit checks for file-level Machine commits as for ZIP snapshots. */
+export async function readWorkspaceFiles(workspace: string, directory: string, container: boolean, allowEmpty = false) {
+  try { return (await snapshotFiles(workspace, directory, container, false, allowEmpty)).entries; }
+  catch (error) {
+    if (error instanceof AuthoredProjectSourceError) throw error;
+    return invalidSource("无法读取当前工作区的源码目录");
+  }
 }
 
 export async function captureAuthoredProjectSource(
