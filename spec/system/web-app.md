@@ -10,6 +10,7 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 
 - 实现：`frontend/src/components/ExecutionHosts.tsx#ExecutionHosts`
 - 实现：`frontend/src/components/HostBindings.tsx#HostBindings`
+- 实现：`frontend/src/components/HostBindings.tsx#approvedAccounts`
 - 实现：`frontend/src/components/GitConnections.tsx#GitConnections`
 - 实现：`frontend/src/components/RecoveryInbox.tsx#RecoveryInbox`
 - 实现：`frontend/src/components/ForemanSessions.tsx#delta`
@@ -171,7 +172,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 5. 行为
 
-主机授权区只在远程执行已启用时显示。替换主机检查原绑定版本，仅允许已经撤销的普通授权。Git 客户端令牌与出站登录分开操作，敏感输入不会进入持久化前端状态。裁决区读取两个不可变修订的目录，按文件展开文本差异。业务发布和历史回滚同时校验业务图与资源摘要。管理入口的待核对事项区分 Git 远端核验、Webhook 收据和工位恢复，默认不重新排队。
+主机授权区只在远程执行已启用时显示。浏览器、Git 与 Harness 的账号下拉列表只提供就绪主机在所选业务范围和动作下登记的资源。保存和替换主机均绑定目标设备的当前登记版本。未登记或失效的登录不能通过手填资源编号启用。Machine 的 GPU 预留通过管理 API 设置。替换主机检查原绑定版本，仅允许已经撤销的普通授权。Git 客户端令牌与出站登录分开操作，敏感输入不会进入持久化前端状态。裁决区读取两个不可变修订的目录，按文件展开文本差异。业务发布和历史回滚同时校验业务图与资源摘要。管理入口的待核对事项区分 Git 远端核验、Webhook 收据和工位恢复，默认不重新排队。
 
 界面语言和提示词语言可分别选择简体中文、英语、日语、韩语、法语、德语、西班牙语、巴西葡萄牙语和俄语。设置页用两组原名选项。语言标识、指南目录和删除确认模板由 `shared/locales.ts` 统一登记。浏览器内有效的明确选择优先于平台默认值，缺省使用简体中文。可管理平台设置的账号修改界面语言时同步更新平台默认值，未取得平台设置的受限账号只切换当前浏览器，不能借此修改提示词语言。
 
@@ -282,6 +283,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 ## 7. 验收测试
 
 - 验收：`backend/tests/web-runtime-settings.test.ts#Git settings register a repository and isolate revoked client tokens from remote login`
+
+前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `host login choices require a matching current owner registration on the selected device` 核对账号列表及替换主机所需的登记版本。
 
 前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `managed host, Git, evidence and revision controls preserve approval boundaries` 核对重新绑定条件、登录字段隔离、核对路径和文件差异。
 

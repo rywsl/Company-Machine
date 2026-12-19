@@ -7,12 +7,14 @@ import { post } from "./ForemanSessions";
 import type { GraphNode } from "../types";
 import { HostBindings } from "./HostBindings";
 
+export type OwnerResource = { resourceId: string; scope: string; action: "harness.chat" | "git.read" | "browser.check"; ownerVersion: string };
 export type Host = {
   current?: boolean; homeScope?: string;
   hostId: string; name: string; state: "ready" | "authorized" | "pending" | "draining" | "offline" | "incompatible" | "revoked";
   local: boolean; version: string; capability: {
     platform: string; arch: string; cpu: number; memoryMiB: number; bun: string; capabilities: string[];
     gpus: { id: string; memoryMiB: number; backend: string }[];
+    ownerResources?: OwnerResource[];
   };
 };
 type Inventory = { items: Host[]; remote: boolean };

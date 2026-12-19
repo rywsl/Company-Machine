@@ -2,6 +2,11 @@ import type { Translations } from "../translations";
 
 // English, Japanese, Korean, French, German, Spanish, Brazilian Portuguese, Russian.
 export const preferences = {
+  "检查登录状态": ["Check sign-in status","ログイン状態を確認","로그인 상태 확인","Vérifier la connexion","Anmeldestatus prüfen","Comprobar la sesión","Verificar login","Проверить вход"],
+  "读取仓库": ["Read repository","リポジトリを読み取る","저장소 읽기","Lire le dépôt","Repository lesen","Leer repositorio","Ler repositório","Чтение репозитория"],
+  "厂长对话": ["Foreman chat","工場長との会話","공장장 대화","Discussion avec le responsable","Chat mit der Werksleitung","Chat con el responsable","Conversa com o responsável","Чат с директором"],
+  "选择账号": ["Select account","アカウントを選択","계정 선택","Choisir un compte","Konto auswählen","Seleccionar cuenta","Selecionar conta","Выберите аккаунт"],
+  "全厂": ["Entire factory","工場全体","전체 공장","Toute l’usine","Gesamtes Werk","Toda la fábrica","Toda a fábrica","Вся фабрика"],
   "账号": ["Account","アカウント","계정","Compte","Konto","Cuenta","Conta","Аккаунт"],
   "本地目录": ["Local directory","ローカルディレクトリ","로컬 디렉터리","Dossier local","Lokales Verzeichnis","Directorio local","Diretório local","Локальная папка"],
   "绑定资源": ["Bind resources","リソースの割り当て","리소스 연결","Associer des ressources","Ressourcen zuordnen","Vincular recursos","Vincular recursos","Привязать ресурсы"],

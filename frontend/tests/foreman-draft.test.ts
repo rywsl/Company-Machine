@@ -8,7 +8,7 @@ import { ReferenceChipBar } from "../src/components/ReferenceChipBar";
 import { createForemanDraft, createForemanDrafts } from "../src/foreman-draft";
 import { sessionTranscript } from "../src/foreman-talk-history";
 import { hostActions } from "../src/components/ExecutionHosts";
-import { replacementGrant, type Binding } from "../src/components/HostBindings";
+import { approvedAccounts, replacementGrant, type Binding } from "../src/components/HostBindings";
 import { gitGrant } from "../src/components/GitConnections";
 import { reviewAction } from "../src/components/RecoveryInbox";
 import { delta, conflictActions } from "../src/components/ForemanSessions";
@@ -33,6 +33,23 @@ test("named drafts and late stream events stay with the selected session", () =>
   expect(sessionTranscript("one", stored, stream, {}, []).talk).toEqual([root, stream[0]]);
   expect(sessionTranscript("two", stored, stream, {}, []).talk).toEqual([]);
   expect(sessionTranscript(undefined, [], [...stream, root], {}, []).talk).toEqual([]);
+});
+
+test("host login choices require a matching current owner registration on the selected device", () => {
+  const login={resourceId:"sales",scope:"biz",action:"browser.check" as const,ownerVersion:"owner-2"};
+  const host={state:"ready" as const,local:false,capability:{platform:"linux",arch:"x64",cpu:2,memoryMiB:1024,
+    bun:"1",capabilities:[],gpus:[],ownerResources:[login,{...login,resourceId:"foreign",scope:"other"},
+      {...login,resourceId:"repository",action:"git.read" as const}]}};
+  expect(approvedAccounts(host,"biz","browser")).toEqual([login]);
+  expect(approvedAccounts(host,"biz","harness")).toEqual([]);
+  expect(approvedAccounts({...host,state:"offline"},"biz","browser")).toEqual([]);
+  expect(approvedAccounts({...host,local:true},"biz","browser")).toEqual([]);
+  const previous:Binding={...login,hostId:"h1",kind:"browser",ownerVersion:"owner-1",limit:1,version:3,
+    expiresAt:Date.now()+60000,revoked:true};
+  expect(replacementGrant(previous,"h2")).toBeUndefined();
+  expect(replacementGrant(previous,"h2",{...login,scope:"other"})).toBeUndefined();
+  expect(replacementGrant(previous,"h2",{...login,action:"git.read"})).toBeUndefined();
+  expect(replacementGrant(previous,"h2",login)).toMatchObject({hostId:"h2",ownerVersion:"owner-2",expectedVersion:3});
 });
 
 test("managed host, Git, evidence and revision controls preserve approval boundaries", () => {
