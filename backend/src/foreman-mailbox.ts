@@ -1005,12 +1005,13 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (rebuildAccepted) return denied(id, "FOREMAN_REBUILD_ACCEPTED", renderPrompt("foreman.feedback-rebuild-accepted", locale));
         if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
         // The dedicated review mailbox has no fallback to the general management API.
-        if (scope.arbitration) {
+        if (scope.arbitration && op !== "management.capabilities" && op !== "management.help") {
+          if (op !== "conflict.inspect" && op !== "conflict.recommend") return denied(id, "FOREMAN_ARBITRATION_SCOPE", "裁决会话只能核对当前案件和提交建议");
           const reply = await scope.arbitration(command, scope.redactText ?? (text => text));
           if (reply.ok && op === "conflict.recommend") recordEffect("pending");
           return reply;
         }
-        if (op.startsWith("conflict.")) return denied(id, "FOREMAN_ARBITRATION_SCOPE", "仅裁决会话可以处理案件");
+        if (op === "conflict.inspect" || op === "conflict.recommend") return denied(id, "FOREMAN_ARBITRATION_SCOPE", "仅裁决会话可以处理案件");
         if (scope.handlingExecutionFault && opensExecutionCard(op, args)) {
           return denied(id, "FOREMAN_EXECUTION_FAULT_OWNED", renderPrompt("foreman.feedback-fault-ownership", locale));
         }
@@ -1057,6 +1058,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           }
           const result = managementCapabilityDocument(typeof filter === "string" ? { [key]: filter } : {}, (entry) => {
             if (!entry.execution.identities.includes("foreman")) return false;
+            if (scope.arbitration) return entry.scope === "arbitration" || entry.op.startsWith("management.");
+            if (entry.scope === "arbitration") return false;
             if (scope.handlingExecutionFault && executionCardOperations.has(entry.op)) return false;
             if (entry.op === "business.question.answer") return Boolean(!scope.readOnly && scope.onQuestionAnswer && scope.canWrite?.());
             if (scope.readOnly) return entry.op === "business.run.show" || entry.scope === "turn";

@@ -3,7 +3,7 @@ import { prompts } from "./prompt-library";
 import { productionExamples } from "./production-arguments";
 import { resourceSchemas } from "./resource-arguments";
 
-type Scope = "platform" | "factory" | "system" | "project" | "unit" | "run" | "signal" | "authorization" | "turn" | "workspace" | "maintenance" | "experience";
+type Scope = "platform" | "factory" | "system" | "project" | "unit" | "run" | "signal" | "authorization" | "turn" | "workspace" | "maintenance" | "experience" | "arbitration";
 type Effect = "read" | "write";
 type Channel = "mailbox" | "machine-development" | "maintenance";
 
@@ -20,6 +20,7 @@ const authorization: Record<Scope, string[]> = {
   workspace: ["activeForemanTurn", "projectScope", "turnWorkspace"],
   maintenance: ["registeredMaintenanceService", "registeredResourceOrRelease"],
   experience: ["activeForemanTurn", "currentWorkScope"],
+  arbitration: ["activeForemanTurn", "assignedConflict", "currentCaseGeneration"],
 };
 
 type Capability = {
@@ -66,6 +67,8 @@ function capabilityEntries(locale: PlatformLocale, library = prompts): Capabilit
   return [
     capability("management.capabilities", "read", "turn", "", "prefix"),
     capability("management.help", "read", "turn", "op"),
+    capability("conflict.inspect", "read", "arbitration", "", "candidate"),
+    capability("conflict.recommend", "write", "arbitration", "expectedGeneration decision reason", "candidate", "conflict.inspect"),
     {
       ...capability("operator.signal", "write", "turn", "kind summary", "input options detail allow_custom signalId requestId"),
       description: renderPrompt("management.operator.signal", locale),

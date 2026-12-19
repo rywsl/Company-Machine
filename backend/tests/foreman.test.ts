@@ -98,6 +98,8 @@ test("arbitration mailboxes inspect only their own candidates and record one adv
       await ask("conflict.recommend", input);
       await ask("conflict.recommend", input);
       await ask("conflict.recommend", { ...input, reason: "Changed" });
+      await ask("management.help", { op: "conflict.recommend" });
+      await ask("management.help", { op: "business.run" });
       return fakeProcess([JSON.stringify({ type: "result", result: "已提交建议", session_id: "review-cursor" })]);
     };
     const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
@@ -127,7 +129,7 @@ test("arbitration mailboxes inspect only their own candidates and record one adv
         }
       }
       expect((await store.getForemanMessage(inboxId))?.status).toBe("done");
-      expect(replies).toHaveLength(12);
+      expect(replies).toHaveLength(14);
       for (const index of [0,1,5,6]) expect(replies[index].error?.code).toBe("FOREMAN_ARBITRATION_SCOPE");
       expect(replies[2].result).toMatchObject({ resourceId, generation: 1, candidates: [revisionId] });
       expect(replies[3].error?.code).toBe("MANAGEMENT_CANDIDATE_REQUIRED");
@@ -137,6 +139,8 @@ test("arbitration mailboxes inspect only their own candidates and record one adv
       expect(replies[9].result).toMatchObject({ replay: false, status: "pending_review" });
       expect(replies[10].result).toMatchObject({ replay: true });
       expect(replies[11].error?.code).toBe("MANAGEMENT_INTENT_REUSED");
+      expect(replies[12].result).toMatchObject({ items: [{ available: true, scope: "arbitration" }] });
+      expect(replies[13].result).toMatchObject({ items: [{ available: false }] });
       expect((await resources.resources())[0].head_id).toBe(direct.revisionId);
       expect((await resources.conflicts())[0]).toMatchObject({ state: "open", recommendation: { decision: "adopt", candidate: revisionId } });
       await write(third, "new-competition");

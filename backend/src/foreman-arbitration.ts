@@ -77,10 +77,6 @@ export function arbitrationMailbox(owner: Owner, provider: ArbitrationLedger | u
     const failure = (code: string) => ({ id, ok: false, result: null, error: { code, message: code } });
     const reply = (result: unknown) => ({ id, ok: true, result, error: null });
     if (!provider) return failure("FOREMAN_ARBITRATION_UNAVAILABLE");
-    if (op === "management.capabilities" || op === "management.help") {
-      return reply({ items: [{ op: "conflict.inspect", optional: ["candidate"] },
-        { op: operation, required: ["expectedGeneration", "decision", "reason"], optional: ["candidate"] }] });
-    }
     if (op !== "conflict.inspect" && op !== operation) return failure("FOREMAN_ARBITRATION_SCOPE");
     try {
       const ledger = await provider();
@@ -96,7 +92,8 @@ export function arbitrationMailbox(owner: Owner, provider: ArbitrationLedger | u
         const details = candidate ? await evidence(ledger.db, item, candidate, blob) : undefined;
         if (details && (await inspect()).generation !== item.generation) return failure("MANAGEMENT_CONFLICT_MOVED");
         observed = item;
-        return reply({ ...item, details });
+        const [current] = await attachRecommendations(ledger.db, [{ ...item, state: "open" }]);
+        return reply({ ...current, details });
       }
       if (!observed || args.expectedGeneration !== observed.generation) return failure("MANAGEMENT_CONFLICT_MOVED");
       const item = observed;
