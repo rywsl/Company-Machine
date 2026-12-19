@@ -1,0 +1,164 @@
+import * as os from "node:os";
+import { FactoryError } from "./legacy/errors";
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
+
+export const executionProtocol = "mao.execution/1";
+export const executionVersion = "1.0";
+export const frameLimit = 256 * 1024;
+export const leaseMs = 60_000;
+export const heartbeatMs = 15_000;
+export const staleMs = 45_000;
+export const inviteMs = 600_000;
+export const idPattern = /^[a-zA-Z0-9_][a-zA-Z0-9.:_-]{0,159}$/;
+export const digestPattern = /^sha256:[a-f0-9]{64}$/;
+
+export function requireExecution(value: unknown, code = "EXECUTION_INVALID", message = "执行参数无效"): asserts value {
+  if (!value) throw new FactoryError(code, message);
+}
+export function executionId(input: unknown): string {
+  requireExecution(typeof input === "string" && idPattern.test(input));
+  return input;
+}
+export function positive(input: unknown, max = Number.MAX_SAFE_INTEGER): number {
+  requireExecution(typeof input === "number" && Number.isSafeInteger(input) && input > 0 && input <= max);
+  return input;
+}
+export function record(input: unknown): input is Record<string, unknown> {
+  return !!input && typeof input === "object" && !Array.isArray(input);
+}
+export function hash(input: unknown) { return digestBytes(canonicalBytes(input)); }
+export function digest(input: unknown) {
+  requireExecution(typeof input === "string" && digestPattern.test(input));
+  return input;
+}
+function ids(input: unknown) {
+  requireExecution(Array.isArray(input) && input.length <= 64);
+  const result = input.map(executionId);
+  requireExecution(new Set(result).size === result.length);
+  return result.sort();
+}
+
+export type Gpu = { id: string; memoryMiB: number; backend: string };
+export type Capacity = {
+  platform: string; arch: string; bun: string; cpu: number; memoryMiB: number; gpus: Gpu[];
+  capabilities: string[]; cache: string[]; speed: number; bandwidth: number;
+};
+export type Host = {
+  hostId: string; nodeId: string; name: string; nodeGeneration: number; connectionGeneration: number;
+  local: boolean; state: "pending" | "authorized" | "ready" | "draining" | "revoked" | "incompatible" | "offline";
+  version: string; capability: Capacity; lastSeen: number; grantVersion: number;
+};
+export type Binding = {
+  resourceId: string; hostId:string; kind: "gpu" | "account" | "browser" | "git" | "harness" | "directory" | "service";
+  scope: string; action: string; limit: number; expiresAt: number; version: number; revoked:boolean;
+};
+export type Requirements = {
+  cpu: number; memoryMiB: number; capabilities: string[]; bindings: string[]; hostId?: string;
+  platform?: string; arch?: string; gpu?: { count: number; minimumMemoryMiB:number; backend?: string };
+};
+export type ExecutionSpec = {
+  taskId:string; releaseId:string; scope:string; action:string; inputs:string[];
+  recoveryClass:"migratable"|"checkpointable"|"host_bound"; requirements:Requirements;
+  operation: { kind:"verify" } | { kind:"machine"; entrypoint:string };
+};
+export type TaskState = "queued" | "allocated" | "preparing" | "running" | "committing" | "completed" |
+  "paused" | "pausing" | "cancelled" | "failed" | "result_unknown" | "host_bound" | "conflict";
+export type Owner = {
+  authorityEpoch:string; hostId:string; nodeId:string; nodeGeneration:number; connectionGeneration:number; grantVersion:number;
+};
+export type ExecutionAuthority = Owner & {
+  taskId:string; attempt:number; allocationId:string; fencingToken:number; grants:Record<string,number>;
+};
+export type Allocation = {
+  spec:ExecutionSpec; state:TaskState; attempt:number; createdAt:number; updatedAt:number;
+  authority?:ExecutionAuthority; expiresAt?:number; devices?:string[]; result?:string;
+  checkpoint?:Checkpoint; reason?:string; waitingFor?:string; priorityUntil?:number;
+};
+export type Checkpoint = {
+  id:string; taskId:string; releaseId:string; inputs:string[]; format:"mao.verify/1";
+  completed:number; sourceAllocationId:string; sourceGeneration:number; sealedAt:number;
+  digest:string; status:"sealed"|"adopted"; adoptedBy?:string;
+};
+export const assigned: TaskState[] = ["allocated","preparing","running","pausing","committing"];
+export const terminal: TaskState[] = ["cancelled","failed","completed","result_unknown"];
+
+export function localCapacity(): Capacity {
+  const api = os as typeof os & { availableParallelism():number; totalmem():number };
+  const capabilities = ["cas.verify", "machine.bun"];
+  for (const name of ["git","podman","kiri","chromium","google-chrome","chrome","codex","claude","kimi","qwen","agy","pi","dsh-acp","zcode"]) {
+    if (Bun.which(name)) capabilities.push("executable." + name);
+  }
+  return { platform:process.platform, arch:process.arch, bun:Bun.version, cpu:api.availableParallelism(),
+    memoryMiB:Math.max(1,Math.floor(api.totalmem()/1048576)), capabilities, gpus:[], cache:[], speed:0.5, bandwidth:0.5 };
+}
+
+function fraction(value:unknown) {
+  requireExecution(typeof value === "number" && value >= 0 && value <= 1);
+  return value;
+}
+export function capacity(input: unknown): Capacity {
+  requireExecution(record(input) && Array.isArray(input.gpus) && input.gpus.length <= 128 &&
+    Array.isArray(input.cache) && input.cache.length <= 256);
+  const gpus = input.gpus.map(gpu => {
+    requireExecution(record(gpu));
+    return { id:executionId(gpu.id), memoryMiB:positive(gpu.memoryMiB), backend:executionId(gpu.backend) };
+  });
+  requireExecution(new Set(gpus.map(gpu => gpu.id)).size === gpus.length);
+  return { cpu:positive(input.cpu,65536), memoryMiB:positive(input.memoryMiB), capabilities:ids(input.capabilities),
+    platform:executionId(input.platform), arch:executionId(input.arch), bun:executionId(input.bun),
+    speed:fraction(input.speed), bandwidth:fraction(input.bandwidth), cache:input.cache.map(digest), gpus };
+}
+
+export function requirements(value:unknown, kind:"verify"|"machine"):Requirements {
+  requireExecution(record(value));
+  const supported = ["cpu","memoryMiB","capabilities","bindings","hostId","platform","arch","gpu","runtime"];
+  requireExecution(Object.keys(value).every(k=>supported.includes(k)) && (value.runtime === undefined || value.runtime === "local"));
+  let gpu:Requirements["gpu"];
+  if (value.gpu !== undefined) {
+    requireExecution(record(value.gpu));
+    gpu = {count:positive(value.gpu.count,128),minimumMemoryMiB:positive(value.gpu.minimumMemoryMiB),
+      ...(value.gpu.backend !== undefined && {backend:executionId(value.gpu.backend)})};
+  }
+  const capabilities = ids(value.capabilities ?? []);
+  const required = kind === "machine" ? "machine.bun" : "cas.verify";
+  if (!capabilities.includes(required)) capabilities.push(required);
+  return {
+    cpu:positive(value.cpu ?? 1,65536), memoryMiB:positive(value.memoryMiB ?? (kind === "machine" ? 256 : 64)),
+    capabilities, bindings:ids(value.bindings ?? []),
+    ...(value.hostId !== undefined && {hostId:executionId(value.hostId)}),
+    ...(value.platform !== undefined && {platform:executionId(value.platform)}),
+    ...(value.arch !== undefined && {arch:executionId(value.arch)}), ...(gpu && {gpu}),
+  };
+}
+
+export function compatible(version:string) {
+  const match = /^(\d+)\.(\d+)(?:\.\d+)?$/.exec(version);
+  const [major, minor] = executionVersion.split(".").map(Number);
+  return !!match && Number(match[1]) === major && Number(match[2]) <= minor && Number(match[2]) >= minor-1;
+}
+
+export type Match = {host:Host; devices:string[]; score:number; busy:boolean};
+export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], grants:Binding[], now:number):Match | undefined {
+  const cap = host.capability;
+  const req = spec.requirements;
+  if (host.state !== "ready" || !compatible(host.version) || (!host.local && host.lastSeen + staleMs <= now)
+    || (req.hostId && req.hostId !== host.hostId) || (req.arch && req.arch !== cap.arch) || (req.platform && req.platform !== cap.platform)
+    || cap.cpu < req.cpu || cap.memoryMiB < req.memoryMiB || req.capabilities.some(c => !cap.capabilities.includes(c))) return;
+  const gpu = req.gpu;
+  const eligible = gpu ? cap.gpus.filter(device => device.memoryMiB >= gpu.minimumMemoryMiB && (!gpu.backend || device.backend === gpu.backend)) : [];
+  if (gpu && eligible.length < gpu.count) return;
+  const active = allocated.filter(task => assigned.includes(task.state) && task.authority?.hostId === host.hostId);
+  const free = eligible.filter(device => !active.some(task=>task.devices?.includes(device.id)));
+  const cpu = active.reduce((n,task) => n + task.spec.requirements.cpu, 0);
+  const memory = active.reduce((n,task) => n + task.spec.requirements.memoryMiB, 0);
+  let busy = cpu + req.cpu > cap.cpu || memory + req.memoryMiB > cap.memoryMiB || !!gpu && free.length < gpu.count;
+  for (const resourceId of req.bindings) {
+    const grant = grants.find(entry => entry.resourceId === resourceId);
+    if (!grant || grant.hostId !== host.hostId || grant.revoked || grant.scope !== spec.scope || grant.action !== spec.action || grant.expiresAt <= now) return;
+    if (active.filter(task=>task.spec.requirements.bindings.includes(resourceId)).length >= grant.limit) busy = true;
+  }
+  const hit = spec.inputs.length ? spec.inputs.filter(d => host.local || cap.cache.includes(d)).length / spec.inputs.length : 1;
+  const headroom = Math.max(0, Math.min(1-cpu/cap.cpu,1-memory/cap.memoryMiB));
+  const score = 30*hit + 25*headroom + 20*cap.speed + 15 + 10*cap.bandwidth;
+  return {host,devices:free.slice(0,gpu?.count ?? 0).map(value=>value.id),score,busy};
+}

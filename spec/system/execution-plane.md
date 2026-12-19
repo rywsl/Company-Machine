@@ -1,0 +1,44 @@
+# 执行主机、分配与恢复
+
+## 1. 目的与范围
+
+同一工厂使用一份 SQL 资源台账和 CAS。主机是持久登记的设备，节点是当前进程。节点可以执行获分配的任务，不直接连接管理数据库。控制面依据数据库时间及当前权威代次验证每次执行。
+
+## 2. 依赖
+
+- 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
+- 实现：`backend/src/execution-model.ts#rankHost`
+- 实现：`backend/src/execution-model.ts#requirements`
+
+## 3. 接口
+
+`submit` 以稳定任务 ID 和冻结的执行规格登记请求，重复请求仅可重放相同参数。`dispatch` 对可用主机评分并逐主机预留。裁决后 `prioritize` 可调整候选次序和请求运行中的可封存任务让出。
+
+## 4. 数据格式
+
+`execution_hosts` 记录主机、公钥、连接与启动代次，`execution_invites` 仅存邀请摘要及有效期。`execution_bindings` 保存资源授权，限定主机、业务范围、动作、并发槽、到期时间和版本。`execution_tasks` 保存当前状态，`execution_allocations` 保留各次领取的代次、设备、检查点和执行结果引用。任务身份与领取代次分离。
+
+## 5. 行为
+
+1. 一次性邀请 10 分钟有效。主机登记后须管理员批准，节点用本地生成的 Ed25519 身份签署一次性挑战，重新连接使旧连接令牌失效。撤销主机同时撤销资源授权。心跳周期 15 秒，失联 45 秒停止新派发，租约默认 60 秒。
+2. 按平台、架构、能力、资源绑定以及 GPU、CPU、内存要求过滤，按缓存命中、容量余量、计算速度、环境、网络条件评分。主机行锁内重读分配与授权，避免超额分配。原生 CPU 和内存是调度预算；硬性资源限制另需操作系统或容器支持。
+3. 独占冲突通过管理面裁决。可恢复任务只在已封存检查点让出。竞争决定不得越过容量与凭据授权。失权或换代后拒绝提交。可重算任务重新排队，主机绑定任务保留等待，已开始的 Machine 在结果不确定时转入 `result_unknown`，不能直接重放。
+4. 核验任务在已确认输入边界保存 `mao.verify/1` 检查点。校验发布、输入和进度摘要后由下一有效领取者独占采用。登录资源、浏览器档案、原生 Harness 会话和显存不属于该检查点。
+
+## 6. 错误
+
+凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
+
+## 7. 验收测试
+
+- 验收：`backend/tests/execution-plane.test.ts#execution hosts authenticate invitations once and fence replaced connections and revoked grants`
+- 验收：`backend/tests/execution-plane.test.ts#execution allocations serialize GPU inventory and yield only from a sealed safe point`
+- 验收：`backend/tests/execution-plane.test.ts#execution expiry and authority epochs fence old workers before retry or outcome review`
+
+## 8. 错误示范与正确示范
+
+连接断开不能证明旧程序已经退出。先收回其正式写入权，再按任务类型和可核验的外部回执判断恢复方式。
+
+## 9. 风险与注意事项
+
+同一数据面中的受信主机按照运行账号权限工作。管理节点无法清除已交付到离线设备的文件。故障接管依赖单一可证的数据库写入权威。
