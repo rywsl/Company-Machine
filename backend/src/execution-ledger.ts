@@ -82,6 +82,20 @@ async function activeTasks(db:DB, hostId:string) {
 async function readGrants(db:DB, hostId:string) {
   return (await db.query<Row>("SELECT body FROM execution_bindings WHERE host_id=?"+(db.dialect==="sqlite"?"":" FOR UPDATE")).all(hostId)).map(parsed<Binding>);
 }
+async function liveCaller(db:DB,spec:ExecutionSpec) {
+  const guard=spec.callerGuard;
+  if (!guard) return true;
+  const claim=guard.claimSource==="unit_run_owners";
+  const row=await db.query<{owner:string|null}>(`SELECT ${claim?"o.token":"u.session_id"} AS owner FROM unit_runs u
+    ${claim?"JOIN unit_run_owners o ON o.unit_run_id=u.id":""}
+    JOIN business_runs r ON r.id=u.run_id AND r.status='running' AND r.business_system_id=?
+    JOIN business_units m ON m.id=? AND m.status='ready' AND m.kind='machine' AND m.machine_ref=? AND m.updated_at=?
+    JOIN business_systems s ON s.id=m.business_system_id AND s.status='active'
+    WHERE u.id=? AND u.unit_id=? AND u.run_id=? AND u.status='running'
+      AND (u.error IS NULL OR u.error<>'project-secret-updated')${db.dialect==="sqlite"?"":" FOR UPDATE"}`)
+    .get(spec.scope,spec.machineId!,"cas://"+spec.inputs[0],guard.machineUpdatedAt,spec.unitRunId!,guard.unitId,spec.runId!);
+  return !!row&&(!guard.ownerHash||!!row.owner&&hash(row.owner)===guard.ownerHash);
+}
 function invalidate(task:Allocation,reason:string) {
   const beforeRun=task.state==="allocated"||task.state==="preparing";
   if (task.spec.operation.kind==="machine"&&!beforeRun) task.state="result_unknown";
@@ -116,9 +130,9 @@ export class ExecutionLedger {
     for (const sql of [
       "CREATE TABLE IF NOT EXISTS execution_hosts(host_id VARCHAR(160) PRIMARY KEY,body TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_invites(digest VARCHAR(80) PRIMARY KEY,expires_at BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS execution_tasks(task_id VARCHAR(160) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,state VARCHAR(32) NOT NULL,body TEXT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS execution_allocations(allocation_id VARCHAR(64) PRIMARY KEY,task_id VARCHAR(160) NOT NULL,body TEXT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS execution_bindings(resource_id VARCHAR(160) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,body TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS execution_tasks(task_id VARCHAR(192) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,state VARCHAR(32) NOT NULL,body TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS execution_allocations(allocation_id VARCHAR(64) PRIMARY KEY,task_id VARCHAR(192) NOT NULL,body TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS execution_bindings(resource_id VARCHAR(200) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,body TEXT NOT NULL)",
     ]) await db.exec(sql);
     const entry=localEntry(this.localId,hostname(),capacity(this.options.localCapacity??localCapacity()));
     this.localOwner=await this.write(async tx=>{
@@ -294,6 +308,12 @@ export class ExecutionLedger {
     const body=JSON.stringify(spec);
     requireExecution(Buffer.byteLength(body)<32_768);
     return this.write(async tx=>{
+      requireExecution(await liveCaller(tx.db,spec),"AUTHORED_MACHINE_CALL_ENDED","工位授权已失效");
+      if (spec.operation.kind==="machine"&&spec.requirements.hostId) {
+        const {host}=await lockHost(tx,spec.requirements.hostId);
+        const grants=await readGrants(tx.db,host.hostId);
+        requireExecution(rankHost(host,spec,[],grants,tx.now),"EXECUTION_WAITING","等待指定主机或资源授权");
+      }
       const task:Allocation={spec,state:"queued",attempt:0,createdAt:tx.now,updatedAt:tx.now};
       await tx.db.query(insertIgnore(tx.db.dialect??"sqlite","execution_tasks",["task_id","host_id","state","body"],["task_id"]))
         .run(spec.taskId,"","queued",JSON.stringify(task));
@@ -320,6 +340,11 @@ export class ExecutionLedger {
         const grants=await readGrants(tx.db,host.hostId);
         const running=await activeTasks(tx.db,host.hostId);
         if (entry.host.hostId!==this.localId&&entry.host.lastSeen+staleMs<=tx.now) return;
+        if (!await liveCaller(tx.db,task.spec)) {
+          task.state="cancelled";task.reason="owner_expired";
+          await saveTask(tx,task);
+          return;
+        }
         const match=rankHost(entry.host,task.spec,running,grants,tx.now);
         if (!match) return;
         if (match.busy) {
@@ -336,7 +361,7 @@ export class ExecutionLedger {
           grants:Object.fromEntries(grants.filter(g=>task.spec.requirements.bindings.includes(g.resourceId)).map(g=>[g.resourceId,g.version]))};
         task.attempt++;task.authority=authority;task.devices=match.devices;
         task.state="allocated";task.expiresAt=tx.now+leaseMs;
-        delete task.reason;delete task.waitingFor;delete task.priorityUntil;
+        delete task.reason;delete task.waitingFor;delete task.priorityUntil;delete task.result;
         await saveTask(tx,task);
         return {task};
       });
@@ -367,7 +392,8 @@ export class ExecutionLedger {
     queued.sort((a,b)=>Number((b.priorityUntil??0)>now)-Number((a.priorityUntil??0)>now)||a.createdAt-b.createdAt);
     for (const item of queued) await this.schedule(item,hosts,active,bindings,now);
   }
-  async prioritize(resourceId:string, taskId:string, taskIds:string[]) {
+  async prioritize(resourceId:string, taskId:string, taskIds:string[],txDb?:DB):Promise<void> {
+    if (txDb) return new ExecutionLedger({...this.options,db:txDb}).prioritize(resourceId,taskId,taskIds);
     requireExecution(resourceId.startsWith("execution:")&&taskIds.includes(taskId));
     const hostId=executionId(resourceId.slice("execution:".length));
     await this.write(async tx=>{
@@ -407,6 +433,7 @@ export class ExecutionLedger {
     authorize(task&&task.authority&&hash(task.authority)===hash(authority));
     if (allowTerminal&&task.state==="completed") return task;
     authorize(assigned.includes(task.state)&&(task.expiresAt??0)>tx.now);
+    authorize(await liveCaller(tx.db,task.spec));
     const grants=await readGrants(tx.db,authority.hostId);
     for (const id of task.spec.requirements.bindings) {
       const grant=grants.find(g=>g.resourceId===id);
@@ -415,7 +442,7 @@ export class ExecutionLedger {
     return task;
   }
   async inspect(authority:ExecutionAuthority) { return this.write(tx=>this.check(tx,authority)); }
-  async transition(authority:ExecutionAuthority, event:"accept"|"reject"|"start"|"renew"|"commit"|"complete"|"pause"|"failed",result?:string) {
+  async transition(authority:ExecutionAuthority, event:"accept"|"reject"|"start"|"renew"|"commit"|"stage"|"complete"|"pause"|"failed",result?:string) {
     return this.write(async tx=>{
       const task=await this.check(tx,authority,event==="complete");
       if (task.state==="completed") { authorize(task.result===result);return task; }
@@ -432,8 +459,11 @@ export class ExecutionLedger {
       } else if (event==="commit") {
         authorize(["running","pausing","committing"].includes(state));
         task.state="committing";
+      } else if (event==="stage") {
+        authorize(state==="committing"&&result&&(!task.result||task.result===result));
+        task.result=result;
       } else if (event==="complete") {
-        authorize(state==="committing"&&result);
+        authorize(state==="committing"&&result&&task.result===result);
         task.result=result;task.state="completed";
       } else if (event==="pause") {
         authorize(state==="pausing"&&task.checkpoint?.status==="sealed");

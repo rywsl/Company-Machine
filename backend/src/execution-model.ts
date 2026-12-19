@@ -9,7 +9,7 @@ export const leaseMs = 60_000;
 export const heartbeatMs = 15_000;
 export const staleMs = 45_000;
 export const inviteMs = 600_000;
-export const idPattern = /^[a-zA-Z0-9_][a-zA-Z0-9.:_-]{0,159}$/;
+export const idPattern = /^[a-zA-Z0-9_][a-zA-Z0-9.:@_-]{0,191}$/;
 export const digestPattern = /^sha256:[a-f0-9]{64}$/;
 
 export function requireExecution(value: unknown, code = "EXECUTION_INVALID", message = "执行参数无效"): asserts value {
@@ -56,7 +56,11 @@ export type Requirements = {
   cpu: number; memoryMiB: number; capabilities: string[]; bindings: string[]; hostId?: string;
   platform?: string; arch?: string; gpu?: { count: number; minimumMemoryMiB:number; backend?: string };
 };
+export type CallerGuard = {
+  unitId:string; machineUpdatedAt:string; ownerHash?:string; claimSource?:"unit_run_owners"|"session_id";
+};
 export type ExecutionSpec = {
+  machineId?:string; runId?:string; unitRunId?:string; callerGuard?:CallerGuard;
   taskId:string; releaseId:string; scope:string; action:string; inputs:string[];
   recoveryClass:"migratable"|"checkpointable"|"host_bound"; requirements:Requirements;
   operation: { kind:"verify" } | { kind:"machine"; entrypoint:string };

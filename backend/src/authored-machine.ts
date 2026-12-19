@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { copyMachineSource, localMachineDatabase, prepareLocalMachine } from "./machine-local";
 import type { ContainerProvider, Sandbox } from "../runtime/podman";
-import { authoredProjectSourceFormat } from "./authored-project-source";
+import { authoredProjectSourceFormat, extractAuthoredProjectSource } from "./authored-project-source";
+import { readResourceTree } from "./resource-tree";
+import type { ExecutionPlane } from "./execution-plane";
 import { type AuthoredMachineState } from "./authored-machine-state";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes, randomUuid } from "./legacy/foundation";
@@ -261,6 +263,7 @@ export class AuthoredMachineRuntime {
     prepareSources: PrepareProjectSources;
     state: AuthoredMachineState;
     reviewBlob?: Pick<BlobProvider, "get">;
+    execution?: () => Promise<ExecutionPlane>;
     browser?: BrowserMachineRuntime;
     postgres?: PostgresCapability;
   }) {}
@@ -444,14 +447,28 @@ export class AuthoredMachineRuntime {
       const connection = pg ? await capability!.service.connect({ businessSystemId: machine.businessSystemId, machineId: machine.id }, pg) : undefined;
       let started = false;
       try {
-        const result = await this.execute(project, source, definition, selectedSourceRef, entrypoint, tool, caller, input ?? null, current ? JSON.parse(current.value) : null, connection,
+        // Only portable source-backed calls travel through the execution plane. A database relay,
+        // trial or staged review file remains attached to its existing local execution boundary.
+        const eligible = this.options.execution && !pg && !trial && !review && !programFiles && !reviewFiles?.length
+          && !selectedTool?.effects?.some(effect => !["none", "read", "query"].includes(effect))
+          && this.options.provider().name === "local";
+        const priorState = current ? JSON.parse(current.value) : null;
+        const { unitId, runId, unitRunId, businessSystemId, projectId } = caller;
+        const result = eligible ? await (await this.options.execution!()).runMachine({
+          machineId: machine.id, callId, releaseId: binding.definition, sourceRef: selectedSourceRef, entrypoint,
+          request: { input: input ?? null, state: priorState, tool, caller: { unitId, runId, unitRunId, businessSystemId, projectId } },
+          active,
+          callerGuard: { unitId, machineUpdatedAt: machine.updatedAt, ...(caller.ownerToken && {
+            claimSource: state.claimSource, ownerHash: digestBytes(canonicalBytes(caller.ownerToken)),
+          }) },
+        }) : await this.execute(project, source, definition, selectedSourceRef, entrypoint, tool, caller, input ?? null, priorState, connection,
           pg ? async () => {
             await checkActive();
             await checkGrant();
             const previous = await state.claimDatabaseCall(callId, digest);
             if (previous !== null) throw previous === digest ? uncertain() : conflict();
             started = true;
-          } : trial || review || reviewFiles?.length || programFiles ? checkActive : undefined, reviewFiles, programFiles);
+          } : trial || review || reviewFiles?.length || programFiles ? checkActive : undefined, reviewFiles, programFiles, trial?.tree);
         if (review && result.products.length) throw new FactoryError("AUTHORED_MACHINE_REVIEW_PRODUCTS", "质检 Machine 只能返回判定和证据，不能生成业务产物");
         validateToolSchema(result.output, selectedTool?.outputSchema, "AUTHORED_MACHINE_OUTPUT_SCHEMA", "Machine 工具输出不符合契约");
         if (sharedScope === "output-only" && result.products.length) {
@@ -486,12 +503,14 @@ export class AuthoredMachineRuntime {
 
   private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, sourceRef: string, entrypoint: string, tool: string | undefined, caller: AuthoredMachineCaller, input: unknown,
     state: unknown, connection?: Awaited<ReturnType<MachinePostgres["connect"]>>, beforeExecute?: () => Promise<void>,
-    reviewFiles?: AuthoredMachineInvocation["reviewFiles"], programFiles?: AuthoredMachineInvocation["programFiles"]) {
+    reviewFiles?: AuthoredMachineInvocation["reviewFiles"], programFiles?: AuthoredMachineInvocation["programFiles"], tree = false) {
     const provider = this.options.provider();
     if (!provider || typeof provider.open !== "function") {
       throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 运行时不可用");
     }
-    const prepared = await prepareEntrypoint(this.options.prepareSources, project, source, sourceRef, entrypoint);
+    const prepared = tree && this.options.reviewBlob
+      ? await materializeTrial(this.options.reviewBlob, sourceRef, entrypoint)
+      : await prepareEntrypoint(this.options.prepareSources, project, source, sourceRef, entrypoint);
     let root: string | undefined;
     let sandbox: Sandbox | undefined;
     try {
@@ -558,4 +577,16 @@ export class AuthoredMachineRuntime {
       }
     }
   }
+}
+
+async function materializeTrial(blob: Pick<BlobProvider, "get">, ref: string, entrypoint: string) {
+  const files = await readResourceTree(blob, ref.slice("cas://".length));
+  if (!files.has(entrypoint)) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到试运行入口文件");
+  const directory = mkdtempSync(join(tmpdir(), "mao-trial-tree-"));
+  const close = () => rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    await extractAuthoredProjectSource(files, directory);
+    chmodSync(directory, 0o755);
+    return { directory, close };
+  } catch (error) { close(); throw error; }
 }

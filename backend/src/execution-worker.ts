@@ -1,0 +1,153 @@
+import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { extractAuthoredProjectSource, readAuthoredProjectSourceArchive } from "./authored-project-source";
+import { FactoryError } from "./legacy/errors";
+import { canonicalBytes, digestBytes, digestFile } from "./legacy/foundation";
+import { prepareLocalMachine } from "./machine-local";
+import { hash, heartbeatMs, record, requireExecution, type Allocation, type Capacity, type ExecutionAuthority } from "./execution-model";
+
+export type MachineValue={output:unknown;state:unknown;products:Record<string,unknown>[]};
+export const resultLimit=1024*1024;
+export type TaskOperation="accept"|"start"|"reject"|"renew"|"seal"|"adopt"|"pause"|"commit"|"complete"|"failed";
+export interface TaskChannel {
+  update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string):Promise<Allocation>;
+  input(authority:ExecutionAuthority,id:string,signal:AbortSignal):Promise<string>;
+  output(authority:ExecutionAuthority,bytes:Uint8Array,signal:AbortSignal):Promise<void>;
+}
+
+export function machineValue(bytes:Uint8Array):MachineValue {
+  requireExecution(bytes.byteLength<=resultLimit,"AUTHORED_MACHINE_RESULT","Machine 返回的数据过大");
+  const value=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+  requireExecution(record(value)&&Object.hasOwn(value,"output")&&Object.hasOwn(value,"state")
+    &&Array.isArray(value.products)&&value.products.length<=128&&value.products.every(record),
+    "AUTHORED_MACHINE_RESULT","Machine 返回的数据无效");
+  return {output:value.output,state:value.state,products:value.products};
+}
+
+// A generated runner delegates only to the exact entry from the authorized archive.
+// Machine code, its dependencies and tool calls never execute inside the management process.
+const runner=[
+  'const { entrypoint, request } = await Bun.file(process.argv[2]).json();',
+  'const { default: run } = await import(entrypoint);',
+  'const result = await run(request);',
+  'if (!result || !Object.hasOwn(result,"output")) throw Error("Machine returned no output");',
+  'const {output, products=[], state=request.state} = result;',
+  'const bytes = JSON.stringify({output,products,state});',
+  'if (Buffer.byteLength(bytes)>1048576) throw Error("Machine result too large");',
+  'await Bun.write(process.argv[3],bytes);',
+].join("\n");
+
+async function executeMachine(task:Allocation,root:string,channel:TaskChannel,signal:AbortSignal) {
+  const {spec,authority}=task;
+  requireExecution(authority&&spec.operation.kind==="machine"&&spec.inputs.length===2);
+  const [sourceFile,requestFile]=await Promise.all(spec.inputs.map(id=>channel.input(authority,id,signal)));
+  const archive=await readFile(sourceFile),payload=await readFile(requestFile);
+  requireExecution(digestBytes(archive)===spec.inputs[0]&&digestBytes(payload)===spec.inputs[1]);
+  const files=await readAuthoredProjectSourceArchive(archive);
+  const entry=spec.operation.entrypoint;
+  requireExecution(files.has(entry),"AUTHORED_MACHINE_SOURCE","源码入口不存在");
+  await mkdir(root,{recursive:true,mode:0o700});
+  const work=await mkdtemp(join(root,"machine-"));
+  try {
+    const source=join(work,"source");
+    await mkdir(source,{mode:0o700});
+    await extractAuthoredProjectSource(files,source);
+    signal.throwIfAborted();
+    const env=await prepareLocalMachine(work,source);
+    const script=join(work,"run.ts"),requestPath=join(work,"request.json"),result=join(work,"result.json");
+    await Bun.write(script,runner);
+    await Bun.write(requestPath,JSON.stringify({entrypoint:pathToFileURL(join(source,entry)).href,request:JSON.parse(payload.toString("utf8"))}));
+    await channel.update("start",authority);
+    signal.throwIfAborted();
+    const child=Bun.spawn([process.execPath,"--no-env-file","--no-install",script,requestPath,result],{
+      env,cwd:source,stdin:"ignore",stdout:"ignore",stderr:"ignore",timeout:30_000,
+    });
+    const cancel=()=>{if(child.exitCode===null) child.kill();};
+    signal.addEventListener("abort",cancel,{once:true});
+    try {
+      const exit=await child.exited;
+      signal.throwIfAborted();
+      requireExecution(exit===0,"AUTHORED_MACHINE_FAILED","Machine 执行失败");
+      const info=await lstat(result);
+      requireExecution(info.isFile()&&info.nlink===1&&info.size<=resultLimit,"AUTHORED_MACHINE_RESULT","Machine 返回的数据无效或过大");
+      return canonicalBytes(machineValue(await readFile(result)));
+    } finally {signal.removeEventListener("abort",cancel);}
+  } finally {await rm(work,{recursive:true,force:true,maxRetries:3});}
+}
+
+async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal) {
+  const owner=task.authority!;
+  const adopted=task.checkpoint?.status==="sealed"?await channel.update("adopt",owner):undefined;
+  await channel.update("start",owner);
+  for (let completed=adopted?.checkpoint?.completed??0;completed<task.spec.inputs.length;completed++) {
+    signal.throwIfAborted();
+    const id=task.spec.inputs[completed];
+    const file=await channel.input(owner,id,signal);
+    requireExecution(await digestFile(file)===id,"TRANSFER_CORRUPT","核对输入摘要失败");
+    if (task.spec.recoveryClass==="checkpointable") {
+      const update=await channel.update("seal",owner,completed+1);
+      if (update.state==="pausing") { await channel.update("pause",owner);return; }
+    }
+  }
+  return canonicalBytes({verified:task.spec.inputs});
+}
+
+export class ExecutionWorker {
+  private running=new Map<string,{work:Promise<void>;controller:AbortController;task:Allocation}>();
+  constructor(private root:string,private channel:TaskChannel,private capabilities:()=>Capacity) {}
+  cancel(id:string) { this.running.get(id)?.controller.abort(); }
+  async close() {
+    for (const {controller} of this.running.values()) controller.abort();
+    await Promise.allSettled([...this.running.values()].map(item=>item.work));
+  }
+  offer(task:Allocation) {
+    const id=task.authority!.allocationId;
+    const current=this.running.get(id);
+    if (current) return current.work;
+    const controller=new AbortController();
+    const work=this.perform(task,controller).finally(()=>this.running.delete(id));
+    this.running.set(id,{controller,work,task});
+    return work;
+  }
+  private async perform(task:Allocation,controller:AbortController) {
+    const owner=task.authority!,req=task.spec.requirements,cap=this.capabilities();
+    const active=[...this.running.values()];
+    if (active.reduce((sum,v)=>sum+v.task.spec.requirements.cpu,req.cpu)>cap.cpu ||
+      active.reduce((sum,v)=>sum+v.task.spec.requirements.memoryMiB,req.memoryMiB)>cap.memoryMiB ||
+      task.devices?.some(id=>!cap.gpus.some(g=>g.id===id)||active.some(item=>item.task.devices?.includes(id))) ||
+      req.capabilities.some(value=>!cap.capabilities.includes(value)) ||
+      active.some(other=>other.task.spec.taskId===task.spec.taskId)) {
+      await this.channel.update("reject",owner);
+      return;
+    }
+    const {signal}=controller;
+    let timer:ReturnType<typeof setInterval>|undefined;
+    try {
+      task=await this.channel.update("accept",owner);
+      timer=setInterval(()=>{
+        void this.channel.update("renew",owner).catch(()=>controller.abort());
+      },heartbeatMs);
+      const bytes=task.spec.operation.kind==="machine"
+        ?await executeMachine(task,this.root,this.channel,signal)
+        :await verify(task,this.channel,signal);
+      if (!bytes) return;
+      signal.throwIfAborted();
+      await this.channel.update("commit",owner);
+      await this.channel.output(owner,bytes,signal);
+      await this.channel.update("complete",owner,digestBytes(bytes));
+    } catch(error) {
+      // A failed response is not evidence of a failed external action. The ledger keeps
+      // native executions with uncertain outcomes out of the automatic retry queue.
+      if (!signal.aborted) await this.channel.update("failed",owner).catch(()=>undefined);
+      if (error instanceof FactoryError) throw error;
+      throw new FactoryError("EXECUTION_INCOMPLETE","执行未完成，请核对节点和任务状态");
+    } finally {clearInterval(timer);}
+  }
+}
+
+export function checkResult(task:Allocation,bytes:Uint8Array) {
+  requireExecution(task.state==="committing"&&bytes.byteLength<=resultLimit);
+  if (task.spec.operation.kind==="machine") machineValue(bytes);
+  else requireExecution(digestBytes(bytes)===hash({verified:task.spec.inputs}),"EXECUTION_RESULT_INVALID","核验回执不匹配");
+}

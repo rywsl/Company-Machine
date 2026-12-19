@@ -1,0 +1,177 @@
+import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { join, resolve } from "node:path";
+import { FactoryError } from "./legacy/errors";
+import { canonicalBytes, randomUuid, SystemClock } from "./legacy/foundation";
+import { capacity, executionId, executionProtocol, executionVersion, frameLimit, heartbeatMs, localCapacity, record, requireExecution,
+  type Allocation, type Capacity, type ExecutionAuthority, type Owner } from "./execution-model";
+import { ExecutionCache } from "./execution-transfer";
+import { ExecutionWorker } from "./execution-worker";
+
+type Identity={hostId:string;address:string;publicKey:string;privateKey:string};
+type NodeOptions={root:string;address:string;name?:string;capability?:Capacity};
+type Auth={owner:Owner;access:string;state:string};
+type Pending={resolve:(value:Allocation)=>void;reject:(reason:Error)=>void;timer:ReturnType<typeof setTimeout>};
+const closed=()=>new FactoryError("NODE_DISCONNECTED","执行节点连接已断开");
+function signed(data:Record<string,unknown>,key:string) {
+  return {...data,signature:sign(null,canonicalBytes(data),createPrivateKey(key)).toString("base64")};
+}
+function endpoint(address:string) {
+  const url=new URL(address);
+  const loopback=["127.0.0.1","localhost","[::1]"].includes(url.hostname);
+  requireExecution((url.protocol==="https:"||loopback&&url.protocol==="http:")&&!url.search&&!url.hash&&!url.username&&!url.password&&url.pathname==="/",
+    "NODE_ADDRESS_INVALID","远程执行需要可信的 HTTPS 管理地址");
+  return url.origin+"/api/node/v1/";
+}
+const hostHeaders=({owner,access}:Auth,authority?:ExecutionAuthority):Record<string,string>=>({
+  "x-mao-host":owner.hostId,authorization:"Bearer "+access,
+  ...(authority&&{"x-mao-task":authority.taskId,"x-mao-allocation":authority.allocationId}),
+});
+
+export class ExecutionNode {
+  private readonly endpoint:string;
+  private readonly root:string;
+  private readonly cache:ExecutionCache;
+  private readonly identityFile:string;
+  private readonly nodeId=randomUuid();
+  private socket?:WebSocket;
+  private worker?:ExecutionWorker;
+  private done?:Promise<void>;
+  private stopped=false;
+  private readonly cap:Capacity;
+  private readonly clock=new SystemClock();
+  constructor(private options:NodeOptions) {
+    this.endpoint=endpoint(options.address);
+    this.root=resolve(options.root);
+    this.identityFile=join(this.root,"identity.json");
+    this.cache=new ExecutionCache(join(this.root,"cache"));
+    this.cap=capacity(options.capability??localCapacity());
+  }
+  private async post(path:string,data:unknown) {
+    const response=await fetch(this.endpoint+path,{method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify(data),signal:AbortSignal.timeout(20_000),redirect:"error"});
+    if (!response.ok) throw new FactoryError("NODE_AUTH_INVALID","无法连接管理节点，请核对配对、批准和主机授权");
+    return response.json();
+  }
+  async pair(invitation:string) {
+    requireExecution(!existsSync(this.identityFile),"NODE_ALREADY_PAIRED","节点身份已存在");
+    const {publicKey,privateKey}=generateKeyPairSync("ed25519",{publicKeyEncoding:{type:"spki",format:"pem"},privateKeyEncoding:{type:"pkcs8",format:"pem"}});
+    const name=this.options.name??hostname();
+    mkdirSync(this.root,{recursive:true,mode:0o700});
+    const response=await this.post("pair",{...signed({invitation,publicKey,name},privateKey),capability:this.cap}) as {hostId:string;state:string};
+    const hostId=executionId(response.hostId);
+    writeFileSync(this.identityFile,JSON.stringify({hostId,address:this.endpoint,publicKey,privateKey}),{encoding:"utf8",mode:0o600,flag:"wx"});
+    return {hostId,state:response.state};
+  }
+  private async authenticate() {
+    const {hostId,address,privateKey}=JSON.parse(readFileSync(this.identityFile,"utf8")) as Identity;
+    requireExecution(address===this.endpoint,"NODE_ADDRESS_INVALID","节点已绑定其他管理地址");
+    const {challenge}=await this.post("challenge",{hostId}) as {challenge:string};
+    const authorization=await this.post("connect",signed({hostId,nodeId:this.nodeId,version:executionVersion,
+      protocol:executionProtocol,challenge,capability:this.cap},privateKey)) as Auth;
+    requireExecution(authorization.owner.hostId===hostId&&authorization.owner.nodeId===this.nodeId);
+    return authorization;
+  }
+
+  async start() {
+    requireExecution(!this.socket&&!this.stopped);
+    const auth=await this.authenticate();
+    requireExecution(!this.stopped);
+    const WebSocketClient=WebSocket as unknown as new (url:string, options:{headers:Record<string,string>})=>WebSocket;
+    const ws=new WebSocketClient(this.endpoint.replace(/^http/,"ws")+"socket",{headers:hostHeaders(auth)});
+    this.socket=ws;
+    const pending=new Map<string,Pending>();
+    let sent=0,received=0;
+    const send=(type:string,payload:unknown)=>new Promise<Allocation>((resolve,reject)=>{
+      const messageId=randomUuid();
+      const frame=JSON.stringify({protocol:executionProtocol,...auth.owner,type,payload,messageId,sequence:++sent});
+      if (ws.readyState!==WebSocket.OPEN||ws.bufferedAmount>2*frameLimit||Buffer.byteLength(frame)>frameLimit) {
+        ws.close();reject(closed());return;
+      }
+      const timer=setTimeout(()=>{pending.delete(messageId);reject(closed());ws.close();},20_000);
+      pending.set(messageId,{resolve,reject,timer});
+      ws.send(frame);
+    });
+    const worker=new ExecutionWorker(join(this.root,"work"),{
+      update:(event,authority,detail)=>send("task."+event,{authority,detail}),
+      input:(authority,id,signal)=>this.cache.obtain(id,async part=>{
+        const url=this.endpoint+"objects/"+id+(part===undefined?"":"/"+part);
+        return fetch(url,{headers:hostHeaders(auth,authority),redirect:"error",signal});
+      }),
+      output:async(authority,bytes,signal)=>{
+        const response=await fetch(this.endpoint+"result",{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
+          headers:hostHeaders(auth,authority)});
+        requireExecution(response.ok,"EXECUTION_RESULT_REJECTED","未确认执行回执");
+      },
+    },()=>this.cap);
+    this.worker=worker;
+    let disconnected!:()=>void;
+    this.done=new Promise<void>(resolve=>{disconnected=resolve;});
+    return new Promise<Owner>((resolve,reject)=>{
+      const opening=setTimeout(()=>{ws.close();reject(closed());},20_000);
+      let heartbeat:ReturnType<typeof setInterval>|undefined;
+      ws.onmessage=event=>{
+        try {
+          requireExecution(typeof event.data==="string"&&Buffer.byteLength(event.data)<=frameLimit);
+          const frame=JSON.parse(event.data);
+          requireExecution(record(frame)&&frame.protocol===executionProtocol&&frame.sequence===++received&&frame.nodeId===this.nodeId
+            &&frame.connectionGeneration===auth.owner.connectionGeneration&&frame.authorityEpoch===auth.owner.authorityEpoch);
+          const id=executionId(frame.messageId);
+          if (frame.type==="welcome"&&received===1) {
+            clearTimeout(opening);
+            heartbeat=setInterval(()=>{void send("heartbeat",{capability:{...this.cap,cache:this.cache.cached()}}).catch(()=>ws.close());},heartbeatMs);
+            resolve(auth.owner);
+          } else if (frame.type==="task.offer") {
+            const task=frame.payload as Allocation;
+            requireExecution(task.authority?.hostId===auth.owner.hostId&&task.authority.nodeId===this.nodeId&&
+              task.authority.connectionGeneration===auth.owner.connectionGeneration&&task.authority.authorityEpoch===auth.owner.authorityEpoch);
+            void worker.offer(task).catch(()=>undefined);
+          } else if (frame.type==="cancel"&&record(frame.payload)) worker.cancel(executionId(frame.payload.allocationId));
+          else {
+            const promise=pending.get(id);
+            if (!promise) return;
+            pending.delete(id);clearTimeout(promise.timer);
+            if (frame.type==="ack") promise.resolve(frame.payload as Allocation);
+            else promise.reject(new FactoryError("EXECUTION_FENCED","执行许可已过期"));
+          }
+        } catch {ws.close(1008,"invalid control frame");}
+      };
+      ws.onerror=()=>{reject(closed());ws.close();};
+      ws.onclose=()=>{
+        clearTimeout(opening);clearInterval(heartbeat);
+        for (const {timer,reject} of pending.values()) {clearTimeout(timer);reject(closed());}
+        pending.clear();
+        reject(closed());
+        void worker.close().finally(()=>{
+          if(this.socket===ws) this.socket=undefined;
+          disconnected();
+        });
+      };
+    });
+  }
+
+  /** The node initiates every connection and never accepts inbound management traffic. */
+  async serve() {
+    let backoff=1;
+    while (!this.stopped) {
+      try {
+        await this.start();
+        backoff=1;
+        await this.done;
+      } catch (error) {
+        if (error instanceof FactoryError&&error.code==="NODE_ADDRESS_INVALID") throw error;
+      }
+      if (this.stopped) break;
+      const jitter=Number.parseInt(randomUuid().slice(0,2),16)/255;
+      await this.clock.sleep(Math.min(60,backoff*(1+jitter/2)));
+      backoff=Math.min(60,backoff*2);
+    }
+  }
+  async close() {
+    this.stopped=true;
+    this.socket?.close(1000,"shutdown");
+    await this.worker?.close();
+    await this.done;
+  }
+}

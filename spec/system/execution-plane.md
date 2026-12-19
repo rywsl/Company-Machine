@@ -9,10 +9,20 @@
 - 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
 - 实现：`backend/src/execution-model.ts#rankHost`
 - 实现：`backend/src/execution-model.ts#requirements`
+- 实现：`backend/src/execution-plane.ts#ExecutionPlane`
+- 实现：`backend/src/execution-node.ts#ExecutionNode`
+- 实现：`backend/src/execution-worker.ts#ExecutionWorker`
+- 实现：`backend/src/execution-transfer.ts#ExecutionObjects`
+- 实现：`backend/src/execution-transfer.ts#ExecutionCache`
+- 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
 
 ## 3. 接口
 
 `submit` 以稳定任务 ID 和冻结的执行规格登记请求，重复请求仅可重放相同参数。`dispatch` 对可用主机评分并逐主机预留。裁决后 `prioritize` 可调整候选次序和请求运行中的可封存任务让出。
+
+管理入口提供 `/api/v1/hosts`、`/api/v1/nodes`、`/api/v1/capabilities`、`/api/v1/resource-bindings`、`/api/v1/allocations` 和 `/api/v1/checkpoints`。分配可以按 `runId`、`taskId`、`state` 或 `resourceId` 查询。`POST /api/v1/allocations` 只接受已存在的 CAS 输入核验，业务 Machine 由授权的工位发起。
+
+执行端独立使用 `/api/node/v1/`。配对、签名挑战、认证和对象走 HTTPS，节点主动建立 `mao.execution/1` 的 WSS 控制连接。节点不需要对外开放端口。默认控制帧最多 256 KiB。回环连接允许本机测试使用 HTTP。
 
 ## 4. 数据格式
 
@@ -25,6 +35,9 @@
 3. 独占冲突通过管理面裁决。可恢复任务只在已封存检查点让出。竞争决定不得越过容量与凭据授权。失权或换代后拒绝提交。可重算任务重新排队，主机绑定任务保留等待，已开始的 Machine 在结果不确定时转入 `result_unknown`，不能直接重放。
 4. 核验任务在已确认输入边界保存 `mao.verify/1` 检查点。校验发布、输入和进度摘要后由下一有效领取者独占采用。登录资源、浏览器档案、原生 Harness 会话和显存不属于该检查点。
 
+5. 普通本机 Bun Machine 在进程内节点上调度，由独立子进程执行。委托执行时，管理员为 `machine:<Machine ID>` 建立 `service` 绑定，指定主机、调用方业务 ID、`machine.call`、过期时间和并发上限。撤销后禁止回退本机。运行前和结果确认时重新核对原工位所有权，业务状态仍经原 Machine 回执事务提交。数据库、容器、试运行、程序文件、质检及声明写入的工具沿用各自原有执行边界。
+6. 任务凭据只允许读取该次分配的输入。节点按内容摘要缓存，默认四路并发拉取 8 MiB 分块，先核对分块再核对完整文件。任务结果最大 1 MiB，上传后核验摘要和领取代次再提交。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
@@ -34,6 +47,12 @@
 - 验收：`backend/tests/execution-plane.test.ts#execution hosts authenticate invitations once and fence replaced connections and revoked grants`
 - 验收：`backend/tests/execution-plane.test.ts#execution allocations serialize GPU inventory and yield only from a sealed safe point`
 - 验收：`backend/tests/execution-plane.test.ts#execution expiry and authority epochs fence old workers before retry or outcome review`
+
+- 验收：`backend/tests/execution-plane.test.ts#execution plane runs the same Bun machine locally and on three outbound WebSocket workers`
+- 验收：`backend/tests/execution-plane.test.ts#execution cache resumes verified chunks, checks ranges and never publishes a corrupt input`
+- 验收：`backend/tests/execution-plane.test.ts#authored Machine dispatch binds the approved host, keeps caller ownership private and rejects stale calls`
+
+手动运行 `bun --no-env-file tools/verify-execution-transfer.ts`，在当前目录的 output 卷预留 32 GiB。该检查在本地对象接口上创建并校验 10 GiB 文件，模拟十次断线并逐次重建缓存对象，检查已确认的分块不会再次传输。
 
 ## 8. 错误示范与正确示范
 

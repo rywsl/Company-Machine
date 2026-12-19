@@ -39,6 +39,7 @@ type Commit = Invocation & {
   callId: string; digest: string; revision: number; state: string; output: string;
 };
 export type AuthoredMachineState = {
+  claimSource?: "unit_run_owners" | "session_id";
   assertTrial?(input: Invocation): void | Promise<void>;
   assertReview?(input: Invocation, callId: string): void | Promise<void>;
   read(machineId: string, trial?: MachineTrial): State | null | Promise<State | null>;
@@ -149,7 +150,7 @@ export function syncAuthoredMachineState(db: StateDatabase): AuthoredMachineStat
     verifyTrial(db.query<TrialRow>(sql).get(...params), input);
   };
   return {
-    assertTrial, assertReview,
+    claimSource: "unit_run_owners", assertTrial, assertReview,
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
     databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),
@@ -182,7 +183,7 @@ export function asyncAuthoredMachineState(db: AsyncStateDatabase): AuthoredMachi
     verifyTrial(await tx.query<TrialRow>(sql).get(...params), input);
   };
   return {
-    assertTrial, assertReview,
+    claimSource: "session_id", assertTrial, assertReview,
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
     databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),
