@@ -752,7 +752,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }),
     readSecret: (ref) => storage.secret.get(ref),
     factoryEnv: { FACTORY_ROOT: storageRoot, FACTORY_DB_PATH: databasePath(store.legacyPath), BUSINESS_DB_PATH: databasePath(store.dbPath) },
-    arbitrationLedger: async () => (await management.start()).ledger,
+    arbitrationLedger: async () => (await management.start()).resources,
     fetchBusiness: (request) => {
       foremanMailboxRequests.add(request);
       return fetch(request);

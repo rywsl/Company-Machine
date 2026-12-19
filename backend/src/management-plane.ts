@@ -106,7 +106,11 @@ export class ManagementPlane {
       const ledger=this.options.ledger?.()??new CommandLedger(db);
       const resources=new ResourceManager(ledger,blob,{businessCatalog:true,notify,prioritize:(...args)=>plane.prioritize(...args)});
       const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
-        recordReceipt:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),onConflict:async(target,ids)=>{await resources.contention(target,ids);}});
+        recordReceipt:recordExecutionHistory,recordProgress:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),
+        onConflict:async(target,ids,tx)=>{
+          const item=await resources.contention(target,ids,tx);
+          if(item.inboxId)return ()=>notify(item.inboxId!);
+        }});
       await resources.open();
       await ledger.recoverEffects();
       let gateway:Promise<import("./git-gateway").GitGateway>|undefined;

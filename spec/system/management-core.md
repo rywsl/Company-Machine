@@ -48,6 +48,7 @@
 - 验收：`backend/tests/management-core.test.ts#effect and command commit together and uncertain delivery cannot be blindly reclaimed`
 - 验收：`backend/tests/management-core.test.ts#three control instances refuse stale authority after a failover or lost dispatch acknowledgement`
 - 验收：`backend/tests/management-core.test.ts#100 competing workspaces retain every candidate with one arbitration inbox and one valid claim`
+- 验收：`backend/tests/management-core.test.ts#arbitration preserves administrator claims, renews changed reviews and keeps escalated decisions human`
 - 验收：`backend/tests/management-core.test.ts#draft heads keep their shared baseline and changed contracts invalidate a pending decision`
 - 验收：`backend/tests/management-core.test.ts#both control entrypoints share business SQL with host registration and independently reject node credentials`
 - 验收：`backend/tests/management-core.test.ts#run creation freezes release identities and links only recorded producers on both repositories`

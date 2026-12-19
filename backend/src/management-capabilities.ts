@@ -68,6 +68,7 @@ function capabilityEntries(locale: PlatformLocale, library = prompts): Capabilit
     capability("management.capabilities", "read", "turn", "", "prefix"),
     capability("management.help", "read", "turn", "op"),
     capability("conflict.inspect", "read", "arbitration", "", "candidate"),
+    capability("conflict.resolve", "write", "arbitration", "expectedGeneration decision reason", "candidate", "conflict.inspect"),
     capability("conflict.recommend", "write", "arbitration", "expectedGeneration decision reason", "candidate", "conflict.inspect"),
     {
       ...capability("operator.signal", "write", "turn", "kind summary", "input options detail allow_custom signalId requestId"),

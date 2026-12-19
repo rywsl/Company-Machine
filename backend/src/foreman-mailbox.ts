@@ -1006,12 +1006,17 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
         // The dedicated review mailbox has no fallback to the general management API.
         if (scope.arbitration && op !== "management.capabilities" && op !== "management.help") {
-          if (op !== "conflict.inspect" && op !== "conflict.recommend") return denied(id, "FOREMAN_ARBITRATION_SCOPE", "裁决会话只能核对当前案件和提交建议");
+          if (op !== "conflict.inspect" && op !== "conflict.recommend" && op !== "conflict.resolve") return denied(id, "FOREMAN_ARBITRATION_SCOPE", "裁决会话只能处理当前案件");
+          if (op === "conflict.resolve" && (scope.readOnly || !scope.canWrite?.())) return denied(id, "FOREMAN_ARBITRATION_SCOPE", "当前轮次不可裁决");
           const reply = await scope.arbitration(command, scope.redactText ?? (text => text));
           if (reply.ok && op === "conflict.recommend") recordEffect("pending");
+          if (reply.ok && op === "conflict.resolve") {
+            recordEffect("written");
+            if (object(reply.result) && !reply.result.replay) operationCount++;
+          }
           return reply;
         }
-        if (op === "conflict.inspect" || op === "conflict.recommend") return denied(id, "FOREMAN_ARBITRATION_SCOPE", "仅裁决会话可以处理案件");
+        if (op === "conflict.inspect" || op === "conflict.recommend" || op === "conflict.resolve") return denied(id, "FOREMAN_ARBITRATION_SCOPE", "仅裁决会话可以处理案件");
         if (scope.handlingExecutionFault && opensExecutionCard(op, args)) {
           return denied(id, "FOREMAN_EXECUTION_FAULT_OWNED", renderPrompt("foreman.feedback-fault-ownership", locale));
         }

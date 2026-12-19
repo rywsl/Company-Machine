@@ -111,6 +111,39 @@ test("100 competing workspaces retain every candidate with one arbitration inbox
   expect((await r.lineage(result.head!)).filter(edge=>edge.relation==="parent")).toHaveLength(2);
 }));
 
+test("arbitration preserves administrator claims, renews changed reviews and keeps escalated decisions human",()=>withResources(async(r,db)=>{
+  const resourceId="project:human";
+  const ws=await Promise.all(["a","b","c","d"].map(async requestId=>(await r.checkout({requestId,resourceId})).result.workspaceId));
+  const write=async (i:number)=>(await r.write({requestId:"submit"+i,workspaceId:ws[i],expectedDraft:null,submit:true,changes:{"main":String(i)}})).result;
+  const original=await write(0);
+  await write(1);
+  const [item]=await r.conflicts();
+  const store=new AsyncBusinessStore(db);
+  const owner={inboxId:item.inboxId!,sessionId:item.sessionId,claimToken:"first"};
+  expect(await store.claimForemanMessage(owner.inboxId,owner.claimToken)).toBeDefined();
+  const input={requestId:"escalation",expectedGeneration:1,decision:"escalate" as const,reason:"Requires original release approval"};
+  await r.claim(item.id,"admin");
+  await expect(r.resolveAssigned(owner,item.id,input)).rejects.toMatchObject({code:"MANAGEMENT_ALREADY_CLAIMED"});
+  const next=(await write(2)).conflict!;
+  expect(next.id).toBe(item.id);
+  expect(next.inboxId).toBeTruthy();
+  expect(next.inboxId).not.toBe(owner.inboxId);
+  await expect(r.resolveAssigned(owner,item.id,input)).rejects.toMatchObject({code:"FOREMAN_ARBITRATION_UNAVAILABLE"});
+  await store.completeForemanMessage(owner.inboxId,owner.claimToken);
+  const replacement={...owner,inboxId:next.inboxId!,claimToken:"second"};
+  expect(await store.claimForemanMessage(replacement.inboxId,replacement.claimToken)).toBeDefined();
+  const decision=await r.resolveAssigned(replacement,item.id,{...input,expectedGeneration:2});
+  expect(decision.result.state).toBe("escalated");
+  expect((await write(3)).conflict!.inboxId).toBeNull();
+  const [current]=await r.conflicts();
+  expect(current.state).toBe("escalated");
+  expect(current.candidates).toHaveLength(3);
+  expect((await r.resources())[0].head_id).toBe(original.revisionId);
+  const claim=(await r.claim(item.id,"human")).result;
+  await r.decide(item.id,{requestId:"keep",decision:"retain",token:claim.token,expectedGeneration:claim.generation});
+  expect((await r.conflicts())[0].state).toBe("resolved");
+}));
+
 test("draft heads keep their shared baseline and changed contracts invalidate a pending decision",()=>withResources(async(r)=>{
   const create=async (target:string,requestId:string)=> (await r.checkout({requestId,resourceId:target})).result.workspaceId;
   const write=async (workspaceId:string,requestId:string,submit=true,expectedDraft:string|null=null)=>

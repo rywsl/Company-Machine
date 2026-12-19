@@ -561,7 +561,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
     prepareHarnessImage: options.spawn || options.acpSpawn ? undefined : (profile, settings) => prepareHarnessImage(store, profile, settings),
     prepareSources,
-    arbitrationLedger: async () => (await management.start()).ledger,
+    arbitrationLedger: async () => (await management.start()).resources,
     foremanFetch: (request) => {
       mailboxRequests.add(request);
       return fetch(request);

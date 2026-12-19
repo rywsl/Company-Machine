@@ -1,8 +1,8 @@
 import { AsyncBusinessStore } from "./async-db";
 import { insertArbitrationSession } from "./foreman-sessions";
-import { attachRecommendations } from "./foreman-arbitration";
+import { attachRecommendations, assignedCase, type ArbitrationOwner } from "./foreman-arbitration";
 import { canonicalJson, randomUuid } from "./legacy/foundation";
-import { CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId, writeTransaction } from "./management-command";
+import { type CommandContext, CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId, writeTransaction } from "./management-command";
 import { patchResourceTree, readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import type { BlobProvider } from "./providers";
@@ -228,31 +228,38 @@ export class ResourceManager {
     const deps=[...new Set([...versions,...baseline].map(v=>v.resourceId))].filter(key=>key!==target);
     const snapshot=target.startsWith("execution:")?[]:[await version(db,target,true),...await readVersions(db,deps)];
     const next=canonicalJson([...candidates,...added]);
+    // Coalesce bursts into the queued review. A claimed or completed turn may have
+    // already inspected an earlier generation, so schedule its successor in the same session.
+    const previous=prior?.inbox_id && await db.query(`SELECT status FROM foreman_outbox WHERE id=?${lockSuffix(db)}`).get(prior.inbox_id);
+    const enqueue=!prior || prior.state==="open" && (!previous || !["queued","paused"].includes(previous.status));
+    const inboxId=enqueue?(await new AsyncBusinessStore(db).enqueueForemanTalk({
+      role:"system",body:"请核对案件 "+id+" 的竞争变更。通过邮箱 conflict.inspect {} 读取案件，再用 conflict.inspect {candidate} 核对各候选的证据。"
+        +"通过 conflict.resolve {expectedGeneration,decision,reason,candidate?} 在现有权限和预算内直接裁决。"
+        +"版本变更可选 retain、adopt、revise、escalate，执行资源可选 prioritize、escalate。仅 adopt 和 prioritize 携带 candidate。"
+        +"证据不足、需要原有审批或超出权限时用 escalate 转人工。仅需提出建议时用 conflict.recommend，参数相同。不得增加授权或预算。",
+      metadata:{kind:"conflict_review",foreman_session_id:session,conflict_id:id,resource_id:target}
+    })).envelope.id:null;
     if(prior) {
       await db.query(`UPDATE management_conflicts SET generation=generation+1,candidates=?,baseline=?,owner_token=NULL,expires_at=NULL,
-        updated_at=? WHERE id=?`).run(next,canonicalJson(snapshot),now,id);
-      return {id,inboxId:null};
+        inbox_id=?,updated_at=? WHERE id=?`).run(next,canonicalJson(snapshot),inboxId??prior.inbox_id,now,id);
+      return {id,inboxId};
     }
-    const {envelope}=await new AsyncBusinessStore(db).enqueueForemanTalk({
-      role:"system",body:"请核对案件 "+id+" 的竞争变更。通过邮箱 conflict.inspect {} 读取案件，再用 conflict.inspect {candidate} 核对各候选的证据。"
-        +"仅通过 conflict.recommend {expectedGeneration,decision,reason,candidate?} 提交一份建议。"
-        +"版本变更可选 retain、adopt、revise、escalate，执行资源可选 prioritize、escalate。仅 adopt 和 prioritize 携带 candidate。"
-        +"缺少判断依据时请转人工决定。最终操作由管理员批准，不能直接修改资源、授权或调度。",
-      metadata:{kind:"conflict_review",foreman_session_id:session,conflict_id:id,resource_id:target}
-    });
     await db.query(`INSERT INTO management_conflicts(id,resource_id,session_id,generation,baseline,candidates,state,inbox_id,updated_at)
-      VALUES(?,?,?,1,?,?,'open',?,?)`).run(id,target,session,canonicalJson(snapshot),next,envelope.id,now);
-    return {id,inboxId:envelope.id};
+      VALUES(?,?,?,1,?,?,'open',?,?)`).run(id,target,session,canonicalJson(snapshot),next,inboxId,now);
+    return {id,inboxId};
   }
 
-  async contention(target:string,taskIds:string[]) {
+  async contention(target:string,taskIds:string[],tx?:DB) {
     await this.open();
     if (!requiredId(target).startsWith("execution:") || new Set(taskIds).size<2) rejectManagement("MANAGEMENT_CONFLICT_INVALID");
-    const result=await writeTransaction(this.db,async db=>{
+    const create=async(db:DB)=>{
       await this.ledger.authority(db);
       await lockResources(db,[target]);
       return this.newConflict(db,target,taskIds.map(id=>requiredId(id)),[],await dbNow(db));
-    });
+    };
+    // For a scheduler transaction, the caller sends the notification only after COMMIT.
+    if(tx)return create(tx);
+    const result=await writeTransaction(this.db,create);
     if(result.inboxId) this.options.notify?.(result.inboxId);
     return result;
   }
@@ -289,11 +296,43 @@ export class ResourceManager {
       rejectManagement("MANAGEMENT_DECISION_INVALID");
     const decision={decision:input.decision,candidate:input.candidate??null,mergeDraft:input.mergeDraft??null};
     return this.ledger.run({requestId:input.requestId,actor:admin,scope:"case:"+requiredId(id,64),operation:"case.decide",
-      input:{...decision,generation:input.expectedGeneration,token:input.token}},async({db,now,epoch,intentHash})=>{
+      input:{...decision,generation:input.expectedGeneration,token:input.token}},async ctx=>{
+      const {db,now,epoch}=ctx;
       const item=await this.lockedCase(db,id);
       if(!item.owner_token || item.owner_token!==input.token || !item.owner_token.startsWith(epoch+"/") ||
         Number(item.expires_at)<=now || Number(item.generation)!==input.expectedGeneration)
         rejectManagement("MANAGEMENT_CONFLICT_MOVED");
+      return this.applyDecision(ctx,item,input,admin);
+    });
+  }
+
+  async resolveAssigned(owner:ArbitrationOwner,id:string,input:Omit<Arbitration,"token"|"mergeDraft"> & {requestId:string;reason:string}) {
+    await this.open();
+    const {expectedGeneration,decision,candidate,reason}=input;
+    if(decision==="merge" || !reason.trim())rejectManagement("MANAGEMENT_DECISION_INVALID");
+    return this.ledger.run({actor:"foreman",operation:"conflict.resolve",scope:"case:"+requiredId(id,64),
+      requestId:input.requestId,intentId:"decision-"+expectedGeneration,
+      input:{expectedGeneration,decision,candidate:candidate??null,reason,session:owner.sessionId,inbox:owner.inboxId}},
+      async ctx=>{
+        const item=await this.lockedCase(ctx.db,id);
+        const current=await assignedCase(ctx.db,owner,true);
+        if(current.id!==id || current.generation!==expectedGeneration)rejectManagement("MANAGEMENT_CONFLICT_MOVED");
+        if(item.owner_token?.startsWith(ctx.epoch+"/") && Number(item.expires_at)>ctx.now)
+          rejectManagement("MANAGEMENT_ALREADY_CLAIMED");
+        return this.applyDecision(ctx,item,input,"foreman",reason);
+      },async db=>{
+        // Replays can outlive the case, never the owning turn or the writer epoch.
+        const turn=await db.query("SELECT id FROM foreman_outbox WHERE id=? AND conversation_id=? AND claim_token=? AND status='claimed'")
+          .get(owner.inboxId,owner.sessionId,owner.claimToken);
+        if(!turn)rejectManagement("FOREMAN_ARBITRATION_UNAVAILABLE");
+      });
+  }
+
+  private async applyDecision({db,now,intentHash}:CommandContext,item:Conflict,input:Omit<Arbitration,"token">,
+    actor:"foreman"|"administrator",reason?:string) {
+      const id=item.id;
+      const decision={decision:input.decision,candidate:input.candidate??null,mergeDraft:input.mergeDraft??null,
+        actor,...(reason?{reason}:{})};
       const conflict=publicConflict(item);
       const {resourceId,candidates,baseline}=conflict as {resourceId:string;candidates:string[];baseline:Version[]};
       const {candidate,decision:action}=input;
@@ -312,6 +351,14 @@ export class ResourceManager {
         head=actual.head;
         if(action==="adopt"||action==="merge") {
           let selected=await revision(db,candidate!,resourceId);
+          if(actor==="foreman") {
+            // Only advance a submitted catalog revision. Publishing, changing policy, granting access,
+            // or charging a budget remain separate operations behind their original checks.
+            const source=await db.query("SELECT session_id FROM management_revisions WHERE revision_id=?").get(selected.revision_id);
+            if(source?.session_id)await assertSession(db,source.session_id,[resourceId]);
+            if(!await db.query("SELECT 1 FROM management_workspaces WHERE resource_id=? AND draft_id=?").get(resourceId,selected.revision_id))
+              rejectManagement("MANAGEMENT_DRAFT_MOVED");
+          }
           const parents=[...new Set([...(actual.head?[actual.head]:[]),selected.revision_id])];
           if (action==="merge") {
             const draft=requiredId(input.mergeDraft,64);
@@ -324,7 +371,7 @@ export class ResourceManager {
           }
           head=randomUuid();
           await db.query(`INSERT INTO management_revisions(revision_id,resource_id,tree_digest,parents,inputs,actor_id,session_id,intent_hash,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?)`).run(head,resourceId,selected.tree_digest,canonicalJson(parents),canonicalJson(reads),admin,item.session_id,intentHash,now);
+            VALUES(?,?,?,?,?,?,?,?,?)`).run(head,resourceId,selected.tree_digest,canonicalJson(parents),canonicalJson(reads),actor,item.session_id,intentHash,now);
           for(const p of parents) await recordLineage(db,p,head,"parent");
           for(const r of reads) if(r.head) await recordLineage(db,r.head,head,"uses");
           await advance(db,actual,head);
@@ -339,7 +386,6 @@ export class ResourceManager {
         await db.query("UPDATE foreman_conversations SET status='closed' WHERE id=? AND kind='arbitration'").run(item.session_id);
       }
       return {result:{id,state,head},evidence:{...conflict,...decision}};
-    });
   }
 
   async conflicts() {

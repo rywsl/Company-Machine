@@ -1,6 +1,7 @@
 import type { CtlRequest, CtlResponse } from "./legacy/factoryctl";
 import { FactoryError } from "./legacy/errors";
-import { type CommandLedger, fingerprint, lockSuffix, rejectManagement } from "./management-command";
+import type { ResourceManager } from "./management-resources";
+import { fingerprint, lockSuffix, rejectManagement } from "./management-command";
 import type { AsyncStateDatabase } from "./state-database";
 import { buildInClause } from "./sql";
 import type { BlobProvider } from "./providers";
@@ -8,8 +9,8 @@ import { resourceTreeIndex, type TreeFile } from "./resource-tree";
 import { sanitizePortableText } from "./portable-sanitizer";
 import type { Allocation } from "./execution-model";
 
-export type ArbitrationLedger = () => Promise<CommandLedger>;
-type Owner = { inboxId: string; claimToken: string; sessionId: string };
+export type ArbitrationLedger = () => Promise<ResourceManager>;
+export type ArbitrationOwner = { inboxId: string; claimToken: string; sessionId: string };
 type Version = { resourceId: string; head: string | null; generation: number };
 type Review = { id: string; resourceId: string; generation: number; candidates: string[]; baseline: Version[] };
 type Recommendation = { caseId: string; generation: number; decision: string; candidate: string | null; reason: string };
@@ -18,7 +19,7 @@ const scope = (id: string) => "case:" + id;
 const intent = (generation: number) => "recommendation-" + generation;
 
 // A case belongs to its system-created inbox. Never accept a caller-supplied case, session or actor.
-async function assignedCase(db: AsyncStateDatabase, owner: Owner, lock: boolean): Promise<Review> {
+export async function assignedCase(db: AsyncStateDatabase, owner: ArbitrationOwner, lock: boolean): Promise<Review> {
   const row = await db.query(`SELECT c.id,c.resource_id,c.generation,c.candidates,c.baseline
     FROM management_conflicts c JOIN foreman_conversations s ON c.session_id=s.id
     JOIN foreman_outbox t ON t.id=c.inbox_id AND t.conversation_id=s.id
@@ -71,15 +72,17 @@ async function evidence(db: AsyncStateDatabase, item: Review, candidate: string,
   })) };
 }
 
-export function arbitrationMailbox(owner: Owner, provider: ArbitrationLedger | undefined, blob?: Pick<BlobProvider, "get">) {
+export function arbitrationMailbox(owner: ArbitrationOwner, provider: ArbitrationLedger | undefined, blob?: Pick<BlobProvider, "get">) {
   let observed: Review | undefined;
+  const inspected = new Set<string>();
   return async ({id, op, args}: CtlRequest, redact: (text: string) => string): Promise<CtlResponse> => {
     const failure = (code: string) => ({ id, ok: false, result: null, error: { code, message: code } });
     const reply = (result: unknown) => ({ id, ok: true, result, error: null });
     if (!provider) return failure("FOREMAN_ARBITRATION_UNAVAILABLE");
-    if (op !== "conflict.inspect" && op !== operation) return failure("FOREMAN_ARBITRATION_SCOPE");
+    if (op !== "conflict.inspect" && op !== operation && op !== "conflict.resolve") return failure("FOREMAN_ARBITRATION_SCOPE");
     try {
-      const ledger = await provider();
+      const resources = await provider();
+      const { ledger } = resources;
       const inspect = () => ledger.db.transaction(async db => {
         await ledger.authority(db);
         return assignedCase(db, owner, false);
@@ -91,6 +94,8 @@ export function arbitrationMailbox(owner: Owner, provider: ArbitrationLedger | u
         if (candidate !== undefined && typeof candidate !== "string") return failure("MANAGEMENT_CANDIDATE_REQUIRED");
         const details = candidate ? await evidence(ledger.db, item, candidate, blob) : undefined;
         if (details && (await inspect()).generation !== item.generation) return failure("MANAGEMENT_CONFLICT_MOVED");
+        if (observed?.generation !== item.generation) inspected.clear();
+        if (candidate && details) inspected.add(candidate);
         observed = item;
         const [current] = await attachRecommendations(ledger.db, [{ ...item, state: "open" }]);
         return reply({ ...current, details });
@@ -107,6 +112,15 @@ export function arbitrationMailbox(owner: Owner, provider: ArbitrationLedger | u
       } else if (candidate !== undefined) return failure("MANAGEMENT_DECISION_INVALID");
       const input: Recommendation = { caseId: item.id, generation: item.generation, decision,
         candidate: typeof candidate === "string" ? candidate : null, reason: sanitizePortableText(redact(reason.trim())) };
+      if (op === "conflict.resolve") {
+        if (input.candidate && !inspected.has(input.candidate)) return failure("MANAGEMENT_CANDIDATE_UNREVIEWED");
+        const resolved = await resources.resolveAssigned(owner, item.id, {
+          requestId: "foreman-" + id, expectedGeneration: item.generation, reason: input.reason,
+          decision: decision as "retain" | "adopt" | "prioritize" | "revise" | "escalate",
+          candidate: input.candidate ?? undefined,
+        });
+        return reply({ ...resolved.result, replay: resolved.replay, status: resolved.result.state });
+      }
       // An advisory intent cannot advance a ref, reserve capacity, grant approval, or acquire an admin claim.
       const receipt = await ledger.run({ operation, actor: "foreman", scope: scope(item.id), intentId: intent(item.generation),
         requestId: "foreman-" + id, input }, async () => ({ result: input, evidence: { inboxId: owner.inboxId, sessionId: owner.sessionId } }),
