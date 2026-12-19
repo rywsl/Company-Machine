@@ -47,20 +47,37 @@ describe("locale settings and prompt catalog", () => {
         for (const id of ["shared.harness", "foreman.contract", "foreman.planContract", "operator.contract", "operator.developerContract"]) {
           expect(prompts.render(id, locale)).toContain(language[locale]);
         }
-        expect(prompts.render("foreman.skill-index", locale)).toBe(prompts.render("foreman.skill-index", "en-US"));
+        const index = prompts.render("foreman.skill-index", locale);
+        expect(index).not.toBe(prompts.render("foreman.skill-index", "en-US"));
+        for (const topic of ["mailbox", "diagnostics", "research", "business"]) {
+          expect(index).toContain("foreman/" + topic + ".md");
+        }
       }
       expect(managementCapabilityDocument({ op: "business.resource.resolve" }, undefined, locale).items).toHaveLength(1);
     }
     const partial = new PromptLibrary(promptResources);
-    delete partial.get("foreman.identity").content["ja-JP"];
+    Reflect.deleteProperty(partial.get("foreman.identity").content, "ja-JP");
     expect(() => partial.render("foreman.contract", "ja-JP")).toThrow("Missing MAO prompt translation foreman.identity/ja-JP");
   });
 
+  test("technical templates require the requested language and preserve legacy output formats", () => {
+    const partial = new PromptLibrary(promptResources);
+    Reflect.deleteProperty(partial.get("capability.machines").content, "es-ES");
+    expect(() => partial.render("capability.machines", "es-ES")).toThrow("Missing MAO prompt translation capability.machines/es-ES");
+    for (const locale of locales) {
+      expect(promptText(locale, "operator.outputGate")).toMatch(/outputGate.*kind|kind.*outputGate/);
+      const staged = promptText(locale, "operator.stage", { path: "$&/{{path}}" });
+      const [instructions, example] = staged.trimEnd().split("\n");
+      expect(instructions).toContain("$&/{{path}}");
+      expect(instructions).toContain("containerPath");
+      expect(JSON.parse(example)).toEqual({ type: "mao.record", record_type: "artifact", kind: "report.html",
+        ref: "report.html", summary: expect.any(String), files: [{ staged: "report.html", path: "report.html" }] });
+    }
+  });
+
   test("native role, context and parameter prompts preserve references, mailbox paths and opaque values", () => {
-    const categories = new Set(["role", "context", "parameter"]);
     for (const record of prompts.records.values()) {
-      if (!categories.has(record.metadata.category)) continue;
-      expect(prompts.manifest.locales.native).toContain(record.id);
+      for (const locale of locales) expect(record.content[locale]?.trim().length).toBeGreaterThan(0);
       expect(Object.keys(record.content).sort()).toEqual([...locales].sort());
     }
     const opaque = "a$&{{>foreman.identity}}";

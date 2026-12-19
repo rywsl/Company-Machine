@@ -6,6 +6,7 @@ import { foremanQuestionFromSignal, openForemanMailbox } from "../src/foreman-ma
 import { platformPromptFiles, writePlatformContract } from "../src/platform-contract";
 import { promptText } from "../src/prompt-catalog";
 import { composeForemanTask, composeOperatorTask, effectiveOperatorRequirements, foremanContract, operatorContract } from "../src/prompt-composition";
+import { locales } from "../../shared/locales";
 import { renderPrompt } from "../src/prompt-library";
 
 test("only explicit Operator revisions replace initial project instructions for a production dispatch", () => {
@@ -72,17 +73,20 @@ test("stages the Foreman skill index, fragments and mailbox helper only for Fore
   }
 });
 
-test("mounted MAO role files match the evaluation context in both prompt locales", () => {
+test("mounted MAO role files match the evaluation context in all nine prompt locales", () => {
   const root = mkdtempSync(join(tmpdir(), "mao-role-files-"));
   try {
     for (const role of ["foreman", "operator", "script"] as const) {
-      for (const locale of ["zh-CN", "en-US"] as const) {
+      const english = platformPromptFiles(role, "en-US");
+      for (const locale of locales) {
         const directory = writePlatformContract(join(root, role, locale), role, locale);
         const files = platformPromptFiles(role, locale);
         for (const [path, contents] of Object.entries(files)) {
           expect(readFileSync(join(directory, path), "utf8")).toBe(contents);
           expect(contents).not.toContain("{{");
-          expect(/\p{Script=Han}/u.test(contents)).toBe(locale === "zh-CN");
+          if (locale !== "en-US") expect(contents).not.toBe(english[path]);
+          if (locale === "ja-JP") expect(contents).toMatch(/[\p{Script=Hiragana}\p{Script=Katakana}]/u);
+          else expect(/\p{Script=Han}/u.test(contents)).toBe(locale === "zh-CN");
         }
         expect(files["AGENTS.md"]).toContain(role);
         expect(files["contract/machines.md"]).toContain("browser.session.");

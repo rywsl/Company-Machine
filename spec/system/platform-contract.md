@@ -98,7 +98,7 @@
 
 - 验收：`backend/tests/production-delivery.test.ts#browser actions fence retry and rebuild before dispatch while observations remain repeatable`
 
-- 验收：`backend/tests/foreman-skill.test.ts#mounted MAO role files match the evaluation context in both prompt locales`
+- 验收：`backend/tests/foreman-skill.test.ts#mounted MAO role files match the evaluation context in all nine prompt locales`
 - 验收：`backend/tests/harness.test.ts#Foreman platform contract prioritizes declared business operations over environment discovery`
 
 - 验收：`backend/tests/operator-machine-client.test.ts#single delivery checks receipts before and after calling the primary Machine and respects retry hints`

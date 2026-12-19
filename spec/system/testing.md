@@ -34,7 +34,7 @@
 5. `bun run test:harness-matrix` 执行离线 ACP 矩阵。标准验收按 `ACP/运行时/角色/组/场景` 核对 JUnit，每个组合须恰好成功一次。清单和运行时注册表不匹配、缺项、重复或跳过均阻止通过。
 6. 两工位交付用例按下游任务声明的容器路径匹配暂存文件，核对实际字节。在支持本地挂载的环境还检查启动命令将同一文件只读挂到该路径。
 7. 验收入口把测试项目的占位 Git 地址定向到临时仓库。直接交付拦截用例的 `https://example.test/producer` 没有 `.git` 后缀，也需要单独映射，确保能走到产物校验。
-8. [角色提示词](prompts.md)的离线测试比较双语模板、条件分支、角色文件、工具帮助和错误回执。工具测试还检查 YAML 依赖、代码声明、资源索引与技能镜像。真实模型评测单独按需发起，不列入活动验收、离线 ACP 矩阵或推送前校验，离线通过也不代表真实模型已对齐。
+8. [角色提示词](prompts.md)的离线测试比较九语模板、条件分支、角色文件、工具帮助和错误回执。工具测试还检查 YAML 依赖、代码声明、资源索引与技能镜像。真实模型评测单独按需发起，不列入活动验收、离线 ACP 矩阵或推送前校验，离线通过也不代表真实模型已对齐。
 
 ## 6. 错误
 
@@ -61,7 +61,7 @@
 |---|---|
 | `backend/tests/sqlite-event-log.test.ts` | 同步、异步 SQLite 的事件索引升级、稀疏历史、分类、作用域、当前归属与游标翻页 |
 | `backend/tests/api.test.ts` | 业务系统和项目接收、密钥保险箱与资源恢复、source-tool 资源就绪后的 UnitRun 恢复、资产限量与归档排序、对话入队及取消、SSE 分页回放与跨进程写入 |
-| `backend/tests/prompt-catalog.test.ts` | 界面和提示词语言独立设置、九语角色与项目条件、历史边界、用户文本不重复展开及按需技能入口 |
+| `backend/tests/prompt-catalog.test.ts` | 界面和提示词语言独立设置、九语模板完整性、兼容输出、角色与项目条件、历史边界、用户文本不重复展开及按需技能入口 |
 | `backend/tests/storage-providers.test.ts` | 默认本地 provider 选择、远程生产状态的同步 `createApp` 拒绝、OpenBao KV/Transit HTTP 边界、S3 凭据错误、幂等读写与回滚删除、同步生产状态 provider 注入兼容，以及本地应用 provider 状态投影 |
 | `backend/tests/storage-bun-sql.test.ts` | Bun 原生 SQLite/PostgreSQL/MySQL 连接池、Promise-only 异步数据库边界、异步事务、占位符转换、MySQL 保留标识符转义、迁移、provider fail-closed，以及异步工厂不构造同步 CLI SQL provider 的静态门禁 |
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务。覆盖厂长开单的可信来源、终态事件绑定和两个连接恢复同一封结果 |
@@ -71,8 +71,8 @@
 | `backend/tests/constitution-action.test.ts` | 同步和异步 Constitution 修改申请卡片、结构化选项和治理边界，不直接写入 Registry |
 | `backend/tests/constitution-governance.test.ts` | 核对默认正文、修改方案与完整草案的厂长对话、发起人、原子签批、生效基线及历史记录迁移 |
 | `backend/tests/factory-maintenance.test.ts` | 独立宿主日志、受管服务恢复、候选工作区路径限制与发布探针 |
-| `backend/tests/management-capabilities.test.ts` | 厂长邮箱、CLI 和 Web 的管理契约，双语帮助、示例、资源目录标识映射及轮次内参数、资源和重建诊断的语言一致性 |
-| `backend/tests/foreman-skill.test.ts` | 厂长专用技能、邮箱协议、请求助手、角色隔离，双语挂载文件与评测上下文逐文件一致 |
+| `backend/tests/management-capabilities.test.ts` | 厂长邮箱、CLI 和 Web 的管理契约，九语帮助、示例、资源目录标识映射及轮次内参数、资源和重建诊断的语言一致性 |
+| `backend/tests/foreman-skill.test.ts` | 厂长专用技能、邮箱协议、请求助手、角色隔离，九语挂载文件与评测上下文逐文件一致 |
 | `backend/tests/operator-configuration-preflight.test.ts` | 同步与异步服务在无运行时检测共享配置影响，派发受影响工位，核对修复结果 |
 | `backend/tests/operator-credential-delegation.test.ts` | 具名工位分配、端点及模型授权与撤销 |
 | `backend/tests/operator-faults.test.ts` | 故障去重、丢失通知补建、显式重试和产物验证 |
@@ -243,7 +243,7 @@
 
 工具策略回归和 Web 测试由完整校验分开运行。真实 SQL 兼容性、官方 Harness 会话与容器见证按所选环境单列结果。
 
-`backend/tests/web-runtime-settings.test.ts` 检查厂长时间线、事项回执、运行、业务包与交付状态的本地化。设置 `MAO_TEST_CHROME` 后还检查九语往返切换、提示词独立性、用户名称、实时调用与历史记录的状态，以及暂停和恢复时的说明。`frontend/tests/foreman-draft.test.ts` 核对引用类型与用户原文的显示。`frontend/tests/i18n.test.ts` 验证九语目录、插值和复数、原始内容与诊断标识，`backend/tests/business-recycle.test.ts` 将 README 语言列表与删除确认契约对照。
+`backend/tests/web-runtime-settings.test.ts` 检查厂长时间线、事项回执、运行、业务包与交付状态的本地化。设置 `MAO_TEST_CHROME` 后还检查九语往返切换、提示词独立性、浏览器授权弹窗标题、用户名称、实时调用与历史记录的状态，以及暂停和恢复时的说明。`frontend/tests/foreman-draft.test.ts` 核对引用类型与用户原文的显示。`frontend/tests/i18n.test.ts` 验证九语目录、插值和复数、原始内容与诊断标识，`backend/tests/business-recycle.test.ts` 将 README 语言列表与删除确认契约对照。
 
 `frontend/tests/action-messages.test.tsx` 验证事项卡片仅本地化类型、参数与模板全部匹配的平台通知和上传回执，保留用户原文。`frontend/tests/project-upload.test.tsx` 检查只有待处理的厂长上传卡提供本地项目选择，以及浏览器端的私密文件过滤、相对路径和答复内容。
 
