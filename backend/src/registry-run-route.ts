@@ -26,16 +26,25 @@ export async function readRegistryRunRoute(db: AsyncStateDatabase, lock = false)
   };
 }
 
-export async function verifyRegistryRunRoute(db: AsyncStateDatabase, pin: unknown): Promise<void> {
+export async function verifyRegistryRunRoute(db: AsyncStateDatabase, pin: unknown) {
   if (!pin || typeof pin !== "object" || !("registry_route" in pin)) return;
-  const binding = pin as { epoch?: unknown; registry_route?: Partial<RegistryRunRoute> };
+  const binding = pin as { epoch?: unknown; registry_route?: Partial<RegistryRunRoute>&{selectedCommit?:unknown} };
   if (!binding.registry_route || !binding.registry_route.active) throw staleRegistryRoute();
   const current = await readRegistryRunRoute(db, true);
   const expected = binding.registry_route;
+  const selected=expected.selectedCommit??binding.epoch;
   if (current.active !== expected.active || current.candidate !== expected.candidate || current.canaryPercent !== expected.canaryPercent
-      || (binding.epoch !== current.active && (current.canaryPercent === null || binding.epoch !== current.candidate))) {
+      || typeof selected!=="string" || typeof binding.epoch!=="string"
+      || (selected !== current.active && (current.canaryPercent === null || selected !== current.candidate))) {
     throw staleRegistryRoute();
   }
+  if(selected!==binding.epoch) {
+    const mapped=await db.query("SELECT s.epoch FROM async_registry_sources s JOIN registry_snapshots r ON r.epoch=s.epoch "+
+      "AND r.tree_digest=s.tree_digest AND r.payload_digest=s.payload_digest WHERE s.source_oid=? AND s.epoch=?")
+      .get(selected,binding.epoch);
+    if(!mapped)throw staleRegistryRoute();
+  }
+  return {commit:selected,channel:selected===current.active?"active" as const:"candidate" as const};
 }
 
 function staleRegistryRoute(): FactoryError {

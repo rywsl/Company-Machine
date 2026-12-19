@@ -15,6 +15,9 @@ export class AsyncRegistrySnapshots {
   constructor(private readonly db: AsyncStateDatabase, private readonly blob: BlobProvider) {}
 
   async init(): Promise<void> {
+    // A protected constitution can give the same source commit several
+    // effective epochs. Never substitute a live pointer for this mapping.
+    await this.db.exec("CREATE TABLE IF NOT EXISTS async_registry_sources (source_oid VARCHAR(64) NOT NULL,epoch VARCHAR(64) NOT NULL,tree_digest VARCHAR(71) NOT NULL,payload_digest VARCHAR(71) NOT NULL,PRIMARY KEY(source_oid,epoch))");
     if (this.db.dialect === "mysql") {
       await this.db.exec("CREATE TABLE IF NOT EXISTS registry_snapshots (epoch VARCHAR(255) PRIMARY KEY, tree_digest VARCHAR(255) NOT NULL, payload LONGTEXT NOT NULL, payload_digest VARCHAR(255) NOT NULL)");
       await this.db.exec("CREATE TABLE IF NOT EXISTS async_registry_files (epoch VARCHAR(255) PRIMARY KEY, files LONGTEXT NOT NULL)");
@@ -83,6 +86,9 @@ export class AsyncRegistrySnapshots {
       const stored = await db.query<FrozenRegistryRow>("SELECT tree_digest,payload,payload_digest FROM registry_snapshots WHERE epoch=?").get(snapshot.epoch);
       if (!stored) throw new FactoryError("EPOCH_NOT_FOUND", "无法登记 Registry 快照", { epoch: snapshot.epoch });
       restoreRegistrySnapshot(snapshot.epoch, stored, tree.digest);
+      if(commit&&authority)await db.query(insertIgnore(db.dialect??"sqlite","async_registry_sources",
+        ["source_oid","epoch","tree_digest","payload_digest"],["source_oid","epoch"]))
+        .run(commit,snapshot.epoch,stored.tree_digest,stored.payload_digest);
       await db.query(insertIgnore(db.dialect ?? "sqlite", "async_registry_files", ["epoch", "files"], ["epoch"]))
         .run(snapshot.epoch, canonicalJson(tree.entries));
     });

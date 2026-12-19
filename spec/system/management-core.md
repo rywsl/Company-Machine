@@ -14,6 +14,8 @@
 - 实现：`backend/src/db.ts#SqliteStore`
 - 实现：`backend/src/server.ts#createApp`
 - 实现：`backend/src/async-kernel.ts#AsyncBusinessKernel`
+- 实现：`backend/src/registry-run-route.ts#verifyRegistryRunRoute`
+- 实现：`backend/src/legacy/async-registry-snapshots.ts#AsyncRegistrySnapshots`
 - 实现：`backend/src/management-command.ts#lockResources`
 - 实现：`backend/src/management-command.ts#writeTransaction`
 - 实现：`backend/src/management-resources.ts#ResourceManager`
@@ -46,6 +48,8 @@
 
 两个 HTTP 入口都在新建业务运行前移除客户端提供的 `kernel`、`registry_route` 和 `legacy_run_id`。只有服务端根据已配置的业务核验后才可以绑定 Registry。
 
+受治理的异步开单沿用既有灰度分桶。选中的 Git 提交与签名宪法生效后的快照 epoch 分开记录。开单事务锁定指针和灰度配置，校验提交归属。两者不同的情况下，必须存在冻结时保存的来源映射，且快照树和执行载荷摘要均匹配。旧请求重放保留原运行，新的过时请求返回 `REGISTRY_ROUTE_CHANGED`。
+
 只有管理员可通过 `GET /api/v1/lineage` 从 `resourceId` 追踪上游、下游或两个方向。默认查双向一层，`depth` 限 1 至 8，`limit` 默认 100、最大 256。各方向独立按层查找并防环，合计最多保留 512 条不同关系。同一设备的其他工作不属于当前运行的来源。返回的 `nextCursor` 供下一页使用，遍历结果变化后拒绝旧游标。`boundary` 指示深度或总数截断，存在后续页或截断时 `truncated` 为真。
 
 新运行从当前业务可见的物料和受托上游输入解析真实记录 ID。Machine 登记产物时同时记录已核验的输入引用和登记文件摘要。有结果的已完成分配可追溯到任务，失败尝试不能作为完成凭证。历史缺少证据的关联不以当前配置补写。
@@ -67,6 +71,7 @@ HA 的写端指纹以 `writer:` 为前缀保存在 `management_fences`，和普�
 ## 7. 验收测试
 
 - 验收：`backend/tests/business-runtime.test.ts#pins a BusinessRun to the validated MAO kernel snapshot`
+- 验收：`backend/tests/async-kernel.test.ts#selects the governed canary and fires the active Registry triggers once`
 
 - 验收：`backend/tests/production-releases.test.ts#both lineage APIs page directed paths, stop at shared hosts and bound cycles without inventing producers`
 - 验收：`backend/tests/production-releases.test.ts#a high fanout lineage query limits the whole walk across pages`

@@ -231,14 +231,17 @@ export class AsyncBusinessKernel {
     const { active, candidate, canaryPercent } = route;
     if (!active) throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
     const activeSnapshot = (authority ? undefined : await snapshots.readFrozen(active)) ?? await snapshots.capture(registry, active, authority);
-    if (!candidate || canaryPercent === null) return { ...pick(activeSnapshot), route };
+    const activeRoute={...route,selectedCommit:active};
+    if (!candidate || canaryPercent === null) return { ...pick(activeSnapshot), route:activeRoute };
     const lineKey = activeSnapshot.key("Line", line);
     if (Object.hasOwn(activeSnapshot.docs, lineKey)) {
       const selected = pick(activeSnapshot);
-      if (canaryBucket(`${lineKey}:${canonicalJson(selected.inputs)}`) >= canaryPercent) return { ...selected, route };
+      if (canaryBucket(`${lineKey}:${canonicalJson(selected.inputs)}`) >= canaryPercent) return { ...selected, route:activeRoute };
     }
     const candidateSnapshot = (authority ? undefined : await snapshots.readFrozen(candidate)) ?? await snapshots.capture(registry, candidate, authority);
-    return { ...pick(Object.hasOwn(candidateSnapshot.docs, lineKey) ? candidateSnapshot : activeSnapshot), route };
+    return Object.hasOwn(candidateSnapshot.docs,lineKey)
+      ? {...pick(candidateSnapshot),route:{...route,selectedCommit:candidate}}
+      : {...pick(activeSnapshot),route:activeRoute};
   }
 
   async execute(runId: string, unitRunId: string, signal?: AbortSignal, attemptId?: string): Promise<{ outputs: string[]; artifacts: KernelArtifact[]; legacyRunId: string }> {

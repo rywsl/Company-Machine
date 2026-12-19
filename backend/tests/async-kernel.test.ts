@@ -522,6 +522,28 @@ test("selects the governed canary and fires the active Registry triggers once", 
     expect(runs.filter(({ line, epoch, trigger }) => line === "Line:note-trigger@1" && epoch === active && trigger.bean === bean.id)).toHaveLength(1);
     expect(runs.filter(({ line, epoch, trigger }) => line === "Line:note-every@1" && epoch === active && trigger.on === "cron")).toHaveLength(1);
     expect(await database.query<{ seq: number }>("SELECT MIN(seq) AS seq FROM events WHERE run_id IS NOT NULL").get()).toEqual({ seq: 101 });
+    const oldAuthority=process.env.MAO_CONSTITUTION_AUTHORITY_DIR;
+    try {
+      const authority=join(root,"authority");
+      const {publicKey}=generateKeyPairSync("ed25519",{publicKeyEncoding:{type:"spki",format:"pem"},privateKeyEncoding:{type:"pkcs8",format:"pem"}});
+      initializeConstitutionAuthority(authority,publicKey);
+      process.env.MAO_CONSTITUTION_AUTHORITY_DIR=authority;
+      const signed=await kernel.pin(configured);
+      expect(signed?.epoch).toMatch(/^e-[a-f0-9]{16}$/);
+      expect(signed?.registry_route).toMatchObject({selectedCommit:active});
+      const admit=(pin:unknown)=>store.createBusinessRunResult({...runInput,metadata:{kernel:pin}});
+      expect((await admit(signed)).run.metadata.kernel).toMatchObject({epoch:signed?.epoch});
+      await database.query("UPDATE changesets SET state=?").run("canary");
+      const pending=await kernel.pin(configured);
+      expect(pending?.registry_route).toMatchObject({selectedCommit:candidate});
+      expect(pending?.epoch).not.toBe(signed?.epoch);
+      await expect(admit(signed)).rejects.toHaveProperty("code","REGISTRY_ROUTE_CHANGED");
+      await expect(admit({...pending,epoch:signed?.epoch})).rejects.toHaveProperty("code","REGISTRY_ROUTE_CHANGED");
+      expect((await admit(pending)).run.metadata.kernel).toMatchObject({epoch:pending?.epoch});
+    }finally{
+      if(oldAuthority===undefined)delete process.env.MAO_CONSTITUTION_AUTHORITY_DIR;
+      else process.env.MAO_CONSTITUTION_AUTHORITY_DIR=oldAuthority;
+    }
   } finally {
     await kernel?.close();
     await store.close();
