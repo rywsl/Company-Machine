@@ -1,6 +1,6 @@
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, randomUuid } from "./legacy/foundation";
-import { insertIgnore } from "./sql";
+import { insertIgnore, upsert } from "./sql";
 import type { AsyncStateDatabase as DB } from "./state-database";
 
 export const managementSchema = [
@@ -39,7 +39,7 @@ export const dbNow = async (db:DB) => {
 
 // Stable ordering also covers absent rows. An existing row alone cannot lock a new resource or a predicate.
 export async function lockResources(db:DB, keys:readonly string[]) {
-  const create = db.query(insertIgnore(db.dialect ?? "sqlite","management_fences",["lock_id","generation"],["lock_id"]));
+  const create = db.query(upsert(db.dialect ?? "sqlite","management_fences",["lock_id","generation"],["lock_id"],["lock_id"]));
   for (const key of [...new Set(keys.map(key=>fingerprint(key)))].sort()) {
     await create.run(key,0);
     await db.query("UPDATE management_fences SET generation=generation+1 WHERE lock_id=?").run(key);
@@ -126,15 +126,15 @@ export class CommandLedger {
       const active=await this.authority(db);
       await authorize?.(db);
       const now=await dbNow(db);
-      const requestInsert=insertIgnore(db.dialect??"sqlite","management_commands",
-        ["request_hash","intent_hash","input_hash","recorded_at"],["request_hash"]);
+      const requestInsert=upsert(db.dialect??"sqlite","management_commands",
+        ["request_hash","intent_hash","input_hash","recorded_at"],["request_hash"],["request_hash"]);
       await db.query(requestInsert).run(request,intentHash,inputHash,now);
-      const binding=await db.query("SELECT intent_hash,input_hash FROM management_commands WHERE request_hash=?"+lockSuffix(db)).get(request);
+      const binding=await db.query(`SELECT intent_hash,input_hash FROM management_commands WHERE request_hash=?${lockSuffix(db)}`).get(request);
       if (!binding || binding.intent_hash!==intentHash || binding.input_hash!==inputHash) rejectManagement("MANAGEMENT_REQUEST_REUSED");
-      const insert=insertIgnore(db.dialect??"sqlite","management_intents",
-        ["intent_hash","input_hash","scope_id","operation","actor_id","authority_epoch","evidence","recorded_at"],["intent_hash"]);
+      const insert=upsert(db.dialect??"sqlite","management_intents",
+        ["intent_hash","input_hash","scope_id","operation","actor_id","authority_epoch","evidence","recorded_at"],["intent_hash"],["intent_hash"]);
       await db.query(insert).run(intentHash,inputHash,scope,op,actor,active,"{}",now);
-      const prior=await db.query("SELECT input_hash,outcome FROM management_intents WHERE intent_hash=?"+lockSuffix(db)).get(intentHash);
+      const prior=await db.query(`SELECT input_hash,outcome FROM management_intents WHERE intent_hash=?${lockSuffix(db)}`).get(intentHash);
       if (!prior || prior.input_hash!==inputHash) rejectManagement("MANAGEMENT_INTENT_REUSED");
       if (prior.outcome!==null) return {result:JSON.parse(prior.outcome) as T,replay:true};
       const effects:string[]=[];
@@ -159,7 +159,7 @@ export class CommandLedger {
     return this.db.transaction(async db=>{
       const active=await this.authority(db);
       await authorize(db);
-      const item=await db.query("SELECT * FROM management_effects WHERE effect_id=?"+lockSuffix(db)).get(id);
+      const item=await db.query(`SELECT * FROM management_effects WHERE effect_id=?${lockSuffix(db)}`).get(id);
       if (!item || item.spec_hash!==fingerprint(spec.payload) || item.operation!==spec.kind || item.target_id!==spec.target)
         rejectManagement("MANAGEMENT_EFFECT_MISMATCH");
       if (item.state!=="authorized" || item.authority_epoch!==active) rejectManagement("MANAGEMENT_EFFECT_NOT_DISPATCHABLE");

@@ -22,14 +22,14 @@ export async function sendWebhook(ledgerSource:LedgerSource|undefined,request:ty
   const authorize=async(db:AsyncStateDatabase)=>{
     await lockResources(db,[target]);
     const row=await db.query(`SELECT d.claim_token,d.claim_until,w.target_url,w.secret_ref,w.auth_kind FROM deliveries d
-      JOIN delivery_webhooks w ON d.subscription_id=w.id WHERE d.id=? AND w.id=? AND d.status='delivering' AND w.enabled=1`+lockSuffix(db))
+      JOIN delivery_webhooks w ON d.subscription_id=w.id WHERE d.id=? AND w.id=? AND d.status='delivering' AND w.enabled=1${lockSuffix(db)}`)
       .get(id,subscription.id);
     if(!row||row.claim_token!==token||!(Date.parse(row.claim_until)>await dbNow(db))||row.target_url!==subscription.targetUrl||row.secret_ref!==subscription.secretRef||row.auth_kind!==subscription.authKind)
       rejectManagement("MANAGEMENT_WEBHOOK_REVOKED");
     init.signal?.throwIfAborted();
   };
   const {result}=await ledger.run({requestId:token,scope:target,operation:"delivery.dispatch",actor:"delivery",input:spec.payload},async ctx=>{
-    const prior=await ctx.db.query("SELECT state,spec_hash FROM management_effects WHERE operation='webhook' AND target_id=? AND state IN ('confirmed','uncertain','dispatching')"+lockSuffix(ctx.db)).all(target);
+    const prior=await ctx.db.query(`SELECT state,spec_hash FROM management_effects WHERE operation='webhook' AND target_id=? AND state IN ('confirmed','uncertain','dispatching')${lockSuffix(ctx.db)}`).all(target);
     if(prior.some(item=>item.state==="confirmed"&&item.spec_hash===fingerprint(spec.payload)))return {result:{id:"",confirmed:true}};
     if(prior.length)throw new DeliveryUncertain();
     return {result:{id:await ctx.effect(spec),confirmed:false}};

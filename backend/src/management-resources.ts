@@ -76,7 +76,7 @@ async function advance(db:DB,base:Version,head:string) {
 }
 async function assertSession(db:DB,id?:string) {
   if (id===undefined) return;
-  const session=await db.query("SELECT status,kind,business_system_id,project_id FROM foreman_conversations WHERE id=?"+lockSuffix(db)).get(requiredId(id,128));
+  const session=await db.query(`SELECT status,kind,business_system_id,project_id FROM foreman_conversations WHERE id=?${lockSuffix(db)}`).get(requiredId(id,128));
   if (!session || session.status!=="active" || session.kind!=="chat" || session.business_system_id || session.project_id) rejectManagement("FOREMAN_SESSION_NOT_AVAILABLE");
 }
 async function readVersions(db:DB,ids:string[]) {
