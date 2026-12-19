@@ -36,6 +36,7 @@ export function HostBindings({ locale, host, hosts, spaces, reload }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [version, setVersion] = useState(0);
+  const [checks,setChecks]=useState<Record<string,string>>({});
   const writable = host.state !== "revoked" && host.state !== "pending";
   useEffect(() => {
     if (!open) return;
@@ -64,6 +65,13 @@ export function HostBindings({ locale, host, hosts, spaces, reload }: {
     catch (e) { setError(e instanceof Error ? e.message : tr(locale,"本地服务请求失败")); }
     finally { setBusy(false); setVersion(n => n + 1); }
   };
+  const checkBinding=(binding:Binding)=>apply(async()=>{
+    const {resourceId,version,scope}=binding;
+    const result=await post<{oid?:string|null;state?:string}>(endpoint+"/"+encodeURIComponent(resourceId)+"/check",
+      {requestId:crypto.randomUUID(),scope,expectedVersion:version});
+    const observation=result.oid??tr(locale,result.state==="verified"?"就绪":result.state==="missing"?"不可用":"未知");
+    setChecks(values=>({...values,[resourceId+"@"+version]:observation}));
+  });
   const mine = bindings.filter(entry => entry.hostId === host.hostId);
   const accounts = mine.filter(b => (b.kind === "account" || b.kind === "browser") && !b.revoked && b.expiresAt > Date.now());
   const targets = hosts.filter(row => row.hostId !== host.hostId && row.state === "ready");
@@ -77,6 +85,10 @@ export function HostBindings({ locale, host, hosts, spaces, reload }: {
         <strong>{binding.resourceId}</strong> · {binding.scope} · {binding.action} × {binding.limit}
         <div className="session-actions">
           {binding.revoked ? tr(locale,"已撤销") : tr(locale,"有效期至 {0}",new Date(binding.expiresAt).toLocaleString(locale))}
+          {!binding.revoked && binding.expiresAt>Date.now() && (binding.kind==="git"||binding.kind==="browser") &&
+            <><button type="button" className="text-button" disabled={busy||host.state!=="ready"}
+              onClick={()=>void checkBinding(binding)}>{tr(locale,"查看")} · {tr(locale,"状态")}</button>
+              <output>{checks[binding.resourceId+"@"+binding.version]}</output></>}
           {!binding.revoked && <button type="button" className="text-button" disabled={busy}
             onClick={() => { if(window.confirm(tr(locale,"确认撤销资源 {0}？",binding.resourceId)))
               void apply(()=>post(endpoint+"/"+encodeURIComponent(binding.resourceId)+"/revoke",{expectedVersion:binding.version})); }}>
@@ -100,7 +112,8 @@ export function HostBindings({ locale, host, hosts, spaces, reload }: {
         }
         if (previous && !window.confirm(resourceId+" · "+host.name+" · "+scope+" · "+tr(locale,"保存绑定"))) return;
         void apply(()=>post(endpoint,{hostId:host.hostId,scope,kind,resourceId,expiresAt,limit:1,
-          action:kind==="service"||kind==="gpu"?"machine.call":String(form.get("action")).trim(),
+          action:kind==="service"||kind==="gpu"?"machine.call":kind==="git"?"git.read":kind==="browser"?"browser.check":
+            kind==="harness"?"harness.chat":kind==="directory"?"cas.snapshot":String(form.get("action")).trim(),
           deviceId:kind==="gpu"?form.get("gpu"):undefined,expectedVersion:previous?.version}));
       }}>
         <div className="config-grid">
@@ -123,7 +136,8 @@ export function HostBindings({ locale, host, hosts, spaces, reload }: {
           </label>
           {kind==="gpu"?<label className="config-field"><span>GPU</span><select name="gpu" required>
             {host.capability.gpus.map(g=><option key={g.id} value={g.id}>{g.id}</option>)}</select></label>:
-            kind!=="service" && <label className="config-field"><span>{tr(locale,"允许动作")}</span><input name="action" required /></label>}
+            kind!=="service" && <label className="config-field"><span>{tr(locale,"允许动作")}</span>
+              {kind==="account"?<input name="action" required />:<code>{{git:"git.read",browser:"browser.check",harness:"harness.chat",directory:"cas.snapshot"}[kind]}</code>}</label>}
           <label className="config-field"><span>{tr(locale,"到期时间")}</span><input name="expiresAt" type="datetime-local" required /></label>
         </div>
         <button className="secondary-button" type="submit" disabled={busy || !scope}>{tr(locale,"保存绑定")}</button>
