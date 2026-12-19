@@ -1150,9 +1150,9 @@ describe("Bun business execution loop", () => {
       expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
       expect(app.store.getMachineAttempt(machineRun.id)).toMatchObject({ attempt: 2, status: "completed" });
     } finally {
-      app.stop();
-      await rm(root, { recursive: true, force: true });
-      await rm(sourceRoot, { recursive: true, force: true });
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+      await rm(sourceRoot, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 
