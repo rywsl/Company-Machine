@@ -59,6 +59,10 @@
 - 实现：`backend/src/production-releases.ts#promoteProductionRelease`
 - 实现：`backend/src/production-releases.ts#publicationWrites`
 - 实现：`backend/src/production-releases.ts#releaseInputDigest`
+- 实现：`backend/src/production-coordination.ts#observeProduction`
+- 实现：`backend/src/production-coordination.ts#graphGuard`
+- 实现：`backend/src/production-coordination.ts#submitGraphCompetition`
+- 实现：`backend/src/management-resources.ts#productionCompetition`
 - 实现：`backend/src/production-lineage.ts#decodePinnedMachine`
 - 实现：`backend/src/production-lineage.ts#recordExecutionHistory`
 - 实现：`backend/src/business-graph-authority.ts#graphBaseline`
@@ -69,6 +73,8 @@
 - 实现：`backend/src/async-db.ts#answerForemanQuestion`
 
 ## 3. 接口
+
+具名厂长会话通过 `business.architecture` 读取架构和普通图的基线，或通过有效的架构预检建立基线。服务端按会话与业务保存架构版本、图摘要、发布编号和生产资源摘要。提交 `business.graph` 时检查原领取权以及最近读取的版本，缺少读取记录或伪造版本直接返回 `BUSINESS_GRAPH_READ_REQUIRED`。已确认的图、架构和依赖竞争保留脱敏候选，返回 `BUSINESS_GRAPH_COMPETITION` 及案件编号。同一业务共用独立裁决会话。异步邮箱在原事务内保存候选、案件和回执，提交后才唤醒裁决。裁决只记录拟采用的候选，不能直接推进生产版本、修改权限或省略原有校验。
 
 厂长随生产单元版本维护 `design`，记录分工与取舍、异常与恢复边界、验证方式和本次变更。四项各为 1 至 2048 字符。旧版本缺失时预检给出 `UNIT_DESIGN_MISSING`，诊断仍可从当次冻结契约读取职责、自动化依据、输入输出与绑定。设计摘要的指纹与交付验收摘要独立，诊断不把运行参数或自定义元数据带入设计说明。
 
@@ -160,6 +166,9 @@
 未确认的输入变化返回 `GRAPH_SHADOW_FAILED`。试图直接更新已声明样本的图时返回 `GRAPH_OFFLINE_SHADOW_REQUIRED`。同一邮箱请求编号改换参数时应报告冲突。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/production-setup.test.ts#named Foreman graph writes retain competing proposals and revalidate catalog changes on both stores`
+- 验收：`backend/tests/production-setup.test.ts#async named Foreman stores a rejected graph and its review in the original mailbox transaction`
 
 - 验收：`backend/tests/production-architecture.test.ts#unit design is frozen per release independently of delivery and excludes runtime values`
 

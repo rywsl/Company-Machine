@@ -171,14 +171,14 @@ export class CommandLedger {
   }
 
   async run<T>(command:Command, work:(ctx:CommandContext)=>Promise<Decision<T>>,
-    authorize?:(tx:DB)=>Promise<void>):Promise<{result:T;replay:boolean}> {
+    authorize?:(tx:DB)=>Promise<void>,transaction?:DB):Promise<{result:T;replay:boolean}> {
     await this.open();
     const scope=requiredId(command.scope), op=requiredId(command.operation,80);
     const actor=requiredId(command.actor);
     const request=fingerprint([scope,requiredId(command.requestId)]);
     const intentHash=fingerprint([scope,op,requiredId(command.intentId??command.requestId)]);
     const inputHash=fingerprint([scope,op,command.input]);
-    return writeTransaction(this.db,async db=>{
+    const apply=async(db:DB)=>{
       const active=await this.authority(db);
       await authorize?.(db);
       const now=await dbNow(db);
@@ -207,7 +207,8 @@ export class CommandLedger {
       const receipt=canonicalJson(decision.result);
       await db.query("UPDATE management_intents SET evidence=?,outcome=? WHERE intent_hash=?").run(evidence,receipt,intentHash);
       return {result:decision.result,replay:false};
-    });
+    };
+    return transaction ? apply(transaction) : writeTransaction(this.db,apply);
   }
 
   async claimEffect(id:string,spec:EffectSpec,authorize:(db:DB)=>Promise<void>,ttl=60_000,transaction?:DB):Promise<EffectClaim> {

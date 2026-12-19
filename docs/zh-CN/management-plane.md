@@ -41,6 +41,10 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 
 ## 运行版本与血缘
 
+在具名厂长会话中修改业务图前，请先让当前会话读取 `business.architecture` 或预检架构。普通图使用 `graphBaseRevision`，生产架构使用 `baseRevision`。若缺少读取记录或填写了其他会话的不同版本，系统会要求重新读取。
+
+如果其他会话已改变业务图或依赖的 Machine、技能、资源授权等，系统会保留脱敏的候选并返回案件编号。请在独立裁决会话查看候选。选择采用后需要基于最新业务重新核验并提交，生产运行仍使用原来已发布的版本。
+
 通过 `GET /api/v1/releases?businessId=业务编号` 查看新运行的图版本、工位配置摘要、运行时修订和生产契约。该清单记录创建运行时的事实。未设置的修订显示为空，历史运行没有清单时不进行推定。
 通过 `GET /api/v1/lineage?resourceId=run:运行编号` 查询直接关联。使用返回的 source_id 或 target_id 继续追踪。可按 project、business、artifact、unit-run、task、allocation、host 或 node 前缀查询。
 

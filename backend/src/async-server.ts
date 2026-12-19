@@ -2,6 +2,7 @@ import { readOperatorPrograms } from "./operator-program";
 import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
+import { graphGuard, graphReadRequired, observeProduction, submitGraphCompetition } from "./production-coordination";
 import { productionArgumentError } from "./production-arguments";
 import { renderPrompt } from "./prompt-library";
 import { readAssetFilter, readRunWindow, runStatusQuery } from "./web-windows";
@@ -2309,8 +2310,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response({ unit: updated, script: updated.metadata.script });
       }
       const setupScope = foremanMailboxBindingScope(request);
+      const graphOwner=setupScope?.graphOwner;
       const applySetup = async (action: SetupRequest["action"], systemId: string, input: Record<string, unknown>) => {
-        const plan = await business.applyProductionSetup({ action, systemId, input, projectId: setupScope?.projectId, inboxId: setupScope?.inboxId });
+        const guard=graphOwner&&action==="graph"?await graphGuard(business,graphOwner,systemId,input.expectedRevision,true):undefined;
+        if(graphOwner&&action==="graph"&&!guard)return response(graphReadRequired,409);
+        const plan = await business.applyProductionSetup({ action, systemId, guard,
+          input:guard?{...input,expectedRevision:guard.read.architecture}:input,projectId: setupScope?.projectId, inboxId: setupScope?.inboxId });
+        if(guard && plan.body.code==="BUSINESS_ARCHITECTURE_REVISION_CONFLICT")
+          return response(await submitGraphCompetition((await management.start()).resources,systemId,guard,"architecture",input.architecture,mailboxTransaction),202);
+        if(graphOwner&&action==="validate"&&plan.body.valid===true)
+          await observeProduction(business,graphOwner,systemId,plan.body.baseRevision);
         if (plan.status === 202 && typeof plan.body.reviewId === "string" && !plan.body.idempotent) {
           const reviewId = plan.body.reviewId;
           const start = () => dispatch("foreman", reviewId, baseStore, dispatchers);
@@ -2339,7 +2348,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!system) return response({ error: "business system was not found" }, 404);
         const architecture = readBusinessArchitecture(system);
         const units = await business.listBusinessUnits(systemId);
-        if (setupScope) return response(setupRead(system, units, setupScope.projectId));
+        if (setupScope) {
+          const view=setupRead(system,units,setupScope.projectId);
+          if(!graphOwner)return response(view);
+          await management.start();
+          const read=await observeProduction(business,graphOwner,systemId,view.baseRevision);
+          return read?response({...view,graphBaseRevision:read.graph}):response(graphReadRequired,409);
+        }
         const scope = await systemScope(systemId);
         const visibleUnits = scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)));
         const visibleUnitIds = scope.whole ? undefined : new Set(visibleUnits.map((unit) => unit.id));
@@ -2526,7 +2541,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const graph = input.graph && typeof input.graph === "object" ? input.graph as Record<string, unknown> : input;
         const graphError = validateAsyncGraph(graph);
         if (graphError) return response({ error: graphError }, 400);
-        const result = await business.changeGraphRelease(systemId, { kind: "apply", expectedRevision: input.expectedRevision, graph });
+        const guard=graphOwner?await graphGuard(business,graphOwner,systemId,input.expectedRevision,false):undefined;
+        if(graphOwner&&!guard)return response(graphReadRequired,409);
+        const result = await business.changeGraphRelease(systemId, { kind: "apply",guard,expectedRevision:guard?.read.graph??input.expectedRevision,
+          graph });
+        if(guard&&result.error==="stale")
+          return response(await submitGraphCompetition((await management.start()).resources,systemId,guard,"graph",graph,mailboxTransaction),202);
         if (result.error === "architecture") return response(architectureGraphConflict, 409);
         if (result.error === "stale") return response(staleGraphConflict, 409);
         if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行，请使用图版本发布入口" }, 409);

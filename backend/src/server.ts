@@ -2,6 +2,7 @@ import { readOperatorPrograms } from "./operator-program";
 import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
+import { graphGuard, graphReadRequired, observeProduction, submitGraphCompetition } from "./production-coordination";
 import { productionArgumentError } from "./production-arguments";
 import { readAssetFilter, readRunWindow, runStatusQuery, type AssetFilter } from "./web-windows";
 import { hasAssetContent, webAssetContent } from "./web-asset-content";
@@ -795,6 +796,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   };
   const operator = new OperatorCoordinator({
+    ...delegatedHarness(()=>management.execution()),
     factoryRoot: storageRoot,
     skills: operatorSkills,
     scriptProvider: () => runtime as ContainerProvider,
@@ -1636,8 +1638,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response({ error: "business system or graph release was not found" }, 404);
     }
     const setupScope = foremanMailboxBindingScope(request);
-    const applySetup = (action: SetupRequest["action"], systemId: string, input: Record<string, unknown>) => {
-      const plan = store.applyProductionSetup({ action, systemId, input, projectId: setupScope?.projectId, inboxId: setupScope?.inboxId });
+    const graphOwner=setupScope?.graphOwner;
+    const applySetup = async (action: SetupRequest["action"], systemId: string, input: Record<string, unknown>) => {
+      const guard=graphOwner&&action==="graph"?await graphGuard(store,graphOwner,systemId,input.expectedRevision,true):undefined;
+      if(graphOwner&&action==="graph"&&!guard)return response(graphReadRequired,409);
+      const plan = store.applyProductionSetup({ action, systemId, guard,
+        input:guard?{...input,expectedRevision:guard.read.architecture}:input,projectId: setupScope?.projectId, inboxId: setupScope?.inboxId });
+      if(guard && plan.body.code==="BUSINESS_ARCHITECTURE_REVISION_CONFLICT")
+        return response(await submitGraphCompetition((await management.start()).resources,systemId,guard,"architecture",input.architecture),202);
+      if(graphOwner&&action==="validate"&&plan.body.valid===true)
+        await observeProduction(store,graphOwner,systemId,plan.body.baseRevision);
       if (plan.event) events.notifyCommitted(plan.event);
       if (plan.status === 202 && typeof plan.body.reviewId === "string" && !plan.body.idempotent) dispatchForemanIfConfigured(plan.body.reviewId);
       if (action === "ensure" && typeof plan.body.unitId === "string") {
@@ -1662,7 +1672,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!system) return response({ error: "business system was not found" }, 404);
       const architecture = readBusinessArchitecture(system);
       const units = store.listBusinessUnits(systemId);
-      if (setupScope) return response(setupRead(system, units, setupScope.projectId));
+      if (setupScope) {
+        const view=setupRead(system,units,setupScope.projectId);
+        if(!graphOwner)return response(view);
+        await management.start();
+        const read=await observeProduction(store,graphOwner,systemId,view.baseRevision);
+        return read?response({...view,graphBaseRevision:read.graph}):response(graphReadRequired,409);
+      }
       const whole = !principal?.scoped || canAccessBusinessSystem(principal, store, systemId);
       const visibleUnits = whole ? units : units.filter((unit) => Boolean(unit.projectId && canAccessProject(principal, store, unit.projectId)));
       const visibleUnitIds = whole ? undefined : new Set(visibleUnits.map((unit) => unit.id));
@@ -1795,7 +1811,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!body.graph || typeof body.graph !== "object") return response({ error: "graph is required" }, 400);
       const graphError = validateBusinessGraph(store, graphMatch[1], body.graph);
       if (graphError) return response({ error: graphError }, 400);
-      const result = store.changeGraphRelease(graphMatch[1], { kind: "apply", expectedRevision: body.expectedRevision, graph: body.graph, updatedBy: body.by ?? "foreman", publicGraph: portableValue(body.graph) });
+      const guard=graphOwner?await graphGuard(store,graphOwner,graphMatch[1],body.expectedRevision,false):undefined;
+      if(graphOwner&&!guard)return response(graphReadRequired,409);
+      const result = store.changeGraphRelease(graphMatch[1], { kind: "apply",guard,expectedRevision:guard?.read.graph??body.expectedRevision,
+        graph: body.graph, updatedBy: body.by ?? "foreman", publicGraph: portableValue(body.graph) });
+      if(guard&&result.error==="stale")
+        return response(await submitGraphCompetition((await management.start()).resources,graphMatch[1],guard,"graph",body.graph),202);
       if (result.error === "architecture") return response(architectureGraphConflict, 409);
       if (result.error === "stale") return response(staleGraphConflict, 409);
       if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行，请使用图版本发布入口" }, 409);

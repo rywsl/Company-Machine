@@ -6,6 +6,7 @@ import { createApp } from "../src/server";
 import type { OfficialSpawn } from "../src/harness";
 import { createAsyncApp } from "../src/async-server";
 import { openForemanMailbox } from "../src/foreman-mailbox";
+import { createForemanConversation } from "../src/foreman-sessions";
 import { productionArguments } from "../src/production-arguments";
 import { architectureSchemaHelp, readBusinessArchitecture } from "../src/production-architecture";
 import { inspectDeliveryHistory } from "../src/production-history";
@@ -31,6 +32,127 @@ function unit(stageKey: string, primaryOperatorId: string, primaryMachineId: str
     automation: { preferredMode: "script", replacementMode: "script", replaceable: true, deterministicInput: true },
     retryBoundary: "unit", archivePolicy: "retain" };
 }
+
+test("named Foreman graph writes retain competing proposals and revalidate catalog changes on both stores",{timeout:45000},async()=>{
+  for(const mode of ["sync","async"]) {
+    const root=mkdtempSync(join(tmpdir(),"mao-graph-coordination-"));
+    const app=mode==="sync"?createApp({storageRoot:root,dbPath:":memory:",legacyPath:":memory:",dispatchWork:false}):
+      createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},dispatchers:{}});
+    const store=await app.store;
+    const mailboxes:ReturnType<typeof openForemanMailbox>[]=[];
+    const api=async(path:string,body?:object)=>{
+      const r=await app.fetch(new Request("http://localhost/api/v1/"+path,body?{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)}:{}));
+      return await r.json() as any;
+    };
+    try {
+      const systemId=(await store.createBusinessSystem({name:"Shared factory"})).id;
+      for(const kind of ["operator","machine"] as const)
+        await store.createBusinessUnit({businessSystemId:systemId,id:kind,name:kind,kind,status:"ready",metadata:{}});
+      const chat=async(name:string)=>{
+        const sessionId=await createForemanConversation(store.db,store.timestamp(),name,{businessSystemId:systemId});
+        const inboxId=(await store.enqueueForemanTalk({body:name,metadata:{foreman_session_id:sessionId,business_system_id:systemId}})).envelope.id;
+        const claimToken="test-"+name;
+        expect(await store.claimForemanMessage(inboxId,claimToken)).toBeTruthy();
+        const mailbox=openForemanMailbox({inboxId,systems:new Set([systemId]),projectSystem:()=>undefined,
+          graphOwner:{sessionId,claimToken},ownsClaim:()=>store.ownsForemanClaim(inboxId,claimToken),canWrite:()=>true},
+          async request=>app.fetch(request));
+        mailboxes.push(mailbox);
+        return {ask:client(mailbox.root),sessionId,mailbox};
+      };
+      const a=await chat("A"),b=await chat("B");
+      const graph=(label:string)=>({nodes:[{id:"operator",type:"operator",label}],edges:[],accountId:"NEVER-RETAIN",password:"NEVER-RETAIN"});
+      const submit=(label:string)=>b.ask("business.graph",{systemId,graph:graph(label)});
+      expect(await submit("no preview")).toMatchObject({ok:false,error:{code:"BUSINESS_GRAPH_READ_REQUIRED"}});
+      const observe=async()=>Promise.all([a,b].map(({ask})=>ask("business.architecture",{systemId})));
+      const [before,other]=await observe();
+      expect(before.result.graphBaseRevision).toBe(other.result.graphBaseRevision);
+      expect(await a.ask("business.graph",{systemId,graph:graph("accepted")})).toMatchObject({ok:true});
+      const first=(await store.listGraphReleases(systemId))!.activeReleaseId;
+      expect(first).toBeTruthy();
+      expect(await b.ask("business.graph",{systemId,expectedRevision:"invented",graph:graph("bad")})).toMatchObject({
+        ok:false,error:{code:"BUSINESS_GRAPH_READ_REQUIRED"}});
+      expect((await api("conflicts")).conflicts).toHaveLength(0);
+      const rejected=await submit("contender");
+      expect(rejected).toMatchObject({ok:false,error:{code:"BUSINESS_GRAPH_COMPETITION"}});
+      expect((await submit("contender")).error).toEqual(rejected.error);
+      expect(b.mailbox.operationCount).toBe(0);
+      const {candidate,conflictId}=rejected.error.detail;
+      const cases=(await api("conflicts")).conflicts;
+      expect(cases).toHaveLength(1);
+      expect(cases[0]).toMatchObject({id:conflictId,resourceId:"production:"+systemId,generation:1,candidates:[candidate],state:"open"});
+      expect(cases[0].sessionId).toStartWith("arb-");
+      expect((await store.getForemanMessage(cases[0].inboxId))?.status).toBe("queued");
+      const revision=await api("revisions/"+candidate+"?path=proposal.json");
+      expect(revision.files["proposal.json"]).toContain("contender");
+      expect(JSON.stringify([revision,cases])).not.toContain("NEVER-RETAIN");
+      expect(JSON.stringify((await store.db.query("SELECT * FROM management_intents").all()))).not.toContain("contender");
+      const resolve=async(id:string,selected:string)=>{
+        const {result}=await api("conflicts/"+id+"/claim",{requestId:"claim-"+id});
+        const decision=await api("conflicts/"+id+"/decide",{requestId:"adopt-"+id,expectedGeneration:result.generation,
+          token:result.token,candidate:selected,decision:"adopt"});
+        expect(decision.result).toMatchObject({state:"resolved",head:null});
+      };
+      await resolve(conflictId,candidate);
+      expect((await store.listGraphReleases(systemId))!.activeReleaseId).toBe(first);
+      const architecture=(name:string)=>({schemaVersion:"mao.business-architecture/1",revisionId:name,systemId,
+        units:[unit("one","operator","machine")],conversions:[],systemInputs:[],systemOutputs:[]});
+      const [,view]=await observe();
+      await store.updateBusinessUnitMetadata(systemId,"machine",{marker:"new-dependency"});
+      const moved=await b.ask("business.graph",{systemId,architecture:architecture("changed"),expectedRevision:view.result.baseRevision});
+      expect(moved).toMatchObject({ok:false,error:{code:"BUSINESS_GRAPH_COMPETITION"}});
+      expect((await store.listGraphReleases(systemId))!.activeReleaseId).toBe(first);
+      await resolve(moved.error.detail.conflictId,moved.error.detail.candidate);
+      await observe();
+      expect(await a.ask("business.graph",{systemId,architecture:architecture("winner")})).toMatchObject({ok:true});
+      expect(await b.ask("business.graph",{systemId,architecture:architecture("other")})).toMatchObject({
+        ok:false,error:{code:"BUSINESS_GRAPH_COMPETITION"}});
+      expect(readBusinessArchitecture((await store.getBusinessSystem(systemId))!)?.revisionId).toBe("winner");
+    } finally {
+      for(const mailbox of mailboxes){await mailbox.stop();mailbox.remove();}
+      await app.shutdown();rmSync(root,{recursive:true,force:true,maxRetries:3});
+    }
+  }
+});
+
+test("async named Foreman stores a rejected graph and its review in the original mailbox transaction",{timeout:25000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-graph-turn-"));
+  let run:(ask:ReturnType<typeof client>)=>Promise<void>;
+  let calls=0;
+  let failure:unknown;
+  const spawn:OfficialSpawn=async(_args,options)=>{
+    if(calls++===0)try{await run(client(options.foremanMailbox!));}catch(error){failure=error;}
+    return {stdout:new Response(JSON.stringify({type:"result",result:"checked"})+"\n").body!,kill(){}};
+  };
+  const app=createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},ensureRuntime:async()=>{},spawn});
+  try {
+    const store=await app.store;
+    await store.saveHarnessProfile({role:"foreman",runtime:"claude-code",model:"fixture",mode:"session",
+      baseUrl:"",image:"registry.example/foreman@sha256:"+"a".repeat(64)});
+    const systemId=(await store.createBusinessSystem({name:"Atomic graph"})).id;
+    await store.createBusinessUnit({id:"machine",kind:"machine",name:"Machine",metadata:{},status:"ready",businessSystemId:systemId});
+    const sessionId=await createForemanConversation(store.db,store.timestamp(),"Session",{businessSystemId:systemId});
+    const {envelope}=await store.enqueueForemanTalk({body:"Edit",metadata:{foreman_session_id:sessionId,business_system_id:systemId}});
+    run=async ask=>{
+      expect((await ask("business.architecture",{systemId})).ok).toBe(true);
+      await store.updateBusinessUnitMetadata(systemId,"machine",{dependency:"changed"});
+      const graph={nodes:[{id:"machine",type:"machine"}],edges:[]};
+      expect(await ask("business.graph",{systemId,graph})).toMatchObject({ok:false,error:{code:"BUSINESS_GRAPH_COMPETITION"}});
+    };
+    await app.recoverQueuedWork();
+    for(let i=0;i<700;i++){
+      if(["done","failed"].includes((await store.getForemanMessage(envelope.id))?.status??""))break;
+      await new Promise(resolve=>setTimeout(resolve,15));
+    }
+    if(failure)throw failure;
+    expect(await store.getForemanMessage(envelope.id)).toMatchObject({status:"done",businessStatus:"no_change"});
+    const [item]=await store.db.query("SELECT * FROM management_conflicts WHERE resource_id=?").all("production:"+systemId);
+    expect(item.session_id).toStartWith("arb-");
+    const [receipt]=await store.db.query("SELECT reply FROM foreman_mailbox_receipts WHERE message_id=?").all(envelope.id);
+    expect(JSON.parse(receipt.reply).result).toMatchObject({status:"conflict",conflictId:item.id,candidate:JSON.parse(item.candidates)[0]});
+    expect((await store.listGraphReleases(systemId))?.activeReleaseId).toBeNull();
+  } finally {await app.shutdown();rmSync(root,{recursive:true,force:true,maxRetries:3});}
+});
 
 test("Foreman can replace an intake placeholder but cannot republish a primary Machine without its required products", { timeout: 15000 }, async () => {
   for (const mode of ["sync", "async"]) {

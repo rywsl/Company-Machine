@@ -8,6 +8,7 @@ import type { AsyncStateDatabase as DB } from "./state-database";
 import type { BlobProvider } from "./providers";
 import { upsert } from "./sql";
 import { providerCatalog } from "./production-releases";
+import type { ReviewTransaction } from "./production-coordination";
 
 const definitions = [
   `CREATE TABLE IF NOT EXISTS management_revisions (
@@ -142,7 +143,13 @@ export class ResourceManager {
       rejectManagement("MANAGEMENT_DEPENDENCIES_INVALID");
     const dependencies=(input.dependencies??[]).map(resourceKey);
     return this.ledger.run({...input,operation:"workspace.create",actor:admin,scope:target,
-      input:{target,dependencies,session:input.sessionId??null}},async ({db,now})=>{
+      input:{target,dependencies,session:input.sessionId??null}},ctx=>this.openWorkspace(ctx,target,dependencies,input.sessionId),
+      db=>assertSession(db,input.sessionId,[target,...dependencies]));
+  }
+
+  /** Git imports use the same locked baseline and dependency snapshot as an interactive checkout. */
+  async openWorkspace({db,now}:CommandContext,resourceId:string,dependencies:string[]=[],sessionId?:string) {
+      const target=resourceKey(resourceId);
       const derived=this.options.businessCatalog?await implicitReads(db,[target,...dependencies]):[];
       await lockResources(db,[target,...dependencies,...derived]);
       const baseline=await version(db,target,true);
@@ -151,9 +158,8 @@ export class ResourceManager {
       const reads=await this.readVersions(db,[...derived,...dependencies,...previous.map(r=>r.resourceId)].filter(id=>id!==target));
       const id=randomUuid();
       await db.query("INSERT INTO management_workspaces(id,resource_id,base_id,base_generation,reads_json,session_id,draft_id,created_at) VALUES (?,?,?,?,?,?,NULL,?)")
-        .run(id,target,baseline.head,baseline.generation,canonicalJson(reads),input.sessionId??null,now);
+        .run(id,target,baseline.head,baseline.generation,canonicalJson(reads),sessionId??null,now);
       return {result:{workspaceId:id,baseline,reads,draft:null},evidence:{reads:[baseline,...reads]}};
-    },db=>assertSession(db,input.sessionId,[target,...dependencies]));
   }
 
   async write(input:Write) {
@@ -240,6 +246,7 @@ export class ResourceManager {
         +"通过 conflict.resolve {expectedGeneration,decision,reason,candidate?} 在现有权限和预算内直接裁决。"
         +"版本变更可选 retain、adopt、revise、escalate，执行资源可选 prioritize、escalate。仅 adopt 和 prioritize 携带 candidate。"
         +(target.startsWith("git-ref:")?"Git 远端分支竞争仅允许 retain、revise 或 escalate。结案后需要重新授权并核对远端才能推送。":"")
+        +(target.startsWith("production:")?"生产变更采用候选只确认拟议方案。必须重新读取业务、检查依赖并通过原有审批、回放和发布验证，不能直接改变生产。":"")
         +"证据不足、需要原有审批或超出权限时用 escalate 转人工。仅需提出建议时用 conflict.recommend，参数相同。不得增加授权或预算。",
       metadata:{kind:"conflict_review",foreman_session_id:session,conflict_id:id,resource_id:target}
     })).envelope.id:null;
@@ -251,6 +258,38 @@ export class ResourceManager {
     await db.query(`INSERT INTO management_conflicts(id,resource_id,session_id,generation,baseline,candidates,state,inbox_id,updated_at)
       VALUES(?,?,?,1,?,?,'open',?,?)`).run(id,target,session,canonicalJson(snapshot),next,inboxId,now);
     return {id,inboxId};
+  }
+
+  async productionCompetition(change:{systemId:string;operation:"architecture"|"graph"|"publish"|"rollback";
+    sessionId?:string;request:string;proposal:unknown;read:Record<string,unknown>},
+    authorize:(db:DB)=>Promise<void>,transaction?:ReviewTransaction) {
+    await this.open();
+    const {systemId,operation,read,request,sessionId,proposal}=change;
+    const target="production:"+requiredId(systemId,128);
+    const catalogId="catalog:"+systemId;
+    const actor=sessionId?"foreman":admin;
+    const document={systemId,operation,read,proposal};
+    const tree=await writeResourceTree(this.blob,new Map([["proposal.json",new TextEncoder().encode(canonicalJson(document))]]));
+    const input={tree,sessionId:sessionId??null};
+    const result=await this.ledger.run({actor,scope:target,operation:"production.competition",
+      requestId:request,intentId:fingerprint(input),input},async({db,now,intentHash})=>{
+      await lockResources(db,[target,catalogId]);
+      const observed=await this.readVersions(db,[catalogId]);
+      if(!observed[0].head)failMissing();
+      const candidate=randomUuid();
+      await db.query(`INSERT INTO management_revisions(revision_id,resource_id,tree_digest,parents,inputs,actor_id,session_id,intent_hash,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(candidate,target,tree,"[]",canonicalJson(observed),actor,sessionId??null,intentHash,now);
+      await recordLineage(db,"business:"+systemId,candidate,"proposed");
+      const item=await this.newConflict(db,target,[candidate],observed,now);
+      return {result:{conflictId:item.id,candidate,inboxId:item.inboxId},evidence:{readSet:read,observed,writeSet:[target]}};
+    },authorize,transaction?.store.db);
+    const {conflictId,candidate,inboxId}=result.result;
+    if(!result.replay&&inboxId) {
+      const notify=()=>this.options.notify?.(inboxId);
+      if(transaction)transaction.afterCommit.push(notify);
+      else notify();
+    }
+    return {status:"conflict",conflictId,candidate};
   }
 
   /** Preserve the two ref observations for review. No remote URL, login or
@@ -376,7 +415,12 @@ export class ResourceManager {
         if(action==="prioritize" || resourceId.startsWith("git-ref:") && !["retain","revise","escalate"].includes(action))
           rejectManagement("MANAGEMENT_DECISION_INVALID");
         head=actual.head;
-        if(action==="adopt"||action==="merge") {
+        if(resourceId.startsWith("production:")) {
+          // A production decision records a preferred proposal only. It may
+          // not advance a release, rotate a binding, or mutate a live graph.
+          if(action==="merge")rejectManagement("MANAGEMENT_DECISION_INVALID");
+          if(action==="adopt")await revision(db,candidate!,resourceId);
+        } else if(action==="adopt"||action==="merge") {
           let selected=await revision(db,candidate!,resourceId);
           if(actor==="foreman") {
             // Only advance a submitted catalog revision. Publishing, changing policy, granting access,

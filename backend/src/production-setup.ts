@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { GraphGuard } from "./production-coordination";
 import { randomUuid } from "./legacy/foundation";
 import type { BusinessSystem, BusinessUnit } from "./models";
 import { productionArgumentError } from "./production-arguments";
@@ -12,6 +13,7 @@ import {
 } from "./production-architecture";
 
 export type SetupRequest = {
+  guard?:GraphGuard;
   inboxId?: string;
   action: "ensure" | "validate" | "declare" | "graph" | "conversion";
   systemId: string;
@@ -249,7 +251,8 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
       { field: "architecture", help: setupSchemaHelp(systemId), nextAction: "business.architecture.validate" });
     candidate = parsed;
   }
-  if (action !== "validate" && (input.expectedRevision !== undefined ? input.expectedRevision !== baseRevision : action === "graph" && saved)) return stale();
+  const moved=action !== "validate" && (input.expectedRevision !== undefined ? input.expectedRevision !== baseRevision : action === "graph" && saved);
+  if (moved && !req.guard) return stale();
   const newUnits: BusinessUnit[] = [];
   for (const u of candidate.units) {
     const r = reservations.find(r => r.stage_key === u.stageKey || r.unit_id === u.primaryOperatorId);
@@ -277,6 +280,9 @@ export function planSetup(req: SetupRequest, system: BusinessSystem | undefined,
   if (action === "validate") return { status: 200, body: { baseRevision, valid: !validation.errors.length, ...validation, architecture: candidate, ...detail } };
   if (validation.errors.length) return fail("BUSINESS_ARCHITECTURE_INVALID", "架构校验失败", 400, { ...validation, ...detail });
   const idempotent = same(before, candidate);
+  // Authorized, well-formed changes alone can enter the production review
+  // queue. Identical replays and deterministic rejections do not need a case.
+  if (moved && !idempotent) return stale();
   const version = randomUuid();
   const revision = idempotent ? baseRevision : setupRevision({ ...system, metadata: { productionArchitecture: merged, productionSetupVersion: version } });
   const body = { id: systemId, systemId, baseRevision: revision, idempotent, unit, conversion, architecture: candidate, validation,

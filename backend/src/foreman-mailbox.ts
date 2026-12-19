@@ -43,7 +43,9 @@ export const foremanMailboxRunVerification = (request: Request) => runVerificati
 const harnessConfigurer = new WeakMap<Request, string>();
 export const foremanMailboxHarnessConfigurer = (request: Request) => harnessConfigurer.get(request);
 const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
-const bindingScopes = new WeakMap<Request, { projectId?: string; foremanProfileId?: string; inboxId?: string }>();
+type BindingScope = { projectId?: string; foremanProfileId?: string; inboxId?: string;
+  graphOwner?: {sessionId:string;claimToken:string;inboxId:string;requestId:string} };
+const bindingScopes = new WeakMap<Request, BindingScope>();
 const configurationTargets = new WeakMap<Request, ReadonlySet<string>>();
 export const foremanMailboxConfigurationTargets = (request: Request) => configurationTargets.get(request);
 const configurationFaultWrites = new Set(["business.bind", "business.credential.delegate", "business.credential.revoke", "platform.harness.configure"]);
@@ -70,7 +72,7 @@ export function foremanMailboxPermissionGrantScope(request: Request): { projectI
   return permissionGrantScopes.get(request);
 }
 
-export function foremanMailboxBindingScope(request: Request): { projectId?: string; foremanProfileId?: string; inboxId?: string } | undefined {
+export function foremanMailboxBindingScope(request: Request): BindingScope | undefined {
   return bindingScopes.get(request);
 }
 
@@ -130,6 +132,7 @@ export type ForemanMailboxMutation = (
 export type ForemanQuestionOption = { value: string; label: string };
 export type ForemanQuestion = { summary: string; detail?: string; input?: "project_upload"; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string; signalId?: string; requestId?: string };
 type Scope = {
+  graphOwner?: {sessionId:string;claimToken:string};
   arbitration?: ReturnType<typeof arbitrationMailbox>;
   inboxId: string;
   promptLocale?: PlatformLocale;
@@ -645,7 +648,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       return { method: "GET", path: path + "/conversions" };
     case "business.graph":
       if (object(args.architecture)) return { method: "POST", path: path + "/graph", body: { architecture: args.architecture, expectedRevision: args.expectedRevision, by: "foreman" } };
-      if (object(graph)) return { method: "POST", path: path + "/graph", body: { graph, by: "foreman" } };
+      if (object(graph)) return { method: "POST", path: path + "/graph", body: { graph, expectedRevision:args.expectedRevision, by: "foreman" } };
       return;
     case "business.bind":
       if (identifier(unitId) && text(harness) && (model == null || text(model)) && (args.profileId == null || validOperatorProfileId(args.profileId))) {
@@ -687,12 +690,14 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
 }
 
 function reported(op: string, value: unknown, scope: Scope): unknown {
+  if(op==="business.graph"&&object(value)&&value.status==="conflict"&&typeof value.conflictId==="string"
+    &&typeof value.candidate==="string")return {status:"conflict",conflictId:value.conflictId,candidate:value.candidate};
   if (setupOperations.has(op) && object(value) && (value.architecture || op === "business.operator.ensure")) {
     const { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, operatorReadiness, status, reviewId,
-      baseRevision, declared, architecture, validation, machineReadiness, productionUnits, valid, errors, warnings, field, fields, missingInputs,
+      baseRevision, graphBaseRevision, declared, architecture, validation, machineReadiness, productionUnits, valid, errors, warnings, field, fields, missingInputs,
       parameters, materialInputs, nextAction, hint, idempotent, unit, conversion, graph } = value;
     return { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, operatorReadiness, status, reviewId,
-      baseRevision, declared, architecture, validation, machineReadiness, productionUnits, valid, errors, warnings, field, fields, missingInputs,
+      baseRevision, graphBaseRevision, declared, architecture, validation, machineReadiness, productionUnits, valid, errors, warnings, field, fields, missingInputs,
       parameters, materialInputs, nextAction, hint, idempotent, unit, conversion, graph };
   }
   if (op === "business.run.parameters") {
@@ -1387,7 +1392,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
           if (setupOperations.has(op) || op === "business.run" || op === "business.run.rebuild" || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update"
             || op === "business.operator.skill.list" || op === "business.operator.skill.read") {
-            bindingScopes.set(businessRequest, { inboxId: scope.inboxId, projectId: scope.projectId, foremanProfileId: scope.foremanProfileId });
+            bindingScopes.set(businessRequest, { inboxId: scope.inboxId, projectId: scope.projectId, foremanProfileId: scope.foremanProfileId,
+              ...(scope.graphOwner && {graphOwner:{...scope.graphOwner,inboxId:scope.inboxId,requestId:id}}) });
           }
           if (scope.configurationTargetIds && (op === "platform.harness.configure" || op === "platform.harness.preview")) {
             configurationTargets.set(businessRequest, scope.configurationTargetIds);
@@ -1441,6 +1447,11 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         };
         if (read) return apply(services);
         const reply = await mutate(command, apply);
+        // The candidate receipt commits with the mailbox transaction. This is
+        // not a successful graph write and must not count as an applied change.
+        if (op==="business.graph"&&reply.ok&&object(reply.result)&&reply.result.status==="conflict")
+          return denied(id,"BUSINESS_GRAPH_COMPETITION","已保留候选并提交独立裁决，生产版本未变更。",
+            {conflictId:reply.result.conflictId,candidate:reply.result.candidate});
         if (reply.ok && op !== "business.operator.ensure"
           && !(setupOperations.has(op) && object(reply.result) && reply.result.idempotent)) operationCount++;
         return reply;

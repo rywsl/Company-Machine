@@ -409,6 +409,7 @@ export class ForemanCoordinator {
         }
         mailbox = openForemanMailbox({
           arbitration,
+          graphOwner: conversation?.startsWith("fs-") ? {sessionId:conversation,claimToken} : undefined,
           promptLocale: locale,
           inboxId: id, foremanProfileId: profile.id, systems: new Set(systems.map(({ id }) => id)), projectId, permissionSignal,
           experience: (!referencedSystemId || scopedSystem) && (!projectId || (project && project.businessSystemId === scopedSystem?.id))

@@ -131,7 +131,8 @@ export function arbitrationMailbox(owner: ArbitrationOwner, provider: Arbitratio
         candidate: typeof candidate === "string" ? candidate : null, reason: sanitizePortableText(redact(reason.trim())) };
       if (op === "conflict.resolve") {
         if (input.candidate && !inspected.has(input.candidate)) return failure("MANAGEMENT_CANDIDATE_UNREVIEWED");
-        if (item.resourceId.startsWith("git-ref:") && decision !== "escalate" && item.candidates.some(id=>!inspected.has(id)))
+        if ((item.resourceId.startsWith("git-ref:")||item.resourceId.startsWith("production:"))
+          && decision !== "escalate" && item.candidates.some(id=>!inspected.has(id)))
           return failure("MANAGEMENT_CANDIDATE_UNREVIEWED");
         const resolved = await resources.resolveAssigned(owner, item.id, {
           requestId: "foreman-" + id, expectedGeneration: item.generation, reason: input.reason,
