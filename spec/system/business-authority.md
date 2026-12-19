@@ -62,6 +62,7 @@
 - 实现：`backend/src/production-coordination.ts#observeProduction`
 - 实现：`backend/src/production-coordination.ts#graphGuard`
 - 实现：`backend/src/production-coordination.ts#submitGraphCompetition`
+- 实现：`backend/src/production-coordination.ts#reviewFrozenDraft`
 - 实现：`backend/src/management-resources.ts#productionCompetition`
 - 实现：`backend/src/production-lineage.ts#decodePinnedMachine`
 - 实现：`backend/src/production-lineage.ts#recordExecutionHistory`
@@ -195,6 +196,7 @@
 - 验收：`backend/tests/business-runtime.test.ts#dispatches a join once all predecessors complete in a historical frozen graph`
 - 验收：`backend/tests/business-graph-shadow.test.ts#async graph publishing records coverage and keeps replay out of the production queue`
 - 验收：`backend/tests/production-releases.test.ts#production publication and rollback fence graph and resources and preserve running versions on both stores`
+- 验收：`backend/tests/production-releases.test.ts#frozen publication conflicts preserve one sanitized draft across legacy and management requests`
 - 验收：`backend/tests/production-releases.test.ts#frozen Machine sources and failed attempts retain verified checkpoint and reconciliation lineage`
 - 验收：`backend/tests/web-contract.test.ts#local web graph releases publish, reject stale drafts, and roll back without changing prior runs`
 - 验收：`backend/tests/production-setup.test.ts#both stores bind runs to the declared architecture and reject stale graph editors`

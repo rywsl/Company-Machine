@@ -2,7 +2,7 @@ import { readOperatorPrograms } from "./operator-program";
 import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
-import { graphGuard, graphReadRequired, observeProduction, submitGraphCompetition } from "./production-coordination";
+import { graphGuard, graphReadRequired, observeProduction, reviewFrozenDraft, submitGraphCompetition } from "./production-coordination";
 import { productionArgumentError } from "./production-arguments";
 import { readAssetFilter, readRunWindow, runStatusQuery, type AssetFilter } from "./web-windows";
 import { hasAssetContent, webAssetContent } from "./web-asset-content";
@@ -1611,6 +1611,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           const expectedInputChanges = readBusinessGraphInputChanges((await readJson(request)).expectedInputChanges);
           if (!expectedInputChanges) return response({ code: "GRAPH_SHADOW_EXPECTATION_INVALID", message: "预期物料变化格式无效" }, 400);
           result = store.changeGraphRelease(systemId, { kind: "publish", id: releaseId, expectedInputChanges });
+          if(result.error==="stale"){
+            const owner=foremanMailboxBindingScope(request)?.graphOwner;
+            if(owner||(!foremanMailboxRequests.has(request)&&principal?.role==="admin")){
+              const review=await reviewFrozenDraft(store,(await management.start()).resources,systemId,releaseId,owner);
+              if(review)return owner?response(review,202):response({...staleGraphConflict,...review},409);
+            }
+          }
         } else {
           result = store.changeGraphRelease(systemId, { kind: "rollback", id: releaseId, expectedRevision: (await readJson(request)).expectedRevision });
         }

@@ -270,7 +270,8 @@ export class ResourceManager {
     const actor=sessionId?"foreman":admin;
     const document={systemId,operation,read,proposal};
     const tree=await writeResourceTree(this.blob,new Map([["proposal.json",new TextEncoder().encode(canonicalJson(document))]]));
-    const input={tree,sessionId:sessionId??null};
+    // A frozen proposal has one business identity across sessions and clients.
+    const input={tree};
     const result=await this.ledger.run({actor,scope:target,operation:"production.competition",
       requestId:request,intentId:fingerprint(input),input},async({db,now,intentHash})=>{
       await lockResources(db,[target,catalogId]);

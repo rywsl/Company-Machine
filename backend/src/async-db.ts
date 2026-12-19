@@ -51,7 +51,7 @@ import { asyncTableColumns, fenceAsyncWrites, readSnapshot, type WriteGuard, typ
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
 import { assertPublicationResources, checkPublicationAuthority, providerCatalog, previousPublication, publicationAuthority, publicationForRun, publicationWrites, type PublicationRequest } from "./production-releases";
 import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
-import { graphOwnerParams, graphOwnerQuery, pendingProduction, type GraphGuard } from "./production-coordination";
+import { graphOwnerParams, graphOwnerQuery, pendingProduction, pendingProductionReview, type GraphGuard } from "./production-coordination";
 import { acceptsConversation, activeConversation, conversationId, conversationKey, excludeConversationCards, foremanSessionsSchema, foremanSessionIndex, lockConversationTurn, pendingConversationScope, retiredQuestion, reviewScope, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { archivePublicationSchema } from "./archive-publications";
@@ -870,6 +870,8 @@ export class AsyncBusinessStore {
       const reservations = await db.query("SELECT * FROM production_operator_reservations WHERE business_system_id=?").all(systemId) as Reservation[];
       const safeInput = redactStoredValue(request.input) as Record<string, unknown>;
       const plan = planSetup({ ...request, input: safeInput }, system, units, reservations);
+      if(plan.architecture&&!request.guard&&await pendingProductionReview(db,systemId))
+        return {status:409,body:{code:"BUSINESS_GRAPH_COMPETITION"} as Record<string,unknown>,event:undefined};
       if (request.guard && system && plan.architecture) {
         const {owner,read}=request.guard;
         if (!await db.query(graphOwnerQuery).get(...graphOwnerParams(owner,systemId)))
@@ -1036,6 +1038,8 @@ export class AsyncBusinessStore {
       }
       if (action.kind === "rollback" && !prior?.published_at) return { error: "release" as const };
       const resources = await providerCatalog(db, systemId);
+      if((action.kind==="publish"||action.kind==="apply"&&!action.guard)&&await pendingProductionReview(db,systemId))
+        return {error:"stale" as const};
       if (action.kind==="apply"&&action.guard) {
         if (!await db.query(graphOwnerQuery).get(...graphOwnerParams(action.guard.owner,systemId)))
           throw new FactoryError("FOREMAN_CLAIM_INACTIVE","当前工单已失效");

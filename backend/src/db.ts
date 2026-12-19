@@ -1038,6 +1038,8 @@ export class SqliteStore {
       const reservations = db.query("SELECT * FROM production_operator_reservations WHERE business_system_id=?").all(systemId) as Reservation[];
       const safeInput = redactStoredValue(request.input) as Record<string, unknown>;
       const plan = planSetup({ ...request, input: safeInput }, system, units, reservations);
+      if(plan.architecture&&!request.guard&&hasTable(db,"management_conflicts")&&db.query(pendingProduction).get("production:"+systemId))
+        return {status:409,body:{code:"BUSINESS_GRAPH_COMPETITION"} as Record<string,unknown>,event:undefined};
       if (request.guard && system && plan.architecture) {
         const {owner,read}=request.guard;
         if (!db.query(graphOwnerQuery).get(...graphOwnerParams(owner,systemId)))
@@ -1184,6 +1186,8 @@ export class SqliteStore {
       }
       if (action.kind === "rollback" && !prior?.published_at) return { error: "release" as const };
       const resources = localCatalog(this.db, systemId);
+      if((action.kind==="publish"||action.kind==="apply"&&!action.guard)&&hasTable(this.db,"management_conflicts")
+        &&this.db.query(pendingProduction).get("production:"+systemId))return {error:"stale" as const};
       if (action.kind==="apply"&&action.guard) {
         if (!this.db.query(graphOwnerQuery).get(...graphOwnerParams(action.guard.owner,systemId)))
           throw new FactoryError("FOREMAN_CLAIM_INACTIVE","当前工单已失效");

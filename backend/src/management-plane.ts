@@ -10,6 +10,7 @@ import { CommandLedger, managementSchema, rejectManagement, requiredId } from ".
 import type { SqliteStore } from "./db";
 import type { AsyncBusinessStore } from "./async-db";
 import { productionReleases, promoteProductionRelease } from "./production-releases";
+import { reviewFrozenDraft } from "./production-coordination";
 import { recordExecutionHistory } from "./production-lineage";
 import { ResourceManager } from "./management-resources";
 import type { BlobProvider, SecretProvider } from "./providers";
@@ -116,7 +117,7 @@ export class ManagementPlane {
         rejectManagement("MANAGEMENT_HA_PROVIDERS_REQUIRED");
       const ledger=this.options.ledger?.()??new CommandLedger(db);
       const resources=new ResourceManager(ledger,blob,{businessCatalog:this.options.ledger?"provider":"local",notify,prioritize:(...args)=>plane.prioritize(...args)});
-      const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
+      const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,commands:ledger,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
         localCapacity:await configuredCapacity(env.MAO_NODE_CAPABILITIES),
         recordReceipt:recordExecutionHistory,recordProgress:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),
         onConflict:async(target,ids,tx)=>{
@@ -209,9 +210,18 @@ export class ManagementPlane {
       if(request.method==="POST") {
         const data=await payload(request);
         if(group==="releases"&&id&&(action==="publish"||action==="rollback")&&this.options.releaseStore) {
-          const result=await promoteProductionRelease(await this.options.releaseStore(),id,action,data,ledger);
-          if(result.error)return json({code:result.error,shadow:result.shadow},409);
-          return json(result);
+          const store=await this.options.releaseStore();
+          try {
+            const result=await promoteProductionRelease(store,id,action,data,ledger);
+            if(result.error)return json({code:result.error,shadow:result.shadow},409);
+            return json(result);
+          } catch(error) {
+            if(action==="publish"&&error instanceof FactoryError&&["GRAPH_RELEASE_STALE","PRODUCTION_RESOURCES_MOVED"].includes(error.code)) {
+              const conflict=await reviewFrozenDraft(store,resources,data.businessId,id);
+              if(conflict)return json({code:error.code,...conflict},409);
+            }
+            throw error;
+          }
         }
         if(group==="recovery"&&id&&(action==="claim"||action==="resolve"))
           return json(await resolveUnitRecovery(ledger,this.options.blob,id,action,data));

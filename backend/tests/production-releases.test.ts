@@ -93,6 +93,49 @@ test("production publication and rollback fence graph and resources and preserve
   }
 });
 
+test("frozen publication conflicts preserve one sanitized draft across legacy and management requests",async()=>{
+  for(const mode of ["sync","async"]) {
+    const root=mkdtempSync(join(tmpdir(),"mao-stale-publication-"));
+    const app=mode==="sync"?createApp({storageRoot:root,dbPath:":memory:",legacyPath:":memory:",dispatchWork:false}):
+      createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},dispatchers:{}});
+    try {
+      const store=await app.store;
+      const businessId=(await store.createBusinessSystem({name:"Review"})).id;
+      const unit=await store.createBusinessUnit({id:"operator",kind:"operator",name:"Worker",businessSystemId:businessId,
+        status:"ready",metadata:{}});
+      const api=async(path:string,data?:object)=>{
+        const r=await app.fetch(new Request("http://localhost/api/v1/"+path,data?{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(data)}:{}));
+        return {status:r.status,data:await r.json() as any};
+      };
+      const base="business-systems/"+businessId+"/graph/releases";
+      const graph=(label:string)=>({graph:{nodes:[{id:unit.id,type:"operator",label}],edges:[],accountId:"PRIVATE-ACCOUNT",
+        note:"Bearer synthetic-private-value"}});
+      const a=(await api(base,graph("A"))).data.id;
+      const b=(await api(base,graph("B"))).data.id;
+      const current=(await api("releases?businessId="+businessId)).data;
+      const command={businessId,requestId:"publish",expectedRevision:current.baseRevision,expectedResources:current.resourcesDigest};
+      expect((await api("releases/"+a+"/publish",{...command,requestId:"bad",expectedRevision:"invented"})).status).toBe(409);
+      expect((await api("conflicts")).data.conflicts).toHaveLength(0);
+      expect((await api("releases/"+a+"/publish",command)).status).toBe(200);
+      const conflict=await api("releases/"+b+"/publish",{...command,requestId:"another"});
+      expect(conflict).toMatchObject({status:409,data:{code:"GRAPH_RELEASE_STALE",status:"conflict"}});
+      const {conflictId,candidate}=conflict.data;
+      expect(await api(base+"/"+b+"/publish",{})).toMatchObject({status:409,data:{conflictId,candidate}});
+      expect((await api("conflicts")).data.conflicts).toMatchObject([{id:conflictId,candidates:[candidate],generation:1}]);
+      const proposal=JSON.parse((await api("revisions/"+candidate+"?path=proposal.json")).data.files["proposal.json"]);
+      expect(proposal).toMatchObject({operation:"publish",read:{draft:b},proposal:{nodes:[{label:"B"}]}});
+      expect(JSON.stringify(proposal)).not.toContain("PRIVATE-ACCOUNT");
+      expect(JSON.stringify(proposal)).not.toContain("synthetic-private-value");
+      const another=(await api(base,graph("C"))).data.id;
+      expect(await api(base+"/"+another+"/publish",{})).toMatchObject({status:409,data:{conflictId}});
+      expect((await api("conflicts")).data.conflicts[0].candidates).toHaveLength(2);
+      expect((await api("business-systems/"+businessId+"/graph",graph("D"))).status).toBe(409);
+      expect((await store.listGraphReleases(businessId))?.activeReleaseId).toBe(a);
+      expect((await store.listGraphReleases(businessId))?.items.find(row=>row.id===b)?.status).toBe("draft");
+    } finally {await app.shutdown();rmSync(root,{recursive:true,force:true,maxRetries:3});}
+  }
+});
+
 test("frozen Machine sources and failed attempts retain verified checkpoint and reconciliation lineage", async()=>{
   const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
   const store=await AsyncBusinessStore.open(db);
