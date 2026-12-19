@@ -1,0 +1,92 @@
+import {loadRepository,type Repository} from "./git-gateway";
+import type {Connection} from "./git-connections";
+import {branchName,gitOid} from "./git-projection";
+import {CommandLedger,fingerprint,lockResources,lockSuffix,rejectManagement,requiredId} from "./management-command";
+import type {AsyncStateDatabase as DB} from "./state-database";
+
+export type PushTransport={
+  observe:(branch:string)=>Promise<string|null>;
+  includes:(ancestor:string,commit:string)=>Promise<boolean>;
+  send:(branch:string,commit:string,expected:string|null)=>Promise<void>;
+};
+type Delivery={repo_id:string;connection_id:string;branch:string;target_oid:string;effect_id:string;destination_id:string|null;account_hash:string|null};
+
+function destination(connection:Connection,branch:string) {
+  const url=new URL(connection.url);
+  const path=url.pathname.replace(/\.git$/i,"");
+  const target=fingerprint([url.hostname,url.port || null,url.hostname==="github.com"?path.toLowerCase():path,branch]);
+  return {target,account:fingerprint([target,connection.account])};
+}
+
+async function delivery(db:DB,id:string,repoId:string,connection:Connection) {
+  const row=await db.query<Delivery>(`SELECT d.*,g.destination_id,g.account_hash FROM management_git_deliveries d
+    LEFT JOIN management_git_destinations g ON g.effect_id=d.effect_id WHERE d.effect_id=?`).get(id);
+  if(!row || row.repo_id!==repoId)rejectManagement("GIT_RESULT_UNKNOWN");
+  const key=destination(connection,row.branch);
+  if(row.account_hash ? row.account_hash!==key.account || row.destination_id!==key.target : row.connection_id!==connection.id)
+    rejectManagement("GIT_RESULT_UNKNOWN");
+  return row;
+}
+
+export async function deliverGitPush(ledger:CommandLedger,repo:Repository,connection:Connection,
+  operation:"push"|"reconcile",requestId:string,data:Record<string,unknown>,authorize:(db:DB)=>Promise<void>,transport:PushTransport) {
+  const db=ledger.db;
+  const cmd={actor:"administrator",scope:"git:"+repo.id,requestId};
+  if(operation==="reconcile") {
+    const item=await delivery(db,requiredId(data.effectId),repo.id,connection);
+    await authorize(db);
+    const actual=await transport.observe(item.branch);
+    if(actual!==item.target_oid)rejectManagement("GIT_RESULT_UNKNOWN");
+    return (await ledger.run({...cmd,operation:"git.reconcile",input:{effectId:item.effect_id,actual}},async ctx=>{
+      await delivery(ctx.db,item.effect_id,repo.id,connection);
+      const result=await ctx.db.query("UPDATE management_effects SET state='confirmed',result_ref=?,updated_at=? WHERE effect_id=? AND state='uncertain' AND operation='git.push'")
+        .run(actual,ctx.now,item.effect_id);
+      if(!result.changes)rejectManagement("MANAGEMENT_EFFECT_NOT_UNCERTAIN");
+      return {result:{effectId:item.effect_id,status:"confirmed",oid:actual}};
+    },authorize)).result;
+  }
+  const ref=branchName(data.branch??"main");
+  const id=repo.refs[ref];
+  const prior=data.expectedRemoteOid;
+  if(!id || id!==data.oid || !(prior===null || typeof prior==="string" && gitOid.test(prior)))rejectManagement("GIT_REF_INVALID");
+  const key=destination(connection,ref);
+  const spec={kind:"git.push",target:repo.id,payload:{...key,ref,id,prior}};
+  const receipt=await ledger.run({...cmd,operation:spec.kind,intentId:fingerprint(spec.payload),input:spec.payload},async ctx=>{
+    const effectId=await ctx.effect(spec);
+    await ctx.db.query("INSERT INTO management_git_deliveries(effect_id,repo_id,connection_id,branch,expected_oid,target_oid) VALUES(?,?,?,?,?,?)")
+      .run(effectId,repo.id,connection.id,ref,prior,id);
+    await ctx.db.query("INSERT INTO management_git_destinations(effect_id,destination_id,account_hash) VALUES(?,?,?)").run(effectId,key.target,key.account);
+    return {result:{effectId}};
+  },authorize);
+  const effectId=receipt.result.effectId;
+  if(receipt.replay) {
+    const effect=await db.query("SELECT state FROM management_effects WHERE effect_id=?").get(effectId);
+    if(effect?.state!=="authorized")return {effectId,status:effect?.state,replay:true};
+  }
+  await authorize(db);
+  const actual=await transport.observe(ref);
+  if(actual!==prior && actual!==id)rejectManagement("GIT_REF_MOVED");
+  if(actual && actual!==id && !await transport.includes(actual,id))rejectManagement("GIT_REF_MOVED");
+  const claim=await ledger.claimEffect(effectId,spec,async tx=>{
+    await authorize(tx);
+    const current=await loadRepository(tx,repo.id,true);
+    if(current.refs[ref]!==id)rejectManagement("GIT_REF_MOVED");
+    // A new login, account, local repository alias or content ID cannot bypass an uncertain push on this destination.
+    await lockResources(tx,["git-branch:"+key.target]);
+    const pending=await tx.query(`SELECT e.effect_id FROM management_effects e JOIN management_git_deliveries d ON d.effect_id=e.effect_id
+      WHERE e.effect_id<>? AND e.state IN ('dispatching','uncertain') AND
+      (EXISTS (SELECT 1 FROM management_git_destinations t WHERE t.effect_id=e.effect_id AND t.destination_id=?)
+        OR (d.repo_id=? AND d.branch=? AND NOT EXISTS (SELECT 1 FROM management_git_destinations t WHERE t.effect_id=e.effect_id)))${lockSuffix(tx)}`)
+      .get(effectId,key.target,repo.id,ref);
+    if(pending)rejectManagement("GIT_RESULT_UNKNOWN");
+  },120_000);
+  try {
+    if(actual!==id)await transport.send(ref,id,prior);
+    if(await transport.observe(ref)!==id)rejectManagement("GIT_RESULT_UNKNOWN");
+  } catch {
+    await ledger.finishEffect(claim,"uncertain");
+    return {effectId,status:"uncertain"};
+  }
+  await ledger.finishEffect(claim,"confirmed",id);
+  return {effectId,status:"confirmed",oid:id};
+}

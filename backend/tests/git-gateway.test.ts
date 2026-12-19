@@ -7,6 +7,7 @@ import { AsyncBusinessStore } from "../src/async-db";
 import { MachineDevelopment,type MachineDevelopmentRecord,type MachineActor } from "../src/machine-development";
 import { createGitGateway, loadRepository } from "../src/git-gateway";
 import type { GitHttp } from "../src/git-authorization";
+import { deliverGitPush } from "../src/git-delivery";
 import { createHash } from "node:crypto";
 import { randomUuid } from "../src/legacy/foundation";
 import { CommandLedger } from "../src/management-command";
@@ -63,6 +64,44 @@ test("Git repository grants are independently scoped, revocable and separate fro
     expect(vault.size).toBe(0);
     expect((await send("revoke",{tokenId:issued.result.tokenId})).status).toBe(200);
     expect((await loadRepository(db,"orders")).grants).toEqual([]);
+  } finally {await close();}
+});
+
+test("uncertain Git pushes survive login rotation and prevent competing sends until the target ref is confirmed",async()=>{
+  const {send,db,ledger,close}=await fixture();
+  try {
+    await send("repositories");
+    const connection={url:"https://example.invalid/org/repo.git",login:"token",account:"owner",token:"synthetic",write:true};
+    await send("connect",connection);
+    let sent=0;
+    const before="a".repeat(40),target="b".repeat(40),next="c".repeat(40);
+    let remote=before;
+    const run=async(op:"push"|"reconcile",args:Record<string,unknown>)=>{
+      const repo=await loadRepository(db,"orders");
+      return deliverGitPush(ledger,repo,repo.remote!,op,randomUuid(),args,async()=>{},{
+        observe:async()=>remote,includes:async()=>true,send:async(_ref,oid)=>{sent++;remote=oid;throw Error("acknowledgement lost");},
+      });
+    };
+    const update=(oid:string)=>db.query("UPDATE management_git_repositories SET refs_json=? WHERE repo_id=?").run(JSON.stringify({"refs/heads/main":oid}),"orders");
+    await update(target);
+    const data={oid:target,expectedRemoteOid:before};
+    const result=await run("push",data);
+    expect(result.status).toBe("uncertain");
+    expect(sent).toBe(1);
+    await send("disconnect");
+    await send("connect",{...connection,token:"rotated"});
+    expect(await run("push",data)).toMatchObject({effectId:result.effectId,status:"uncertain",replay:true});
+    expect(sent).toBe(1);
+    await update(next);
+    await expect(run("push",{oid:next,expectedRemoteOid:target})).rejects.toHaveProperty("code","GIT_RESULT_UNKNOWN");
+    await send("connect",{...connection,account:"other"});
+    await expect(run("reconcile",{effectId:result.effectId})).rejects.toHaveProperty("code","GIT_RESULT_UNKNOWN");
+    await expect(run("push",{oid:next,expectedRemoteOid:target})).rejects.toHaveProperty("code","GIT_RESULT_UNKNOWN");
+    expect(sent).toBe(1);
+    await send("connect",{...connection,url:"https://example.invalid/org/repo"});
+    expect(await run("reconcile",{effectId:result.effectId})).toMatchObject({status:"confirmed",oid:target});
+    expect((await run("push",{oid:next,expectedRemoteOid:target})).status).toBe("uncertain");
+    expect(sent).toBe(2);
   } finally {await close();}
 });
 

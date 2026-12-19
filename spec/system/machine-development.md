@@ -23,6 +23,7 @@
 - 实现：`backend/src/git-connections.ts#GitConnections`
 - 实现：`backend/src/git-authorization.ts#GitAuthorization`
 - 实现：`backend/src/git-promotion.ts#promoteGitCandidate`
+- 实现：`backend/src/git-delivery.ts#deliverGitPush`
 - 实现：`backend/src/authored-project-source.ts#readWorkspaceFiles`
 - 实现：`backend/src/machine-git-pack.ts#readGitBundle`
 - 实现：`backend/src/machine-development-types.ts#parseMachineScope`
@@ -56,6 +57,7 @@ Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管
 - `login=gitlab-oauth` 使用 GitLab 公共 OAuth 应用、账号用户名和 `clientId`。浏览器发起 `connect` 后保留 HttpOnly Cookie，打开响应的 `authorizeUrl`。回调地址固定为当前管理入口的 `/git/oauth/<repo>/callback`。回调在十分钟内匹配浏览器、一次性状态和 PKCE 后，核对账号及 `read_user` 和所需的仓库读取或写入范围。
 - 两种托管授权均绑定发起连接的控制主机。使用 `authorize` 可检查或刷新登录凭据，不代表已经验证远端写入权。访问令牌到期前一分钟进入刷新窗口。刷新前在 SQL 内独占领取，外部交互后重新验权并一次切换保险箱引用。竞争者收到 `GIT_AUTH_BUSY`。撤销后返回的旧授权无效。刷新结果不明时停止并要求重新登录，不自动重复使用旧刷新令牌。
 - `fetch` 只更新 `refs/remotes/origin/*`。`push` 需要连接写授权、`branch`、`oid` 和 `expectedRemoteOid`，必须快进并按预期远端引用推送。结果未知时通过 `reconcile` 提供 `effectId` 查询当前远端，不能证明结果时继续等待。
+  推送意图绑定规范化后的远端、账号、分支和新旧提交。令牌或连接轮换后，同一目标分支仍受未核对操作保护。新的登录须匹配原账号与仓库，并且远端引用与原目标相符，才可确认成功。历史记录缺少可证明的目标时保留待核对状态。
 
 ## 4. 数据格式
 
@@ -93,6 +95,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/machine-development.test.ts#resource trees reuse immutable files, preserve sparse paths and verify all referenced objects`
 - 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git persists sparse edits, explicit deletes and competing commits across control nodes`
 - 验收：`backend/tests/git-gateway.test.ts#Git repository grants are independently scoped, revocable and separate from remote vault bindings`
+- 验收：`backend/tests/git-gateway.test.ts#uncertain Git pushes survive login rotation and prevent competing sends until the target ref is confirmed`
 - 验收：`backend/tests/git-gateway.test.ts#real Git Smart HTTP round trips refs, merges, bundles and protected revision mappings`
 - 验收：`backend/tests/git-gateway.test.ts#GitHub App scopes installation tokens to one repository and fences simultaneous refresh and revocation`
 - 验收：`backend/tests/git-gateway.test.ts#GitLab PKCE binds the browser and account, rotates once and stops after an uncertain refresh`

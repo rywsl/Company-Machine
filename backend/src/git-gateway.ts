@@ -10,6 +10,7 @@ import { cookieHeader,type GitHttp } from "./git-authorization";
 import { promoteGitCandidate } from "./git-promotion";
 
 const schema=[
+  "CREATE TABLE IF NOT EXISTS management_git_destinations (effect_id VARCHAR(71) PRIMARY KEY,destination_id VARCHAR(71) NOT NULL,account_hash VARCHAR(71) NOT NULL)",
   "CREATE TABLE IF NOT EXISTS management_git_deliveries (effect_id VARCHAR(71) PRIMARY KEY,repo_id VARCHAR(100) NOT NULL,connection_id VARCHAR(64) NOT NULL,branch VARCHAR(191) NOT NULL,expected_oid VARCHAR(40),target_oid VARCHAR(40) NOT NULL)",
   "CREATE TABLE IF NOT EXISTS management_git_repositories (repo_id VARCHAR(100) PRIMARY KEY,generation BIGINT NOT NULL,bundle_ref VARCHAR(80),refs_json TEXT NOT NULL,grants_json TEXT NOT NULL,remote_json TEXT)",
   "CREATE TABLE IF NOT EXISTS management_git_mappings (mapping_id VARCHAR(71) PRIMARY KEY,repo_id VARCHAR(100) NOT NULL,git_oid VARCHAR(40) NOT NULL,revision_id VARCHAR(64) NOT NULL,tree_digest VARCHAR(71) NOT NULL)",

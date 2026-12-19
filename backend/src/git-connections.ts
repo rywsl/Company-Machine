@@ -1,9 +1,10 @@
 import { hostname } from "node:os";
 import { GitAuthorization,type Authorization,type GitHttp } from "./git-authorization";
-import { GitProjection, branchName, gitOid, type GitEnv } from "./git-projection";
+import { GitProjection, gitOid, type GitEnv } from "./git-projection";
+import { deliverGitPush } from "./git-delivery";
 import { loadRepository, saveRepository, type GitGateway, type Repository } from "./git-gateway";
 import { randomUuid } from "./legacy/foundation";
-import { dbNow, fingerprint, rejectManagement, requiredId } from "./management-command";
+import { dbNow, fingerprint, rejectManagement } from "./management-command";
 import type { SecretProvider } from "./providers";
 import type { AsyncStateDatabase as DB } from "./state-database";
 
@@ -13,7 +14,6 @@ export type Connection={
   secretRef?:string;host?:string;autoFetchMinutes:number;nextAt:number;
 };
 type Input=Record<string,unknown>;
-type Delivery={repo_id:string;connection_id:string;branch:string;expected_oid:string|null;target_oid:string;effect_id:string};
 const forbidden=()=>rejectManagement("GIT_LOGIN_REQUIRED");
 
 function parseRemote(raw:unknown,login:Connection["login"],account:string) {
@@ -138,49 +138,13 @@ export class GitConnections {
         if(name!==ref || !gitOid.test(id)) rejectManagement("GIT_REF_INVALID");
         return id;
       };
-      if(op==="reconcile") {
-        const item=await db.query<Delivery>("SELECT * FROM management_git_deliveries WHERE effect_id=?").get(requiredId(data.effectId));
-        if(!item || item.connection_id!==connection.id || item.repo_id!==repo.id)rejectManagement("GIT_RESULT_UNKNOWN");
-        const actual=await observed(item.branch);
-        if(actual!==item.target_oid)rejectManagement("GIT_RESULT_UNKNOWN");
-        await verify(db);
-        await ledger.reconcileEffect(item.effect_id,"confirmed",actual);
-        return {effectId:item.effect_id,status:"confirmed",oid:actual};
-      }
-      const ref=branchName(data.branch??"main");
-      const id=repo.refs[ref];
-      const prior=data.expectedRemoteOid;
-      if(!id || id!==data.oid || !(prior===null || typeof prior==="string" && gitOid.test(prior)))rejectManagement("GIT_REF_INVALID");
-      const spec={kind:"git.push",target:repo.id,payload:{connectionId:connection.id,ref,id,prior}};
-      const receipt=await ledger.run({actor:"administrator",operation:spec.kind,scope:"git:"+repo.id,
-        requestId,intentId:fingerprint(spec.payload),input:spec.payload},async ctx=>{
-        const effectId=await ctx.effect(spec);
-        await ctx.db.query("INSERT INTO management_git_deliveries(effect_id,repo_id,connection_id,branch,expected_oid,target_oid) VALUES(?,?,?,?,?,?)")
-          .run(effectId,repo.id,connection.id,ref,prior,id);
-        return {result:{effectId}};
-      },verify);
-      const effectId=receipt.result.effectId;
-      if(receipt.replay) {
-        const effect=await db.query("SELECT state FROM management_effects WHERE effect_id=?").get(effectId);
-        if(effect?.state!=="authorized")return {effectId,status:effect?.state,replay:true};
-      }
-      const actual=await observed(ref);
-      if(actual!==prior && actual!==id)rejectManagement("GIT_REF_MOVED");
-      if(actual && actual!==id && !await git.run(["merge-base","--is-ancestor",actual,id],{allowedFailure:true}))rejectManagement("GIT_REF_MOVED");
-      const claim=await ledger.claimEffect(effectId,spec,async tx=>{
-        const current=await loadRepository(tx,repo.id,true);
-        await this.check(tx,current,connection,true);
-        if(current.refs[ref]!==id)rejectManagement("GIT_REF_MOVED");
-      },120_000);
-      try {
-        if(actual!==id)await git.run(["push","--porcelain","--force-with-lease="+ref+":"+(prior??""),connection.url,id+":"+ref],{env});
-        if(await observed(ref)!==id)rejectManagement("GIT_RESULT_UNKNOWN");
-      } catch {
-        await ledger.finishEffect(claim,"uncertain");
-        return {effectId,status:"uncertain"};
-      }
-      await ledger.finishEffect(claim,"confirmed",id);
-      return {effectId,status:"confirmed",oid:id};
+      return deliverGitPush(ledger,repo,connection,op==="push"?"push":"reconcile",requestId,data,verify,{
+        observe:observed,
+        includes:async(ancestor,id)=>Boolean(await git.run(["merge-base","--is-ancestor",ancestor,id],{allowedFailure:true})),
+        send:async(ref,id,prior)=>{
+          await git.run(["push","--porcelain","--force-with-lease="+ref+":"+(prior??""),connection.url,id+":"+ref],{env});
+        },
+      });
     });
   }
 
