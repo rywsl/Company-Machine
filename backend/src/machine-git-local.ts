@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { SystemClock, randomUuid } from "./legacy/foundation";
 import { machineFailure } from "./machine-development-types";
-import { directoryPatch } from "./resource-tree";
+import { directoryPatch, StoredTreeFile, type TreeContent } from "./resource-tree";
+import { writeArchiveStream } from "./business-archive-files";
 import { deflate, gitBundle, invalidGit, loose, publishedPrefix, readGitBundle, sha1, unpackGit, validRef, type GitObject, type GitObjects } from "./machine-git-pack";
 
 const oid = /^[a-f0-9]{40}$/;
@@ -132,7 +133,21 @@ export class LocalMachineGit {
     return obj.body;
   }
 
-  async commit(files: ReadonlyMap<string,Uint8Array|null>, parent:string|null, message:string, actor:string, modes?:ReadonlyMap<string,boolean>) {
+  async stageLooseFile(source:string,file:StoredTreeFile) {
+    const path=join(this.root,"objects",file.gitOid.slice(0,2),file.gitOid.slice(2));
+    if(existsSync(path))return;
+    const tmp=path+"."+randomUuid();
+    try {
+      const raw=Bun.file(source).stream().pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>,BufferSource>({
+        start(controller){controller.enqueue(Buffer.from("blob "+file.size+"\0"));}
+      }));
+      await writeArchiveStream(tmp,raw.pipeThrough(new CompressionStream("deflate")));
+      await chmod(tmp,0o600);
+      await rename(tmp,path);
+    } finally {await rm(tmp,{force:true});}
+  }
+
+  async commit(files: ReadonlyMap<string,TreeContent|null>, parent:string|null, message:string, actor:string, modes?:ReadonlyMap<string,boolean>) {
     const root=directoryPatch(files,modes);
     const writeTree = async (tree:typeof root, previous?:string):Promise<string|undefined> => {
       const entries = previous ? treeEntries(await this.object(previous,"tree")) : new Map<string,TreeEntry>();
@@ -151,7 +166,7 @@ export class LocalMachineGit {
         if(file) {
           const prior=entries.get(name);
           if (prior?.kind === "tree") invalidGit();
-          const id = await this.write({kind:"blob",body:Buffer.from(file)});
+          const id = file instanceof StoredTreeFile ? file.gitOid : await this.write({kind:"blob",body:Buffer.from(file)});
           const mode=executable===undefined ? prior?.mode??"100644" : executable?"100755":"100644";
           entries.set(name,{kind:"blob",id,mode});
         }

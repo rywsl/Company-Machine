@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { SqliteStore } from "../src/db";
 import { assertDatabaseCompatibility, MachineDevelopment, machinePathOwner, parseMachineManifest, type MachineActor, type MachineDevelopmentRecord, type MachineScope } from "../src/machine-development";
 import { MachineGit } from "../src/machine-git";
+import { digestFile } from "../src/legacy/foundation";
 import { readGitBundle,publishedPrefix } from "../src/machine-git-pack";
 import { machineRevisionObjects } from "../src/machine-git-store";
 import { CommandLedger } from "../src/management-command";
@@ -169,6 +170,67 @@ test("Bun-only Machine Git preserves history, conflicting drafts and interoperab
     broken[broken.length-1] ^= 1;
     await expect(new MachineGit(root,"invalid",blob,false).ensure("cas://" + await blob.put(broken))).rejects.toHaveProperty("code","MACHINE_GIT_TREE");
   } finally { await rm(root,{recursive:true,force:true,maxRetries:5}); }
+});
+
+test("large Machine inputs use verified file transfers and share one immutable CAS object with Git",{timeout:60_000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-big-file-"));
+  const store=new SqliteStore(":memory:",":memory:");
+  const cas=new LocalBlobProvider(join(root,"cas"));
+  const uploaded:string[]=[],downloads:string[]=[];
+  let corrupt=false;
+  const blob={
+    put:async(data:string|Uint8Array|ArrayBuffer,digest?:string)=>{
+      if(typeof data==="string")uploaded.push(digest!);
+      else if(data.byteLength>=8*1024*1024)throw Error("large file buffered");
+      return cas.put(data,digest);
+    },
+    putFile:(path:string)=>cas.putFile(path),
+    getFile:async(id:string,path:string)=>{
+      downloads.push(id);await cas.getFile(id,path);
+      if(corrupt)await writeFile(path,"bad");
+    },
+    head:(id:string)=>cas.head(id),
+    get:async(id:string)=>{
+      if(uploaded.includes(id))throw Error("large file read into memory");
+      return cas.get(id);
+    },
+  };
+  try {
+    const actor:MachineActor={id:"foreman",role:"foreman",businessSystemId:store.createBusinessSystem({name:"Files"}).id};
+    const service=new MachineDevelopment({root,store,blob});
+    const {machineId}=await service.execute("machine.dev.create",{name:"Source"},actor) as MachineDevelopmentRecord;
+    const file=join(root,"src","data.bin"),workspace={root,container:false};
+    await mkdir(join(root,"src"));
+    await writeFile(join(root,"src","main.ts"),"app");
+    const bytes=new Uint8Array(8*1024*1024+17).fill(17);
+    await writeFile(file,bytes);
+    const before=await digestFile(file);
+    const commit=(expectedHead:string|null)=>service.execute("machine.dev.commit",
+      {machineId,workspaceDir:"src",message:"data",expectedHead},actor,workspace) as Promise<{commit:string;changedPaths:string[]}>;
+    const first=await commit(null);
+    expect(uploaded).toEqual([before]);
+    await writeFile(join(root,"src","main.ts"),"edit");
+    const second=await commit(first.commit);
+    expect(second.changedPaths).toEqual(["main.ts"]);
+    expect(uploaded).toEqual([before]);
+    bytes[bytes.length-1]=3;
+    await writeFile(file,bytes);
+    const after=await digestFile(file);
+    const last=await commit(second.commit);
+    expect(last.changedPaths).toEqual(["data.bin"]);
+    expect(uploaded).toEqual([before,after]);
+    const checkout=(workspaceDir:string)=>service.execute("machine.dev.checkout",{machineId,workspaceDir,paths:["data.bin"]},actor,workspace);
+    await checkout("restored");
+    expect(await digestFile(join(root,"restored","data.bin"))).toBe(after);
+    expect(downloads).toEqual([after]);
+    const mirror=new MachineGit(root,machineId,cas,false);
+    expect(await mirror.head()).toBe(last.commit);
+    await mirror.checkout("main",workspace,"projected",["data.bin"]);
+    expect(await digestFile(join(root,"projected","data.bin"))).toBe(after);
+    corrupt=true;
+    await expect(checkout("broken")).rejects.toHaveProperty("code","MACHINE_GIT_TREE");
+    expect(existsSync(join(root,"broken"))).toBe(false);
+  } finally {store.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
 });
 
 test("cold Machine mirrors and sparse diffs never fetch untouched large file bodies during a commit",{timeout:60_000},async()=>{

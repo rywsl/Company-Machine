@@ -6,6 +6,14 @@ import type { BlobProvider } from "./providers";
 export type ResourceTreeStore = Pick<BlobProvider, "put" | "get" | "head">;
 type Reader = Pick<BlobProvider, "get">;
 export type TreeFile = { digest: string; size: number; executable?: true };
+/** A file already sealed by the Machine workspace reader. Never accept a digest
+ * supplied by the caller as a substitute for uploading the selected file. */
+export class StoredTreeFile {
+  constructor(readonly digest:string,readonly size:number,readonly gitOid:string) {
+    if(!validDigest.test(digest)||!Number.isSafeInteger(size)||size<0||!/^[0-9a-f]{40}$/.test(gitOid))invalid();
+  }
+}
+export type TreeContent=Uint8Array|StoredTreeFile;
 type Entry = { name: string; digest: string } & ({ kind: "tree" } | ({ kind: "file" } & TreeFile));
 const format = "mao.resource-tree/1";
 const validDigest = /^sha256:[0-9a-f]{64}$/;
@@ -92,12 +100,12 @@ async function persist(blob: ResourceTreeStore, bytes: Uint8Array) {
   return digest;
 }
 
-type Change = { file?: Uint8Array|null; executable?: boolean; children?: DirectoryPatch };
+type Change = { file?: TreeContent|null; executable?: boolean; children?: DirectoryPatch };
 type DirectoryPatch = Map<string, Change>;
 
 /** Both Git and CAS apply an explicit file deletion before its children, and a replacement
  * file after its children. A directory can disappear only when every old leaf is gone. */
-export function directoryPatch(changes: ReadonlyMap<string,Uint8Array|null>, modes?:ReadonlyMap<string,boolean>) {
+export function directoryPatch(changes: ReadonlyMap<string,TreeContent|null>, modes?:ReadonlyMap<string,boolean>) {
   const root: DirectoryPatch = new Map();
   for (const [path, content] of changes) {
     validateFileNames([path]);
@@ -109,7 +117,7 @@ export function directoryPatch(changes: ReadonlyMap<string,Uint8Array|null>, mod
       if(i+1<parts.length)branch=change.children??=new Map();
       else {
         const executable=modes?.get(path);
-        if(content!==null && !(content instanceof Uint8Array) || executable!==undefined && typeof executable!=="boolean")invalid();
+        if(content!==null && !(content instanceof Uint8Array||content instanceof StoredTreeFile) || executable!==undefined && typeof executable!=="boolean")invalid();
         change.file=content;
         change.executable=executable;
       }
@@ -139,8 +147,10 @@ async function apply(blob: ResourceTreeStore, base: string | undefined, root: Di
         const old=entries.get(name);
         if (old?.kind === "tree") return invalid();
         const mode=executable??Boolean(old?.executable);
-        const digest=old?.digest===digestBytes(file)?old.digest:await persist(blob,file);
-        entries.set(name, {kind:"file",name,digest,size:file.byteLength,...(mode && {executable:true})});
+        const stored=file instanceof StoredTreeFile;
+        const digest=stored?file.digest:old?.digest===digestBytes(file)?old.digest:await persist(blob,file);
+        const size=stored?file.size:file.byteLength;
+        entries.set(name, {kind:"file",name,digest,size,...(mode && {executable:true})});
       }
     }
     if (!entries.size && !top) return undefined;
@@ -152,11 +162,11 @@ async function apply(blob: ResourceTreeStore, base: string | undefined, root: Di
   return (await change(base, root, true))!;
 }
 
-export async function writeResourceTree(blob: ResourceTreeStore, files: ReadonlyMap<string, Uint8Array>, modes?:ReadonlyMap<string,boolean>) {
+export async function writeResourceTree(blob: ResourceTreeStore, files: ReadonlyMap<string, TreeContent>, modes?:ReadonlyMap<string,boolean>) {
   return apply(blob, undefined, directoryPatch(files,modes));
 }
 
-export async function patchResourceTree(blob: ResourceTreeStore, baseDigest: string, changes: ReadonlyMap<string, Uint8Array | null>, modes?:ReadonlyMap<string,boolean>) {
+export async function patchResourceTree(blob: ResourceTreeStore, baseDigest: string, changes: ReadonlyMap<string, TreeContent | null>, modes?:ReadonlyMap<string,boolean>) {
   if (!validDigest.test(baseDigest)) return invalid();
   return apply(blob, baseDigest, directoryPatch(changes,modes));
 }

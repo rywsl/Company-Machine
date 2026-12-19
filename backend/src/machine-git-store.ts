@@ -1,8 +1,13 @@
 import { type MachineDevelopmentState } from "./machine-development-types";
+import { createHash } from "node:crypto";
+import { mkdtemp, open, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { consumeFileRange } from "./file-chunks";
 import { LocalMachineGit } from "./machine-git-local";
 import { invalidGit, loose, sha1, validRef, type GitObject } from "./machine-git-pack";
 import {
-  patchResourceTree, readResourceTree, resourceTreeObjects, writeResourceTree, type ResourceTreeStore,
+  patchResourceTree, readResourceTree, resourceTreeObjects, writeResourceTree, StoredTreeFile, type TreeContent, type ResourceTreeStore,
 } from "./resource-tree";
 
 type Versions = NonNullable<MachineDevelopmentState["versions"]>;
@@ -20,11 +25,12 @@ function treeDigest(bytes: Uint8Array) {
 /** Stage immutable Git bodies and file trees. Only the caller's SQL compare-and-swap publishes the index and refs. */
 export class MachineRevisionStore extends LocalMachineGit {
   private readonly disk: LocalMachineGit;
-  private readonly stagedObjects = new Map<string, Uint8Array>();
+  private readonly stagedObjects = new Map<string, TreeContent>();
   private readonly heads = new Map<string, string>();
   private readonly prior = new Map<string, string>();
   private readonly loaded = new Map<string, Uint8Array>();
   private base?: string;
+  private projectionIncomplete=false;
 
   constructor(path: string, private readonly blob: ResourceTreeStore) {
     super(path);
@@ -63,6 +69,7 @@ export class MachineRevisionStore extends LocalMachineGit {
 
   private async lookup(path: string) {
     const item = this.stagedObjects.get(path) ?? this.loaded.get(path);
+    if(item instanceof StoredTreeFile)return this.blob.get(item.digest);
     if (item || !this.base) return item;
     const persisted = (await readResourceTree(this.blob, this.base, [path])).get(path);
     if (persisted) this.loaded.set(path, persisted);
@@ -81,6 +88,37 @@ export class MachineRevisionStore extends LocalMachineGit {
     const id = sha1(loose(object));
     this.stagedObjects.set(key(object.kind, id), object.body);
     return id;
+  }
+
+  /** Spool the already-opened workspace handle, never a path reopened by the
+   * provider. Both the source tree and the raw Git object refer to one CAS file. */
+  async stageFile(input:Awaited<ReturnType<typeof open>>,size:number) {
+    const dir=await mkdtemp(join(tmpdir(),"mao-source-object-"));
+    const path=join(dir,"body");
+    try {
+      const git=createHash("sha1").update("blob "+size+"\0");
+      const cas=createHash("sha256");
+      const out=await open(path,"wx",0o600);
+      try {
+        const length=await consumeFileRange(input,0,size,async bytes=>{
+          git.update(bytes);
+          cas.update(bytes);
+          await out.writeFile(bytes);
+        });
+        if(length!==size)invalidGit();
+      } finally {await out.close();}
+      const file=new StoredTreeFile("sha256:"+cas.digest("hex"),size,git.digest("hex"));
+      const previous=await this.blob.head(file.digest);
+      if(previous) {
+        if(previous.size!==size||previous.digest!==file.digest)invalidGit();
+      } else if(await this.blob.put(path,file.digest)!==file.digest)invalidGit();
+      // Stage only the immutable body. A local mirror failure cannot revoke
+      // the verified CAS write, and no local ref may point to a missing object.
+      try {await this.disk.stageLooseFile(path,file);}
+      catch {this.projectionIncomplete=true;}
+      this.stagedObjects.set(key("blob",file.gitOid),file);
+      return file;
+    } finally {await rm(dir,{recursive:true,force:true,maxRetries:3});}
   }
 
   async tree(commit: string) {
@@ -111,6 +149,7 @@ export class MachineRevisionStore extends LocalMachineGit {
 
   /** A node-local Git mirror is disposable. Mirror publication cannot decide whether a SQL command committed. */
   async project(current?:()=>Promise<boolean>,rebuild=false) {
+    if(this.projectionIncomplete&&!rebuild)invalidGit();
     const diskRefs = await this.disk.refs();
     // A cold controller has no parent objects. It can still commit to SQL/CAS.
     // Never create a dangling local ref or download the whole repository on a sparse edit.
@@ -125,11 +164,13 @@ export class MachineRevisionStore extends LocalMachineGit {
       if(lagged && (!current || !await current()))continue;
       if(!rebuild&&!present.has(id)) {
         const staged=this.stagedObjects.get(key("commit",id));
+        if(staged instanceof StoredTreeFile)invalidGit();
         const dependencies=staged?this.parents(Buffer.from(staged)):[id];
         for(const parent of dependencies)if(!present.has(parent)&&await this.disk.object(parent,"commit").catch(()=>undefined))present.add(parent);
         if(dependencies.some(parent=>!present.has(parent)))continue;
         if(staged&&!written) {
           for (const [path, value] of this.stagedObjects) {
+            if(value instanceof StoredTreeFile)continue;
             const kind = path.split("/")[0];
             if (kind === "tree" || kind === "commit" || kind === "blob") await this.disk.write({ kind, body: Buffer.from(value) });
           }

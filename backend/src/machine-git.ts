@@ -7,14 +7,14 @@ import { resolveGitExecutable } from "../runtime/git";
 import {
   extractAuthoredProjectSource, readAuthoredProjectSourceArchive, readWorkspaceFiles, validateFileNames,
 } from "./authored-project-source";
-import { digestBytes } from "./legacy/foundation";
+import { digestBytes, digestFile } from "./legacy/foundation";
 import { machineFailure, type MachineWorkspace, type MachineDevelopmentState } from "./machine-development-types";
 import type { BlobProvider } from "./providers";
 import { createZip } from "./zip";
 import { LocalMachineGit } from "./machine-git-local";
 import { publishedPrefix,validRef } from "./machine-git-pack";
 import { MachineRevisionStore } from "./machine-git-store";
-import { patchResourceTree, readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
+import { patchResourceTree, readResourceTree, resourceTreeIndex, writeResourceTree,StoredTreeFile,type TreeContent } from "./resource-tree";
 
 const text = new TextDecoder();
 const oid = /^[0-9a-f]{40}$/;
@@ -226,14 +226,37 @@ export class MachineGit {
     const commit = await this.resolve(ref);
     const directory = join(await realpath(workspace.root), folder);
     const modes=new Map<string,boolean>();
-    const verified = this.versions ? await readResourceTree(this.blob, await this.versions.tree(commit), paths,modes)
-      : paths ? await new LocalMachineGit(this.path).files(commit, paths,modes) : await this.files(commit,modes);
+    const tree=this.versions&&await this.versions.tree(commit);
+    const index=tree&&this.blob.getFile?await resourceTreeIndex(this.blob,tree,paths):undefined;
+    const verified = index??(tree ? await readResourceTree(this.blob,tree,paths,modes)
+      : paths ? await new LocalMachineGit(this.path).files(commit, paths,modes) : await this.files(commit,modes));
     if (verified.size) validateFileNames(verified.keys());
     if (paths?.some(path => ![...verified.keys()].some(file => file === path || file.startsWith(path + "/")))) {
       machineFailure("MACHINE_GIT_WORKSPACE", "选择的签出路径不存在");
     }
     await mkdir(directory, { mode: 0o700 }).catch(() => machineFailure("MACHINE_GIT_WORKSPACE", "无法创建 Git 工作区，请使用新的子目录"));
-    await extractAuthoredProjectSource(verified, directory,modes);
+    if(index&&this.blob.getFile) {
+      try {
+        for(const [name,file] of index) {
+          const target=join(directory,name);
+          await mkdir(dirname(target),{recursive:true,mode:0o755});
+          modes.set(name,!!file.executable);
+          if(file.size>8*1024*1024) {
+            await this.blob.getFile(file.digest,target);
+            if((await stat(target)).size!==file.size||await digestFile(target)!==file.digest)
+              machineFailure("MACHINE_GIT_TREE","Git 文件内容校验失败");
+            chmodSync(target,file.executable?0o755:0o644);
+          } else {
+            const bytes=await this.blob.get(file.digest);
+            if(bytes.byteLength!==file.size||digestBytes(bytes)!==file.digest)machineFailure("MACHINE_GIT_TREE","Git 文件内容校验失败");
+            await writeFile(target,bytes,{flag:"wx",mode:file.executable?0o755:0o644});
+          }
+        }
+      } catch(error) {
+        await rm(directory,{recursive:true,force:true,maxRetries:3});
+        throw error;
+      }
+    } else await extractAuthoredProjectSource(verified as ReadonlyMap<string,Uint8Array>, directory,modes);
     if (workspace.container) {
       const directories = new Set<string>();
       for (const name of verified.keys()) {
@@ -254,8 +277,13 @@ export class MachineGit {
     const modes=new Map<string,boolean>();
     const base=expected&&this.versions?await this.sourceTree(await this.resolve(expected)):undefined;
     const baseline=base?await resourceTreeIndex(this.blob,base,changedPaths&&[...changedPaths,...deletedPaths]):undefined;
-    const files = await readWorkspaceFiles(workspace.root, source, workspace.container, deletedPaths.length > 0,modes,
-      {changedPaths,deletedPaths,baseline});
+    const files=new Map<string,TreeContent>();
+    const versions=this.versions;
+    const small = await readWorkspaceFiles(workspace.root, source, workspace.container, deletedPaths.length > 0,modes,
+      {changedPaths,deletedPaths,baseline,largeFile:versions&&this.blob.putFile?async(path,input,size)=>{
+        files.set(path,await versions.stageFile(input,size));
+      }:undefined});
+    for(const [path,data] of small)files.set(path,data);
     return this.commitFiles(files, branch, expected, message, actor, active, deletedPaths,modes,baseline);
   }
 
@@ -278,7 +306,7 @@ export class MachineGit {
     return this.commitFiles(files,branch,base,message,"git-gateway",undefined,deleted,modes);
   }
 
-  private async commitFiles(files: Map<string, Uint8Array>, branch: unknown, expected: unknown, message: string,
+  private async commitFiles(files: ReadonlyMap<string, TreeContent>, branch: unknown, expected: unknown, message: string,
     actor: string, active?: () => Promise<void>, deletedPaths: readonly string[] = [],modes?:ReadonlyMap<string,boolean>,
     baseline?:Awaited<ReturnType<typeof resourceTreeIndex>>) {
     const name = branchRef(branch);
@@ -288,10 +316,11 @@ export class MachineGit {
     const parent = expected ? await this.resolve(expected) : null;
     const base = parent ? await this.sourceTree(parent) : undefined;
     const index = baseline??(base ? await resourceTreeIndex(this.blob, base) : undefined);
-    const changes = new Map<string, Uint8Array | null>();
+    const changes = new Map<string, TreeContent | null>();
     for (const [path, bytes] of files) {
       const prior=index?.get(path);
-      if (prior?.digest !== digestBytes(bytes) || modes?.has(path) && modes.get(path)!==Boolean(prior?.executable)) changes.set(path,bytes);
+      const digest=bytes instanceof StoredTreeFile?bytes.digest:digestBytes(bytes);
+      if (prior?.digest !== digest || modes?.has(path) && modes.get(path)!==Boolean(prior?.executable)) changes.set(path,bytes);
     }
     for (const path of deletedPaths) {
       if (files.has(path) || !index?.has(path)) machineFailure("MACHINE_GIT_WORKSPACE", "请仅列出基线中存在且工作区已移除的文件");

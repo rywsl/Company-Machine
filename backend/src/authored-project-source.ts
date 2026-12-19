@@ -116,6 +116,7 @@ type WorkspaceSelection={
   changedPaths?:readonly string[];
   deletedPaths:readonly string[];
   baseline?:ReadonlyMap<string,{size:number;digest:string;executable?:boolean}>;
+  largeFile?:(name:string,source:Awaited<ReturnType<typeof open>>,size:number)=>Promise<void>;
 };
 
 async function snapshotFiles(workspace: string, directory: string, container: boolean, streaming = false, allowEmpty = false, modes?:Map<string,boolean>,
@@ -195,6 +196,12 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
             if(!sameFile(opened,await handle.stat()))invalidSource("工作区文件发生变化，请重新提交");
             if("sha256:"+hash.digest("hex")===prior.digest)continue;
           }
+          if(process.platform!=="win32")modes?.set(entry,Boolean(opened.mode & 0o100));
+          if(selection?.largeFile&&info.size>8*1024*1024) {
+            await selection.largeFile(entry,handle,info.size);
+            if(!sameFile(opened,await handle.stat())||!sameFile(opened,await lstat(path)))invalidSource("工作区文件发生变化，请重新提交");
+            continue;
+          }
           const data = new Uint8Array(info.size);
           let bytesRead = 0;
           while (bytesRead < data.length) {
@@ -206,8 +213,6 @@ async function snapshotFiles(workspace: string, directory: string, container: bo
             invalidSource("项目源码在归档时发生改变，请保存后重试");
           }
           entries.set(entry, data);
-          // Windows does not expose a POSIX owner-execute bit. Preserve the Git baseline there.
-          if(process.platform!=="win32")modes?.set(entry,Boolean(opened.mode & 0o100));
         }
       } finally {
         await handle.close();
