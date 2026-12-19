@@ -71,7 +71,8 @@
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务。覆盖厂长开单的可信来源、终态事件绑定和两个连接恢复同一封结果 |
 | `backend/tests/secret-validator.test.ts` | 固定非 LLM 项目密钥 validator 的 Vault 回读、验证摘要、失败后卡片重开与成功后请求可用，覆盖同步和异步控制面 |
 | `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭，复用已安装版本，持久化账号并校验目标地址。配置 `MAO_TEST_CHROME` 后用真实 Chrome 验证正式 Chrome 定位与版本固定、普通浏览无头桌面指纹（`navigator.webdriver`、User-Agent、屏幕/窗口关系）、headed 授权探针指纹、国内/国外下载镜像选择、登录、弹出标签页、高分屏截图、连续投影及断开后的页面操作、账号隔离与重启恢复；`MAO_TEST_ZHIHU=1` 时实时验收知乎问题页正常内容 |
-| `backend/tests/host-browser.test.ts` | 执行节点浏览器状态检查需双向授权，回执仅含状态。配置 `MAO_TEST_CHROME` 后以本机合成页面验证精确地址与账号标志。 |
+| `backend/tests/host-browser.test.ts` | 主机所有者与工位双向授权、专用登录与登记轮换、提交结果核对和阻止重放。配置 `MAO_TEST_CHROME` 后以本机合成页面验证精确地址、账号标志和原生表单。 |
+| `backend/tests/host-git.test.ts` | 已配对主机的单分支拉取、授权撤销、分块推送与断线后的远端引用核对。 |
 | `backend/tests/capability-resolution.test.ts` | 同步和异步 SANDBOX_GRANT_UNSUPPORTED capability resolution 的结构化动作、运行恢复和无镜像权限边界 |
 | `backend/tests/constitution-action.test.ts` | 同步和异步 Constitution 修改申请卡片、结构化选项和治理边界，不直接写入 Registry |
 | `backend/tests/constitution-governance.test.ts` | 核对默认正文、修改方案与完整草案的厂长对话、发起人、原子签批、生效基线及历史记录迁移 |

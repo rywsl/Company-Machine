@@ -156,7 +156,7 @@
 
 手动运行 `bun --no-env-file tools/verify-execution-transfer.ts`，在当前目录的 output 卷预留 32 GiB。该检查在本地对象接口上创建并校验 10 GiB 文件，模拟十次断线并逐次重建缓存对象，检查已确认的分块不会再次传输。
 
-在一次性受限测试网络中运行 `bun --no-env-file tools/verify-execution-ha.ts`。按生产配置提供 SQL、S3、OpenBao 三种测试服务，设置 `MAO_EXECUTION_FIXTURE=disposable`、`MAO_STATE_PROVIDER` 和对应的专用 DSN，数据库名称为 `mao_execution_ha` 或加数字后缀的同名前缀，空白存储桶为 `mao-execution-test`。测试启动三个独立 MAO 服务进程，检查同一命令的一次有效执行、共享密钥和文件，强制终止其中一个控制面后再从另外两个控制面核对已提交结果并继续读写。脚本只清理自身进程及临时目录，测试服务由操作者整体销毁。
+在一次性受限测试网络中运行 `bun --no-env-file tools/verify-execution-ha.ts`。按生产配置提供 SQL、S3、OpenBao 三种测试服务，设置 `MAO_EXECUTION_FIXTURE=disposable`、`MAO_STATE_PROVIDER` 和对应的专用 DSN，数据库名称为 `mao_execution_ha` 或加数字后缀的同名前缀，空白存储桶为 `mao-execution-test`。测试启动三个独立 MAO 服务进程，检查同一命令的一次有效执行、共享密钥和文件。三个独立厂长会话竞争一个基线，必须恰好一份生效、两份保留、一个案件以及一个有效领取者。强制终止其中一个控制面后，从另外两个控制面核对已提交结果，重复提交相同裁决并校验采纳的文件。脚本只清理自身进程及临时目录，测试服务由操作者整体销毁。
 
 默认多控制面验收复用内存 SQLite。设置 `MAO_EXECUTION_TEST_DSN` 指向专用的空白回环地址 PostgreSQL 或 MySQL 测试库 `mao_execution_test`，可用三个真实数据库连接执行相同场景。测试会写入数据并切换逻辑权威，不得连接生产环境。该验收检查应用层停写和接管，不模拟数据库集群本身的故障切换。
 

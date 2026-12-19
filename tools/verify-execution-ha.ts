@@ -70,6 +70,32 @@ if(argv[0]==="child") {
     const update={requestId:"write-"+run,workspaceId,expectedDraft:null,changes:{"version.txt":"v1"},submit:true};
     const commit=await call(0,"revisions",update);
     requireTest(commit.result.status==="committed","Resource not committed");
+    // Open all three workspaces before any edit. A shared request key above
+    // tests deduplication, distinct sessions here must retain real competition.
+    const resourceId="project:contested-"+run;
+    const independent=await Promise.all(controllers.map(async(_,i)=>{
+      const session=await call(i,"foreman/sessions",{name:"review-"+run+"-"+i});
+      requireTest(session.id?.startsWith("fs-"),"Missing Foreman session");
+      const sessionId=session.id;
+      const draft=await call((i+1)%3,"workspaces",{sessionId,resourceId,requestId:"draft-"+run+"-"+i});
+      return {sessionId,workspaceId:draft.result.workspaceId,requestId:"candidate-"+run+"-"+i,
+        expectedDraft:null,changes:{"review.txt":"candidate-"+i},submit:true};
+    }));
+    requireTest(new Set(independent.map(row=>row.workspaceId)).size===3,"Independent workspaces collided");
+    const proposals=await Promise.all(independent.map((row,i)=>call(i,"revisions",row)));
+    requireTest(proposals.filter(row=>row.result.status==="committed").length===1,"Expected one shared baseline winner");
+    const cases=(await call(0,"conflicts")).conflicts.filter((item:any)=>item.resourceId===resourceId);
+    requireTest(cases.length===1&&new Set(cases[0].candidates).size===2,"Missing competing revisions");
+    const review=cases[0];
+    requireTest(review.sessionId?.startsWith("arb-")&&!independent.some(row=>row.sessionId===review.sessionId),
+      "Conflict requires an independent session");
+    const path="conflicts/"+review.id;
+    const claims=await Promise.allSettled(controllers.map((_,i)=>call(i,path+"/claim",{requestId:"claim-"+run+"-"+i})));
+    const winners=claims.filter(result=>result.status==="fulfilled");
+    requireTest(winners.length===1&&claims.every(r=>r.status==="fulfilled"||
+      String(r.reason).includes("409")&&String(r.reason).includes("MANAGEMENT_ALREADY_CLAIMED")),"Unfenced arbitration claim");
+    const {token:claim,generation}=winners[0].value.result;
+    const decision={requestId:"decide-"+run,decision:"adopt",candidate:review.candidates[0],expectedGeneration:generation,token:claim};
     children[0].kill("SIGKILL");
     await children[0].exited;
     for(const i of [1,2]) {
@@ -78,6 +104,13 @@ if(argv[0]==="child") {
       const view=await call(i,"revisions/"+prior.result.revisionId+"?path=version.txt");
       requireTest(view.files["version.txt"]==="v1","Lost S3 content");
     }
+    const decisions=await Promise.all([1,2].map(i=>call(i,path+"/decide",decision)));
+    requireTest(decisions.filter(d=>d.replay).length===1&&decisions.every(d=>d.result.state==="resolved"
+      &&d.result.head===decisions[0].result.head),"Arbitration decision was duplicated or lost");
+    const accepted=await call(1,"revisions/"+decision.candidate+"?path=review.txt");
+    const merged=await call(2,"revisions/"+decisions[0].result.head+"?path=review.txt");
+    requireTest(accepted.files["review.txt"]&&merged.files["review.txt"]===accepted.files["review.txt"],
+      "Promoted candidate differs from reviewed content");
     const next={requestId:"again-"+run,resourceId:key};
     const resumed=await Promise.all([1,2].map(i=>call(i,"workspaces",next)));
     requireTest(resumed[0].replay!==resumed[1].replay&&resumed[0].result.workspaceId===resumed[1].result.workspaceId,
@@ -88,7 +121,8 @@ if(argv[0]==="child") {
     const secondView=await call(2,"revisions/"+secondRevision.result.revisionId+"?path=version.txt");
     requireTest(secondView.files["version.txt"]==="v2","Survivors diverged");
     console.log(JSON.stringify({platform:process.platform,bun:Bun.version,provider,controllers:3,stopped:1,
-      committedReplays:2,postFailureDecisions:1,verifiedSharedStorage:["SQL","S3","OpenBao"]}));
+      committedReplays:2,postFailureDecisions:1,concurrentSessions:3,retainedCandidates:2,validArbitrators:1,
+      replayedArbitrationDecisions:1,verifiedSharedStorage:["SQL","S3","OpenBao"]}));
   } finally {
     for(const child of children) if(child.exitCode===null) child.kill();
     await Promise.allSettled(children.map(child=>child.exited));

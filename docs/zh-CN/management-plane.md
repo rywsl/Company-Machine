@@ -57,7 +57,7 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 若接收端断开且响应无法确认，投递失败详情显示 `result_unknown`。先查看 `GET /api/v1/effects`，按投递 ID 和对端事件号核对。
 正常切换仅在确认事务连续、旧写端已隔离后接管从未领取的待发动作。新管理端在实际发送前再次核对权限。已领取且没有回执的动作进入待核对状态。
 
-在待办中核对外部操作，或先用 `GET /api/v1/effects?state=uncertain` 获取待核对项。对 Webhook 投递，管理员向 `POST /api/v1/effects/{effectId}/reconcile` 提交 requestId、state（confirmed 或 failed）、target、specHash、fence 与 evidence（reference、conclusion）。系统把操作标识、目标、载荷摘要、执行令牌和人工结论封存到 CAS，并校验摘要。人工结论需要依据接收方实际记录，系统无法代替接收方核实事实。确认未生效后仍须显式重试。Git 推送使用 `POST /api/v1/git/reconcile` 查询远端，不接受手工确认。若分支已继续推进，先拉取远端历史，再核对目标提交是否仍在该分支的历史中。若连续迁移已取消从未领取的旧推送，核对远端后使用新的 requestId 和 `retryCancelled`（旧 effectId）重新申请同一推送。历史备份恢复后无法推断备份之后是否发生了推送，仍需核对远端。
+在待办中核对外部操作，或先用 `GET /api/v1/effects?state=uncertain` 获取待核对项。对 Webhook 投递和已登记的浏览器表单提交，管理员向 `POST /api/v1/effects/{effectId}/reconcile` 提交 requestId、state（confirmed 或 failed）、target、specHash、fence 与 evidence（reference、conclusion）。系统把操作标识、目标、载荷摘要、执行令牌和人工结论封存到 CAS，并校验摘要。人工结论需要依据接收方实际记录，系统无法代替接收方核实事实。确认未生效后仍须显式重试。Git 推送使用 `POST /api/v1/git/reconcile` 查询远端，不接受手工确认。若分支已继续推进，先拉取远端历史，再核对目标提交是否仍在该分支的历史中。若连续迁移已取消从未领取的旧推送，核对远端后使用新的 requestId 和 `retryCancelled`（旧 effectId）重新申请同一推送。历史备份恢复后无法推断备份之后是否发生了推送，仍需核对远端。
 核对前不会再次发送同一投递。仅凭超时或管理员希望重试，无法推断对端是否已生效。
 
 ## 备份与恢复
@@ -116,13 +116,13 @@ Git、浏览器和 Harness 均需主机所有者先登记，再由管理员授�
 }
 ```
 
-也可以使用 `manager` 配合 HTTPS 和已登录的本机账号。SSH 只使用本机已加载的 Agent 身份和已受信的主机密钥。主机受托检查不开放远端任意命令。出站拉取和推送仍通过 Git 连接所属的受信服务执行。
+也可以使用 `manager` 配合 HTTPS 和已登录的本机账号。SSH 只使用本机已加载的 Agent 身份和已受信的主机密钥。主机受托检查不开放远端任意命令。出站拉取和推送可单独[授权登录主机](git-history.md#在登录主机上授权)。
 
 ## 隔离环境验收记录
 
 2026 年 12 月 19 日在 Windows x64、Bun 1.4.5 下，用相同的测量脚本预热一次后取五次中位数。初始版本 ed683b0 就绪耗时 446 毫秒，空闲进程常驻内存 83.74 MiB。接入主机服务和旧版写入保护后，同一设备的复测为 424 毫秒和 87.64 MiB。包含双重授权和主机容量登记的版本 4715488 又与 ed683b0 进行了同机对照，启动中位数从 696 毫秒变为 674 毫秒，空闲常驻内存从 84.50 MiB 变为 87.35 MiB。两次测量负载不同，需在每一组内比较。
 
-在 Linux 隔离环境中，PostgreSQL 16 和 MySQL 8.4 分别搭配 S3 兼容存储和 OpenBao，运行三个 MAO 进程。停止一个控制面后，其余两个进程成功重放原命令、读取内容并继续提交。可参照 `tools/verify-execution-ha.ts` 使用专门的临时数据库复验。
+在 Linux 隔离环境中，PostgreSQL 16 和 MySQL 8.4 分别搭配 S3 兼容存储和 OpenBao，运行三个 MAO 进程。三个会话基于同一版本提交时，一份直接生效，两份保留在同一裁决案件中。三个控制面仅一个能领取。强制终止一个控制面后，其余两个进程成功重放原命令、读取内容并继续提交，重复提交同一裁决只生效一次。可参照 `tools/verify-execution-ha.ts` 使用专门的临时数据库复验。
 使用本地回环 HTTP 向管理端上传 10 GiB 文件，模拟 10 次分块确认丢失。1,280 个分块均已确认，重复传输为零，最终对象的 SHA-256 与源文件一致。此结果覆盖传输协议与端到端校验，公网耗时取决于实际链路。
 
 另一次 PostgreSQL 物理同步主备演练先冻结账本并确认 WAL 回放，停止并移除旧写端后提升备用库。提升前后五条命令、五条意图、一条外部回执、一个共享引用及两个修订的摘要一致。重新建立同步副本后换发权威代次，旧写端令牌失效。此次覆盖受控切换。
