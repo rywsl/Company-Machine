@@ -55,6 +55,10 @@ function bound(owner:Owner,authority:ExecutionAuthority) {
 function wire(owner:Owner,sequence:number,type:string,payload:unknown,messageId=randomUuid()) {
   return JSON.stringify({protocol:executionProtocol,...owner,sequence,messageId,type,payload});
 }
+function workerView(task:import("./execution-model").Allocation) {
+  const {callerGuard,...spec}=task.spec;
+  return {...task,spec};
+}
 function newProbe(data:Record<string,unknown>):ExecutionSpec {
   requireExecution(Array.isArray(data.inputs)&&data.inputs.length>0&&data.inputs.length<=128);
   const recoveryClass=data.recoveryClass??"checkpointable";
@@ -124,6 +128,7 @@ export class ExecutionPlane {
   }
   private async update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string) {
     if (event==="stopped") return this.ledger.stopped(authority);
+    if (event==="exited") return this.ledger.failedExit(authority,Number(detail));
     if (event==="seal") return this.ledger.seal(authority,Number(detail));
     if (event==="adopt") return this.ledger.adopt(authority);
     if (event==="start"||event==="complete") {
@@ -348,7 +353,7 @@ export class ExecutionPlane {
               send("cancel",task.authority);
             } else if (!offered.has(task.authority!.allocationId)) {
               offered.add(task.authority!.allocationId);
-              send("task.offer",task);
+              send("task.offer",workerView(task));
             }
           }
         } catch { ws?.close(1008,"fenced"); }
@@ -373,7 +378,7 @@ export class ExecutionPlane {
             const event=String(type).replace(/^(task\.|result\.|checkpoint\.)/,"") as TaskOperation;
             const task=await this.update(event,authority,payload.detail as number|string);
             if (event==="accept"||event==="reject") offered.delete(authority.allocationId);
-            send("ack",task,messageId);
+            send("ack",workerView(task),messageId);
           }
           await poll();
         } catch(error) {
@@ -393,7 +398,10 @@ export class ExecutionPlane {
         refresh:()=>{void poll();},
         close:()=>{
           clearInterval(timer);
-          if (this.sockets.get(owner.hostId)===ws) this.sockets.delete(owner.hostId);
+          if (this.sockets.get(owner.hostId)===ws) {
+            this.sockets.delete(owner.hostId);
+            if (!this.stopped) void this.ledger.disconnect(owner).catch(()=>undefined);
+          }
           ws=undefined;
         },
       }};

@@ -41,6 +41,10 @@
 7. 取消已开始的任务时，调度器维持预留直至节点确认进程已经结束或原分配失效。已启动的原生 Machine 取消后保留结果待核对状态。领取令牌同时超过该任务和该主机此前的最大令牌。
 8. 管理权威变更后，旧连接、旧控制面和旧任务均不能提交，主机必须在新代次重新连接。接管者再次失败时，未被新进度取代的已封存检查点仍可再次接管。结果提交与生产回执登记使用同一 SQL 事务。
 
+9. 受控子进程明确以非零状态码退出时，保存失败原因并返回 `AUTHORED_MACHINE_FAILED`。执行中失联、收到终止信号或上传未确认时进入 `result_unknown`。两类结果均不自动重跑原生程序。
+10. 执行节点按应用版本主版本相同、当前或前一次版本接收任务。升级必须由管理员排空主机，本机操作人提供可信的独立包及摘要。先校验摘要，另目录自检，重新核对设备和连接，再原子切换本地版本指针。保留上一版本直到下一次成功切换。详见[节点操作指南](../../docs/zh-CN/execution-nodes.md)。
+11. 每次获取输入需确认该分配权限，即使本地已有缓存或其他任务正在下载。节点默认保留至多 20 GiB 的已完成对象，按近期使用顺序回收。执行中输入和未完成分块保留，空间占用可能暂时超过额度。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
@@ -58,7 +62,13 @@
 - 验收：`backend/tests/execution-plane.test.ts#three execution controllers share allocations and fence interrupted checkpoint handoff across authority epochs`
 - 验收：`backend/tests/execution-plane.test.ts#cancellation reserves exclusive slots until the assigned worker acknowledges shutdown`
 
+- 验收：`backend/tests/execution-plane.test.ts#a witnessed Machine exit fails once while loss of the running worker requires reconciliation`
+- 验收：`backend/tests/execution-plane.test.ts#node update verifies a Bun bundle, requires drain and preserves its rollback target`
+- 验收：`backend/tests/execution-plane.test.ts#cache hits reauthorize every consumer and eviction retains active input leases`
+
 手动运行 `bun --no-env-file tools/verify-execution-transfer.ts`，在当前目录的 output 卷预留 32 GiB。该检查在本地对象接口上创建并校验 10 GiB 文件，模拟十次断线并逐次重建缓存对象，检查已确认的分块不会再次传输。
+
+在一次性受限测试网络中运行 `bun --no-env-file tools/verify-execution-ha.ts`。按生产配置提供 SQL、S3、OpenBao 三种测试服务，设置 `MAO_EXECUTION_FIXTURE=disposable`、`MAO_STATE_PROVIDER` 和对应的专用 DSN，数据库名称为 `mao_execution_ha` 或加数字后缀的同名前缀，空白存储桶为 `mao-execution-test`。测试启动三个独立 MAO 服务进程，检查同一命令的一次有效执行、共享密钥和文件，强制终止其中一个控制面后再从另外两个控制面核对已提交结果并继续读写。脚本只清理自身进程及临时目录，测试服务由操作者整体销毁。
 
 默认多控制面验收复用内存 SQLite。设置 `MAO_EXECUTION_TEST_DSN` 指向专用的空白回环地址 PostgreSQL 或 MySQL 测试库 `mao_execution_test`，可用三个真实数据库连接执行相同场景。测试会写入数据并切换逻辑权威，不得连接生产环境。该验收检查应用层停写和接管，不模拟数据库集群本身的故障切换。
 

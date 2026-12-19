@@ -16,7 +16,7 @@ import { viewerWebSocket } from "../src/browser-socket";
 import { LocalBlobProvider } from "../src/providers";
 import { createZip } from "../src/zip";
 import { executionProtocol, executionVersion, hash, localCapacity, rankHost, requirements, type Capacity, type ExecutionSpec } from "../src/execution-model";
-import { canonicalBytes, FakeClock } from "../src/legacy/foundation";
+import { canonicalBytes, digestFile, FakeClock } from "../src/legacy/foundation";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { CommandLedger } from "../src/management-command";
@@ -55,6 +55,7 @@ test("execution hosts authenticate invitations once and fence replaced connectio
     const login=async(version=executionVersion)=>signed({hostId,nodeId:"runner-1",protocol:executionProtocol,
       challenge:(await ledger.challenge(hostId)).challenge,version,capability:gpuCapacity()},privateKey);
     expect((await ledger.connect(await login("2.0"))).state).toBe("incompatible");
+    expect((await ledger.connect(await login("1.0"))).state).toBe("ready");
     const auth=await login(),old=await ledger.connect(auth);
     await expect(ledger.connect(auth)).rejects.toHaveProperty("code","NODE_AUTH_INVALID");
     const connected=await ledger.connect(await login());
@@ -196,7 +197,7 @@ async function setup() {
     await db.close();
     await rm(root,{recursive:true,force:true,maxRetries:4});
   };
-  return {db,root,blob,plane,server,admin,addNode,addProcess,close};
+  return {db,root,blob,plane,server,admin,addNode,addProcess,close,nodes};
 }
 
 test("execution plane runs the same Bun machine locally and on three outbound WebSocket workers", {timeout:60_000},async()=>{
@@ -399,4 +400,96 @@ test("cancellation reserves exclusive slots until the assigned worker acknowledg
     expect(other.fencingToken).toBeGreaterThan(first.fencingToken);
     await expect(ledger.stopped({...other,allocationId:first.allocationId})).rejects.toHaveProperty("code","EXECUTION_FENCED");
   } finally {await db.close();}
+});
+
+test("a witnessed Machine exit fails once while loss of the running worker requires reconciliation",{timeout:60_000},async()=>{
+  const {plane,addNode,nodes,close,blob}=await setup();
+  try {
+    const {hostId}=await addNode("external-runner");
+    const sourceRef="cas://"+await blob.put(await createZip(new Map([["entry.ts",new TextEncoder().encode(
+      "export default async ({input})=>{ if (input.fail) throw Error('failure'); await Bun.sleep(20000); return {output:42,state:null}; };")]])));
+    const run=(fail:boolean)=>plane.runMachine({sourceRef,callId:fail?"failed":"disconnected",releaseId:"release",hostId,
+      entrypoint:"entry.ts",request:{caller:{businessSystemId:"business"},input:{fail},state:null}});
+    await expect(run(true)).rejects.toHaveProperty("code","AUTHORED_MACHINE_FAILED");
+    expect((await plane.ledger.task("machine:failed"))?.reason).toBe("exit_1");
+    const failure=run(false).catch(error=>error.code);
+    for(let n=0;n<200;n++) {
+      if ((await plane.ledger.task("machine:disconnected"))?.state==="running") break;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    expect((await plane.ledger.task("machine:disconnected"))?.state).toBe("running");
+    await nodes[0].close();
+    expect(await failure).toBe("AUTHORED_MACHINE_OUTCOME_UNKNOWN");
+    expect((await plane.ledger.task("machine:disconnected"))?.state).toBe("result_unknown");
+    await expect(plane.ledger.control("machine:disconnected","resume")).rejects.toHaveProperty("code","EXECUTION_STATE_INVALID");
+    expect((await plane.ledger.task("machine:disconnected"))?.attempt).toBe(1);
+  } finally {await close();}
+});
+
+test("node update verifies a Bun bundle, requires drain and preserves its rollback target",{timeout:60_000},async()=>{
+  const {root,server,admin,plane,close}=await setup();
+  try {
+    const address=server.url.origin;
+    const directory=join(root,"worker");
+    const node=new ExecutionNode({root:directory,address,name:"upgrade"});
+    const {hostId}=await node.pair((await admin("hosts/invitations",{})).invitation);
+    await admin("hosts/"+hostId+"/approve",{});
+    const owner=await node.start();
+    const tool=join(import.meta.dir,"../../tools/execution-node.ts");
+    const candidate=join(root,"candidate.js");
+    const builder=Bun.spawn([process.execPath,"build",tool,"--target","bun","--outfile",candidate],{stdin:"ignore",stdout:"ignore",stderr:"inherit"});
+    expect(await builder.exited).toBe(0);
+    const id=await digestFile(candidate);
+    const invoke=async (...args:string[])=>{
+      const env={MAO_NODE_ROOT:directory,NODE_EXTRA_CA_CERTS:process.env.MAO_EXECUTION_TEST_CERT,
+        PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,TEMP:root,TMP:root};
+      const child=Bun.spawn([process.execPath,"--no-env-file",tool,args[0],address,...args.slice(1)],{
+        env,stdin:"ignore",stdout:"pipe",stderr:"ignore",timeout:30_000,
+      });
+      const output=await new Response(child.stdout).text();
+      return await child.exited===0?JSON.parse(output):null;
+    };
+    expect(await invoke("activate",candidate,hash("wrong"))).toBeNull();
+    expect(await invoke("activate",candidate,id)).toBeNull();
+    expect((await plane.ledger.hosts()).find(h=>h.hostId===hostId)?.nodeGeneration).toBe(owner.nodeGeneration);
+    await admin("hosts/"+hostId+"/drain",{});
+    await node.close();
+    const activated=await invoke("activate",candidate,id);
+    expect(activated).toMatchObject({hostId,active:id,previous:"builtin"});
+    expect((await plane.ledger.hosts()).find(h=>h.hostId===hostId)?.state).toBe("draining");
+    expect(await invoke("rollback")).toMatchObject({hostId,active:"builtin",previous:id});
+    const replacement=new ExecutionNode({root:directory,address});
+    try {
+      const newer=await replacement.start();
+      expect(newer.nodeGeneration).toBeGreaterThan(owner.nodeGeneration);
+      await admin("hosts/"+hostId+"/resume",{});
+      await expect(plane.ledger.heartbeat(owner)).rejects.toHaveProperty("code","EXECUTION_FENCED");
+      expect((await plane.ledger.hosts()).find(h=>h.hostId===hostId)?.state).toBe("ready");
+    } finally {await replacement.close();}
+  } finally {await close();}
+});
+
+test("cache hits reauthorize every consumer and eviction retains active input leases",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-cache-limits-"));
+  try {
+    const blob=new LocalBlobProvider(join(root,"blob"));
+    const objects=new ExecutionObjects(blob,join(root,"source"));
+    const cache=new ExecutionCache(join(root,"cache"),3);
+    const first=await blob.put(new Uint8Array([1,2,3]));
+    const second=await blob.put(new Uint8Array([4,5,6]));
+    const acquire=(id:string)=>cache.obtain(id,index=>objects.fetch(id,index));
+    const releaseA=cache.retain([first]),releaseB=cache.retain([second]);
+    const inFlight=acquire(first);
+    await expect(cache.obtain(first,async()=>new Response(null,{status:401}))).rejects.toHaveProperty("code","TRANSFER_DENIED");
+    const path=await inFlight;
+    await acquire(second);
+    await releaseB();
+    expect(cache.cached()).toEqual([first]);
+    expect(await digestFile(path)).toBe(first);
+    await releaseA();
+    await acquire(second);
+    await acquire(first);
+    await cache.retain([])();
+    expect(cache.cached()).toEqual([first]);
+  } finally {await rm(root,{recursive:true,force:true,maxRetries:3});}
 });

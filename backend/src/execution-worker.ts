@@ -9,7 +9,7 @@ import { hash, heartbeatMs, record, requireExecution, type Allocation, type Capa
 
 export type MachineValue={output:unknown;state:unknown;products:Record<string,unknown>[]};
 export const resultLimit=1024*1024;
-export type TaskOperation="accept"|"start"|"reject"|"renew"|"seal"|"adopt"|"pause"|"commit"|"complete"|"failed"|"stopped";
+export type TaskOperation="accept"|"start"|"reject"|"renew"|"seal"|"adopt"|"pause"|"commit"|"complete"|"failed"|"stopped"|"exited";
 export interface TaskChannel {
   update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string):Promise<Allocation>;
   input(authority:ExecutionAuthority,id:string,signal:AbortSignal):Promise<string>;
@@ -68,7 +68,12 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
     try {
       const exit=await child.exited;
       signal.throwIfAborted();
-      requireExecution(exit===0,"AUTHORED_MACHINE_FAILED","Machine 执行失败");
+      if (exit!==0) {
+        // A witnessed non-zero exit is a failed attempt. Termination by signal,
+        // a missing receipt or loss of the channel remains uncertain.
+        if (exit>0&&exit<128&&!(child as {signalCode?:string}).signalCode) await channel.update("exited",authority,exit);
+        throw new FactoryError("AUTHORED_MACHINE_FAILED","Machine 执行失败");
+      }
       const info=await lstat(result);
       requireExecution(info.isFile()&&info.nlink===1&&info.size<=resultLimit,"AUTHORED_MACHINE_RESULT","Machine 返回的数据无效或过大");
       return canonicalBytes(machineValue(await readFile(result)));

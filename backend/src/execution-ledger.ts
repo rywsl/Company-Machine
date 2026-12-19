@@ -18,7 +18,7 @@ export type ExecutionStoreOptions = {
   recordReceipt?:(db:DB,task:Allocation)=>Promise<void>;
 };
 type Tx = {db:DB; epoch:string; now:number};
-type HostEntry = {host:Host; publicKey:string; tokenHash:string; challenge:string; challengeUntil:number; epoch:string; fence:number};
+type HostEntry = {host:Host; publicKey:string; tokenHash:string; challenge:string; challengeUntil:number; epoch:string; fence:number; drain?:boolean};
 type Row = {body:string};
 const parsed = <T>(row:Row):T => JSON.parse(row.body);
 const token = randomBearerToken;
@@ -208,8 +208,18 @@ export class ExecutionLedger {
           grant.revoked=true;grant.version++;
           await tx.db.query("UPDATE execution_bindings SET body=? WHERE resource_id=?").run(JSON.stringify(grant),grant.resourceId);
         }
-      } else if (action==="drain"&&host.state==="ready") host.state="draining";
-      else if (action==="resume"&&host.state==="draining") host.state="ready";
+      } else if (action==="drain"&&["ready","incompatible"].includes(host.state)) {
+        entry.drain=true;
+        host.state="draining";
+        for (const task of await activeTasks(tx.db,host.hostId)) {
+          if (task.state!=="allocated") continue;
+          task.state="queued";
+          await saveTask(tx,task);
+        }
+      } else if (action==="resume"&&host.state==="draining"&&compatible(host.version)) {
+        entry.drain=false;
+        host.state="ready";
+      }
       else requireExecution(false,"HOST_STATE_INVALID","主机状态不允许该操作");
       await saveHost(tx.db,entry);
       return host;
@@ -231,7 +241,12 @@ export class ExecutionLedger {
     return this.write(async tx=>{
       const entry=await lockHost(tx,executionId(hostId)), host=entry.host;
       invalid(!host.local&&!["pending","revoked"].includes(host.state)&&entry.challenge&&entry.challenge===challenge&&entry.challengeUntil>tx.now
-        &&proof(entry.publicKey,{hostId,nodeId,version,protocol,challenge,capability:input.capability},signature));
+        &&proof(entry.publicKey,{hostId,nodeId,version,protocol,challenge,capability:input.capability,
+          ...(input.upgrade===true&&{upgrade:true})},signature));
+      if (input.upgrade===true) {
+        requireExecution(entry.drain&&compatible(version)&&!(await activeTasks(tx.db,host.hostId)).length,
+          "NODE_NOT_DRAINED","请先排空主机并验证升级版本");
+      }
       entry.challenge="";
       const access=token();
       entry.epoch=tx.epoch;
@@ -239,7 +254,7 @@ export class ExecutionLedger {
       if (host.nodeId!==nodeId) { host.nodeId=executionId(nodeId);host.nodeGeneration++; }
       host.connectionGeneration++;host.capability=cap;host.lastSeen=tx.now;host.version=version;
       if (!compatible(version)) host.state="incompatible";
-      else if (host.state!=="draining") host.state="ready";
+      else host.state=entry.drain?"draining":"ready";
       await invalidateHost(tx,host.hostId,"connection_replaced");
       await saveHost(tx.db,entry);
       return {owner:ownerFor(host,tx.epoch),access,state:host.state};
@@ -250,6 +265,16 @@ export class ExecutionLedger {
       const entry=await lockHost(tx,hostId);
       invalid(!entry.host.local&&entry.tokenHash===hash([access,tx.epoch])&&entry.host.state!=="revoked");
       return ownerFor(entry.host,tx.epoch);
+    });
+  }
+  async disconnect(owner:Owner) {
+    return this.write(async tx=>{
+      const entry=await this.owned(tx,owner);
+      authorize(!entry.host.local);
+      entry.tokenHash="";
+      if (entry.host.state==="ready") entry.host.state="offline";
+      await invalidateHost(tx,owner.hostId,"node_disconnected");
+      await saveHost(tx.db,entry);
     });
   }
   async heartbeat(owner:Owner,cap?:Capacity) {
@@ -265,8 +290,8 @@ export class ExecutionLedger {
     const rows=await this.options.db.query<Row>("SELECT body FROM execution_hosts ORDER BY host_id").all();
     const now=this.options.clock?.now().getTime()??await dbNow(this.options.db);
     return rows.map(row=>{
-      const {host}=parsed<HostEntry>(row);
-      if (host.state==="ready"&&(this.localOwner&&parsed<HostEntry>(row).epoch!==this.localOwner.authorityEpoch
+      const {host,epoch}=parsed<HostEntry>(row);
+      if (host.state==="ready"&&(this.localOwner&&epoch!==this.localOwner.authorityEpoch
         ||(!host.local||host.hostId!==this.localId)&&host.lastSeen+staleMs<=now)) host.state="offline";
       return host;
     });
@@ -490,6 +515,16 @@ export class ExecutionLedger {
       task.expiresAt=tx.now+leaseMs;
       await saveTask(tx,task);
       if (event==="complete") await this.options.recordReceipt?.(tx.db,task);
+      return task;
+    });
+  }
+  async failedExit(authority:ExecutionAuthority,exitCode:number) {
+    return this.write(async tx=>{
+      const task=await this.check(tx,authority);
+      authorize(task.state==="running"&&task.spec.operation.kind==="machine");
+      task.reason="exit_"+positive(exitCode,127);
+      task.state="failed";
+      await saveTask(tx,task);
       return task;
     });
   }

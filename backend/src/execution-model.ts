@@ -3,7 +3,7 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 
 export const executionProtocol = "mao.execution/1";
-export const executionVersion = "1.0";
+export const executionVersion = "1.1";
 export const frameLimit = 256 * 1024;
 export const leaseMs = 60_000;
 export const heartbeatMs = 15_000;

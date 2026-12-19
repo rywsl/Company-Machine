@@ -10,7 +10,7 @@ import { ExecutionCache } from "./execution-transfer";
 import { ExecutionWorker } from "./execution-worker";
 
 type Identity={hostId:string;address:string;publicKey:string;privateKey:string};
-type NodeOptions={root:string;address:string;name?:string;capability?:Capacity};
+type NodeOptions={root:string;address:string;name?:string;capability?:Capacity;cacheBytes?:number};
 type Auth={owner:Owner;access:string;state:string};
 type Pending={resolve:(value:Allocation)=>void;reject:(reason:Error)=>void;timer:ReturnType<typeof setTimeout>};
 const closed=()=>new FactoryError("NODE_DISCONNECTED","执行节点连接已断开");
@@ -45,7 +45,7 @@ export class ExecutionNode {
     this.endpoint=endpoint(options.address);
     this.root=resolve(options.root);
     this.identityFile=join(this.root,"identity.json");
-    this.cache=new ExecutionCache(join(this.root,"cache"));
+    this.cache=new ExecutionCache(join(this.root,"cache"),options.cacheBytes);
     this.cap=capacity(options.capability??localCapacity());
   }
   private async post(path:string,data:unknown) {
@@ -64,19 +64,20 @@ export class ExecutionNode {
     writeFileSync(this.identityFile,JSON.stringify({hostId,address:this.endpoint,publicKey,privateKey}),{encoding:"utf8",mode:0o600,flag:"wx"});
     return {hostId,state:response.state};
   }
-  private async authenticate() {
+  private async authenticate(upgrade:boolean) {
     const {hostId,address,privateKey}=JSON.parse(readFileSync(this.identityFile,"utf8")) as Identity;
     requireExecution(address===this.endpoint,"NODE_ADDRESS_INVALID","节点已绑定其他管理地址");
     const {challenge}=await this.post("challenge",{hostId}) as {challenge:string};
     const authorization=await this.post("connect",signed({hostId,nodeId:this.nodeId,version:executionVersion,
-      protocol:executionProtocol,challenge,capability:this.cap},privateKey)) as Auth;
+      protocol:executionProtocol,challenge,capability:this.cap,...(upgrade&&{upgrade:true})},privateKey)) as Auth;
+    if (upgrade) requireExecution(authorization.state==="draining","NODE_NOT_DRAINED","升级前请排空主机");
     requireExecution(authorization.owner.hostId===hostId&&authorization.owner.nodeId===this.nodeId);
     return authorization;
   }
 
-  async start() {
+  async start(upgrade=false) {
     requireExecution(!this.socket&&!this.stopped);
-    const auth=await this.authenticate();
+    const auth=await this.authenticate(upgrade);
     requireExecution(!this.stopped);
     const WebSocketClient=WebSocket as unknown as new (url:string, options:{headers:Record<string,string>})=>WebSocket;
     const ws=new WebSocketClient(this.endpoint.replace(/^http/,"ws")+"socket",{headers:hostHeaders(auth)});
@@ -126,7 +127,8 @@ export class ExecutionNode {
             const task=frame.payload as Allocation;
             requireExecution(task.authority?.hostId===auth.owner.hostId&&task.authority.nodeId===this.nodeId&&
               task.authority.connectionGeneration===auth.owner.connectionGeneration&&task.authority.authorityEpoch===auth.owner.authorityEpoch);
-            void worker.offer(task).catch(()=>undefined);
+            const release=this.cache.retain(task.spec.inputs);
+            void worker.offer(task).finally(release).catch(()=>undefined);
           } else if (frame.type==="cancel"&&record(frame.payload)) {
             void worker.cancel(frame.payload as ExecutionAuthority).catch(()=>undefined);
           }

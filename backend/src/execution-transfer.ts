@@ -1,4 +1,4 @@
-import { mkdir, open, rename, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { BlobProvider } from "./providers";
 import { digestBytes, digestFile, randomUuid } from "./legacy/foundation";
@@ -73,23 +73,63 @@ export class ExecutionObjects {
 export class ExecutionCache {
   private pending=new Map<string,Promise<string>>();
   private recent=new Set<string>();
-  constructor(readonly root:string) {}
+  private readonly pins=new Map<string,number>();
+  private eviction=Promise.resolve();
+  constructor(readonly root:string,private readonly maxBytes=20*1024**3) {
+    requireExecution(Number.isSafeInteger(maxBytes)&&maxBytes>=0);
+  }
+  retain(inputs:string[]) {
+    const keys=[...new Set(inputs.map(digest))];
+    for(const key of keys) this.pins.set(key,(this.pins.get(key)??0)+1);
+    return ()=>{
+      for(const key of keys) {
+        const count=this.pins.get(key)??0;
+        if(count>1) this.pins.set(key,count-1);
+        else this.pins.delete(key);
+      }
+      return this.eviction=this.eviction.catch(()=>undefined).then(()=>this.prune());
+    };
+  }
+  private async prune() {
+    const entries=await readdir(this.root,{withFileTypes:true}).catch(()=>[]);
+    const candidates:Array<{key:string;size:number;rank:number;time:number;path:string}>=[];
+    const ranks=new Map([...this.recent].map((id,index)=>[id,index+1]));
+    let total=0;
+    for(const item of entries) {
+      if(!item.isFile()||!/^[a-f0-9]{64}$/.test(item.name)) continue;
+      const path=join(this.root,item.name),key="sha256:"+item.name;
+      const info=await stat(path).catch(()=>undefined);
+      if(!info?.isFile()) continue;
+      total+=info.size;
+      candidates.push({key,size:info.size,rank:ranks.get(key)??0,time:info.mtimeMs,path});
+    }
+    if(total<=this.maxBytes) return;
+    candidates.sort((a,b)=>a.rank-b.rank||a.time-b.time);
+    for(const {key,path,size} of candidates) {
+      if(total<=this.maxBytes) break;
+      if(this.pins.has(key)||this.pending.has(key)) continue;
+      await rm(path,{force:true});
+      this.recent.delete(key);
+      total-=size;
+    }
+  }
   cached() { return [...this.recent]; }
   async obtain(id:string,request:(part?:number)=>Promise<Response>) {
     digest(id);
-    const active=this.pending.get(id);
-    if (active) return active;
-    const work=this.download(id,request).finally(()=>this.pending.delete(id));
-    this.pending.set(id,work);
-    return work;
-  }
-  private async download(id:string,request:(part?:number)=>Promise<Response>) {
-    const file=contentPath(this.root,id);
+    // Even a concurrent consumer must authorize its own allocation before sharing a download.
     const meta=await request();
     requireExecution(meta.ok,"TRANSFER_DENIED","节点无权获取该输入");
     const plan=await meta.json() as TransferPlan;
     requireExecution(plan?.digest===id&&Number.isSafeInteger(plan.size)&&plan.size>=0&&Array.isArray(plan.chunks)
       &&plan.chunks.length===Math.ceil(plan.size/executionChunkSize)&&plan.chunks.every(value=>digest(value)===value));
+    const active=this.pending.get(id);
+    if (active) return active;
+    const work=this.download(id,plan,request).finally(()=>this.pending.delete(id));
+    this.pending.set(id,work);
+    return work;
+  }
+  private async download(id:string,plan:TransferPlan,request:(part?:number)=>Promise<Response>) {
+    const file=contentPath(this.root,id);
     if (!await intact(file,id,plan.size)) {
       await mkdir(this.root,{recursive:true,mode:0o700});
       const parts=file+".blocks";
