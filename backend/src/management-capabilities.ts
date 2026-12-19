@@ -209,6 +209,22 @@ function capabilityEntries(locale: PlatformLocale, library = prompts): Capabilit
     capability("browser.authorization.present", "write", "authorization", "projectId authorizationId actions", "", "browser.authorization.step"),
     capability("browser.authorization.step", "write", "authorization", "projectId authorizationId operation", "selector text resourceId", "browser.authorization.step"),
     capability("browser.authorization.verification", "write", "authorization", "projectId authorizationId origin pathPrefix selector", "", "browser.authorization.step"),
+    capability("browser.authorization.list","read","project","projectId","name after","browser.authorization.health"),
+    {
+      ...capability("browser.authorization.health","write","authorization","projectId authorizationId operation",
+        "origin pathPrefix selector text exactText","browser.authorization.health"),
+      authorization:["activeForemanTurn","projectScope","appliedBrowserAuthorization","activeBrowserGrant"],
+      parameterSchema:{type:"object",required:["projectId","authorizationId","operation"],properties:{
+        projectId:{type:"string"},authorizationId:{type:"string"},operation:{enum:["get","set","clear"]},
+        origin:{type:"string",format:"uri"},pathPrefix:{type:"string"},selector:{type:"string"},
+        text:{type:"string"},exactText:{type:"boolean"},
+      },oneOf:[
+        {properties:{operation:{const:"set"}},required:["origin","pathPrefix","selector"]},
+        {properties:{operation:{enum:["get","clear"]}}},
+      ]},
+      examples:[{projectId:"project-1",authorizationId:"authorization-1",operation:"set",
+        origin:"https://example.com",pathPrefix:"/",selector:"#account-menu"}],
+    },
     capability("platform.settings.get", "read", "platform"),
     capability("platform.settings.preview", "read", "platform", "", "runtime sandbox acp autonomy prompt_locale"),
     capability("platform.settings.patch", "write", "platform", "", "runtime sandbox acp autonomy prompt_locale", "platform.settings.get"),

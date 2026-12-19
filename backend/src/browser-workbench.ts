@@ -8,6 +8,7 @@ import { BrowserAuthorizations, loginSpec } from "./browser-authorization";
 import { performBrowserCapability } from "./browser-capabilities";
 import { completeBrowserResource, getPendingBusinessResourceSignal } from "./business-resource-grants";
 import { webBusinessOrigin } from "./browser-verification";
+import { browserHealthOperation, browserHealthTurns, listBrowserHealthTargets } from "./browser-session-health";
 import { resourceArgumentError } from "./resource-arguments";
 
 type Store = SqliteStore | AsyncBusinessStore;
@@ -163,6 +164,28 @@ export class BrowserWorkbench {
             this.chrome.createAccount({id:spec.accountId,name:payload.accountName});
           }
           return json(await this.auth.start(spec,access.transaction,access.afterCommit,signal.ordinary),201);
+        }
+        const listing = !id && method === "GET";
+        if (listing || sub === "health") {
+          if (!listing && (method !== "POST" || path.length !== 3 || !/^[\w-]{1,96}$/.test(id))) return denied();
+          const turn = browserHealthTurns.get(request);
+          if (access.mailbox ? !turn || !access.inboxId || turn.inboxId !== access.inboxId : !access.admin) return denied();
+          const input = listing ? Object.fromEntries(url.searchParams) : await body();
+          const projectId = input.projectId;
+          if (typeof projectId !== "string" || !await access.canProject(projectId) || (turn && turn.projectId !== projectId)) return denied();
+          const store = access.transaction ?? this.store;
+          const systemId = (await store.getProject(projectId))?.businessSystemId;
+          if (!systemId || (turn && turn.systemId !== systemId)) return denied();
+          if (listing) {
+            const name = url.searchParams.get("name") ?? undefined;
+            const after = url.searchParams.get("after") ?? "";
+            if (after.length > 96 || (name !== undefined && (!name.trim() || name.length > 96))) return json({error:"查询参数无效"},400);
+            return json(await listBrowserHealthTargets(store.db,this.chrome,projectId,systemId,after,name));
+          }
+          const result = await browserHealthOperation(store.db,this.chrome,id,projectId,systemId,input);
+          if (result === "denied") return denied();
+          if (result === "invalid") return json({code:"BROWSER_HEALTH_RULE_INVALID",error:"请检查在线检查规则与授权站点"},400);
+          return json(result);
         }
         if (!id) return json({error:"找不到授权事项"},404);
         if ((sub === "cancel" || sub === "confirm-login") && !tabId && method === "POST" &&

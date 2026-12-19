@@ -25,6 +25,10 @@
 - 实现：`backend/src/browser-card-actions.ts#BrowserCardActions`
 - 实现：`backend/src/browser-socket.ts#WorkbenchSockets`
 - 实现：`backend/src/browser-authorization.ts#BrowserAuthorizations`
+- 实现：`backend/src/browser-session-health.ts#browserHealthSchema`
+- 实现：`backend/src/browser-session-health.ts#browserHealthOperation`
+- 实现：`backend/src/browser-session-health.ts#listBrowserHealthTargets`
+- 实现：`backend/src/browser-session-health.ts#sessionMarker`
 - 实现：`backend/src/browser-workbench.ts#BrowserWorkbench`
 - 实现：`backend/src/business-resource-grants.ts#getPendingBusinessResourceSignal`
 - 实现：`backend/src/business-resource-grants.ts#completeBrowserResource`
@@ -38,9 +42,9 @@
 
 已授权的 `browser.session.step` 和 `browser.session.batch` 通过 `{type:"fill",selector:"#search",text:"example"}` 填写文字。兼容字面量 `value`，冲突值、缺失选择器、超过 8192 个字符或混入配方字段 `input` 均在执行前拒绝。批次内任一填写参数错误，整批不执行。Machine 配方仍从原始输入按 `input` 字段名取值。
 
-工位可从随附的 `machine.mjs` 导入 `createBrowseReview({scope,checkpoint})`，按项目、站点、主题和关注点划定范围。`offer` 对当前可见候选按稳定字符串 id、去除常见推广参数的链接及同一事实 key 去重，保留业务查询参数及片段路由。带 parentId 的评论或回复按父项与子项标识区分，同一页面的不同讨论可分别选读。
+工位可从随附的 `machine.mjs` 导入 `createBrowseReview({scope,checkpoint})`，按项目和本次业务边界划定范围。`offer` 对当前可见候选按稳定字符串 id、去除常见推广参数的链接及同一事实 key 去重，保留业务查询参数及片段路由。带 parentId 的子记录按父项与子项标识区分，允许同一页面存在多个独立记录。
 
-Operator 根据问题和证据缺口调用 `choose(id, reason, parentId?)`，同一批可连续选择。用 `duplicates()` 保留供复核的相似项，`revisit(item, reason)` 按当前已提供的原始条目返回，允许核实反例及新证据。下一次 `offer` 替换可选条目。默认无篇数、页数、排名和评论数限制。`checkpoint()` 保留范围摘要及已选标识摘要，恢复拒绝不同范围。兼容操作要求中显式指定的 `limit` 和旧断点的明确预算。`remaining` 为零表示预算已用尽，不能视为页面结束。恢复时省略 `limit` 保留原预算。仅在新操作要求已取消旧预算时传 `limit:null`，保留范围校验和去重历史，后续断点不再携带旧上限。交付数量不决定阅读范围。选择记录不代表已访问、获得授权或已交付。辅助方法不访问站点，调用方仍须核验当前授权、限制和回执。
+Operator 根据问题和证据缺口调用 `choose(id, reason, parentId?)`，同一批可连续选择。用 `duplicates()` 保留供复核的相似项，`revisit(item, reason)` 按当前已提供的原始条目返回，允许核实反例及新证据。下一次 `offer` 替换可选条目。默认不限制选择数量。`checkpoint()` 保留范围摘要及已选标识摘要，恢复拒绝不同范围。兼容操作要求中显式指定的 `limit` 和旧断点的明确预算。`remaining` 为零表示预算已用尽，不能视为页面结束。恢复时省略 `limit` 保留原预算。仅在新操作要求已取消旧预算时传 `limit:null`，保留范围校验和去重历史，后续断点不再携带旧上限。操作范围由业务契约指定。选择记录不代表已访问、获得授权或已交付。辅助方法不访问站点，调用方仍须核验当前授权、限制和回执。
 
 脚本通过 `browserPage` 绑定已授权的会话，或带原输入和请求标识的暂停 Machine。可观察页面、等待元素、调用页面脚本、订阅变化，也可通过 `browser.session.batch` 或 `machine.browser.batch` 批量执行。批次预先验证 1 至 16 个动作，单次持有同一租约，逐项复查权限。30 秒内不再启动到期后的动作，结果总量不超过 768 KiB，返回各步耗时。失败停止后续操作，已产生的外部效果仍须核对回执。
 
@@ -52,6 +56,8 @@ Operator 根据问题和证据缺口调用 `choose(id, reason, parentId?)`，同
 | `machine.list`、`machine.call` | 查询可调用的 Machine，执行或恢复原调用 |
 | `machine.browser.observe`、`step`、`repair` | 在当前调用的标签页观察、执行一个业务步骤或提交最终验证条件 |
 | `browser.session.list`、`observe`、`step` | 列表返回授权、当前只读检查 `health`、可选后台记录 `lastCheck` 和 `recoverable`。操作时复查授权和原标签页。人工确认的会话不得切换到同站其他标签页。撤销后移除会话并拒绝操作 |
+| `browser.authorization.list` | Foreman 按 `projectId` 查询本轮可见项目下的有效授权。可用 `name` 限定绑定，`after` 翻页。每页至多 50 条，返回 `authorizationId`、工位、绑定、来源、`healthRuleConfigured` 和最近后台状态。不返回规则、页面文本或账号档案 |
+| `browser.authorization.health` | 传 `projectId`、`authorizationId` 和 `operation`。用 `get` 读取状态，`set` 写入或更新检查条件，`clear` 删除条件。返回 `configured`、`health` 和可选 `lastCheck` |
 | `machine.browser.captcha`、`browser.session.captcha` | 仅处理当前可见验证区域，不能替代普通业务操作 |
 | `browser.authorization.step`、`browser.authorization.present` | 观察登录页面并将已核验的可见控件提供给授权卡 |
 | `browser.authorization.start` | 厂长可在当前普通浏览器资源申请轮次内用 `mode=web` 发起网页授权。项目、信号和绑定名必须匹配该申请 |
@@ -71,6 +77,8 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 ### 4.2 观察与授权
 
+附加检查条件独立保存在 `browser_session_health_rules`，按授权票据隔离，业务永久清理时删除。每次写入产生新修订，后台样本只在修订匹配时可见。清除附加条件后仍沿用原有登录验证标识（如有）。`healthRuleConfigured` 仅指附加条件，不代替登录证明。
+
 `observe` 使用 `screenshot:true` 时返回本次尝试的私有附件和 `coordinateSpace`。附件路径相对 `MAO_OPERATOR_MAILBOX`。视口与局部截图用 `origin`、`viewportCss`、`imagePixels`、`cssPerImagePixel` 描述坐标空间。验证扫描仅保留必要的可见状态、提示、区域与视口，普通动作不得越过验证暂停。
 
 授权卡提交 `projectId`、`authorizationId` 和 `actions`。控件按 `id`、`name` 标识，可用 `role` 或 `selector` 消除歧义。卡片只向用户提供操作标识和展示名，厂长在后续快照读取 `cardReceipt`。
@@ -87,7 +95,8 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 ### 5.2 授权、图形监听与研究
 
-- 内置浏览器就绪时每五分钟轮查最多 16 条已生效的工位直连授权。后台只读原目标，不启动档案、刷新页面、续期或创建人工卡。列表重新检查当前状态，`verified` 仅指登记的登录标识命中，`reachable` 仅指同源可达。`unknown`、`dormant`、`missing` 和 `off_origin` 分别表示无法判断、未运行、标签缺失和偏离站点，均不证明账号已退出。
+- 管理员或持有有效执行轮且可访问对应项目的 Foreman 可管理生效的网页授权。校验项目、业务、工位、资源绑定和授权回执。原授权的验证、恢复和撤销规则保持独立。检查条件的 `origin` 须严格匹配业务来源，`pathPrefix` 使用绝对路径，`selector` 支持标签、ID、类、常见属性、后代和直接子元素。可传 `text`，启用 `exactText` 时按归一化空白后的完整文本比较。不接受脚本、跳转或任意操作。损坏的附加条件不能产生已验证状态。
+- 内置浏览器就绪时每五分钟轮查最多 16 条有效工位直连授权或另有检查规则的授权。后台只读原目标，不启动档案、刷新页面、续期或创建人工卡。Operator 列表重新检查当前状态，`verified` 仅指登记的标识命中，`reachable` 仅指同源可达。`unknown`、`dormant`、`missing` 和 `off_origin` 分别表示无法判断、未运行、标签缺失和偏离站点，均不证明账号已退出。
 - 仅平台为工位直接创建、未共享且已由管理员确认原始根标签的专属账号，才可在原标签缺失时用 `browser.session.observe` 重新打开原登记的同源 HTTPS 入口。重查项目、工位、绑定和授权回执。保留原账号与标签标识，拒绝代选兄弟页、切换站点或重放操作。带单独验证规则的授权沿用其验证流程。页面仍在加载返回 `BROWSER_SESSION_LOADING`，动作要求先观察时返回 `BROWSER_SESSION_OBSERVE_REQUIRED`。网页明确要求登录时仍可申请人工授权。
 - 恢复休眠中的原标签或重建获准入口后，首次观察先核对实际文档的来源。即使 Chrome 已显示目标地址，空白文档也要等待同源文档就绪。轮询窗口为 3 秒，超过窗口仍未就绪返回 `BROWSER_SESSION_LOADING`。等待期间持续复查授权，遇撤销或跨站跳转停止。就绪只表示可以读取页面，登录有效性另行核对。
 
@@ -111,6 +120,8 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/browser-authorization.test.ts#applied web health rules stay scoped and independent of authorization on both stores`
 
 - 验收：`backend/tests/browser-machine.test.ts#only a direct dedicated Operator grant can restore its missing root tab for observation`
 - 验收：`backend/tests/browser-machine.test.ts#cold Operator observation waits for the committed document and stops on timeout, revocation or redirect`

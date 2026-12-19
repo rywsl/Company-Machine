@@ -99,13 +99,15 @@ async function reusableLogin(machines: (op:string,args:Record<string,unknown>,id
   try {
     for (;;) {
       const page = await machines("browser.session.list", {after}, id) as {
-        items: {id:string;name:string;origin:string;recoverable?:boolean;health?:{state:string}}[]; nextCursor?:string | null;
+        items: {id:string;name:string;origin:string;recoverable?:boolean;healthRuleConfigured?:boolean;health?:{state:string}}[]; nextCursor?:string | null;
       };
       const match = page.items.find(item => item.name === name && item.origin === origin);
       if (match) {
         // A missing dedicated slot or a sleeping browser calls for observation, not another login card.
         // A reachable tab can still be showing a real sign-in form, so honor explicit reauthorization there.
-        if (reauthorize && !match.recoverable && !["dormant","unknown","verified"].includes(match.health?.state ?? "")) return;
+        const state = match.health?.state;
+        if (reauthorize && !match.recoverable && state !== "dormant" && state !== "unknown"
+          && (state !== "verified" || match.healthRuleConfigured)) return;
         return match.id;
       }
       if (!page.nextCursor || page.nextCursor <= after) return;

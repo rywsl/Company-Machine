@@ -99,6 +99,14 @@ Qwen Code 厂长可使用本配置保存的 API Key。默认通过 `OPENAI_API_K
 
 浏览器启用后，MAO 定期只读检查已打开的工位授权页面，不会刷新网站或延长登录期限。`browser.session.list` 的 `health` 显示本次检查，`lastCheck` 显示最近一次后台检查。页面可达仍需核对登录状态。工位专属账号的原标签丢失且 `recoverable=true` 时，用原 `sessionId` 执行 `browser.session.observe`，平台会在同一账号中重新打开已登记的入口。仅在页面确实要求登录或授权范围需要重新确认时申请授权。遇到站点限制时保留进度并停止。
 
+要区分「页面可达」和「已看到登录标识」，可请厂长用 `browser.authorization.list` 按 `projectId` 和绑定名 `name` 找到当前工位的 `authorizationId`，再调用 `browser.authorization.health`。例如以下规则查找账号菜单中的公开链接与完整文字。
+
+```json
+{"projectId":"project-1","authorizationId":"authorization-1","operation":"set","origin":"https://example.com","pathPrefix":"/","selector":"a[href*=\"/profile/\"]","text":"我的主页","exactText":true}
+```
+
+仅选择登录后才出现的稳定标识，不填写账号、密钥或个人资料。将示例来源和标识替换为已授权页面的实际值。再次 `set` 更新规则，`get` 查看状态，`clear` 删除附加规则。后两种操作仅传项目、授权编号和操作名。管理员也可通过 `GET /api/v1/browser/authorizations?projectId=...` 查询，向 `POST /api/v1/browser/authorizations/{authorizationId}/health` 提交去掉 `authorizationId` 的同一请求。检查未命中时先核对原页，不据此认定已退出登录。
+
 浏览器重启后，首次观察会等待原标签页的实际文档加载到获准站点。若收到 `BROWSER_SESSION_LOADING`，请稍后在同一会话重新观察，无需因此重新扫码。平台不会重放之前的点击或输入。
 
 申请示例为 `{"name":"SEARCH_BROWSER","entry":"https://example.org/login","purpose":"读取搜索结果"}`。请将地址替换为实际站点的 HTTPS 登录页，移除查询参数和片段。授权后，会话单步和批量填写使用 `{"type":"fill","selector":"#search","text":"示例"}`，也兼容 `value`。Machine 配方使用 `input` 指定输入字段名。邮箱返回 `available` 时使用返回的 `sessionId` 继续操作。该会话仍提示登录时，带上 `reauthorize: true` 和新 `requestId` 重新申请。若还需绑定特定 Machine，请附上 `machineId`。工位技能支持根目录 `SKILL.md`，同一目录中的文件名不能仅靠大小写区分。
@@ -194,7 +202,7 @@ Operator 的 `question` 默认等待厂长处理。仅通知时请显式设置 `
 
 ## Operator 如何复用工作程序
 
-开始生产时，Operator 先核对已挂载技能的适用范围和授权。需要人工式判断的任务也可以优先复用只读提取脚本，由 Operator 选读、复核和归纳。仅运行测试文件不能验证生产流程。
+开始生产时，Operator 先核对已挂载技能的适用范围和授权。需要判断时也可复用只读辅助脚本。由本工位要求与冻结契约决定判断标准、例外和交付条件。仅运行测试文件不能验证生产流程。
 
 若保存或启动时报 `OPERATOR_SKILL_SYNTAX_INVALID`，请检查脚本是否把整份源码的换行重复转义成了字面量 `\n`。保留字符串中的合法转义。历史版本的 `operator-skills.json` 会在 `repair.files` 列出要检查的文件。工位离线验证后，使用原 key 和完整文件集保存新版本。原文件保持不变。
 

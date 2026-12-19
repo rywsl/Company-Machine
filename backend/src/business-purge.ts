@@ -123,6 +123,7 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["unit_runs", runOwned],
     ["business_runs", system],
     ["browser_card_actions", through("authorization_id", browserTickets)],
+    ["browser_session_health_rules", through("authorization_id", browserTickets)],
     ["browser_authorizations", browserTickets.filter],
     ["human_action_answers", through("card_id", cards)],
     ["validator_runs", either(through("card_id", cards), through("request_id", secrets))],

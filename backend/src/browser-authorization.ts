@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { BrowserCardActions, browserCardSchema } from "./browser-card-actions";
+import { browserHealthSchema, healthScopeSql, sessionMarker, type HealthRuleRow } from "./browser-session-health";
 import { randomUuid } from "./legacy/foundation";
 import { isIP } from "node:net";
 import { ownedProjectSecretRef } from "./project-secret-update";
@@ -33,7 +34,8 @@ const providerDeadline = 15 * 60_000;
 export const browserAuthorizationSchema = `CREATE TABLE IF NOT EXISTS browser_authorizations (
   id VARCHAR(96) PRIMARY KEY, status VARCHAR(24) NOT NULL, config TEXT NOT NULL, tab_id VARCHAR(192) NOT NULL,
   expires VARCHAR(40) NOT NULL, next_poll BIGINT NOT NULL, poll_seconds INTEGER NOT NULL, detail VARCHAR(256) NOT NULL);
-${browserCardSchema}`;
+${browserCardSchema}
+${browserHealthSchema}`;
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url");
 const nonce = () => digest(randomUuid() + randomUuid() + randomUuid());
 const key = (id: string) => "vault://browser/auth/" + id;
@@ -738,21 +740,19 @@ export class BrowserAuthorizations {
     const now = this.store.clock.now().getTime();
     if (!this.chrome.sessionHealth || this.chrome.status().state !== "ready" || this.stopped || now < this.nextHealthCheck) return;
     this.nextHealthCheck = now + 300_000;
-    const rows = await this.store.db.query<Pick<Ticket,"id"|"config"|"tab_id"> & {account:string; project:string; binding:string}>(`
-      SELECT t.id,t.config,t.tab_id,g.resource_id AS account,s.project_id AS project,g.binding_name AS binding
-      FROM browser_authorizations t JOIN operator_foreman_signals s ON s.id=t.id
-      JOIN business_resource_grants g ON g.unit_id=s.unit_id AND g.binding_name=s.required_resource
-        AND g.kind='browser_account' AND g.revoked_at IS NULL
-      WHERE t.status='applied' AND s.requested_action='browser.authorization.request'
-        AND s.status='resolved' AND t.id>? AND t.tab_id<>'' ORDER BY t.id LIMIT 17`).all(this.healthCursor);
+    const db = this.store.db;
+    const rows = await db.query<Pick<Ticket,"id"|"config"|"tab_id"> & HealthRuleRow>(`
+      SELECT t.id,t.config,t.tab_id,h.rule_json,h.revision_id ${healthScopeSql(db)}
+      LEFT JOIN browser_session_health_rules h ON h.authorization_id=t.id
+      WHERE t.id>? AND (s.requested_action='browser.authorization.request' OR h.authorization_id IS NOT NULL)
+      ORDER BY t.id LIMIT 17`).all(this.healthCursor);
     this.healthCursor = rows.length > 16 ? rows[15].id : "";
     for (const row of rows.slice(0,16)) {
       if (this.stopped) break;
       const spec = storedSpec(row.config);
-      if (spec.mode !== "web" || spec.signalId !== row.id || spec.accountId !== row.account ||
-        spec.name !== row.binding || spec.projectId !== row.project || !this.chrome.hasAccount(spec.accountId)) continue;
+      if (!this.chrome.hasAccount(spec.accountId)) continue;
       const origin = webBusinessOrigin(spec);
-      if (origin) await this.chrome.sessionHealth(spec.accountId,row.tab_id,origin,webVerificationMatch(spec),true);
+      if (origin) await this.chrome.sessionHealth(spec.accountId,row.tab_id,origin,sessionMarker(row,spec),true,row.revision_id);
     }
   }
   async tick() {

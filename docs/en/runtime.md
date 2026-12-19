@@ -33,6 +33,14 @@ The built-in browser has separate settings and always runs on the MAO host. The 
 
 MAO periodically checks open Operator tabs without refreshing pages or extending sign-in. In `browser.session.list`, `health` reports a fresh check and `lastCheck` shows the most recent background result. A reachable page can still require sign-in. When `recoverable=true`, call `browser.session.observe` with the existing `sessionId` to reopen the registered entry in the same dedicated account. Request a new authorization only when sign-in or renewed confirmation is required. Save progress and stop if the site restricts access.
 
+Ask the Foreman to look up `authorizationId` with `browser.authorization.list` using `projectId` and the binding `name`. To register a visible sign-in marker, call `browser.authorization.health` with the following fields, replacing the example values with the approved site and a stable marker visible only after sign-in.
+
+```json
+{"projectId":"project-1","authorizationId":"authorization-1","operation":"set","origin":"https://example.com","pathPrefix":"/","selector":"a[href*=\"/profile/\"]","text":"My profile","exactText":true}
+```
+
+Keep credentials and personal details out of the rule. Repeat `set` to update it. Use `get` to check status or `clear` to remove the rule, supplying only the project, authorization ID and operation. Administrators can query `GET /api/v1/browser/authorizations?projectId=...` and send the same request without `authorizationId` to `POST /api/v1/browser/authorizations/{authorizationId}/health`. A missing marker is inconclusive. Inspect the original page before requesting another login.
+
 After a browser restart, the first observation waits for the original tab's document to load on the approved site. If you see `BROWSER_SESSION_LOADING`, observe the same session again after a short wait. This status alone requires no new sign-in. MAO never replays earlier clicks or typing during recovery.
 
 For Podman, use these commands to create the first default VM on Windows or macOS. Start an existing VM with `podman machine start` when needed. On Linux check rootless Podman directly. Set `MAO_PODMAN_EXECUTABLE` if the service cannot find the executable.
@@ -135,7 +143,7 @@ Subscriptions to `delivery.completed` and `delivery.failed` forward a single lev
 
 ## Reusing Operator programs
 
-Before production the Operator checks the mounted skills and their grants. A task that requires judgment can still reuse a matching read-only extraction script. The Operator selects and reviews the material and draws conclusions. Running a test file alone cannot verify production use.
+Before production the Operator checks the mounted skills and their grants. A task that requires judgment can reuse matching read-only helpers. Apply the unit instructions and frozen contract for decisions, exceptions and delivery. Running a test file alone cannot verify production use.
 
 If a save or launch returns `OPERATOR_SKILL_SYNTAX_INVALID`, check whether the source contains literal `\n` sequences in place of line breaks. Preserve valid escapes inside strings. For a historical version, `repair.files` in `operator-skills.json` lists the files to check. The Operator tests the correction offline and saves a new version with the same key and all files. The original files stay unchanged.
 
