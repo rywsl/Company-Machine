@@ -155,3 +155,7 @@ export default function run({ input, resume }) {
 ```
 
 单文件最大 16 GiB，上传按 8 MiB 分块，最多四路并发。管理端需预留分块、合成文件和 CAS 存储空间。网络暂时中断时节点自动核对已确认分块。若主机断开后任务显示为 `host_bound`，请确认原主机和授权仍可用，再向 `POST /api/v1/allocations/snapshot:sample-01/resume` 发送空 JSON 对象。通过 `GET /api/v1/allocations?taskId=snapshot:sample-01` 核对状态和 `upload.sealed` 中的完整摘要。文件变化时须先检查新内容，再以新任务登记。
+
+### 离线上传验收
+
+在仓库根目录运行 `bun --no-env-file tools/verify-execution-upload.ts 44`，可用 352 MiB 的合成文件快速验证上传。运行 `bun --no-env-file tools/verify-execution-upload.ts 1280` 则生成 10 GiB 文件，需要 `output` 所在磁盘至少 42 GiB 可用。脚本仅使用临时目录、内存 SQLite、回环 HTTP 和 WebSocket，不访问生产服务。测试在管理端保存分块之后模拟 10 次确认丢失，要求单次任务内完成续传、重复分块为零、仅封存一次且全部内容摘要一致。脚本退出时清理本次测试目录。此项只验证传输协议，跨网络 TLS 和真实异地主机需要另外验证。
