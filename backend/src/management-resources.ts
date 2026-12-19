@@ -239,6 +239,7 @@ export class ResourceManager {
       role:"system",body:"请核对案件 "+id+" 的竞争变更。通过邮箱 conflict.inspect {} 读取案件，再用 conflict.inspect {candidate} 核对各候选的证据。"
         +"通过 conflict.resolve {expectedGeneration,decision,reason,candidate?} 在现有权限和预算内直接裁决。"
         +"版本变更可选 retain、adopt、revise、escalate，执行资源可选 prioritize、escalate。仅 adopt 和 prioritize 携带 candidate。"
+        +(target.startsWith("git-ref:")?"Git 远端分支竞争仅允许 retain、revise 或 escalate。结案后需要重新授权并核对远端才能推送。":"")
         +"证据不足、需要原有审批或超出权限时用 escalate 转人工。仅需提出建议时用 conflict.recommend，参数相同。不得增加授权或预算。",
       metadata:{kind:"conflict_review",foreman_session_id:session,conflict_id:id,resource_id:target}
     })).envelope.id:null;
@@ -250,6 +251,28 @@ export class ResourceManager {
     await db.query(`INSERT INTO management_conflicts(id,resource_id,session_id,generation,baseline,candidates,state,inbox_id,updated_at)
       VALUES(?,?,?,1,?,?,'open',?,?)`).run(id,target,session,canonicalJson(snapshot),next,inboxId,now);
     return {id,inboxId};
+  }
+
+  /** Preserve the two ref observations for review. No remote URL, login or
+   * credential is included. A decision never grants the right to push. */
+  async gitCompetition(destination:string,change:{repository:string;branch:string;expected:string|null;remote:string|null;proposed:string},
+    authorize:(db:DB)=>Promise<void>) {
+    await this.open();
+    const target="git-ref:"+requiredId(destination,71);
+    const command={actor:admin,scope:target,operation:"git.competition",requestId:fingerprint(change),input:change};
+    const replay=await this.ledger.replay(command,authorize);
+    if(replay)return;
+    const tree=await writeResourceTree(this.blob,new Map([["git-ref.json",new TextEncoder().encode(canonicalJson(change))]]));
+    const result=await this.ledger.run(command,async({db,now,intentHash})=>{
+      await lockResources(db,[target]);
+      const revisionId=randomUuid();
+      await db.query(`INSERT INTO management_revisions(revision_id,resource_id,tree_digest,parents,inputs,actor_id,session_id,intent_hash,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(revisionId,target,tree,"[]","[]",admin,null,intentHash,now);
+      await recordLineage(db,"git:"+change.repository+"/"+change.proposed,revisionId,"proposed");
+      const item=await this.newConflict(db,target,[revisionId],[],now);
+      return {result:item,evidence:{revisionId}};
+    },authorize);
+    if(!result.replay && result.result.inboxId)this.options.notify?.(result.result.inboxId);
   }
 
   async contention(target:string,taskIds:string[],tx?:DB) {
@@ -350,7 +373,8 @@ export class ResourceManager {
         const actual=await version(db,resourceId,true);
         const reads=await this.readVersions(db,baseline.slice(1).map(r=>r.resourceId));
         if(canonicalJson([actual,...reads])!==item.baseline) rejectManagement("MANAGEMENT_CONFLICT_MOVED");
-        if(action==="prioritize") rejectManagement("MANAGEMENT_DECISION_INVALID");
+        if(action==="prioritize" || resourceId.startsWith("git-ref:") && !["retain","revise","escalate"].includes(action))
+          rejectManagement("MANAGEMENT_DECISION_INVALID");
         head=actual.head;
         if(action==="adopt"||action==="merge") {
           let selected=await revision(db,candidate!,resourceId);

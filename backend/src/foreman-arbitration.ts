@@ -119,7 +119,8 @@ export function arbitrationMailbox(owner: ArbitrationOwner, provider: Arbitratio
       if (!observed || args.expectedGeneration !== observed.generation) return failure("MANAGEMENT_CONFLICT_MOVED");
       const item = observed;
       const { decision, candidate, reason } = args;
-      const actions = item.resourceId.startsWith("execution:") ? ["prioritize", "escalate"] : ["retain", "adopt", "revise", "escalate"];
+      const actions = item.resourceId.startsWith("execution:") ? ["prioritize", "escalate"]
+        : item.resourceId.startsWith("git-ref:") ? ["retain", "revise", "escalate"] : ["retain", "adopt", "revise", "escalate"];
       if (Object.keys(args).some(key => !["candidate", "decision", "reason", "expectedGeneration"].includes(key)) ||
         typeof decision !== "string" || !actions.includes(decision) || typeof reason !== "string" || !reason.trim() || reason.length > 2000)
         return failure("MANAGEMENT_DECISION_INVALID");
@@ -130,6 +131,8 @@ export function arbitrationMailbox(owner: ArbitrationOwner, provider: Arbitratio
         candidate: typeof candidate === "string" ? candidate : null, reason: sanitizePortableText(redact(reason.trim())) };
       if (op === "conflict.resolve") {
         if (input.candidate && !inspected.has(input.candidate)) return failure("MANAGEMENT_CANDIDATE_UNREVIEWED");
+        if (item.resourceId.startsWith("git-ref:") && decision !== "escalate" && item.candidates.some(id=>!inspected.has(id)))
+          return failure("MANAGEMENT_CANDIDATE_UNREVIEWED");
         const resolved = await resources.resolveAssigned(owner, item.id, {
           requestId: "foreman-" + id, expectedGeneration: item.generation, reason: input.reason,
           decision: decision as "retain" | "adopt" | "prioritize" | "revise" | "escalate",

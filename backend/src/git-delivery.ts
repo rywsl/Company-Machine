@@ -1,7 +1,8 @@
 import {loadRepository,type Repository} from "./git-gateway";
 import type {Connection} from "./git-connections";
 import {branchName,gitOid} from "./git-projection";
-import {CommandLedger,type EffectClaim,fingerprint,lockResources,lockSuffix,rejectManagement,requiredId} from "./management-command";
+import type {ResourceManager} from "./management-resources";
+import {type EffectClaim,fingerprint,lockResources,lockSuffix,rejectManagement,requiredId} from "./management-command";
 import type {AsyncStateDatabase as DB} from "./state-database";
 
 export type PushTransport={
@@ -28,9 +29,9 @@ async function delivery(db:DB,id:string,repoId:string,connection:Connection) {
   return row;
 }
 
-export async function deliverGitPush(ledger:CommandLedger,repo:Repository,connection:Connection,
+export async function deliverGitPush(resources:ResourceManager,repo:Repository,connection:Connection,
   operation:"push"|"reconcile",requestId:string,data:Record<string,unknown>,authorize:(db:DB)=>Promise<void>,transport:PushTransport) {
-  const db=ledger.db;
+  const {ledger,db}=resources;
   const cmd={actor:"administrator",scope:"git:"+repo.id,requestId};
   if(operation==="reconcile") {
     const item=await delivery(db,requiredId(data.effectId),repo.id,connection);
@@ -76,21 +77,32 @@ export async function deliverGitPush(ledger:CommandLedger,repo:Repository,connec
     if(result.status!=="authorized")return result;
   }
   await verify(db);
-  const actual=await transport.observe(ref);
-  if(actual!==prior && actual!==id)rejectManagement("GIT_REF_MOVED");
-  if(actual && actual!==id && !await transport.includes(actual,id))rejectManagement("GIT_REF_MOVED");
-  const reserve=(effectId:string,transaction?:DB)=>ledger.claimEffect(effectId,spec,async tx=>{
-    await authorize(tx);
+  // Pending sends take precedence over creating a new business conflict.
+  const idleBranch=async(tx:DB)=>{
     const current=await loadRepository(tx,repo.id,true);
     if(current.refs[ref]!==id)rejectManagement("GIT_REF_MOVED");
-    // A new login, account, local repository alias or content ID cannot bypass an uncertain push on this destination.
-    await lockResources(tx,["git-branch:"+key.target]);
+    await lockResources(tx,["git-branch:"+key.target,"git-ref:"+key.target]);
     const pending=await tx.query(`SELECT e.effect_id FROM management_effects e JOIN management_git_deliveries d ON d.effect_id=e.effect_id
-      WHERE e.effect_id<>? AND e.state IN ('dispatching','uncertain') AND
+      WHERE e.state IN ('dispatching','uncertain') AND
       (EXISTS (SELECT 1 FROM management_git_destinations t WHERE t.effect_id=e.effect_id AND t.destination_id=?)
         OR (d.repo_id=? AND d.branch=? AND NOT EXISTS (SELECT 1 FROM management_git_destinations t WHERE t.effect_id=e.effect_id)))${lockSuffix(tx)}`)
-      .get(effectId,key.target,repo.id,ref);
+      .get(key.target,repo.id,ref);
     if(pending)rejectManagement("GIT_RESULT_UNKNOWN");
+  };
+  const actual=await transport.observe(ref);
+  if(actual!==id && (actual!==prior || actual && !await transport.includes(actual,id))) {
+    await resources.gitCompetition(key.target,{repository:repo.id,branch:ref,expected:prior,remote:actual,proposed:id},async tx=>{
+      await verify(tx);
+      await idleBranch(tx);
+    });
+    rejectManagement("GIT_REF_MOVED");
+  }
+  const reserve=(effectId:string,transaction?:DB)=>ledger.claimEffect(effectId,spec,async tx=>{
+    await authorize(tx);
+    await idleBranch(tx);
+    const conflict="git-ref:"+key.target;
+    if(await tx.query("SELECT 1 FROM management_conflicts WHERE resource_id=? AND state IN ('open','escalated')"+lockSuffix(tx)).get(conflict))
+      rejectManagement("GIT_REF_MOVED");
   },120_000,transaction);
   // Validation and network reads precede the write. A rejected preflight must
   // never leave an unsent push that looks uncertain after a historical restore.

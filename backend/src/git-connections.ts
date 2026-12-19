@@ -145,7 +145,7 @@ export class GitConnections {
         if(name!==ref || !gitOid.test(id)) rejectManagement("GIT_REF_INVALID");
         return id;
       };
-      return deliverGitPush(ledger,repo,connection,op==="push"?"push":"reconcile",requestId,data,verify,{
+      return deliverGitPush(this.gateway.resources,repo,connection,op==="push"?"push":"reconcile",requestId,data,verify,{
         observe:observed,
         includes:async(ancestor,id)=>Boolean(await git.run(["merge-base","--is-ancestor",ancestor,id],{allowedFailure:true})),
         send:async(ref,id,prior)=>{

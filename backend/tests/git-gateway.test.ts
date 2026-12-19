@@ -9,6 +9,7 @@ import { MachineDevelopment,type MachineDevelopmentRecord,type MachineActor } fr
 import { createGitGateway, loadRepository } from "../src/git-gateway";
 import type { GitHttp } from "../src/git-authorization";
 import { deliverGitPush } from "../src/git-delivery";
+import { arbitrationMailbox } from "../src/foreman-arbitration";
 import { createHash } from "node:crypto";
 import { randomUuid } from "../src/legacy/foundation";
 import { CommandLedger } from "../src/management-command";
@@ -69,22 +70,23 @@ test("Git repository grants are independently scoped, revocable and separate fro
 });
 
 test("Git push preflight leaves no dispatch record and reconciles only provable descendants",async()=>{
-  const {send,db,ledger,close}=await fixture();
+  const {send,db,resources,close}=await fixture();
   try {
+    const business=await AsyncBusinessStore.open(db);
     await send("repositories");
     await send("connect",{url:"https://example.invalid/org/repo.git",login:"token",account:"owner",token:"synthetic",write:true});
     const before="a".repeat(40),target="b".repeat(40),later="c".repeat(40),other="d".repeat(40);
     await db.query("UPDATE management_git_repositories SET refs_json=? WHERE repo_id=?").run(JSON.stringify({"refs/heads/main":target}),"orders");
     const repo=await loadRepository(db,"orders");
     let remote=other,sends=0,checks=0;
+    const claims:unknown[]=[];
     const run=(op:"push"|"reconcile",args:Record<string,unknown>,requestId=randomUuid())=>
-      deliverGitPush(ledger,repo,repo.remote!,op,requestId,args,async()=>{},{
+      deliverGitPush(resources,repo,repo.remote!,op,requestId,args,async()=>{},{
         observe:async()=>{checks++;return remote;},
         includes:async(a,b)=>a===before && b===target || a===target && b===later,
         send:async()=>{
           sends++;
-          expect(await db.query("SELECT fence,state FROM management_effects WHERE operation='git.push' AND state='dispatching'").get())
-            .toMatchObject({fence:1,state:"dispatching"});
+          claims.push(await db.query("SELECT fence,state FROM management_effects WHERE operation='git.push' AND state='dispatching'").get());
           throw Error("lost reply");
         }
       });
@@ -93,12 +95,45 @@ test("Git push preflight leaves no dispatch record and reconciles only provable 
     await expect(run("push",{...data,expectedRemoteOid:other})).rejects.toHaveProperty("code","GIT_REF_MOVED");
     expect(await db.query("SELECT * FROM management_effects WHERE operation='git.push'").all()).toHaveLength(0);
     expect(sends).toBe(0);
+    await expect(run("push",data)).rejects.toHaveProperty("code","GIT_REF_MOVED");
+    const cases=await resources.conflicts();
+    expect(cases).toHaveLength(1);
+    const review=cases[0];
+    expect(review.resourceId).toStartWith("git-ref:");
+    expect(review.candidates).toHaveLength(2);
+    const evidence=await resources.files(review.candidates[0]);
+    const details=new TextDecoder().decode(evidence.get("git-ref.json"));
+    expect(JSON.parse(details)).toEqual({repository:"orders",branch:"refs/heads/main",expected:before,remote:other,proposed:target});
+    expect(details).not.toContain("example.invalid");
     remote=before;
+    await expect(run("push",data)).rejects.toHaveProperty("code","GIT_REF_MOVED");
+    expect(sends).toBe(0);
+    const owner={sessionId:review.sessionId,inboxId:review.inboxId!,claimToken:"arbitrator"};
+    expect(await business.claimForemanMessage(owner.inboxId,owner.claimToken)).toBeDefined();
+    const mailbox=arbitrationMailbox(owner,async()=>resources,resources.blob);
+    const inspect=(candidate:string)=>mailbox({id:randomUuid(),op:"conflict.inspect",args:{candidate}},value=>value);
+    const decide=(decision:string)=>mailbox({id:randomUuid(),op:"conflict.resolve",args:{
+      expectedGeneration:review.generation,decision,reason:"Review branch history"}},value=>value);
+    expect((await inspect(review.candidates[0])).ok).toBe(true);
+    expect((await decide("revise")).error).toMatchObject({code:"MANAGEMENT_CANDIDATE_UNREVIEWED"});
+    expect((await inspect(review.candidates[1])).ok).toBe(true);
+    expect((await decide("adopt")).error).toMatchObject({code:"MANAGEMENT_DECISION_INVALID"});
+    expect((await decide("escalate")).ok).toBe(true);
+    await expect(run("push",data)).rejects.toHaveProperty("code","GIT_REF_MOVED");
+    const {result:claim}=await resources.claim(review.id,"claim");
+    const choice={token:claim.token,expectedGeneration:claim.generation};
+    await expect(resources.decide(review.id,{...choice,decision:"adopt",candidate:review.candidates[0],requestId:"unsafe"}))
+      .rejects.toMatchObject({code:"MANAGEMENT_DECISION_INVALID"});
+    await resources.decide(review.id,{...choice,decision:"revise",requestId:"revise"});
+    expect(sends).toBe(0);
     const result=await run("push",data);
     expect(result.status).toBe("uncertain");
     const effectId=result.effectId;
+    expect(claims).toEqual([{fence:1,state:"dispatching"}]);
     await expect(run("push",{...data,retryCancelled:effectId})).rejects.toHaveProperty("code","GIT_RESULT_UNKNOWN");
     remote=other;
+    await expect(run("push",{...data,expectedRemoteOid:null})).rejects.toHaveProperty("code","GIT_RESULT_UNKNOWN");
+    expect(await resources.conflicts()).toHaveLength(1);
     await expect(run("reconcile",{effectId})).rejects.toHaveProperty("code","GIT_RESULT_UNKNOWN");
     remote=later;
     expect(await run("reconcile",{effectId},"review")).toMatchObject({oid:target,status:"confirmed"});
@@ -122,7 +157,7 @@ test("Git push preflight leaves no dispatch record and reconciles only provable 
 });
 
 test("uncertain Git pushes survive login rotation and prevent competing sends until the target ref is confirmed",async()=>{
-  const {send,db,ledger,close}=await fixture();
+  const {send,db,resources,close}=await fixture();
   try {
     await send("repositories");
     const connection={url:"https://example.invalid/org/repo.git",login:"token",account:"owner",token:"synthetic",write:true};
@@ -132,7 +167,7 @@ test("uncertain Git pushes survive login rotation and prevent competing sends un
     let remote=before;
     const run=async(op:"push"|"reconcile",args:Record<string,unknown>)=>{
       const repo=await loadRepository(db,"orders");
-      return deliverGitPush(ledger,repo,repo.remote!,op,randomUuid(),args,async()=>{},{
+      return deliverGitPush(resources,repo,repo.remote!,op,randomUuid(),args,async()=>{},{
         observe:async()=>remote,includes:async()=>true,send:async(_ref,oid)=>{sent++;remote=oid;throw Error("acknowledgement lost");},
       });
     };
