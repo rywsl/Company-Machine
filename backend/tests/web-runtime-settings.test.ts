@@ -357,6 +357,17 @@ if (chrome) {
     expect(saved).toMatchObject({ uiLocale: "zh-CN", promptLocale: "ja-JP" });
   }));
 
+  test("browser authorization dialog localizes its accessible name and keeps the account label", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
+    app.store.createHumanActionCard({ kind: "browser_authorization", title: "浏览器授权", summary: "名称",
+      idempotencyKey: "localized-browser-card", payload: {}, answerSchema: {} });
+    await page.evaluateOnNewDocument(() => localStorage.setItem("mao-m18-web-layout", JSON.stringify({ uiLocale: "ko-KR" })));
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".browser-authorization-modal");
+    expect(await page.$eval(".browser-authorization-modal", dialog =>
+      document.getElementById(dialog.getAttribute("aria-labelledby")!)?.textContent)).toBe(tr("ko-KR", "浏览器授权"));
+    expect(await page.$eval(".browser-authorization-modal .passive-card-summary", item => item.textContent)).toBe("名称");
+  }));
+
   test("recovers failed bootstrap and keeps keyboard and mobile navigation reachable", { timeout: 45_000 }, () => withPage(async (page, url) => {
     await page.setViewport({ width: 1366, height: 768 });
     await page.evaluateOnNewDocument(() => localStorage.setItem("mao-m18-web-layout", JSON.stringify({ maoTop: 918 })));
