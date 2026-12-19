@@ -41,6 +41,7 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 
 1. 本地和 S3 都按 SHA-256 发布不可变内容，重复写入相同字节保持幂等。文件传输须核对摘要，大文件分片上传失败应中止。OpenBao 就绪检查还要验证应用令牌。
 2. 迁移取得独占锁并从源事务读取表及适用的目标保护条件。迁移报告 `mao.storage-migration/1` 含来源、目标、各表行数与摘要、对象及密钥引用的数量与摘要。试运行不切换指针。远程来源预检将保护条件和摘要绑定到同一来源事务。
+   迁往 PostgreSQL 或 MySQL 时，命令行使用异步 Bun.SQL 和空目标库。启用管理账本的来源必须冻结且已排空执行分配。目标副本保持冻结并换用新权威代次，失效旧主机凭据、配对邀请、资源委托和 Git 授权。保留历史记录及绑定声明。在途外部操作进入待核验状态。核验每张表、CAS 对象和保险箱内容后才写入存储指针。恢复写入前需单独核验原写端隔离和历史连续性。
 3. 正式迁移按外键依赖顺序写表，复制 CAS 和保险箱值，复核每张表、对象摘要和密钥引用。全部验证成功后才发布 `storage-active.json`。远程目标不得接管仍需停机或移交的 Objective 状态。
 4. 业务包导入另行重映射业务身份、图关系、来源和文件授权。历史运行不入队。平台备份恢复保留可能被其他状态库采用的共享内容。协议边界见 [备份与归档](backup.md)，查询与迁移兼容条件见 [SQL 兼容性](sql-compatibility.md)。
 
@@ -67,6 +68,7 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 验收：`backend/tests/storage-providers.test.ts#OpenBao readiness checks the configured application token on a healthy service`
 - 验收：`backend/tests/storage-providers.test.ts#S3 CAS uses signed multipart uploads for large files and aborts rejected uploads`
 - 验收：`backend/tests/storage-providers.test.ts#remote migration rejects actionable Objective state before mutating the target`
+- 验收：`backend/tests/storage-cutover.test.ts#frozen storage cutover preserves Foreman history and CAS, renews authority and invalidates host and Git grants`
 - 验收：`backend/tests/storage-providers.test.ts#migration verification failure leaves the active provider pointer untouched`
 - 验收：`backend/tests/operator-faults.test.ts#async binding retry captures current configuration without redoing completed work and cancellation prevents notification replay`
 - 验收：`backend/tests/operator-faults.test.ts#a debug result verifies the original unit only when linked to the active fault and its output contract`

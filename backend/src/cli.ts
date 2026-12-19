@@ -758,6 +758,14 @@ async function runStorageCommand(args: string[]): Promise<number> {
   const providerEnvironment = rootFlag >= 0
     ? { ...process.env, FACTORY_ROOT: root }
     : process.env;
+  if (operation === "migrate" && resolveStorageProviderConfig(providerEnvironment).state !== "sqlite") {
+    const target = createAsyncStorageProviders({ root, env: providerEnvironment });
+    try {
+      const report = await migrateStorage({ root, target, asyncTarget: true, dryRun: args.includes("--dry-run") });
+      console.log(JSON.stringify({ ok: true, ...report }, null, 2));
+      return 0;
+    } finally { await closeAsyncStorage(target); }
+  }
   let storage;
   try { storage = createStorageProviders({ root, env: providerEnvironment }); }
   catch (error) { console.log(JSON.stringify(storageJsonError(error), null, 2)); return 4; }

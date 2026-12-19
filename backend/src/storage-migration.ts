@@ -7,7 +7,9 @@ import { canonicalJson, randomUuid, utcIso, SystemClock, type Clock } from "./le
 import { ManagedDatabase } from "./sqlite";
 import { VaultStore } from "./vault";
 import { ProviderError } from "./provider-errors";
-import type { StorageProviders } from "./storage-factory";
+import type { AsyncStorageProviders, StorageProviders } from "./storage-factory";
+import { normalizeSql } from "./storage-sql";
+import { assigned } from "./execution-model";
 
 export interface StorageMigrationOptions {
   root: string;
@@ -18,6 +20,8 @@ export interface StorageMigrationOptions {
   dryRun?: boolean;
   clock?: Clock;
 }
+
+export type AsyncMigrationOptions = Omit<StorageMigrationOptions, "target"> & { target: AsyncStorageProviders; asyncTarget: true };
 
 export interface StorageMigrationReport {
   schema: "mao.storage-migration/1";
@@ -33,7 +37,109 @@ export interface StorageMigrationReport {
 
 type SqliteTable = { name: string; sql: string };
 type SqliteColumn = { name: string };
-type TableSnapshot = { table: SqliteTable; columns: string[]; references: string[]; rows: Array<Record<string, unknown>> };
+type TableSnapshot = {
+  table: SqliteTable; columns: string[]; references: string[]; rows: Array<Record<string, unknown>>;
+  indexed: Set<string>; uniqueIndexes: string[];
+};
+
+function stopMigration(reason: string): never {
+  throw new ProviderError("MIGRATE_UNSUPPORTED", "Storage migration requires a frozen, drained source and an empty target", { reason });
+}
+
+/** Change only the staged snapshot. The source stays frozen and can still be restored before target activation. */
+function fenceSnapshot(tables: TableSnapshot[], now: number) {
+  const rows = (name: string) => tables.find(t => t.table.name === name)?.rows ?? [];
+  const [authority] = rows("management_authority");
+  if (!authority && !tables.some(t => ["management_commands","management_git_repositories","execution_hosts","execution_tasks"].includes(t.table.name))) return;
+  if (!authority || authority.phase !== "frozen") stopMigration("management_not_frozen");
+  if (rows("execution_tasks").some(row => assigned.some(state => row.state === state))) stopMigration("execution_not_drained");
+  authority.incarnation = randomUuid();
+  authority.generation = Number(authority.generation) + 1;
+  authority.changed_at = now;
+  for (const row of rows("management_effects")) {
+    if (row.state === "dispatching") { row.state = "uncertain"; row.updated_at = now; }
+  }
+  for (const row of rows("execution_invites")) row.expires_at = 0;
+  for (const row of rows("execution_hosts")) {
+    const entry = JSON.parse(String(row.body));
+    entry.epoch = entry.tokenHash = entry.challenge = "";
+    entry.challengeUntil = entry.host.lastSeen = 0;
+    entry.host.grantVersion++;
+    entry.host.state = entry.host.local ? "offline" : "revoked";
+    row.body = canonicalJson(entry);
+  }
+  for (const row of rows("execution_bindings")) {
+    const binding = JSON.parse(String(row.body));
+    row.body = canonicalJson({ ...binding, revoked: true, version: binding.version + 1 });
+  }
+  for (const row of rows("management_git_repositories")) {
+    row.grants_json = "[]";
+    if (row.remote_json) row.remote_json = canonicalJson({ ...JSON.parse(String(row.remote_json)), expiresAt: 0 });
+    row.generation = Number(row.generation) + 1;
+  }
+}
+
+const remoteIdentifier = (name: string, mysql: boolean) => mysql ? "`" + identifier(name).slice(1,-1) + "`" : identifier(name);
+
+/** Use native Bun SQL for remote cutover. Do not stamp provider schema migrations for imported tables. */
+async function importTables(target: AsyncStorageProviders, tables: TableSnapshot[]) {
+  const { state } = target;
+  const dialect = state.kind;
+  const mysql = dialect === "mysql";
+  const quote = (value: string) => remoteIdentifier(value, mysql);
+  const existing = await state.query<{name:string}>(mysql
+    ? "SELECT TABLE_NAME AS name FROM information_schema.tables WHERE table_schema=DATABASE()"
+    : dialect === "postgres" ? "SELECT table_name AS name FROM information_schema.tables WHERE table_schema=current_schema()"
+      : "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
+  if (existing.length) stopMigration("target_not_empty");
+  for (const {table,indexed,uniqueIndexes} of tables) {
+    let sql = table.sql;
+    if (dialect === "postgres") sql = normalizeSql(sql, dialect);
+    if (mysql) {
+      // Derive key columns from the SQLite catalog. Other text includes JSON documents that must not be narrowed.
+      sql = sql.replace(/\b([a-zA-Z_][a-zA-Z0-9_]*)\s+TEXT\b/gi, (_,name:string) =>
+        name + (indexed.has(name) || ["business_system_id","target_kind","target_id","signal_id"].includes(name) ? " VARCHAR(128)" : " LONGTEXT"));
+      sql = sql.replace(/\bLONGTEXT(\s+NOT NULL)?\s+DEFAULT\s+('[^']*')/gi, (_,required="",value:string) =>
+        "LONGTEXT"+required+" DEFAULT ("+value+")");
+      sql = normalizeSql(sql, dialect);
+    }
+    try {
+      await state.execute(sql);
+      for (const index of uniqueIndexes) await state.execute(index);
+    } catch (error) {
+      if (error instanceof ProviderError) throw new ProviderError(error.code, error.message, { ...error.detail, table: table.name });
+      throw error;
+    }
+  }
+  await state.transaction(async tx => {
+    for (const {table,columns,rows} of tables) {
+      if (!rows.length) continue;
+      const safeTable = quote(table.name);
+      const sql = `INSERT INTO ${safeTable} (${columns.map(quote).join(",")}) VALUES (${columns.map(()=>"?").join(",")})`;
+      for(const row of rows)await tx.execute(sql,columns.map(name=>row[name]??null));
+      if(dialect==="postgres") {
+        const generated = /\b([a-z_][a-z_0-9]*)\s+INTEGER\s+PRIMARY\s+KEY/i.exec(table.sql);
+        if (generated) {
+          const column=generated[1];
+          const max=rows.reduce((value,row)=>Math.max(value,Number(row[column])),1);
+          await tx.query("SELECT setval(pg_get_serial_sequence(?, ?), ?, true)",[table.name,column,max]);
+        }
+      }
+    }
+  });
+}
+
+async function asyncTargetRows(target: AsyncStorageProviders, table: TableSnapshot) {
+  const safeTable = remoteIdentifier(table.table.name, target.state.kind === "mysql");
+  const rows = await target.state.query(`SELECT * FROM ${safeTable}`);
+  // Bun.SQL may return BIGINT as a decimal string. Do not coerce numeric-looking TEXT.
+  const numeric = table.columns.filter(col => table.rows.some(row => typeof row[col] === "number") &&
+    table.rows.every(row => row[col] === null || typeof row[col] === "number"));
+  for(const row of rows) for(const col of numeric) {
+    if(typeof row[col] === "string" && /^-?\d+$/.test(row[col] as string) && Number.isSafeInteger(Number(row[col]))) row[col]=Number(row[col]);
+  }
+  return rows;
+}
 
 const digest = (value: unknown): string => `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
 const identifier = (value: string): string => {
@@ -69,10 +175,20 @@ function sourceTables(database: ManagedDatabase): TableSnapshot[] {
   return tables.flatMap((table) => {
     if (!table.sql) return [];
     const columns = database.query<SqliteColumn>(`PRAGMA table_info(${identifier(table.name)})`).all().map(({ name }) => name);
-    const references = database.query<{ table: string }>(`PRAGMA foreign_key_list(${identifier(table.name)})`).all()
-      .map(({ table: referenced }) => referenced.toLowerCase());
+    const keys = database.query<{table:string; from:string}>(`PRAGMA foreign_key_list(${identifier(table.name)})`).all();
+    const references = keys.map(({ table: referenced }) => referenced.toLowerCase());
+    const indexed = new Set(keys.map(key => key.from));
+    const indexes = database.query<{name:string;unique:number;origin:string}>(`PRAGMA index_list(${identifier(table.name)})`).all();
+    const uniqueIndexes: string[] = [];
+    for (const index of indexes) {
+      for (const col of database.query<SqliteColumn>(`PRAGMA index_info(${identifier(index.name)})`).all()) if (col.name) indexed.add(col.name);
+      if (index.unique && index.origin === "c") {
+        const sql = database.query<{sql:string}>("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(index.name)?.sql;
+        if (sql) uniqueIndexes.push(sql);
+      }
+    }
     const rows = database.query<Record<string, unknown>>(`SELECT * FROM ${identifier(table.name)}`).all();
-    return [{ table, columns, references, rows }];
+    return [{ table, columns, references, rows, indexed, uniqueIndexes }];
   });
 }
 
@@ -165,7 +281,7 @@ function writePointer(root: string, report: StorageMigrationReport, config: Stor
   renameSync(temporary, path);
 }
 
-export async function migrateStorage(options: StorageMigrationOptions): Promise<StorageMigrationReport> {
+export async function migrateStorage(options: (StorageMigrationOptions & { asyncTarget?:false }) | AsyncMigrationOptions): Promise<StorageMigrationReport> {
   const root = resolve(options.root);
   const sourceDatabase = resolve(options.sourceDatabase ?? join(root, "factory.db"));
   const sourceCas = resolve(options.sourceCas ?? join(root, "cas"));
@@ -190,8 +306,9 @@ export async function migrateStorage(options: StorageMigrationOptions): Promise<
     const database = source = new ManagedDatabase(sourceDatabase, { readonly: true });
     const tables = database.transaction(() => {
       const snapshot = sourceTables(database);
-      if (!options.dryRun && options.target.config.state !== "sqlite") {
+      if (!options.dryRun && (options.asyncTarget || options.target.config.state !== "sqlite")) {
         assertObjectiveMigrationSafe(database, new Set(snapshot.map(({ table }) => table.name)), utcIso(clock.now()));
+        fenceSnapshot(snapshot, clock.now().getTime());
       }
       return snapshot;
     })();
@@ -209,15 +326,19 @@ export async function migrateStorage(options: StorageMigrationOptions): Promise<
     };
     if (!options.dryRun) {
       const ordered = orderTables(tables, options.target.config.state);
-      options.target.state.migrate(ordered.map(({ table }) => table.sql));
-      options.target.state.transaction(() => {
-        for (const { table, columns, rows } of ordered) {
-          if (!columns.length) continue;
-          const names = columns.map(identifier).join(",");
-          const placeholders = columns.map(() => "?").join(",");
-          for (const row of rows) options.target.state.execute(`INSERT INTO ${identifier(table.name)} (${names}) VALUES (${placeholders})`, columns.map((column) => row[column] ?? null));
-        }
-      });
+      if (options.asyncTarget) await importTables(options.target, ordered);
+      else {
+        const sync = options.target.state;
+        sync.migrate(ordered.map(({ table }) => table.sql));
+        sync.transaction(() => {
+          for (const { table, columns, rows } of ordered) {
+            if (!columns.length) continue;
+            const names = columns.map(identifier).join(",");
+            const placeholders = columns.map(() => "?").join(",");
+            for (const row of rows) sync.execute(`INSERT INTO ${identifier(table.name)} (${names}) VALUES (${placeholders})`, columns.map((column) => row[column] ?? null));
+          }
+        });
+      }
       for (const blob of blobs) {
         const stored = await options.target.blob.putFile(blob.path);
         if (stored !== blob.digest) throw new ProviderError("CAS_CONFLICT", "migrated blob digest does not match", { digest: blob.digest });
@@ -226,19 +347,20 @@ export async function migrateStorage(options: StorageMigrationOptions): Promise<
         const value = sourceVault.get(ref);
         if (value !== undefined) await options.target.secret.put(ref, value);
       }
-      const stateProblems = options.target.state.verify();
+      const stateProblems = await options.target.state.verify();
       const blobProblems = await options.target.blob.verify(blobs.map(({ digest: value }) => value));
       const tableProblems: Array<Record<string, string>> = [];
       for (const [index, table] of tables.entries()) {
         const expected = tableReports[index]!;
-        const rows = targetTableRows(options.target, table);
+        const rows = options.asyncTarget ? await asyncTargetRows(options.target, table) : targetTableRows(options.target, table);
         if (rows.length !== expected.rows || tableDigest(rows) !== expected.digest) {
           tableProblems.push({ kind: "table_mismatch", table: expected.name, expected_rows: String(expected.rows), actual_rows: String(rows.length) });
         }
       }
       const secretProblems: Array<Record<string, string>> = [];
       for (const ref of refs) {
-        if (!(await options.target.secret.has(ref))) secretProblems.push({ kind: "missing_secret_reference", ref });
+        if (!(await options.target.secret.has(ref)) || await options.target.secret.get(ref) !== sourceVault.get(ref))
+          secretProblems.push({ kind: "secret_mismatch", ref });
       }
       if (stateProblems.length || blobProblems.length || tableProblems.length || secretProblems.length) {
         throw new ProviderError("MIGRATE_VERIFY_FAILED", "target provider verification failed", {
