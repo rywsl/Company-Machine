@@ -129,3 +129,29 @@ export default function run({ input, resume }) {
 授予特定 GPU 时创建 `kind: "gpu"` 的资源绑定，在 `deviceId` 填写该执行主机登记的实际设备 ID，动作填写 `machine.call`。在同一主机、同一范围的 Machine 服务授权中填写 `reservation.bindings`，引用 GPU 绑定的资源 ID，并在 `reservation.gpu` 中填写数量和最低显存。数量应与指定设备数一致。执行节点向应用提供 `MAO_GPU_DEVICES`，并按实际计算后端设置可见设备。原生子进程的设备隔离仍依赖操作系统或容器。
 
 更换主机时先排空相关任务，撤销旧绑定，再以撤销返回的版本作为 `expectedVersion` 重新提交服务授权和新的 hostId。仍有可能占用独占资源的旧进程必须先确认停止。若节点无法回传停止确认，管理员取得可信证据后可以向 `POST /api/v1/allocations/{taskId}/release` 提交 `outcome` 为 `stopped`、旧 `allocationId` 和 CAS 格式的 `evidenceRef`。该操作仅释放旧预留，外部执行结果仍待核对。已经取消的任务不会因为释放资源而自动恢复。
+
+## 从指定主机上传文件快照
+
+文件所有者将本机环境变量 `MAO_NODE_FILES` 指向受限的 JSON 文件，再启动执行节点。示例只允许业务空间 studio 使用一个已知文件。不能将整个目录、登录材料、保险箱或浏览器档案加入清单。
+
+```json
+{"dataset":{"scope":"studio","path":"D:\\input\\sample.bin"}}
+```
+
+在原主机获取文件大小和 SHA-256，按 `sha256:` 加小写十六进制摘要填写。管理端为该主机创建 `kind` 为 `directory`、`resourceId` 为 `dataset`、`action` 为 `cas.snapshot`、`scope` 为 `studio` 的限时授权。向 `POST /api/v1/allocations` 提交以下字段，并替换示例主机、绑定版本、发布、文件大小与摘要。
+
+```json
+{
+  "operation": "snapshot",
+  "taskId": "sample-01",
+  "hostId": "host-01",
+  "resourceId": "dataset",
+  "scope": "studio",
+  "releaseId": "release-01",
+  "expectedVersion": 1,
+  "size": 3,
+  "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+```
+
+单文件最大 16 GiB，上传按 8 MiB 分块，最多四路并发。管理端需预留分块、合成文件和 CAS 存储空间。网络暂时中断时节点自动核对已确认分块。若主机断开后任务显示为 `host_bound`，请确认原主机和授权仍可用，再向 `POST /api/v1/allocations/snapshot:sample-01/resume` 发送空 JSON 对象。通过 `GET /api/v1/allocations?taskId=snapshot:sample-01` 核对状态和 `upload.sealed` 中的完整摘要。文件变化时须先检查新内容，再以新任务登记。

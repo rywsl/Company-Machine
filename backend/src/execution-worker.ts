@@ -14,6 +14,7 @@ export type TaskOperation="accept"|"start"|"reject"|"renew"|"seal"|"adopt"|"paus
 export interface TaskChannel {
   update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string):Promise<Allocation>;
   input(authority:ExecutionAuthority,id:string,signal:AbortSignal):Promise<string>;
+  snapshot?(task:Allocation,signal:AbortSignal):Promise<void>;
   output(authority:ExecutionAuthority,bytes:Uint8Array,signal:AbortSignal):Promise<void>;
   prepareOutput?(authority:ExecutionAuthority,bytes:Uint8Array):Promise<void>;
   checkpoint(authority:ExecutionAuthority,bytes:Uint8Array,signal:AbortSignal):Promise<void>;
@@ -143,6 +144,14 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
   } finally {await rm(work,{recursive:true,force:true,maxRetries:3});}
 }
 
+async function snapshot(task:Allocation,channel:TaskChannel,signal:AbortSignal) {
+  const op=task.spec.operation;
+  requireExecution(channel.snapshot&&op.kind==="snapshot"&&task.authority);
+  await channel.update("start",task.authority);
+  await channel.snapshot(task,signal);
+  return canonicalBytes({snapshot:op.digest,size:op.size});
+}
+
 async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal) {
   const owner=task.authority!;
   const adopted=task.checkpoint?.status==="sealed"?await channel.update("adopt",owner):undefined;
@@ -205,7 +214,7 @@ export class ExecutionWorker {
       },heartbeatMs);
       const bytes=task.spec.operation.kind==="machine"
         ?await executeMachine(task,this.root,this.channel,signal,cap)
-        :await verify(task,this.channel,signal);
+        :task.spec.operation.kind==="snapshot"?await snapshot(task,this.channel,signal):await verify(task,this.channel,signal);
       if (!bytes) return;
       if (task.spec.operation.kind==="machine") await this.channel.prepareOutput?.(owner,bytes);
       signal.throwIfAborted();
@@ -225,5 +234,9 @@ export class ExecutionWorker {
 export function checkResult(task:Allocation,bytes:Uint8Array) {
   requireExecution(task.state==="committing"&&bytes.byteLength<=resultLimit);
   if (task.spec.operation.kind==="machine") machineValue(bytes);
+  else if(task.spec.operation.kind==="snapshot") {
+    const {digest,size}=task.spec.operation;
+    requireExecution(task.upload?.sealed===digest&&digestBytes(bytes)===hash({snapshot:digest,size}));
+  }
   else requireExecution(digestBytes(bytes)===hash({verified:task.spec.inputs}),"EXECUTION_RESULT_INVALID","核验回执不匹配");
 }

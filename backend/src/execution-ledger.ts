@@ -68,7 +68,7 @@ async function saveTask(tx:Tx, task:Allocation, material=true) {
   if (task.authority) {
     const {allocationId,taskId}=task.authority;
     await tx.db.query(upsert(tx.db.dialect??"sqlite","execution_allocations",["allocation_id","task_id","body"],["allocation_id"],["body"]))
-      .run(allocationId,taskId,JSON.stringify(task));
+      .run(allocationId,taskId,JSON.stringify(task.upload&&!task.upload.sealed?{...task,upload:undefined}:task));
     if (material&&task.state!=="completed") await tx.progress?.(tx.db,task);
   }
 }
@@ -475,6 +475,13 @@ export class ExecutionLedger {
     const body=JSON.stringify(spec);
     requireExecution(Buffer.byteLength(body)<32_768);
     return this.write(async tx=>{
+      if (spec.operation.kind==="snapshot") {
+        const {resourceId}=spec.operation;
+        authorize(spec.action==="cas.snapshot"&&spec.recoveryClass==="host_bound"&&spec.requirements.hostId
+          &&spec.requirements.bindings.length===1&&spec.requirements.bindings[0]===resourceId&&!spec.inputs.length);
+        const {host,epoch}=await lockHost(tx,spec.requirements.hostId);
+        authorize(epoch===tx.epoch&&rankHost(host,spec,[],await readGrants(tx.db,host.hostId),tx.now));
+      }
       if (spec.operation.kind==="machine"&&spec.requirements.hostId) {
         const {host,epoch}=await lockHost(tx,spec.requirements.hostId);
         requireExecution(epoch===tx.epoch,"EXECUTION_WAITING","等待主机重新连接");
@@ -600,7 +607,7 @@ export class ExecutionLedger {
       const contenders:Allocation[]=[];
       for (const id of [...new Set(taskIds)].sort()) {
         const task=await getTask(tx.db,id,true);
-        requireExecution(task,"EXECUTION_CONFLICT_CHANGED","竞争任务已变化");
+        if (!task) continue;
         // A contender can leave while the Foreman evaluates the case. Never
         // requeue a terminal task, lift a hold or preempt it on another host.
         if (task.state==="conflict"&&task.waitingFor===hostId||
@@ -652,6 +659,21 @@ export class ExecutionLedger {
     return task;
   }
   async inspect(authority:ExecutionAuthority) { return this.write(tx=>this.check(tx,authority)); }
+  async acknowledgeUpload(authority:ExecutionAuthority,manifest:string,indices:number[]=[],sealed?:string) {
+    return this.write(async tx=>{
+      const task=await this.check(tx,authority);
+      const op=task.spec.operation;
+      authorize(task.state==="running"&&op.kind==="snapshot"&&authority.grants[op.resourceId]===op.grantVersion);
+      const upload=task.upload??{manifest:digest(manifest),confirmed:[] as number[],sealed:undefined};
+      authorize(upload.manifest===manifest&&(!sealed||sealed===op.digest));
+      const next=[...new Set([...upload.confirmed,...indices])].sort((a,b)=>a-b);
+      if (!task.upload||next.length!==upload.confirmed.length||sealed&&!upload.sealed) {
+        task.upload={manifest,confirmed:next,sealed:sealed??upload.sealed};
+        await saveTask(tx,task,false);
+      }
+      return task.upload!;
+    });
+  }
   async transition(authority:ExecutionAuthority, event:"accept"|"reject"|"start"|"renew"|"commit"|"stage"|"complete"|"pause"|"failed",result?:string) {
     return this.write(async tx=>{
       const task=await this.check(tx,authority,event==="complete");
@@ -672,6 +694,7 @@ export class ExecutionLedger {
         task.state="running";
       } else if (event==="commit") {
         authorize(["running","pausing","committing"].includes(state));
+        if(task.spec.operation.kind==="snapshot") authorize(task.upload?.sealed===task.spec.operation.digest);
         task.state="committing";
       } else if (event==="stage") {
         authorize(state==="committing"&&result&&(!task.result||task.result===result));
@@ -683,7 +706,8 @@ export class ExecutionLedger {
         authorize(task.spec.operation.kind==="verify"&&state==="pausing"&&task.checkpoint?.status==="sealed");
         task.state="paused";
       } else if (event==="failed") {
-        task.state=task.spec.operation.kind==="machine"&&state!=="preparing"?"result_unknown":"failed";
+        task.state=task.spec.operation.kind==="machine"&&state!=="preparing"?"result_unknown":
+          task.spec.operation.kind==="snapshot"?"host_bound":"failed";
       }
       task.expiresAt=tx.now+leaseMs;
       await saveTask(tx,task,event!=="renew");

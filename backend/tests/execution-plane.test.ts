@@ -12,6 +12,7 @@ import { ExecutionLedger } from "../src/execution-ledger";
 import { ExecutionPlane } from "../src/execution-plane";
 import { ExecutionNode } from "../src/execution-node";
 import { ExecutionWorker } from "../src/execution-worker";
+import { ExecutionUploads, snapshotSpec } from "../src/execution-upload";
 import { ExecutionCache, ExecutionObjects, executionChunkSize } from "../src/execution-transfer";
 import { viewerWebSocket } from "../src/browser-socket";
 import { LocalBlobProvider } from "../src/providers";
@@ -149,7 +150,7 @@ test("execution expiry and authority epochs fence old workers before retry or ou
   } finally {await db.close();}
 });
 
-async function setup(dropResult=false) {
+async function setup(dropResult=false,uploads?:string[]) {
   const db=openDb(),root=await mkdtemp(join(tmpdir(),"mao-execution-")),blob=new LocalBlobProvider(join(root,"cas"));
   const plane=new ExecutionPlane({db,blob,root,mode:"distributed"});
   await plane.start();
@@ -160,6 +161,11 @@ async function setup(dropResult=false) {
       if(new URL(request.url).pathname==="/api/node/v1/socket") return plane.upgrade(request,listener);
       if(new URL(request.url).pathname.startsWith("/api/node/v1/")) {
         const response=await plane.node(request);
+        const part=/^\/api\/node\/v1\/uploads\/(.+)$/.exec(new URL(request.url).pathname);
+        if(uploads&&part&&response.ok) {
+          uploads.push(part[1]);
+          if(part[1]==="0"&&uploads.filter(step=>step==="0").length===1) return new Response(null,{status:503});
+        }
         if(dropResult&&new URL(request.url).pathname==="/api/node/v1/result"&&response.ok) return new Response(null,{status:503});
         return response;
       }
@@ -918,7 +924,7 @@ test("arbitration releases live waiters when another contender fails or is cance
         await ledger.stopped(owner);
       } else await ledger.transition(owner,"failed");
       await expect(ledger.prioritize("execution:local",ids[1],ids)).rejects.toHaveProperty("code","EXECUTION_CONFLICT_CHANGED");
-      await ledger.prioritize("execution:local",ids[2],ids);
+      await ledger.prioritize("execution:local",ids[2],[...ids,"removed-contender"]);
       await ledger.dispatch();
       expect((await ledger.task(ids[0]))?.state).toBe(action==="cancel"?"cancelled":action==="failed"?"failed":"result_unknown");
       expect((await ledger.task(ids[1]))?.state).toBe("cancelled");
@@ -928,4 +934,68 @@ test("arbitration releases live waiters when another contender fails or is cance
       expect((await ledger.task(ids[2]))?.state).toBe("cancelled");
     }
   } finally {await db.close();}
+});
+
+test("HTTP snapshot uploads resume missing confirmations and verify the authorized node-local file before sealing",{timeout:60_000},async()=>{
+  const uploads:string[]=[];
+  const {plane,admin,server,root,close,blob,nodes}=await setup(false,uploads);
+  try {
+    const path=join(root,"approved.bin");
+    const bytes=new Uint8Array(executionChunkSize*2+9);
+    bytes[bytes.length-1]=7;
+    await Bun.write(path,bytes);
+    const digest=await digestFile(path);
+    const files={dataset:{scope:"studio",path}};
+    const node=new ExecutionNode({root:join(root,"node"),address:server.url.origin,files});
+    nodes.push(node);
+    const {hostId}=await node.pair((await admin("hosts/invitations",{})).invitation);
+    await admin("hosts/"+hostId+"/approve",{});
+    await node.start();
+    const grant=await admin("resource-bindings",{hostId,kind:"directory",resourceId:"dataset",scope:"studio",action:"cas.snapshot",expiresAt:Date.now()+60000});
+    const spec={operation:"snapshot",scope:"studio",hostId,resourceId:"dataset",expectedVersion:grant.version,
+      taskId:"file",releaseId:"approved",digest,size:bytes.length};
+    await expect(admin("allocations",{...spec,expectedVersion:2})).rejects.toThrow("EXECUTION_FENCED");
+    await expect(admin("allocations",{...spec,scope:"other"})).rejects.toThrow("EXECUTION_FENCED");
+    await admin("allocations",spec);
+    for(let i=0;i<300;i++) {
+      const t=await plane.ledger.task("snapshot:file");
+      if(t?.state==="completed"||t?.state==="host_bound"||t?.state==="failed") break;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    const task=await plane.ledger.task("snapshot:file");
+    expect(task).toMatchObject({state:"completed",attempt:1,upload:{confirmed:[0,1,2],sealed:digest}});
+    expect(await digestFile(blob.blobPath(digest))).toBe(digest);
+    expect(uploads.filter(step=>step==="prepare")).toHaveLength(2);
+    expect(uploads.filter(step=>/^\d+$/.test(step)).sort()).toEqual(["0","2"]);
+    expect(JSON.stringify(task)).not.toContain(path);
+  } finally {await close();}
+});
+
+test("snapshot grants fence corrupt bytes, wrong digests and old owners after a resumed transfer",async()=>{
+  const db=openDb(),clock=new FakeClock(),root=await mkdtemp(join(tmpdir(),"mao-snapshot-"));
+  try {
+    const ledger=new ExecutionLedger({db,clock,localCapacity:{...localCapacity(),capabilities:["cas.snapshot","cas.verify"]}});
+    await ledger.start();
+    const blob=new LocalBlobProvider(join(root,"cas")),uploads=new ExecutionUploads(ledger,blob,root);
+    const grant=await ledger.bind({kind:"directory",resourceId:"file",scope:"studio",hostId:"local",action:"cas.snapshot",expiresAt:clock.now().getTime()+600000});
+    const bytes=canonicalBytes("approved"),digest=hash("approved");
+    const spec=snapshotSpec({resourceId:"file",scope:"studio",hostId:"local",expectedVersion:grant.version,size:bytes.length,digest,taskId:"one",releaseId:"release"});
+    await ledger.submit(spec);
+    const owner=await enter(ledger,spec.taskId);
+    const plan=canonicalBytes({size:bytes.length,digest,chunks:[digest]});
+    await uploads.receive(owner,"prepare",plan);
+    await expect(uploads.receive(owner,0,new Uint8Array(bytes.length))).rejects.toHaveProperty("code","TRANSFER_CORRUPT");
+    await expect(uploads.receive(owner,"seal",new Uint8Array())).rejects.toHaveProperty("code","TRANSFER_INCOMPLETE");
+    await expect(ledger.transition(owner,"commit")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await uploads.receive(owner,0,bytes);
+    clock.advance(61);
+    await ledger.recover();
+    await ledger.control(spec.taskId,"resume");
+    const next=await enter(ledger,spec.taskId);
+    expect((await uploads.receive(next,"prepare",plan)).confirmed).toEqual([0]);
+    await expect(uploads.receive(owner,"seal",new Uint8Array())).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await ledger.revoke(grant.resourceId);
+    await expect(uploads.receive(next,"seal",new Uint8Array())).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    expect((await ledger.task(spec.taskId))?.upload?.sealed).toBeUndefined();
+  } finally {await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
 });

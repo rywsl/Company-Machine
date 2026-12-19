@@ -8,10 +8,11 @@ import { canonicalBytes, digestBytes, randomUuid, SystemClock } from "./legacy/f
 import { capacity, executionId, executionProtocol, executionVersion, frameLimit, heartbeatMs, localCapacity, record, requireExecution,
   type Allocation, type Capacity, type ExecutionAuthority, type Owner } from "./execution-model";
 import { ExecutionCache } from "./execution-transfer";
+import { uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 import { ExecutionWorker, resultLimit } from "./execution-worker";
 
 type Identity={hostId:string;address:string;publicKey:string;privateKey:string};
-type NodeOptions={root:string;address:string;name?:string;capability?:Capacity;cacheBytes?:number};
+type NodeOptions={root:string;address:string;name?:string;capability?:Capacity;cacheBytes?:number;files?:SnapshotFiles};
 type Auth={owner:Owner;access:string;state:string};
 type Pending={resolve:(value:Allocation)=>void;reject:(reason:Error)=>void;timer:ReturnType<typeof setTimeout>};
 const closed=()=>new FactoryError("NODE_DISCONNECTED","执行节点连接已断开");
@@ -48,6 +49,7 @@ export class ExecutionNode {
     this.identityFile=join(this.root,"identity.json");
     this.cache=new ExecutionCache(join(this.root,"cache"),options.cacheBytes);
     this.cap=capacity(options.capability??localCapacity());
+    if ((options.files||process.env.MAO_NODE_FILES)&&!this.cap.capabilities.includes("cas.snapshot")) this.cap.capabilities.push("cas.snapshot");
   }
   private async post(path:string,data:unknown) {
     const response=await fetch(this.endpoint+path,{method:"POST",headers:{"content-type":"application/json"},
@@ -149,6 +151,13 @@ export class ExecutionNode {
     });
     const worker=new ExecutionWorker(join(this.root,"work"),{
       prepareOutput:(authority,bytes)=>this.prepareReceipt(authority,bytes),
+      snapshot:(task,signal)=>uploadSnapshot(task,signal,async(step,bytes)=>{
+        const response=await fetch(this.endpoint+"uploads/"+step,{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
+          headers:hostHeaders(auth,task.authority)});
+        if (response.status>=500||response.status===429) throw new Error("upload interrupted");
+        requireExecution(response.ok,"TRANSFER_DENIED","上传授权失效或文件校验失败");
+        return await response.json() as NonNullable<Allocation["upload"]>;
+      },this.options.files),
       update:async(event,authority,detail)=>{
         const result=await send("task."+event,{authority,detail});
         if (event==="complete"&&result.spec.operation.kind==="machine") {

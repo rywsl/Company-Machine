@@ -11,9 +11,10 @@ import {
   requirements, terminal, type Allocation, type CallerGuard, type CheckpointContract, type ExecutionAuthority, type ExecutionSpec, type Owner,
 } from "./execution-model";
 import { checkResult, ExecutionWorker, machineCheckpoint, machineValue, resultLimit, type TaskOperation } from "./execution-worker";
-import { ExecutionObjects } from "./execution-transfer";
+import { ExecutionObjects, executionChunkSize } from "./execution-transfer";
+import { ExecutionUploads, snapshotSpec, uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 
-export type ExecutionOptions=ExecutionStoreOptions & {blob:BlobProvider;root:string};
+export type ExecutionOptions=ExecutionStoreOptions & {blob:BlobProvider;root:string;files?:SnapshotFiles};
 export type MachineExecution = {
   callId:string;releaseId:string;sourceRef:string;entrypoint:string;request:Record<string,unknown>;hostId?:string;
   requirements?:Record<string,unknown>;active?:()=>boolean|Promise<boolean>;machineId?:string;callerGuard?:CallerGuard;
@@ -76,6 +77,7 @@ function newProbe(data:Record<string,unknown>):ExecutionSpec {
 export class ExecutionPlane {
   readonly ledger:ExecutionLedger;
   private readonly objects:ExecutionObjects;
+  private readonly uploads:ExecutionUploads;
   private readonly worker:ExecutionWorker;
   private timer?:ReturnType<typeof setInterval>;
   private opening?:Promise<void>;
@@ -88,11 +90,17 @@ export class ExecutionPlane {
   private recoveryAt=0;
   private readonly clock;
   constructor(private readonly options:ExecutionOptions) {
+    if (options.files||process.env.MAO_NODE_FILES) {
+      const cap=options.localCapacity??localCapacity();
+      options.localCapacity={...cap,capabilities:[...new Set([...cap.capabilities,"cas.snapshot"])]};
+    }
     this.ledger=new ExecutionLedger(options);
+    this.uploads=new ExecutionUploads(this.ledger,options.blob,join(options.root,"execution-uploads"));
     this.clock=options.clock??new SystemClock();
     this.objects=new ExecutionObjects(options.blob,join(options.root,"execution-cache"));
     this.worker=new ExecutionWorker(join(options.root,"execution-work"),{
       update:(event,authority,detail)=>this.update(event,authority,detail),
+      snapshot:(task,signal)=>uploadSnapshot(task,signal,(step,bytes)=>this.uploads.receive(task.authority!,step,bytes),options.files),
       input:async(authority,id)=>{
         const task=await this.ledger.inspect(authority);
         requireExecution(readable(task,id));
@@ -343,7 +351,7 @@ export class ExecutionPlane {
         return json(task);
       }
       if (group==="allocations"&&!id) {
-        const spec=newProbe(input);
+        const spec=input.operation==="snapshot"?snapshotSpec(input):newProbe(input);
         for (const key of spec.inputs) requireExecution(await this.options.blob.head(key),"TRANSFER_MISSING","文件不存在");
         await this.ledger.submit(spec);
         await this.tick();
@@ -391,6 +399,14 @@ export class ExecutionPlane {
         const response=await this.objects.fetch(read[1],read[2]===undefined?undefined:Number(read[2]),request.headers.get("range"));
         await this.ledger.inspect(authority);
         return response;
+      }
+      const upload=/^uploads\/(prepare|seal|\d{1,4})$/.exec(path);
+      if(upload&&request.method==="PUT") {
+        const step=upload[1]==="prepare"||upload[1]==="seal"?upload[1]:Number(upload[1]);
+        requireExecution(task.spec.operation.kind==="snapshot"&&task.state==="running","EXECUTION_FENCED","没有授权文件上传");
+        await this.ledger.inspect(authority);
+        const bytes=step==="seal"?new Uint8Array():await limited(request,step==="prepare"?frameLimit:executionChunkSize);
+        return json(await this.uploads.receive(authority,step,bytes));
       }
       if (request.method==="PUT"&&path==="checkpoint") {
         await this.checkpoint(authority,await limited(request,resultLimit));

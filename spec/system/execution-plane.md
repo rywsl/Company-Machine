@@ -14,6 +14,8 @@
 - 实现：`backend/src/execution-worker.ts#ExecutionWorker`
 - 实现：`backend/src/execution-transfer.ts#ExecutionObjects`
 - 实现：`backend/src/execution-transfer.ts#ExecutionCache`
+- 实现：`backend/src/execution-upload.ts#ExecutionUploads`
+- 实现：`backend/src/execution-upload.ts#uploadSnapshot`
 - 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
 - 实现：`backend/src/machine-call-receipt.ts#pinnedDefinition`
 - 实现：`backend/src/production-lineage.ts#decodePinnedMachine`
@@ -22,7 +24,7 @@
 
 `submit` 以稳定任务 ID 和冻结的执行规格登记请求，重复请求仅可重放相同参数。`dispatch` 对可用主机评分并逐主机预留。裁决后 `prioritize` 可调整候选次序和请求运行中的可封存任务让出。
 
-管理入口提供 `/api/v1/hosts`、`/api/v1/nodes`、`/api/v1/capabilities`、`/api/v1/resource-bindings`、`/api/v1/allocations` 和 `/api/v1/checkpoints`。分配可以按 `runId`、`taskId`、`state` 或 `resourceId` 查询。`POST /api/v1/allocations` 只接受已存在的 CAS 输入核验，业务 Machine 由授权的工位发起。
+管理入口提供 `/api/v1/hosts`、`/api/v1/nodes`、`/api/v1/capabilities`、`/api/v1/resource-bindings`、`/api/v1/allocations` 和 `/api/v1/checkpoints`。分配可以按 `runId`、`taskId`、`state` 或 `resourceId` 查询。`POST /api/v1/allocations` 接受已有 CAS 输入核验和限定文件快照，业务 Machine 由授权的工位发起。
 
 执行端独立使用 `/api/node/v1/`。配对、签名挑战、认证和对象走 HTTPS，节点主动建立 `mao.execution/1` 的 WSS 控制连接。节点不需要对外开放端口。默认控制帧最多 256 KiB。回环连接允许本机测试使用 HTTP。
 
@@ -59,6 +61,8 @@
 18. 通过 HTTPS 身份验证的节点须成功激活同一代次的 WSS 连接才能接受工作。控制连接不可重复激活。缺失本机身份、配对未获批准或身份撤销时，常驻命令报告具体问题并退出。网络和服务暂时不可用时继续退避重连。
 19. 共享下载的等待者取消不会中断其他任务。原始下载失效时等待者重新核对自身授权后接续已校验分块。不同输入下载之一失败时先取消并等待其余下载结束，再释放任务预留。裁决期间退出的失败、取消和待核对任务不得重新排队或阻止仍有效的候选取得优先级。
 
+20. 管理员通过 `POST /api/v1/allocations` 提交 `operation: "snapshot"`，只允许采集本机操作人列出的指定文件。运行规格固定资源、主机、业务、目录授权版本、长度和完整摘要。任务发起时不传递文件路径。节点和管理端共用上传协议，远程使用 `PUT /api/node/v1/uploads/{prepare|分块号|seal}`。单文件上限 16 GiB。CAS 先收分块，SQL 在核对本次有效分配后记录清单摘要和已确认位置。内容相同的分块只发送一次。丢失确认后重新核对进度，接管者必须满足原授权且重新校验本机文件。管理端逐块复核并按顺序合成，核验完整摘要且封存成功后才能提交完成回执。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
@@ -91,6 +95,8 @@
 - 验收：`backend/tests/execution-plane.test.ts#shared inputs survive cancellation of either consumer and the follower reauthorizes at handoff`
 - 验收：`backend/tests/execution-plane.test.ts#preparation failure cancels and settles distinct Machine downloads before releasing reservations`
 - 验收：`backend/tests/execution-plane.test.ts#arbitration releases live waiters when another contender fails or is cancelled without replaying departed work`
+- 验收：`backend/tests/execution-plane.test.ts#HTTP snapshot uploads resume missing confirmations and verify the authorized node-local file before sealing`
+- 验收：`backend/tests/execution-plane.test.ts#snapshot grants fence corrupt bytes, wrong digests and old owners after a resumed transfer`
 
 手动运行 `bun --no-env-file tools/verify-execution-transfer.ts`，在当前目录的 output 卷预留 32 GiB。该检查在本地对象接口上创建并校验 10 GiB 文件，模拟十次断线并逐次重建缓存对象，检查已确认的分块不会再次传输。
 
