@@ -12,7 +12,7 @@ Si MAO se abre en chino simplificado, elige **MAO → 设置 → 界面语言 �
 
 El idioma de la interfaz que elijas en este navegador tiene prioridad. Si no hay una elección guardada, MAO usa el idioma predeterminado de la plataforma y, en su defecto, el chino simplificado. Cuando un administrador cambia el idioma, también actualiza el valor predeterminado de la plataforma. Sin acceso a los ajustes de la plataforma, el cambio solo se aplica a este navegador.
 
-El idioma de las instrucciones se configura por separado en la plataforma. El cambio afecta a los turnos siguientes y conserva el turno actual y el historial. Algunas instrucciones técnicas siguen en inglés.
+El idioma de las instrucciones se configura por separado en la plataforma. El cambio afecta a los turnos siguientes y conserva el turno actual y el historial. Las instrucciones de los roles, las habilidades integradas y los contratos técnicos están disponibles en los nueve idiomas. Se conservan el texto del usuario, los nombres de las herramientas, los campos del protocolo y el código.
 
 Las instalaciones nuevas se ejecutan en local, sin contenedores. Usa solo proyectos de confianza, ya que se ejecutan con los permisos de tu cuenta. Para usar contenedores, elige Podman o Kiri en los ajustes. [Operación y recuperación](runtime.md)
 

@@ -17,7 +17,7 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 
 Compare as entradas dos nove idiomas, as variáveis, as funções, as ações autorizadas e as condições de parada. Para testar apenas o português, substitua `--all-locales` por `--locale pt-BR`. O idioma dos prompts é independente da interface e vale para os próximos turnos.
 
-Os modelos listados em `locales.native` no arquivo `prompts/manifest.yaml` exigem as mesmas variáveis e referências nos nove idiomas. Os contratos técnicos compartilhados e as entradas de teste sem tradução usam inglês. Edite os arquivos YAML de origem. Depois de adicionar ou mover arquivos, regenere o índice e as habilidades com `bun run prompt:index`.
+Todos os modelos, incluindo instruções de funções, habilidades integradas e contratos técnicos, exigem textos nos nove idiomas com as mesmas variáveis e referências. Uma tradução ausente impede a validação. Se o cenário não tiver um exemplo no idioma selecionado, o avaliador testa as instruções nesse idioma com o exemplo em inglês. Edite os arquivos YAML de origem. Depois de adicionar ou mover arquivos, regenere o índice e as habilidades com `bun run prompt:index`.
 
 ## Interpretação dos resultados
 

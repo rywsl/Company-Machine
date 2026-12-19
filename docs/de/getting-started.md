@@ -12,7 +12,7 @@ Wenn MAO auf vereinfachtem Chinesisch startet, wählen Sie **MAO → 设置 → 
 
 Die in diesem Browser gewählte Oberflächensprache hat Vorrang. Ohne gespeicherte Auswahl verwendet MAO die Standardsprache der Plattform, andernfalls vereinfachtes Chinesisch. Wenn Administratoren die Sprache ändern, aktualisieren sie auch den Plattformstandard. Ohne Zugriff auf die Plattformeinstellungen gilt die Änderung nur für diesen Browser.
 
-Die Prompt-Sprache ist eine eigene Plattformeinstellung. Sie gilt ab dem nächsten Austausch. Der laufende Austausch und der Chatverlauf bleiben unverändert. Einige technische Anweisungen bleiben auf Englisch.
+Die Prompt-Sprache ist eine eigene Plattformeinstellung. Sie gilt ab dem nächsten Austausch. Der laufende Austausch und der Chatverlauf bleiben unverändert. Rollenanweisungen, integrierte Fertigkeiten und technische Verträge sind in allen neun Sprachen verfügbar. Benutzereingaben, Werkzeugnamen, Protokollfelder und Code bleiben unverändert.
 
 Neue Installationen starten lokal ohne Container. Führen Sie nur vertrauenswürdige Projekte aus, da die Prozesse mit Ihren Benutzerrechten laufen. Für Container können Sie in den Einstellungen Podman oder Kiri auswählen. [Betrieb und Wiederaufnahme](runtime.md)
 

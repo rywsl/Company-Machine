@@ -12,7 +12,7 @@ Si MAO s’ouvre en chinois simplifié, choisissez **MAO → 设置 → 界面�
 
 La langue de l’interface choisie dans ce navigateur est prioritaire. Sans choix enregistré, MAO utilise la langue par défaut de la plateforme, puis le chinois simplifié. Une modification par un administrateur met aussi à jour la valeur par défaut de la plateforme. Sans accès aux paramètres de la plateforme, le changement se limite à ce navigateur.
 
-La langue des instructions se règle séparément sur la plateforme. Elle s’applique aux prochains échanges. Le tour en cours et l’historique restent inchangés. Certaines consignes techniques restent en anglais.
+La langue des instructions se règle séparément sur la plateforme. Elle s’applique aux prochains échanges. Le tour en cours et l’historique restent inchangés. Les instructions des rôles, les compétences intégrées et les contrats techniques sont disponibles dans les neuf langues. Les textes des utilisateurs, les noms d’outils, les champs du protocole et le code restent inchangés.
 
 Une nouvelle installation fonctionne en local, sans conteneur. Les processus disposent des droits de votre compte. Exécutez uniquement des projets de confiance. Pour utiliser des conteneurs, choisissez Podman ou Kiri dans les paramètres. [Exploitation et reprise](runtime.md)
 
