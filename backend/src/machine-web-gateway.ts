@@ -2,6 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { viewerWebSocket, type UpgradeServer, type ViewerSocket } from "./browser-socket";
 import { SystemClock, type Clock } from "./legacy/foundation";
 import { vaultRandomBytes } from "./vault";
+import { gatewayLocale, gatewayMessages } from "./machine-web-messages";
 
 export type MachineGatewayRoute = {
   machineId: string;
@@ -168,12 +169,20 @@ const escapeHtml = (value: string) => value.replace(/[<>&"']/g, character => ({
   "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;",
 })[character]!);
 
-function html(request: Request, title: string, body: string, policy: string, status = 200): Response {
-  return new Response(request.method === "HEAD" ? null : '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
+function gatewayProblem(request: Request, status: 401 | 502 | 503, key: "required" | "unavailable" | "missingOrigin" | "socket" | "upstream"): Response {
+  const locale = gatewayLocale(request);
+  const headers = new Headers({ "content-language": locale, vary: "Accept-Language", "cache-control": "no-store" });
+  if (status === 401) headers.set("www-authenticate", "Bearer");
+  return new Response(request.method === "HEAD" ? null : gatewayMessages[locale][key], { status, headers });
+}
+
+function html(request: Request, title: string, body: string, policy: string, status = 200, locale = gatewayLocale(request)): Response {
+  return new Response(request.method === "HEAD" ? null : '<!doctype html><html lang="' + locale + '"><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escapeHtml(title) + "</title>" + body + "</html>", {
     status,
     headers: {
       "content-type": "text/html; charset=utf-8", "content-security-policy": policy, "cache-control": "no-store",
+      "content-language": locale, vary: "Accept-Language",
       "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
     },
   });
@@ -195,13 +204,15 @@ function localPath(value: unknown, origin: URL): string {
 }
 
 function tokenPage(request: Request, route: ActiveRoute, origin: URL, returnPath: string, failed = false): Response {
-  const text = failed ? "访问凭据无效" : "输入此 Machine 的访问凭据";
+  const locale = gatewayLocale(request);
+  const messages = gatewayMessages[locale];
+  const text = failed ? messages.invalid : messages.prompt;
   return html(request, route.name, '<style>body{font:16px system-ui;max-width:28rem;margin:18vh auto;padding:0 1rem}' +
     'form{display:grid;gap:.8rem}input,button{font:inherit;padding:.6rem}</style><h1>' + escapeHtml(route.name) + "</h1>" +
-    '<form method="post" action="' + accessPath + '"><label for="token">' + text + "</label>" +
+    '<form method="post" action="' + accessPath + '"><label for="token">' + escapeHtml(text) + "</label>" +
     '<input id="token" name="token" type="password" autocomplete="current-password" required maxlength="128">' +
-    '<input name="return" type="hidden" value="' + escapeHtml(returnPath) + '"><button>访问</button></form>',
-  "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; form-action " + origin.origin, 401);
+    '<input name="return" type="hidden" value="' + escapeHtml(returnPath) + '"><button>' + escapeHtml(messages.submit) + '</button></form>',
+  "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; form-action " + origin.origin, 401, locale);
 }
 
 function tokenMatches(expected: string | undefined, value: string | null): boolean {
@@ -534,8 +545,8 @@ export class MachineWebGateway {
     const prefix = exposure === "independent" ? "" : route.path?.slice(0, -1) ?? "";
     const path = url.pathname.slice(prefix.length) || "/";
     if (isDocument(request)) {
-      if (!route.upstreamPort) return new Response("Machine 服务尚未就绪", { status: 503 });
-      if (!this.isolatedOrigin && !loopbackHosts.has(url.hostname)) return new Response("Machine 隔离来源尚未配置", { status: 503 });
+      if (!route.upstreamPort) return gatewayProblem(request, 503, "unavailable");
+      if (!this.isolatedOrigin && !loopbackHosts.has(url.hostname)) return gatewayProblem(request, 503, "missingOrigin");
       const source = this.isolatedOrigin ? new URL(this.isolatedOrigin.origin) : new URL("http://localhost");
       source.hostname = this.isolatedOrigin ? this.isolatedOrigin.hostname.replace(/^[^.]+/, route.browserLabel) : route.browserLabel + ".localhost";
       if (port && (!this.isolatedOrigin || exposure === "independent")) source.port = String(port);
@@ -590,22 +601,20 @@ export class MachineWebGateway {
 
   private async proxy(request: Request, server: GatewayServer, route: ActiveRoute, path: string, origin: URL, prefix: string, isolated: boolean, shared = false) {
     const retired = shared ? AbortSignal.any([route.retired.signal, this.sharedRetired.signal]) : route.retired.signal;
-    if (!route.upstreamPort || retired.aborted) return new Response("Machine 服务尚未就绪", { status: 503 });
+    if (!route.upstreamPort || retired.aborted) return gatewayProblem(request, 503, "unavailable");
     if (route.access === "token") {
       if (isolated && path === accessPath) return await this.issueSession(request, route, origin);
       const token = request.headers.get("x-machine-token") ?? request.headers.get("authorization")?.match(/^Bearer ([^\s]+)$/i)?.[1] ?? null;
       if (!tokenMatches(route.tokenDigest, token) && !(isolated && this.session(request, route))) {
         if (isolated && isDocument(request)) return tokenPage(request, route, origin, path + new URL(request.url).search);
-        return new Response("需要此 Machine 的访问凭据", {
-          status: 401, headers: { "www-authenticate": "Bearer", "cache-control": "no-store" },
-        });
+        return gatewayProblem(request, 401, "required");
       }
     }
     const target = new URL("http://127.0.0.1:" + route.upstreamPort);
     target.pathname = path;
     target.search = new URL(request.url).search;
     const headers = requestHeaders(request, origin, prefix, isolated, route.access);
-    if (route.authorizeUpstream && !route.authorizeUpstream(headers)) return new Response("Machine 服务尚未就绪", {status:503});
+    if (route.authorizeUpstream && !route.authorizeUpstream(headers)) return gatewayProblem(request, 503, "unavailable");
     if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
       const browserOrigin = request.headers.get("origin");
       if (!isolated && browserOrigin && browserOrigin !== origin.origin) return new Response(null, { status: 403 });
@@ -616,7 +625,7 @@ export class MachineWebGateway {
         if (server.upgrade(request, { data: { viewer: socket }, headers: socket.protocol ? { "sec-websocket-protocol": socket.protocol } : {} })) return;
         socket.close();
         return new Response(null, { status: 400 });
-      } catch { return new Response("Machine WebSocket 连接失败", { status: 502 }); }
+      } catch { return gatewayProblem(request, 502, "socket"); }
     }
     server.timeout(request, 0);
     const options = {
@@ -628,6 +637,6 @@ export class MachineWebGateway {
       return new Response(request.method === "HEAD" || bodyless.has(upstream.status) ? null : upstream.body, {
         status: upstream.status, headers: responseHeaders(upstream, target, origin, prefix, isolated),
       });
-    } catch { return new Response("Machine 上游服务不可用", { status: 502 }); }
+    } catch { return gatewayProblem(request, 502, "upstream"); }
   }
 }
