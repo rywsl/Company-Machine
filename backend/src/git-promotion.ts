@@ -1,7 +1,7 @@
 import { loadRepository,type GitGateway,type Repository } from "./git-gateway";
 import { branchName,gitOid } from "./git-projection";
 import { canonicalJson,randomUuid } from "./legacy/foundation";
-import { manifestFor,machineIdentifier,machineOwnershipDigest,type MachineCodeChangeRequest,type MachineDevelopmentState } from "./machine-development";
+import { parseManifest,machineIdentifier,machineOwnershipDigest,type MachineCodeChangeRequest,type MachineDevelopmentState } from "./machine-development";
 import { MachineGit } from "./machine-git";
 import { lockSuffix,rejectManagement,requiredId } from "./management-command";
 import { recordLineage } from "./management-resources";
@@ -24,10 +24,10 @@ export async function promoteGitCandidate(gateway:GitGateway,repo:Repository,req
       "SELECT m.revision,m.state FROM machine_development m JOIN business_units u ON u.id=m.machine_id JOIN business_systems b ON b.id=m.business_system_id WHERE m.machine_id=? AND m.business_system_id=? AND u.business_system_id=b.id AND u.kind='machine' AND u.status<>'archived' AND b.status='active'"+(lock?lockSuffix(db):""))
       .get(machineId,systemId);
     if(!row)rejectManagement("GIT_RESOURCE_FORBIDDEN");
-    const linked=await db.query("SELECT 1 FROM management_git_mappings g JOIN management_revisions r ON r.revision_id=g.revision_id AND r.tree_digest=g.tree_digest WHERE g.repo_id=? AND g.git_oid=? AND r.revision_id=? AND r.resource_id=?")
+    const linked=await db.query("SELECT r.tree_digest FROM management_git_mappings g JOIN management_revisions r ON r.revision_id=g.revision_id AND r.tree_digest=g.tree_digest WHERE g.repo_id=? AND g.git_oid=? AND r.revision_id=? AND r.resource_id=?"+(lock?lockSuffix(db):""))
       .get(repo.id,oid,revisionId,key);
     if(!linked)rejectManagement("GIT_RESOURCE_FORBIDDEN");
-    return row;
+    return {revision:row.revision,state:row.state,treeDigest:linked.tree_digest};
   };
   const replay=await gateway.ledger.replay<Candidate>(command,async db=>{await lookup(db,false);});
   if(replay)return replay;
@@ -35,15 +35,13 @@ export async function promoteGitCandidate(gateway:GitGateway,repo:Repository,req
   const initial=await lookup(gateway.db,false);
   const state=JSON.parse(initial.state) as MachineDevelopmentState;
   if(!state.versions)rejectManagement("GIT_MIGRATION_REQUIRED");
-  const modes=new Map<string,boolean>();
-  const files=await gateway.resources.files(revisionId,undefined,modes);
-  const manifest=manifestFor(files);
   const git=new MachineGit(gateway.root,machineId,gateway.blob,false);
   await git.openVersions(state);
   if((await git.head())!==base)rejectManagement("MACHINE_DEVELOPMENT_CONFLICT");
   const reason="Review Git "+repo.id+" "+oid;
   const branch="git-review-"+randomUuid();
-  const draft=await git.stageImport(files,branch,base,reason,modes);
+  const {draft,target,manifest:raw}=await git.stageRevision(initial.treeDigest,branch,base,reason);
+  const manifest=parseManifest(target,raw);
   if(draft.status!=="committed")rejectManagement("MACHINE_DEVELOPMENT_CONFLICT");
   const codeRequestId="mcr-"+randomUuid();
   await git.seal(state);
@@ -51,7 +49,7 @@ export async function promoteGitCandidate(gateway:GitGateway,repo:Repository,req
     const current=await loadRepository(db,repo.id,true);
     if(current.refs[ref]!==oid)rejectManagement("GIT_REF_MOVED");
     const latest=await lookup(db,true);
-    if(Number(latest.revision)!==Number(initial.revision))rejectManagement("MACHINE_DEVELOPMENT_CONFLICT");
+    if(Number(latest.revision)!==Number(initial.revision)||latest.treeDigest!==draft.rootTreeDigest)rejectManagement("MACHINE_DEVELOPMENT_CONFLICT");
     const request:MachineCodeChangeRequest={id:codeRequestId,status:"pending",requestedBy:"administrator",
       requestedAt:new Date(now).toISOString(),reason,baseCommit:base,targetCommit:draft.commit,changedPaths:draft.changedPaths,
       ownershipDigest:machineOwnershipDigest(manifest),gitSource:{repoId:repo.id,ref,oid,revisionId}};

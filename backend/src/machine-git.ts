@@ -306,6 +306,26 @@ export class MachineGit {
     return this.commitFiles(files,branch,base,message,"git-gateway",undefined,deleted,modes);
   }
 
+  /** A mapped Git revision is a complete immutable tree. Unchanged bodies
+   * are inherited, while missing leaves are explicit deletions in the proposal. */
+  async stageRevision(root:string,branch:string,base:string|null,message:string) {
+    const target=await resourceTreeIndex(this.blob,root);
+    validateFileNames(target.keys());
+    const baseline=base?await resourceTreeIndex(this.blob,await this.sourceTree(base)):new Map();
+    const changed:string[]=[];
+    for(const [path,entry] of target) {
+      const old=baseline.get(path);
+      if(path==="machine.web.json"||old?.digest!==entry.digest||old?.executable!==entry.executable)changed.push(path);
+    }
+    const deleted=[...baseline.keys()].filter(path=>!target.has(path));
+    const modes=new Map<string,boolean>();
+    const files=await readResourceTree(this.blob,root,changed.length===target.size?undefined:changed,modes);
+    if(base)await this.branch(branch,base);
+    const draft=await this.commitFiles(files,branch,base,message,"git-gateway",undefined,deleted,modes,baseline);
+    if(draft.rootTreeDigest!==root)machineFailure("MACHINE_GIT_TREE","待审代码与导入的 Git 修订不一致");
+    return {draft,target,manifest:files.get("machine.web.json")};
+  }
+
   private async commitFiles(files: ReadonlyMap<string, TreeContent>, branch: unknown, expected: unknown, message: string,
     actor: string, active?: () => Promise<void>, deletedPaths: readonly string[] = [],modes?:ReadonlyMap<string,boolean>,
     baseline?:Awaited<ReturnType<typeof resourceTreeIndex>>) {

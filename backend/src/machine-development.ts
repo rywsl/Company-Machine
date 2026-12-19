@@ -526,7 +526,7 @@ export function manifestFor(files: ReadonlyMap<string, Uint8Array>) {
   return parseManifest(files, files.get("machine.web.json"));
 }
 
-function parseManifest(files: { has(key: string): boolean }, raw?: Uint8Array) {
+export function parseManifest(files: { has(key: string): boolean }, raw?: Uint8Array) {
   let value: unknown = { internalPort: 3000, entrypoint: "main.ts", ...(files.has("Containerfile") && { containerfile: "Containerfile", entrypoint: undefined }) };
   if (raw) {
     try { value = JSON.parse(new TextDecoder().decode(raw)); }

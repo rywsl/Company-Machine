@@ -417,6 +417,28 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     expect((await development.get(machineId))!.state.versions!.refs["refs/heads/main"]).toBe(proposal.result.targetCommit);
     await development.execute("machine.dev.publish",{machineId},foreman);
     expect(activated).toBe(true);
+    await git(dir,"checkout","-b","follow-up");
+    await git(dir,"rm","feature.txt");
+    await writeFile(join(dir,"main.ts"),"changed\n");
+    await git(dir,"add","main.ts");
+    await git(dir,"update-index","--chmod=-x","bin/launch");
+    await git(dir,"commit","-m","Small follow-up");
+    const changed=await git(dir,"rev-parse","HEAD");
+    await git(dir,"push","origin","follow-up");
+    await git(dir,"checkout","main");
+    const followUp=(await send("import",{branch:"follow-up",expectedOid:changed,resourceId:"machine:"+machineId})).result;
+    const unchanged=(await resources.index(followUp.revisionId))["binary.dat"].digest;
+    const read=blob.get.bind(blob),reads:string[]=[];
+    blob.get=async id=>{reads.push(id);return read(id);};
+    try {
+      const review=await send("promote",{...promote,branch:"follow-up",expectedOid:changed,
+        expectedHead:proposal.result.targetCommit,revisionId:followUp.revisionId});
+      expect(review.result).toMatchObject({status:"pending",changedPaths:["bin/launch","feature.txt","main.ts"]});
+      expect(reads).not.toContain(unchanged);
+      expect((await development.get(machineId))!.state.versions!.refs["refs/heads/main"]).toBe(proposal.result.targetCommit);
+      expect(await git(root,"--git-dir="+bare.path,"rev-parse",review.result.targetCommit+"^{tree}"))
+        .toBe(await git(dir,"rev-parse","follow-up^{tree}"));
+    } finally {blob.get=read;}
     await expect(git(dir,"push","--force","origin",oid+":main")).rejects.toThrow();
     expect((await loadRepository(db,"orders")).refs["refs/heads/main"]).toBe(head);
     await git(dir,"commit","--allow-empty","-m","Advance without changing the files");
