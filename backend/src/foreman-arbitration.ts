@@ -1,0 +1,125 @@
+import type { CtlRequest, CtlResponse } from "./legacy/factoryctl";
+import { FactoryError } from "./legacy/errors";
+import { type CommandLedger, fingerprint, lockSuffix, rejectManagement } from "./management-command";
+import type { AsyncStateDatabase } from "./state-database";
+import { buildInClause } from "./sql";
+import type { BlobProvider } from "./providers";
+import { resourceTreeIndex, type TreeFile } from "./resource-tree";
+import { sanitizePortableText } from "./portable-sanitizer";
+import type { Allocation } from "./execution-model";
+
+export type ArbitrationLedger = () => Promise<CommandLedger>;
+type Owner = { inboxId: string; claimToken: string; sessionId: string };
+type Version = { resourceId: string; head: string | null; generation: number };
+type Review = { id: string; resourceId: string; generation: number; candidates: string[]; baseline: Version[] };
+type Recommendation = { caseId: string; generation: number; decision: string; candidate: string | null; reason: string };
+const operation = "conflict.recommend";
+const scope = (id: string) => "case:" + id;
+const intent = (generation: number) => "recommendation-" + generation;
+
+// A case belongs to its system-created inbox. Never accept a caller-supplied case, session or actor.
+async function assignedCase(db: AsyncStateDatabase, owner: Owner, lock: boolean): Promise<Review> {
+  const row = await db.query(`SELECT c.id,c.resource_id,c.generation,c.candidates,c.baseline
+    FROM management_conflicts c JOIN foreman_conversations s ON c.session_id=s.id
+    JOIN foreman_outbox t ON t.id=c.inbox_id AND t.conversation_id=s.id
+    WHERE s.kind='arbitration' AND s.status='active' AND s.id=? AND c.state='open'
+    AND t.id=? AND t.status='claimed' AND t.claim_token=?` + (lock ? lockSuffix(db) : ""))
+    .get(owner.sessionId, owner.inboxId, owner.claimToken);
+  if (!row) rejectManagement("FOREMAN_ARBITRATION_UNAVAILABLE");
+  return { id: row.id, resourceId: row.resource_id, generation: Number(row.generation),
+    candidates: JSON.parse(row.candidates), baseline: JSON.parse(row.baseline) };
+}
+
+export async function attachRecommendations<T extends {id: string; generation: number; state: string}>(db: AsyncStateDatabase, cases: T[]) {
+  const byHash = new Map(cases.filter(c => c.state === "open").map(c => [fingerprint([scope(c.id), operation, intent(c.generation)]), c]));
+  if (!byHash.size) return cases;
+  const keys = buildInClause([...byHash.keys()]);
+  const records = await db.query<{intent_hash: string; outcome: string}>(`SELECT intent_hash,outcome FROM management_intents
+    WHERE operation=? AND actor_id='foreman' AND outcome IS NOT NULL AND intent_hash IN (${keys.sql})`).all(operation, ...keys.params);
+  for (const row of records) {
+    const item = byHash.get(row.intent_hash);
+    const recommendation = JSON.parse(row.outcome) as Recommendation;
+    if (item && item.generation === recommendation.generation && item.id === recommendation.caseId) Object.assign(item, { recommendation });
+  }
+  return cases;
+}
+
+async function evidence(db: AsyncStateDatabase, item: Review, candidate: string, blob?: Pick<BlobProvider, "get">) {
+  if (!item.candidates.includes(candidate)) rejectManagement("MANAGEMENT_CANDIDATE_REQUIRED");
+  if (item.resourceId.startsWith("execution:")) {
+    const row = await db.query<{body: string}>("SELECT body FROM execution_tasks WHERE task_id=?").get(candidate);
+    if (!row) rejectManagement("FOREMAN_ARBITRATION_UNAVAILABLE");
+    const { spec, state, attempt, createdAt, checkpoint } = JSON.parse(row.body) as Allocation;
+    // The task's payload, inputs, credentials, grants and authority stay outside the mailbox.
+    const { cpu, memoryMiB, gpu } = spec.requirements;
+    return { candidate, state, attempt, createdAt, cpu, memoryMiB, gpu, business: spec.scope, recoveryClass: spec.recoveryClass,
+      checkpoint: checkpoint ? { status: checkpoint.status, completed: checkpoint.completed } : null };
+  }
+  if (!blob) rejectManagement("FOREMAN_ARBITRATION_UNAVAILABLE");
+  const tree = async (id?: string | null) => {
+    if (!id) return new Map<string, TreeFile>();
+    const row = await db.query<{tree_digest: string}>("SELECT tree_digest FROM management_revisions WHERE revision_id=? AND resource_id=?")
+      .get(id, item.resourceId);
+    if (!row) rejectManagement("MANAGEMENT_CANDIDATE_REQUIRED");
+    return resourceTreeIndex(blob, row.tree_digest);
+  };
+  const base = item.baseline.find(row => row.resourceId === item.resourceId)?.head;
+  const [before, after] = await Promise.all([tree(base), tree(candidate)]);
+  const paths = [...new Set([...before.keys(), ...after.keys()])].filter(path => before.get(path)?.digest !== after.get(path)?.digest).sort();
+  return { candidate, base, total: paths.length, changes: paths.slice(0, 100).map(path => ({
+    path, before: before.get(path) ?? null, after: after.get(path) ?? null,
+  })) };
+}
+
+export function arbitrationMailbox(owner: Owner, provider: ArbitrationLedger | undefined, blob?: Pick<BlobProvider, "get">) {
+  let observed: Review | undefined;
+  return async ({id, op, args}: CtlRequest, redact: (text: string) => string): Promise<CtlResponse> => {
+    const failure = (code: string) => ({ id, ok: false, result: null, error: { code, message: code } });
+    const reply = (result: unknown) => ({ id, ok: true, result, error: null });
+    if (!provider) return failure("FOREMAN_ARBITRATION_UNAVAILABLE");
+    if (op === "management.capabilities" || op === "management.help") {
+      return reply({ items: [{ op: "conflict.inspect", optional: ["candidate"] },
+        { op: operation, required: ["expectedGeneration", "decision", "reason"], optional: ["candidate"] }] });
+    }
+    if (op !== "conflict.inspect" && op !== operation) return failure("FOREMAN_ARBITRATION_SCOPE");
+    try {
+      const ledger = await provider();
+      const inspect = () => ledger.db.transaction(async db => {
+        await ledger.authority(db);
+        return assignedCase(db, owner, false);
+      });
+      if (op === "conflict.inspect") {
+        if (Object.keys(args).some(key => key !== "candidate")) return failure("FOREMAN_ARBITRATION_SCOPE");
+        const item = await inspect();
+        const candidate = args.candidate;
+        if (candidate !== undefined && typeof candidate !== "string") return failure("MANAGEMENT_CANDIDATE_REQUIRED");
+        const details = candidate ? await evidence(ledger.db, item, candidate, blob) : undefined;
+        if (details && (await inspect()).generation !== item.generation) return failure("MANAGEMENT_CONFLICT_MOVED");
+        observed = item;
+        return reply({ ...item, details });
+      }
+      if (!observed || args.expectedGeneration !== observed.generation) return failure("MANAGEMENT_CONFLICT_MOVED");
+      const item = observed;
+      const { decision, candidate, reason } = args;
+      const actions = item.resourceId.startsWith("execution:") ? ["prioritize", "escalate"] : ["retain", "adopt", "revise", "escalate"];
+      if (Object.keys(args).some(key => !["candidate", "decision", "reason", "expectedGeneration"].includes(key)) ||
+        typeof decision !== "string" || !actions.includes(decision) || typeof reason !== "string" || !reason.trim() || reason.length > 2000)
+        return failure("MANAGEMENT_DECISION_INVALID");
+      if (decision === "adopt" || decision === "prioritize") {
+        if (typeof candidate !== "string" || !item.candidates.includes(candidate)) return failure("MANAGEMENT_CANDIDATE_REQUIRED");
+      } else if (candidate !== undefined) return failure("MANAGEMENT_DECISION_INVALID");
+      const input: Recommendation = { caseId: item.id, generation: item.generation, decision,
+        candidate: typeof candidate === "string" ? candidate : null, reason: sanitizePortableText(redact(reason.trim())) };
+      // An advisory intent cannot advance a ref, reserve capacity, grant approval, or acquire an admin claim.
+      const receipt = await ledger.run({ operation, actor: "foreman", scope: scope(item.id), intentId: intent(item.generation),
+        requestId: "foreman-" + id, input }, async () => ({ result: input, evidence: { inboxId: owner.inboxId, sessionId: owner.sessionId } }),
+        async db => {
+          const current = await assignedCase(db, owner, true);
+          if (current.generation !== item.generation || current.id !== item.id) rejectManagement("MANAGEMENT_CONFLICT_MOVED");
+        });
+      return reply({ recommendation: receipt.result, replay: receipt.replay, status: "pending_review" });
+    } catch (cause) {
+      return failure(cause instanceof FactoryError ? cause.code : "FOREMAN_ARBITRATION_UNAVAILABLE");
+    }
+  };
+}

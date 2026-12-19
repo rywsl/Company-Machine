@@ -1,5 +1,6 @@
 import { AsyncBusinessStore } from "./async-db";
 import { insertArbitrationSession } from "./foreman-sessions";
+import { attachRecommendations } from "./foreman-arbitration";
 import { canonicalJson, randomUuid } from "./legacy/foundation";
 import { CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId } from "./management-command";
 import { patchResourceTree, readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
@@ -179,7 +180,10 @@ export class ResourceManager {
       return {id,inboxId:null};
     }
     const {envelope}=await new AsyncBusinessStore(db).enqueueForemanTalk({
-      role:"system",body:"请核对竞争变更、当前依赖和授权范围，提交案件 "+id+" 的裁决建议。不得直接改写目标资源。",
+      role:"system",body:"请核对案件 "+id+" 的竞争变更。通过邮箱 conflict.inspect {} 读取案件，再用 conflict.inspect {candidate} 核对各候选的证据。"
+        +"仅通过 conflict.recommend {expectedGeneration,decision,reason,candidate?} 提交一份建议。"
+        +"版本变更可选 retain、adopt、revise、escalate，执行资源可选 prioritize、escalate。仅 adopt 和 prioritize 携带 candidate。"
+        +"缺少判断依据时请转人工决定。最终操作由管理员批准，不能直接修改资源、授权或调度。",
       metadata:{kind:"conflict_review",foreman_session_id:session,conflict_id:id,resource_id:target}
     });
     await db.query(`INSERT INTO management_conflicts(id,resource_id,session_id,generation,baseline,candidates,state,inbox_id,updated_at)
@@ -279,7 +283,8 @@ export class ResourceManager {
 
   async conflicts() {
     await this.open();
-    return (await this.db.query<Conflict>("SELECT * FROM management_conflicts ORDER BY updated_at DESC LIMIT 500").all()).map(publicConflict);
+    return attachRecommendations(this.db,
+      (await this.db.query<Conflict>("SELECT * FROM management_conflicts ORDER BY updated_at DESC LIMIT 500").all()).map(publicConflict));
   }
   async resources() {
     await this.open();

@@ -40,6 +40,7 @@ import { constitutionDraftKey } from "./constitution-governance";
 import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import { conversationId, conversationProfile, foremanDirectories } from "./foreman-sessions";
+import { arbitrationMailbox, type ArbitrationLedger } from "./foreman-arbitration";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepositoryAsync } from "./project-registration";
 import { adoptForemanCheckouts, projectSourceRoot, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
@@ -92,6 +93,7 @@ export interface AsyncCoordinatorOptions {
   chrome?: { chromeRoot: string; chromeExecutable?: string };
   skills?: OperatorSkills;
   foremanFetch?: (request: Request) => Promise<Response>;
+  arbitrationLedger?: ArbitrationLedger;
   foremanMutation?: (inboxId: string, claimToken: string, ...args: Parameters<ForemanMailboxMutation>) => ReturnType<ForemanMailboxMutation>;
   objectivePlanningEnabled?: () => Promise<boolean>;
   objectiveWorkEnabled?: () => boolean;
@@ -492,6 +494,8 @@ export class AsyncForemanCoordinator {
         + (readOnlyResult ? "" : await turn.wait(sources.prepareUploads(store.db, this.options.projectUploadBlob,
           { inboxId: id, systemId, projectId }, Boolean(profile.image), locale)));
       const conversation = conversationId(metadata);
+      const arbitration = conversation?.startsWith("arb-") ? arbitrationMailbox({ inboxId: id, claimToken, sessionId: conversation },
+        this.options.arbitrationLedger, this.options.projectUploadBlob) : undefined;
       const cursor = conversationProfile(profile.id, conversation);
       const { workspace, home: foremanHome, contract: directory, tmp } = foremanDirectories(this.options.foremanWorkspaceRoot,
         profile.id, projectId, conversation, Boolean(profile.image), Boolean(this.options.captureProjectSource));
@@ -520,6 +524,7 @@ export class AsyncForemanCoordinator {
         }
         mailbox = openForemanMailbox(
           {
+            arbitration,
             promptLocale: locale, inboxId: id, foremanProfileId: profile.id, systems, projectId, permissionSignal, projectSystem: (id) => projectSystem.get(id),
             experience: (!systemId || await store.getBusinessSystem(systemId)) && (!projectId || (systemId && projectSystem.get(projectId) === systemId))
               ? new ForemanExperience(store.db, { systemId, projectId }, { inboxId: id, claimToken },
@@ -615,7 +620,7 @@ export class AsyncForemanCoordinator {
         : promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) });
       const task = composeForemanTask(locale, {
         history, appended: appendedSession ? redactForemanText(appendedSession.text, credential?.value) : undefined,
-        current: currentMessage, reference: context, source: sourceTask, decision: decisionPrompt, question: originalQuestion,
+        current: currentMessage, reference: context, source: sourceTask, decision: arbitration ? "" : decisionPrompt, question: originalQuestion,
       });
       const contract = foremanContract(locale, {
         mode: readOnlyResult ? "result" : planMode ? "plan" : "execute",
@@ -642,7 +647,7 @@ export class AsyncForemanCoordinator {
         network: foremanContainerNetwork(profile.image, profile.network),
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
         trustedForeman: Boolean(profile.image),
-        foremanManagement: Boolean(mailbox && !planMode && !readOnlyResult),
+        foremanManagement: Boolean(mailbox && !planMode && !readOnlyResult && !arbitration),
         foremanResearch: planMode && Boolean(profile.image),
         ...(planMode ? { foremanMode: "plan" } : {}),
         foremanWorkspace: !readOnlyResult && profile.image ? workspace : undefined,
@@ -689,7 +694,7 @@ export class AsyncForemanCoordinator {
             continue;
           }
           if (event.type === "operator.signal") {
-            if (message?.metadata.execution_fault === true) continue;
+            if (arbitration || message?.metadata.execution_fault === true) continue;
             const metadata = event.metadata ?? {};
             const question = foremanQuestionFromSignal({
               ...metadata,

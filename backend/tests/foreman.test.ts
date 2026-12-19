@@ -77,6 +77,77 @@ test("Foreman timeline limits authorized turns and advances only through the cap
   } finally { await app.shutdown(); }
 });
 
+test("arbitration mailboxes inspect only their own candidates and record one advisory decision", { timeout: 30_000 }, async () => {
+  for (const mode of ["sync", "async"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-arbitration-"));
+    let revisionId = "";
+    const replies: MailboxReply[] = [];
+    const spawn: OfficialSpawn = async (_, options) => {
+      const ask = async (op: string, input: Record<string, unknown> = {}) =>
+        replies.push(await askMailbox(options.foremanMailbox!, replies.length + 1, op, input));
+      await ask("business.run", { systemId: "other" });
+      await ask("conflict.inspect", { caseId: "other" });
+      await ask("conflict.inspect");
+      await ask("conflict.inspect", { candidate: "foreign" });
+      await ask("conflict.inspect", { candidate: revisionId });
+      await ask("conflict.claim");
+      await ask("conflict.decide", { decision: "adopt", candidate: revisionId });
+      const input = { decision: "adopt", expectedGeneration: 1, reason: "Reviewed names and digests", candidate: revisionId };
+      await ask("conflict.recommend", { ...input, expectedGeneration: 2 });
+      await ask("conflict.recommend", { ...input, candidate: "foreign" });
+      await ask("conflict.recommend", input);
+      await ask("conflict.recommend", input);
+      await ask("conflict.recommend", { ...input, reason: "Changed" });
+      return fakeProcess([JSON.stringify({ type: "result", result: "已提交建议", session_id: "review-cursor" })]);
+    };
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : undefined;
+    const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+      ensureRuntime: async () => {}, spawn }) : undefined;
+    const app = (sync ?? asynchronous)!;
+    try {
+      const store = await app.store;
+      const { resources } = await app.management.start();
+      const resourceId = "project:fixture";
+      const checkout = async (requestId: string) => (await resources.checkout({ requestId, resourceId })).result.workspaceId;
+      const first = await checkout("first"), other = await checkout("second"), third = await checkout("third");
+      const write = async (workspaceId: string, requestId: string) => (await resources.write({ requestId, workspaceId,
+        expectedDraft: null, changes: { "src/index.ts": requestId }, submit: true })).result;
+      const direct = await write(first, "initial");
+      const pending = await write(other, "competing");
+      revisionId = pending.revisionId;
+      const inboxId = pending.conflict!.inboxId!;
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "session", baseUrl: "" });
+      if (sync) await sync.foreman.dispatch(inboxId);
+      else {
+        await asynchronous!.recoverQueuedWork();
+        for (let i = 0; i < 300 && (await store.getForemanMessage(inboxId))?.status !== "done"; i++) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+      }
+      expect((await store.getForemanMessage(inboxId))?.status).toBe("done");
+      expect(replies).toHaveLength(12);
+      for (const index of [0,1,5,6]) expect(replies[index].error?.code).toBe("FOREMAN_ARBITRATION_SCOPE");
+      expect(replies[2].result).toMatchObject({ resourceId, generation: 1, candidates: [revisionId] });
+      expect(replies[3].error?.code).toBe("MANAGEMENT_CANDIDATE_REQUIRED");
+      expect(replies[4].result).toMatchObject({ details: { candidate: revisionId, total: 1, changes: [{path: "src/index.ts"}] } });
+      expect(replies[7].error?.code).toBe("MANAGEMENT_CONFLICT_MOVED");
+      expect(replies[8].error?.code).toBe("MANAGEMENT_CANDIDATE_REQUIRED");
+      expect(replies[9].result).toMatchObject({ replay: false, status: "pending_review" });
+      expect(replies[10].result).toMatchObject({ replay: true });
+      expect(replies[11].error?.code).toBe("MANAGEMENT_INTENT_REUSED");
+      expect((await resources.resources())[0].head_id).toBe(direct.revisionId);
+      expect((await resources.conflicts())[0]).toMatchObject({ state: "open", recommendation: { decision: "adopt", candidate: revisionId } });
+      await write(third, "new-competition");
+      expect((await resources.conflicts())[0]).not.toHaveProperty("recommendation");
+    } finally {
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+});
+
 test("named Foreman sessions isolate history, cursors and parallel work under one profile", { timeout: 20_000 }, async () => {
   for (const mode of ["sync", "async"] as const) {
     const root = mkdtempSync(join(tmpdir(), "mao-named-foreman-"));

@@ -1,4 +1,5 @@
 import { productionArgumentError, productionId } from "./production-arguments";
+import type { arbitrationMailbox } from "./foreman-arbitration";
 import { resourceArgumentError, resourceResponseError } from "./resource-arguments";
 import { getActivePlatformSettings, type PlatformLocale } from "./platform-settings";
 import { renderPrompt } from "./prompt-library";
@@ -129,6 +130,7 @@ export type ForemanMailboxMutation = (
 export type ForemanQuestionOption = { value: string; label: string };
 export type ForemanQuestion = { summary: string; detail?: string; input?: "project_upload"; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string; signalId?: string; requestId?: string };
 type Scope = {
+  arbitration?: ReturnType<typeof arbitrationMailbox>;
   inboxId: string;
   promptLocale?: PlatformLocale;
   foremanProfileId?: string;
@@ -1002,6 +1004,13 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (faultRetryAccepted) return denied(id, "FOREMAN_RETRY_ACCEPTED", renderPrompt("foreman.feedback-retry-accepted", locale));
         if (rebuildAccepted) return denied(id, "FOREMAN_REBUILD_ACCEPTED", renderPrompt("foreman.feedback-rebuild-accepted", locale));
         if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
+        // The dedicated review mailbox has no fallback to the general management API.
+        if (scope.arbitration) {
+          const reply = await scope.arbitration(command, scope.redactText ?? (text => text));
+          if (reply.ok && op === "conflict.recommend") recordEffect("pending");
+          return reply;
+        }
+        if (op.startsWith("conflict.")) return denied(id, "FOREMAN_ARBITRATION_SCOPE", "仅裁决会话可以处理案件");
         if (scope.handlingExecutionFault && opensExecutionCard(op, args)) {
           return denied(id, "FOREMAN_EXECUTION_FAULT_OWNED", renderPrompt("foreman.feedback-fault-ownership", locale));
         }

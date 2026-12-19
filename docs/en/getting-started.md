@@ -52,6 +52,8 @@ In a narrow chat panel, settings wrap onto additional lines below the message bo
 
 ## 3. Review the plan and graph
 
+In **Conflict review**, a Foreman recommendation applies to the current set of candidates. Refresh the case and check the evidence before confirming. A recommendation alone cannot change a release or assign capacity. Review the case again if the candidates change.
+
 In the conversation history, **Completed** applies to one tool call. Check the business run for the overall result. Expand a failed mailbox operation to see its error code when available.
 
 For review before execution, select **Plan mode** before sending the request. Wait for the draft to become ready. Check which files may change, which Machines will run and which external services are needed. Choose **Suggest changes** or **Execute plan**. Follow the execution request in the same conversation.

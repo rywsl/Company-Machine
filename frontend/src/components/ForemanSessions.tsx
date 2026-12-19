@@ -16,6 +16,7 @@ export type Conflict = {
   id: string; resourceId: string; sessionId: string; state: string; generation: number;
   baseline: {resourceId: string; head: string | null; generation: number}[]; candidates: string[];
   decision?: { decision: string; candidate?: string };
+  recommendation?: { decision: string; candidate?: string; reason: string; generation: number };
 };
 
 export const post = <T,>(target: string, input: object = {}) => api<T>(target, {
@@ -162,6 +163,9 @@ export function ConflictReview({ session, onChange }: { session: Session; onChan
     {item && <>
       <p>{item.resourceId} · {item.state === "escalated" ? tr(locale, "等待人工决定") : statusLabel(item.state === "resolved" ? "completed" : "pending", locale)}</p>
       {item.baseline.map(row => <small key={row.resourceId}>{tr(locale, "基线")} · {row.resourceId} · {row.head ?? "—"}</small>)}
+      {item.state === "open" && item.recommendation?.generation === item.generation &&
+        <p><strong>{tr(locale, "厂长建议")} · {choiceLabel(locale, item.recommendation.decision)}</strong> {item.recommendation.candidate}
+          <br />{item.recommendation.reason}</p>}
       {item.state === "resolved" ? <strong>{choiceLabel(locale, item.decision?.decision ?? "")} {item.decision?.candidate}</strong> :
         <form onSubmit={event => { event.preventDefault(); void submit(); }}>
           <select aria-label={tr(locale, "候选")} disabled={saving} value={candidate} onChange={event => setCandidate(event.target.value)}>

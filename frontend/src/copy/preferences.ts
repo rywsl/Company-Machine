@@ -2,6 +2,7 @@ import type { Translations } from "../translations";
 
 // English, Japanese, Korean, French, German, Spanish, Brazilian Portuguese, Russian.
 export const preferences = {
+  "厂长建议": ["Foreman recommendation", "工場長の提案", "공장장 제안", "Recommandation du responsable", "Empfehlung der Werksleitung", "Recomendación del responsable", "Recomendação do responsável", "Рекомендация управляющего"],
   "新建": ["New", "新規", "새로 만들기", "Créer", "Neu", "Crear", "Criar", "Создать"],
   "默认会话": ["Default session", "既定のセッション", "기본 세션", "Session par défaut", "Standardsitzung", "Sesión predeterminada", "Sessão padrão", "Сеанс по умолчанию"],
   "冲突裁决": ["Conflict review", "競合の裁定", "충돌 판정", "Arbitrage", "Konfliktprüfung", "Arbitraje", "Arbitragem", "Решение конфликта"],

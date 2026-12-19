@@ -12,6 +12,8 @@
 - 实现：`backend/src/foreman-sessions.ts#foremanDirectories`
 - 实现：`backend/src/foreman-session-routes.ts#handleForemanSessions`
 - 实现：`backend/src/foreman-session-routes.ts#checkConversationTarget`
+- 实现：`backend/src/foreman-arbitration.ts#arbitrationMailbox`
+- 实现：`backend/src/foreman-arbitration.ts#attachRecommendations`
 - 实现：`backend/src/async-db.ts#listQueuedForemanMessageIds`
 - 实现：`backend/src/db.ts#clearForemanSessions`
 - 实现：`backend/src/async-db.ts#clearForemanSessions`
@@ -76,6 +78,8 @@
 
 ## 5. 行为
 
+裁决轮次的专用邮箱仅接受当前案件的 `conflict.inspect`、`conflict.recommend` 和受限能力查询。管理面根据持久化的会话、收件箱、案件和有效领取权核实归属。可按候选标识读取文件变更摘要或任务资源与恢复条件。禁止在裁决邮箱调用通用管理操作、直接领取管理员裁决权或推进资源。普通会话不能读取案件或提交建议。每个案件代次只保留一个有效建议，提交建议和重放都在统一管理事务中重新验权。基线或候选代次变化后不显示旧建议，最终决策仍由管理员核对后提交。
+
 两个控制面共用 `/api/v1/foreman/sessions`，管理员可以新建、列出和读取具名会话。每个会话锁定创建时的业务和项目范围。消息通过 `foreman_session_id` 选择会话，同一会话只允许最早排队的轮次领取，重复领取和旧令牌写入失败。工作区、临时文件、容器主目录、原生续聊游标、计划和待确认问题按会话隔离。确认后的决定按原业务范围共享。所有会话共用厂长身份和审批权限，裁决会话只允许由案件创建并接收受控任务。
 
 暂停具名会话时允许已领取轮次完成，恢复时派发排队轮次。有未处理的轮次或计划时拒绝关闭。关闭保留历史。旧数据的会话列为空，继续沿用默认对话。默认对话重置不清理具名会话的游标。
@@ -124,6 +128,7 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 ## 7. 验收测试
 
 - 验收：`backend/tests/foreman.test.ts#named Foreman sessions isolate history, cursors and parallel work under one profile`
+- 验收：`backend/tests/foreman.test.ts#arbitration mailboxes inspect only their own candidates and record one advisory decision`
 - 验收：`backend/tests/async-coordinators.test.ts#one hundred named Foreman sessions keep ordered claims and fenced cursors across two stores`
 - 验收：`backend/tests/management-capabilities.test.ts#management help and examples use all nine prompt locales without changing operation arguments`
 
