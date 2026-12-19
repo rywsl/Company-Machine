@@ -5,6 +5,7 @@ import ts from "typescript";
 import { deletionPhrase, locales } from "../../shared/locales";
 import { formatMessage, messages, t, type TranslationKey } from "../src/i18n";
 import { improvementDecisionLabel, runTriggerLabel, statusLabel } from "../src/status-labels";
+import { lineageNode, lineageQuery, lineageRelation, lineageVersion } from "../src/lineage";
 import { faultPresentation, foremanReasonLabel, foremanTurnPresentation, foremanTurnStatusLabel, waitActionReason } from "../src/foreman-turn-presentation";
 import { foremanCopy } from "../src/locales/foreman";
 import type { TalkMessage } from "../src/types";
@@ -17,6 +18,29 @@ import { preferences } from "../src/copy/preferences";
 import { shell } from "../src/copy/shell";
 
 const slots = (message: string) => (message.match(/\{\w+\}/g) ?? []).sort();
+
+test("lineage drawers localize record types, preserve IDs and select only the inspected record's version",()=>{
+  const history={edges:[
+    {source_id:"release:other",target_id:"run:other",relation:"frozen"},
+    {source_id:"revision:unrelated",target_id:"artifact:sibling",relation:"implementation"},
+    {source_id:"release:direct",target_id:"run:current",relation:"frozen"},
+    {source_id:"revision:producer",target_id:"artifact:product",relation:"implementation"},
+  ]};
+  expect(lineageVersion("run:current",history)).toBe("direct");
+  expect(lineageVersion("artifact:product",history)).toBe("producer");
+  expect(lineageVersion("artifact:missing",history)).toBeUndefined();
+  const path=new URL(lineageQuery("artifact:A&B"),"https://factory.invalid");
+  expect(Object.fromEntries(path.searchParams)).toEqual({resourceId:"artifact:A&B",depth:"5",direction:"both",limit:"64"});
+  for(const locale of locales) {
+    expect(lineageNode("allocation:node-A:42",locale)).toEndWith(" node-A:42");
+    expect(lineageNode("cas://sha256:opaque",locale)).toBe("cas://sha256:opaque");
+    expect(lineageRelation("unknown_relation",locale)).toBe(tr(locale,"血缘"));
+    expect(lineageRelation("partial",locale)).not.toBe("partial");
+    expect(lineageRelation("fulfilled",locale)).toBe(statusLabel("completed",locale));
+  }
+  expect(lineageNode("host:desktop", "zh-CN")).toBe("主机 desktop");
+  expect(lineageRelation("derived","zh-CN")).toBe("物料来源");
+});
 
 test("JSX text and accessible labels do not bypass translation with literal Chinese copy", () => {
   const root = join(import.meta.dir, "../src");
