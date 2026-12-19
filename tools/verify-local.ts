@@ -91,7 +91,7 @@ try {
   copyFileSync(process.execPath, bun);
   await checkIsolation(env.PATH);
   if (process.argv.includes("--install")) {
-    for (const file of ["package.json", "bun.lock", "frontend/package.json", "frontend/dist", "backend/src", "backend/runtime", "skills", "prompts",
+    for (const file of ["package.json", "bun.lock", "frontend/package.json", "frontend/dist", "backend/src", "backend/runtime", "skills", "prompts", "shared",
       "backend/mrl", "backend/tests/managed-browser.test.ts", "deploy/harness", "spec/mrl", "tools/start.ts"]) {
       const dest = join(checkout, file);
       mkdirSync(dirname(dest), { recursive: true });

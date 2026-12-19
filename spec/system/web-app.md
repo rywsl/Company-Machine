@@ -8,6 +8,9 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 
 ## 2. 依赖
 
+- 实现：`shared/locales.ts#locales`
+- 实现：`shared/locales.ts#deletionPhrase`
+- 实现：`backend/src/business-recycle.ts#planChange`
 - 实现：`frontend/src/App.tsx#App`
 - 实现：`frontend/src/App.tsx#Dashboard`
 - 实现：`frontend/src/App.tsx#ComposePage`
@@ -224,7 +227,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 ### 业务包和回收
 
 1. 所选生产单元可导出 ZIP，单业务也可导出 TAR。Web 归档保留业务数据，分离保险箱凭据。导入按文件完整摘要识别续传。需回填的凭据逐项验证，重名冲突只重开涉及的卡片。安装、资源重绑、回滚及全成员验收见[备份与归档](backup.md)。验收完成前保持运行限制。
-2. 删除生产单元时，有关联项目必须明确选择 `unit_only` 或 `unit_and_projects`，并按界面语言输入 `确认删除 <名称>` 或 `Confirm delete <名称>`。保留相邻单元。回收取消相关运行及对应的待处理厂长轮次，保留已结束运行的入站历史和留存项目的独立会话。
+2. 删除生产单元时，有关联项目必须明确选择 `unit_only` 或 `unit_and_projects`。界面和服务端共用九种语言的删除确认模板，用户须逐字输入界面显示的短语和原始名称，包括空格及特殊符号。保留相邻单元。回收取消相关运行及对应的待处理厂长轮次，保留已结束运行的入站历史和留存项目的独立会话。
 3. 异步模式在事务中记录停止请求。`stoppedRuns` 只计确认停止的执行。收尾未完成时返回 `RECYCLE_STOP_PENDING`，后台继续核实。「回收站」位于设置页最下方，紧接「宪法自然语言」，展示回收范围与到期时间。24 小时内可恢复原状态、仍有效的连线及可重新关联的项目。已取消的任务不会自动重跑。过期后禁止恢复，定期或启动时清理，保留审计、共享资源及外部源目录。
 
 ### 事件与重连
@@ -241,6 +244,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/business-recycle.test.ts#every README language requires its exact recycle confirmation with the original unit name`
 工位侧栏按当前生效指针区分技能，另列每个可见 Operator 最近十个未生效版本的标识、名称与时间，不能将尚未启用的试用版当作已生效或传回技能内容。
 
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench fits the full Chrome frame without stretching or resizing its backing pixels`
