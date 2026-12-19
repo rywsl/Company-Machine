@@ -49,6 +49,7 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/ForemanCopilotDock.tsx#collectForemanTimeline`
 - 实现：`frontend/src/components/ForemanTrace.tsx#ForemanTrace`
 - 实现：`frontend/src/components/ReferenceChipBar.tsx#referenceKindLabel`
+- 实现：`frontend/src/components/MentionPicker.tsx#remoteMentionTree`
 - 实现：`frontend/src/status-labels.ts#statusLabel`
 - 实现：`frontend/src/status-labels.ts#runTriggerLabel`
 - 实现：`frontend/src/status-labels.ts#improvementDecisionLabel`
@@ -160,6 +161,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 界面语言和提示词语言可分别选择简体中文、英语、日语、韩语、法语、德语、西班牙语、巴西葡萄牙语和俄语。设置页用两组原名选项。语言标识、指南目录和删除确认模板由 `shared/locales.ts` 统一登记。浏览器内有效的明确选择优先于平台默认值，缺省使用简体中文。可管理平台设置的账号修改界面语言时同步更新平台默认值，未取得平台设置的受限账号只切换当前浏览器，不能借此修改提示词语言。
 
 组件按当前界面语言渲染标题、控件、读屏标签、日期和状态。只对应用定义的文案做一次参数替换，不改写已渲染的 DOM 文本。事项、用户对话、原始工具输出、未声明字段名和自定义宪法保留原文。内置宪法仅在来源和原文均匹配内置版本时提供译文，保存及签署依据仍为实际提交文本。
+
+厂长对话的 `@` 选择器读取当前授权范围的引用树，在浏览器内按界面语言筛选。仅对根节点和直接下属分组中标识与原文匹配的内置文案提供译文。用户节点的名称、摘要及选择后提交的引用保持原样。
 
 设置中的 Harness 表格按有效运行位置显示操作。本机行自动检查安装情况，可以重新检测和下载缺少的组件。容器行可以直接升级，显示进度与结果。未启用的程序也可检查和安装，下载不改变启用状态。同步供应商目录时保留所选 Harness 和已填写的模型 ID，同协议的候选模型不按名称推断结果隐藏。连通性检查仍由正式 Harness 执行。
 
@@ -305,6 +308,8 @@ Web 回归 `frontend/tests/foreman-talk-history.test.ts` 的 `reopening streamed
 Web 回归 `frontend/tests/harness-credential.test.tsx` 检查弹窗目标、来源选项和答复字段。构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `Harness card switches saved keys and delegates the Foreman key to one Operator`，验证切换来源清空输入、复用时锁定地址、授权时锁定模型及指定工位实际获得委托。
 - 验收：`backend/tests/foreman-talk-attachments.test.ts#sync Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
 - 验收：`backend/tests/foreman-talk-attachments.test.ts#async Foreman talk mounts only authorized multipart files in the target inbox and cleans up`
+
+Web 回归 `frontend/tests/foreman-draft.test.ts` 的 `remote mention search uses localized roots and groups while preserving reference data and user text` 核对九种语言的内置分组、译文搜索、同名用户节点和原始引用数据。
 
 Web 回归 `frontend/tests/foreman-draft.test.ts` 和 `frontend/tests/harness-settings.test.ts` 检查草稿、凭据、验证状态和网络展示。设置 `MAO_TEST_CHROME` 后另运行 `backend/tests/web-runtime-settings.test.ts` 的 `recovers failed bootstrap and keeps keyboard and mobile navigation reachable`，检查首屏重试、导航、键盘焦点和资源空态。
 

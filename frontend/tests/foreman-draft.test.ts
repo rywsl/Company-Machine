@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MentionPicker } from "../src/components/MentionPicker";
+import { buildWebMentionTree } from "../../backend/src/web-mentions";
+import { locales } from "../../shared/locales";
+import { MentionPicker, nodeMatches, remoteMentionTree } from "../src/components/MentionPicker";
 import { ReferenceChipBar } from "../src/components/ReferenceChipBar";
 import { createForemanDraft } from "../src/foreman-draft";
 import type { Locale } from "../src/i18n";
@@ -35,12 +37,63 @@ test("mention and reference labels follow the locale without translating user te
   expect(zh).toContain("示例 A</strong><small>已完成</small>");
   expect(zh).toContain("示例 B</strong><small>completed</small>");
   expect(picker("en-US")).toContain('class="mention-kind">Production unit<');
+  expect(picker("en-US")).toContain("Factory</strong>");
   expect(chips()).toContain('class="reference-chip-kind">生产单元<');
   expect(chips()).toContain('class="reference-chip-kind">人工事项<');
   expect(chips()).toContain('class="reference-chip-kind">extension_kind<');
   expect(chips()).toContain('class="reference-chip-label">completed<');
   expect(chips("en-US")).toContain('class="reference-chip-kind">Human action<');
   expect(references[1]).toEqual({ kind: "human_action", id: "b", label: "completed", summary: "completed" });
+});
+
+test("remote mention search uses localized roots and groups while preserving reference data and user text", () => {
+  const nodes = buildWebMentionTree({
+    graph: { id: "factory", title: "工厂", nodes: [
+      { type: "workarea", id: "unit", label: "工厂", metadata: { brief: "当前可见范围" } },
+    ] },
+    assets: [
+      { id: "a", type: "artifact", title: "成品产物", description: "已封存或正在生成的产物记录", business_system_id: "unit", project_id: "p" },
+      { id: "m", type: "material", title: "输入物料" },
+    ],
+    logs: [{ id: "l", kind: "foreman.done" }, { id: "r", kind: "run.done" }],
+  });
+  const original = structuredClone(nodes);
+  for (const locale of locales) {
+    const tree = remoteMentionTree(nodes, locale);
+    const builtins = tree.flatMap(root => [root, ...root.children!]);
+    expect(builtins).toHaveLength(8);
+    for (const item of builtins) {
+      expect(item.display?.label).toBeTruthy();
+      expect(item.display?.summary).toBeTruthy();
+      if (locale !== "zh-CN") {
+        expect(item.display?.label).not.toBe(item.ref.label);
+        expect(item.display?.summary).not.toBe(item.ref.summary);
+      }
+    }
+    const unit = tree[0].children![0].children![0];
+    expect(unit.display).toBeUndefined();
+    expect(unit.ref).toMatchObject({ label: "工厂", summary: "当前可见范围" });
+    const asset = tree[1].children![0].children![0];
+    expect(asset.display).toBeUndefined();
+    expect(asset.ref).toEqual({ kind: "artifact", id: "a", label: "成品产物", summary: "已封存或正在生成的产物记录", businessSystemId: "unit", projectId: "p" });
+    expect(tree[2].ref).toMatchObject({ kind: "logs", id: "logs", label: "运行日志", summary: "当前权限范围内的运行和边界事件" });
+  }
+  expect(nodes).toEqual(original);
+  const [factory, assets, logs] = remoteMentionTree(nodes, "en-US");
+  expect(nodeMatches(factory, "production line")).toBe(true);
+  expect(nodeMatches(assets, "输入物料")).toBe(true);
+  expect(nodeMatches(logs, "mailbox")).toBe(true);
+  expect(nodeMatches(logs, "厂长自治")).toBe(false);
+  expect(nodeMatches(logs, "autonomie")).toBe(false);
+  expect(nodeMatches(remoteMentionTree(nodes, "fr-FR")[2], "autonomie")).toBe(true);
+  nodes[0].label = "Factory";
+  expect(remoteMentionTree(nodes, "zh-CN")[0].display?.label).toBe("工厂");
+  nodes[0].id = "unit";
+  nodes[2].children![0].label = "自定义分组";
+  nodes[2].children![0].summary = "自定义描述";
+  const changed = remoteMentionTree(nodes, "zh-CN");
+  expect(changed[0].display?.label).toBe("Factory");
+  expect(remoteMentionTree(nodes, "en-US")[2].children![0].display).toEqual({ label: "自定义分组", summary: "自定义描述" });
 });
 
 test("starting a new session clears the shared draft and history selection only in the current app", () => {
