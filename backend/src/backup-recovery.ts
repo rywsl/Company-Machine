@@ -11,10 +11,22 @@ export function holdRestoredWork(db:ManagedDatabase,known:Set<string>,at:string)
     AND (u.status IN ('queued','running','paused') OR (u.status='waiting_resources' AND
       COALESCE(u.error,'') NOT IN ('UNIT_HOST_BOUND','UNIT_RESULT_UNKNOWN')))`).all():[];
   const messages=known.has("foreman_outbox")?db.query<{id:string;message_id:string;text:string}>(`SELECT id,message_id,text
-    FROM foreman_outbox WHERE status IN ('queued','claimed','processing')`).all():[];
+    FROM foreman_outbox WHERE status IN ('queued','claimed','processing')
+      OR (status='paused' AND business_reason='restore-not-applied')`).all():[];
   const deliveries=known.has("deliveries")?db.query<{id:string;subscription_id:string;event_id:string;payload:string}>(`SELECT id,subscription_id,event_id,payload
-    FROM deliveries WHERE status IN ('queued','delivering')`).all():[];
-  if(!units.length&&!messages.length&&!deliveries.length)return;
+    FROM deliveries WHERE status IN ('queued','delivering') OR (status='failed' AND last_error='confirmed_not_applied')`).all():[];
+  // The async projector may still be behind the event log at backup time.
+  // Preserve that work, but never infer a new dispatch right from the lag.
+  let backlog=false;
+  if(known.has("delivery_webhooks")&&known.has("business_events")&&known.has("business_sequences")
+    &&db.query("SELECT 1 FROM delivery_webhooks LIMIT 1").get()) {
+    const last=Number(db.query("SELECT MAX(seq) AS seq FROM business_events").get()?.seq??0);
+    const cursor=Number(db.query("SELECT value FROM business_sequences WHERE name='delivery_event_cursor'").get()?.value??0);
+    backlog=last>cursor;
+    if(backlog)db.query(`INSERT INTO business_sequences(name,value) VALUES ('restore_delivery_through',?)
+      ON CONFLICT(name) DO UPDATE SET value=excluded.value`).run(last);
+  }
+  if(!backlog&&!units.length&&!messages.length&&!deliveries.length)return;
   for(const sql of managementSchema)db.exec(sql);
   const time=Date.parse(at);
   if(!known.has("management_authority"))
@@ -51,12 +63,12 @@ export function holdRestoredWork(db:ManagedDatabase,known:Set<string>,at:string)
     const columns=db.query<{name:string}>("PRAGMA table_info(foreman_outbox)").all();
     if(columns.some(col=>col.name==="claim_token"))db.exec("UPDATE foreman_outbox SET claim_token=NULL WHERE status IN ('queued','claimed','processing')");
     db.query(`UPDATE foreman_outbox SET status='paused',claimed_at=NULL,last_event_at=?,business_reason='restore-review'
-      WHERE status IN ('queued','claimed','processing')`).run(at);
+      WHERE status IN ('queued','claimed','processing') OR (status='paused' AND business_reason='restore-not-applied')`).run(at);
     for(const message of messages)pending("foreman.restore","foreman:"+message.id,[message.message_id,message.text]);
   }
   if(deliveries.length) {
     db.query(`UPDATE deliveries SET status='failed',last_error='restore-review',claim_token=NULL,claim_until=NULL,next_attempt_at=NULL,
-      updated_at=? WHERE status IN ('queued','delivering')`).run(at);
+      updated_at=? WHERE status IN ('queued','delivering') OR (status='failed' AND last_error='confirmed_not_applied')`).run(at);
     for(const delivery of deliveries)pending("webhook","delivery:"+delivery.id,[delivery.subscription_id,delivery.event_id,delivery.payload]);
   }
 }

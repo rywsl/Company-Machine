@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncBusinessKernel } from "../src/async-kernel";
 import { assertObjectiveOperationsResolved, createBackup, restoreBackup, verifyBackup } from "../src/backup";
+import { AsyncDeliveryWebhookManager } from "../src/delivery-webhooks";
 import { reviewEffect } from "../src/effect-review";
 import { pendingUnitRecovery, resolveUnitRecovery } from "../src/unit-recovery-admin";
 import { SqliteStore } from "../src/db";
@@ -276,6 +277,70 @@ test("historical recovery holds queued and in-flight units, Foreman turns and de
       expect(store.listUnitRuns(run.id)[0]?.status).toBe("running");
     } finally { await db.close();restored.close(); }
   } finally { store.close(); context.close(); }
+}));
+
+test("historical replay quarantines unscanned events once and reopens stale negative reviews",{timeout:30000},async()=>inTemporaryDirectory(async root=>{
+  const source=join(root,"source"),backup=join(root,"backup"),copy=join(root,"copy");
+  const ctx=Context.open(source);
+  const original=new SqliteStore(join(source,"factory.db"),join(source,"factory.db"));
+  const connection=managementDatabase(original);
+  let systemId:string,eventId:string,inbox:string;
+  try {
+    const system=original.createBusinessSystem({name:"Deferred"});
+    systemId=system.id;
+    const store=await AsyncBusinessStore.open(connection);
+    const at=store.timestamp();
+    await store.createDeliveryWebhook({id:"sub",businessSystemId:system.id,targetUrl:"https://receiver.invalid/hook",
+      eventTypes:'["run.completed"]',secretRef:"vault://test",authKind:"bearer",enabled:true,maxAttempts:3,
+      backoffSeconds:1,timeoutSeconds:2,createdAt:at,updatedAt:at});
+    const event=await store.appendEvent("run.completed",{businessSystemId:system.id});
+    eventId=event.id;
+    expect(await store.listDeliveries()).toEqual([]);
+    // A previous negative review may already have been retried on the lost writer.
+    const msg=original.addTalkMessage({role:"user",body:"pending"});
+    inbox=original.queueForemanMessage(msg.id,msg.body).id;
+    original.pauseForemanTurn(inbox,"queued",undefined,undefined,"restore-not-applied");
+    await store.createDelivery({id:"previous",subscriptionId:"sub",eventId:"previous",eventType:"run.completed",
+      payload:"{}",createdAt:at,updatedAt:at});
+    original.db.exec("UPDATE deliveries SET status='failed',last_error='confirmed_not_applied' WHERE id='previous'");
+    await createBackup({root:source},backup);
+  } finally {await connection.close();original.close();ctx.close();}
+  await restoreBackup(backup,copy);
+  const restored=new SqliteStore(join(copy,"factory.db"),join(copy,"factory.db"));
+  const db=managementDatabase(restored);
+  const ledger=new CommandLedger(db);
+  const sent:string[]=[];
+  const managers:AsyncDeliveryWebhookManager[]=[];
+  try {
+    const frozen=await ledger.status();
+    expect(frozen.phase).toBe("frozen");
+    await ledger.activateNewAuthority(frozen.epoch,{oldWriterIsolated:true,continuityVerified:true});
+    const current=new CommandLedger(db);
+    await current.open();
+    const store=await AsyncBusinessStore.open(db);
+    const fresh=await store.appendEvent("run.completed",{businessSystemId:systemId});
+    const secret={kind:"local" as const,get:async()=>"synthetic",has:async()=>true,put:async()=>{},delete:async()=>true,
+      status:()=>({kind:"local",mode:"local" as const,available:true})};
+    for(let i=0;i<2;i++)managers.push(new AsyncDeliveryWebhookManager(store,secret,async(_,init)=>{
+      sent.push(JSON.parse(String(init?.body)).event_id);
+      return new Response("ok");
+    },async()=>current));
+    for(let i=0;i<250;i++){
+      if((await store.listDeliveries()).some(row=>row.event_id===fresh.id&&row.status==="delivered"))break;
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    await Promise.all(managers.map(manager=>manager.close()));
+    managers.length=0;
+    expect(sent).toEqual([fresh.id]);
+    const rows=(await store.listDeliveries()).filter(row=>row.event_id===eventId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({status:"failed",last_error:"restore-review",attempts:0});
+    expect(await store.retryDelivery(String(rows[0].id))).toBe(false);
+    expect(await store.retryDelivery("previous")).toBe(false);
+    expect((await store.resumeForemanMessage(inbox))?.businessReason).toBe("restore-review");
+    const held=await db.query("SELECT target_id FROM management_effects WHERE state='uncertain'").all();
+    expect(held.map(row=>row.target_id).sort()).toEqual(["delivery:"+rows[0].id,"delivery:previous","foreman:"+inbox].sort());
+  } finally {await Promise.all(managers.map(manager=>manager.close()));await db.close();restored.close();}
 }));
 
 test("reports corrupt and missing blobs, extra files, and unsafe paths before restore", async () => inTemporaryDirectory(async (root) => {

@@ -451,6 +451,25 @@ export function verifyDeliverySignature(secret: string, timestamp: string, body:
   try { return timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(presented, "hex")); } catch { return false; }
 }
 
+// A disaster recovery snapshot may precede both the projection and an actual
+// send. Deduplicate on the original event/subscription, never on a new delivery id.
+export async function holdHistoricalDelivery(ledger:CommandLedger,subscriptionId:string,event:Event,
+  id:string,type:string,payload:string) {
+  const key=fingerprint([subscriptionId,event.id]);
+  return ledger.run({operation:"restore.hold",scope:"delivery-event:"+key,actor:"maintenance",
+    requestId:key,input:{subscriptionId,eventId:event.id}},async ctx=>{
+    const {db,now}=ctx;
+    const existing=await db.query("SELECT id FROM deliveries WHERE subscription_id=? AND event_id=?").get(subscriptionId,event.id);
+    if(existing)return {result:{id:existing.id}};
+    const at=new Date(now).toISOString();
+    await db.query(`INSERT INTO deliveries(id,subscription_id,event_id,event_type,payload,status,attempts,last_error,created_at,updated_at)
+      VALUES(?,?,?,?,?,'failed',0,'restore-review',?,?)`).run(id,subscriptionId,event.id,type,payload,at,at);
+    const effect=await ctx.effect({kind:"webhook",target:"delivery:"+id,payload:[subscriptionId,event.id,payload]});
+    await db.query("UPDATE management_effects SET state='uncertain' WHERE effect_id=?").run(effect);
+    return {result:{id},evidence:{eventId:event.id,seq:event.seq}};
+  });
+}
+
 /** Promise-only delivery manager for the Bun.SQL control plane. */
 export class AsyncDeliveryWebhookManager {
   private readonly unsubscribe: () => void;
@@ -495,9 +514,10 @@ export class AsyncDeliveryWebhookManager {
 
   private async poll(): Promise<void> {
     const events = await this.store.eventsAfter(await this.store.deliveryEventCursor(), 100);
+    const through=events.length?await this.store.deliveryRestoreBoundary():0;
     for (const event of events) {
       if (this.closed) return;
-      await this.enqueue(event);
+      await this.enqueue(event,event.seq<=through);
     }
     const last = events.at(-1);
     // Every event up to this position has been examined. If the process stopped
@@ -573,7 +593,7 @@ export class AsyncDeliveryWebhookManager {
     return this.getDelivery(id);
   }
 
-  private async enqueue(event: Event): Promise<void> {
+  private async enqueue(event: Event,historical:boolean): Promise<void> {
     const aliases: Record<string, DeliveryEventType> = {
       "business-run.created": "run.created", "business-run.retried": "run.created", "business.run.retried": "run.created",
       "business-run.completed": "run.completed", "business-run.failed": "run.failed",
@@ -619,6 +639,11 @@ export class AsyncDeliveryWebhookManager {
         file_refs: unique([...direct("file_refs"), ...records.flatMap(({ record }) => record.files?.map(({ ref }) => ref) ?? [])]),
         lineage: subscription.projectId ? await this.store.projectDeliveryLineage(subscription.projectId, lineage) : unique(lineage),
       };
+      if(historical){
+        if(!this.ledger)rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
+        await holdHistoricalDelivery(await this.ledger(),subscription.id,event,id,type,JSON.stringify(payload));
+        continue;
+      }
       const now = this.store.timestamp();
       await this.store.createDelivery({ id, subscriptionId: subscription.id, eventId: event.id, eventType: type, payload: JSON.stringify(payload), createdAt: now, updatedAt: now });
     }

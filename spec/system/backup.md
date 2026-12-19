@@ -11,6 +11,7 @@
 - 实现：`backend/src/backup.ts#restoreBackup`
 - 实现：`backend/src/backup.ts#stageDrainedBackup`
 - 实现：`backend/src/backup-recovery.ts#holdRestoredWork`
+- 实现：`backend/src/delivery-webhooks.ts#holdHistoricalDelivery`
 - 实现：`backend/src/effect-review.ts#reviewEffect`
 - 实现：`backend/src/unit-recovery-admin.ts#resolveUnitRecovery`
 - 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
@@ -63,7 +64,7 @@ Git 网关仓库随 SQL 与 CAS 恢复。离线审计、备份、校验和恢复
 3. 恢复仅写入独立的新目录或空目录。先在同级临时目录重建、复核，再发布。保留业务记录、历史消息和已过期 Bean，清除源进程锁与调度占用，待重配的密钥申请不能沿用源保险箱。Git 恢复保留 `refs/factory/*`、`refs/changesets/*` 和分离 HEAD。
 4. 关闭复制来的目标周期，撤销执行认领，取消未完成的目标 Run。仍有效的目标授权暂停并标记 `restore_needs_acceptance`，保留撤销、过期及未知费用历史。宿主核实原工厂停机或资源移交后，按报告的 `restore_generation` 执行 `factory objective accept-restore GENERATION --by NAME`。配置资源后逐项 `factory objective resume ID --by NAME`。
 
-5. 历史恢复将待派发、在途的工位及厂长轮次和 Webhook 转入核对，包含没有管理账本的旧工厂。原领取者失效。工位核对后仍保留权限等待及业务暂停。厂长消息按消息编号和原文摘要核对，不能借继续会话清除待核对状态。已生效的轮次终结，未生效须另行继续。外部结果先核对再显式重试。恢复证据写入 CAS，提交时再次检查状态与代次。
+5. 历史恢复将待派发、在途的工位及厂长轮次和 Webhook 转入核对，包含没有管理账本的旧工厂。原领取者失效。工位核对后仍保留权限等待及业务暂停。厂长消息按消息编号和原文摘要核对，不能借继续会话清除待核对状态。已生效的轮次终结，未生效须另行继续。外部结果先核对再显式重试。恢复证据写入 CAS，提交时再次检查状态与代次。历史恢复保留备份的投递事件上界。异步投递扫描通过这个上界识别旧事件，按订阅和事件唯一登记待核对记录，禁止自动投递。再次恢复时，先前确认未生效、尚可手动继续的厂长轮次和投递也需重新核对。
 6. 仅维护窗口中的 `stage` 可以从排空的原厂重新制作并校验副本，保留尚未领取的排队意图。历史备份不能选择这条路径。原环境须保持隔离，核验恢复收据后激活。
 
 ### 平台恢复
@@ -104,6 +105,7 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/backup.test.ts#historical replay quarantines unscanned events once and reopens stale negative reviews`
 - 验收：`backend/tests/backup.test.ts#historical recovery holds queued and in-flight units, Foreman turns and deliveries until verified`
 - 验收：`backend/tests/backup.test.ts#objective backup trusts the current service journal over an earlier fetch event`
 - 验收：`backend/tests/backup.test.ts#backup restores independent Machine commits and freezes a fresh authority with verified revision roots`

@@ -6140,6 +6140,13 @@ export class AsyncBusinessStore {
     }
   }
 
+  async deliveryRestoreBoundary(): Promise<number> {
+    const row=await this.db.query<{value:number}>("SELECT value FROM business_sequences WHERE name='restore_delivery_through'").get();
+    const through=Number(row?.value??0);
+    if(!Number.isSafeInteger(through)||through<0)throw new FactoryError("MANAGEMENT_RECOVERY_REQUIRED","投递事件恢复范围无效");
+    return through;
+  }
+
   async deliveryEventCursor(): Promise<number> {
     const row = await this.db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='delivery_event_cursor'").get();
     return Number(row?.value ?? 0);
