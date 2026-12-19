@@ -34,7 +34,7 @@
 3. 容器诊断使用 `bun run factory runtime doctor`。Harness 版本、ACP 会话、官方 CLI、厂长轮次和真实业务见证分开记录，相关命令见[开发与验证](../../docs/zh-CN/development.md)。
 4. 构建新源码发布时，隔离容器与主机暂存阶段都保留完整的 `shared/`、`prompts/` 和 `skills/`。容器从输出目录以禁用自动安装的方式加载 CLI 帮助，核对候选自身的提示词索引与三份公开技能。主机检查暂存清单中没有名为 `node`、`nodejs` 及其 Windows 可执行文件的条目，核对共享语言清单、API 消息目录、提示词入口、技能文件、受管 Harness 安装器和兼容脚本齐全。原有版本仍按原登记清单验证，保留可用的回滚目标。
 5. 主机维护服务的候选工作区禁止访问 `prompts/`、`evals/`、`tools/` 以及后端的 `prompt-*.ts` 提示词模块。即使候选目录覆盖 `backend/src`，厂长也不能经维护邮箱改写自己的指令来源。提示词随仓库正常修订发布。
-6. `bun run verify:local --install` 将后端源码、`shared/`、`prompts/` 和整个 `skills/` 复制到隔离目录，在包源不可用的情况下检查同步和异步入口启动，确认只有一个就绪内置节点，本机配对接口返回 404。复用同一份发行文件执行 `tools/execution-node.ts check`，确认执行协议为 `mao.execution/1`，且未生成 `node_modules`。另加 `--chrome` 时，实际启动浏览器并核对驱动版本。两项检查均不调用模型。
+6. `bun run verify:local --install` 将后端源码、`shared/`、`prompts/` 和整个 `skills/` 复制到隔离目录，在包源不可用的情况下检查同步和异步入口启动，确认只有一个就绪内置节点，本机配对接口返回 404。复用同一份发行文件执行 `tools/execution-node.ts check`，确认执行协议为 `mao.execution/1`，且未生成 `node_modules`。另加 `--chrome` 时，实际启动浏览器并核对驱动版本。测试矩阵还在隔离的 PATH 中验证三个主动连接的执行进程、主机授权、封存交接和失联核对，以及发布后修改实时脚本和 Machine 仍按发布内容运行。远程对话使用合成登录，不调用模型。
 
 ## 6. 错误
 
@@ -42,6 +42,12 @@
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/local-business-matrix.test.ts#both stores run the published script and Machine after both live sources change`
+- 验收：`backend/tests/execution-plane.test.ts#execution plane runs the same Bun machine locally and on three outbound WebSocket workers`
+- 验收：`backend/tests/execution-plane.test.ts#an explicitly approved Machine hands sealed work to a second worker when the first drains`
+- 验收：`backend/tests/execution-plane.test.ts#a pure Machine changes hosts before start and retries a lost run only after explicit evidence`
+- 验收：`backend/tests/execution-plane.test.ts#a delegated Foreman turn follows its original host and claim through the outbound worker protocol`
+- 验收：`backend/tests/remote-harness.test.ts#remote Operator dispatches scoped Machine tools through management and fences revoked steps on both stores`
 - 验收：`backend/tests/bun-runtime.test.ts#Bun runtime starts with prebuilt or missing Web assets without installing the browser driver`
 - 验收：`backend/tests/bun-runtime.test.ts#Bun runtime manifests and resolved Harness packages exclude Node binaries`
 - 验收：`backend/tests/bun-runtime.test.ts#Bun runtime release checks reject bundled executables and missing Harness launchers`

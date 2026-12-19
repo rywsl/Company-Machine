@@ -33,7 +33,7 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 
 ## 开启多主机
 
-可先在隔离环境用 `bun run verify:local --install` 核对单机启动和执行节点自检。独立节点也可通过 `bun --no-install --no-env-file tools/execution-node.ts check https://manager.invalid` 在配对前离线检查所用协议，该命令不会连接管理节点。
+可先在隔离环境用 `bun run verify:local --install` 核对单机启动、执行节点自检、三个本机执行进程主动连接、授权撤销和检查点交接。该命令也会在 Windows、macOS 和 Linux 的验证任务中运行，使用临时工厂、合成凭据及回环连接。独立节点也可通过 `bun --no-install --no-env-file tools/execution-node.ts check https://manager.invalid` 在配对前离线检查所用协议，该命令不会连接管理节点。
 
 本机模式默认启用，执行节点接口返回 404。管理节点使用原数据目录，设置 `MAO_DEPLOYMENT_MODE=distributed`，配置管理身份 `MAO_AUTH_TOKEN` 和防跨站写入令牌 `MAO_CSRF_TOKEN`，或采用已有的管理身份范围配置。
 直接提供 HTTPS 时设置 `MAO_TLS_CERT` 和 `MAO_TLS_KEY` 为证书及私钥文件路径，并配置可达的 HOST、PORT。
@@ -128,7 +128,7 @@ Git、浏览器和 Harness 均需主机所有者先登记，再由管理员授�
 
 ## 隔离环境验收记录
 
-2026 年 12 月 19 日在 Windows x64、Bun 1.4.5 下，用相同的测量脚本预热一次后取五次中位数。初始版本 ed683b0 就绪耗时 446 毫秒，空闲进程常驻内存 83.74 MiB。接入主机服务和旧版写入保护后，同一设备的复测为 424 毫秒和 87.64 MiB。包含双重授权和主机容量登记的版本 4715488 又与 ed683b0 进行了同机对照，启动中位数从 696 毫秒变为 674 毫秒，空闲常驻内存从 84.50 MiB 变为 87.35 MiB。两次测量负载不同，需在每一组内比较。
+2026 年 12 月 19 日在 Windows x64、Bun 1.4.5 下，用相同的测量脚本预热一次后取五次中位数。初始版本 ed683b0 就绪耗时 446 毫秒，空闲进程常驻内存 83.74 MiB。接入主机服务和旧版写入保护后，同一设备的复测为 424 毫秒和 87.64 MiB。包含双重授权和主机容量登记的版本 4715488 又与 ed683b0 进行了同机对照，启动中位数从 696 毫秒变为 674 毫秒，空闲常驻内存从 84.50 MiB 变为 87.35 MiB。接入远程工位与写端身份核验后，再次与 ed683b0 对照，启动中位数为 874 毫秒和 946 毫秒，常驻内存为 87.93 MiB 和 94.96 MiB。各组测量负载不同，需在每一组内比较。
 
 在 Linux 隔离环境中，PostgreSQL 16 和 MySQL 8.4 分别搭配 S3 兼容存储和 OpenBao，运行三个 MAO 进程。三个会话基于同一版本提交时，一份直接生效，两份保留在同一裁决案件中。三个控制面仅一个能领取。强制终止一个控制面后，其余两个进程成功重放原命令、读取内容并继续提交，重复提交同一裁决只生效一次。可参照 `tools/verify-execution-ha.ts` 使用专门的临时数据库复验。
 使用本地回环 HTTP 向管理端上传 10 GiB 文件，模拟 10 次分块确认丢失。1,280 个分块均已确认，重复传输为零，最终对象的 SHA-256 与源文件一致。此结果覆盖传输协议与端到端校验，公网耗时取决于实际链路。
