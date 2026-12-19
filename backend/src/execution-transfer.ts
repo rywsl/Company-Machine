@@ -69,6 +69,17 @@ export class ExecutionObjects {
   }
 }
 
+// A follower can abandon a shared transfer without cancelling its owner's request.
+async function follow(work:Promise<string>,signal?:AbortSignal) {
+  if (!signal) return work;
+  signal.throwIfAborted();
+  let stop!:()=>void;
+  const aborted=new Promise<never>((_,reject)=>{stop=()=>reject(signal.reason);});
+  signal.addEventListener("abort",stop,{once:true});
+  try {return await Promise.race([work,aborted]);}
+  finally {signal.removeEventListener("abort",stop);}
+}
+
 /** Verified blocks survive transport failure. The last rename publishes only the complete object. */
 export class ExecutionCache {
   private pending=new Map<string,Promise<string>>();
@@ -114,21 +125,34 @@ export class ExecutionCache {
     }
   }
   cached() { return [...this.recent]; }
-  async obtain(id:string,request:(part?:number)=>Promise<Response>) {
+  async obtain(id:string,request:(part?:number)=>Promise<Response>,signal?:AbortSignal) {
     digest(id);
-    // Even a concurrent consumer must authorize its own allocation before sharing a download.
-    const meta=await request();
-    requireExecution(meta.ok,"TRANSFER_DENIED","节点无权获取该输入");
-    const plan=await meta.json() as TransferPlan;
-    requireExecution(plan?.digest===id&&Number.isSafeInteger(plan.size)&&plan.size>=0&&Array.isArray(plan.chunks)
-      &&plan.chunks.length===Math.ceil(plan.size/executionChunkSize)&&plan.chunks.every(value=>digest(value)===value));
-    const active=this.pending.get(id);
-    if (active) return active;
-    const work=this.download(id,plan,request).finally(()=>this.pending.delete(id));
-    this.pending.set(id,work);
-    return work;
+    const authorize=async()=>{
+      signal?.throwIfAborted();
+      const meta=await request();
+      requireExecution(meta.ok,"TRANSFER_DENIED","节点无权获取该输入");
+      const plan=await meta.json() as TransferPlan;
+      requireExecution(plan?.digest===id&&Number.isSafeInteger(plan.size)&&plan.size>=0&&Array.isArray(plan.chunks)
+        &&plan.chunks.length===Math.ceil(plan.size/executionChunkSize)&&plan.chunks.every(value=>digest(value)===value));
+      signal?.throwIfAborted();
+      return plan;
+    };
+    for (;;) {
+      const plan=await authorize();
+      const active=this.pending.get(id);
+      if (!active) {
+        const work=this.download(id,plan,request,signal).finally(()=>this.pending.delete(id));
+        this.pending.set(id,work);
+        return work;
+      }
+      // A lost leader may have a different allocation, authorization or abort signal.
+      // Reauthorize and take over its verified blocks without propagating that failure.
+      const file=await follow(active,signal).catch(()=>undefined);
+      signal?.throwIfAborted();
+      if (file) {await authorize();return file;}
+    }
   }
-  private async download(id:string,plan:TransferPlan,request:(part?:number)=>Promise<Response>) {
+  private async download(id:string,plan:TransferPlan,request:(part?:number)=>Promise<Response>,signal?:AbortSignal) {
     const file=contentPath(this.root,id);
     if (!await intact(file,id,plan.size)) {
       await mkdir(this.root,{recursive:true,mode:0o700});
@@ -139,6 +163,7 @@ export class ExecutionCache {
       const queue=unique.entries();
       const downloads=await Promise.allSettled(Array.from({length:Math.min(4,unique.size)},async()=>{
         for (const [key,index] of queue) {
+          signal?.throwIfAborted();
           const path=contentPath(parts,key);
           const size=Math.min(executionChunkSize,plan.size-index*executionChunkSize);
           if (await intact(path,key,size)) continue;
@@ -157,6 +182,7 @@ export class ExecutionCache {
         const output=await open(temp,"wx",0o600);
         try {
           for (const key of plan.chunks) {
+            signal?.throwIfAborted();
             const bytes=new Uint8Array(await Bun.file(contentPath(parts,key)).arrayBuffer());
             for (let offset=0;offset<bytes.length;) {
               const {bytesWritten}=await output.write(bytes,offset,bytes.length-offset,null);

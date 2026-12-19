@@ -60,7 +60,21 @@ const runner=[
 async function executeMachine(task:Allocation,root:string,channel:TaskChannel,signal:AbortSignal,cap:Capacity) {
   const {spec,authority}=task;
   requireExecution(authority&&spec.operation.kind==="machine"&&spec.inputs.length===2);
-  const [sourceFile,requestFile]=await Promise.all(spec.inputs.map(id=>channel.input(authority,id,signal)));
+  const preparation=new AbortController();
+  const stopPreparation=()=>preparation.abort();
+  signal.throwIfAborted();
+  signal.addEventListener("abort",stopPreparation,{once:true});
+  const downloads=spec.inputs.map(async id=>channel.input(authority,id,preparation.signal));
+  let sourceFile:string,requestFile:string;
+  try {
+    [sourceFile,requestFile]=await Promise.all(downloads);
+  } catch(error) {
+    // Do not release an allocation or unpin its files while a sibling request is still writing.
+    stopPreparation();
+    await Promise.allSettled(downloads);
+    throw error;
+  } finally {signal.removeEventListener("abort",stopPreparation);}
+  signal.throwIfAborted();
   const archive=await readFile(sourceFile),payload=await readFile(requestFile);
   requireExecution(digestBytes(archive)===spec.inputs[0]&&digestBytes(payload)===spec.inputs[1]);
   const files=await readAuthoredProjectSourceArchive(archive);

@@ -11,6 +11,7 @@ import type { BusinessUnit, Project } from "../src/models";
 import { ExecutionLedger } from "../src/execution-ledger";
 import { ExecutionPlane } from "../src/execution-plane";
 import { ExecutionNode } from "../src/execution-node";
+import { ExecutionWorker } from "../src/execution-worker";
 import { ExecutionCache, ExecutionObjects, executionChunkSize } from "../src/execution-transfer";
 import { viewerWebSocket } from "../src/browser-socket";
 import { LocalBlobProvider } from "../src/providers";
@@ -57,15 +58,22 @@ test("execution hosts authenticate invitations once and fence replaced connectio
     const login=async(version=executionVersion)=>signed({hostId,nodeId:"runner-1",protocol:executionProtocol,
       challenge:(await ledger.challenge(hostId)).challenge,version,capability:gpuCapacity()},privateKey);
     expect((await ledger.connect(await login("2.0"))).state).toBe("incompatible");
-    expect((await ledger.connect(await login("1.0"))).state).toBe("ready");
+    const previousVersion=await ledger.connect(await login("1.0"));
+    expect(previousVersion.state).toBe("authorized");
+    expect(await ledger.activate(previousVersion.owner)).toBe("ready");
     const auth=await login(),old=await ledger.connect(auth);
     await expect(ledger.connect(auth)).rejects.toHaveProperty("code","NODE_AUTH_INVALID");
     const connected=await ledger.connect(await login());
     await expect(ledger.authenticate(hostId,old.access)).rejects.toHaveProperty("code","NODE_AUTH_INVALID");
     await expect(ledger.heartbeat(old.owner)).rejects.toHaveProperty("code","EXECUTION_FENCED");
     expect(await ledger.authenticate(hostId,connected.access)).toEqual(connected.owner);
+    await expect(ledger.heartbeat(connected.owner)).rejects.toHaveProperty("code","EXECUTION_FENCED");
     await ledger.bind({resourceId:"browser-1",hostId,scope:"project-1",action:"cas.verify",kind:"browser",expiresAt:clock.now().getTime()+20000});
     await ledger.submit(task("task1",{bindings:["browser-1"]}));
+    await ledger.dispatch();
+    expect((await ledger.task("task1"))?.state).toBe("queued");
+    expect(await ledger.activate(connected.owner)).toBe("ready");
+    await expect(ledger.activate(connected.owner)).rejects.toHaveProperty("code","EXECUTION_FENCED");
     const owner=await enter(ledger,"task1");
     expect(owner.hostId).toBe(hostId);
     await ledger.revoke("browser-1");
@@ -791,4 +799,133 @@ test("frozen Machine sources survive republication while caller grants and tool 
     await expect(plane.ledger.inspect(authority)).rejects.toHaveProperty("code","EXECUTION_FENCED");
     await expect(plane.ledger.transition(authority,"commit")).rejects.toHaveProperty("code","EXECUTION_FENCED");
   } finally {await close();}
+});
+
+test("node serve exits on a missing identity or revoked grant and the HTTP proof alone cannot claim work",async()=>{
+  const {admin,server,root,close}=await setup();
+  const node=new ExecutionNode({root:join(root,"client"),address:server.url.origin});
+  try {
+    await expect(node.serve()).rejects.toHaveProperty("code","NODE_IDENTITY_INVALID");
+    const {invitation}=await admin("hosts/invitations",{});
+    const {hostId}=await node.pair(invitation);
+    await expect(node.serve()).rejects.toHaveProperty("code","NODE_AUTH_INVALID");
+    await admin("hosts/"+hostId+"/approve",{});
+    await node.start();
+    await admin("hosts/"+hostId+"/revoke",{});
+    const next=new ExecutionNode({root:join(root,"client"),address:server.url.origin});
+    await expect(next.serve()).rejects.toHaveProperty("code","NODE_AUTH_INVALID");
+  } finally {await node.close();await close();}
+});
+
+test("shared inputs survive cancellation of either consumer and the follower reauthorizes at handoff", async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-cache-handoff-"));
+  try {
+    const blob=new LocalBlobProvider(join(root,"objects"));
+    const store=new ExecutionObjects(blob,join(root,"source"));
+    const id=await blob.put(new Uint8Array([4,5,6]));
+    for (const cancel of ["owner","follower","revoked"]) {
+      const cache=new ExecutionCache(join(root,cancel));
+      const first=new AbortController(),other=new AbortController();
+      let done!:()=>void,started!:()=>void;
+      const waiting=new Promise<void>(resolve=>{started=resolve;});
+      const gate=new Promise<void>(resolve=>{done=resolve;});
+      const owner=cache.obtain(id,async index=>{
+        if (index!==undefined) {started();await gate;first.signal.throwIfAborted();}
+        return store.fetch(id,index);
+      },first.signal);
+      await waiting;
+      let authorizations=0,blocks=0;
+      const follower=cache.obtain(id,async index=>{
+        if (index===undefined) {
+          authorizations++;
+          if (authorizations>1&&cancel==="revoked") return new Response(null,{status:401});
+        } else blocks++;
+        return store.fetch(id,index);
+      },other.signal);
+      await new Promise(resolve=>setTimeout(resolve,10));
+      if(cancel==="follower") {
+        other.abort();
+        await expect(follower).rejects.toThrow();
+        done();
+        expect(await digestFile(await owner)).toBe(id);
+      } else if(cancel==="owner") {
+        first.abort();
+        done();
+        await expect(owner).rejects.toThrow();
+        expect(await digestFile(await follower)).toBe(id);
+      } else {
+        done();
+        await expect(follower).rejects.toHaveProperty("code","TRANSFER_DENIED");
+        expect(await digestFile(await owner)).toBe(id);
+      }
+      expect(blocks).toBe(cancel==="owner"?1:0);
+    }
+  } finally {await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
+test("preparation failure cancels and settles distinct Machine downloads before releasing reservations",async()=>{
+  const db=openDb(),clock=new FakeClock(),events:string[]=[];
+  try {
+    const ledger=new ExecutionLedger({db,clock});
+    await ledger.start();
+    const spec:ExecutionSpec={...task("inputs"),requirements:requirements({},"machine"),action:"machine.call",
+      operation:{kind:"machine",entrypoint:"entry.ts"},recoveryClass:"host_bound"};
+    await ledger.submit(spec);
+    await ledger.dispatch();
+    const worker=new ExecutionWorker(".",{
+      update:async(event,authority)=>{
+        events.push(event);
+        if (event==="accept"||event==="failed") return ledger.transition(authority,event);
+        throw new Error("unexpected event");
+      },
+      input:async(_,id,signal)=>{
+        if (id===spec.inputs[0]) throw new Error("stream closed");
+        await new Promise<void>(resolve=>signal.addEventListener("abort",()=>resolve(),{once:true}));
+        await new Promise(resolve=>setTimeout(resolve,10));
+        events.push("settled");
+        throw new Error("aborted");
+      },
+      checkpoint:async()=>{throw new Error("unexpected checkpoint");},
+      output:async()=>{throw new Error("unexpected output");},
+    },localCapacity);
+    await expect(worker.offer((await ledger.task(spec.taskId))!)).rejects.toHaveProperty("code","EXECUTION_INCOMPLETE");
+    expect(events).toEqual(["accept","settled","failed"]);
+    expect((await ledger.task(spec.taskId))!.state).toBe("failed");
+  } finally {await db.close();}
+});
+
+test("arbitration releases live waiters when another contender fails or is cancelled without replaying departed work",async()=>{
+  const db=openDb(),clock=new FakeClock();
+  try {
+    const ledger=new ExecutionLedger({db,clock,localCapacity:gpuCapacity(),onConflict:async()=>{}});
+    await ledger.start();
+    const req={gpu:{count:1,minimumMemoryMiB:1,backend:"cuda"}};
+    for (const action of ["cancel","failed","unknown"]) {
+      const ids=[action+"-first",action+"-second",action+"-third"];
+      const first=task(ids[0],req);
+      if (action==="unknown") {
+        first.operation={kind:"machine",entrypoint:"main.ts"};
+        first.action="machine.call";first.recoveryClass="host_bound";
+      }
+      await ledger.submit(first);
+      const owner=await enter(ledger,ids[0]);
+      for(const id of ids.slice(1)) await ledger.submit(task(id,req));
+      await ledger.dispatch();
+      expect((await ledger.task(ids[2]))?.state).toBe("conflict");
+      await ledger.control(ids[1],"cancel");
+      if(action==="cancel") {
+        await ledger.control(ids[0],"cancel");
+        await ledger.stopped(owner);
+      } else await ledger.transition(owner,"failed");
+      await expect(ledger.prioritize("execution:local",ids[1],ids)).rejects.toHaveProperty("code","EXECUTION_CONFLICT_CHANGED");
+      await ledger.prioritize("execution:local",ids[2],ids);
+      await ledger.dispatch();
+      expect((await ledger.task(ids[0]))?.state).toBe(action==="cancel"?"cancelled":action==="failed"?"failed":"result_unknown");
+      expect((await ledger.task(ids[1]))?.state).toBe("cancelled");
+      expect((await ledger.task(ids[2]))?.state).toBe("allocated");
+      await ledger.control(ids[2],"cancel");
+      await ledger.prioritize("execution:local",ids[2],ids);
+      expect((await ledger.task(ids[2]))?.state).toBe("cancelled");
+    }
+  } finally {await db.close();}
 });

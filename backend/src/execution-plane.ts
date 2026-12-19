@@ -463,11 +463,19 @@ export class ExecutionPlane {
       };
       const data={executor:true,viewer:{
         open:(socket:ViewerSocket)=>{
-          this.sockets.get(owner.hostId)?.close(1000,"replaced");
-          this.sockets.set(owner.hostId,socket);
-          ws=socket;send("welcome",{heartbeatMs,frameLimit});
-          timer=setInterval(()=>{void poll();},1000);
-          void poll();
+          ws=socket;
+          prior=this.ledger.activate(owner).then(async state=>{
+            if (!ws||this.stopped) {
+              ws?.close(1001,"shutdown");
+              await this.ledger.disconnect(owner);
+              return;
+            }
+            this.sockets.get(owner.hostId)?.close(1000,"replaced");
+            this.sockets.set(owner.hostId,socket);
+            send("welcome",{heartbeatMs,frameLimit,state});
+            timer=setInterval(()=>{void poll();},1000);
+            await poll();
+          }).catch(()=>{ws?.close(1008,"fenced");});
         },
         receive:(raw:string|Uint8Array)=>{prior=prior.then(()=>receive(raw)).catch(()=>{ws?.close(1008,"invalid message");});},
         refresh:()=>{void poll();},

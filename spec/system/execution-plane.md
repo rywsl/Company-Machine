@@ -56,6 +56,9 @@
 
 17. 普通业务运行按冻结清单中的 Machine 源码生成调用、任务和产物证明。重新发布只能替换后续运行的源码。执行前和提交时复核当前状态与调用方授权。若工具契约、访问范围或入口变化则拒绝使用旧清单。撤销绑定可提供 `expectedVersion`，版本不符时拒绝修改。主机列表的 `current` 标记当前控制面所在主机。
 
+18. 通过 HTTPS 身份验证的节点须成功激活同一代次的 WSS 连接才能接受工作。控制连接不可重复激活。缺失本机身份、配对未获批准或身份撤销时，常驻命令报告具体问题并退出。网络和服务暂时不可用时继续退避重连。
+19. 共享下载的等待者取消不会中断其他任务。原始下载失效时等待者重新核对自身授权后接续已校验分块。不同输入下载之一失败时先取消并等待其余下载结束，再释放任务预留。裁决期间退出的失败、取消和待核对任务不得重新排队或阻止仍有效的候选取得优先级。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
@@ -84,6 +87,10 @@
 - 验收：`backend/tests/execution-plane.test.ts#GPU bindings reserve the approved physical ID and an arbitration rollback leaves no orphan`
 - 验收：`backend/tests/execution-plane.test.ts#cancelling a pausing native task survives lease loss and cannot be reconciled back into execution`
 - 验收：`backend/tests/execution-plane.test.ts#frozen Machine sources survive republication while caller grants and tool definitions remain live`
+- 验收：`backend/tests/execution-plane.test.ts#node serve exits on a missing identity or revoked grant and the HTTP proof alone cannot claim work`
+- 验收：`backend/tests/execution-plane.test.ts#shared inputs survive cancellation of either consumer and the follower reauthorizes at handoff`
+- 验收：`backend/tests/execution-plane.test.ts#preparation failure cancels and settles distinct Machine downloads before releasing reservations`
+- 验收：`backend/tests/execution-plane.test.ts#arbitration releases live waiters when another contender fails or is cancelled without replaying departed work`
 
 手动运行 `bun --no-env-file tools/verify-execution-transfer.ts`，在当前目录的 output 卷预留 32 GiB。该检查在本地对象接口上创建并校验 10 GiB 文件，模拟十次断线并逐次重建缓存对象，检查已确认的分块不会再次传输。
 

@@ -21,7 +21,7 @@ export type ExecutionStoreOptions = {
   recordReceipt?:(db:DB,task:Allocation)=>Promise<void>;
 };
 type Tx = {db:DB; epoch:string; now:number; progress?:ExecutionStoreOptions["recordProgress"]};
-type HostEntry = {host:Host; publicKey:string; tokenHash:string; challenge:string; challengeUntil:number; epoch:string; fence:number; drain?:boolean};
+type HostEntry = {host:Host; publicKey:string; tokenHash:string; challenge:string; challengeUntil:number; epoch:string; fence:number; drain?:boolean; awaitingSocket?:boolean};
 type Row = {body:string};
 const parsed = <T>(row:Row):T => JSON.parse(row.body);
 const token = randomBearerToken;
@@ -214,9 +214,11 @@ export class ExecutionLedger {
       return fn({db,epoch,now,progress:this.options.recordProgress});
     },"execution");
   }
-  private async owned(tx:Tx,owner:Owner) {
+  private async owned(tx:Tx,owner:Owner,connecting=false) {
     const entry=await lockHost(tx,owner.hostId);
-    authorize(entry.epoch===tx.epoch&&sameOwner(ownerFor(entry.host,tx.epoch),owner)&&["ready","draining","incompatible"].includes(entry.host.state));
+    authorize(entry.epoch===tx.epoch&&sameOwner(ownerFor(entry.host,tx.epoch),owner)
+      &&(entry.awaitingSocket?connecting&&entry.host.state!=="revoked"&&entry.host.lastSeen+staleMs>tx.now:
+        ["ready","draining","incompatible"].includes(entry.host.state)));
     return entry;
   }
   async invite() {
@@ -265,7 +267,7 @@ export class ExecutionLedger {
         }
       } else if (action==="resume"&&host.state==="draining"&&compatible(host.version)) {
         entry.drain=false;
-        host.state="ready";
+        host.state=host.local||entry.tokenHash&&!entry.awaitingSocket&&host.lastSeen+staleMs>tx.now?"ready":"offline";
       }
       else requireExecution(false,"HOST_STATE_INVALID","主机状态不允许该操作");
       await saveHost(tx.db,entry);
@@ -300,17 +302,31 @@ export class ExecutionLedger {
       entry.tokenHash=hash([access,tx.epoch]);
       if (host.nodeId!==nodeId) { host.nodeId=executionId(nodeId);host.nodeGeneration++; }
       host.connectionGeneration++;host.capability=cap;host.lastSeen=tx.now;host.version=version;
+      // A successful HTTPS proof does not establish a usable dispatch channel.
+      entry.awaitingSocket=true;
       if (!compatible(version)) host.state="incompatible";
-      else host.state=entry.drain?"draining":"ready";
+      else host.state=entry.drain?"draining":"authorized";
       await invalidateHost(tx,host.hostId,"connection_replaced");
       await saveHost(tx.db,entry);
       return {owner:ownerFor(host,tx.epoch),access,state:host.state};
     });
   }
+  async activate(owner:Owner) {
+    return this.write(async tx=>{
+      const entry=await this.owned(tx,owner,true);
+      authorize(entry.awaitingSocket&&!entry.host.local&&entry.tokenHash);
+      delete entry.awaitingSocket;
+      entry.host.lastSeen=tx.now;
+      entry.host.state=!compatible(entry.host.version)?"incompatible":entry.drain?"draining":"ready";
+      await saveHost(tx.db,entry);
+      return entry.host.state;
+    });
+  }
   async authenticate(hostId:string,access:string) {
     return this.write(async tx=>{
       const entry=await lockHost(tx,hostId);
-      invalid(!entry.host.local&&entry.tokenHash===hash([access,tx.epoch])&&entry.host.state!=="revoked");
+      invalid(!entry.host.local&&entry.tokenHash===hash([access,tx.epoch])&&entry.host.state!=="revoked"
+        &&(!entry.awaitingSocket||entry.host.lastSeen+staleMs>tx.now));
       return ownerFor(entry.host,tx.epoch);
     });
   }
@@ -584,13 +600,18 @@ export class ExecutionLedger {
       const contenders:Allocation[]=[];
       for (const id of [...new Set(taskIds)].sort()) {
         const task=await getTask(tx.db,id,true);
-        requireExecution(task&&(task.state==="conflict"&&task.waitingFor===hostId||
-          task.authority?.hostId===hostId&&(assigned.includes(task.state)||task.state==="completed")),"EXECUTION_CONFLICT_CHANGED","竞争任务已变化");
-        contenders.push(task);
+        requireExecution(task,"EXECUTION_CONFLICT_CHANGED","竞争任务已变化");
+        // A contender can leave while the Foreman evaluates the case. Never
+        // requeue a terminal task, lift a hold or preempt it on another host.
+        if (task.state==="conflict"&&task.waitingFor===hostId||
+          task.authority?.hostId===hostId&&(assigned.includes(task.state)&&task.state!=="cancelling"||task.state==="completed")) {
+          contenders.push(task);
+        }
       }
       const winner=contenders.find(task=>task.spec.taskId===taskId);
-      const waiting=winner?.state==="conflict";
-      requireExecution(winner);
+      if (!winner&&!contenders.some(task=>task.state==="conflict")) return;
+      requireExecution(winner,"EXECUTION_CONFLICT_CHANGED","获选任务已退出竞争，请选择仍在等待的任务");
+      const waiting=winner.state==="conflict";
       if(winner.state!=="completed") {
         const grants=await readGrants(tx.db,hostId);
         authorize(entry.epoch===tx.epoch&&await liveCaller(tx.db,winner.spec)&&rankHost(entry.host,winner.spec,[],grants,tx.now));
@@ -746,7 +767,7 @@ export class ExecutionLedger {
   }
   async observeReceipt(owner:Owner,taskId:string,allocationId:string,id:string) {
     return this.write(async tx=>{
-      await this.owned(tx,owner);
+      await this.owned(tx,owner,true);
       const task=await getTask(tx.db,taskId,true);
       authorize(task&&task.spec.operation.kind==="machine"&&task.authority?.hostId===owner.hostId
         &&task.authority.allocationId===allocationId&&(!task.result||task.result===id));

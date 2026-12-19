@@ -52,7 +52,12 @@ export class ExecutionNode {
   private async post(path:string,data:unknown) {
     const response=await fetch(this.endpoint+path,{method:"POST",headers:{"content-type":"application/json"},
       body:JSON.stringify(data),signal:AbortSignal.timeout(20_000),redirect:"error"});
-    if (!response.ok) throw new FactoryError("NODE_AUTH_INVALID","无法连接管理节点，请核对配对、批准和主机授权");
+    if (!response.ok) {
+      if (response.status>=500||response.status===429) throw closed();
+      const data=await response.json().catch(()=>undefined);
+      if (record(data)&&data.code==="NODE_NOT_DRAINED") throw new FactoryError("NODE_NOT_DRAINED","升级前请排空主机");
+      throw new FactoryError("NODE_AUTH_INVALID","执行主机未获批准或授权已失效，请核对配对状态。撤销后请使用新的身份目录重新配对");
+    }
     return response.json();
   }
   async pair(invitation:string) {
@@ -66,7 +71,15 @@ export class ExecutionNode {
     return {hostId,state:response.state};
   }
   private async authenticate(upgrade:boolean) {
-    const {hostId,address,privateKey}=JSON.parse(readFileSync(this.identityFile,"utf8")) as Identity;
+    let identity:Identity;
+    try {
+      identity=JSON.parse(readFileSync(this.identityFile,"utf8"));
+      executionId(identity.hostId);
+      requireExecution(createPrivateKey(identity.privateKey).asymmetricKeyType==="ed25519");
+    } catch {
+      throw new FactoryError("NODE_IDENTITY_INVALID","本机缺少有效设备身份，请核对 MAO_NODE_ROOT 并先配对");
+    }
+    const {hostId,address,privateKey}=identity;
     requireExecution(address===this.endpoint,"NODE_ADDRESS_INVALID","节点已绑定其他管理地址");
     const {challenge}=await this.post("challenge",{hostId}) as {challenge:string};
     const authorization=await this.post("connect",signed({hostId,nodeId:this.nodeId,version:executionVersion,
@@ -146,7 +159,7 @@ export class ExecutionNode {
       input:(authority,id,signal)=>this.cache.obtain(id,async part=>{
         const url=this.endpoint+"objects/"+id+(part===undefined?"":"/"+part);
         return fetch(url,{headers:hostHeaders(auth,authority),redirect:"error",signal});
-      }),
+      },signal),
       checkpoint:async(authority,bytes,signal)=>{
         const response=await fetch(this.endpoint+"checkpoint",{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
           headers:hostHeaders(auth,authority)});
@@ -216,7 +229,7 @@ export class ExecutionNode {
         backoff=1;
         await this.done;
       } catch (error) {
-        if (error instanceof FactoryError&&error.code==="NODE_ADDRESS_INVALID") throw error;
+        if (error instanceof FactoryError&&["NODE_ADDRESS_INVALID","NODE_IDENTITY_INVALID","NODE_AUTH_INVALID"].includes(error.code)) throw error;
       }
       if (this.stopped) break;
       const jitter=Number.parseInt(randomUuid().slice(0,2),16)/255;
