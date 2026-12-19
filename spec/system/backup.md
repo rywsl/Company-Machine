@@ -10,6 +10,7 @@
 - 实现：`backend/src/backup.ts#verifyBackup`
 - 实现：`backend/src/backup.ts#restoreBackup`
 - 实现：`backend/src/backup.ts#stageDrainedBackup`
+- 实现：`backend/src/objective-cli.ts#runObjectiveCli`
 - 实现：`backend/src/storage-migration.ts#localStageMarker`
 - 实现：`tools/management-cutover.ts#stageCutover`
 - 实现：`tools/management-cutover.ts#acceptAuthority`
@@ -67,6 +68,7 @@ Git 网关仓库随 SQL 与 CAS 恢复。离线审计、备份、校验和恢复
 2. 校验数据库完整性、文件闭集与内容摘要。检查未过期 Bean、项目已登记上传文件、活动目标 Run 引用的冻结 Registry 文件。配置 Registry 时在空仓库校验 Git bundle、所有命名引用和 HEAD。拒绝链接、越界、缺失及额外文件。
 3. 恢复仅写入独立的新目录或空目录。先在同级临时目录重建、复核，再发布。保留业务记录、历史消息和已过期 Bean，清除源进程锁与调度占用，待重配的密钥申请不能沿用源保险箱。Git 恢复保留 `refs/factory/*`、`refs/changesets/*` 和分离 HEAD。
 4. 关闭复制来的目标周期，撤销执行认领，取消未完成的目标 Run。仍有效的目标授权暂停并标记 `restore_needs_acceptance`，保留撤销、过期及未知费用历史。宿主核实原工厂停机或资源移交后，按报告的 `restore_generation` 执行 `factory objective accept-restore GENERATION --by NAME`。配置资源后逐项 `factory objective resume ID --by NAME`。
+   本机 Objective 命令在初始化授权表前为本次 SQLite 连接设置 5 秒锁等待。恢复进程仍在写入时，命令等待锁释放后读取已提交的恢复代次和确认状态。超时返回存储错误，不能推断已确认或重放业务操作。
 
 5. 历史恢复将待派发、在途的工位及厂长轮次和 Webhook 转入核对，包含没有管理账本的旧工厂。原领取者失效。工位核对后仍保留权限等待及业务暂停。厂长消息按消息编号和原文摘要核对，不能借继续会话清除待核对状态。已生效的轮次终结，未生效须另行继续。外部结果先核对再显式重试。恢复证据写入 CAS，提交时再次检查状态与代次。历史恢复保留备份的投递事件上界。异步投递扫描通过这个上界识别旧事件，按订阅和事件唯一登记待核对记录，禁止自动投递。再次恢复时，先前确认未生效、尚可手动继续的厂长轮次和投递也需重新核对。
 6. 仅维护窗口中的 `stage` 可以从排空的原厂重新制作并校验副本，保留尚未领取的排队意图。历史备份不能选择这条路径。原环境须保持隔离，核验恢复收据后激活。只读盘点和转换前的目标副本共用排空检查，按业务、工位、Machine、厂长消息、投递、待核对动作和执行分配计数。副本含未完成执行时不得清理旧领取信息后继续切换。
@@ -127,6 +129,7 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 - 验收：`backend/tests/git-gateway.test.ts#real Git Smart HTTP round trips refs, merges, bundles and protected revision mappings`
 - 验收：`backend/tests/backup.test.ts#requires referenced project uploads in a split database checkpoint`
 - 验收：`backend/tests/backup.test.ts#local CLI restore cancels copied Objective Runs and requires acceptance before resuming grants`
+- 验收：`backend/tests/backup.test.ts#Objective CLI waits for the restoring SQLite writer before checking host acceptance`
 - 验收：`backend/tests/backup.test.ts#recovers a detached Registry HEAD whose commit has no named ref`
 - 验收：`backend/tests/platform-backup.test.ts#platform restore rolls back all systems on import failure`
 - 验收：`backend/tests/platform-backup.test.ts#failed restore preserves a shared CAS object already adopted by another state provider`

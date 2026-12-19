@@ -143,6 +143,7 @@ try {
   }
   await run("test", "--no-env-file", "./backend/tests/local-runtime.test.ts", "./backend/tests/local-business-matrix.test.ts",
     "./backend/tests/execution-plane.test.ts", "./backend/tests/execution-capacity-backoff.test.ts", "./backend/tests/remote-harness.test.ts",
+    "./backend/tests/backup.test.ts",
     "./backend/tests/async-db.test.ts", "./backend/tests/bun-runtime.test.ts", "./backend/tests/deepseek-ptc.test.ts",
     "./backend/tests/legacy-sandbox.test.ts", "./backend/tests/machine-development.test.ts", "./backend/tests/authored-machine.test.ts",
     "./backend/tests/machine-web-runtime.test.ts", "./backend/tests/managed-browser.test.ts", "./backend/tests/harness.test.ts",
@@ -150,6 +151,7 @@ try {
       "fresh factories use local", "local CLI login", "local execution isolates", "local business runs", "Bun M1 local sandbox",
       "both stores run the published script and Machine", "execution plane runs the same Bun machine locally",
       "node memory checks", "portable Machine declines back off", "capacity backoff follows the connection generation",
+      "Objective CLI waits for the restoring SQLite writer",
       "a delegated Foreman turn follows", "remote Operator dispatches scoped Machine tools",
       "an explicitly approved Machine hands sealed work", "a pure Machine changes hosts before start",
       "uses an isolated Bun entrypoint for DeepSeek checkpoint transfer", "Bun runtime",

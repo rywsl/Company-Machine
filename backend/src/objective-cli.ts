@@ -30,6 +30,9 @@ export async function runObjectiveCli(root: string, operation: ObjectiveOperatio
   const storage = createAsyncStorageProviders({ root });
   const db = AsyncProviderStateDatabase.from(storage.state);
   try {
+    // Recovery can still be committing when a separate CLI process opens the
+    // store. Wait on this connection before schema reads, never replay a grant.
+    if (db.dialect === "sqlite") await db.exec("PRAGMA busy_timeout = 5000");
     const store = await ObjectiveGrantStore.open(db);
     if (operation === "ls") return await store.list();
     if (operation === "show") return await store.get(id);

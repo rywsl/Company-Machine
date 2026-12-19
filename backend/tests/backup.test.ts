@@ -501,6 +501,41 @@ test("creates, verifies and restores a checkpoint through the factory CLI", { ti
   } finally { store.close(); }
 }));
 
+test("Objective CLI waits for the restoring SQLite writer before checking host acceptance", {timeout:30_000}, async()=>inTemporaryDirectory(async folder=>{
+  const root=resolve(folder);
+  const file=join(root,"factory.db");
+  await Bun.write(join(root,"factory.json"),canonicalJson({governance:{registry:"registry"},foreman:{mode:"resident"},
+    continuity:{enabled:true},assets:{environment:{domain:"text"}}}));
+  const writer=new Database(file,{create:true});
+  try {
+    writer.exec(`CREATE TABLE objective_restore_state(singleton INTEGER PRIMARY KEY, restore_generation INTEGER, accepted_at TEXT, accepted_by TEXT);
+      BEGIN EXCLUSIVE; INSERT INTO objective_restore_state VALUES(1,7,NULL,NULL)`);
+    // Signal after loading the CLI. Hold the write lock through the start of
+    // the command so even a slow process launch exercises the overlap.
+    const child=Bun.spawn([process.execPath,"--no-env-file","--no-install","-e",`
+      import {main} from "./backend/src/cli.ts";
+      console.log("ready");
+      process.exitCode=await main(["objective","resume","paused","--by","human:owner","--root",process.env.FACTORY_ROOT]);
+    `],{cwd:resolve(import.meta.dir,"../.."),env:{SYSTEMROOT:process.env.SYSTEMROOT,HOME:root,USERPROFILE:root,
+      TEMP:root,TMP:root,TMPDIR:root,FACTORY_ROOT:root,MAO_STORAGE_MODE:"local",
+      MAO_STATE_PROVIDER:"sqlite",MAO_BLOB_PROVIDER:"local",MAO_SECRET_PROVIDER:"local",MAO_SQLITE_DSN:"sqlite://"+file,
+      BUSINESS_DB_PATH:file,FACTORY_DB_PATH:file},stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:20_000});
+    const stderr=new Response(child.stderr).text();
+    try {
+      const reader=child.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value).trim()).toBe("ready");
+      await new Promise(resolve=>setTimeout(resolve,250));
+      writer.exec("COMMIT");
+      const [exit,reason]=await Promise.all([child.exited,stderr]);
+      expect({exit,reason:reason.trim()}).toEqual({exit:1,reason:"宿主必须先确认本次恢复"});
+      expect(writer.query("SELECT accepted_at FROM objective_restore_state").get()?.accepted_at).toBeNull();
+    } finally {
+      if(child.exitCode===null)child.kill();
+      await child.exited;
+    }
+  } finally {writer.close();}
+}));
+
 test("local CLI restore cancels copied Objective Runs and requires acceptance before resuming grants", { timeout: 120_000 }, async () => inTemporaryDirectory(async (root) => {
   const source = resolve(root, "source");
   const backup = resolve(root, "backup");
