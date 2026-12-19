@@ -10,6 +10,11 @@ import { canonicalJson, randomUuid, SystemClock, utcIso, type Clock } from "./le
 import { readGovernedRegistry } from "./legacy/registry-config";
 import { ManagedDatabase } from "./sqlite";
 import { assertAllowedTable } from "./sql";
+import { LocalMachineGit } from "./machine-git-local";
+import { readGitBundle } from "./machine-git-pack";
+import { machineRevisionObjects } from "./machine-git-store";
+import { resourceTreeObjects } from "./resource-tree";
+import type { Allocation } from "./execution-model";
 import { resolveStorageProviderConfig } from "./providers";
 import { assertIndependentConstitutionAuthority } from "./constitution-authority";
 
@@ -18,6 +23,7 @@ const manifestName = "manifest.json";
 const factoryName = "factory.db";
 const businessName = "business.db";
 const bundleName = "registry.bundle";
+const machineBundle=/^machine-bundles\/([a-f0-9]{64})\.bundle$/;
 const hashPattern = /^sha256:[0-9a-f]{64}$/;
 const casPattern = /^cas\/sha256\/([0-9a-f]{2})\/([0-9a-f]{62})$/;
 
@@ -142,7 +148,7 @@ function safePath(path: string): boolean {
 
 function allowedPath(path: string, withLogs: boolean): boolean {
   if (!safePath(path)) return false;
-  if (path === factoryName || path === businessName || casPattern.test(path)) return true;
+  if (path === factoryName || path === businessName || machineBundle.test(path) || casPattern.test(path)) return true;
   if (!withLogs || /(?:^|\/)(?:console\.token|vault\.(?:key|json)|\.env)(?:\/|$)/i.test(path) || /(?:^|\/)secrets\/values(?:\/|$)/i.test(path)) return false;
   return /^logs\/(?:jobs\/[^/]+\/[^/]+|foreman\/sessions\/[^/]+)\/.+/.test(path);
 }
@@ -257,7 +263,7 @@ function objectiveSourceBarrier(source: string, at: string): ManagedDatabase | u
   }
 }
 
-function inspectDatabase(root: string, name: string): { liveBlobs: string[]; secrets: string[]; hasBusiness: boolean; objectives: boolean } {
+async function inspectDatabase(root: string, name: string, source=root) {
   const db = openReadonly(join(root, name));
   try {
     const integrity = db.query<{ integrity_check: string }>("PRAGMA integrity_check").all();
@@ -297,6 +303,32 @@ function inspectDatabase(root: string, name: string): { liveBlobs: string[]; sec
           if (typeof digest !== "string" || !hashPattern.test(digest)) throw new Error("invalid Registry digest");
           liveBlobs.push(digest);
         }
+      }
+    }
+    // Read the snapshot, never a newer set of pointers from the live database.
+    const reader={get:async(digest:string)=>{
+      if(!hashPattern.test(digest))return sourceCorrupt(name);
+      const path=join(source,"cas","sha256",digest.slice(7,9),digest.slice(9));
+      if(!regularFile(path)) return sourceCorrupt(digest);
+      return new Uint8Array(await Bun.file(path).arrayBuffer());
+    }};
+    if(known.has("management_revisions")) {
+      for(const {tree_digest} of db.query<{tree_digest:string}>("SELECT DISTINCT tree_digest FROM management_revisions").all())
+        for(const digest of await resourceTreeObjects(reader,tree_digest))liveBlobs.push(digest);
+    }
+    if(known.has("machine_development")) {
+      for(const {state} of db.query<{state:string}>("SELECT state FROM machine_development").all())
+        for(const digest of await machineRevisionObjects(reader,JSON.parse(state)))liveBlobs.push(digest);
+    }
+    if(known.has("management_git_repositories")) {
+      for(const row of db.query<{bundle_ref:string}>("SELECT bundle_ref FROM management_git_repositories WHERE bundle_ref IS NOT NULL").all())
+        liveBlobs.push(row.bundle_ref.replace(/^cas:\/\//,""));
+    }
+    if(known.has("execution_tasks")) {
+      for(const row of db.query<{body:string}>("SELECT body FROM execution_tasks").all()){
+        const task=JSON.parse(row.body) as Allocation;
+        liveBlobs.push(...task.spec.inputs);
+        if(task.result)liveBlobs.push(task.result);
       }
     }
     const secrets = known.has("secret_requests") ? db.query<{ name: string }>("SELECT DISTINCT name FROM secret_requests").all().map(({ name }) => name) : [];
@@ -512,7 +544,7 @@ export async function createBackup(options: BackupOptions, destination: string):
   assertIndependentConstitutionAuthority(root, target, ...(options.registry ? [options.registry] : []),
     ...(configuredBusiness && options.businessDatabase !== ":memory:" ? [configuredBusiness] : []));
   if (options.businessDatabase === ":memory:") throw new FactoryError("BACKUP_UNSUPPORTED", "内存数据库没有可备份的文件");
-  if (underPath(join(root, "cas"), target) || underPath(join(root, "jobs"), target) || underPath(join(root, "foreman"), target)) {
+  if (underPath(join(root, "machine-git"), target) || underPath(join(root, "cas"), target) || underPath(join(root, "jobs"), target) || underPath(join(root, "foreman"), target)) {
     throw new FactoryError("BACKUP_TARGET_INVALID", "备份目录必须独立于仓库和执行目录", { path: target });
   }
   const source = regularFile(factory) ? factory : configuredBusiness ?? factory;
@@ -534,7 +566,7 @@ export async function createBackup(options: BackupOptions, destination: string):
     let hasBusiness = false;
     for (const [name] of databases) {
       let summary;
-      try { summary = inspectDatabase(stage, name); } catch { return sourceCorrupt(name); }
+      try { summary = await inspectDatabase(stage, name, root); } catch { return sourceCorrupt(name); }
       if (summary.objectives && !barriers.has(name)) {
         throw new FactoryError("BACKUP_BUSY", "检查点开始后出现了目标状态", { database: name });
       }
@@ -553,6 +585,24 @@ export async function createBackup(options: BackupOptions, destination: string):
       }
     }
     for (const digest of needed) return sourceCorrupt(digest);
+    const bare=join(root,"machine-git");
+    if(stat(bare)){
+      if(!stat(bare)?.isDirectory()||listTree(bare).links.length) return sourceCorrupt("machine-git");
+      for(const key of readdirSync(bare) as string[]) {
+        if(!/^[a-f0-9]{64}$/.test(key)) continue;
+        const repository=new LocalMachineGit(join(bare,key));
+        const refs=await repository.refs();
+        const bytes=await repository.bundle([]);
+        if(!bytes)continue;
+        const parsed=readGitBundle(bytes);
+        if(canonicalJson([...refs].sort())!==canonicalJson([...parsed.refs].sort()))return sourceCorrupt(key);
+        await repository.reachable(parsed.refs,parsed.objects);
+        const path="machine-bundles/"+key+".bundle";
+        mkdirSync(join(stage,"machine-bundles"),{recursive:true});
+        await Bun.write(join(stage,path),bytes);
+        files.push(await describeFile(stage,path));
+      }
+    }
     if (options.withLogs) {
       for (const { source: log, path } of logFiles(root)) files.push(await copyBackupFile(log, stage, path));
     }
@@ -623,10 +673,16 @@ async function verifyManifest(root: string, manifest: BackupManifest): Promise<V
   const blobPaths = new Set(manifest.files.filter(({ path }) => casPattern.test(path) && valid.has(path)).map(({ sha256 }) => sha256));
   for (const name of [factoryName, businessName].filter((file) => valid.has(file))) {
     try {
-      const { liveBlobs, hasBusiness } = inspectDatabase(root, name);
+      const { liveBlobs, hasBusiness } = await inspectDatabase(root, name);
       if (manifest.databases.business === name && !hasBusiness) problems.push({ kind: "database", path: name });
       for (const digest of liveBlobs) if (!blobPaths.has(digest)) problems.push({ kind: "blob", path: digest });
     } catch { problems.push({ kind: "database", path: name }); }
+  }
+  for(const path of valid) if(machineBundle.test(path)){
+    try {
+      const {refs,objects}=readGitBundle(readFileSync(join(root,path)));
+      await new LocalMachineGit(root).reachable(refs,objects);
+    } catch {problems.push({kind:"bundle",path});}
   }
   if (manifest.registry && valid.has(bundleName) && !await verifyRegistryBundle(join(root, bundleName), manifest.registry)) {
     problems.push({ kind: "bundle", path: bundleName });
@@ -787,6 +843,20 @@ function clearHostState(stage: string, name: string, at: string): { governed: bo
     const hostStateTables = ["job_execution_locks", "schedule_claims", "changeset_stage_locks", "leases"] as const;
     const restoreGeneration = db.transaction(() => {
       const generation = resetObjectiveState(db, known, at);
+      if(known.has("management_authority")){
+        db.query("UPDATE management_authority SET incarnation=?,generation=generation+1,phase='frozen',changed_at=? WHERE id=1").run(randomUuid(),Date.parse(at));
+        if(known.has("management_effects"))db.exec("UPDATE management_effects SET state='uncertain' WHERE state IN ('dispatching','authorized')");
+        if(known.has("management_conflicts"))db.exec("UPDATE management_conflicts SET owner_token=NULL,expires_at=NULL");
+        if(known.has("management_git_repositories"))db.exec("UPDATE management_git_repositories SET grants_json='[]',remote_json=NULL");
+        if(known.has("execution_invites"))db.exec("DELETE FROM execution_invites");
+        if(known.has("execution_hosts"))db.exec(`UPDATE execution_hosts SET body=json_set(body,'$.tokenHash','','$.challenge','','$.challengeUntil',0,
+          '$.host.grantVersion',json_extract(body,'$.host.grantVersion')+1,'$.host.state','revoked') WHERE json_extract(body,'$.host.local')=0`);
+        if(known.has("execution_bindings"))db.exec("UPDATE execution_bindings SET body=json_set(body,'$.revoked',json('true'))");
+        if(known.has("execution_tasks"))db.exec(`UPDATE execution_tasks SET state='result_unknown',body=json_set(body,'$.state','result_unknown','$.reason','restore-review')
+          WHERE state NOT IN ('completed','cancelled','failed','result_unknown')`);
+        if(known.has("deliveries"))db.exec("UPDATE deliveries SET status='failed',last_error='result_unknown',claim_token=NULL,claim_until=NULL WHERE status='delivering'");
+        if(known.has("unit_runs"))db.exec("UPDATE unit_runs SET status='paused',session_id=NULL,error='restore-review' WHERE status='running'");
+      }
       for (const table of hostStateTables) {
         if (known.has(table)) db.exec(`DELETE FROM ${assertAllowedTable(table, hostStateTables)}`);
       }
@@ -821,6 +891,13 @@ export async function restoreBackup(destination: string, root: string) {
   const stage = stageBeside(target);
   try {
     for (const entry of manifest.files) {
+      const machine=machineBundle.exec(entry.path);
+      if(machine){
+        const bytes=readFileSync(join(source,entry.path));
+        if("sha256:"+createHash("sha256").update(bytes).digest("hex")!==entry.sha256)return sourceCorrupt(entry.path);
+        await new LocalMachineGit(join(stage,"machine-git",machine[1])).init(bytes);
+        continue;
+      }
       const relative = restoredPath(entry.path);
       const item = await copyBackupFile(join(source, entry.path), stage, relative);
       if (item.sha256 !== entry.sha256 || item.size !== entry.size) {

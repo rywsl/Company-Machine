@@ -563,3 +563,49 @@ test("recovers a detached Registry HEAD whose commit has no named ref", { timeou
   const symbolic = await runCommand(["git", "-C", restored.registry!, "symbolic-ref", "--quiet", "HEAD"]);
   expect(symbolic.exitCode).toBe(1);
 }));
+
+import { MachineGit } from "../src/machine-git";
+import { LocalMachineGit } from "../src/machine-git-local";
+import { CommandLedger } from "../src/management-command";
+import { ResourceManager } from "../src/management-resources";
+import { managementDatabase } from "../src/management-plane";
+import { createHash } from "node:crypto";
+
+test("backup restores independent Machine commits and freezes a fresh authority with verified revision roots",{timeout:30000},async()=>inTemporaryDirectory(async root=>{
+  const source=join(root,"source"),target=join(root,"checkpoint"),restored=join(root,"restored");
+  const path=join(source,"factory.db");
+  const store=new SqliteStore(path,path);
+  const blob=new LocalBlobProvider(join(source,"cas"));
+  const db=managementDatabase(store);
+  const ledger=new CommandLedger(db);
+  const resources=new ResourceManager(ledger,blob);
+  const key=createHash("sha256").update("builder").digest("hex");
+  try {
+    const initial=await ledger.status();
+    const {result:ws}=await resources.checkout({requestId:"ws",resourceId:"project:builder"});
+    const revision=await resources.write({requestId:"patch",workspaceId:ws.workspaceId,expectedDraft:null,changes:{"app.ts":"return 1"},submit:true});
+    const git=new MachineGit(source,"builder",blob,false);
+    await git.ensure();
+    mkdirSync(join(source,"code"),{recursive:true});
+    await Bun.write(join(source,"code","app.ts"),"return 1");
+    const first=await git.commit({root:source,container:false},"code","main",null,"begin","developer");
+    await git.branch("dev",first.commit);
+    await Bun.write(join(source,"machine-git",key,"config"),"[credential]\n helper = private-host\n");
+    const backup=await createBackup({root:source},target);
+    expect(backup.files.some(f=>f.path==="machine-bundles/"+key+".bundle")).toBe(true);
+    expect((await verifyBackup(target)).ok).toBe(true);
+    await restoreBackup(target,restored);
+    const inspected=new Database(join(restored,"factory.db"),{readonly:true});
+    try {
+      const authority=inspected.query("SELECT * FROM management_authority").get()!;
+      expect(authority.phase).toBe("frozen");
+      expect(authority.incarnation).not.toBe(initial.epoch.split(".")[0]);
+      expect(inspected.query("SELECT tree_digest FROM management_revisions").get()!.tree_digest).toBe(revision.result.treeDigest);
+    } finally { inspected.close(); }
+    const bare=join(restored,"machine-git",key);
+    expect((await new LocalMachineGit(bare).refs()).get("refs/heads/dev")).toBe(first.commit);
+    expect(await Bun.file(join(bare,"config")).text()).not.toContain("private-host");
+    unlinkSync(blob.blobPath(revision.result.treeDigest));
+    await expect(createBackup({root:source},join(root,"missing-tree"))).rejects.toThrow();
+  }finally{await db.close();store.close();}
+}));

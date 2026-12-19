@@ -9,6 +9,7 @@
 - 实现：`backend/src/backup.ts#createBackup`
 - 实现：`backend/src/backup.ts#verifyBackup`
 - 实现：`backend/src/backup.ts#restoreBackup`
+- 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
 - 实现：`backend/src/backup.ts#assertObjectiveOperationsResolved`
 - 实现：`backend/src/platform-backup.ts#createPlatformBackup`
 - 实现：`backend/src/platform-backup.ts#restorePlatformBackup`
@@ -89,6 +90,7 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 ## 7. 验收测试
 
 - 验收：`backend/tests/backup.test.ts#objective backup trusts the current service journal over an earlier fetch event`
+- 验收：`backend/tests/backup.test.ts#backup restores independent Machine commits and freezes a fresh authority with verified revision roots`
 - 验收：`backend/tests/backup.test.ts#requires referenced project uploads in a split database checkpoint`
 - 验收：`backend/tests/backup.test.ts#local CLI restore cancels copied Objective Runs and requires acceptance before resuming grants`
 - 验收：`backend/tests/backup.test.ts#recovers a detached Registry HEAD whose commit has no named ref`

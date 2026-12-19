@@ -41,3 +41,9 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 若接收端断开且响应无法确认，投递失败详情显示 `result_unknown`。先查看 `GET /api/v1/effects`，按投递 ID 和对端事件号核对。
 管理员取得证据后向 `POST /api/v1/effects/{effectId}/reconcile` 提交 state（confirmed 或 failed）和 evidenceRef。确认已送达的投递再次处理时复用结果，确认未生效后才可重新发起。
 核对前不会再次发送同一投递。仅凭超时或管理员希望重试，无法推断对端是否已生效。
+
+## 备份与恢复
+
+工厂检查点会独立封存 Machine 裸仓库中可达的提交及草稿引用，恢复时重新生成仓库配置。管理修订树、Machine 对象、Git 网关归档和执行输入输出会与 CAS 校验。
+已开启管理账本的工厂恢复后保持冻结，使用新的权威身份。旧节点、邀请、Git 授权和资源委托不能继续使用。在途任务及投递先核对，不能直接重放。
+备份包含私有业务文件及其历史，应按生产数据保护。保险箱与恢复密钥需单独备份及恢复。
