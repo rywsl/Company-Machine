@@ -45,7 +45,7 @@ test("Bun runtime release checks reject bundled executables and missing Harness 
   const launchers = ["native-release.ts", "container-launchers.mjs", "zcode-bun.mjs",
     "deepseek-bun.mjs", "deepseek-ptc.mjs", "deepseek-ptc-types.mjs"]
     .map(name => ({ path: "deploy/harness/" + name }));
-  const resources = ["shared/locales.ts", "backend/src/prompt-resources.ts", "prompts/manifest.yaml",
+  const resources = ["shared/locales.ts", "shared/api-messages.ts", "backend/src/prompt-resources.ts", "prompts/manifest.yaml",
     "skills/mao-factory/SKILL.md", "skills/mao-foreman/SKILL.md", "skills/mao-operator/SKILL.md"].map(path => ({ path }));
   const files = [...launchers, ...resources];
   for (const { path } of files) expect(read(path).length).toBeGreaterThan(0);

@@ -137,7 +137,7 @@ export function checkBunReleaseArtifacts(files: readonly { path: string }[]) {
     "deepseek-bun.mjs", "deepseek-ptc.mjs", "deepseek-ptc-types.mjs"]) {
     if (!paths.has("deploy/harness/" + name)) throw new Error("source-release-harness-entry-missing: " + name);
   }
-  for (const path of ["shared/locales.ts", "backend/src/prompt-resources.ts", "prompts/manifest.yaml",
+  for (const path of ["shared/locales.ts", "shared/api-messages.ts", "backend/src/prompt-resources.ts", "prompts/manifest.yaml",
     "skills/mao-factory/SKILL.md", "skills/mao-foreman/SKILL.md", "skills/mao-operator/SKILL.md"]) {
     if (!paths.has(path)) throw new Error("source-release-resource-missing: " + path);
   }
