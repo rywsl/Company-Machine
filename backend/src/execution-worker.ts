@@ -1,4 +1,5 @@
 import { hostResult, type HostHandler } from "./host-service";
+import { checkOffline, offlineProof, OfflineWindow, type OfflineProof } from "./execution-offline";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -17,6 +18,8 @@ export interface TaskChannel {
   update(event:TaskOperation,authority:ExecutionAuthority,detail?:number|string):Promise<Allocation>;
   input(authority:ExecutionAuthority,id:string,signal:AbortSignal):Promise<string>;
   snapshot?(task:Allocation,signal:AbortSignal):Promise<void>;
+  offline?(proof:OfflineProof):Promise<void>;
+  detached?():Allocation[];
   output(authority:ExecutionAuthority,bytes:Uint8Array,signal:AbortSignal):Promise<void>;
   prepareOutput?(authority:ExecutionAuthority,bytes:Uint8Array):Promise<void>;
   checkpoint(authority:ExecutionAuthority,bytes:Uint8Array,signal:AbortSignal):Promise<void>;
@@ -154,20 +157,40 @@ async function snapshot(task:Allocation,channel:TaskChannel,signal:AbortSignal) 
   return canonicalBytes({snapshot:op.digest,size:op.size});
 }
 
-async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal) {
+async function verify(task:Allocation,channel:TaskChannel,signal:AbortSignal,window?:OfflineWindow) {
   const owner=task.authority!;
   const adopted=task.checkpoint?.status==="sealed"?await channel.update("adopt",owner):undefined;
-  await channel.update("start",owner);
+  const files=new Map<string,string>();
+  if(window) {
+    checkOffline(task.spec);
+    requireExecution(channel.offline);
+    for(const id of new Set(task.spec.inputs)) {
+      signal.throwIfAborted();
+      files.set(id,await channel.input(owner,id,signal));
+    }
+  }
+  signal.throwIfAborted();
+  const started=await channel.update("start",owner);
+  window?.arm(started);
   for (let completed=adopted?.checkpoint?.completed??0;completed<task.spec.inputs.length;completed++) {
     signal.throwIfAborted();
     const id=task.spec.inputs[completed];
-    const file=await channel.input(owner,id,signal);
-    requireExecution(await digestFile(file)===id,"TRANSFER_CORRUPT","核对输入摘要失败");
-    if (task.spec.recoveryClass==="checkpointable") {
-      const update=await channel.update("seal",owner,completed+1);
-      if (update.state==="pausing") { await channel.update("pause",owner);return; }
+    if(window) await window.verify(files.get(id)!,id);
+    else requireExecution(await digestFile(await channel.input(owner,id,signal))===id,"TRANSFER_CORRUPT","核对输入摘要失败");
+    if (task.spec.recoveryClass==="checkpointable"&&!window?.detached) {
+      try {
+        const update=await channel.update("seal",owner,completed+1);
+        if (update.state==="pausing") {await channel.update("pause",owner);return;}
+      } catch(error) {
+        if(!window?.detached) throw error;
+      }
     }
   }
+  if(window?.detached) {
+    await channel.offline!(offlineProof(started,window.elapsed()));
+    return;
+  }
+  window?.finish();
   return canonicalBytes({verified:task.spec.inputs});
 }
 
@@ -193,7 +216,7 @@ async function executeService(task:Allocation,channel:TaskChannel,signal:AbortSi
 }
 
 export class ExecutionWorker {
-  private running=new Map<string,{work:Promise<void>;controller:AbortController;task:Allocation}>();
+  private running=new Map<string,{work:Promise<void>;controller:AbortController;task:Allocation;window?:OfflineWindow}>();
   constructor(private root:string,private channel:TaskChannel,private capabilities:()=>Capacity) {}
   async cancel(authority:ExecutionAuthority) {
     const entry=this.running.get(authority.allocationId);
@@ -201,22 +224,37 @@ export class ExecutionWorker {
     await entry?.work.catch(()=>undefined);
     await this.channel.update("stopped",authority);
   }
+  detached() {
+    return [...this.running.values()].filter(entry=>entry.window?.detached).map(entry=>entry.task);
+  }
+  async disconnect() {
+    const stopping:Promise<void>[]=[];
+    for(const {controller,window,work} of this.running.values()) {
+      if(window?.detach()) continue;
+      controller.abort();
+      stopping.push(work);
+    }
+    await Promise.allSettled(stopping);
+  }
+  async idle() {await Promise.allSettled([...this.running.values()].map(item=>item.work));}
   async close() {
     for (const {controller} of this.running.values()) controller.abort();
-    await Promise.allSettled([...this.running.values()].map(item=>item.work));
+    await this.idle();
   }
   offer(task:Allocation) {
     const id=task.authority!.allocationId;
     const current=this.running.get(id);
     if (current) return current.work;
     const controller=new AbortController();
-    const work=this.perform(task,controller).finally(()=>this.running.delete(id));
-    this.running.set(id,{controller,work,task});
+    const window=task.spec.offlineSeconds!==undefined?new OfflineWindow(controller):undefined;
+    const work=this.perform(task,controller,window).finally(()=>{window?.finish();this.running.delete(id);});
+    this.running.set(id,{controller,work,task,window});
     return work;
   }
-  private async perform(task:Allocation,controller:AbortController) {
+  private async perform(task:Allocation,controller:AbortController,window?:OfflineWindow) {
     const owner=task.authority!,req=task.spec.requirements,cap=this.capabilities();
-    const active=[...this.running.values()];
+    if(window) checkOffline(task.spec);
+    const active=[...this.running.values(),...(this.channel.detached?.()??[]).map(task=>({task}))];
     if (active.reduce((sum,v)=>sum+v.task.spec.requirements.cpu,req.cpu)>cap.cpu ||
       active.reduce((sum,v)=>sum+v.task.spec.requirements.memoryMiB,req.memoryMiB)>cap.memoryMiB ||
       (task.devices?.length??0)!==(req.gpu?.count??0) ||
@@ -233,12 +271,12 @@ export class ExecutionWorker {
     try {
       task=await this.channel.update("accept",owner);
       timer=setInterval(()=>{
-        void this.channel.update("renew",owner).catch(()=>controller.abort());
+        if(!window?.detached) void this.channel.update("renew",owner).catch(()=>{if(!window?.detached)controller.abort();});
       },heartbeatMs);
       const bytes=task.spec.operation.kind==="machine"
         ?await executeMachine(task,this.root,this.channel,signal,cap)
         :task.spec.operation.kind==="host"?await executeService(task,this.channel,signal)
-        :task.spec.operation.kind==="snapshot"?await snapshot(task,this.channel,signal):await verify(task,this.channel,signal);
+        :task.spec.operation.kind==="snapshot"?await snapshot(task,this.channel,signal):await verify(task,this.channel,signal,window);
       if (!bytes) return;
       if (task.spec.operation.kind==="machine"||task.spec.operation.kind==="host") await this.channel.prepareOutput?.(owner,bytes);
       signal.throwIfAborted();
@@ -248,7 +286,7 @@ export class ExecutionWorker {
     } catch(error) {
       // A failed response is not evidence of a failed external action. The ledger keeps
       // native executions with uncertain outcomes out of the automatic retry queue.
-      if (!signal.aborted) await this.channel.update("failed",owner).catch(()=>undefined);
+      if (!signal.aborted&&!window?.detached) await this.channel.update("failed",owner).catch(()=>undefined);
       if (error instanceof FactoryError) throw error;
       throw new FactoryError("EXECUTION_INCOMPLETE","执行未完成，请核对节点和任务状态");
     } finally {clearInterval(timer);}

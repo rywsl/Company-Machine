@@ -12,6 +12,7 @@ import { ExecutionLedger } from "../src/execution-ledger";
 import { ExecutionPlane } from "../src/execution-plane";
 import { ExecutionNode } from "../src/execution-node";
 import { ExecutionWorker } from "../src/execution-worker";
+import { offlineCapability, offlineLimit, OfflineWindow, offlineProof } from "../src/execution-offline";
 import { ExecutionUploads, snapshotSpec } from "../src/execution-upload";
 import { ExecutionCache, ExecutionObjects, executionChunkSize } from "../src/execution-transfer";
 import { viewerWebSocket } from "../src/browser-socket";
@@ -153,13 +154,20 @@ test("execution expiry and authority epochs fence old workers before retry or ou
   } finally {await db.close();}
 });
 
-async function setup(dropResult=false,uploads?:string[]) {
+async function setup(dropResult=false,uploads?:string[],breakAfterStart=false) {
   const db=openDb(),root=await mkdtemp(join(tmpdir(),"mao-execution-")),blob=new LocalBlobProvider(join(root,"cas"));
   const plane=new ExecutionPlane({db,blob,root,mode:"distributed"});
   await plane.start();
   const cert=process.env.MAO_EXECUTION_TEST_CERT,key=process.env.MAO_EXECUTION_TEST_KEY;
   const server=Bun.serve({hostname:"127.0.0.1",port:0,...(cert&&key&&{tls:{cert:Bun.file(cert),key:Bun.file(key)}}),
-    websocket:{...viewerWebSocket,maxPayloadLength:256*1024},
+    websocket:{...viewerWebSocket,maxPayloadLength:256*1024,message(socket,message) {
+      if (breakAfterStart&&typeof message==="string"&&JSON.parse(message).type==="task.seal") {
+        breakAfterStart=false;
+        socket.close(1012,"interrupted");
+        return;
+      }
+      viewerWebSocket.message(socket,message);
+    }},
     async fetch(request,listener) {
       if(new URL(request.url).pathname==="/api/node/v1/socket") return plane.upgrade(request,listener);
       if(new URL(request.url).pathname.startsWith("/api/node/v1/")) {
@@ -1088,4 +1096,82 @@ test("snapshot grants fence corrupt bytes, wrong digests and old owners after a 
     await expect(uploads.receive(next,"seal",new Uint8Array())).rejects.toHaveProperty("code","EXECUTION_FENCED");
     expect((await ledger.task(spec.taskId))?.upload?.sealed).toBeUndefined();
   } finally {await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
+test("offline verification requires an explicit bounded grant and excludes scripts, devices and account bindings",async()=>{
+  expect(offlineLimit(undefined)).toBeUndefined();
+  expect(offlineLimit(false)).toBeUndefined();
+  expect(offlineLimit(true)).toBe(1800);
+  expect(offlineLimit({seconds:90})).toBe(90);
+  for(const value of [{seconds:0},{seconds:1.5},{seconds:1801},{seconds:10,extra:1},"true"]) expect(()=>offlineLimit(value)).toThrow();
+  const db=openDb(),clock=new FakeClock();
+  try {
+    const ledger=new ExecutionLedger({db,clock});
+    await ledger.start();
+    const spec={...task("check",{capabilities:[offlineCapability]}),offlineSeconds:2};
+    for(const requirements of [{bindings:["secret"]},{gpu:{count:1,minimumMemoryMiB:1}},{capabilities:["machine.bun"]}]) {
+      await expect(ledger.submit({...spec,requirements:{...spec.requirements,...requirements}})).rejects.toHaveProperty("code","EXECUTION_OFFLINE_FORBIDDEN");
+    }
+    await expect(ledger.submit({...spec,operation:{kind:"machine",entrypoint:"program.ts"}})).rejects.toHaveProperty("code","EXECUTION_OFFLINE_FORBIDDEN");
+    const window=new OfflineWindow(new AbortController(),clock);
+    expect(window.detach()).toBe(false);
+    window.arm({spec,state:"running",offlineStarted:true,createdAt:0,updatedAt:0,attempt:1});
+    expect(window.detach()).toBe(true);
+    clock.advance(1);
+    expect(window.elapsed()).toBe(1000);
+    expect(window.detach()).toBe(true);
+    clock.advance(2);
+    expect(()=>window.elapsed()).toThrow();
+    window.finish();
+  } finally {await db.close();}
+});
+
+test("a disconnected pure verification journals local evidence and only the new owner may complete after reconnect",{timeout:45_000},async()=>{
+  const {plane,admin,addNode,root,server,nodes,blob,close}=await setup(false,undefined,true);
+  const wait=async(predicate:()=>Promise<boolean>)=>{
+    for(let i=0;i<300;i++) {
+      if(await predicate()) return;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    throw Error("expected verification state not observed");
+  };
+  try {
+    const {hostId}=await addNode("bounded");
+    const inputs=await Promise.all(["first","last"].map(value=>blob.put(canonicalBytes(value))));
+    const request={taskId:"offline",releaseId:"release",scope:"test",inputs,requirements:{hostId},offline:true};
+    await expect(admin("allocations",{...request,operation:"snapshot"})).rejects.toThrow("EXECUTION_OFFLINE_FORBIDDEN");
+    await admin("allocations",request);
+    const taskId="verify:offline";
+    const directory=join(root,"bounded"),journal=join(directory,"offline-evidence");
+    const files=()=>readdir(journal).catch(()=>[] as string[]);
+    await wait(async()=>!!(await files()).find(file=>file.endsWith(".json"))&&(await plane.ledger.task(taskId))?.state==="queued");
+    const prior=(await plane.ledger.task(taskId))!;
+    expect(prior.spec.offlineSeconds).toBe(1800);
+    expect(prior.attempt).toBe(1);
+    expect(prior.offlineStarted).toBe(true);
+    expect(prior.result).toBeUndefined();
+    expect(prior.checkpoint).toBeUndefined();
+    expect(await plane.ledger.offlineHistory(taskId)).toEqual([]);
+    const pending=await Bun.file(join(journal,(await files())[0])).json() as {proof:ReturnType<typeof offlineProof>};
+    const next=new ExecutionNode({root:directory,address:server.url.origin});
+    nodes.push(next);
+    const replacement=await next.start();
+    await wait(async()=>!(await files()).length&&(await plane.ledger.offlineHistory(taskId)).length===1);
+    const history=await admin("allocations?taskId="+taskId+"&offline=true");
+    expect(history.items[0].proof).toEqual(pending.proof);
+    expect(pending.proof.result).toBe(hash({verified:inputs}));
+    expect(pending.proof.claim).toBe(hash(prior.authority));
+    await plane.ledger.observeOffline(replacement,pending.proof);
+    expect(await plane.ledger.offlineHistory(taskId)).toHaveLength(1);
+    for(const change of [{elapsedMs:1800001},{result:hash("wrong")},{request:hash("wrong")},{claim:hash("wrong")},{hostId:"other"}]) {
+      await expect(plane.ledger.observeOffline(replacement,{...pending.proof,...change})).rejects.toThrow();
+    }
+    await expect(plane.ledger.transition(prior.authority!,"complete",pending.proof.result)).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await wait(async()=>(await plane.ledger.task(taskId))?.state==="completed");
+    const completed=(await plane.ledger.task(taskId))!;
+    expect(completed.attempt).toBe(2);
+    expect(completed.authority?.fencingToken).toBeGreaterThan(prior.authority!.fencingToken);
+    expect(completed.authority?.connectionGeneration).toBe(replacement.connectionGeneration);
+    expect(completed.result).toBe(hash({verified:inputs}));
+  } finally {await close();}
 });

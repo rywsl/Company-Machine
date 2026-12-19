@@ -13,6 +13,7 @@ import {
 } from "./execution-model";
 import { checkResult, ExecutionWorker, machineCheckpoint, machineValue, resultLimit, type TaskOperation } from "./execution-worker";
 import { ExecutionObjects, executionChunkSize } from "./execution-transfer";
+import { offlineCapability, offlineLimit } from "./execution-offline";
 import { ExecutionUploads, snapshotSpec, uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 
 export type ExecutionOptions=ExecutionStoreOptions & {blob:BlobProvider;root:string;files?:SnapshotFiles};
@@ -70,8 +71,10 @@ function newProbe(data:Record<string,unknown>):ExecutionSpec {
   const recoveryClass=data.recoveryClass??"checkpointable";
   requireExecution(recoveryClass==="migratable"||recoveryClass==="checkpointable"||recoveryClass==="host_bound");
   const req=requirements(data.requirements??{},"verify");
+  const offlineSeconds=offlineLimit(data.offline);
+  if(offlineSeconds&&!req.capabilities.includes(offlineCapability)) req.capabilities.push(offlineCapability);
   requireExecution(recoveryClass!=="host_bound"||req.hostId);
-  return {taskId:"verify:"+executionId(data.taskId),scope:executionId(data.scope),action:"cas.verify",
+  return {taskId:"verify:"+executionId(data.taskId),scope:executionId(data.scope),action:"cas.verify",...(offlineSeconds&&{offlineSeconds}),
     releaseId:executionId(data.releaseId),inputs:data.inputs.map(digest),recoveryClass,requirements:req,operation:{kind:"verify"}};
 }
 
@@ -316,6 +319,7 @@ export class ExecutionPlane {
         }
         if (group==="resource-bindings") return json({items:await this.ledger.bindings()});
         const taskId=url.searchParams.get("taskId"),resourceId=url.searchParams.get("resourceId"),runId=url.searchParams.get("runId");
+        if(group==="allocations"&&url.searchParams.get("offline")==="true") return json({items:await this.ledger.offlineHistory(executionId(taskId))});
         const tasks=(await this.ledger.tasks(url.searchParams.get("state")??undefined))
           .filter(t=>(!taskId||t.spec.taskId===taskId)&&(!runId||t.spec.runId===runId)
             &&(!resourceId||"execution:"+(t.waitingFor??t.authority?.hostId)===resourceId));
@@ -365,7 +369,12 @@ export class ExecutionPlane {
         return json(task);
       }
       if (group==="allocations"&&!id) {
+        if(input.offline!==undefined) requireExecution((input.operation===undefined||input.operation==="verify")
+          &&(this.remote||input.offline===false),"EXECUTION_OFFLINE_FORBIDDEN","离线计算仅支持远程节点的内置文件核验");
         const spec=input.operation==="snapshot"?snapshotSpec(input):newProbe(input);
+        if(spec.offlineSeconds) requireExecution(spec.requirements.hostId!==this.ledger.localId
+          &&(input.effects===undefined||Array.isArray(input.effects)&&!input.effects.length),
+          "EXECUTION_OFFLINE_FORBIDDEN","离线校验仅支持无外部操作的远程任务");
         for (const key of spec.inputs) requireExecution(await this.options.blob.head(key),"TRANSFER_MISSING","文件不存在");
         await this.ledger.submit(spec);
         await this.tick();
@@ -391,6 +400,10 @@ export class ExecutionPlane {
         if (path==="connect") return json(await this.ledger.connect(await body(request)));
       }
       const owner=await this.identify(request);
+      if(request.method==="PUT"&&path==="offline") {
+        await this.ledger.observeOffline(owner,await body(request));
+        return new Response(null,{status:204});
+      }
       const task=await this.ledger.task(executionId(request.headers.get("x-mao-task")));
       requireExecution(task?.authority&&task.authority.allocationId===request.headers.get("x-mao-allocation"),"NODE_AUTH_INVALID","任务分配无效");
       const authority=task.authority;

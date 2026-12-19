@@ -74,6 +74,7 @@ export type CallerGuard = {
   unitId:string; machineUpdatedAt:string; ownerHash?:string; claimSource?:"unit_run_owners"|"session_id";
 };
 export type ExecutionSpec = {
+  offlineSeconds?:number;
   machineId?:string; runId?:string; unitRunId?:string; callerGuard?:CallerGuard; serviceGrantVersion?:number;
   taskId:string; releaseId:string; scope:string; action:string; inputs:string[];
   recoveryClass:"migratable"|"checkpointable"|"host_bound"; requirements:Requirements;
@@ -89,6 +90,7 @@ export type ExecutionAuthority = Owner & {
   taskId:string; attempt:number; allocationId:string; fencingToken:number; grants:Record<string,number>;
 };
 export type Allocation = {
+  offlineStarted?:boolean;
   cancelRequested?:boolean; hold?:boolean; stopEvidence?:string;
   upload?:{manifest:string;confirmed:number[];sealed?:string};
   spec:ExecutionSpec; state:TaskState; attempt:number; createdAt:number; updatedAt:number;

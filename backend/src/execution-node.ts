@@ -9,6 +9,7 @@ import { capacity, executionId, executionProtocol, executionVersion, frameLimit,
   type Allocation, type Capacity, type ExecutionAuthority, type Owner } from "./execution-model";
 import { serviceCapability, type HostHandlers } from "./host-service";
 import { ExecutionCache } from "./execution-transfer";
+import { offlineCapability, OfflineJournal } from "./execution-offline";
 import { uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 import { ExecutionWorker, resultLimit } from "./execution-worker";
 
@@ -41,6 +42,9 @@ export class ExecutionNode {
   private readonly nodeId=randomUuid();
   private socket?:WebSocket;
   private worker?:ExecutionWorker;
+  private readonly detached=new Set<ExecutionWorker>();
+  private readonly offline:OfflineJournal;
+  private online?:Auth;
   private done?:Promise<void>;
   private stopped=false;
   private readonly cap:Capacity;
@@ -49,8 +53,10 @@ export class ExecutionNode {
     this.endpoint=endpoint(options.address);
     this.root=resolve(options.root);
     this.identityFile=join(this.root,"identity.json");
+    this.offline=new OfflineJournal(this.root);
     this.cache=new ExecutionCache(join(this.root,"cache"),options.cacheBytes);
     this.cap=capacity(options.capability??localCapacity());
+    if(!this.cap.capabilities.includes(offlineCapability)) this.cap.capabilities.push(offlineCapability);
     this.services={...options.services};
     if(!this.services.harness&&existsSync(join(this.root,"harness.json")))
       this.services.harness=async(...args)=>(await import("./remote-harness")).executeRemoteHarness(...args);
@@ -66,8 +72,14 @@ export class ExecutionNode {
     if ((options.files||process.env.MAO_NODE_FILES)&&!this.cap.capabilities.includes("cas.snapshot")) this.cap.capabilities.push("cas.snapshot");
   }
   private async post(path:string,data:unknown) {
-    const response=await fetch(this.endpoint+path,{method:"POST",headers:{"content-type":"application/json"},
-      body:JSON.stringify(data),signal:AbortSignal.timeout(20_000),redirect:"error"});
+    const request=()=>fetch(this.endpoint+path,{method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify(data),signal:AbortSignal.timeout(20_000),redirect:"error",keepalive:false});
+    // A stale pooled connection can reset during a long rolling upgrade. Only
+    // the replaceable challenge may be retried without proving a prior outcome.
+    const response=await request().catch(error=>{
+      if(path==="challenge"&&error?.code==="ECONNRESET") return request();
+      throw error;
+    });
     if (!response.ok) {
       if (response.status>=500||response.status===429) throw closed();
       const data=await response.json().catch(()=>undefined);
@@ -143,6 +155,16 @@ export class ExecutionNode {
       }
     }
   }
+  private flushOffline() {
+    if(!this.online||this.stopped) return;
+    void this.offline.flush(this.online.owner.hostId,async proof=>{
+      const auth=this.online;
+      if(!auth||this.stopped) return false;
+      const response=await fetch(this.endpoint+"offline",{method:"PUT",body:JSON.stringify(proof),redirect:"error",
+        headers:{...hostHeaders(auth),"content-type":"application/json"},signal:AbortSignal.timeout(10_000)});
+      return response.status===204;
+    });
+  }
   async start(upgrade=false) {
     requireExecution(!this.socket&&!this.stopped);
     const auth=await this.authenticate(upgrade);
@@ -166,6 +188,8 @@ export class ExecutionNode {
     const worker=new ExecutionWorker(join(this.root,"work"),{
       service:kind=>{const run=this.services[kind];return run?{root:this.root,run}:undefined;},
       prepareOutput:(authority,bytes)=>this.prepareReceipt(authority,bytes),
+      offline:async proof=>{await this.offline.save(proof);this.flushOffline();},
+      detached:()=>[...this.detached].flatMap(worker=>worker.detached()),
       snapshot:(task,signal)=>uploadSnapshot(task,signal,async(step,bytes)=>{
         const response=await fetch(this.endpoint+"uploads/"+step,{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
           headers:hostHeaders(auth,task.authority)});
@@ -210,7 +234,10 @@ export class ExecutionNode {
           const id=executionId(frame.messageId);
           if (frame.type==="welcome"&&received===1) {
             clearTimeout(opening);
-            heartbeat=setInterval(()=>{void send("heartbeat",{capability:{...this.cap,cache:this.cache.cached()}}).catch(()=>ws.close());},heartbeatMs);
+            if(!upgrade) {this.online=auth;this.flushOffline();}
+            heartbeat=setInterval(()=>{
+              void send("heartbeat",{capability:{...this.cap,cache:this.cache.cached()}}).then(()=>this.flushOffline()).catch(()=>ws.close());
+            },heartbeatMs);
             resolve(auth.owner);
           } else if (frame.type==="task.offer") {
             const task=frame.payload as Allocation;
@@ -231,12 +258,18 @@ export class ExecutionNode {
         } catch {ws.close(1008,"invalid control frame");}
       };
       ws.onerror=()=>{reject(closed());ws.close();};
-      ws.onclose=()=>{
+      ws.onclose=event=>{
         clearTimeout(opening);clearInterval(heartbeat);
+        if(this.online===auth) this.online=undefined;
+        const closing=this.stopped||event.code===1000||event.code===1008?worker.close():worker.disconnect();
+        if(worker.detached().length) {
+          this.detached.add(worker);
+          void worker.idle().finally(()=>this.detached.delete(worker));
+        }
         for (const {timer,reject} of pending.values()) {clearTimeout(timer);reject(closed());}
         pending.clear();
         reject(closed());
-        void worker.close().finally(()=>{
+        void closing.finally(()=>{
           if(this.socket===ws) this.socket=undefined;
           disconnected();
         });
@@ -264,7 +297,7 @@ export class ExecutionNode {
   async close() {
     this.stopped=true;
     this.socket?.close(1000,"shutdown");
-    await this.worker?.close();
+    await Promise.allSettled([this.worker?.close(),...[...this.detached].map(worker=>worker.close())]);
     await this.done;
   }
 }

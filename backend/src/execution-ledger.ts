@@ -5,6 +5,7 @@ import type { AsyncStateDatabase as DB } from "./state-database";
 import { insertIgnore, upsert } from "./sql";
 import { dbNow, writeTransaction } from "./management-command";
 import { hostCaller } from "./host-service";
+import { checkOffline, offlineProof } from "./execution-offline";
 import { decodePinnedMachine } from "./production-lineage";
 import {
   assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
@@ -182,6 +183,7 @@ export class ExecutionLedger {
       "CREATE TABLE IF NOT EXISTS execution_invites(digest VARCHAR(80) PRIMARY KEY,expires_at BIGINT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_tasks(task_id VARCHAR(192) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,state VARCHAR(32) NOT NULL,body TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_allocations(allocation_id VARCHAR(64) PRIMARY KEY,task_id VARCHAR(192) NOT NULL,body TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS execution_offline_evidence(allocation_id VARCHAR(64) PRIMARY KEY,task_id VARCHAR(192) NOT NULL,body TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS execution_bindings(resource_id VARCHAR(200) PRIMARY KEY,host_id VARCHAR(160) NOT NULL,body TEXT NOT NULL)",
     ];
     const create=async(tx:DB)=>{for(const sql of schema)await tx.exec(sql);};
@@ -474,6 +476,7 @@ export class ExecutionLedger {
     return (await this.options.db.query<Row>("SELECT body FROM execution_bindings ORDER BY resource_id").all()).map(parsed<Binding>);
   }
   async submit(spec:ExecutionSpec) {
+    if(spec.offlineSeconds!==undefined) checkOffline(spec);
     const body=JSON.stringify(spec);
     requireExecution(Buffer.byteLength(body)<32_768);
     return this.write(async tx=>{
@@ -584,7 +587,7 @@ export class ExecutionLedger {
           grants:grantVersions(task.spec,grants)};
         task.attempt++;task.authority=authority;task.devices=match.devices;
         task.state="allocated";task.expiresAt=tx.now+leaseMs;
-        delete task.reason;delete task.waitingFor;delete task.priorityUntil;delete task.result;delete task.provisionalReceipt;
+        delete task.reason;delete task.waitingFor;delete task.priorityUntil;delete task.result;delete task.provisionalReceipt;delete task.offlineStarted;
         await saveTask(tx,task);
         return {task};
       });
@@ -698,6 +701,7 @@ export class ExecutionLedger {
           authorize(task.checkpoint.status==="adopted"&&task.checkpoint.adoptedBy===authority.allocationId);
           assertMachineCheckpoint(task,(await lockHost(tx,authority.hostId)).host,await readGrants(tx.db,authority.hostId));
         }
+        if(task.spec.offlineSeconds!==undefined) {checkOffline(task.spec);task.offlineStarted=true;}
         task.state="running";
       } else if (event==="commit") {
         authorize(["running","pausing","committing"].includes(state));
@@ -794,6 +798,31 @@ export class ExecutionLedger {
       cp.status="adopted";cp.adoptedBy=authority.allocationId;
       await saveTask(tx,task);
       return task;
+    });
+  }
+  async offlineHistory(taskId:string) {
+    return (await this.options.db.query<Row>("SELECT body FROM execution_offline_evidence WHERE task_id=? ORDER BY allocation_id")
+      .all(taskId)).map(row=>JSON.parse(row.body));
+  }
+  async observeOffline(owner:Owner,input:Record<string,unknown>) {
+    const allocationId=executionId(input.allocationId),taskId=executionId(input.taskId);
+    return this.write(async tx=>{
+      const current=await this.owned(tx,owner);
+      authorize(!current.host.local&&owner.hostId===input.hostId);
+      const row=await tx.db.query<Row>("SELECT body FROM execution_allocations WHERE allocation_id=? AND task_id=?"
+        +(tx.db.dialect==="sqlite"?"":" FOR UPDATE")).get(allocationId,taskId);
+      authorize(row);
+      const original=parsed<Allocation>(row),old=original.authority;
+      authorize(old&&old.allocationId===allocationId&&old.taskId===taskId&&old.hostId===owner.hostId&&old.grantVersion===owner.grantVersion
+        &&old.authorityEpoch===tx.epoch&&old.connectionGeneration<owner.connectionGeneration&&!original.cancelRequested
+        &&!assigned.includes(original.state));
+      const proof=offlineProof(original,input.elapsedMs as number);
+      authorize(hash(input)===hash(proof));
+      const prior=await tx.db.query<Row>("SELECT body FROM execution_offline_evidence WHERE allocation_id=?").get(allocationId);
+      if(prior) {authorize(hash(JSON.parse(prior.body).proof)===hash(proof));return;}
+      // Historical observation only. Never stage a result, renew an allocation or advance a task.
+      await tx.db.query("INSERT INTO execution_offline_evidence(allocation_id,task_id,body) VALUES (?,?,?)")
+        .run(allocationId,taskId,JSON.stringify({proof,receivedAt:tx.now}));
     });
   }
   async observeReceipt(owner:Owner,taskId:string,allocationId:string,id:string) {

@@ -179,3 +179,21 @@ export default function run({ input, resume }) {
 该节点仅使用其身份目录下 `browser/` 中已有的专用 MAO 档案。不要把个人 Chrome 目录、正在由其他进程使用的档案或任何密钥写入配置。检查会使用本机 Chrome 打开指定页面，按需准备浏览器驱动。请仅选择打开即只读的页面。网址不能带查询参数、片段或登录信息。标记使用单个元素 ID 和精确的可见文字。检查时不执行登录或交互操作。
 
 登记后启动节点，在管理端为同一资源建立 `kind` 为 `browser`、`action` 为 `browser.check` 的限时授权。向 `POST /api/v1/resource-bindings/browser:shop/check` 提交 `{"scope":"studio","requestId":"check-01","expectedVersion":1}`，请按实际绑定填写版本。使用新的请求 ID 发起新的检查。结果仅含 `state`。标记匹配为 `verified`，缺少本机账号档案为 `missing`，页面跳转、遇到验证、标记不符或浏览器不可用时为 `unknown`。这项检查无法证明账号具备特定业务操作权限。
+
+## 限时离线核验
+
+此选项默认关闭，仅适用于远程执行节点上的内置文件摘要核验。向 `POST /api/v1/allocations` 提交核验任务时，设置 `offline` 为 `true` 表示允许意外断连后继续核验至多 30 分钟。也可像下面这样指定更短的时间。请将示例输入替换为管理端已存在的文件摘要。
+
+```json
+{
+  "taskId": "check-01",
+  "scope": "studio",
+  "releaseId": "release-01",
+  "offline": { "seconds": 90 },
+  "inputs": ["sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]
+}
+```
+
+节点须先取得全部输入并收到管理端的开始确认。离线期间只读取已经准备好的缓存。带有 GPU、资源绑定、外部操作或可执行程序的任务不能使用此选项。显式停止节点、撤销连接或超时会终止继续计算。
+
+重连后可以通过 `GET /api/v1/allocations?taskId=verify:check-01&offline=true` 查看已核验的历史证据。收到管理端确认前，节点保留本机 `offline-evidence` 目录中的待确认文件。离线证据不会完成任务。原分配过期后，调度器可以另行分配核验工作，正式结果以持有新授权的节点提交为准。

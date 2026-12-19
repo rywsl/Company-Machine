@@ -12,6 +12,9 @@
 - 实现：`backend/src/execution-plane.ts#ExecutionPlane`
 - 实现：`backend/src/execution-node.ts#ExecutionNode`
 - 实现：`backend/src/execution-worker.ts#ExecutionWorker`
+- 实现：`backend/src/execution-offline.ts#OfflineWindow`
+- 实现：`backend/src/execution-offline.ts#OfflineJournal`
+- 实现：`backend/src/execution-offline.ts#checkOffline`
 - 实现：`backend/src/host-service.ts#invokeBoundService`
 - 实现：`backend/src/host-service.ts#delegatedHarness`
 - 实现：`backend/src/host-service.ts#hostCaller`
@@ -69,11 +72,18 @@
 
 21. `POST /api/v1/resource-bindings/{resourceId}/check` 只接受管理员提供的业务范围、授权版本和请求号。Git 和浏览器的检查目标由节点本机登记。控制面不传账户凭据或任意命令，仅接收分支 OID 或固定的健康检查结果。专用厂长对话另外校验当前业务、会话、轮次和领取摘要，禁止转发管理令牌。旧凭据、旧版本或服务退出后禁止自动改用其他节点。远程请求和回执仍由 CAS 校验，控制状态复用同一任务和分配事务。仅通过身份、任务和对象核验后，节点大文件首次建清单和封存允许延长请求处理时间。
 
+22. 离线计算默认关闭。仅远程节点的内置 `cas.verify` 核验可以通过 `offline: true` 显式申请 1,800 秒，或通过 `offline: {seconds: N}` 指定 1 至 1,800 秒的整数。不得绑定账号、目录、其他资源、GPU、脚本、额外能力或外部操作。仅在全部输入已经取得、缓存被固定且管理端已确认开始后，意外断连才允许节点限时继续读取本机缓存。管理撤销、正常退出和手动取消仍停止核验。断线任务不续租、不访问外部目标、不派单、不提交结果。节点重连不等待离线核验完成。
+
+23. 离线核验完成后，节点以受限权限将摘要证明原子写入本机 `offline-evidence` 目录。重连后通过 `PUT /api/node/v1/offline` 交回证明，重新验证主机、权威代次、授权代次、原分配、执行规格、输入、结果摘要和时间额度。仅在 `execution_offline_evidence` 中按原分配幂等记录历史。管理端使用 `GET /api/v1/allocations?taskId=verify:ID&offline=true` 查看历史。即使历史证明正确，也必须由持有有效领取权的任务完成正式提交。升级重连期间只有一次性挑战可在连接重置后立即重取。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/execution-plane.test.ts#offline verification requires an explicit bounded grant and excludes scripts, devices and account bindings`
+- 验收：`backend/tests/execution-plane.test.ts#a disconnected pure verification journals local evidence and only the new owner may complete after reconnect`
 
 - 验收：`backend/tests/execution-plane.test.ts#host checks use local approved targets and return only validated Git or browser evidence`
 - 验收：`backend/tests/execution-plane.test.ts#a delegated Foreman turn follows its original host and claim through the outbound worker protocol`
