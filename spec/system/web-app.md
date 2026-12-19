@@ -286,6 +286,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 同步与异步 HTTP 入口保持错误状态码及原始 JSON。已登记的固定错误在错误码、字段、原始文本均匹配时返回 `X-MAO-Message-Key`。Web 客户端再次核对响应体和消息键，仅在匹配时展示译文。未知消息、未带标识的第三方诊断、原始错误码和成功响应保持原样。相同错误码可以对应不同原因。
 
+工位脚本版本竞争、生产图读取要求、架构管理限制、图草案过期以及发布依赖无法恢复时，两个入口使用同一套九语提示。发布错误仅匹配已登记的具体错误码及原文。冲突案件、候选标识和其他诊断字段保持原值。
+
 - 无效图范围、缺少生产单元标识、目标不存在、越权或过期版本应返回对应错误。保留可修正的输入，重新读取相关事实。禁止用示例数据覆盖加载失败的真实页面。
 - 首次读取或切换范围失败时保留独立错误状态和「重新加载」入口，发起新请求后才再次显示读取中。后台刷新失败保留已加载内容。事件流遇到 408、429 或临时网络中断可退避重试。其他 4xx 导致当前订阅停止，需处理身份、范围或请求错误。
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
@@ -315,6 +317,7 @@ Web 回归 `frontend/tests/foreman-draft.test.ts` 的 `named drafts and late str
 - 验收：`backend/tests/api-messages.test.ts#both HTTP servers retain diagnostic payloads and signal localized errors`
 - 验收：`backend/tests/api-messages.test.ts#known failures use exact message variants without scanning successful or untrusted data`
 - 验收：`backend/tests/api-messages.test.ts#static HTTP errors have complete localized messages in all nine languages`
+- 验收：`backend/tests/api-messages.test.ts#release and concurrency responses retain diagnostic IDs and localize all nine variants`
 工位侧栏按当前生效指针区分技能，另列每个可见 Operator 最近十个未生效版本的标识、名称与时间，不能将尚未启用的试用版当作已生效或传回技能内容。
 
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench fits the full Chrome frame without stretching or resizing its backing pixels`
