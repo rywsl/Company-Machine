@@ -1,5 +1,5 @@
 id: operator.pinned
-version: 2
+version: 3
 metadata:
   role: operator
   name: "固定版本清单"
@@ -16,7 +16,7 @@ activation:
 dependencies:
   prompts: []
   skills: ["mao-operator"]
-  capabilities: []
+  capabilities: [operator.skill.read, operator.skill.save]
   context: ["manifest"]
   code:
     - path: backend/src/operator-skills.ts
@@ -24,6 +24,8 @@ dependencies:
       purpose: "提示工位读取确定的版本。"
 content:
   zh-CN: |-
-    请读取 {{manifest}} 中的固定版本。逐项核对适用范围、输入、权限和执行分工，仅复用匹配的版本。网站分析中，如旧版本会隐藏讨论、按排名拒绝或替 Operator 决定选读范围，则该版本不适用。
+    实际生产时，开始探索前先读 $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}}。核对适用范围、输入、权限和执行分工，仅复用匹配的版本。choose 下也优先使用只读辅助脚本，用小样核验后继续选读，保留 Operator 的复核和归纳职责。只读辅助脚本无需接管交付。会隐藏讨论、按排名拒绝或替 Operator 决定选读范围的版本不适用。
+    匹配版本带有 repair 时，先读挂载的说明和 repair.files 所列源码。不要执行损坏的版本。检查源码换行是否重复转义，保留合法字符串转义，离线核验修正结果。用原 key 和完整文件集调用 operator.skill.save 另存新版本。保存回执不能证明试用通过。
   en-US: |-
-    Read the pinned versions in {{manifest}}. Check applicability, inputs, grants and execution roles before reuse. For site analysis a version that hides discussions, rejects by rank or dictates what the Operator can read is unsuitable.
+    For production read $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}} before exploring. Check applicability, inputs, grants and execution roles before reuse. Even in choose, reuse matching read-only helpers first and check a small sample. Keep selection, review and synthesis with the Operator. Read-only helpers need no delivery handoff. Exclude versions that hide discussions, reject by rank or dictate what the Operator can read.
+    If a matching version has repair, read its mounted instructions and the sources in repair.files. Do not run the broken version. Check for double-encoded line breaks, preserve valid string escapes and verify the fix offline. Use operator.skill.save with the same key and all files to save a new version. A save receipt does not verify a trial.

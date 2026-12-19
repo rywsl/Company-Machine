@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,7 @@ import { request } from "../src/legacy/factoryctl";
 import { createMaterialFileStage } from "../src/material-files";
 import { operatorSkillManifest, OperatorSkills, readOperatorSkillHistory } from "../src/operator-skills";
 import { openOperatorMailbox, writePlatformContract } from "../src/platform-contract";
+import { operatorContract } from "../src/prompt-composition";
 import { LocalBlobProvider } from "../src/providers";
 
 test("an Operator writes independent skills, verifies Bun use on real business outputs, and offers a scoped copy", async () => {
@@ -279,6 +281,106 @@ test("a draft with a confirmed delivery defect is skipped but an external interr
     await finish(next, false);
     expect(await skills.select(run("trial"), false)).toMatchObject([{ trial: true, version: { id: corrected } }]);
   } finally { close(); }
+});
+
+test("skill save rejects double-encoded programs with localized repair advice and preserves valid escapes", async () => {
+  const { skills, run, close } = programFixture();
+  try {
+    const source = run("source");
+    const save = (op: string, args: Record<string, unknown>) => skills.mailbox(source, op, args, async () => {}, value => value);
+    const skill = { key: "extract", summary: "Extract a row", applicability: "Table" };
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const mailbox = openOperatorMailbox(undefined, undefined, undefined, save, undefined, locale);
+      try {
+        for (const path of ["extract.ts", "extract.js", "extract.mjs"]) {
+          const receipt = await request("operator.skill.save", { ...skill, files: [{ path, content: "const data = {\\nx: 2\\n}" }] },
+            { ctl: mailbox.root, pollIntervalMs: 10, timeoutMs: 3000 });
+          expect(receipt).toMatchObject({ ok: false, error: { code: "OPERATOR_SKILL_SYNTAX_INVALID" } });
+          expect(receipt.error?.message).toContain(locale === "zh-CN" ? "重复转义" : "double-encoded");
+          expect(receipt.error?.message).toContain("operator.skill.save");
+        }
+        const prompt = operatorContract(locale, { mode: "production", mailbox: true, machines: true, skills: true,
+          pinned: true, trial: true, feedback: false, resuming: false, execution: { nextAction: "choose" } });
+        expect(prompt).toContain("$MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json");
+        expect(prompt).toContain("repair.files");
+        expect(prompt).toContain(locale === "zh-CN" ? "只读辅助脚本" : "read-only helper");
+      } finally { await mailbox.stop(); mailbox.remove(); }
+    }
+    expect((await skills.list(source)).versions).toEqual([]);
+    const files = [{ path: "extract.ts", content: 'throw Error("do\\nnot\\nexecute")' },
+      { path: "rules.mjs", content: 'export const lines = /\\n.+\\n/' }, { path: "SKILL.md", content: "A\\nB\\nC" }];
+    const saved = await save("operator.skill.save", { ...skill, files }) as { versionId: string };
+    for (const file of files) expect((await skills.read(source, saved.versionId, file.path)).content).toBe(file.content);
+  } finally { close(); }
+});
+
+test("a read-only helper can earn promotion through the mounted Bun entry but its tests cannot", async () => {
+  const { skills, store, run, root, close } = programFixture();
+  try {
+    const source = run("source");
+    const { versionId } = await skills.mailbox(source, "operator.skill.save", {
+      key: "extract", summary: "Read rows", applicability: "Table",
+      files: [{ path: "extract.ts", content: 'console.log("row")' }, { path: "extract.test.ts", content: 'console.log("test")' }],
+    }, async () => {}, value => value) as { versionId: string };
+    for (const name of ["extract.test.ts", "extract.ts"]) {
+      const trial = run(name);
+      const selected = await skills.select(trial, false);
+      const stage = join(root, name);
+      await skills.stage(stage, selected, false);
+      expect((await skills.scriptBundle(trial, versionId)).entry).toBe("extract.ts");
+      const entry = join(stage, "operator-skills", "extract", name);
+      const child = Bun.spawn([process.execPath, "--no-env-file", entry], { stdout: "pipe" });
+      expect(await child.exited).toBe(0);
+      await skills.observe(trial, selected, { type: "tool.finished", raw: { type: "item.completed",
+        item: { type: "command_execution", command: 'bun "' + entry + '"', exit_code: 0 } } }, stage);
+      store.db.query("UPDATE unit_runs SET status='completed',outputs='[1]',accepted_output_contract='accepted' WHERE id=?").run(trial.unitRunId);
+      await skills.finish(trial);
+      expect((await skills.list(trial)).heads[0].versionId).toBe(name === "extract.ts" ? versionId : null);
+    }
+  } finally { close(); }
+});
+
+test("legacy malformed scripts are mounted for repair once and cannot be promoted by another entry", async () => {
+  for (const used of [true, false]) {
+    const { skills, store, run, save, root, close } = programFixture();
+    try {
+      const source = run("source");
+      const key = "report";
+      const { unitId, businessSystemId } = source;
+      const broken = "const data = {\\nx: 2\\n}";
+      const files = [];
+      for (const [path, content] of [["main.ts", "console.log(1)"], ["lib/value.ts", broken]]) {
+        const bytes = new TextEncoder().encode(content);
+        files.push({ path, size: bytes.length, digest: await skills.blob.put(bytes) });
+      }
+      const document = { summary: "Compute", applicability: "Tables", files };
+      const id = "sha256:" + createHash("sha256").update(JSON.stringify({ businessSystemId, unitId, key, document })).digest("hex");
+      store.db.query("INSERT INTO operator_skill_heads(unit_id,skill_key) VALUES(?,?)").run(unitId, key);
+      store.db.query("INSERT INTO operator_skill_versions(id,business_system_id,unit_id,skill_key,document,base_generation,executable,source_run_id,source_unit_run_id,source_attempt,created_at) VALUES(?,?,?,?,?,0,1,?,?,1,?)")
+        .run(id, businessSystemId, unitId, key, JSON.stringify(document), source.runId, source.unitRunId, store.timestamp());
+      const trial = run("trial");
+      const selected = await skills.select(trial, false);
+      await skills.stage(root, selected, false);
+      expect(JSON.parse(readFileSync(join(root, operatorSkillManifest), "utf8")).skills).toMatchObject([{
+        versionId: id, repair: { code: "OPERATOR_SKILL_SYNTAX_INVALID", action: "operator.skill.save", files: ["lib/value.ts"] },
+      }]);
+      expect(readFileSync(join(root, "operator-skills", key, "lib", "value.ts"), "utf8")).toBe(broken);
+      await expect(skills.scriptBundle(trial, id)).rejects.toThrow("OPERATOR_SKILL_SYNTAX_INVALID");
+      if (used) await skills.observe(trial, selected, { type: "tool.finished", raw: { type: "item.completed",
+        item: { type: "command_execution", command: "bun /platform/operator-skills/report/main.ts", exit_code: 0 } } }, "/platform");
+      store.db.query("UPDATE unit_runs SET status='completed',outputs='[1]',accepted_output_contract='accepted' WHERE id=?").run(trial.unitRunId);
+      await skills.finish(trial);
+      const listing = await skills.list(trial);
+      expect(listing.heads[0].versionId).toBeNull();
+      expect(listing.versions[0].trial?.outcome).toBe("unverified");
+      expect(listing.versions[0].trial?.evidence?.success).toBe(used ? true : undefined);
+      const repair = run("repair");
+      expect(await skills.select(repair, false)).toEqual([]);
+      const corrected = await save(repair, 2);
+      expect(await skills.select(run("verify"), true)).toMatchObject([{ trial: true, version: { id: corrected } }]);
+      expect((await skills.read(source, id, "lib/value.ts")).content).toBe(broken);
+    } finally { close(); }
+  }
 });
 
 test("Operator methodology and script receipts support event-driven handoff", async () => {

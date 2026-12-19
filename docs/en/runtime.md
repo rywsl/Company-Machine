@@ -31,6 +31,8 @@ The managed DeepSeek adapter runs optional PTC programs in a separate Bun proces
 
 The built-in browser has separate settings and always runs on the MAO host. The workbench, research sessions and browser Machines share this browser. MAO reuses local Chrome or Chromium with isolated profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. Otherwise MAO can install Chrome for Testing independently. `MAO_CHROME_CFT_VERSION` selects the download version. Check package availability, OS libraries and sandbox support on Linux.
 
+MAO periodically checks open Operator tabs without refreshing pages or extending sign-in. In `browser.session.list`, `health` reports a fresh check and `lastCheck` shows the most recent background result. A reachable page can still require sign-in. When `recoverable=true`, call `browser.session.observe` with the existing `sessionId` to reopen the registered entry in the same dedicated account. Request a new authorization only when sign-in or renewed confirmation is required. Save progress and stop if the site restricts access.
+
 For Podman, use these commands to create the first default VM on Windows or macOS. Start an existing VM with `podman machine start` when needed. On Linux check rootless Podman directly. Set `MAO_PODMAN_EXECUTABLE` if the service cannot find the executable.
 
 ```bash
@@ -130,6 +132,10 @@ Subscriptions to `delivery.completed` and `delivery.failed` forward a single lev
 [Guides](README.md) · [Archives and backups](business-archives.md) · [Business data resources in Chinese](../zh-CN/business-data-resources.md)
 
 ## Reusing Operator programs
+
+Before production the Operator checks the mounted skills and their grants. A task that requires judgment can still reuse a matching read-only extraction script. The Operator selects and reviews the material and draws conclusions. Running a test file alone cannot verify production use.
+
+If a save or launch returns `OPERATOR_SKILL_SYNTAX_INVALID`, check whether the source contains literal `\n` sequences in place of line breaks. Preserve valid escapes inside strings. For a historical version, `repair.files` in `operator-skills.json` lists the files to check. The Operator tests the correction offline and saves a new version with the same key and all files. The original files stay unchanged.
 
 An Operator can save its procedure, entry point and supporting files as a private skill. A draft can run in the current attempt. Promotion requires an independent successful trial and accepted Machine output. Native programs run with the host user's permissions. Container programs run with authorized mounts.
 

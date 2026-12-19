@@ -94,15 +94,20 @@ export interface OperatorMailbox {
 // Consult only the invoking Operator's grant-filtered sessions. A matching name alone
 // must never carry an account to a different site.
 async function reusableLogin(machines: (op:string,args:Record<string,unknown>,id:string)=>Promise<unknown>,
-  id:string, name:string, origin:string) {
+  id:string, name:string, origin:string, reauthorize = false) {
   let after = "";
   try {
     for (;;) {
       const page = await machines("browser.session.list", {after}, id) as {
-        items: {id:string;name:string;origin:string}[]; nextCursor?:string | null;
+        items: {id:string;name:string;origin:string;recoverable?:boolean;health?:{state:string}}[]; nextCursor?:string | null;
       };
       const match = page.items.find(item => item.name === name && item.origin === origin);
-      if (match) return match.id;
+      if (match) {
+        // A missing dedicated slot or a sleeping browser calls for observation, not another login card.
+        // A reachable tab can still be showing a real sign-in form, so honor explicit reauthorization there.
+        if (reauthorize && !match.recoverable && !["dormant","unknown","verified"].includes(match.health?.state ?? "")) return;
+        return match.id;
+      }
       if (!page.nextCursor || page.nextCursor <= after) return;
       after = page.nextCursor;
     }
@@ -130,8 +135,9 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
           return { id, ok: true, result: await skills(op, args), error: null };
         } catch (error) {
           const code = error instanceof Error && /^OPERATOR_SKILL_[A-Z_]+$/.test(error.message) ? error.message : "OPERATOR_SKILL_UNAVAILABLE";
+          const files = code === "OPERATOR_SKILL_FILES_INVALID" || code === "OPERATOR_SKILL_SYNTAX_INVALID";
           return { id, ok: false, result: null, error: { code, message: renderPrompt(
-            code === "OPERATOR_SKILL_FILES_INVALID" ? "capability.error-skill-files" : "capability.error-skill", locale) } };
+            files ? "capability.error-skill-files" : "capability.error-skill", locale) } };
         }
       }
       if (active && tools && (op === "tool.list" || op === "tool.html.print")) {
@@ -153,7 +159,8 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
           return { id, ok: true, result: await machines(op, args, id, vision), error: null };
         } catch (error) {
           if (op.startsWith("operator.script.") && error instanceof Error && /^OPERATOR_SKILL_[A-Z_]+$/.test(error.message)) {
-            return { id, ok: false, result: null, error: { code: error.message, message: renderPrompt("capability.error-skill-entry", locale) } };
+            const feedback = error.message === "OPERATOR_SKILL_SYNTAX_INVALID" ? "capability.error-skill-files" : "capability.error-skill-entry";
+            return { id, ok: false, result: null, error: { code: error.message, message: renderPrompt(feedback, locale) } };
           }
           if (!(error instanceof FactoryError)) throw error;
           const hint = error.detail.resumeAt;
@@ -165,8 +172,8 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
       try {
         if (op === operatorLoginOperation && machines) {
           const login = operatorLoginArguments(args);
-          if (!login.reauthorize && !login.machineId) {
-            const session = await reusableLogin(machines, id, login.name, new URL(login.entry).origin);
+          if (!login.machineId) {
+            const session = await reusableLogin(machines, id, login.name, new URL(login.entry).origin, login.reauthorize);
             if (session) return { id, ok:true, result:{ status:"available", sessionId:session }, error:null };
           }
         }

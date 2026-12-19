@@ -97,6 +97,8 @@ Qwen Code 厂长可使用本配置保存的 API Key。默认通过 `OPENAI_API_K
 
 网站要求登录时，Operator 先检查当前工位可用的同站会话。没有可用会话时，通过 `browser.authorization.request` 发起网页登录，平台直接显示「浏览器授权」卡。请核对站点和用途，在卡片里打开 MAO 浏览器或桌面 Chrome，在网站上完成扫码并确认登录。不要把登录凭据发到对话框。工位可从原标签页继续，其他资源仍缺失时会继续等待。已暂停的业务须手动恢复。
 
+浏览器启用后，MAO 定期只读检查已打开的工位授权页面，不会刷新网站或延长登录期限。`browser.session.list` 的 `health` 显示本次检查，`lastCheck` 显示最近一次后台检查。页面可达仍需核对登录状态。工位专属账号的原标签丢失且 `recoverable=true` 时，用原 `sessionId` 执行 `browser.session.observe`，平台会在同一账号中重新打开已登记的入口。仅在页面确实要求登录或授权范围需要重新确认时申请授权。遇到站点限制时保留进度并停止。
+
 申请示例为 `{"name":"SEARCH_BROWSER","entry":"https://example.org/login","purpose":"读取搜索结果"}`。请将地址替换为实际站点的 HTTPS 登录页，移除查询参数和片段。授权后，会话单步和批量填写使用 `{"type":"fill","selector":"#search","text":"示例"}`，也兼容 `value`。Machine 配方使用 `input` 指定输入字段名。邮箱返回 `available` 时使用返回的 `sessionId` 继续操作。该会话仍提示登录时，带上 `reauthorize: true` 和新 `requestId` 重新申请。若还需绑定特定 Machine，请附上 `machineId`。工位技能支持根目录 `SKILL.md`，同一目录中的文件名不能仅靠大小写区分。
 
 普通资源申请会在厂长本轮结束时核对绑定。若申请仍未解决，请核对申请中的资源名、工位与授权状态，再重试原待办。运行启动时已确定交付用的主 Machine。若已换成新 ID，需按新架构重建运行，使用旧名称绑定新 Machine 无法恢复原任务。
@@ -189,6 +191,10 @@ Operator 的 `question` 默认等待厂长处理。仅通知时请显式设置 `
 [指南目录](README.md) · [备份与归档](business-archives.md) · [业务数据资源](business-data-resources.md)
 
 ## Operator 如何复用工作程序
+
+开始生产时，Operator 先核对已挂载技能的适用范围和授权。需要人工式判断的任务也可以优先复用只读提取脚本，由 Operator 选读、复核和归纳。仅运行测试文件不能验证生产流程。
+
+若保存或启动时报 `OPERATOR_SKILL_SYNTAX_INVALID`，请检查脚本是否把整份源码的换行重复转义成了字面量 `\n`。保留字符串中的合法转义。历史版本的 `operator-skills.json` 会在 `repair.files` 列出要检查的文件。工位离线验证后，使用原 key 和完整文件集保存新版本。原文件保持不变。
 
 工位可把可重复的操作及其适用条件保存为私有技能。首次执行可以直接使用本轮草稿。后续独立运行试用并通过业务验收后，工位才会把它作为稳定版本复用。纯文字经验也可以保留。本机执行程序具有当前宿主用户的权限。容器执行程序使用独立的运行环境和授权挂载。
 

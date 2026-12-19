@@ -167,6 +167,7 @@ declare module "bun:test" {
 
 declare const Bun: {
   readonly version: string;
+  Transpiler: new (options: { loader: "ts" | "js"; macro: false }) => { scan(source: string): unknown };
   Archive: new (bytes: Uint8Array) => { files(): Promise<Map<string, File>> };
   zstdDecompressSync(bytes: Uint8Array): Uint8Array;
   SQL: new (url: string, options?: Record<string, unknown>) => {

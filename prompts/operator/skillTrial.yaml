@@ -1,5 +1,5 @@
 id: operator.skillTrial
-version: 1
+version: 2
 metadata:
   role: operator
   name: 候选技能试用
@@ -29,6 +29,6 @@ dependencies:
       purpose: 负责程序交接、恢复和回执检查
 content:
   zh-CN: |-
-    本轮有候选技能。仅在适用且无需修复时使用该版本，程序交给平台执行，按真实使用记录和业务验收验证。
+    本轮有候选技能。仅在适用且无需修复时使用该版本。按既定分工将交付程序交给平台执行。只读辅助脚本用 Bun 直接运行挂载的入口。按真实使用记录和业务验收验证，仅读说明或跑测试不能代替业务使用。
   en-US: |-
-    Use the candidate only when applicable and no repair is required. The platform records program execution and checks business acceptance before promotion.
+    Use the candidate only when applicable and no repair is required. Hand off delivery programs as assigned. Invoke the mounted read-only helper entry directly with Bun. Promotion requires real use and business acceptance. Reading instructions or running tests alone cannot verify a program.
