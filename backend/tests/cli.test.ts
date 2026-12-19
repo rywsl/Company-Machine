@@ -14,11 +14,13 @@ import { tailEvents } from "../src/legacy/events";
 import { createAsyncStorageProviders, closeAsyncStorage } from "../src/storage-factory";
 import { openAsyncBusinessStore } from "../src/async-db";
 
-async function capture(run: () => Promise<number>): Promise<{ code: number; output: string[]; errors: string[] }> {
+async function capture(run: () => Promise<number>, locale?: Locale): Promise<{ code: number; output: string[]; errors: string[] }> {
   const output: string[] = [];
   const errors: string[] = [];
   const log = console.log;
   const error = console.error;
+  const previous = process.env.MAO_LOCALE;
+  if (locale) process.env.MAO_LOCALE = locale;
   console.log = (...values: unknown[]) => output.push(values.join(" "));
   console.error = (...values: unknown[]) => errors.push(values.join(" "));
   try {
@@ -26,6 +28,10 @@ async function capture(run: () => Promise<number>): Promise<{ code: number; outp
   } finally {
     console.log = log;
     console.error = error;
+    if (locale) {
+      if (previous === undefined) delete process.env.MAO_LOCALE;
+      else process.env.MAO_LOCALE = previous;
+    }
   }
 }
 
@@ -121,7 +127,7 @@ test("production remote business CLI refuses the synchronous SQL path", async ()
     expect(result.code).toBe(4);
     expect(result.errors[0]).toContain("MAO_ASYNC_SQL=1");
     process.env.MAO_ASYNC_SQL = "1";
-    const remoteControl = await capture(() => main(["business", "units", "system"]));
+    const remoteControl = await capture(() => main(["business", "units", "system"]), "en-US");
     expect(remoteControl.code).toBe(4);
     expect(remoteControl.errors[0]).toContain("async HTTP control plane");
   } finally {
@@ -272,7 +278,7 @@ describe("Bun factory CLI", () => {
     process.env.FACTORY_ROOT = root;
     try {
       for (const command of ["artifact", "conversion"]) {
-        const rejected = await capture(() => main(["business", command, "fixture"]));
+        const rejected = await capture(() => main(["business", command, "fixture"]), "en-US");
         expect(rejected.code).toBe(2);
         expect(rejected.errors[0]).toContain("produced by Machine tools");
       }
@@ -286,8 +292,8 @@ describe("Bun factory CLI", () => {
   });
 
   test("returns stable usage errors instead of exiting during import", async () => {
-    const unknown = await capture(() => main(["missing"]));
-    const missingSource = await capture(() => main(["project", "intake"]));
+    const unknown = await capture(() => main(["missing"]), "en-US");
+    const missingSource = await capture(() => main(["project", "intake"]), "en-US");
     expect(unknown.code).toBe(2);
     expect(unknown.errors[0]).toContain("unknown factory command");
     expect(missingSource.code).toBe(2);
