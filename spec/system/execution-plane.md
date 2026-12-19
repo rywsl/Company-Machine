@@ -18,6 +18,7 @@
 - 实现：`backend/src/execution-model.ts#allocationFits`
 - 实现：`backend/src/execution-model.ts#scopeMatches`
 - 实现：`backend/src/execution-ledger.ts#recheckOffers`
+- 实现：`backend/src/execution-ledger.ts#declined`
 - 实现：`backend/src/execution-model.ts#requirements`
 - 实现：`backend/src/execution-model.ts#configuredCapacity`
 - 实现：`backend/src/execution-model.ts#approveReservation`
@@ -75,7 +76,7 @@
 2. 按平台、架构、能力、资源绑定以及 GPU、CPU、内存要求过滤，按不重复的输入对象命中比例、CPU 和内存可用比例的较低值、节点相对速度、运行包就绪及网络传输成本分别赋予 30、25、20、15、10 分。Machine 的首个输入是冻结程序。内容热缓存不扣下载成本，远程目录快照单独计算上传。主机行锁内重读分配与授权，避免超额分配。原生 CPU 和内存是调度预算；硬性资源限制另需操作系统或容器支持。
    领取和启动分别复核主机状态与容量。心跳缩减资源时先保留在途工作和待确认占用，按领取代次复核尚未启动的分配。超出新额度、缺少原设备或能力的分配退回队列。排空也退回准备中的分配，恢复检查点并拒绝旧令牌启动。执行端在接收和准备完成后分别核对实时可用内存、系统环境、登记的 GPU 及运行中和离线计算的占用。
 3. 独占冲突通过管理面裁决。可恢复任务只在已封存检查点让出。竞争决定不得越过容量与凭据授权。失权或换代后拒绝提交。可重算任务重新排队，主机绑定任务保留等待，已开始的 Machine 在结果不确定时转入 `result_unknown`，不能直接重放。
-   执行节点因本机容量不足退回分配后，同一节点代次对该任务等待一个心跳周期，其他符合条件的主机仍可接手。单主机和跨主机检查点恢复均要求原执行令牌属于当前管理权威代次，且没有暂存结果或迟到回执。
+   执行节点因本机容量不足退回未启动的分配时，`execution_tasks` 按任务保存 `capacityDeclines`。每台主机的截止时间独立使用事务时间加一个心跳周期（15 秒）。索引摘要涵盖权威代次、主机身份、节点身份、启动代次、连接代次和主机授权版本。候选过滤与主机锁内预留均检查截止时间。后续拒绝不覆盖其他主机的记录，未拒绝的合格主机仍可接手。新代次可重新尝试，成功启动清除记录。拒绝检查点接管时须归还原封存状态。单主机和跨主机检查点恢复均要求原执行令牌属于当前管理权威代次，且没有暂存结果或迟到回执。
 4. 核验任务在已确认输入边界保存 `mao.verify/1` 检查点。校验发布、输入和进度摘要后由下一有效领取者独占采用。登录资源、浏览器档案、原生 Harness 会话和显存不属于该检查点。
 
 5. 普通本机 Bun Machine 在进程内节点上调度，由独立子进程执行。委托执行时，管理员为 `machine:<Machine ID>` 建立 `service` 绑定，指定主机、调用方业务 ID、`machine.call`、过期时间和并发上限。撤销后禁止回退本机。运行前和结果确认时重新核对原工位所有权，业务状态仍经原 Machine 回执事务提交。数据库、容器、试运行、程序文件、质检及声明写入的工具沿用各自原有执行边界。
@@ -168,6 +169,8 @@
 - 验收：`backend/tests/execution-plane.test.ts#placement scores readiness of the actual Machine package and cost of missing content only`
 - 验收：`backend/tests/execution-plane.test.ts#execution hosts authenticate invitations once and fence replaced connections and revoked grants`
 - 验收：`backend/tests/execution-plane.test.ts#capacity shrink and draining return unstarted offers without releasing running work`
+- 验收：`backend/tests/execution-capacity-backoff.test.ts#portable Machine declines back off independently per host until each exact retry deadline`
+- 验收：`backend/tests/execution-capacity-backoff.test.ts#capacity backoff follows the connection generation and keeps a sealed takeover intact`
 - 验收：`backend/tests/execution-plane.test.ts#the node rechecks assigned devices between acceptance and actual start`
 - 验收：`backend/tests/execution-plane.test.ts#a host accepts one shared business scope alongside local grants and fences changed Machine reservations`
 - 验收：`backend/tests/execution-plane.test.ts#shared execution requires a matching grant and retains the scope while a revoked Machine may still run`

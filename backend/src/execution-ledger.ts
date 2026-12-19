@@ -222,9 +222,19 @@ async function invalidateHost(tx:Tx, hostId:string, reason:string) {
 function capacityKey(cap:Capacity) {
   return hash([cap.cpu,cap.memoryMiB,cap.gpus,cap.capabilities,cap.platform,cap.arch,cap.bun]);
 }
-function declined(task:Allocation,host:Host,now:number) {
-  return task.reason==="capacity_declined"&&task.authority?.hostId===host.hostId
-    &&task.authority.nodeGeneration===host.nodeGeneration&&task.updatedAt+heartbeatMs>now;
+function capacitySlot(host:Host|Owner,epoch:string) {
+  return hash([epoch,host.hostId,host.nodeId,host.nodeGeneration,host.connectionGeneration,host.grantVersion]);
+}
+function capacityDeclines(task:Allocation):Record<string,number>|undefined {
+  if(task.capacityDeclines)return task.capacityDeclines;
+  // Older queued tasks have only the most recent decline. Carry that
+  // deadline across the next allocation before replacing its authority.
+  if(task.reason==="capacity_declined"&&task.authority)
+    return {[capacitySlot(task.authority,task.authority.authorityEpoch)]:task.updatedAt+heartbeatMs};
+}
+function declined(task:Allocation,host:Host,now:number,epoch:string) {
+  const slots=capacityDeclines(task);
+  return !!slots&&slots[capacitySlot(host,epoch)]>now;
 }
 
 async function recheckOffers(tx:Tx,host:Host) {
@@ -732,7 +742,7 @@ export class ExecutionLedger {
       }
     }
     const choices=hosts.map(host=>{
-      if(declined(item,host,now))return;
+      if(this.localOwner&&declined(item,host,now,this.localOwner.authorityEpoch))return;
       if(item.spec.placement&&item.checkpoint&&item.checkpoint.runtimeFingerprint!==runtimeFingerprint(host.capability))return;
       const grants=placementGrants(item.spec,host.hostId,bindings,now);
       if(item.spec.placement&&!grants.length)return;
@@ -745,7 +755,7 @@ export class ExecutionLedger {
         const entry=await lockPlacement(tx,item.spec,host.hostId);
         const task=await getTask(tx.db,item.spec.taskId,true);
         if (!task || task.state!=="queued") return;
-        if(declined(task,entry.host,tx.now))return;
+        if(declined(task,entry.host,tx.now,tx.epoch))return;
         const grants=await matchingGrants(tx,host.hostId,task.spec);
         const running=await activeTasks(tx.db,host.hostId);
         if (entry.epoch!==tx.epoch||entry.host.hostId!==this.localId&&entry.host.lastSeen+staleMs<=tx.now) return;
@@ -821,6 +831,12 @@ export class ExecutionLedger {
         const authority:ExecutionAuthority={...ownerFor(entry.host,tx.epoch),attempt:task.attempt+1,
           allocationId:randomUuid(),taskId:task.spec.taskId,fencingToken:entry.fence,
           grants:grantVersions(task.spec,grants)};
+        const slots=capacityDeclines(task);
+        if(slots) {
+          const live=Object.entries(slots).filter(([,until])=>until>tx.now);
+          if(live.length)task.capacityDeclines=Object.fromEntries(live);
+          else delete task.capacityDeclines;
+        }
         task.attempt++;task.authority=authority;task.devices=match.devices;
         task.state="allocated";task.expiresAt=tx.now+leaseMs;
         delete task.reason;delete task.waitingFor;delete task.priorityUntil;delete task.result;delete task.provisionalReceipt;delete task.offlineStarted;delete task.stopEvidence;
@@ -984,7 +1000,11 @@ export class ExecutionLedger {
         authorize(["allocated","preparing"].includes(state));
         returnCheckpoint(task);
         task.state="queued";
-        if(result==="capacity")task.reason="capacity_declined";
+        if(result==="capacity"){
+          task.reason="capacity_declined";
+          task.capacityDeclines ??= {};
+          task.capacityDeclines[capacitySlot(authority,tx.epoch)]=tx.now+heartbeatMs;
+        }
       } else if (event==="start") {
         authorize(state==="preparing"||state==="running");
         if (task.spec.operation.kind==="machine"&&task.checkpoint) {
@@ -992,6 +1012,7 @@ export class ExecutionLedger {
           assertMachineCheckpoint(task,(await lockHost(tx,authority.hostId)).host,await matchingGrants(tx,authority.hostId,task.spec));
         }
         if(task.spec.offlineSeconds!==undefined) {checkOffline(task.spec);task.offlineStarted=true;}
+        delete task.capacityDeclines;
         task.state="running";
       } else if (event==="commit") {
         authorize(["running","pausing","committing"].includes(state));

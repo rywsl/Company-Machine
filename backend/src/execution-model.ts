@@ -102,6 +102,7 @@ export type ExecutionAuthority = Owner & {
   taskId:string; attempt:number; allocationId:string; fencingToken:number; grants:Record<string,number>;
 };
 export type Allocation = {
+  capacityDeclines?:Record<string,number>;
   competition?:string; waitingOn?:string[]; reusedPriority?:{caseId:string;expiresAt:number};
   offlineStarted?:boolean;
   businessReceipt?:"pending"|"applied";
