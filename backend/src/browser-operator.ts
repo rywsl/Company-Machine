@@ -5,6 +5,7 @@ import type { BusinessUnit, UnitRun } from "./models";
 import type { AsyncStateDatabase } from "./state-database";
 import { trackUnitCall } from "./unit-recovery";
 import { lockSuffix } from "./management-command";
+import { recordLineage } from "./management-resources";
 
 /** Resolve the action from the active workstation. No caller may supply an
  * account, URL, selector, form fields, operator ID or browser script. */
@@ -54,6 +55,7 @@ export async function runBrowserOperator(plane:ExecutionPlane,unit:BusinessUnit,
       requireExecution(!pending,"HOST_SERVICE_INCOMPLETE","上次提交尚未核对，不能再次提交");
       const effectId=await ctx.effect(effect);
       await trackUnitCall(ctx.db,operator,effectId,"interactive");
+      await recordLineage(ctx.db,"unit-run:"+operator.unitRunId,"effect:"+effectId,"authorized");
       const claim=await commands.claimEffect(effectId,effect,authorize,330_000,ctx.db);
       return {result:claim};
     },authorize);

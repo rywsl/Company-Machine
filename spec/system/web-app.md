@@ -12,6 +12,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/HostBindings.tsx#HostBindings`
 - 实现：`frontend/src/components/HostBindings.tsx#approvedAccounts`
 - 实现：`frontend/src/components/HostBindings.tsx#registrationTitle`
+- 实现：`frontend/src/components/HostBindings.tsx#browserTaskTitle`
+- 实现：`frontend/src/components/RecoveryInbox.tsx#reviewAction`
 - 实现：`frontend/src/components/GitConnections.tsx#gitHostKey`
 - 实现：`frontend/src/components/GitConnections.tsx#gitGrant`
 - 实现：`frontend/src/components/HostBindings.tsx#bindingScope`
@@ -178,7 +180,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 5. 行为
 
-主机授权区只在远程执行已启用时显示。浏览器、Git 与 Harness 的账号下拉列表只提供就绪主机在所选业务范围和动作下登记的资源。选定范围失效时立即清空选择，重新选择前禁止保存绑定和设为主业务空间。原范围恢复后仍需手动选择。保存和替换主机均绑定目标设备的当前登记版本。未登记或失效的登录不能通过手填资源编号启用。Machine 的 GPU 预留通过管理 API 设置。替换主机检查原绑定版本，仅允许已经撤销的普通授权。账号列表区分具名会话、工位执行和工位浏览器的具体动作，选定后同步显示授权动作。远程 Git 连接限定已授权主机、分支和读写动作。登记失效时阻止保存，不自动改用管理主机。Git 客户端令牌与出站登录分开操作，敏感输入不会进入持久化前端状态。裁决区读取两个不可变修订的目录，按文件展开文本差异。外部 Git 分支竞争只可保留、要求修改或升级人工，裁决不触发推送。业务发布和历史回滚同时校验业务图与资源摘要。管理入口的待核对事项区分 Git 远端核验、Webhook 收据和工位恢复，默认不重新排队。
+主机授权区只在远程执行已启用时显示。浏览器、Git 与 Harness 的账号下拉列表只提供就绪主机在所选业务范围和动作下登记的资源。选定范围失效时立即清空选择，重新选择前禁止保存绑定和设为主业务空间。原范围恢复后仍需手动选择。保存和替换主机均绑定目标设备的当前登记版本。未登记或失效的登录不能通过手填资源编号启用。Machine 的 GPU 预留通过管理 API 设置。替换主机检查原绑定版本，仅允许已经撤销的普通授权。账号列表区分具名会话、工位执行和工位浏览器的具体动作，选定后同步显示授权动作。远程 Git 连接限定已授权主机、分支和读写动作。登记失效时阻止保存，不自动改用管理主机。Git 客户端令牌与出站登录分开操作，敏感输入不会进入持久化前端状态。裁决区读取两个不可变修订的目录，按文件展开文本差异。外部 Git 分支竞争只可保留、要求修改或升级人工，裁决不触发推送。业务发布和历史回滚同时校验业务图与资源摘要。管理入口的待核对事项区分 Git 远端核验、Webhook 收据、浏览器表单提交和工位恢复，默认不重新排队。
 
 界面语言和提示词语言可分别选择简体中文、英语、日语、韩语、法语、德语、西班牙语、巴西葡萄牙语和俄语。设置页用两组原名选项。语言标识、指南目录和删除确认模板由 `shared/locales.ts` 统一登记。浏览器内有效的明确选择优先于平台默认值，缺省使用简体中文。可管理平台设置的账号修改界面语言时同步更新平台默认值，未取得平台设置的受限账号只切换当前浏览器，不能借此修改提示词语言。
 
@@ -278,6 +280,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 首屏从引导响应取得事件游标及进行中的回复。SSE 连接立即发送注释帧，空闲 15 秒发送心跳，均不消耗事件序号。每批最多 128 条，进程内事件直接唤醒，外部提交按 250 毫秒间隔检查。客户端按已接收游标续接，按轮次累积 `foreman.reply.delta`，最终由持久化回复替换。工厂页首次加载时共用业务和对话订阅。进入生产单元或两个游标不一致时，业务订阅从当前快照开始，厂长对话单独从上次收到的工厂游标续接，仅订阅对话和待处理事项所需的事件。同一条回复只拼接一次。订阅范围变化或断开时释放原订阅。生产单元事件刷新对应图，禁止把其他上下文中的迟到响应合并进当前页面。
 
+浏览器提交的待核对项以工位 ID、动作名称和本地化的“提交表单”标识。展开后显示原始登记编号、外部操作编号及授权摘要。确认对话框再次列出动作、操作编号和判定。核对请求携带原目标、摘要、领取版本及证据，使用管理面的外部操作核对接口，不提供重发或重新排队入口。已确认的结果从待办移除。
+
 ## 6. 错误
 
 同步与异步 HTTP 入口保持错误状态码及原始 JSON。已登记的固定错误在错误码、字段、原始文本均匹配时返回 `X-MAO-Message-Key`。Web 客户端再次核对响应体和消息键，仅在匹配时展示译文。未知消息、未带标识的第三方诊断、原始错误码和成功响应保持原样。相同错误码可以对应不同原因。
@@ -287,6 +291,10 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/web-runtime-settings.test.ts#browser recovery identifies the Operator and settles one submission with the original evidence key`
+
+前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `browser reconciliation names the submitting unit and action and never offers a replay` 验证中英文工位动作、原始请求登记与核对表单。
 
 - 验收：`backend/tests/web-runtime-settings.test.ts#host selectors show the approved Operator action and do not fall back after a Git grant disappears`
 - 验收：`backend/tests/web-runtime-settings.test.ts#Git settings register a repository and isolate revoked client tokens from remote login`

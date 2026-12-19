@@ -3,6 +3,7 @@ import { api, ApiError } from "../api";
 import { tr } from "../translations";
 import { t, type Locale } from "../i18n";
 import { post } from "./ForemanSessions";
+import { browserTaskTitle } from "./HostBindings";
 
 type Effect = { effect_id:string; target_id:string; operation:string; spec_hash:string; fence:number };
 type Review = { id:string; unit_run_id:string; run_id:string; reason:string; attempt:number; state:string };
@@ -10,18 +11,24 @@ type Item = { kind:"delivery"; value:Effect } | { kind:"unit"; value:Review };
 const key = (item:Item) => item.kind==="unit"?item.value.id:item.value.effect_id;
 
 export function reviewAction(item:Item) {
-  if (item.kind==="delivery") return item.value.operation==="git.push"?"git":"delivery";
+  if (item.kind==="delivery") {
+    if(item.value.operation==="browser.operator.submit")return "browser";
+    return item.value.operation==="git.push"?"git":"delivery";
+  }
   return item.value.reason==="UNIT_HOST_BOUND"?"rebound":"verify";
 }
 
-function RecoveryItem({ item,locale,changed }:{item:Item;locale:Locale;changed:()=>void}) {
+export function RecoveryItem({ item,locale,changed }:{item:Item;locale:Locale;changed:()=>void}) {
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
   const [resolution,setResolution]=useState("");
   const action=reviewAction(item);
   const identity=item.kind==="unit"?item.value.run_id+" · "+item.value.unit_run_id+" · #"+item.value.attempt:item.value.target_id;
+  const label=action==="browser"?browserTaskTitle(locale,identity):
+    (action==="git"?"Git":item.kind==="unit"?tr(locale,"执行位置"):"Webhook")+" · "+identity;
   const submit=async(form:FormData)=>{
-    if(busy || !window.confirm(tr(locale,"核对外部结果")+" · "+identity))return;
+    const detail=action==="browser"?label+" · "+tr(locale,resolution==="applied"?"已生效":"未生效")+" · "+key(item):identity;
+    if(busy || !window.confirm(tr(locale,"核对外部结果")+" · "+detail))return;
     setBusy(true);
     setError("");
     try {
@@ -46,7 +53,8 @@ function RecoveryItem({ item,locale,changed }:{item:Item;locale:Locale;changed:(
     } finally {setBusy(false);}
   };
   return <details className="control-form control-entry">
-    <summary>{action==="git"?"Git":item.kind==="unit"?tr(locale,"执行位置"):"Webhook"} · {identity}</summary>
+    <summary>{label}</summary>
+    {action==="browser" && <code>{identity}</code>}
     <code>{key(item)}</code>
     {item.kind==="delivery" && <small>{item.value.spec_hash}</small>}
     <form className="floor-form" onSubmit={e=>{e.preventDefault();void submit(new FormData(e.currentTarget));}}>

@@ -712,6 +712,45 @@ if (chrome) {
     expect(JSON.stringify(inventory)).not.toContain("mao_git_");
   }));
 
+  test("browser recovery identifies the Operator and settles one submission with the original evidence key", {timeout:45_000},()=>withPage(async(page,url,app)=>{
+    const {ledger,db,resources}=await app.management.start();
+    const target="browser:operator:reports:submit:archive";
+    const effect={kind:"browser.operator.submit",target,payload:{request:"daily-report"}};
+    const {result}=await ledger.run({scope:"studio",actor:"operator:reports",operation:effect.kind,requestId:"daily-report",input:effect.payload},
+      async tx=>({result:await tx.effect(effect)}));
+    const claim=await ledger.claimEffect(result,effect,async()=>{});
+    await ledger.finishEffect(claim,"uncertain");
+    const get=()=>db.query("SELECT * FROM management_effects WHERE effect_id=?").get(result);
+    const before=(await get())!;
+    await page.goto(url,{waitUntil:"domcontentloaded"});
+    const entry=".human-actions-panel .control-entry";
+    await page.waitForSelector(entry+" summary");
+    expect(await page.$eval(entry+" summary",el=>el.textContent)).toBe("reports · archive · 提交表单");
+    await page.click(entry+" summary");
+    const text=await page.$eval(entry,el=>el.textContent);
+    for(const value of [target,result,before.spec_hash])expect(text).toContain(value);
+    expect(await page.$(entry+" input[name=requeue]")).toBeNull();
+    await page.select(entry+" select","applied");
+    await page.type(entry+" input[name=reference]","report-018");
+    await page.type(entry+" textarea[name=conclusion]","receipt verified");
+    let dialogText="";
+    page.once("dialog",dialog=>{dialogText=dialog.message();void dialog.accept();});
+    const settled=page.waitForResponse(response=>response.request().method()==="POST"&&response.url().endsWith("/reconcile"));
+    await page.click(entry+" button[type=submit]");
+    const response=await settled;
+    expect(response.ok()).toBe(true);
+    expect(dialogText).toContain("reports · archive · 提交表单 · 已生效");
+    expect(dialogText).toContain(result);
+    expect(decodeURIComponent(new URL(response.url()).pathname)).toBe("/api/v1/effects/"+result+"/reconcile");
+    expect(JSON.parse(response.request().postData()!)).toMatchObject({state:"confirmed",target,fence:claim.fence,
+      specHash:before.spec_hash,evidence:{reference:"report-018",conclusion:"receipt verified"}});
+    await page.waitForSelector(entry,{hidden:true});
+    const after=(await get())!;
+    expect(after.state).toBe("confirmed");
+    const proof=JSON.parse(new TextDecoder().decode(await resources.blob.get(String(after.result_ref).slice(6))));
+    expect(proof).toMatchObject({format:"mao.browser-review/1",effectId:result,target,reference:"report-018",state:"confirmed"});
+  }));
+
   test("Foreman conflict review claims and decides the selected candidate through the management API", { timeout: 45_000 }, () => withPage(async (page, url, app) => {
     const post = async (path: string, input: object) => {
       const response = await app.fetch(new Request(new URL("/api/v1/" + path, url), {

@@ -10,7 +10,7 @@ import { sessionTranscript } from "../src/foreman-talk-history";
 import { hostActions } from "../src/components/ExecutionHosts";
 import { approvedAccounts, registrationTitle, bindingScope, replacementGrant, type Binding } from "../src/components/HostBindings";
 import { gitGrant, gitHostKey } from "../src/components/GitConnections";
-import { reviewAction } from "../src/components/RecoveryInbox";
+import { RecoveryItem, reviewAction } from "../src/components/RecoveryInbox";
 import { delta, conflictActions } from "../src/components/ForemanSessions";
 import type { Locale } from "../src/i18n";
 import type { Graph } from "../src/types";
@@ -87,6 +87,23 @@ test("delegated login choices distinguish Operator actions and pin the Git host 
   expect(gitGrant(form,"github-app",{...target,action:"git.push"})).toMatchObject({autoFetchMinutes:0,write:true});
   for(const change of [{branch:"other"},{scope:"other"},{hostId:"other"},{version:4},{action:"git.push" as const}])
     expect(gitHostKey({...target,...change})).not.toBe(gitHostKey(target));
+});
+
+test("browser reconciliation names the submitting unit and action and never offers a replay",()=>{
+  const browser={kind:"delivery" as const,value:{effect_id:"effect-test",operation:"browser.operator.submit",
+    target_id:"browser:operator:plant:reports:submit:save",spec_hash:"approval-digest",fence:1}};
+  const render=(locale:Locale)=>renderToStaticMarkup(createElement(RecoveryItem,{item:browser,locale,changed:()=>{}}));
+  expect(reviewAction(browser)).toBe("browser");
+  expect(reviewAction({...browser,value:{...browser.value,operation:"webhook"}})).toBe("delivery");
+  const chinese=render("zh-CN");
+  expect(chinese).toContain("plant:reports · save · 提交表单");
+  expect(chinese).toContain("核对外部结果");
+  expect(chinese).toContain("证据来源");
+  expect(chinese).toContain("核对结论");
+  for(const key of ["effect-test","approval-digest",browser.value.target_id])expect(chinese).toContain(key);
+  expect(chinese).not.toContain("Webhook");
+  expect(chinese).not.toContain("requeue");
+  expect(render("en-US")).toContain("plant:reports · save · Submit form");
 });
 
 test("managed host, Git, evidence and revision controls preserve approval boundaries", () => {

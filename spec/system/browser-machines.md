@@ -26,6 +26,7 @@
 - 实现：`backend/src/browser-operator.ts#runBrowserOperator`
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
 - 实现：`backend/src/effect-review.ts#reviewEffect`
+- 实现：`backend/src/production-lineage.ts#recordExecutionHistory`
 - 实现：`backend/src/host-browser.ts#checkBrowserMarker`
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
 - 实现：`backend/src/operator-print.ts#operatorPrintChrome`
@@ -139,6 +140,8 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 每次执行使用独立受限标签页。浏览器只放行指定主文档的精确 GET，核验可见账号标记后，提交动作还可放行一次指定同源目标的原生 POST。提交前再次核对有效的执行令牌、工位、所有者版本和副作用领取。禁用网页脚本，拒绝重定向、子资源、其他请求和额外提交。只返回固定状态，提交回执还包含副作用编号及是否重放。
 
 提交前在同一事务登记业务请求、工位恢复记录和外部操作并领取。确认须有准确目标页面及预设成功标志。结果未知时不得自动重发，同一资源不能通过更换请求号绕过核对。管理员核对须匹配目标、载荷摘要和领取版本，必须确认旧分配不再持有预留，写入独立 CAS 证据。核对只结算原操作。
+
+浏览器提交在外部操作登记时关联原工位运行，实际分配后关联执行任务与外部操作。成功回执和人工核对证据分别通过 `receipt` 和 `reviewed` 关系追溯到对应的 CAS 对象。
 
 ## 6. 错误
 

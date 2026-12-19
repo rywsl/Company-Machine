@@ -70,7 +70,7 @@ export async function loginBrowser(directory:string,id:string,signal:AbortSignal
   const stamp=versionFile(root,policy.accountId);
   const update=async(state:"interactive"|"closed")=>{
     const version=randomUuid(),temp=stamp+"."+version;
-    await writeFile(temp,JSON.stringify({state,version}),{flag:"wx",mode:0o600});
+    await writeFile(temp,JSON.stringify({state,version}),{encoding:"utf8",flag:"wx",mode:0o600});
     await rename(temp,stamp);
   };
   signal.throwIfAborted();

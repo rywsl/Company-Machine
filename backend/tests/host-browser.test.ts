@@ -13,6 +13,7 @@ import { LocalProvider } from "../src/legacy/sandbox";
 import { CommandLedger } from "../src/management-command";
 import { ResourceManager } from "../src/management-resources";
 import { reviewEffect } from "../src/effect-review";
+import { recordExecutionHistory } from "../src/production-lineage";
 import { operatorMachines } from "../src/operator-machines";
 import type { HostHandler } from "../src/host-service";
 import { ManagedBrowser } from "../src/managed-browser";
@@ -102,7 +103,8 @@ async function delegatedBrowser(handler:HostHandler,accountId:string,run:(fixtur
   const db=AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"}));
   const commands=new CommandLedger(db);
   const blob=new LocalBlobProvider(join(root,"cas"));
-  const plane=new ExecutionPlane({db,blob,commands,root:join(root,"control"),mode:"distributed",authorityEpoch:tx=>commands.authority(tx)});
+  const plane=new ExecutionPlane({db,blob,commands,root:join(root,"control"),mode:"distributed",authorityEpoch:tx=>commands.authority(tx),
+    recordProgress:recordExecutionHistory,recordReceipt:recordExecutionHistory});
   const server=Bun.serve({hostname:"127.0.0.1",port:0,websocket:viewerWebSocket,async fetch(request,listener){
     if(new URL(request.url).pathname==="/api/node/v1/socket")return plane.upgrade(request,listener);
     return plane.node(request);
@@ -184,8 +186,20 @@ test("browser operator actions require exact owner and unit grants and never res
     const resolve=(extra:object={})=>reviewEffect(plane.commands!,blob,uncertain.effect_id,{...review,...extra});
     await expect(resolve({fence:99})).rejects.toHaveProperty("code","MANAGEMENT_EFFECT_MISMATCH");
     await expect(resolve({evidence:{}})).rejects.toHaveProperty("code","MANAGEMENT_EVIDENCE_REQUIRED");
-    expect((await resolve()).result.state).toBe("confirmed");
+    const reviewed=(await resolve()).result;
+    expect(reviewed.state).toBe("confirmed");
     expect((await resolve()).replay).toBe(true);
+    const edges=await db.query("SELECT source_id,target_id,relation FROM management_lineage").all();
+    for(const task of tasks){
+      const op=task.spec.operation;
+      if(op.kind!=="host"||op.service!=="browser"||!op.effect)throw Error("Expected a browser submission");
+      const effect="effect:"+op.effect.effectId;
+      const linked=(from:string,to:string,via:string)=>edges.some(row=>row.source_id===from&&row.target_id===to&&row.relation===via);
+      expect(linked("unit-run:unit-run",effect,"authorized")).toBe(true);
+      expect(linked("task:"+task.spec.taskId,effect,"dispatched")).toBe(true);
+      if(task.result)expect(linked(effect,"cas://"+task.result,"receipt")).toBe(true);
+      else expect(linked(effect,reviewed.evidenceRef,"reviewed")).toBe(true);
+    }
     expect(await invoke(lost)).toMatchObject({state:"confirmed",replayed:true});
     changed=changeOwner;
     await expect(invoke({...args,requestId:"order-03"})).rejects.toThrow();

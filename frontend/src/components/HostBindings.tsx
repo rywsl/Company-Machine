@@ -38,15 +38,20 @@ function actionLabel(locale: Locale, action: string, resourceId="") {
   if (action === "harness.chat") return tr(locale,"厂长对话");
   return action;
 }
+export function browserTaskTitle(locale:Locale,resourceId:string,names?:Map<string,string>) {
+  const match=browserRegistration.exec(resourceId);
+  const label=actionLabel(locale,"browser.operator",resourceId);
+  return match ? (names?.get(match[1])??match[1])+" · "+match[3]+" · "+label : label+" · "+resourceId;
+}
 export function registrationTitle(locale: Locale,row:OwnerResource,names: Map<string,string>) {
   const {resourceId,action}=row;
+  if(action==="browser.operator")return browserTaskTitle(locale,resourceId,names);
   const label=actionLabel(locale,action,resourceId);
   if (action==="harness.chat" || action==="harness.operator") {
     const id=resourceId.slice(action==="harness.chat"?"harness:".length:"harness:operator:".length);
     return label+" · "+(names.get(id)??id);
   }
-  const match=action==="browser.operator" && browserRegistration.exec(resourceId);
-  return match ? (names.get(match[1])??match[1])+" · "+match[3]+" · "+label : label+" · "+resourceId;
+  return label+" · "+resourceId;
 }
 
 export type Binding = { resourceId: string; hostId: string; scope: string; kind: Kind; action: string;
