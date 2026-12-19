@@ -14,6 +14,8 @@ bun start
 
 Lassen Sie den Server laufen und öffnen Sie die [Webanwendung](http://127.0.0.1:3000/). Lokale Daten liegen standardmäßig in `.factory`.
 
+Wenn MAO auf vereinfachtem Chinesisch startet, wählen Sie **MAO → 设置 → 界面语言 → Deutsch**. Für künftige Anweisungen an Foreman und Operator wählen Sie zusätzlich **Prompt-Sprache → Deutsch**.
+
 Neue Installationen starten lokal ohne Container. Führen Sie nur vertrauenswürdige Projekte aus, da die Prozesse mit Ihren Benutzerrechten laufen. Für Container können Sie in den Einstellungen Podman oder Kiri auswählen.
 
 Wählen Sie für Foreman ein Harness und ein Modell. MAO verwendet ein vorhandenes Codex CLI oder Claude Code und installiert bei Bedarf den ACP-Adapter. Melden Sie sich im jeweiligen CLI mit demselben Systemkonto an. Modellaufrufe können Kosten verursachen.

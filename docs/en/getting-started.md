@@ -27,16 +27,22 @@ bun run factory runtime status
 
 Select **MAO** to open the sidebar. On desktop, drag the button to either edge. It stays in view when you resize the window. At widths of 720 pixels or less, the button stays in the upper left and choosing a page closes the sidebar. Press `Esc` within the sidebar to close it and return focus to **MAO**.
 
+If MAO opens in Simplified Chinese, select **MAO → 设置 → 界面语言 → English**. To use English for future Foreman and Operator turns, also select **Prompt language → English**.
+
+MAO first uses the **Interface language** saved in this browser, then the platform default, then Simplified Chinese. An administrator’s selection also updates the platform default. Without access to platform settings, you can change the interface for this browser only.
+
+The prompt language is a separate platform setting. Changing it affects future turns and leaves the current turn and chat history unchanged. Some technical instructions remain in English.
+
 ## 2. Configure Foreman and describe your goal
 
-1. Open the Foreman panel and configure its Harness. Codex is enabled initially. Enable Claude Code or another Harness in Settings before use. Select the service account’s local login or configure an API key. The local model value `default` uses the current session model. Other profiles let you choose an interface, endpoint, credential source and model. Reuse a saved credential or enter a key in the vault. Supply connection details before syncing the model list. Save and check connectivity. Model calls may incur charges.
+1. Open the Foreman panel and select **Configure Foreman** to set up its Harness. Codex is enabled initially. Enable Claude Code or another Harness in Settings before use. Select the service account’s local login or configure an API key. The local model value `default` uses the current session model. Other profiles let you choose an interface, endpoint, credential source and model. Reuse a saved credential or enter a key in the vault. Supply connection details before syncing the model list. Save and check connectivity. Model calls may incur charges.
 2. If you're working in an existing production unit, open that unit first. Open Foreman chat and describe the input, output and acceptance criteria. For example, “Use the script on my computer to read the sample CSV and total each category. Write summary.csv, keep the original and hold external delivery.” If the code is in a repository, you can include its URL.
 3. To share a sample, choose **+** below the message box or drag files into it. Check the filenames and use **×** to remove any extras. Send the attachments with or without a message. They go to the current conversation. Instructions inside files grant no additional permissions. Remove secrets and private files before sending.
-4. If Foreman needs the local project, it shows a separate **Upload local project** (上传本地项目) card. Check what the files are needed for, select a folder or files and choose **Upload and continue** (上传并继续). Foreman resumes the same conversation. In plan mode, setup still requires your approval. Use project resource cards for secrets. Keep them out of chat and source control.
+4. If Foreman needs the local project, it shows a separate **Upload local project** card. Check what the files are needed for, select a folder or files and choose **Upload and continue**. Foreman resumes the same conversation. In plan mode, setup still requires your approval. Use project resource cards for secrets. Keep them out of chat and source control.
 
-On a Harness credential card, check the target profile. In **API Key**, choose a saved key for the same role and Harness to reuse its service address and keep the requested model. You can edit the model or switch back to entering a new key for this profile.
+On a Harness credential card, check the target profile. In **API Key**, choose **Use saved key** for the same role and Harness to reuse its service address and keep the requested model. You can edit the model or select **Enter a new key** for this profile.
 
-To authorize one Operator to use the Foreman key, choose **授权厂长 Key** in the same menu. Check the business, Operator and named profile, then select **授权给指定 Operator**. The Operator must already be bound to a named profile with the same Harness, effective model, protocol and service endpoint. You can revoke access. The Operator never receives the Foreman key itself.
+To authorize one Operator to use the Foreman key, choose **Authorize Foreman key** in the same menu. Check the business, Operator and named profile, then select **Grant access to the selected Operator**. The Operator must already be bound to a named profile with the same Harness, effective model, protocol and service endpoint. You can revoke access. The Operator never receives the Foreman key itself.
 
 In a narrow chat panel, settings wrap onto additional lines below the message box. Foreman chat is shared across the factory. When you enter a production unit or return to the factory, your selected conversation, progress, replies and tool history stay visible. New messages default to the current unit. Follow-ups keep the original conversation’s business scope. Switching units or closing and reopening the panel preserves unsent text, files and references. You can start writing the next message while the previous one sends. Your new edits stay in the draft. Drafts are held in memory until you reload or close the page.
 
@@ -66,7 +72,7 @@ Expand the business run console and fill in the required parameters. For example
 
 ## 5. Accept and deliver
 
-In **Assets**, choose **Products** (产物) to find outputs or **Materials** (物料) to review inputs. Filters cover all records in the current scope. Changing the filter returns you to the newest page. The counts above the list show total matches and items on the current page.
+In **Assets**, choose **Artifact** to find outputs or **Material** to review inputs. Filters cover all records in the current scope. Changing the filter returns you to the newest page. The counts above the list show total matches and items on the current page.
 
 Open the output and check its contents, project, inputs and production record. For the sample, compare group subtotals and the grand total. Check all parallel steps and the final run status. To include downstream units, inspect the factory links and choose **Start**. Connected units are triggered after the current unit succeeds.
 
@@ -76,6 +82,6 @@ Links trigger work. If the destination needs inputs, open its run history, check
 
 Restoring a successful upstream unit from the recycle bin prompts the factory to check pending joins again. If a join requires all sources to succeed and is waiting for input, moving any contributor to the recycle bin temporarily hides the group. Restore all contributors to supply input on the original record.
 
-For external integration, open the inbound and delivery panel to configure an ingress route or delivery subscription. Check the destination, events, authentication and signing secret reference. Inspect recent deliveries for status, attempts and response codes, and confirm receipt with the destination. If only delivery failed, check for prior processing before fixing and retrying that delivery.
+For external integration, open **Intake and delivery** to configure an ingress route or delivery subscription. Check the destination, events, authentication and signing secret reference. Inspect recent deliveries for status, attempts and response codes, and confirm receipt with the destination. If only delivery failed, check for prior processing before fixing and retrying that delivery.
 
 [Guides](README.md) · [Runtime](runtime.md) · [CLI](cli.md)
