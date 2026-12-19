@@ -725,6 +725,9 @@ test("an explicitly approved Machine hands sealed work to a second worker when t
       checkpoint:{...pure,format:"mao.machine/1"},portability:{...pure,replicas:[{resourceId,version}]}});
     const input={sourceRef,machineId:"sum",callId:"sum",releaseId:"v1",entrypoint:"job.ts",
       request:{state:null,caller:{businessSystemId:"business"},input:{first:17,second:9}}};
+    await expect(plane.runMachine({...input,machineId:"undelegated",hostId:primary.hostId,callId:"without-grant"}))
+      .rejects.toHaveProperty("code","EXECUTION_FENCED");
+    expect(await plane.ledger.task("machine:without-grant")).toBeUndefined();
     const result=plane.runMachine(input);
     void result.catch(()=>undefined);
     for(let i=0;i<250&&(await plane.ledger.task("machine:sum"))?.state!=="running";i++) await new Promise(resolve=>setTimeout(resolve,40));
@@ -1004,6 +1007,50 @@ test("machine checkpoints reject a changed runtime, authorization, release or im
     await ledger.dispatch();
     expect((await ledger.task(spec.taskId))?.reason).toBe("checkpoint_incompatible");
     expect((await ledger.task(spec.taskId))?.attempt).toBe(1);
+  } finally {await db.close();}
+});
+
+test("shared execution requires a matching grant and retains the scope while a revoked Machine may still run",async()=>{
+  const db=openDb(),clock=new FakeClock(),hostId="local";
+  try {
+    const ledger=new ExecutionLedger({db,clock,localCapacity:{...localCapacity(),cpu:4}});
+    await ledger.start();
+    await ledger.submit(task("unbound",{hostId}));
+    const first=await enter(ledger,"unbound");
+    const scope={homeScope:"home",expectedScope:null};
+    await expect(ledger.setHomeScope(hostId,scope)).rejects.toHaveProperty("code","BINDING_BUSY");
+    await ledger.transition(first,"failed");
+    await ledger.setHomeScope(hostId,scope);
+    const shared={hostId,kind:"service",action:"machine.call",scope:"guest",expiresAt:clock.now().getTime()+60_000};
+    const service=await ledger.bind({...shared,resourceId:"machine:job"});
+    const account=await ledger.bind({...shared,resourceId:"account:job",kind:"account"});
+    const verify=await ledger.bind({...shared,resourceId:"verify:guest",action:"cas.verify",limit:1});
+    for(const [id,caller,bindings] of [["third","untrusted",[verify.resourceId]],["implicit","guest",[]],
+      ["unrelated","guest",[account.resourceId]],["foreign","untrusted",[]]] as const)
+      await ledger.submit({...task(id,{hostId,bindings}),scope:caller});
+    for(const id of ["authorized","waiting"]) await ledger.submit({...task(id,{hostId,bindings:[verify.resourceId]}),scope:"guest"});
+    await Promise.all([ledger.dispatch(),ledger.dispatch()]);
+    for(const id of ["third","implicit","unrelated","foreign"])
+      expect((await ledger.task(id))?.authority).toBeUndefined();
+    const offers=await ledger.offers(ledger.localOwner);
+    expect(offers).toHaveLength(1);
+    expect(["authorized","waiting"]).toContain(offers[0].spec.taskId);
+    await ledger.revoke(verify.resourceId);
+    await expect(ledger.inspect(offers[0].authority!)).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    const program=(bindings:string[]):ExecutionSpec=>({...task("job"),scope:"guest",action:"machine.call",machineId:"job",
+      serviceGrantVersion:service.version,requirements:requirements({bindings,hostId},"machine"),
+      operation:{kind:"machine",entrypoint:"main.ts"},recoveryClass:"host_bound"});
+    await expect(ledger.submit(program([account.resourceId]))).rejects.toHaveProperty("code","EXECUTION_WAITING");
+    await ledger.revoke(account.resourceId);
+    await ledger.submit(program([service.resourceId]));
+    const owner=await enter(ledger,"job");
+    await ledger.revoke(service.resourceId);
+    expect(await ledger.task("job")).toMatchObject({hold:true,state:"result_unknown"});
+    const next={...shared,scope:"next",resourceId:"machine:next"};
+    await expect(ledger.bind(next)).rejects.toHaveProperty("code","EXECUTION_SHARED_SCOPE");
+    await expect(ledger.transition(owner,"renew")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    await ledger.stopped(owner);
+    expect(await ledger.bind(next)).toMatchObject({scope:"next",shared:true});
   } finally {await db.close();}
 });
 

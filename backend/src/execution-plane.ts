@@ -271,7 +271,8 @@ export class ExecutionPlane {
         }
       } else {
         // Keep the default native execution boundary until a Machine has an explicit delegation.
-        req.hostId??=this.ledger.localId;
+        requireExecution(!req.hostId||req.hostId===this.ledger.localId,"EXECUTION_FENCED","跨主机执行需要对应的 Machine 服务授权");
+        req.hostId=this.ledger.localId;
       }
     }
     const bytes=canonicalBytes(JSON.parse(JSON.stringify(request)));

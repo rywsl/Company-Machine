@@ -12,7 +12,7 @@ import { decodePinnedMachine } from "./production-lineage";
 import {
   allocationFits, assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
   runtimeFingerprint, reserved, approveReservation, approvedService, supportedGpu,
-  positive, rankHost, requireExecution, requirements, staleMs, type Allocation, type Binding, type Capacity,
+  positive, rankHost, requireExecution, requirements, scopeMatches, staleMs, type Allocation, type Binding, type Capacity,
   type ExecutionAuthority, type ExecutionSpec, type Host, type Owner,
 } from "./execution-model";
 
@@ -449,7 +449,7 @@ export class ExecutionLedger {
       if(entry.host.homeScope===scope) return entry.host;
       const grants=(await readGrants(tx.db,hostId)).filter(g=>!g.revoked&&g.expiresAt>tx.now);
       requireExecution(grants.every(g=>g.shared?g.scope!==scope:g.scope===scope)
-        &&!(await activeTasks(tx.db,hostId)).some(t=>t.spec.requirements.bindings.length),
+        &&!(await activeTasks(tx.db,hostId)).length,
         "BINDING_BUSY","变更所属空间前需要排空任务并撤销冲突授权");
       entry.host.homeScope=scope;
       await saveHost(tx.db,entry);
@@ -520,8 +520,17 @@ export class ExecutionLedger {
       }
       const shared=!!(input.shared??existing?.shared)||!!home&&home!==scope;
       if (!home&&!shared) home=scope;
-      if (home&&!host.homeScope) {host.homeScope=home;await saveHost(tx.db,entry);}
-      const additional=new Set([...valid.map(g=>g.scope),scope].filter(id=>id!==home));
+      const running=await activeTasks(tx.db,hostId);
+      if (home&&!host.homeScope) {
+        requireExecution(!running.some(task=>task.spec.scope!==home&&!task.spec.requirements.bindings.length),
+          "BINDING_BUSY","请先排空其他业务空间的未委托任务");
+        host.homeScope=home;
+        await saveHost(tx.db,entry);
+      }
+      // Revocation prevents future access, but does not release a running
+      // process or a held reservation in the previous shared space.
+      const occupied=running.filter(task=>task.spec.requirements.bindings.length).map(task=>task.spec.scope);
+      const additional=new Set([...valid.map(g=>g.scope),...occupied,scope].filter(id=>id!==home));
       requireExecution(additional.size<=1,"EXECUTION_SHARED_SCOPE","主机已有其他有效共享范围");
       requireExecution(kind!=="browser"&&kind!=="gpu" || (input.limit??1)===1);
       const reservationVersions=reservation?approveReservation(host,valid,scope,reservation):undefined;
@@ -813,10 +822,12 @@ export class ExecutionLedger {
     }
     authorize(await liveCaller(tx.db,task.spec));
     const grants=await matchingGrants(tx,authority.hostId,task.spec);
+    authorize(scopeMatches(entry.host,task.spec,grants,tx.now));
     if(task.spec.placement)authorize(grants.length&&hash(grantVersions(task.spec,grants))===hash(authority.grants));
     for (const id of task.spec.requirements.bindings) {
       const grant=grants.find(g=>g.resourceId===id);
-      authorize(grant&&!grant.revoked&&grant.expiresAt>tx.now&&grant.version===authority.grants[id]&&ownerMatches(entry.host,grant));
+      authorize(grant&&grant.hostId===authority.hostId&&grant.scope===task.spec.scope&&grant.action===task.spec.action
+        &&!grant.revoked&&grant.expiresAt>tx.now&&grant.version===authority.grants[id]&&ownerMatches(entry.host,grant));
     }
     return task;
   }

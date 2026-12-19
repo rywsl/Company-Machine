@@ -9,6 +9,7 @@
 - 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
 - 实现：`backend/src/execution-model.ts#rankHost`
 - 实现：`backend/src/execution-model.ts#allocationFits`
+- 实现：`backend/src/execution-model.ts#scopeMatches`
 - 实现：`backend/src/execution-ledger.ts#recheckOffers`
 - 实现：`backend/src/execution-model.ts#requirements`
 - 实现：`backend/src/execution-model.ts#configuredCapacity`
@@ -75,6 +76,7 @@
 14. 远程执行节点在上传 Machine 结果前把摘要和内容写入本机持久回执。确认提交后删除本地副本。若确认丢失，重连时核对主机和原分配。未确认的结果仅登记为待核对证据，不能由旧节点直接推进业务完成。
 
 15. 主机只允许一个主业务空间和一个额外受托业务空间。主空间内项目共用该空间授权边界，必须逐项核对委托。普通未委托的本机业务沿用原有执行方式。禁止利用省略 shared 参数增加第三个业务空间。GPU 物理设备按实际登记的 deviceId 独占预留。主机间更换绑定前必须撤销原授权，确认旧任务已停止并携带最新绑定版本。
+    建立主空间后，其他空间的任务必须携带范围、动作和主机均匹配的有效委托，包含仅核验 CAS 的任务。共享 Machine 还需引用对应程序的服务授权和版本。调度、输入读取、续约和结果提交均核对授权。撤销或过期后，仍可能运行的旧任务占用原共享名额直至确认停止。变更主空间前须排空全部任务。
 16. 争用登记和待裁决状态在同一事务中写入，仅把真实占用受限资源的任务列为候选。执行任务等待裁决时保留调用方。决定生效前在持有主机锁的事务中重验容量、授权及任务所有权，优先派发胜出任务。撤销和取消后保留尚未确认停止的原生任务资源，显式取消的任务禁止从检查点重新开始。
 
 17. 普通业务运行按冻结清单中的 Machine 源码生成调用、任务和产物证明。重新发布只能替换后续运行的源码。执行前和提交时复核当前状态与调用方授权。若工具契约、访问范围或入口变化则拒绝使用旧清单。撤销绑定可提供 `expectedVersion`，版本不符时拒绝修改。主机列表的 `current` 标记当前控制面所在主机。
@@ -132,6 +134,7 @@
 - 验收：`backend/tests/execution-plane.test.ts#capacity shrink and draining return unstarted offers without releasing running work`
 - 验收：`backend/tests/execution-plane.test.ts#the node rechecks assigned devices between acceptance and actual start`
 - 验收：`backend/tests/execution-plane.test.ts#a host accepts one shared business scope alongside local grants and fences changed Machine reservations`
+- 验收：`backend/tests/execution-plane.test.ts#shared execution requires a matching grant and retains the scope while a revoked Machine may still run`
 - 验收：`backend/tests/execution-plane.test.ts#execution allocations serialize GPU inventory and yield only from a sealed safe point`
 - 验收：`backend/tests/execution-plane.test.ts#execution expiry and authority epochs fence old workers before retry or outcome review`
 

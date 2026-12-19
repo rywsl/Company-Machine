@@ -280,10 +280,25 @@ export function allocationFits(task:Allocation,cap:Capacity,others:Allocation[])
     &&!others.some(other=>other.spec.taskId===task.spec.taskId);
 }
 
+// A named home scope makes sharing opt-in. A grant for an account, directory
+// or GPU alone does not delegate execution of arbitrary Machine programs.
+export function scopeMatches(host:Host,spec:ExecutionSpec,grants:Binding[],now:number) {
+  if(!host.homeScope||spec.scope===host.homeScope) return true;
+  const required=spec.requirements.bindings;
+  if(!required.length)return false;
+  if(spec.operation.kind==="machine") {
+    const key="machine:"+spec.machineId;
+    if(!spec.machineId||!required.includes(key)||!grants.some(g=>g.resourceId===key&&g.kind==="service"&&g.version===spec.serviceGrantVersion))
+      return false;
+  }
+  return required.every(id=>grants.some(g=>g.resourceId===id&&g.hostId===host.hostId&&g.scope===spec.scope&&g.action===spec.action
+    &&!g.revoked&&g.expiresAt>now));
+}
+
 export function rankHost(host:Host, spec:ExecutionSpec, allocated:Allocation[], grants:Binding[], now:number):Match | undefined {
   const cap = host.capability;
   const req = spec.requirements;
-  if (host.state !== "ready" || !compatible(host.version) || (!host.local && host.lastSeen + staleMs <= now)
+  if (host.state !== "ready" || !scopeMatches(host,spec,grants,now) || !compatible(host.version) || (!host.local && host.lastSeen + staleMs <= now)
     || (req.hostId && req.hostId !== host.hostId) || (req.arch && req.arch !== cap.arch) || (req.platform && req.platform !== cap.platform)
     || cap.cpu < req.cpu || cap.memoryMiB < req.memoryMiB || req.capabilities.some(c => !cap.capabilities.includes(c))) return;
   const gpu = req.gpu;

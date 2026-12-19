@@ -185,6 +185,8 @@ export default function run({ input, resume }) {
 
 管理端签发跨业务委托时在绑定中指定 `shared: true`。同一主机可以保留本机业务的多项绑定，所有有效的共享委托须属于同一 scope。更换共享范围前先撤销或等待原范围授权到期。浏览器档案并发上限为 1。
 
+设置主业务空间后，其他业务须在任务中引用对应授权。跨业务文件核验可使用动作 `cas.verify` 的服务绑定，在 `requirements.bindings` 中填写该绑定的资源 ID。共享 Machine 需要专属的 `machine:<Machine ID>` 服务委托。单独的设备或账号授权不能授予运行程序的权限。若刚撤销的旧进程仍占用主机，更换共享范围会返回 `EXECUTION_SHARED_SCOPE`，请先确认进程已停止并释放原分配。变更主业务空间前请先排空任务。
+
 GPU 预留通过管理 API 设置。先用 `GET /api/v1/capabilities` 确认主机已登记的设备 ID、后端和显存。下面的例子把主机 `host-01` 上 CUDA 设备 `0` 委托给 `studio` 业务的 `render` Machine。请按实际主机、业务、设备名和到期时间替换示例值。
 
 第一次向 `POST /api/v1/resource-bindings` 提交设备授权。每个物理设备独占使用，使用运行时真实识别的编号或设备标识。
