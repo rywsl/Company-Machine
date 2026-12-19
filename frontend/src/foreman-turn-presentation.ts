@@ -1,4 +1,5 @@
 import type { Locale } from "../../shared/locales";
+import { tr } from "./translations";
 import { foremanText, type ForemanText } from "./locales/foreman";
 import type { BusinessRun, BusinessRunWaitAction, ForemanTurn, TalkMessage } from "./types";
 
@@ -67,6 +68,9 @@ const foremanReasons: Record<string, ForemanText> = {
 };
 
 export function foremanReasonLabel(reason: string, locale: Locale = "zh-CN"): string {
+  if (reason==="restore-review") return tr(locale,"核对外部结果");
+  if (reason==="restore-confirmed") return tr(locale,"已生效");
+  if (reason==="restore-not-applied") return tr(locale,"未生效");
   return Object.hasOwn(foremanReasons, reason) ? foremanText(locale, foremanReasons[reason]) : reason;
 }
 

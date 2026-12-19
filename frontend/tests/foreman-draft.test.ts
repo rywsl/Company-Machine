@@ -85,8 +85,26 @@ test("delegated login choices distinguish Operator actions and pin the Git host 
   expect(gitGrant(form,"token",target)).toEqual({url:"",account:"reports",login:"ssh-agent",ttlSeconds:3600,write:false,autoFetchMinutes:45,
     hostBinding:{scope:"space",resourceId:"git:reports",expectedVersion:3,branch:"main"}});
   expect(gitGrant(form,"github-app",{...target,action:"git.push"})).toMatchObject({autoFetchMinutes:0,write:true});
+  form.set("url","ssh://git@example.invalid/orders");
+  form.set("privateKey","synthetic");
+  expect(gitGrant(form,"github-app",{...target,login:"deploy-key"})).toEqual({
+    login:"deploy-key",write:false,ttlSeconds:3600,autoFetchMinutes:45,
+    hostBinding:{resourceId:target.resourceId,scope:target.scope,expectedVersion:target.version,branch:target.branch}});
   for(const change of [{branch:"other"},{scope:"other"},{hostId:"other"},{version:4},{action:"git.push" as const}])
     expect(gitHostKey({...target,...change})).not.toBe(gitHostKey(target));
+});
+
+test("restored Foreman turns require evidence and never offer automatic replay",()=>{
+  const item={kind:"delivery" as const,value:{effect_id:"recover",operation:"foreman.restore",
+    target_id:"foreman:inbox-old",spec_hash:"message-digest",fence:0}};
+  expect(reviewAction(item)).toBe("foreman");
+  for(const locale of ["zh-CN","en-US"] as const) {
+    const view=renderToStaticMarkup(createElement(RecoveryItem,{item,locale,changed:()=>{}}));
+    expect(view).toContain(locale==="zh-CN"?"厂长对话 · inbox-old":"Foreman chat · inbox-old");
+    for(const key of ["reference","conclusion","message-digest"])expect(view).toContain(key);
+    expect(view).not.toContain("Webhook");
+    expect(view).not.toContain("requeue");
+  }
 });
 
 test("browser reconciliation names the submitting unit and action and never offers a replay",()=>{

@@ -735,7 +735,7 @@ export function ForemanCopilotDock({
     </button>
   );
   const resumeButton = (turn: ForemanTurn) => turn.status === "paused" && (
-    <button type="button" className="text-button" disabled={Boolean(pausing || cancelling)} onClick={() => void resume(turn.id)}>
+    <button type="button" className="text-button" disabled={turn.businessReason==="restore-review" || Boolean(pausing || cancelling)} onClick={() => void resume(turn.id)}>
       {pausing === turn.id ? tr(locale, "继续中…") : tr(locale, "继续会话")}
     </button>
   );

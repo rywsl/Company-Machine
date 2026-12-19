@@ -752,7 +752,7 @@ function Dashboard({
         </div>
       )}
 
-      <RecoveryInbox locale={locale} />
+      <RecoveryInbox locale={locale} onReviewed={()=>void onRefresh()} />
       <HumanActionCardsPanel
         locale={locale}
         cards={bootstrap.human_action_cards ?? []}
@@ -5546,7 +5546,7 @@ export function App(): ReactElement {
             onForemanConfig={openForemanConfig}
             onOpenSettings={openSettingsSection}
             onAskForeman={handleAskForeman}
-            onRefresh={retry}
+            onRefresh={async()=>{await retry();refreshRecovery();}}
             onOpenLogs={() => openDashboardRoute("exceptions")}
             onOpenRunning={() => openDashboardRoute("running")}
             onOpenCompleted={() => openDashboardRoute("completed")}

@@ -294,6 +294,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/web-runtime-settings.test.ts#Foreman restore review keeps the old turn paused until explicit verified continuation`
 - 验收：`backend/tests/web-runtime-settings.test.ts#browser recovery identifies the Operator and settles one submission with the original evidence key`
 
 前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `browser reconciliation names the submitting unit and action and never offers a replay` 验证中英文工位动作、原始请求登记与核对表单。
@@ -308,6 +309,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `withdrawn binding scopes require an explicit selection even when another business remains` 检查全厂登记撤回、业务移除、原范围恢复及过期主业务空间均不会代替用户选择其他授权范围。
 
 前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `managed host, Git, evidence and revision controls preserve approval boundaries` 核对重新绑定条件、登录字段隔离、核对路径和文件差异。文件差异包括内容摘要变化及可执行位变化。普通文件显示 100644，可执行文件显示 100755，仅文件模式变化时不重复请求相同内容。
+
+Web 回归 `frontend/tests/foreman-draft.test.ts` 的 `restored Foreman turns require evidence and never offer automatic replay` 核对历史恢复后的厂长消息编号、证据输入与独立继续入口。
 
 Web 回归 `frontend/tests/foreman-draft.test.ts` 的 `named drafts and late stream events stay with the selected session` 和 `host and conflict controls respect deployment and resource state` 核对隔离与操作约束。构建 Web 后设置 `MAO_TEST_CHROME`，运行 `backend/tests/web-runtime-settings.test.ts` 的 `named sessions switch drafts and stream only the selected inbox` 和 `Foreman conflict review claims and decides the selected candidate through the management API`，分别验证实际切换和竞争修订的裁决。
 

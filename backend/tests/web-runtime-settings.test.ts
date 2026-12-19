@@ -712,6 +712,42 @@ if (chrome) {
     expect(JSON.stringify(inventory)).not.toContain("mao_git_");
   }));
 
+  test("Foreman restore review keeps the old turn paused until explicit verified continuation",{timeout:45_000},()=>withPage(async(page,url,app)=>{
+    const {ledger}=await app.management.start();
+    const {id,messageId,text}=app.store.enqueueForemanTalk({body:"核对这笔业务后继续"},true).envelope;
+    app.store.pauseForemanTurn(id,"queued",undefined,undefined,"restore-review");
+    const target="foreman:"+id;
+    const effect={kind:"foreman.restore",target,payload:[messageId,text]};
+    const {result}=await ledger.run({scope:target,actor:"maintenance",operation:"restore.hold",requestId:"restore",input:{}},
+      async tx=>({result:await tx.effect(effect)}));
+    const claim=await ledger.claimEffect(result,effect,async()=>{});
+    await ledger.finishEffect(claim,"uncertain");
+    await page.setViewport({width:1440,height:900});
+    await page.goto(url,{waitUntil:"domcontentloaded"});
+    const entry=".human-actions-panel .control-entry";
+    await page.waitForSelector(entry+" summary");
+    expect(await page.$eval(entry+" summary",el=>el.textContent)).toBe("厂长对话 · "+id);
+    await page.click(entry+" summary");
+    await page.select(entry+" select","not_applied");
+    await page.type(entry+" input[name=reference]","orders-018");
+    await page.type(entry+" textarea[name=conclusion]","No matching order");
+    let dialogText="";
+    page.once("dialog",dialog=>{dialogText=dialog.message();void dialog.accept();});
+    const settled=page.waitForResponse(response=>response.request().method()==="POST"&&response.url().endsWith("/reconcile"));
+    await page.click(entry+" button[type=submit]");
+    expect((await settled).ok()).toBe(true);
+    expect(dialogText).toContain("厂长对话 · "+id+" · 未生效");
+    await page.waitForSelector(entry,{hidden:true});
+    expect(app.store.getForemanMessage(id)).toMatchObject({status:"paused",businessReason:"restore-not-applied"});
+    await page.click('[aria-label="打开厂长副驾"]');
+    const turn='.talk-turn[data-inbox-id="'+id+'"]';
+    await page.waitForFunction(selector=>document.querySelector(selector)?.textContent?.includes("未生效"),{},turn);
+    const resumed=page.waitForResponse(r=>r.url().endsWith("/"+id+"/resume"));
+    await page.$eval(turn,el=>[...el.querySelectorAll("button")].find(b=>b.textContent==="继续会话")!.click());
+    expect((await resumed).ok()).toBe(true);
+    expect(app.store.getForemanMessage(id)?.status).toBe("queued");
+  }));
+
   test("browser recovery identifies the Operator and settles one submission with the original evidence key", {timeout:45_000},()=>withPage(async(page,url,app)=>{
     const {ledger,db,resources}=await app.management.start();
     const target="browser:operator:reports:submit:archive";

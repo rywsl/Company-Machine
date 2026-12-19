@@ -12,6 +12,7 @@ const key = (item:Item) => item.kind==="unit"?item.value.id:item.value.effect_id
 
 export function reviewAction(item:Item) {
   if (item.kind==="delivery") {
+    if(item.value.operation==="foreman.restore")return "foreman";
     if(item.value.operation==="browser.operator.submit")return "browser";
     return item.value.operation==="git.push"?"git":"delivery";
   }
@@ -24,10 +25,11 @@ export function RecoveryItem({ item,locale,changed }:{item:Item;locale:Locale;ch
   const [resolution,setResolution]=useState("");
   const action=reviewAction(item);
   const identity=item.kind==="unit"?item.value.run_id+" · "+item.value.unit_run_id+" · #"+item.value.attempt:item.value.target_id;
-  const label=action==="browser"?browserTaskTitle(locale,identity):
+  const label=action==="foreman"?tr(locale,"厂长对话")+" · "+identity.replace(/^foreman:/,""):
+    action==="browser"?browserTaskTitle(locale,identity):
     (action==="git"?"Git":item.kind==="unit"?tr(locale,"执行位置"):"Webhook")+" · "+identity;
   const submit=async(form:FormData)=>{
-    const detail=action==="browser"?label+" · "+tr(locale,resolution==="applied"?"已生效":"未生效")+" · "+key(item):identity;
+    const detail=action==="browser"||action==="foreman"?label+" · "+tr(locale,resolution==="applied"?"已生效":"未生效")+" · "+key(item):identity;
     if(busy || !window.confirm(tr(locale,"核对外部结果")+" · "+detail))return;
     setBusy(true);
     setError("");
@@ -76,7 +78,7 @@ export function RecoveryItem({ item,locale,changed }:{item:Item;locale:Locale;ch
   </details>;
 }
 
-export function RecoveryInbox({locale}:{locale:Locale}) {
+export function RecoveryInbox({locale,onReviewed}:{locale:Locale;onReviewed:()=>void}) {
   const [items,setItems]=useState<Item[]>([]);
   const [revision,setRevision]=useState(0);
   const [error,setError]=useState("");
@@ -106,7 +108,7 @@ export function RecoveryInbox({locale}:{locale:Locale}) {
     <div className="panel-head"><h2>{tr(locale,"核对外部结果")} · {items.length}</h2>
       <button className="text-button" onClick={()=>setRevision(n=>n+1)}>{t(locale,"gatewayRefresh")}</button>
     </div>
-    {items.map(item=><RecoveryItem key={key(item)} item={item} locale={locale} changed={()=>setRevision(n=>n+1)} />)}
+    {items.map(item=><RecoveryItem key={key(item)} item={item} locale={locale} changed={()=>{setRevision(n=>n+1);onReviewed();}} />)}
     {error && <p role="alert">{error}</p>}
   </section>;
 }
