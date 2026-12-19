@@ -1,5 +1,6 @@
 import { resourceTurnReply } from "./foreman-resource-reply";
 import type { PlatformLocale } from "./platform-settings";
+import { providerProfilesSchema, providerRunPlansSchema } from "./provider-business-schema";
 import { sqliteEventIndexes } from "./sqlite-event-log";
 import { countRecentIngress, ingressIdentity } from "./ingress-policy";
 import { addAttachment, attachmentKey } from "./foreman-attachments";
@@ -433,9 +434,7 @@ export class AsyncBusinessStore {
       );
       CREATE INDEX IF NOT EXISTS business_runs_system ON business_runs(business_system_id,created_at,id);
       CREATE INDEX IF NOT EXISTS unit_runs_activity ON unit_runs(status,run_id,unit_id);
-      CREATE TABLE IF NOT EXISTS async_business_run_plans (
-        run_id TEXT PRIMARY KEY, edges TEXT NOT NULL, dispatch_allowed INTEGER NOT NULL
-      );
+      ${providerRunPlansSchema}
       ${factoryRunSchema}
       ${factoryRunInputSchema}
       ${foremanExperienceSchema}
@@ -565,11 +564,7 @@ export class AsyncBusinessStore {
         id TEXT PRIMARY KEY, correlation_id TEXT, action_id TEXT NOT NULL UNIQUE, outcome TEXT NOT NULL,
         result TEXT NOT NULL DEFAULT '{}', reason TEXT, created_at TEXT NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS async_harness_profiles (
-        id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL DEFAULT '',
-        model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin VARCHAR(16), network TEXT, harness_access VARCHAR(32) NOT NULL DEFAULT 'standard',
-        secret_ref TEXT, settings TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
-      );
+      ${providerProfilesSchema}
       CREATE TABLE IF NOT EXISTS delivery_webhooks (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT,
         target_url TEXT NOT NULL, event_types TEXT NOT NULL, secret_ref TEXT NOT NULL,
