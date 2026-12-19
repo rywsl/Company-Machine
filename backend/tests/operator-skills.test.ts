@@ -130,6 +130,62 @@ function programFixture() {
   return { skills, store, run, save, finish, root, close() { store.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
+test("a faulted Operator releases its trial for the next independent run while resumable waits keep their pins", async () => {
+  const { skills, store, run, save, finish, root, close } = programFixture();
+  try {
+    const original = await save(run("source"), 1);
+    const trial = run("trial");
+    const pinned = await skills.select(trial, false);
+    expect(pinned).toMatchObject([{ trial: true, version: { id: original } }]);
+    const newer = await save(run("author"), 2);
+    const update = store.db.query("UPDATE unit_runs SET status=?,error=? WHERE id=?");
+    for (const [status, reason] of [
+      ["running", null], ["paused", null], ["queued", null], ["waiting_resources", "waiting-foreman-action"],
+      ["waiting_resources", "waiting-project-secrets"], ["waiting_resources", null],
+    ] as const) {
+      update.run(status, reason, trial.unitRunId);
+      await skills.finish(trial);
+      expect(await skills.select(run(status + "-" + reason), false)).toEqual([]);
+      expect(await skills.select(trial, true)).toEqual(pinned);
+    }
+
+    // A previous worker may have stopped before calling finish. Selection must recover the slot.
+    update.run("waiting_resources", "operator-execution-fault", trial.unitRunId);
+    const next = run("next");
+    const selected = await skills.select(next, true);
+    expect(selected).toMatchObject([{ trial: true, version: { id: newer } }]);
+    const listing = await skills.list(next);
+    expect(listing.versions.find(v => v.id === original)?.trial?.outcome).toBe("skipped");
+    expect(listing.heads[0].versionId).toBeNull();
+    const stage = join(root, "next-contract");
+    await skills.stage(stage, selected, true);
+    expect(JSON.parse(readFileSync(join(stage, operatorSkillManifest), "utf8")).skills)
+      .toMatchObject([{ trial: true, versionId: newer }]);
+    expect(readFileSync(join(stage, "operator-skills", "report", "lib", "value.ts"), "utf8")).toBe("export const value = 2");
+    await skills.recordScriptUse(next, newer, "main.ts", true);
+    await finish(next, true);
+    expect(await skills.select(run("stable"), false)).toMatchObject([{ trial: false, version: { id: newer } }]);
+  } finally { close(); }
+});
+
+test("an execution fault retains trial evidence without promoting the interrupted version", async () => {
+  const { skills, store, run, save, close } = programFixture();
+  try {
+    const draft = await save(run("source"), 1);
+    const trial = run("trial");
+    await skills.select(trial, false);
+    await skills.recordScriptUse(trial, draft, "main.ts", true);
+    store.db.query("UPDATE unit_runs SET status='waiting_resources',error='operator-execution-fault' WHERE id=?").run(trial.unitRunId);
+    await skills.finish(trial);
+    const listing = await skills.list(trial);
+    expect(listing.versions[0].trial).toMatchObject({ outcome: "unverified", evidence: { kind: "managed-script", success: true } });
+    expect(listing.heads[0].versionId).toBeNull();
+    expect(await skills.select(run("after"), false)).toEqual([]);
+    const repaired = await save(run("repair"), 2);
+    expect(await skills.select(run("verify"), false)).toMatchObject([{ trial: true, version: { id: repaired } }]);
+  } finally { close(); }
+});
+
 test("local and container Operators share verified script bundles and promote only independent accepted trials", async () => {
   const { skills, store, run, save, finish, root, close } = programFixture();
   try {

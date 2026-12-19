@@ -133,6 +133,8 @@ Subscriptions to `delivery.completed` and `delivery.failed` forward a single lev
 
 An Operator can save its procedure, entry point and supporting files as a private skill. A draft can run in the current attempt. Promotion requires an independent successful trial and accepted Machine output. Native programs run with the host user's permissions. Container programs run with authorized mounts.
 
+Each Operator tests one candidate at a time. A paused run or a run waiting for login resumes with the same candidate. When an execution fault requires a new attempt, another independent run can test a candidate while diagnosis continues. The Operator keeps the interrupted trial's evidence and leaves the stable version unchanged.
+
 For a stable task the Agent selects and starts the program once. The platform releases the Harness, supervises the process and restores its last confirmed checkpoint on resumption. Use the existing run controls to pause, resume or cancel. Run diagnostics expose `programHistory` with version, execution, wait and intervention counts. Timings accumulate on status changes. Check Machine acceptance separately.
 
 New runs retain each unit's automation settings. When managed programs are available, deterministic units with required outputs in hybrid, script or program mode use a saved program from the first run unless the unit declares a need for Agent judgment. The Agent ends its turn on accepted launch. Keep Agent mode for work that requires judgment every time. Existing runs keep their frozen settings.
