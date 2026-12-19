@@ -24,6 +24,7 @@ export type BusinessKernelBinding = {
 
 export type BusinessKernelSnapshot = BusinessKernelBinding & {
   epoch: string;
+  evidence?:{tree_digest:string;payload_digest:string};
   snapshot: Snapshot;
   stations: string[];
   machines: string[];
@@ -94,7 +95,10 @@ export async function captureBusinessKernel(kernel: BusinessKernelSnapshot, fact
   const context = (await import("./legacy/context")).Context.open(factoryRoot, { clock });
   try {
     const snapshot = await new RegistrySnapshotStore(context.db).capture(kernel.registryRoot);
-    return kernelFromSnapshot(kernel, snapshot);
+    const evidence=context.db.query<{tree_digest:string;payload_digest:string}>(
+      "SELECT tree_digest,payload_digest FROM registry_snapshots WHERE epoch=?").get(snapshot.epoch);
+    if(!evidence)throw new Error("EPOCH_NOT_FOUND");
+    return {...kernelFromSnapshot(kernel, snapshot),evidence};
   } finally { context.close(); }
 }
 
@@ -114,6 +118,7 @@ export function kernelRunMetadata(kernel: BusinessKernelSnapshot): { kernel: Rec
       registry_root: "registry://configured",
       line: kernel.line,
       epoch: kernel.epoch,
+      ...(kernel.evidence&&{registry_snapshot:kernel.evidence}),
       stations: kernel.stations,
       machines: kernel.machines,
       ...(kernel.inputs ? { inputs: kernel.inputs } : {}),

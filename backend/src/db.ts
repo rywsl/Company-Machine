@@ -18,6 +18,7 @@ import { inboxExpression } from "./foreman-history";
 import { activeActionSql } from "./pending-actions";
 import { availableForemanTurn, businessRecycleSchema } from "./business-recycle";
 import { FactoryError } from "./legacy/errors";
+import { registryRelease } from "./registry-run-route";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
 import { cancelInboxCards, clearCancelledDisposition, cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
 import { constants } from "bun:sqlite";
@@ -1674,6 +1675,9 @@ export class SqliteStore {
       }
       const timestamp = this.timestamp();
       const { graphReleaseId: _requestedRelease, publishedReleaseId: _suppliedPublication, factoryMode: _suppliedMode, ...runMetadata } = metadata;
+      const binding=runMetadata.kernel as {registry_root?:unknown;registry_snapshot?:{tree_digest:string;payload_digest:string}}|undefined;
+      const registry=binding?.registry_root==="registry://configured"&&binding.registry_snapshot
+        ?registryRelease(binding,binding.registry_snapshot):undefined;
       const safeMetadata = redactStoredValue({ ...runMetadata, ...(factory ? { factoryMode: factory.mode } : {}),
         ...(publication?.strict && {publishedReleaseId:publication.publicationId}),
         ...(typeof releaseId === "string" ? { graphReleaseId: releaseId } : {}) }) as Record<string, unknown>;
@@ -1702,7 +1706,7 @@ export class SqliteStore {
         insert.run(unitRunId, run.id, unit.id, json(contract ? externalInputs(contract) : runInputs), timestamp, timestamp, contract ? json(contract) : null);
       }
       for(const write of freezeRunHistory("sqlite",run,edges,captured,availableUnits.filter(m=>
-        publication?.strict && m.kind==="machine" && m.status!=="archived" || [...contracts.values()].some(c=>c.primaryMachineId===m.id)),selectedRecords,architecture,publication))
+        publication?.strict && m.kind==="machine" && m.status!=="archived" || [...contracts.values()].some(c=>c.primaryMachineId===m.id)),selectedRecords,architecture,publication,registry))
         this.db.query(write.sql).run(...write.args);
       if (options?.verificationFor) {
         const source = options.verificationFor;

@@ -31,7 +31,7 @@ import { browserTicketForWait, completedBrowserTurn, ordinaryBrowserWait, ordina
   resourceTurnOutcome, resumeResourceWait, type RebuiltTurn, type ResourceProof, type ResourceWait } from "./operator-resource-proof";
 import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
-import { verifyRegistryRunRoute } from "./registry-run-route";
+import { registryRunRelease } from "./registry-run-route";
 import { canonicalJson, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { activeGraphReleaseId, architectureRelease, graphBaseline, graphEditorSnapshot, graphPublicationChecks, graphRevision, insertArchitectureRelease, matchesArchitecture, type PublishedGraph } from "./business-graph-authority";
 import { businessSystemDisabled, callableMachineUnit, type ActionReceipt, type ActionReceiptOutcome, type ActionRequest, type ActionRequestStatus, type Artifact, type BusinessConversion, type BusinessRun, type BusinessSystem, type BusinessUnit, type Event, type ForemanEnvelope, type Project, type ProjectSource, type ProjectUpdate, type SecretRequest, type SecretRequestStatus, type TalkMessage, type UnitRun } from "./models";
@@ -2480,7 +2480,7 @@ export class AsyncBusinessStore {
     if (!system) throw new Error("business system was not found");
     const metadata = system.metadata;
     if (businessSystemDisabled(system)) throw new Error("BUSINESS_SYSTEM_DISABLED");
-    await verifyRegistryRunRoute(transaction, input.metadata?.kernel);
+    const registry=await registryRunRelease(transaction,input.metadata?.kernel);
     const acceptanceState = (metadata.portability as { state?: string } | undefined)?.state;
     if (acceptanceState === "rolled_back" || (acceptanceState === "needs_acceptance") !== packageAcceptance) {
       throw new Error("BUSINESS_ACCEPTANCE_REQUIRED");
@@ -2587,7 +2587,7 @@ export class AsyncBusinessStore {
       captured.push({unit:definition,unitRunId,revisionId:binding.revision?.id,profileId:binding.profile?.id,contractDigest:contract?.digest});
     }
     for(const write of freezeRunHistory(this.dbDialect,value,edges,captured,[...machines.values()].filter(m=>
-      publication?.strict||[...contracts.values()].some(c=>c.primaryMachineId===m.id)),selectedRecords,architecture,publication))
+      publication?.strict||[...contracts.values()].some(c=>c.primaryMachineId===m.id)),selectedRecords,architecture,publication,registry))
       await transaction.query(write.sql).run(...write.args);
     await this.appendEventWith(transaction, "run.created", {
       runId: value.id, businessSystemId: value.businessSystemId, externalId: value.externalId, idempotencyKey: value.idempotencyKey,

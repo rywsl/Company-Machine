@@ -1,6 +1,8 @@
 import type { AsyncStateDatabase } from "./state-database";
 import { asyncTableColumns } from "./state-database";
 import { FactoryError } from "./legacy/errors";
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import type { FrozenRegistryRow } from "./legacy/snapshot";
 
 export type RegistryRunRoute = { active: string | null; candidate: string | null; canaryPercent: number | null };
 
@@ -49,4 +51,36 @@ export async function verifyRegistryRunRoute(db: AsyncStateDatabase, pin: unknow
 
 function staleRegistryRoute(): FactoryError {
   return new FactoryError("REGISTRY_ROUTE_CHANGED", "Registry 路由已变化，请按当前配置重新开单");
+}
+
+type Source=NonNullable<Awaited<ReturnType<typeof verifyRegistryRunRoute>>>;
+export type RegistryRelease={epoch:string;line:string;mode:"execution"|"validation";treeDigest:string;payloadDigest:string;source?:Source};
+
+/** Keep only immutable facts from the validated snapshot. No material values,
+ * machine directories, credentials or executable Registry payloads enter lineage. */
+export function registryRelease(pin:unknown,row:Pick<FrozenRegistryRow,"tree_digest"|"payload_digest">,source?:Source):RegistryRelease {
+  const {epoch,line,execution}=pin as Record<string,unknown>;
+  const digest=/^sha256:[a-f0-9]{64}$/;
+  if(typeof epoch!=="string"||typeof line!=="string"||!line.startsWith("Line:")||
+    !digest.test(row.tree_digest)||!digest.test(row.payload_digest)||
+    epoch!=="e-"+row.tree_digest.slice(7,23)&&epoch!==source?.commit)
+    throw new FactoryError("EPOCH_CORRUPT","Registry 版本与冻结的执行快照不符");
+  return {epoch,line,mode:execution==="legacy"?"execution":"validation",treeDigest:row.tree_digest,payloadDigest:row.payload_digest,
+    ...(source&&{source})};
+}
+
+export async function registryRunRelease(db:AsyncStateDatabase,pin:unknown) {
+  const source=await verifyRegistryRunRoute(db,pin);
+  const binding=pin as Record<string,unknown>|undefined;
+  if(!binding||binding.registry_root!=="registry://configured")return;
+  const {epoch,line}=binding;
+  if(typeof epoch!=="string"||typeof line!=="string")throw staleRegistryRoute();
+  const row=await db.query<FrozenRegistryRow&{files:string}>(
+    "SELECT r.tree_digest,r.payload,r.payload_digest,f.files FROM registry_snapshots r JOIN async_registry_files f ON f.epoch=r.epoch WHERE r.epoch=?"
+  ).get(epoch);
+  if(!row)throw new FactoryError("EPOCH_NOT_FOUND","运行依赖的 Registry 快照或文件清单缺失");
+  const {restoreRegistrySnapshot}=await import("./legacy/snapshot");
+  const snapshot=restoreRegistrySnapshot(epoch,row,digestBytes(canonicalBytes(JSON.parse(row.files))));
+  if(!Object.hasOwn(snapshot.docs,line))throw new FactoryError("EPOCH_MISMATCH","执行配方不属于已冻结的 Registry");
+  return registryRelease(pin,row,source);
 }

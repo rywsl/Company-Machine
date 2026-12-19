@@ -309,6 +309,14 @@ spec:
       const [unit] = await store.listUnitRuns(runId);
       const output = (await store.listArtifacts(project.id)).find(({ ref }) => ref === unit?.outputs[0]);
       expect(output?.status).toBe("sealed");
+      const linked=await app.fetch(new Request("http://localhost/api/v1/lineage?direction=upstream&depth=5&resourceId=artifact:"+output!.id));
+      expect(linked.status).toBe(200);
+      const history=await linked.json() as {edges:{source_id:string;target_id:string;relation:string}[]};
+      const receipt=await store.db.query("SELECT release_id,manifest FROM management_releases WHERE run_id=?").get(runId);
+      const {registry:binding}=JSON.parse(receipt!.manifest);
+      expect(binding).toMatchObject({line:"Line:async-api@1",mode:"execution"});
+      expect(history.edges).toContainEqual({source_id:"registry:"+binding.epoch,target_id:"release:"+receipt!.release_id,relation:"registry-execution"});
+      expect(history.edges).toContainEqual({source_id:"registry-line:"+binding.line,target_id:"release:"+receipt!.release_id,relation:"recipe"});
       const file = await app.fetch(new Request(`http://localhost/api/v1/projects/${project.id}/artifacts/${output?.id}/files/${output?.files?.[0]?.digest}`));
       expect(file.status).toBe(200);
       return file.text();
@@ -532,14 +540,31 @@ test("selects the governed canary and fires the active Registry triggers once", 
       expect(signed?.epoch).toMatch(/^e-[a-f0-9]{16}$/);
       expect(signed?.registry_route).toMatchObject({selectedCommit:active});
       const admit=(pin:unknown)=>store.createBusinessRunResult({...runInput,metadata:{kernel:pin}});
-      expect((await admit(signed)).run.metadata.kernel).toMatchObject({epoch:signed?.epoch});
+      const original=(await admit(signed)).run;
+      expect(original.metadata.kernel).toMatchObject({epoch:signed?.epoch});
+      const receipt=(runId:string)=>database.query("SELECT release_id,manifest FROM management_releases WHERE run_id=?").get(runId);
+      const first=(await receipt(original.id))!;
+      expect(JSON.parse(first.manifest).registry).toMatchObject({epoch:signed?.epoch,source:{commit:active,channel:"active"}});
       await database.query("UPDATE changesets SET state=?").run("canary");
       const pending=await kernel.pin(configured);
       expect(pending?.registry_route).toMatchObject({selectedCommit:candidate});
       expect(pending?.epoch).not.toBe(signed?.epoch);
       await expect(admit(signed)).rejects.toHaveProperty("code","REGISTRY_ROUTE_CHANGED");
       await expect(admit({...pending,epoch:signed?.epoch})).rejects.toHaveProperty("code","REGISTRY_ROUTE_CHANGED");
-      expect((await admit(pending)).run.metadata.kernel).toMatchObject({epoch:pending?.epoch});
+      const second=(await admit(pending)).run;
+      expect(second.metadata.kernel).toMatchObject({epoch:pending?.epoch});
+      const latest=(await receipt(second.id))!;
+      expect(latest.release_id).not.toBe(first.release_id);
+      expect(await receipt(original.id)).toEqual(first);
+      const stored=await database.query("SELECT tree_digest,payload_digest FROM registry_snapshots WHERE epoch=?").get(pending?.epoch);
+      expect(JSON.parse(latest.manifest).registry).toEqual({epoch:pending?.epoch,line:pending?.line,mode:"validation",
+        treeDigest:stored!.tree_digest,payloadDigest:stored!.payload_digest,source:{commit:candidate,channel:"candidate"}});
+      expect(await database.query("SELECT relation FROM management_lineage WHERE source_id=? AND target_id=?")
+        .get("registry-commit:"+candidate,"release:"+latest.release_id)).toEqual({relation:"candidate"});
+      await database.query("UPDATE async_registry_files SET files='{}' WHERE epoch=?").run(pending?.epoch);
+      const count=(await store.listBusinessRuns(system.id)).length;
+      await expect(admit(pending)).rejects.toHaveProperty("code","EPOCH_MISMATCH");
+      expect(await store.listBusinessRuns(system.id)).toHaveLength(count);
     }finally{
       if(oldAuthority===undefined)delete process.env.MAO_CONSTITUTION_AUTHORITY_DIR;
       else process.env.MAO_CONSTITUTION_AUTHORITY_DIR=oldAuthority;

@@ -1285,6 +1285,15 @@ describe("Bun business execution loop", () => {
       expect(run.metadata.kernel.line).toBe("Line:explainer-multilang@5");
       expect(run.metadata.kernel.epoch).toMatch(/^e-[0-9a-f]{16}$/);
       expect(run.metadata.kernel.registry_root).toBe("registry://configured");
+      const frozen=app.store.db.query<{manifest:string;release_id:string}>("SELECT manifest,release_id FROM management_releases WHERE run_id=?").get(run.id)!;
+      const registry=JSON.parse(frozen.manifest).registry;
+      expect(registry).toMatchObject({epoch:run.metadata.kernel.epoch,line:run.metadata.kernel.line,mode:"validation"});
+      expect(registry.treeDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(registry.payloadDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(frozen.manifest).not.toContain("registry_root");
+      expect(app.store.db.query("SELECT relation FROM management_lineage WHERE source_id=? AND target_id=?")
+        .get("registry:"+registry.epoch,"release:"+frozen.release_id)).toEqual({relation:"registry-validation"});
+      expect(app.store.db.query("SELECT 1 FROM management_lineage WHERE source_id=?").get("registry:unverified")).toBeNull();
       expect(app.events.after().some(({ type, data }) => type === "business-run.kernel.bound" && (data as any).runId === run.id)).toBe(true);
     } finally { app.stop(); }
   });

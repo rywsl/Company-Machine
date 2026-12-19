@@ -5,6 +5,7 @@ import { insertIgnore } from "./sql";
 import type { Allocation } from "./execution-model";
 import type { AsyncStateDatabase } from "./state-database";
 import type { RunPublication } from "./production-releases";
+import type { RegistryRelease } from "./registry-run-route";
 
 type Dialect="sqlite"|"postgres"|"mysql";
 export const productionHistorySchema=`
@@ -68,14 +69,14 @@ export async function pinnedMachineSource(db:AsyncStateDatabase,runId:string,mac
 
 // Build a single write set for both repositories. No credentials, prompts or input values enter history.
 export function freezeRunHistory(dialect:Dialect,run:BusinessRun,edges:unknown,units:CapturedUnit[],machines:BusinessUnit[],inputs:{record?:Artifact}[],architecture:unknown,
-  publication?:RunPublication) {
+  publication?:RunPublication,registry?:RegistryRelease) {
   const graph=typeof run.metadata.graphReleaseId==="string"?run.metadata.graphReleaseId:null;
   const descriptors=units.map(({unit,revisionId,profileId,contractDigest})=>({
     ...unitIdentity(unit),runtimeRevision:revisionId??null,profileId:profileId??unit.profileId??null,contract:contractDigest??null
   })).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
   const manifest={format:"mao.run-release/1",businessId:run.businessSystemId,graphRelease:graph,graphDigest:digest(edges),
     architectureDigest:digest(architecture),units:descriptors,machines:machines.map(unitIdentity).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0),
-    ...(publication?.strict&&{published:true}),
+    ...(registry&&{registry}),...(publication?.strict&&{published:true}),
     ...(publication&&{publicationId:publication.publicationId,resourcesDigest:publication.resourcesDigest,
       grants:publication.resources.grants,skills:publication.resources.skills,profiles:publication.resources.profiles})};
   const release=fingerprint(manifest);
@@ -86,6 +87,12 @@ export function freezeRunHistory(dialect:Dialect,run:BusinessRun,edges:unknown,u
     link(dialect,"business:"+run.businessSystemId,releaseRef,"defined"),
     link(dialect,releaseRef,runRef,"frozen")];
   if(graph) writes.push(link(dialect,"graph:"+graph,releaseRef,"graph"));
+  if(registry) {
+    const line=/^[a-zA-Z0-9_.:@/-]{1,176}$/.test(registry.line)?registry.line:fingerprint(registry.line);
+    writes.push(link(dialect,"registry:"+registry.epoch,releaseRef,registry.mode==="execution"?"registry-execution":"registry-validation"),
+      link(dialect,"registry-line:"+line,releaseRef,"recipe"));
+    if(registry.source)writes.push(link(dialect,"registry-commit:"+registry.source.commit,releaseRef,registry.source.channel));
+  }
   if(publication?.publicationId) writes.push(link(dialect,"publication:"+publication.publicationId,releaseRef,"basis"));
   for(const skill of publication?.resources.skills??[])writes.push(link(dialect,"skill:"+skill.revision,releaseRef,"available"));
   for(const grant of publication?.resources.grants??[])writes.push(link(dialect,"grant:"+grant.binding,releaseRef,"authorized"));
