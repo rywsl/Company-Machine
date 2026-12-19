@@ -86,6 +86,7 @@ import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
 import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
 import { WorkareaDelete } from "./components/WorkareaRecycle";
 import { LoadingIndicator } from "./components/LoadingIndicator";
+import { AssetContentPreview, AssetPreviewDialog, StructuredPreview } from "./components/AssetPreview";
 import { RunWorkLog } from "./components/RunWorkLog";
 import { ProductionCard, ProductionDetails, RunDesign, useProductionCanvas } from "./components/ProductionGraph";
 import { BusinessRunParameters, readBusinessRunParameters } from "./components/BusinessRunParameters";
@@ -3415,6 +3416,7 @@ function AssetsPage({
                   <span className={`status-badge ${asset.sealed ? "good" : "warn"}`}>{asset.sealed ? "封存" : "处理中"}</span>
                   <b>›</b>
                 </button>
+                {asset.has_content && <AssetContentPreview asset={asset} scope={scope} title={assetTitle(asset)} locale={locale} />}
               </div>
             );
           })
@@ -3976,7 +3978,8 @@ function rewriteHtmlAssetLinks(html: string, relatedFiles: ReadonlyMap<string, s
   return `<!doctype html>${document.documentElement.outerHTML}`;
 }
 
-function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFileMap }: {
+function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFileMap, locale }: {
+  locale: Locale;
   file: NonNullable<AssetRecord["files"]>[number];
   name: string;
   url: string;
@@ -3988,6 +3991,7 @@ function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFil
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [text, setText] = useState("");
+  const [json, setJson] = useState<unknown[] | Record<string, unknown>>();
   const [objectUrl, setObjectUrl] = useState<string>();
   const relatedFiles = relatedFileMap ?? new Map<string, string>();
   const htmlFrameRef = useRef<HTMLIFrameElement>(null);
@@ -3996,15 +4000,6 @@ function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFil
   useEffect(() => () => {
     if (objectUrl) URL.revokeObjectURL(objectUrl);
   }, [objectUrl]);
-
-  useEffect(() => {
-    if (!open) return;
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [open]);
 
   useEffect(() => {
     if (!open || kind !== "html") return;
@@ -4037,6 +4032,12 @@ function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFil
       if (kind === "text") {
         const value = await typedBlob.text();
         setText(value.slice(0, 2_000_000));
+        if ((mediaType === "application/json" || fileExtension(name) === "json") && value.length <= 2_000_000) {
+          try {
+            const data = JSON.parse(value);
+            if (data && typeof data === "object") setJson(data);
+          } catch { /* Invalid JSON remains readable as plain text. */ }
+        }
       } else if (kind === "html") {
         const value = rewriteHtmlAssetLinks(await typedBlob.text(), relatedFiles);
         setObjectUrl(URL.createObjectURL(new Blob([value], { type: "text/html" })));
@@ -4059,42 +4060,29 @@ function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFil
         </button>
         {kind === "office" && <small>通过 Microsoft 365 Web Viewer 打开</small>}
       </div>
-      {open && createPortal(
-        <div className="asset-preview-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setOpen(false); }}>
-          <section className="asset-preview-modal" role="dialog" aria-modal="true" aria-labelledby="asset-preview-title">
-            <header className="asset-preview-modal-head">
-              <div>
-                <span className="eyebrow">FILE PREVIEW</span>
-                <h2 id="asset-preview-title">{name}</h2>
-                <small>{mediaType ?? "文件"}</small>
-              </div>
-              <button type="button" className="icon-button" onClick={() => setOpen(false)} aria-label="关闭预览">×</button>
-            </header>
-            <div className="asset-preview-modal-body">
-              {error && <div className="context-note" role="status">{error}</div>}
-              {!error && loading && <LoadingIndicator label="正在读取文件…" />}
-              {!error && !loading && (
-                <div className={`asset-preview-surface asset-preview-surface-${kind}`}>
-                  {kind === "text" && <pre className="asset-preview-text">{text || "文件为空"}</pre>}
-                  {kind === "html" && objectUrl && <iframe ref={htmlFrameRef} className="asset-preview-frame" src={objectUrl} sandbox="allow-scripts" title={`预览 ${name}`} />}
-                  {kind === "image" && objectUrl && <img className="asset-preview-image" src={objectUrl} alt={name} />}
-                  {kind === "video" && objectUrl && <video className="asset-preview-media" src={objectUrl} controls preload="metadata" />}
-                  {kind === "audio" && objectUrl && <audio className="asset-preview-media" src={objectUrl} controls preload="metadata" />}
-                  {kind === "pdf" && objectUrl && <iframe className="asset-preview-frame" src={objectUrl} title={`预览 ${name}`} />}
-                  {!objectUrl && kind !== "text" && <span className="field-hint">文件内容为空</span>}
-                </div>
-              )}
+      {open && (
+        <AssetPreviewDialog title={name} kind={mediaType ?? "文件"} file locale={locale} onClose={() => setOpen(false)}>
+          {error && <div className="context-note" role="status">{error}</div>}
+          {!error && loading && <LoadingIndicator label="正在读取文件…" />}
+          {!error && !loading && (json ? <StructuredPreview content={json} raw={text} locale={locale} /> : (
+            <div className={`asset-preview-surface asset-preview-surface-${kind}`}>
+              {kind === "text" && <pre className="asset-preview-text">{text || "文件为空"}</pre>}
+              {kind === "html" && objectUrl && <iframe ref={htmlFrameRef} className="asset-preview-frame" src={objectUrl} sandbox="allow-scripts" title={`预览 ${name}`} />}
+              {kind === "image" && objectUrl && <img className="asset-preview-image" src={objectUrl} alt={name} />}
+              {kind === "video" && objectUrl && <video className="asset-preview-media" src={objectUrl} controls preload="metadata" />}
+              {kind === "audio" && objectUrl && <audio className="asset-preview-media" src={objectUrl} controls preload="metadata" />}
+              {kind === "pdf" && objectUrl && <iframe className="asset-preview-frame" src={objectUrl} title={`预览 ${name}`} />}
+              {!objectUrl && kind !== "text" && <span className="field-hint">文件内容为空</span>}
             </div>
-          </section>
-        </div>,
-        document.body,
+          ))}
+        </AssetPreviewDialog>
       )}
       {file.digest && <small className="asset-file-digest">{file.digest}</small>}
     </div>
   );
 }
 
-function AssetFiles({ files, relatedAssets = [] }: { files: NonNullable<AssetRecord["files"]>; relatedAssets?: AssetRecord[] }) {
+function AssetFiles({ files, relatedAssets = [], locale }: { files: NonNullable<AssetRecord["files"]>; relatedAssets?: AssetRecord[]; locale: Locale }) {
   const [downloading, setDownloading] = useState<string>();
   const [error, setError] = useState("");
   const downloadableFiles = new Map<string, string>();
@@ -4146,7 +4134,7 @@ function AssetFiles({ files, relatedAssets = [] }: { files: NonNullable<AssetRec
                       {downloading === url ? "下载中…" : "下载"}
                     </button>
                   </div>
-                  <AssetFilePreview file={file} name={name} url={url} mediaType={resolvedMediaType} relatedFiles={downloadableFiles} />
+                  <AssetFilePreview file={file} name={name} url={url} mediaType={resolvedMediaType} relatedFiles={downloadableFiles} locale={locale} />
                 </div>
               ) : (
                 <strong>{name}</strong>
@@ -4332,6 +4320,7 @@ function AssetDrawer({
   return (
     <DetailDrawer title={assetTitle(asset)} eyebrow="ASSET CONTEXT" onClose={onClose}>
       <div className="passive-card-actions">
+        {asset.has_content && <AssetContentPreview key={asset.id} asset={asset} scope={assetScope} title={assetTitle(asset)} locale={locale} />}
         <AskForemanButton
           label={`@引用此${assetRecordLabel(asset)}向厂长提问`}
           reference={{
@@ -4400,7 +4389,7 @@ function AssetDrawer({
         </div>
       </section>
       {asset.project_source && <ProjectSourceEditor details={asset.project_source} onSaved={onProjectSourceSaved} />}
-      {asset.files?.length ? <AssetFiles files={asset.files} relatedAssets={relatedAssets} /> : null}
+      {asset.files?.length ? <AssetFiles files={asset.files} relatedAssets={relatedAssets} locale={locale} /> : null}
       <form className="secret-form" onSubmit={submitFeedback}>
         <label className="config-field">
           <span>对这个产物的改进意见</span>

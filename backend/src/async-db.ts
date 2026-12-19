@@ -2024,18 +2024,26 @@ export class AsyncBusinessStore {
       createdAt: row.created_at } as Artifact;
   }
 
+  private webAssetFromRow(row: any) {
+    const artifact = this.artifactFromRow(row);
+    artifact.recordType = artifact.recordType === "material" || (artifact as { record_type?: string }).record_type === "material" ? "material" : "artifact";
+    return { artifact, systemId: row.business_system_id };
+  }
+
+  async webAssetById(id: string) {
+    const row = await this.db.query(`SELECT a.*,p.business_system_id FROM artifacts a JOIN projects p ON p.id=a.project_id
+      WHERE a.id=? AND p.business_system_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM business_recycle_bin r WHERE r.business_system_id=p.business_system_id)`).get(id);
+    return row ? this.webAssetFromRow(row) : undefined;
+  }
+
   async projectAssetWindow(projectIds: string[], limit: number, older?: { createdAt: string; id: string }, filter: AssetFilter = "all") {
     if (!projectIds.length) return { records: [], total: 0, olderCursor: null };
     return this.db.transaction(async db => {
       const query = assetWindowQueries(projectIds, limit, older, db.dialect, filter);
       const total = Number((await db.query(query.count).get(...projectIds))!.total);
       const rows = await db.query(query.page).all(...query.params);
-      const records = rows.slice(0, limit).map(row => {
-        const artifact = this.systemArtifactFromRow(row);
-        artifact.recordType = artifact.recordType === "material" || (artifact as { record_type?: string }).record_type === "material" ? "material" : "artifact";
-        artifact.metadata ??= {};
-        return { artifact, systemId: row.business_system_id };
-      });
+      const records = rows.slice(0, limit).map(row => this.webAssetFromRow(row));
       const last = records.at(-1)?.artifact;
       return { records, total, olderCursor: last && rows.length > limit
         ? Buffer.from(JSON.stringify({ created_at: last.createdAt, id: last.id })).toString("base64url") : null };
