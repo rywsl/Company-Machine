@@ -155,6 +155,23 @@ test("paused Machine batches validate the entire plan and retain uncertain recei
   } finally { store.close(); }
 });
 
+function interactiveFixture() {
+  const evidence=new Set<string>();
+  const db={query(sql:string) {
+    if(sql.startsWith("SELECT attempt FROM unit_runs")) return {get:(unit:string,run:string,caller:string)=>{
+      expect([unit,run,caller]).toEqual(["attempt","run","caller"]);
+      return {attempt:1};
+    }};
+    if(sql.includes("unit_recovery_calls"))return {run:(unit:string,attempt:number,id:string,kind:string)=>{
+      expect([unit,attempt,kind]).toEqual(["attempt",1,"interactive"]);
+      evidence.add(id);
+      return {changes:1};
+    }};
+    return {get:()=>({tab_id:"tab",config:JSON.stringify({accountId:"profile",match:{origin}}),manually_confirmed:0})};
+  }};
+  return {db:db as never,evidence};
+}
+
 test("authorized session fill accepts literal text and value without mixing in Machine input bindings", async () => {
   const page = pageFixture();
   await page.browser.openTab("profile", origin, "tab");
@@ -164,9 +181,8 @@ test("authorized session fill accepts literal text and value without mixing in M
     actions.push(action);
     return perform(account, tab, token, action);
   };
-  const runtime = new BrowserMachineRuntime({ query: () => ({ get: () => ({
-    tab_id: "tab", config: JSON.stringify({ accountId: "profile", match: { origin } }), manually_confirmed: 0,
-  }) }) } as never, page.browser, new FakeClock());
+  const {db,evidence}=interactiveFixture();
+  const runtime = new BrowserMachineRuntime(db, page.browser, new FakeClock());
   const invoke = (args: Record<string, unknown>, active = true) => runtime.operatorSession(
     args.actions ? "browser.session.batch" : "browser.session.step", { sessionId: "allowed", ...args },
     context(machineFixture(origin), "fill").caller, async () => active);
@@ -182,6 +198,7 @@ test("authorized session fill accepts literal text and value without mixing in M
   }
   await expect(invoke({ action: { ...fill, value: text } }, false)).rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
   expect(actions).toHaveLength(3);
+  expect(evidence.size).toBe(1);
 });
 
 test("session batches share one lease and stop at revocation, timeout or oversized output", async () => {
@@ -192,9 +209,8 @@ test("session batches share one lease and stop at revocation, timeout or oversiz
   let released = 0;
   let claimed = 0;
   let performed = 0;
-  const runtime = new BrowserMachineRuntime({ query: () => ({ get: () => ({
-    tab_id: "tab", config: JSON.stringify({ accountId: "profile", match: { origin } }), manually_confirmed: 0,
-  }) }) } as never, page.browser, clock);
+  const {db,evidence}=interactiveFixture();
+  const runtime = new BrowserMachineRuntime(db, page.browser, clock);
   const { claim, perform } = page.browser;
   page.browser.claim = async (...args) => { claimed++; return claim(...args); };
   page.browser.release = () => { released++; return true; };
@@ -211,6 +227,7 @@ test("session batches share one lease and stop at revocation, timeout or oversiz
   const click = { type: "click", selector: "#submit" };
   const evaluate = { type: "script", expression: "document.title" };
   await expect(batch([])).rejects.toHaveProperty("code", "BROWSER_MACHINE_INVALID");
+  expect(evidence.size).toBe(0);
   await expect(batch(Array(17).fill(click))).rejects.toHaveProperty("code", "BROWSER_MACHINE_INVALID");
   await expect(batch([click, { type: "navigate", url: "https://other.example/" }])).rejects.toHaveProperty("code", "BROWSER_MACHINE_INVALID");
   expect(claimed).toBe(0);
@@ -221,6 +238,7 @@ test("session batches share one lease and stop at revocation, timeout or oversiz
   await expect(batch([...Array(3).fill({ type: "waitFor", selector: "#ok" }), click])).rejects.toHaveProperty("code", "BROWSER_BATCH_TIMEOUT");
   await expect(batch([{ type: "read", selector: "#first" }, click])).rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
   expect([performed, claimed, released, page.clicks()]).toEqual([8, 4, 4, 0]);
+  expect(evidence.size).toBe(1);
 });
 
 test("hands over a page change, verifies the agent's actual steps, promotes the recipe, and replays success without clicking again", async () => {

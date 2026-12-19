@@ -117,6 +117,8 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 - 默认通过无头探针读取浏览器实际版本，账号会话使用本次探测到的主版本。设置 `MAO_CHROME_MAJOR` 时严格核验主版本。设置 `MAO_CHROME_CFT_VERSION` 只约束托管安装包及缓存。打印使用临时档案，渲染页面时禁止联网。启动握手失败时，先通知浏览器宿主取消未完成的启动，等待宿主退出并释放档案。
 - 无可用程序时，启用浏览器或执行打印会按需下载当前平台的 Chrome for Testing，校验后由 Bun 流式解压至用户缓存。解压限定包内路径、文件类型、条目数量和展开大小，校验 CRC，保留可执行位，最后才创建受限相对链接。平台需提供匹配的安装包和浏览器所需的系统库与沙箱能力。
 
+交互式浏览器在校验动作和取得必要的标签页租约后登记工位、尝试和调用摘要。非法批次在执行前拒绝，不创建待核对调用。执行中断后按该次调用归属核对外部结果。
+
 ## 6. 错误
 
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。

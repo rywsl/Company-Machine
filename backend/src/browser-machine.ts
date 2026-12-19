@@ -498,13 +498,14 @@ export class BrowserMachineRuntime {
     await check();
     // Interactive browser controls have no external idempotency key. A local
     // success is not proof of the business outcome if the owning worker dies.
-    if (op !== "browser.session.observe" && op !== "browser.session.watch") {
+    const trackInteractive = async () => {
       await trackUnitCall(this.db, caller, digest([caller.unitRunId, sessionId, "interactive"]), "interactive");
       await check();
-    }
+    };
     if (op === "browser.session.captcha") {
       const action = parseCaptchaAction(args.action);
       if (!action) throw invalid();
+      await trackInteractive();
       return this.captchaAction({ accountId, tabId, origin, leaseId: digest([caller.unitRunId, sessionId, "captcha"]), check, vision, action });
     }
     const rawAction = args.action && typeof args.action === "object" && !Array.isArray(args.action)
@@ -518,7 +519,7 @@ export class BrowserMachineRuntime {
     if (browserCapabilityOperations.has(capability)) {
       const lease = await this.browser.claim(accountId, tabId, { id: digest([caller.unitRunId, sessionId, capability]), kind: "agent", origins: [origin] });
       try {
-        await check();
+        await trackInteractive();
         const result = await performBrowserCapability(this.browser as ManagedBrowser, accountId, tabId, lease.token, capability, args, {
           origins: [origin], allowBrowserScope: capability.startsWith("browser.target.") || capability.startsWith("browser.permission."),
         });
@@ -539,6 +540,7 @@ export class BrowserMachineRuntime {
       const items = batchItems(args.actions, origin);
       const lease = await this.browser.claim(accountId, tabId, { id: randomUuid(), kind: "script", origins: [origin] });
       try {
+        await trackInteractive();
         const batch = await runBatch(items, this.clock, check, action => this.browser.perform(accountId, tabId, lease.token, action));
         return { batch };
       } finally {
@@ -549,7 +551,8 @@ export class BrowserMachineRuntime {
     if (!action) throw invalid();
     const lease = await this.browser.claim(accountId, tabId, { id: digest([caller.unitRunId, sessionId]), kind: "agent", origins: [origin] });
     try {
-      await check();
+      if(op==="browser.session.observe") await check();
+      else await trackInteractive();
       const page = await this.browser.perform(accountId, tabId, lease.token, action);
       await check();
       return { page };
