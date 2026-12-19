@@ -60,11 +60,12 @@ export async function recordLineage(db:DB,source:string,target:string,relation:s
   await db.query(sql).run(fingerprint([source,target,relation]),source,target,relation);
 }
 
-async function ownership(db:DB,key:string) {
+async function ownership(db:DB,key:string,lock=false) {
   const [kind,id]=key.split(/:(.*)/);
+  const suffix=lock?lockSuffix(db):"";
   if(kind==="business")return {business_system_id:id,project_id:null};
-  if(kind==="project") return db.query("SELECT id AS project_id,business_system_id FROM projects WHERE id=?").get(id);
-  if(kind==="operator"||kind==="machine")return db.query("SELECT project_id,business_system_id FROM business_units WHERE id=? AND kind=?").get(id,kind);
+  if(kind==="project") return db.query("SELECT id AS project_id,business_system_id FROM projects WHERE id=?"+suffix).get(id);
+  if(kind==="operator"||kind==="machine")return db.query("SELECT project_id,business_system_id FROM business_units WHERE id=? AND kind=?"+suffix).get(id,kind);
   return null;
 }
 async function implicitReads(db:DB,keys:string[]) {
@@ -114,11 +115,18 @@ async function assertSession(db:DB,id?:string,resources:string[]=[]) {
   if (id===undefined) return;
   const session=await db.query(`SELECT status,kind,business_system_id,project_id FROM foreman_conversations WHERE id=?${lockSuffix(db)}`).get(requiredId(id,128));
   if (!session || session.status!=="active" || session.kind!=="chat") rejectManagement("FOREMAN_SESSION_NOT_AVAILABLE");
-  if(session.business_system_id || session.project_id) for(const resource of resources){
-    const owner=await ownership(db,resource);
+  if(session.business_system_id || session.project_id) for(const resource of [...new Set(resources)].sort()){
+    const owner=await ownership(db,resource,true);
     if(!owner || session.business_system_id && session.business_system_id!==owner.business_system_id ||
       session.project_id && session.project_id!==owner.project_id) rejectManagement("FOREMAN_SESSION_NOT_AVAILABLE");
   }
+}
+async function assertWorkspaceScope(db:DB,sessionId:string|undefined,target:string,reads:Version[]) {
+  if(!sessionId)return;
+  // A project-scoped editor may observe the owning catalog's digest, never a
+  // foreign project or dependency inherited from another editor's revision.
+  const derived=await implicitReads(db,[target]);
+  await assertSession(db,sessionId,[target,...reads.map(v=>v.resourceId).filter(key=>!derived.includes(key))]);
 }
 export class ResourceManager {
   private async readVersions(db:DB,ids:string[]) {
@@ -144,7 +152,13 @@ export class ResourceManager {
     const dependencies=(input.dependencies??[]).map(resourceKey);
     return this.ledger.run({...input,operation:"workspace.create",actor:admin,scope:target,
       input:{target,dependencies,session:input.sessionId??null}},ctx=>this.openWorkspace(ctx,target,dependencies,input.sessionId),
-      db=>assertSession(db,input.sessionId,[target,...dependencies]));
+      async db=>{
+        await assertSession(db,input.sessionId,[target,...dependencies]);
+        if(!input.sessionId)return;
+        const hash=fingerprint([target,"workspace.create",input.intentId??input.requestId]);
+        const prior=await db.query<{outcome:string|null}>("SELECT outcome FROM management_intents WHERE intent_hash=?").get(hash);
+        if(prior?.outcome)await assertWorkspaceScope(db,input.sessionId,target,JSON.parse(prior.outcome).reads);
+      });
   }
 
   /** Git imports use the same locked baseline and dependency snapshot as an interactive checkout. */
@@ -155,6 +169,7 @@ export class ResourceManager {
       const baseline=await version(db,target,true);
       // Previously declared edges always participate in the next edit, even if a client omits them.
       const previous:Version[]=baseline.head?JSON.parse((await revision(db,baseline.head,target)).inputs):[];
+      await assertWorkspaceScope(db,sessionId,target,previous);
       const reads=await this.readVersions(db,[...derived,...dependencies,...previous.map(r=>r.resourceId)].filter(id=>id!==target));
       const id=randomUuid();
       await db.query("INSERT INTO management_workspaces(id,resource_id,base_id,base_generation,reads_json,session_id,draft_id,created_at) VALUES (?,?,?,?,?,?,NULL,?)")
@@ -172,7 +187,9 @@ export class ResourceManager {
       rejectManagement("MANAGEMENT_PATCH_INVALID");
     const command={requestId:input.requestId,intentId:input.intentId,operation:"workspace.write",scope:target,actor:admin,
       input:{workspace:ws.id,draft:input.expectedDraft,changes:input.changes,submit:input.submit}};
-    const replay=await this.ledger.replay<SavedWrite>(command,db=>assertSession(db,input.sessionId,[target]));
+    const reads:Version[]=JSON.parse(ws.reads_json);
+    const authorize=(db:DB)=>assertWorkspaceScope(db,input.sessionId,target,reads);
+    const replay=await this.ledger.replay<SavedWrite>(command,authorize);
     if(replay)return replay;
     const changes=new Map<string,Uint8Array|null>();
     const modes=new Map<string,boolean>();
@@ -198,7 +215,6 @@ export class ResourceManager {
     const original=parent?await revision(this.db,parent,target):null;
     const root=original?await patchResourceTree(this.blob,original.tree_digest,changes,modes)
       :await writeResourceTree(this.blob,new Map([...changes].flatMap(([key,value])=>value?[[key,value] as const]:[])),modes);
-    const reads:Version[]=JSON.parse(ws.reads_json);
     const outcome=await this.ledger.run(command,async ({db,now,intentHash})=>{
       await lockResources(db,[target,...reads.map(r=>r.resourceId)]);
       const current=await workspace(db,ws.id,true);
@@ -212,7 +228,8 @@ export class ResourceManager {
       for(const r of reads) if(r.head) await recordLineage(db,r.head,id,"uses");
       const actual=await version(db,target,true);
       const observed=await this.readVersions(db,reads.map(r=>r.resourceId));
-      const changed=actual.head!==ws.base_id||actual.generation!==Number(ws.base_generation)||canonicalJson(observed)!==canonicalJson(reads);
+      const changed=actual.head!==ws.base_id||actual.generation!==Number(ws.base_generation)||canonicalJson(observed)!==canonicalJson(reads)
+        || input.submit && !!await db.query("SELECT id FROM management_conflicts WHERE resource_id=? AND state IN ('open','escalated')"+lockSuffix(db)).get(target);
       const evidence={readSet:reads,writeSet:[{resourceId:target,expectedHead:ws.base_id,generation:ws.base_generation}],observed,actual};
       let conflict:{id:string;inboxId:string|null}|null=null;
       if(input.submit && changed) conflict=await this.newConflict(db,target,[id],[actual,...observed],now);
@@ -221,7 +238,7 @@ export class ResourceManager {
         await db.query("UPDATE management_workspaces SET base_id=?,base_generation=?,draft_id=NULL WHERE id=?").run(id,actual.generation+1,ws.id);
       }
       return {result:{revisionId:id,treeDigest:root,conflict,status:conflict?"conflict":input.submit?"committed":"draft"},evidence};
-    },db=>assertSession(db,input.sessionId,[target]));
+    },authorize);
     if(!outcome.replay && outcome.result.conflict?.inboxId)this.options.notify?.(outcome.result.conflict.inboxId);
     return outcome;
   }
@@ -341,6 +358,29 @@ export class ResourceManager {
     return current;
   }
 
+  private async currentBaseline(db:DB,item:Conflict) {
+    const reads:Version[]=JSON.parse(item.baseline);
+    return reads.length?[await version(db,item.resource_id,true),...await this.readVersions(db,reads.slice(1).map(r=>r.resourceId))]:[];
+  }
+
+  async inspectAssigned(owner:ArbitrationOwner) {
+    await this.open();
+    return writeTransaction(this.db,async db=>{
+      const epoch=await this.ledger.authority(db);
+      const assigned=await assignedCase(db,owner,false);
+      const item=await this.lockedCase(db,assigned.id);
+      const current=await assignedCase(db,owner,true);
+      const now=await dbNow(db);
+      if(item.owner_token?.startsWith(epoch+"/")&&Number(item.expires_at)>now)return current;
+      const baseline=await this.currentBaseline(db,item);
+      if(canonicalJson(baseline)===item.baseline)return current;
+      // Re-reading changed inputs invalidates every earlier preview and recommendation.
+      await db.query("UPDATE management_conflicts SET baseline=?,generation=generation+1,owner_token=NULL,expires_at=NULL,updated_at=? WHERE id=?")
+        .run(canonicalJson(baseline),now,item.id);
+      return {...current,baseline,generation:current.generation+1};
+    });
+  }
+
   async claim(id:string,requestId:string) {
     await this.open();
     return this.ledger.run({requestId,actor:admin,scope:"case:"+requiredId(id,64),operation:"case.claim",input:{id}},
@@ -348,8 +388,7 @@ export class ResourceManager {
         const item=await this.lockedCase(db,id);
         if (item.owner_token?.startsWith(epoch+"/") && Number(item.expires_at)>now) rejectManagement("MANAGEMENT_ALREADY_CLAIMED");
         const token=epoch+"/"+randomUuid();
-        const reads:Version[]=JSON.parse(item.baseline);
-        const actual=reads.length?[await version(db,item.resource_id,true),...await this.readVersions(db,reads.slice(1).map(r=>r.resourceId))]:[];
+        const actual=await this.currentBaseline(db,item);
         const generation=Number(item.generation)+Number(canonicalJson(actual)!==item.baseline);
         await db.query("UPDATE management_conflicts SET owner_token=?,expires_at=?,generation=?,baseline=?,updated_at=? WHERE id=?")
           .run(token,now+60_000,generation,canonicalJson(actual),now,id);
@@ -428,7 +467,7 @@ export class ResourceManager {
             // Only advance a submitted catalog revision. Publishing, changing policy, granting access,
             // or charging a budget remain separate operations behind their original checks.
             const source=await db.query("SELECT session_id FROM management_revisions WHERE revision_id=?").get(selected.revision_id);
-            if(source?.session_id)await assertSession(db,source.session_id,[resourceId]);
+            if(source?.session_id)await assertWorkspaceScope(db,source.session_id,resourceId,JSON.parse(selected.inputs));
             if(!await db.query("SELECT 1 FROM management_workspaces WHERE resource_id=? AND draft_id=?").get(resourceId,selected.revision_id))
               rejectManagement("MANAGEMENT_DRAFT_MOVED");
           }
@@ -438,7 +477,7 @@ export class ResourceManager {
             const owner=await db.query<Workspace>(`SELECT * FROM management_workspaces WHERE resource_id=? AND draft_id=?${lockSuffix(db)}`).get(resourceId,draft);
             if(!owner || !actual.head || owner.base_id!==actual.head || Number(owner.base_generation)!==actual.generation
               || owner.reads_json!==canonicalJson(reads) || candidates.includes(draft)) rejectManagement("MANAGEMENT_DECISION_INVALID");
-            await assertSession(db,owner.session_id??undefined,[resourceId]);
+            await assertWorkspaceScope(db,owner.session_id??undefined,resourceId,reads);
             selected=await revision(db,draft,resourceId);
             parents.push(draft);
           }

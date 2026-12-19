@@ -127,6 +127,8 @@ test("three control instances refuse stale authority after a failover or lost di
 });
 
 import { ResourceManager } from "../src/management-resources";
+import { arbitrationMailbox } from "../src/foreman-arbitration";
+import { createForemanConversation } from "../src/foreman-sessions";
 import { AsyncBusinessStore } from "../src/async-db";
 import { LocalBlobProvider } from "../src/providers";
 
@@ -138,6 +140,81 @@ async function withResources(test:(resources:ResourceManager,db:ReturnType<typeo
     await test(new ResourceManager(new CommandLedger(db),new LocalBlobProvider(root)),db);
   } finally {await db.close();rmSync(root,{force:true,recursive:true});}
 }
+
+test("fresh submissions join an open case and the assigned Foreman must inspect every competing candidate",()=>withResources(async(r,db)=>{
+  const resourceId="project:shared";
+  const open=async(requestId:string)=>(await r.checkout({resourceId,requestId})).result.workspaceId;
+  const submit=async(workspaceId:string,requestId:string)=>(await r.write({workspaceId,requestId,expectedDraft:null,
+    changes:{"main":requestId},submit:true})).result;
+  const a=await open("a"),b=await open("b");
+  const original=await submit(a,"first");
+  const old=await submit(b,"second");
+  const fresh=await submit(await open("c"),"third");
+  expect(fresh.status).toBe("conflict");
+  expect(fresh.conflict?.id).toBe(old.conflict!.id);
+  expect((await r.resources())[0].head_id).toBe(original.revisionId);
+  const [item]=await r.conflicts();
+  const owner={inboxId:item.inboxId!,sessionId:item.sessionId,claimToken:"review"};
+  expect(await new AsyncBusinessStore(db).claimForemanMessage(owner.inboxId,owner.claimToken)).toBeDefined();
+  const mailbox=arbitrationMailbox(owner,async()=>r,r.blob);
+  const ask=(op:string,args:Record<string,unknown>)=>mailbox({id:crypto.randomUUID(),op,args},value=>value);
+  const decision={expectedGeneration:item.generation,decision:"adopt",candidate:fresh.revisionId,reason:"Review both"};
+  expect((await ask("conflict.inspect",{candidate:fresh.revisionId})).ok).toBe(true);
+  expect((await ask("conflict.resolve",decision)).error).toMatchObject({code:"MANAGEMENT_CANDIDATE_UNREVIEWED"});
+  expect((await ask("conflict.inspect",{candidate:old.revisionId})).ok).toBe(true);
+  expect((await ask("conflict.resolve",decision)).result).toMatchObject({state:"resolved"});
+  expect(await r.files((await r.resources())[0].head_id)).toEqual(await r.files(fresh.revisionId));
+}));
+
+test("assigned arbitration refreshes a changed dependency and refuses incomplete content without losing the case",()=>withResources(async(r,db)=>{
+  const dep="contract:external";
+  const upstream=(await r.checkout({resourceId:dep,requestId:"source"})).result.workspaceId;
+  const change=async(requestId:string)=>r.write({requestId,workspaceId:upstream,expectedDraft:null,changes:{"contract":requestId},submit:true});
+  await change("v1");
+  const {workspaceId}=(await r.checkout({requestId:"workspace",resourceId:"business:target",dependencies:[dep]})).result;
+  await change("v2");
+  const {result}=await r.write({requestId:"candidate",workspaceId,expectedDraft:null,changes:{"opaque":"a".repeat(24577)},submit:true});
+  const [item]=await r.conflicts();
+  const owner={inboxId:item.inboxId!,sessionId:item.sessionId,claimToken:"claim"};
+  expect(await new AsyncBusinessStore(db).claimForemanMessage(owner.inboxId,owner.claimToken)).toBeDefined();
+  const mailbox=arbitrationMailbox(owner,async()=>r,r.blob);
+  const ask=(op:string,args:Record<string,unknown>)=>mailbox({id:crypto.randomUUID(),op,args},value=>value);
+  const candidate=result.revisionId;
+  expect((await ask("conflict.inspect",{candidate})).result).toMatchObject({generation:1});
+  await change("v3");
+  const escalate={decision:"escalate",reason:"Needs review",expectedGeneration:1};
+  expect((await ask("conflict.resolve",escalate)).error).toMatchObject({code:"MANAGEMENT_CONFLICT_MOVED"});
+  expect((await ask("conflict.inspect",{candidate})).result).toMatchObject({generation:2,details:{complete:false}});
+  expect((await ask("conflict.resolve",{...escalate,decision:"adopt",candidate,expectedGeneration:2})).error)
+    .toMatchObject({code:"MANAGEMENT_CANDIDATE_UNREVIEWED"});
+  expect((await ask("conflict.resolve",{...escalate,expectedGeneration:2})).result).toMatchObject({state:"escalated"});
+  expect((await r.resources()).map(item=>item.resource_id)).toEqual([dep]);
+}));
+
+test("scoped sessions recheck inherited dependencies before checkout, write and replay",()=>withResources(async(r,db)=>{
+  const store=new AsyncBusinessStore(db);
+  const system=await store.createBusinessSystem({name:"scope"});
+  const project=await store.createProject({name:"mine",businessSystemId:system.id});
+  const other=await store.createProject({name:"other",businessSystemId:system.id});
+  const unit=await store.createBusinessUnit({id:"mine",businessSystemId:system.id,projectId:project.id,kind:"operator",
+    name:"mine",status:"ready",metadata:{}});
+  const sessionId=await createForemanConversation(db,new Date().toISOString(),"mine",{businessSystemId:system.id,projectId:project.id});
+  const scoped=new ResourceManager(r.ledger,r.blob,{businessCatalog:"provider"});
+  const resourceId="project:"+project.id;
+  const source={resourceId,sessionId,requestId:"checkout",dependencies:["operator:"+unit.id]};
+  const first=await scoped.checkout(source);
+  const command={workspaceId:first.result.workspaceId,sessionId,requestId:"edit",changes:{"content":"approved"},submit:true,expectedDraft:null};
+  await scoped.write(command);
+  const inherited={resourceId,sessionId,requestId:"inherited"};
+  const another=await scoped.checkout(inherited);
+  await db.query("UPDATE business_units SET project_id=? WHERE id=?").run(other.id,unit.id);
+  const denied={code:"FOREMAN_SESSION_NOT_AVAILABLE"};
+  await expect(scoped.checkout({...inherited,requestId:"again"})).rejects.toMatchObject(denied);
+  await expect(scoped.checkout(inherited)).rejects.toMatchObject(denied);
+  await expect(scoped.write(command)).rejects.toMatchObject(denied);
+  await expect(scoped.write({...command,workspaceId:another.result.workspaceId,requestId:"write-new"})).rejects.toMatchObject(denied);
+  expect(await scoped.conflicts()).toEqual([]);
+}));
 
 test("100 competing workspaces retain every candidate with one arbitration inbox and one valid claim",{timeout:30000},()=>withResources(async(r,db)=>{
   const resourceId="project:shared";

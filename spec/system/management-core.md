@@ -14,6 +14,7 @@
 - 实现：`backend/src/management-command.ts#lockResources`
 - 实现：`backend/src/management-command.ts#writeTransaction`
 - 实现：`backend/src/management-resources.ts#ResourceManager`
+- 实现：`backend/src/foreman-arbitration.ts#arbitrationMailbox`
 - 实现：`backend/src/production-releases.ts#providerCatalog`
 - 实现：`backend/src/management-plane.ts#ManagementPlane`
 - 实现：`backend/src/management-plane.ts#localAuthorityGuard`
@@ -46,6 +47,8 @@
 
 HA 的写端指纹以 `writer:` 为前缀保存在 `management_fences`，和普通资源锁的 `sha256:` 命名空间独立。首次建立管理身份或受信维护激活时，在同一事务中登记数据库实例指纹与权威代次。每次核验通过同一 SQL 连接检查可写性与指纹。已存在的权威缺少指纹时不自动补签。检测到不匹配后，当前控制面立即停止授权，独立事务尝试持久化冻结与在途核对。数据库不可达时拒绝写入。新权威必须核对恢复收据并确认旧写端已隔离、历史连续。相同实例标识的历史回退仍依赖数据库或恢复流程发现，不能凭指纹自动证明复制连续。
 
+会话检出、写入及重放回执时重新核对继承依赖的项目和业务归属。已开放或转人工案件的后续共享提交即使基线最新，也须作为候选加入原案件。私有草稿仍可编辑。裁决会话重读已变化的依赖时刷新案件基线和代次，保留管理员有效领取。所有候选均核对完整后才能直接结案。预览超过 100 个文件、24 KiB 内容或含不可读二进制时，标记 `complete=false`，保留转人工入口。
+
 ## 6. 错误
 
 同键异参拒绝。动作超期后不能直接重领。只有外部证据可以结算待核对的动作。数据库回退后须重建管理代次。
@@ -61,6 +64,9 @@ HA 的写端指纹以 `writer:` 为前缀保存在 `management_fences`，和普�
 - 验收：`backend/tests/management-core.test.ts#only unsent effects survive a continuous authority handoff and still require current authorization`
 - 验收：`backend/tests/management-core.test.ts#three control instances refuse stale authority after a failover or lost dispatch acknowledgement`
 - 验收：`backend/tests/management-core.test.ts#100 competing workspaces retain every candidate with one arbitration inbox and one valid claim`
+- 验收：`backend/tests/management-core.test.ts#fresh submissions join an open case and the assigned Foreman must inspect every competing candidate`
+- 验收：`backend/tests/management-core.test.ts#assigned arbitration refreshes a changed dependency and refuses incomplete content without losing the case`
+- 验收：`backend/tests/management-core.test.ts#scoped sessions recheck inherited dependencies before checkout, write and replay`
 - 验收：`backend/tests/management-core.test.ts#arbitration preserves administrator claims, renews changed reviews and keeps escalated decisions human`
 - 验收：`backend/tests/management-core.test.ts#draft heads keep their shared baseline and changed contracts invalidate a pending decision`
 - 验收：`backend/tests/management-core.test.ts#both control entrypoints share business SQL with host registration and independently reject node credentials`

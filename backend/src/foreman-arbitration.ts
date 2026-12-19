@@ -54,7 +54,7 @@ async function evidence(db: AsyncStateDatabase, item: Review, candidate: string,
     const { spec, state, attempt, createdAt, checkpoint } = JSON.parse(row.body) as Allocation;
     // The task's payload, inputs, credentials, grants and authority stay outside the mailbox.
     const { cpu, memoryMiB, gpu } = spec.requirements;
-    return { candidate, state, attempt, createdAt, cpu, memoryMiB, gpu, business: spec.scope, recoveryClass: spec.recoveryClass,
+    return { candidate, complete:true, state, attempt, createdAt, cpu, memoryMiB, gpu, business: spec.scope, recoveryClass: spec.recoveryClass,
       checkpoint: checkpoint ? { status: checkpoint.status, completed: checkpoint.completed } : null };
   }
   if (!blob) rejectManagement("FOREMAN_ARBITRATION_UNAVAILABLE");
@@ -85,7 +85,9 @@ async function evidence(db: AsyncStateDatabase, item: Review, candidate: string,
     const old = before.get(path), next = after.get(path);
     changes.push({ path, before: old ?? null, after: next ?? null, beforeText: await preview(old), afterText: await preview(next) });
   }
-  return { candidate, base, total: paths.length, changes };
+  const complete=paths.length===changes.length && changes.every(change=>
+    (!change.before || change.beforeText!==null) && (!change.after || change.afterText!==null));
+  return { candidate, base, total: paths.length, changes, complete };
 }
 
 export function arbitrationMailbox(owner: ArbitrationOwner, provider: ArbitrationLedger | undefined, blob?: Pick<BlobProvider, "get">) {
@@ -99,10 +101,7 @@ export function arbitrationMailbox(owner: ArbitrationOwner, provider: Arbitratio
     try {
       const resources = await provider();
       const { ledger } = resources;
-      const inspect = () => ledger.db.transaction(async db => {
-        await ledger.authority(db);
-        return assignedCase(db, owner, false);
-      });
+      const inspect = () => resources.inspectAssigned(owner);
       if (op === "conflict.inspect") {
         if (Object.keys(args).some(key => key !== "candidate")) return failure("FOREMAN_ARBITRATION_SCOPE");
         const item = await inspect();
@@ -111,7 +110,7 @@ export function arbitrationMailbox(owner: ArbitrationOwner, provider: Arbitratio
         const details = candidate ? await evidence(ledger.db, item, candidate, redact, blob) : undefined;
         if (details && (await inspect()).generation !== item.generation) return failure("MANAGEMENT_CONFLICT_MOVED");
         if (observed?.generation !== item.generation) inspected.clear();
-        if (candidate && details) inspected.add(candidate);
+        if (candidate && details?.complete) inspected.add(candidate);
         observed = item;
         const [current] = await attachRecommendations(ledger.db, [{ ...item, state: "open" }]);
         return reply({ ...current, details });
@@ -130,9 +129,7 @@ export function arbitrationMailbox(owner: ArbitrationOwner, provider: Arbitratio
       const input: Recommendation = { caseId: item.id, generation: item.generation, decision,
         candidate: typeof candidate === "string" ? candidate : null, reason: sanitizePortableText(redact(reason.trim())) };
       if (op === "conflict.resolve") {
-        if (input.candidate && !inspected.has(input.candidate)) return failure("MANAGEMENT_CANDIDATE_UNREVIEWED");
-        if ((item.resourceId.startsWith("git-ref:")||item.resourceId.startsWith("production:"))
-          && decision !== "escalate" && item.candidates.some(id=>!inspected.has(id)))
+        if (decision !== "escalate" && item.candidates.some(id=>!inspected.has(id)))
           return failure("MANAGEMENT_CANDIDATE_UNREVIEWED");
         const resolved = await resources.resolveAssigned(owner, item.id, {
           requestId: "foreman-" + id, expectedGeneration: item.generation, reason: input.reason,
