@@ -31,7 +31,7 @@ If MAO opens in Simplified Chinese, select **MAO → 设置 → 界面语言 →
 
 MAO first uses the **Interface language** saved in this browser, then the platform default, then Simplified Chinese. An administrator’s selection also updates the platform default. Without access to platform settings, you can change the interface for this browser only.
 
-The prompt language is a separate platform setting. Changing it affects future turns and leaves the current turn and chat history unchanged. Some technical instructions remain in English.
+The prompt language is a separate platform setting. Changing it affects future turns and leaves the current turn and chat history unchanged. Role instructions, built-in skills and technical contracts support all nine languages. User text, tool names, protocol fields and code stay unchanged.
 
 ## 2. Configure Foreman and describe your goal
 

@@ -17,7 +17,7 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 
 Comparez les entrées dans les neuf langues, les variables, les rôles, les actions autorisées et les conditions d’arrêt. Pour le français seul, remplacez `--all-locales` par `--locale fr-FR`. La langue des instructions est indépendante de l’interface. Elle s’applique aux tours suivants.
 
-Les modèles indiqués dans `locales.native` du fichier `prompts/manifest.yaml` exigent les mêmes variables et références dans les neuf langues. Les contrats techniques partagés et les exemples de test sans traduction utilisent l’anglais. Modifiez les sources YAML. Après un ajout ou déplacement, lancez `bun run prompt:index` pour régénérer l’index et les compétences.
+Chaque modèle, y compris les instructions de rôle, les compétences et les contrats techniques, doit fournir les neuf traductions avec les mêmes variables et références. Une traduction manquante fait échouer la validation. Si le scénario ne fournit pas d’exemple dans la langue choisie, l’évaluateur teste les instructions dans cette langue avec l’exemple anglais. Modifiez les sources YAML. Après un ajout ou déplacement, lancez `bun run prompt:index` pour régénérer l’index et les compétences.
 
 ## Interpréter les résultats
 

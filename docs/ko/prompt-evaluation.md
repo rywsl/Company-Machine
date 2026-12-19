@@ -17,7 +17,7 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 
 9개 언어의 입력을 비교하고 변수, 역할, 허용된 작업, 중지 조건을 확인합니다. 한국어만 보려면 `--all-locales` 대신 `--locale ko-KR`을 사용하세요. 화면 언어와 프롬프트 언어는 독립적이며 변경 사항은 다음 턴부터 적용됩니다.
 
-`prompts/manifest.yaml`의 `locales.native`에 등록된 템플릿은 9개 언어의 변수와 참조가 일치해야 합니다. 공통 기술 규약과 번역이 없는 테스트 입력은 영어를 사용합니다. 원본 YAML을 수정하고 파일을 추가하거나 이동한 뒤 `bun run prompt:index`로 색인과 스킬을 재생성하세요.
+역할 지침, 스킬, 기술 계약을 포함한 모든 템플릿은 9개 언어의 본문을 제공하고 변수와 참조가 일치해야 합니다. 번역이 누락되면 검증에 실패합니다. 선택한 언어로 된 평가 시나리오 입력 예시가 없으면 영어 예시로 해당 언어의 지침을 검증합니다. 원본 YAML을 수정하고 파일을 추가하거나 이동한 뒤 `bun run prompt:index`로 색인과 스킬을 재생성하세요.
 
 ## 검증 범위
 

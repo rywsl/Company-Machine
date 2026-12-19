@@ -12,7 +12,7 @@ Se o MAO abrir em chinês simplificado, escolha **MAO → 设置 → 界面语�
 
 O idioma da interface escolhido neste navegador tem prioridade. Se não houver uma escolha salva, o MAO usa o idioma padrão da plataforma e, na falta dele, o chinês simplificado. Quando um administrador altera o idioma, o padrão da plataforma também muda. Sem acesso às configurações da plataforma, a alteração vale apenas neste navegador.
 
-O idioma dos prompts é uma configuração independente da plataforma. A mudança vale para as próximas interações e preserva a interação atual e o histórico. Algumas instruções técnicas continuam em inglês.
+O idioma dos prompts é uma configuração independente da plataforma. A mudança vale para as próximas interações e preserva a interação atual e o histórico. Instruções de funções, habilidades integradas e contratos técnicos estão disponíveis nos nove idiomas. O texto do usuário, os nomes das ferramentas, os campos do protocolo e o código permanecem inalterados.
 
 Por padrão, instalações novas executam as tarefas localmente, sem contêineres, com as permissões da sua conta. Execute apenas projetos confiáveis. Para usar contêineres, selecione o Podman ou o Kiri nas configurações. [Operação e recuperação](runtime.md)
 

@@ -17,7 +17,7 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 
 Vergleichen Sie die Eingaben für alle neun Sprachen einschließlich Variablen, Rollen, zulässiger Aktionen und Abbruchbedingungen. Für Deutsch allein ersetzen Sie `--all-locales` durch `--locale de-DE`. Die Prompt-Sprache ist unabhängig von der Oberfläche und gilt für die nächsten Runden.
 
-Vorlagen unter `locales.native` in `prompts/manifest.yaml` benötigen dieselben Variablen und Verweise in allen neun Sprachen. Gemeinsame technische Verträge und nicht übersetzte Testeingaben verwenden Englisch. Bearbeiten Sie die YAML-Quellen. Erzeugen Sie nach dem Hinzufügen oder Verschieben von Dateien den Index und die Skills mit `bun run prompt:index` neu.
+Alle Vorlagen einschließlich Rollenanweisungen, Fertigkeiten und technischen Verträgen benötigen Texte mit denselben Variablen und Verweisen in allen neun Sprachen. Fehlt eine Übersetzung, schlägt die Prüfung fehl. Fehlt dem Testszenario ein Beispiel in der gewählten Sprache, prüft die Auswertung die Anweisungen dieser Sprache mit der englischen Beispieleingabe. Bearbeiten Sie die YAML-Quellen. Erzeugen Sie nach dem Hinzufügen oder Verschieben von Dateien den Index und die Skills mit `bun run prompt:index` neu.
 
 ## Ergebnisse auswerten
 

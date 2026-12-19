@@ -22,9 +22,9 @@ bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-
 - `render` 按步骤显示发给 Harness 的 `text`、参与渲染的 `ids` 和可按需读取的 `mounted` 标识。跨角色预览还没有上一轮的真实操作回执。断言和脚本的保留测试输入不会拼入任务。
 - `eval:prompt` 默认预检配置与渲染并输出计划。`evaluated: false` 表示没有观察模型行为。先核对 `profiles`、`scenarios`、`languages` 和 `samples`，再决定是否实际运行。
 
-[角色清单](../../prompts/manifest.yaml)定义契约顺序和条件。[提示词规格](../../spec/system/prompts.md)说明多语言字段、变量及依赖。修改提示词时在同一条 YAML 中维护 `zh-CN` 和 `en-US`，更新关联情景和版本。运行 `bun run prompt:index` 同步源码索引和三个外部技能镜像，再复查审计。请直接修改 YAML 源文件，生成的 `SKILL.md` 会被覆盖。提示词随 MAO 代码发布。
+[角色清单](../../prompts/manifest.yaml)定义契约顺序和条件。[提示词规格](../../spec/system/prompts.md)说明多语言字段、变量及依赖。修改提示词时在同一条 YAML 中维护全部九种语言的正文，更新关联情景和版本。运行 `bun run prompt:index` 同步源码索引和三个外部技能镜像，再复查审计。请直接修改 YAML 源文件，生成的 `SKILL.md` 会被覆盖。提示词随 MAO 代码发布。
 
-`--all-locales` 覆盖九种提示词语言。只核对一种语言时可以指定 `--locale ja-JP`。清单 `locales.native` 下的角色指令、任务说明和常用回执需要维护九份正文，变量与引用保持一致。其余技术协议和挂载文件共用中英版本，新增七种语言使用英文技术说明。情景仍须提供中英文任务，可以增加其他语言。缺少所选语言的任务时，使用英文样本验证所选语言的指令。界面语言独立设置，运行中修改语言只影响后续轮次。
+`--all-locales` 覆盖九种提示词语言。只核对一种语言时可以指定 `--locale ja-JP`。每条提示词模板都要提供九种语言的正文，包括角色指令、任务说明、技能、技术契约和回执。各语言中的变量与引用必须一致。缺少译文时，提示词校验会报错。情景仍须提供中英文任务，可以增加其他语言。缺少所选语言的任务时，使用英文样本验证所选语言的指令。界面语言独立设置，运行中修改语言只影响后续轮次。
 
 ### 离线核对业务隔离
 
