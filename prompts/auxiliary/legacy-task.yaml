@@ -1,5 +1,5 @@
 id: operator.legacy-task
-version: 1
+version: 2
 metadata:
   role: operator
   name: "工位任务正文"
@@ -25,6 +25,27 @@ dependencies:
 content:
   zh-CN: |-
     # 任务
+    {{task}}
+  ja-JP: |-
+    # タスク
+    {{task}}
+  ko-KR: |-
+    # 작업
+    {{task}}
+  fr-FR: |-
+    # Tâche
+    {{task}}
+  de-DE: |-
+    # Aufgabe
+    {{task}}
+  es-ES: |-
+    # Tarea
+    {{task}}
+  pt-BR: |-
+    # Tarefa
+    {{task}}
+  ru-RU: |-
+    # Задача
     {{task}}
   en-US: |-
     # Task

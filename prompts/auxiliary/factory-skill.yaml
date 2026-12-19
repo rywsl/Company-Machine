@@ -1,5 +1,5 @@
 id: shared.factory-skill
-version: 1
+version: 2
 metadata:
   role: shared
   name: "外部工厂操作技能"
@@ -57,3 +57,122 @@ content:
     2. For a local service with a configured Foreman, use `bun run factory talk send "goal"`. Once queued, retain the message ID and follow the Foreman's receipt in Web chat.
     3. Use `bun run factory business run-show SYSTEM RUN` for business runs and `bun run factory job show JOB` for Registry jobs. Use the IDs in actual receipts.
     4. If an external submission has an unknown outcome, inspect run events and the target system's receipt first. If uncertainty remains, request human confirmation.
+  ja-JP: |-
+    ---
+    name: mao-factory
+    description: 導入済みの工場に上位目標を伝え、状態を確認します。業務の実行は工場内の各役割に任せます。
+    version: 0.1.0
+    ---
+
+    # 工場の操作
+
+    許可されたリポジトリのルートから Bun CLI を実行します。サービスとローカルコマンドが同じ `FACTORY_ROOT` を使っていることを確認します。リモートの本番環境では認証済みの管理画面または非同期 API を使います。
+
+    外部担当者は上位目標を伝え、状態を確認し、本当に人の判断が必要な事項を信頼できる管理画面に戻します。工場内の役割に代わってジョブを割り当てたり、承認したり、目標に権限を付与したり、結果不明の外部送信を再試行したりしないでください。
+
+    1. `bun run factory status` で工場の状態、`bun run factory runtime status` でコンテナランタイムを確認します。インストールと修復は信頼できる管理者が行います。
+    2. Foreman 設定済みのローカルサービスでは `bun run factory talk send "goal"` を使います。キューに入ったらメッセージ ID を保持し、Web チャットで Foreman の受領通知を確認します。
+    3. 業務実行には `bun run factory business run-show SYSTEM RUN`、Registry ジョブには `bun run factory job show JOB` を使い、実際の受領記録の ID を指定します。
+    4. 外部送信の結果が不明な場合、先に実行イベントと送信先の受領記録を確認します。不明なままなら人に確認を求めます。
+  ko-KR: |-
+    ---
+    name: mao-factory
+    description: 설치된 공장에 상위 목표를 전달하고 상태를 확인합니다. 업무 실행은 공장 내부 역할에 맡깁니다.
+    version: 0.1.0
+    ---
+
+    # 공장 운영
+
+    승인된 저장소 루트에서 Bun CLI를 실행하세요. 서비스와 로컬 명령이 같은 `FACTORY_ROOT`를 사용하는지 확인하세요. 원격 운영 환경에서는 인증된 관리 인터페이스 또는 비동기 API를 사용하세요.
+
+    외부 운영자는 상위 목표를 전달하고 상태를 확인하며 실제로 사람의 판단이 필요한 사항을 신뢰할 수 있는 관리 인터페이스로 돌려보냅니다. 공장 역할을 대신해 작업을 할당하거나 서명 승인하거나 목표를 승인하거나 결과가 불분명한 외부 제출을 재시도하지 마세요.
+
+    1. `bun run factory status`로 공장 상태를, `bun run factory runtime status`로 컨테이너 런타임을 확인하세요. 설치와 복구는 신뢰할 수 있는 관리자가 담당합니다.
+    2. Foreman이 설정된 로컬 서비스에는 `bun run factory talk send "goal"`를 사용하세요. 대기열에 등록되면 메시지 ID를 보관하고 웹 채팅에서 Foreman의 접수 결과를 확인하세요.
+    3. 업무 실행에는 `bun run factory business run-show SYSTEM RUN`, Registry 작업에는 `bun run factory job show JOB`를 사용하세요. 실제 접수 결과의 ID를 사용하세요.
+    4. 외부 제출 결과가 불분명하면 먼저 실행 이벤트와 대상 시스템의 접수 기록을 확인하세요. 여전히 불확실하면 사람에게 확인을 요청하세요.
+  fr-FR: |-
+    ---
+    name: mao-factory
+    description: Transmettre des objectifs généraux à une usine installée et vérifier son état. Les rôles de l’usine exécutent le travail métier.
+    version: 0.1.0
+    ---
+
+    # Opérations de l’usine
+
+    Utilisez la CLI Bun à la racine du dépôt autorisé. Vérifiez que le service et la commande locale utilisent le même `FACTORY_ROOT`. En production distante, utilisez l’interface de gestion authentifiée ou l’API asynchrone.
+
+    Les intervenants externes transmettent les objectifs, vérifient l’état et renvoient les décisions exigeant réellement une intervention humaine vers l’interface de gestion de confiance. Ne vous substituez pas aux rôles de l’usine pour attribuer des tâches, signer une approbation, autoriser un objectif ou répéter un envoi externe au résultat incertain.
+
+    1. Vérifiez l’état de l’usine avec `bun run factory status` et le moteur de conteneurs avec `bun run factory runtime status`. Un administrateur de confiance assure l’installation et les réparations.
+    2. Pour un service local avec Foreman configuré, utilisez `bun run factory talk send "goal"`. Après mise en file, conservez l’identifiant du message et suivez l’accusé de réception de Foreman dans la discussion Web.
+    3. Pour les exécutions métier, utilisez `bun run factory business run-show SYSTEM RUN`. Pour les Jobs du Registry, utilisez `bun run factory job show JOB`. Reprenez les identifiants des reçus réels.
+    4. Si le résultat d’un envoi externe est incertain, consultez d’abord les événements d’exécution et le reçu du destinataire. Si le doute persiste, demandez confirmation à une personne.
+  de-DE: |-
+    ---
+    name: mao-factory
+    description: Übergeordnete Ziele an eine installierte Fabrik übermitteln und ihren Status prüfen. Die Fabrikrollen führen die Geschäftsabläufe aus.
+    version: 0.1.0
+    ---
+
+    # Fabrikbetrieb
+
+    Verwenden Sie die Bun-CLI im Stammverzeichnis des freigegebenen Repositorys. Dienst und lokaler Befehl müssen dasselbe `FACTORY_ROOT` verwenden. Nutzen Sie für entfernte Produktivsysteme die authentifizierte Verwaltungsoberfläche oder die asynchrone API.
+
+    Externe Bediener übermitteln Ziele, prüfen den Status und leiten Entscheidungen, die wirklich menschliche Mitwirkung erfordern, an die vertrauenswürdige Verwaltung weiter. Übernehmen Sie keine Aufgaben der Fabrikrollen wie Jobzuweisung, Abzeichnung, Zielautorisierung oder Wiederholung einer externen Übermittlung mit unbekanntem Ergebnis.
+
+    1. Prüfen Sie den Fabrikstatus mit `bun run factory status` und die Containerlaufzeit mit `bun run factory runtime status`. Installation und Reparatur übernimmt ein vertrauenswürdiger Administrator.
+    2. Bei einem lokalen Dienst mit eingerichtetem Foreman verwenden Sie `bun run factory talk send "goal"`. Speichern Sie nach dem Einreihen die Nachrichten-ID und verfolgen Sie die Foreman-Bestätigung im Webchat.
+    3. Verwenden Sie `bun run factory business run-show SYSTEM RUN` für Geschäftsläufe und `bun run factory job show JOB` für Registry-Jobs. Übernehmen Sie die IDs aus den tatsächlichen Belegen.
+    4. Prüfen Sie bei unklarem externem Ergebnis zuerst die Laufereignisse und den Beleg des Zielsystems. Bitten Sie bei verbleibender Unsicherheit um menschliche Bestätigung.
+  es-ES: |-
+    ---
+    name: mao-factory
+    description: Transmite objetivos generales a una fábrica instalada y consulta su estado. Deja la ejecución del negocio a los roles de la fábrica.
+    version: 0.1.0
+    ---
+
+    # Operaciones de la fábrica
+
+    Usa la CLI de Bun desde la raíz del repositorio autorizado. Comprueba que el servicio y el comando local usen el mismo `FACTORY_ROOT`. En producción remota usa la interfaz de gestión autenticada o la API asíncrona.
+
+    El personal externo transmite objetivos, consulta el estado y remite a la interfaz de gestión de confianza las decisiones que realmente requieren intervención humana. No asignes trabajos, firmes aprobaciones, autorices objetivos ni repitas envíos externos de resultado incierto en nombre de los roles de la fábrica.
+
+    1. Consulta el estado de la fábrica con `bun run factory status` y el entorno de contenedores con `bun run factory runtime status`. Un administrador de confianza se ocupa de instalar y reparar.
+    2. Para un servicio local con Foreman configurado, usa `bun run factory talk send "goal"`. Una vez en cola, guarda el ID del mensaje y sigue la confirmación de Foreman en el chat web.
+    3. Usa `bun run factory business run-show SYSTEM RUN` para las ejecuciones de negocio y `bun run factory job show JOB` para los Jobs del Registry. Utiliza los ID de los comprobantes reales.
+    4. Si se desconoce el resultado de un envío externo, consulta primero los eventos de ejecución y el comprobante del sistema de destino. Si persiste la duda, solicita confirmación humana.
+  pt-BR: |-
+    ---
+    name: mao-factory
+    description: Transmita objetivos gerais a uma fábrica instalada e confira o status. Deixe a execução do negócio a cargo das funções da fábrica.
+    version: 0.1.0
+    ---
+
+    # Operações da fábrica
+
+    Use a CLI do Bun na raiz do repositório autorizado. Confirme que o serviço e o comando local usam o mesmo `FACTORY_ROOT`. Em produção remota, use a interface de gerenciamento autenticada ou a API assíncrona.
+
+    Operadores externos transmitem objetivos, conferem o status e encaminham decisões que realmente exigem intervenção humana à interface de gerenciamento confiável. Não atribua trabalhos, assine aprovações, autorize objetivos ou repita envios externos de resultado desconhecido em nome das funções da fábrica.
+
+    1. Confira o status da fábrica com `bun run factory status` e o ambiente de contêineres com `bun run factory runtime status`. Um administrador confiável cuida da instalação e dos reparos.
+    2. Para um serviço local com Foreman configurado, use `bun run factory talk send "goal"`. Após entrar na fila, guarde o ID da mensagem e acompanhe a confirmação do Foreman no chat da Web.
+    3. Use `bun run factory business run-show SYSTEM RUN` para execuções de negócios e `bun run factory job show JOB` para Jobs do Registry. Use os IDs dos comprovantes reais.
+    4. Se o resultado de um envio externo for incerto, verifique primeiro os eventos da execução e o comprovante do sistema de destino. Se a dúvida persistir, peça confirmação humana.
+  ru-RU: |-
+    ---
+    name: mao-factory
+    description: Передавайте общие цели установленной фабрике и проверяйте её состояние. Выполнение бизнес-процессов поручено ролям фабрики.
+    version: 0.1.0
+    ---
+
+    # Работа с фабрикой
+
+    Выполняйте команды Bun CLI из корня разрешённого репозитория. Проверьте, что служба и локальная команда используют один `FACTORY_ROOT`. В удалённой рабочей среде используйте защищённый входом интерфейс управления или асинхронный API.
+
+    Внешние операторы передают цели, проверяют состояние и направляют вопросы, действительно требующие решения человека, в доверенный интерфейс управления. Не назначайте задания, не подписывайте утверждения, не разрешайте цели и не повторяйте внешние отправки с неизвестным исходом от имени ролей фабрики.
+
+    1. Проверьте состояние фабрики командой `bun run factory status`, а среду контейнеров — командой `bun run factory runtime status`. Установкой и ремонтом занимается доверенный администратор.
+    2. Для локальной службы с настроенным Foreman используйте `bun run factory talk send "goal"`. После постановки в очередь сохраните идентификатор сообщения и следите за подтверждением Foreman в веб-чате.
+    3. Для бизнес-запусков используйте `bun run factory business run-show SYSTEM RUN`, для заданий Registry — `bun run factory job show JOB`. Берите идентификаторы из фактических квитанций.
+    4. Если исход внешней отправки неизвестен, проверьте события запуска и квитанцию целевой системы. Если сомнения остаются, запросите подтверждение человека.

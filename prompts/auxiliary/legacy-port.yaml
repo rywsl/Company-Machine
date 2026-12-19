@@ -1,5 +1,5 @@
 id: operator.legacy-port
-version: 1
+version: 2
 metadata:
   role: operator
   name: "端口交付约束"
@@ -27,3 +27,17 @@ content:
     {{port}} → {{type}}  保证 {{guarantees}}{{accept}}
   en-US: |-
     {{port}} → {{type}}  Guarantees {{guarantees}}{{accept}}
+  ja-JP: |-
+    {{port}} → {{type}}  保証される条件 {{guarantees}}{{accept}}
+  ko-KR: |-
+    {{port}} → {{type}}  보장 조건 {{guarantees}}{{accept}}
+  fr-FR: |-
+    {{port}} → {{type}}  Garanties {{guarantees}}{{accept}}
+  de-DE: |-
+    {{port}} → {{type}}  Garantien {{guarantees}}{{accept}}
+  es-ES: |-
+    {{port}} → {{type}}  Garantías {{guarantees}}{{accept}}
+  pt-BR: |-
+    {{port}} → {{type}}  Garantias {{guarantees}}{{accept}}
+  ru-RU: |-
+    {{port}} → {{type}}  Гарантии {{guarantees}}{{accept}}

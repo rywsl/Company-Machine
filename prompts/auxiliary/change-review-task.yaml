@@ -1,5 +1,5 @@
 id: shared.change-review-task
-version: 1
+version: 2
 metadata:
   role: shared
   name: "Registry 候选变更复核"
@@ -27,3 +27,17 @@ content:
     复核 ChangeSet {{change}} 的候选提交 {{candidate}}。基线为 {{baseline}}，读取 {{root}}/1 与 {{root}}/2 比较 Registry。
   en-US: |-
     Review candidate commit {{candidate}} for ChangeSet {{change}}. The baseline is {{baseline}}. Compare the Registry at {{root}}/1 and {{root}}/2.
+  ja-JP: |-
+    ChangeSet {{change}} の候補コミット {{candidate}} を確認してください。基準は {{baseline}} です。{{root}}/1 と {{root}}/2 の Registry を比較します。
+  ko-KR: |-
+    ChangeSet {{change}}의 후보 커밋 {{candidate}}를 검토하세요. 기준은 {{baseline}}입니다. {{root}}/1과 {{root}}/2의 Registry를 비교하세요.
+  fr-FR: |-
+    Examinez le commit candidat {{candidate}} du ChangeSet {{change}}. La référence est {{baseline}}. Comparez les Registry de {{root}}/1 et {{root}}/2.
+  de-DE: |-
+    Prüfen Sie den Kandidaten-Commit {{candidate}} für ChangeSet {{change}} mit der Basis {{baseline}}. Vergleichen Sie die Registry unter {{root}}/1 und {{root}}/2.
+  es-ES: |-
+    Revisa el commit candidato {{candidate}} del ChangeSet {{change}}. La base es {{baseline}}. Compara el Registry de {{root}}/1 y {{root}}/2.
+  pt-BR: |-
+    Revise o commit candidato {{candidate}} do ChangeSet {{change}}. A base é {{baseline}}. Compare o Registry em {{root}}/1 e {{root}}/2.
+  ru-RU: |-
+    Проверьте коммит-кандидат {{candidate}} для ChangeSet {{change}} относительно базы {{baseline}}. Сравните Registry в {{root}}/1 и {{root}}/2.

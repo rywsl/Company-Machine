@@ -1,5 +1,5 @@
 id: shared.harness-reply
-version: 1
+version: 2
 metadata:
   role: shared
   name: "连接验证应答"
@@ -27,3 +27,17 @@ content:
     请仅回复 {{reply}}。
   en-US: |-
     Reply with exactly {{reply}}.
+  ja-JP: |-
+    {{reply}} だけを正確に返してください。
+  ko-KR: |-
+    정확히 {{reply}}만 답하세요.
+  fr-FR: |-
+    Répondez uniquement par {{reply}}, sans modification.
+  de-DE: |-
+    Antworten Sie ausschließlich mit dem exakten Text {{reply}}.
+  es-ES: |-
+    Responde únicamente con el texto exacto {{reply}}.
+  pt-BR: |-
+    Responda apenas com o texto exato {{reply}}.
+  ru-RU: |-
+    Ответьте только точным текстом {{reply}}.

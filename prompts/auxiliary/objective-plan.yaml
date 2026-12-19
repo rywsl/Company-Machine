@@ -1,5 +1,5 @@
 id: foreman.objective-plan
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 目标周期规划
@@ -29,6 +29,34 @@ content:
   zh-CN: |-
     {{>foreman.objective-local}}{{>foreman.objective-offline}}审阅目标 {{objectiveId}} 在周期 {{cycleId}} 的冻结运行记录。只输出一个 JSON 对象。顶层包含 key、kind（objective_plan）、summary、scope（subject 为 factory）、requires、beans、data。requires 列出 objective_asset_id、观察资产和候选证据涉及的全部资产 ID。beans 列出所有任务实际引用的 Bean ID，去重，无输入则为空数组。
     data 包含 cycle_id、observations、candidates、selected、tasks、disposition、review_after_s 和 reason。observations 至少一项，每项含 asset_id 和 note。review_after_s 为任务指定的 review_every_s 到 86400 之间的整数，含两端。disposition 为 idle 或 blocked 时，selected 和 tasks 均为空数组。
+    {{>foreman.objective-work}}{{>foreman.objective-idle}}
+  ja-JP: |-
+    {{>foreman.objective-local}}{{>foreman.objective-offline}}サイクル {{cycleId}} 内の目標 {{objectiveId}} の確定済み実行記録を確認します。最上位に key、kind（objective_plan）、summary、scope（subject は factory）、requires、beans、data を持つ JSON オブジェクトのみを返します。requires に objective_asset_id と、観測および候補の証拠が参照する全アセット ID を含めます。beans はタスクが使う Bean ID の重複を除いた一覧とし、入力がなければ空配列にします。
+    data に cycle_id、observations、candidates、selected、tasks、disposition、review_after_s、reason を指定します。asset_id と note を含む観測を 1 件以上記載します。review_after_s は受け取った review_every_s 以上 86400 以下の整数にします。disposition が idle または blocked の場合、selected と tasks は空配列です。
+    {{>foreman.objective-work}}{{>foreman.objective-idle}}
+  ko-KR: |-
+    {{>foreman.objective-local}}{{>foreman.objective-offline}}주기 {{cycleId}}에서 목표 {{objectiveId}}의 고정된 실행 기록을 검토하세요. 최상위 필드가 key, kind(objective_plan), summary, scope(subject는 factory), requires, beans, data인 JSON 객체만 반환하세요. requires에 objective_asset_id 및 관찰과 후보 증거가 참조하는 모든 자산 ID를 넣으세요. beans에는 작업에서 사용하는 Bean ID의 중복을 제거한 목록을 넣고 입력이 없으면 빈 배열을 사용하세요.
+    data에 cycle_id, observations, candidates, selected, tasks, disposition, review_after_s, reason을 제공하세요. asset_id와 note가 있는 관찰을 하나 이상 포함하세요. review_after_s는 주어진 review_every_s 이상 86400 이하의 정수로 설정하세요. disposition이 idle 또는 blocked이면 selected와 tasks는 빈 배열로 두세요.
+    {{>foreman.objective-work}}{{>foreman.objective-idle}}
+  fr-FR: |-
+    {{>foreman.objective-local}}{{>foreman.objective-offline}}Examinez les exécutions figées de l’objectif {{objectiveId}} au cycle {{cycleId}}. Renvoyez uniquement un objet JSON avec les champs racine key, kind (objective_plan), summary, scope (subject fixé à factory), requires, beans et data. Dans requires, incluez objective_asset_id et tous les identifiants d’actifs cités par les observations et les preuves des candidats. Pour beans, listez sans doublons les identifiants de Bean des tâches ou utilisez un tableau vide en l’absence d’entrées.
+    Dans data, indiquez cycle_id, observations, candidates, selected, tasks, disposition, review_after_s et reason. Fournissez au moins une observation avec asset_id et note. Fixez review_after_s à un entier entre la valeur fournie de review_every_s et 86400 inclus. Si disposition vaut idle ou blocked, laissez selected et tasks vides.
+    {{>foreman.objective-work}}{{>foreman.objective-idle}}
+  de-DE: |-
+    {{>foreman.objective-local}}{{>foreman.objective-offline}}Prüfen Sie die eingefrorenen Laufdaten für Ziel {{objectiveId}} in Zyklus {{cycleId}}. Geben Sie nur ein JSON-Objekt mit den obersten Feldern key, kind (objective_plan), summary, scope (subject auf factory gesetzt), requires, beans und data zurück. Geben Sie in requires die objective_asset_id und alle von Beobachtungen und Kandidatenbelegen referenzierten Asset-IDs an. Listen Sie in beans die von Aufgaben verwendeten Bean-IDs ohne Duplikate auf. Ohne Eingaben bleibt das Array leer.
+    Geben Sie in data die Felder cycle_id, observations, candidates, selected, tasks, disposition, review_after_s und reason an. Mindestens eine Beobachtung muss asset_id und note enthalten. Setzen Sie review_after_s auf eine ganze Zahl zwischen dem vorgegebenen review_every_s und 86400 einschließlich. Bei disposition gleich idle oder blocked bleiben selected und tasks leere Arrays.
+    {{>foreman.objective-work}}{{>foreman.objective-idle}}
+  es-ES: |-
+    {{>foreman.objective-local}}{{>foreman.objective-offline}}Revisa los registros de ejecución congelados del objetivo {{objectiveId}} en el ciclo {{cycleId}}. Devuelve solo un objeto JSON con los campos raíz key, kind (objective_plan), summary, scope (subject igual a factory), requires, beans y data. En requires incluye objective_asset_id y todos los ID de activos referenciados por las observaciones y las evidencias de candidatos. En beans, lista sin duplicados los ID de Bean usados por las tareas. Si no hay entradas, usa un arreglo vacío.
+    En data incluye cycle_id, observations, candidates, selected, tasks, disposition, review_after_s y reason. Incluye al menos una observación con asset_id y note. Asigna a review_after_s un entero entre el review_every_s recibido y 86400, ambos incluidos. Si disposition es idle o blocked, deja vacíos los arreglos selected y tasks.
+    {{>foreman.objective-work}}{{>foreman.objective-idle}}
+  pt-BR: |-
+    {{>foreman.objective-local}}{{>foreman.objective-offline}}Revise os registros de execução congelados do objetivo {{objectiveId}} no ciclo {{cycleId}}. Retorne apenas um objeto JSON com os campos raiz key, kind (objective_plan), summary, scope (subject igual a factory), requires, beans e data. Em requires, inclua objective_asset_id e todos os IDs de ativos citados pelas observações e evidências dos candidatos. Em beans, liste sem duplicatas os IDs de Bean usados pelas tarefas ou use um vetor vazio se não houver entradas.
+    Em data, informe cycle_id, observations, candidates, selected, tasks, disposition, review_after_s e reason. Inclua ao menos uma observação com asset_id e note. Defina review_after_s como inteiro entre o review_every_s fornecido e 86400, inclusive. Se disposition for idle ou blocked, deixe selected e tasks como vetores vazios.
+    {{>foreman.objective-work}}{{>foreman.objective-idle}}
+  ru-RU: |-
+    {{>foreman.objective-local}}{{>foreman.objective-offline}}Проверьте зафиксированные записи запусков цели {{objectiveId}} в цикле {{cycleId}}. Верните только объект JSON с полями верхнего уровня key, kind (objective_plan), summary, scope (subject равен factory), requires, beans и data. В requires включите objective_asset_id и все идентификаторы активов, на которые ссылаются наблюдения и доказательства кандидатов. В beans укажите используемые задачами идентификаторы Bean без повторов либо пустой массив при отсутствии входных данных.
+    В data укажите cycle_id, observations, candidates, selected, tasks, disposition, review_after_s и reason. Приведите хотя бы одно наблюдение с asset_id и note. Для review_after_s выберите целое число от заданного review_every_s до 86400 включительно. При disposition со значением idle или blocked оставьте selected и tasks пустыми массивами.
     {{>foreman.objective-work}}{{>foreman.objective-idle}}
   en-US: |-
     {{>foreman.objective-local}}{{>foreman.objective-offline}}Review the frozen run records for objective {{objectiveId}} in cycle {{cycleId}}. Return only a JSON object with top-level fields key, kind (objective_plan), summary, scope (subject set to factory), requires, beans and data. Include objective_asset_id and all asset IDs referenced by observations and candidate evidence in requires. Set beans to the deduplicated list of Bean IDs used by the tasks, or an empty array if there are no inputs.

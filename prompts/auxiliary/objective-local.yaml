@@ -1,5 +1,5 @@
 id: foreman.objective-local
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 目标规划所在的本机环境
@@ -30,3 +30,17 @@ content:
     你正在本机工作区执行目标规划。
   en-US: |
     You are planning in a local workspace.
+  ja-JP: |
+    ローカルのワークスペースで計画を立てています。
+  ko-KR: |
+    로컬 작업 공간에서 계획을 세우고 있습니다.
+  fr-FR: |
+    Vous planifiez dans un espace de travail local.
+  de-DE: |
+    Sie planen in einem lokalen Arbeitsbereich.
+  es-ES: |
+    Estás planificando en un espacio de trabajo local.
+  pt-BR: |
+    Você está planejando em uma área de trabalho local.
+  ru-RU: |
+    Планирование выполняется в локальной рабочей области.

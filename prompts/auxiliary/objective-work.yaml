@@ -1,5 +1,5 @@
 id: foreman.objective-work
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 可派发任务的目标计划
@@ -30,3 +30,17 @@ content:
     可选 work。选择 work 时，candidates、selected 和 tasks 均不能为空。每个候选包含 id、reason、evidence（资产 ID 数组）。selected 列出已选候选 ID。每个任务包含 id、candidate（已选候选 ID）、agent、line 和 inputs。按 worker_lines 选择工位及其产线，inputs 将端口映射到 available_inputs 中已封存的 Bean ID 或 ID 列表。
   en-US: |-
     You may select work. For work, candidates, selected and tasks must all be nonempty. Each candidate has id, reason and evidence (an array of asset IDs). List chosen candidate IDs in selected. Give each task an id, candidate (a selected ID), agent, line and inputs. Choose an agent and its line from worker_lines. Map input ports in inputs to sealed Bean IDs or lists of IDs from available_inputs.
+  ja-JP: |-
+    work を選択できます。その場合は candidates、selected、tasks をすべて空でない配列にしてください。各候補には id、reason、evidence（アセット ID の配列）を指定します。selected に選んだ候補の ID を列挙します。各タスクには id、candidate（選択済みの ID）、agent、line、inputs を指定します。agent とその line は worker_lines から選び、inputs で入力ポートを available_inputs の封印済み Bean ID またはその一覧に対応させます。
+  ko-KR: |-
+    work를 선택할 수 있습니다. 이때 candidates, selected, tasks는 모두 비어 있지 않아야 합니다. 각 후보에는 id, reason, evidence(자산 ID 배열)가 필요합니다. selected에 선택한 후보 ID를 나열하세요. 각 작업에 id, candidate(선택한 ID), agent, line, inputs를 제공하세요. worker_lines에서 agent와 해당 line을 선택하고 inputs에서 입력 포트를 available_inputs의 봉인된 Bean ID 또는 ID 목록에 매핑하세요.
+  fr-FR: |-
+    Vous pouvez choisir work. Dans ce cas, candidates, selected et tasks doivent tous être non vides. Chaque candidat a un id, une reason et un tableau evidence d’identifiants d’actifs. Listez les identifiants retenus dans selected. Donnez à chaque tâche id, candidate (identifiant retenu), agent, line et inputs. Choisissez agent et sa line dans worker_lines. Dans inputs, associez chaque port d’entrée à un identifiant de Bean scellé ou une liste d’identifiants de available_inputs.
+  de-DE: |-
+    Sie können work wählen. Dann dürfen candidates, selected und tasks nicht leer sein. Jeder Kandidat enthält id, reason und evidence als Array von Asset-IDs. Listen Sie gewählte IDs in selected auf. Geben Sie je Aufgabe id, candidate (gewählte ID), agent, line und inputs an. Wählen Sie agent und die zugehörige line aus worker_lines. Ordnen Sie Eingabeports in inputs einer versiegelten Bean-ID oder einer ID-Liste aus available_inputs zu.
+  es-ES: |-
+    Puedes elegir work. En ese caso, candidates, selected y tasks deben contener elementos. Cada candidato tiene id, reason y evidence (arreglo de ID de activos). Lista los ID elegidos en selected. Cada tarea requiere id, candidate (ID elegido), agent, line e inputs. Elige agent y su line en worker_lines. En inputs asigna cada puerto de entrada a un ID de Bean sellado o una lista de ID de available_inputs.
+  pt-BR: |-
+    Você pode escolher work. Nesse caso, candidates, selected e tasks devem conter elementos. Cada candidato tem id, reason e evidence (vetor de IDs de ativos). Liste os IDs escolhidos em selected. Cada tarefa exige id, candidate (ID escolhido), agent, line e inputs. Escolha agent e sua line em worker_lines. Em inputs, associe portas de entrada a IDs de Bean selados ou listas de IDs de available_inputs.
+  ru-RU: |-
+    Можно выбрать work. В этом случае candidates, selected и tasks не должны быть пустыми. Каждый кандидат содержит id, reason и evidence (массив идентификаторов активов). В selected перечислите выбранные идентификаторы. Для каждой задачи укажите id, candidate (выбранный идентификатор), agent, line и inputs. Выберите agent и его line из worker_lines. В inputs сопоставьте входные порты с идентификатором зафиксированного Bean или списком идентификаторов из available_inputs.

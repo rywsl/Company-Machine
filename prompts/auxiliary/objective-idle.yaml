@@ -1,5 +1,5 @@
 id: foreman.objective-idle
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 禁止派发任务的目标计划
@@ -30,3 +30,17 @@ content:
     disposition 只能为 idle 或 blocked，candidates、selected 和 tasks 均为空数组。
   en-US: |-
     Set disposition to idle or blocked only. Use empty arrays for candidates, selected and tasks.
+  ja-JP: |-
+    disposition は idle または blocked のみにします。candidates、selected、tasks は空配列にしてください。
+  ko-KR: |-
+    disposition에는 idle 또는 blocked만 지정하세요. candidates, selected, tasks에는 빈 배열을 사용하세요.
+  fr-FR: |-
+    Pour disposition, utilisez uniquement idle ou blocked. Laissez les tableaux candidates, selected et tasks vides.
+  de-DE: |-
+    Für disposition sind nur idle oder blocked zulässig. Setzen Sie candidates, selected und tasks auf leere Arrays.
+  es-ES: |-
+    Asigna a disposition únicamente idle o blocked. Deja vacíos los arreglos candidates, selected y tasks.
+  pt-BR: |-
+    Use apenas idle ou blocked em disposition. Deixe vazios os vetores candidates, selected e tasks.
+  ru-RU: |-
+    Для disposition допустимы только idle и blocked. Укажите пустые массивы candidates, selected и tasks.

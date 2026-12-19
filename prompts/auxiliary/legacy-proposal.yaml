@@ -1,5 +1,5 @@
 id: operator.legacy-proposal
-version: 1
+version: 2
 metadata:
   role: operator
   name: "工位方案阶段"
@@ -31,3 +31,31 @@ content:
     # Proposal phase
     Prepare a plan and estimate cost and time. Wait for approval before publishing, invoking recipes with side effects or submitting final outputs.
     Submit the proposal with factoryctl proposal --summary "…" --cost-usd N --time-s N.
+  ja-JP: |-
+    # 提案フェーズ
+    計画を立て、費用と所要時間を見積もります。承認されるまで公開、副作用のあるレシピの呼び出し、最終成果物の提出を行わないでください。
+    factoryctl proposal --summary "…" --cost-usd N --time-s N で提案を提出してください。
+  ko-KR: |-
+    # 제안 단계
+    계획을 세우고 비용과 시간을 추산하세요. 게시, 부수 효과가 있는 레시피 호출 또는 최종 결과 제출 전에 승인을 기다리세요.
+    factoryctl proposal --summary "…" --cost-usd N --time-s N 명령으로 제안을 제출하세요.
+  fr-FR: |-
+    # Phase de proposition
+    Préparez un plan et estimez le coût et la durée. Attendez l’approbation avant toute publication, exécution de recette avec effets de bord ou remise de résultats définitifs.
+    Soumettez la proposition avec factoryctl proposal --summary "…" --cost-usd N --time-s N.
+  de-DE: |-
+    # Vorschlagsphase
+    Erstellen Sie einen Plan und schätzen Sie Kosten und Zeit. Warten Sie auf die Freigabe, bevor Sie veröffentlichen, Rezepte mit Nebenwirkungen aufrufen oder endgültige Ergebnisse einreichen.
+    Reichen Sie den Vorschlag mit factoryctl proposal --summary "…" --cost-usd N --time-s N ein.
+  es-ES: |-
+    # Fase de propuesta
+    Prepara un plan y estima el coste y el tiempo. Espera la aprobación antes de publicar, ejecutar recetas con efectos secundarios o entregar resultados finales.
+    Envía la propuesta con factoryctl proposal --summary "…" --cost-usd N --time-s N.
+  pt-BR: |-
+    # Fase de proposta
+    Prepare um plano e estime custo e tempo. Aguarde aprovação antes de publicar, executar receitas com efeitos colaterais ou entregar resultados finais.
+    Envie a proposta com factoryctl proposal --summary "…" --cost-usd N --time-s N.
+  ru-RU: |-
+    # Этап предложения
+    Подготовьте план и оцените затраты и время. Дождитесь одобрения до публикации, вызова рецептов с побочными эффектами или отправки итоговых результатов.
+    Отправьте предложение командой factoryctl proposal --summary "…" --cost-usd N --time-s N.
