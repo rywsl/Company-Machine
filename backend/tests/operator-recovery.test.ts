@@ -8,6 +8,98 @@ import { createApp, startServer } from "../src/server";
 import { createUnitRunOwner, unitRunProcessScope } from "../src/unit-run-owner";
 import { createAsyncApp } from "../src/async-server";
 import { trackUnitCall } from "../src/unit-recovery";
+import { hash, requirements } from "../src/execution-model";
+import { canonicalBytes } from "../src/legacy/foundation";
+
+test("recovery requires stopped allocations, current Machine receipts and settled browser effects before requeue", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-reviewed-call-"));
+  const app = createApp({ storageRoot:root, dbPath:":memory:", legacyPath:":memory:", dispatchWork:false });
+  const api = async (path:string, body?:object) => app.fetch(new Request("http://localhost/api/v1/" + path,
+    body ? {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)} : {}));
+  try {
+    const { store } = app;
+    const { ledger, plane, resources } = await app.management.start();
+    const system = store.createBusinessSystem({name:"Review"});
+    const project = store.createIntake({name:"Review",business_system_id:system.id});
+    const unitId = project.id + ":operator";
+    const evidence = {reference:"service-review-9",conclusion:"Checked with the original service."};
+    for (const scenario of ["machine","confirmed","failed"]) {
+      const run = store.createBusinessRun(system.id)!;
+      const active = store.claimUnitRun(run.id,unitId,"official",{...createUnitRunOwner(),pid:2147483647})!;
+      const caller = {unitId,unitRunId:active.id,runId:run.id};
+      const target = "browser:operator:" + unitId + ":submit:report";
+      const taskId = "machine:" + hash(active.id);
+      const executor = plane.ledger;
+      let settle:()=>Promise<Response>;
+      if (scenario === "machine") {
+        const hostId = executor.localId;
+        const binding = await executor.bind({kind:"service",resourceId:"machine:job",hostId,scope:system.id,
+          action:"machine.call",expiresAt:Date.now()+120_000});
+        await trackUnitCall(store.db,caller,hash(active.id),"execution");
+        await trackUnitCall(store.db,caller,hash("web"),"browser");
+        await store.db.query("INSERT INTO browser_machine_calls(id,revision,digest,state) VALUES(?,?,?,?)")
+          .run(hash("web"),1,hash("web"),JSON.stringify({phase:"running",pending:{step:"submit"}}));
+        await executor.submit({taskId,scope:system.id,releaseId:"release-1",action:"machine.call",
+          inputs:[hash("source"),hash("input")],operation:{kind:"machine",entrypoint:"main.ts"},recoveryClass:"host_bound",
+          requirements:requirements({hostId,bindings:[binding.resourceId]},"machine")});
+        await executor.dispatch();
+        const owner = (await executor.task(taskId))!.authority!;
+        await executor.transition(owner,"accept");
+        await executor.transition(owner,"start");
+        await executor.revoke(binding.resourceId);
+        expect(await executor.task(taskId)).toMatchObject({state:"result_unknown",hold:true});
+        const proof = await resources.blob.put(canonicalBytes({stopped:owner.allocationId}));
+        settle = () => api("allocations/"+taskId+"/release",{outcome:"stopped",allocationId:owner.allocationId,evidenceRef:"cas://"+proof});
+      } else {
+        const spec = {kind:"browser.operator.submit",target,payload:caller};
+        const {result} = await ledger.run({scope:system.id,actor:"operator:"+unitId,operation:spec.kind,
+          requestId:scenario,input:caller},async ctx=>{
+          const id = await ctx.effect(spec);
+          await trackUnitCall(ctx.db,caller,id,"interactive");
+          return {result:await ledger.claimEffect(id,spec,async()=>{},60_000,ctx.db)};
+        });
+        await ledger.finishEffect(result,"uncertain");
+        settle = () => api("effects/"+result.effectId+"/reconcile",{requestId:"observe-"+scenario,state:scenario,target,
+          specHash:hash(spec.payload),fence:result.fence,evidence});
+      }
+      app.operator.reconcileInterruptedRuns();
+      const review = (await (await api("recovery")).json()).items.find((row:{unit_run_id:string})=>row.unit_run_id===active.id);
+      expect(review).toMatchObject({state:"open",reason:"UNIT_RESULT_UNKNOWN"});
+      const path = "recovery/"+active.id+"/";
+      const input = {reviewId:review.id,attempt:active.attempt,runId:run.id};
+      const claim = async (requestId:string) => (await (await api(path+"claim",{...input,requestId})).json()).result.token;
+      let token = await claim("claim");
+      const resolve = async (requeue=true,requestId="retry") => (await api(path+"resolve",
+        {...input,token,requeue,requestId,resolution:"not_applied",evidence})).json();
+      expect((await resolve()).code).toBe(scenario==="machine"?"UNIT_RECOVERY_TASK_ACTIVE":"UNIT_RECOVERY_EFFECT_PENDING");
+      expect((await settle()).status).toBe(200);
+      if (scenario==="confirmed") {
+        expect((await resolve()).code).toBe("UNIT_RECOVERY_EFFECT_APPLIED");
+        expect(store.listUnitRuns(run.id).find(row=>row.id===active.id)?.status).toBe("waiting_resources");
+        continue;
+      }
+      if (scenario==="machine") {
+        expect((await resolve()).code).toBe("UNIT_RECOVERY_RECEIPT_REVIEW_REQUIRED");
+        expect((await resolve(false,"review-web")).result.state).toBe("reviewed");
+        token = await claim("claim-after-web");
+        const receipt = await resources.blob.put(canonicalBytes({job:"interrupted"}));
+        const owner = (await executor.task(taskId))!.authority!;
+        await executor.observeReceipt(executor.localOwner,taskId,owner.allocationId,receipt);
+        expect((await resolve()).code).toBe("UNIT_RECOVERY_RECEIPT_REVIEW_REQUIRED");
+        const reviewed = await resolve(false,"review-job");
+        expect(reviewed.result.state).toBe("reviewed");
+        expect(new TextDecoder().decode(await resources.blob.get(reviewed.result.evidenceRef.slice(6)))).toContain(receipt);
+        token = await claim("claim-reviewed");
+      }
+      expect((await resolve()).result.state).toBe("released");
+      expect((await resolve()).replay).toBe(true);
+      expect(store.listUnitRuns(run.id).find(row=>row.id===active.id)?.status).toBe("queued");
+    }
+  } finally {
+    await app.shutdown();
+    await rm(root,{recursive:true,force:true,maxRetries:3});
+  }
+});
 
 test("stale UnitRuns fence pending calls until an administrator records evidence and explicitly releases them", { timeout: 20_000 }, async () => {
   for (const mode of ["sync", "async"] as const) {
@@ -179,8 +271,8 @@ async function checkStartupRecovery(directProduct: boolean) {
       ...(directProduct ? [{ id: branch.id, error: "operator-direct-product-forbidden" }] : []),
     ]);
   } finally {
-    if (app) { await app.operator.close(); app.stop(); }
+    await app?.shutdown();
     seed.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries:3 });
   }
 }

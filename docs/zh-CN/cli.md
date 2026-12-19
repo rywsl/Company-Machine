@@ -72,6 +72,10 @@ bun run factory archive --help
 
 已生效选择 `applied` 并保留 `requeue:false`，该工位将等待人工处理，系统不代替服务生成交付证明。未生效选择 `not_applied`，恢复主机绑定选择 `rebound`。这两种情况只在明确设置 `requeue:true` 时回到队列。仍有运行中的机器任务会阻止释放。
 
+- 遇到 `UNIT_RECOVERY_TASK_ACTIVE` 时，先检查原分配。若任务处于 `result_unknown` 且仍占用资源，确认原进程停止后向 `POST /api/v1/allocations/{taskId}/release` 提交 `outcome:"stopped"`、原 `allocationId` 和停止证明的 `evidenceRef`（CAS 引用）。停止进程本身不能证明请求未生效。
+- 遇到 `UNIT_RECOVERY_EFFECT_PENDING` 时，先等待在途浏览器提交结束。对 `uncertain` 记录，通过 `POST /api/v1/effects/{effectId}/reconcile` 提交 `requestId`、原 `target`、`specHash`、`fence`、`evidence` 和核实的 `state`。只有确证未生效时才选 `failed`。已生效选 `confirmed`，该工位不得重排。
+- 遇到 `UNIT_RECOVERY_RECEIPT_REVIEW_REQUIRED` 时，先检查 Machine 暂存结果、迟到回执或网页 Machine 未决步骤。核实后按上例提交 `requeue:false`。再用新请求 ID 领取和提交 `requeue:true`。两次操作之间若有新回执，请按最新证据重新核对。重新排队只恢复工位，不复用已失效的执行授权。
+
 ## 存储、归档和恢复
 
 **导入或恢复前先隔离目标环境。** `--root` 只指定工厂根目录。`BUSINESS_DB_PATH`、`FACTORY_DB_PATH`、`MAO_SQLITE_DSN` 以及远程数据库、对象存储和保险箱配置仍可指向源环境。单独准备目标进程的环境，移除或替换源端覆盖项，核对实际库、桶或前缀以及密钥存储后再执行。参阅[存储选择逻辑](../../backend/src/storage-factory.ts)。
