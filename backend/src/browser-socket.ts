@@ -35,7 +35,7 @@ export type AuthorizationWorkbench = {
 type TicketAccess = { command: Command; scope?: AuthorizationWorkbench } | { readAuthorization: ReadAuthorization };
 type BrowserViewer = Pick<WorkbenchViewer, "open" | "receive" | "refresh" | "close"> & { readonly authorizationId?:string; refreshAuthorization?(): void };
 export type ViewerSocket = {
-  data: {viewer: BrowserViewer};
+  data: {viewer: BrowserViewer; executor?:boolean};
   send(data: string | Uint8Array, compress?: boolean): number;
   close(code?: number, reason?: string): void;
   getBufferedAmount(): number;
@@ -138,10 +138,13 @@ class AuthorizationStatusViewer implements BrowserViewer {
 }
 
 export const viewerWebSocket = {
-  idleTimeout: 0, sendPings: true, maxPayloadLength: 128 * 1024,
+  idleTimeout: 0, sendPings: true, maxPayloadLength: 256 * 1024,
   backpressureLimit: 8 * 1024 * 1024, closeOnBackpressureLimit: true,
   open(ws: ViewerSocket) { ws.data.viewer.open(ws); },
-  message(ws: ViewerSocket, message: string | Uint8Array) { ws.data.viewer.receive(message); },
+  message(ws: ViewerSocket, message: string | Uint8Array) {
+    if (!ws.data.executor && Buffer.byteLength(message)>128*1024) return ws.close(1009,"control frame limit");
+    ws.data.viewer.receive(message);
+  },
   close(ws: ViewerSocket) { ws.data.viewer.close(); },
 };
 

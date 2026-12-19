@@ -57,6 +57,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
+import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
 import { acceptsConversation, activeConversation, conversationId, conversationKey, foremanSessionsSchema, foremanSessionIndex, pendingConversationScope, retiredQuestion, reviewScope, syncConversationAvailable, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { authoredMachineStateSchema } from "./authored-machine-state";
@@ -276,6 +277,7 @@ export class SqliteStore {
       ${businessRecycleSchema}
       ${foremanPlansSchema}
       ${foremanSessionsSchema}
+      ${productionHistorySchema}
       ${browserAuthorizationSchema}
       ${businessResourceGrantSchema}
       CREATE TABLE IF NOT EXISTS business_graph_releases (
@@ -1619,11 +1621,18 @@ export class SqliteStore {
       const definitions = new Map(availableUnits.map(unit => [unit.id, unit]));
       const contracts = freezeProduction(architecture, architecture ? this.resolveBusinessRunMaterialRefs(businessSystemId, run.id, runInputs) : [], definitions);
       if (dispatch) requireProductionMachines(businessSystemId, contracts.values(), definitions);
+      const captured:CapturedUnit[]=[];
+      const activeRevision=hasTable(this.db,"runtime_revisions") ? this.db.query<{id:string}>(
+        "SELECT id FROM runtime_revisions WHERE business_system_id=? AND target_kind=? AND target_id=? AND status='active' ORDER BY activated_at DESC,id DESC LIMIT 1") : undefined;
       const insert = this.db.query("INSERT INTO unit_runs (id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at,production_contract) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?,?)");
       for (const unit of executionUnits) {
         const contract = contracts.get(unit.id);
-        insert.run(this.uuid(), run.id, unit.id, json(contract ? externalInputs(contract) : runInputs), timestamp, timestamp, contract ? json(contract) : null);
+        const unitRunId=this.uuid();
+        captured.push({unit,unitRunId,revisionId:activeRevision?.get(businessSystemId,unit.kind,unit.id)?.id,contractDigest:contract?.digest});
+        insert.run(unitRunId, run.id, unit.id, json(contract ? externalInputs(contract) : runInputs), timestamp, timestamp, contract ? json(contract) : null);
       }
+      for(const write of freezeRunHistory("sqlite",run,edges,captured,availableUnits.filter(m=>[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture))
+        this.db.query(write.sql).run(...write.args);
       if (options?.verificationFor) {
         const source = options.verificationFor;
         const fault = this.db.query<{ details: string; unit_id: string }>(operatorFaultVerificationSource)
@@ -3073,6 +3082,7 @@ export class SqliteStore {
     };
     this.db.query("INSERT INTO artifacts (id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
       .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(value.metadata), value.createdAt);
+    for (const write of artifactHistory("sqlite",value)) this.db.query(write.sql).run(...write.args);
     return value;
   }
 

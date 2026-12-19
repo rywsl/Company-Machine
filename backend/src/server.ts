@@ -17,6 +17,7 @@ import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
+import { ManagementPlane, managementDatabase, managementPath, managementTLS, nodePath } from "./management-plane";
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
@@ -410,6 +411,7 @@ function authorizedRequest(request: Request): boolean {
 }
 
 export interface BackendApp {
+  readonly management: ManagementPlane;
   readonly machineWeb: MachineWebPlatform;
   readonly browserWorkbench: BrowserWorkbench;
   store: SqliteStore;
@@ -502,6 +504,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       secret: new LocalSecretProvider(vault),
     });
   }
+  const management = new ManagementPlane({root:storageRoot,blob:storage.blob,secret:storage.secret,env:process.env,
+    ownsDatabase:true,database:async()=>managementDatabase(store),notify:id=>dispatchForemanIfConfigured(id)
+  });
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
   const researchBrowser = new ResearchBrowserRuntime({ root: join(storageRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });
   const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
@@ -781,7 +786,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     skills: operatorSkills,
     scriptProvider: () => runtime as ContainerProvider,
     machineDevelopment:machineWeb.development,
-    authoredMachines: new AuthoredMachineRuntime({ provider: () => {
+    authoredMachines: new AuthoredMachineRuntime({ execution: () => management.execution(), provider: () => {
       const provider = runtime as Partial<ContainerProvider>;
       if (typeof provider.open !== "function") throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "当前运行时无法启动 Machine 容器");
       return runtime as ContainerProvider;
@@ -1263,6 +1268,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const handleRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
+    if (url.pathname.startsWith(nodePath)) return management.node(request);
     if (url.pathname === browserCallbackPath) return browserWorkbench.callback(request);
     if (archiveRoutesAvailable && isArchiveRoute(url.pathname)) return archiveRequest(request);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
@@ -1279,6 +1285,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
     if (url.pathname.startsWith("/api/") && !publicIngress && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+    if (managementPath.test(new URL(request.url).pathname)) return management.admin(request, !foremanMailboxRequests.has(request) && principal?.role === "admin");
     if (principal && !foremanMailboxRequests.has(request) && machineWebApiPath.test(url.pathname)) {
       return handleMachineWebApi(request,machineWeb,{role:principal.role,subject:managementActor(request,principal.role),
         system:id => canAccessSystem(principal,id)});
@@ -4094,11 +4101,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     machineExecutor.stop();
     void machineWeb.close().catch(() => {});
     deliveries.close();
+    void management.close().catch(()=>undefined);
     for (const resume of legacyResumers.values()) resume();
     legacyResumers.clear();
   };
   const shutdown = () => stopPromise ??= (async () => {
     beginStop();
+    await management.close();
     await Promise.allSettled([machineWeb.close(), browserWorkbench.close(), researchBrowser.closeAll(), foreman.close(), operator.close(), machineExecutor.close(), archiveApp?.then((app) => app.shutdown()), ...activeKernelMachines.values(), ...activeFactoryContinuations.values()]);
     for (const context of activeKernelContexts.values()) context.close();
     activeKernelContexts.clear();
@@ -4113,7 +4122,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     storage.state.close();
     store.close();
   };
-  return { machineWeb, browserWorkbench, store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
+  return { management, machineWeb, browserWorkbench, store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
 }
 
 function isArchiveRoute(path: string): boolean {
@@ -5117,6 +5126,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
     server = Bun.serve({
       port: options.port ?? Number(process.env.PORT ?? 3000),
       hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
+      tls: managementTLS(process.env),
       websocket: viewerWebSocket,
       async fetch(request, server) {
         if (draining) return new Response(null, {status:503, headers:{connection:"close"}});
@@ -5124,6 +5134,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
         const proxied = await app.machineWeb.gateway.handleManagement(request,server);
         if (proxied.matched) return proxied.response;
         const path = new URL(request.url).pathname;
+        if (path === nodePath+"socket") return app.management.upgrade(request,server);
         if (workbenchSocketPath.test(path)) return app.browserWorkbench.sockets.upgrade(request,server);
         if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path)))
           || (request.method === "POST" && (path === harnessUpgradePath || installAdapterPath.test(path))) || isArchiveRoute(path)) server.timeout(request, 0);
@@ -5131,7 +5142,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
       },
     });
     const listening = server;
-    gatewayReady = app.machineWeb.attach(listening.port);
+    gatewayReady = Promise.all([app.machineWeb.attach(listening.port), app.management.start()]).then(()=>undefined);
     void gatewayReady.catch(() => {});
     const dataVersion = app.store.db.query<{ data_version: number }>("PRAGMA data_version");
     let version = dataVersion.get()?.data_version;

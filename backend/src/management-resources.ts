@@ -268,7 +268,11 @@ export class ResourceManager {
       const state=action==="escalate"?"escalated":"resolved";
       await db.query(`UPDATE management_conflicts SET state=?,decision=?,generation=generation+1,owner_token=NULL,expires_at=NULL,updated_at=? WHERE id=?`)
         .run(state,canonicalJson(decision),now,id);
-      if(state==="resolved") await db.query("UPDATE foreman_conversations SET status='closed' WHERE id=? AND kind='arbitration'").run(item.session_id);
+      if(state==="resolved") {
+        await db.query("UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='conflict-resolved',completed_at=? WHERE conversation_id=? AND status IN ('queued','paused')")
+          .run(new Date(now).toISOString(),item.session_id);
+        await db.query("UPDATE foreman_conversations SET status='closed' WHERE id=? AND kind='arbitration'").run(item.session_id);
+      }
       return {result:{id,state,head},evidence:{...conflict,...decision}};
     });
   }

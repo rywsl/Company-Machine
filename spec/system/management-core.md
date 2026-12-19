@@ -9,6 +9,10 @@
 - 实现：`backend/src/management-command.ts#CommandLedger`
 - 实现：`backend/src/management-command.ts#lockResources`
 - 实现：`backend/src/management-resources.ts#ResourceManager`
+- 实现：`backend/src/management-plane.ts#ManagementPlane`
+- 实现：`backend/src/production-lineage.ts#freezeRunHistory`
+- 实现：`backend/src/production-lineage.ts#recordExecutionHistory`
+- 实现：`backend/src/production-lineage.ts#artifactHistory`
 - 实现：`backend/src/management-resources.ts#recordLineage`
 - 实现：`tools/management-inventory.ts#managementInventory`
 
@@ -37,6 +41,8 @@
 - 验收：`backend/tests/management-core.test.ts#three control instances refuse stale authority after a failover or lost dispatch acknowledgement`
 - 验收：`backend/tests/management-core.test.ts#100 competing workspaces retain every candidate with one arbitration inbox and one valid claim`
 - 验收：`backend/tests/management-core.test.ts#draft heads keep their shared baseline and changed contracts invalidate a pending decision`
+- 验收：`backend/tests/management-core.test.ts#both control entrypoints share business SQL with host registration and independently reject node credentials`
+- 验收：`backend/tests/management-core.test.ts#run creation freezes release identities and links only recorded producers on both repositories`
 
 ## 8. 错误示范与正确示范
 

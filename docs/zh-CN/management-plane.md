@@ -22,3 +22,16 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 初始草稿头为 null，连续编辑使用上一次草稿编号。请勿提交密钥、账号档案或凭据文件。
 提交后查看 `GET /api/v1/conflicts`。只有一个有效领取者可以结案，期间新增候选需要重新核对。
 管理目录的提交只推进目录自身的引用，业务上线仍需通过生产审批。
+
+## 开启多主机
+
+本机模式默认启用，执行节点接口返回 404。管理节点使用原数据目录，设置 `MAO_DEPLOYMENT_MODE=distributed`，配置管理身份 `MAO_AUTH_TOKEN` 和防跨站写入令牌 `MAO_CSRF_TOKEN`，或采用已有的管理身份范围配置。
+直接提供 HTTPS 时设置 `MAO_TLS_CERT` 和 `MAO_TLS_KEY` 为证书及私钥文件路径，并配置可达的 HOST、PORT。
+已有 HTTPS 代理时仅在上游监听地址受限且外部无法绕过代理时使用 `MAO_TRUST_TLS_PROXY=1`。代理需支持升级 WebSocket。
+使用管理身份查看 `GET /api/v1/hosts`，邀请和确认新主机。节点连接 `/api/node/v1/socket`，不能使用配对凭据访问管理接口。
+高可用配置使用 `MAO_DEPLOYMENT_MODE=ha`、共享远程 SQL、对象和密钥服务，并为每个实例设置独立的 `MAO_EXECUTION_HOST_ID`。启用前需确认主库写入隔离与同步持久化。
+
+## 运行版本与血缘
+
+通过 `GET /api/v1/releases?businessId=业务编号` 查看新运行的图版本、工位配置摘要、运行时修订和生产契约。该清单记录创建运行时的事实。未设置的修订显示为空，历史运行没有清单时不进行推定。
+通过 `GET /api/v1/lineage?resourceId=run:运行编号` 查询直接关联。使用返回的 source_id 或 target_id 继续追踪。可按 project、business、artifact、unit-run、task、allocation、host 或 node 前缀查询。

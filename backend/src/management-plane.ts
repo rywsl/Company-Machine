@@ -1,0 +1,169 @@
+import { resolve } from "node:path";
+import type { UpgradeServer } from "./browser-socket";
+import { ExecutionPlane } from "./execution-plane";
+import { FactoryError } from "./legacy/errors";
+import { CommandLedger, rejectManagement, requiredId } from "./management-command";
+import { recordExecutionHistory } from "./production-lineage";
+import { ResourceManager } from "./management-resources";
+import type { BlobProvider, SecretProvider } from "./providers";
+import { AsyncProviderStateDatabase, type AsyncStateDatabase, type StateDatabase } from "./state-database";
+import { BunSqliteStateProvider } from "./storage-bun-sql";
+
+type Configuration = {
+  database:()=>Promise<AsyncStateDatabase>; ownsDatabase?:boolean; root:string; blob:BlobProvider; secret:SecretProvider;
+  env:NodeJS.ProcessEnv; notify:(id:string)=>void;
+};
+const notFound=()=>new Response(null,{status:404});
+const json=(value:unknown,status=200)=>Response.json(value,{status,headers:{"cache-control":"no-store"}});
+export const managementPath=/^\/api\/v1\/(?:hosts|nodes|resource-bindings|capabilities|allocations|checkpoints|resources|revisions|workspaces|conflicts|lineage|effects|releases|git)(?:\/|$)/;
+export const nodePath="/api/node/v1/";
+
+export function managementTLS(env:NodeJS.ProcessEnv) {
+  const cert=env.MAO_TLS_CERT, key=env.MAO_TLS_KEY;
+  if(!cert&&!key)return undefined;
+  if(!cert||!key) rejectManagement("MANAGEMENT_TLS_INCOMPLETE");
+  return {cert:Bun.file(cert),key:Bun.file(key)};
+}
+
+export function managementDatabase(store:{dbPath:string;db:StateDatabase}) {
+  if (store.dbPath!==":memory:") {
+    return AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://"+resolve(store.dbPath)}));
+  }
+  // Embedded tests use a private SQLite connection. Reopening :memory: would split the authority.
+  let tail=Promise.resolve();
+  const tx:AsyncStateDatabase={
+    dialect:"sqlite",exec:async sql=>store.db.exec(sql),query:<T>(sql:string)=>{
+      const stmt=store.db.query<T>(sql);
+      return {all:async(...args:any[])=>stmt.all(...args),get:async(...args:any[])=>stmt.get(...args),
+        run:async(...args:any[])=>({changes:stmt.run(...args).changes})};
+    },transaction:async work=>work(tx),close:async()=>{}
+  };
+  return {...tx,transaction<T>(work:(db:AsyncStateDatabase)=>Promise<T>) {
+    const job=tail.then(async()=>{
+      store.db.exec("BEGIN IMMEDIATE");
+      try {const result=await work(tx);store.db.exec("COMMIT");return result;}
+      catch (error) {store.db.exec("ROLLBACK");throw error;}
+    });
+    tail=job.then(()=>undefined,()=>undefined);
+    return job;
+  }};
+}
+
+async function payload(request:Request) {
+  if(!request.body || !request.headers.get("content-type")?.startsWith("application/json")) rejectManagement("MANAGEMENT_JSON_REQUIRED");
+  const reader=request.body.getReader();
+  const chunks:Uint8Array[]=[];
+  let total=0;
+  for (;;) {
+    const item=await reader.read();
+    if (item.done) break;
+    if ((total+=item.value.byteLength)>8*1024*1024) {await reader.cancel();rejectManagement("MANAGEMENT_REQUEST_TOO_LARGE");}
+    chunks.push(item.value);
+  }
+  const data=JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
+  if(!data || typeof data!=="object" || Array.isArray(data)) rejectManagement("MANAGEMENT_JSON_REQUIRED");
+  return data;
+}
+
+export class ManagementPlane {
+  readonly mode:"distributed"|"ha"|"local";
+  private pending?:ReturnType<ManagementPlane["initialize"]>;
+  private stopped=false;
+  private closing?:Promise<void>;
+  constructor(private options:Configuration) {
+    const mode=options.env.MAO_DEPLOYMENT_MODE??"local";
+    if(mode!=="distributed" && mode!=="ha" && mode!=="local") rejectManagement("MANAGEMENT_MODE_INVALID");
+    this.mode=mode;
+    if(mode!=="local" && !managementTLS(options.env) && options.env.MAO_TRUST_TLS_PROXY!=="1")
+      rejectManagement("MANAGEMENT_TLS_REQUIRED");
+    if(mode!=="local" && !process.env.MAO_AUTH_TOKEN?.trim() && !process.env.MAO_AUTH_SCOPES_JSON?.trim())
+      rejectManagement("MANAGEMENT_ADMIN_AUTH_REQUIRED");
+  }
+  private async initialize() {
+    const {database,env,root,blob,secret,notify}=this.options;
+    const db=await database();
+    try {
+      if(this.mode==="ha" && (db.dialect==="sqlite"||blob.kind==="local"||secret.kind==="local"))
+        rejectManagement("MANAGEMENT_HA_PROVIDERS_REQUIRED");
+      const ledger=new CommandLedger(db);
+      const resources=new ResourceManager(ledger,blob,{notify,prioritize:(...args)=>plane.prioritize(...args)});
+      const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
+        recordReceipt:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),onConflict:async(target,ids)=>{await resources.contention(target,ids);}});
+      await resources.open();
+      await ledger.recoverEffects();
+      await plane.start();
+      return {db,ledger,resources,plane};
+    } catch (error) {if(this.options.ownsDatabase) await db.close();throw error;}
+  }
+  start() {
+    if(this.stopped) rejectManagement("MANAGEMENT_CLOSED");
+    return this.pending??=this.initialize().catch(error=>{this.pending=undefined;throw error;});
+  }
+  close() {
+    this.stopped=true;
+    return this.closing??=(async()=>{
+      const value=await this.pending?.catch(()=>undefined);
+      if(!value) return;
+      await value.plane.close();
+      if(this.options.ownsDatabase) await value.db.close();
+    })();
+  }
+  async execution(){return (await this.start()).plane;}
+  async node(request:Request) {
+    if(this.mode==="local") return notFound();
+    return (await this.execution()).node(request);
+  }
+  async upgrade(request:Request,server:UpgradeServer) {
+    if(this.mode==="local") return notFound();
+    return (await this.execution()).upgrade(request,server);
+  }
+  async admin(request:Request,allowed:boolean) {
+    if(!allowed || request.headers.has("x-mao-host") || /^Node /i.test(request.headers.get("authorization")??""))return json({code:"FORBIDDEN_ROLE"},403);
+    try {
+      const {resources,db,ledger,plane}=await this.start();
+      const nodeResponse=await plane.admin(request);
+      if(nodeResponse)return nodeResponse;
+      const url=new URL(request.url);
+      const [,group,raw,action]=/^\/api\/v1\/([a-z-]+)(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(url.pathname)??[];
+      const id=raw?requiredId(decodeURIComponent(raw)):undefined;
+      if(request.method==="GET"&&!action) {
+        if(group==="releases"&&!id) {
+          const businessId=requiredId(url.searchParams.get("businessId"));
+          const rows=await db.query("SELECT * FROM management_releases WHERE business_id=? ORDER BY created_at DESC,run_id LIMIT 500").all(businessId);
+          return json({releases:rows.map(row=>({...row,manifest:JSON.parse(row.manifest)}))});
+        }
+        if(group==="resources"&&!id)return json({resources:await resources.resources()});
+        if(group==="conflicts"&&!id)return json({conflicts:await resources.conflicts()});
+        if(group==="effects"&&!id) {
+          await ledger.recoverEffects();
+          return json({effects:await db.query("SELECT * FROM management_effects ORDER BY updated_at DESC LIMIT 500").all()});
+        }
+        if(group==="lineage"&&!id)return json({edges:await resources.lineage(requiredId(url.searchParams.get("resourceId")))});
+        if(group==="revisions"&&!id)return json({revisions:await resources.history(requiredId(url.searchParams.get("resourceId")))});
+        if(group==="revisions"&&id) {
+          const paths=url.searchParams.getAll("path");
+          if(!paths.length)return json({files:await resources.index(id)});
+          const files=await resources.files(id,paths);
+          return json({files:Object.fromEntries([...files].map(([name,data])=>[name,new TextDecoder().decode(data)]))});
+        }
+      }
+      if(request.method==="POST") {
+        const data=await payload(request);
+        if(group==="workspaces"&&!id)return json(await resources.checkout(data));
+        if(group==="revisions"&&!id)return json(await resources.write(data));
+        if(group==="conflicts"&&id&&action==="claim")return json(await resources.claim(id,data.requestId));
+        if(group==="conflicts"&&id&&action==="decide")return json(await resources.decide(id,data));
+        if(group==="effects"&&id&&action==="reconcile") {
+          if(data.state!=="confirmed"&&data.state!=="failed") rejectManagement("MANAGEMENT_DECISION_INVALID");
+          await ledger.reconcileEffect(id,data.state,requiredId(data.evidenceRef));
+          return json({effectId:id,state:data.state});
+        }
+      }
+      return notFound();
+    } catch (error) {
+      if(error instanceof FactoryError) return json({code:error.code},error.code==="MANAGEMENT_NOT_FOUND"?404:409);
+      if(error instanceof SyntaxError || error instanceof URIError)return json({code:"MANAGEMENT_JSON_INVALID"},400);
+      return json({code:"MANAGEMENT_UNAVAILABLE"},503);
+    }
+  }
+}

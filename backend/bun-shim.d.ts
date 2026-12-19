@@ -198,7 +198,7 @@ declare const Bun: {
     stdin?: { write(value: string | Uint8Array): number; end(): void };
     pid: number; exitCode: number | null; exited: Promise<number>; kill(signal?: string | number): void;
   };
-  serve(options: { port: number; hostname?: string; websocket?: typeof import("./src/browser-socket").viewerWebSocket;
+  serve(options: { port: number; hostname?: string; tls?: {key:Blob;cert:Blob}; websocket?: typeof import("./src/browser-socket").viewerWebSocket;
     fetch: (request: Request, server: import("./src/browser-socket").UpgradeServer & { timeout(request: Request, seconds: number): void }) => Response | undefined | Promise<Response | undefined> }): { url: URL; port: number; stop(closeActiveConnections?:boolean): Promise<void> };
   file(path: string): Blob & { json(): Promise<unknown> };
   write(path: string, source: unknown): Promise<number>;

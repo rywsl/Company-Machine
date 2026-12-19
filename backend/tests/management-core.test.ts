@@ -130,3 +130,56 @@ test("draft heads keep their shared baseline and changed contracts invalidate a 
   await expect(r.write({workspaceId,requestId:"credentials",expectedDraft:null,changes:{".env":"SECRET=123"},submit:true}))
     .rejects.toMatchObject({code:"MANAGEMENT_SECRET_FORBIDDEN"});
 }));
+
+import { createApp } from "../src/server";
+import { createAsyncApp } from "../src/async-server";
+
+test("both control entrypoints share business SQL with host registration and independently reject node credentials",async()=>{
+  for(const mode of ["sync","async"]) {
+    const root=mkdtempSync(join(tmpdir(),"mao-plane-"));
+    const app=mode==="sync"?createApp({dbPath:join(root,"factory.db"),legacyPath:join(root,"factory.db"),storageRoot:root,dispatchWork:false}):
+      createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},dispatchers:{}});
+    const call=(name:string,data?:unknown)=>app.fetch(new Request("http://127.0.0.1/api/"+name,
+      data?{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(data)}:{}));
+    try {
+      expect((await call("node/v1/pair",{})).status).toBe(404);
+      const hosts=await call("v1/hosts");
+      expect(hosts.status).toBe(200);
+      expect((await hosts.json()).items).toHaveLength(1);
+      const result=await call("v1/workspaces",{requestId:"request",resourceId:"project:demo"});
+      expect(result.status).toBe(200);
+      const {workspaceId}=(await result.json()).result;
+      const write=await call("v1/revisions",{requestId:"save",workspaceId,expectedDraft:null,changes:{"README.md":"one"},submit:true});
+      expect(write.status).toBe(200);
+      expect((await write.json()).result.status).toBe("committed");
+      expect(await (await app.store).db.query("SELECT resource_id FROM management_refs").get()).toEqual({resource_id:"project:demo"});
+      expect((await app.fetch(new Request("http://remote.invalid/api/v1/hosts",{headers:{authorization:"Bearer node-only"}}))).status).toBe(401);
+    } finally {await app.shutdown();rmSync(root,{recursive:true,force:true});}
+  }
+});
+
+import { SqliteStore } from "../src/db";
+test("run creation freezes release identities and links only recorded producers on both repositories",async()=>{
+  for(const asyncMode of [false,true]){
+    const store=asyncMode?await AsyncBusinessStore.open(open()):new SqliteStore(":memory:",":memory:");
+    try{
+      const business=await store.createBusinessSystem({name:"trace"});
+      const project=store instanceof SqliteStore?store.createIntake({name:"job",business_system_id:business.id,repo_url:"https://example.invalid/a"}):
+        await store.createProject({name:"job",businessSystemId:business.id});
+      const unit=await store.createBusinessUnit({id:"station",name:"one",businessSystemId:business.id,projectId:project.id,
+        kind:"operator",status:"ready",metadata:{description:"old",privateNote:"hidden-value"}});
+      const create=async()=>store instanceof SqliteStore?store.createBusinessRun(business.id)!:await store.createBusinessRun({businessSystemId:business.id});
+      const run=await create();
+      const snapshot=async(id:string)=> (await store.db.query("SELECT * FROM management_releases WHERE run_id=?").get(id))!;
+      const first=await snapshot(run.id);
+      expect(first.manifest).not.toContain("hidden-value");
+      expect(JSON.parse(first.manifest).units.some((u:{id:string})=>u.id===unit.id)).toBe(true);
+      await store.db.query("UPDATE business_units SET metadata=? WHERE id=?").run('{"description":"new"}',unit.id);
+      const second=await create();
+      expect((await snapshot(second.id)).release_id).not.toBe(first.release_id);
+      expect(await snapshot(run.id)).toEqual(first);
+      const edges=await store.db.query("SELECT target_id,relation FROM management_lineage WHERE source_id=?").all("run:"+run.id);
+      expect(edges.some(edge=>edge.relation==="executes"&&edge.target_id.startsWith("unit-run:"))).toBe(true);
+    }finally{await store.close();}
+  }
+});

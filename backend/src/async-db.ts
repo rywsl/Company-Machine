@@ -48,6 +48,7 @@ import { repositoryReference, repositorySourcesToRemove } from "./project-source
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
+import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
 import { acceptsConversation, activeConversation, conversationId, conversationKey, foremanSessionsSchema, foremanSessionIndex, lockConversationTurn, pendingConversationScope, retiredQuestion, reviewScope, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { archivePublicationSchema } from "./archive-publications";
@@ -339,6 +340,7 @@ export class AsyncBusinessStore {
       ${businessRecycleSchema}
       ${foremanPlansSchema}
       ${foremanSessionsSchema}
+      ${productionHistorySchema}
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY, business_system_id TEXT, name TEXT NOT NULL,
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -1856,6 +1858,7 @@ export class AsyncBusinessStore {
     const stored = { ...value, phase_key: value.phaseKey, version: value.version, supersedes: value.supersedes };
     await transaction.query("INSERT INTO artifacts(id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
       .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(stored), value.createdAt);
+    for (const write of artifactHistory(this.dbDialect,value,consequence?.run?.id)) await transaction.query(write.sql).run(...write.args);
     const project = consequence ? undefined : await transaction.query<{ business_system_id: string | null }>("SELECT business_system_id FROM projects WHERE id=?").get(value.projectId);
     const recordRef = `${value.recordType ?? "material"}://${value.id}`;
     await this.appendEventWith(transaction, value.recordType === "material" ? "material.created" : "artifact.created", {
@@ -2486,14 +2489,20 @@ export class AsyncBusinessStore {
     if (input.factory?.mode === "start" && value.status === "queued") await this.planFactoryRunContinuations(transaction, value, factoryRootRunId, input.factory.canStartTarget, input.factory.join);
     const contracts = freezeProduction(architecture, architecture ? await this.resolveBusinessRunMaterialRefs(input.businessSystemId, value.id, runInputs, transaction) : [], machines);
     if (input.dispatch !== false) requireProductionMachines(input.businessSystemId, contracts.values(), machines);
+    const captured:CapturedUnit[]=[];
     for (const unit of executionUnits) {
       const unitRunId = this.uuid();
       const contract = contracts.get(unit.id);
       await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,coordination_id,context_ref,created_at,updated_at,production_contract) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?,?,?,?)")
         .run(unitRunId, value.id, unit.id, json(contract ? externalInputs(contract) : runInputs), coordinationId ?? null, contextRef ?? null, timestamp, timestamp, contract ? json(contract) : null);
       const definition = await this.getExecutionUnit(transaction, unit.id);
-      if (definition) await this.writeUnitExecution(transaction, unitRunId, await this.captureUnitExecution(transaction, definition));
+      if (!definition) throw new Error("BUSINESS_UNIT_NOT_FOUND");
+      const binding=await this.captureUnitExecution(transaction, definition);
+      await this.writeUnitExecution(transaction,unitRunId,binding);
+      captured.push({unit:definition,unitRunId,revisionId:binding.revision?.id,profileId:binding.profile?.id,contractDigest:contract?.digest});
     }
+    for(const write of freezeRunHistory(this.dbDialect,value,edges,captured,[...machines.values()].filter(m=>[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture))
+      await transaction.query(write.sql).run(...write.args);
     await this.appendEventWith(transaction, "run.created", {
       runId: value.id, businessSystemId: value.businessSystemId, externalId: value.externalId, idempotencyKey: value.idempotencyKey,
       status: value.status, trigger: value.trigger,

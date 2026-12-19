@@ -17,6 +17,7 @@ import { repositoryReference } from "./project-sources";
 import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
+import { ManagementPlane, managementPath, managementTLS, nodePath } from "./management-plane";
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { foremanMailboxConfigurationTargets } from "./foreman-mailbox";
@@ -280,6 +281,7 @@ function publicAsyncProjectSource(source: any) {
 
 /** Promise-only production business control-plane boundary. */
 export interface AsyncBusinessApp {
+  readonly management: ManagementPlane;
   readonly machineWeb: Promise<MachineWebPlatform>;
   readonly browserWorkbench: Promise<BrowserWorkbench>;
   readonly storage: AsyncStorageProviders;
@@ -418,6 +420,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     runtimeClock = store.clock;
     return store;
   });
+  const management = new ManagementPlane({root:asyncRoot, blob:storage.blob,secret:storage.secret,env,
+    database:async()=> (await storePromise).db,
+    notify:id=>{void Promise.all([storePromise,dispatchersPromise]).then(([store,d])=>dispatch("foreman",id,store,d)).catch(()=>undefined);}
+  });
   const machineWeb = storePromise.then(store => new MachineWebPlatform({root:asyncRoot,store,blob:storage.blob,
     env:options.env,provider:() => runtime}));
   // The legacy repositories share the same provider pool as the business
@@ -542,7 +548,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
     machineGateway: web,
-    authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:web.callablePostgres }),
+    authoredMachines: new AuthoredMachineRuntime({ execution: () => management.execution(), provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:web.callablePostgres }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
     projectUploadBlob: storage.blob,
@@ -842,6 +848,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const fetch = (request: Request): Promise<Response> => serveRequest(request);
   const serveRequest = async (request: Request, mailboxTransaction?: MailboxTransaction): Promise<Response> => {
     const url = new URL(request.url);
+    if (url.pathname.startsWith(nodePath)) return management.node(request);
     // Keep the async control plane reachable from clients that already use the
     // main API prefix while the legacy synchronous station routes are retired.
     if (url.pathname.startsWith("/api/v1/")) url.pathname = `/api/async/${url.pathname.slice("/api/v1/".length)}`;
@@ -877,6 +884,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (url.pathname.startsWith("/api/") && !publicIngress && !mailboxRequest && (!principal || !authorizedRequest(request))) {
           return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
         }
+        if (managementPath.test(new URL(request.url).pathname)) return management.admin(request, !mailboxRequest && principal?.role === "admin");
         if (principal && !mailboxRequest && machineWebApiPath.test(url.pathname)) {
           return handleMachineWebApi(request,await machineWeb,{role:principal.role,subject:managementActor(request,principal.role),
             system:id => explicitSystemScope(principal,id)});
@@ -4001,7 +4009,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
 
   let closing: Promise<void> | undefined;
-  return { machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, recoverPackageAcceptances, shutdown: () => closing ??= (async () => {
+  return { management, machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, recoverPackageAcceptances, shutdown: () => closing ??= (async () => {
     stopped = true;
     eventStreams.abort();
     for (const controller of verificationJobs.values()) controller.abort();
@@ -4016,6 +4024,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (!options.browserOwner) await browserWorkbench.then(value => value.close());
     await deliveryPromise.then((value) => value.close());
     await machineWeb.then(value => value.close());
+    await management.close();
     await storePromise.then((value) => value.close());
     await closeAsyncStorage(storage);
   })() };
@@ -4026,6 +4035,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
   const app = createAsyncApp(options);
   let draining = false;
   const [store] = await Promise.all([app.store, app.legacy]);
+  await app.management.start();
   try { await purgeExpiredAsyncBusinessSystems(store, app.storage.secret); }
   catch (error) { console.error("Recycle bin cleanup failed", redactError(String(error))); }
   await app.recoverQueuedWork();
@@ -4034,6 +4044,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
   const server = Bun.serve({
     port: options.port ?? Number(process.env.PORT ?? 8787),
     hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
+    tls: managementTLS(options.env ?? process.env),
     websocket: viewerWebSocket,
     async fetch(request, server) {
       if (draining) return new Response(null, {status:503, headers:{connection:"close"}});
@@ -4041,6 +4052,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
       const proxied = await web.gateway.handleManagement(request,server);
       if (proxied.matched) return proxied.response;
       const path = new URL(request.url).pathname;
+      if (path === nodePath+"socket") return app.management.upgrade(request,server);
       if (workbenchSocketPath.test(path)) return (await app.browserWorkbench).sockets.upgrade(request,server);
       if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))
         || (request.method === "POST" && (path === harnessUpgradePath || installAdapterPath.test(path)))
