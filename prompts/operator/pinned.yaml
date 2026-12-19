@@ -1,5 +1,5 @@
 id: operator.pinned
-version: 4
+version: 5
 metadata:
   role: operator
   name: "固定版本清单"
@@ -29,3 +29,24 @@ content:
   en-US: |-
     For production read $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}} before exploring. Check applicability, inputs, grants and execution roles before reuse. Even in choose, reuse matching read-only helpers first and check a small sample. Read-only helpers need no delivery handoff. Exclude versions that change business rules, omit required data or exceed their assigned role.
     If a matching version has repair, read its mounted instructions and the sources in repair.files. Do not run the broken version. Check for double-encoded line breaks, preserve valid string escapes and verify the fix offline. Use operator.skill.save with the same key and all files to save a new version. A save receipt does not verify a trial.
+  ja-JP: |-
+    本番では探索する前に $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}} を読みます。再利用前に適用条件、入力、権限、実行分担を確認します。choose でも適合する読み取り専用の補助機能を先に再利用し、少数のサンプルで確認します。読み取り専用なら納品の引き継ぎは不要です。業務規則を変える、必須データを省く、担当範囲を超えるバージョンは除外します。
+    適合するバージョンに repair がある場合は、マウントされた指示と repair.files のソースを読みます。壊れたバージョンを実行しないでください。改行の二重エンコードを確認し、有効な文字列エスケープを維持してオフラインで修正を検証します。同じ key と全ファイルを operator.skill.save に渡して新しいバージョンを保存します。保存の受領記録だけでは試行の成功を確認できません。
+  ko-KR: |-
+    운영 환경에서는 탐색하기 전에 $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}}을 읽으세요. 재사용 전에 적용 조건, 입력, 권한, 실행 역할을 확인합니다. choose에서도 일치하는 읽기 전용 도우미를 먼저 재사용하고 소수의 표본으로 확인하세요. 읽기 전용 도우미는 결과 전달을 인계할 필요가 없습니다. 업무 규칙을 바꾸거나 필수 데이터를 빼거나 지정된 역할을 벗어난 버전은 제외하세요.
+    일치하는 버전에 repair가 있으면 마운트된 지침과 repair.files의 소스를 읽으세요. 고장 난 버전은 실행하지 마세요. 줄바꿈이 이중 인코딩되었는지 확인하고 유효한 문자열 이스케이프를 보존하며 오프라인으로 수정을 검증하세요. 동일한 key와 전체 파일로 operator.skill.save를 호출해 새 버전을 저장하세요. 저장 확인서는 시험 실행의 검증 증거가 아닙니다.
+  fr-FR: |-
+    En production, lisez $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}} avant toute exploration. Vérifiez les conditions d’application, les entrées, les droits et les rôles d’exécution avant réutilisation. Même en mode choose, réutilisez d’abord les utilitaires compatibles en lecture seule et vérifiez un petit échantillon. Ces utilitaires ne nécessitent pas de transfert de livraison. Excluez les versions qui modifient les règles métier, omettent des données obligatoires ou dépassent le rôle attribué.
+    Si une version compatible comporte repair, lisez les instructions montées et les sources dans repair.files. N’exécutez pas la version défectueuse. Recherchez les sauts de ligne doublement encodés, préservez les séquences d’échappement valides et vérifiez la correction hors ligne. Enregistrez une nouvelle version via operator.skill.save avec le même key et tous les fichiers. Un reçu d’enregistrement ne valide pas un essai.
+  de-DE: |-
+    Lesen Sie im Produktivbetrieb vor der Erkundung $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}}. Prüfen Sie vor der Wiederverwendung Eignung, Eingaben, Rechte und Ausführungsrollen. Nutzen Sie auch bei choose zunächst passende schreibgeschützte Hilfsprogramme und prüfen Sie eine kleine Stichprobe. Diese Programme erfordern keine Lieferübergabe. Schließen Sie Versionen aus, die Geschäftsregeln ändern, Pflichtdaten auslassen oder ihre zugewiesene Rolle überschreiten.
+    Enthält eine passende Version repair, lesen Sie die eingebundenen Anweisungen und die Quellen in repair.files. Führen Sie die fehlerhafte Version nicht aus. Prüfen Sie doppelt kodierte Zeilenumbrüche, erhalten Sie gültige Escape-Sequenzen in Zeichenketten und verifizieren Sie die Korrektur offline. Speichern Sie mit operator.skill.save, demselben key und allen Dateien eine neue Version. Ein Speicherbeleg bestätigt keinen Testlauf.
+  es-ES: |-
+    En producción lee $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}} antes de explorar. Comprueba aplicabilidad, entradas, permisos y reparto de la ejecución antes de reutilizar. Incluso en choose, usa primero las utilidades de solo lectura compatibles y verifica una muestra pequeña. No requieren traspasar la entrega. Descarta versiones que cambien las reglas de negocio, omitan datos obligatorios o excedan la función asignada.
+    Si la versión compatible incluye repair, lee las instrucciones montadas y las fuentes de repair.files. No ejecutes la versión defectuosa. Comprueba si hay saltos de línea con doble codificación, conserva los escapes de cadena válidos y verifica la corrección sin conexión. Guarda otra versión con operator.skill.save, el mismo key y todos los archivos. Un recibo de guardado no valida una prueba.
+  pt-BR: |-
+    Em produção leia $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}} antes de explorar. Confira aplicabilidade, entradas, permissões e funções de execução antes de reutilizar. Mesmo em choose, use primeiro os utilitários compatíveis de somente leitura e verifique uma pequena amostra. Esses utilitários dispensam o repasse da entrega. Exclua versões que mudem regras do negócio, omitam dados obrigatórios ou excedam o papel atribuído.
+    Se uma versão compatível contiver repair, leia as instruções montadas e os fontes em repair.files. Não execute a versão com defeito. Verifique quebras de linha com codificação dupla, preserve sequências de escape válidas e valide a correção offline. Use operator.skill.save com a mesma key e todos os arquivos para salvar uma nova versão. Um recibo de salvamento não valida um teste.
+  ru-RU: |-
+    В рабочей среде до начала исследования прочитайте $MAO_PLATFORM_CONTRACT_ROOT/{{manifest}}. Перед повторным использованием проверьте применимость, входы, права и распределение ролей. Даже при choose сначала используйте подходящие утилиты только для чтения и проверьте небольшую выборку. Для них не нужна передача обязанности по поставке результата. Исключите версии, меняющие правила процесса, пропускающие обязательные данные или выходящие за рамки назначенной роли.
+    Если у подходящей версии есть repair, прочитайте подключённые инструкции и исходники из repair.files. Не запускайте неисправную версию. Проверьте двойное кодирование переносов строк, сохраните корректные управляющие последовательности и проверьте исправление автономно. Сохраните новую версию через operator.skill.save с тем же key и всеми файлами. Квитанция сохранения не подтверждает пробный запуск.

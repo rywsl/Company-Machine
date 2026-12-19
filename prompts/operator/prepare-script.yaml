@@ -1,5 +1,5 @@
 id: operator.prepare-script
-version: 5
+version: 6
 metadata:
   role: operator
   name: "准备托管程序"
@@ -27,3 +27,17 @@ content:
     适用的固定版本只启动一次。新程序用 operator.skill.save 直接提交内联 files（SKILL.md、完整入口和测试），key、summary、applicability 均为非空字符串。没有工作区写权限时无需另写本地文件。开发、测试、启动保持一致的参数类型，如 items=[3,2,3] 在 start 的 input 中必须是 {"items":[3,2,3]}，不能给数组加引号。启动前检查字段类型、顺序、重复项。单次交付直接 script.finish(await script.deliver(...))，outstanding 表示待交付。
   en-US: |-
     Launch a suitable pinned version once. For a new program use operator.skill.save with inline files (SKILL.md, complete entry and tests). key, summary, applicability are nonempty strings. No local file writes are required. Keep parameter types identical in code, tests and start. For items=[3,2,3], start.input must be {"items":[3,2,3]}. Never quote the array. Check types, order and duplicates before launch. Use script.finish(await script.deliver(...)) directly for a single delivery. An outstanding item still needs delivery.
+  ja-JP: |-
+    適合する固定バージョンを 1 回だけ起動します。新規プログラムは operator.skill.save にファイル内容（SKILL.md、完全なエントリー、テスト）を直接渡します。key、summary、applicability は空でない文字列です。ローカルへの書き込みは不要です。コード、テスト、起動時のパラメーター型を一致させます。items=[3,2,3] なら start.input は {"items":[3,2,3]} です。配列を引用符で囲んではいけません。起動前に型、順序、重複を確認します。単発の納品には script.finish(await script.deliver(...)) を直接使用します。未処理の項目には引き続き納品が必要です。
+  ko-KR: |-
+    적합한 고정 버전을 한 번만 시작하세요. 새 프로그램은 operator.skill.save에 파일 내용(SKILL.md, 전체 진입 파일, 테스트)을 직접 전달하세요. key, summary, applicability는 비어 있지 않은 문자열입니다. 로컬에 파일을 쓸 필요는 없습니다. 코드, 테스트, 시작 시 매개변수 유형을 일치시키세요. items=[3,2,3]이면 start.input은 {"items":[3,2,3]}이어야 합니다. 배열을 따옴표로 감싸지 마세요. 시작 전에 유형, 순서, 중복을 확인하세요. 단일 전달은 script.finish(await script.deliver(...))를 직접 사용하세요. 미제출 항목은 여전히 전달해야 합니다.
+  fr-FR: |-
+    Lancez une seule fois une version épinglée adaptée. Pour un nouveau programme, transmettez directement les fichiers à operator.skill.save (SKILL.md, point d’entrée complet et tests). key, summary et applicability sont des chaînes non vides. Aucune écriture locale nécessaire. Gardez les mêmes types de paramètres dans le code, les tests et le lancement. Pour items=[3,2,3], start.input doit être {"items":[3,2,3]}. Ne mettez jamais le tableau entre guillemets. Vérifiez les types, l’ordre et les doublons avant le lancement. Pour une livraison unique, utilisez directement script.finish(await script.deliver(...)). Tout élément en attente doit encore être livré.
+  de-DE: |-
+    Starten Sie einmal eine geeignete festgelegte Version. Übergeben Sie für ein neues Programm die Dateien direkt an operator.skill.save (SKILL.md, vollständiger Einstiegspunkt und Tests). key, summary und applicability sind nicht leere Zeichenketten. Lokale Schreibvorgänge sind unnötig. Verwenden Sie in Code, Tests und Start dieselben Parametertypen. Bei items=[3,2,3] muss start.input gleich {"items":[3,2,3]} sein. Setzen Sie das Array niemals in Anführungszeichen. Prüfen Sie vor dem Start Typen, Reihenfolge und Duplikate. Bei einer einzelnen Lieferung direkt script.finish(await script.deliver(...)) verwenden. Offene Positionen müssen noch geliefert werden.
+  es-ES: |-
+    Inicia una sola vez una versión fijada adecuada. Para un programa nuevo incluye los archivos directamente en operator.skill.save (SKILL.md, entrada completa y pruebas). key, summary y applicability son cadenas no vacías. No necesitas escribir archivos locales. Mantén los mismos tipos de parámetros en código, pruebas e inicio. Para items=[3,2,3], start.input debe ser {"items":[3,2,3]}. Nunca pongas la matriz entre comillas. Comprueba tipos, orden y duplicados antes de iniciar. Usa directamente script.finish(await script.deliver(...)) para una entrega única. Cada elemento pendiente aún requiere entrega.
+  pt-BR: |-
+    Inicie uma única vez uma versão fixada adequada. Para um novo programa inclua os arquivos diretamente em operator.skill.save (SKILL.md, entrada completa e testes). key, summary e applicability são strings não vazias. Não é necessário gravar arquivos locais. Mantenha os tipos dos parâmetros iguais no código, nos testes e na inicialização. Para items=[3,2,3], start.input deve ser {"items":[3,2,3]}. Nunca coloque o array entre aspas. Confira tipos, ordem e duplicatas antes de iniciar. Para uma entrega única use script.finish(await script.deliver(...)) diretamente. Itens pendentes ainda precisam ser entregues.
+  ru-RU: |-
+    Один раз запустите подходящую закреплённую версию. Для новой программы передайте содержимое файлов напрямую в operator.skill.save (SKILL.md, полная точка входа и тесты). key, summary и applicability должны быть непустыми строками. Локальная запись файлов не нужна. Сохраняйте типы параметров одинаковыми в коде, тестах и при запуске. Для items=[3,2,3] поле start.input должно содержать {"items":[3,2,3]}. Не заключайте массив в кавычки. Перед запуском проверьте типы, порядок и повторы. Для одной поставки используйте напрямую script.finish(await script.deliver(...)). Незакрытые позиции всё ещё требуют поставки.

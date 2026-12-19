@@ -1,5 +1,5 @@
 id: operator.skillTrial
-version: 2
+version: 3
 metadata:
   role: operator
   name: 候选技能试用
@@ -32,3 +32,17 @@ content:
     本轮有候选技能。仅在适用且无需修复时使用该版本。按既定分工将交付程序交给平台执行。只读辅助脚本用 Bun 直接运行挂载的入口。按真实使用记录和业务验收验证，仅读说明或跑测试不能代替业务使用。
   en-US: |-
     Use the candidate only when applicable and no repair is required. Hand off delivery programs as assigned. Invoke the mounted read-only helper entry directly with Bun. Promotion requires real use and business acceptance. Reading instructions or running tests alone cannot verify a program.
+  ja-JP: |-
+    候補は適用条件を満たし修復が不要な場合のみ使います。納品プログラムは実行分担に沿って引き渡します。マウントされた読み取り専用補助機能の入口は Bun で直接呼び出します。正式採用には実利用と業務上の受入検証が必要です。指示を読むだけ、またはテストを実行するだけでは検証完了になりません。
+  ko-KR: |-
+    적용 가능하고 수리가 필요 없는 경우에만 후보를 사용하세요. 결과 전달 프로그램은 지정된 역할에 따라 인계하세요. 마운트된 읽기 전용 도우미 진입점은 Bun으로 직접 호출하세요. 정식 승격에는 실제 사용과 업무 검수가 필요합니다. 지침 읽기나 테스트만으로는 프로그램을 검증할 수 없습니다.
+  fr-FR: |-
+    Utilisez la version candidate uniquement si elle convient et ne nécessite aucune réparation. Transférez les programmes de livraison selon les responsabilités attribuées. Appelez directement le point d’entrée de l’utilitaire monté en lecture seule avec Bun. La promotion exige une utilisation réelle et une validation métier. La lecture des instructions ou les tests seuls ne suffisent pas à valider un programme.
+  de-DE: |-
+    Verwenden Sie den Kandidaten nur bei Eignung und ohne Reparaturbedarf. Übergeben Sie Lieferprogramme gemäß der Aufgabenverteilung. Rufen Sie den Einstiegspunkt des eingebundenen schreibgeschützten Hilfsprogramms direkt mit Bun auf. Die Freigabe erfordert tatsächlichen Einsatz und fachliche Abnahme. Allein das Lesen von Anweisungen oder das Ausführen von Tests bestätigt kein Programm.
+  es-ES: |-
+    Usa la versión candidata solo si es aplicable y no requiere reparación. Transfiere los programas de entrega según el reparto asignado. Invoca directamente con Bun la entrada de la utilidad montada de solo lectura. La promoción requiere uso real y aceptación del negocio. Leer las instrucciones o ejecutar pruebas por sí solo no valida un programa.
+  pt-BR: |-
+    Use a versão candidata apenas quando aplicável e sem necessidade de reparo. Repasse os programas de entrega conforme a atribuição. Chame diretamente com Bun a entrada do utilitário montado de somente leitura. A promoção exige uso real e validação do negócio. Apenas ler instruções ou executar testes não valida o programa.
+  ru-RU: |-
+    Используйте кандидата, только если он подходит и не нуждается в исправлении. Передавайте программы поставки согласно распределению обязанностей. Напрямую вызывайте через Bun точку входа подключённой утилиты только для чтения. Для продвижения версии нужны реальное использование и бизнес-приёмка. Чтения инструкций или одних тестов недостаточно для проверки программы.
