@@ -90,6 +90,34 @@ test("resource trees reuse immutable files, preserve sparse paths and verify all
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
+test("Machine Git keeps mode-only proposals and bidirectional file directory swaps in CAS and bundles",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-git-modes-"));
+  const blob=new LocalBlobProvider(join(root,"cas"));
+  const git=new MachineGit(root,"work",blob,false);
+  const bytes=new TextEncoder().encode("echo ok");
+  const original=new Map([["run",bytes],["config/name",bytes]]);
+  const swapped=new Map([["run/script",bytes],["config",bytes]]);
+  try {
+    await git.ensure();
+    const base=await git.stageImport(original,"main",null,"Base");
+    const executable=await git.stageImport(original,"mode",base.commit,"Mode",new Map([["run",true]]));
+    expect(executable.changedPaths).toEqual(["run"]);
+    expect(await git.changedPaths(base.commit,executable.commit)).toEqual(["run"]);
+    expect((await git.diff(base.commit,executable.commit)).diff).toContain("old mode 100644\nnew mode 100755");
+    const replaced=await git.stageImport(swapped,"swap",executable.commit,"Swap",new Map([["run/script",true]]));
+    const restored=await git.stageImport(original,"restored",replaced.commit,"Restore");
+    expect(restored.rootTreeDigest).toBe(base.rootTreeDigest);
+    const imported=new MachineGit(root,"copy",blob,false);
+    await imported.ensure(await git.bundle());
+    expect(await imported.sourceTree(replaced.commit)).toBe(replaced.rootTreeDigest);
+    expect(await imported.sourceTree(executable.commit)).toBe(executable.rootTreeDigest);
+    await imported.checkout("mode",{root,container:false},"sparse",["run"]);
+    const saved=await imported.commit({root,container:false},"sparse","mode",executable.commit,"Sparse","user");
+    expect(saved.changedPaths).toEqual([]);
+    expect(saved.rootTreeDigest).toBe(executable.rootTreeDigest);
+  }finally{await rm(root,{recursive:true,force:true,maxRetries:4});}
+});
+
 test("Bun-only Machine Git preserves history, conflicting drafts and interoperable bundles without git", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(),"mao-git-bun-"));
   const workspace = { root, container: false };

@@ -106,7 +106,9 @@ export class MachineGit {
   }
 
   async sourceTree(commit: string) {
-    return this.versions ? this.versions.tree(commit) : writeResourceTree(this.blob, await this.files(commit));
+    if(this.versions)return this.versions.tree(commit);
+    const modes=new Map<string,boolean>();
+    return writeResourceTree(this.blob,await this.files(commit,modes),modes);
   }
 
   async ensure(bundle?: string) {
@@ -185,8 +187,8 @@ export class MachineGit {
     return Boolean(await this.call(["merge-base","--is-ancestor",ancestor,commit],{allow:true}));
   }
 
-  private async files(commit: string) {
-    if (this.local) return this.local.files(commit);
+  private async files(commit: string,modes?:Map<string,boolean>) {
+    if (this.local) return this.local.files(commit,undefined,modes);
     const listing = await this.call(["ls-tree", "-rlz", commit]);
     const entries = text.decode(listing).split("\0").filter(Boolean).map(entry => {
       const separator = entry.indexOf("\t");
@@ -194,7 +196,9 @@ export class MachineGit {
       if (separator < 0 || type !== "blob" || !["100644", "100755"].includes(mode) || !oid.test(id) || !/^\d+$/.test(size)) {
         machineFailure("MACHINE_GIT_TREE", "Git 提交仅支持普通文件");
       }
-      return { id, name: entry.slice(separator + 1), size: Number(size) };
+      const name=entry.slice(separator+1);
+      modes?.set(name,mode==="100755");
+      return { id, name, size: Number(size) };
     });
     const data = await this.call(["cat-file", "--batch"], { input: entries.map(entry => entry.id + "\n").join("") });
     const files = new Map<string, Uint8Array>();
@@ -216,19 +220,20 @@ export class MachineGit {
     }
     const commit = await this.resolve(ref);
     const directory = join(await realpath(workspace.root), folder);
-    const verified = this.versions ? await readResourceTree(this.blob, await this.versions.tree(commit), paths)
-      : paths ? await new LocalMachineGit(this.path).files(commit, paths) : await this.files(commit);
+    const modes=new Map<string,boolean>();
+    const verified = this.versions ? await readResourceTree(this.blob, await this.versions.tree(commit), paths,modes)
+      : paths ? await new LocalMachineGit(this.path).files(commit, paths,modes) : await this.files(commit,modes);
     if (verified.size) validateFileNames(verified.keys());
     if (paths?.some(path => ![...verified.keys()].some(file => file === path || file.startsWith(path + "/")))) {
       machineFailure("MACHINE_GIT_WORKSPACE", "选择的签出路径不存在");
     }
     await mkdir(directory, { mode: 0o700 }).catch(() => machineFailure("MACHINE_GIT_WORKSPACE", "无法创建 Git 工作区，请使用新的子目录"));
-    await extractAuthoredProjectSource(verified, directory);
+    await extractAuthoredProjectSource(verified, directory,modes);
     if (workspace.container) {
       const directories = new Set<string>();
       for (const name of verified.keys()) {
         const file = join(directory, name);
-        chmodSync(file, 0o666);
+        chmodSync(file, modes.get(name)?0o777:0o666);
         for (let parent = dirname(file); parent !== directory; parent = dirname(parent)) directories.add(parent);
       }
       for (const child of directories) chmodSync(child, 0o777);
@@ -241,8 +246,9 @@ export class MachineGit {
     active?: () => Promise<void>, deletedPaths: readonly string[] = []) {
     const source = workspace.target && (directory === workspace.target || directory.startsWith(`${workspace.target}/`))
       ? directory.slice(workspace.target.length + 1) || "." : directory;
-    const files = await readWorkspaceFiles(workspace.root, source, workspace.container, deletedPaths.length > 0);
-    return this.commitFiles(files, branch, expected, message, actor, active, deletedPaths);
+    const modes=new Map<string,boolean>();
+    const files = await readWorkspaceFiles(workspace.root, source, workspace.container, deletedPaths.length > 0,modes);
+    return this.commitFiles(files, branch, expected, message, actor, active, deletedPaths,modes);
   }
 
   async commitArchive(ref: string, branch: unknown, expected: unknown, message: string, actor: string, active?: () => Promise<void>) {
@@ -256,16 +262,16 @@ export class MachineGit {
   }
 
   /** Only a verified whole-resource import can infer removals from omission. Sparse workspaces use explicit deletes. */
-  async stageImport(files:Map<string,Uint8Array>, branch:string, base:string|null, message:string) {
+  async stageImport(files:Map<string,Uint8Array>, branch:string, base:string|null, message:string,modes?:ReadonlyMap<string,boolean>) {
     validateFileNames(files.keys());
     const old=base?await resourceTreeIndex(this.blob,await this.sourceTree(base)):new Map();
     const deleted=[...old.keys()].filter(path=>!files.has(path));
     if(base)await this.branch(branch,base);
-    return this.commitFiles(files,branch,base,message,"git-gateway",undefined,deleted);
+    return this.commitFiles(files,branch,base,message,"git-gateway",undefined,deleted,modes);
   }
 
   private async commitFiles(files: Map<string, Uint8Array>, branch: unknown, expected: unknown, message: string,
-    actor: string, active?: () => Promise<void>, deletedPaths: readonly string[] = []) {
+    actor: string, active?: () => Promise<void>, deletedPaths: readonly string[] = [],modes?:ReadonlyMap<string,boolean>) {
     const name = branchRef(branch);
     if (expected !== null && (typeof expected !== "string" || !oid.test(expected))) {
       machineFailure("MACHINE_GIT_REF", "提交需要签出时的 Git HEAD，空分支指定 null");
@@ -275,15 +281,16 @@ export class MachineGit {
     const index = base ? await resourceTreeIndex(this.blob, base) : undefined;
     const changes = new Map<string, Uint8Array | null>();
     for (const [path, bytes] of files) {
-      if (index?.get(path)?.digest !== digestBytes(bytes)) changes.set(path,bytes);
+      const prior=index?.get(path);
+      if (prior?.digest !== digestBytes(bytes) || modes?.has(path) && modes.get(path)!==Boolean(prior?.executable)) changes.set(path,bytes);
     }
     for (const path of deletedPaths) {
       if (files.has(path) || !index?.has(path)) machineFailure("MACHINE_GIT_WORKSPACE", "请仅列出基线中存在且工作区已移除的文件");
       changes.set(path,null);
     }
-    const rootTreeDigest = base ? await patchResourceTree(this.blob, base, changes) : await writeResourceTree(this.blob, files);
+    const rootTreeDigest = base ? await patchResourceTree(this.blob, base, changes,modes) : await writeResourceTree(this.blob, files,modes);
     const repository = this.local ?? new LocalMachineGit(this.path);
-    const commit = await repository.commit(changes, parent, message, actor);
+    const commit = await repository.commit(changes, parent, message, actor,modes);
     this.versions?.remember(commit, rootTreeDigest);
     const result = { commit, branch, rootTreeDigest, changedPaths: [...changes.keys()].sort() };
     await active?.();

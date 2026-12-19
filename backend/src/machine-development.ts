@@ -313,7 +313,7 @@ export class MachineDevelopment {
       const published = baseline ? await resourceTreeIndex(this.options.blob, baseline) : new Map();
       if (baseline) ownership = await this.treeManifest(baseline, published);
       const changedFromBaseline = [...new Set([...published.keys(), ...files.keys()])].filter(path =>
-        published.get(path)?.digest !== files.get(path)?.digest);
+        published.get(path)?.digest !== files.get(path)?.digest || published.get(path)?.executable !== files.get(path)?.executable);
       const publishedOwnershipDigest = machineOwnershipDigest(ownership);
       const restricted = changedFromBaseline.filter(path => machinePathOwner(ownership, path, actor.id) !== "operator"
         || machinePathOwner(runtime, path, actor.id) !== "operator");

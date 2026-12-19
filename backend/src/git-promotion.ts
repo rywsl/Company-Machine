@@ -35,14 +35,15 @@ export async function promoteGitCandidate(gateway:GitGateway,repo:Repository,req
   const initial=await lookup(gateway.db,false);
   const state=JSON.parse(initial.state) as MachineDevelopmentState;
   if(!state.versions)rejectManagement("GIT_MIGRATION_REQUIRED");
-  const files=await gateway.resources.files(revisionId);
+  const modes=new Map<string,boolean>();
+  const files=await gateway.resources.files(revisionId,undefined,modes);
   const manifest=manifestFor(files);
   const git=new MachineGit(gateway.root,machineId,gateway.blob,false);
   await git.openVersions(state);
   if((await git.head())!==base)rejectManagement("MACHINE_DEVELOPMENT_CONFLICT");
   const reason="Review Git "+repo.id+" "+oid;
   const branch="git-review-"+randomUuid();
-  const draft=await git.stageImport(files,branch,base,reason);
+  const draft=await git.stageImport(files,branch,base,reason,modes);
   if(draft.status!=="committed")rejectManagement("MACHINE_DEVELOPMENT_CONFLICT");
   const codeRequestId="mcr-"+randomUuid();
   await git.seal(state);

@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { SystemClock, randomUuid } from "./legacy/foundation";
 import { machineFailure } from "./machine-development-types";
+import { directoryPatch } from "./resource-tree";
 import { deflate, gitBundle, invalidGit, loose, readGitBundle, sha1, unpackGit, validRef, type GitObject, type GitObjects } from "./machine-git-pack";
 
 const oid = /^[a-f0-9]{40}$/;
@@ -131,36 +132,28 @@ export class LocalMachineGit {
     return obj.body;
   }
 
-  async commit(files: ReadonlyMap<string,Uint8Array|null>, parent:string|null, message:string, actor:string) {
-    type Tree = Map<string,Tree|Uint8Array|null>;
-    const root:Tree = new Map();
-    for (const [path,bytes] of files) {
-      let tree = root;
-      const parts = path.split("/");
-      for (const part of parts.slice(0,-1)) {
-        if (!tree.has(part)) tree.set(part,new Map());
-        if (!(tree.get(part) instanceof Map)) invalidGit();
-        tree = tree.get(part) as Tree;
-      }
-      if (tree.has(parts.at(-1)!)) invalidGit();
-      tree.set(parts.at(-1)!,bytes);
-    }
-    const writeTree = async (tree:Tree, previous?:string):Promise<string|undefined> => {
+  async commit(files: ReadonlyMap<string,Uint8Array|null>, parent:string|null, message:string, actor:string, modes?:ReadonlyMap<string,boolean>) {
+    const root=directoryPatch(files,modes);
+    const writeTree = async (tree:typeof root, previous?:string):Promise<string|undefined> => {
       const entries = previous ? treeEntries(await this.object(previous,"tree")) : new Map<string,TreeEntry>();
-      for (const [name,value] of tree) {
-        const prior = entries.get(name);
-        if (value instanceof Map) {
+      for (const [name,{file,children,executable}] of tree) {
+        if(file===null) {
+          if(entries.get(name)?.kind!=="blob")invalidGit();
+          entries.delete(name);
+        }
+        if (children) {
+          const prior=entries.get(name);
           if (prior && prior.kind !== "tree") invalidGit();
-          const id = await writeTree(value,prior?.id);
+          const id = await writeTree(children,prior?.id);
           if (id) entries.set(name,{ kind:"tree",id,mode:"40000" });
           else entries.delete(name);
-        } else if (value === null) {
-          if (prior?.kind !== "blob") invalidGit();
-          entries.delete(name);
-        } else {
+        }
+        if(file) {
+          const prior=entries.get(name);
           if (prior?.kind === "tree") invalidGit();
-          const id = await this.write({kind:"blob",body:Buffer.from(value)});
-          entries.set(name,{kind:"blob",id,mode:prior?.mode ?? "100644"});
+          const id = await this.write({kind:"blob",body:Buffer.from(file)});
+          const mode=executable===undefined ? prior?.mode??"100644" : executable?"100755":"100644";
+          entries.set(name,{kind:"blob",id,mode});
         }
       }
       if (!entries.size) return;
@@ -180,15 +173,18 @@ export class LocalMachineGit {
     return this.write({kind:"commit",body:Buffer.from(body)});
   }
 
-  async files(commit:string, paths?: readonly string[]) {
+  async files(commit:string, paths?: readonly string[], modes?:Map<string,boolean>) {
     const files = new Map<string,Uint8Array>();
     const visit = async (tree:string, prefix:string, depth:number) => {
       if (depth > 64) invalidGit();
-      for (const [name,{kind,id}] of treeEntries(await this.object(tree,"tree"))) {
+      for (const [name,{kind,id,mode}] of treeEntries(await this.object(tree,"tree"))) {
         const path = prefix + name;
         if (paths && !paths.some(p => p === path || path.startsWith(p + "/") || (kind === "tree" && p.startsWith(path + "/")))) continue;
         if (kind === "tree") await visit(id,prefix+name+"/",depth+1);
-        else files.set(prefix+name,await this.object(id,"blob"));
+        else {
+          files.set(path,await this.object(id,"blob"));
+          modes?.set(path,mode==="100755");
+        }
       }
     };
     await visit(commitData(await this.object(commit,"commit")).tree,"",0);
@@ -222,14 +218,18 @@ export class LocalMachineGit {
   }
 
   async changes(before:string|undefined,after:string) {
-    const a = before ? await this.files(before) : new Map<string,Uint8Array>();
-    const b = await this.files(after);
+    const prior=new Map<string,boolean>(),next=new Map<string,boolean>();
+    const a = before ? await this.files(before,undefined,prior) : new Map<string,Uint8Array>();
+    const b = await this.files(after,undefined,next);
     const paths = [...new Set([...a.keys(),...b.keys()])].sort()
-      .filter(path=> !a.has(path) || !b.has(path) || !Buffer.from(a.get(path)!).equals(b.get(path)!));
+      .filter(path=> prior.get(path)!==next.get(path) || !Buffer.from(a.get(path)!).equals(b.get(path)!));
     const lines = (files:Map<string,Uint8Array>,path:string) => files.has(path) ? new TextDecoder().decode(files.get(path)).split("\n") : [];
     return {paths, diff:()=>paths.map(path=>{
       const left = lines(a,path), right = lines(b,path);
-      return ["--- "+(a.has(path)?"a/"+path:"/dev/null"), "+++ "+(b.has(path)?"b/"+path:"/dev/null"),
+      const changedMode=a.has(path)&&b.has(path)&&prior.get(path)!==next.get(path);
+      const mode=(flag?:boolean)=>flag?"100755":"100644";
+      return [...(changedMode?["old mode "+mode(prior.get(path)),"new mode "+mode(next.get(path))]:[]),
+        "--- "+(a.has(path)?"a/"+path:"/dev/null"), "+++ "+(b.has(path)?"b/"+path:"/dev/null"),
         "@@ -1,"+left.length+" +1,"+right.length+" @@",...left.map(line=>"-"+line),...right.map(line=>"+"+line)].join("\n");
     }).join("\n")};
   }

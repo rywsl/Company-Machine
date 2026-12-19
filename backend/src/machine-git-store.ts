@@ -87,7 +87,8 @@ export class MachineRevisionStore extends LocalMachineGit {
     const mapping = key("root", commit);
     const known = await this.lookup(mapping);
     if (known) return treeDigest(known);
-    const digest = await writeResourceTree(this.blob, await this.files(commit));
+    const modes=new Map<string,boolean>();
+    const digest = await writeResourceTree(this.blob, await this.files(commit,undefined,modes),modes);
     this.remember(commit, digest);
     return digest;
   }

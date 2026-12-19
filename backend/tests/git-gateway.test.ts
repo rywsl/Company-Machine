@@ -1,8 +1,9 @@
 import { test,expect } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
+import { MachineGit } from "../src/machine-git";
 import { AsyncBusinessStore } from "../src/async-db";
 import { MachineDevelopment,type MachineDevelopmentRecord,type MachineActor } from "../src/machine-development";
 import { createGitGateway, loadRepository } from "../src/git-gateway";
@@ -181,7 +182,8 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     };
     const project="project:orders";
     const ws=(await resources.checkout({requestId:"checkout",resourceId:project})).result;
-    const initial=(await resources.write({requestId:"first",workspaceId:ws.workspaceId,expectedDraft:null,changes:{"main.ts":"initial\n"},submit:true})).result;
+    const initial=(await resources.write({requestId:"first",workspaceId:ws.workspaceId,expectedDraft:null,
+      changes:{"main.ts":"initial\n","bin":"file","config/old":"old"},submit:true})).result;
     const exported=await send("export",{revisionId:initial.revisionId,resourceId:project,expectedOid:null});
     expect(exported.status).toBe(200);
     const oid=exported.result.mapping.oid;
@@ -192,7 +194,13 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     await writeFile(join(dir,"feature.txt"),"feature\n");
     const binary=new Uint8Array([0,255,254,0,3,0,128]);
     await writeFile(join(dir,"binary.dat"),binary);
-    await git(dir,"add","feature.txt","binary.dat");
+    await rm(join(dir,"bin"));
+    await mkdir(join(dir,"bin"));
+    await writeFile(join(dir,"bin","launch"),"echo example\n");
+    await rm(join(dir,"config"),{recursive:true});
+    await writeFile(join(dir,"config"),"new file");
+    await git(dir,"add","-A");
+    await git(dir,"update-index","--chmod=+x","bin/launch");
     await git(dir,"commit","-m","Feature");
     await git(dir,"checkout","main");
     await git(dir,"merge","--no-ff","-m","Merge feature","feature");
@@ -214,10 +222,16 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     const files=await resources.files(imported.result.revisionId);
     expect(new TextDecoder().decode(files.get("feature.txt"))).toBe("feature\n");
     expect(files.get("binary.dat")).toEqual(binary);
+    const index=await resources.index(imported.result.revisionId);
+    expect(index["bin/launch"].executable).toBe(true);
+    expect(Object.keys(index).sort()).toEqual(["bin/launch","binary.dat","config","feature.txt","main.ts"]);
+    expect(Object.keys(await resources.index(initial.revisionId)).sort()).toEqual(["bin","config/old","main.ts"]);
     const binaryExport=await send("export",{branch:"review",expectedOid:null,resourceId:project,revisionId:imported.result.revisionId});
     expect(binaryExport.status).toBe(200);
     await git(dir,"fetch","origin");
     expect(await git(dir,"rev-parse","origin/review:binary.dat")).toBe(await git(dir,"rev-parse","main:binary.dat"));
+    expect(await git(dir,"ls-tree","origin/review","bin/launch")).toStartWith("100755 blob ");
+    expect(await git(dir,"rev-parse","origin/review^{tree}")).toBe(await git(dir,"rev-parse","main^{tree}"));
     expect((await resources.resources())[0].head_id).toBe(initial.revisionId);
     const store=await AsyncBusinessStore.open(db);
     const system=await store.createBusinessSystem({name:"Orders"});
@@ -237,6 +251,9 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     const pending=(await development.get(machineId))!.state;
     expect(pending.versions!.refs["refs/heads/main"]).toBeUndefined();
     expect(pending.codeChangeRequests).toHaveLength(1);
+    const bare=new MachineGit(root,machineId,blob,false);
+    expect(await git(root,"--git-dir="+bare.path,"rev-parse",proposal.result.targetCommit+"^{tree}"))
+      .toBe(await git(dir,"rev-parse","main^{tree}"));
     const route=await development.execute("machine.dev.request",{machineId,scope:{path:"/orders",onManagementPort:true,access:"machine",publishers:[]},reason:"Configure"},foreman) as MachineDevelopmentRecord;
     await development.execute("machine.dev.decide",{machineId,requestId:route.state.pending!.id,decision:"approve",reason:"Open route"},foreman);
     await expect(development.execute("machine.dev.publish",{machineId,commit:proposal.result.targetCommit},foreman)).rejects.toHaveProperty("code","MACHINE_CODE_APPROVAL");

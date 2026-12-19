@@ -156,12 +156,13 @@ export class GitProjection {
     }
   }
 
-  async files(id:string) {
+  async files(id:string,modes:Map<string,boolean>) {
     if(!gitOid.test(id)) rejectManagement("GIT_REF_INVALID");
     const list:string=(await this.run(["ls-tree","-rz",id])).toString();
     const entries=list.split("\0").filter(Boolean).map(line=>{
       const m=/^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/.exec(line);
       if(!m)rejectManagement("GIT_RESOURCE_MODE_UNSUPPORTED");
+      modes.set(m[2],line.startsWith("100755 "));
       return {oid:m[1],path:m[2]};
     });
     validateFileNames(entries.map(e=>e.path));
@@ -179,11 +180,11 @@ export class GitProjection {
     return result;
   }
 
-  async exportRevision(files:Map<string,Uint8Array>, revisionId:string, ref:string, parent:string|null) {
+  async exportRevision(files:Map<string,Uint8Array>, revisionId:string, ref:string, parent:string|null, modes:ReadonlyMap<string,boolean>) {
     const entries:string[]=[];
     for(const [path,bytes] of files) {
       const oid=(await this.run(["hash-object","-w","--stdin"],{input:bytes})).toString().trim();
-      entries.push("100644 "+oid+"\t"+path+"\0");
+      entries.push((modes.get(path)?"100755 ":"100644 ")+oid+"\t"+path+"\0");
     }
     await this.run(["update-index","-z","--index-info"],{input:Buffer.from(entries.join(""))});
     const tree=(await this.run(["write-tree"])).toString().trim();

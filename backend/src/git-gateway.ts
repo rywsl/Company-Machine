@@ -200,9 +200,10 @@ export class GitGateway {
       if(data.expectedOid!==parent)rejectManagement("GIT_REF_MOVED");
       const row=await this.db.query("SELECT resource_id,tree_digest FROM management_revisions WHERE revision_id=?").get(revisionId);
       if(!row || row.resource_id!==data.resourceId)rejectManagement("GIT_RESOURCE_FORBIDDEN");
-      const files=await this.resources.files(revisionId);
+      const modes=new Map<string,boolean>();
+      const files=await this.resources.files(revisionId,undefined,modes);
       return GitProjection.with(this.blob,projection(repo),async git=>{
-        const oid=await git.exportRevision(files,revisionId,ref,parent);
+        const oid=await git.exportRevision(files,revisionId,ref,parent,modes);
         return this.publish(repo,await git.snapshot("export"),cmd.operation,requestId,admin,
           async()=>{},{oid,revisionId,treeDigest:row.tree_digest});
       });
@@ -213,11 +214,12 @@ export class GitGateway {
       const oid=repo.refs[ref];
       if(!oid || oid!==data.expectedOid || !gitOid.test(oid))rejectManagement("GIT_REF_MOVED");
       const resourceId=requiredId(data.resourceId);
-      const files=await GitProjection.with(this.blob,projection(repo),git=>git.files(oid));
+      const modes=new Map<string,boolean>();
+      const files=await GitProjection.with(this.blob,projection(repo),git=>git.files(oid,modes));
       const ws=(await this.resources.checkout({requestId:fingerprint([id,"checkout",requestId,oid]),resourceId})).result;
       const changes:Record<string,ResourceFilePatch>=Object.create(null);
       if(ws.baseline.head)for(const path of Object.keys(await this.resources.index(ws.baseline.head)))changes[path]=null;
-      for(const [path,bytes] of files)changes[path]={base64:Buffer.from(bytes).toString("base64")};
+      for(const [path,bytes] of files)changes[path]={base64:Buffer.from(bytes).toString("base64"),executable:modes.get(path)!};
       // Imported history stays available for Git clients. Promotion uses the usual version and dependency checks.
       const written=await this.resources.write({requestId:fingerprint([id,"draft",requestId,oid]),workspaceId:ws.workspaceId,changes,expectedDraft:null,submit:false});
       return this.ledger.run({...cmd,input:{oid,resourceId}},async({db})=>{
