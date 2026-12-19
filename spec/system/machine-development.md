@@ -18,6 +18,9 @@
 - 实现：`backend/src/machine-git-store.ts#MachineRevisionStore`
 - 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
 - 实现：`backend/src/machine-git.ts#MachineGit`
+- 实现：`backend/src/git-gateway.ts#createGitGateway`
+- 实现：`backend/src/git-projection.ts#GitProjection`
+- 实现：`backend/src/git-connections.ts#GitConnections`
 - 实现：`backend/src/authored-project-source.ts#readWorkspaceFiles`
 - 实现：`backend/src/machine-git-pack.ts#readGitBundle`
 - 实现：`backend/src/machine-development-types.ts#parseMachineScope`
@@ -40,6 +43,13 @@
 | `branch`、`history`、`diff` | 按 `branch` 和 `from` 建分支，按 `ref` 查历史，以 `from` 和 `to` 比较差异 |
 | `request`、`decide` | 请求含 `scope`、`reason`。厂长按 `requestId` 批准、拒绝或撤销范围，按 `codeRequestId` 批准或拒绝代码，记录原因 |
 | `publish`、`rollback` | 厂长指定 `commit` 发布，默认 `main`，按 `releaseId` 回滚 |
+
+Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管理请求使用 JSON，写请求须带 `requestId`、`repoId`。GET `repositories` 查询可用性和公开授权元数据。POST `repositories` 创建隔离仓库，`tokens` 签发限时读令牌，明确指定 `write=true` 才允许写。POST `revoke` 按 `tokenId` 撤销。Git 客户端使用独立 Basic 密码令牌或 Bearer 令牌。
+
+- `export` 指定 `resourceId`、`revisionId`、`branch` 和 `expectedOid`，空分支指定 null。生成确定性提交。仅显式导出的修订对该仓库读者可见，管理员须按读取权限划分仓库。
+- `import` 指定 `resourceId`、`branch` 和 `expectedOid`，将普通 UTF-8 文件导入为待提交草稿。原始对象、分支、签名和标签留在 Git 包中。特殊模式、符号链接和子模块不能直接转换为运行文件。Git 仓库内的 LFS 指针保持原样。
+- `connect` 使用 `url`、`account`、`login`、`ttlSeconds`、`write`、`autoFetchMinutes` 及按需的 `token`。支持 HTTPS 的 `public`、`token`、`manager` 和 SSH 的 `ssh-agent`。本机登录限制在登记它的控制面主机，按仓库路径匹配，SSH 必须已信任远端。令牌仅存在于保险箱，登录过期后需要重新授权。`disconnect` 取消对应连接。
+- `fetch` 只更新 `refs/remotes/origin/*`。`push` 需要连接写授权、`branch`、`oid` 和 `expectedRemoteOid`，必须快进并按预期远端引用推送。结果未知时通过 `reconcile` 提供 `effectId` 查询当前远端，不能证明结果时继续等待。
 
 ## 4. 数据格式
 
@@ -66,6 +76,8 @@
 
 ## 6. 错误
 
+Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核验的 CAS bundle 重建。按仓库隔离对象，接收时拒绝引用删除、覆盖标签、非快进和已知凭据形式。新包写入 CAS 并完成 SQL 代次检查后才确认成功。临时仓库回收不影响 SQL 引用。请求体、CLI 输出和单个包分别限制为 128 MiB，超出返回 `GIT_SIZE_LIMIT`。缺少 Git 返回 `GIT_TOOL_REQUIRED`。私有信息检查无法识别所有业务密钥，管理员仍须审核共享范围。
+
 无权试运行返回 `MACHINE_REVISION_FORBIDDEN`。发布基线或归属变化以及缺少基线的历史修订返回 `MACHINE_REVISION_STALE`，需重新检出、合并并提交。依赖已发布数据库的修订返回 `MACHINE_TRIAL_DATABASE_UNAVAILABLE`。
 
 无效请求、范围和清单分别报 `MACHINE_DEVELOPMENT_INVALID`、`MACHINE_SCOPE_INVALID`、`MACHINE_MANIFEST_INVALID`。共享头或审批变化报 `MACHINE_DEVELOPMENT_CONFLICT`，无权发布报 `MACHINE_PUBLISH_APPROVAL`，数据库不兼容报 `MACHINE_DATABASE_SCHEMA_INCOMPATIBLE`。
@@ -74,6 +86,8 @@
 
 - 验收：`backend/tests/machine-development.test.ts#resource trees reuse immutable files, preserve sparse paths and verify all referenced objects`
 - 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git persists sparse edits, explicit deletes and competing commits across control nodes`
+- 验收：`backend/tests/git-gateway.test.ts#Git repository grants are independently scoped, revocable and separate from remote vault bindings`
+- 验收：`backend/tests/git-gateway.test.ts#real Git Smart HTTP round trips refs, merges, bundles and protected revision mappings`
 
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs real tools and terminals with isolated state, stdin and a private environment`
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs package scripts with Bun even when they name node`

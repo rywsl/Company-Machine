@@ -45,6 +45,7 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 - 浏览器工作台和登录授权页会按原比例居中显示完整画面。窗口较宽时左右留边，较高时上下留边。二维码保持正方形。点击或滚动留白处不会操作网页。
 - Machine 自带源码版本管理可在没有 Git 的环境运行。未装 Git 时，厂长执行轮可下载已登记的公开 GitHub 仓库归档。私有源、其他 Git 主机或外部 Registry 操作可能需要 Git 和相应授权。
 - 开发 Machine 时，`machine.dev.checkout` 的 `paths` 可限定检出路径。提交只更新工作区中的文件，删除文件须在 `deletedPaths` 中逐项列出。连续提交时将上次返回的草稿提交作为 `expectedHead`。如遇竞争，请保留候选提交号供厂长审查。迁移旧工厂前请连同 `machine-git` 目录一起备份。
+- 对接 Git 客户端时，请在提供服务的控制面安装 Git。管理员按权限分仓，调用 `/api/v1/git/repositories` 创建仓库，并通过 `/api/v1/git/tokens` 单独签发令牌。用 `git clone https://管理地址/git/仓库名.git` 访问，用户名可填 `mao`，密码填签发的令牌。令牌只返回一次，默认只读且一天后过期。请勿将令牌写入 URL。向外部远端推送还需单独授权，远端变化时先核对引用。详细字段见 [Git 网关接口](../../spec/system/machine-development.md)。
 
 ## 容器运行时
 
