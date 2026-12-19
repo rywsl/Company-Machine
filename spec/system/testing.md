@@ -61,7 +61,7 @@
 |---|---|
 | `backend/tests/sqlite-event-log.test.ts` | 同步、异步 SQLite 的事件索引升级、稀疏历史、分类、作用域、当前归属与游标翻页 |
 | `backend/tests/api.test.ts` | 业务系统和项目接收、密钥保险箱与资源恢复、source-tool 资源就绪后的 UnitRun 恢复、资产限量与归档排序、对话入队及取消、SSE 分页回放与跨进程写入 |
-| `backend/tests/prompt-catalog.test.ts` | 界面和提示词语言独立设置、双语角色与项目条件、历史边界、用户文本不重复展开及按需技能入口 |
+| `backend/tests/prompt-catalog.test.ts` | 界面和提示词语言独立设置、九语角色与项目条件、历史边界、用户文本不重复展开及按需技能入口 |
 | `backend/tests/storage-providers.test.ts` | 默认本地 provider 选择、远程生产状态的同步 `createApp` 拒绝、OpenBao KV/Transit HTTP 边界、S3 凭据错误、幂等读写与回滚删除、同步生产状态 provider 注入兼容，以及本地应用 provider 状态投影 |
 | `backend/tests/storage-bun-sql.test.ts` | Bun 原生 SQLite/PostgreSQL/MySQL 连接池、Promise-only 异步数据库边界、异步事务、占位符转换、MySQL 保留标识符转义、迁移、provider fail-closed，以及异步工厂不构造同步 CLI SQL provider 的静态门禁 |
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务。覆盖厂长开单的可信来源、终态事件绑定和两个连接恢复同一封结果 |
@@ -176,7 +176,8 @@
 | `backend/tests/legacy-sse.test.ts` | legacy MAO 事件到业务 SSE 的实时桥接、持久去重和日志投影去重，同步与异步 HTTP 空闲连接的首帧、心跳、游标与关闭 |
 | `backend/tests/business-secret-governance.test.ts` | 业务 Material 与 Conversion 写入前的密钥字段和文本脱敏 |
 | `backend/tests/security-boundary.test.ts` | Bearer scope 的业务系统、项目、密钥和角色边界，以及写请求的 CSRF 约束 |
-| `backend/tests/web-runtime-settings.test.ts` | 浏览器工作台投影比例、画布像素、坐标换算和拖动边界。设置页运行环境的连续布局、三种模式的说明与字段、Harness 运行位置和宿主机边界。设置 `MAO_TEST_CHROME` 后验证设置草稿、首屏重试、桌面与窄屏导航、看板和跨页滚动边界、焦点、资源空态、宪法修改方案、从生产单元标题引用到厂长草稿、跨单元保留厂长对话和实时状态、历史对话续聊和新建会话。 |
+| `backend/tests/api-messages.test.ts` | 两种 HTTP 入口的消息标识、原始诊断、按错误码及文案区分的九语错误消息 |
+| `backend/tests/web-runtime-settings.test.ts` | 九语界面与提示词独立选择、浏览器工作台投影比例、画布像素、坐标换算和拖动边界。设置页运行环境的连续布局、三种模式的说明与字段、Harness 运行位置和宿主机边界。设置 `MAO_TEST_CHROME` 后验证设置草稿、首屏重试、桌面与窄屏导航、看板和跨页滚动边界、焦点、资源空态、宪法修改方案、从生产单元标题引用到厂长草稿、跨单元保留厂长对话和实时状态、历史对话续聊和新建会话。 |
 | `backend/tests/web-contract.test.ts` | Web 图查询边界、增量日志游标、Foreman 事件游标和业务记录元数据脱敏 |
 | `backend/tests/operator-recovery.test.ts` | Operator 领取归属、会话更新和结果提交的归属校验、Linux 确认原进程退出后的恢复及其他环境保留未知状态 |
 | `backend/tests/operator-handoff.test.ts` | 两种控制面的 Operator 信号默认值、阻塞升级、非法请求、问题处理，以及业务暂停期间的答复、授权、资源和取消重试 |
@@ -242,9 +243,9 @@
 
 工具策略回归和 Web 测试由完整校验分开运行。真实 SQL 兼容性、官方 Harness 会话与容器见证按所选环境单列结果。
 
-`backend/tests/web-runtime-settings.test.ts` 检查厂长时间线、事项回执、运行、业务包与交付状态的本地化。设置 `MAO_TEST_CHROME` 后还检查实时调用与历史记录的状态，以及暂停和恢复时的说明。`frontend/tests/foreman-draft.test.ts` 核对引用类型与用户原文的显示。
+`backend/tests/web-runtime-settings.test.ts` 检查厂长时间线、事项回执、运行、业务包与交付状态的本地化。设置 `MAO_TEST_CHROME` 后还检查九语往返切换、提示词独立性、用户名称、实时调用与历史记录的状态，以及暂停和恢复时的说明。`frontend/tests/foreman-draft.test.ts` 核对引用类型与用户原文的显示。`frontend/tests/i18n.test.ts` 验证九语目录、插值和复数、原始内容与诊断标识，`backend/tests/business-recycle.test.ts` 将 README 语言列表与删除确认契约对照。
 
-`frontend/tests/project-upload.test.tsx` 检查只有待处理的厂长上传卡提供本地项目选择，以及浏览器端的私密文件过滤、相对路径和答复内容。
+`frontend/tests/action-messages.test.tsx` 验证事项卡片仅本地化类型、参数与模板全部匹配的平台通知和上传回执，保留用户原文。`frontend/tests/project-upload.test.tsx` 检查只有待处理的厂长上传卡提供本地项目选择，以及浏览器端的私密文件过滤、相对路径和答复内容。
 
 `frontend/tests/browser-authorization.test.ts` 检查普通登录卡缺少活动页面时的操作提示及原有验证状态。
 

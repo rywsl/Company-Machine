@@ -70,6 +70,8 @@
 
 ## 5. 行为
 
+管理帮助按九种语言分别生成说明和参数示例。语言只影响供人和模型阅读的部分，操作名、字段名、访问范围、调用效果和授权条件保持一致。缓存以完整语言标识区分。
+
 同步、异步厂长共用[角色提示词](prompts.md)。协调器以执行、计划或结果通知模式和当前邮箱、挂载、容器、工作区等事实选择契约。任务按布局组合历史记录、当前来信、项目、来源、系统摘要、已有决定和原问题。计划和结果通知各自保留只读边界。工具帮助、参数示例和研究失败后的下一步指引按提示词语言渲染，授权和字段校验仍在邮箱内执行。
 
 管理员新建会话时，控制面以当时的厂长队列序号划分新旧对话，清除共享会话游标，保留对话记录和正在处理的任务。新轮次只自动加载分界后的对话。分界前的会话仍可按原权限查看和追加，旧轮次完成时不得覆盖新会话的共享游标。显式续聊时加载所选轮次的记录，即使尚未新建会话，也要避免复用已转到其他对话的共享游标。
@@ -110,6 +112,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/management-capabilities.test.ts#management help and examples use all nine prompt locales without changing operation arguments`
 
 - 验收：`backend/tests/operator-configuration-preflight.test.ts#Foreman reads current instructions only for a scoped production Operator with a live claim`
 

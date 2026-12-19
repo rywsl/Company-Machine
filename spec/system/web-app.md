@@ -10,6 +10,13 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 
 - 实现：`shared/locales.ts#locales`
 - 实现：`shared/locales.ts#deletionPhrase`
+- 实现：`frontend/src/locale.ts#LocaleContext`
+- 实现：`frontend/src/i18n.ts#formatMessage`
+- 实现：`frontend/src/translations.ts#tr`
+- 实现：`frontend/src/translations.ts#constitutionText`
+- 实现：`frontend/src/action-messages.ts#actionMessages`
+- 实现：`shared/api-messages.ts#apiMessageKey`
+- 实现：`shared/api-messages.ts#localizedApiMessage`
 - 实现：`backend/src/business-recycle.ts#planChange`
 - 实现：`frontend/src/App.tsx#App`
 - 实现：`frontend/src/App.tsx#Dashboard`
@@ -119,6 +126,8 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 
 ## 3. 接口
 
+两种存储入口的首屏快照均返回 `languagePreferences`，只包含工厂的 `uiLocale`、`promptLocale` 和当前访问者的 `canManage`。界面根据该标记决定是否同时写入平台设置，写入权限仍由原平台设置接口验证。
+
 Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定回环地址。管理 API 启用认证后，Web 客户端附带 Bearer 凭据，写操作还需 `x-mao-csrf` 和合法来源。服务端按角色、业务系统及项目范围验证请求，包含详情、附件、操作和事件。平台运行时的管理能力保留给管理员。
 
 | 场景 | Web 使用的接口 |
@@ -147,6 +156,10 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 - 资产列表与详情在有正文时提供「预览内容」。用户打开独立窗口后才读取该资产。切换资产或关闭窗口会取消未完成的读取。正文与文件附件共用预览窗口，支持返回原页面、失败重试及键盘关闭。结构化正文与可解析的 JSON 附件按字段分组，简单记录显示为表格，复杂条目可展开嵌套字段，保留 JSON 视图。未经声明的字段原名、标识和值均保留，不依据字段名推断用途。顶层 `$preview.version=1` 可声明 `labels`（字段名到纯文本的映射）、`groups[组名]`（行内的 `title`、`body`、`link` 字段及 `linkLabel` 文案）和 `summary`（摘要对象的字段名）。摘要最多列出八个数值或布尔值，包括零、负值和假。声明只引用当前文档自身的字段，不能提供 HTML、表达式或跳转目标。未知版本作为普通数据展示，JSON 视图保留声明。正文字符串按纯文本展示，只有合法且不带凭据的 HTTP(S) 地址可以跳转。超限的正文明确标注为部分预览。
 
 ## 5. 行为
+
+界面语言和提示词语言可分别选择简体中文、英语、日语、韩语、法语、德语、西班牙语、巴西葡萄牙语和俄语。设置页用两组原名选项。语言标识、指南目录和删除确认模板由 `shared/locales.ts` 统一登记。浏览器内有效的明确选择优先于平台默认值，缺省使用简体中文。可管理平台设置的账号修改界面语言时同步更新平台默认值，未取得平台设置的受限账号只切换当前浏览器，不能借此修改提示词语言。
+
+组件按当前界面语言渲染标题、控件、读屏标签、日期和状态。只对应用定义的文案做一次参数替换，不改写已渲染的 DOM 文本。事项、用户对话、原始工具输出、未声明字段名和自定义宪法保留原文。内置宪法仅在来源和原文均匹配内置版本时提供译文，保存及签署依据仍为实际提交文本。
 
 设置中的 Harness 表格按有效运行位置显示操作。本机行自动检查安装情况，可以重新检测和下载缺少的组件。容器行可以直接升级，显示进度与结果。未启用的程序也可检查和安装，下载不改变启用状态。同步供应商目录时保留所选 Harness 和已填写的模型 ID，同协议的候选模型不按名称推断结果隐藏。连通性检查仍由正式 Harness 执行。
 
@@ -238,6 +251,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 6. 错误
 
+同步与异步 HTTP 入口保持错误状态码及原始 JSON。已登记的固定错误在错误码、字段、原始文本均匹配时返回 `X-MAO-Message-Key`。Web 客户端再次核对响应体和消息键，仅在匹配时展示译文。未知消息、未带标识的第三方诊断、原始错误码和成功响应保持原样。相同错误码可以对应不同原因。
+
 - 无效图范围、缺少生产单元标识、目标不存在、越权或过期版本应返回对应错误。保留可修正的输入，重新读取相关事实。禁止用示例数据覆盖加载失败的真实页面。
 - 首次读取或切换范围失败时保留独立错误状态和「重新加载」入口，发起新请求后才再次显示读取中。后台刷新失败保留已加载内容。事件流遇到 408、429 或临时网络中断可退避重试。其他 4xx 导致当前订阅停止，需处理身份、范围或请求错误。
 - Harness 未配置、运行时未就绪、绑定不匹配、工位等待和业务失败分别显示。取消只停止仍可控的工作。外部副作用要另行核实，迟到结果不能覆盖取消状态。
@@ -245,6 +260,11 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 ## 7. 验收测试
 
 - 验收：`backend/tests/business-recycle.test.ts#every README language requires its exact recycle confirmation with the original unit name`
+- 验收：`backend/tests/web-runtime-settings.test.ts#settings offer every README language independently with translated browser controls`
+- 验收：`backend/tests/web-contract.test.ts#scoped bootstrap exposes language defaults independently of platform editing on both stores`
+- 验收：`backend/tests/api-messages.test.ts#both HTTP servers retain diagnostic payloads and signal localized errors`
+- 验收：`backend/tests/api-messages.test.ts#known failures use exact message variants without scanning successful or untrusted data`
+- 验收：`backend/tests/api-messages.test.ts#static HTTP errors have complete localized messages in all nine languages`
 工位侧栏按当前生效指针区分技能，另列每个可见 Operator 最近十个未生效版本的标识、名称与时间，不能将尚未启用的试用版当作已生效或传回技能内容。
 
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench fits the full Chrome frame without stretching or resizing its backing pixels`

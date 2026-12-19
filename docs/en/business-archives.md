@@ -1,4 +1,4 @@
-**English** | [简体中文](../zh-CN/business-archives.md)
+[简体中文](../zh-CN/business-archives.md) · **English** · [日本語](../ja/business-archives.md) · [한국어](../ko/business-archives.md) · [Français](../fr/business-archives.md) · [Deutsch](../de/business-archives.md) · [Español](../es/business-archives.md) · [Português (BR)](../pt-BR/business-archives.md) · [Русский](../ru/business-archives.md)
 
 # Orchestration archives
 
@@ -38,7 +38,7 @@ Before the bundle passes acceptance, an administrator can roll back the import. 
 - Machine Git history supports replacing credentials in file contents and commit messages. Export stops if a known credential appears in a branch name, a file name, or an author or committer identity.
 - Native PostgreSQL restore first verifies the original dump against a trusted signature or a locally pinned digest. Managed Machine PostgreSQL requires the archive signature. PostgreSQL receives a temporary copy with the buyer credentials filled in. Resources stay pending if credentials are missing. Export does not change the source database.
 - PostgreSQL text COPY fields support credential substitution. Export fails if it finds a known credential in a location it cannot safely restore, such as SQL definitions, catalog metadata, large objects, or hex-encoded bytea. Move the credential out of that location and export again. Database migration leaves active source connections and transactions behind.
-- A consistent snapshot of related external resources requires a configured write barrier. Restore uses the target's empty database or an isolated resource area and verifies the result. Rebind omitted resources on the target. If an older archive omits a core runtime definition, export it again from the source factory. See the [business data resource configuration](../zh-CN/business-data-resources.md) for deployment details.
+- A consistent snapshot of related external resources requires a configured write barrier. Restore uses the target's empty database or an isolated resource area and verifies the result. Rebind omitted resources on the target. If an older archive omits a core runtime definition, export it again from the source factory. See the [business data resource configuration](business-data-resources.md) for deployment details.
 
 ## CLI and platform backups
 

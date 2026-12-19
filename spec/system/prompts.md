@@ -75,6 +75,9 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/prompt-catalog.test.ts#native role, context and parameter prompts preserve references, mailbox paths and opaque values`
+- 验收：`backend/tests/prompt-catalog.test.ts#native feedback and diagnostics preserve protocol fields, literal escapes and structured examples`
+
 - 验收：`backend/tests/foreman-skill.test.ts#only explicit Operator revisions replace initial project instructions for a production dispatch`
 
 - 验收：`backend/tests/prompt-catalog.test.ts#defaults both locales to Simplified Chinese`

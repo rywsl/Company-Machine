@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/README.md) · [English](../en/README.md) · [日本語](../ja/README.md) · [한국어](../ko/README.md) · **Français** · [Deutsch](../de/README.md) · [Español](../es/README.md) · [Português (BR)](../pt-BR/README.md) · [Русский](../ru/README.md)
+
 # Guide de l’usine
 
 Transformez un projet en processus reproductible. Décrivez le résultat à Foreman et examinez son plan. Un Operator traite les entrées avec les outils de la Machine. Vérifiez les fichiers et leur provenance avant la livraison.
@@ -10,6 +12,9 @@ Transformez un projet en processus reproductible. Décrivez le résultat à Fore
 
 ## Guides détaillés
 
-[English](../en/README.md) · [简体中文](../zh-CN/README.md)
+- [Archives d’orchestration](business-archives.md)
+- [Ressources de données métier](business-data-resources.md)
+- [Passerelle Web Machine](machine-web-gateway.md)
+- [Évaluation des instructions](prompt-evaluation.md)
 
 [Accueil du projet](../../README_fr.md)
