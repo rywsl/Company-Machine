@@ -40,6 +40,7 @@ import { constitutionDraftKey } from "./constitution-governance";
 import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import { conversationId, conversationProfile, foremanDirectories, runInConversationOrder } from "./foreman-sessions";
+import { dispatchRemoteConversation, type RemoteHarnessOptions } from "./remote-harness";
 import { arbitrationMailbox, type ArbitrationLedger } from "./foreman-arbitration";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepositoryAsync } from "./project-registration";
 import { adoptForemanCheckouts, projectSourceRoot, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
@@ -74,7 +75,7 @@ import { businessResourceSignal, listBusinessResourceGrants, readBoundBusinessSe
 import { foremanFaultEvidence, operatorTerminalDelta, operatorVisibleText, scriptMachineCall } from "./run-work-log";
 import type { ResearchBrowserRuntime } from "./research-browser";
 
-export interface AsyncCoordinatorOptions {
+export interface AsyncCoordinatorOptions extends RemoteHarnessOptions {
   authoredMachines?: AuthoredMachineRuntime;
   machineDevelopment?: MachineDevelopment;
   machineGateway?: Pick<MachineWebPlatform, "settings" | "configure">;
@@ -407,6 +408,15 @@ export class AsyncForemanCoordinator {
     const envelope = await store.getForemanMessage(id);
     if (!envelope || envelope.status !== "queued") return;
     const metadata = message?.metadata ?? {};
+    const remoteSession = conversationId(metadata);
+    if (remoteSession?.startsWith("fs-") && this.options.hasRemoteHarness) {
+      const configured = (await store.listHarnessProfiles()).find(item=>item.role==="foreman");
+      if (configured && await dispatchRemoteConversation({
+        store,id,session:remoteSession,runtime:configured.runtime,model:profileText(configured,"model",""),
+        remoteHarness:this.options.remoteHarness,hasRemoteHarness:this.options.hasRemoteHarness,stopped:()=>this.closed,
+        register:turn=>this.turns.set(id,turn),unregister:()=>this.turns.delete(id),
+      })) return;
+    }
     const planning = message?.role === "user" && metadata.foreman_mode === "plan";
     const executingPlan = message?.role === "user" && typeof metadata.foreman_plan_source === "string";
     const sourceWait = metadata.signal_kind === "resource_request" && metadata.required_resource === "project-source";

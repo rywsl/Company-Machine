@@ -167,6 +167,7 @@
 | `backend/tests/foreman-talk-attachments.test.ts` | 同步和异步厂长对话的实际文件提交、追加、范围校验、伪造引用拒绝、挂载字节及临时目录清理 |
 | `backend/tests/harness-credential-target.test.ts` | 共享密钥轮换、具名配置定向复用、厂长凭据委托与撤销、同步和异步服务的越权及失效来源检查 |
 | `backend/tests/foreman.test.ts` | 厂长队列、跨重开状态库的队列序号、运行中取消、新建会话及历史续聊的上下文隔离、官方 Harness 回复与完成事务、容器邮箱的业务持久化、生产单元登记、单个项目密钥请求、项目来源交接和暂存文件清理 |
+| `backend/tests/remote-harness.test.ts` | 主机绑定纯文本对话、节点登录范围、固定命令和环境、领取后失权、取消、结果待核对及禁止本机回退 |
 | `backend/tests/foreman-action-context.test.ts` | 同步和异步存储按项目、运行、工位引用解析等待请求、信号和回执，包括旧版等待记录 |
 | `backend/tests/foreman-plan-turn.test.ts` | 厂长计划正文、澄清回复、原生审核和只读业务邮箱 |
 | `backend/tests/foreman-talk-source.test.ts` | 同步及异步对话历史和 SSE 按项目范围投影触发消息，恢复在最近窗口之外有回复或正在运行的轮次来源 |

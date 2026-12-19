@@ -3,6 +3,7 @@ import { renderPrompt } from "./prompt-library";
 import { composeForemanTask, foremanContract } from "./prompt-composition";
 import { conversationId, conversationProfile, foremanDirectories, runInConversationOrder } from "./foreman-sessions";
 import { arbitrationMailbox, type ArbitrationLedger } from "./foreman-arbitration";
+import { dispatchRemoteConversation, type RemoteHarnessOptions } from "./remote-harness";
 import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
 import { businessSystemHidden, type ForemanEnvelope, type ForemanTurnState, type HarnessProfile } from "./models";
@@ -44,7 +45,7 @@ function redactForemanValue(value: unknown, credential?: string): unknown {
   return value;
 }
 
-export interface ForemanCoordinatorOptions {
+export interface ForemanCoordinatorOptions extends RemoteHarnessOptions {
   arbitrationLedger?: ArbitrationLedger;
   store: SqliteStore;
   machineDevelopment?: MachineDevelopment;
@@ -220,6 +221,13 @@ export class ForemanCoordinator {
     const envelope = this.options.store.getForemanMessage(id);
     if (!envelope || envelope.status !== "queued") return;
     const message = this.options.store.talkMessageMetadata(envelope.messageId);
+    const configuredProfile = this.options.store.listHarnessProfiles().find((item) => item.role === "foreman");
+    const conversation = conversationId(message);
+    if (conversation && configuredProfile && this.options.hasRemoteHarness && await dispatchRemoteConversation({
+      store:this.options.store,events:this.options.events,id,session:conversation,runtime:configuredProfile.runtime,
+      model:configuredProfile.model,remoteHarness:this.options.remoteHarness,hasRemoteHarness:this.options.hasRemoteHarness,
+      stopped:()=>this.closed,register:(turn,claimToken)=>this.turns.set(id,{turn,claimToken}),unregister:()=>this.turns.delete(id),
+    })) return;
     const resultNotification = foremanResultRun(message);
     const projectId = typeof message.project_id === "string" ? message.project_id : undefined;
     const project = projectId ? this.options.store.getProject(projectId) : undefined;
@@ -243,7 +251,6 @@ export class ForemanCoordinator {
       }
       return;
     }
-    const configuredProfile = this.options.store.listHarnessProfiles().find((item) => item.role === "foreman");
     const definition = configuredProfile ? resolveOfficialHarness(configuredProfile.runtime) : undefined;
     if (!configuredProfile || !definition) {
       this.options.events.publish("foreman.session.failed", { inboxId: id, reason: "foreman-harness-not-configured" });
@@ -297,7 +304,6 @@ export class ForemanCoordinator {
     const claimToken = randomUuid();
     const claimed = this.options.store.claimForemanMessage(id, claimToken);
     if (!claimed) return;
-    const conversation = conversationId(message);
     const arbitration = conversation?.startsWith("arb-") ? arbitrationMailbox({ inboxId: id, claimToken, sessionId: conversation },
       this.options.arbitrationLedger, this.options.projectUploadBlob) : undefined;
     const cursor = conversationProfile(profile.id, conversation);

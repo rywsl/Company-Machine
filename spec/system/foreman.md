@@ -10,6 +10,8 @@
 - 实现：`backend/src/foreman-sessions.ts#insertArbitrationSession`
 - 实现：`backend/src/foreman-sessions.ts#lockConversationTurn`
 - 实现：`backend/src/foreman-sessions.ts#runInConversationOrder`
+- 实现：`backend/src/remote-harness.ts#dispatchRemoteConversation`
+- 实现：`backend/src/remote-harness.ts#executeRemoteHarness`
 - 实现：`backend/src/foreman-sessions.ts#foremanDirectories`
 - 实现：`backend/src/foreman-session-routes.ts#handleForemanSessions`
 - 实现：`backend/src/foreman-session-routes.ts#checkConversationTarget`
@@ -87,6 +89,8 @@
 
 具名会话的轮次、回复、未决卡片、计划和事件仅对管理员可见。项目或业务授权不授予读取或控制具名轮次的权限。通用工作台、日志、实时事件和操作接口沿用相同限制。具名消息不转发到旧版邮箱。派发通知乱序时，协调器只按持久化队列顺序处理到目标轮次。遇到阻塞的队首即退出，跨进程领取仍须通过会话事务校验。
 
+打开[远程纯文本对话](../../docs/zh-CN/remote-harness.md)需要主机所有者在节点本地授权，并由管理员将具名会话绑定到此主机。两个协调器在准备本机 Harness 前检查是否存在该绑定。尚未绑定的会话沿用原路径。已绑定会话只接受普通用户的单轮文本，拒绝附件、引用、计划执行和管理操作。节点只接收当前文本、会话及轮次标识、业务与项目范围、角色、运行时和模型。它按本机授权核对这些字段，使用独立登录配置，在空目录运行禁用工具的 Claude Code。取消或失去领取权时中止等待。只有仍持有原领取令牌时才写入回复。失权、主机离线或结果未知时不切换到本机模型。
+
 管理帮助按九种语言分别生成说明和参数示例。语言只影响供人和模型阅读的部分，操作名、字段名、访问范围、调用效果和授权条件保持一致。缓存以完整语言标识区分。
 
 同步、异步厂长共用[角色提示词](prompts.md)。协调器以执行、计划或结果通知模式和当前邮箱、挂载、容器、工作区等事实选择契约。任务按布局组合历史记录、当前来信、项目、来源、系统摘要、已有决定和原问题。计划和结果通知各自保留只读边界。工具帮助、参数示例和研究失败后的下一步指引按提示词语言渲染，授权和字段校验仍在邮箱内执行。
@@ -131,6 +135,8 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 ## 7. 验收测试
 
 - 验收：`backend/tests/foreman.test.ts#named Foreman sessions isolate history, cursors and parallel work under one profile`
+- 验收：`backend/tests/remote-harness.test.ts#node chat requires the exact local login grant and forwards only isolated plain text`
+- 验收：`backend/tests/remote-harness.test.ts#bound Foreman chat dispatches after claim without local secrets, tools, native resume or uncertain fallback`
 - 验收：`backend/tests/foreman.test.ts#named Foreman sessions drain reversed dispatches in durable order without running later turns`
 - 验收：`backend/tests/foreman-cancelled.test.ts#named Foreman turns remain private across scoped chat, events, actions and controls`
 - 验收：`backend/tests/foreman.test.ts#arbitration mailboxes inspect only their own candidates and record one advisory decision`

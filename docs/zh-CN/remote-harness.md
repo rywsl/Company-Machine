@@ -1,0 +1,53 @@
+# 在指定主机上使用厂长纯文本对话
+
+此功能默认关闭。主机所有者可以把本机专用 Claude Code 登录授权给一个具名会话。每次只发送当前用户消息和必要的身份、模型及范围标识。会话历史保存在管理端。远程运行不加载以往聊天、本机项目文件、原生续聊游标或厂长工具。
+
+## 准备专用登录
+
+在执行节点上安装支持安全模式、限制模式和关闭工具的官方 Claude Code 原生程序。首次部署时，请在本机使用单独的登录配置目录 `<MAO_NODE_ROOT>/harness-profiles/team-chat`，通过官方入口登录。该目录对应 `CLAUDE_CONFIG_DIR`。保留账号和凭据文件在本机。
+
+仅支持专用配置目录内的文件式登录 `.credentials.json`。文件必须为普通文件，不能通过符号链接或硬链接借用个人配置。Unix 系统要求该文件仅限当前账号访问。仅使用系统钥匙串的配置暂不支持。不要复制其他设备的凭据、密钥、个人主目录或浏览器档案。
+
+## 在节点本地授权
+
+先在管理端新建具名会话，核对主机编号、会话编号和业务范围。由主机所有者在 `<MAO_NODE_ROOT>/harness.json` 中写入同一组标识。以下示例的模型名和编号都需替换为实际值。
+
+```json
+{
+  "harness:fs-3fd5fddc-48ee-4421-8b1d-80d61f674245": {
+    "enabled": true,
+    "hostId": "host-A",
+    "scope": "business-A",
+    "projectId": "project-A",
+    "runtime": "claude-code",
+    "model": "your-approved-model",
+    "profile": "team-chat"
+  }
+}
+```
+
+全厂范围填写 `"scope": "factory"`。未指定项目时省略 `projectId`。模型名必须与管理端当前选定的模型一致。首次添加配置后重启节点，使其登记 `host.harness.1`。限制节点目录和配置文件的写入权限。该配置不接受密码、环境变量、可执行路径或命令。
+
+## 在管理端绑定
+
+管理员向 `POST /api/v1/resource-bindings` 提交以下字段。请把示例过期时间换成此次授权的实际截止时间，使用 Unix 毫秒时间戳。
+
+```json
+{
+  "resourceId": "harness:fs-3fd5fddc-48ee-4421-8b1d-80d61f674245",
+  "hostId": "host-A",
+  "scope": "business-A",
+  "kind": "harness",
+  "action": "harness.chat",
+  "limit": 1,
+  "expiresAt": 1800000000000
+}
+```
+
+请在这个会话中仅发送普通文本。文本会经过管理端和执行节点，并提交给该登录对应的模型服务，可能产生费用。不要输入任何密钥或敏感信息。系统会阻止常见凭据格式，无法保证识别所有敏感内容。
+
+## 撤销和恢复
+
+主机所有者将该条目的 `enabled` 改为 `false`，可停止后续授权。管理员通过 `GET /api/v1/resource-bindings` 核对版本，向 `POST /api/v1/resource-bindings/{资源编号}/revoke` 提交 `expectedVersion`。已经发送给外部服务的消息无法撤回。
+
+绑定过期或撤销后，此会话不会自动转回管理主机。需要本地工具或计划模式时，请使用另一个未绑定的会话。出现 `REMOTE_HARNESS_DENIED` 时核对授权范围、模型及消息类型。出现 `REMOTE_HARNESS_UNKNOWN` 时先检查执行记录和服务方结果，避免重复提交。
