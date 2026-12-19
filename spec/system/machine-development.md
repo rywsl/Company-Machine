@@ -47,7 +47,7 @@
 Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管理请求使用 JSON，写请求须带 `requestId`、`repoId`。GET `repositories` 查询可用性和公开授权元数据。POST `repositories` 创建隔离仓库，`tokens` 签发限时读令牌，明确指定 `write=true` 才允许写。POST `revoke` 按 `tokenId` 撤销。Git 客户端使用独立 Basic 密码令牌或 Bearer 令牌。
 
 - `export` 指定 `resourceId`、`revisionId`、`branch` 和 `expectedOid`，空分支指定 null。生成确定性提交。仅显式导出的修订对该仓库读者可见，管理员须按读取权限划分仓库。
-- `import` 指定 `resourceId`、`branch` 和 `expectedOid`，将普通 UTF-8 文件导入为待提交草稿。原始对象、分支、签名和标签留在 Git 包中。特殊模式、符号链接和子模块不能直接转换为运行文件。Git 仓库内的 LFS 指针保持原样。
+- `import` 指定 `resourceId`、`branch` 和 `expectedOid`，将文本和二进制普通文件按字节导入为待提交草稿。资源修改可使用 `{base64: "..."}` 传输原始字节，解码后仍检查凭据。原始对象、分支、签名和标签留在 Git 包中。特殊模式、符号链接和子模块不能直接转换为运行文件。Git 仓库内的 LFS 指针保持原样。
 - `connect` 使用 `url`、`account`、`login`、`ttlSeconds`、`write`、`autoFetchMinutes` 及按需的 `token`。支持 HTTPS 的 `public`、`token`、`manager` 和 SSH 的 `ssh-agent`。本机登录限制在登记它的控制面主机，按仓库路径匹配，SSH 必须已信任远端。令牌仅存在于保险箱，登录过期后需要重新授权。`disconnect` 取消对应连接。
 - `fetch` 只更新 `refs/remotes/origin/*`。`push` 需要连接写授权、`branch`、`oid` 和 `expectedRemoteOid`，必须快进并按预期远端引用推送。结果未知时通过 `reconcile` 提供 `effectId` 查询当前远端，不能证明结果时继续等待。
 

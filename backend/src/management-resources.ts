@@ -32,7 +32,8 @@ type Revision = {revision_id:string; resource_id:string; tree_digest:string; par
 type Workspace = {id:string; resource_id:string; base_id:string|null; base_generation:number; reads_json:string;
   session_id:string|null; draft_id:string|null};
 type Metadata = {requestId:string;intentId?:string;sessionId?:string};
-type Write = Metadata & {workspaceId:string; expectedDraft:string|null; changes:Record<string,string|null>; submit:boolean};
+export type ResourceFilePatch=string|{base64:string}|null;
+type Write = Metadata & {workspaceId:string; expectedDraft:string|null; changes:Record<string,ResourceFilePatch>; submit:boolean};
 type Arbitration = {decision:"retain"|"adopt"|"merge"|"revise"|"escalate"|"prioritize"; candidate?:string; expectedGeneration:number; token:string};
 type Options = {
   notify?:(inboxId:string)=>void;
@@ -124,11 +125,19 @@ export class ResourceManager {
       rejectManagement("MANAGEMENT_PATCH_INVALID");
     const changes=new Map<string,Uint8Array|null>();
     for(const [name,data] of Object.entries(input.changes)) {
-      if (data!==null && typeof data!=="string") rejectManagement("MANAGEMENT_PATCH_INVALID");
+      let bytes:Uint8Array|null=null;
+      if(typeof data==="string")bytes=new TextEncoder().encode(data);
+      else if(data!==null) {
+        if(!data || typeof data!=="object" || Object.keys(data).length!==1 || typeof data.base64!=="string")
+          rejectManagement("MANAGEMENT_PATCH_INVALID");
+        const decoded=Buffer.from(data.base64,"base64");
+        if(decoded.toString("base64")!==data.base64)rejectManagement("MANAGEMENT_PATCH_INVALID");
+        bytes=decoded;
+      }
       if (/(^|\/)(?:\.env(?:\..*)?|\.ssh|\.git|\.npmrc|credentials(?:\.json)?|cookies?(?:\.json)?|[^/]+\.(?:pem|key|pfx))($|\/)/i.test(name)
-        || data && /-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:password|access_token|api_key|authorization)["']?\s*[:=]\s*["']?[^\s${]{6}/i.test(data))
+        || bytes && /-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:password|access_token|api_key|authorization)["']?\s*[:=]\s*["']?[^\s${]{6}/i.test(new TextDecoder().decode(bytes)))
         rejectManagement("MANAGEMENT_SECRET_FORBIDDEN");
-      changes.set(name,data===null?null:new TextEncoder().encode(data));
+      changes.set(name,bytes);
     }
     const parent=input.expectedDraft??ws.base_id;
     const original=parent?await revision(this.db,parent,target):null;

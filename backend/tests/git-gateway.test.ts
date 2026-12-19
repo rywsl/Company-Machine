@@ -94,7 +94,9 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     expect(await git(dir,"rev-parse","HEAD")).toBe(oid);
     await git(dir,"checkout","-b","feature");
     await writeFile(join(dir,"feature.txt"),"feature\n");
-    await git(dir,"add","feature.txt");
+    const binary=new Uint8Array([0,255,254,0,3,0,128]);
+    await writeFile(join(dir,"binary.dat"),binary);
+    await git(dir,"add","feature.txt","binary.dat");
     await git(dir,"commit","-m","Feature");
     await git(dir,"checkout","main");
     await git(dir,"merge","--no-ff","-m","Merge feature","feature");
@@ -115,6 +117,11 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     expect(imported.result.status).toBe("draft");
     const files=await resources.files(imported.result.revisionId);
     expect(new TextDecoder().decode(files.get("feature.txt"))).toBe("feature\n");
+    expect(files.get("binary.dat")).toEqual(binary);
+    const binaryExport=await send("export",{branch:"review",expectedOid:null,resourceId:project,revisionId:imported.result.revisionId});
+    expect(binaryExport.status).toBe(200);
+    await git(dir,"fetch","origin");
+    expect(await git(dir,"rev-parse","origin/review:binary.dat")).toBe(await git(dir,"rev-parse","main:binary.dat"));
     expect((await resources.resources())[0].head_id).toBe(initial.revisionId);
     await expect(git(dir,"push","--force","origin",oid+":main")).rejects.toThrow();
     expect((await loadRepository(db,"orders")).refs["refs/heads/main"]).toBe(head);

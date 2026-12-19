@@ -2,7 +2,7 @@ import { GitProjection, branchName, gitOid, limitedBytes, type Projection } from
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson, digestBytes, randomBearerToken, randomUuid } from "./legacy/foundation";
 import { CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId } from "./management-command";
-import { ResourceManager, recordLineage } from "./management-resources";
+import { ResourceManager, recordLineage, type ResourceFilePatch } from "./management-resources";
 import type { BlobProvider, SecretProvider } from "./providers";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { GitConnections, type Connection } from "./git-connections";
@@ -199,10 +199,9 @@ export class GitGateway {
       const resourceId=requiredId(data.resourceId);
       const files=await GitProjection.with(this.blob,projection(repo),git=>git.files(oid));
       const ws=(await this.resources.checkout({requestId:fingerprint([id,"checkout",requestId,oid]),resourceId})).result;
-      const changes:Record<string,string|null>=Object.create(null);
+      const changes:Record<string,ResourceFilePatch>=Object.create(null);
       if(ws.baseline.head)for(const path of Object.keys(await this.resources.index(ws.baseline.head)))changes[path]=null;
-      const decoder=new TextDecoder("utf8",{fatal:true,ignoreBOM:true});
-      for(const [path,bytes] of files)changes[path]=decoder.decode(bytes);
+      for(const [path,bytes] of files)changes[path]={base64:Buffer.from(bytes).toString("base64")};
       // Imported history stays available for Git clients. Promotion uses the usual version and dependency checks.
       const written=await this.resources.write({requestId:fingerprint([id,"draft",requestId,oid]),workspaceId:ws.workspaceId,changes,expectedDraft:null,submit:false});
       return this.ledger.run({...cmd,input:{oid,resourceId}},async({db})=>{
