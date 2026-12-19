@@ -5,6 +5,7 @@ import type { HarnessEvent } from "./harness";
 import type { BlobProvider } from "./providers";
 import { buildInClause, insertIgnore } from "./sql";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+import { executionFaultReason } from "./operator-faults";
 import { operatorProgramSchema } from "./operator-program-schema";
 
 export const operatorSkillSchema = `
@@ -251,13 +252,16 @@ export class OperatorSkills {
   }
 
   private async finishTrials(unitId: string): Promise<void> {
+    // Execution faults wait for diagnosis, but retryFaultedUnit starts a new attempt.
+    // Login and other resumable waits still own their original trial.
     const rows = await this.db.query<TerminalTrialRow>(`
       SELECT a.*, CASE WHEN r.attempt=a.attempt THEN r.status ELSE 'superseded' END AS status,
         r.accepted_output_contract, r.outputs, p.status AS program_status
       FROM operator_skill_attempts AS a JOIN unit_runs AS r ON r.id=a.unit_run_id
       LEFT JOIN operator_programs p ON p.unit_run_id=a.unit_run_id AND p.attempt=a.attempt
       WHERE a.unit_id=? AND a.trial_version_id IS NOT NULL AND a.outcome IS NULL
-        AND (r.attempt<>a.attempt OR r.status IN ('completed','failed','cancelled','blocked'))`).all(unitId);
+        AND (r.attempt<>a.attempt OR r.status IN ('completed','failed','cancelled','blocked')
+          OR (r.status='waiting_resources' AND r.error=?))`).all(unitId, executionFaultReason);
     for (const row of rows) {
       const use = row.evidence && JSON.parse(row.evidence);
       // A shell probe before handing off to another version does not verify this trial.

@@ -82,6 +82,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ### 技能程序的调度
 
+同一工位同时只能有一次候选技能试用。暂停、等待登录或其他可在原尝试中恢复的资源等待保留固定版本和试用资格。执行故障（`waiting_resources` 且 `error=operator-execution-fault`）的重试会建立新尝试，故障诊断期间原试用不再占用名额。工位结束执行或下次选择版本时结算原试用，无使用证据的记为 `skipped`，保留再次试用的机会。有使用证据的保留证据并记为 `unverified`。两者均不晋升，也不改变原运行的故障状态。
+
 运行冻结单元的 `automation`，产物契约摘要仍按原有字段计算。有必交端口、`deterministicInput=true`、无 `agentOnlyReason` 且 `preferredMode` 为 `hybrid`、`script` 或 `program` 时，具备托管能力的 Agent 必须把已发布主 Machine 的生产调用交给程序。保留清单查询、私有修订试运行、浏览器和独立授权流程。旧快照缺少自动化声明时不从现行架构推断。独立脚本仍按原协议执行。
 
 程序报告完成后平台重读回执。缺交付触发 `delivery_incomplete`。本次 UnitRun 保存失败程序的可执行文件摘要集合，修复时仅改说明、键名、文件顺序或请求编号都不能恢复执行。原尝试已确认缺交付的草稿和同一尝试仅改文案的副本不参与后续独立试用。外部故障不作此标记。所有必交端口已有回执时，恢复该尝试的产物引用并阻止 Agent 再次启动或恢复程序。程序失败后已有的合格产物仍可收货，失败程序不能据此晋升。
@@ -126,6 +128,8 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 - 验收：`backend/tests/operator-program-delivery.test.ts#a program fault after acceptance preserves receipts and refuses both restart and resume`
 - 验收：`backend/tests/operator-program-delivery.test.ts#an Agent can deliver judgment work but cannot launch a second production after acceptance on either store`
 - 验收：`backend/tests/operator-skills.test.ts#a draft with a confirmed delivery defect is skipped but an external interruption remains eligible for trial`
+- 验收：`backend/tests/operator-skills.test.ts#a faulted Operator releases its trial for the next independent run while resumable waits keep their pins`
+- 验收：`backend/tests/operator-skills.test.ts#an execution fault retains trial evidence without promoting the interrupted version`
 - 验收：`backend/tests/operator-machine-client.test.ts#single delivery checks receipts before and after calling the primary Machine and respects retry hints`
 
 - 验收：`backend/tests/operator-skills.test.ts#local and container Operators share verified script bundles and promote only independent accepted trials`
