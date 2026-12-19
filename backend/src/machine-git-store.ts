@@ -130,12 +130,12 @@ export class MachineRevisionStore extends LocalMachineGit {
 }
 
 /** Resolve the transitive object set before backup or retention. Tree and body identifiers are bare SHA-256 digests. */
-export async function machineRevisionObjects(blob: Pick<ResourceTreeStore, "get">, state: MachineDevelopmentState) {
+export async function machineRevisionObjects(blob: Pick<ResourceTreeStore, "get">, state: MachineDevelopmentState, sizes?: Map<string,number>) {
   const objects = new Set<string>();
   const roots = new Set<string>();
   if (state.versions) {
     const index = state.versions.objectRoot;
-    for (const digest of await resourceTreeObjects(blob, index)) objects.add(digest);
+    for (const digest of await resourceTreeObjects(blob, index, sizes)) objects.add(digest);
     for (const value of (await readResourceTree(blob, index, ["root"])).values()) roots.add(treeDigest(value));
   }
   if (state.authoredBaseline) roots.add(state.authoredBaseline.root);
@@ -149,6 +149,6 @@ export async function machineRevisionObjects(blob: Pick<ResourceTreeStore, "get"
   }
   if (state.gitBundleRef) objects.add(state.gitBundleRef.slice(6));
   if (state.authoredBaseline) objects.add(state.authoredBaseline.sourceRef.slice(6));
-  for (const root of roots) for (const digest of await resourceTreeObjects(blob, root)) objects.add(digest);
+  for (const root of roots) for (const digest of await resourceTreeObjects(blob, root, sizes)) objects.add(digest);
   return objects;
 }

@@ -11,6 +11,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 实现：`backend/src/storage-s3.ts#S3BlobProvider`
 - 实现：`backend/src/storage-openbao.ts#OpenBaoKmsProvider`
 - 实现：`backend/src/storage-migration.ts#migrateStorage`
+- 实现：`backend/src/management-retention.ts#collectManagementRoots`
+- 实现：`backend/src/management-retention.ts#managementRetention`
 - 实现：`backend/src/remote-storage-preflight.ts#inspectRemoteObjectiveMigration`
 - 实现：`backend/src/operator-faults.ts#faultExternalWake`
 - 实现：`backend/src/scheduled-tasks.ts#readScheduledTasks`
@@ -59,6 +61,10 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 
 ## 6. 错误
 
+本地离线审计使用 `bun run tools/management-retention.ts <工厂目录> [数据库路径]`。按 SQLite 只读快照追踪完整修订历史、草稿、Git 映射与包、Machine 修订树、发布源、执行分配、输入、输出、检查点、回执、物料及授权。工厂备份复用管理引用枚举，备份时由复制过程验证文件内容。审计工具单独按流核对本地 CAS 的 SHA-256 和已知文件长度。检查 `mao.verify/1` 与 `mao.machine/1` 时区分进度证明摘要和应用状态对象。
+
+`mao.management-retention/1` 中 `required`、`history` 与 `unclassified` 按物理对象去重，合计为 `retained`。各业务分类可能重叠，不能直接相加。`staging` 单列暂存文件。`missing`、`corrupt`、`unsafe`、`issues` 或无法完成检查会令命令返回非零状态。历史引用过去已失效且对象不再存在时，单列 `absentHistory`。审计不访问保险箱或远程服务，报告不含文件名、摘要、业务标识或对象内容。所有对象保持原位，禁止据此自动清理未分类数据。
+
 未知模式或不合法的配置为 `PROVIDER_CONFIG_INVALID`，服务不可用为 `PROVIDER_UNAVAILABLE`。迁移并发为 `MIGRATE_IN_PROGRESS`，存在不支持的外键环或未移交目标为 `MIGRATE_UNSUPPORTED`，目标核验失败为 `MIGRATE_VERIFY_FAILED`。失败时不得切换指针。替换或已唤醒的复查不能再取消，返回 `OPERATOR_FAULT_WAIT_NOT_CANCELLABLE`。
 
 ## 7. 验收测试
@@ -69,6 +75,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 验收：`backend/tests/storage-providers.test.ts#S3 CAS uses signed multipart uploads for large files and aborts rejected uploads`
 - 验收：`backend/tests/storage-providers.test.ts#remote migration rejects actionable Objective state before mutating the target`
 - 验收：`backend/tests/storage-cutover.test.ts#frozen storage cutover preserves Foreman history and CAS, renews authority and invalidates host and Git grants`
+- 验收：`backend/tests/management-retention.test.ts#offline CAS audit pins revisions, archives, grants and checkpoint evidence while retaining every unclassified byte`
+- 验收：`backend/tests/management-retention.test.ts#CAS audit rejects corrupt tree metadata and dangling heads without deleting objects or creating missing storage`
 - 验收：`backend/tests/storage-providers.test.ts#migration verification failure leaves the active provider pointer untouched`
 - 验收：`backend/tests/operator-faults.test.ts#async binding retry captures current configuration without redoing completed work and cancellation prevents notification replay`
 - 验收：`backend/tests/operator-faults.test.ts#a debug result verifies the original unit only when linked to the active fault and its output contract`

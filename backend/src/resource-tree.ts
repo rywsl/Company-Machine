@@ -60,9 +60,14 @@ export function resourceTreeIndex(blob: Reader, root: string) {
   return walk(blob, root);
 }
 
-export async function resourceTreeObjects(blob: Reader, root: string) {
+export async function resourceTreeObjects(blob: Reader, root: string, sizes?: Map<string,number>) {
   const objects = new Set<string>();
-  await walk(blob, root, undefined, objects);
+  const files=await walk(blob, root, undefined, objects);
+  if (sizes) for (const file of files.values()) {
+    const previous=sizes.get(file.digest);
+    if (previous!==undefined && previous!==file.size)invalid();
+    sizes.set(file.digest,file.size);
+  }
   return objects;
 }
 
