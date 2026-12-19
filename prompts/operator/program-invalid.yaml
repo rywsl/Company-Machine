@@ -1,5 +1,5 @@
 id: operator.program-invalid
-version: 1
+version: 2
 metadata:
   role: operator
   name: "程序状态不符"
@@ -27,3 +27,10 @@ content:
     请检查当前运行的脚本版本、参数与执行状态
   en-US: |-
     Check the version, parameters and execution state of the program in this run.
+  ja-JP: "今回の実行のプログラムのバージョン、パラメーター、実行状態を確認してください。"
+  ko-KR: "이번 실행의 프로그램 버전, 매개변수 및 실행 상태를 확인하세요."
+  fr-FR: "Vérifiez la version, les paramètres et l’état du programme pour cette exécution."
+  de-DE: "Prüfen Sie Version, Parameter und Programmstatus in diesem Lauf."
+  es-ES: "Comprueba la versión, los parámetros y el estado del programa en esta ejecución."
+  pt-BR: "Confira a versão, os parâmetros e o estado do programa nesta execução."
+  ru-RU: "Проверьте версию, параметры и состояние программы в этом запуске."

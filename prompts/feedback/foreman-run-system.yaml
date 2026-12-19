@@ -1,5 +1,5 @@
 id: foreman.feedback-run-system
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "业务系统标识"
@@ -27,3 +27,10 @@ content:
     请在 systemId 中填写有效的业务系统 ID。
   en-US: |-
     Supply a valid business system ID in systemId.
+  ja-JP: "systemId に有効な業務システム ID を指定してください。"
+  ko-KR: "systemId에 유효한 업무 시스템 ID를 입력하세요."
+  fr-FR: "Indiquez un identifiant de système métier valide dans systemId."
+  de-DE: "Geben Sie eine gültige Systemkennung in systemId an."
+  es-ES: "Indica un ID de sistema de negocio válido en systemId."
+  pt-BR: "Informe um ID de sistema de negócio válido em systemId."
+  ru-RU: "Укажите действительный идентификатор системы в systemId."

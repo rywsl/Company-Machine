@@ -5,7 +5,6 @@ import type { PermissionSignalRow } from "./operator-permission-feedback";
 import { readBusinessArchitecture } from "./production-architecture";
 import { frozenProduction } from "./production-delivery";
 import { primaryMachineReadiness } from "./production-machine";
-import { resourceTurnReply } from "./foreman-resource-reply";
 
 export function operatorResourceRequest(signal: PermissionSignalRow) {
   return signal.unit_kind === "operator" && signal.requires_action && signal.kind === "resource_request" && signal.required_resource !== "project-source"
@@ -99,7 +98,7 @@ export function resumedBrowserOutcome(signal: PermissionSignalRow) {
   const reason = signal.receipt_reason;
   if (signal.receipt_outcome !== "applied" || (reason !== "operator-browser-queued" && reason !== "operator-browser-paused")) return;
   return { businessStatus: "applied" as const, reason,
-    body: resourceTurnReply({ status: reason === "operator-browser-paused" ? "paused" : "queued", login: "verified" }) };
+    reply: { status: reason === "operator-browser-paused" ? "paused" : "queued", login: "verified" } as const };
 }
 
 export const operatorResourceProof = `
@@ -130,8 +129,8 @@ export function rebuiltResourceOutcome(row: RebuiltTurn) {
   return {
     businessStatus: row.verified_at ? "verified" as const : "verification_pending" as const,
     reason: row.verified_at ? "operator-fault-verified" : "operator-resource-rebuilt",
-    body: resourceTurnReply({ status: "rebuilt", replacementRunId: row.run_id, replacementStatus: row.status,
-      verified: !!row.verified_at }),
+    reply: { status: "rebuilt", replacementRunId: row.run_id, replacementStatus: row.status,
+      verified: !!row.verified_at } as const,
   };
 }
 
@@ -143,12 +142,12 @@ export function resourceTurnOutcome(wait: ResourceWait | null,
   login?: ReturnType<typeof ordinaryLoginState>, browserCallback = false) {
   const blocked = (reason = "operator-resource-unverified") => ({
     businessStatus: "blocked_input" as const, reason, binding: undefined,
-    body: resourceTurnReply({ status: "waiting", reason, login }),
+    reply: { status: "waiting", reason, login } as const,
   });
   if (!wait || !wait.required_resource || login === "invalid") return blocked();
   if (login === "pending") return {
     businessStatus: "applied" as const, reason: "browser-authorization", binding: undefined,
-    body: resourceTurnReply({ status: "waiting", login }),
+    reply: { status: "waiting", login } as const,
   };
   const contract = frozenProduction(wait);
   let binding = proof && requestedBinding(wait, proof) ? proof : undefined;
@@ -170,6 +169,6 @@ export function resourceTurnOutcome(wait: ResourceWait | null,
   const status = wait.run_status === "paused" ? "paused" : "queued";
   return {
     businessStatus: "applied" as const, reason: browserCallback ? `operator-browser-${status}` : `operator-resource-${status}`, binding,
-    body: resourceTurnReply({ status, login }),
+    reply: { status, login } as const,
   };
 }

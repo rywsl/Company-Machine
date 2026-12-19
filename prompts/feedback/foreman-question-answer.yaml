@@ -1,5 +1,5 @@
 id: foreman.feedback-question-answer
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "工位答复被拒绝"
@@ -27,3 +27,10 @@ content:
     请检查当前问题、有效选项及既有答案
   en-US: |-
     Check the current question, its valid options and any existing answer.
+  ja-JP: "現在の質問、有効な選択肢、既存の回答を確認してください。"
+  ko-KR: "현재 질문과 유효한 선택지, 기존 답변을 확인하세요."
+  fr-FR: "Vérifiez la question, les options valides et toute réponse existante."
+  de-DE: "Prüfen Sie die aktuelle Frage, gültige Optionen und vorhandene Antworten."
+  es-ES: "Comprueba la pregunta, las opciones válidas y las respuestas existentes."
+  pt-BR: "Confira a pergunta, as opções válidas e as respostas existentes."
+  ru-RU: "Проверьте текущий вопрос, допустимые варианты и имеющийся ответ."

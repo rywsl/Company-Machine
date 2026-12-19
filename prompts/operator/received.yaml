@@ -1,5 +1,5 @@
 id: operator.received
-version: 1
+version: 2
 metadata:
   role: operator
   name: "验收已齐"
@@ -27,3 +27,10 @@ content:
     本次必交回执已齐，只报告已核实的结果，不要重新生产。
   en-US: |-
     All required receipts exist. Report verified results and avoid repeating the work.
+  ja-JP: "必要な記録はすべて揃っています。作業を繰り返さず、確認済みの結果のみを報告してください。"
+  ko-KR: "필요한 처리 기록이 모두 있습니다. 작업을 반복하지 말고 확인된 결과만 보고하세요."
+  fr-FR: "Tous les reçus requis sont présents. Rapportez les résultats vérifiés sans refaire le travail."
+  de-DE: "Alle erforderlichen Belege liegen vor. Melden Sie geprüfte Ergebnisse, ohne die Arbeit zu wiederholen."
+  es-ES: "Ya están todos los recibos necesarios. Informa solo de resultados verificados sin repetir el trabajo."
+  pt-BR: "Todos os recibos necessários estão disponíveis. Informe os resultados verificados sem repetir o trabalho."
+  ru-RU: "Все необходимые квитанции получены. Сообщите проверенные результаты, не повторяя работу."

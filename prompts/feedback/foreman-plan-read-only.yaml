@@ -1,5 +1,5 @@
 id: foreman.feedback-plan-read-only
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "计划阶段写入限制"
@@ -27,3 +27,10 @@ content:
     计划模式只允许查询，批准计划后可执行操作
   en-US: |-
     Plan mode allows queries only. Perform changes after the plan is approved.
+  ja-JP: "計画モードでは参照のみ可能です。変更は承認後に行ってください。"
+  ko-KR: "계획 모드에서는 조회만 가능합니다. 승인 후에 변경하세요."
+  fr-FR: "Le mode plan autorise uniquement les consultations. Attendez l’approbation pour modifier."
+  de-DE: "Im Planmodus sind nur Abfragen erlaubt. Änderungen erst nach Genehmigung vornehmen."
+  es-ES: "El modo de planificación solo permite consultas. Espera la aprobación para hacer cambios."
+  pt-BR: "O modo de planejamento permite apenas consultas. Faça alterações após a aprovação."
+  ru-RU: "В режиме планирования доступны только запросы. Вносите изменения после одобрения."

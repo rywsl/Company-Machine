@@ -17,12 +17,14 @@ bun run prompt:render --scenario operator.throttled --all-locales
 bun run eval:prompt --scenario operator.throttled --scenario foreman.repeatable-mode --all-locales
 ```
 
-- `inspect` 展示文件路径、适用情景、作用、期望与禁止行为、双语正文和直接关联的情景。用 `--role foreman` 或 `--role operator` 浏览该角色和共享条目。
+- `inspect` 展示文件路径、适用情景、作用、期望与禁止行为、多语言正文和直接关联的情景。用 `--role foreman` 或 `--role operator` 浏览该角色和共享条目。
 - `dependencies` 列出依赖的技能、能力、上下文字段、源码路径及声明。`parents` 是引用它的提示词，`scenarios` 包含沿目标依赖找到的情景，`impacted` 还考虑实际渲染或挂载的内容。
 - `render` 按步骤显示发给 Harness 的 `text`、参与渲染的 `ids` 和可按需读取的 `mounted` 标识。跨角色预览还没有上一轮的真实操作回执。断言和脚本的保留测试输入不会拼入任务。
 - `eval:prompt` 默认预检配置与渲染并输出计划。`evaluated: false` 表示没有观察模型行为。先核对 `profiles`、`scenarios`、`languages` 和 `samples`，再决定是否实际运行。
 
-[角色清单](../../prompts/manifest.yaml)定义契约顺序和条件。[提示词规格](../../spec/system/prompts.md)说明双语字段、变量及依赖。修改提示词时在同一条 YAML 中维护 `zh-CN` 和 `en-US`，更新关联情景和版本。运行 `bun run prompt:index` 同步源码索引和三个外部技能镜像，再复查审计。请直接修改 YAML 源文件，生成的 `SKILL.md` 会被覆盖。提示词随 MAO 代码发布。
+[角色清单](../../prompts/manifest.yaml)定义契约顺序和条件。[提示词规格](../../spec/system/prompts.md)说明多语言字段、变量及依赖。修改提示词时在同一条 YAML 中维护 `zh-CN` 和 `en-US`，更新关联情景和版本。运行 `bun run prompt:index` 同步源码索引和三个外部技能镜像，再复查审计。请直接修改 YAML 源文件，生成的 `SKILL.md` 会被覆盖。提示词随 MAO 代码发布。
+
+`--all-locales` 覆盖九种提示词语言。只核对一种语言时可以指定 `--locale ja-JP`。清单 `locales.native` 下的角色指令、任务说明和常用回执需要维护九份正文，变量与引用保持一致。其余技术协议和挂载文件共用中英版本，新增七种语言使用英文技术说明。情景仍须提供中英文任务，可以增加其他语言。缺少所选语言的任务时，使用英文样本验证所选语言的指令。界面语言独立设置，运行中修改语言只影响后续轮次。
 
 ### 离线核对业务隔离
 
@@ -34,7 +36,7 @@ bun test --no-env-file ./backend/tests/foreman-skill.test.ts
 
 让厂长先核对本业务架构，再给 `business.units` 指定单个生产 Operator 的 ID，读取 `operatorInstructions`。历史故障要与当次冻结设计对照。把业务的判断标准、范围、例外和停止条件写入本业务契约、工位操作要求与私有技能。
 
-用两个要求冲突的工位核验。例如调研要求复核回复与反证，库存报表明确只保留排名第一项。分别核对中英文任务和挂载文件，确保两边只收到自己的规则。另行核对权限、回执、执行分工和恢复条件。离线渲染能验证送给模型的上下文，模型实际决策和真实业务交付需单独验收。
+用两个要求冲突的工位核验。例如调研要求复核回复与反证，库存报表明确只保留排名第一项。分别核对所选语言的任务和挂载文件，确保两边只收到自己的规则。另行核对权限、回执、执行分工和恢复条件。离线渲染能验证送给模型的上下文，模型实际决策和真实业务交付需单独验收。
 
 ## 选择情景与断言
 
@@ -50,7 +52,7 @@ bun test --no-env-file ./backend/tests/foreman-skill.test.ts
 
 新增情景可参考[工位恢复](../../evals/scenarios/operator/recovery.yaml)和[跨角色交接](../../evals/scenarios/collaboration/escalation.yaml)。写明唯一 ID、等级、说明、目标提示词和每一步的角色、模式及双语任务。用 `context` 提供平台事实，用 `fixtures` 返回合成结果。把可检查的行为写进 `expect`。例如用 `required` 指定按顺序成功的调用，`args` 校验同一次成功调用的参数，`firstWrite` 检查首次写操作，`forbidden` 禁止某操作，`stopAfter` 检查受理后停止。`all` 和 `none` 对回答应用正则表达式。
 
-以下离线测试检查审计器、双语渲染、模拟邮箱、交接和脚本回放证据的判断逻辑。它们不启动真实模型，也不能证明模型会生成合格脚本。
+以下离线测试检查审计器、九语渲染、模拟邮箱、交接和脚本回放证据的判断逻辑。它们不启动真实模型，也不能证明模型会生成合格脚本。
 
 ```bash
 bun test --no-env-file ./tools/prompt-audit.test.ts ./tools/prompt-scenarios.test.ts ./tools/prompt-execution.test.ts ./tools/prompt.test.ts

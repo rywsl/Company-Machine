@@ -1,5 +1,5 @@
 id: foreman.feedback-run-retry-unavailable
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 无法重试当前故障
@@ -30,3 +30,10 @@ content:
     当前厂长轮次无法重试这个执行故障
   en-US: |-
     The current Foreman turn cannot retry this execution fault.
+  ja-JP: "今回の Foreman はこの実行エラーを再試行できません。"
+  ko-KR: "이번 Foreman 처리에서는 이 실행 오류를 재시도할 수 없습니다."
+  fr-FR: "Le Foreman ne peut pas relancer cette exécution durant ce tour."
+  de-DE: "Der Foreman kann diese Ausführung in diesem Durchgang nicht wiederholen."
+  es-ES: "El Foreman no puede reintentar esta ejecución en este turno."
+  pt-BR: "O Foreman não pode repetir esta execução neste turno."
+  ru-RU: "В этом ходе Foreman не может повторить выполнение после этой ошибки."

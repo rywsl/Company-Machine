@@ -1,5 +1,5 @@
 id: operator.machine-runtime
-version: 1
+version: 2
 metadata:
   role: operator
   name: "主机运行时缺失"
@@ -27,3 +27,10 @@ content:
     Machine 调用服务不可用
   en-US: |-
     Machine call service unavailable
+  ja-JP: "Machine 呼び出しサービスを利用できません。"
+  ko-KR: "Machine 호출 서비스를 사용할 수 없습니다."
+  fr-FR: "Service d’appel Machine indisponible."
+  de-DE: "Dienst für Machine-Aufrufe nicht verfügbar."
+  es-ES: "Servicio de llamadas a Machine no disponible."
+  pt-BR: "Serviço de chamadas de Machine indisponível."
+  ru-RU: "Сервис вызовов Machine недоступен."

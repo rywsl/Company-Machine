@@ -1,5 +1,5 @@
 id: operator.program-blocked
-version: 1
+version: 2
 metadata:
   role: operator
   name: "程序自动恢复耗尽"
@@ -27,3 +27,10 @@ content:
     脚本恢复仍需厂长处理
   en-US: |-
     The Foreman needs to resolve the remaining program fault.
+  ja-JP: "残っているプログラムの障害は Foreman による対応が必要です。"
+  ko-KR: "남은 프로그램 오류는 Foreman이 해결해야 합니다."
+  fr-FR: "Le Foreman doit résoudre le dernier problème du programme."
+  de-DE: "Der Foreman muss den verbleibenden Programmfehler beheben."
+  es-ES: "El Foreman debe resolver el fallo pendiente del programa."
+  pt-BR: "O Foreman deve resolver a falha restante do programa."
+  ru-RU: "Foreman должен устранить оставшуюся ошибку программы."

@@ -1,5 +1,5 @@
 id: foreman.feedback-rebuild-accepted
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "重建已受理"
@@ -27,3 +27,10 @@ content:
     已按新业务图重建运行，由平台跟进验收结果。
   en-US: |-
     The run was rebuilt using the new business graph. MAO will follow up on acceptance.
+  ja-JP: "新しい業務グラフで実行を再作成しました。MAO が受入結果を確認します。"
+  ko-KR: "새 업무 그래프로 실행을 다시 만들었습니다. MAO가 검수 결과를 확인합니다."
+  fr-FR: "L’exécution a été recréée avec le nouveau graphe métier. MAO suivra la validation."
+  de-DE: "Der Lauf wurde mit dem neuen Geschäftsgraphen neu erstellt. MAO verfolgt die Abnahme."
+  es-ES: "Se recreó la ejecución con el nuevo grafo de negocio. MAO supervisará la validación."
+  pt-BR: "A execução foi recriada com o novo grafo de negócio. O MAO acompanhará a validação."
+  ru-RU: "Запуск создан заново по новому графу процесса. MAO отследит приёмку."

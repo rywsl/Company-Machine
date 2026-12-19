@@ -1,3 +1,5 @@
+import { resourceTurnReply } from "./foreman-resource-reply";
+import type { PlatformLocale } from "./platform-settings";
 import { sqliteEventIndexes } from "./sqlite-event-log";
 import { countRecentIngress, ingressIdentity } from "./ingress-policy";
 import { addAttachment, attachmentKey } from "./foreman-attachments";
@@ -4308,7 +4310,7 @@ export class AsyncBusinessStore {
     if (!signal) return;
     const resumed = resumedBrowserOutcome(signal);
     if (resumed) return resumed;
-    if (appended) return { businessStatus: "not_started" as const, reason: "appended", body: "已收到追加内容，等待继续核实资源。" };
+    if (appended) return { businessStatus: "not_started" as const, reason: "appended", reply: { status: "appended" } as const };
     const wait = await transaction.query<ResourceWait>(operatorResourceWait + " AND signal.id=?").get(id, signal.id);
     if (!wait) return resourceTurnOutcome(null);
     return this.applyOrdinaryWait(transaction, id, wait, at, false);
@@ -4346,7 +4348,7 @@ export class AsyncBusinessStore {
     return result;
   }
 
-  async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}, claimToken?: string, businessStatus: "applied" | "no_change" | "blocked_input" = "applied", nativeSessionId?: string, projectSourceReady = false, recoveryReason?: string): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
+  async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}, claimToken?: string, businessStatus: "applied" | "no_change" | "blocked_input" = "applied", nativeSessionId?: string, projectSourceReady = false, recoveryReason?: string, promptLocale?: PlatformLocale): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
     return this.atomic(async (transaction) => {
       if (this.dbDialect !== "sqlite") await transaction.query(lockResourceRuns).all(id);
       const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id) as any;
@@ -4363,7 +4365,7 @@ export class AsyncBusinessStore {
       const at = this.timestamp();
       const settlement = await this.settleResourceTurn(transaction, id, linkedSignals, appended, at);
       const message: TalkMessage = {
-        id: this.uuid(), role: "foreman", body: settlement?.body ?? body,
+        id: this.uuid(), role: "foreman", body: settlement ? resourceTurnReply(settlement.reply, promptLocale) : body,
         metadata: { ...metadata, business_system_id: scope.business_system_id, project_id: scope.project_id, inbox_id: id },
         createdAt: at,
       };

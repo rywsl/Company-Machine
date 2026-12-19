@@ -1,5 +1,5 @@
 id: foreman.feedback-run-wait-unavailable
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 无法登记故障等待
@@ -30,3 +30,10 @@ content:
     当前厂长轮次无法登记这个外部等待
   en-US: |-
     The current Foreman turn cannot register this external wait.
+  ja-JP: "今回の Foreman はこの外部待機を登録できません。"
+  ko-KR: "이번 Foreman 처리에서는 이 외부 대기를 등록할 수 없습니다."
+  fr-FR: "Le Foreman ne peut pas enregistrer cette attente externe durant ce tour."
+  de-DE: "Der Foreman kann diese externe Wartezeit derzeit nicht erfassen."
+  es-ES: "El Foreman no puede registrar esta espera externa en este turno."
+  pt-BR: "O Foreman não pode registrar esta espera externa neste turno."
+  ru-RU: "В этом ходе Foreman не может зарегистрировать внешнее ожидание."

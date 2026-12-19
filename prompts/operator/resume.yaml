@@ -1,5 +1,5 @@
 id: operator.resume
-version: 1
+version: 2
 metadata:
   role: operator
   name: 会话恢复
@@ -32,3 +32,10 @@ content:
     从已有会话继续。确认已经取得回执的外部操作，避免重复执行。
   en-US: |-
     Continue from the existing session. Confirm external operations that already have receipts and avoid repeating them.
+  ja-JP: "既存のセッションから続けます。確認済みの外部操作を調べ、重複実行を避けてください。"
+  ko-KR: "기존 세션에서 계속하세요. 처리 기록이 있는 외부 작업을 확인하고 반복하지 마세요."
+  fr-FR: "Reprenez la session existante. Vérifiez les opérations externes déjà confirmées sans les répéter."
+  de-DE: "Setzen Sie die Sitzung fort. Prüfen Sie bereits belegte externe Vorgänge und vermeiden Sie Wiederholungen."
+  es-ES: "Continúa en la sesión existente. Revisa las operaciones externas con recibo y evita repetirlas."
+  pt-BR: "Continue na sessão existente. Confira as operações externas com recibo e evite repeti-las."
+  ru-RU: "Продолжайте существующий сеанс. Проверьте подтверждённые внешние операции и не повторяйте их."
