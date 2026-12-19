@@ -37,7 +37,35 @@ locales:
     - management.browser.authorization.accountName
     - management.browser.authorization.endpoint
     - management.browser.authorization.name
+    - management.browser.authorization.start
+    - management.business.architecture.validate
+    - management.business.architecture.validate.architecture
+    - management.business.artifact.record
+    - management.business.graph
+    - management.business.graph.architecture
+    - management.business.graph.expectedRevision
+    - management.business.graph.graph
+    - management.business.material.register
+    - management.business.operator.ensure
+    - management.business.question.answer
+    - management.business.run
+    - management.business.run.parameters
+    - management.business.run.rebuild
+    - management.business.unit.declare
+    - management.example.browser.authorization.start.accountName
+    - management.example.business.artifact.record.summary
+    - management.example.business.material.register.summary
+    - management.example.business.operator.ensure.name
+    - management.example.business.unit.declare.name
+    - management.example.business.unit.declare.purpose
+    - management.machine.dev.request
+    - management.machine.gateway.settings.configure
+    - management.machine.gateway.settings.get
+    - management.operator.signal
+    - management.platform.credential.prompt
+    - management.research.browser.open
     - management.resource.name
+    - management.resource.resolve
     - operator.already-delivered
     - operator.contract
     - operator.developerContract
