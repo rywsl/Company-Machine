@@ -1,5 +1,5 @@
 id: capability.machine-pointer
-version: 8
+version: 9
 metadata:
   role: operator
   name: Machine 使用入口
@@ -29,3 +29,17 @@ content:
     使用前先读 contract/machines.md。访问风险不明时在授权内仅做一次低影响只读核验。通过邮箱使用已声明的 Machine 和同源授权会话。登录必须沿用给定的绑定名，过期传 reauthorize:true 和新 requestId，回执 available 立即使用 sessionId。单次查看使用 browser.session.observe，已读到所需字段就直接回答，禁止多余的 step 或重复验证。execution.deliveryBy=script 时由托管程序交付。保留原生浏览器和调研能力。
   en-US: |-
     First read contract/machines.md. For uncertain access risk make one authorized low-impact check. Use declared Machines and same-origin sessions via mailbox. Reuse the exact login binding name. On expiry send reauthorize:true with a new requestId. For available use sessionId now. For a one-time check use browser.session.observe. Once the requested field is present reply directly, without step or extra verification. For execution.deliveryBy=script deliver inside a managed program. Native browser and research tools remain available.
+  ja-JP: |-
+    最初に contract/machines.md を読みます。アクセスのリスクが不明なら、許可された低負荷の確認を一度だけ行います。宣言済みの Machine と同一オリジンのセッションをメールボックス経由で使い、ログインのバインド名を正確に再利用します。期限切れなら新しい requestId で reauthorize:true を送ります。available なら直ちに sessionId を使います。単発の確認には browser.session.observe を使い、目的のフィールドが表示されたら step や追加検証なしに回答します。execution.deliveryBy=script なら管理対象プログラム内で納品します。標準ブラウザーと調査ツールも利用できます。
+  ko-KR: |-
+    먼저 contract/machines.md를 읽으세요. 접근 위험이 불명확하면 허가된 저부하 확인을 한 번만 하세요. 메일함으로 선언된 Machine과 동일 출처 세션을 사용하고 로그인 바인딩 이름을 정확히 재사용하세요. 만료되면 새 requestId로 reauthorize:true를 보내세요. available이면 즉시 sessionId를 사용하세요. 일회성 확인은 browser.session.observe를 사용하고 요청 필드가 보이면 step이나 추가 검증 없이 바로 답하세요. execution.deliveryBy=script이면 관리형 프로그램에서 전달하세요. 기본 브라우저와 조사 도구도 계속 사용할 수 있습니다.
+  fr-FR: |-
+    Lisez d’abord contract/machines.md. Si le risque d’accès est incertain, faites une seule vérification autorisée à faible impact. Utilisez par la boîte les Machines déclarées et les sessions de même origine. Réutilisez le nom exact de la liaison de connexion. À expiration, envoyez reauthorize:true avec un nouveau requestId. Pour available, utilisez immédiatement sessionId. Pour une vérification ponctuelle, utilisez browser.session.observe. Dès que le champ demandé apparaît, répondez directement sans step ni contrôle supplémentaire. Avec execution.deliveryBy=script, livrez dans un programme géré. Les outils natifs de navigation et de recherche restent disponibles.
+  de-DE: |-
+    Lesen Sie zuerst contract/machines.md. Bei unklarem Zugriffsrisiko genau einmal autorisiert und schonend prüfen. Nutzen Sie deklarierte Machines und Sitzungen gleichen Ursprungs über das Postfach. Verwenden Sie den genauen Namen der Login-Bindung. Bei Ablauf reauthorize:true mit neuer requestId senden. Bei available sofort sessionId verwenden. Für eine einmalige Prüfung browser.session.observe nutzen. Sobald das gewünschte Feld vorliegt, direkt ohne step oder weitere Prüfung antworten. Bei execution.deliveryBy=script im verwalteten Programm liefern. Native Browser- und Recherchewerkzeuge bleiben verfügbar.
+  es-ES: |-
+    Lee primero contract/machines.md. Si el riesgo de acceso es incierto, haz una sola comprobación autorizada de bajo impacto. Usa por el buzón las Machines declaradas y sesiones del mismo origen. Reutiliza el nombre exacto del vínculo de acceso. Si caduca, envía reauthorize:true con un requestId nuevo. Con available, usa sessionId de inmediato. Para una consulta puntual usa browser.session.observe. Cuando aparezca el campo solicitado, responde sin step ni verificaciones adicionales. Con execution.deliveryBy=script entrega dentro del programa administrado. Siguen disponibles las herramientas nativas de navegación e investigación.
+  pt-BR: |-
+    Leia primeiro contract/machines.md. Se o risco de acesso for incerto, faça uma única verificação autorizada de baixo impacto. Use pela caixa de mensagens as Machines declaradas e sessões da mesma origem. Reutilize o nome exato do vínculo de login. Se expirar, envie reauthorize:true com novo requestId. Em available, use sessionId imediatamente. Para consulta pontual use browser.session.observe. Quando o campo solicitado aparecer, responda sem step nem verificações extras. Com execution.deliveryBy=script entregue dentro do programa gerenciado. As ferramentas nativas de navegação e pesquisa continuam disponíveis.
+  ru-RU: |-
+    Сначала прочитайте contract/machines.md. При неясном риске доступа выполните одну разрешённую проверку с малым воздействием. Используйте заявленные Machine и сеансы того же источника через почту. Сохраняйте точное имя привязки входа. После истечения срока отправьте reauthorize:true с новым requestId. При available сразу используйте sessionId. Для разовой проверки вызовите browser.session.observe. Как только нужное поле появится, ответьте без step и лишних проверок. При execution.deliveryBy=script выполняйте передачу внутри управляемой программы. Встроенные средства браузера и исследований остаются доступны.

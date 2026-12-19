@@ -1,5 +1,5 @@
 id: capability.paths
-version: 1
+version: 2
 metadata:
   role: shared
   name: 工作区路径和挂载
@@ -39,3 +39,31 @@ content:
     When present, MAO_OPERATOR_TOOL_MANIFEST points to the Foreman-approved MCP and Service tool manifest.
     Operator messages use MAO_OPERATOR_MAILBOX. Project documentation remains project input.
     Do not write platform contract files or access paths outside the declared workspace and mounts.
+  ja-JP: |-
+    # パスとマウント
+
+    MAO_PLATFORM_CONTRACT_ROOT からプラットフォーム契約ファイルを読みます。MAO_OPERATOR_TOOL_MANIFEST があれば、Foreman が承認した MCP と Service のツール一覧を指します。Operator のメッセージには MAO_OPERATOR_MAILBOX を使います。プロジェクト文書は入力資料です。プラットフォーム契約ファイルへの書き込み、宣言されたワークスペースとマウントの外へのアクセスは禁止です。
+  ko-KR: |-
+    # 경로 및 마운트
+
+    MAO_PLATFORM_CONTRACT_ROOT에서 플랫폼 계약 파일을 읽으세요. MAO_OPERATOR_TOOL_MANIFEST가 있으면 Foreman이 승인한 MCP 및 Service 도구 목록을 가리킵니다. Operator 메시지는 MAO_OPERATOR_MAILBOX를 사용합니다. 프로젝트 문서는 프로젝트 입력 자료입니다. 플랫폼 계약 파일을 수정하거나 선언된 작업 공간과 마운트 외부 경로에 접근하지 마세요.
+  fr-FR: |-
+    # Chemins et montages
+
+    Lisez les contrats de la plateforme dans MAO_PLATFORM_CONTRACT_ROOT. Si MAO_OPERATOR_TOOL_MANIFEST est défini, il indique le manifeste des outils MCP et Service approuvés par Foreman. Utilisez MAO_OPERATOR_MAILBOX pour les messages d’Operator. La documentation du projet reste une donnée d’entrée. N’écrivez pas dans les contrats de la plateforme et n’accédez à aucun chemin hors de l’espace de travail et des montages déclarés.
+  de-DE: |-
+    # Pfade und Einbindungen
+
+    Lesen Sie die Plattformverträge aus MAO_PLATFORM_CONTRACT_ROOT. Falls gesetzt, verweist MAO_OPERATOR_TOOL_MANIFEST auf das von Foreman genehmigte Manifest der MCP- und Service-Werkzeuge. Operator-Nachrichten nutzen MAO_OPERATOR_MAILBOX. Projektdokumentation bleibt Projekteingabe. Schreiben Sie nicht in Plattformvertragsdateien und greifen Sie nur auf den angegebenen Arbeitsbereich und die deklarierten Einbindungen zu.
+  es-ES: |-
+    # Rutas y montajes
+
+    Lee los contratos de la plataforma desde MAO_PLATFORM_CONTRACT_ROOT. Si existe, MAO_OPERATOR_TOOL_MANIFEST apunta al manifiesto de herramientas MCP y Service aprobadas por Foreman. Usa MAO_OPERATOR_MAILBOX para los mensajes de Operator. La documentación del proyecto sigue siendo material de entrada. No escribas en los contratos de la plataforma ni accedas a rutas fuera del espacio de trabajo y los montajes declarados.
+  pt-BR: |-
+    # Caminhos e montagens
+
+    Leia os contratos da plataforma em MAO_PLATFORM_CONTRACT_ROOT. Quando definido, MAO_OPERATOR_TOOL_MANIFEST aponta para o manifesto de ferramentas MCP e Service aprovadas pelo Foreman. Use MAO_OPERATOR_MAILBOX para as mensagens do Operator. A documentação do projeto continua como entrada. Não grave nos arquivos de contrato da plataforma nem acesse caminhos fora da área de trabalho e das montagens declaradas.
+  ru-RU: |-
+    # Пути и точки монтирования
+
+    Читайте файлы контрактов платформы из MAO_PLATFORM_CONTRACT_ROOT. Если задана MAO_OPERATOR_TOOL_MANIFEST, она указывает на манифест инструментов MCP и Service, одобренных Foreman. Для сообщений Operator используйте MAO_OPERATOR_MAILBOX. Документация проекта остаётся входными данными. Не записывайте данные в контракты платформы и не обращайтесь к путям за пределами указанной рабочей области и подключённых каталогов.

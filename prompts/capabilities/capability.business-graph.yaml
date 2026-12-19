@@ -1,5 +1,5 @@
 id: capability.business-graph
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 业务图与连接
@@ -44,3 +44,52 @@ content:
     Keep the production line at the business level. Represent a coherent open-source project and its tools as one Machine.
     The Machine and its Operator own internal tool ordering, retries and process details. Do not expand those details into extra business nodes.
     Artifacts and materials are human-readable records with stable references. Files are attached by reference and digest.
+  ja-JP: |-
+    # 業務グラフ
+
+    Foreman は工場キャンバス上で factory.link.connect を使い生産ユニットをつなぎます。factory.links で両方の ID を調べ、実行順に sourceSystemId、targetSystemId を渡します。矢印の削除には factory.link.disconnect を使います。
+    business.run の mode=debug は選択したユニットのみ実行します。mode=start では正常終了後に直接つながるすべての下流ユニットが開始します。
+    生産ラインには業務単位を示します。一体のオープンソースプロジェクトとツール群は 1 つの Machine とします。内部のツール順序、再試行、処理手順は Machine と Operator が管理します。追加の業務ノードに展開しないでください。
+    成果物と資材は固定の参照を持つ人が読める記録です。ファイルは参照とダイジェストで添付します。
+  ko-KR: |-
+    # 업무 그래프
+
+    Foreman은 공장 캔버스에서 factory.link.connect로 생산 단위를 연결합니다. factory.links에서 두 ID를 찾아 실행 순서대로 sourceSystemId, targetSystemId를 전달하세요. 화살표는 factory.link.disconnect로 제거합니다.
+    business.run의 mode=debug는 선택한 생산 단위만 실행합니다. mode=start에서는 성공적으로 완료되면 직접 연결된 각 하위 단위가 시작됩니다.
+    생산 라인은 업무 수준으로 유지하세요. 하나의 일관된 오픈 소스 프로젝트와 해당 도구를 Machine 하나로 표현하세요. 내부 도구 순서, 재시도와 처리 세부 사항은 Machine과 담당 Operator가 관리합니다. 별도 업무 노드로 확장하지 마세요.
+    산출물과 자료는 고정된 참조가 있는 사람이 읽을 수 있는 기록입니다. 파일은 참조와 다이제스트로 첨부합니다.
+  fr-FR: |-
+    # Graphe métier
+
+    Foreman relie les unités de production sur le canevas de l’usine avec factory.link.connect. Recherchez les deux identifiants avec factory.links, puis passez sourceSystemId et targetSystemId dans l’ordre d’exécution. Supprimez la flèche avec factory.link.disconnect.
+    Pour business.run, mode=debug exécute uniquement l’unité sélectionnée. Avec mode=start, sa réussite lance chaque unité directement reliée en aval.
+    Décrivez la ligne au niveau métier. Un projet open source cohérent et ses outils forment une seule Machine. La Machine et son Operator gèrent l’ordre des outils, les nouvelles tentatives et les détails internes. Ne créez pas de nœuds métier supplémentaires pour ces détails.
+    Les livrables et données sont des enregistrements lisibles à référence stable. Joignez les fichiers par référence et empreinte.
+  de-DE: |-
+    # Geschäftsgraph
+
+    Foreman verbindet Produktionseinheiten auf der Fabrikfläche mit factory.link.connect. Ermitteln Sie beide IDs mit factory.links und übergeben Sie sourceSystemId und dann targetSystemId in Ausführungsreihenfolge. Entfernen Sie den Pfeil mit factory.link.disconnect.
+    Bei business.run führt mode=debug nur die gewählte Einheit aus. Bei mode=start startet ihr erfolgreicher Abschluss alle direkt nachgeschalteten Einheiten.
+    Beschreiben Sie die Linie auf Geschäftsebene. Stellen Sie ein zusammengehöriges Open-Source-Projekt samt Werkzeugen als eine Machine dar. Diese und ihr Operator verwalten die interne Werkzeugreihenfolge, Wiederholungen und Prozessdetails. Dafür keine zusätzlichen Geschäftsknoten anlegen.
+    Artefakte und Materialien sind menschenlesbare Einträge mit stabilen Verweisen. Hängen Sie Dateien über Verweis und Prüfsumme an.
+  es-ES: |-
+    # Grafo de negocio
+
+    Foreman conecta unidades de producción en el lienzo de la fábrica con factory.link.connect. Busca ambos ID con factory.links y pasa sourceSystemId seguido de targetSystemId en orden de ejecución. Elimina la flecha con factory.link.disconnect.
+    En business.run, mode=debug ejecuta solo la unidad elegida. Con mode=start, al terminar correctamente se inicia cada unidad posterior conectada directamente.
+    Representa la línea al nivel del negocio. Modela un proyecto de código abierto coherente y sus herramientas como una sola Machine. La Machine y su Operator controlan el orden interno de las herramientas, los reintentos y los detalles del proceso. No los conviertas en nodos adicionales del negocio.
+    Los artefactos y materiales son registros legibles con referencias estables. Adjunta archivos por referencia y resumen.
+  pt-BR: |-
+    # Grafo de negócio
+
+    O Foreman conecta unidades de produção no painel da fábrica com factory.link.connect. Consulte os dois IDs com factory.links e passe sourceSystemId seguido de targetSystemId na ordem de execução. Use factory.link.disconnect para remover a seta.
+    Em business.run, mode=debug executa apenas a unidade selecionada. Com mode=start, a conclusão bem-sucedida inicia cada unidade seguinte diretamente conectada.
+    Mantenha a linha no nível do negócio. Represente um projeto de código aberto coeso e suas ferramentas como uma única Machine. A Machine e seu Operator controlam a ordem interna das ferramentas, as novas tentativas e os detalhes do processo. Não crie nós de negócio adicionais para esses detalhes.
+    Artefatos e materiais são registros legíveis com referências estáveis. Anexe arquivos por referência e resumo.
+  ru-RU: |-
+    # Граф бизнес-процесса
+
+    Foreman соединяет производственные блоки на холсте фабрики через factory.link.connect. Найдите оба ID через factory.links, затем передайте sourceSystemId и targetSystemId в порядке выполнения. Для удаления стрелки используйте factory.link.disconnect.
+    В business.run режим mode=debug запускает только выбранный блок. При mode=start его успешное завершение запускает все непосредственно связанные последующие блоки.
+    Описывайте линию на уровне бизнес-процесса. Единый проект с открытым кодом и его инструменты представляйте одной Machine. Machine и её Operator отвечают за внутренний порядок инструментов, повторы и детали работы. Не добавляйте для них отдельные узлы графа.
+    Артефакты и материалы — понятные человеку записи с постоянными ссылками. Прикрепляйте файлы по ссылке и контрольной сумме.

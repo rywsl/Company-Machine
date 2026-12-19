@@ -1,5 +1,5 @@
 id: capability.message-port
-version: 2
+version: 3
 metadata:
   role: operator
   name: 工位信号与权限反馈
@@ -54,3 +54,73 @@ content:
     The Foreman receives the message as a durable business event and decides whether to retry, reconfigure or restart the unit.
     Use permissionFeedback in the task or script input to inspect permission decisions for this unit run. Follow nextStep and revise the request only when existing permissions are insufficient.
     Keep summaries human-readable. Use references for files and records. Never include secret values.
+  ja-JP: |-
+    運用上の障害は operator.signal で Foreman に伝え、kind=blocked、reason、refs にプログラム ID を指定します。再試行枠の使い切りは retry_exhausted、レート制限は rate_limit とします。
+    # Operator のメッセージポート
+
+    機能の制約、リソース不足、権限申請、失敗、完了結果はプラットフォームのメールボックスに報告します。factoryctl が使える場合は `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]` を使用します。
+    operator.signal に {"kind":"question","summary":"通貨を選択してください","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]} を渡します。論理的な申請ごとに固有の requestId を付け、通信の再試行では再利用します。待機が必要な申請が受理されたら停止します。
+    独立スクリプトの Operator は mao.signal、Harness セッションは mao.operator_signal を同じフィールドで出力できます。operator.script.start で起動した管理対象プログラムは skills.md に従いメールボックスと script.finish を使用します。質問は既定で処理を止めます。通知だけなら requires_action:false を指定します。
+    レート制限や一時障害ではチェックポイントを保存し、理由と判明している resumeAt を付けて waiting を返します。復旧できない場合は operator.signal に kind=blocked と実行上の理由を付けて Foreman に伝えます。運用上の再試行をユーザーへの質問に変えてはいけません。
+    Foreman は永続的な業務イベントとして受け取り、再試行、再設定、ユニットの再起動を判断します。タスクまたはスクリプト入力の permissionFeedback で今回の権限判断を確認し、nextStep に従います。現行の権限が不足する場合のみ申請を修正します。
+    要約は人が理解できるように記述します。ファイルと記録は参照で示し、秘密値は決して含めないでください。
+  ko-KR: |-
+    운영상 장애는 operator.signal로 Foreman에 보고하세요. kind=blocked, reason과 refs에 프로그램 ID를 전달합니다. 재시도 한도 소진은 retry_exhausted, 호출 제한은 rate_limit을 사용하세요.
+    # Operator 메시지 포트
+
+    기능 제한, 리소스 부족, 권한 요청, 실패 또는 완료 결과를 플랫폼 메일함으로 보고합니다. factoryctl을 사용할 수 있으면 `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]` 명령을 사용하세요.
+    operator.signal에 {"kind":"question","summary":"통화를 선택하세요","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]}을 전달하세요. 논리적 요청마다 고유한 requestId를 사용하고 전송 재시도 시 재사용하세요. 대기 요청이 수락되면 멈추세요.
+    독립 스크립트 Operator는 mao.signal을, Harness 세션은 mao.operator_signal을 같은 필드로 출력할 수 있습니다. operator.script.start로 시작한 관리형 프로그램은 skills.md에 따라 메일함과 script.finish를 사용합니다. 질문은 기본적으로 작업을 중지합니다. 정보 알림에는 requires_action:false를 사용하세요.
+    호출 제한이나 일시적 오류가 발생하면 체크포인트를 저장하고 이유와 알고 있는 resumeAt을 포함해 waiting을 반환하세요. 복구에 실패하면 kind=blocked와 실행 사유를 담아 operator.signal로 Foreman에 보내세요. 운영 재시도를 사용자 질문으로 바꾸지 마세요.
+    Foreman은 영구 업무 이벤트로 수신하고 재시도, 재설정 또는 단위 재시작 여부를 결정합니다. 작업이나 스크립트 입력의 permissionFeedback에서 이번 실행의 권한 결정을 확인하세요. nextStep을 따르고 현재 권한이 부족할 때만 요청을 수정하세요.
+    사람이 읽기 쉽게 요약하고 파일과 기록에는 참조를 사용하세요. 비밀 값은 절대 포함하지 마세요.
+  fr-FR: |-
+    Pour un blocage opérationnel, envoyez à Foreman operator.signal avec kind=blocked, reason et les identifiants des programmes dans refs. Utilisez retry_exhausted si les tentatives sont épuisées et rate_limit en cas de limitation du débit.
+    # Port de messages d’Operator
+
+    Signalez via la boîte de la plateforme une limite de capacité, une ressource manquante, une demande de droits, un échec ou un résultat final. Si factoryctl est disponible, utilisez `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]`.
+    Appelez operator.signal avec {"kind":"question","summary":"Choisissez une devise","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]}. Attribuez un requestId unique par demande logique et réutilisez-le lors des reprises de transport. Arrêtez dès que la demande de mise en attente est acceptée.
+    Les Operator en script autonome peuvent émettre mao.signal et les sessions Harness mao.operator_signal avec les mêmes champs. Les programmes gérés lancés par operator.script.start utilisent la boîte et script.finish selon skills.md. Par défaut, une question bloque. Pour une notification, utilisez requires_action:false.
+    En cas de limitation ou d’échec temporaire, enregistrez un point de reprise et renvoyez waiting avec la raison et resumeAt si connu. Si la reprise échoue, envoyez à Foreman operator.signal avec kind=blocked et le motif d’exécution. Ne demandez jamais à l’utilisateur de gérer ces tentatives.
+    Foreman reçoit un événement métier persistant et décide de réessayer, reconfigurer ou redémarrer l’unité. Consultez permissionFeedback dans la tâche ou l’entrée du script pour connaître les décisions de droits de cette exécution. Suivez nextStep et révisez la demande uniquement si les droits sont insuffisants.
+    Rédigez des résumés lisibles. Référencez fichiers et enregistrements. N’incluez jamais de secrets.
+  de-DE: |-
+    Melden Sie Betriebsblockaden mit operator.signal an Foreman. Geben Sie kind=blocked, reason und die Programm-IDs in refs an. Verwenden Sie retry_exhausted bei erschöpftem Wiederholungsbudget und rate_limit bei Drosselung.
+    # Nachrichtenkanal für Operator
+
+    Melden Sie Fähigkeitsgrenzen, fehlende Ressourcen, Berechtigungsanträge, Fehler und abgeschlossene Ergebnisse über das Plattformpostfach. Falls factoryctl verfügbar ist, verwenden Sie `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]`.
+    Rufen Sie operator.signal mit {"kind":"question","summary":"Wählen Sie eine Währung","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]} auf. Vergeben Sie pro logischer Anfrage eine eigene requestId und verwenden Sie diese bei Transportwiederholungen erneut. Stoppen Sie nach Annahme einer Warteanfrage.
+    Eigenständige Skript-Operatoren können mao.signal und Harness-Sitzungen mao.operator_signal mit denselben Feldern ausgeben. Über operator.script.start gestartete verwaltete Programme nutzen Postfach und script.finish gemäß skills.md. Fragen blockieren standardmäßig. Für reine Hinweise requires_action:false verwenden.
+    Bei Drosselung oder vorübergehenden Fehlern einen Prüfpunkt speichern und waiting mit Grund und gegebenenfalls resumeAt zurückgeben. Scheitert die Wiederherstellung, senden Sie operator.signal mit kind=blocked und Ausführungsgrund an Foreman. Machen Sie aus betrieblichen Wiederholungen keine Benutzerfragen.
+    Foreman erhält ein dauerhaftes Geschäftsereignis und entscheidet über Wiederholung, Neukonfiguration oder Neustart der Einheit. Prüfen Sie die Rechteentscheidungen für diesen Lauf in permissionFeedback der Aufgabe oder Skripteingabe. Folgen Sie nextStep und überarbeiten Sie Anträge nur bei unzureichenden Rechten.
+    Schreiben Sie verständliche Zusammenfassungen. Verweisen Sie auf Dateien und Einträge. Geben Sie niemals Geheimnisse an.
+  es-ES: |-
+    Para bloqueos operativos envía a Foreman operator.signal con kind=blocked, reason y los ID de programa en refs. Usa retry_exhausted si se agotaron los reintentos y rate_limit si hay limitación de frecuencia.
+    # Canal de mensajes de Operator
+
+    Usa el buzón de la plataforma para informar de un límite de capacidad, un recurso ausente, una solicitud de permisos, un fallo o un resultado final. Cuando esté disponible factoryctl, usa `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]`.
+    Llama a operator.signal con {"kind":"question","summary":"Elige una moneda","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]}. Asigna un requestId único a cada solicitud lógica y reutilízalo al reintentar el transporte. Detente cuando se acepte la solicitud de espera.
+    Los Operator de script independiente pueden emitir mao.signal y las sesiones de Harness mao.operator_signal con los mismos campos. Los programas administrados iniciados con operator.script.start usan el buzón y script.finish según skills.md. Las preguntas bloquean por defecto. Usa requires_action:false para avisos informativos.
+    Ante límites de frecuencia o fallos temporales, guarda un punto de control y devuelve waiting con el motivo y resumeAt si se conoce. Si falla la recuperación, envía a Foreman operator.signal con kind=blocked y el motivo de ejecución. Nunca conviertas los reintentos operativos en preguntas al usuario.
+    Foreman recibe un evento de negocio persistente y decide si reintenta, reconfigura o reinicia la unidad. Consulta permissionFeedback en la tarea o entrada del script para ver las decisiones de permisos de esta ejecución. Sigue nextStep y modifica la solicitud solo si los permisos son insuficientes.
+    Escribe resúmenes comprensibles. Usa referencias a archivos y registros. Nunca incluyas secretos.
+  pt-BR: |-
+    Para bloqueios operacionais, envie operator.signal ao Foreman com kind=blocked, reason e os IDs dos programas em refs. Use retry_exhausted quando se esgotarem as tentativas e rate_limit para limitação de frequência.
+    # Canal de mensagens do Operator
+
+    Use a caixa da plataforma para informar limites de capacidade, recursos ausentes, solicitações de permissão, falhas ou resultados finais. Quando factoryctl estiver disponível, use `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]`.
+    Chame operator.signal com {"kind":"question","summary":"Escolha uma moeda","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]}. Atribua um requestId único por solicitação lógica e reutilize-o nas novas tentativas de transporte. Pare quando a solicitação de espera for aceita.
+    Operators de script independente podem emitir mao.signal e sessões do Harness podem emitir mao.operator_signal com os mesmos campos. Programas gerenciados iniciados por operator.script.start usam a caixa e script.finish conforme skills.md. Perguntas bloqueiam por padrão. Para um aviso informativo use requires_action:false.
+    Em caso de limitação ou falha temporária, salve o ponto de controle e retorne waiting com motivo e resumeAt se conhecido. Se a recuperação falhar, envie operator.signal ao Foreman com kind=blocked e o motivo da execução. Nunca transforme novas tentativas operacionais em perguntas ao usuário.
+    O Foreman recebe um evento de negócio persistente e decide se repete, reconfigura ou reinicia a unidade. Consulte permissionFeedback na tarefa ou entrada do script para verificar decisões de permissão desta execução. Siga nextStep e revise a solicitação só quando as permissões forem insuficientes.
+    Escreva resumos compreensíveis. Use referências a arquivos e registros. Nunca inclua valores secretos.
+  ru-RU: |-
+    О препятствиях в работе сообщайте Foreman через operator.signal с kind=blocked, reason и идентификаторами программ в refs. Если повторы исчерпаны, используйте retry_exhausted, при ограничении частоты — rate_limit.
+    # Канал сообщений Operator
+
+    Сообщайте об ограничениях возможностей, недостающих ресурсах, запросах прав, сбоях и итогах через почту платформы. Когда доступна команда factoryctl, используйте `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]`.
+    Вызовите operator.signal с {"kind":"question","summary":"Выберите валюту","requestId":"invoice-currency","options":[{"value":"USD","label":"USD"}]}. Каждому логическому запросу назначьте уникальный requestId и сохраняйте его при повторе передачи. Остановитесь после принятия запроса ожидания.
+    Самостоятельные скрипты Operator могут выдавать mao.signal, а сеансы Harness — mao.operator_signal с теми же полями. Программы, запущенные через operator.script.start, используют почту и script.finish согласно skills.md. По умолчанию вопрос блокирует работу. Для уведомления используйте requires_action:false.
+    При ограничении частоты или временном сбое сохраните контрольную точку и верните waiting с причиной и известным resumeAt. Если восстановление не удалось, отправьте Foreman operator.signal с kind=blocked и причиной остановки. Не превращайте служебные повторы в вопросы пользователю.
+    Foreman получает сохранённое событие процесса и решает, повторить ли попытку, перенастроить или перезапустить блок. Проверьте решения о правах для этого запуска в permissionFeedback задачи или входных данных скрипта. Следуйте nextStep и меняйте запрос только при нехватке прав.
+    Формулируйте понятные сводки. Для файлов и записей используйте ссылки. Никогда не включайте секретные значения.

@@ -1,5 +1,5 @@
 id: capability.tools
-version: 1
+version: 2
 metadata:
   role: operator
   name: 工位工具发现
@@ -42,3 +42,52 @@ content:
     The projects field lists package scripts and CLI entry points in mounted sources, with the working directory, package version and source revision when known. Use the listed argv from its cwd when it matches the task. If a specialized existing tool is needed, explain the missing capability in the run.
     Business output files belong to a Machine. Do not write MAO_OPERATOR_OUTPUT_DIR, submit staged product files, or emit mao.record.
     Use a published Machine for business capabilities. Keep the Operator focused on selecting a tool, passing input, handling signals and checking the Machine result.
+  ja-JP: |-
+    # Operator の基本ツール
+
+    まずマウント済みのプロジェクトと Bun を使います。bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list で今回のツールと実行環境を確認します。Bun が使えなければ、その機能と実行環境を Foreman に報告します。
+    projects にはマウント済みソースのパッケージスクリプトと CLI の入口、判明していれば作業ディレクトリ、パッケージバージョン、ソースのリビジョンが含まれます。作業に合う場合は記載の cwd から argv を実行します。既存の専用ツールが必要なら不足する機能を実行記録で説明します。
+    業務の出力ファイルは Machine が管理します。MAO_OPERATOR_OUTPUT_DIR への書き込み、一時配置した成果物ファイルの提出、mao.record の出力は禁止です。
+    業務機能には公開済みの Machine を使用します。Operator はツール選択、入力の受け渡し、シグナル処理、Machine の結果確認に集中します。
+  ko-KR: |-
+    # Operator 기본 도구
+
+    마운트된 프로젝트와 Bun을 먼저 사용하세요. bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list 명령으로 이번 시도의 도구와 런타임을 확인하세요. Bun을 사용할 수 없으면 해당 기능과 실행 환경을 Foreman에 보고하세요.
+    projects에는 마운트된 소스의 패키지 스크립트와 CLI 진입점, 확인된 작업 디렉터리, 패키지 버전 및 소스 리비전이 있습니다. 작업에 맞으면 지정된 cwd에서 나열된 argv를 실행하세요. 기존 전문 도구가 필요하면 실행 기록에 부족한 기능을 설명하세요.
+    업무 출력 파일은 Machine이 담당합니다. MAO_OPERATOR_OUTPUT_DIR에 쓰거나 준비된 산출물 파일을 제출하거나 mao.record를 출력하지 마세요.
+    업무 기능은 게시된 Machine을 사용하세요. Operator는 도구 선택, 입력 전달, 신호 처리와 Machine 결과 검증에 집중합니다.
+  fr-FR: |-
+    # Outils de base d’Operator
+
+    Utilisez d’abord le projet monté et Bun. Exécutez bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list pour connaître les outils et l’environnement de cette tentative. Si Bun est indisponible, signalez cette capacité et son environnement à Foreman.
+    Le champ projects liste les scripts de paquet et points d’entrée CLI des sources montées, avec le répertoire de travail, la version du paquet et la révision des sources si connus. Si cela convient, lancez argv depuis le cwd indiqué. Si un outil spécialisé existant est nécessaire, expliquez la capacité manquante dans l’exécution.
+    Les fichiers produits relèvent de Machine. N’écrivez pas dans MAO_OPERATOR_OUTPUT_DIR, ne soumettez pas de fichiers en attente et n’émettez pas mao.record.
+    Passez par une Machine publiée pour les fonctions métier. Operator choisit l’outil, transmet les entrées, gère les signaux et vérifie le résultat de Machine.
+  de-DE: |-
+    # Grundwerkzeuge für Operator
+
+    Nutzen Sie zuerst das eingebundene Projekt und Bun. Ermitteln Sie mit bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list die Werkzeuge und Laufzeit dieses Versuchs. Fehlt Bun, melden Sie Foreman die benötigte Fähigkeit samt Ausführungsumgebung.
+    Das Feld projects enthält Paketskripte und CLI-Einstiegspunkte der eingebundenen Quellen sowie, falls bekannt, Arbeitsverzeichnis, Paketversion und Quellrevision. Führen Sie bei passender Aufgabe das angegebene argv im zugehörigen cwd aus. Benötigen Sie ein vorhandenes Spezialwerkzeug, beschreiben Sie im Lauf die fehlende Fähigkeit.
+    Geschäftsausgaben gehören der Machine. Weder in MAO_OPERATOR_OUTPUT_DIR schreiben noch bereitgestellte Produktdateien einreichen oder mao.record ausgeben.
+    Nutzen Sie für Geschäftsfunktionen eine veröffentlichte Machine. Operator wählt Werkzeuge, übergibt Eingaben, verarbeitet Signale und prüft das Ergebnis der Machine.
+  es-ES: |-
+    # Herramientas básicas de Operator
+
+    Usa primero el proyecto montado y Bun. Ejecuta bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list para consultar las herramientas y el entorno de este intento. Si Bun no está disponible, informa a Foreman de esa capacidad y su entorno de ejecución.
+    El campo projects enumera scripts de paquetes y puntos de entrada CLI de las fuentes montadas, con el directorio de trabajo, la versión del paquete y la revisión de origen cuando se conocen. Si se ajusta a la tarea, ejecuta el argv indicado desde su cwd. Si se necesita una herramienta especializada existente, explica la capacidad ausente en la ejecución.
+    Los archivos de salida del negocio corresponden a Machine. No escribas en MAO_OPERATOR_OUTPUT_DIR, entregues archivos preparados ni emitas mao.record.
+    Usa una Machine publicada para las funciones de negocio. Operator se centra en elegir la herramienta, pasar entradas, gestionar señales y comprobar el resultado de Machine.
+  pt-BR: |-
+    # Ferramentas básicas do Operator
+
+    Use primeiro o projeto montado e o Bun. Execute bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list para descobrir as ferramentas e o ambiente desta tentativa. Se o Bun estiver indisponível, informe ao Foreman essa capacidade e seu ambiente de execução.
+    O campo projects lista scripts de pacotes e pontos de entrada da CLI nas fontes montadas, com diretório de trabalho, versão do pacote e revisão de origem quando conhecidos. Se for adequado, execute o argv listado no cwd correspondente. Se precisar de uma ferramenta especializada existente, explique a capacidade ausente na execução.
+    Os arquivos de saída do negócio pertencem à Machine. Não grave em MAO_OPERATOR_OUTPUT_DIR, envie arquivos preparados nem emita mao.record.
+    Use uma Machine publicada para as funções do negócio. O Operator seleciona a ferramenta, passa as entradas, trata sinais e verifica o resultado da Machine.
+  ru-RU: |-
+    # Основные инструменты Operator
+
+    Сначала используйте подключённый проект и Bun. Выполните bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list для проверки инструментов и среды этой попытки. Если Bun недоступен, сообщите Foreman о нужной возможности и среде выполнения.
+    В projects перечислены скрипты пакетов и точки входа CLI из подключённых исходников, а также известные рабочие каталоги, версии пакетов и ревизии исходников. Если команда подходит задаче, запустите указанный argv из его cwd. Если нужен существующий специализированный инструмент, опишите недостающую возможность в записи запуска.
+    За выходные файлы отвечает Machine. Не пишите в MAO_OPERATOR_OUTPUT_DIR, не отправляйте подготовленные файлы продукта и не выдавайте mao.record.
+    Для бизнес-функций используйте опубликованную Machine. Operator выбирает инструмент, передаёт данные, обрабатывает сигналы и проверяет результат Machine.
