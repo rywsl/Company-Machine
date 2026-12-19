@@ -201,19 +201,29 @@ export class GitProjection {
     return writeResourceTree(this.blob,new Map([...changes].flatMap(([key,value])=>value?[[key,value] as const]:[])),modes);
   }
 
-  async exportRevision(files:Map<string,Uint8Array>, revisionId:string, ref:string, parent:string|null, modes:ReadonlyMap<string,boolean>) {
+  /** Transfer only the ancestry explicitly selected for this resource. No source refs are copied. */
+  async copyHistory(source:GitProjection,oids:string[]) {
+    if(!oids.length||oids.some(id=>!gitOid.test(id)))rejectManagement("GIT_HISTORY_INVALID");
+    const pack=await source.run(["pack-objects","--stdout","--revs"],{input:Buffer.from(oids.join("\n")+"\n")});
+    await this.run(["index-pack","--stdin","--strict"],{input:pack});
+  }
+
+  async exportRevision(files:Map<string,Uint8Array>, revisionId:string, parents:string[], modes:ReadonlyMap<string,boolean>) {
+    if(parents.some(id=>!gitOid.test(id)))rejectManagement("GIT_HISTORY_INVALID");
+    // A single ephemeral projection can build several revisions. Never inherit the preceding index.
+    await this.run(["read-tree","--empty"]);
     const entries:string[]=[];
     for(const [path,bytes] of files) {
       const oid=(await this.run(["hash-object","-w","--stdin"],{input:bytes})).toString().trim();
       entries.push((modes.get(path)?"100755 ":"100644 ")+oid+"\t"+path+"\0");
     }
-    await this.run(["update-index","-z","--index-info"],{input:Buffer.from(entries.join(""))});
+    if(entries.length)await this.run(["update-index","-z","--index-info"],{input:Buffer.from(entries.join(""))});
     const tree=(await this.run(["write-tree"])).toString().trim();
-    const oid=(await this.run(["commit-tree",tree,...(parent?["-p",parent]:[]),"-m","MAO revision "+revisionId],{env:{
+    const oid=(await this.run(["commit-tree",tree,...parents.flatMap(id=>["-p",id]),"-m","MAO revision "+revisionId],{env:{
       GIT_AUTHOR_NAME:"MAO",GIT_AUTHOR_EMAIL:"mao@factory.invalid",GIT_COMMITTER_NAME:"MAO",GIT_COMMITTER_EMAIL:"mao@factory.invalid",
       GIT_AUTHOR_DATE:"@946684800 +0000",GIT_COMMITTER_DATE:"@946684800 +0000",
     }})).toString().trim();
-    await this.run(["update-ref",ref,oid,parent??"0".repeat(40)]);
+    if(!gitOid.test(oid))rejectManagement("GIT_HISTORY_INVALID");
     return oid as string;
   }
 }

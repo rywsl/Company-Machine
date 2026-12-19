@@ -1,9 +1,11 @@
 import { test,expect } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
 import { MachineGit } from "../src/machine-git";
+import { GitProjection } from "../src/git-projection";
 import { AsyncBusinessStore } from "../src/async-db";
 import { MachineDevelopment,type MachineDevelopmentRecord,type MachineActor } from "../src/machine-development";
 import { createGitGateway, loadRepository } from "../src/git-gateway";
@@ -194,6 +196,54 @@ test("uncertain Git pushes survive login rotation and prevent competing sends un
   } finally {await close();}
 });
 
+test("authorized history export preserves internal merge parents and isolates unapproved draft ancestors",{timeout:120_000},async()=>{
+  if(!Bun.which("git"))return;
+  const {db,resources,send,blob,close}=await fixture();
+  try{
+    await AsyncBusinessStore.open(db);
+    const resourceId="project:internal";
+    await send("repositories");
+    const open=async()=> (await resources.checkout({requestId:randomUuid(),resourceId})).result.workspaceId;
+    const edit=async(workspaceId:string,changes:Record<string,string|null>,submit:boolean,expectedDraft:string|null=null)=>
+      (await resources.write({requestId:randomUuid(),workspaceId,expectedDraft,changes,submit})).result;
+    const a=await open();
+    const privateDraft=await edit(a,{"discarded.txt":"private"},false);
+    const initial=await edit(a,{"discarded.txt":null,"name.txt":"base"},true,privateDraft.revisionId);
+    const b=await open();
+    const left=await edit(a,{"name.txt":"left"},true);
+    const right=await edit(b,{"name.txt":"right"},true);
+    const conflict=right.conflict!.id;
+    const claim=(await resources.claim(conflict,"claim")).result;
+    const merged=(await resources.decide(conflict,{decision:"adopt",candidate:right.revisionId,expectedGeneration:claim.generation,
+      requestId:"review",token:claim.token})).result.head;
+    const request={expectedOid:null,resourceId,revisionId:merged,includeHistory:true};
+    expect((await send("export",request)).code).toBe("GIT_ANCESTOR_APPROVAL_REQUIRED");
+    expect((await send("export",{...request,approvedAncestors:[right.revisionId]})).code).toBe("GIT_ANCESTOR_APPROVAL_REQUIRED");
+    expect((await loadRepository(db,"orders")).bundleRef).toBeNull();
+    const snapshot=await send("export",{...request,includeHistory:false,branch:"snapshot"});
+    expect(snapshot.result).toMatchObject({history:"snapshot",commits:1});
+    const inspect=async(id:string,read:(repo:GitProjection)=>Promise<void>)=>GitProjection.with(blob,await loadRepository(db,id),read);
+    await inspect("orders",async git=>{
+      expect(await git.ancestry(snapshot.result.mapping.oid)).toHaveLength(1);
+      expect((await git.run(["rev-list","--objects","--all"])).toString()).not.toContain("discarded.txt");
+    });
+    const full=await send("export",{...request,approvedAncestors:[right.revisionId,privateDraft.revisionId]});
+    expect(full).toMatchObject({status:200,result:{history:"complete",commits:5}});
+    const oid=async(id:string)=>(await db.query("SELECT g.git_oid FROM management_git_mappings g JOIN management_git_history h "+
+      "ON h.mapping_id=g.mapping_id WHERE g.repo_id=? AND g.revision_id=?").get("orders",id))!.git_oid;
+    await inspect("orders",async git=>{
+      const chain=await git.ancestry(full.result.mapping.oid);
+      expect(chain).toHaveLength(5);
+      expect(chain.at(-1)!.parents).toEqual([await oid(left.revisionId),await oid(right.revisionId)]);
+      expect(chain[1].oid).toBe(await oid(initial.revisionId));
+      expect((await git.run(["ls-tree","-r","--name-only",chain[1].oid])).toString()).toBe("name.txt\n");
+      expect((await git.run(["show",full.result.mapping.oid+":name.txt"])).toString()).toBe("right");
+    });
+    expect((await send("import",{resourceId,expectedOid:full.result.mapping.oid})).result.revisionId).toBe(merged);
+    expect(await resources.history(resourceId)).toHaveLength(5);
+  }finally{await close();}
+});
+
 test("real Git Smart HTTP round trips refs, merges, bundles and protected revision mappings", {timeout:240_000},async()=>{
   if(!Bun.which("git"))return;
   const {send,gateway,root,db,resources,blob,close}=await fixture();
@@ -219,7 +269,8 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     const ws=(await resources.checkout({requestId:"checkout",resourceId:project})).result;
     const initial=(await resources.write({requestId:"first",workspaceId:ws.workspaceId,expectedDraft:null,
       changes:{"main.ts":"initial\n","bin":"file","config/old":"old"},submit:true})).result;
-    const exported=await send("export",{revisionId:initial.revisionId,resourceId:project,expectedOid:null});
+    const exportRequest={requestId:"initial-export",revisionId:initial.revisionId,resourceId:project,expectedOid:null};
+    const exported=await send("export",exportRequest);
     expect(exported.status).toBe(200);
     const oid=exported.result.mapping.oid;
     await git(root,"clone",url,"work");
@@ -236,7 +287,17 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     await writeFile(join(dir,"config"),"new file");
     await git(dir,"add","-A");
     await git(dir,"update-index","--chmod=+x","bin/launch");
-    await git(dir,"commit","-m","Feature");
+    const bundled=join(dirname(Bun.which("git")!),"../usr/bin/ssh-keygen.exe");
+    const signer=process.platform==="win32"?(existsSync(bundled)?bundled:null):Bun.which("ssh-keygen");
+    if(signer) {
+      const path=join(root,"ephemeral-signature");
+      const generated=Bun.spawn([signer,"-q","-t","ed25519","-N","","-C","fixture@factory.invalid","-f",path],
+        {env:{PATH:env.PATH??env.Path??"",SystemRoot:env.SystemRoot??"",USERPROFILE:root,HOME:root,TEMP:root,TMP:root},cwd:root,stdin:"ignore",stdout:"ignore",stderr:"ignore"});
+      expect(await generated.exited).toBe(0);
+      await git(dir,"-c","gpg.format=ssh","-c","user.signingkey="+path.replaceAll("\\","/"),"commit","-S","-m","Feature");
+    } else await git(dir,"commit","-m","Feature");
+    const originalCommit=await git(dir,"cat-file","commit","feature");
+    if(signer)expect(originalCommit).toContain("gpgsig -----BEGIN SSH SIGNATURE-----");
     await git(dir,"checkout","main");
     await git(dir,"merge","--no-ff","-m","Merge feature","feature");
     await git(dir,"tag","-a","v1.0","-m","Ready");
@@ -246,6 +307,9 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     const latest=await loadRepository(db,"orders");
     expect(latest.refs["refs/heads/main"]).toBe(head);
     expect(latest.refs["refs/tags/v1.0"]).toBe(tag);
+    expect(await send("export",exportRequest)).toMatchObject({replay:true,result:{mapping:{oid}}});
+    expect((await send("export",{...exportRequest,requestId:"new-export"})).code).toBe("GIT_REF_MOVED");
+    expect((await send("export",{...exportRequest,branch:"another"})).code).toBe("MANAGEMENT_REQUEST_REUSED");
     const bundle=join(root,"history.bundle");
     await writeFile(bundle,await blob.get(latest.bundleRef!.slice(6)));
     await git(dir,"bundle","verify",bundle);
@@ -282,10 +346,22 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     expect(Object.keys(await resources.index(initial.revisionId)).sort()).toEqual(["bin","config/old","main.ts"]);
     const binaryExport=await send("export",{branch:"review",expectedOid:null,resourceId:project,revisionId:imported.result.revisionId});
     expect(binaryExport.status).toBe(200);
+    expect(binaryExport.result.mapping.oid).toBe(head);
+    expect(binaryExport.result.history).toBe("complete");
     await git(dir,"fetch","origin");
     expect(await git(dir,"rev-parse","origin/review:binary.dat")).toBe(await git(dir,"rev-parse","main:binary.dat"));
     expect(await git(dir,"ls-tree","origin/review","bin/launch")).toStartWith("100755 blob ");
     expect(await git(dir,"rev-parse","origin/review^{tree}")).toBe(await git(dir,"rev-parse","main^{tree}"));
+    expect((await send("repositories",{repoId:"mirror"})).status).toBe(200);
+    const copy=await send("export",{repoId:"mirror",resourceId:project,revisionId:imported.result.revisionId,includeHistory:true,expectedOid:null});
+    expect(copy).toMatchObject({status:200,result:{history:"complete",mapping:{oid:head}}});
+    const mirror=await loadRepository(db,"mirror");
+    expect(mirror.refs).toEqual({"refs/heads/main":head});
+    await writeFile(join(root,"mirror.bundle"),await blob.get(mirror.bundleRef!.slice(6)));
+    await git(root,"clone","mirror.bundle","mirror");
+    expect(await git(join(root,"mirror"),"cat-file","commit","main^2")).toBe(originalCommit);
+    expect(await git(join(root,"mirror"),"rev-parse","main^1")).toBe(oid);
+    expect(await git(join(root,"mirror"),"rev-parse","main^2")).toBe(parentOids[1]);
     expect((await resources.resources())[0].head_id).toBe(initial.revisionId);
     const store=await AsyncBusinessStore.open(db);
     const system=await store.createBusinessSystem({name:"Orders"});

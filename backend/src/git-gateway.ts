@@ -1,9 +1,9 @@
-import { GitProjection, branchName, gitOid, limitedBytes, type Projection } from "./git-projection";
+import { GitProjection, limitedBytes, type Projection } from "./git-projection";
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson, digestBytes, randomBearerToken, randomUuid } from "./legacy/foundation";
 import { CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId } from "./management-command";
 import { ResourceManager } from "./management-resources";
-import { historySchema, importGitHistory, mapRevision, type Mapping } from "./git-history";
+import { historySchema, importGitHistory, exportGitHistory } from "./git-history";
 import type { BlobProvider, SecretProvider } from "./providers";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { GitConnections, type Connection } from "./git-connections";
@@ -140,14 +140,13 @@ export class GitGateway {
   }
 
   async publish(repo:Repository,candidate:Projection,op:string,requestId:string,actor:string,
-    authorize:(db:DB,current:Repository)=>Promise<void>,mapping?:Mapping) {
+    authorize:(db:DB,current:Repository)=>Promise<void>) {
     return this.ledger.run({actor,scope:scope(repo.id),operation:op,requestId,
-      input:{generation:repo.generation,refs:candidate.refs,mapping:mapping??null}},async({db})=>{
+      input:{generation:repo.generation,refs:candidate.refs,mapping:null}},async({db})=>{
       const current=await loadRepository(db,repo.id,true);
       if(current.generation!==repo.generation)rejectManagement("GIT_REF_MOVED");
-      if(mapping)await mapRevision(db,repo.id,mapping);
       await saveRepository(db,{...current,...candidate});
-      return {result:{repoId:repo.id,refs:candidate.refs,generation:repo.generation+1,mapping:mapping??null},
+      return {result:{repoId:repo.id,refs:candidate.refs,generation:repo.generation+1,mapping:null},
         evidence:{readSet:repo.refs,writeSet:candidate.refs,bundleRef:candidate.bundleRef}};
     },async db=>authorize(db,await loadRepository(db,repo.id,true)));
   }
@@ -185,20 +184,7 @@ export class GitGateway {
     }
     const repo=await loadRepository(this.db,id);
     if(op==="promote")return promoteGitCandidate(this,repo,requestId,data);
-    if(op==="export") {
-      const revisionId=requiredId(data.revisionId),ref=branchName(data.branch??"main");
-      const parent=repo.refs[ref]??null;
-      if(data.expectedOid!==parent)rejectManagement("GIT_REF_MOVED");
-      const row=await this.db.query("SELECT resource_id,tree_digest FROM management_revisions WHERE revision_id=?").get(revisionId);
-      if(!row || row.resource_id!==data.resourceId)rejectManagement("GIT_RESOURCE_FORBIDDEN");
-      const modes=new Map<string,boolean>();
-      const files=await this.resources.files(revisionId,undefined,modes);
-      return GitProjection.with(this.blob,projection(repo),async git=>{
-        const oid=await git.exportRevision(files,revisionId,ref,parent,modes);
-        return this.publish(repo,await git.snapshot("export"),cmd.operation,requestId,admin,
-          async()=>{},{oid,revisionId,treeDigest:row.tree_digest});
-      });
-    }
+    if(op==="export")return exportGitHistory(this,repo,requestId,data);
     if(op==="import")return importGitHistory(this,repo,requestId,data);
     return this.connections.manage(op,repo,requestId,data,origin);
   }

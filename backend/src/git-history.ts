@@ -1,5 +1,5 @@
 import { GitProjection, branchName, gitOid } from "./git-projection";
-import { loadRepository, type GitGateway, type Repository } from "./git-gateway";
+import { loadRepository, saveRepository, type GitGateway, type Repository } from "./git-gateway";
 import { canonicalJson, randomUuid } from "./legacy/foundation";
 import { fingerprint, lockSuffix, rejectManagement, requiredId } from "./management-command";
 import { recordLineage } from "./management-resources";
@@ -103,4 +103,137 @@ export async function importGitHistory(gateway:GitGateway,repo:Repository,reques
     await db.query("UPDATE management_git_history SET workspace_id=? WHERE mapping_id=?").run(ws.workspaceId,mappingId(repo.id,head));
     return {result:saved(head,ws.workspaceId,false),evidence:{readSet:[ws.baseline,...ws.reads],ref,oid}};
   });
+}
+
+type Revision={revision_id:string;tree_digest:string;parents:string;operation:string|null;outcome:string|null};
+type Exported={repoId:string;refs:Record<string,string>;generation:number;mapping:Mapping;history:"complete"|"snapshot";commits:number};
+
+function parentsOf(row:Revision) {
+  const parents:unknown=JSON.parse(row.parents);
+  if(!Array.isArray(parents)||parents.some(id=>typeof id!=="string"))rejectManagement("GIT_HISTORY_INVALID");
+  return parents as string[];
+}
+
+function sharedAncestor(row:Revision) {
+  if(!row.outcome)return false;
+  const receipt=JSON.parse(row.outcome);
+  // A workspace may have moved on. Check the immutable receipt, not its current draft pointer.
+  if(row.operation==="workspace.write")return receipt.status==="committed" && receipt.revisionId===row.revision_id;
+  if(row.operation==="git.import")return receipt.revisionId!==row.revision_id;
+  if(row.operation==="conflict.resolve")return receipt.head===row.revision_id;
+  return false;
+}
+
+/** Parent-first traversal, independent of timestamps. A mapped destination commit is a proven boundary. */
+function exportOrder(tip:string,rows:Map<string,Revision>,local:Map<string,Link>,approved:Set<string>) {
+  const visiting=new Set<string>(),done=new Set<string>(),ordered:Revision[]=[];
+  const pending=[{id:tip,close:false}];
+  while(pending.length) {
+    const {id,close}=pending.pop()!;
+    if(done.has(id)||local.has(id))continue;
+    const row=rows.get(id)??rejectManagement("GIT_HISTORY_INVALID");
+    if(close) {
+      visiting.delete(id);
+      done.add(id);
+      ordered.push(row);
+      continue;
+    }
+    if(visiting.has(id))rejectManagement("GIT_HISTORY_INVALID");
+    // Being a descendant of a private or pending revision never makes it public.
+    if(id!==tip && !approved.has(id) && !sharedAncestor(row))rejectManagement("GIT_ANCESTOR_APPROVAL_REQUIRED");
+    visiting.add(id);
+    pending.push({id,close:true});
+    for(const parent of parentsOf(row).reverse())pending.push({id:parent,close:false});
+  }
+  return ordered;
+}
+
+export async function exportGitHistory(gateway:GitGateway,repo:Repository,requestId:string,data:Input) {
+  const ref=branchName(data.branch??"main"),revisionId=requiredId(data.revisionId,64),resourceId=requiredId(data.resourceId);
+  const before=data.expectedOid;
+  if(before!==null && (typeof before!=="string"||!gitOid.test(before)))rejectManagement("GIT_REF_MOVED");
+  const includeHistory=data.includeHistory??false;
+  const grants=data.approvedAncestors??[];
+  if(typeof includeHistory!=="boolean"||!Array.isArray(grants)||grants.length&&!includeHistory)rejectManagement("GIT_REQUEST_INVALID");
+  const approved=new Set(grants.map(id=>requiredId(id,64)));
+  const cmd=command(repo,requestId,"export",{ref,resourceId,revisionId,before,includeHistory,approved:[...approved].sort()});
+  const check=async(db:DB)=>{
+    if(!await db.query("SELECT 1 FROM management_revisions WHERE revision_id=? AND resource_id=?").get(revisionId,resourceId))
+      rejectManagement("GIT_RESOURCE_FORBIDDEN");
+  };
+  const replay=await gateway.ledger.replay<Exported>(cmd,check);
+  if(replay)return replay;
+  if((repo.refs[ref]??null)!==before)rejectManagement("GIT_REF_MOVED");
+  const records=await gateway.db.query<Revision>("SELECT r.revision_id,r.tree_digest,r.parents,i.operation,i.outcome "+
+    "FROM management_revisions r LEFT JOIN management_intents i ON i.intent_hash=r.intent_hash "+
+    "WHERE r.resource_id=?"+(includeHistory?"":" AND r.revision_id=?"))
+    .all(resourceId,...(includeHistory?[]:[revisionId]));
+  const rows=new Map(records.map(row=>[row.revision_id,row]));
+  const tip=rows.get(revisionId)??rejectManagement("GIT_RESOURCE_FORBIDDEN");
+  const links=await history(gateway.db,resourceId,includeHistory?undefined:repo.id);
+  const local=new Map(links.filter(r=>r.repoId===repo.id).map(r=>[r.revisionId,r]));
+  const origins=new Map(links.map(r=>[r.revisionId,r]));
+  const ordered=includeHistory?exportOrder(revisionId,rows,local,approved):local.has(revisionId)?[]:[tip];
+  const objects=new Map<string,Mapping>(local);
+  const transfers=new Map<string,string[]>();
+  if(includeHistory)for(const row of ordered) {
+    const origin=origins.get(row.revision_id);
+    if(!origin)continue;
+    const ids=transfers.get(origin.repoId)??[];
+    ids.push(origin.oid);
+    transfers.set(origin.repoId,ids);
+  }
+  const prepared=await GitProjection.with(gateway.blob,repo,async git=>{
+    for(const [id,oids] of transfers) {
+      const source=await loadRepository(gateway.db,id);
+      await GitProjection.with(gateway.blob,source,other=>git.copyHistory(other,oids));
+    }
+    let complete=true;
+    const published:Array<{mapping:Mapping;canonical:boolean}>=[];
+    const rawParents=new Map<string,string[]>();
+    for(const row of ordered) {
+      const id=row.revision_id;
+      const parents=parentsOf(row);
+      const canonical=parents.every(key=>objects.has(key)) && (includeHistory||parents.length>0||before===null);
+      if(!canonical&&includeHistory)rejectManagement("GIT_HISTORY_INVALID");
+      const parentOids=canonical?parents.map(key=>objects.get(key)!.oid):before?[before]:[];
+      const origin=includeHistory?origins.get(id):undefined;
+      let oid:string;
+      if(origin) {
+        oid=origin.oid;
+        rawParents.set(oid,parentOids);
+      } else {
+        const modes=new Map<string,boolean>();
+        const files=await gateway.resources.files(id,undefined,modes);
+        oid=await git.exportRevision(files,id,parentOids,modes);
+      }
+      const mapping={oid,revisionId:id,treeDigest:row.tree_digest};
+      objects.set(id,mapping);
+      published.push({mapping,canonical});
+      if(!canonical)complete=false;
+    }
+    const mapping=objects.get(revisionId)??rejectManagement("GIT_HISTORY_INVALID");
+    if(rawParents.size) {
+      for(const item of await git.ancestry(mapping.oid)) {
+        const parents=rawParents.get(item.oid);
+        if(!parents)continue;
+        if(canonicalJson(parents)!==canonicalJson(item.parents))rejectManagement("GIT_HISTORY_INVALID");
+        rawParents.delete(item.oid);
+      }
+      if(rawParents.size)rejectManagement("GIT_HISTORY_INVALID");
+    }
+    await git.run(["update-ref",ref,mapping.oid,before??"0".repeat(40)]);
+    const candidate=await git.snapshot("export");
+    return {mapping,published,candidate,complete};
+  });
+  return gateway.ledger.run<Exported>(cmd,async({db})=>{
+    const current=await loadRepository(db,repo.id,true);
+    if(current.generation!==repo.generation || (current.refs[ref]??null)!==before)rejectManagement("GIT_REF_MOVED");
+    for(const {mapping,canonical} of prepared.published)await mapRevision(db,repo.id,mapping,canonical);
+    const {candidate,complete,mapping:{oid,treeDigest}}=prepared;
+    if(oid!==before)await saveRepository(db,{...current,...candidate});
+    return {result:{repoId:repo.id,refs:candidate.refs,generation:repo.generation+Number(oid!==before),
+      mapping:{oid,treeDigest,revisionId},history:complete?"complete":"snapshot",commits:prepared.published.length},
+      evidence:{readSet:repo.refs,writeSet:candidate.refs,bundleRef:candidate.bundleRef,includeHistory,approved:[...approved].sort()}};
+  },check);
 }
