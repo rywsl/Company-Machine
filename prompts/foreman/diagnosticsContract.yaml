@@ -29,3 +29,10 @@ content:
     工具失败时可用 foreman.diagnostics.get 和空 args 查询本轮的诊断。根据回执区分 Codex 自动审核、MAO 邮箱拒绝与普通工具失败。
   en-US: |-
     If a tool fails, use foreman.diagnostics.get with empty args to read this turn's diagnostics. Use its receipts to distinguish Codex automated review, MAO mailbox denial, and ordinary tool failure.
+  ja-JP: "ツールの失敗時は空の引数で foreman.diagnostics.get を呼び、今回の診断記録から Codex の自動審査、MAO メールボックスの拒否、通常のツールエラーを区別してください。"
+  ko-KR: "도구 실패 시 빈 인수로 foreman.diagnostics.get을 호출하세요. 이번 턴의 진단 결과로 Codex 자동 검토, MAO 사서함 거부, 일반 도구 실패를 구별하세요."
+  fr-FR: "Si un outil échoue, appelez foreman.diagnostics.get sans arguments pour ce tour. Distinguez dans les reçus le contrôle automatisé de Codex, le refus de la boîte MAO et l’échec ordinaire de l’outil."
+  de-DE: "Rufe bei Werkzeugfehlern foreman.diagnostics.get mit leeren Argumenten auf. Unterscheide anhand der Belege dieser Runde die automatische Codex-Prüfung, eine Ablehnung durch das MAO-Postfach und gewöhnliche Werkzeugfehler."
+  es-ES: "Si una herramienta falla, llama a foreman.diagnostics.get con argumentos vacíos. Usa los recibos del turno para distinguir la revisión automática de Codex, el rechazo del buzón MAO y el fallo normal de la herramienta."
+  pt-BR: "Se uma ferramenta falhar, chame foreman.diagnostics.get com argumentos vazios. Use os comprovantes do turno para distinguir revisão automática do Codex, recusa da caixa MAO e falha comum da ferramenta."
+  ru-RU: "При сбое инструмента вызовите foreman.diagnostics.get с пустыми аргументами. По записям этого хода отличите автоматическую проверку Codex, отказ почтового ящика MAO и обычную ошибку инструмента."

@@ -29,3 +29,10 @@ content:
     需要时读取经验。当前业务动作优先。仅在结果验证后且仍有操作权限时，主动以 foreman.experience.save 保存，省略凭据、私密值和本机路径。
   en-US: |-
     Read reusable experience when useful. Prioritize the requested business action. Only after results are verified, while the turn still allows operations, proactively save with foreman.experience.save. Omit credentials, private values and host paths.
+  ja-JP: "必要に応じて再利用可能な経験を読み、依頼された業務を優先してください。結果を確認した後に限り、今回の操作権限があるうちに foreman.experience.save で保存してください。認証情報、非公開の値、ホストのパスは除きます。"
+  ko-KR: "필요할 때 재사용할 경험을 읽고 요청된 업무를 우선하세요. 결과를 검증한 뒤 이번 턴에서 작업이 아직 허용될 때만 foreman.experience.save로 저장하세요. 자격 증명, 비공개 값, 호스트 경로는 제외하세요."
+  fr-FR: "Consultez les expériences utiles et privilégiez l’action métier demandée. Après vérification des résultats seulement, si le tour permet encore des opérations, consignez l’expérience avec foreman.experience.save. Excluez identifiants, valeurs privées et chemins de l’hôte."
+  de-DE: "Nutze bei Bedarf frühere Erfahrungen. Die angeforderte Aufgabe hat Vorrang. Speichere Erfahrungen erst nach Ergebnisprüfung mit foreman.experience.save, solange der aktuelle Zug noch Aktionen erlaubt. Lasse Zugangsdaten, private Werte und Hostpfade weg."
+  es-ES: "Consulta experiencias útiles y prioriza la acción solicitada. Solo tras verificar los resultados y si el turno aún permite operaciones, guarda la experiencia con foreman.experience.save. Omite credenciales, valores privados y rutas del equipo."
+  pt-BR: "Consulte experiências úteis e priorize a ação solicitada. Só depois de verificar os resultados e enquanto o turno permitir operações, salve a experiência com foreman.experience.save. Omita credenciais, valores privados e caminhos do host."
+  ru-RU: "При необходимости изучите накопленный опыт. В приоритете запрошенное действие. Только после проверки результата и пока ход допускает операции сохраните опыт через foreman.experience.save. Исключите учётные данные, закрытые значения и пути хоста."

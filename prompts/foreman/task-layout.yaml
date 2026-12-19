@@ -27,3 +27,10 @@ content:
     {{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}
   en-US: |-
     {{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}
+  ja-JP: "{{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}"
+  ko-KR: "{{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}"
+  fr-FR: "{{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}"
+  de-DE: "{{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}"
+  es-ES: "{{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}"
+  pt-BR: "{{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}"
+  ru-RU: "{{history}}{{appended}}{{current}}{{project}}{{reference}}{{source}}{{summary}}{{decision}}{{question}}"

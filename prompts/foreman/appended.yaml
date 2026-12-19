@@ -25,3 +25,10 @@ dependencies:
 content:
   zh-CN: "\n\n这是对已有厂长会话的补充。原会话用户消息如下\n{{message}}\n请结合该上下文处理当前补充消息。"
   en-US: "\n\nThis is a follow-up to an existing Foreman session. Original user message\n{{message}}\nUse this context when handling the follow-up."
+  ja-JP: "\n\n既存の Foreman セッションへの追加依頼です。元のメッセージ\n{{message}}\nこの文脈を踏まえて追加依頼を処理してください。"
+  ko-KR: "\n\n기존 Foreman 세션의 후속 요청입니다. 원래 사용자 메시지\n{{message}}\n이 맥락을 반영하여 후속 요청을 처리하세요."
+  fr-FR: "\n\nSuite d’une session Foreman existante. Message initial de l’utilisateur\n{{message}}\nTenez compte de ce contexte pour traiter la suite."
+  de-DE: "\n\nFortsetzung einer bestehenden Foreman-Sitzung. Ursprüngliche Benutzernachricht\n{{message}}\nBerücksichtige diesen Kontext bei der Folgeanfrage."
+  es-ES: "\n\nContinuación de una sesión de Foreman. Mensaje original del usuario\n{{message}}\nTen en cuenta este contexto al atender la nueva solicitud."
+  pt-BR: "\n\nContinuação de uma sessão do Foreman. Mensagem original do usuário\n{{message}}\nConsidere este contexto ao tratar a solicitação seguinte."
+  ru-RU: "\n\nПродолжение текущего сеанса Foreman. Исходное сообщение пользователя\n{{message}}\nУчитывайте этот контекст при обработке продолжения."

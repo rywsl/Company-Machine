@@ -29,3 +29,10 @@ content:
     平台角色契约位于 $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md；按需读取其 contract/ 下的主题文件。
   en-US: |-
     The platform role contract is at $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md. Read topic files under contract/ only when needed.
+  ja-JP: "プラットフォームの役割契約は $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md にあります。contract/ 内のトピック別ファイルは必要時のみ読んでください。"
+  ko-KR: "플랫폼 역할 규약은 $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md 에 있습니다. 필요할 때만 contract/ 아래 주제별 파일을 읽으세요."
+  fr-FR: "Le contrat de rôle se trouve dans $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md. Consultez les fichiers thématiques de contract/ uniquement au besoin."
+  de-DE: "Der Rollenvertrag steht in $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md. Lies die Themendateien unter contract/ nur bei Bedarf."
+  es-ES: "El contrato del rol está en $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md. Lee los archivos temáticos de contract/ solo cuando sea necesario."
+  pt-BR: "O contrato da função está em $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md. Leia os arquivos temáticos de contract/ somente quando necessário."
+  ru-RU: "Контракт роли хранится в $MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md. Читайте тематические файлы в contract/ только при необходимости."
