@@ -16,6 +16,7 @@ import { parseFactoryLink } from "./factory-links";
 import { AuthoredProjectSourceError, parseWorkspaceDirectory } from "./authored-project-source";
 import { parseAuthoredMachinePublication } from "./authored-machine";
 import { parseBrowserMachinePublication } from "./browser-machine";
+import { browserHealthTurns } from "./browser-session-health";
 import { parseDeveloperOperator, validOperatorProfileId } from "./operator-binding";
 import { parseRepositoryRegistration, type CaptureProjectSource, type CheckoutAuthoredProject, type PublishAuthoredProject, type RegisterAuthoredProject,
   type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
@@ -318,6 +319,23 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     if (!projectInScope(args.projectId,scope) || !identifier(args.authorizationId)) return;
     const {origin,pathPrefix,selector} = args;
     return {method:"POST",path:"/api/v1/browser/authorizations/"+encodeURIComponent(args.authorizationId)+"/verification",body:{origin,pathPrefix,selector}};
+  }
+  if (op === "browser.authorization.list") {
+    if (!scope.ownsClaim || !projectInScope(projectId,scope) || Object.keys(args).some(k=>!["projectId","after","name"].includes(k))) return;
+    const params = new URLSearchParams({projectId});
+    for (const key of ["after","name"]) {
+      const value = args[key];
+      if (value === undefined) continue;
+      if (typeof value !== "string" || value.length > 96) return;
+      params.set(key,value);
+    }
+    return {method:"GET",path:"/api/v1/browser/authorizations?"+params};
+  }
+  if (op === "browser.authorization.health") {
+    if (!scope.ownsClaim || !projectInScope(args.projectId,scope) || !identifier(args.authorizationId)) return;
+    const {authorizationId,...body} = args;
+    return {method:"POST",path:"/api/v1/browser/authorizations/"+encodeURIComponent(authorizationId)+"/health",body,
+      preview:args.operation === "get"};
   }
   if (op === "browser.authorization.start") {
     if (!projectInScope(args.projectId, scope) || !identifier(args.signalId) || !identifier(args.accountId)) return;
@@ -790,6 +808,8 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   if (op === "browser.authorization.present") return {revision:value.revision,actions:value.actions};
   if (op === "browser.authorization.step") return { status:value.status, elements:value.elements, cardReceipt:value.cardReceipt };
   if (op === "browser.authorization.verification") return { updated:value.updated };
+  if (op === "browser.authorization.health") return {configured:value.configured,health:value.health,lastCheck:value.lastCheck};
+  if (op === "browser.authorization.list") return {items:value.items,nextCursor:value.nextCursor};
   if (op === "browser.authorization.start") return { id:value.id, cardId:value.cardId, status:value.status };
   if (op === "platform.settings.get" || op === "platform.settings.patch" || op === "platform.settings.preview" || op === "platform.harness.configure" || op === "platform.harness.preview" || op === "platform.harness.profiles"
     || op === "business.credential.delegate" || op === "business.credential.revoke") {
@@ -1329,6 +1349,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (op.startsWith("browser.authorization.")) browserInboxes.set(businessRequest,scope.inboxId);
           if (scope.ownsClaim && await scope.ownsClaim()) authenticatedOperations.set(businessRequest, op);
           else if (scope.ownsClaim) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
+          if ((op === "browser.authorization.health" || op === "browser.authorization.list") && projectInScope(args.projectId,operations)) {
+            browserHealthTurns.set(businessRequest, {inboxId:scope.inboxId,projectId:args.projectId,systemId:operations.projectSystem(args.projectId)!});
+          }
           if (op === "platform.constitution.propose" || op === "platform.constitution.draft.save") constitutionInboxes.set(businessRequest, scope.inboxId);
           if (op === "platform.harness.configure" && scope.foremanProfileId) harnessConfigurer.set(businessRequest, scope.foremanProfileId);
           if (op === "business.run") {

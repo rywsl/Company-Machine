@@ -20,6 +20,7 @@ import { createUnitRunOwner } from "../src/unit-run-owner";
 import { operatorLoginSignal } from "../src/operator-browser-login";
 import { BrowserMachineRuntime } from "../src/browser-machine";
 import { openOperatorMailbox } from "../src/platform-contract";
+import { browserMailboxInbox, openForemanMailbox } from "../src/foreman-mailbox";
 import { request as mailboxRequest } from "../src/legacy/factoryctl";
 
 const origin = "http://127.0.0.1:36170";
@@ -578,6 +579,99 @@ test("an Operator login survives restart, confirms only the requested site and r
     } finally {await mailbox.stop(); mailbox.remove();}
     expect(f.store.listHumanActionCards().filter(c=>c.kind==="browser_authorization")).toHaveLength(1);
   } finally { await workbench.close(); f.store.close(); }
+});
+
+test("applied web health rules stay scoped and independent of authorization on both stores", {timeout:25_000}, async () => {
+  const root = mkdtempSync(join(tmpdir(),"mao-session-health-"));
+  const app = createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"}});
+  try {
+    for (const mode of ["sync","async"] as const) {
+      const f = fixture();
+      const store = mode === "sync" ? f.store : await app.store;
+      const db = store.db;
+      const system = await store.createBusinessSystem({name:"Scoped health checks"});
+      const intake = {name:"Site",business_system_id:system.id,businessSystemId:system.id,skip_default_units:true,skipDefaultUnits:true};
+      const project = await store.createIntake(intake);
+      const unit = await store.createBusinessUnit({id:"unit",businessSystemId:system.id,projectId:project.id,
+        kind:"operator",name:"Operator",status:"ready",metadata:{}});
+      const id = "applied-web";
+      const site = "https://service.example";
+      const config = {mode:"web",accountId:account,projectId:project.id,signalId:id,entry:site+"/start",name:"SITE"};
+      await db.query(`INSERT INTO operator_foreman_signals
+        (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,source,dedupe_key,status,created_at,updated_at,required_resource,requested_action)
+        VALUES (?,'prior','attempt',?,?,?,'resource_request','blocking','Login','resource_dispatch',?,'resolved',?,?,?,'browser.authorization.request')`)
+        .run(id,unit.id,system.id,project.id,id,unit.updatedAt,unit.updatedAt,config.name);
+      await db.query(`INSERT INTO browser_authorizations (id,status,config,tab_id,expires,next_poll,poll_seconds,detail)
+        VALUES (?,'applied',?,?,?,0,5,'confirmed-by-admin')`).run(id,JSON.stringify(config),id,unit.updatedAt);
+      await db.query("INSERT INTO business_resource_grants (unit_id,binding_name,kind,resource_id,updated_at) VALUES (?,?,'browser_account',?,?)")
+        .run(unit.id,config.name,account,unit.updatedAt);
+      await db.query("INSERT INTO business_resource_resolutions (signal_id,name,kind,resource_id) VALUES (?,?,'browser_account',?)")
+        .run(id,config.name,account);
+      const baseline = await db.query("SELECT * FROM browser_authorizations WHERE id=?").get(id);
+      const seen: Array<BrowserCondition | undefined> = [];
+      f.chrome.sessionHealth = async (accountId,tabId,origin,marker,background) => {
+        expect([accountId,tabId,origin]).toEqual([account,id,site]);
+        if (background) seen.push(marker);
+        return {state:marker?.selector==="#menu" ? "verified" : "reachable",checkedAt:store.timestamp()};
+      };
+      f.chrome.lastSessionCheck = () => undefined;
+      const workbench = new BrowserWorkbench(f.chrome,store,f.vault,()=>{throw Error("unexpected dispatch");});
+      const admin = {admin:true,mailbox:false,canProject:()=>true};
+      const post = (input:Record<string,unknown>,scope:Parameters<BrowserWorkbench["handle"]>[1]=admin) =>
+        workbench.handle(new Request("http://localhost/api/v1/browser/authorizations/"+id+"/health",{
+          method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({projectId:project.id,...input}),
+        }),scope);
+      const mailbox = openForemanMailbox({inboxId:"claimed",projectId:project.id,projectSystem:()=>system.id,
+        systems:new Set([system.id]),canWrite:()=>true,ownsClaim:()=>true}, req=>
+          workbench.handle(req,{admin:false,mailbox:true,inboxId:browserMailboxInbox(req),canProject:()=>true}));
+      const send = (input:Record<string,unknown>)=>mailboxRequest("browser.authorization.health",
+        {projectId:project.id,authorizationId:id,...input},{ctl:mailbox.root,timeoutMs:3000,pollIntervalMs:5});
+      const discover = (changes:Record<string,unknown> = {})=>mailboxRequest("browser.authorization.list",
+        {projectId:project.id,...changes},{ctl:mailbox.root,timeoutMs:3000,pollIntervalMs:5});
+      const rule = {operation:"set",origin:site,pathPrefix:"/user",selector:"#menu",text:"Fixture label",exactText:true};
+      const list = () => new BrowserMachineRuntime(db,f.chrome).operatorSession("browser.session.list",{},
+        {unitId:unit.id,unitRunId:"new-attempt",runId:"new-run",businessSystemId:system.id},async()=>true);
+      try {
+        expect(await discover({name:config.name})).toMatchObject({ok:true,result:{items:[{
+          authorizationId:id,unitId:unit.id,origin:site,name:config.name,healthRuleConfigured:false}],nextCursor:null}});
+        expect(await discover({name:"OTHER"})).toMatchObject({ok:true,result:{items:[]}});
+        expect(await discover({projectId:"other"})).toMatchObject({ok:false});
+        expect(await (await post({operation:"get"})).json()).toMatchObject({configured:false,health:{state:"reachable"}});
+        expect((await post(rule,{...admin,admin:false})).status).toBe(403);
+        expect((await post(rule,{...admin,mailbox:true,inboxId:"forged"})).status).toBe(403);
+        expect((await post(rule,{...admin,canProject:()=>false})).status).toBe(403);
+        expect((await post({...rule,projectId:"other"})).status).toBe(403);
+        expect(await send({...rule,projectId:"other"})).toMatchObject({ok:false});
+        for (const invalid of [{origin:"https://other.example"},{origin:site+"/other"},{selector:"body"},{selector:"*"},{selector:"script"},
+          {selector:"input[type=password]"},{pathPrefix:"//other"},{pathPrefix:"/user?key"},{exactText:1},{text:undefined},{script:"return true"}]) {
+          expect((await post({...rule,...invalid})).status).toBe(400);
+        }
+        expect(await send({...rule,selector:'a[href*="/profile/"]'})).toMatchObject({ok:true,result:{configured:true}});
+        expect(await discover()).toMatchObject({ok:true,result:{items:[{authorizationId:id,healthRuleConfigured:true}]}});
+        await db.query("UPDATE browser_session_health_rules SET rule_json=? WHERE authorization_id=?").run("{",id);
+        expect(await list()).toMatchObject({items:[{id,healthRuleConfigured:false,health:{state:"reachable"}}]});
+        expect(await send(rule)).toMatchObject({ok:true,result:{configured:true,health:{state:"verified"}}});
+        expect(await list()).toMatchObject({items:[{id,healthRuleConfigured:true,health:{state:"verified"}}]});
+        expect(JSON.stringify(await list())).not.toContain("Fixture label");
+        seen.length = 0;
+        const restarted = new BrowserAuthorizations(store,f.chrome,f.vault,async()=>{throw Error("unexpected login");});
+        try {await restarted.tick(); await restarted.tick();} finally {await restarted.close();}
+        expect(seen).toEqual([{origin:site,pathPrefix:"/user",selector:"#menu",text:"Fixture label",exactText:true}]);
+        expect(await (await post({...rule,selector:"#other"})).json()).toMatchObject({configured:true,health:{state:"reachable"}});
+        expect(await send({operation:"get"})).toMatchObject({ok:true,result:{configured:true,health:{state:"reachable"}}});
+        expect((await post({operation:"clear",selector:"#other"})).status).toBe(400);
+        expect(await send({operation:"clear"})).toMatchObject({ok:true,result:{configured:false}});
+        expect(await list()).toMatchObject({items:[{id,healthRuleConfigured:false}]});
+        expect(await db.query("SELECT * FROM browser_session_health_rules").all()).toHaveLength(0);
+        expect(await db.query("SELECT * FROM browser_authorizations WHERE id=?").get(id)).toEqual(baseline);
+        expect(await db.query("SELECT * FROM human_action_cards").all()).toHaveLength(0);
+        await db.query("UPDATE business_resource_grants SET revoked_at=? WHERE unit_id=?").run(unit.updatedAt,unit.id);
+        expect((await post(rule)).status).toBe(403);
+        expect(await send({operation:"get"})).toMatchObject({ok:false});
+        expect(await discover()).toMatchObject({ok:true,result:{items:[]}});
+      } finally {await mailbox.stop(); mailbox.remove(); await workbench.close(); f.store.close();}
+    }
+  } finally {await app.shutdown(); rmSync(root,{recursive:true,force:true});}
 });
 
 test("restart recovers expiry-only web cards for live resource waits and dispatches the original run once", async () => {

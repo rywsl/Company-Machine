@@ -1,6 +1,7 @@
 import { canonicalBytes, digestBytes, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
 import type { LoginSpec } from "./browser-authorization";
+import { sessionMarker, type HealthRuleRow } from "./browser-session-health";
 import { adminLoginConfirmation, relatedAuthorizationTabs, verificationPage, webBusinessOrigin, webVerificationMatch, type WebLoginMatch } from "./browser-verification";
 import type { AttemptBrowserVision, BrowserScreenshot } from "./browser-vision";
 import type { BrowserAction, BrowserActionResult, BrowserCondition, ManagedBrowser } from "./managed-browser";
@@ -46,7 +47,7 @@ type CallState = {
 };
 type CallRow = { revision: number; digest: string; state: string };
 type RecipeRow = { id: string; parent_id: string | null; recipe: string };
-type SessionRow = { id: string; config: string; tab_id: string; manually_confirmed: number; direct_grant: number };
+type SessionRow = HealthRuleRow & { id: string; config: string; tab_id: string; manually_confirmed: number; direct_grant: number };
 
 function restorableEntry(row: SessionRow, spec: LoginSpec, origin: string) {
   if (Number(row.direct_grant) !== 1 || Number(row.manually_confirmed) !== 1 || row.id !== row.tab_id ||
@@ -258,7 +259,7 @@ export class BrowserMachineRuntime {
         ? `JSON_UNQUOTE(JSON_EXTRACT(ticket.config,'$.${key}'))` : `json_extract(ticket.config,'$.${key}')`;
     const cardKey = this.db.dialect === "mysql" ? "CONCAT('browser-auth:',ticket.id)" : "('browser-auth:' || ticket.id)";
     return {
-      sql: `SELECT ticket.id,ticket.config,ticket.tab_id,
+      sql: `SELECT ticket.id,ticket.config,ticket.tab_id,h.rule_json,h.revision_id,
         CASE WHEN ticket.id=signal.id AND ticket.status='applied' AND ticket.tab_id=ticket.id
           AND signal.source='resource_dispatch' AND signal.requested_action='browser.authorization.request'
           AND signal.status='resolved' AND signal.required_resource=grant_row.binding_name
@@ -276,6 +277,7 @@ export class BrowserMachineRuntime {
             AND card.kind='browser_authorization' AND card.status='applied' AND card.answered_by='admin'
         ) THEN 1 ELSE 0 END AS manually_confirmed
         FROM browser_authorizations AS ticket
+        LEFT JOIN browser_session_health_rules h ON h.authorization_id=ticket.id AND ticket.status='applied'
         JOIN operator_foreman_signals AS signal ON signal.id=${field("signalId")} AND signal.project_id=${field("projectId")}
         JOIN business_resource_grants AS grant_row ON grant_row.unit_id=signal.unit_id AND grant_row.kind='browser_account'
           AND grant_row.binding_name=${field("name")} AND grant_row.resource_id=${field("accountId")} AND grant_row.revoked_at IS NULL
@@ -412,9 +414,10 @@ export class BrowserMachineRuntime {
         const spec = JSON.parse(row.config) as LoginSpec;
         const origin = Number(row.manually_confirmed) === 1 ? webBusinessOrigin(spec) : spec.match?.origin;
         if (!origin || !this.browser.hasAccount(spec.accountId)) continue;
-        const health = await this.browser.sessionHealth?.(spec.accountId,row.tab_id,origin,webVerificationMatch(spec));
-        const lastCheck = this.browser.lastSessionCheck?.(spec.accountId,row.tab_id);
-        items.push({id:row.id, name:spec.name, origin, health, lastCheck,
+        const marker = sessionMarker(row,spec);
+        const health = await this.browser.sessionHealth?.(spec.accountId,row.tab_id,origin,marker);
+        const lastCheck = this.browser.lastSessionCheck?.(spec.accountId,row.tab_id,row.revision_id);
+        items.push({id:row.id, name:spec.name, origin, health, lastCheck, healthRuleConfigured:!!(row.rule_json && marker),
           recoverable: !!restorableEntry(row,spec,origin) && health?.state === "missing"});
       }
       if (!await active()) throw unavailable();

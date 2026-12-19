@@ -91,7 +91,7 @@ export class ManagedBrowser {
   private readonly leases = new Map<string, BrowserLease & { projectionOwner?: string }>();
   private readonly privateProjections = new Map<string, { authorizationId: string; owners: Set<string>; viewport?: Viewport }>();
   private readonly nativeHandoffs = new Map<string, string>();
-  private readonly lastProbes = new Map<string, BrowserSessionHealth>();
+  private readonly lastProbes = new Map<string, { revision:string | null; health:BrowserSessionHealth }>();
   private readonly projections = new Map<string, SharedProjection>();
   private readonly actions = new Map<string, Promise<unknown>>();
   private readonly transfers = new Map<string, BrowserTransfer>();
@@ -213,19 +213,21 @@ export class ManagedBrowser {
     return this.records.some(account => account.id === id);
   }
 
-  lastSessionCheck(accountId: string, tabId: string) {
-    return this.lastProbes.get(this.key(accountId, tabId));
+  lastSessionCheck(accountId: string, tabId: string, revision: string | null = null) {
+    const sample = this.lastProbes.get(this.key(accountId, tabId));
+    return sample?.revision === revision ? sample.health : undefined;
   }
 
   // A passive probe must never launch a profile, create a target, focus a page or renew a lease.
-  async sessionHealth(accountId: string, tabId: string, origin: string, marker?: BrowserCondition, background = false): Promise<BrowserSessionHealth> {
+  async sessionHealth(accountId: string, tabId: string, origin: string, marker?: BrowserCondition, background = false,
+    revision: string | null = null): Promise<BrowserSessionHealth> {
     const key = this.key(accountId, tabId);
     const result = (state: BrowserSessionHealth["state"]) => {
       const health = { state, checkedAt: this.clock.now().toISOString() };
       if (background && this.state.state === "ready") {
         this.lastProbes.delete(key);
         if (this.lastProbes.size >= 128) this.lastProbes.delete(this.lastProbes.keys().next().value!);
-        this.lastProbes.set(key, health);
+        this.lastProbes.set(key, {revision,health});
       }
       return health;
     };
