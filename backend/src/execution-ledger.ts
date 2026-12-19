@@ -5,7 +5,7 @@ import type { AsyncStateDatabase as DB } from "./state-database";
 import { insertIgnore, upsert } from "./sql";
 import { dbNow, writeTransaction } from "./management-command";
 import { hostCaller, liveOperator, type OperatorClaim } from "./host-service";
-import { ownerMatches } from "./execution-model";
+import { browserRoute, ownerMatches } from "./execution-model";
 import { checkOffline, offlineProof } from "./execution-offline";
 import { approvePlacement, placementGrants, replicaApproval, requestedReplicas } from "./execution-portability";
 import { decodePinnedMachine } from "./production-lineage";
@@ -552,16 +552,20 @@ export class ExecutionLedger {
     const row=await this.options.db.query<Row>("SELECT body FROM execution_bindings WHERE resource_id=?").get(resourceId);
     return row ? parsed<Binding>(row) : undefined;
   }
-  async operatorAuthority(initial:Binding,operator:OperatorClaim,digest:string) {
-    return this.write(async tx=>{
+  async operatorAuthority(initial:Binding,operator:OperatorClaim,digest:string,transaction?:DB) {
+    const verify=async(tx:Tx)=>{
       const {host,epoch,awaitingSocket}=await lockHost(tx,initial.hostId);
       authorize(!awaitingSocket && epoch===tx.epoch && host.state==="ready" && host.lastSeen+staleMs>tx.now && compatible(host.version));
-      const grant=(await readGrants(tx.db,host.hostId)).find(item=>item.resourceId==="harness:operator:"+operator.unitId);
-      authorize(grant && grant.kind==="harness" && grant.action==="harness.operator" && grant.scope===initial.scope
+      const grant=(await readGrants(tx.db,host.hostId)).find(item=>item.resourceId===initial.resourceId);
+      authorize(grant && (grant.kind==="harness" && grant.action==="harness.operator" && grant.resourceId==="harness:operator:"+operator.unitId
+        ||grant.kind==="browser"&&grant.action==="browser.operator"&&browserRoute(grant.resourceId)?.unitId===operator.unitId)
+        && grant.scope===initial.scope && grant.kind===initial.kind && grant.action===initial.action
         && grant.version===initial.version && !grant.revoked && grant.expiresAt>tx.now && ownerMatches(host,grant)
         && await liveOperator(tx.db,grant.scope,operator,digest));
       return hash(ownerFor(host,epoch));
-    });
+    };
+    return transaction?verify({db:transaction,epoch:await this.options.authorityEpoch?.(transaction)??"standalone",
+      now:await dbNow(transaction)}):this.write(verify);
   }
   async bindings() {
     return (await this.options.db.query<Row>("SELECT body FROM execution_bindings ORDER BY resource_id").all()).map(parsed<Binding>);

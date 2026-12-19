@@ -3,6 +3,7 @@ import { workLogDetail } from "./run-work-log";
 import { sharedOutputScope } from "./machine-call-receipt";
 import { authoredMachineForCaller, type AuthoredMachineCaller, type AuthoredMachineResult, type AuthoredMachineRuntime, type MachineProductDraft } from "./authored-machine";
 import { browserMachineDefinition } from "./browser-machine";
+import { runBrowserOperator } from "./browser-operator";
 import { hasBusinessResourceGrant } from "./business-resource-grants";
 import type { AsyncBusinessStore } from "./async-db";
 import type { SqliteStore } from "./db";
@@ -241,6 +242,11 @@ export function operatorMachines(
   const eventScope = { ...caller, attempt: attempt.attempt };
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+    if(op==="browser.operator") {
+      if(!runtime?.executionPlane)throw new FactoryError("HOST_SERVICE_UNAVAILABLE","当前工位没有远程浏览器执行权限");
+      return runBrowserOperator(await runtime.executionPlane(),unit,attempt,ownerToken,
+        "ownsRunningUnitRun" in store?"unit_run_owners":"session_id",args,active,log);
+    }
     if (browserCapabilityOperations.has(op)) {
       const session = args.sessionId !== undefined;
       const machine = args.machineId !== undefined;

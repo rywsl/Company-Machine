@@ -19,6 +19,13 @@
 - 实现：`backend/src/managed-browser.ts#ManagedBrowser`
 - 实现：`backend/src/managed-browser-page.ts#browserPageAction`
 - 实现：`backend/src/host-browser.ts#executeHostBrowser`
+- 实现：`backend/src/host-browser.ts#approvedBrowser`
+- 实现：`backend/src/host-browser-login.ts#loginBrowser`
+- 实现：`backend/src/host-browser-login.ts#browserLoginVersion`
+- 实现：`backend/src/host-browser-action.ts#runBrowserRule`
+- 实现：`backend/src/browser-operator.ts#runBrowserOperator`
+- 实现：`backend/src/operator-machines.ts#operatorMachines`
+- 实现：`backend/src/effect-review.ts#reviewEffect`
 - 实现：`backend/src/host-browser.ts#checkBrowserMarker`
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
 - 实现：`backend/src/operator-print.ts#operatorPrintChrome`
@@ -123,11 +130,26 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 远程执行节点仅在本机登记和有效的 `browser.check` 授权同时存在时检查已登记的 MAO 浏览器账号。执行主机自行指定准确的 HTTPS 地址、账号和可见标记，管理请求不得传递这些参数。检查只在本机专用账号目录启动已安装的 Chrome，打开目标页、确认标记后关闭，返回值只包含状态。仅完整页面地址一致、无验证挑战且唯一标记的可见文字匹配时报告 `verified`。缺少本机档案报告 `missing`，证据不足或浏览器不可用报告 `unknown`。
 
+### 5.4 受托工位操作
+
+本机执行节点的 `browser-login` 子命令只接受本机已登记的资源编号。先核对设备身份和规则，再打开本机专用 Chrome 档案，只由设备所有者完成登录。登录期间不登记此档案，窗口关闭后轮换所有者版本。原账号、凭据、网址、选择器及页面内容留在设备。详见[执行节点指南](../../docs/zh-CN/execution-nodes.md)。
+
+每条 `browser.operator` 规则只委托一个业务工位的一项命名操作。设备所有者登记后还须管理员独立授权。调用只接受 `type`、`name` 和稳定的 `requestId`，工位归属、尝试、活动令牌摘要、发布和主机均由平台核对。与普通 `browser.check` 的绑定和调用不可互用。
+
+每次执行使用独立受限标签页。浏览器只放行指定主文档的精确 GET，核验可见账号标记后，提交动作还可放行一次指定同源目标的原生 POST。提交前再次核对有效的执行令牌、工位、所有者版本和副作用领取。禁用网页脚本，拒绝重定向、子资源、其他请求和额外提交。只返回固定状态，提交回执还包含副作用编号及是否重放。
+
+提交前在同一事务登记业务请求、工位恢复记录和外部操作并领取。确认须有准确目标页面及预设成功标志。结果未知时不得自动重发，同一资源不能通过更换请求号绕过核对。管理员核对须匹配目标、载荷摘要和领取版本，必须确认旧分配不再持有预留，写入独立 CAS 证据。核对只结算原操作。
+
 ## 6. 错误
 
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/host-browser.test.ts#browser-login resolves only a local enrolled target, withdraws the profile and rotates owner consent`
+- 验收：`backend/tests/host-browser.test.ts#browser operator actions require exact owner and unit grants and never resend uncertain writes`
+- 验收：`backend/tests/host-browser.test.ts#browser owner rules reject arbitrary targets, scripts and cross-origin form destinations`
+- 验收：`backend/tests/host-browser.test.ts#an isolated Chrome profile submits one authorized same-origin form through the Operator channel`
 
 - 验收：`backend/tests/host-browser.test.ts#host browser checks require owner approval and allow neither arbitrary targets nor page data in results`
 - 验收：`backend/tests/host-browser.test.ts#a browser health request crosses the node channel without disclosing the local account or target`

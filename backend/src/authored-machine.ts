@@ -269,6 +269,7 @@ export class AuthoredMachineRuntime {
   }) {}
 
   get browser() { return this.options.browser; }
+  get executionPlane() { return this.options.execution; }
 
   invoke(request: AuthoredMachineInvocation): Promise<unknown> {
     return this.invokeWithReceipt(request).then((result) => result.output);

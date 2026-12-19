@@ -282,6 +282,57 @@ GPU 预留通过管理 API 设置。先用 `GET /api/v1/capabilities` 确认主�
 
 向 `POST /api/v1/resource-bindings/browser:shop/check` 提交 `{"scope":"studio","requestId":"check-01","expectedVersion":1}`，请按实际绑定填写版本。使用新的请求 ID 发起新的检查。结果仅含 `state`。标记匹配为 `verified`，缺少本机账号档案为 `missing`，页面跳转、遇到验证、标记不符或浏览器不可用时为 `unknown`。这项检查无法证明账号具备特定业务操作权限。
 
+## 允许指定工位核验页面或提交表单
+
+1. 设备所有者在已配对主机的 `MAO_NODE_ROOT/browser.json` 中为每个工位动作单独登记一条规则。资源编号由 `browser:operator:`、工位 ID、动作类型和名称组成。下面的 `reporter` 是工位，`studio` 是它所属的业务空间。请将主机编号、账号别名、地址和可见文字改为实际值。
+
+```json
+{
+  "browser:operator:reporter:verify:dashboard": {
+    "enabled": true,
+    "hostId": "host-01",
+    "scope": "studio",
+    "accountId": "reporting",
+    "target": "https://example.test/dashboard",
+    "marker": {"selector":"#owner","text":"Report team"}
+  },
+  "browser:operator:reporter:submit:report": {
+    "enabled": true,
+    "hostId": "host-01",
+    "scope": "studio",
+    "accountId": "reporting",
+    "target": "https://example.test/dashboard",
+    "marker": {"selector":"#owner","text":"Report team"},
+    "submit": {
+      "button": {"selector":"#send","text":"Send"},
+      "post": "https://example.test/report",
+      "confirmed": {"selector":"#done","text":"Accepted"}
+    }
+  }
+}
+```
+
+2. 在该主机上关闭占用此档案的程序。使用配对时的 `MAO_NODE_ROOT`，从发行目录执行下列命令。需要桌面和已安装的 Chrome。命令只接受已经登记的资源编号。
+
+```sh
+bun --no-env-file tools/execution-node.ts browser-login browser:operator:reporter:verify:dashboard
+```
+
+在打开的专用 Chrome 窗口中自行完成登录，然后关闭窗口。首次运行会创建专用档案。同一个账号别名的动作共用该档案。命令不会检查或上报登录内容。登录期间本机暂停发布该档案的授权，关闭后登记版本改变，管理员需重新批准。使用只在本次窗口有效的登录时，关闭窗口后可能需要再次登录。不要复制个人浏览器目录。
+
+3. 首次添加 `browser.json` 后重启执行节点。管理员从主机的 `capability.ownerResources` 确认工位和动作，分别授权需要的资源。使用 `POST /api/v1/resource-bindings` 时，填写实际的 `hostId`、`scope`、`resourceId`、`ownerVersion`、到期时间、`kind: "browser"` 和 `action: "browser.operator"`。普通 `browser.check`、其他工位或其他业务的绑定都无法代替此授权。
+
+4. 获批工位在当前业务运行中调用平台契约。一次业务动作只使用一个稳定的请求编号。同一业务内不要将编号用于其他动作或新的业务运行。
+
+```js
+await request("browser.operator", {type:"verify", name:"dashboard", requestId:"report-018-check"})
+await request("browser.operator", {type:"submit", name:"report", requestId:"report-018-send"})
+```
+
+工位无法设置网址、表单字段、脚本、账号和选择器。核验动作只检查准确页面上的账号标志，返回 `verified` 或未核验状态。提交动作仅支持静态 HTML 原生表单。目标页需可安全读取，提交按钮必须是本页表单的提交按钮，提交地址限同源的另一个准确 HTTPS 地址。页面脚本、额外请求及重定向均被阻断。需要脚本、跳转、上传、密码输入或验证码的页面请在原机人工处理。
+
+5. 收到预设成功标志后，系统返回 `state: "confirmed"` 和 `effectId`。同一有效请求重放只返回确认记录。结果未知时该资源停止接收新的提交。先由账号所有者核对接收方记录。管理员从 `GET /api/v1/effects?state=uncertain` 找到原操作，若分配仍有 `hold`，先确认停止并按前文释放。随后向 `POST /api/v1/effects/{effectId}/reconcile` 提交独立的 `requestId`、原记录的 `target_id`、`spec_hash`、`fence`，分别对应 `target`、`specHash`、`fence`，以及 `state` 和 `evidence`。已生效使用 `confirmed`，确认未生效使用 `failed`。凭证的 `reference` 填接收方回执编号，`conclusion` 填核对结论，切勿写入登录信息。核对本身不会再次提交。如证据不足，保留待核对状态。
+
 ## 限时离线核验
 
 此选项默认关闭，仅适用于远程执行节点上的内置文件摘要核验。向 `POST /api/v1/allocations` 提交核验任务时，设置 `offline` 为 `true` 表示允许意外断连后继续核验至多 30 分钟。也可像下面这样指定更短的时间。请将示例输入替换为管理端已存在的文件摘要。

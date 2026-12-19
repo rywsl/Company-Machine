@@ -153,7 +153,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
       if (active && machines && (machineDevelopmentOperations.has(op) || ["operator.task.get", "machine.list", "machine.call", "machine.exec", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
         "operator.script.start", "operator.script.status", "operator.script.logs", "operator.script.result", "operator.script.resume", "operator.script.pause",
         "operator.script.stop", "operator.script.progress", "operator.script.checkpoint", "operator.script.put", "operator.script.get",
-        "machine.browser.watch", "machine.browser.captcha", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
+        "machine.browser.watch", "machine.browser.captcha", "browser.operator", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
         "browser.research.open", "browser.research.observe", "browser.research.step", "browser.research.screenshot", "browser.research.close",
         "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op)
         || browserCapabilityOperations.has(op) || sessionBrowserActions.has(op) || machineBrowserActions.has(op))) {

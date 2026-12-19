@@ -4,11 +4,28 @@ import { capacity, configuredCapacity, executionProtocol, executionVersion, loca
 import { activeWorker, changeWorker } from "./execution-update";
 
 const [, , command,address] = process.argv;
+const root=resolve(process.env.MAO_NODE_ROOT??".factory/execution-node");
+if(command==="browser-login"){
+  if(!address||process.argv.length!==4) {
+    console.error("bun --no-env-file tools/execution-node.ts browser-login <resourceId>");
+    process.exit(2);
+  }
+  const controller=new AbortController();
+  for(const sig of ["SIGTERM","SIGINT"])process.once(sig,()=>controller.abort());
+  try {
+    const {loginBrowser}=await import("../backend/src/host-browser-login");
+    await loginBrowser(root,address,controller.signal);
+    console.log("专用浏览器已关闭，请核对本机账号并重新授权。");
+    process.exit(0);
+  } catch {
+    console.error("无法打开专用登录窗口，请核对本机浏览器、设备登记和档案占用情况。");
+    process.exit(1);
+  }
+}
 if (!address||!["pair","run","activate","rollback","probe","check","serve"].includes(command)) {
   console.error("bun --no-env-file tools/execution-node.ts pair|run|activate|rollback https://manager [bundle sha256:...]");
   process.exit(2);
 }
-const root=resolve(process.env.MAO_NODE_ROOT??".factory/execution-node");
 const capability=await configuredCapacity(process.env.MAO_NODE_CAPABILITIES);
 const cacheBytes=process.env.MAO_NODE_CACHE_MIB===undefined?undefined:Number(process.env.MAO_NODE_CACHE_MIB)*1048576;
 const node=new ExecutionNode({root,address,name:process.env.MAO_NODE_NAME,capability,cacheBytes});

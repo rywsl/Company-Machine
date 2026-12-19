@@ -1,27 +1,30 @@
 import type { ExecutionPlane } from "./execution-plane";
 import type { ExecutionLedger } from "./execution-ledger";
-import { executionId, harnessAction, hash, ownerMatches, record, requireExecution, terminal, type ExecutionSpec } from "./execution-model";
+import { browserAction, browserRoute, executionId, harnessAction, hash, ownerMatches, record, requireExecution, terminal, type ExecutionSpec } from "./execution-model";
 import { canonicalBytes, digestBytes, SystemClock } from "./legacy/foundation";
-import { dbNow, lockSuffix } from "./management-command";
+import { dbNow, lockSuffix, type EffectClaim } from "./management-command";
 import type { BlobProvider } from "./providers";
 import type { AsyncStateDatabase } from "./state-database";
 import type { RemoteHarnessRun } from "./remote-harness";
+import { liveGitConnection, validateHostGitResult } from "./host-git-protocol";
 
 export type OperatorClaim = {
   unitId:string; projectId:string; runId:string; unitRunId:string; attempt:number; releaseId:string;
   claimSource:"unit_run_owners"|"session_id";
 };
+type GitRequest={gitAction?:"git.read"|"git.fetch"|"git.push";gitStep?:"observe"|"fetch"|"download"|"stage"|"push";
+  repoId?:string;connectionId?:string;effect?:EffectClaim};
 export type HostService =
   | { service:"harness"; sessionId:string; turnId:string; claimDigest:string; operator?:OperatorClaim }
-  | { service:"git" }
-  | { service:"browser" };
+  | ({ service:"git" } & GitRequest)
+  | { service:"browser";operator?:OperatorClaim;claimDigest?:string;effect?:EffectClaim };
 export type HostOperation = HostService & {kind:"host"; resourceId:string; grantVersion:number;ownerVersion:string;profileDigest?:string};
-export type HostServiceContext = {root:string;resourceId:string;hostId:string;scope:string};
+export type HostServiceContext = GitRequest & {root:string;resourceId:string;hostId:string;scope:string;authorize?:()=>Promise<void>};
 export type HostHandler = (input:unknown,signal:AbortSignal,context:HostServiceContext)=>Promise<unknown>;
 export type HostHandlers = Partial<Record<HostService["service"],HostHandler>>;
 export const serviceActions = {harness:"harness.chat",git:"git.read",browser:"browser.check"} as const;
 export function serviceAction(kind:HostService["service"],resourceId:string) {
-  return kind==="harness"?harnessAction(resourceId):serviceActions[kind];
+  return kind==="harness"?harnessAction(resourceId):kind==="browser"?browserAction(resourceId):serviceActions[kind];
 }
 export const serviceCapability=(kind:HostService["service"])=>"host."+kind+".1";
 
@@ -40,12 +43,34 @@ export async function liveOperator(db:AsyncStateDatabase,scope:string,proof:Oper
   return !!row?.token && hash(row.token)===digest;
 }
 
+export async function liveHostEffect(db:AsyncStateDatabase,spec:ExecutionSpec,claim:EffectClaim,operation:string,target?:string) {
+  const op=spec.operation;
+  if(op.kind!=="host"||spec.taskId!=="host:"+hash([spec.scope,op.resourceId,spec.action,claim.effectId]))return false;
+  const row=await db.query(`SELECT 1 FROM management_effects WHERE effect_id=? AND target_id=? AND operation=?
+    AND state='dispatching' AND authority_epoch=? AND fence=? AND expires_at>?${lockSuffix(db)}`)
+    .get(claim.effectId,target??op.resourceId,operation,claim.epoch,claim.fence,await dbNow(db));
+  return !!row;
+}
+
 export async function hostCaller(db:AsyncStateDatabase,spec:ExecutionSpec) {
   const op=spec.operation;
   if(op.kind!=="host")return false;
-  if(spec.action!==serviceAction(op.service,op.resourceId)||spec.recoveryClass!=="host_bound"||!spec.requirements.hostId||
+  const action=op.service==="git"?op.gitAction??"git.read":serviceAction(op.service,op.resourceId);
+  if(spec.action!==action||spec.recoveryClass!=="host_bound"||!spec.requirements.hostId||
     spec.requirements.bindings.length!==1||spec.requirements.bindings[0]!==op.resourceId||spec.inputs.length!==1)return false;
-  if(op.service!=="harness")return true;
+  if(op.service==="browser") {
+    if(spec.action==="browser.check")return !op.operator&&!op.claimDigest&&!op.effect;
+    const route=browserRoute(op.resourceId),caller=op.operator;
+    if(!route||!caller||!op.claimDigest||route.unitId!==caller.unitId||spec.unitRunId!==caller.unitRunId
+      ||spec.runId!==caller.runId||spec.releaseId!==caller.releaseId||spec.inputs[0]!==hash({operation:"browser.operator"})
+      ||!await liveOperator(db,spec.scope,caller,op.claimDigest))return false;
+    return route.type==="verify"?!op.effect:!!op.effect&&liveHostEffect(db,spec,op.effect,"browser.operator.submit");
+  }
+  if(op.service==="git") {
+    if(!op.gitStep)return action==="git.read"&&!op.effect&&!op.repoId&&!op.connectionId;
+    if(!op.repoId||!op.connectionId||action==="git.read"||!await liveGitConnection(db,spec))return false;
+    return op.gitStep==="push"?action==="git.push"&&!!op.effect&&liveHostEffect(db,spec,op.effect,"git.push",op.repoId):!op.effect;
+  }
   if(op.operator) {
     const caller=op.operator;
     return op.sessionId==="operator:"+caller.unitId && op.resourceId==="harness:"+op.sessionId
@@ -65,10 +90,16 @@ export function hostResult(op:HostOperation,bytes:Uint8Array) {
   const value=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
   requireExecution(record(value));
   if(op.service==="harness")requireExecution(Object.keys(value).length===1 && typeof value.text==="string" && value.text.trim());
-  if(op.service==="git")requireExecution(Object.keys(value).length===1 &&
-    (value.oid===null||typeof value.oid==="string" && /^[0-9a-f]{40}$/.test(value.oid)));
-  if(op.service==="browser")requireExecution(Object.keys(value).length===1 && ["verified","missing","unknown"].includes(String(value.state))
-    &&typeof value.state==="string");
+  if(op.service==="git") {
+    if(op.gitAction==="git.fetch"||op.gitAction==="git.push")validateHostGitResult(value,op.gitAction);
+    else requireExecution(Object.keys(value).length===1 &&
+      (value.oid===null||typeof value.oid==="string" && /^[0-9a-f]{40}$/.test(value.oid)));
+  }
+  if(op.service==="browser"){
+    const submit=browserRoute(op.resourceId)?.type==="submit";
+    requireExecution(Object.keys(value).length===1&&typeof value.state==="string"
+      &&(submit?value.state==="confirmed":["verified","missing","unknown"].includes(value.state)));
+  }
   return value;
 }
 
@@ -80,7 +111,7 @@ export async function invokeBoundService({ledger,blob,tick,cancel}:Target,input:
   const {service,signal}=input;
   const kind=service.service;
   const resourceId=executionId(input.resourceId),scope=executionId(input.scope);
-  const action=serviceAction(kind,resourceId);
+  const action=service.service==="git"?service.gitAction??"git.read":serviceAction(kind,resourceId);
   const check=async()=>{
     const grant=(await ledger.bindings()).find(g=>g.resourceId===resourceId);
     requireExecution(grant && grant.scope===scope && grant.kind===kind && grant.action===action && !grant.revoked
@@ -108,7 +139,7 @@ export async function invokeBoundService({ledger,blob,tick,cancel}:Target,input:
   }
   const spec:ExecutionSpec={taskId:id,scope,inputs:[digest],operation,action,releaseId:hash([action,grant.version,digest]),
     recoveryClass:"host_bound",requirements:{cpu:1,memoryMiB:256,hostId:grant.hostId,capabilities:[capability],bindings:[resourceId]}};
-  if(service.service==="harness" && service.operator) {
+  if((service.service==="harness"||service.service==="browser") && service.operator) {
     const {releaseId,runId,unitRunId}=service.operator;
     Object.assign(spec,{releaseId,runId,unitRunId});
   }

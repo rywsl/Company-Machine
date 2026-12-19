@@ -4,6 +4,7 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes, randomUuid, SystemClock } from "./legacy/foundation";
 import type { UpgradeServer, ViewerSocket } from "./browser-socket";
 import type { AsyncStateDatabase } from "./state-database";
+import type { CommandLedger } from "./management-command";
 import type { BlobProvider } from "./providers";
 import { invokeBoundService, hostResult, type Invocation } from "./host-service";
 import { ExecutionLedger, type ExecutionStoreOptions } from "./execution-ledger";
@@ -17,7 +18,7 @@ import { ExecutionObjects, executionChunkSize } from "./execution-transfer";
 import { offlineCapability, offlineLimit } from "./execution-offline";
 import { ExecutionUploads, snapshotSpec, uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 
-export type ExecutionOptions=ExecutionStoreOptions & {blob:BlobProvider;root:string;files?:SnapshotFiles};
+export type ExecutionOptions=ExecutionStoreOptions & {blob:BlobProvider;root:string;files?:SnapshotFiles;commands?:CommandLedger};
 export type MachineExecution = {
   effects?:string[];
   callId:string;releaseId:string;sourceRef:string;entrypoint:string;request:Record<string,unknown>;hostId?:string;
@@ -122,6 +123,7 @@ export class ExecutionPlane {
     },()=>options.localCapacity??localCapacity());
   }
   private get remote() {return this.options.mode==="distributed"||this.options.mode==="ha";}
+  get commands(){return this.options.commands;}
   start() {
     return this.opening??=this.ledger.start().then(()=>{
       this.heartbeatAt=this.clock.monotonic()+heartbeatMs/1000;
@@ -357,7 +359,8 @@ export class ExecutionPlane {
         requireExecution(Object.keys(input).every(k=>["scope","requestId","expectedVersion"].includes(k)));
         const grant=(await this.ledger.bindings()).find(b=>b.resourceId===id);
         requireExecution(grant&&!grant.revoked&&grant.version===input.expectedVersion&&grant.scope===input.scope
-          &&(grant.kind==="browser"||grant.kind==="git"),"EXECUTION_FENCED","请重新核对资源授权");
+          &&(grant.kind==="browser"&&grant.action==="browser.check"||grant.kind==="git"&&grant.action==="git.read"),
+          "EXECUTION_FENCED","请重新核对资源授权");
         return json(await this.invoke({service:{service:grant.kind},resourceId:id,scope:grant.scope,expectedVersion:grant.version,
           requestId:executionId(input.requestId),payload:{operation:grant.action},signal:request.signal}));
       }

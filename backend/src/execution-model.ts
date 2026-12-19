@@ -43,7 +43,8 @@ function ids(input: unknown) {
 
 export type Gpu = { id: string; memoryMiB: number; backend: string };
 export type OwnerResource = {
-  resourceId:string; scope:string; action:"git.read"|"browser.check"|"harness.chat"|"harness.operator"; ownerVersion:string;
+  resourceId:string; scope:string; action:"git.read"|"git.fetch"|"git.push"|"browser.check"|"browser.operator"|"harness.chat"|"harness.operator"; ownerVersion:string;
+  git?:{repoId:string;branch:string;login:"manager"|"ssh-agent"};
 };
 export type Capacity = {
   ownerResources?:OwnerResource[];
@@ -146,9 +147,19 @@ export function capacity(input: unknown): Capacity {
   const resources=input.ownerResources??[];
   requireExecution(Array.isArray(resources)&&resources.length<=128);
   const ownerResources=resources.map((item):OwnerResource=>{
-    requireExecution(record(item)&&Object.keys(item).length===4&&
-      (item.action==="git.read"||item.action==="browser.check"||item.action==="harness.chat"||item.action==="harness.operator"));
-    return {resourceId:executionId(item.resourceId),scope:executionId(item.scope),action:item.action,ownerVersion:digest(item.ownerVersion)};
+    requireExecution(record(item)&&Object.keys(item).length===(item.git===undefined?4:5)&&
+      (item.action==="git.read"||item.action==="git.fetch"||item.action==="git.push"
+        ||item.action==="browser.check"||item.action==="browser.operator"||item.action==="harness.chat"||item.action==="harness.operator"));
+    const result:OwnerResource={resourceId:executionId(item.resourceId),scope:executionId(item.scope),action:item.action,ownerVersion:digest(item.ownerVersion)};
+    const git=item.git;
+    if(git!==undefined) {
+      requireExecution((item.action==="git.fetch"||item.action==="git.push")&&record(git)&&Object.keys(git).length===3
+        &&typeof git.repoId==="string"&&/^[a-z0-9][a-z0-9_-]{0,95}$/.test(git.repoId)
+        &&typeof git.branch==="string"&&/^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,159}$/.test(git.branch)
+        &&(git.login==="manager"||git.login==="ssh-agent"));
+      result.git={repoId:git.repoId,branch:git.branch,login:git.login};
+    }
+    return result;
   });
   requireExecution(new Set(ownerResources.map(item=>item.resourceId)).size===ownerResources.length);
   return { cpu:positive(input.cpu,65536), memoryMiB:positive(input.memoryMiB), capabilities:ids(input.capabilities),
@@ -235,11 +246,17 @@ export function approvedService(grant:Binding,grants:Binding[],now:number) {
 }
 
 export const harnessAction=(id:string)=>id.startsWith("harness:operator:")?"harness.operator":"harness.chat";
+export const browserAction=(id:string)=>id.startsWith("browser:operator:")?"browser.operator":"browser.check";
+export function browserRoute(id:string) {
+  const match=/^browser:operator:([\w.:-]+):(verify|submit):([a-zA-Z0-9][a-zA-Z0-9_.-]{0,47})$/.exec(id);
+  if(match)return {unitId:match[1],type:match[2] as "verify"|"submit",name:match[3]};
+}
 
 export function ownerMatches(host:Host,grant:Binding) {
   const kind=grant.kind;
   if(kind!=="git"&&kind!=="browser"&&kind!=="harness") return !grant.ownerVersion;
-  const action=kind==="git"?"git.read":kind==="browser"?"browser.check":harnessAction(grant.resourceId);
+  if(kind==="git"&&!["git.read","git.fetch","git.push"].includes(grant.action))return false;
+  const action=kind==="git"?grant.action:kind==="browser"?browserAction(grant.resourceId):harnessAction(grant.resourceId);
   return !host.local&&grant.hostId===host.hostId&&grant.action===action&&host.capability.capabilities.includes("host."+kind+".1")
     &&host.capability.ownerResources?.some(row=>row.action===action&&row.scope===grant.scope
       &&row.resourceId===grant.resourceId&&row.ownerVersion===grant.ownerVersion)===true;

@@ -29,15 +29,27 @@ export class OwnerResources {
           requireExecution(record(row));
           const context={root,hostId:this.hostId,resourceId:executionId(resourceId),scope:executionId(row.scope)};
           let profileDigest:string|undefined;
+          let git:OwnerResource["git"];
+          let loginVersion:string|undefined;
+          let action:Approval["action"]=serviceAction(kind,resourceId);
           if(kind==="harness") {
             const policy=(await import("./remote-harness")).approvedHarness(row,context);
             profileDigest=hash([policy.projectId??null,policy.runtime,policy.model]);
-          } else if(kind==="browser") (await import("./host-browser")).approvedBrowser(row,context);
-          else (await import("./host-git")).approvedGit(row,context);
-          const action=serviceAction(kind,resourceId);
+          } else if(kind==="browser") {
+            const approval=(await import("./host-browser")).approvedBrowser(row,context);
+            loginVersion=await (await import("./host-browser-login")).browserLoginVersion(root,approval.accountId);
+          }
+          else {
+            const approved=(await import("./host-git")).approvedGit(row,context);
+            action=approved.action;
+            if(action!=="git.read") {
+              requireExecution(typeof approved.repoId==="string");
+              git={repoId:approved.repoId,branch:approved.ref.slice("refs/heads/".length),login:approved.login};
+            }
+          }
           const ownerVersion="sha256:"+createHmac("sha256",this.key)
-            .update(canonicalBytes(["mao.owner/1",resourceId,action,row])).digest("hex");
-          results.push({resourceId,scope:context.scope,action,ownerVersion,profileDigest});
+            .update(canonicalBytes(["mao.owner/1",resourceId,action,row,...(loginVersion?[loginVersion]:[])])).digest("hex");
+          results.push({resourceId,scope:context.scope,action,ownerVersion,profileDigest,...(git&&{git})});
         } catch { /* One invalid rule cannot enable a sibling or expose its contents. */ }
       }
     } catch { /* Missing, unreadable and malformed files grant no access. */ }
@@ -52,12 +64,13 @@ export class OwnerResources {
       seen.add(row.resourceId);
     }
     return entries.filter(row=>!duplicates.has(row.resourceId)).slice(0,128)
-      .map(({resourceId,scope,action,ownerVersion})=>({resourceId,scope,action,ownerVersion}));
+      .map(({resourceId,scope,action,ownerVersion,git})=>({resourceId,scope,action,ownerVersion,...(git&&{git})}));
   }
 
   async check(op:HostOperation,scope:string) {
     const [rule]=await this.entries(op.service,op.resourceId);
-    requireExecution(rule&&rule.scope===scope&&rule.ownerVersion===op.ownerVersion&&rule.profileDigest===op.profileDigest,
+    const action=op.service==="git"?op.gitAction??"git.read":serviceAction(op.service,op.resourceId);
+    requireExecution(rule&&rule.action===action&&rule.scope===scope&&rule.ownerVersion===op.ownerVersion&&rule.profileDigest===op.profileDigest,
       "HOST_OWNER_REQUIRED","主机所有者尚未授权此操作或登记已经变化");
   }
 }

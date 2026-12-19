@@ -210,7 +210,14 @@ async function executeService(task:Allocation,channel:TaskChannel,signal:AbortSi
   await channel.update("start",authority);
   signal.throwIfAborted();
   await handler.check(op,spec.scope);
-  const value=await handler.run(input,signal,{resourceId:op.resourceId,hostId:authority.hostId,root:handler.root,scope:spec.scope});
+  const value=await handler.run(input,signal,{resourceId:op.resourceId,hostId:authority.hostId,root:handler.root,scope:spec.scope,
+    ...(op.service==="git"&&{gitAction:op.gitAction,gitStep:op.gitStep,repoId:op.repoId,connectionId:op.connectionId,effect:op.effect}),
+    authorize:async()=>{
+      signal.throwIfAborted();
+      await channel.update("renew",authority);
+      await handler.check(op,spec.scope);
+      signal.throwIfAborted();
+    }});
   await handler.check(op,spec.scope);
   const bytes=canonicalBytes(value);
   hostResult(op,bytes);
