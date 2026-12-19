@@ -14,6 +14,8 @@ bun start
 
 Leave the server running and open [the Web App](http://127.0.0.1:3000/). The default factory lives in `.factory`. New factories run locally. Startup installs the locked dependencies and initializes local storage. Use trusted projects because tasks run with your OS account permissions. Choose a Harness and sign in or supply an API key. To use containers, choose Podman or Kiri under Settings. Provider usage may incur charges.
 
+If MAO opens in Simplified Chinese, select **MAO → 设置 → 界面语言 → English**. To use English for future Foreman and Operator turns, also select **Prompt language → English**.
+
 1. [Complete a first run](docs/en/getting-started.md) from an empty factory, or [import an orchestration archive](docs/en/business-archives.md).
 2. [Review the workflow](docs/en/concepts.md) and [operate the runtime](docs/en/runtime.md), including credentials, networking and recovery.
 3. [Use the CLI](docs/en/cli.md) and [verify changes](docs/en/development.md).

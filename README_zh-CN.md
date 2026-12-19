@@ -14,6 +14,8 @@ bun start
 
 保持服务运行，打开 [Web 工厂](http://127.0.0.1:3000/)。本地数据默认保存在 `.factory`。新工厂默认在本机运行。启动时自动安装锁定的依赖并初始化存储。任务具有当前系统账号的权限，请只运行可信项目。选择 Harness 后可使用本机登录或配置 API Key。如需容器，在「设置 → 运行环境」选择 Podman 或 Kiri。使用模型可能产生费用。
 
+点击 **MAO → 设置 → 界面语言**，可在九种语言间切换。例如，选择 **English** 后，界面会立即切换为英文。若要让厂长和 Operator 的后续轮次也使用英文，再选 **Prompt language → English**。
+
 1. 按[首次运行](docs/zh-CN/getting-started.md)从空工厂开始，也可[导入编排归档](docs/zh-CN/business-archives.md)。
 2. 了解[业务流程](docs/zh-CN/concepts.md)，按[运行与维护](docs/zh-CN/runtime.md)配置凭据、网络和恢复方式。
 3. 查阅[命令行](docs/zh-CN/cli.md)并[验证改动](docs/zh-CN/development.md)。

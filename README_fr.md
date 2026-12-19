@@ -14,6 +14,8 @@ bun start
 
 Laissez le serveur actif et ouvrez [l’application Web](http://127.0.0.1:3000/). Les données locales sont stockées par défaut dans `.factory`.
 
+Si MAO s’ouvre en chinois simplifié, choisissez **MAO → 设置 → 界面语言 → Français**. Pour les prochains échanges avec Foreman et Operator, sélectionnez aussi **Langue des instructions → Français**.
+
 Une nouvelle installation fonctionne en local, sans conteneur. Les processus disposent des droits de votre compte. Exécutez uniquement des projets de confiance. Pour utiliser des conteneurs, choisissez Podman ou Kiri dans les paramètres.
 
 Configurez le Harness et le modèle de Foreman. MAO réutilise Codex CLI ou Claude Code déjà installé et télécharge au besoin l’adaptateur ACP. Connectez-vous dans l’outil choisi avec le même compte système. L’utilisation du modèle peut être facturée.
