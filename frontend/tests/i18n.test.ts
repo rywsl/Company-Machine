@@ -5,8 +5,40 @@ import { improvementDecisionLabel, runTriggerLabel, statusLabel } from "../src/s
 import { faultPresentation, foremanReasonLabel, foremanTurnPresentation, foremanTurnStatusLabel, waitActionReason } from "../src/foreman-turn-presentation";
 import { foremanCopy } from "../src/locales/foreman";
 import type { TalkMessage } from "../src/types";
+import { copy, itemCount, tr, constitutionText } from "../src/translations";
+import { basicConstitutionText } from "../../backend/src/constitution-text";
+import { activity } from "../src/copy/activity";
+import { assets } from "../src/copy/assets";
+import { composition } from "../src/copy/composition";
+import { preferences } from "../src/copy/preferences";
+import { shell } from "../src/copy/shell";
 
 const slots = (message: string) => (message.match(/\{\w+\}/g) ?? []).sort();
+
+test("application messages are unique, complete and interpolate opaque values once in every locale", () => {
+  const expected = [activity, assets, composition, preferences, shell].flatMap(section => Object.keys(section));
+  expect(Object.keys(copy).sort()).toEqual(expected.sort());
+  const invalid: string[] = [];
+  for (const [source, fields] of Object.entries(copy)) {
+    if (fields.length !== locales.length - 1) invalid.push(source);
+    for (const [index, value] of fields.entries()) {
+      if (!value.trim() || slots(value).join() !== slots(source).join()) invalid.push(source + "/" + locales[index + 1]);
+    }
+  }
+  expect(invalid).toEqual([]);
+  for (const locale of locales) {
+    const name = "状态 $& $1 {1} {{name}}";
+    const text = tr(locale, "{0} · {1} 个关联项目", name, 12500);
+    expect(text).toContain(name);
+    expect(text).toContain((12500).toLocaleString(locale));
+    expect(constitutionText(locale, "factory_custom", basicConstitutionText)).toBe(basicConstitutionText);
+    if (locale !== "zh-CN") expect(constitutionText(locale, "builtin_reference", basicConstitutionText)).not.toBe(basicConstitutionText);
+  }
+  expect(itemCount("en-US", 1)).toBe("1 item");
+  expect(itemCount("ru-RU", 21)).toBe("21 элемент");
+  expect(itemCount("ru-RU", 22)).toBe("22 элемента");
+  expect(itemCount("ru-RU", 25)).toBe("25 элементов");
+});
 
 test("every interface locale covers the catalog and preserves named parameters and deletion phrases", () => {
   const keys = Object.keys(messages["zh-CN"]).sort() as TranslationKey[];

@@ -1,3 +1,5 @@
+import { tr } from "../translations";
+import { documentLocale, useLocale } from "../locale";
 import type { ReactElement } from "react";
 import type { BusinessRunParameter, BusinessRunParameterValue } from "../types";
 
@@ -7,8 +9,8 @@ function parameterChoices(field: BusinessRunParameter) {
   return field.choices ?? (field.type === "boolean" ? booleanChoices : undefined);
 }
 
-function choiceLabel(value: BusinessRunParameterValue) {
-  return value === true ? "是" : value === false ? "否" : String(value);
+function choiceLabel(value: BusinessRunParameterValue, locale = documentLocale()) {
+  return value === true ? tr(locale, "是") : value === false ? tr(locale, "否") : String(value);
 }
 
 export function readBusinessRunParameters(fields: BusinessRunParameter[], values: Record<string, string>, hasMaterialInputs: boolean) {
@@ -18,18 +20,18 @@ export function readBusinessRunParameters(fields: BusinessRunParameter[], values
   for (const field of fields) {
     const value = values[field.key] ?? "";
     if (!value || (field.type === "string" && !value.trim())) {
-      if (field.required) throw new Error(`请填写${field.label}`);
+      if (field.required) throw new Error(tr(documentLocale(), "请填写{0}", field.label));
       continue;
     }
     const choices = parameterChoices(field);
     if (choices) {
       const choice = choices[Number(value)];
-      if (choice === undefined) throw new Error(`请选择有效的${field.label}`);
+      if (choice === undefined) throw new Error(tr(documentLocale(), "请选择有效的{0}", field.label));
       entries.push([field.key, choice]);
     } else if (field.type === "number" || field.type === "integer") {
       const number = Number(value);
       if (!Number.isFinite(number) || (field.type === "integer" && !Number.isInteger(number))) {
-        throw new Error(`请输入有效的${field.type === "integer" ? "整数" : "数字"}（${field.label}）`);
+        throw new Error(tr(documentLocale(), "请输入有效的{0}（{1}）", field.type === "integer" ? tr(documentLocale(), "整数") : tr(documentLocale(), "数字"), field.label));
       }
       entries.push([field.key, number]);
     } else {
@@ -50,20 +52,21 @@ export function BusinessRunParameters({
   disabled: boolean;
   onChange: (key: string, value: string) => void;
 }): ReactElement {
+  const locale = useLocale();
   return (
     <fieldset className="business-run-parameters" disabled={disabled}>
-      <legend>运行参数</legend>
+      <legend>{tr(locale, "运行参数")}</legend>
       <div className="business-run-parameter-fields">
         {fields.map((field) => {
           const choices = parameterChoices(field);
           const value = values[field.key] ?? "";
           return (
             <label key={field.key} className="config-field">
-              <span>{field.label}{field.required && <small>（必填）</small>}</span>
+              <span>{field.label}{field.required && <small>{tr(locale, "（必填）")}</small>}</span>
               {choices ? (
                 <select value={value} onChange={(event) => onChange(field.key, event.currentTarget.value)}>
-                  <option value="">请选择</option>
-                  {choices.map((choice, index) => <option key={index} value={index}>{choiceLabel(choice)}</option>)}
+                  <option value="">{tr(locale, "请选择")}</option>
+                  {choices.map((choice, index) => <option key={index} value={index}>{choiceLabel(choice, locale)}</option>)}
                 </select>
               ) : (
                 <input

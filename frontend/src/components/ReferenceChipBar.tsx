@@ -1,3 +1,6 @@
+import { tr, byLocale } from "../translations";
+import { t } from "../i18n";
+import { useLocale } from "../locale";
 import { useId, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 import type { Locale } from "../i18n";
@@ -6,7 +9,7 @@ import type { ContextReference } from "../types";
 export function AskForemanButton({
   reference,
   onAsk,
-  label = "@引用",
+  label: suppliedLabel,
   title,
   compact = false,
 }: {
@@ -16,8 +19,10 @@ export function AskForemanButton({
   title?: string;
   compact?: boolean;
 }): ReactElement {
+  const locale = useLocale();
+  const label = suppliedLabel ?? tr(locale, "@引用");
   const visibleLabel = label.replace(/^@\s*/, "");
-  const accessibleLabel = title ?? `引用「${reference.label}」向厂长提要求`;
+  const accessibleLabel = title ?? tr(locale, "引用「{0}」向厂长提要求", reference.label);
   const hintId = useId();
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const hint = useRef<HTMLSpanElement>(null);
@@ -75,30 +80,30 @@ export function AskForemanButton({
   );
 }
 
-const KIND_LABELS: Record<string, [zh: string, en: string]> = {
-  workarea: ["生产单元", "Production unit"],
-  operator: ["Operator", "Operator"],
-  operator_script: ["脚本", "Script"],
-  machine: ["Machine", "Machine"],
-  run: ["运行", "Run"],
-  unit_run: ["工位运行", "Workstation run"],
-  artifact: ["产物", "Artifact"],
-  material: ["物料", "Material"],
-  release: ["编排版本", "Release"],
-  harness: ["Harness", "Harness"],
-  constitution: ["宪法", "Constitution"],
-  setting: ["底层设置", "Settings"],
-  human_action: ["人工事项", "Human action"],
-  event: ["事件", "Event"],
-  group: ["分组", "Group"],
-  node: ["节点", "Node"],
-  assets: ["资产", "Assets"],
-  logs: ["日志", "Logs"],
-  log: ["日志记录", "Log entry"],
-};
+const KIND_LABELS = byLocale((locale) => ({
+  workarea: tr(locale, "生产单元"),
+  operator: "Operator",
+  operator_script: tr(locale, "脚本"),
+  machine: "Machine",
+  run: tr(locale, "运行"),
+  unit_run: tr(locale, "工位运行"),
+  artifact: tr(locale, "产物"),
+  material: tr(locale, "物料"),
+  release: tr(locale, "编排版本"),
+  harness: "Harness",
+  constitution: tr(locale, "宪法"),
+  setting: tr(locale, "底层设置"),
+  human_action: tr(locale, "人工事项"),
+  event: tr(locale, "事件"),
+  group: tr(locale, "分组"),
+  node: tr(locale, "节点"),
+  assets: t(locale, "navAssets"),
+  logs: t(locale, "navLogs"),
+  log: tr(locale, "日志记录"),
+} as const));
 
 export function referenceKindLabel(kind: string, locale: Locale): string {
-  return Object.hasOwn(KIND_LABELS, kind) ? KIND_LABELS[kind][locale === "en-US" ? 1 : 0] : kind;
+  return Object.hasOwn(KIND_LABELS[locale], kind) ? KIND_LABELS[locale][kind as keyof typeof KIND_LABELS["zh-CN"]] : kind;
 }
 
 export function ReferenceChipBar({
@@ -114,7 +119,7 @@ export function ReferenceChipBar({
 }): ReactElement | null {
   if (!references.length) return null;
   return (
-    <div className="reference-chip-bar" aria-label="已引用的上下文对象">
+    <div className="reference-chip-bar" aria-label={tr(locale, "已引用的上下文对象")}>
       <div className="reference-chip-list">
         {references.map((ref) => (
           <span className="reference-chip" key={`${ref.kind}:${ref.id}`} title={ref.summary ?? ref.id}>
@@ -123,7 +128,7 @@ export function ReferenceChipBar({
             <button
               type="button"
               className="reference-chip-remove"
-              aria-label={`移除引用 ${ref.label}`}
+              aria-label={tr(locale, "移除引用 {0}", ref.label)}
               onClick={() => onRemove(ref.id, ref.kind)}
             >
               ×
@@ -133,7 +138,7 @@ export function ReferenceChipBar({
       </div>
       {references.length > 1 && onClear && (
         <button type="button" className="text-button" onClick={onClear}>
-          清空
+          {tr(locale, "清空")}
         </button>
       )}
     </div>

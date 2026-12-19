@@ -1,3 +1,5 @@
+import { tr } from "../translations";
+import { t } from "../i18n";
 import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { getAssetContent, type WebScope } from "../api";
@@ -29,12 +31,12 @@ export function AssetPreviewDialog({ title, kind, locale, children, onClose, fil
       <section className="asset-preview-modal">
         <header className="asset-preview-modal-head">
           <div>
-            <span className="eyebrow">{file ? "FILE PREVIEW" : "ASSET PREVIEW"}</span>
+            <span className="eyebrow">{file ? tr(locale, "文件预览") : tr(locale, "资产预览")}</span>
             <h2 id={titleId}>{title}</h2>
             <small>{kind}</small>
           </div>
           <button type="button" className="icon-button" onClick={onClose}
-            aria-label={locale === "zh-CN" ? "关闭预览" : "Close preview"}>×</button>
+            aria-label={tr(locale, "关闭预览")}>×</button>
         </header>
         <div className="asset-preview-modal-body">{children}</div>
       </section>
@@ -75,7 +77,7 @@ function webLink(value: unknown) {
 
 function Scalar({ value, locale }: { value: unknown; locale: Locale }) {
   if (value === null || value === undefined) return <>—</>;
-  if (typeof value === "boolean") return <>{locale === "zh-CN" ? value ? "是" : "否" : String(value)}</>;
+  if (typeof value === "boolean") return <>{locale === "en-US" ? String(value) : value ? tr(locale, "是") : tr(locale, "否")}</>;
   const text = String(value);
   const url = webLink(text);
   if (url) return <a href={url.href} target="_blank" rel="noopener noreferrer" title={text}>
@@ -140,11 +142,10 @@ function PreviewValue({ value, locale, depth = 0, layout }: {
 }) {
   const labels = useContext(FieldLabels);
   const [limit, setLimit] = useState(pageSize);
-  const zh = locale === "zh-CN";
   if (!nested(value)) return <Scalar value={value} locale={locale} />;
-  if (depth > 12) return <p>{zh ? "更多层级请查看 JSON" : "See JSON for deeper levels"}</p>;
+  if (depth > 12) return <p>{tr(locale, "更多层级请查看 JSON")}</p>;
   if (object(value) && Object.keys(value).length) return <Fields data={value} locale={locale} depth={depth} />;
-  if (!Array.isArray(value) || !value.length) return <p>{zh ? "暂无内容" : "No content"}</p>;
+  if (!Array.isArray(value) || !value.length) return <p>{tr(locale, "暂无内容")}</p>;
   const rows = value.slice(0, limit);
   const columns = object(rows[0]) ? Object.keys(rows[0]) : [];
   const table = !layout && columns.length > 0 && columns.length <= 8 && rows.length > 1 && rows.every(row =>
@@ -164,7 +165,7 @@ function PreviewValue({ value, locale, depth = 0, layout }: {
       </li>)}
     </ol>}
     {value.length > limit && <button className="text-button" type="button" onClick={() => setLimit(limit + pageSize)}>
-      {zh ? "显示更多" : "Show more"} · {limit} / {value.length}
+      {tr(locale, "显示更多")} · {limit} / {value.length}
     </button>}
   </>;
 }
@@ -172,7 +173,6 @@ function PreviewValue({ value, locale, depth = 0, layout }: {
 export function StructuredPreview({ content, truncated, locale, raw }: {
   content: Record<string, unknown> | unknown[]; truncated?: boolean; locale: Locale; raw?: string;
 }) {
-  const zh = locale === "zh-CN";
   const [json, setJson] = useState(false);
   const [index, setIndex] = useState(0);
   const { spec, labels } = previewHints(content);
@@ -190,10 +190,10 @@ export function StructuredPreview({ content, truncated, locale, raw }: {
         <button type="button" key={key} title={key} aria-pressed={!json && i === index}
           onClick={() => { setIndex(i); setJson(false); }}>
           {labels.get(key) ?? key}{Array.isArray(value) && <span> {value.length}</span>}
-        </button>) : <button type="button" aria-pressed={!json} onClick={() => setJson(false)}>{zh ? "内容" : "Content"}</button>}
+        </button>) : <button type="button" aria-pressed={!json} onClick={() => setJson(false)}>{tr(locale, "内容")}</button>}
       <button type="button" aria-pressed={json} onClick={() => setJson(true)}>JSON</button>
     </div>
-    {truncated && <div className="asset-shortened" role="status">{zh ? "预览仅展示部分内容" : "Only part of the content is shown"}</div>}
+    {truncated && <div className="asset-shortened" role="status">{tr(locale, "预览仅展示部分内容")}</div>}
     <div className="asset-document" key={json ? "json" : index} tabIndex={0}>
       {json ? <pre>{raw ?? JSON.stringify(content, null, 2)}</pre> :
         group ? <>
@@ -212,7 +212,6 @@ export function StructuredPreview({ content, truncated, locale, raw }: {
 export function AssetContentPreview({ asset, title, locale, scope }: {
   asset: AssetRecord; title: string; locale: Locale; scope?: WebScope;
 }) {
-  const zh = locale === "zh-CN";
   const [open, setOpen] = useState(false);
   const [retry, setRetry] = useState(0);
   const [result, setResult] = useState<AssetContent | "failed">();
@@ -229,14 +228,14 @@ export function AssetContentPreview({ asset, title, locale, scope }: {
   }, [open, asset.id, business_system_id, project_id, retry]);
   return <>
     <button type="button" className="asset-content-button" onClick={() => setOpen(true)}>
-      {zh ? "预览内容" : "Preview"}
+      {tr(locale, "预览内容")}
     </button>
     {open && <AssetPreviewDialog title={title} kind={asset.type} locale={locale} onClose={() => { setOpen(false); setResult(undefined); }}>
       {result === "failed" ? <div role="alert" className="context-note">
-        {zh ? "内容读取失败" : "Could not load content"}
-        <button type="button" className="text-button" onClick={() => setRetry(n => n + 1)}>{zh ? "重试" : "Retry"}</button>
+        {tr(locale, "内容读取失败")}
+        <button type="button" className="text-button" onClick={() => setRetry(n => n + 1)}>{t(locale, "recycleRetry")}</button>
       </div> : result?.id === asset.id ? <StructuredPreview {...result} locale={locale} />
-        : <LoadingIndicator label={zh ? "正在读取内容…" : "Loading content…"} />}
+        : <LoadingIndicator label={tr(locale, "正在读取内容…")} />}
     </AssetPreviewDialog>}
   </>;
 }

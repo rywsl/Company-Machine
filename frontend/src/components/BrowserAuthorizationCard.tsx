@@ -1,3 +1,5 @@
+import { tr, byLocale } from "../translations";
+import { documentLocale, useLocale } from "../locale";
 import { useContext, useEffect, useState } from "react";
 import { useAuthorizationSurface } from "./use-authorization-surface";
 import { BrowserCardAction, BrowserNavigation } from "./BrowserWorkbench";
@@ -7,30 +9,30 @@ import type { BrowserAuthorizationStatus } from "../../../backend/src/browser-au
 import { api } from "../api";
 import type { HumanActionCard } from "../types";
 
-const labels: Record<BrowserAuthorizationStatus["stage"], string> = {
-  disabled: "等待启用内置浏览器",
-  preparing: "正在准备授权页面",
-  waiting: "等待服务商确认",
-  wrong_account: "当前登录账号与申请不符",
-  verifying: "正在验证授权",
-  applied: "授权完成",
-  cancelled: "授权已取消",
-  expired: "授权已过期",
-  failed: "授权未完成",
-};
+const labels = byLocale((locale): Record<BrowserAuthorizationStatus["stage"], string> => ({
+  disabled: tr(locale, "等待启用内置浏览器"),
+  preparing: tr(locale, "正在准备授权页面"),
+  waiting: tr(locale, "等待服务商确认"),
+  wrong_account: tr(locale, "当前登录账号与申请不符"),
+  verifying: tr(locale, "正在验证授权"),
+  applied: tr(locale, "授权完成"),
+  cancelled: tr(locale, "授权已取消"),
+  expired: tr(locale, "授权已过期"),
+  failed: tr(locale, "授权未完成"),
+}));
 const terminal = new Set<BrowserAuthorizationStatus["stage"]>(["applied", "cancelled", "expired", "failed"]);
-export function authorizationStageLabel(stage: BrowserAuthorizationStatus["stage"] | undefined, active?: BrowserAuthorizationStatus) {
-  if (active?.verification) return verificationLabel(active.verification);
-  if (active?.canConfirmLogin) return "等待你确认登录";
-  if (stage === "waiting" && active?.mode === "web" && active.needsLoginPage) return "请打开登录页，完成后回到这里确认";
-  return stage ? labels[stage] : "正在读取授权进度…";
+export function authorizationStageLabel(stage: BrowserAuthorizationStatus["stage"] | undefined, active?: BrowserAuthorizationStatus, locale = documentLocale()) {
+  if (active?.verification) return verificationLabel(active.verification, locale);
+  if (active?.canConfirmLogin) return tr(locale, "等待你确认登录");
+  if (stage === "waiting" && active?.mode === "web" && active.needsLoginPage) return tr(locale, "请打开登录页，完成后回到这里确认");
+  return stage ? labels[locale][stage] : tr(locale, "正在读取授权进度…");
 }
-const dialogLabels = {
-  alert: "提示框",
-  confirm: "确认框",
-  prompt: "输入对话框",
-  beforeunload: "离开页面确认",
-};
+const dialogLabels = byLocale((locale) => ({
+  alert: tr(locale, "提示框"),
+  confirm: tr(locale, "确认框"),
+  prompt: tr(locale, "输入对话框"),
+  beforeunload: tr(locale, "离开页面确认"),
+}));
 
 function subscribe(authorizationId: string, onStatus: (status: BrowserAuthorizationStatus) => void, onError: (message: string) => void) {
   const controller = new AbortController();
@@ -39,7 +41,7 @@ function subscribe(authorizationId: string, onStatus: (status: BrowserAuthorizat
   let retryDelay = 400;
   const retry = () => {
     if (controller.signal.aborted) return;
-    onError("授权状态正在重连…");
+    onError(tr(documentLocale(), "授权状态正在重连…"));
     retryTimer = setTimeout(() => { void connect(); }, retryDelay);
     retryDelay = Math.min(5000, retryDelay * 2);
   };
@@ -60,7 +62,7 @@ function subscribe(authorizationId: string, onStatus: (status: BrowserAuthorizat
           retryDelay = 400;
           onError("");
           onStatus(status);
-        } catch { onError("授权状态暂不可用"); }
+        } catch { onError(tr(documentLocale(), "授权状态暂不可用")); }
       };
       current.onclose = () => {
         if (current === socket) retry();
@@ -68,7 +70,7 @@ function subscribe(authorizationId: string, onStatus: (status: BrowserAuthorizat
     } catch (error) {
       if (controller.signal.aborted) return;
       const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
-      if (status === 401 || status === 403 || status === 404) onError("当前授权状态不可访问");
+      if (status === 401 || status === 403 || status === 404) onError(tr(documentLocale(), "当前授权状态不可访问"));
       else retry();
     }
   };
@@ -81,6 +83,7 @@ function subscribe(authorizationId: string, onStatus: (status: BrowserAuthorizat
 }
 
 export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { authorizationId: string; cardStatus: HumanActionCard["status"] }) {
+  const locale = useLocale();
   const [status, setStatus] = useState<BrowserAuthorizationStatus>();
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -102,7 +105,7 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
       const body = { actionId, revision: status?.revision };
       await api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     } catch (reason) {
-      setActionError(reason instanceof Error ? reason.message : "授权操作未完成");
+      setActionError(reason instanceof Error ? reason.message : tr(locale, "授权操作未完成"));
     } finally {
       setRunningAction(undefined);
     }
@@ -122,39 +125,39 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
       const payload = error && typeof error === "object" && "payload" in error ? error.payload : undefined;
       if (action === "focus" && payload && typeof payload === "object" && "code" in payload
         && payload.code === "BROWSER_NATIVE_AUTHORIZATION_DEFERRED") setDesktopDeferred(true);
-      setActionError(error instanceof Error ? error.message : "授权操作未完成");
+      setActionError(error instanceof Error ? error.message : tr(locale, "授权操作未完成"));
     }
     finally { setRunningAction(undefined); }
   };
-  return <section ref={surface.ref} className="browser-authorization-progress auth-card" aria-label="授权进度" data-stage={stage}>
+  return <section ref={surface.ref} className="browser-authorization-progress auth-card" aria-label={tr(locale, "授权进度")} data-stage={stage}>
     <header className="auth-card-site">
       <span className="auth-site-icon" aria-hidden="true"><i /></span>
       <div className="auth-site-copy">
         {status?.origin && <strong dir="ltr" className="auth-site-address">{status.origin}</strong>}
-        <span className="auth-stage" role="status"><i aria-hidden="true" />{authorizationStageLabel(stage, open ? status : undefined)}</span>
+        <span className="auth-stage" role="status"><i aria-hidden="true" />{authorizationStageLabel(stage, open ? status : undefined, locale)}</span>
       </div>
-      {status?.popup && <span className="auth-popup-label">授权弹窗</span>}
+      {status?.popup && <span className="auth-popup-label">{tr(locale, "授权弹窗")}</span>}
     </header>
-    {open && status?.dialog && <div className="auth-card-notice" role="status">请在 MAO 浏览器中处理{dialogLabels[status.dialog]}</div>}
-    {open && status?.humanVerification && <div className="auth-card-notice" role="status">请在授权页面完成站点验证</div>}
-    {code && <div className="auth-device-code"><span>服务商设备码</span><code dir="ltr">{code}</code></div>}
+    {open && status?.dialog && <div className="auth-card-notice" role="status">{tr(locale, "请在 MAO 浏览器中处理")}{dialogLabels[locale][status.dialog]}</div>}
+    {open && status?.humanVerification && <div className="auth-card-notice" role="status">{tr(locale, "请在授权页面完成站点验证")}</div>}
+    {code && <div className="auth-device-code"><span>{tr(locale, "服务商设备码")}</span><code dir="ltr">{code}</code></div>}
     {(actionError || error) && <div className="auth-card-notice is-error" role="alert">{actionError || error}</div>}
     {surface.active && open && status && <>
-      {!!controls?.length && <div className="auth-card-options" role="group" aria-label="网页操作">
+      {!!controls?.length && <div className="auth-card-options" role="group" aria-label={tr(locale, "网页操作")}>
         {controls.map(({ id, label, checked }) => <button key={id} type="button" className="auth-option"
           aria-pressed={checked} disabled={!!runningAction || status.nativeFocused} onClick={() => { void perform(id); }}>
           {checked !== undefined && <i className="auth-option-check" aria-hidden="true" />}
-          <span>{runningAction === id ? "正在提交…" : label}</span>
+          <span>{runningAction === id ? tr(locale, "正在提交…") : label}</span>
           {checked === undefined && <i className="auth-action-arrow" aria-hidden="true" />}
         </button>)}
       </div>}
       <div className="auth-card-navigation">
         {(stage === "disabled" || status.canFocus !== undefined) && <BrowserCardAction id={authorizationId} disabled={stage === "disabled"} secondary={!!controls?.length} />}
         {status.nativeDesktop && <button type="button" className="auth-text-action" disabled={!!runningAction}
-          onClick={()=>void completeOrOpen("focus")}>{runningAction==="focus" ? "正在打开…" : desktopDeferred ? "重试打开桌面 Chrome" : "在桌面 Chrome 中打开"}</button>}
+          onClick={()=>void completeOrOpen("focus")}>{runningAction==="focus" ? tr(locale, "正在打开…") : desktopDeferred ? tr(locale, "重试打开桌面 Chrome") : tr(locale, "在桌面 Chrome 中打开")}</button>}
         {status.canConfirmLogin && <button type="button" className="auth-confirm-login" disabled={!!runningAction}
-          onClick={()=>void completeOrOpen("confirm-login")}>{runningAction==="confirm-login" ? "正在确认…" : "我已登录，继续任务"}</button>}
-        {status.canOpenVerification && <button type="button" className="auth-text-action" title={status.verification?.verificationOriginPath} disabled={!!runningAction} onClick={()=>void completeOrOpen("open-verification")}>打开验证页</button>}
+          onClick={()=>void completeOrOpen("confirm-login")}>{runningAction==="confirm-login" ? tr(locale, "正在确认…") : tr(locale, "我已登录，继续任务")}</button>}
+        {status.canOpenVerification && <button type="button" className="auth-text-action" title={status.verification?.verificationOriginPath} disabled={!!runningAction} onClick={()=>void completeOrOpen("open-verification")}>{tr(locale, "打开验证页")}</button>}
       </div>
     </>}
   </section>;

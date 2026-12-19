@@ -1,6 +1,8 @@
+import { itemCount, tr, byLocale } from "../translations";
+import { documentLocale, useLocale } from "../locale";
 import { foremanConversation, groupForemanTalk, newForemanBoundary, talkInboxId } from "../foreman-talk-history";
 import { orderCatalogModels } from "../model-catalog-order";
-import { faultPresentation, foremanReasonLabel, foremanTurnPresentation, foremanTurnStatus, isForemanReply } from "../foreman-turn-presentation";
+import { faultPresentation, foremanReasonLabel, foremanTurnPresentation, foremanTurnStatus, foremanTurnStatusLabel, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode, type RefObject } from "react";
 import type { ForemanDraft } from "../foreman-draft";
@@ -22,28 +24,28 @@ import { MentionPicker } from "./MentionPicker";
 import { ApiError, continueForemanSession, getForemanTimeline, pauseForemanTurn, resumeForemanTurn, retryCancelledForemanSession } from "../api";
 import type { WebScope } from "../api";
 import { ForemanHistoryList } from "./ForemanHistoryList";
-import { t } from "../i18n";
+import { t, type Locale } from "../i18n";
 import { statusLabel } from "../status-labels";
 import { ForemanPlanCard, ForemanPlanIcon } from "./ForemanPlanCard";
 import { ForemanTrace, timelineClock, type ForemanTraceDetail, type ForemanTraceItem } from "./ForemanTrace";
 import { foremanPlanMarkdown } from "../../../backend/src/foreman-plan-markdown";
 
 
-const businessOutcomeLabels: Record<string, string> = {
-  not_started: "业务尚未执行",
-  in_progress: "业务执行中",
-  applied: "业务已落库",
-  diagnosis_pending: "故障待继续诊断",
-  verification_pending: "已执行操作，等待业务验证",
-  verified: "业务已验证恢复",
-  no_change: "对话完成，未产生业务变更",
-  blocked_environment: "环境阻塞，业务未执行",
-  blocked_input: "等待业务输入",
-  failed: "业务执行失败",
-};
+const businessOutcomeLabels = byLocale((locale): Record<string, string> => ({
+  not_started: tr(locale, "业务尚未执行"),
+  in_progress: tr(locale, "业务执行中"),
+  applied: tr(locale, "业务已落库"),
+  diagnosis_pending: tr(locale, "故障待继续诊断"),
+  verification_pending: tr(locale, "已执行操作，等待业务验证"),
+  verified: tr(locale, "业务已验证恢复"),
+  no_change: tr(locale, "对话完成，未产生业务变更"),
+  blocked_environment: tr(locale, "环境阻塞，业务未执行"),
+  blocked_input: tr(locale, "等待业务输入"),
+  failed: tr(locale, "业务执行失败"),
+}));
 
-function businessOutcomeLabel(status?: string): string {
-  return status ? businessOutcomeLabels[status] ?? status : "";
+function businessOutcomeLabel(status?: string, locale = documentLocale()): string {
+  return status ? businessOutcomeLabels[locale][status] ?? status : "";
 }
 
 export function orderTalkMessages(messages: TalkMessage[], turns: Record<string, ForemanTurn>): TalkMessage[] {
@@ -84,7 +86,7 @@ type ForemanTimelineItem = (ForemanTraceItem | {
   at?: string;
 }) & { seq?: number };
 
-export function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelineItem[]> {
+export function collectForemanTimeline(logs: EventRecord[], locale = documentLocale()): Map<string, ForemanTimelineItem[]> {
   const byInbox = new Map<string, ForemanTimelineItem[]>();
   for (const log of logs) {
     const data = log.data ?? {};
@@ -96,7 +98,7 @@ export function collectForemanTimeline(logs: EventRecord[]): Map<string, Foreman
       if (last?.kind === "output") {
         last.body += data.text;
       } else {
-        list.push({ id: log.id, seq: log.seq, kind: "output", body: data.text, title: "Foreman 输出", status: "输出中", at: log.at });
+        list.push({ id: log.id, seq: log.seq, kind: "output", body: data.text, title: tr(locale, "Foreman 输出"), status: tr(locale, "输出中"), at: log.at });
       }
       byInbox.set(inboxId, list);
       continue;
@@ -221,8 +223,8 @@ export function planInsertAfterIndex(messages: TalkMessage[], planAt: number | u
   return timedIndex >= 0 ? timedIndex : fallback;
 }
 
-function answerLabel(card: HumanActionCard, fallback: string): string {
-  const resolved = humanActionLabel(card);
+function answerLabel(card: HumanActionCard, fallback: string, locale: Locale): string {
+  const resolved = humanActionLabel(card, locale);
   if (resolved) return resolved;
   const option = Array.isArray(card.payload.options) ? card.payload.options.find((item) => {
     if (typeof item === "string") return item === fallback;
@@ -404,14 +406,14 @@ export function ForemanCopilotDock({
       window.clearTimeout(timer);
     };
   }, [activeTimeline, open, timelineKey]);
+  const locale = useLocale();
   const usingLogWindow = timeline.key !== timelineKey;
   const timelineEvents = usingLogWindow ? bootstrap.logs : timeline.events;
-  const timelineByInbox = useMemo(() => collectForemanTimeline(timelineEvents), [timelineEvents]);
+  const timelineByInbox = useMemo(() => collectForemanTimeline(timelineEvents, locale), [timelineEvents, locale]);
 
   if (!open) return null;
 
   const foreman = bootstrap.foreman;
-  const locale = bootstrap.platform_settings?.uiLocale ?? "zh-CN";
   const planMode = foreman.planMode === true;
   const profile = foreman.profile;
   const runtimeState = foreman.runtime_state ?? profile?.runtime_state;
@@ -424,21 +426,21 @@ export function ForemanCopilotDock({
   );
   const chatStatus =
     runtimeState === "waiting_configuration"
-      ? "等待可信运行环境"
+      ? tr(locale, "等待可信运行环境")
       : runtimeState === "blocked_environment"
-        ? "环境阻塞"
+        ? tr(locale, "环境阻塞")
         : runtimeState === "native_unverified"
-          ? chatReady ? "可对话" : "等待能力验证"
+          ? chatReady ? tr(locale, "可对话") : tr(locale, "等待能力验证")
           : profile && !profile.api_key_configured && !profile.local_configured
-            ? "等待接口密钥"
+            ? tr(locale, "等待接口密钥")
             : chatReady
-              ? "可对话"
-              : "待配置";
+              ? tr(locale, "可对话")
+              : tr(locale, "待配置");
 
   const pendingSecrets = bootstrap.secrets.filter((item) => item.request?.id && !item.configured);
   const firstRequest = pendingSecrets[0];
   const executionMode = profile?.execution_mode === "trusted_container" ? "trusted_container" : "native_host";
-  const permissionLabel = executionMode === "trusted_container" ? "可信容器" : "本机 Harness";
+  const permissionLabel = executionMode === "trusted_container" ? tr(locale, "可信容器") : tr(locale, "本机 Harness");
   const thinkingOptions = useThinkingOptions(profile);
   const thinkingEffort = profile?.thinking_effort ?? "";
   const harnessOptions = useMemo(() => bootstrap.harnesses.filter((item) => item.enabled && item.roles?.includes("foreman")), [bootstrap.harnesses]);
@@ -486,7 +488,7 @@ export function ForemanCopilotDock({
       const result = await continueForemanSession(turn.id);
       onRetried(result.foremanTurn, result.message ?? message);
     } catch (cause) {
-      setContinueError({ id: turn.id, message: cause instanceof Error ? cause.message : "继续会话失败" });
+      setContinueError({ id: turn.id, message: cause instanceof Error ? cause.message : tr(locale, "继续会话失败") });
     } finally {
       setContinuing(undefined);
     }
@@ -518,7 +520,7 @@ export function ForemanCopilotDock({
       setComposerMenu(null);
       composerInputRef.current?.focus();
     } catch (cause) {
-      setInlineMessage(cause instanceof Error ? cause.message : "新建会话失败");
+      setInlineMessage(cause instanceof Error ? cause.message : tr(locale, "新建会话失败"));
     } finally {
       draft.update({ startingNewSession: false });
     }
@@ -529,7 +531,7 @@ export function ForemanCopilotDock({
       setAppendToInboxId(turn.id);
       composerInputRef.current?.focus();
     }}>
-      附加对话
+      {tr(locale, "附加对话")}
     </button>
   );
 
@@ -582,7 +584,7 @@ export function ForemanCopilotDock({
       await onUpdateForeman(patch);
       setComposerMenu(null);
     } catch (cause) {
-      setInlineMessage(cause instanceof Error ? cause.message : "厂长配置更新失败");
+      setInlineMessage(cause instanceof Error ? cause.message : tr(locale, "厂长配置更新失败"));
     } finally {
       setInlineSaving(false);
     }
@@ -653,20 +655,20 @@ export function ForemanCopilotDock({
     const plan = plansByInbox.get(group?.inboxId ?? turn.id);
     const planning = plan?.status !== "executing" && (plan || message.metadata?.foreman_mode === "plan");
     const active = turn.status === "claimed" || turn.status === "processing";
-    const recovery = faultPresentation(group?.source, turn);
+    const recovery = faultPresentation(group?.source, turn, locale);
     const parts = [recovery ? recovery.label : plan?.status === "ready" && active ? t(locale, "foremanPlanReview")
       : planning && active ? t(locale, "foremanPlanDraft")
-        : foremanTurnStatus[turn.status]?.label ?? turn.status];
+        : foremanTurnStatusLabel(turn.status, locale)];
     const elapsedText = conversationElapsed(group ?? {
       inboxIds: [turn.id], turn, key: turn.id, sources: [], replies: [], messages: [], hiddenMessageIds: [],
     }, message);
-    if (elapsedText) parts.push(`已用时 ${elapsedText}`);
+    if (elapsedText) parts.push(tr(locale, "已用时 {0}", elapsedText));
     if (!recovery && turn.businessStatus && !(planning && ["not_started", "in_progress", "no_change"].includes(turn.businessStatus))) {
-      parts.push(businessOutcomeLabel(turn.businessStatus));
+      parts.push(businessOutcomeLabel(turn.businessStatus, locale));
     }
     for (const value of [!recovery && turn.businessReason, turn.status === "failed" && turn.error]) {
       if (!value) continue;
-      const label = foremanReasonLabel(value);
+      const label = foremanReasonLabel(value, locale);
       if (!parts.includes(label)) parts.push(label);
     }
     return parts.join(" · ");
@@ -692,33 +694,33 @@ export function ForemanCopilotDock({
     const businessName = typeof systemId === "string" && workareaNames.get(systemId);
     const trigger = source && businessName && !source.metadata?.business_system_name
       ? { ...source, metadata: { ...source.metadata, business_system_name: businessName } } : source;
-    return { ...group, recovery: faultPresentation(trigger, group.turn),
-      view: foremanTurnPresentation(trigger, group.replies.at(-1), group.turn), runTarget: linkedRun(source) };
+    return { ...group, recovery: faultPresentation(trigger, group.turn, locale),
+      view: foremanTurnPresentation(trigger, group.replies.at(-1), group.turn, locale), runTarget: linkedRun(source) };
   });
   const runningGroups = groups.filter(({ inboxId, recovery }) => !recovery && inboxId && runningIds.has(inboxId));
   const queuedGroups = groups.filter(({ turn, recovery }) => !recovery && turn?.status === "queued");
   const appendTargetLabel = snapshot.target
-    ? groups.find(({ inboxIds }) => inboxIds.includes(appendToInboxId ?? ""))?.view.title ?? "当前会话"
+    ? groups.find(({ inboxIds }) => inboxIds.includes(appendToInboxId ?? ""))?.view.title ?? tr(locale, "当前会话")
     : "";
   const cancelButton = (turn: ForemanTurn) => (turn.cancellable || turn.status === "paused") && (
     <button type="button" className="text-button" disabled={Boolean(cancelling)} onClick={() => void cancel(turn.id)}>
-      {cancelling === turn.id ? "取消中…" : "取消本轮"}
+      {cancelling === turn.id ? t(locale, "scheduledPatrolCancelling") : tr(locale, "取消本轮")}
     </button>
   );
   const pauseButton = (turn: ForemanTurn) => (turn.status === "queued" || turn.status === "claimed" || turn.status === "processing") && (
     <button type="button" className="text-button" disabled={Boolean(pausing || cancelling)} onClick={() => void pause(turn.id)}>
-      {pausing === turn.id ? "暂停中…" : "暂停会话"}
+      {pausing === turn.id ? tr(locale, "暂停中…") : tr(locale, "暂停会话")}
     </button>
   );
   const resumeButton = (turn: ForemanTurn) => turn.status === "paused" && (
     <button type="button" className="text-button" disabled={Boolean(pausing || cancelling)} onClick={() => void resume(turn.id)}>
-      {pausing === turn.id ? "继续中…" : "继续会话"}
+      {pausing === turn.id ? tr(locale, "继续中…") : tr(locale, "继续会话")}
     </button>
   );
   const continueButton = (turn: ForemanTurn, message: TalkMessage) => turn.status === "failed" && (
     <>
       <button type="button" className="text-button" disabled={Boolean(continuing || pausing || cancelling)} onClick={() => void continueSession(turn, message)}>
-        {continuing === turn.id ? "继续中…" : "继续会话"}
+        {continuing === turn.id ? tr(locale, "继续中…") : tr(locale, "继续会话")}
       </button>
       {continueError?.id === turn.id && <span className="talk-turn-action-error" role="alert">{continueError.message}</span>}
     </>
@@ -736,7 +738,7 @@ export function ForemanCopilotDock({
       setCopiedMessageId(id);
       window.setTimeout(() => setCopiedMessageId((current) => current === id ? undefined : current), 1_500);
     } catch {
-      setInlineMessage("复制失败，请重试");
+      setInlineMessage(tr(locale, "复制失败，请重试"));
     }
   };
   const retryCancelled = async (id: string) => {
@@ -749,29 +751,29 @@ export function ForemanCopilotDock({
         draft.update({ history: { foremanTurn: result.foremanTurn, message: result.message, messages: [result.message], retryAvailable: false } });
       }
     } catch (cause) {
-      setContinueError({ id, message: cause instanceof Error ? cause.message : "重试失败" });
+      setContinueError({ id, message: cause instanceof Error ? cause.message : tr(locale, "重试失败") });
     } finally {
       setContinuing(undefined);
     }
   };
 
   return (
-    <aside id="global-foreman-panel" className="foreman-panel" aria-label="厂长对话面板">
+    <aside id="global-foreman-panel" className="foreman-panel" aria-label={tr(locale, "厂长对话面板")}>
       <div className="foreman-context-bar">
-        <span className="foreman-context-machine">▱ 此计算机</span>
+        <span className="foreman-context-machine">{tr(locale, "▱ 此计算机")}</span>
         <span className="foreman-context-divider">/</span>
-        <span className="foreman-context-scope">{(scope?.business_system_id && workareaNames.get(scope.business_system_id)) || scopeTitle || "全局工厂"}</span>
+        <span className="foreman-context-scope">{(scope?.business_system_id && workareaNames.get(scope.business_system_id)) || scopeTitle || tr(locale, "全局工厂")}</span>
       </div>
       <div className="panel-head">
         <div>
-          <span className="eyebrow">FOREMAN COPILOT</span>
-          <h2>厂长</h2>
+          <span className="eyebrow">{tr(locale, "厂长副驾")}</span>
+          <h2>{tr(locale, "厂长")}</h2>
         </div>
         <div className="foreman-panel-head-actions">
           <button type="button" className="text-button foreman-history-toggle" aria-expanded={showHistory}
             aria-controls={showHistory ? "foreman-history" : undefined} disabled={startingNewSession || sending}
             onClick={() => setShowHistory(value => !value)}>
-            历史对话
+            {tr(locale, "历史对话")}
           </button>
           <button
             type="button"
@@ -779,9 +781,9 @@ export function ForemanCopilotDock({
             disabled={startingNewSession || sending || Boolean(continuing)}
             onClick={() => void startNewSession()}
           >
-            {startingNewSession ? "新建中…" : "新建会话"}
+            {startingNewSession ? tr(locale, "新建中…") : tr(locale, "新建会话")}
           </button>
-          <button className="icon-button" onClick={onClose} aria-label="关闭厂长对话">
+          <button className="icon-button" onClick={onClose} aria-label={tr(locale, "关闭厂长对话")}>
             ×
           </button>
         </div>
@@ -790,7 +792,7 @@ export function ForemanCopilotDock({
       <div className="foreman-harness">
         <div className="foreman-harness-info">
           <span>Harness CLI</span>
-          <strong>{foreman.configured ? `${foreman.runtime ?? "未选择"} · ${foreman.model ?? "默认"}` : "未配置"}</strong>
+          <strong>{foreman.configured ? `${foreman.runtime ?? tr(locale, "未选择")} · ${foreman.model ?? tr(locale, "默认")}` : tr(locale, "未配置")}</strong>
         </div>
         <div className="foreman-harness-actions">
           <span className={`connection-pill ${chatReady ? "good" : "warn"}`}>
@@ -798,7 +800,7 @@ export function ForemanCopilotDock({
             {chatStatus}
           </span>
           <button className="text-button" onClick={onConfigureForeman}>
-            {foreman.configured ? "编辑配置" : "配置厂长"}
+            {foreman.configured ? tr(locale, "编辑配置") : tr(locale, "配置厂长")}
           </button>
         </div>
       </div>
@@ -806,33 +808,33 @@ export function ForemanCopilotDock({
       {runtimeState === "blocked_environment" && (
         <div className="context-note foreman-runtime-state" role="status">
           <strong>
-            Foreman 环境阻塞
+            {tr(locale, "Foreman 环境阻塞")}
           </strong>
-          {runtimeReason && <small>{foremanReasonLabel(runtimeReason)}</small>}
+          {runtimeReason && <small>{foremanReasonLabel(runtimeReason, locale)}</small>}
         </div>
       )}
 
       {foreman.setup_required && !runtimeState && (
-        <div className="context-note foreman-setup-state" role="status">请先选择厂长使用的 Harness 和模型。</div>
+        <div className="context-note foreman-setup-state" role="status">{tr(locale, "请先选择厂长使用的 Harness 和模型。")}</div>
       )}
 
       {firstRequest && (
         <div className="foreman-resource">
           <div aria-live="polite">
-            <strong>项目资源待配置</strong>
+            <strong>{tr(locale, "项目资源待配置")}</strong>
             <small>
               {firstRequest.request?.project_name ?? firstRequest.request?.project_id} · {firstRequest.key}
             </small>
           </div>
           <button className="text-button" onClick={() => onOpenSecret(firstRequest)}>
-            查看 {pendingSecrets.length} 项
+            {tr(locale, "查看")} {itemCount(locale, pendingSecrets.length)}
           </button>
         </div>
       )}
 
       {showHistory && (
         <ForemanHistoryList selectedId={selectedId} recoveryRevision={recoveryRevision}
-          statusLabel={turn => foremanTurnStatus[turn.status]?.label ?? turn.status}
+          statusLabel={turn => foremanTurnStatusLabel(turn.status, locale)}
           onSelect={item => {
             draft.update({ history: item, target: undefined });
             setContinueError(undefined);
@@ -844,13 +846,13 @@ export function ForemanCopilotDock({
       {!showHistory && selected && (
         <div className="foreman-history-navigation">
           <button type="button" className="text-button" onClick={() => draft.update({ history: undefined, target: undefined })}>
-            ← 返回当前对话
+            {tr(locale, "← 返回当前对话")}
           </button>
         </div>
       )}
       {!showHistory && !selected && runningGroups.length > 0 && (
         <details className="foreman-running-sessions">
-          <summary>正在运行的会话 <span>{runningGroups.length}</span></summary>
+          <summary>{tr(locale, "正在运行的会话")} <span>{runningGroups.length}</span></summary>
           <ul>
             {runningGroups.map(({ key, inboxId, view }) => (
               <li key={key}><button type="button" onClick={() => inboxId && focusRunningGroup(inboxId)}>{view.title}</button></li>
@@ -861,20 +863,20 @@ export function ForemanCopilotDock({
 
       {!showHistory && !selected && queuedGroups.length > 0 && (
         <details className="foreman-running-sessions foreman-queued-sessions">
-          <summary>排队中的会话 <span>{queuedGroups.length}</span></summary>
+          <summary>{tr(locale, "排队中的会话")} <span>{queuedGroups.length}</span></summary>
           <ul>
             {queuedGroups.map(({ key, source, turn, view, runTarget }) => {
               const metadata = source?.metadata;
               const code = typeof metadata?.fault_code === "string" ? metadata.fault_code : undefined;
-              const at = timelineClock(turn?.queuedAt ?? source?.createdAt);
-              const context = [view.systemBody ? "系统" : "你", code && foremanReasonLabel(code),
-                typeof metadata?.fault_attempt === "number" && `第 ${metadata.fault_attempt} 次尝试`, at && `${at} 入队`].filter(Boolean).join(" · ");
+              const at = timelineClock(turn?.queuedAt ?? source?.createdAt, locale);
+              const context = [view.systemBody ? tr(locale, "系统") : tr(locale, "你"), code && foremanReasonLabel(code, locale),
+                typeof metadata?.fault_attempt === "number" && tr(locale, "第 {0} 次尝试", metadata.fault_attempt), at && tr(locale, "{0} 入队", at)].filter(Boolean).join(" · ");
               return <li key={key} data-inbox-id={turn?.id}>
                 <div className="queued-session-info">
                   <strong>{view.title}</strong>
                   <small title={code}>{context}</small>
                   {runTarget && <button type="button" className="text-button" title={runTarget.runId} onClick={() => onOpenRun(runTarget)}>
-                    运行 {runTarget.runId.slice(0, 8)}
+                    {tr(locale, "运行")} {runTarget.runId.slice(0, 8)}
                   </button>}
                 </div>
                 {turn && <>{pauseButton(turn)}{resumeButton(turn)}{cancelButton(turn)}</>}
@@ -899,7 +901,7 @@ export function ForemanCopilotDock({
             : [{ id: `timeline-${key}`, role: "foreman", body: "" } as TalkMessage];
           const replyTimelines = timelinesForReplies(messageItems, events);
           const active = turn && foremanTurnStatus[turn.status].rank < 2;
-          const status = recovery?.label ?? (turn && foremanTurnStatus[turn.status].label);
+          const status = recovery?.label ?? (turn && foremanTurnStatusLabel(turn.status, locale));
           const lastMessage = [...messageItems].reverse().find((item) => isForemanReply(item)) ?? [...messageItems].at(-1) ?? source;
           const historicalOrphan = lastMessage?.metadata?.historical_orphan === true || lastMessage?.metadata?.historicalOrphan === true;
           const plan = turnPlan?.body || turnPlan?.entries.length ? turnPlan : undefined;
@@ -935,15 +937,15 @@ export function ForemanCopilotDock({
             const questionId = typeof item.metadata?.foreman_question_id === "string" ? item.metadata.foreman_question_id : undefined;
             const questionCard = questionId ? cardsById.get(questionId) : undefined;
             const rawBody = String(item.body ?? "—");
-            const displayedBody = human && questionCard?.kind === "foreman_question" ? answerLabel(questionCard, rawBody) : rawBody;
+            const displayedBody = human && questionCard?.kind === "foreman_question" ? answerLabel(questionCard, rawBody, locale) : rawBody;
             const messageId = item.id ?? `${item.at}-${index}`;
             const messageTime = messageTimestamp(item, turn);
-            const messageTimeLabel = timelineClock(messageTime);
+            const messageTimeLabel = timelineClock(messageTime, locale);
             return (
               <Fragment key={messageId}>
                 {human && questionCard?.kind === "foreman_question" && (
                   <div className="talk-question-prompt">
-                    <span className="talk-role">{isProjectUploadCard(questionCard) ? "厂长请求" : "Foreman 问题"}</span>
+                    <span className="talk-role">{isProjectUploadCard(questionCard) ? tr(locale, "厂长请求") : tr(locale, "Foreman 问题")}</span>
                     <MarkdownRenderer source={questionCard.title || questionCard.summary} />
                     {questionCard.detail && <small>{questionCard.detail}</small>}
                   </div>
@@ -952,7 +954,7 @@ export function ForemanCopilotDock({
                   className={`talk-message ${human ? "human" : "agent"}${historicalOrphan ? " historical" : ""}`}
                   data-question-id={questionId}
                 >
-                <span className="talk-role">{human ? "你" : "Foreman"}</span>
+                <span className="talk-role">{human ? tr(locale, "你") : "Foreman"}</span>
                 {msgRefs.length > 0 && (
                   <div className="talk-attached-refs">
                     {msgRefs.map((ref, idx) => (
@@ -969,7 +971,7 @@ export function ForemanCopilotDock({
                     const rendered = <MarkdownRenderer source={body} />;
                     return collapsible ? (
                       <details className="talk-message-collapse" open>
-                        <summary>{`收起长消息`}</summary>
+                        <summary>{tr(locale, "收起长消息")}</summary>
                         {rendered}
                       </details>
                     ) : rendered;
@@ -978,8 +980,8 @@ export function ForemanCopilotDock({
                     id: `${item.id ?? index}:fallback`,
                     kind: "output" as const,
                     body,
-                    title: "Foreman 输出",
-                    status: "已输出",
+                    title: tr(locale, "Foreman 输出"),
+                    status: tr(locale, "已输出"),
                     at: item.createdAt ?? item.at ?? turn?.lastEventAt ?? turn?.startedAt ?? turn?.queuedAt,
                   };
                   const onlyEvent = timeline.length === 1 ? timeline[0] : undefined;
@@ -1002,23 +1004,23 @@ export function ForemanCopilotDock({
                             <div className="foreman-timeline-event foreman-timeline-output" key={event.id}>
                               {collapsible ? (
                                 <details className="talk-message-collapse" open={human}>
-                                  <summary>{human ? "收起长消息" : `展开完整回复 · ${eventBody.length} 字`}</summary>
+                                  <summary>{human ? tr(locale, "收起长消息") : tr(locale, "展开完整回复 · {0} 字", eventBody.length)}</summary>
                                   {rendered}
                                 </details>
                               ) : rendered}
                               <div className="talk-message-actions foreman-output-actions">
-                                {timelineClock(event.at) && <time dateTime={event.at}>{timelineClock(event.at)}</time>}
+                                {timelineClock(event.at, locale) && <time dateTime={event.at}>{timelineClock(event.at, locale)}</time>}
                                 <button type="button" className="talk-message-copy" onClick={() => void copyMessage(`output:${event.id}`, eventBody)}>
-                                  <span aria-hidden="true">▣</span>{copiedMessageId === `output:${event.id}` ? "已复制" : "复制"}
+                                  <span aria-hidden="true">▣</span>{copiedMessageId === `output:${event.id}` ? tr(locale, "已复制") : tr(locale, "复制")}
                                 </button>
                               </div>
                             </div>
                           );
                         }
-                        const label = timelineGroup.some(({ kind }) => kind === "mailbox") ? "操作记录" : "工具调用";
+                        const label = timelineGroup.some(({ kind }) => kind === "mailbox") ? tr(locale, "操作记录") : t(locale, "traceCall");
                         return (
                           <details className="foreman-timeline-traces" key={event.id} open={Boolean(group.inboxIds.some((id) => id === respondingInboxId))}>
-                            <summary>{label} · {timelineGroup.length} 项</summary>
+                            <summary>{label} · {itemCount(locale, timelineGroup.length)}</summary>
                             <div className="foreman-timeline-trace-items">
                               {timelineGroup.map((trace) => trace.kind !== "output" && <ForemanTrace trace={trace} locale={locale} key={trace.id} />)}
                             </div>
@@ -1031,7 +1033,7 @@ export function ForemanCopilotDock({
                 {human && <div className="talk-message-actions">
                   {messageTimeLabel && <time dateTime={messageTime}>{messageTimeLabel}</time>}
                   <button type="button" className="talk-message-copy" onClick={() => void copyMessage(messageId, displayedBody)}>
-                    <span aria-hidden="true">▣</span>{copiedMessageId === messageId ? "已复制" : "复制"}
+                    <span aria-hidden="true">▣</span>{copiedMessageId === messageId ? tr(locale, "已复制") : tr(locale, "复制")}
                   </button>
                 </div>}
                 </div>
@@ -1047,16 +1049,16 @@ export function ForemanCopilotDock({
               </header>
               {recovery && <div className="talk-turn-footer" data-recovery={recovery.phase}>
                 <span role="status">{recovery.progress}</span>
-                {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
+                {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>{tr(locale, "查看关联运行")}</button>}
                 {!forceOpen && <button type="button" className="text-button" aria-expanded={showRecord}
                   onClick={() => setExpandedFaults(previous => ({ ...previous, [key]: !showRecord }))}>
-                  {showRecord ? "收起处理记录" : "查看处理记录"}
+                  {showRecord ? tr(locale, "收起处理记录") : tr(locale, "查看处理记录")}
                 </button>}
               </div>}
               {showRecord && <>
               {view.systemBody && (
                 <div className="talk-message system">
-                  <span className="talk-role">系统</span>
+                  <span className="talk-role">{tr(locale, "系统")}</span>
                   <p>{view.systemBody}</p>
                 </div>
               )}
@@ -1070,20 +1072,20 @@ export function ForemanCopilotDock({
               {plan && messageItems.length === 0 && renderPlanCard()}
               {pendingUpload && (
                 <div className="talk-question-prompt">
-                  <span className="talk-role">厂长请求</span>
+                  <span className="talk-role">{tr(locale, "厂长请求")}</span>
                   <MarkdownRenderer source={pendingUpload.summary} />
-                  <button type="button" className="secondary-button" onClick={() => onOpenCard(pendingUpload.id)}>上传本地项目</button>
+                  <button type="button" className="secondary-button" onClick={() => onOpenCard(pendingUpload.id)}>{tr(locale, "上传本地项目")}</button>
                 </div>
               )}
               {lastMessage && (
                 <footer className="talk-turn-footer">
-                  {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : pendingUpload ? "等待上传" : turn ? turnStatusLine(turn, lastMessage, group) : statusLabel(lastMessage.state, locale, "")}
-                  {runTarget && !recovery && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
+                  {historicalOrphan ? tr(locale, "历史孤立记录 · 不参与当前业务") : pendingUpload ? tr(locale, "等待上传") : turn ? turnStatusLine(turn, lastMessage, group) : statusLabel(lastMessage.state, locale, "")}
+                  {runTarget && !recovery && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>{tr(locale, "查看关联运行")}</button>}
                   {turn && !selected && appendButton(turn)}
                   {turn?.status === "cancelled" && selected && <>
                     {selected.retryAvailable
                       ? <button type="button" className="text-button" disabled={Boolean(continuing)}
-                          onClick={() => void retryCancelled(turn.id)}>{continuing ? "重试中…" : "重试"}</button>
+                          onClick={() => void retryCancelled(turn.id)}>{continuing ? tr(locale, "重试中…") : t(locale, "recycleRetry")}</button>
                       : selected.retryReason}
                     {continueError?.id === turn.id && <span className="talk-turn-action-error" role="alert">{continueError.message}</span>}
                   </>}
@@ -1117,20 +1119,20 @@ export function ForemanCopilotDock({
         <div className="talk-composer-shell">
           {snapshot.target && (
             <div className="composer-append-state" role="status" aria-live="polite">
-              <span>附加会话：<strong>{appendTargetLabel}</strong></span>
-              <button type="button" onClick={() => setAppendToInboxId(undefined)} aria-label="取消附加会话">
-                取消附加
+              <span>{tr(locale, "附加会话：")}<strong>{appendTargetLabel}</strong></span>
+              <button type="button" onClick={() => setAppendToInboxId(undefined)} aria-label={tr(locale, "取消附加会话")}>
+                {tr(locale, "取消附加")}
               </button>
             </div>
           )}
           {attachments.length > 0 && (
-            <div className="composer-file-list" aria-label="待上传附件">
+            <div className="composer-file-list" aria-label={tr(locale, "待上传附件")}>
               {attachments.map((file) => (
                 <span className="composer-file-chip" key={`${file.name}:${file.size}:${file.lastModified}`}>
                   <span title={file.name}>{file.name}</span>
                   <button
                     type="button"
-                    aria-label={`移除附件 ${file.name}`}
+                    aria-label={tr(locale, "移除附件 {0}", file.name)}
                     onClick={() => draft.update({ attachments: attachments.filter(item => item !== file) })}
                   >
                     ×
@@ -1146,7 +1148,7 @@ export function ForemanCopilotDock({
               disabled={!chatReady || historyCancelled}
               onChange={(event) => handleTextChange(event.target.value)}
               onKeyDown={handleInputKeyDown}
-              placeholder={historyCancelled ? "会话已取消" : chatReady ? (appendToInboxId ? "补充当前会话的信息" : "和 Foreman 一起工作") : "先配置厂长 Harness"}
+              placeholder={historyCancelled ? tr(locale, "会话已取消") : chatReady ? (appendToInboxId ? tr(locale, "补充当前会话的信息") : tr(locale, "和 Foreman 一起工作")) : tr(locale, "先配置厂长 Harness")}
               rows={3}
             />
             {mentionQuery !== null && <MentionPicker locale={locale} query={mentionQuery} scope={scope} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => draft.update({ input: { text, mentionQuery: null } })} />}
@@ -1155,8 +1157,8 @@ export function ForemanCopilotDock({
             <button
               type="button"
               className="composer-add-button"
-              aria-label="上传文件或图片"
-              title="上传文件或图片"
+              aria-label={tr(locale, "上传文件或图片")}
+              title={tr(locale, "上传文件或图片")}
               disabled={!chatReady}
               onClick={() => attachmentInputRef.current?.click()}
             >
@@ -1181,8 +1183,8 @@ export function ForemanCopilotDock({
                 </button>
                 {composerMenu === "permission" && (
                   <div className="composer-settings-menu permission-menu">
-                    {foreman.runtime_provider !== "local" && <button type="button" className={executionMode === "trusted_container" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "trusted_container" })}>可信容器</button>}
-                    <button type="button" className={executionMode === "native_host" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "native_host" })}>本机 Harness</button>
+                    {foreman.runtime_provider !== "local" && <button type="button" className={executionMode === "trusted_container" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "trusted_container" })}>{tr(locale, "可信容器")}</button>}
+                    <button type="button" className={executionMode === "native_host" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "native_host" })}>{tr(locale, "本机 Harness")}</button>
                   </div>
                 )}
               </div>
@@ -1202,7 +1204,7 @@ export function ForemanCopilotDock({
                 </button>
                 {composerMenu === "harness" && (
                   <div className="composer-settings-menu harness-menu">
-                    <div className="composer-settings-heading">已启用 Harness</div>
+                    <div className="composer-settings-heading">{tr(locale, "已启用 Harness")}</div>
                     {harnessOptions.length ? harnessOptions.map((item) => (
                       <button type="button" className={profile?.runtime === item.id ? "is-selected" : ""} key={item.id}
                         onClick={() => {
@@ -1212,38 +1214,38 @@ export function ForemanCopilotDock({
                         <strong>{item.name}</strong>
                         <small>{item.id}</small>
                       </button>
-                    )) : <span className="composer-settings-empty">没有启用的 Foreman Harness</span>}
+                    )) : <span className="composer-settings-empty">{tr(locale, "没有启用的 Foreman Harness")}</span>}
                   </div>
                 )}
               </div>
               <div className="composer-setting composer-model">
                 <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "model" ? null : "model")} disabled={inlineSaving}>
-                  <strong>{foreman.model ?? profile?.model ?? "默认模型"}</strong>
+                  <strong>{foreman.model ?? profile?.model ?? t(locale, "harnessDefaultModel")}</strong>
                 </button>
                 {composerMenu === "model" && (
                   <div className="composer-settings-menu model-menu">
-                    <div className="composer-settings-heading">已同步模型</div>
+                    <div className="composer-settings-heading">{tr(locale, "已同步模型")}</div>
                     {modelOptions.length ? modelOptions.map((item) => (
                       <button type="button" className={(foreman.model ?? profile?.model) === item.id ? "is-selected" : ""} key={item.id} onClick={() => void updateInline({ model: item.id })}>
                         <strong>{item.displayName ?? item.id}</strong>
                         <small>{item.id}</small>
                       </button>
-                    )) : <span className="composer-settings-empty">请先在 Harness 配置中同步模型</span>}
+                    )) : <span className="composer-settings-empty">{tr(locale, "请先在 Harness 配置中同步模型")}</span>}
                   </div>
                 )}
               </div>
               {Boolean(thinkingOptions?.length) && <div className="composer-setting composer-thinking">
-                <button type="button" className="composer-setting-button composer-thinking-button" onClick={() => setComposerMenu(composerMenu === "thinking" ? null : "thinking")} disabled={inlineSaving}>{thinkingLabel(thinkingEffort)}</button>
+                <button type="button" className="composer-setting-button composer-thinking-button" onClick={() => setComposerMenu(composerMenu === "thinking" ? null : "thinking")} disabled={inlineSaving}>{thinkingLabel(thinkingEffort, locale)}</button>
                 {composerMenu === "thinking" && (
                   <div className="composer-settings-menu thinking-menu">
                     {["", ...(thinkingOptions ?? [])].map((item) => (
-                      <button type="button" className={thinkingEffort === item ? "is-selected" : ""} key={item} onClick={() => void updateInline({ thinking_effort: item })}>{thinkingLabel(item)}</button>
+                      <button type="button" className={thinkingEffort === item ? "is-selected" : ""} key={item} onClick={() => void updateInline({ thinking_effort: item })}>{thinkingLabel(item, locale)}</button>
                     ))}
                   </div>
                 )}
               </div>}
             </div>
-            <button className="composer-submit" type="submit" disabled={!canSubmit} aria-label="发送给 Foreman">
+            <button className="composer-submit" type="submit" disabled={!canSubmit} aria-label={tr(locale, "发送给 Foreman")}>
               {sending ? "…" : "↑"}
             </button>
           </div>

@@ -1,3 +1,6 @@
+import { byLocale, constitutionText, itemCount, tr } from "./translations";
+import { actionMessages } from "./action-messages";
+import { documentLocale, useLocale } from "./locale";
 import { thinkingLabel, useThinkingOptions } from "./useThinkingOptions";
 import { containerNetwork, harnessChanged, harnessDraft, visibleVerification, type HarnessForm } from "./harness-settings";
 import { pendingActions } from "../../backend/src/pending-actions";
@@ -126,7 +129,9 @@ import type {
   ThemeMode,
   WorkareaDeletionScope,
 } from "./types";
-import { t, translateDom, type Locale, type TranslationKey } from "./i18n";
+import { t, formatMessage, type Locale, type TranslationKey } from "./i18n";
+import { LocaleContext } from "./locale";
+import { isLocale } from "../../shared/locales";
 import { improvementDecisionLabel, runTriggerLabel, statusLabel } from "./status-labels";
 import catBrand from "./assets/cat-brand.png";
 
@@ -185,9 +190,9 @@ function semanticEntries(value: Record<string, unknown> | undefined): Array<[str
     .map(([key, item]) => [key.replaceAll("_", " "), display(item)]);
 }
 
-function workareaActivity(metadata: GraphNode["metadata"]): string {
-  const active = `${display(metadata?.active, "—")} 个运行中工位`;
-  return typeof metadata?.project_count === "number" ? `${active} · ${metadata.project_count} 个关联项目` : active;
+function workareaActivity(metadata: GraphNode["metadata"], locale = documentLocale()): string {
+  const active = tr(locale, "{0} 个运行中工位", display(metadata?.active, "—"));
+  return typeof metadata?.project_count === "number" ? tr(locale, "{0} · {1} 个关联项目", active, metadata.project_count) : active;
 }
 
 function runningWorkstationCount(node: GraphNode): number {
@@ -288,6 +293,7 @@ function makeFlowEdges(graph: Graph, locale: Locale, openLink: (id: string) => v
 }
 
 function GraphNodeCard({ data, selected }: NodeProps<FlowNode>): ReactElement {
+  const locale = useLocale();
   const node = data.source;
   if (node.production) return (
     <div className={`production-card production-${node.type} ${selected ? "is-selected" : ""}`}>
@@ -297,13 +303,13 @@ function GraphNodeCard({ data, selected }: NodeProps<FlowNode>): ReactElement {
     </div>
   );
   const metadata = node.metadata ?? {};
-  const kindLabel = node.type === "workarea" ? "生产单元" : node.type === "operator" ? "Operator" : "Machine";
+  const kindLabel = node.type === "workarea" ? tr(locale, "生产单元") : node.type === "operator" ? "Operator" : "Machine";
   const secondary =
     node.type === "operator"
-      ? display(metadata.project, "职责由 Operator 管理")
+      ? display(metadata.project, tr(locale, "职责由 Operator 管理"))
       : node.type === "machine"
-        ? display(metadata.project, "开源项目待识别")
-        : display(metadata.brief, "由现有产线聚合");
+        ? display(metadata.project, tr(locale, "开源项目待识别"))
+        : display(metadata.brief, tr(locale, "由现有产线聚合"));
   const effectiveHarness = node.operatorBinding?.harnessRuntime ?? metadata.harness;
   const effectiveModel = node.operatorBinding?.effectiveModel ?? node.operatorBinding?.model ?? metadata.model;
   return (
@@ -321,12 +327,12 @@ function GraphNodeCard({ data, selected }: NodeProps<FlowNode>): ReactElement {
       <div className="node-meta">
         {node.type === "operator" && (
           <span>
-            {display(effectiveHarness, "Harness 待选择")}
+            {display(effectiveHarness, tr(locale, "Harness 待选择"))}
             {effectiveModel ? ` · ${display(effectiveModel)}` : ""}
           </span>
         )}
-        {node.type === "machine" && <span>{display(metadata.repo, projectSourceKindLabel(display(metadata.source_kind, "项目来源待识别")))}</span>}
-        {node.type === "workarea" && <span>{workareaActivity(metadata)}</span>}
+        {node.type === "machine" && <span>{display(metadata.repo, projectSourceKindLabel(display(metadata.source_kind, tr(locale, "项目来源待识别")), locale))}</span>}
+        {node.type === "workarea" && <span>{workareaActivity(metadata, locale)}</span>}
       </div>
       <Handle type="source" position={Position.Right} className="flow-handle" />
     </div>
@@ -372,7 +378,7 @@ function Sidebar({
 }): ReactElement {
   return (
     <aside id="main-navigation" className={`sidebar sidebar-${dock} ${open ? "is-open" : ""} ${docking ? "is-docking" : ""}`}
-      aria-label="主导航" inert={!open} onKeyDown={event => {
+      aria-label={tr(locale, "主导航")} inert={!open} onKeyDown={event => {
         if (event.key === "Escape") {
           event.preventDefault();
           onClose();
@@ -384,7 +390,7 @@ function Sidebar({
           <strong>MAO</strong>
           <small>machine agent org</small>
         </div>
-        <button className="icon-button" onClick={onClose} aria-label="关闭侧边栏">
+        <button className="icon-button" onClick={onClose} aria-label={tr(locale, "关闭侧边栏")}>
           ×
         </button>
       </div>
@@ -408,13 +414,14 @@ function Sidebar({
       <div className="sidebar-foot">
         <span className={`status-dot ${statusTone(connection)}`} />
         <span>{statusLabel(connection, locale)}</span>
-        <span className="mono">{locale === "en-US" ? "LOCAL" : "本机"}</span>
+        <span className="mono">{t(locale, "runtimeLocal")}</span>
       </div>
     </aside>
   );
 }
 
 function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOpen, onToggleTheme, onToggleForeman }: { openBrowser?:()=>void; browserActive:boolean; theme: ThemeMode; pendingCount: number; foremanOpen: boolean; onToggleTheme: () => void; onToggleForeman: () => void }): ReactElement {
+  const locale = useLocale();
   const [scrolled, setScrolled] = useState(() => window.scrollY > 0);
   useEffect(() => {
     const syncScroll = () => setScrolled(window.scrollY > 0);
@@ -426,14 +433,14 @@ function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOp
     {scrolled && (
       <div className="top-bar-wordmark"><span className="top-bar-initials">MAO</span></div>
     )}
-    <div className="top-actions" role="group" aria-label="全局操作">
+    <div className="top-actions" role="group" aria-label={tr(locale, "全局操作")}>
       {openBrowser && (
         <button type="button" className={`top-action-icon top-action-browser ${browserActive ? "active" : ""}`}
-          aria-label="打开浏览器工作台" title="浏览器工作台" onClick={openBrowser}>
+          aria-label={tr(locale, "打开浏览器工作台")} title={tr(locale, "浏览器工作台")} onClick={openBrowser}>
           <MonitorIcon />
         </button>
       )}
-      <button type="button" className={`top-action-icon ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman} aria-label="打开厂长副驾" title="打开厂长副驾（Ctrl+J）">
+      <button type="button" className={`top-action-icon ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman} aria-label={tr(locale, "打开厂长副驾")} title={tr(locale, "打开厂长副驾（Ctrl+J）")}>
         <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
           strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
           <path d="M12 3v4M10 3h4M4 12H2v4h2m16-4h2v4h-2" />
@@ -442,7 +449,7 @@ function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOp
         </svg>
         {pendingCount > 0 && <em>{pendingCount}</em>}
       </button>
-      <button type="button" className="top-action-icon" onClick={onToggleTheme} aria-label="切换主题" title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}>
+      <button type="button" className="top-action-icon" onClick={onToggleTheme} aria-label={tr(locale, "切换主题")} title={theme === "dark" ? tr(locale, "切换浅色主题") : tr(locale, "切换深色主题")}>
         <span className="top-action-symbol">{theme === "dark" ? "☼" : "☾"}</span>
       </button>
     </div>
@@ -470,6 +477,7 @@ function MaoButton({
   onToggle: () => void;
   onDock: (dock: "left" | "right", top: number) => void;
 }): ReactElement {
+  const locale = useLocale();
   const pointer = useRef<{ startX: number; startY: number; top: number; moved: boolean } | null>(null);
   const suppressClick = useRef(false);
   const [dragging, setDragging] = useState(false);
@@ -520,10 +528,10 @@ function MaoButton({
       aria-grabbed={dragging}
       data-dock-preview={dragging ? previewDock : undefined}
       onContextMenu={(event) => event.preventDefault()}
-      aria-label="打开 MAO 侧边栏"
+      aria-label={tr(locale, "打开 MAO 侧边栏")}
       aria-controls="main-navigation"
       aria-expanded={false}
-      title="打开 MAO 侧边栏"
+      title={tr(locale, "打开 MAO 侧边栏")}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -550,13 +558,14 @@ function MaoButton({
 }
 
 function ErrorBanner({ message, onDismiss }: { message: string; onDismiss: () => void }): ReactElement {
+  const locale = useLocale();
   return (
     <div className="error-banner">
       <span className="signal bad" aria-hidden="true" />
       <div className="error-banner-message" role="alert">
-        <strong>本地服务异常</strong>{" "}{message}
+        <strong>{tr(locale, "本地服务异常")}</strong>{" "}{message}
       </div>
-      <button className="error-banner-close" type="button" aria-label="关闭警告" onClick={onDismiss}>
+      <button className="error-banner-close" type="button" aria-label={tr(locale, "关闭警告")} onClick={onDismiss}>
         ×
       </button>
     </div>
@@ -619,20 +628,21 @@ function HumanActionCardsPanel({
     <section className="panel human-actions-panel">
       <div className="panel-head">
         <div>
-          <span className="eyebrow">PASSIVE ACTION INBOX</span>
-          <h2>待处理事项</h2>
+          <span className="eyebrow">{tr(locale, "事项收件箱")}</span>
+          <h2>{tr(locale, "待处理事项")}</h2>
         </div>
-        <span className="count-badge">{count} 项</span>
+        <span className="count-badge">{itemCount(locale, count)}</span>
       </div>
       {(active.length > 0 || standaloneSecrets.length > 0) && (
         <div className="human-actions-list human-actions-summary-list">
-          {active.map((card) => (
-            <button type="button" className="human-action-summary" key={card.id} onClick={() => onOpenCard(card.id)}>
-              <span className={`status-badge ${card.priority === "blocking" ? "bad" : "warn"}`}>{card.priority === "blocking" ? "阻塞" : "待处理"}</span>
-              <div><strong>{isProjectUploadCard(card) ? "上传本地项目" : card.title}</strong><small>{card.summary}</small></div>
+          {active.map((card) => {
+            const { title, summary } = actionMessages(card, locale);
+            return <button type="button" className="human-action-summary" key={card.id} onClick={() => onOpenCard(card.id)}>
+              <span className={`status-badge ${card.priority === "blocking" ? "bad" : "warn"}`}>{card.priority === "blocking" ? tr(locale, "阻塞") : t(locale, "foremanPlanPending")}</span>
+              <div><strong>{isProjectUploadCard(card) ? tr(locale, "上传本地项目") : title}</strong><small>{summary}</small></div>
               <span className="chevron">›</span>
-            </button>
-          ))}
+            </button>;
+          })}
           {standaloneSecrets.map((sec) => (
             <PassiveSecretRequestCard key={sec.id} secret={sec} onSaved={onChanged} onAskForeman={onAskForeman} />
           ))}
@@ -640,7 +650,7 @@ function HumanActionCardsPanel({
       )}
       {history.length > 0 && (
         <details className="human-actions-history">
-          <summary>最近已处理事项（{history.length} 项）</summary>
+          <summary>{tr(locale, "最近已处理事项（{0} 项）", history.length)}</summary>
           <div className="human-actions-history-list">
             {history.map((card) => (
               <PassiveActionCard
@@ -708,14 +718,14 @@ function Dashboard({
     <section className="page dashboard-page">
       <div className="page-heading">
         <div>
-          <span className="eyebrow">FACTORY OVERVIEW</span>
-          <h1>看板</h1>
-          <p>工厂由 Foreman 驱动，人管理边界和方向。默认只呈现核心运行态势，任何细节均可按需展开或引用给厂长。</p>
+          <span className="eyebrow">{t(locale, "dashboardHint")}</span>
+          <h1>{t(locale, "navDashboard")}</h1>
+          <p>{tr(locale, "工厂由 Foreman 驱动，人管理边界和方向。默认只呈现核心运行态势，任何细节均可按需展开或引用给厂长。")}</p>
         </div>
         <div className="compose-actions">
           {bootstrap.businessPackages?.import && (
             <button className="secondary-button" onClick={onImportPackage}>
-              导入业务包
+              {tr(locale, "导入业务包")}
             </button>
           )}
           <ConnectionState state={bootstrap.connection.state} message={bootstrap.connection.message} locale={locale} />
@@ -725,15 +735,15 @@ function Dashboard({
       {!bootstrap.foreman.configured && (
         <div className="setup-banner">
           <div>
-            <strong>先配置厂长 Harness</strong>
-            <span>Foreman 是本项目的自治入口，缺少配置时会主动提出后续依赖。</span>
+            <strong>{tr(locale, "先配置厂长 Harness")}</strong>
+            <span>{tr(locale, "Foreman 是本项目的自治入口，缺少配置时会主动提出后续依赖。")}</span>
           </div>
           <div className="compose-actions">
             <button className="primary-button" onClick={onForemanConfig}>
-              进入编排配置
+              {tr(locale, "进入编排配置")}
             </button>
             <button className="secondary-button" onClick={() => onOpenSettings("harness")}>
-              底层保险箱直配
+              {tr(locale, "底层保险箱直配")}
             </button>
           </div>
         </div>
@@ -752,43 +762,43 @@ function Dashboard({
 
       <div className="metric-grid">
         <MetricActionCard
-          label="当前运行"
+          label={tr(locale, "当前运行")}
           value={runningWorkstations}
-          note={runningWorkstations ? "运行中的工位" : "当前无运行"}
+          note={runningWorkstations ? tr(locale, "运行中的工位") : tr(locale, "当前无运行")}
           tone={runningWorkstations ? "running" : "blue"}
           onClick={onOpenRunning}
         />
-        <MetricActionCard label="完成运行" value={completed ?? "待观测"} note="已完成的业务运行" tone="blue" onClick={onOpenCompleted} />
-        <MetricActionCard label="生产单元" value={bootstrap.dashboard?.workareas ?? factory.nodes.length} note="查看工厂编排" tone="violet" onClick={onOpenWorkareas} />
+        <MetricActionCard label={tr(locale, "完成运行")} value={completed ?? tr(locale, "待观测")} note={tr(locale, "已完成的业务运行")} tone="blue" onClick={onOpenCompleted} />
+        <MetricActionCard label={tr(locale, "生产单元")} value={bootstrap.dashboard?.workareas ?? factory.nodes.length} note={tr(locale, "查看工厂编排")} tone="violet" onClick={onOpenWorkareas} />
         <MetricActionCard
-          label="异常"
-          value={exceptions ?? "待观测"}
-          note={status.alerts ? "当前告警" : runs ? "失败的业务运行" : "等待异常汇总"}
+          label={t(locale, "logsException")}
+          value={exceptions ?? tr(locale, "待观测")}
+          note={status.alerts ? tr(locale, "当前告警") : runs ? tr(locale, "失败的业务运行") : tr(locale, "等待异常汇总")}
           tone={exceptions === undefined ? "blue" : exceptions ? "bad" : "good"}
           onClick={onOpenLogs}
         />
         {secrets.length
-          ? <MetricActionCard label="项目资源" value={`${configuredSecrets}/${secrets.length}`} note="查看项目资源请求" tone="violet" onClick={onSecrets} />
-          : <MetricCard label="项目资源" value="0" note="暂无资源请求" tone="violet" />}
+          ? <MetricActionCard label={tr(locale, "项目资源")} value={`${configuredSecrets}/${secrets.length}`} note={tr(locale, "查看项目资源请求")} tone="violet" onClick={onSecrets} />
+          : <MetricCard label={tr(locale, "项目资源")} value="0" note={tr(locale, "暂无资源请求")} tone="violet" />}
       </div>
 
       <div className="dashboard-columns">
         <section className="panel overview-panel">
           <div className="panel-head">
             <div>
-              <span className="eyebrow">WORKAREAS</span>
+              <span className="eyebrow">{tr(locale, "生产单元")}</span>
               <div className="inline-reference-title">
                 <AskForemanButton
                   compact
-                  title="引用全部生产单元向厂长提问"
-                  reference={{ kind: "workarea", id: "factory:workareas", label: "全部生产单元", summary: `${factory.nodes.length} 个生产单元` }}
+                  title={tr(locale, "引用全部生产单元向厂长提问")}
+                  reference={{ kind: "workarea", id: "factory:workareas", label: tr(locale, "全部生产单元"), summary: tr(locale, "{0} 个生产单元", factory.nodes.length) }}
                   onAsk={onAskForeman}
                 />
-                <h2>生产单元</h2>
+                <h2>{tr(locale, "生产单元")}</h2>
               </div>
             </div>
             <div className="compose-actions">
-              <button className="text-button" onClick={onCompose}>打开编排 <span>→</span></button>
+              <button className="text-button" onClick={onCompose}>{tr(locale, "打开编排")} <span>→</span></button>
             </div>
           </div>
           {factory.nodes.length ? (
@@ -801,7 +811,7 @@ function Dashboard({
                       kind: "workarea",
                       id: node.id,
                       label: node.label,
-                      summary: `状态 ${statusLabel(node.status, locale)}`,
+                      summary: tr(locale, "状态 {0}", statusLabel(node.status, locale)),
                       businessSystemId: node.id,
                     }}
                     onAsk={onAskForeman}
@@ -810,8 +820,8 @@ function Dashboard({
                     <span className={`status-ring ${statusTone(node.status)}`} />
                     <span className="row-main">
                       <strong>{node.label}</strong>
-                      <small>{display(node.metadata?.brief ?? node.metadata?.description, "现有产线聚合")}</small>
-                      <small>{workareaActivity(node.metadata)}</small>
+                      <small>{display(node.metadata?.brief ?? node.metadata?.description, tr(locale, "现有产线聚合"))}</small>
+                      <small>{workareaActivity(node.metadata, locale)}</small>
                     </span>
                     <span className={`row-state ${statusTone(node.status)}`}>{statusLabel(node.status, locale)}</span>
                     <span className="chevron">›</span>
@@ -820,39 +830,39 @@ function Dashboard({
               ))}
             </div>
           ) : (
-            <EmptyState text="当前 Registry 没有可展示的生产单元。" />
+            <EmptyState text={tr(locale, "当前 Registry 没有可展示的生产单元。")} />
           )}
         </section>
 
-        <button type="button" className="panel constitution-panel" onClick={onConstitution} aria-label="修改宪法">
-          <strong className="constitution-title">宪法</strong>
-          <span className="constitution-text">{bootstrap.constitution.naturalText || basicConstitutionText}</span>
+        <button type="button" className="panel constitution-panel" onClick={onConstitution} aria-label={tr(locale, "修改宪法")}>
+          <strong className="constitution-title">{tr(locale, "宪法")}</strong>
+          <span className="constitution-text">{constitutionText(locale, bootstrap.constitution.source_kind, bootstrap.constitution.naturalText)}</span>
         </button>
       </div>
 
       <section className="panel recent-panel">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">RECENT ACTIVITY</span>
+            <span className="eyebrow">{tr(locale, "近期活动")}</span>
               <div className="inline-reference-title">
                 <AskForemanButton
                   compact
-                  title="引用最近活动向厂长提问"
-                  reference={{ kind: "setting", id: "factory:recent-activity", label: "最近活动", summary: `${bootstrap.logs.length} 条日志，${bootstrap.assetTotal ?? bootstrap.assets.length} 项资产` }}
+                  title={tr(locale, "引用最近活动向厂长提问")}
+                  reference={{ kind: "setting", id: "factory:recent-activity", label: tr(locale, "最近活动"), summary: tr(locale, "{0} 条日志，{1} 项资产", bootstrap.logs.length, bootstrap.assetTotal ?? bootstrap.assets.length) }}
                   onAsk={onAskForeman}
                 />
-                <h2>最近运行</h2>
+                <h2>{tr(locale, "最近运行")}</h2>
               </div>
           </div>
           <div className="compose-actions">
-            <button className="text-button" onClick={onCompose}>进入编排</button>
+            <button className="text-button" onClick={onCompose}>{tr(locale, "进入编排")}</button>
           </div>
         </div>
         <div className="recent-strip">
-          <SummaryItem label="最近日志" value={`${bootstrap.logs.length} 条`} />
-          <SummaryItem label="资产" value={`${bootstrap.assetTotal ?? bootstrap.assets.length} 项`} />
-          <SummaryItem label="Foreman" value={bootstrap.foreman.configured ? "可用" : "待配置"} />
-          <SummaryItem label="宪法" value={bootstrap.constitution.recent_change?.kind === "constitution.updated" ? "自定义宪法" : "基本宪法"} />
+          <SummaryItem label={tr(locale, "最近日志")} value={tr(locale, "{0} 条", bootstrap.logs.length)} />
+          <SummaryItem label={t(locale, "navAssets")} value={tr(locale, "{0} 项", bootstrap.assetTotal ?? bootstrap.assets.length)} />
+          <SummaryItem label="Foreman" value={bootstrap.foreman.configured ? tr(locale, "可用") : tr(locale, "待配置")} />
+          <SummaryItem label={tr(locale, "宪法")} value={bootstrap.constitution.recent_change?.kind === "constitution.updated" ? tr(locale, "自定义宪法") : tr(locale, "基本宪法")} />
         </div>
       </section>
     </section>
@@ -887,7 +897,7 @@ function CanvasView({
   editor,
   factoryRunFilter = "all",
   visibleNodeIds,
-  emptyText = "没有可展示的产线结构",
+  emptyText = tr(locale, "没有可展示的产线结构"),
   loadingLabel,
 }: {
   graph: Graph;
@@ -965,18 +975,18 @@ function CanvasView({
       <div className="canvas-tools">
         {editor && (
           <button type="button" onClick={editor.onReturn}>
-            返回编排版本
+            {tr(locale, "返回编排版本")}
           </button>
         )}
         <span className="zoom-readout">{Math.round((filtered ? filteredZoom : saved.viewport?.zoom ?? 1) * 100)}%</span>
-        <button onClick={() => flow?.zoomOut()} aria-label="缩小">
+        <button onClick={() => flow?.zoomOut()} aria-label={tr(locale, "缩小")}>
           −
         </button>
-        <button onClick={() => flow?.zoomIn()} aria-label="放大">
+        <button onClick={() => flow?.zoomIn()} aria-label={tr(locale, "放大")}>
           ＋
         </button>
-        <button onClick={() => flow?.fitView({ padding: 0.2 })} aria-label="适应画布">
-          适应
+        <button onClick={() => flow?.fitView({ padding: 0.2 })} aria-label={tr(locale, "适应画布")}>
+          {tr(locale, "适应")}
         </button>
       </div>
       {editor?.error && (
@@ -1034,17 +1044,17 @@ function CanvasView({
       <div className="canvas-legend">
         <span>
           <i className="legend-dot good" />
-          运行状态
+          {tr(locale, "运行状态")}
         </span>
         <span>
           <i className="legend-line" />
-          物料流转
+          {tr(locale, "物料流转")}
         </span>
         <span>
-          {graph.metadata?.productionView ? <><i className="legend-line binding" />主 Machine 绑定</> : <><i className="legend-line condition" />条件表达</>}
+          {graph.metadata?.productionView ? <><i className="legend-line binding" />{tr(locale, "主 Machine 绑定")}</> : <><i className="legend-line condition" />{tr(locale, "条件表达")}</>}
         </span>
         {graph.scope === "factory" && graph.edges.some((edge) => edge.metadata?.factory_link === true) && (
-          <span><i className="legend-line factory-trigger" />完成后启动</span>
+          <span><i className="legend-line factory-trigger" />{tr(locale, "完成后启动")}</span>
         )}
       </div>
     </div>
@@ -1150,18 +1160,18 @@ function HarnessConfigPanel({
       setMessage(t(locale, "harnessSaved"));
       onSaved(result.profile, result.foreman);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "配置保存失败");
+      setMessage(error instanceof Error ? error.message : tr(locale, "配置保存失败"));
     } finally {
       setSaving(false);
     }
   };
   const discover = async () => {
     if (localMode) {
-      setMessage("本地 Harness 会继承本机配置，无需填写 Base URL 或 API Key。");
+      setMessage(tr(locale, "本地 Harness 会继承本机配置，无需填写 Base URL 或 API Key。"));
       return;
     }
     if (!form.base_url.trim() || (!newVaultKey.trim() && !selectedCredential)) {
-      setMessage("发现模型前需要填写接口类型、Base URL 和 API Key");
+      setMessage(tr(locale, "发现模型前需要填写接口类型、Base URL 和 API Key"));
       return;
     }
     setDiscoveringModels(true);
@@ -1179,9 +1189,9 @@ function HarnessConfigPanel({
       if (first && (!form.model || form.model === "default")) {
         update("model", first.id);
       }
-      setMessage(`已发现 ${result.models.length} 个模型，请选择要使用的模型`);
+      setMessage(tr(locale, "已发现 {0} 个模型，请选择要使用的模型", result.models.length));
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "模型目录请求失败");
+      setMessage(error instanceof Error ? error.message : tr(locale, "模型目录请求失败"));
     } finally {
       setDiscoveringModels(false);
     }
@@ -1204,7 +1214,7 @@ function HarnessConfigPanel({
       setSavedProfile(result.profile);
       setMessage(result.profile.verification ? "" : t(locale, "harnessVerificationRequested"));
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "验证请求失败");
+      setMessage(error instanceof Error ? error.message : tr(locale, "验证请求失败"));
     } finally {
       setChecking(false);
     }
@@ -1233,28 +1243,28 @@ function HarnessConfigPanel({
     : modelOptions;
   return (
     <aside className="detail-panel harness-config-panel">
-      <button className="icon-button" onClick={onClose} aria-label="关闭 Harness 配置">
+      <button className="icon-button" onClick={onClose} aria-label={tr(locale, "关闭 Harness 配置")}>
         ×
       </button>
-      <span className="eyebrow">Harness 配置</span>
+      <span className="eyebrow">{tr(locale, "Harness 配置")}</span>
       <div className="config-panel-title">
         <AskForemanButton
           compact
-          title="引用当前 Harness 配置向厂长提问"
-          reference={{ kind: "harness", id: `harness:${role}:${form.runtime || "new"}`, label: `${role === "foreman" ? "厂长" : "Operator"} Harness 配置`, summary: `${form.runtime || "未选择运行器"} · ${form.model || "未填写模型"}` }}
+          title={tr(locale, "引用当前 Harness 配置向厂长提问")}
+          reference={{ kind: "harness", id: `harness:${role}:${form.runtime || "new"}`, label: tr(locale, "{0} Harness 配置", role === "foreman" ? tr(locale, "厂长") : "Operator"), summary: `${form.runtime || tr(locale, "未选择运行器")} · ${form.model || tr(locale, "未填写模型")}` }}
           onAsk={onAskForeman}
         />
-        <h2>{role === "foreman" ? "配置厂长 Harness" : "配置 Operator Harness"}</h2>
+        <h2>{role === "foreman" ? tr(locale, "配置厂长 Harness") : tr(locale, "配置 Operator Harness")}</h2>
       </div>
-      <p className="config-intro">配置连接方式和访问凭据。运行上下文压缩与对话轮数由底层 Harness 管理。</p>
+      <p className="config-intro">{tr(locale, "配置连接方式和访问凭据。运行上下文压缩与对话轮数由底层 Harness 管理。")}</p>
       {profiles.length > 0 && (
         <label className="config-field">
-          <span>已保存配置</span>
+          <span>{tr(locale, "已保存配置")}</span>
           <select value={savedProfile?.id ?? ""} disabled={saving || checking} onChange={(event) => {
             const profile = profiles.find(item => item.id === event.target.value);
             loadProfile(profile?.runtime ?? form.runtime, profile);
           }}>
-            <option value="">新建配置</option>
+            <option value="">{tr(locale, "新建配置")}</option>
             {profiles.map((item) => (
               <option key={item.id} value={item.id}>
                 {item.id.split(":")[2] || item.runtime} · {item.model}
@@ -1266,9 +1276,9 @@ function HarnessConfigPanel({
       <form onSubmit={save} autoComplete="off" onChange={() => setMessage("")}>
         <fieldset disabled={saving || checking} style={{ display: "contents" }}>
         {role === "operator" && <label className="config-field">
-          <span>配置名称</span>
-          <input value={profileName} onChange={(event) => setDraft({ ...draft, profileName: event.target.value })} placeholder="留空使用共享配置"
-            maxLength={64} pattern="[a-z0-9][a-z0-9._\-]*" title="使用小写英文字母、数字、点、下划线或连字符" />
+          <span>{tr(locale, "配置名称")}</span>
+          <input value={profileName} onChange={(event) => setDraft({ ...draft, profileName: event.target.value })} placeholder={tr(locale, "留空使用共享配置")}
+            maxLength={64} pattern="[a-z0-9][a-z0-9._\-]*" title={tr(locale, "使用小写英文字母、数字、点、下划线或连字符")} />
         </label>}
         <label className="config-field">
           <span>Harness</span>
@@ -1276,16 +1286,16 @@ function HarnessConfigPanel({
             const runtime = event.target.value;
             if (runtime) loadProfile(runtime, profiles.find(item => item.runtime === runtime));
           }} required>
-            <option value="">选择启用的 Harness</option>
+            <option value="">{tr(locale, "选择启用的 Harness")}</option>
             {runtimes.map((item) => (
-              <option key={item.id} value={item.id}>{item.name}{item.execution_scope === "local" ? " · 本机配置" : ""}</option>
+              <option key={item.id} value={item.id}>{item.name}{item.execution_scope === "local" ? " " + tr(locale, "· 本机配置") : ""}</option>
             ))}
           </select>
-          <small className="field-hint">先选择 Harness，再从该 Harness 可用的模型中选择。</small>
+          <small className="field-hint">{tr(locale, "先选择 Harness，再从该 Harness 可用的模型中选择。")}</small>
         </label>
         {(localRuntime || form.execution_mode === "native_host") && (
           <label className="config-field">
-            <span>凭据来源</span>
+            <span>{tr(locale, "凭据来源")}</span>
             <select value={localMode ? "login" : "key"} onChange={event => {
               const login = event.target.value === "login";
               setNewVaultKey("");
@@ -1294,26 +1304,26 @@ function HarnessConfigPanel({
               setDraft({ ...draft, localMode: login, form: { ...form, execution_mode: "native_host", image: "", harness_access: "standard",
                 model: login ? "default" : form.model === "default" ? "" : form.model } });
             }}>
-              <option value="login">使用本机登录</option>
-              <option value="key">配置 API Key</option>
+              <option value="login">{tr(locale, "使用本机登录")}</option>
+              <option value="key">{tr(locale, "配置 API Key")}</option>
             </select>
           </label>
         )}
-        {localMode && <div className="context-note">使用 {runtimes.find((item) => item.id === form.runtime)?.name ?? form.runtime} 的本机登录信息。</div>}
+        {localMode && <div className="context-note">{tr(locale, "使用 {0} 的本机登录信息。", runtimes.find((item) => item.id === form.runtime)?.name ?? form.runtime)}</div>}
         {!localMode && (
           <label className="config-field">
-            <span>接口类型</span>
+            <span>{tr(locale, "接口类型")}</span>
             <select value={form.interface_type} onChange={(event) => selectInterface(event.target.value as HarnessForm["interface_type"])}>
-              <option value="openai">{locale === "en-US" ? "OpenAI Compatible" : "兼容 OpenAI"}</option>
-              <option value="anthropic">{locale === "en-US" ? "Anthropic Compatible" : "兼容 Anthropic"}</option>
-              <option value="gemini">{locale === "en-US" ? "Gemini Compatible" : "兼容 Gemini"}</option>
+              <option value="openai">{tr(locale, "兼容 OpenAI")}</option>
+              <option value="anthropic">{tr(locale, "兼容 Anthropic")}</option>
+              <option value="gemini">{tr(locale, "兼容 Gemini")}</option>
             </select>
           </label>
         )}
         {!localMode && <label className="config-field">
           <span className="field-label-row">
-            <span title="可选的 Harness 服务入口地址">服务地址（Base URL）</span>
-            <strong className={form.base_url.trim() ? "field-configured" : "field-unconfigured"}>{form.base_url.trim() ? "已填写" : "未填写"}</strong>
+            <span title={tr(locale, "可选的 Harness 服务入口地址")}>{tr(locale, "服务地址（Base URL）")}</span>
+            <strong className={form.base_url.trim() ? "field-configured" : "field-unconfigured"}>{form.base_url.trim() ? tr(locale, "已填写") : tr(locale, "未填写")}</strong>
           </span>
           <input
             name="harness-base-url"
@@ -1324,7 +1334,7 @@ function HarnessConfigPanel({
             list="harness-base-urls"
             value={form.base_url}
             onChange={(event) => update("base_url", event.target.value)}
-            placeholder="留空使用官方 Harness 默认地址"
+            placeholder={tr(locale, "留空使用官方 Harness 默认地址")}
           />
           <datalist id="harness-base-urls">
             {baseUrls.map((item) => (
@@ -1334,24 +1344,24 @@ function HarnessConfigPanel({
         </label>}
         {!localMode && <label className="config-field">
           <span className="field-label-row">
-            <span>API Key 来源</span>
-            <strong className={selectedCredential ? "field-configured" : "field-unconfigured"}>{selectedCredential ? "已填写" : "未填写"}</strong>
+            <span>{tr(locale, "API Key 来源")}</span>
+            <strong className={selectedCredential ? "field-configured" : "field-unconfigured"}>{selectedCredential ? tr(locale, "已填写") : tr(locale, "未填写")}</strong>
           </span>
           <select value={selectedCredential?.id ?? ""} onChange={(event) => setDraft({ ...draft, apiKeySource: event.target.value })}>
-            <option value="">等待项目资源请求</option>
+            <option value="">{tr(locale, "等待项目资源请求")}</option>
             {credentialProfiles
               .map((item) => (
                 <option key={item.id} value={item.id}>
-                  已配置 · {item.role === "foreman" ? "Foreman" : "Operator"} · {item.runtime} · {item.model}
+                  {tr(locale, "已配置 ·")} {item.role === "foreman" ? "Foreman" : "Operator"} · {item.runtime} · {item.model}
                 </option>
               ))}
           </select>
           <small className="field-hint">
-            {selectedCredential?.api_key_preview ? `已保存密钥：${selectedCredential.api_key_preview}` : selectedCredential ? "已保存密钥（已脱敏）" : "Foreman 可以为项目发起资源申请，也可以由你在下方主动写入 Vault。"}
+            {selectedCredential?.api_key_preview ? tr(locale, "已保存密钥：{0}", selectedCredential.api_key_preview) : selectedCredential ? tr(locale, "已保存密钥（已脱敏）") : tr(locale, "Foreman 可以为项目发起资源申请，也可以由你在下方主动写入 Vault。")}
           </small>
         </label>}
         {!localMode && <label className="config-field">
-          <span>主动写入 API Key</span>
+          <span>{tr(locale, "主动写入 API Key")}</span>
           <input
             type="password"
             name="harness-api-key"
@@ -1362,15 +1372,15 @@ function HarnessConfigPanel({
             data-1p-ignore="true"
             data-bwignore="true"
             onChange={(e) => setNewVaultKey(e.target.value)}
-            placeholder="填写则自动加密写入 Vault 并绑定此配置"
+            placeholder={tr(locale, "填写则自动加密写入 Vault 并绑定此配置")}
           />
-          <small className="field-hint">密钥只写入本地 Vault，页面和日志不会显示原文。</small>
+          <small className="field-hint">{tr(locale, "密钥只写入本地 Vault，页面和日志不会显示原文。")}</small>
         </label>}
         {!localMode && <button type="button" className="secondary-button" onClick={() => void discover()} disabled={discoveringModels}>
-          {discoveringModels ? "同步模型中…" : "同步可用模型"}
+          {discoveringModels ? tr(locale, "同步模型中…") : tr(locale, "同步可用模型")}
         </button>}
         <div className="config-field">
-          <span>模型</span>
+          <span>{tr(locale, "模型")}</span>
           <div className={`model-picker ${modelPickerOpen ? "is-open" : ""}`} ref={modelPickerRef}>
             <div className="model-picker-control">
               <input
@@ -1380,17 +1390,17 @@ function HarnessConfigPanel({
                 value={form.model}
                 onFocus={() => { setModelQuery(""); setModelPickerOpen(true); }}
                 onChange={(event) => { update("model", event.target.value); setModelQuery(event.target.value); setModelPickerOpen(true); }}
-                placeholder="例如 claude-sonnet-5-5"
+                placeholder={tr(locale, "例如 claude-sonnet-5-5")}
                 required
               />
-              <button type="button" aria-label="展开模型列表" onClick={() => { setModelQuery(""); setModelPickerOpen((current) => !current); }}>
+              <button type="button" aria-label={tr(locale, "展开模型列表")} onClick={() => { setModelQuery(""); setModelPickerOpen((current) => !current); }}>
                 {modelPickerOpen ? "⌃" : "⌄"}
               </button>
             </div>
             {modelPickerOpen && (
               <div className="model-picker-menu" id="harness-model-options" role="listbox">
                 <div className="model-picker-summary">
-                  <strong>{filteredModelOptions.length}</strong> / {modelOptions.length} 个模型可用
+                  <strong>{filteredModelOptions.length}</strong> / {modelOptions.length} {tr(locale, "个模型可用")}
                 </div>
                 {filteredModelOptions.length > 0 ? filteredModelOptions.map((item) => (
                   <button
@@ -1409,50 +1419,50 @@ function HarnessConfigPanel({
                       {item.interfaceType}
                     </span>
                   </button>
-                )) : <div className="model-picker-empty">没有匹配的模型</div>}
+                )) : <div className="model-picker-empty">{tr(locale, "没有匹配的模型")}</div>}
               </div>
             )}
           </div>
-          <small className="field-hint">共 {modelOptions.length} 个候选模型，可搜索或输入完整模型 ID。</small>
+          <small className="field-hint">{tr(locale, "共 {0} 个候选模型，可搜索或输入完整模型 ID。", modelOptions.length)}</small>
         </div>
-        <div className="context-note">项目缺少密钥时，Foreman 会创建项目资源请求并在此处显示状态。</div>
+        <div className="context-note">{tr(locale, "项目缺少密钥时，Foreman 会创建项目资源请求并在此处显示状态。")}</div>
         <details className="config-advanced">
           <summary>
-            高级运行参数 <span>只有底层 Harness 支持的参数才会生效</span>
+            {tr(locale, "高级运行参数")} <span>{tr(locale, "只有底层 Harness 支持的参数才会生效")}</span>
           </summary>
           {role === "foreman" && !localRuntime && (
             <label className="config-field">
-              <span>Foreman 执行环境</span>
+              <span>{tr(locale, "Foreman 执行环境")}</span>
               <select value={form.execution_mode} onChange={(event) => setDraft({
                 ...draft, localMode: false, form: { ...form, execution_mode: event.target.value },
               })}>
-                <option value="trusted_container">容器</option>
-                <option value="native_host">本机</option>
+                <option value="trusted_container">{t(locale, "runtimeContainer")}</option>
+                <option value="native_host">{t(locale, "runtimeLocal")}</option>
               </select>
             </label>
           )}
           {role === "operator" && !localRuntime && form.execution_mode === "trusted_container" && (
             <label className="config-field">
-              <span>Harness 能力</span>
+              <span>{tr(locale, "Harness 能力")}</span>
               <select value={form.harness_access} onChange={(event) => update("harness_access", event.target.value as HarnessForm["harness_access"])}>
-                <option value="full_container">完整容器能力</option>
-                <option value="standard">标准沙箱</option>
+                <option value="full_container">{tr(locale, "完整容器能力")}</option>
+                <option value="standard">{tr(locale, "标准沙箱")}</option>
               </select>
             </label>
           )}
           <div className="config-grid">
             {Boolean(thinkingOptions?.length) && <label className="config-field">
-              <span title="控制底层 Harness 的效果。可用值取决于 Harness。">效果</span>
-              <select title="控制底层 Harness 的效果" value={effort} onChange={(event) => update("thinking_effort", event.target.value)}>
-                <option value="">模型默认</option>
+              <span title={tr(locale, "控制底层 Harness 的效果。可用值取决于 Harness。")}>{tr(locale, "效果")}</span>
+              <select title={tr(locale, "控制底层 Harness 的效果")} value={effort} onChange={(event) => update("thinking_effort", event.target.value)}>
+                <option value="">{tr(locale, "模型默认")}</option>
                 {thinkingOptions?.map((item) => (
-                  <option key={item} value={item}>{thinkingLabel(item)}</option>
+                  <option key={item} value={item}>{thinkingLabel(item, locale)}</option>
                 ))}
               </select>
             </label>}
             <label className="config-field">
-              <span title="Harness 支持的上下文窗口大小。压缩由 Harness 自己处理。">上下文窗口（tokens）</span>
-              <input title="Harness 支持的上下文窗口大小" type="number" min="1" value={form.context} onChange={(event) => update("context", event.target.value)} />
+              <span title={tr(locale, "Harness 支持的上下文窗口大小。压缩由 Harness 自己处理。")}>{tr(locale, "上下文窗口（tokens）")}</span>
+              <input title={tr(locale, "Harness 支持的上下文窗口大小")} type="number" min="1" value={form.context} onChange={(event) => update("context", event.target.value)} />
             </label>
           </div>
           <div className="config-grid">
@@ -1466,10 +1476,10 @@ function HarnessConfigPanel({
                 </select>}
             </label>}
             <label className="config-field">
-              <span title="session 是单次前台会话，resident 是 Foreman 长期值守并消费邮箱。">会话方式</span>
-              <select title="选择会话方式" value={form.mode} onChange={(event) => update("mode", event.target.value)}>
-                <option value="session">单轮会话（session）</option>
-                {role === "foreman" && <option value="resident">常驻值守（resident）</option>}
+              <span title={tr(locale, "session 是单次前台会话，resident 是 Foreman 长期值守并消费邮箱。")}>{tr(locale, "会话方式")}</span>
+              <select title={tr(locale, "选择会话方式")} value={form.mode} onChange={(event) => update("mode", event.target.value)}>
+                <option value="session">{tr(locale, "单轮会话（session）")}</option>
+                {role === "foreman" && <option value="resident">{tr(locale, "常驻值守（resident）")}</option>}
               </select>
             </label>
           </div>
@@ -1538,28 +1548,28 @@ function readForemanTurn(input: unknown): ForemanTurn | undefined {
   };
 }
 
-const runWaitLabels: Record<string, string> = {
-  "project-source": "项目源码",
-  "project-source-unavailable": "Machine 目前无法读取已配置的项目源码。",
-  SESSION_TIMEOUT: "厂长处理超时",
-  queued: "排队中",
-  claimed: "处理中",
-  processing: "处理中",
-  paused: "已暂停",
-  running: "处理中",
-  done: "已结束",
-  failed: "处理失败",
-  cancelled: "已取消",
-  applied: "已应用",
-  no_change: "未产生变更",
-  returned: "已退回工位",
-  revise: "请补充申请",
-  denied: "未批准",
-  platform: "由平台处理",
-};
+const runWaitLabels = byLocale((locale): Record<string, string> => ({
+  "project-source": tr(locale, "项目源码"),
+  "project-source-unavailable": tr(locale, "Machine 目前无法读取已配置的项目源码。"),
+  SESSION_TIMEOUT: tr(locale, "厂长处理超时"),
+  queued: tr(locale, "排队中"),
+  claimed: tr(locale, "处理中"),
+  processing: tr(locale, "处理中"),
+  paused: tr(locale, "已暂停"),
+  running: tr(locale, "处理中"),
+  done: tr(locale, "已结束"),
+  failed: tr(locale, "处理失败"),
+  cancelled: tr(locale, "已取消"),
+  applied: tr(locale, "已应用"),
+  no_change: tr(locale, "未产生变更"),
+  returned: tr(locale, "已退回工位"),
+  revise: tr(locale, "请补充申请"),
+  denied: tr(locale, "未批准"),
+  platform: tr(locale, "由平台处理"),
+}));
 
-function runWaitText(value?: string) {
-  return value ? runWaitLabels[value] ?? foremanReasonLabel(value) : undefined;
+function runWaitText(value: string | undefined, locale: Locale) {
+  return value ? runWaitLabels[locale][value] ?? foremanReasonLabel(value, locale) : undefined;
 }
 
 function RunFaultRecheck({ wait, systemId, runId, unitRunId, attempt, locale, onRefresh }: {
@@ -1638,23 +1648,23 @@ function RunWaitEvidence({ wait, systemId, runId, unitRunId, attempt, locale, on
 }): ReactElement | null {
   if (!wait.actions.length) return null;
   return (
-    <section className="run-wait-evidence" aria-label="等待详情">
+    <section className="run-wait-evidence" aria-label={tr(locale, "等待详情")}>
       {wait.actions.map((action, index) => {
         const outcome = action.receipt?.decision ?? action.receipt?.outcome;
-        const reason = runWaitText(waitActionReason(action));
+        const reason = runWaitText(waitActionReason(action, locale), locale);
         return (
           <div className="context-note run-wait-action" key={action.id ?? index}>
             {action.summary && <strong className="breakable">{action.summary}</strong>}
             <dl>
-              {action.resource && <><dt>所需资源</dt><dd>{runWaitText(action.resource)}</dd></>}
-              {action.detail && <><dt>具体原因</dt><dd>{runWaitText(action.detail)}</dd></>}
-              {action.requestedAction && <><dt>待处理动作</dt><dd>{action.requestedAction}</dd></>}
+              {action.resource && <><dt>{tr(locale, "所需资源")}</dt><dd>{runWaitText(action.resource, locale)}</dd></>}
+              {action.detail && <><dt>{tr(locale, "具体原因")}</dt><dd>{runWaitText(action.detail, locale)}</dd></>}
+              {action.requestedAction && <><dt>{tr(locale, "待处理动作")}</dt><dd>{action.requestedAction}</dd></>}
               {action.externalWait && <RunFaultRecheck key={action.externalWait.waitId ?? action.externalWait.registeredAt}
                 wait={action.externalWait} systemId={systemId} runId={runId} unitRunId={unitRunId} attempt={attempt} locale={locale} onRefresh={onRefresh} />}
-              {action.foremanStatus && <><dt>厂长轮次</dt><dd>{runWaitText(action.foremanStatus)}</dd></>}
-              {outcome && <><dt>处理回执</dt><dd>{runWaitText(outcome)}{reason && ` · ${reason}`}</dd></>}
-              {!outcome && reason && <><dt>处理原因</dt><dd>{reason}</dd></>}
-              {action.receipt?.nextStep && <><dt>下一步</dt><dd>{action.receipt.nextStep}</dd></>}
+              {action.foremanStatus && <><dt>{tr(locale, "厂长轮次")}</dt><dd>{runWaitText(action.foremanStatus, locale)}</dd></>}
+              {outcome && <><dt>{tr(locale, "处理回执")}</dt><dd>{runWaitText(outcome, locale)}{reason && ` · ${reason}`}</dd></>}
+              {!outcome && reason && <><dt>{tr(locale, "处理原因")}</dt><dd>{reason}</dd></>}
+              {action.receipt?.nextStep && <><dt>{tr(locale, "下一步")}</dt><dd>{action.receipt.nextStep}</dd></>}
             </dl>
           </div>
         );
@@ -1712,7 +1722,7 @@ function BusinessRunDetails({
         setDetails(next);
         setError("");
       } catch (cause) {
-        if (!signal.aborted) setError(cause instanceof Error ? cause.message : "无法读取运行详情");
+        if (!signal.aborted) setError(cause instanceof Error ? cause.message : tr(locale, "无法读取运行详情"));
       } finally {
         if (detailsRequest.current === controller) {
           detailsRequest.current = null;
@@ -1752,7 +1762,7 @@ function BusinessRunDetails({
       setDiagnosisError("");
     }).catch((cause) => {
       if (controller.signal.aborted) return;
-      setDiagnosisError(cause instanceof Error ? cause.message : "无法读取等待详情");
+      setDiagnosisError(cause instanceof Error ? cause.message : tr(locale, "无法读取等待详情"));
     });
     return () => controller.abort();
   }, [businessSystemId, hasDiagnosticUnits, diagnosisRevision, revision, run.id, run.status, run.updatedAt, unitRevision,
@@ -1792,32 +1802,32 @@ function BusinessRunDetails({
   );
 
   return (
-    <DetailDrawer title="业务运行详情" eyebrow="BUSINESS RUN" className="run-detail-drawer" contentClassName="run-detail-content" onClose={onClose}>
+    <DetailDrawer title={tr(locale, "业务运行详情")} eyebrow={tr(locale, "业务运行")} className="run-detail-drawer" contentClassName="run-detail-content" onClose={onClose}>
       {recovery && <div className="context-line">
-        <span>业务恢复</span><strong>{runRecoveryLabel(recovery)}</strong>
+        <span>{tr(locale, "业务恢复")}</span><strong>{runRecoveryLabel(recovery, locale)}</strong>
       </div>}
       {onOpenLinkedRun && recovery?.replacementRunId && <button type="button" className="text-button"
-        onClick={() => onOpenLinkedRun(recovery.replacementRunId!)}>查看恢复运行</button>}
+        onClick={() => onOpenLinkedRun(recovery.replacementRunId!)}>{tr(locale, "查看恢复运行")}</button>}
       <div className="context-line">
-        <span>{recovery ? "本次执行状态" : "状态"}</span>
+        <span>{recovery ? tr(locale, "本次执行状态") : tr(locale, "状态")}</span>
         <strong>{statusLabel(latest.status, locale)}</strong>
       </div>
       <div className="context-line">
-        <span>运行标识</span>
+        <span>{tr(locale, "运行标识")}</span>
         <strong className="breakable">{latest.id}</strong>
       </div>
       <div className="context-line">
-        <span>触发方式</span>
+        <span>{tr(locale, "触发方式")}</span>
         <strong>{runTriggerLabel(latest.trigger, locale)}</strong>
       </div>
       <div className="passive-card-actions">
         <AskForemanButton
-          label="引用该运行向厂长提问"
+          label={tr(locale, "引用该运行向厂长提问")}
           reference={{
             kind: "run",
             id: latest.id,
-            label: `运行 ${latest.id}`,
-            summary: `状态 ${statusLabel(latest.status, locale)}`,
+            label: tr(locale, "运行 {0}", latest.id),
+            summary: tr(locale, "状态 {0}", statusLabel(latest.status, locale)),
             businessSystemId: latest.businessSystemId,
           }}
           onAsk={onAskForeman}
@@ -1827,11 +1837,11 @@ function BusinessRunDetails({
         <div role="status" className="context-note">
           {error}
           <button className="text-button" onClick={() => void refresh(true)}>
-            重试
+            {t(locale, "recycleRetry")}
           </button>
         </div>
       )}
-      {loading && <LoadingIndicator label="正在读取运行详情…" />}
+      {loading && <LoadingIndicator label={tr(locale, "正在读取运行详情…")} />}
       <RunWorkLog key={run.id} systemId={businessSystemId} runId={run.id} units={latest.units ?? []} active={["queued", "running"].includes(latest.status)} />
       {latest.units?.map((unit) => {
         const waiting = unit.status === "waiting_resources";
@@ -1843,14 +1853,14 @@ function BusinessRunDetails({
         const failure = evidence?.lastFailure;
         const waitsForForeman = waiting && (unit.error === "waiting-foreman-action" || wait?.code === "waiting-foreman-action");
         const unitKind = wait?.unitKind === "operator" || unitDiagnosis?.frozenPrimaryMachineId || unit.unitId.endsWith(":operator") ? "Operator"
-          : wait?.unitKind === "machine" || unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
-        const activity = waitsForForeman ? "等待厂长处理"
-          : unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度"
+          : wait?.unitKind === "machine" || unit.unitId.endsWith(":machine") ? "Machine" : tr(locale, "业务工位");
+        const activity = waitsForForeman ? tr(locale, "等待厂长处理")
+          : unit.status === "running" ? tr(locale, "正在执行") : unit.status === "queued" ? tr(locale, "等待调度")
             : statusLabel(unit.status, locale);
         const history = unitDiagnosis?.dispatchHistory ?? [];
         const actions = wait?.actions ?? [];
         const waitSummary = actions[0]?.summary;
-        const waitReason = actions[0] && waitActionReason(actions[0]);
+        const waitReason = actions[0] && waitActionReason(actions[0], locale);
         const open = openUnits[unit.id] ?? (waiting || Boolean(unit.error) || unit.status === "running");
         return (
           <details key={unit.id} className="run-unit-card" open={open}>
@@ -1865,71 +1875,71 @@ function BusinessRunDetails({
               <span className={`status-badge ${unit.status === "completed" ? "good" : unit.status === "failed" || unit.status === "blocked" ? "bad" : "warn"}`}>{activity}</span>
             </summary>
             <div className="context-line">
-              <span>工位状态</span>
+              <span>{tr(locale, "工位状态")}</span>
               <strong>{activity}</strong>
             </div>
             {unitDiagnosis?.frozenPrimaryMachineId && <div className="context-line">
-              <span>本次运行的主 Machine</span><strong className="breakable">{unitDiagnosis.frozenPrimaryMachineId}</strong>
+              <span>{tr(locale, "本次运行的主 Machine")}</span><strong className="breakable">{unitDiagnosis.frozenPrimaryMachineId}</strong>
             </div>}
             {unitDiagnosis?.currentPrimaryMachineId && unitDiagnosis.currentPrimaryMachineId !== unitDiagnosis.frozenPrimaryMachineId &&
-              <div className="context-line"><span>当前主 Machine</span><strong className="breakable">{unitDiagnosis.currentPrimaryMachineId}</strong></div>}
+              <div className="context-line"><span>{tr(locale, "当前主 Machine")}</span><strong className="breakable">{unitDiagnosis.currentPrimaryMachineId}</strong></div>}
             {unitDiagnosis?.replacementRunId && <div className="context-line">
-              <span>重建后的运行</span><strong className="breakable">{unitDiagnosis.replacementRunId}</strong>
+              <span>{tr(locale, "重建后的运行")}</span><strong className="breakable">{unitDiagnosis.replacementRunId}</strong>
             </div>}
             {unitDiagnosis?.rebuiltFrom && <div className="context-line">
-              <span>原运行</span><strong className="breakable">{unitDiagnosis.rebuiltFrom}</strong>
+              <span>{tr(locale, "原运行")}</span><strong className="breakable">{unitDiagnosis.rebuiltFrom}</strong>
             </div>}
             {unitDiagnosis?.frozenDesign && <RunDesign summary={unitDiagnosis.frozenDesign} />}
             {unit.sessionId && (
               <div className="context-line">
-                <span>运行会话</span>
+                <span>{tr(locale, "运行会话")}</span>
                 <strong className="breakable">{unit.sessionId}</strong>
               </div>
             )}
             {history.length > 0 && <details className="run-dispatch-history">
-              <summary>调度记录 · {history.length} 项</summary>
+              <summary>{tr(locale, "调度记录 ·")} {itemCount(locale, history.length)}</summary>
               <ul className="check-list">{history.map(fact => <li key={fact.seq ?? `fault-${fact.attempt}`}>
-                {fact.attempt ? `第 ${fact.attempt} 次 · ` : ""}
-                {fact.type === "factory.fault" ? ({ resolved: "已验证恢复", queued: "待厂长处理", diagnosing: "正在诊断", repair_recorded: "已执行修复，等待验证",
-                  verifying: "正在验证业务结果", awaiting_evidence: "等待新证据", open: "待验证恢复", waiting_human: "等待人工输入", cancelled: "已取消" }[fact.phase ?? fact.status ?? ""] ?? statusLabel(fact.status, locale, ""))
-                  : fact.type === "operator.harness.opened" ? `会话已启动 · ${fact.officialSessionId ?? ""}`
-                  : fact.type === "operator.credential.checked" ? `模型凭据委派 · ${({ authorized: "已授权", revoked: "已撤销", unavailable: "不可用" })[fact.credentialGrant ?? ""] ?? "未知"}`
-                  : [fact.requestedRuntime, fact.selectedProfileId === null ? "无匹配 profile" : fact.selectedProfileId,
-                    fact.effectiveModel, fact.reason && foremanReasonLabel(fact.reason)].filter(Boolean).join(" · ")}
+                {fact.attempt ? tr(locale, "第 {0} 次 ·", fact.attempt) : ""}
+                {fact.type === "factory.fault" ? ({ resolved: tr(locale, "已验证恢复"), queued: tr(locale, "待厂长处理"), diagnosing: tr(locale, "正在诊断"), repair_recorded: tr(locale, "已执行修复，等待验证"),
+                  verifying: tr(locale, "正在验证业务结果"), awaiting_evidence: tr(locale, "等待新证据"), open: tr(locale, "待验证恢复"), waiting_human: tr(locale, "等待人工输入"), cancelled: tr(locale, "已取消") }[fact.phase ?? fact.status ?? ""] ?? statusLabel(fact.status, locale, ""))
+                  : fact.type === "operator.harness.opened" ? tr(locale, "会话已启动 · {0}", fact.officialSessionId ?? "")
+                  : fact.type === "operator.credential.checked" ? tr(locale, "模型凭据委派 · {0}", ({ authorized: tr(locale, "已授权"), revoked: tr(locale, "已撤销"), unavailable: tr(locale, "不可用") })[fact.credentialGrant ?? ""] ?? tr(locale, "未知"))
+                  : [fact.requestedRuntime, fact.selectedProfileId === null ? tr(locale, "无匹配 profile") : fact.selectedProfileId,
+                    fact.effectiveModel, fact.reason && foremanReasonLabel(fact.reason, locale)].filter(Boolean).join(" · ")}
               </li>)}</ul>
             </details>}
             {wait && <RunWaitEvidence wait={wait} systemId={businessSystemId} runId={run.id} unitRunId={unit.id}
               attempt={unitDiagnosis?.attempt} locale={locale} onRefresh={() => setDiagnosisRevision((value) => value + 1)} />}
             {canShowWait && diagnosisError && (
-              <div className="context-note breakable">无法读取等待详情 · {diagnosisError}</div>
+              <div className="context-note breakable">{tr(locale, "无法读取等待详情 ·")} {diagnosisError}</div>
             )}
             {waitsForForeman && !actions.length && !diagnosisError && (
               <div className="context-note">
-                {diagnosis ? "当前工位等待厂长处理，暂无等待请求或回执记录。" : "正在读取厂长处理记录…"}
+                {diagnosis ? tr(locale, "当前工位等待厂长处理，暂无等待请求或回执记录。") : tr(locale, "正在读取厂长处理记录…")}
               </div>
             )}
             {failure && <div className="context-note breakable">
-              <strong>最近失败的工具调用</strong>
+              <strong>{tr(locale, "最近失败的工具调用")}</strong>
               {failure.name && <div>{failure.name}</div>}
               {failure.output != null && <div>{typeof failure.output === "string" ? failure.output : JSON.stringify(failure.output)}</div>}
-              {failure.exitCode != null && <small>退出码 {failure.exitCode}</small>}
+              {failure.exitCode != null && <small>{tr(locale, "退出码")} {failure.exitCode}</small>}
             </div>}
             {evidence?.risks?.map(risk => <div className="context-note" key={risk}>{risk}</div>)}
             {unit.error && !waitsForForeman && (
               <div className="context-note breakable">
-                {unit.error === operatorHarnessMismatch ? describeOperatorHarnessMismatch() : unit.error}
+                {unit.error === operatorHarnessMismatch ? describeOperatorHarnessMismatch(undefined, undefined, locale) : unit.error}
               </div>
             )}
-            {materialRefs("输入", unit.inputs)}
-            {materialRefs("产物", unit.outputs)}
+            {materialRefs(tr(locale, "输入"), unit.inputs)}
+            {materialRefs(tr(locale, "产物"), unit.outputs)}
             <div className="passive-card-actions">
               <AskForemanButton
-                label="让厂长排查此工位"
+                label={tr(locale, "让厂长排查此工位")}
                 reference={{
                   kind: "unit_run",
                   id: unit.id,
-                  label: `工位 ${unit.unitId}`,
-                  summary: [activity, waitSummary, runWaitText(waitReason) ?? (!waitsForForeman ? unit.error : undefined)].filter(Boolean).join(" · "),
+                  label: tr(locale, "工位 {0}", unit.unitId),
+                  summary: [activity, waitSummary, runWaitText(waitReason, locale) ?? (!waitsForForeman ? unit.error : undefined)].filter(Boolean).join(" · "),
                   businessSystemId: latest.businessSystemId,
                 }}
                 onAsk={onAskForeman}
@@ -1944,14 +1954,14 @@ function BusinessRunDetails({
 
 type JsonPreviewState = { status: "idle" | "loading" | "ready" | "error"; value?: unknown; message?: string };
 
-function jsonPreviewText(value: unknown): string {
-  if (value === null || value === undefined) return "空";
+function jsonPreviewText(value: unknown, locale = documentLocale()): string {
+  if (value === null || value === undefined) return tr(locale, "空");
   if (typeof value === "string") return value;
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   try {
     return JSON.stringify(value);
   } catch {
-    return "无法显示";
+    return tr(locale, "无法显示");
   }
 }
 
@@ -1959,17 +1969,18 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function jsonPreviewFile(asset: AssetRecord): NonNullable<AssetRecord["files"]>[number] | undefined {
+function jsonPreviewFile(asset: AssetRecord, locale = documentLocale()): NonNullable<AssetRecord["files"]>[number] | undefined {
   return asset.files?.find((file, index) => {
-    const name = assetFileName(file, index);
+    const name = assetFileName(file, index, locale);
     const mediaType = assetFileMediaType(file) ?? MEDIA_TYPE_BY_EXTENSION[fileExtension(name)];
     return mediaType === "application/json" || fileExtension(name) === "json";
   });
 }
 
 function JsonInputPreview({ asset }: { asset: AssetRecord }): ReactElement {
+  const locale = useLocale();
   const [state, setState] = useState<JsonPreviewState>({ status: "idle" });
-  const file = jsonPreviewFile(asset);
+  const file = jsonPreviewFile(asset, locale);
   useEffect(() => {
     if (!file?.download || !artifactFileDownload.test(file.download)) {
       setState({ status: "idle" });
@@ -1984,20 +1995,20 @@ function JsonInputPreview({ asset }: { asset: AssetRecord }): ReactElement {
         try {
           setState({ status: "ready", value: JSON.parse(text) });
         } catch {
-          setState({ status: "error", message: "JSON 内容无法解析" });
+          setState({ status: "error", message: tr(locale, "JSON 内容无法解析") });
         }
       })
       .catch((cause) => {
-        if (!controller.signal.aborted) setState({ status: "error", message: cause instanceof Error ? cause.message : "JSON 读取失败" });
+        if (!controller.signal.aborted) setState({ status: "error", message: cause instanceof Error ? cause.message : tr(locale, "JSON 读取失败") });
       });
     return () => controller.abort();
   }, [file?.download]);
 
-  if (!file) return <div className="material-preview-note">未发现 JSON 文件</div>;
-  if (!file.download || !artifactFileDownload.test(file.download)) return <div className="material-preview-note">JSON 文件尚未提供可读取地址</div>;
-  if (state.status === "loading") return <LoadingIndicator label="正在读取结构化字段…" />;
+  if (!file) return <div className="material-preview-note">{tr(locale, "未发现 JSON 文件")}</div>;
+  if (!file.download || !artifactFileDownload.test(file.download)) return <div className="material-preview-note">{tr(locale, "JSON 文件尚未提供可读取地址")}</div>;
+  if (state.status === "loading") return <LoadingIndicator label={tr(locale, "正在读取结构化字段…")} />;
   if (state.status === "error") return <div className="material-preview-note bad">{state.message}</div>;
-  if (state.status !== "ready") return <div className="material-preview-note">等待读取结构化字段</div>;
+  if (state.status !== "ready") return <div className="material-preview-note">{tr(locale, "等待读取结构化字段")}</div>;
 
   const value = state.value;
   if (Array.isArray(value) && value.every(isJsonObject)) {
@@ -2005,16 +2016,16 @@ function JsonInputPreview({ asset }: { asset: AssetRecord }): ReactElement {
     const columns = [...new Set(rows.flatMap((row) => Object.keys(row)))].slice(0, 8);
     return (
       <div className="material-json-preview">
-        <div className="material-preview-caption">JSON 表格 · {value.length} 条记录</div>
+        <div className="material-preview-caption">{tr(locale, "JSON 表格 · {0} 条记录", value.length)}</div>
         <div className="material-json-table-wrap">
           <table className="material-json-table">
             <thead><tr>{columns.map((column) => <th key={column}>{column}</th>)}</tr></thead>
             <tbody>
-              {rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{jsonPreviewText(row[column])}</td>)}</tr>)}
+              {rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{jsonPreviewText(row[column], locale)}</td>)}</tr>)}
             </tbody>
           </table>
         </div>
-        {value.length > rows.length && <small className="material-preview-note">仅显示前 {rows.length} 条，打开物料可查看完整内容。</small>}
+        {value.length > rows.length && <small className="material-preview-note">{tr(locale, "仅显示前")} {rows.length} {tr(locale, "条，打开物料可查看完整内容。")}</small>}
       </div>
     );
   }
@@ -2022,15 +2033,15 @@ function JsonInputPreview({ asset }: { asset: AssetRecord }): ReactElement {
     const entries = Object.entries(value).slice(0, 12);
     return (
       <div className="material-json-preview">
-        <div className="material-preview-caption">JSON 字段 · {Object.keys(value).length} 项</div>
+        <div className="material-preview-caption">{tr(locale, "JSON 字段 · {0} 项", Object.keys(value).length)}</div>
         <div className="material-json-fields">
-          {entries.map(([key, item]) => <div key={key}><span>{key}</span><strong>{jsonPreviewText(item)}</strong></div>)}
+          {entries.map(([key, item]) => <div key={key}><span>{key}</span><strong>{jsonPreviewText(item, locale)}</strong></div>)}
         </div>
-        {Object.keys(value).length > entries.length && <small className="material-preview-note">仅显示前 {entries.length} 项，打开物料可查看完整内容。</small>}
+        {Object.keys(value).length > entries.length && <small className="material-preview-note">{tr(locale, "仅显示前")} {entries.length} {tr(locale, "项，打开物料可查看完整内容。")}</small>}
       </div>
     );
   }
-  return <pre className="material-json-value">{jsonPreviewText(value)}</pre>;
+  return <pre className="material-json-value">{jsonPreviewText(value, locale)}</pre>;
 }
 
 function MaterialInputCard({
@@ -2050,8 +2061,9 @@ function MaterialInputCard({
   onOpenAsset: (asset: AssetRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
 }): ReactElement {
-  const jsonFile = jsonPreviewFile(asset);
-  const fileNames = (asset.files ?? []).slice(0, 4).map((file, index) => assetFileName(file, index));
+  const locale = useLocale();
+  const jsonFile = jsonPreviewFile(asset, locale);
+  const fileNames = (asset.files ?? []).slice(0, 4).map((file, index) => assetFileName(file, index, locale));
   return (
     <article className={`material-input-card ${selected ? "is-selected" : ""}`}>
       <div className="material-input-card-head">
@@ -2062,19 +2074,19 @@ function MaterialInputCard({
             <small>{asset.type} · {inputRef}</small>
           </span>
         </label>
-        {selected && <span className="status-badge good">本次运行已选</span>}
+        {selected && <span className="status-badge good">{tr(locale, "本次运行已选")}</span>}
       </div>
-      <p className="material-input-summary">{display(asset.summary || asset.description, "暂无物料说明")}</p>
+      <p className="material-input-summary">{display(asset.summary || asset.description, tr(locale, "暂无物料说明"))}</p>
       <div className="material-input-meta">
-        <span>{jsonFile ? "JSON 结构化物料" : "文件物料"}</span>
-        <span>{fileNames.length ? fileNames.join(" · ") : "无文件附件"}</span>
+        <span>{jsonFile ? tr(locale, "JSON 结构化物料") : tr(locale, "文件物料")}</span>
+        <span>{fileNames.length ? fileNames.join(" · ") : tr(locale, "无文件附件")}</span>
       </div>
       {jsonFile && <JsonInputPreview asset={asset} />}
       <div className="material-input-actions">
-        <button type="button" className="text-button" onClick={() => onOpenAsset(asset)}>查看物料</button>
+        <button type="button" className="text-button" onClick={() => onOpenAsset(asset)}>{tr(locale, "查看物料")}</button>
         <AskForemanButton
-          label="引用给 Foreman"
-          reference={{ kind: "material", id: asset.ref ?? inputRef, label: assetTitle(asset), summary: display(asset.summary || asset.description, "输入物料"), businessSystemId: asset.business_system_id, projectId: asset.project_id }}
+          label={tr(locale, "引用给 Foreman")}
+          reference={{ kind: "material", id: asset.ref ?? inputRef, label: assetTitle(asset), summary: display(asset.summary || asset.description, tr(locale, "输入物料")), businessSystemId: asset.business_system_id, projectId: asset.project_id }}
           onAsk={onAskForeman}
         />
       </div>
@@ -2170,7 +2182,7 @@ function BusinessRunsPanel({
           rawInputs: previous?.rawInputs ?? [],
           selected: [],
           selectionCleared: previous?.selectionCleared || Boolean(previous?.selected.length),
-          error: error instanceof Error ? error.message : "无法读取上游产物",
+          error: error instanceof Error ? error.message : tr(locale, "无法读取上游产物"),
         });
       } finally {
         // Upstream asset events belong to their own workareas.
@@ -2205,7 +2217,7 @@ function BusinessRunsPanel({
           setLoadError("");
         }
       } catch (error) {
-        if (!signal.aborted) setLoadError(error instanceof Error ? error.message : "运行状态读取失败");
+        if (!signal.aborted) setLoadError(error instanceof Error ? error.message : tr(locale, "运行状态读取失败"));
       } finally {
         if (runsRequest.current === controller) {
           runsRequest.current = null;
@@ -2240,10 +2252,10 @@ function BusinessRunsPanel({
       else if (action === "resume") await resumeBusinessRun(run.id);
       else if (action === "cancel") await cancelBusinessRun(run.id);
       else await retryBusinessRun(run.id);
-      setMessage(action === "retry" ? "重试已提交，正在重新派发运行。" : action === "pause" ? "会话已暂停，可从当前会话继续。" : action === "resume" ? "会话已继续，正在恢复当前会话。" : "操作已提交。");
+      setMessage(action === "retry" ? tr(locale, "重试已提交，正在重新派发运行。") : action === "pause" ? tr(locale, "会话已暂停，可从当前会话继续。") : action === "resume" ? tr(locale, "会话已继续，正在恢复当前会话。") : tr(locale, "操作已提交。"));
       void refresh(true);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "运行操作失败");
+      setMessage(error instanceof Error ? error.message : tr(locale, "运行操作失败"));
     } finally {
       setBusyRunAction(null);
     }
@@ -2285,7 +2297,7 @@ function BusinessRunsPanel({
           setUpstreamReload((current) => current + 1);
         }
       }
-      setMessage(error instanceof Error ? error.message : "无法创建运行");
+      setMessage(error instanceof Error ? error.message : tr(locale, "无法创建运行"));
     } finally {
       setCreatingMode(null);
     }
@@ -2311,11 +2323,11 @@ function BusinessRunsPanel({
     </div>
   ) : (
     <div className="compose-actions business-run-launch">
-      <button type="button" className="secondary-button" title="仅运行当前生产单元" onClick={() => void create("debug")} disabled={launchDisabled}>
-        {creatingMode === "debug" ? "调试中…" : "调试"}
+      <button type="button" className="secondary-button" title={tr(locale, "仅运行当前生产单元")} onClick={() => void create("debug")} disabled={launchDisabled}>
+        {creatingMode === "debug" ? tr(locale, "调试中…") : tr(locale, "调试")}
       </button>
-      <button type="button" className="primary-button" title="当前生产单元成功完成后启动下游" onClick={() => void create("start")} disabled={launchDisabled}>
-        {creatingMode === "start" ? "启动中…" : "启动"}
+      <button type="button" className="primary-button" title={tr(locale, "当前生产单元成功完成后启动下游")} onClick={() => void create("start")} disabled={launchDisabled}>
+        {creatingMode === "start" ? tr(locale, "启动中…") : tr(locale, "启动")}
       </button>
     </div>
   );
@@ -2324,9 +2336,9 @@ function BusinessRunsPanel({
     <section className={`panel business-runs-panel ${expanded ? "is-expanded" : "is-collapsed"}`}>
       <div className="panel-head">
         <div className="compose-actions">
-          <h2>业务运行{!loading && `（${runCount}）`}</h2>
+          <h2>{tr(locale, "业务运行")}{!loading && `（${runCount}）`}</h2>
           <button type="button" className="text-button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
-            {expanded ? "收起控制台 ▾" : "展开控制台 ▴"}
+            {expanded ? tr(locale, "收起控制台 ▾") : tr(locale, "展开控制台 ▴")}
           </button>
           {!expanded && launchActions}
         </div>
@@ -2334,7 +2346,7 @@ function BusinessRunsPanel({
 
       {expanded && (
         <div className="business-run-console has-setup">
-          <div className="business-run-setup" role="region" aria-label="运行输入" tabIndex={0} ref={inputPanel}>
+          <div className="business-run-setup" role="region" aria-label={tr(locale, "运行输入")} tabIndex={0} ref={inputPanel}>
             {inputParameters && inputParameters.length > 0 && (
               <BusinessRunParameters
                 fields={inputParameters}
@@ -2349,7 +2361,7 @@ function BusinessRunsPanel({
             {launchActions}
             {materials.length > 0 && (
               <details className="detail-collapse business-run-inputs">
-                <summary>选择输入物料{selectedInputs.length ? ` · 已选 ${selectedInputs.length} 项` : ""}</summary>
+                <summary>{tr(locale, "选择输入物料")}{selectedInputs.length ? tr(locale, "· 已选 {0} 项", selectedInputs.length) : ""}</summary>
                 <div className="material-input-list">
                   {materials.map((asset) => (
                     <MaterialInputCard
@@ -2367,15 +2379,15 @@ function BusinessRunsPanel({
               </details>
             )}
             <details className="detail-collapse business-run-inputs" open={upstreamOpen} onToggle={(event) => setUpstreamOpen(event.currentTarget.open)}>
-              <summary>上游产物{selectedUpstream.length ? ` · 已选 ${selectedUpstream.length} 项` : ""}</summary>
+              <summary>{tr(locale, "上游产物")}{selectedUpstream.length ? tr(locale, "· 已选 {0} 项", selectedUpstream.length) : ""}</summary>
               {upstreamOpen && (
                 currentUpstream?.error ? (
                   <div className="context-note" role="status">
                     {currentUpstream.error}{" "}
-                    <button type="button" className="text-button" onClick={() => setUpstreamReload((current) => current + 1)}>重试</button>
+                    <button type="button" className="text-button" onClick={() => setUpstreamReload((current) => current + 1)}>{t(locale, "recycleRetry")}</button>
                   </div>
                 ) : !currentUpstream ? (
-                  <LoadingIndicator label="正在读取上游产物…" />
+                  <LoadingIndicator label={tr(locale, "正在读取上游产物…")} />
                 ) : currentUpstream.items.length ? (
                   <div className="material-input-list">
                     {currentUpstream.items.map((item) => {
@@ -2402,7 +2414,7 @@ function BusinessRunsPanel({
                             </span>
                           </label>
                           <div className="material-input-actions">
-                            <button type="button" className="text-button" onClick={() => onOpenAsset(item.asset)}>查看产物</button>
+                            <button type="button" className="text-button" onClick={() => onOpenAsset(item.asset)}>{tr(locale, "查看产物")}</button>
                             <AskForemanButton
                               compact
                               reference={{ kind: item.record_type, id: item.ref, label: item.title, summary: item.kind, businessSystemId: item.source_system_id, projectId: item.asset.project_id }}
@@ -2414,14 +2426,14 @@ function BusinessRunsPanel({
                     })}
                   </div>
                 ) : (
-                  <p className="context-note">暂无可用的上游产物。</p>
+                  <p className="context-note">{tr(locale, "暂无可用的上游产物。")}</p>
                 )
               )}
             </details>
-            {currentUpstream?.selectionCleared && <p className="context-note" role="status">上游产物已变化，请重新确认选择。</p>}
+            {currentUpstream?.selectionCleared && <p className="context-note" role="status">{tr(locale, "上游产物已变化，请重新确认选择。")}</p>}
           </div>
-          <div className="business-runs-content" role="region" aria-label="业务运行记录" tabIndex={0}>
-            {loading && <LoadingIndicator label="正在读取运行记录…" />}
+          <div className="business-runs-content" role="region" aria-label={tr(locale, "业务运行记录")} tabIndex={0}>
+            {loading && <LoadingIndicator label={tr(locale, "正在读取运行记录…")} />}
             {(message || loadError) && (
               <div className="context-note" role="status">
                 {message || loadError}
@@ -2439,7 +2451,7 @@ function BusinessRunsPanel({
                 }
               }} />
             {runs.length === 0 && !loading && !continuations.some(item => item.status === "waiting_inputs") ? (
-              <EmptyState text="当前生产单元还没有运行记录。" />
+              <EmptyState text={tr(locale, "当前生产单元还没有运行记录。")} />
             ) : (
               <div className="business-run-list">
                 {runs
@@ -2448,11 +2460,11 @@ function BusinessRunsPanel({
                   .map((run) => {
                     const active = run.status === "queued" || run.status === "running";
                     const recovery = run.recovery;
-                    const label = recovery ? runRecoveryLabel(recovery) : statusLabel(run.status, locale);
+                    const label = recovery ? runRecoveryLabel(recovery, locale) : statusLabel(run.status, locale);
                     const tone = recovery ? recovery.phase === "verified" ? "good" : recovery.phase === "unresolved" ? "bad" : "warn"
                       : run.status === "completed" ? "good" : run.status === "failed" ? "bad" : "warn";
                     const mode = run.metadata?.factoryMode;
-                    const modeLabel = mode === "debug" ? "调试" : mode === "start" ? "启动" : undefined;
+                    const modeLabel = mode === "debug" ? tr(locale, "调试") : mode === "start" ? tr(locale, "启动") : undefined;
                     const initiatedAt = run.createdAt ? new Date(run.createdAt) : undefined;
                     const mismatchedUnits = run.units?.filter(({ error }) => error === operatorHarnessMismatch) ?? [];
                     return (
@@ -2461,13 +2473,13 @@ function BusinessRunsPanel({
                           <strong>{modeLabel ? `${modeLabel} · ${label}` : label}</strong>
                           {run.units && (
                             <span className={`status-badge ${tone}`}>
-                              {run.units.length} 个单元
+                              {tr(locale, "{0} 个单元", run.units.length)}
                             </span>
                           )}
                         </div>
                         {initiatedAt && !Number.isNaN(initiatedAt.getTime()) && (
                           <time className="business-run-time" dateTime={run.createdAt}>
-                            发起时间 {initiatedAt.toLocaleString(locale === "en-US" ? "en-US" : "zh-CN", {
+                            {tr(locale, "发起时间")} {initiatedAt.toLocaleString(locale, {
                               year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
                             })}
                           </time>
@@ -2475,49 +2487,49 @@ function BusinessRunsPanel({
                         <small className="business-run-id" title={run.id}>{run.id}</small>
                         {mismatchedUnits.length > 0 && (
                           <small className="breakable">
-                            {describeOperatorHarnessMismatch()} {mismatchedUnits.map(({ unitId }) => unitId).join("、")}
+                            {describeOperatorHarnessMismatch(undefined, undefined, locale)} {mismatchedUnits.map(({ unitId }) => unitId).join("、")}
                           </small>
                         )}
                         <div className="business-run-actions">
                           <button type="button" className="text-button" onClick={() => setOpenRunId(run.id)}>
-                            详情
+                            {tr(locale, "详情")}
                           </button>
                           {run.status === "queued" && (
                             <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("dispatch", run)}>
-                              {busyRunAction?.id === run.id && busyRunAction.action === "dispatch" ? "派发中…" : "派发"}
+                              {busyRunAction?.id === run.id && busyRunAction.action === "dispatch" ? tr(locale, "派发中…") : tr(locale, "派发")}
                             </button>
                           )}
                           {active && (
                             <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("pause", run)}>
-                              {busyRunAction?.id === run.id && busyRunAction.action === "pause" ? "暂停中…" : "暂停"}
+                              {busyRunAction?.id === run.id && busyRunAction.action === "pause" ? tr(locale, "暂停中…") : tr(locale, "暂停")}
                             </button>
                           )}
                           {(run.status === "queued" || run.status === "running" || run.status === "paused") && (
                             <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("cancel", run)}>
-                              {busyRunAction?.id === run.id && busyRunAction.action === "cancel" ? "取消中…" : "取消"}
+                              {busyRunAction?.id === run.id && busyRunAction.action === "cancel" ? t(locale, "scheduledPatrolCancelling") : t(locale, "recycleCancel")}
                             </button>
                           )}
                           {run.status === "paused" && (
                             <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("resume", run)}>
-                              {busyRunAction?.id === run.id && busyRunAction.action === "resume" ? "继续中…" : "继续会话"}
+                              {busyRunAction?.id === run.id && busyRunAction.action === "resume" ? tr(locale, "继续中…") : tr(locale, "继续会话")}
                             </button>
                           )}
                           {recovery?.replacementRunId && (
-                            <button type="button" className="text-button" onClick={() => setOpenRunId(recovery.replacementRunId)}>查看恢复运行</button>
+                            <button type="button" className="text-button" onClick={() => setOpenRunId(recovery.replacementRunId)}>{tr(locale, "查看恢复运行")}</button>
                           )}
                           {run.status === "failed" && (!recovery || recovery.phase === "cancelled" || recovery.phase === "unresolved") && (
                             <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("retry", run)}>
-                              {busyRunAction?.id === run.id && busyRunAction.action === "retry" ? "重试中…" : "重试"}
+                              {busyRunAction?.id === run.id && busyRunAction.action === "retry" ? tr(locale, "重试中…") : t(locale, "recycleRetry")}
                             </button>
                           )}
                           <AskForemanButton
                             compact
-                            label="引用该运行向厂长提问"
+                            label={tr(locale, "引用该运行向厂长提问")}
                             reference={{
                               kind: "run",
                               id: run.id,
-                              label: `运行 ${run.id}`,
-                              summary: `状态 ${label}`,
+                              label: tr(locale, "运行 {0}", run.id),
+                              summary: tr(locale, "状态 {0}", label),
                               businessSystemId,
                             }}
                             onAsk={onAskForeman}
@@ -2547,12 +2559,12 @@ function BusinessRunsPanel({
             {(improvements.length > 0 || revisions.length > 0 || controls.length > 0 || signals.length > 0) && (
               <div className="runtime-observation">
                 <div className="panel-head">
-                  <h3>产线调整</h3>
+                  <h3>{tr(locale, "产线调整")}</h3>
                 </div>
                 <div className="runtime-groups">
                   {improvements.length > 0 && (
                     <div className="runtime-group">
-                      <strong>产物反馈</strong>
+                      <strong>{tr(locale, "产物反馈")}</strong>
                       {improvements.map((item) => (
                         <div className="runtime-row" key={item.id}>
                           <span>{item.feedback}</span>
@@ -2566,27 +2578,27 @@ function BusinessRunsPanel({
                   )}
                   {revisions.length > 0 && (
                     <div className="runtime-group">
-                        <strong>机器与 Operator 调整</strong>
+                        <strong>{tr(locale, "机器与 Operator 调整")}</strong>
                       {revisions.map((item) => (
                         <div className="runtime-row" key={item.id}>
                           <span>
-                            {item.targetKind === "machine" ? "机器" : "Operator"} · {item.patchSummary}
+                            {item.targetKind === "machine" ? tr(locale, "机器") : "Operator"} · {item.patchSummary}
                           </span>
-                          <small>{item.status === "active" ? (locale === "en-US" ? "In effect" : "已生效") : statusLabel(item.status, locale)}</small>
+                          <small>{item.status === "active" ? (tr(locale, "已生效")) : statusLabel(item.status, locale)}</small>
                         </div>
                       ))}
                     </div>
                   )}
                   {controls.length > 0 && (
                     <div className="runtime-group">
-                      <strong>运行控制</strong>
+                      <strong>{tr(locale, "运行控制")}</strong>
                       {controls.map((item) => (
                         <div className="runtime-row" key={item.id}>
                           <span>
-                            {item.kind === "restart" ? "重启" : "热补丁"} · {item.targetKind === "machine" ? "Machine" : "Operator"}
+                            {item.kind === "restart" ? tr(locale, "重启") : tr(locale, "热补丁")} · {item.targetKind === "machine" ? "Machine" : "Operator"}
                           </span>
                           <small>
-                            {item.scope === "future" ? "后续运行" : item.scope === "queued" ? "排队中的运行" : item.scope === "running" ? "当前运行" : item.scope} · {statusLabel(item.status, locale)}
+                            {item.scope === "future" ? tr(locale, "后续运行") : item.scope === "queued" ? tr(locale, "排队中的运行") : item.scope === "running" ? tr(locale, "当前运行") : item.scope} · {statusLabel(item.status, locale)}
                           </small>
                         </div>
                       ))}
@@ -2594,13 +2606,13 @@ function BusinessRunsPanel({
                   )}
                   {signals.length > 0 && (
                     <div className="runtime-group">
-                      <strong>Operator 信号</strong>
+                      <strong>{tr(locale, "Operator 信号")}</strong>
                       {signals.map((item) => (
                         <div className="runtime-row" key={item.id}>
                           <span>{item.summary}</span>
                           <small>
-                            {item.severity === "blocking" ? "阻塞" : item.severity === "error" ? "错误" : item.severity === "warning" ? "警告" : "提示"} · {statusLabel(item.status, locale)}
-                            {item.requiredResource ? ` · 需要 ${item.requiredResource}` : ""}
+                            {item.severity === "blocking" ? tr(locale, "阻塞") : item.severity === "error" ? tr(locale, "错误") : item.severity === "warning" ? tr(locale, "警告") : tr(locale, "提示")} · {statusLabel(item.status, locale)}
+                            {item.requiredResource ? tr(locale, "· 需要 {0}", item.requiredResource) : ""}
                           </small>
                         </div>
                       ))}
@@ -2666,14 +2678,14 @@ function NodeDetail({
   const production = node.production && graph.metadata?.productionView;
   return (
     <aside className="detail-panel node-detail-panel">
-      <button className="icon-button" onClick={onClose} aria-label="关闭节点详情">
+      <button className="icon-button" onClick={onClose} aria-label={tr(locale, "关闭节点详情")}>
         ×
       </button>
-      <span className="eyebrow">{operator ? "OPERATOR" : machine ? "MACHINE" : "WORKAREA"}</span>
+      <span className="eyebrow">{operator ? "OPERATOR" : machine ? "MACHINE" : tr(locale, "生产单元")}</span>
       <div className="inline-reference-title detail-title">
         <AskForemanButton
           compact
-          label={`@引用此 ${operator ? "Operator" : machine ? "Machine" : "生产单元"} 向厂长提意见`}
+          label={tr(locale, "@引用此 {0} 向厂长提意见", operator ? "Operator" : machine ? "Machine" : tr(locale, "生产单元"))}
           reference={{
             kind: node.type,
             id: entityId,
@@ -2688,25 +2700,25 @@ function NodeDetail({
       <div className="detail-status">
         <span className={`status-dot ${statusTone(node.status)}`} />
         <strong>{statusLabel(node.status, locale)}</strong>
-        {!production && <small>{statusLabel(metadata.recent_status, locale, "最近状态待观测")}</small>}
+        {!production && <small>{statusLabel(metadata.recent_status, locale, tr(locale, "最近状态待观测"))}</small>}
       </div>
       {production ? <ProductionDetails graph={graph} node={node} view={production} locale={locale} /> : <>
       <div className="context-line">
-        <span>输入</span>
-        <strong>{display(metadata.inputs, inputAssets.length ? `${inputAssets.length} 项已登记物料` : "未声明")}</strong>
+        <span>{tr(locale, "输入")}</span>
+        <strong>{display(metadata.inputs, inputAssets.length ? tr(locale, "{0} 项已登记物料", inputAssets.length) : tr(locale, "未声明"))}</strong>
       </div>
       <div className="context-line">
-        <span>输出</span>
-        <strong>{display(metadata.outputs, outputAssets.length ? `${outputAssets.length} 项已登记产物` : "未声明")}</strong>
+        <span>{tr(locale, "输出")}</span>
+        <strong>{display(metadata.outputs, outputAssets.length ? tr(locale, "{0} 项已登记产物", outputAssets.length) : tr(locale, "未声明"))}</strong>
       </div>
       {(operator || machine) && (
         <>
           <div className="context-line">
-            <span>项目摘要</span>
-            <strong>{display(metadata.project_summary ?? metadata.project, "未声明")}</strong>
+            <span>{tr(locale, "项目摘要")}</span>
+            <strong>{display(metadata.project_summary ?? metadata.project, tr(locale, "未声明"))}</strong>
           </div>
           <div className="context-line">
-            <span>内部步骤</span>
+            <span>{tr(locale, "内部步骤")}</span>
             <strong>{display(metadata.step_count, "0")}</strong>
           </div>
         </>
@@ -2728,40 +2740,40 @@ function NodeDetail({
             <div className="detail-section">
               <span className="eyebrow">HARNESS</span>
               <div className="config-summary">
-                <strong>{profile ? `${profile.runtime} · ${profile.model}` : "未配置"}</strong>
+                <strong>{profile ? `${profile.runtime} · ${profile.model}` : tr(locale, "未配置")}</strong>
                 <small>
-                  {profile?.api_key_configured ? "API Key 已配置" : "API Key 待配置"} ·{" "}
+                  {profile?.api_key_configured ? tr(locale, "API Key 已配置") : tr(locale, "API Key 待配置")} ·{" "}
                   {harnessVerificationLabel(profile?.verification?.state, locale)}
                 </small>
               </div>
               <button className="secondary-button" onClick={() => onConfigureOperator(harness || undefined)}>
-                打开完整配置
+                {tr(locale, "打开完整配置")}
               </button>
             </div>
           )}
           {!production && <><div className="context-line">
-            <span>职责</span>
-            <strong>{display(metadata.project, "由 Operator 与 Foreman 管理")}</strong>
+            <span>{tr(locale, "职责")}</span>
+            <strong>{display(metadata.project, tr(locale, "由 Operator 与 Foreman 管理"))}</strong>
           </div>
           <div className="context-line">
-            <span>交付判断</span>
-            <strong>{display(metadata.delivery, "未声明")}</strong>
+            <span>{tr(locale, "交付判断")}</span>
+            <strong>{display(metadata.delivery, tr(locale, "未声明"))}</strong>
           </div></>}
           {scriptSource && (
             <section className="detail-section operator-script-section">
               <div className="operator-script-heading">
                 <div>
-                  <span className="eyebrow">SCRIPT OPERATOR · JAVASCRIPT</span>
-                  <strong>生产单元脚本设置</strong>
+                  <span className="eyebrow">{tr(locale, "脚本 Operator · JavaScript")}</span>
+                  <strong>{tr(locale, "生产单元脚本设置")}</strong>
                 </div>
                 <AskForemanButton
                   compact
-                  label="@引用脚本向厂长提要求"
+                  label={tr(locale, "@引用脚本向厂长提要求")}
                   reference={{
                     kind: "operator_script",
                     id: node.id,
-                    label: `${node.label} 的 JavaScript 脚本`,
-                    summary: "只读脚本。请通过厂长邮箱提出修改、审查或运行要求。",
+                    label: tr(locale, "{0} 的 JavaScript 脚本", node.label),
+                    summary: tr(locale, "只读脚本。请通过厂长邮箱提出修改、审查或运行要求。"),
                     businessSystemId,
                     projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined,
                     details: { language: "javascript", source: scriptSource },
@@ -2770,7 +2782,7 @@ function NodeDetail({
                 />
               </div>
               <ReadonlyMonacoEditor value={scriptSource} />
-              <small className="field-hint">脚本只读，修改需通过 @厂长流程完成。运行时由 Bun 执行。</small>
+              <small className="field-hint">{tr(locale, "脚本只读，修改需通过 @厂长流程完成。运行时由 Bun 执行。")}</small>
             </section>
           )}
         </>
@@ -2778,32 +2790,32 @@ function NodeDetail({
       {machine && !production && (
         <>
           <div className="context-line">
-            <span>真实 Machine</span>
+            <span>{tr(locale, "真实 Machine")}</span>
             <strong>{display(metadata.machine_count, "0")}</strong>
           </div>
           <div className="context-line">
-            <span>项目工具</span>
-            <strong>{display(metadata.project, "待识别")}</strong>
+            <span>{tr(locale, "项目工具")}</span>
+            <strong>{display(metadata.project, tr(locale, "待识别"))}</strong>
           </div>
           <div className="context-line">
-            <span>Git 地址</span>
-            <strong className="mono breakable">{display(metadata.repos ?? metadata.repo, "未提供")}</strong>
+            <span>{tr(locale, "Git 地址")}</span>
+            <strong className="mono breakable">{display(metadata.repos ?? metadata.repo, tr(locale, "未提供"))}</strong>
           </div>
           <div className="context-line">
-            <span>工作流文件</span>
-            <strong>{display(metadata.workflows ?? metadata.workflow, "未声明")}</strong>
+            <span>{tr(locale, "工作流文件")}</span>
+            <strong>{display(metadata.workflows ?? metadata.workflow, tr(locale, "未声明"))}</strong>
           </div>
           <div className="context-note">
-            {display(metadata.delivery, "未声明交付职责")}
+            {display(metadata.delivery, tr(locale, "未声明交付职责"))}
           </div>
         </>
       )}
       {(operator || machine) && (
         <section className="detail-section audit-evidence">
-          <span className="eyebrow">AUDIT EVIDENCE</span>
+          <span className="eyebrow">{tr(locale, "审计证据")}</span>
           <div className="audit-evidence-heading">
-            <strong>当前范围内的已登记记录</strong>
-            <small>{auditAssetsForNode.length} 项</small>
+            <strong>{tr(locale, "当前范围内的已登记记录")}</strong>
+            <small>{itemCount(locale, auditAssetsForNode.length)}</small>
           </div>
           {auditAssetsForNode.length > 0 ? (
             <ul className="audit-evidence-list">
@@ -2812,45 +2824,45 @@ function NodeDetail({
                   <button type="button" className="text-button" onClick={() => onOpenAsset(asset)}>
                     {assetTitle(asset)}
                   </button>
-                  <small>{asset.record_type === "material" ? "输入物料" : "产物"} · {asset.type} · {statusLabel(asset.status, locale, "未声明")}</small>
+                  <small>{asset.record_type === "material" ? tr(locale, "输入物料") : tr(locale, "产物")} · {asset.type} · {statusLabel(asset.status, locale, tr(locale, "未声明"))}</small>
                 </li>
               ))}
             </ul>
           ) : (
-            <p className="audit-evidence-empty">当前范围没有可展示的登记记录。</p>
+            <p className="audit-evidence-empty">{tr(locale, "当前范围没有可展示的登记记录。")}</p>
           )}
-          {auditAssetsForNode.length > 8 && <small className="audit-evidence-more">还有 {auditAssetsForNode.length - 8} 项，请打开资产入口查看完整列表。</small>}
+          {auditAssetsForNode.length > 8 && <small className="audit-evidence-more">{tr(locale, "还有 {0} 项，请打开资产入口查看完整列表。", auditAssetsForNode.length - 8)}</small>}
         </section>
       )}
       {node.type === "workarea" && (
         <>
           <div className="context-line">
-            <span>运行中工位</span>
+            <span>{tr(locale, "运行中工位")}</span>
             <strong>{display(metadata.active, "—")}</strong>
           </div>
           {typeof metadata.project_count === "number" && (
             <div className="context-line">
-              <span>关联项目</span>
+              <span>{tr(locale, "关联项目")}</span>
               <strong>{metadata.project_count}</strong>
             </div>
           )}
           <div className="context-line">
-            <span>最近输出</span>
-            <strong>{display(metadata.latest, "暂无")}</strong>
+            <span>{tr(locale, "最近输出")}</span>
+            <strong>{display(metadata.latest, tr(locale, "暂无"))}</strong>
           </div>
           <section className="detail-section">
-            <span className="eyebrow">WORKAREA CONTROL</span>
+            <span className="eyebrow">{tr(locale, "生产单元管理")}</span>
             <div className="context-line">
-              <span>生产单元状态</span>
+              <span>{tr(locale, "生产单元状态")}</span>
               <strong>{statusLabel(workareaStatus, locale)}</strong>
             </div>
-            <div className="context-note">禁用后不会启动新的业务运行，隐藏后会从工厂产线中移除。</div>
+            <div className="context-note">{tr(locale, "禁用后不会启动新的业务运行，隐藏后会从工厂产线中移除。")}</div>
             <div className="compose-actions">
               <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(node.id, { status: workareaStatus === "disabled" ? "active" : "disabled" })}>
-                {workareaStatus === "disabled" ? "启用生产单元" : "禁用生产单元"}
+                {workareaStatus === "disabled" ? tr(locale, "启用生产单元") : tr(locale, "禁用生产单元")}
               </button>
               <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(node.id, { hidden: !workareaHidden })}>
-                {workareaHidden ? "显示生产单元" : "隐藏生产单元"}
+                {workareaHidden ? t(locale, "showProductionUnit") : tr(locale, "隐藏生产单元")}
               </button>
             </div>
           </section>
@@ -2858,13 +2870,13 @@ function NodeDetail({
       )}
       {internalSteps.length > 0 && (
         <details className="detail-collapse" open>
-          <summary>内部步骤上下文</summary>
+          <summary>{tr(locale, "内部步骤上下文")}</summary>
           <ul className="check-list">
             {internalSteps.map((step, index) => (
               <li key={`${display(step.name, "step")}-${index}`}>
-                <strong>{display(step.name, "未命名步骤")}</strong>
+                <strong>{display(step.name, tr(locale, "未命名步骤"))}</strong>
                 <small>
-                  {display(step.station, "未声明工位")} · {statusLabel(step.status, locale, "待观测")}
+                  {display(step.station, tr(locale, "未声明工位"))} · {statusLabel(step.status, locale, tr(locale, "待观测"))}
                 </small>
               </li>
             ))}
@@ -2872,14 +2884,14 @@ function NodeDetail({
         </details>
       )}
       <details className="detail-collapse">
-        <summary>节点标识与运行上下文</summary>
+        <summary>{tr(locale, "节点标识与运行上下文")}</summary>
         <div className="semantic-list">
           <div className="context-line">
-            <span>节点标识</span>
+            <span>{tr(locale, "节点标识")}</span>
             <strong className="mono breakable">{entityId}</strong>
           </div>
           <div className="context-line">
-            <span>所属图层</span>
+            <span>{tr(locale, "所属图层")}</span>
             <strong className="mono breakable">{node.group}</strong>
           </div>
           {semanticEntries(metadata).map(([key, value]) => (
@@ -3022,12 +3034,12 @@ function ComposePage({
         <div>
           {scope === "workarea" ? (
             <button type="button" className="text-button" onClick={onBack}>
-              ← 返回工厂
+              {tr(locale, "← 返回工厂")}
             </button>
           ) : (
-            <span className="eyebrow">FACTORY PRODUCTION LINE</span>
+            <span className="eyebrow">{t(locale, "factoryProductionLine")}</span>
           )}
-          {factory ? <h1>工厂</h1> : (
+          {factory ? <h1>{tr(locale, "工厂")}</h1> : (
             <div className="inline-reference-title page-reference-title">
               <AskForemanButton
                 compact
@@ -3043,10 +3055,10 @@ function ComposePage({
             </div>
           )}
           <div className="compose-head-context-row">
-            <p className="compose-head-context" title="当前工作区产线与运行状态">{scope === "factory" ? t(locale, "factoryProductionLine") : graph.title}</p>
+            <p className="compose-head-context" title={tr(locale, "当前工作区产线与运行状态")}>{scope === "factory" ? t(locale, "factoryProductionLine") : graph.title}</p>
             {scope === "factory" && hiddenWorkareas.length > 0 && (
               <details className="hidden-workareas-disclosure">
-                <summary>{t(locale, "hiddenUnitCount").replace("{count}", String(hiddenWorkareas.length))}</summary>
+                <summary>{formatMessage(locale, "hiddenUnitCount", { count: hiddenWorkareas.length })}</summary>
                 <div className="hidden-workareas-card">
                   <p>{t(locale, "hiddenUnitsHint")}</p>
                   <div className="hidden-workareas-list">
@@ -3085,7 +3097,7 @@ function ComposePage({
           )}
           {scope === "factory" && selectedTargets.length > 0 && (
             <>
-              <span className="row-state good">{t(locale, "factorySelectedCount").replace("{count}", String(selectedTargets.length))}</span>
+              <span className="row-state good">{formatMessage(locale, "factorySelectedCount", { count: selectedTargets.length })}</span>
               <BusinessBundleExport targets={selectedTargets} locale={locale} />
               <button type="button" className="text-button" onClick={onClearFactorySelection}>{t(locale, "factoryClearSelection")}</button>
             </>
@@ -3099,17 +3111,17 @@ function ComposePage({
                 aria-expanded={integrationsOpen}
                 onClick={() => setIntegrationsOpen((v) => !v)}
               >
-                入站与交付
+                {tr(locale, "入站与交付")}
               </button>
               {bootstrap.businessPackages?.export.includes(graph.id) && (
                 <BusinessPackageExport key={`package:${graph.id}`} systemId={graph.id} />
               )}
               {(graph.metadata?.portability as { state?: string } | undefined)?.state === "needs_acceptance" && (
                 <>
-                  <span className="row-state warn">待买方验收</span>
+                  <span className="row-state warn">{tr(locale, "待买方验收")}</span>
                   {bootstrap.businessPackages?.accept.includes(graph.id) && (
                     <button className="secondary-button" onClick={onAcceptPackage}>
-                      买方验收
+                      {tr(locale, "买方验收")}
                     </button>
                   )}
                 </>
@@ -3186,7 +3198,7 @@ function ComposePage({
       )}
 
       {integrationsOpen && isBusinessSystem && (
-        <DetailDrawer title="入站网关与出站交付" eyebrow="WEBHOOK INTEGRATIONS" onClose={() => setIntegrationsOpen(false)}>
+        <DetailDrawer title={tr(locale, "入站网关与出站交付")} eyebrow={tr(locale, "Webhook 集成")} onClose={() => setIntegrationsOpen(false)}>
           <WorkareaIntegrations
             locale={locale}
             businessSystemId={graph.id}
@@ -3216,8 +3228,8 @@ function assetTitle(asset: AssetRecord): string {
   return asset.title?.trim() || asset.summary?.trim() || asset.type;
 }
 
-function assetRecordLabel(asset: AssetRecord): string {
-  return asset.record_type === "material" ? "物料" : "产物";
+function assetRecordLabel(asset: AssetRecord, locale = documentLocale()): string {
+  return asset.record_type === "material" ? tr(locale, "物料") : tr(locale, "产物");
 }
 
 function AssetsPage({
@@ -3311,9 +3323,9 @@ function AssetsPage({
     <section className="page list-page">
       <div className="page-heading">
         <div>
-          <span className="eyebrow">ASSET REGISTRY</span>
-          <h1>资产</h1>
-          <p>输入素材、输出资产与封存状态。完整 Lineage 在上下文中展开，可随时 @引用要求厂长改进产线。</p>
+          <span className="eyebrow">{tr(locale, "资产登记")}</span>
+          <h1>{t(locale, "navAssets")}</h1>
+          <p>{tr(locale, "输入素材、输出资产与封存状态。完整 Lineage 在上下文中展开，可随时 @引用要求厂长改进产线。")}</p>
         </div>
         <div className="compose-actions">
           <div className="filter-pill-group">
@@ -3323,7 +3335,7 @@ function AssetsPage({
               aria-pressed={filterKind === "all"}
               onClick={() => changeFilter("all")}
             >
-              全部
+              {t(locale, "logsAll")}
             </button>
             <button
               type="button"
@@ -3331,7 +3343,7 @@ function AssetsPage({
               aria-pressed={filterKind === "artifact"}
               onClick={() => changeFilter("artifact")}
             >
-              产物
+              {tr(locale, "产物")}
             </button>
             <button
               type="button"
@@ -3339,14 +3351,14 @@ function AssetsPage({
               aria-pressed={filterKind === "material"}
               onClick={() => changeFilter("material")}
             >
-              物料
+              {tr(locale, "物料")}
             </button>
           </div>
-          {latestPage && <span className="count-badge">{latestPage.total} 项 · 当前 {assets.length}</span>}
+          {latestPage && <span className="count-badge">{tr(locale, "共 {0} 项 · 当前 {1} 项", latestPage.total, assets.length)}</span>}
         </div>
       </div>
       {pageData && (pageData.olderCursor || history.length > 0) && (
-        <nav className="asset-page-actions" aria-label="资产分页">
+        <nav className="asset-page-actions" aria-label={tr(locale, "资产分页")}>
           {history.length > 0 && (
             <button
               type="button"
@@ -3359,7 +3371,7 @@ function AssetsPage({
                 setFailed(false);
               }}
             >
-              上一页
+              {tr(locale, "上一页")}
             </button>
           )}
           {pageData.olderCursor && (
@@ -3369,20 +3381,20 @@ function AssetsPage({
               disabled={pending}
               onClick={() => { if (pageData.olderCursor) loadPage(pageData.olderCursor); }}
             >
-              {pending ? "读取中…" : "下一页"}
+              {pending ? tr(locale, "读取中…") : tr(locale, "下一页")}
             </button>
           )}
-          {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>返回最新</button>}
-          {failed && <span role="status">读取失败，请重试。</span>}
+          {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>{tr(locale, "返回最新")}</button>}
+          {failed && <span role="status">{tr(locale, "读取失败，请重试。")}</span>}
         </nav>
       )}
       <div className="panel list-panel" aria-busy={loading}>
-        {loading && <LoadingIndicator label="正在读取资产…" />}
-        {filterError && <div className="context-note" role="status">资产读取失败。 <button type="button" className="text-button" onClick={() => setRetryFilter(value => value + 1)}>重试</button></div>}
+        {loading && <LoadingIndicator label={tr(locale, "正在读取资产…")} />}
+        {filterError && <div className="context-note" role="status">{tr(locale, "资产读取失败。")} <button type="button" className="text-button" onClick={() => setRetryFilter(value => value + 1)}>{t(locale, "recycleRetry")}</button></div>}
         <div className="list-head">
-          <span>资产</span>
+          <span>{t(locale, "navAssets")}</span>
           <span>{t(locale, "assetCreatedAt")}</span>
-          <span>状态</span>
+          <span>{tr(locale, "状态")}</span>
           <span />
         </div>
         {assets.length ? (
@@ -3396,7 +3408,7 @@ function AssetsPage({
                     kind: asset.record_type === "material" ? "material" : "artifact",
                     id: asset.ref ?? asset.id,
                     label: assetTitle(asset),
-                    summary: `${assetRecordLabel(asset)} (${asset.type})`,
+                    summary: `${assetRecordLabel(asset, locale)} (${asset.type})`,
                     businessSystemId: asset.business_system_id,
                     projectId: asset.project_id,
                   }}
@@ -3406,14 +3418,14 @@ function AssetsPage({
                   <span className="breakable">
                     <strong>{assetTitle(asset)}</strong>
                     <small>
-                      {assetRecordLabel(asset)}
+                      {assetRecordLabel(asset, locale)}
                       {assetTitle(asset) !== asset.type && ` · ${asset.type}`}
                     </small>
                   </span>
                   {Number.isNaN(createdAt)
                     ? <span className="asset-created-at">—</span>
                     : <time className="asset-created-at" dateTime={asset.created_at}>{dateFormat.format(createdAt)}</time>}
-                  <span className={`status-badge ${asset.sealed ? "good" : "warn"}`}>{asset.sealed ? "封存" : "处理中"}</span>
+                  <span className={`status-badge ${asset.sealed ? "good" : "warn"}`}>{asset.sealed ? tr(locale, "已封存") : tr(locale, "处理中")}</span>
                   <b>›</b>
                 </button>
                 {asset.has_content && <AssetContentPreview asset={asset} scope={scope} title={assetTitle(asset)} locale={locale} />}
@@ -3421,26 +3433,26 @@ function AssetsPage({
             );
           })
         ) : !loading && !filterError ? (
-          <EmptyState text={browsedPage ? "本页已无资产，请返回最新页。" : filterKind === "material" ? "暂无物料。" : filterKind === "artifact" ? "暂无产物。" : "暂无资产。"} />
+          <EmptyState text={browsedPage ? tr(locale, "本页已无资产，请返回最新页。") : filterKind === "material" ? tr(locale, "暂无物料。") : filterKind === "artifact" ? tr(locale, "暂无产物。") : tr(locale, "暂无资产。")} />
         ) : null}
       </div>
     </section>
   );
 }
 
-function exceptionDescription(log: EventRecord) {
+function exceptionDescription(log: EventRecord, locale: Locale) {
   const data = log.data ?? {};
   const meta = data.metadata as Record<string, unknown> | undefined;
   const source = log.kind.split(".")[0];
   const titles: Record<string, string> = {
-    operator: "Operator 执行异常", machine: "Machine 执行异常", foreman: "厂长会话异常",
-    "business-run": "业务运行失败", run: "运行失败",
+    operator: tr(locale, "Operator 执行异常"), machine: tr(locale, "Machine 执行异常"), foreman: tr(locale, "厂长会话异常"),
+    "business-run": tr(locale, "业务运行失败"), run: tr(locale, "运行失败"),
   };
-  const title = log.kind === "operator.signal.created" ? "Operator 告警" : titles[source] ?? log.kind;
+  const title = log.kind === "operator.signal.created" ? tr(locale, "Operator 告警") : titles[source] ?? log.kind;
   const details = [data.summary, data.error, data.reason, data.detail, meta?.message, meta?.error, data.message, data.businessReason]
-    .map((value) => foremanReasonLabel(display(value, ""))).filter(Boolean);
-  if (typeof data.exitCode === "number" && data.exitCode !== 0) details.push(`退出码 ${data.exitCode}`);
-  return { title, reason: [...new Set(details)].join(" · ") || "事件未记录具体原因" };
+    .map((value) => foremanReasonLabel(display(value, ""), locale)).filter(Boolean);
+  if (typeof data.exitCode === "number" && data.exitCode !== 0) details.push(tr(locale, "退出码 {0}", data.exitCode));
+  return { title, reason: [...new Set(details)].join(" · ") || tr(locale, "事件未记录具体原因") };
 }
 
 const logCategoryLabels = {
@@ -3539,11 +3551,11 @@ function LogsPage({
     <section className="page list-page">
       <div className="page-heading">
         <div>
-          <span className="eyebrow">AUTONOMY LOG</span>
-          <h1>日志</h1>
-          <p>运行、验证、修复和异常统一进入时间线，不作为审批队列。点击任意事件展开上下文。</p>
+          <span className="eyebrow">{tr(locale, "自治日志")}</span>
+          <h1>{t(locale, "navLogs")}</h1>
+          <p>{tr(locale, "运行、验证、修复和异常统一进入时间线，不作为审批队列。点击任意事件展开上下文。")}</p>
         </div>
-        <span className="count-badge">当前页 {pageLogs.length} 条</span>
+        <span className="count-badge">{tr(locale, "当前页 {0} 条", pageLogs.length)}</span>
       </div>
       <div className="panel log-filter-bar">
         <div className="log-filters" role="tablist" aria-label={t(locale, "logsCategory")}>
@@ -3557,12 +3569,12 @@ function LogsPage({
       </div>
       <div className="log-layout">
         <div className="panel list-panel log-list" aria-busy={pending}>
-          {pending && <LoadingIndicator label="正在读取日志…" />}
-          {failed && <div className="context-note" role="status">读取失败，请重试。 <button type="button" className="text-button" onClick={() => { const request = lastRequest.current; loadPage(request.cursor, request.direction, request.record); }}>重试</button></div>}
+          {pending && <LoadingIndicator label={tr(locale, "正在读取日志…")} />}
+          {failed && <div className="context-note" role="status">{tr(locale, "读取失败，请重试。")} <button type="button" className="text-button" onClick={() => { const request = lastRequest.current; loadPage(request.cursor, request.direction, request.record); }}>{t(locale, "recycleRetry")}</button></div>}
           {pageLogs.length ? (
             pageLogs
               .map((item, index) => {
-                const issue = item.exception ? exceptionDescription(item) : undefined;
+                const issue = item.exception ? exceptionDescription(item, locale) : undefined;
                 const review = reviewLogDescription(item, locale);
                 const summary = review?.reason || issue?.reason;
                 const reference = review ? faultReviewLocation(item).runId : undefined;
@@ -3577,21 +3589,21 @@ function LogsPage({
                 </button>;
               })
           ) : !pending && !failed ? (
-            <EmptyState text={category === "review" ? t(locale, "reviewLogEmpty") : "还没有事件记录。"} />
+            <EmptyState text={category === "review" ? t(locale, "reviewLogEmpty") : tr(locale, "还没有事件记录。")} />
           ) : null}
-          {(pageData.olderCursor || history.length > 0) && <nav className="log-pagination" aria-label="日志分页">
-            {history.length > 0 && <button type="button" className="secondary-button" disabled={pending} onClick={() => { const previous = history.at(-1); setHistory((current) => current.slice(0, -1)); if (previous) setPageData(previous); }}>上一页</button>}
-            {pageData.olderCursor && <button type="button" className="primary-button" disabled={pending} onClick={() => loadPage(pageData.olderCursor ?? undefined, "older")}>{pending ? "读取中…" : "下一页"}</button>}
-            {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>返回最新</button>}
+          {(pageData.olderCursor || history.length > 0) && <nav className="log-pagination" aria-label={tr(locale, "日志分页")}>
+            {history.length > 0 && <button type="button" className="secondary-button" disabled={pending} onClick={() => { const previous = history.at(-1); setHistory((current) => current.slice(0, -1)); if (previous) setPageData(previous); }}>{tr(locale, "上一页")}</button>}
+            {pageData.olderCursor && <button type="button" className="primary-button" disabled={pending} onClick={() => loadPage(pageData.olderCursor ?? undefined, "older")}>{pending ? tr(locale, "读取中…") : tr(locale, "下一页")}</button>}
+            {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>{tr(locale, "返回最新")}</button>}
           </nav>}
         </div>
         {active && pageLogs.some((item) => item.id === active.id) ? (
           <LogContext log={active} locale={locale} onAskForeman={onAskForeman} />
         ) : (
           <div className="panel log-placeholder">
-            <span className="eyebrow">CONTEXT</span>
-            <h2>选择一条日志</h2>
-            <p>查看运行、ChangeSet、Epoch、验证和异常上下文。</p>
+            <span className="eyebrow">{tr(locale, "上下文")}</span>
+            <h2>{tr(locale, "选择一条日志")}</h2>
+            <p>{tr(locale, "查看运行、ChangeSet、Epoch、验证和异常上下文。")}</p>
           </div>
         )}
       </div>
@@ -3611,7 +3623,7 @@ function LogContext({
   const mismatch = log.data?.reason === operatorHarnessMismatch || log.data?.error === operatorHarnessMismatch;
   const runId = log.run_id ?? log.data?.runId ?? log.data?.run_id ?? log.job_id;
   const review = reviewLogDescription(log, locale);
-  const reason = review?.reason || (log.exception ? exceptionDescription(log).reason : undefined);
+  const reason = review?.reason || (log.exception ? exceptionDescription(log, locale).reason : undefined);
   const time = formatLogTime(log.at, locale);
   const data = { ...log.data };
   if (review) {
@@ -3624,14 +3636,14 @@ function LogContext({
     <div className="panel log-context">
       <div className="panel-head">
         <div>
-          <span className="eyebrow">EVENT CONTEXT</span>
+          <span className="eyebrow">{tr(locale, "事件上下文")}</span>
           <div className="inline-reference-title">
             <AskForemanButton
               compact
               reference={{
                 kind: "event",
                 id: log.id,
-                label: `事件 ${log.kind}`,
+                label: tr(locale, "事件 {0}", log.kind),
                 summary: `${time} · ${display(data)}`,
               }}
               onAsk={onAskForeman}
@@ -3643,25 +3655,25 @@ function LogContext({
       {reason && <p className="log-reason">{reason}</p>}
       <p>{log.id}</p>
       <div className="context-line">
-        <span>时间</span>
+        <span>{tr(locale, "时间")}</span>
         <strong>{time}</strong>
       </div>
       <div className="context-line">
-        <span>运行</span>
-        <strong>{display(runId, "无")}</strong>
+        <span>{tr(locale, "运行")}</span>
+        <strong>{display(runId, tr(locale, "无"))}</strong>
       </div>
       {mismatch && (
         <div className="context-note">
-          {describeOperatorHarnessMismatch(log.data?.requiredRuntime, log.data?.configuredRuntimes)}
+          {describeOperatorHarnessMismatch(log.data?.requiredRuntime, log.data?.configuredRuntimes, locale)}
         </div>
       )}
       <details open>
-        <summary>事件摘要</summary>
+        <summary>{tr(locale, "事件摘要")}</summary>
         <div className="semantic-list">
           {semanticEntries(data).map(([key, value]) => (
             <div className="context-line" key={key}>
               <span>{key}</span>
-              <strong>{foremanReasonLabel(value)}</strong>
+              <strong>{foremanReasonLabel(value, locale)}</strong>
             </div>
           ))}
         </div>
@@ -3685,9 +3697,10 @@ function DetailDrawer({
   onClose: () => void;
   children: ReactNode;
 }): ReactElement {
+  const locale = useLocale();
   return (
     <aside className={`context-drawer${className ? ` ${className}` : ""}`}>
-      <button className="icon-button" onClick={onClose} aria-label="关闭详情">
+      <button className="icon-button" onClick={onClose} aria-label={tr(locale, "关闭详情")}>
         ×
       </button>
       {eyebrow && <span className="eyebrow">{eyebrow}</span>}
@@ -3710,6 +3723,7 @@ function SecretDrawer({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }): ReactElement {
+  const locale = useLocale();
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
@@ -3725,10 +3739,10 @@ function SecretDrawer({
       const result = await putProjectSecret(requestId, value, secret.configured);
       setValue("");
       setEditing(false);
-      setMessage(result.restarted_units ? `已保存。${result.restarted_units} 个相关工位将重新启动。` : secret.configured ? "已更新项目密钥。" : "已写入项目保险箱。");
+      setMessage(result.restarted_units ? tr(locale, "已保存。{0} 个相关工位将重新启动。", result.restarted_units) : secret.configured ? tr(locale, "已更新项目密钥。") : tr(locale, "已写入项目保险箱。"));
       await onSaved();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "密钥写入失败");
+      setMessage(error instanceof Error ? error.message : tr(locale, "密钥写入失败"));
     } finally {
       setSaving(false);
     }
@@ -3738,19 +3752,19 @@ function SecretDrawer({
     setSaving(true);
     try {
       await markProjectResourceReady(requestId);
-      setMessage("项目来源工具已标记为可用，运行将自动恢复。");
+      setMessage(tr(locale, "项目来源工具已标记为可用，运行将自动恢复。"));
       await onSaved();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "资源状态更新失败");
+      setMessage(error instanceof Error ? error.message : tr(locale, "资源状态更新失败"));
     } finally {
       setSaving(false);
     }
   };
   return (
-    <DetailDrawer title="项目资源请求" eyebrow="PROJECT RESOURCE" onClose={onClose}>
+    <DetailDrawer title={tr(locale, "项目资源请求")} eyebrow={tr(locale, "项目资源")} onClose={onClose}>
       {requests.length > 1 && (
         <label className="config-field">
-          <span>项目请求</span>
+          <span>{tr(locale, "项目请求")}</span>
           <select
             value={secret.id}
             onChange={(event) => {
@@ -3761,7 +3775,7 @@ function SecretDrawer({
             {requests.map((item) => (
               <option key={item.id} value={item.id}>
                 {item.request?.project_name ? `${item.request.project_name} · ` : ""}
-                {item.key} · {item.configured ? "已配置" : "待补充"}
+                {item.key} · {item.configured ? tr(locale, "已配置") : tr(locale, "待补充")}
               </option>
             ))}
           </select>
@@ -3769,31 +3783,30 @@ function SecretDrawer({
       )}
       {secret.request?.project_name && (
         <div className="context-line">
-          <span>请求项目</span>
+          <span>{tr(locale, "请求项目")}</span>
           <strong>{secret.request.project_name}</strong>
         </div>
       )}
       <div className="secret-key">
         <strong>{secret.key}</strong>
         <span className={`status-badge ${secret.configured ? "good" : "bad"}`}>
-          {secret.configured ? (sourceTool ? "已准备" : "已配置") : sourceTool ? "待准备" : "待补充"}
+          {secret.configured ? (sourceTool ? tr(locale, "已准备") : tr(locale, "已配置")) : sourceTool ? tr(locale, "待准备") : tr(locale, "待补充")}
         </span>
       </div>
       {sourceTool ? (
         <p>
-          项目需要在当前宿主准备 {secret.source_tool ?? "来源工具"}。安装或确认工具可用后标记资源，等待中的 Operator
-          会自动恢复。
+          {tr(locale, "项目需要在当前宿主准备 {0}。安装或确认工具可用后标记资源，等待中的 Operator 会自动恢复。", secret.source_tool ?? tr(locale, "来源工具"))}
         </p>
       ) : (
         secret.request?.purpose && <p>{display(secret.request.purpose)}</p>
       )}
       <div className="context-line">
-        <span>使用范围</span>
-        <strong>{display(secret.usage_scope ?? secret.request?.scope, "未声明")}</strong>
+        <span>{tr(locale, "使用范围")}</span>
+        <strong>{display(secret.usage_scope ?? secret.request?.scope, tr(locale, "未声明"))}</strong>
       </div>
       {secret.agent_generated_checks?.length ? (
         <details className="detail-collapse" open>
-          <summary>Agent 生成的检查项</summary>
+          <summary>{tr(locale, "Agent 生成的检查项")}</summary>
           <ul className="check-list">
             {secret.agent_generated_checks.map((check, index) => (
               <li key={`${check}-${index}`}>
@@ -3805,18 +3818,18 @@ function SecretDrawer({
       ) : null}
       {requestId && !secret.configured && sourceTool && (
         <button className="primary-button" type="button" onClick={() => void markReady()} disabled={saving}>
-          {saving ? "更新中…" : "标记已准备"}
+          {saving ? tr(locale, "更新中…") : tr(locale, "标记已准备")}
         </button>
       )}
       {canEnterValue && secret.configured && !editing && (
         <button className="secondary-button" type="button" onClick={() => { setMessage(""); setEditing(true); }}>
-          修改密钥
+          {tr(locale, "修改密钥")}
         </button>
       )}
       {canEnterValue && (!secret.configured || editing) && (
         <form className="secret-form" onSubmit={submit}>
           <label className="config-field">
-            <span>{secret.configured ? "新密钥" : "填写这项项目密钥"}</span>
+            <span>{secret.configured ? tr(locale, "新密钥") : tr(locale, "填写这项项目密钥")}</span>
             <input
               type="password"
               name="project-secret-value"
@@ -3831,9 +3844,9 @@ function SecretDrawer({
             />
           </label>
           <div className="compose-actions">
-            {editing && <button className="secondary-button" type="button" disabled={saving} onClick={() => { setValue(""); setMessage(""); setEditing(false); }}>取消</button>}
+            {editing && <button className="secondary-button" type="button" disabled={saving} onClick={() => { setValue(""); setMessage(""); setEditing(false); }}>{t(locale, "recycleCancel")}</button>}
             <button className="primary-button" type="submit" disabled={!value || saving}>
-              {saving ? "写入中…" : editing ? "保存新密钥" : "写入保险箱"}
+              {saving ? tr(locale, "写入中…") : editing ? tr(locale, "保存新密钥") : tr(locale, "写入保险箱")}
             </button>
           </div>
         </form>
@@ -3919,9 +3932,9 @@ function appendMediaTypeExtension(name: string, mediaType?: string): string {
   return extension ? `${name}.${extension}` : name;
 }
 
-function assetFileName(file: NonNullable<AssetRecord["files"]>[number], index: number): string {
+function assetFileName(file: NonNullable<AssetRecord["files"]>[number], index: number, locale = documentLocale()): string {
   const basename = file.path && !file.path.includes("://") ? file.path.split(/[\\/]/).at(-1)?.trim() : undefined;
-  const rawName = basename && !basename.includes(":") ? basename : `文件附件 ${index + 1}`;
+  const rawName = basename && !basename.includes(":") ? basename : tr(locale, "文件附件 {0}", index + 1);
   const declaredMediaType = assetFileMediaType(file);
   const inferredMediaType = MEDIA_TYPE_BY_EXTENSION[fileExtension(rawName)];
   return appendMediaTypeExtension(rawName, declaredMediaType ?? inferredMediaType);
@@ -3944,8 +3957,8 @@ function assetFilePreviewKind(name: string, mediaType?: string): AssetPreviewKin
   return "unsupported";
 }
 
-function assetPreviewLabel(kind: AssetPreviewKind): string {
-  return kind === "text" ? "文本" : kind === "html" ? "HTML" : kind === "image" ? "图片" : kind === "video" ? "视频" : kind === "audio" ? "音频" : kind === "pdf" ? "PDF" : kind === "office" ? "Office" : "文件";
+function assetPreviewLabel(kind: AssetPreviewKind, locale = documentLocale()): string {
+  return kind === "text" ? tr(locale, "文本") : kind === "html" ? "HTML" : kind === "image" ? tr(locale, "图片") : kind === "video" ? tr(locale, "视频") : kind === "audio" ? tr(locale, "音频") : kind === "pdf" ? "PDF" : kind === "office" ? "Office" : tr(locale, "文件");
 }
 
 function rewriteHtmlAssetLinks(html: string, relatedFiles: ReadonlyMap<string, string>): string {
@@ -4009,7 +4022,7 @@ function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFil
       const target = relatedFiles.get(name);
       if (!target) return;
       void downloadAssetFile(target, name).catch((cause) => {
-        setError(cause instanceof Error ? cause.message : "无法下载资产文件");
+        setError(cause instanceof Error ? cause.message : tr(locale, "无法下载资产文件"));
       });
     };
     window.addEventListener("message", handleMessage);
@@ -4046,7 +4059,7 @@ function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFil
       }
       loaded.current = true;
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "文件预览失败");
+      setError(cause instanceof Error ? cause.message : tr(locale, "文件预览失败"));
     } finally {
       setLoading(false);
     }
@@ -4056,23 +4069,23 @@ function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFil
     <div className="asset-file-preview">
       <div className="asset-file-actions">
         <button type="button" className="text-button" onClick={() => void preview()} disabled={loading || kind === "unsupported"}>
-          {loading ? "加载预览中…" : open ? "刷新预览" : `预览${assetPreviewLabel(kind)}`}
+          {loading ? tr(locale, "加载预览中…") : open ? tr(locale, "刷新预览") : tr(locale, "预览{0}", assetPreviewLabel(kind, locale))}
         </button>
-        {kind === "office" && <small>通过 Microsoft 365 Web Viewer 打开</small>}
+        {kind === "office" && <small>{tr(locale, "通过 Microsoft 365 Web Viewer 打开")}</small>}
       </div>
       {open && (
-        <AssetPreviewDialog title={name} kind={mediaType ?? "文件"} file locale={locale} onClose={() => setOpen(false)}>
+        <AssetPreviewDialog title={name} kind={mediaType ?? tr(locale, "文件")} file locale={locale} onClose={() => setOpen(false)}>
           {error && <div className="context-note" role="status">{error}</div>}
-          {!error && loading && <LoadingIndicator label="正在读取文件…" />}
+          {!error && loading && <LoadingIndicator label={tr(locale, "正在读取文件…")} />}
           {!error && !loading && (json ? <StructuredPreview content={json} raw={text} locale={locale} /> : (
             <div className={`asset-preview-surface asset-preview-surface-${kind}`}>
-              {kind === "text" && <pre className="asset-preview-text">{text || "文件为空"}</pre>}
-              {kind === "html" && objectUrl && <iframe ref={htmlFrameRef} className="asset-preview-frame" src={objectUrl} sandbox="allow-scripts" title={`预览 ${name}`} />}
+              {kind === "text" && <pre className="asset-preview-text">{text || tr(locale, "文件为空")}</pre>}
+              {kind === "html" && objectUrl && <iframe ref={htmlFrameRef} className="asset-preview-frame" src={objectUrl} sandbox="allow-scripts" title={tr(locale, "预览 {0}", name)} />}
               {kind === "image" && objectUrl && <img className="asset-preview-image" src={objectUrl} alt={name} />}
               {kind === "video" && objectUrl && <video className="asset-preview-media" src={objectUrl} controls preload="metadata" />}
               {kind === "audio" && objectUrl && <audio className="asset-preview-media" src={objectUrl} controls preload="metadata" />}
-              {kind === "pdf" && objectUrl && <iframe className="asset-preview-frame" src={objectUrl} title={`预览 ${name}`} />}
-              {!objectUrl && kind !== "text" && <span className="field-hint">文件内容为空</span>}
+              {kind === "pdf" && objectUrl && <iframe className="asset-preview-frame" src={objectUrl} title={tr(locale, "预览 {0}", name)} />}
+              {!objectUrl && kind !== "text" && <span className="field-hint">{tr(locale, "文件内容为空")}</span>}
             </div>
           ))}
         </AssetPreviewDialog>
@@ -4087,7 +4100,7 @@ function AssetFiles({ files, relatedAssets = [], locale }: { files: NonNullable<
   const [error, setError] = useState("");
   const downloadableFiles = new Map<string, string>();
   const addDownloadableFile = (file: NonNullable<AssetRecord["files"]>[number], index: number) => {
-    const name = assetFileName(file, index);
+    const name = assetFileName(file, index, locale);
     const url = file.download && artifactFileDownload.test(file.download) ? file.download : undefined;
     if (!url) return;
     downloadableFiles.set(name, url);
@@ -4104,17 +4117,17 @@ function AssetFiles({ files, relatedAssets = [], locale }: { files: NonNullable<
     try {
       await downloadAssetFile(url, name);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "无法下载资产文件");
+      setError(cause instanceof Error ? cause.message : tr(locale, "无法下载资产文件"));
     } finally {
       setDownloading(undefined);
     }
   }
   return (
     <details className="detail-collapse" open>
-      <summary>文件附件</summary>
+      <summary>{tr(locale, "文件附件")}</summary>
       <ul className="check-list">
         {files.map((file, index) => {
-          const name = assetFileName(file, index);
+          const name = assetFileName(file, index, locale);
           const url = file.download && artifactFileDownload.test(file.download) ? file.download : undefined;
           const mediaType = assetFileMediaType(file);
           const resolvedMediaType = mediaType ?? MEDIA_TYPE_BY_EXTENSION[fileExtension(name)];
@@ -4129,9 +4142,9 @@ function AssetFiles({ files, relatedAssets = [], locale }: { files: NonNullable<
                       type="button"
                       onClick={() => void download(url, name)}
                       disabled={Boolean(downloading)}
-                      aria-label={`下载 ${name}`}
+                      aria-label={tr(locale, "下载 {0}", name)}
                     >
-                      {downloading === url ? "下载中…" : "下载"}
+                      {downloading === url ? tr(locale, "下载中…") : tr(locale, "下载")}
                     </button>
                   </div>
                   <AssetFilePreview file={file} name={name} url={url} mediaType={resolvedMediaType} relatedFiles={downloadableFiles} locale={locale} />
@@ -4158,10 +4171,10 @@ function AssetFiles({ files, relatedAssets = [], locale }: { files: NonNullable<
   );
 }
 
-function projectSourceKindLabel(kind: string): string {
-  if (kind === "repo_url") return "代码仓库";
-  if (kind === "uploaded_file") return "上传文件";
-  if (kind === "local_folder") return "本地文件夹";
+function projectSourceKindLabel(kind: string, locale = documentLocale()): string {
+  if (kind === "repo_url") return tr(locale, "代码仓库");
+  if (kind === "uploaded_file") return tr(locale, "已上传文件");
+  if (kind === "local_folder") return tr(locale, "本地文件夹");
   return kind;
 }
 
@@ -4171,6 +4184,7 @@ function projectSourceMetadataValue(value: unknown): string {
 }
 
 function ProjectSourceEditor({ details, onSaved }: { details: ProjectSourceDetails; onSaved: () => Promise<void> }): ReactElement {
+  const locale = useLocale();
   const [projectName, setProjectName] = useState(details.project_name);
   const [requirements, setRequirements] = useState(details.requirements ?? "");
   const [sources, setSources] = useState(details.sources);
@@ -4209,65 +4223,65 @@ function ProjectSourceEditor({ details, onSaved }: { details: ProjectSourceDetai
       setSources(updated.sources);
       setRequirements(typeof updated.metadata?.requirements === "string" ? updated.metadata.requirements : "");
       await onSaved();
-      setMessage("项目来源已保存，审计信息已刷新。");
+      setMessage(tr(locale, "项目来源已保存，审计信息已刷新。"));
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "项目来源保存失败");
+      setMessage(error instanceof Error ? error.message : tr(locale, "项目来源保存失败"));
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <section className="project-source-editor" aria-label="项目来源详情">
+    <section className="project-source-editor" aria-label={tr(locale, "项目来源详情")}>
       <div className="project-source-editor-head">
         <div>
-          <span className="eyebrow">PROJECT SOURCE</span>
-          <h3>项目来源详情</h3>
+          <span className="eyebrow">{tr(locale, "项目来源")}</span>
+          <h3>{tr(locale, "项目来源详情")}</h3>
         </div>
-        <small>{sources.length} 个来源</small>
+        <small>{tr(locale, "{0} 个来源", sources.length)}</small>
       </div>
       <label className="config-field">
-        <span>项目名称</span>
+        <span>{tr(locale, "项目名称")}</span>
         <input value={projectName} onChange={(event) => setProjectName(event.target.value)} maxLength={200} />
       </label>
       <label className="config-field">
-        <span>业务需求</span>
-        <textarea value={requirements} onChange={(event) => setRequirements(event.target.value)} rows={5} maxLength={20000} placeholder="项目接入时登记的需求内容" />
+        <span>{tr(locale, "业务需求")}</span>
+        <textarea value={requirements} onChange={(event) => setRequirements(event.target.value)} rows={5} maxLength={20000} placeholder={tr(locale, "项目接入时登记的需求内容")} />
       </label>
       <div className="project-source-cards">
         {sources.map((source) => (
           <article className="project-source-card" key={source.id}>
             <div className="project-source-card-head">
-              <strong>{projectSourceKindLabel(source.kind)}</strong>
+              <strong>{projectSourceKindLabel(source.kind, locale)}</strong>
               <small className="mono breakable">{source.id}</small>
             </div>
             {source.kind === "repo_url" && (
               <label className="config-field">
-                <span>仓库引用</span>
+                <span>{tr(locale, "仓库引用")}</span>
                 <input value={source.repoUrl ?? ""} onChange={(event) => updateSource(source.id, { repoUrl: event.target.value })} placeholder="https://…" />
               </label>
             )}
             {source.kind === "uploaded_file" && (
               <label className="config-field">
-                <span>文件引用</span>
+                <span>{tr(locale, "文件引用")}</span>
                 <input value={source.fileRef ?? ""} onChange={(event) => updateSource(source.id, { fileRef: event.target.value })} placeholder="cas://…" />
               </label>
             )}
-            {source.kind === "local_folder" && <div className="project-source-readonly">本地文件夹由执行环境管理，宿主路径不会在审计界面公开。</div>}
+            {source.kind === "local_folder" && <div className="project-source-readonly">{tr(locale, "本地文件夹由执行环境管理，宿主路径不会在审计界面公开。")}</div>}
             <div className="project-source-metadata">
-              <span className="project-source-metadata-title">来源字段</span>
+              <span className="project-source-metadata-title">{tr(locale, "来源字段")}</span>
               {Object.entries(source.metadata).length ? Object.entries(source.metadata).map(([key, value]) => (
                 <label className="project-source-metadata-row" key={key}>
                   <span>{key.replaceAll("_", " ")}</span>
                   <input value={projectSourceMetadataValue(value)} onChange={(event) => updateMetadata(source.id, key, event.target.value)} />
                 </label>
-              )) : <small className="field-hint">暂无扩展字段</small>}
+              )) : <small className="field-hint">{tr(locale, "暂无扩展字段")}</small>}
             </div>
           </article>
         ))}
       </div>
       <button className="primary-button" type="button" disabled={saving || !projectName.trim()} onClick={() => void save()}>
-        {saving ? "保存中…" : "保存项目来源"}
+        {saving ? t(locale, "harnessSaving") : tr(locale, "保存项目来源")}
       </button>
       {message && <div className="context-note" role="status">{message}</div>}
     </section>
@@ -4310,24 +4324,24 @@ function AssetDrawer({
     try {
       await onFeedback(feedback.trim(), ref, assetScope);
       setFeedback("");
-      setSent("已交给 Foreman，等待它决定如何改进产线。");
+      setSent(tr(locale, "已交给 Foreman，等待它决定如何改进产线。"));
     } catch (error) {
-      setSent(error instanceof Error ? error.message : "反馈发送失败");
+      setSent(error instanceof Error ? error.message : tr(locale, "反馈发送失败"));
     } finally {
       setSending(false);
     }
   };
   return (
-    <DetailDrawer title={assetTitle(asset)} eyebrow="ASSET CONTEXT" onClose={onClose}>
+    <DetailDrawer title={assetTitle(asset)} eyebrow={tr(locale, "资产上下文")} onClose={onClose}>
       <div className="passive-card-actions">
         {asset.has_content && <AssetContentPreview key={asset.id} asset={asset} scope={assetScope} title={assetTitle(asset)} locale={locale} />}
         <AskForemanButton
-          label={`@引用此${assetRecordLabel(asset)}向厂长提问`}
+          label={tr(locale, "@引用此{0}向厂长提问", assetRecordLabel(asset, locale))}
           reference={{
             kind: asset.record_type === "material" ? "material" : "artifact",
             id: asset.ref ?? asset.id,
             label: assetTitle(asset),
-            summary: `${assetRecordLabel(asset)} (${asset.type})`,
+            summary: `${assetRecordLabel(asset, locale)} (${asset.type})`,
             businessSystemId: asset.business_system_id,
             projectId: asset.project_id,
           }}
@@ -4335,37 +4349,37 @@ function AssetDrawer({
         />
       </div>
       <div className="context-line">
-        <span>类型</span>
+        <span>{tr(locale, "类型")}</span>
         <strong>
-          {assetRecordLabel(asset)} · {asset.type}
+          {assetRecordLabel(asset, locale)} · {asset.type}
         </strong>
       </div>
       <div className="context-line">
-        <span>标识</span>
+        <span>{tr(locale, "标识")}</span>
         <strong className="breakable">{asset.id}</strong>
       </div>
       <div className="context-line">
-        <span>说明</span>
-        <strong>{display(asset.description || asset.summary, "暂无说明")}</strong>
+        <span>{tr(locale, "说明")}</span>
+        <strong>{display(asset.description || asset.summary, t(locale, "hiddenUnitNoDescription"))}</strong>
       </div>
       <div className="context-line">
-        <span>封存</span>
-        <strong>{asset.sealed ? "已封存" : "处理中"}</strong>
+        <span>{tr(locale, "封存")}</span>
+        <strong>{asset.sealed ? tr(locale, "已封存") : tr(locale, "处理中")}</strong>
       </div>
       <div className="context-line">
-        <span>{locale === "en-US" ? "Validation Epoch" : "验证批次"}</span>
-        <strong className="breakable">{display(asset.validation_epoch, "未声明")}</strong>
+        <span>{tr(locale, "验证批次")}</span>
+        <strong className="breakable">{display(asset.validation_epoch, tr(locale, "未声明"))}</strong>
       </div>
       <div className="context-line">
-        <span>来源运行</span>
-        <strong>{display(asset.source?.run, "暂无")}</strong>
+        <span>{t(locale, "factoryJoinSource")}</span>
+        <strong>{display(asset.source?.run, tr(locale, "暂无"))}</strong>
       </div>
       <div className="context-line">
-        <span>来源节点</span>
-        <strong>{display(asset.source?.node, "暂无")}</strong>
+        <span>{tr(locale, "来源节点")}</span>
+        <strong>{display(asset.source?.node, tr(locale, "暂无"))}</strong>
       </div>
-      <section className="asset-lineage" aria-label="产物物料流转图">
-        <span className="eyebrow">MATERIAL FLOW</span>
+      <section className="asset-lineage" aria-label={tr(locale, "产物物料流转图")}>
+        <span className="eyebrow">{tr(locale, "物料流转")}</span>
         <div className="asset-flow-track">
           {lineage.length ? (
             <>
@@ -4377,7 +4391,7 @@ function AssetDrawer({
               <b>→</b>
             </>
           ) : (
-            <span className="asset-flow-node muted">起点由项目定义</span>
+            <span className="asset-flow-node muted">{tr(locale, "起点由项目定义")}</span>
           )}
           <span className="asset-flow-node current">{assetTitle(asset)}</span>
           {outputs.map((ref, index) => (
@@ -4392,16 +4406,16 @@ function AssetDrawer({
       {asset.files?.length ? <AssetFiles files={asset.files} relatedAssets={relatedAssets} locale={locale} /> : null}
       <form className="secret-form" onSubmit={submitFeedback}>
         <label className="config-field">
-          <span>对这个产物的改进意见</span>
+          <span>{tr(locale, "对这个产物的改进意见")}</span>
           <textarea
             value={feedback}
             onChange={(event) => setFeedback(event.target.value)}
-            placeholder="描述结果哪里不满意，Foreman 会调整产线。"
+            placeholder={tr(locale, "描述结果哪里不满意，Foreman 会调整产线。")}
             rows={4}
           />
         </label>
         <button className="primary-button" type="submit" disabled={!feedback.trim() || sending}>
-          {sending ? "发送中…" : "让 Foreman 改进"}
+          {sending ? tr(locale, "发送中…") : tr(locale, "让 Foreman 改进")}
         </button>
         {sent && <div className="context-note">{sent}</div>}
       </form>
@@ -4418,6 +4432,7 @@ function ConstitutionDrawer({
   onClose: () => void;
   onSent: (result: { message?: TalkMessage; foremanTurn?: ForemanTurn }) => void;
 }): ReactElement {
+  const locale = useLocale();
   const [change, setChange] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -4428,21 +4443,21 @@ function ConstitutionDrawer({
     try {
       onSent(await sendConstitutionToForeman(change.trim(), currentText));
     } catch (cause) {
-      setError(cause instanceof ApiError && cause.status === 403 ? "需要管理员权限才能提交修改方案。"
-        : cause instanceof Error ? cause.message : "发送失败，请重试。");
+      setError(cause instanceof ApiError && cause.status === 403 ? tr(locale, "需要管理员权限才能提交修改方案。")
+        : cause instanceof Error ? cause.message : tr(locale, "发送失败，请重试。"));
     } finally {
       setBusy(false);
     }
   };
   return (
-    <DetailDrawer title="宪法修改方案" className="constitution-drawer" onClose={onClose}>
+    <DetailDrawer title={tr(locale, "宪法修改方案")} className="constitution-drawer" onClose={onClose}>
       <label className="config-field">
-        <textarea autoFocus aria-label="修改方案" rows={2} maxLength={2000} value={change} readOnly={busy}
+        <textarea autoFocus aria-label={tr(locale, "修改方案")} rows={2} maxLength={2000} value={change} readOnly={busy}
           onChange={(event) => setChange(event.target.value)} />
       </label>
       {error && <p role="alert">{error}</p>}
       <button className="primary-button" type="button" disabled={busy || !change.trim()} onClick={() => void submit()}>
-        {busy ? "发送中…" : "发送给厂长"}
+        {busy ? tr(locale, "发送中…") : tr(locale, "发送给厂长")}
       </button>
     </DetailDrawer>
   );
@@ -4464,7 +4479,8 @@ export function App(): ReactElement {
   const [selectedFactoryNodeIds, setSelectedFactoryNodeIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<LayoutState>(initialLayout.current);
   const [theme, setTheme] = useState<ThemeMode>(initialLayout.current.theme ?? "light");
-  const [locale, setLocale] = useState<Locale>((initialLayout.current.uiLocale ?? "zh-CN") as Locale);
+  const locale = isLocale(layout.uiLocale) ? layout.uiLocale
+    : isLocale(bootstrap?.platform_settings?.uiLocale) ? bootstrap.platform_settings.uiLocale : "zh-CN";
   const [sidebarOpen, setSidebarOpen] = useState(initialLayout.current.sidebarCollapsed === false);
   const [sidebarDocking, setSidebarDocking] = useState(false);
   const [sidebarDock, setSidebarDock] = useState<"left" | "right">(initialLayout.current.sidebarDock ?? "left");
@@ -4572,15 +4588,11 @@ export function App(): ReactElement {
     setForemanRun(undefined);
   }, [page, scopeKey]);
 
-  useEffect(() => {
-    const configured = bootstrap?.platform_settings?.uiLocale;
-    if (configured) setLocale(configured);
-  }, [bootstrap?.platform_settings?.uiLocale]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => translateDom(locale), 0);
-    return () => window.clearTimeout(timer);
-  }, [locale, page, settingsSection, activeActionCardId, constitutionOpen, bootstrap?.eventCursor, bootstrap?.logs.length]);
+  useLayoutEffect(() => {
+    document.documentElement.lang = locale;
+    document.title = "MAO · " + t(locale, "dashboardHint");
+    document.querySelector('meta[name="description"]')?.setAttribute("content", t(locale, "composeHint"));
+  }, [locale]);
 
   useEffect(() => {
     if (connection !== "connected") {
@@ -4688,7 +4700,7 @@ export function App(): ReactElement {
                   id: `live-${id}`,
                   role: "foreman",
                   body,
-                  state: "回复中",
+                  state: tr(locale, "回复中"),
                   metadata: { inbox_id: id },
                 },
               ]),
@@ -4707,7 +4719,7 @@ export function App(): ReactElement {
     } catch (cause) {
       if (request.signal.aborted) return;
       setConnection("exception");
-      const message = cause instanceof Error ? cause.message : "无法连接本地服务";
+      const message = cause instanceof Error ? cause.message : tr(locale, "无法连接本地服务");
       if (liveEventCursor.current?.scopeKey !== scopeKey) setBootstrapFailure({ scopeKey, message });
       else setError(message);
     }
@@ -4795,7 +4807,7 @@ export function App(): ReactElement {
         return;
       }
       if (type === "foreman.runtime.blocked" && typeof inboxId === "string") {
-        const reason = typeof eventData?.reason === "string" ? eventData.reason : "可信 Foreman 运行环境不可用";
+        const reason = typeof eventData?.reason === "string" ? eventData.reason : tr(locale, "可信 Foreman 运行环境不可用");
         setForemanTurns((current) => {
           const previous = Object.values(current).find((turn) => turn.id === inboxId);
           return previous
@@ -4808,14 +4820,14 @@ export function App(): ReactElement {
         const turn = readForemanTurn(eventData);
         if (turn) rememberTurn(turn);
         if (!cancelledTurns.current.has(inboxId)) {
-          const reason = typeof eventData?.reason === "string" ? eventData.reason : "厂长会话中断";
+          const reason = typeof eventData?.reason === "string" ? eventData.reason : tr(locale, "厂长会话中断");
           setLiveReplies((current) => ({
             ...current,
             [inboxId]: {
               id: `live-${inboxId}`,
               role: "foreman",
               body: current[inboxId]?.body || reason,
-              state: "会话失败",
+              state: tr(locale, "会话失败"),
               metadata: { inbox_id: inboxId },
             },
           }));
@@ -4912,7 +4924,7 @@ export function App(): ReactElement {
             id: `live-${inboxId}`,
             role: "foreman",
             body: (current[inboxId]?.body ?? "") + text,
-            state: "回复中",
+            state: tr(locale, "回复中"),
             metadata: { inbox_id: inboxId },
           },
         }));
@@ -5134,7 +5146,7 @@ export function App(): ReactElement {
         setWorkareaGraph(graph);
       })
       .catch((cause) => {
-        if (!controller.signal.aborted) setWorkareaLoadError(cause instanceof Error ? cause.message : "生产单元读取失败");
+        if (!controller.signal.aborted) setWorkareaLoadError(cause instanceof Error ? cause.message : tr(locale, "生产单元读取失败"));
       });
     return () => controller.abort();
   }, [page, scope, workarea, workareaRevision]);
@@ -5299,7 +5311,7 @@ export function App(): ReactElement {
 
   const updateForemanInline = async (patch: { runtime?: string; model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
     const current = bootstrap?.foreman.profile;
-    if (!current) throw new Error("厂长尚未完成配置");
+    if (!current) throw new Error(tr(locale, "厂长尚未完成配置"));
     const selectedProfile = patch.runtime && patch.runtime !== current.runtime
       ? bootstrap?.harness_profiles?.find((item) => item.role === "foreman" && item.runtime === patch.runtime)
       : undefined;
@@ -5372,7 +5384,7 @@ export function App(): ReactElement {
         appendToInboxId && response.foremanTurn.status === "queued" ? "foreman.message.requeued" : undefined);
       setTalk((items) => (items.some((item) => item.id === response.message.id) ? items : [...items, response.message]));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Foreman 对话不可用");
+      setError(cause instanceof Error ? cause.message : tr(locale, "Foreman 对话不可用"));
       throw cause;
     }
   };
@@ -5393,7 +5405,7 @@ export function App(): ReactElement {
         const turn = readForemanTurn((cause.payload as { foremanTurn?: unknown }).foremanTurn);
         if (turn) rememberTurn(turn);
       }
-      setError(cause instanceof Error ? cause.message : "无法取消本轮");
+      setError(cause instanceof Error ? cause.message : tr(locale, "无法取消本轮"));
     }
   };
 
@@ -5402,7 +5414,7 @@ export function App(): ReactElement {
       <strong role="alert">{t(locale, "bootstrapFailed")}</strong>
       <span>{bootstrapFailure.message}</span>
       <button type="button" className="primary-button" onClick={() => void retry()}>{t(locale, "reloadScope")}</button>
-      {scope === "workarea" && <button type="button" className="text-button" onClick={returnFactory}>← 返回工厂</button>}
+      {scope === "workarea" && <button type="button" className="text-button" onClick={returnFactory}>{tr(locale, "← 返回工厂")}</button>}
     </div>
   ) : null;
   if (!bootstrap)
@@ -5432,6 +5444,7 @@ export function App(): ReactElement {
     setActiveActionCardId(null);
   };
   return (
+    <LocaleContext.Provider value={locale}>
     <FaultRefresh.Provider value={refreshRecovery}>
     <BrowserPreferences.Provider value={browserPreferences}><BrowserNavigation.Provider value={openBrowser}><div className={`app-shell dock-${sidebarDock} theme-${theme} ${sidebarOpen ? "sidebar-open" : ""}`}>
       {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
@@ -5484,8 +5497,8 @@ export function App(): ReactElement {
           <section className={`compose-page ${scope === "factory" ? "factory-compose-page" : "workarea-compose-page"}`}>
             <div className="compose-head">
               <div>
-                {scope === "workarea" && <button className="text-button" onClick={returnFactory}>← 返回工厂</button>}
-                <h1>{scope === "factory" ? "工厂" : factoryGraph?.nodes.find(({ id }) => id === workarea)?.label ?? "生产单元"}</h1>
+                {scope === "workarea" && <button className="text-button" onClick={returnFactory}>{tr(locale, "← 返回工厂")}</button>}
+                <h1>{scope === "factory" ? tr(locale, "工厂") : factoryGraph?.nodes.find(({ id }) => id === workarea)?.label ?? tr(locale, "生产单元")}</h1>
               </div>
             </div>
             <div className="compose-body">
@@ -5495,7 +5508,7 @@ export function App(): ReactElement {
                   <button className="secondary-button" onClick={() => {
                     if (scope === "workarea") setWorkareaRevision((revision) => revision + 1);
                     else { setError(""); void retry(); }
-                  }}>重试</button>
+                  }}>{t(locale, "recycleRetry")}</button>
                 </div>
               ) : <CanvasLoadingMask label={t(locale, "canvasLoading")} />}
             </div>
@@ -5583,7 +5596,7 @@ export function App(): ReactElement {
             <SettingsPage
               bootstrap={bootstrap}
               locale={locale}
-              onLocaleChange={(next) => { setLocale(next); setLayout({ ...layout, uiLocale: next }); }}
+              onLocaleChange={next => setLayout(current => ({ ...current, uiLocale: next }))}
               showCatBackground={layout.showCatBackground !== false}
               onShowCatBackgroundChange={(show) => setLayout({ ...layout, showCatBackground: show })}
               initialSection={settingsSection}
@@ -5625,7 +5638,7 @@ export function App(): ReactElement {
         {page === "logs" && scopeReady && bootstrap && (
           <LogsPage logs={bootstrap.logs} locale={locale} scope={activeWebScope()} initialCategory={logCategory} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
         )}
-        {!scopeReady && page !== "browser" && (loadFailure ?? <LoadingIndicator label="正在读取当前范围…" />)}
+        {!scopeReady && page !== "browser" && (loadFailure ?? <LoadingIndicator label={tr(locale, "正在读取当前范围…")} />)}
       </main>
 
       {/* Persistent Foreman Copilot Drawer shared by the dashboard and compose pages */}
@@ -5641,7 +5654,7 @@ export function App(): ReactElement {
           <ForemanCopilotDock
             open={foremanOpen}
             recoveryRevision={recoveryRevision}
-            scopeTitle="全局工厂"
+            scopeTitle={tr(locale, "全局工厂")}
             scope={activeWebScope()}
             bootstrap={bootstrap}
             talk={[...talk, ...Object.values(liveReplies)]}
@@ -5690,7 +5703,7 @@ export function App(): ReactElement {
           >
             <div className="action-modal-head">
               <h2 id="browser-authorization-modal-title">{activeActionCard.title}</h2>
-              <button type="button" className="icon-button" onClick={dismissActiveActionCard} aria-label="暂时关闭事项" autoFocus>×</button>
+              <button type="button" className="icon-button" onClick={dismissActiveActionCard} aria-label={tr(locale, "暂时关闭事项")} autoFocus>×</button>
             </div>
             <PassiveActionCard
               locale={locale}
@@ -5790,5 +5803,6 @@ export function App(): ReactElement {
       )}
     </div></BrowserNavigation.Provider></BrowserPreferences.Provider>
     </FaultRefresh.Provider>
+    </LocaleContext.Provider>
   );
 }

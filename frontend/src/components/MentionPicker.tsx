@@ -1,3 +1,5 @@
+import { tr } from "../translations";
+import { documentLocale } from "../locale";
 import { useEffect, useMemo, useState, type ReactElement } from "react";
 import { getMentions } from "../api";
 import type { WebScope } from "../api";
@@ -49,7 +51,7 @@ function renderNode(
           <button
             type="button"
             className="mention-expand"
-            aria-label={open ? `收起 ${node.ref.label}` : `展开 ${node.ref.label}`}
+            aria-label={open ? tr(locale, "收起 {0}", node.ref.label) : tr(locale, "展开 {0}", node.ref.label)}
             aria-expanded={open}
             onClick={() => onToggle(key)}
           >
@@ -84,7 +86,7 @@ export function MentionPicker({ locale = "zh-CN", query, scope, graph, assets, l
     return () => controller.abort();
   }, [query, scope?.business_system_id, scope?.project_id]);
 
-  const localTree = useMemo(() => buildLocalTree(graph, assets, logs), [assets, graph, logs]);
+  const localTree = useMemo(() => buildLocalTree(graph, assets, logs, locale), [assets, graph, logs, locale]);
   const remote = remoteTree.length > 0;
   const statusByKey = useMemo(() => {
     const statuses = new Map<string, string>();
@@ -105,15 +107,15 @@ export function MentionPicker({ locale = "zh-CN", query, scope, graph, assets, l
   });
 
   return (
-    <div className="mention-picker" role="listbox" aria-label="选择要引用的对象">
+    <div className="mention-picker" role="listbox" aria-label={tr(locale, "选择要引用的对象")}>
       <div className="mention-picker-head">
-        <div><strong>引用对象</strong><small>输入关键词筛选，展开后读取记录</small></div>
-        <button type="button" className="icon-button" onClick={onClose} aria-label="关闭引用选择">×</button>
+        <div><strong>{tr(locale, "引用对象")}</strong><small>{tr(locale, "输入关键词筛选，展开后读取记录")}</small></div>
+        <button type="button" className="icon-button" onClick={onClose} aria-label={tr(locale, "关闭引用选择")}>×</button>
       </div>
       <div className="mention-picker-tree">
         {tree.some((item) => nodeMatches(item, normalized))
           ? tree.map((item) => renderNode(item, onSelect, normalized, expanded, toggle, { locale, statusByKey }))
-          : <div className="empty-state">没有匹配的对象</div>}
+          : <div className="empty-state">{tr(locale, "没有匹配的对象")}</div>}
       </div>
     </div>
   );
@@ -127,7 +129,7 @@ function toTreeNode(node: MentionNode): MentionTreeNode {
   };
 }
 
-function buildLocalTree(graph: Graph | null | undefined, assets: AssetRecord[], logs: EventRecord[]): MentionTreeNode[] {
+function buildLocalTree(graph: Graph | null | undefined, assets: AssetRecord[], logs: EventRecord[], locale = documentLocale()): MentionTreeNode[] {
   const roots: MentionTreeNode[] = [];
   if (graph) {
     const byId = new Map<string, MentionTreeNode>();
@@ -151,9 +153,9 @@ function buildLocalTree(graph: Graph | null | undefined, assets: AssetRecord[], 
       }
     }
     roots.push({
-      ref: { kind: "workarea", id: graph.id, label: graph.title, summary: "当前范围" },
+      ref: { kind: "workarea", id: graph.id, label: graph.title, summary: tr(locale, "当前范围") },
       capabilities: ["ask", "inspect"],
-      children: [{ ref: { kind: "group", id: `${graph.id}:topology`, label: "产线结构", summary: "按连接展开工位记录" }, children, capabilities: ["search"] }],
+      children: [{ ref: { kind: "group", id: `${graph.id}:topology`, label: tr(locale, "产线结构"), summary: tr(locale, "按连接展开工位记录") }, children, capabilities: ["search"] }],
     });
   }
   const artifacts = assets.filter((asset) => asset.record_type !== "material");
@@ -163,12 +165,12 @@ function buildLocalTree(graph: Graph | null | undefined, assets: AssetRecord[], 
     capabilities: ["ask", "inspect"],
   });
   const assetGroups = [
-    artifacts.length ? { ref: { kind: "group", id: "assets:artifacts", label: "产物", summary: "已封存或正在生成的产物记录" }, capabilities: ["search"], children: artifacts.map(assetNode) } : null,
-    materials.length ? { ref: { kind: "group", id: "assets:materials", label: "输入物料", summary: "运行输入和上游物料记录" }, capabilities: ["search"], children: materials.map(assetNode) } : null,
+    artifacts.length ? { ref: { kind: "group", id: "assets:artifacts", label: tr(locale, "产物"), summary: tr(locale, "已封存或正在生成的产物记录") }, capabilities: ["search"], children: artifacts.map(assetNode) } : null,
+    materials.length ? { ref: { kind: "group", id: "assets:materials", label: tr(locale, "输入物料"), summary: tr(locale, "运行输入和上游物料记录") }, capabilities: ["search"], children: materials.map(assetNode) } : null,
   ].filter(Boolean) as MentionTreeNode[];
-  if (assetGroups.length) roots.push({ ref: { kind: "assets", id: "assets", label: "资产与物料", summary: "当前范围内可引用的输入和输出" }, capabilities: ["search"], children: assetGroups });
+  if (assetGroups.length) roots.push({ ref: { kind: "assets", id: "assets", label: tr(locale, "资产与物料"), summary: tr(locale, "当前范围内可引用的输入和输出") }, capabilities: ["search"], children: assetGroups });
   const logNodes: MentionTreeNode[] = logs.slice(-50).reverse().map((log) => ({ ref: { kind: "log", id: log.id, label: log.kind, summary: log.at }, capabilities: ["ask", "inspect"] }));
-  if (logNodes.length) roots.push({ ref: { kind: "logs", id: "logs", label: "运行日志", summary: "最近的运行和边界事件" }, capabilities: ["search", "inspect"], children: [{ ref: { kind: "group", id: "logs:recent", label: "最近事件", summary: "展开后读取日志记录" }, capabilities: ["search"], children: logNodes }] });
+  if (logNodes.length) roots.push({ ref: { kind: "logs", id: "logs", label: tr(locale, "运行日志"), summary: tr(locale, "最近的运行和边界事件") }, capabilities: ["search", "inspect"], children: [{ ref: { kind: "group", id: "logs:recent", label: tr(locale, "最近事件"), summary: tr(locale, "展开后读取日志记录") }, capabilities: ["search"], children: logNodes }] });
   return roots;
 }
 

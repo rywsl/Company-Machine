@@ -242,69 +242,6 @@ const catalog = {
   },
 } as const;
 
-const pageTextCatalog: Record<string, string> = {
-  "项目依赖与系统底座": "Project dependencies and platform foundation",
-  "容器运行时": "Container runtime", "状态": "Status", "版本": "Version", "当前容器引擎": "Current container engine",
-  "正在探测 Podman 运行时": "Probing Podman runtime", "状态库": "State database", "对象存储": "Object storage", "密钥": "Secrets",
-  "切换后点击下方保存，状态和实际启动路径会一起更新。": "Save below to update status and the actual launch path.",
-  "尝试启动 Podman": "Try starting Podman", "存储与密钥": "Storage and secrets", "可用": "Available",
-  "Harness 与 Vault 凭据": "Harness and Vault credentials", "运行参数": "Execution parameters",
-  "编辑厂长参数": "Edit Foreman settings", "配置 Operator Harness": "Configure Operator Harness",
-  "厂长效果": "Foreman effort", "厂长上下文窗口": "Foreman context window",
-  "Operator 效果": "Operator effort", "Operator 上下文窗口": "Operator context window",
-  "厂长运行位置": "Foreman execution location", "网络权限": "Network access", "会话方式": "Session mode",
-  "单次预算": "Per-session budget", "每日预算": "Daily budget", "容器引擎与沙箱出网": "Container engine and sandbox egress",
-  "容器引擎与沙箱出网底层": "Container engine and sandbox egress",
-  "工厂边界": "Factory boundary", "宪法自然语言": "Natural-language constitution", "默认边界": "Default boundary",
-  "单工位预算上限": "Per-station budget limit", "单产线预算上限": "Per-production-line budget limit",
-  "编辑自然语言草案": "Edit natural-language draft", "查看边界状态": "View boundary status",
-  "看板": "Dashboard", "工厂概况": "Factory overview", "编排": "Compose", "工厂与生产单元": "Factory and production units",
-  "资产": "Assets", "输入与输出": "Inputs and outputs", "日志": "Logs", "运行与自治": "Runs and autonomy",
-  "← 返回工厂": "← Back to factory", "产物": "Artifacts", "物料": "Materials", "产物生成": "Artifact created",
-  "项目依赖配置": "Project dependencies", "在线": "Online", "待观测": "Pending observation", "未配置": "Not configured",
-  "当前运行": "Currently running", "运行中的工位": "Running workstations", "当前无运行": "No running workstations", "完成运行": "Completed runs", "已完成的业务运行": "Completed business runs",
-  "查看工厂编排": "View factory composition",
-  "生产单元": "Production units", "从现有产线聚合": "Aggregated from the current production line", "现有产线聚合": "Aggregated from the current production line", "由现有产线聚合": "Aggregated from the current production line", "异常": "Exceptions", "失败的业务运行": "Failed business runs",
-  "项目资源": "Project resources", "查看项目资源请求": "View project resource requests", "暂无 Harness": "No Harness configured",
-  "暂无资源请求": "No resource requests",
-  "没有可展示的产线结构": "No production line structure to display", "适应画布": "Fit canvas", "缩小": "Zoom out", "放大": "Zoom in",
-  "先配置厂长 Harness": "Configure the Foreman Harness first",
-  "厂长请求": "Foreman request", "上传本地项目": "Upload local project", "上传并继续": "Upload and continue",
-  "等待上传": "Waiting for upload",
-  "选择文件夹": "Choose folder", "选择文件": "Choose files", "上传中…": "Uploading…", "稍后处理": "Handle later",
-  "上传前请确认项目中没有密钥或其他私密文件。": "Check that the project contains no secrets or other private files before uploading.",
-  "没有可上传的文件，请重新选择。": "No files to upload. Choose another folder or files.",
-  "进入编排配置": "Open composition settings", "底层保险箱直配": "Configure the Vault directly",
-  "打开编排": "Open composition", "最近运行": "Recent runs", "最近日志": "Recent logs", "条": "items", "项": "items",
-  "宪法": "Constitution", "基本宪法": "Basic constitution", "自定义宪法": "Custom constitution",
-  "修改宪法": "Amend constitution", "宪法修改方案": "Proposed changes to the constitution",
-  "修改方案": "Proposed changes", "发送给厂长": "Send to Foreman",
-  "名称": "Name", "运行位置": "Execution location", "容器": "Container", "本机": "Local host", "单轮会话": "Single-turn session", "待配置": "Not configured",
-  "已启用": "Enabled", "未启用": "Disabled", "保存配置": "Save configuration", "验证连通性": "Verify connectivity",
-  "重试": "Retry", "关闭侧边栏": "Close sidebar", "打开 MAO 侧边栏": "Open MAO sidebar", "打开厂长副驾": "Open Foreman copilot",
-  "切换主题": "Toggle theme", "切换浅色主题": "Switch to light theme", "切换深色主题": "Switch to dark theme",
-};
-
-export function translateDom(locale: Locale): void {
-  if (typeof document === "undefined" || locale !== "en-US") return;
-  const translate = (value: string) => pageTextCatalog[value] ?? value;
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  const nodes: Text[] = [];
-  while (walker.nextNode()) nodes.push(walker.currentNode as Text);
-  for (const node of nodes) {
-    const value = node.nodeValue?.trim();
-    if (!value) continue;
-    const next = translate(value);
-    if (next !== value) node.nodeValue = node.nodeValue?.replace(value, next) ?? next;
-  }
-  for (const element of Array.from(document.querySelectorAll<HTMLElement>("[aria-label], [title], [placeholder]"))) {
-    for (const attribute of ["aria-label", "title", "placeholder"] as const) {
-      const value = element.getAttribute(attribute);
-      if (value) element.setAttribute(attribute, translate(value));
-    }
-  }
-}
-
 export type TranslationKey = keyof typeof catalog["zh-CN"];
 
 export const messages: Record<Locale, Record<TranslationKey, string>> = {

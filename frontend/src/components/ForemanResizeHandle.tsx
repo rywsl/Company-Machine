@@ -1,3 +1,5 @@
+import { tr } from "../translations";
+import { useLocale } from "../locale";
 import { useLayoutEffect, useRef, useState } from "react";
 
 const minWidth = 25;
@@ -5,6 +7,7 @@ const maxWidth = 50;
 const clampWidth = (width: number) => Math.min(maxWidth, Math.max(minWidth, width));
 
 export function ForemanResizeHandle({ open }: { open: boolean }) {
+  const locale = useLocale();
   const [width, setWidth] = useState(maxWidth);
   const drag = useRef({ x: 0, width: maxWidth });
 
@@ -21,13 +24,13 @@ export function ForemanResizeHandle({ open }: { open: boolean }) {
       className="foreman-resize-handle"
       role="separator"
       tabIndex={0}
-      aria-label="调整厂长对话宽度"
+      aria-label={tr(locale, "调整厂长对话宽度")}
       aria-controls="global-foreman-panel"
       aria-orientation="vertical"
       aria-valuemin={minWidth}
       aria-valuemax={maxWidth}
       aria-valuenow={Math.round(width)}
-      aria-valuetext={`窗口宽度的 ${Math.round(width)}%`}
+      aria-valuetext={tr(locale, "窗口宽度的 {0}%", Math.round(width))}
       onPointerDown={(event) => {
         if (event.button !== 0 || !event.isPrimary) return;
         drag.current = { x: event.clientX, width };

@@ -1,3 +1,5 @@
+import { tr } from "./translations";
+import { documentLocale } from "./locale";
 // Web Crypto only digests an entire buffer. Keep one fixed-size slice in memory
 // for large archives and for HTTP origins where SubtleCrypto is unavailable.
 const sliceBytes = 1024 * 1024;
@@ -48,7 +50,7 @@ export async function archiveSha256(file: Blob): Promise<string> {
   const padding = new DataView(new ArrayBuffer(remainder < 56 ? 64 : 128));
   for (let offset = 0; offset < file.size; offset += sliceBytes) {
     const bytes = await file.slice(offset, offset + sliceBytes).arrayBuffer();
-    if (bytes.byteLength !== Math.min(sliceBytes, file.size - offset)) throw new Error("读取归档文件失败");
+    if (bytes.byteLength !== Math.min(sliceBytes, file.size - offset)) throw new Error(tr(documentLocale(), "读取归档文件失败"));
     const view = new DataView(bytes);
     let position = 0;
     for (; position + 64 <= view.byteLength; position += 64) compress(view, position);

@@ -1,10 +1,13 @@
+import { tr } from "./translations";
+import { t } from "./i18n";
+import { documentLocale } from "./locale";
 import { useEffect, useState } from "react";
 import { api } from "./api";
 
 type Target = { runtime?: string; model?: string; base_url?: string; execution_mode?: string; image?: string | null };
 
-export function thinkingLabel(value?: string | null) {
-  return value === "on" ? "开启" : value === "off" || value === "none" ? "关闭" : value || "模型默认";
+export function thinkingLabel(value?: string | null, locale = documentLocale()) {
+  return value === "on" ? t(locale, "enabled") : value === "off" || value === "none" ? t(locale, "disabled") : value || tr(locale, "模型默认");
 }
 
 export function useThinkingOptions(target?: Target | null) {

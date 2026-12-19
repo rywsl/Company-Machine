@@ -1,3 +1,5 @@
+import { tr } from "./translations";
+import { documentLocale } from "./locale";
 import type { Bootstrap, HarnessCredentialOption, HarnessProfile } from "./types";
 
 type HarnessRole = "operator" | "foreman";
@@ -7,10 +9,10 @@ export function harnessKeyChoice(source: HarnessCredentialOption) {
   if (delegation) return {
     source,
     value: JSON.stringify([profile_id, delegation.unit_id, delegation.profile_id]),
-    label: `授权厂长 Key · ${delegation.system_name} / ${delegation.unit_name} · ${delegation.profile_id}`,
+    label: tr(documentLocale(), "授权厂长 Key · {0} / {1} · {2}", delegation.system_name, delegation.unit_name, delegation.profile_id),
   };
-  const host = base_url ? new URL(base_url).host : "默认官方地址";
-  return { source, value: profile_id, label: `使用已保存的 Key · ${profile_id} · ${host}` };
+  const host = base_url ? new URL(base_url).host : tr(documentLocale(), "默认官方地址");
+  return { source, value: profile_id, label: tr(documentLocale(), "使用已保存的 Key · {0} · {1}", profile_id, host) };
 }
 
 export function harnessCredentialAnswer(source: HarnessCredentialOption | undefined, model: string, baseUrl: string, value: string) {

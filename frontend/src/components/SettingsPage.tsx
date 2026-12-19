@@ -1,3 +1,5 @@
+import { constitutionText, tr } from "../translations";
+import { documentLocale, useLocale } from "../locale";
 import { thinkingLabel } from "../useThinkingOptions";
 import { basicConstitutionText } from "../../../backend/src/constitution-text";
 import { credentialDraft } from "../harness-settings";
@@ -27,6 +29,7 @@ import { MachineGatewaySettings } from "./MachineGatewaySettings";
 import { ScheduledTasks } from "./ScheduledTasks";
 import { WorkareaRecycleBin } from "./WorkareaRecycle";
 import { t, type Locale } from "../i18n";
+import { isLocale, localeNames, locales } from "../../../shared/locales";
 import { statusLabel } from "../status-labels";
 
 type SettingsSection = "language" | "harness" | "runtime" | "patrol";
@@ -49,16 +52,16 @@ function constitutionEditedAt(view: ConstitutionView): string | undefined {
   return typeof changedAt === "string" ? changedAt : undefined;
 }
 
-function humanDateTime(value?: string): string {
-  if (!value) return "默认边界，尚未编辑";
+function humanDateTime(locale: Locale, value?: string): string {
+  if (!value) return tr(locale, "默认边界，尚未编辑");
   const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return "默认边界，尚未编辑";
-  return date.toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+  if (!Number.isFinite(date.getTime())) return tr(locale, "默认边界，尚未编辑");
+  return date.toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" });
 }
 
-function humanConstitutionLimitName(name: string): string {
-  if (name === "station_budget_usd") return "单工位预算上限";
-  if (name === "line_budget_usd") return "单产线预算上限";
+function humanConstitutionLimitName(name: string, locale = documentLocale()): string {
+  if (name === "station_budget_usd") return tr(locale, "单工位预算上限");
+  if (name === "line_budget_usd") return tr(locale, "单产线预算上限");
   return name.replaceAll("_", " ");
 }
 
@@ -66,23 +69,34 @@ function humanConstitutionLimitValue(name: string, value: number | string): stri
   return name.endsWith("_usd") ? `${value} USD` : String(value);
 }
 
-function DependencyState({ item, locale }: { item: DependencyStatus; locale: Locale }): ReactElement {
+function runtimeDescription(item: DependencyStatus, locale: Locale, name: string) {
+  const message = item.message;
+  if (!message || locale === "zh-CN") return message;
+  if (/^(本机|Kiri |Podman )运行时在线$/.test(message)) return name + " · " + statusLabel("online", locale);
+  if (/^正在探测 (本机|Podman|Kiri) 运行时$/.test(message)) return name + " · " + t(locale, "runtimeChecking");
+  const offline = /^(?:本机|本机 |Kiri |Podman )运行时不可用(?:：([\s\S]+))?$/.exec(message);
+  if (offline) return [name, statusLabel("offline", locale), offline[1]].filter(Boolean).join(" · ");
+  return message;
+}
+
+function DependencyState({ item, locale, description }: { item: DependencyStatus; locale: Locale; description?: string }): ReactElement {
   return (
-    <span className={`status-badge ${statusTone(item.state)}`} title={item.message}>
+    <span className={`status-badge ${statusTone(item.state)}`} title={description}>
       {statusLabel(item.state, locale)}
     </span>
   );
 }
 
 function StorageState({ label, item }: { label: string; item?: StorageProviderStatus }): ReactElement {
+  const locale = useLocale();
   const state = item?.available ? "online" : "offline";
   return (
     <div className="dependency-row">
       <span>
         <strong>{label}</strong>
-        <small>{item?.kind || "未选择"}</small>
+        <small>{item?.kind || tr(locale, "未选择")}</small>
       </span>
-      <span className={`status-badge ${statusTone(state)}`}>{item?.available ? "可用" : item?.reason || "待配置"}</span>
+      <span className={`status-badge ${statusTone(state)}`}>{item?.available ? tr(locale, "可用") : item?.reason || tr(locale, "待配置")}</span>
     </div>
   );
 }
@@ -116,7 +130,7 @@ export function SettingsPage({
   showCatBackground: boolean;
   onShowCatBackgroundChange: (show: boolean) => void;
 }): ReactElement {
-  const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: "尚未读取" } };
+  const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: tr(locale, "尚未读取") } };
   const harnessStatuses = bootstrap.harnesses;
   const bootstrapPlatform = bootstrap.platform_settings;
   const [lastPlatform, setLastPlatform] = useState<PlatformSettings>();
@@ -143,9 +157,10 @@ export function SettingsPage({
   ).map(item => item.id).join(","));
   const runtime = (selectedProvider ? dependencies[selectedProvider]
     : [dependencies.local, dependencies.kiri, dependencies.podman, dependencies.docker].find(item => item && item.state !== "inactive"))
-    ?? { state: "unknown", message: "尚未读取" };
+    ?? { state: "unknown", message: tr(locale, "尚未读取") };
   const runtimeNames = { local: t(locale, "runtimeLocal"), podman: "Podman", kiri: "Kiri" };
   const runtimeLabel = selectedProvider ? runtimeNames[selectedProvider] : runtime.provider ?? "—";
+  const runtimeDetails = runtimeDescription(runtime, locale, runtimeLabel);
   const providerChanged = runtimeDraft?.provider !== selectedProvider;
   const containerDraft = runtimeDraft?.provider === "podman" || runtimeDraft?.provider === "kiri";
   const enginePath = runtimeDraft?.provider === "kiri" ? "kiriSocket" : "podmanExecutable";
@@ -185,8 +200,8 @@ export function SettingsPage({
   const [constitutionLastEdited, setConstitutionLastEdited] = useState(constitutionEditedAt(bootstrap.constitution));
   const [constitutionSigned, setConstitutionSigned] = useState(bootstrap.constitution.recent_change?.kind === "constitution.updated");
   const constitutionStatus = constitutionDraft.status === "default" && constitutionSigned ? "applied" : constitutionDraft.status;
-  const constitutionStatusLabel = constitutionStatus === "default" ? "默认边界" : constitutionStatus === "applied" ? "已生效"
-    : constitutionStatus === "pending_review" ? "等待校验" : constitutionStatus === "valid" ? "已校验" : "草案";
+  const constitutionStatusLabel = constitutionStatus === "default" ? tr(locale, "默认边界") : constitutionStatus === "applied" ? tr(locale, "已生效")
+    : constitutionStatus === "pending_review" ? tr(locale, "等待校验") : constitutionStatus === "valid" ? tr(locale, "已校验") : tr(locale, "草案");
   const [savingConstitution, setSavingConstitution] = useState(false);
   const [constitutionMessage, setConstitutionMessage] = useState("");
 
@@ -238,9 +253,9 @@ export function SettingsPage({
     try {
       await ensureRuntime();
       await onRuntimeReady();
-      setRuntimeMessage(local ? "本机已就绪" : `${runtimeLabel} 已就绪`);
+      setRuntimeMessage(local ? tr(locale, "本机已就绪") : tr(locale, "{0} 已就绪", runtimeLabel));
     } catch (error) {
-      setRuntimeMessage(error instanceof Error ? error.message : `${runtimeLabel} 尚未就绪`);
+      setRuntimeMessage(error instanceof Error ? error.message : tr(locale, "{0} 尚未就绪", runtimeLabel));
     } finally {
       setCheckingRuntime(false);
     }
@@ -253,11 +268,11 @@ export function SettingsPage({
     try {
       const updated = await updatePlatformSettings(patch);
       setLastPlatform(updated);
-      if (updated.uiLocale !== locale) onLocaleChange(updated.uiLocale);
+      if (patch.ui_locale) onLocaleChange(updated.uiLocale);
       setSaveMessages((current) => ({ ...current, [section]: successNote }));
       return true;
     } catch (error) {
-      setSaveMessages((current) => ({ ...current, [section]: error instanceof Error ? error.message : "底层配置保存失败" }));
+      setSaveMessages((current) => ({ ...current, [section]: error instanceof Error ? error.message : tr(locale, "底层配置保存失败") }));
       return false;
     } finally {
       setSavingSection(undefined);
@@ -341,10 +356,10 @@ export function SettingsPage({
       });
       setConstitutionDraft((current) => current === constitutionDraft ? res.draft : current);
       if (res.updatedAt) setConstitutionLastEdited(res.updatedAt);
-      setConstitutionMessage(res.draft.status === "pending_review" ? "自然语言草案已保存，等待 Foreman 编译和校验。" : "自然语言宪法草案已保存并完成校验。");
+      setConstitutionMessage(res.draft.status === "pending_review" ? tr(locale, "自然语言草案已保存，等待 Foreman 编译和校验。") : tr(locale, "自然语言宪法草案已保存并完成校验。"));
       await onRuntimeReady();
     } catch (error) {
-      setConstitutionMessage(error instanceof Error ? error.message : "自然语言宪法草案保存失败");
+      setConstitutionMessage(error instanceof Error ? error.message : tr(locale, "自然语言宪法草案保存失败"));
     } finally {
       setSavingConstitution(false);
     }
@@ -353,20 +368,20 @@ export function SettingsPage({
   const foremanProfile = bootstrap.foreman.profile;
   const operatorProfiles = (bootstrap.harness_profiles ?? []).filter((item) => item.role === "operator");
   const sharedDefaults = [
-    ["厂长效果", thinkingLabel(foremanProfile?.thinking_effort)],
-    ["厂长上下文窗口", foremanProfile?.context ?? 500000],
+    [tr(locale, "厂长效果"), thinkingLabel(foremanProfile?.thinking_effort, locale)],
+    [tr(locale, "厂长上下文窗口"), foremanProfile?.context ?? 500000],
     ...(operatorProfiles.length
       ? operatorProfiles.flatMap((profile, index) => [
-          [`Operator ${index + 1} · ${profile.runtime} 效果`, thinkingLabel(profile.thinking_effort)],
-          [`Operator ${index + 1} · ${profile.runtime} 上下文窗口`, profile.context ?? 256000],
+          [tr(locale, "Operator {0} · {1} 效果", index + 1, profile.runtime), thinkingLabel(profile.thinking_effort, locale)],
+          [tr(locale, "Operator {0} · {1} 上下文窗口", index + 1, profile.runtime), profile.context ?? 256000],
         ])
       : [
-          ["Operator 效果", "模型默认"],
-          ["Operator 上下文窗口", 256000],
+          [tr(locale, "Operator 效果"), tr(locale, "模型默认")],
+          [tr(locale, "Operator 上下文窗口"), 256000],
         ]),
-    ["厂长运行位置", foremanProfile ? local || foremanProfile.execution_mode === "native_host" ? "本机" : "容器" : "未配置"],
-    ["网络权限", !foremanProfile ? "未配置" : t(locale, local || foremanProfile.execution_mode === "native_host" ? "harnessHostNetwork" : "harnessBridged")],
-    ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
+    [tr(locale, "厂长运行位置"), foremanProfile ? local || foremanProfile.execution_mode === "native_host" ? t(locale, "runtimeLocal") : t(locale, "runtimeContainer") : tr(locale, "未配置")],
+    [tr(locale, "网络权限"), !foremanProfile ? tr(locale, "未配置") : t(locale, local || foremanProfile.execution_mode === "native_host" ? "harnessHostNetwork" : "harnessBridged")],
+    [tr(locale, "会话方式"), foremanProfile?.mode === "resident" ? tr(locale, "常驻值守") : tr(locale, "单轮会话")],
   ];
   const storage = dependencies.storage;
   const storageMode = storage?.mode === "production" ? t(locale, "storageProduction")
@@ -376,20 +391,20 @@ export function SettingsPage({
     <section className="page settings-page">
       <div className="page-heading">
         <div>
-          <span className="eyebrow">项目依赖与系统底座</span>
+          <span className="eyebrow">{tr(locale, "项目依赖与系统底座")}</span>
           <div className="inline-reference-title page-reference-title">
             <AskForemanButton
               compact
-              label="让厂长诊断或修改设置"
+              label={tr(locale, "让厂长诊断或修改设置")}
               reference={{
                 kind: "setting",
                 id: "platform:settings",
-                label: "平台底层设置",
-                summary: `运行环境 ${runtimeLabel}（${statusLabel(runtime.state, locale)}） · 厂长${bootstrap.foreman.configured ? "已配置" : "未配置"}`,
+                label: tr(locale, "平台底层设置"),
+                summary: tr(locale, "运行环境 {0}（{1}） · 厂长{2}", runtimeLabel, statusLabel(runtime.state, locale), bootstrap.foreman.configured ? tr(locale, "已配置") : tr(locale, "未配置")),
               }}
               onAsk={onAskForeman}
             />
-            <h1>设置</h1>
+            <h1>{t(locale, "settings")}</h1>
           </div>
         </div>
         <div className="compose-actions" />
@@ -410,7 +425,7 @@ export function SettingsPage({
             event.preventDefault();
             if (reviewHoursEdit === undefined) return;
             const saved = await handleSavePlatform("patrol", { autonomy: { experienceReviewIntervalHours: Number(reviewHoursEdit) } },
-              locale === "en-US" ? "Patrol interval saved" : "巡检间隔已保存");
+              tr(locale, "巡检间隔已保存"));
             if (saved) setReviewHoursEdit(undefined);
           }}>
             <label className="config-field">
@@ -420,7 +435,7 @@ export function SettingsPage({
                 onChange={(event) => setReviewHoursEdit(event.target.value)} />
             </label>
             <button type="submit" className="primary-button" disabled={Boolean(savingSection) || reviewHoursEdit === undefined}>
-              {locale === "en-US" ? "Save" : "保存"}
+              {tr(locale, "保存")}
             </button>
           </form>}
           <SaveStatus message={saveMessages.patrol} />
@@ -428,22 +443,29 @@ export function SettingsPage({
       </ScheduledTasks>
       <section className="panel shared-settings-card"><BrowserSettings /></section>
       <section className="panel shared-settings-card">
-        <div className="panel-head"><div><span className="eyebrow">Language</span><h2>{t(locale, "settings")}</h2></div></div>
+        <div className="panel-head"><div><h2>{t(locale, "language")}</h2></div></div>
         <div className="config-grid">
           <label className="config-field">
             <span>{t(locale, "language")}</span>
-            <select value={platform?.uiLocale ?? locale} disabled={Boolean(savingSection)}
-              onChange={(event) => void handleSavePlatform("language", { ui_locale: event.target.value }, "界面语言已保存")}>
-              <option value="zh-CN">{t(locale, "chinese")}</option>
-              <option value="en-US">{t(locale, "english")}</option>
+            <select name="ui_locale" value={locale} disabled={Boolean(savingSection)}
+              onChange={event => {
+                const next = event.target.value;
+                if (!isLocale(next)) return;
+                if (!bootstrapPlatform) {
+                  onLocaleChange(next);
+                  setSaveMessages(current => ({ ...current, language: tr(next, "界面语言已保存") }));
+                  return;
+                }
+                void handleSavePlatform("language", { ui_locale: next }, tr(next, "界面语言已保存"));
+              }}>
+              {locales.map(id => <option key={id} lang={id} value={id}>{localeNames[id]}</option>)}
             </select>
           </label>
           <label className="config-field">
             <span>{t(locale, "promptLanguage")}</span>
-            <select value={platform?.promptLocale ?? "zh-CN"} disabled={Boolean(savingSection)}
-              onChange={(event) => void handleSavePlatform("language", { prompt_locale: event.target.value }, "提示词语言已保存")}>
-              <option value="zh-CN">{t(locale, "chinese")}</option>
-              <option value="en-US">{t(locale, "english")}</option>
+            <select name="prompt_locale" value={platform?.promptLocale ?? "zh-CN"} disabled={!bootstrapPlatform || Boolean(savingSection)}
+              onChange={(event) => void handleSavePlatform("language", { prompt_locale: event.target.value }, tr(locale, "提示词语言已保存"))}>
+              {locales.map(id => <option key={id} lang={id} value={id}>{localeNames[id]}</option>)}
             </select>
           </label>
         </div>
@@ -465,8 +487,8 @@ export function SettingsPage({
           <div className="inline-reference-title">
             <AskForemanButton
               compact
-              title="引用运行环境配置"
-              reference={{ kind: "setting", id: "platform:runtime", label: `${runtimeLabel} 运行环境`, summary: runtime.message || statusLabel(runtime.state, locale) }}
+              title={tr(locale, "引用运行环境配置")}
+              reference={{ kind: "setting", id: "platform:runtime", label: tr(locale, "{0} 运行环境", runtimeLabel), summary: runtimeDetails || statusLabel(runtime.state, locale) }}
               onAsk={onAskForeman}
             />
             <h2 id="runtime-heading">{t(locale, "runtimeTitle")}</h2>
@@ -474,7 +496,7 @@ export function SettingsPage({
           <div className="runtime-state">
             <span>{t(locale, "runtimeCurrent").replace("{name}", runtimeLabel)}</span>
             {runtime.version && runtime.version !== "available" && <span className="mono">{local && "Bun "}{runtime.version}</span>}
-            <DependencyState item={runtime} locale={locale} />
+            <DependencyState item={runtime} locale={locale} description={runtimeDetails} />
           </div>
         </div>
         {runtimeDraft && (
@@ -510,7 +532,7 @@ export function SettingsPage({
           {runtimeDraft && <p>{t(locale, containerDraft ? "runtimeContainerHint" : "runtimeLocalHint").replace("{name}", runtimeNames[runtimeDraft.provider])}</p>}
           <p>{t(locale, "runtimeBoundary")}{containerDraft && " " + t(locale, "runtimeScriptHint")}</p>
         </div>
-        {runtime.message && runtime.state !== "online" && <p className="settings-help">{runtime.message}</p>}
+        {runtimeDetails && runtime.state !== "online" && <p className="settings-help">{runtimeDetails}</p>}
         <SaveStatus message={runtimeMessage || saveMessages.runtime} />
 
         {containerDraft && sandboxDraft && (
@@ -521,9 +543,9 @@ export function SettingsPage({
             }}>
             <div className="config-field">
               <div className="inline-reference-title">
-                <AskForemanButton compact title="引用容器引擎与沙箱配置"
-                  reference={{ kind: "setting", id: "platform:acp-sandbox", label: "容器引擎与沙箱出网",
-                    summary: `容器引擎=${runtimeDraft.provider}，出网白名单=${egressHostsText}` }}
+                <AskForemanButton compact title={tr(locale, "引用容器引擎与沙箱配置")}
+                  reference={{ kind: "setting", id: "platform:acp-sandbox", label: tr(locale, "容器引擎与沙箱出网"),
+                    summary: tr(locale, "容器引擎={0}，出网白名单={1}", runtimeDraft.provider, egressHostsText) }}
                   onAsk={onAskForeman} />
                 <label htmlFor="runtime-engine-path">{t(locale, enginePath === "kiriSocket" ? "runtimeKiriPath" : "runtimePodmanPath")}</label>
               </div>
@@ -558,14 +580,14 @@ export function SettingsPage({
           <div className="inline-reference-title">
             <AskForemanButton
               compact
-              title="引用全部 Harness 状态"
-              reference={{ kind: "harness", id: "harness:catalog", label: "Agent Harness 状态", summary: `${harnessStatuses.length} 个 Harness` }}
+              title={tr(locale, "引用全部 Harness 状态")}
+              reference={{ kind: "harness", id: "harness:catalog", label: tr(locale, "Agent Harness 状态"), summary: tr(locale, "{0} 个 Harness", harnessStatuses.length) }}
               onAsk={onAskForeman}
             />
             <h3 id="harness-heading">Harness</h3>
           </div>
           <span className="harness-count">
-            已启用 {enabledHarnesses.length} / {harnessStatuses.length}
+            {tr(locale, "已启用")} {enabledHarnesses.length} / {harnessStatuses.length}
           </span>
         </div>
         <p className="settings-help" id="harness-location-hint">{t(locale, local ? "runtimeHarnessLocal" : "runtimeHarnessLocation")}</p>
@@ -573,7 +595,7 @@ export function SettingsPage({
           <table className="harness-table" aria-labelledby="harness-heading" aria-busy={savingSection === "harness"}>
             <colgroup><col /><col className="harness-location-col" /><col className="harness-state-col" /><col className="harness-maintenance-col" /></colgroup>
             <thead>
-              <tr><th scope="col">名称</th><th scope="col">运行位置</th><th scope="col">状态</th><th scope="col">{t(locale, "runtimeMaintenance")}</th></tr>
+              <tr><th scope="col">{tr(locale, "名称")}</th><th scope="col">{tr(locale, "运行位置")}</th><th scope="col">{tr(locale, "状态")}</th><th scope="col">{t(locale, "runtimeMaintenance")}</th></tr>
             </thead>
             <tbody>{harnessStatuses.map(item => {
               const enabled = platform?.acp.enabled[item.id] ?? item.enabled ?? false;
@@ -582,22 +604,22 @@ export function SettingsPage({
                 <tr key={item.id}>
                   <th scope="row">{item.name}</th>
                   <td>
-                    <select aria-label={item.name + " 默认运行位置"} aria-describedby="harness-location-hint" value={local ? "local" : scope} disabled={local || !platform || Boolean(savingSection)}
+                    <select aria-label={item.name + " " + tr(locale, "默认运行位置")} aria-describedby="harness-location-hint" value={local ? "local" : scope} disabled={local || !platform || Boolean(savingSection)}
                       onChange={async event => {
-                        const saved = await handleSavePlatform("harness", { acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置");
+                        const saved = await handleSavePlatform("harness", { acp: { scope: { [item.id]: event.target.value } } }, tr(locale, "已保存默认运行位置"));
                         if (saved) await onRuntimeReady();
                       }}>
-                      <option value="container">容器</option>
-                      <option value="local">本机</option>
+                      <option value="container">{t(locale, "runtimeContainer")}</option>
+                      <option value="local">{t(locale, "runtimeLocal")}</option>
                     </select>
                   </td>
                   <td>
-                    <button type="button" role="switch" aria-checked={enabled} aria-label={item.name + " 启用状态"}
+                    <button type="button" role="switch" aria-checked={enabled} aria-label={item.name + " " + tr(locale, "启用状态")}
                       className="harness-switch" aria-disabled={!platform || Boolean(savingSection)}
                       onClick={() => {
-                        if (platform) void handleSavePlatform("harness", { acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " 已停用" : " 已启用"));
+                        if (platform) void handleSavePlatform("harness", { acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " " + tr(locale, "已停用") : " " + tr(locale, "已启用")));
                       }}>
-                      <i aria-hidden="true" />{enabled ? "已启用" : "未启用"}
+                      <i aria-hidden="true" />{enabled ? tr(locale, "已启用") : t(locale, "gatewayPortUnset")}
                     </button>
                   </td>
                   <td>
@@ -610,7 +632,7 @@ export function SettingsPage({
             })}</tbody>
           </table>
         ) : (
-          <div className="empty-state">暂无 Harness</div>
+          <div className="empty-state">{tr(locale, "暂无 Harness")}</div>
         )}
         <SaveStatus message={saveMessages.harness} />
 
@@ -618,21 +640,21 @@ export function SettingsPage({
           <div className="inline-reference-title">
             <AskForemanButton
               compact
-              title="引用 Harness 与 Vault 运行参数"
-              reference={{ kind: "setting", id: "platform:harness-vault", label: "Harness 与 Vault 运行参数", summary: "厂长、Operator 和 Vault 凭据绑定" }}
+              title={tr(locale, "引用 Harness 与 Vault 运行参数")}
+              reference={{ kind: "setting", id: "platform:harness-vault", label: tr(locale, "Harness 与 Vault 运行参数"), summary: tr(locale, "厂长、Operator 和 Vault 凭据绑定") }}
               onAsk={onAskForeman}
             />
             <h3>{t(locale, "runtimeProfiles")}</h3>
           </div>
           <div className="compose-actions">
             <span className="count-badge">
-              厂长 {bootstrap.foreman.configured ? "已配置" : "待配置"} · Operator {operatorProfiles.length} 个
+              {tr(locale, "厂长")} {bootstrap.foreman.configured ? tr(locale, "已配置") : tr(locale, "待配置")} · Operator {operatorProfiles.length}{["zh-CN", "ko-KR", "ja-JP"].includes(locale) && " " + tr(locale, "个")}
             </span>
             <button className="secondary-button" onClick={onConfigureForeman}>
-              编辑厂长参数
+              {tr(locale, "编辑厂长参数")}
             </button>
             <button className="secondary-button" onClick={() => onConfigureOperator(operatorProfiles[0]?.runtime)}>
-              配置 Operator Harness
+              {tr(locale, "配置 Operator Harness")}
             </button>
           </div>
         </div>
@@ -731,20 +753,20 @@ export function SettingsPage({
             <div className="inline-reference-title">
               <AskForemanButton
                 compact
-                title="引用存储与密钥状态"
-                reference={{ kind: "setting", id: "platform:storage", label: "存储与密钥", summary: `模式 ${storageMode}` }}
+                title={tr(locale, "引用存储与密钥状态")}
+                reference={{ kind: "setting", id: "platform:storage", label: tr(locale, "存储与密钥"), summary: tr(locale, "模式 {0}", storageMode) }}
                 onAsk={onAskForeman}
               />
-              <h2>存储与密钥</h2>
+              <h2>{tr(locale, "存储与密钥")}</h2>
             </div>
             <div className="compose-actions">
               <span className="count-badge">{storageMode}</span>
             </div>
           </div>
           <div className="dependency-list">
-            <StorageState label="状态库" item={storage.state} />
-            <StorageState label="对象存储" item={storage.blob} />
-            <StorageState label="密钥" item={storage.secret} />
+            <StorageState label={tr(locale, "状态库")} item={storage.state} />
+            <StorageState label={tr(locale, "对象存储")} item={storage.blob} />
+            <StorageState label={tr(locale, "密钥")} item={storage.secret} />
             <StorageState label="KMS" item={storage.kms} />
           </div>
         </section>
@@ -754,37 +776,37 @@ export function SettingsPage({
       <section className="panel shared-settings-card">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">工厂边界</span>
+            <span className="eyebrow">{tr(locale, "工厂边界")}</span>
               <div className="inline-reference-title">
                 <AskForemanButton
                   compact
-                  label="@让厂长起草宪法修改"
+                  label={tr(locale, "@让厂长起草宪法修改")}
                   reference={{
                     kind: "constitution",
                     id: "constitution:boundary",
-                    label: "工厂宪法自然语言草案",
-                    summary: "让 Foreman 根据当前描述和引用提出可验证的边界变更",
+                    label: tr(locale, "工厂宪法自然语言草案"),
+                    summary: tr(locale, "让 Foreman 根据当前描述和引用提出可验证的边界变更"),
                   }}
                   onAsk={onAskForeman}
                 />
-                <h2>宪法自然语言</h2>
+                <h2>{tr(locale, "宪法自然语言")}</h2>
               </div>
           </div>
           <div className="compose-actions">
-            <span className={`status-badge ${statusTone(constitutionStatus)}`} title="当前边界状态">
+            <span className={`status-badge ${statusTone(constitutionStatus)}`} title={tr(locale, "当前边界状态")}>
               {constitutionStatusLabel}
             </span>
           </div>
         </div>
         <p className="settings-help">
-          用自然语言描述工厂必须遵守的边界、审批要求和资源上限。系统会自动校验边界，Foreman 会在需要时提交人工确认。
+          {tr(locale, "用自然语言描述工厂必须遵守的边界、审批要求和资源上限。系统会自动校验边界，Foreman 会在需要时提交人工确认。")}
         </p>
 
         {constitutionLimits.length > 0 && (
           <div className="shared-settings-grid">
             {constitutionLimits.map((lim) => (
               <div className="shared-setting" key={lim.name}>
-                <span>{humanConstitutionLimitName(lim.name)}</span>
+                <span>{humanConstitutionLimitName(lim.name, locale)}</span>
                 <strong>{humanConstitutionLimitValue(lim.name, lim.value)}</strong>
               </div>
             ))}
@@ -792,18 +814,20 @@ export function SettingsPage({
         )}
 
         <details className="detail-collapse" open={initialSection === "constitution"}>
-          <summary>编辑自然语言草案</summary>
+          <summary>{tr(locale, "编辑自然语言草案")}</summary>
           <label className="config-field">
-            <span>边界描述</span>
+            <span>{tr(locale, "边界描述")}</span>
             <textarea
               rows={8}
-              value={constitutionDraft.naturalText}
+              value={constitutionDraft.status === "default"
+                ? constitutionText(locale, bootstrap.constitution.source_kind, constitutionDraft.naturalText)
+                : constitutionDraft.naturalText}
               onChange={(e) => setConstitutionDraft((current) => ({ ...current, naturalText: e.target.value, status: "draft" }))}
             />
           </label>
-          <div className="parameter-chip-list" aria-label="宪法参数">
+          <div className="parameter-chip-list" aria-label={tr(locale, "宪法参数")}>
             {constitutionDraft.variables.map((variable, index) => (
-              <label className="parameter-chip" key={`${variable.name}-${index}`} title="点击修改自然语言中的结构化参数">
+              <label className="parameter-chip" key={`${variable.name}-${index}`} title={tr(locale, "点击修改自然语言中的结构化参数")}>
                 <span>{variable.label ?? variable.name}</span>
                 <input
                   value={String(variable.value ?? "")}
@@ -823,17 +847,17 @@ export function SettingsPage({
               disabled={savingConstitution || !constitutionDraft.naturalText.trim()}
               onClick={() => void handleSaveConstitution()}
             >
-              {savingConstitution ? "保存并交给 Foreman…" : "保存并交给 Foreman 校验"}
+              {savingConstitution ? tr(locale, "保存并交给 Foreman…") : tr(locale, "保存并交给 Foreman 校验")}
             </button>
           </div>
           <SaveStatus message={constitutionMessage} />
         </details>
 
         <details className="detail-collapse">
-          <summary>查看边界状态</summary>
-          <div className="context-line"><span>当前状态</span><strong>{constitutionStatusLabel}</strong></div>
-          <div className="context-line"><span>最后编辑</span><strong>{humanDateTime(constitutionLastEdited)}</strong></div>
-          <div className="context-note">系统会自动完成底层规则校验。这里展示面向业务的状态与时间。</div>
+          <summary>{tr(locale, "查看边界状态")}</summary>
+          <div className="context-line"><span>{tr(locale, "当前状态")}</span><strong>{constitutionStatusLabel}</strong></div>
+          <div className="context-line"><span>{tr(locale, "最后编辑")}</span><strong>{humanDateTime(locale, constitutionLastEdited)}</strong></div>
+          <div className="context-note">{tr(locale, "系统会自动完成底层规则校验。这里展示面向业务的状态与时间。")}</div>
         </details>
       </section>
 

@@ -1,3 +1,5 @@
+import { tr, byLocale } from "../translations";
+import { documentLocale, useLocale } from "../locale";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { Locale } from "../i18n";
@@ -59,18 +61,19 @@ export function useProductionCanvas(graph: Graph | null) {
 }
 
 export function ProductionCard({ node, tone }: { node: GraphNode; tone: string }) {
+  const locale = useLocale();
   const { station, machine } = node.production!;
   const operator = node.type === "operator";
   const binding = node.operatorBinding;
   const title = operator ? station.operatorName ?? node.label : node.label;
   const purpose = operator ? station.purpose : station.problem ?? machine?.usage;
   const subtitle = operator ? [binding?.harnessRuntime, binding?.effectiveModel ?? binding?.model].filter(Boolean).join(" · ")
-    : machine?.tools.join(" · ") || (machine?.kind === "browser" ? "网页工具" : "");
+    : machine?.tools.join(" · ") || (machine?.kind === "browser" ? tr(locale, "网页工具") : "");
   return (
     <div className={`graph-node graph-node-${node.type} production-role`}>
       <div className="node-cap">
         <span className={`node-icon ${node.type}`}>{operator ? "O" : "M"}</span>
-        <span className="node-type">{operator ? "Operator" : "主 Machine"}</span>
+        <span className="node-type">{operator ? "Operator" : tr(locale, "主 Machine")}</span>
         <span className={`status-dot ${tone}`} />
       </div>
       <strong className="node-title" title={title}>{title}</strong>
@@ -80,10 +83,11 @@ export function ProductionCard({ node, tone }: { node: GraphNode; tone: string }
   );
 }
 
-const resourceLabels = { machine: "Machine", browser_account: "浏览器账号", secret: "凭据" };
+const resourceLabels = byLocale((locale) => ({ machine: "Machine", browser_account: tr(locale, "浏览器账号"), secret: tr(locale, "凭据") }));
 function Resources({ items }: { items: ProductionStation["resources"] }) {
+  const locale = useLocale();
   if (!items.length) return null;
-  return <ul>{items.map(item => <li key={item.name}>{resourceLabels[item.kind]} · {item.name}
+  return <ul>{items.map(item => <li key={item.name}>{resourceLabels[locale][item.kind]} · {item.name}
     {item.machineId && <small>{item.machineId}</small>}</li>)}</ul>;
 }
 
@@ -92,8 +96,8 @@ function MachineInfo({ machine, locale }: { machine: ProductionMachine; locale: 
     <strong>{machine.name} · {statusLabel(machine.status, locale)}</strong>
     <small>{machine.id}</small>
     {machine.usage && <p>{machine.usage}</p>}
-    {!!machine.tools.length && <p>工具 · {machine.tools.join("、")}</p>}
-    {machine.version && <details className="production-version"><summary>源码版本</summary><small>{machine.version}</small></details>}
+    {!!machine.tools.length && <p>{tr(locale, "工具 ·")} {machine.tools.join("、")}</p>}
+    {machine.version && <details className="production-version"><summary>{tr(locale, "源码版本")}</summary><small>{machine.version}</small></details>}
     <Resources items={machine.resources} />
   </div>;
 }
@@ -112,6 +116,7 @@ export function stationHistory(releases: Releases, stationId: string) {
 }
 
 function History({ systemId, station }: { systemId: string; station: ProductionStation }) {
+  const locale = useLocale();
   const [open, setOpen] = useState(false);
   const [history, setHistory] = useState<ReturnType<typeof stationHistory>>();
   const [error, setError] = useState(false);
@@ -126,41 +131,43 @@ function History({ systemId, station }: { systemId: string; station: ProductionS
     return () => controller.abort();
   }, [open, systemId, station.id]);
   return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>历史发布版本</summary>
-    {error ? <p role="status">无法读取历史版本，请重新展开。</p> : !history ? <p>正在读取…</p> :
-      !history.length ? <p>暂无该工位的历史发布版本。</p> : history.map(item => <section key={item.id}>
-        <strong>{new Date(item.publishedAt).toLocaleString()}</strong>
-        <small>版本 · {item.id}</small><p>{item.purpose}</p>
-        <small>Operator · {item.primaryOperatorId}</small><small>当时的主 Machine · {item.primaryMachineId}</small>
+    <summary>{tr(locale, "历史发布版本")}</summary>
+    {error ? <p role="status">{tr(locale, "无法读取历史版本，请重新展开。")}</p> : !history ? <p>{tr(locale, "正在读取…")}</p> :
+      !history.length ? <p>{tr(locale, "暂无该工位的历史发布版本。")}</p> : history.map(item => <section key={item.id}>
+        <strong>{new Date(item.publishedAt).toLocaleString(locale)}</strong>
+        <small>{tr(locale, "版本 ·")} {item.id}</small><p>{item.purpose}</p>
+        <small>Operator · {item.primaryOperatorId}</small><small>{tr(locale, "当时的主 Machine ·")} {item.primaryMachineId}</small>
         {item.design && <Design design={item.design} />}
       </section>)}
   </details>;
 }
 
 export function RunDesign({ summary }: { summary: FrozenDesign }) {
+  const locale = useLocale();
   return <details className="production-details">
-    <summary>运行时的工位设计 · {summary.name}</summary>
-    <small>架构 · {summary.revisionId}</small>
+    <summary>{tr(locale, "运行时的工位设计 ·")} {summary.name}</summary>
+    <small>{tr(locale, "架构 ·")} {summary.revisionId}</small>
     <p>{summary.purpose}</p>
     {summary.design ? <Design design={summary.design} /> : <p>{summary.automation?.agentOnlyReason}</p>}
-    <p>输入 · {summary.inputs.map(input => input.portId).join("、") || "无需输入"}</p>
-    {summary.outputs.map(output => <p key={output.portId}>{output.required ? "必交" : "选交"} · {output.portId}
+    <p>{tr(locale, "输入 ·")} {summary.inputs.map(input => input.portId).join("、") || tr(locale, "无需输入")}</p>
+    {summary.outputs.map(output => <p key={output.portId}>{output.required ? tr(locale, "必交") : tr(locale, "选交")} · {output.portId}
       {output.requiredFiles?.length ? " · " + output.requiredFiles.join("、") : ""}</p>)}
   </details>;
 }
 
 function Design({ design }: { design: NonNullable<ProductionStation["design"]> }) {
+  const locale = useLocale();
   return <dl>
-    <dt>设计理由</dt><dd>{design.rationale}</dd>
-    <dt>异常处理</dt><dd>{design.failurePolicy}</dd>
-    <dt>验证方式</dt><dd>{design.validation}</dd>
-    <dt>本版改动</dt><dd>{design.changeNote}</dd>
+    <dt>{tr(locale, "设计理由")}</dt><dd>{design.rationale}</dd>
+    <dt>{tr(locale, "异常处理")}</dt><dd>{design.failurePolicy}</dd>
+    <dt>{tr(locale, "验证方式")}</dt><dd>{design.validation}</dd>
+    <dt>{tr(locale, "本版改动")}</dt><dd>{design.changeNote}</dd>
   </dl>;
 }
 
-export function acceptanceRules(rules: unknown[]) {
-  const labels: Record<string, string> = { criteria: "验收条件", requiredFiles: "必交文件", required_files: "必交文件",
-    reviewMachineId: "质检 Machine", reviewTool: "质检工具", quality: "质量" };
+export function acceptanceRules(rules: unknown[], locale = documentLocale()) {
+  const labels: Record<string, string> = { criteria: tr(locale, "验收条件"), requiredFiles: tr(locale, "必交文件"), required_files: tr(locale, "必交文件"),
+    reviewMachineId: tr(locale, "质检 Machine"), reviewTool: tr(locale, "质检工具"), quality: tr(locale, "质量") };
   const entries = rules.flatMap(rule => rule && typeof rule === "object" && !Array.isArray(rule)
     ? Object.entries(rule).filter(([key]) => key !== "required")
     : [["criteria", rule] as [string, unknown]]);
@@ -174,39 +181,39 @@ export function ProductionDetails({ graph, view, node, locale }: {
   const { station, machine } = node.production!;
   const others = view.machines.filter(item => !view.stations.some(s => s.machineId === item.id));
   return <section className="production-details">
-    <h3>工位职责</h3>
+    <h3>{tr(locale, "工位职责")}</h3>
     <p>{station.purpose}</p>
     <small>Operator · {station.operatorName ?? station.operatorId}</small>
     {station.problem && <p className="context-note" role="status">{station.problem}</p>}
-    <h3>当前主 Machine</h3>
-    {machine ? <MachineInfo machine={machine} locale={locale} /> : <p>{station.machineId} · 无可见定义</p>}
-    <h3>输入</h3>
+    <h3>{tr(locale, "当前主 Machine")}</h3>
+    {machine ? <MachineInfo machine={machine} locale={locale} /> : <p>{station.machineId} {tr(locale, "· 无可见定义")}</p>}
+    <h3>{tr(locale, "输入")}</h3>
     {station.inputs.length ? <ul>{station.inputs.map(input => <li key={input.id}>
-      {input.label} · {input.required ? "必填" : "选填"}<small>{input.id} · {input.kind}</small>
-    </li>)}</ul> : <p>无需输入</p>}
-    <h3>输出与验收</h3>
+      {input.label} · {input.required ? tr(locale, "必填") : tr(locale, "选填")}<small>{input.id} · {input.kind}</small>
+    </li>)}</ul> : <p>{tr(locale, "无需输入")}</p>}
+    <h3>{tr(locale, "输出与验收")}</h3>
     <ul>{station.outputs.map(output => <li key={output.id}>
-      <strong>{output.label} · {output.required ? "必交" : "选交"}</strong>
+      <strong>{output.label} · {output.required ? tr(locale, "必交") : tr(locale, "选交")}</strong>
       <small>{output.id} · {output.kind} · {output.phaseKey}</small>
-      {acceptanceRules(output.acceptance).map(rule => <p key={rule}>{rule}</p>)}
+      {acceptanceRules(output.acceptance, locale).map(rule => <p key={rule}>{rule}</p>)}
     </li>)}</ul>
-    <h3>生效技能</h3>
+    <h3>{tr(locale, "生效技能")}</h3>
     {station.skills.length ? <ul>{station.skills.map(skill => <li key={skill.name}>
-      {skill.name}<small>{skill.version}</small></li>)}</ul> : <p>暂无生效技能</p>}
+      {skill.name}<small>{skill.version}</small></li>)}</ul> : <p>{tr(locale, "暂无生效技能")}</p>}
     {!!station.inactiveSkills?.length && <details>
-      <summary>其他技能版本 · 未生效</summary>
+      <summary>{tr(locale, "其他技能版本 · 未生效")}</summary>
       <ul>{station.inactiveSkills.map(skill => <li key={skill.version}>
         {skill.name}<small>{new Date(skill.createdAt).toLocaleString(locale)}</small><small>{skill.version}</small>
       </li>)}</ul>
     </details>}
-    <h3>Operator 资源</h3>
-    {station.resources.length ? <Resources items={station.resources} /> : <p>暂无资源绑定</p>}
-    {others.length > 0 && <details><summary>系统内其他 Machine · {others.length}</summary>
+    <h3>{tr(locale, "Operator 资源")}</h3>
+    {station.resources.length ? <Resources items={station.resources} /> : <p>{tr(locale, "暂无资源绑定")}</p>}
+    {others.length > 0 && <details><summary>{tr(locale, "系统内其他 Machine ·")} {others.length}</summary>
       {others.map(item => <MachineInfo key={item.id} machine={item} locale={locale} />)}
     </details>}
-    <h3>工位设计</h3>
-    <small>当前架构 · {view.revisionId}</small>
-    {station.design ? <Design design={station.design} /> : <p>{station.agentOnlyReason ?? "此版本未记录设计说明。"}</p>}
+    <h3>{tr(locale, "工位设计")}</h3>
+    <small>{tr(locale, "当前架构 ·")} {view.revisionId}</small>
+    {station.design ? <Design design={station.design} /> : <p>{station.agentOnlyReason ?? tr(locale, "此版本未记录设计说明。")}</p>}
     <History key={String(graph.metadata?.graphReleaseId ?? view.revisionId) + station.id} systemId={graph.id} station={station} />
   </section>;
 }
